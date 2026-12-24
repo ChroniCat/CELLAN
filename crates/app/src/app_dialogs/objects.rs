@@ -335,8 +335,17 @@ impl SheetApp {
                                             ) {
                                                 srs.color = Some(c);
                                             }
-                                            let combo_w = if en { 114.0_f32 } else { 96.0_f32 };
-                                            let sec_w = if en { 84.0_f32 } else { 52.0_f32 };
+                                            let allow_combo_axis = crate::chart_ctx_menu::cartesian_kind(ch.kind);
+                                            let combo_w = if allow_combo_axis {
+                                                if en { 114.0_f32 } else { 96.0_f32 }
+                                            } else {
+                                                0.0
+                                            };
+                                            let sec_w = if allow_combo_axis {
+                                                if en { 84.0_f32 } else { 52.0_f32 }
+                                            } else {
+                                                0.0
+                                            };
                                             let name_w = (row_w - 36.0 - combo_w - sec_w - 24.0).max(60.0);
                                             ui.allocate_ui(egui::vec2(name_w, 22.0), |ui| {
                                                 ui.set_max_width(name_w);
@@ -352,49 +361,51 @@ impl SheetApp {
                                                 ui.add(egui::Label::new(disp.clone()).truncate())
                                                     .on_hover_text(disp);
                                             });
-                                            let cur = srs
-                                                .kind
-                                                .map(crate::chart_ui::chart_kind_label)
-                                                .unwrap_or_else(|| pick("跟随图表", "Chart Default"));
-                                            ui_kit::combo_box_custom(
-                                                ui,
-                                                ("sekind", si),
-                                                cur,
-                                                combo_w,
-                                                |ui, close| {
-                                                    let row_opt_w = if en { 120.0_f32 } else { 110.0_f32 };
-                                                    if ui_kit::combo_option_row(
-                                                        ui,
-                                                        pick("跟随图表", "Chart Default"),
-                                                        srs.kind.is_none(),
-                                                        row_opt_w,
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        srs.kind = None;
-                                                        *close = true;
-                                                    }
-                                                    for k in [
-                                                        sheetcore::charts::ChartKind::Column,
-                                                        sheetcore::charts::ChartKind::Bar,
-                                                        sheetcore::charts::ChartKind::Line,
-                                                        sheetcore::charts::ChartKind::Area,
-                                                    ] {
+                                            if allow_combo_axis {
+                                                let cur = srs
+                                                    .kind
+                                                    .map(crate::chart_ui::chart_kind_label)
+                                                    .unwrap_or_else(|| pick("跟随图表", "Chart Default"));
+                                                ui_kit::combo_box_custom(
+                                                    ui,
+                                                    ("sekind", si),
+                                                    cur,
+                                                    combo_w,
+                                                    |ui, close| {
+                                                        let row_opt_w = if en { 120.0_f32 } else { 110.0_f32 };
                                                         if ui_kit::combo_option_row(
                                                             ui,
-                                                            crate::chart_ui::chart_kind_label(k),
-                                                            srs.kind == Some(k),
+                                                            pick("跟随图表", "Chart Default"),
+                                                            srs.kind.is_none(),
                                                             row_opt_w,
                                                         )
                                                         .clicked()
                                                         {
-                                                            srs.kind = Some(k);
+                                                            srs.kind = None;
                                                             *close = true;
                                                         }
-                                                    }
-                                                },
-                                            );
-                                            ui.checkbox(&mut srs.secondary, pick("次轴", "Secondary"));
+                                                        for k in [
+                                                            sheetcore::charts::ChartKind::Column,
+                                                            sheetcore::charts::ChartKind::Bar,
+                                                            sheetcore::charts::ChartKind::Line,
+                                                            sheetcore::charts::ChartKind::Area,
+                                                        ] {
+                                                            if ui_kit::combo_option_row(
+                                                                ui,
+                                                                crate::chart_ui::chart_kind_label(k),
+                                                                srs.kind == Some(k),
+                                                                row_opt_w,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                srs.kind = Some(k);
+                                                                *close = true;
+                                                            }
+                                                        }
+                                                    },
+                                                );
+                                                ui.checkbox(&mut srs.secondary, pick("次轴", "Secondary"));
+                                            }
                                         });
                                     }
                                 });

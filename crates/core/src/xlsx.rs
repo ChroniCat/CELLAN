@@ -9404,7 +9404,10 @@ fn save_plain_at(
                     if sheet.charts.iter().any(|c| c.part == *part) {
                         continue;
                     }
-                    let _ = crate::chart_write::delete_chart(path, drawing, part);
+                    must_save!(
+                        "chart-delete",
+                        crate::chart_write::delete_chart(path, drawing, part)
+                    );
                 }
                 // 2. 更新当前基准包内已有图表的锚点、内容、引用、pivotSource 或过期缓存
                 for ch in &sheet.charts {
@@ -9440,7 +9443,11 @@ fn save_plain_at(
                                 &sheet.name,
                                 &edited_sheets,
                             );
-                        if !ch.ref_fixes.is_empty() || sheet.charts_dirty || linked_data_edited {
+                        let update_refs = !ch.ref_fixes.is_empty()
+                            || (ch.content_dirty
+                                && (ch.is_chartex
+                                    || matches!(ch.kind, crate::charts::ChartKind::Unknown)));
+                        if update_refs || sheet.charts_dirty || linked_data_edited {
                             must_save!(
                                 "chart-refs",
                                 crate::chart_write::patch_existing_chart_in_place(
@@ -9448,7 +9455,7 @@ fn save_plain_at(
                                     wb,
                                     &sheet.name,
                                     ch,
-                                    !ch.ref_fixes.is_empty(),
+                                    update_refs,
                                     sheet.charts_dirty,
                                     linked_data_edited,
                                     &edited_sheets,
@@ -9962,10 +9969,9 @@ fn save_plain_at(
             .iter()
             .enumerate()
             .filter(|(_, ch)| {
-                ch.part.is_empty()
-                    || (!base_zip_parts.contains(&ch.part)
-                        && !ch.is_chartex
-                        && !matches!(ch.kind, crate::charts::ChartKind::Unknown))
+                !matches!(ch.kind, crate::charts::ChartKind::Unknown)
+                    && (ch.part.is_empty()
+                        || (!base_zip_parts.contains(&ch.part) && !ch.is_chartex))
             })
             .collect();
         if !new_charts.is_empty() {

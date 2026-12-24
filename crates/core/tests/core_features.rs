@@ -84,6 +84,8 @@ mod gap6_formula_engine;
 mod multi_table_filters;
 #[path = "multiselect_portable.rs"]
 mod multiselect_portable;
+#[path = "ocr_chart_roundtrip_fixes.rs"]
+mod ocr_chart_roundtrip_fixes;
 #[path = "p0_bleeding_fixes.rs"]
 mod p0_bleeding_fixes;
 #[path = "qa01_shapes_edit.rs"]

@@ -922,6 +922,11 @@ impl ChartStyleOpts {
     }
 }
 
+/// 返回工作表名称在 Excel 公式/透视图引用中是否需要用单引号包裹（与 `refs::is_unquoted_local_sheet` 单一真源一致）。
+pub fn needs_sheet_quotes(name: &str) -> bool {
+    !crate::refs::is_unquoted_local_sheet(name)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Series {
     pub name: String,
@@ -958,6 +963,8 @@ pub struct Series {
     pub trendlines: Vec<Trendline>,
     /// 误差线
     pub error_bars: Option<ErrorBar>,
+    /// 原样保留的自定义公式误差线 `<c:errBars>`（`<c:errValType val="cust"/>` + `<c:plus>`/`<c:minus>`）
+    pub raw_custom_err_bars: Vec<String>,
     /// 按数据点下标覆盖的填充色（解析自 `<c:dPt>`），供画布按点着重配色
     pub point_colors: Vec<(usize, [u8; 3])>,
     /// 原样保留的 `<c:dPt>...</c:dPt>` 片段（逐点颜色/样式/爆炸偏移）
@@ -995,6 +1002,7 @@ impl PartialEq for Series {
             hidden,
             trendlines,
             error_bars,
+            raw_custom_err_bars,
             point_colors,
             raw_dpts,
             raw_dlbls,
@@ -1021,6 +1029,7 @@ impl PartialEq for Series {
             && *hidden == other.hidden
             && *trendlines == other.trendlines
             && *error_bars == other.error_bars
+            && *raw_custom_err_bars == other.raw_custom_err_bars
             && *point_colors == other.point_colors
             && *raw_dpts == other.raw_dpts
             && *raw_dlbls == other.raw_dlbls
@@ -1064,6 +1073,7 @@ impl Series {
             hidden: self.hidden,
             trendlines: self.trendlines.clone(),
             error_bars: self.error_bars.clone(),
+            raw_custom_err_bars: Vec::new(),
             point_colors: Vec::new(),
             raw_dpts: Vec::new(),
             raw_dlbls: Vec::new(),
@@ -2247,11 +2257,32 @@ impl Chart {
             }
         };
         qualify(&mut self.source_range);
+        qualify(&mut self.title_ref);
+        qualify(&mut self.x_axis.title_ref);
+        qualify(&mut self.y_axis.title_ref);
+        qualify(&mut self.y2_axis.title_ref);
+        for r in &mut self.extra_refs {
+            qualify(r);
+        }
         for s in &mut self.series {
             qualify(&mut s.name_ref);
             qualify(&mut s.cat_ref);
             qualify(&mut s.val_ref);
             qualify(&mut s.size_ref);
+            for raw in &mut s.raw_custom_err_bars {
+                let _ = rewrite_xml_fragment_formulas(raw, "numRef", false, |old| {
+                    let mut tmp = old.to_owned();
+                    qualify(&mut tmp);
+                    tmp
+                });
+            }
+            if !s.raw_ser_ext.is_empty() && s.raw_ser_ext.contains("datalabelsRange") {
+                let _ = rewrite_xml_fragment_formulas(&mut s.raw_ser_ext, "datalabelsRange", false, |old| {
+                    let mut tmp = old.to_owned();
+                    qualify(&mut tmp);
+                    tmp
+                });
+            }
         }
     }
 
@@ -2571,6 +2602,7 @@ impl Chart {
                 eb.dir.hash(&mut h);
                 eb.color.hash(&mut h);
             }
+            s.raw_custom_err_bars.hash(&mut h);
             s.vals.len().hash(&mut h);
             hash_f64_slice_128(&s.vals).hash(&mut h);
             s.xv.len().hash(&mut h);
@@ -2740,6 +2772,21 @@ impl Chart {
                 if nf != *r {
                     self.ref_fixes.push((r.clone(), nf.clone()));
                     *r = nf;
+                    changed = true;
+                }
+            }
+            for raw in s.raw_custom_err_bars.iter_mut() {
+                let fixes = rewrite_xml_fragment_formulas(raw, "numRef", true, &mut rewrite);
+                if !fixes.is_empty() {
+                    self.ref_fixes.extend(fixes);
+                    changed = true;
+                }
+            }
+            if !s.raw_ser_ext.is_empty() && s.raw_ser_ext.contains("datalabelsRange") {
+                let fixes =
+                    rewrite_xml_fragment_formulas(&mut s.raw_ser_ext, "datalabelsRange", true, &mut rewrite);
+                if !fixes.is_empty() {
+                    self.ref_fixes.extend(fixes);
                     changed = true;
                 }
             }
@@ -3007,7 +3054,7 @@ pub(crate) fn load_charts_all_from_zip<R: std::io::Read + std::io::Seek>(
         let mut list = load_charts_for_part(zip, part, drawing_cache, eff_theme)
             .map_err(|e| anyhow::anyhow!("读取工作表 {name} 的图表失败：{e:#}"))?;
         for chart in &mut list {
-            resolve_series_in(chart, sheet, styles, sys);
+            resolve_series_in_sheets(chart, sheets, idx, styles, sys);
         }
         if !list.is_empty() {
             out.insert(idx as u32, list.into());
@@ -3218,219 +3265,420 @@ fn snap_visible_axis_edge(
 }
 
 /// twoCellAnchor / oneCellAnchor / absoluteAnchor：解析单元格锚点、自由尺寸与图表 r:id
+///
+/// 严格跟踪 `<mc:AlternateContent>` / `<mc:Choice>` / `<mc:Fallback>` 嵌套：
+/// 当 `<mc:Choice>` 已产出图表锚点时，忽略同组 `<mc:Fallback>` 内的备用锚点/图表引用。
 pub(crate) fn parse_drawing_anchors_full(xml: &str) -> Vec<ParsedChartAnchor> {
     if !xml.contains("chart") {
         return Vec::new();
     }
-    const OPEN_PATS: [&str; 6] = [
-        "<xdr:twoCellAnchor",
-        "<twoCellAnchor",
-        "<xdr:oneCellAnchor",
-        "<oneCellAnchor",
-        "<xdr:absoluteAnchor",
-        "<absoluteAnchor",
-    ];
-    const CLOSE_PATS: [(&str, &str); 3] = [
-        ("</xdr:twoCellAnchor>", "</twoCellAnchor>"),
-        ("</xdr:oneCellAnchor>", "</oneCellAnchor>"),
-        ("</xdr:absoluteAnchor>", "</absoluteAnchor>"),
-    ];
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum McBranch {
+        None,
+        Choice,
+        Fallback,
+    }
+    struct McFrame {
+        branch: McBranch,
+        choice_has_chart: bool,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AnchorKind {
+        TwoCell,
+        OneCell,
+        Absolute,
+    }
+    struct AnchorState {
+        kind: AnchorKind,
+        from: Option<(u32, u32, i64, i64)>,
+        to: Option<(u32, u32, i64, i64)>,
+        pos: Option<(i64, i64)>,
+        ext: Option<(i64, i64)>,
+        in_from: bool,
+        in_to: bool,
+        in_frame: bool,
+        cur_marker: (Option<u32>, Option<u32>, i64, i64),
+        chart_rid: Option<String>,
+    }
+
+    let mut reader = Reader::from_str(xml);
+    let mut mc_stack: Vec<McFrame> = Vec::new();
+    let mut anchor: Option<AnchorState> = None;
+    let mut text_tag: Option<&'static str> = None;
+    let mut text_buf = String::new();
     let mut out = Vec::new();
-    let mut rest = xml;
-    loop {
-        let mut start = None;
-        for pat in OPEN_PATS {
-            if let Some(i) = rest.find(pat) {
-                if start.map(|s: usize| i < s).unwrap_or(true) {
-                    start = Some(i);
-                }
-            }
-        }
-        let Some(b) = start else { break };
-        let chunk_rest = &rest[b..];
-        let end_pos = CLOSE_PATS
+
+    let is_suppressed_fallback = |stack: &[McFrame]| -> bool {
+        stack
             .iter()
-            .filter_map(|&(xdr_c, plain_c)| chunk_rest.find(xdr_c).or_else(|| chunk_rest.find(plain_c)))
-            .min()
-            .unwrap_or(chunk_rest.len());
-        let chunk = &chunk_rest[..end_pos];
-
-        let is_one_cell = chunk.starts_with("<xdr:oneCellAnchor") || chunk.starts_with("<oneCellAnchor");
-        let is_absolute = chunk.starts_with("<xdr:absoluteAnchor") || chunk.starts_with("<absoluteAnchor");
-        let header = chunk
-            .find("<xdr:graphicFrame")
-            .or_else(|| chunk.find("<graphicFrame"))
-            .map_or(chunk, |i| &chunk[..i]);
-
-        let (anchor, placement) = if is_one_cell {
-            let (fc, fr, f_col_off, f_row_off) = extract_marker(header, "from").unwrap_or((0, 0, 0, 0));
-            let ext = extract_tag_slice(header, "ext").unwrap_or("");
-            let cx = extract_ext(ext, "cx").filter(|&v| v > 0).unwrap_or(DEFAULT_FREE_CHART_W_EMU);
-            let cy = extract_ext(ext, "cy").filter(|&v| v > 0).unwrap_or(DEFAULT_FREE_CHART_H_EMU);
-            let placement = ChartPlacement::FreeSize {
-                col_off: f_col_off,
-                row_off: f_row_off,
-                width_emu: cx,
-                height_emu: cy,
-            }
-            .normalized();
-            let (w_emu, h_emu) = match placement {
-                ChartPlacement::FreeSize {
-                    width_emu,
-                    height_emu,
-                    ..
-                } => (width_emu, height_emu),
-                ChartPlacement::CellFit => (DEFAULT_FREE_CHART_W_EMU, DEFAULT_FREE_CHART_H_EMU),
-            };
-            let dcol = ((w_emu as f64 / EMU_PER_PX as f64) / crate::layout::DEFAULT_COL_W as f64)
-                .round()
-                .max(1.0) as u32;
-            let drow = ((h_emu as f64 / EMU_PER_PX as f64) / crate::layout::DEFAULT_ROW_H as f64)
-                .round()
-                .max(1.0) as u32;
-            let tr = fr.saturating_add(drow).min(1_048_575).max(fr.saturating_add(1));
-            let tc = fc.saturating_add(dcol).min(16_383).max(fc.saturating_add(1));
-            ((fr, fc, tr, tc), placement)
-        } else if is_absolute {
-            let pos = extract_tag_slice(header, "pos").unwrap_or("");
-            let px_x = (extract_ext(pos, "x").unwrap_or(0).max(0) as f64) / EMU_PER_PX as f64;
-            let px_y = (extract_ext(pos, "y").unwrap_or(0).max(0) as f64) / EMU_PER_PX as f64;
-            let def_cw = crate::layout::DEFAULT_COL_W as f64;
-            let def_rh = crate::layout::DEFAULT_ROW_H as f64;
-            let fc = ((px_x / def_cw).floor() as u32).min(16_382);
-            let fr = ((px_y / def_rh).floor() as u32).min(1_048_574);
-            let col_off = ((px_x - fc as f64 * def_cw).max(0.0) * EMU_PER_PX as f64).round() as i64;
-            let row_off = ((px_y - fr as f64 * def_rh).max(0.0) * EMU_PER_PX as f64).round() as i64;
-            let ext = extract_tag_slice(header, "ext").unwrap_or("");
-            let cx = extract_ext(ext, "cx").filter(|&v| v > 0).unwrap_or(DEFAULT_FREE_CHART_W_EMU);
-            let cy = extract_ext(ext, "cy").filter(|&v| v > 0).unwrap_or(DEFAULT_FREE_CHART_H_EMU);
-            let placement = ChartPlacement::FreeSize {
-                col_off,
-                row_off,
-                width_emu: cx,
-                height_emu: cy,
-            }
-            .normalized();
-            let (w_emu, h_emu) = match placement {
-                ChartPlacement::FreeSize {
-                    width_emu,
-                    height_emu,
-                    ..
-                } => (width_emu, height_emu),
-                ChartPlacement::CellFit => (DEFAULT_FREE_CHART_W_EMU, DEFAULT_FREE_CHART_H_EMU),
-            };
-            let dcol = ((w_emu as f64 / EMU_PER_PX as f64) / def_cw).round().max(1.0) as u32;
-            let drow = ((h_emu as f64 / EMU_PER_PX as f64) / def_rh).round().max(1.0) as u32;
-            let tr = fr.saturating_add(drow).min(1_048_575).max(fr.saturating_add(1));
-            let tc = fc.saturating_add(dcol).min(16_383).max(fc.saturating_add(1));
-            ((fr, fc, tr, tc), placement)
-        } else {
-            let (fc, fr, _, _) = extract_marker(header, "from").unwrap_or((0, 0, 0, 0));
-            let (tc, tr, _, _) = match extract_marker(header, "to") {
-                Some(v) => v,
-                None => {
-                    let ext = extract_tag_slice(header, "ext").unwrap_or("");
-                    let cx = extract_ext(ext, "cx").unwrap_or(DEFAULT_FREE_CHART_W_EMU) as f32 / 9525.0;
-                    let cy = extract_ext(ext, "cy").unwrap_or(DEFAULT_FREE_CHART_H_EMU) as f32 / 9525.0;
-                    let dcol = (cx / crate::layout::DEFAULT_COL_W).round().max(1.0) as u32;
-                    let drow = (cy / crate::layout::DEFAULT_ROW_H).round().max(1.0) as u32;
-                    (fc.saturating_add(dcol), fr.saturating_add(drow), 0, 0)
-                }
-            };
-            (
-                (fr, fc, tr.max(fr.saturating_add(1)), tc.max(fc.saturating_add(1))),
-                ChartPlacement::CellFit,
-            )
-        };
-        if let Some(rid) = extract_attr(chunk, "r:id") {
-            // 只认图表锚点，避免把图片/文本框的 r:id 当成图表
-            if chunk.contains("drawingml/2006/chart")
-                || chunk.contains("chartex")
-                || chunk.contains(":chart")
-                || chunk.contains("<chart ")
-            {
-                out.push(ParsedChartAnchor {
-                    anchor,
-                    placement,
-                    rid,
-                });
+            .any(|f| f.branch == McBranch::Fallback && f.choice_has_chart)
+    };
+    let mark_choice_has_chart = |stack: &mut [McFrame]| {
+        for f in stack.iter_mut() {
+            if f.branch == McBranch::Choice {
+                f.choice_has_chart = true;
             }
         }
-        rest = &chunk_rest[end_pos.max(1)..];
-        if rest.is_empty() {
-            break;
+    };
+    let attr_val = |e: &quick_xml::events::BytesStart<'_>, target_local: &str| -> Option<String> {
+        for a in e.attributes().flatten() {
+            let k = a.key.as_ref();
+            if k == target_local || local(k) == target_local {
+                return Some(crate::model::xml_unescape(&a.value.to_string()));
+            }
+        }
+        None
+    };
+    let rel_id_attr = |e: &quick_xml::events::BytesStart<'_>| -> Option<String> {
+        for a in e.attributes().flatten() {
+            let k = a.key.as_ref();
+            if k == "r:id" || k.ends_with(":id") || k == "id" {
+                return Some(crate::model::xml_unescape(&a.value.to_string()));
+            }
+        }
+        None
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let nm = e.name();
+                let name = local(nm.as_ref());
+                match name {
+                    "AlternateContent" => {
+                        mc_stack.push(McFrame {
+                            branch: McBranch::None,
+                            choice_has_chart: false,
+                        });
+                    }
+                    "Choice" => {
+                        if let Some(f) = mc_stack.last_mut() {
+                            f.branch = McBranch::Choice;
+                        }
+                    }
+                    "Fallback" => {
+                        if let Some(f) = mc_stack.last_mut() {
+                            f.branch = McBranch::Fallback;
+                        }
+                    }
+                    "twoCellAnchor" | "oneCellAnchor" | "absoluteAnchor"
+                        if anchor.is_none() && !is_suppressed_fallback(&mc_stack) =>
+                    {
+                        let kind = match name {
+                            "oneCellAnchor" => AnchorKind::OneCell,
+                            "absoluteAnchor" => AnchorKind::Absolute,
+                            _ => AnchorKind::TwoCell,
+                        };
+                        anchor = Some(AnchorState {
+                            kind,
+                            from: None,
+                            to: None,
+                            pos: None,
+                            ext: None,
+                            in_from: false,
+                            in_to: false,
+                            in_frame: false,
+                            cur_marker: (None, None, 0, 0),
+                            chart_rid: None,
+                        });
+                    }
+                    "from" if anchor.as_ref().is_some_and(|a| !a.in_frame) => {
+                        if let Some(a) = anchor.as_mut() {
+                            a.in_from = true;
+                            a.cur_marker = (None, None, 0, 0);
+                        }
+                    }
+                    "to" if anchor.as_ref().is_some_and(|a| !a.in_frame) => {
+                        if let Some(a) = anchor.as_mut() {
+                            a.in_to = true;
+                            a.cur_marker = (None, None, 0, 0);
+                        }
+                    }
+                    "col" if anchor.as_ref().is_some_and(|a| a.in_from || a.in_to) => {
+                        text_tag = Some("col");
+                        text_buf.clear();
+                    }
+                    "row" if anchor.as_ref().is_some_and(|a| a.in_from || a.in_to) => {
+                        text_tag = Some("row");
+                        text_buf.clear();
+                    }
+                    "colOff" if anchor.as_ref().is_some_and(|a| a.in_from || a.in_to) => {
+                        text_tag = Some("colOff");
+                        text_buf.clear();
+                    }
+                    "rowOff" if anchor.as_ref().is_some_and(|a| a.in_from || a.in_to) => {
+                        text_tag = Some("rowOff");
+                        text_buf.clear();
+                    }
+                    "pos" if anchor.as_ref().is_some_and(|a| !a.in_frame) => {
+                        if let Some(a) = anchor.as_mut()
+                            && a.pos.is_none()
+                        {
+                            let x = attr_val(&e, "x").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+                            let y = attr_val(&e, "y").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+                            a.pos = Some((x, y));
+                        }
+                    }
+                    "ext" if anchor.as_ref().is_some_and(|a| !a.in_frame) => {
+                        if let Some(a) = anchor.as_mut()
+                            && a.ext.is_none()
+                        {
+                            let cx = attr_val(&e, "cx").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+                            let cy = attr_val(&e, "cy").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+                            a.ext = Some((cx, cy));
+                        }
+                    }
+                    "graphicFrame" => {
+                        if let Some(a) = anchor.as_mut() {
+                            a.in_frame = true;
+                        }
+                    }
+                    "chart" if !is_suppressed_fallback(&mc_stack) => {
+                        if let Some(a) = anchor.as_mut()
+                            && a.chart_rid.is_none()
+                            && let Some(rid) = rel_id_attr(&e)
+                        {
+                            a.chart_rid = Some(rid);
+                            mark_choice_has_chart(&mut mc_stack);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let nm = e.name();
+                let name = local(nm.as_ref());
+                match name {
+                    "pos" if anchor.as_ref().is_some_and(|a| !a.in_frame) => {
+                        if let Some(a) = anchor.as_mut()
+                            && a.pos.is_none()
+                        {
+                            let x = attr_val(&e, "x").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+                            let y = attr_val(&e, "y").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+                            a.pos = Some((x, y));
+                        }
+                    }
+                    "ext" if anchor.as_ref().is_some_and(|a| !a.in_frame) => {
+                        if let Some(a) = anchor.as_mut()
+                            && a.ext.is_none()
+                        {
+                            let cx = attr_val(&e, "cx").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+                            let cy = attr_val(&e, "cy").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+                            a.ext = Some((cx, cy));
+                        }
+                    }
+                    "chart" if !is_suppressed_fallback(&mc_stack) => {
+                        if let Some(a) = anchor.as_mut()
+                            && a.chart_rid.is_none()
+                            && let Some(rid) = rel_id_attr(&e)
+                        {
+                            a.chart_rid = Some(rid);
+                            mark_choice_has_chart(&mut mc_stack);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if text_tag.is_some() {
+                    text_buf.push_str(&crate::model::xml_unescape(&t));
+                }
+            }
+            Ok(Event::End(e)) => {
+                let nm = e.name();
+                let name = local(nm.as_ref());
+                match name {
+                    "AlternateContent" => {
+                        mc_stack.pop();
+                    }
+                    "Choice" | "Fallback" => {
+                        if let Some(f) = mc_stack.last_mut() {
+                            f.branch = McBranch::None;
+                        }
+                    }
+                    "col" if text_tag == Some("col") => {
+                        if let Some(a) = anchor.as_mut() {
+                            a.cur_marker.0 = text_buf.trim().parse::<u32>().ok();
+                        }
+                        text_tag = None;
+                    }
+                    "row" if text_tag == Some("row") => {
+                        if let Some(a) = anchor.as_mut() {
+                            a.cur_marker.1 = text_buf.trim().parse::<u32>().ok();
+                        }
+                        text_tag = None;
+                    }
+                    "colOff" if text_tag == Some("colOff") => {
+                        if let Some(a) = anchor.as_mut() {
+                            a.cur_marker.2 = text_buf.trim().parse::<i64>().unwrap_or(0);
+                        }
+                        text_tag = None;
+                    }
+                    "rowOff" if text_tag == Some("rowOff") => {
+                        if let Some(a) = anchor.as_mut() {
+                            a.cur_marker.3 = text_buf.trim().parse::<i64>().unwrap_or(0);
+                        }
+                        text_tag = None;
+                    }
+                    "from" => {
+                        if let Some(a) = anchor.as_mut()
+                            && a.in_from
+                        {
+                            a.in_from = false;
+                            if let (Some(c), Some(r)) = (a.cur_marker.0, a.cur_marker.1) {
+                                a.from = Some((c, r, a.cur_marker.2, a.cur_marker.3));
+                            }
+                        }
+                    }
+                    "to" => {
+                        if let Some(a) = anchor.as_mut()
+                            && a.in_to
+                        {
+                            a.in_to = false;
+                            if let (Some(c), Some(r)) = (a.cur_marker.0, a.cur_marker.1) {
+                                a.to = Some((c, r, a.cur_marker.2, a.cur_marker.3));
+                            }
+                        }
+                    }
+                    "graphicFrame" => {
+                        if let Some(a) = anchor.as_mut() {
+                            a.in_frame = false;
+                        }
+                    }
+                    "twoCellAnchor" | "oneCellAnchor" | "absoluteAnchor" => {
+                        if let Some(a) = anchor.take()
+                            && let Some(rid) = a.chart_rid
+                        {
+                            let (coords, placement) = match a.kind {
+                                AnchorKind::OneCell => {
+                                    let (fc, fr, f_col_off, f_row_off) = a.from.unwrap_or((0, 0, 0, 0));
+                                    let (raw_cx, raw_cy) = a.ext.unwrap_or((0, 0));
+                                    let cx = if raw_cx > 0 { raw_cx } else { DEFAULT_FREE_CHART_W_EMU };
+                                    let cy = if raw_cy > 0 { raw_cy } else { DEFAULT_FREE_CHART_H_EMU };
+                                    let placement = ChartPlacement::FreeSize {
+                                        col_off: f_col_off,
+                                        row_off: f_row_off,
+                                        width_emu: cx,
+                                        height_emu: cy,
+                                    }
+                                    .normalized();
+                                    let (w_emu, h_emu) = match placement {
+                                        ChartPlacement::FreeSize { width_emu, height_emu, .. } => {
+                                            (width_emu, height_emu)
+                                        }
+                                        ChartPlacement::CellFit => {
+                                            (DEFAULT_FREE_CHART_W_EMU, DEFAULT_FREE_CHART_H_EMU)
+                                        }
+                                    };
+                                    let dcol = ((w_emu as f64 / EMU_PER_PX as f64)
+                                        / crate::layout::DEFAULT_COL_W as f64)
+                                        .round()
+                                        .max(1.0) as u32;
+                                    let drow = ((h_emu as f64 / EMU_PER_PX as f64)
+                                        / crate::layout::DEFAULT_ROW_H as f64)
+                                        .round()
+                                        .max(1.0) as u32;
+                                    let tr = fr.saturating_add(drow).min(1_048_575).max(fr.saturating_add(1));
+                                    let tc = fc.saturating_add(dcol).min(16_383).max(fc.saturating_add(1));
+                                    ((fr, fc, tr, tc), placement)
+                                }
+                                AnchorKind::Absolute => {
+                                    let (raw_x, raw_y) = a.pos.unwrap_or((0, 0));
+                                    let px_x = (raw_x.max(0) as f64) / EMU_PER_PX as f64;
+                                    let px_y = (raw_y.max(0) as f64) / EMU_PER_PX as f64;
+                                    let def_cw = crate::layout::DEFAULT_COL_W as f64;
+                                    let def_rh = crate::layout::DEFAULT_ROW_H as f64;
+                                    let fc = ((px_x / def_cw).floor() as u32).min(16_382);
+                                    let fr = ((px_y / def_rh).floor() as u32).min(1_048_574);
+                                    let col_off = ((px_x - fc as f64 * def_cw).max(0.0)
+                                        * EMU_PER_PX as f64)
+                                        .round() as i64;
+                                    let row_off = ((px_y - fr as f64 * def_rh).max(0.0)
+                                        * EMU_PER_PX as f64)
+                                        .round() as i64;
+                                    let (raw_cx, raw_cy) = a.ext.unwrap_or((0, 0));
+                                    let cx = if raw_cx > 0 { raw_cx } else { DEFAULT_FREE_CHART_W_EMU };
+                                    let cy = if raw_cy > 0 { raw_cy } else { DEFAULT_FREE_CHART_H_EMU };
+                                    let placement = ChartPlacement::FreeSize {
+                                        col_off,
+                                        row_off,
+                                        width_emu: cx,
+                                        height_emu: cy,
+                                    }
+                                    .normalized();
+                                    let (w_emu, h_emu) = match placement {
+                                        ChartPlacement::FreeSize { width_emu, height_emu, .. } => {
+                                            (width_emu, height_emu)
+                                        }
+                                        ChartPlacement::CellFit => {
+                                            (DEFAULT_FREE_CHART_W_EMU, DEFAULT_FREE_CHART_H_EMU)
+                                        }
+                                    };
+                                    let dcol = ((w_emu as f64 / EMU_PER_PX as f64) / def_cw)
+                                        .round()
+                                        .max(1.0) as u32;
+                                    let drow = ((h_emu as f64 / EMU_PER_PX as f64) / def_rh)
+                                        .round()
+                                        .max(1.0) as u32;
+                                    let tr = fr.saturating_add(drow).min(1_048_575).max(fr.saturating_add(1));
+                                    let tc = fc.saturating_add(dcol).min(16_383).max(fc.saturating_add(1));
+                                    ((fr, fc, tr, tc), placement)
+                                }
+                                AnchorKind::TwoCell => {
+                                    let (fc, fr, _, _) = a.from.unwrap_or((0, 0, 0, 0));
+                                    let (tc, tr, _, _) = match a.to {
+                                        Some(v) => v,
+                                        None => {
+                                            let (raw_cx, raw_cy) = a.ext.unwrap_or((
+                                                DEFAULT_FREE_CHART_W_EMU,
+                                                DEFAULT_FREE_CHART_H_EMU,
+                                            ));
+                                            let cx = raw_cx as f32 / 9525.0;
+                                            let cy = raw_cy as f32 / 9525.0;
+                                            let dcol = (cx / crate::layout::DEFAULT_COL_W)
+                                                .round()
+                                                .max(1.0) as u32;
+                                            let drow = (cy / crate::layout::DEFAULT_ROW_H)
+                                                .round()
+                                                .max(1.0) as u32;
+                                            (fc.saturating_add(dcol), fr.saturating_add(drow), 0, 0)
+                                        }
+                                    };
+                                    (
+                                        (
+                                            fr,
+                                            fc,
+                                            tr.max(fr.saturating_add(1)),
+                                            tc.max(fc.saturating_add(1)),
+                                        ),
+                                        ChartPlacement::CellFit,
+                                    )
+                                }
+                            };
+                            out.push(ParsedChartAnchor {
+                                anchor: coords,
+                                placement,
+                                rid,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
         }
     }
     out
 }
 
 /// twoCellAnchor / oneCellAnchor：取 from 的 col/row、to 的 col/row 与内部 chart 的 r:id
+#[cfg(test)]
 pub(crate) fn parse_drawing_anchors(xml: &str) -> Vec<((u32, u32, u32, u32), String)> {
     parse_drawing_anchors_full(xml)
         .into_iter()
         .map(|a| (a.anchor, a.rid))
         .collect()
-}
-
-fn extract_marker(chunk: &str, tag: &str) -> Option<(u32, u32, i64, i64)> {
-    let open = ["<xdr:", "<"].iter().find_map(|p| {
-        let pat = format!("{p}{tag}>");
-        chunk.find(&pat).map(|i| (i, pat.clone()))
-    })?;
-    let start = open.0 + open.1.len();
-    let close = ["</xdr:", "</"]
-        .iter()
-        .find_map(|p| chunk[start..].find(&format!("{p}{tag}>")).map(|i| i + start))?;
-    let body = &chunk[start..close];
-    let col = tag_value(body, "col")?;
-    let row = tag_value(body, "row")?;
-    let col_off = tag_value_i64(body, "colOff").unwrap_or(0);
-    let row_off = tag_value_i64(body, "rowOff").unwrap_or(0);
-    Some((col, row, col_off, row_off))
-}
-
-fn extract_tag_slice<'a>(chunk: &'a str, tag: &str) -> Option<&'a str> {
-    for pre in ["<xdr:", "<"] {
-        let pat = format!("{pre}{tag}");
-        if let Some(i) = chunk.find(&pat) {
-            let after = i + pat.len();
-            if chunk
-                .as_bytes()
-                .get(after)
-                .is_some_and(|&b| matches!(b, b' ' | b'>' | b'/' | b'\t' | b'\r' | b'\n'))
-            {
-                let end = chunk[i..].find('>')? + i + 1;
-                return Some(&chunk[i..end]);
-            }
-        }
-    }
-    None
-}
-
-fn tag_value(body: &str, tag: &str) -> Option<u32> {
-    let pat = ["<xdr:", "<"]
-        .iter()
-        .find_map(|p| body.find(&format!("{p}{tag}>")).map(|i| (i, p.to_string())))?;
-    let start = pat.0 + pat.1.len() + tag.len() + 1;
-    let end = body[start..].find('<')? + start;
-    body[start..end].trim().parse().ok()
-}
-
-fn tag_value_i64(body: &str, tag: &str) -> Option<i64> {
-    let pat = ["<xdr:", "<"]
-        .iter()
-        .find_map(|p| body.find(&format!("{p}{tag}>")).map(|i| (i, p.to_string())))?;
-    let start = pat.0 + pat.1.len() + tag.len() + 1;
-    let end = body[start..].find('<')? + start;
-    body[start..end].trim().parse().ok()
-}
-
-fn extract_ext(chunk: &str, key: &str) -> Option<i64> {
-    let pat = format!("{key}=\"");
-    let i = chunk.find(&pat)?;
-    let start = i + pat.len();
-    let end = chunk[start..].find('"')? + start;
-    chunk[start..end].parse().ok()
 }
 
 pub(crate) fn extract_attr(chunk: &str, key: &str) -> Option<String> {
@@ -3497,10 +3745,156 @@ fn inject_opening_attrs(raw: &str, attrs: &str) -> Option<String> {
     Some(out)
 }
 
-/// 捕获 `<c:dPt>` / `<c:dLbl>` / `<c:extLst>` 原样片段，并确保在 `chart_write` 的
+fn wrap_chart_fragment_probe(fragment: &str) -> (String, usize) {
+    let mut probe = String::from("<c:chartSpace");
+    for &(kp, ku) in KNOWN_CHART_HOST_NS {
+        probe.push_str(&format!(" xmlns:{kp}=\"{ku}\""));
+    }
+    probe.push('>');
+    let prefix_len = probe.len();
+    probe.push_str(fragment);
+    probe.push_str("</c:chartSpace>");
+    (probe, prefix_len)
+}
+
+fn xml_escape_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Rewrite `<*:f>` elements inside a preserved XML fragment (e.g. `<c:errBars>` under `numRef`
+/// or `<c:extLst>` under `datalabelsRange`), optionally stripping stale sibling caches.
+/// Returns all `(old, new)` pairs that actually changed.
+pub(crate) fn rewrite_xml_fragment_formulas(
+    fragment: &mut String,
+    parent_local_name: &str,
+    strip_cache_on_change: bool,
+    mut rewrite: impl FnMut(&str) -> String,
+) -> Vec<(String, String)> {
+    if fragment.is_empty() {
+        return Vec::new();
+    }
+    let (probe, prefix_len) = wrap_chart_fragment_probe(fragment);
+    let Ok(doc) = roxmltree::Document::parse(&probe) else {
+        return Vec::new();
+    };
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut fixes: Vec<(String, String)> = Vec::new();
+    for parent in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == parent_local_name)
+    {
+        let Some(f_node) = parent
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "f")
+        else {
+            continue;
+        };
+        let old_raw: String = f_node
+            .children()
+            .filter(|c| c.is_text())
+            .filter_map(|c| c.text())
+            .collect();
+        let old = old_raw.trim();
+        if old.is_empty() {
+            continue;
+        }
+        let next = rewrite(old);
+        if next == old {
+            continue;
+        }
+        fixes.push((old.to_owned(), next.clone()));
+        let f_range = f_node.range();
+        let Some(frag_start) = f_range.start.checked_sub(prefix_len) else {
+            continue;
+        };
+        let Some(frag_end) = f_range.end.checked_sub(prefix_len) else {
+            continue;
+        };
+        let f_slice = &fragment[frag_start..frag_end];
+        if let Some(gt) = f_slice.find('>')
+            && let Some(lt_close) = f_slice.rfind("</")
+            && gt + 1 <= lt_close
+        {
+            edits.push((
+                (frag_start + gt + 1)..(frag_start + lt_close),
+                xml_escape_text(&next),
+            ));
+        }
+        if strip_cache_on_change {
+            for cache_child in parent.children().filter(|n| {
+                n.is_element()
+                    && matches!(n.tag_name().name(), "numCache" | "strCache" | "dlblRangeCache")
+            }) {
+                let cr = cache_child.range();
+                if let (Some(cs), Some(ce)) =
+                    (cr.start.checked_sub(prefix_len), cr.end.checked_sub(prefix_len))
+                {
+                    edits.push((cs..ce, String::new()));
+                }
+            }
+        }
+    }
+    if edits.is_empty() {
+        return Vec::new();
+    }
+    edits.sort_unstable_by_key(|(r, _)| r.start);
+    let mut out = String::with_capacity(fragment.len());
+    let mut pos = 0usize;
+    for (range, repl) in edits {
+        if range.start < pos || range.end > fragment.len() {
+            continue;
+        }
+        out.push_str(&fragment[pos..range.start]);
+        out.push_str(&repl);
+        pos = range.end;
+    }
+    out.push_str(&fragment[pos..]);
+    *fragment = out;
+    fixes
+}
+
+/// Extract all `<*:f>` formula texts whose parent has `parent_local_name` inside a preserved XML fragment.
+pub(crate) fn extract_xml_fragment_formulas(
+    fragment: &str,
+    parent_local_name: &str,
+) -> Vec<String> {
+    if fragment.is_empty() {
+        return Vec::new();
+    }
+    let (probe, _) = wrap_chart_fragment_probe(fragment);
+    let Ok(doc) = roxmltree::Document::parse(&probe) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for parent in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == parent_local_name)
+    {
+        if let Some(f_node) = parent
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "f")
+        {
+            let txt: String = f_node
+                .children()
+                .filter(|c| c.is_text())
+                .filter_map(|c| c.text())
+                .collect();
+            let trimmed = txt.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// 捕获 `<c:dPt>` / `<c:dLbl>` / `<c:extLst>` / `<c:errBars>` / `<c:pivotFmts>` 原样片段，并确保在 `chart_write` 的
 /// `<c:chartSpace xmlns:c="...">` 下保持合法 OOXML 命名空间（自动为无前缀默认命名空间片段补 `xmlns`，
 /// 为非标准自定义前缀补局部声明，并通过 `roxmltree` 校验不产生未绑定前缀）。
-fn capture_chart_fragment(node: roxmltree::Node<'_, '_>, xml: &str) -> Option<String> {
+pub(crate) fn capture_chart_fragment(node: roxmltree::Node<'_, '_>, xml: &str) -> Option<String> {
     if let Some(ns) = node.tag_name().namespace()
         && ns != CHART_NS_URI
     {
@@ -3715,8 +4109,14 @@ fn post_fill(ch: &mut Chart, xml: &str, theme: Option<&crate::style_theme::Theme
                 }) {
                     tl.backward = b;
                 }
-                tl.show_equation = tbody.contains("dispEq val=\"1\"");
-                tl.show_r2 = tbody.contains("dispRSqr val=\"1\"");
+                tl.show_equation = tbody.contains("dispEq val=\"1\"")
+                    || tbody.contains("dispEq val=\"true\"")
+                    || tbody.contains("dispEq/>")
+                    || tbody.contains("dispEq />");
+                tl.show_r2 = tbody.contains("dispRSqr val=\"1\"")
+                    || tbody.contains("dispRSqr val=\"true\"")
+                    || tbody.contains("dispRSqr/>")
+                    || tbody.contains("dispRSqr />");
                 tl.color = crate::textbox::resolve_drawing_color(tbody, theme_palette);
                 if let Some(dp) = tbody.find("prstDash val=\"") {
                     let v = &tbody[dp + 14..];
@@ -3727,39 +4127,43 @@ fn post_fill(ch: &mut Chart, xml: &str, theme: Option<&crate::style_theme::Theme
                 s.trendlines.push(tl);
                 tr_rest = &tslice[tend.max(1)..];
             }
-            // 误差线 <c:errBars>...</c:errBars>
-            if let Some(ep) = chunk.find("<c:errBars>") {
+            // 误差线 <c:errBars>...</c:errBars>（DOM 可用时由下方 1b 精确解析，此处仅作回退）
+            if parsed_doc.is_none()
+                && let Some(ep) = chunk.find("<c:errBars>")
+            {
                 let eslice = &chunk[ep..];
                 let eend = eslice.find("</c:errBars>").unwrap_or(eslice.len());
                 let ebody = &eslice[..eend];
-                let dir = if ebody.contains("errBarType val=\"plus\"") {
-                    ErrorBarDir::Plus
-                } else if ebody.contains("errBarType val=\"minus\"") {
-                    ErrorBarDir::Minus
-                } else {
-                    ErrorBarDir::Both
-                };
-                let ev = ebody
-                    .find("val val=\"")
-                    .and_then(|p| {
-                        let v = &ebody[p + 9..];
-                        v.find('"').and_then(|q| v[..q].parse::<f64>().ok())
-                    })
-                    .unwrap_or(1.0);
-                let kind = if ebody.contains("errValType val=\"fixedVal\"") {
-                    ErrorBarKind::Fixed(ev)
-                } else if ebody.contains("errValType val=\"percentage\"") {
-                    ErrorBarKind::Percent(ev)
-                } else if ebody.contains("errValType val=\"stdDev\"") {
-                    ErrorBarKind::StdDev(ev)
-                } else {
-                    ErrorBarKind::StdErr
-                };
-                s.error_bars = Some(ErrorBar {
-                    kind,
-                    dir,
-                    color: None,
-                });
+                if !ebody.contains("errValType val=\"cust\"") {
+                    let dir = if ebody.contains("errBarType val=\"plus\"") {
+                        ErrorBarDir::Plus
+                    } else if ebody.contains("errBarType val=\"minus\"") {
+                        ErrorBarDir::Minus
+                    } else {
+                        ErrorBarDir::Both
+                    };
+                    let ev = ebody
+                        .find("val val=\"")
+                        .and_then(|p| {
+                            let v = &ebody[p + 9..];
+                            v.find('"').and_then(|q| v[..q].parse::<f64>().ok())
+                        })
+                        .unwrap_or(1.0);
+                    let kind = if ebody.contains("errValType val=\"fixedVal\"") {
+                        ErrorBarKind::Fixed(ev)
+                    } else if ebody.contains("errValType val=\"percentage\"") {
+                        ErrorBarKind::Percent(ev)
+                    } else if ebody.contains("errValType val=\"stdDev\"") {
+                        ErrorBarKind::StdDev(ev)
+                    } else {
+                        ErrorBarKind::StdErr
+                    };
+                    s.error_bars = Some(ErrorBar {
+                        kind,
+                        dir,
+                        color: None,
+                    });
+                }
             }
         }
         idx += 1;
@@ -3767,6 +4171,7 @@ fn post_fill(ch: &mut Chart, xml: &str, theme: Option<&crate::style_theme::Theme
     }
 
     // 1b. 用精确 XML DOM 提取直接子级 <c:spPr>（避免被 <c:dPt>/<c:trendline> 的颜色误覆盖）、
+    //     <c:errBars>（区分标准误差线与 cust 自定义公式误差线）、
     //     <c:dPt>（含逐点 RGB）、<c:dLbl>、<c:dLbls><c:extLst> 与 <c:ser><c:extLst>（如 c15:datalabelsRange）
     if let Some(doc) = parsed_doc.as_ref() {
         let ser_nodes: Vec<_> = doc
@@ -3784,19 +4189,87 @@ fn post_fill(ch: &mut Chart, xml: &str, theme: Option<&crate::style_theme::Theme
             {
                 s.color = Some(rgb);
             }
+            if let Some(sm) = ser_node
+                .children()
+                .find(|n| n.is_element() && n.tag_name().name() == "smooth")
+            {
+                s.smooth = match sm.attribute("val").map(str::trim) {
+                    None => true,
+                    Some(v) => v == "1" || v.eq_ignore_ascii_case("true"),
+                };
+            }
             let mut tl_idx = 0usize;
             for child in ser_node.children().filter(|n| n.is_element()) {
                 match child.tag_name().name() {
                     "trendline" => {
-                        if let Some(tl) = s.trendlines.get_mut(tl_idx)
-                            && let Some(sp) = child
+                        if let Some(tl) = s.trendlines.get_mut(tl_idx) {
+                            if let Some(sp) = child
                                 .children()
                                 .find(|n| n.is_element() && n.tag_name().name() == "spPr")
-                            && let Some(rgb) = resolve_sp_pr_color(sp, xml, theme_palette)
-                        {
-                            tl.color = Some(rgb);
+                                && let Some(rgb) = resolve_sp_pr_color(sp, xml, theme_palette)
+                            {
+                                tl.color = Some(rgb);
+                            }
+                            if let Some(eq_n) = child
+                                .children()
+                                .find(|n| n.is_element() && n.tag_name().name() == "dispEq")
+                            {
+                                tl.show_equation = match eq_n.attribute("val").map(str::trim) {
+                                    None => true,
+                                    Some(v) => v == "1" || v.eq_ignore_ascii_case("true"),
+                                };
+                            }
+                            if let Some(r2_n) = child
+                                .children()
+                                .find(|n| n.is_element() && n.tag_name().name() == "dispRSqr")
+                            {
+                                tl.show_r2 = match r2_n.attribute("val").map(str::trim) {
+                                    None => true,
+                                    Some(v) => v == "1" || v.eq_ignore_ascii_case("true"),
+                                };
+                            }
                         }
                         tl_idx += 1;
+                    }
+                    "errBars" => {
+                        let val_type = child
+                            .children()
+                            .find(|n| n.is_element() && n.tag_name().name() == "errValType")
+                            .and_then(|n| n.attribute("val"))
+                            .unwrap_or("");
+                        if val_type == "cust" {
+                            if let Some(raw) = capture_chart_fragment(child, xml) {
+                                s.raw_custom_err_bars.push(raw);
+                            }
+                        } else if s.error_bars.is_none() {
+                            let bar_type = child
+                                .children()
+                                .find(|n| n.is_element() && n.tag_name().name() == "errBarType")
+                                .and_then(|n| n.attribute("val"))
+                                .unwrap_or("both");
+                            let dir = match bar_type {
+                                "plus" => ErrorBarDir::Plus,
+                                "minus" => ErrorBarDir::Minus,
+                                _ => ErrorBarDir::Both,
+                            };
+                            let ev = child
+                                .children()
+                                .find(|n| n.is_element() && n.tag_name().name() == "val")
+                                .and_then(|n| n.attribute("val"))
+                                .and_then(|v| v.parse::<f64>().ok())
+                                .unwrap_or(1.0);
+                            let kind = match val_type {
+                                "fixedVal" => ErrorBarKind::Fixed(ev),
+                                "percentage" => ErrorBarKind::Percent(ev),
+                                "stdDev" => ErrorBarKind::StdDev(ev),
+                                _ => ErrorBarKind::StdErr,
+                            };
+                            let color = child
+                                .children()
+                                .find(|n| n.is_element() && n.tag_name().name() == "spPr")
+                                .and_then(|sp| resolve_sp_pr_color(sp, xml, theme_palette));
+                            s.error_bars = Some(ErrorBar { kind, dir, color });
+                        }
                     }
                     "dPt" => {
                         if let Some(raw) = capture_chart_fragment(child, xml) {
@@ -3999,27 +4472,62 @@ fn post_fill(ch: &mut Chart, xml: &str, theme: Option<&crate::style_theme::Theme
     let val_axes = scan_axes("valAx", false);
     let mut cat_axes = scan_axes("catAx", false);
     cat_axes.extend(scan_axes("dateAx", true));
+    let ser_axes = scan_axes("serAx", false);
 
-    if let Some((_, xax)) = cat_axes.iter().find(|(pos, ax)| !ax.hidden && pos == "b").or_else(|| cat_axes.first()) {
+    let is_xy_only = cat_axes.is_empty() && matches!(ch.kind, ChartKind::Scatter | ChartKind::Bubble);
+    let is_horiz = !is_xy_only
+        && (ch.kind.is_horizontal()
+            || (!cat_axes.is_empty()
+                && cat_axes.iter().any(|(pos, ax)| !ax.hidden && pos == "l")
+                && !cat_axes.iter().any(|(pos, ax)| !ax.hidden && pos == "b")));
+
+    let mut used_cat_idx: Option<usize> = None;
+    let mut used_val_x_idx: Option<usize> = None;
+    if !cat_axes.is_empty() {
+        let primary_cat_pos = if is_horiz { "l" } else { "b" };
+        let ci = cat_axes
+            .iter()
+            .position(|(pos, ax)| !ax.hidden && pos == primary_cat_pos)
+            .or_else(|| cat_axes.iter().position(|(pos, ax)| !ax.hidden && (pos == "b" || pos == "l")))
+            .unwrap_or(0);
+        used_cat_idx = Some(ci);
+        let xax = &cat_axes[ci].1;
         ch.x_axis = xax.clone();
         ch.axis_x = xax.title.clone();
-    } else if matches!(ch.kind, ChartKind::Scatter | ChartKind::Bubble) {
-        if let Some((_, xax)) = val_axes.iter().find(|(pos, _)| pos == "b") {
+    } else if is_xy_only {
+        let xi = val_axes
+            .iter()
+            .position(|(pos, ax)| !ax.hidden && pos == "b")
+            .or_else(|| val_axes.iter().position(|(pos, _)| pos == "b"))
+            .or_else(|| {
+                val_axes
+                    .first()
+                    .is_some_and(|(pos, _)| pos != "l" && pos != "r")
+                    .then_some(0)
+            });
+        if let Some(xi) = xi {
+            used_val_x_idx = Some(xi);
+            let xax = &val_axes[xi].1;
             ch.x_axis = xax.clone();
             ch.axis_x = xax.title.clone();
         }
     }
-    let primary_y = val_axes
+
+    let primary_y_pos = if is_horiz { "b" } else { "l" };
+    let secondary_y_pos = if is_horiz { "t" } else { "r" };
+    let used_val_y_idx = val_axes
         .iter()
-        .find(|(pos, ax)| !ax.hidden && pos == "l")
+        .enumerate()
+        .find(|&(i, (pos, ax))| Some(i) != used_val_x_idx && !ax.hidden && pos == primary_y_pos)
         .or_else(|| {
-            if matches!(ch.kind, ChartKind::Scatter | ChartKind::Bubble) {
-                val_axes.get(1)
-            } else {
-                val_axes.first()
-            }
-        });
-    if let Some((_, yax)) = primary_y {
+            val_axes
+                .iter()
+                .enumerate()
+                .find(|&(i, (pos, _))| Some(i) != used_val_x_idx && pos != secondary_y_pos)
+        })
+        .map(|(i, _)| i);
+    if let Some(yi) = used_val_y_idx {
+        let yax = &val_axes[yi].1;
         ch.y_axis = yax.clone();
         ch.axis_y = yax.title.clone();
         if !yax.num_fmt.is_empty() {
@@ -4028,8 +4536,56 @@ fn post_fill(ch: &mut Chart, xml: &str, theme: Option<&crate::style_theme::Theme
         ch.y_min = yax.min;
         ch.y_max = yax.max;
     }
-    if let Some((_, y2)) = val_axes.iter().find(|(pos, ax)| !ax.hidden && pos == "r") {
-        ch.y2_axis = y2.clone();
+    let used_val_y2_idx = val_axes
+        .iter()
+        .enumerate()
+        .find(|&(i, (pos, ax))| {
+            Some(i) != used_val_x_idx && Some(i) != used_val_y_idx && !ax.hidden && pos == secondary_y_pos
+        })
+        .map(|(i, _)| i);
+    if let Some(y2i) = used_val_y2_idx {
+        ch.y2_axis = val_axes[y2i].1.clone();
+    }
+    // Keep unmodeled axis title formulas (3D serAx, secondary catAx/dateAx, extra hidden valAx)
+    // in `extra_refs` so structural edits / sheet renames rewrite them and record `ref_fixes`.
+    for (ci, (_, ax)) in cat_axes.iter().enumerate() {
+        if Some(ci) != used_cat_idx && !ax.title_ref.is_empty() && !ch.extra_refs.contains(&ax.title_ref) {
+            ch.extra_refs.push(ax.title_ref.clone());
+        }
+    }
+    for (vi, (_, ax)) in val_axes.iter().enumerate() {
+        if Some(vi) != used_val_x_idx
+            && Some(vi) != used_val_y_idx
+            && Some(vi) != used_val_y2_idx
+            && !ax.title_ref.is_empty()
+            && !ch.extra_refs.contains(&ax.title_ref)
+        {
+            ch.extra_refs.push(ax.title_ref.clone());
+        }
+    }
+    for (_, ax) in &ser_axes {
+        if !ax.title_ref.is_empty() && !ch.extra_refs.contains(&ax.title_ref) {
+            ch.extra_refs.push(ax.title_ref.clone());
+        }
+    }
+    // Also register custom error-bar `<c:numRef><c:f>` and `<c15:datalabelsRange><c15:f>`
+    // formulas in `extra_refs` so sheet rename/delete (`sheet_ops`) and collab shift patches
+    // rewrite them and record `ref_fixes` alongside structural edits.
+    for s in &ch.series {
+        for raw in &s.raw_custom_err_bars {
+            for f in extract_xml_fragment_formulas(raw, "numRef") {
+                if !ch.extra_refs.contains(&f) {
+                    ch.extra_refs.push(f);
+                }
+            }
+        }
+        if !s.raw_ser_ext.is_empty() && s.raw_ser_ext.contains("datalabelsRange") {
+            for f in extract_xml_fragment_formulas(&s.raw_ser_ext, "datalabelsRange") {
+                if !ch.extra_refs.contains(&f) {
+                    ch.extra_refs.push(f);
+                }
+            }
+        }
     }
 
     // 3. 解析图表整体卡片 <c:chartSpace>/<c:spPr>（填充与外框轮廓，兼容 Excel/WPS 标准 OOXML）
@@ -4293,7 +4849,13 @@ pub fn parse_chart_with_theme(
     let mut in_dlbl = false;
     let mut in_title = false;
     let mut in_axis = false;
+    let mut in_multi_lvl = false;
+    let mut multi_lvl_idx = 0usize;
+    let mut plot_area_depth = 0usize;
+    let mut saw_unknown_plot = false;
+    let mut unknown_plot_tag: Option<String> = None;
     let mut val_axis_id = None;
+    let mut saw_val_ax_pos = false;
     let mut right_axes = Vec::new();
     let mut series_order = None;
     let mut orders = Vec::new();
@@ -4304,13 +4866,33 @@ pub fn parse_chart_with_theme(
     let mut pt_idx: Option<usize> = None;
     let mut containers: Vec<(usize, usize, Vec<String>, ChartKind)> = Vec::new();
 
+    let ooxml_bool_true = |v: Option<String>| -> bool {
+        match v.as_deref().map(str::trim) {
+            None => true,
+            Some(s) => s == "1" || s.eq_ignore_ascii_case("true"),
+        }
+    };
+
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) => {
                 let nm = e.name();
                 let name = local(nm.as_ref()).to_string();
+                let val_attr = || -> Option<String> {
+                    e.attributes().flatten().find_map(|a| {
+                        a.key
+                            .as_ref()
+                            .ends_with("val")
+                            .then(|| crate::model::xml_unescape(&a.value.to_string()))
+                    })
+                };
+                if name == "plotArea" && plot_area_depth == 0 {
+                    plot_area_depth = 1;
+                } else if plot_area_depth > 0 {
+                    plot_area_depth += 1;
+                }
                 match name.as_str() {
-                    "pivotSource" => in_pivot_source=true,
+                    "pivotSource" => in_pivot_source = true,
                     "barChart" | "bar3DChart" => {
                         kind.get_or_insert(ChartKind::Column);
                         plot = Some((ChartKind::Column, Vec::new(), series.len()));
@@ -4359,6 +4941,13 @@ pub fn parse_chart_with_theme(
                         plot_dir.clear();
                         plot_grouping.clear();
                     }
+                    other if plot_area_depth == 2 && plot.is_none() && other.ends_with("Chart") => {
+                        saw_unknown_plot = true;
+                        unknown_plot_tag = Some(other.to_owned());
+                        plot = Some((ChartKind::Unknown, Vec::new(), series.len()));
+                        plot_dir.clear();
+                        plot_grouping.clear();
+                    }
                     "ser" => {
                         if cur.is_none() {
                             cur = Some(Series::default());
@@ -4374,6 +4963,10 @@ pub fn parse_chart_with_theme(
                             }
                         }
                     }
+                    "multiLvlStrCache" => {
+                        in_multi_lvl = true;
+                        multi_lvl_idx = 0;
+                    }
                     "tx" if !in_dlbl && !in_dlbls => in_tx = true,
                     "cat" => in_cat = true,
                     "val" | "yVal" => in_val = true,
@@ -4384,9 +4977,25 @@ pub fn parse_chart_with_theme(
                         in_valax = true;
                         in_axis = true;
                     }
-                    "catAx" | "dateAx" => in_axis = true,
+                    "catAx" | "dateAx" | "serAx" => in_axis = true,
                     "dLbls" => in_dlbls = true,
                     "dLbl" => in_dlbl = true,
+                    "showVal" if !in_dlbl && ooxml_bool_true(val_attr()) => show_labels = true,
+                    "showCatName" if !in_dlbl && ooxml_bool_true(val_attr()) => {
+                        label_opts.show_cat = true;
+                    }
+                    "showSerName" if !in_dlbl && ooxml_bool_true(val_attr()) => {
+                        label_opts.show_ser = true;
+                    }
+                    "showPercent" if !in_dlbl && ooxml_bool_true(val_attr()) => {
+                        label_opts.show_pct = true;
+                    }
+                    "showLegendKey" if !in_dlbl && ooxml_bool_true(val_attr()) => {
+                        label_opts.show_legend_key = true;
+                    }
+                    "showLeaderLines" if !in_dlbl && ooxml_bool_true(val_attr()) => {
+                        label_opts.leader_lines = true;
+                    }
                     "title" if !in_axis => in_title = true,
                     "legend" => legend = true,
                     _ => {}
@@ -4405,32 +5014,32 @@ pub fn parse_chart_with_theme(
                 };
                 match name.as_str() {
                     "showVal" if !in_dlbl => {
-                        if val_attr().as_deref() == Some("1") {
+                        if ooxml_bool_true(val_attr()) {
                             show_labels = true;
                         }
                     }
                     "showCatName" if !in_dlbl => {
-                        if val_attr().as_deref() == Some("1") {
+                        if ooxml_bool_true(val_attr()) {
                             label_opts.show_cat = true;
                         }
                     }
                     "showSerName" if !in_dlbl => {
-                        if val_attr().as_deref() == Some("1") {
+                        if ooxml_bool_true(val_attr()) {
                             label_opts.show_ser = true;
                         }
                     }
                     "showPercent" if !in_dlbl => {
-                        if val_attr().as_deref() == Some("1") {
+                        if ooxml_bool_true(val_attr()) {
                             label_opts.show_pct = true;
                         }
                     }
                     "showLegendKey" if !in_dlbl => {
-                        if val_attr().as_deref() == Some("1") {
+                        if ooxml_bool_true(val_attr()) {
                             label_opts.show_legend_key = true;
                         }
                     }
                     "showLeaderLines" if !in_dlbl => {
-                        if val_attr().as_deref() == Some("1") {
+                        if ooxml_bool_true(val_attr()) {
                             label_opts.leader_lines = true;
                         }
                     }
@@ -4479,8 +5088,16 @@ pub fn parse_chart_with_theme(
                             }
                         }
                     }
-                    "axPos" if in_valax && val_attr().as_deref() == Some("r") => {
-                        if let Some(id) = val_axis_id.take() { right_axes.push(id); }
+                    "axPos" if in_valax => {
+                        saw_val_ax_pos = true;
+                        let pos = val_attr();
+                        if pos.as_deref() == Some("r")
+                            || (bar_dir == "bar" && pos.as_deref() == Some("t"))
+                        {
+                            if let Some(id) = val_axis_id.take() {
+                                right_axes.push(id);
+                            }
+                        }
                     }
                     "order" if cur.is_some() && series_order.is_none() => {
                         series_order = val_attr().and_then(|val| val.parse::<usize>().ok());
@@ -4511,9 +5128,7 @@ pub fn parse_chart_with_theme(
                         }
                     }
                     "plotVisOnly" => {
-                        if let Some(v) = val_attr() {
-                            plot_vis_only = v != "0" && !v.eq_ignore_ascii_case("false");
-                        }
+                        plot_vis_only = ooxml_bool_true(val_attr());
                     }
                     "dispBlanksAs" => {
                         if let Some(v) = val_attr() {
@@ -4530,6 +5145,9 @@ pub fn parse_chart_with_theme(
                 let nm = e.name();
                 let name = local(nm.as_ref());
                 let text = buf.trim().to_string();
+                if plot_area_depth > 0 {
+                    plot_area_depth -= 1;
+                }
                 match name {
                     "ser" => {
                         if let Some(mut s) = cur.take() {
@@ -4538,10 +5156,17 @@ pub fn parse_chart_with_theme(
                             series.push(s);
                         }
                     }
-                    "name" if in_pivot_source => pivot_source=text.clone(),
-                    "pivotSource" => in_pivot_source=false,
+                    "name" if in_pivot_source => pivot_source = text.clone(),
+                    "pivotSource" => in_pivot_source = false,
                     "tx" if !in_dlbl && !in_dlbls => in_tx = false,
                     "cat" => in_cat = false,
+                    "multiLvlStrCache" => {
+                        in_multi_lvl = false;
+                        multi_lvl_idx = 0;
+                    }
+                    "lvl" if in_multi_lvl => {
+                        multi_lvl_idx += 1;
+                    }
                     "val" | "yVal" => in_val = false,
                     "xVal" => in_x = false,
                     "bubbleSize" => in_bubble_size = false,
@@ -4549,7 +5174,7 @@ pub fn parse_chart_with_theme(
                         in_valax = false;
                         in_axis = false;
                     }
-                    "catAx" | "dateAx" => in_axis = false,
+                    "catAx" | "dateAx" | "serAx" => in_axis = false,
                     "dLbls" => in_dlbls = false,
                     "dLbl" => in_dlbl = false,
                     "title" if !in_axis => in_title = false,
@@ -4581,6 +5206,17 @@ pub fn parse_chart_with_theme(
                         plot_dir.clear();
                         plot_grouping.clear();
                     }
+                    other if unknown_plot_tag.as_deref() == Some(other) => {
+                        unknown_plot_tag = None;
+                        if let Some((k, ids, start)) = plot.take() {
+                            for se in series.iter_mut().skip(start) {
+                                se.kind = Some(ChartKind::Unknown);
+                            }
+                            containers.push((start, series.len(), ids, k));
+                        }
+                        plot_dir.clear();
+                        plot_grouping.clear();
+                    }
                     "v" => {
                         if let Some(s) = cur.as_mut() {
                             if in_tx && s.name.is_empty() {
@@ -4591,7 +5227,17 @@ pub fn parse_chart_with_theme(
                                         if s.cats.len() <= i {
                                             s.cats.resize(i + 1, String::new());
                                         }
-                                        s.cats[i] = text.clone();
+                                        if in_multi_lvl && multi_lvl_idx > 0 {
+                                            if !text.is_empty() {
+                                                if s.cats[i].is_empty() {
+                                                    s.cats[i] = text.clone();
+                                                } else {
+                                                    s.cats[i] = format!("{text} {}", s.cats[i]);
+                                                }
+                                            }
+                                        } else {
+                                            s.cats[i] = text.clone();
+                                        }
                                     }
                                     None => s.cats.push(text.clone()),
                                 }
@@ -4645,11 +5291,13 @@ pub fn parse_chart_with_theme(
         }
     }
 
-    let base_k = kind?;
+    if kind.is_none() && !saw_unknown_plot {
+        return None;
+    }
     if let Some((_, _, primary, _)) = containers.first() {
         for (start, end, ids, _) in &containers {
             let secondary = if right_axes.is_empty() {
-                !primary.is_empty() && ids.last() != primary.last()
+                !saw_val_ax_pos && !primary.is_empty() && ids.last() != primary.last()
             } else {
                 ids.iter().any(|id| right_axes.contains(id))
             };
@@ -4660,16 +5308,21 @@ pub fn parse_chart_with_theme(
             }
         }
     }
-    let resolved_k = if let Some((_, _, _, ck)) = containers.first() {
-        *ck
+    let final_k = if saw_unknown_plot {
+        ChartKind::Unknown
     } else {
-        resolve_plot_kind(base_k, &bar_dir, &grouping)
-    };
-    let multi_kind = containers.iter().any(|(_, _, _, kind)| *kind != resolved_k);
-    let final_k = if multi_kind {
-        ChartKind::Combo
-    } else {
-        resolved_k
+        let base_k = kind?;
+        let resolved_k = if let Some((_, _, _, ck)) = containers.first() {
+            *ck
+        } else {
+            resolve_plot_kind(base_k, &bar_dir, &grouping)
+        };
+        let multi_kind = containers.iter().any(|(_, _, _, kind)| *kind != resolved_k);
+        if multi_kind {
+            ChartKind::Combo
+        } else {
+            resolved_k
+        }
     };
 
     let mut chart = Chart {
@@ -5114,6 +5767,44 @@ pub fn refresh_chart_from_sheets(
     styles: Option<&crate::style::StyleTable>,
     sys: crate::model::DateSystem,
 ) {
+    let strings = |r: &str, visible| {
+        read_chart_areas(r, sheets, default_sheet_idx, |sh, area| {
+            read_ref_in_vis(sh, area, styles, sys, visible)
+        })
+    };
+    let numbers = |r: &str, visible| {
+        read_chart_areas(r, sheets, default_sheet_idx, |sh, area| {
+            read_ref_numbers_aligned(sh, area, visible)
+        })
+    };
+    let resolve_title_ref = |r: &str| -> Option<String> {
+        let cells = strings(r, false)?;
+        let joined: Vec<&str> = cells
+            .iter()
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+            .collect();
+        Some(if joined.is_empty() {
+            String::new()
+        } else {
+            joined.join(" ")
+        })
+    };
+    if !chart.title_ref.is_empty() {
+        chart.title = resolve_title_ref(&chart.title_ref).unwrap_or_default();
+    }
+    if !chart.x_axis.title_ref.is_empty() {
+        chart.x_axis.title = resolve_title_ref(&chart.x_axis.title_ref).unwrap_or_default();
+        chart.axis_x = chart.x_axis.title.clone();
+    }
+    if !chart.y_axis.title_ref.is_empty() {
+        chart.y_axis.title = resolve_title_ref(&chart.y_axis.title_ref).unwrap_or_default();
+        chart.axis_y = chart.y_axis.title.clone();
+    }
+    if !chart.y2_axis.title_ref.is_empty() {
+        chart.y2_axis.title = resolve_title_ref(&chart.y2_axis.title_ref).unwrap_or_default();
+    }
+
     let is_pivot_chart = !chart.pivot_source.is_empty();
     if is_pivot_chart
         && chart
@@ -5128,27 +5819,19 @@ pub fn refresh_chart_from_sheets(
         }
         return;
     }
-    let strings = |r: &str, visible| {
-        read_chart_areas(r, sheets, default_sheet_idx, |sh, area| {
-            read_ref_in_vis(sh, area, styles, sys, visible)
-        })
-    };
-    let numbers = |r: &str, visible| {
-        read_chart_areas(r, sheets, default_sheet_idx, |sh, area| {
-            read_ref_numbers_aligned(sh, area, visible)
-        })
-    };
     let vis_only = chart.style.plot_vis_only;
     let mut cat_str_cache: std::collections::HashMap<String, Option<Vec<String>>> =
         std::collections::HashMap::new();
     let mut cat_num_cache: std::collections::HashMap<String, Option<Vec<f64>>> =
         std::collections::HashMap::new();
     for s in chart.series.iter_mut() {
-        if !s.name_ref.is_empty()
-            && let Some(cells) = strings(&s.name_ref, false)
-            && let Some(resolved) = resolve_series_name(&cells, is_pivot_chart)
-        {
-            s.name = resolved;
+        if !s.name_ref.is_empty() {
+            match strings(&s.name_ref, false)
+                .and_then(|cells| resolve_series_name(&cells, is_pivot_chart))
+            {
+                Some(resolved) => s.name = resolved,
+                None => s.name.clear(),
+            }
         }
         if !s.cat_ref.is_empty() {
             let cached_cats = if let Some(hit) = cat_str_cache.get(&s.cat_ref) {
@@ -5158,8 +5841,9 @@ pub fn refresh_chart_from_sheets(
                     .map(|cells| cells.into_iter().map(|(_, v)| v).collect::<Vec<String>>());
                 cat_str_cache.entry(s.cat_ref.clone()).or_insert(parsed).as_ref()
             };
-            if let Some(cats) = cached_cats {
-                s.cats.clone_from(cats);
+            match cached_cats {
+                Some(cats) => s.cats.clone_from(cats),
+                None => s.cats.clear(),
             }
             if matches!(
                 s.kind.unwrap_or(chart.kind),
@@ -5171,20 +5855,23 @@ pub fn refresh_chart_from_sheets(
                     let parsed = numbers(&s.cat_ref, vis_only);
                     cat_num_cache.entry(s.cat_ref.clone()).or_insert(parsed).as_ref()
                 };
-                if let Some(nums) = cached_xv {
-                    s.xv.clone_from(nums);
+                match cached_xv {
+                    Some(nums) => s.xv.clone_from(nums),
+                    None => s.xv.clear(),
                 }
             }
         }
-        if !s.val_ref.is_empty()
-            && let Some(nums) = numbers(&s.val_ref, vis_only)
-        {
-            s.vals = nums;
+        if !s.val_ref.is_empty() {
+            match numbers(&s.val_ref, vis_only) {
+                Some(nums) => s.vals = nums,
+                None => s.vals.clear(),
+            }
         }
-        if !s.size_ref.is_empty()
-            && let Some(nums) = numbers(&s.size_ref, vis_only)
-        {
-            s.sizes = nums;
+        if !s.size_ref.is_empty() {
+            match numbers(&s.size_ref, vis_only) {
+                Some(nums) => s.sizes = nums,
+                None => s.sizes.clear(),
+            }
         }
     }
     if !chart.hidden_categories.is_empty() {
@@ -5332,6 +6019,8 @@ fn map_cell_by_mapped_shift(
 
 /// Chart SERIES formulas can reference a parenthesized union after moving cells
 /// to filtered rows. A quoted sheet name can itself contain commas or apostrophes.
+/// When an explicit sheet qualifier (`!`) is present, NEVER fall back to `default`
+/// if that sheet is absent or references an external workbook (`[...]`).
 fn read_chart_areas<T>(
     reference: &str,
     sheets: &[Sheet],
@@ -5339,6 +6028,9 @@ fn read_chart_areas<T>(
     mut read: impl FnMut(&Sheet, &str) -> Option<Vec<T>>,
 ) -> Option<Vec<T>> {
     let text = reference.trim();
+    if text.is_empty() {
+        return None;
+    }
     let text = text
         .strip_prefix('(')
         .and_then(|s| s.strip_suffix(')'))
@@ -5352,12 +6044,15 @@ fn read_chart_areas<T>(
         }
         if b == b',' && !quoted {
             let area = text[start..i].trim();
+            if area.is_empty() || area.contains("#REF!") {
+                return None;
+            }
             let sheet = if let Some((prefix, _)) = area.rsplit_once('!') {
                 let name = prefix.trim().trim_matches('\'').replace("''", "'");
-                sheets
-                    .iter()
-                    .find(|s| s.name.eq_ignore_ascii_case(&name))
-                    .or_else(|| sheets.get(default))?
+                if name.is_empty() || name.contains('[') || name.contains(']') {
+                    return None;
+                }
+                sheets.iter().find(|s| s.name.eq_ignore_ascii_case(&name))?
             } else {
                 sheets.get(default)?
             };
@@ -5383,16 +6078,38 @@ pub fn resolve_series_in(
     styles: Option<&crate::style::StyleTable>,
     sys: crate::model::DateSystem,
 ) {
+    resolve_series_in_sheets(chart, std::slice::from_ref(sheet), 0, styles, sys)
+}
+
+/// 按整本工作簿的所有工作表回填无缓存系列与标题（跨表引用读到正确源表，而非图表所在表）
+pub fn resolve_series_in_sheets(
+    chart: &mut Chart,
+    sheets: &[Sheet],
+    default_sheet_idx: usize,
+    styles: Option<&crate::style::StyleTable>,
+    sys: crate::model::DateSystem,
+) {
     let is_pivot_chart = !chart.pivot_source.is_empty();
+    let vis_only = chart.style.plot_vis_only;
+    let strings = |r: &str, visible| {
+        read_chart_areas(r, sheets, default_sheet_idx, |sh, area| {
+            read_ref_in_vis(sh, area, styles, sys, visible)
+        })
+    };
+    let numbers = |r: &str, visible| {
+        read_chart_areas(r, sheets, default_sheet_idx, |sh, area| {
+            read_ref_numbers_aligned(sh, area, visible)
+        })
+    };
     if !chart.title_ref.is_empty() && chart.title.is_empty()
-        && let Some(cells) = read_ref_in_vis(sheet, &chart.title_ref, styles, sys, false)
+        && let Some(cells) = strings(&chart.title_ref, false)
         && let Some((_, first)) = cells.first()
     {
         chart.title = first.clone();
     }
     for ax in [&mut chart.x_axis, &mut chart.y_axis, &mut chart.y2_axis] {
         if !ax.title_ref.is_empty() && ax.title.is_empty()
-            && let Some(cells) = read_ref_in_vis(sheet, &ax.title_ref, styles, sys, false)
+            && let Some(cells) = strings(&ax.title_ref, false)
             && let Some((_, first)) = cells.first()
         {
             ax.title = first.clone();
@@ -5406,9 +6123,11 @@ pub fn resolve_series_in(
     }
     let mut cat_cache: std::collections::HashMap<String, Option<Vec<String>>> =
         std::collections::HashMap::new();
+    let mut xv_cache: std::collections::HashMap<String, Option<Vec<f64>>> =
+        std::collections::HashMap::new();
     for s in chart.series.iter_mut() {
         if !s.name_ref.is_empty() && s.name.is_empty() {
-            if let Some(cells) = read_ref_in_vis(sheet, &s.name_ref, styles, sys, false)
+            if let Some(cells) = strings(&s.name_ref, false)
                 && let Some(resolved) = resolve_series_name(&cells, is_pivot_chart)
             {
                 s.name = resolved;
@@ -5418,24 +6137,103 @@ pub fn resolve_series_in(
             let cached = if let Some(hit) = cat_cache.get(&s.cat_ref) {
                 hit.as_ref()
             } else {
-                let parsed = read_ref_in_vis(sheet, &s.cat_ref, styles, sys, false)
-                    .map(|cells| cells.into_iter().map(|(_, v)| v).collect::<Vec<String>>());
+                let parsed = read_chart_areas(&s.cat_ref, sheets, default_sheet_idx, |sh, area| {
+                    read_ref_cats_in_vis(sh, area, styles, sys, vis_only)
+                });
                 cat_cache.entry(s.cat_ref.clone()).or_insert(parsed).as_ref()
             };
             if let Some(cats) = cached {
                 s.cats.clone_from(cats);
             }
         }
+        if !s.cat_ref.is_empty()
+            && s.xv.is_empty()
+            && matches!(
+                s.kind.unwrap_or(chart.kind),
+                ChartKind::Scatter | ChartKind::Bubble
+            )
+        {
+            let cached = if let Some(hit) = xv_cache.get(&s.cat_ref) {
+                hit.as_ref()
+            } else {
+                let parsed = numbers(&s.cat_ref, vis_only);
+                xv_cache.entry(s.cat_ref.clone()).or_insert(parsed).as_ref()
+            };
+            if let Some(nums) = cached
+                && nums.iter().any(|v| v.is_finite())
+            {
+                s.xv.clone_from(nums);
+            }
+        }
         if !s.val_ref.is_empty() && s.vals.is_empty() {
-            if let Some(cells) = read_ref_numbers(sheet, &s.val_ref) {
-                s.vals = cells.into_iter().map(|(_, v)| v).collect();
+            if let Some(nums) = numbers(&s.val_ref, vis_only)
+                && nums.iter().any(|v| v.is_finite())
+            {
+                s.vals = nums;
             }
         }
         if !s.size_ref.is_empty() && s.sizes.is_empty() {
-            if let Some(cells) = read_ref_numbers(sheet, &s.size_ref) {
-                s.sizes = cells.into_iter().map(|(_, v)| v).collect();
+            if let Some(nums) = numbers(&s.size_ref, vis_only)
+                && nums.iter().any(|v| v.is_finite())
+            {
+                s.sizes = nums;
             }
         }
+    }
+}
+
+/// 读取分类标签：单行或单列逐格返回；多行多列（如多级分类 `$A$5:$B$10`）按行拼接非空层级。
+fn read_ref_cats_in_vis(
+    sheet: &Sheet,
+    r: &str,
+    styles: Option<&crate::style::StyleTable>,
+    sys: crate::model::DateSystem,
+    vis_only: bool,
+) -> Option<Vec<String>> {
+    let (r1, c1, r2, c2, _) = ref_bounds(r)?;
+    if r2 > r1 && c2 > c1 {
+        let check_rows =
+            vis_only && (!sheet.hidden_rows.is_empty() || !sheet.hidden_rows_user.is_empty());
+        let check_cols = vis_only && !sheet.hidden_cols.is_empty();
+        let mut out = Vec::new();
+        for rr in r1..=r2 {
+            if check_rows && row_is_hidden(sheet, rr) {
+                continue;
+            }
+            let mut parts = Vec::new();
+            for cc in c1..=c2 {
+                if check_cols && sheet.hidden_cols.contains(&cc) {
+                    continue;
+                }
+                let txt = sheet
+                    .get_view(rr, cc)
+                    .map(|c| {
+                        let val = c.value();
+                        if matches!(val.as_ref(), crate::model::Value::Empty) {
+                            return String::new();
+                        }
+                        if let Some(t) = styles {
+                            let sid = sheet.style_of(rr, cc);
+                            if sid != 0 {
+                                let fmt = &t.get(sid).format;
+                                if !fmt.is_empty() && !fmt.eq_ignore_ascii_case("General") {
+                                    return crate::style::format_value_in(sys, val.as_ref(), fmt);
+                                }
+                            }
+                        }
+                        val.display()
+                    })
+                    .unwrap_or_default();
+                if !txt.trim().is_empty() {
+                    parts.push(txt);
+                }
+            }
+            out.push(parts.join(" "));
+        }
+        Some(out)
+    } else {
+        read_ref_in_vis(sheet, r, styles, sys, vis_only)
+            .map(|cells| cells.into_iter().map(|(_, v)| v).collect())
     }
 }
 
@@ -5471,28 +6269,6 @@ fn ref_bounds(r: &str) -> Option<(u32, u32, u32, u32, usize)> {
 #[inline]
 pub(crate) fn row_is_hidden(sheet: &Sheet, rr: u32) -> bool {
     sheet.hidden_rows.contains(&rr) || sheet.hidden_rows_user.contains(&rr)
-}
-
-fn read_ref_numbers(sheet: &Sheet, r: &str) -> Option<Vec<((u32, u32), f64)>> {
-    let (r1, c1, r2, c2, count) = ref_bounds(r)?;
-    let mut out = Vec::with_capacity(count.min(4096));
-    for rr in r1..=r2 {
-        for cc in c1..=c2 {
-            let Some(cell) = sheet.get_view(rr, cc) else {
-                continue;
-            };
-            let val = cell.value();
-            let v = match val.as_ref() {
-                crate::model::Value::Number(n) => Some(*n),
-                crate::model::Value::Text(t) => t.trim().parse::<f64>().ok(),
-                _ => None,
-            };
-            if let Some(v) = v {
-                out.push(((rr, cc), v));
-            }
-        }
-    }
-    Some(out)
 }
 
 /// 与分类下标一一对齐地读取数值：空格/文本/错误写入 `f64::NAN` 保持槽位对齐

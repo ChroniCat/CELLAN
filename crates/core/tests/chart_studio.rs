@@ -168,9 +168,18 @@ fn all_22_chart_kinds_ooxml_write_and_parse_roundtrip() {
         assert_eq!(parsed.analytics.waterfall_totals, vec![4]);
         assert_eq!(parsed.ref_lines.len(), 2);
         assert!(!parsed.series.is_empty());
-        if !matches!(kind, ChartKind::Pie | ChartKind::Doughnut) {
+        if !matches!(kind, ChartKind::Pie | ChartKind::Doughnut | ChartKind::Radar) {
             assert_eq!(parsed.series[0].trendlines.len(), 1, "{kind:?} trendline");
             assert!(parsed.series[0].error_bars.is_some(), "{kind:?} error_bars");
+        } else if kind == ChartKind::Radar {
+            assert!(
+                parsed.series[0].trendlines.is_empty(),
+                "Radar must not emit ECMA-376 illegal trendline"
+            );
+            assert!(
+                parsed.series[0].error_bars.is_none(),
+                "Radar must not emit ECMA-376 illegal errBars"
+            );
         }
         if kind.is_cartesian() {
             let eff_y = parsed.effective_y_axis();
