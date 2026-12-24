@@ -100,7 +100,8 @@ pub(super) struct CalcLiveToken {
     pub(super) wb_epoch: u64,
     pub(super) recalc_epoch_bumps: u64,
     pub(super) silent_recalc_bumps: u64,
-    pub(super) undo_checkpoint: u64,
+    /// Steps recorded in this workbook. `UndoStack::checkpoint` would also count other workbooks.
+    pub(super) recorded_steps: u64,
     pub(super) coord_epoch: u64,
     pub(super) sheet_count: usize,
 }
@@ -523,7 +524,7 @@ impl SheetApp {
             wb_epoch: self.workspace.wb_epoch,
             recalc_epoch_bumps: self.doc.calc.recalc_epoch_bumps,
             silent_recalc_bumps: self.doc.calc.silent_recalc_gen_bumps,
-            undo_checkpoint: self.undo.checkpoint(),
+            recorded_steps: self.undo.recorded_steps(),
             coord_epoch: self.wb.coord_epoch(),
             sheet_count: self.wb.sheets.len(),
         }
@@ -553,7 +554,7 @@ impl SheetApp {
         let Some(epoch_delta) = self.calc_token_epoch_delta(&before) else {
             return Err("计算核对期间工作簿已切换、恢复或协作会话已变更，请重新核对。".into());
         };
-        if self.undo.checkpoint() != before.undo_checkpoint
+        if self.undo.recorded_steps() != before.recorded_steps
             || self.wb.coord_epoch() != before.coord_epoch
             || self.wb.sheets.len() != before.sheet_count
         {
@@ -2020,6 +2021,71 @@ mod tests {
         assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(2.0));
         let output = app.execute_ai_tool(&tool("inspect_sheet", json!({"range":"A2"})), &ctx);
         assert_eq!(immediate(output)["cells"][0]["value"], "2");
+    }
+
+    /// A live calculation that is still waiting for the background recalculation.
+    fn pending_live_read(app: &mut SheetApp, ctx: &egui::Context) -> AiToolOutput {
+        app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Empty, formula: Some("10+5".into()) });
+        app.wb.calc_manual = false;
+        app.wb.calc_pending = true;
+        let output = app.execute_ai_tool(&tool("inspect_sheet", json!({"range":"A1"})), ctx);
+        assert!(matches!(output, AiToolOutput::Calculating(_)));
+        output
+    }
+
+    fn record_step(app: &mut SheetApp) {
+        let cell = |n| Cell { value: Value::Number(n), formula: None };
+        app.undo.push(sheetcore::undo::Action {
+            label: "输入".into(),
+            deltas: vec![sheetcore::undo::CellDelta {
+                dynamic: None,
+                sheet: 0,
+                row: 8,
+                col: 8,
+                before: cell(1.0),
+                after: cell(2.0),
+                before_style: 0,
+                after_style: 0,
+            }],
+            focus: (0, 8, 8),
+            snap_before: None,
+            snap_after: None,
+            by_site: 0,
+            shapes: None,
+            pictures: None,
+            merges: None,
+            refresh_sizes: None,
+        });
+    }
+
+    #[test]
+    fn live_check_ignores_steps_recorded_in_another_workbook() {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let mut other = SheetApp::new_with_context(&ctx, None);
+        let output = pending_live_read(&mut app, &ctx);
+
+        record_step(&mut other);
+        assert_eq!(other.undo.depth(), (1, 0));
+
+        assert_eq!(calculated(&mut app, &ctx, output)["cells"][0]["value"], "15");
+    }
+
+    #[test]
+    fn live_check_rejects_a_step_recorded_in_the_same_workbook() {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let AiToolOutput::Calculating(mut job) = pending_live_read(&mut app, &ctx) else { panic!() };
+
+        // `doc_gen` is left alone: the recorded step has to be noticed on its own.
+        let doc_gen = app.doc_gen;
+        record_step(&mut app);
+        assert_eq!(app.doc_gen, doc_gen);
+
+        let CalcPoll::Failed(error) = app.poll_ai_calculation(&mut job, &ctx) else {
+            panic!("an edit in the checked workbook must stop the check")
+        };
+        assert!(error.contains("内容已发生变更"), "{error}");
     }
 
     #[test]

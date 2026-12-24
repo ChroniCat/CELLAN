@@ -1,0 +1,5 @@
+# The AI recalculation check must stop for edits in its own workbook only.
+core-lib undo::tests::recorded_steps_follow_only_their_own_stack
+app-bin ai_agent::sheet_results::tests::live_check_ignores_steps_recorded_in_another_workbook
+app-bin ai_agent::sheet_results::tests::live_check_rejects_a_step_recorded_in_the_same_workbook
+app-bin ai_agent::sheet_results::tests::deferred_large_sheet_verifies_a_spill_before_answering
