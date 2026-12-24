@@ -1637,7 +1637,7 @@ pub(crate) fn draw_status_bar_stats(
 
     ui.add_space(8.0);
     let (sep_r, _) = ui.allocate_exact_size(egui::Vec2::new(1.0, 12.0), egui::Sense::hover());
-    ui.painter().rect_filled(sep_r, 0.0, status_pal.card_border);
+    ui.painter().rect_filled(sep_r, 0.0, status_pal.chrome_separator());
     ui.add_space(6.0);
 
     let prev_spacing = ui.spacing().item_spacing.x;
@@ -1680,7 +1680,15 @@ pub(crate) fn draw_status_bar_stats(
         }
     } else if !snapshot.items.is_empty() {
         let pad_x = if ui.max_rect().width() < 880.0 { 3.0_f32 } else { 6.0_f32 };
-        let font_id = egui::FontId::proportional(11.0);
+        let label_font = egui::FontId::proportional(11.0);
+        let value_font = egui::FontId::new(
+            11.0,
+            crate::system_fonts::tabular_family_in(
+                ui.ctx(),
+                false,
+                egui::FontFamily::Monospace,
+            ),
+        );
         // 父容器使用 right_to_left 布局，逆序绘制以保持从左到右为「平均值 / 计数 / 数值计数 / 求和 / 最小值 / 最大值」
         for (index, item) in snapshot.items.iter().rev().enumerate() {
             let avail = (ui.available_width() - TRIGGER_RESERVE_W).max(0.0);
@@ -1688,9 +1696,37 @@ pub(crate) fn draw_status_bar_stats(
                 break;
             }
             let display = item.display_text();
+            let prefix = format!("{}: ", item.label);
+            let build_job = |label_col: egui::Color32, val_col: egui::Color32, wrap_w: Option<f32>| {
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    &prefix,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: label_font.clone(),
+                        color: label_col,
+                        ..Default::default()
+                    },
+                );
+                job.append(
+                    &item.display_value,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: value_font.clone(),
+                        color: val_col,
+                        ..Default::default()
+                    },
+                );
+                if let Some(max_w) = wrap_w {
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
+                } else {
+                    job.wrap.max_width = f32::INFINITY;
+                }
+                job
+            };
             let full_w = ui
                 .painter()
-                .layout_no_wrap(display.clone(), font_id.clone(), status_pal.text_weak)
+                .layout_job(build_job(status_pal.text_weak, status_pal.text, None))
                 .size()
                 .x;
             // Leave the remaining items in the menu rather than showing a bare "Count: …".
@@ -1735,20 +1771,17 @@ pub(crate) fn draw_status_bar_stats(
             if bg != egui::Color32::TRANSPARENT {
                 ui.painter().rect_filled(rect, 3.0, bg);
             }
-            let text_col = crate::ui_kit::lerp_color(status_pal.text_weak, status_pal.text, hi);
+            let label_col = crate::ui_kit::lerp_color(status_pal.text_weak, status_pal.text, hi);
+            let val_col = crate::ui_kit::lerp_color(status_pal.text_weak, status_pal.text, 0.65 + hi * 0.35);
             let inner_w = (btn_w - pad_x * 2.0).max(0.0);
-            let mut job = egui::text::LayoutJob::simple_singleline(
-                display.clone(),
-                font_id.clone(),
-                text_col,
-            );
-            job.wrap = egui::text::TextWrapping::truncate_at_width(inner_w);
-            let galley = ui.painter().layout_job(job);
+            let galley = ui
+                .painter()
+                .layout_job(build_job(label_col, val_col, Some(inner_w)));
             let text_pos = egui::pos2(
                 rect.left() + pad_x,
                 rect.center().y - galley.size().y * 0.5,
             );
-            ui.painter().galley(text_pos, galley, text_col);
+            ui.painter().galley(text_pos, galley, label_col);
 
             crate::ui_kit::a11y_name(&resp, &display, true, None);
             crate::ui_kit::focus_ring(ui, &resp, rect, 3.0);

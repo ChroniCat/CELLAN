@@ -323,6 +323,14 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static TEST_MICA_SUPPORTED: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    static TEST_WINDOW_FOCUSED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// 测试专用：在当前线程覆盖 `is_window_focused()` 返回值（传 `None` 恢复真实运行时状态）。
+#[cfg(test)]
+pub(crate) fn set_test_window_focused(focused: Option<bool>) {
+    TEST_WINDOW_FOCUSED.with(|c| c.set(focused));
 }
 
 /// 测试专用：在当前线程覆盖 `is_mica_active()` 返回值（传 `None` 恢复真实运行时状态）。
@@ -1272,8 +1280,11 @@ pub(crate) fn extend_hwnd_frame_into_client_area(
 }
 
 /// 返回主窗口当前是否处于前台激活焦点状态（供标题栏与非活动窗口边框降噪使用）。
-#[allow(dead_code)]
 pub fn is_window_focused() -> bool {
+    #[cfg(test)]
+    if let Some(overridden) = TEST_WINDOW_FOCUSED.with(|c| c.get()) {
+        return overridden;
+    }
     #[cfg(windows)]
     {
         WINDOW_FOCUSED.load(Ordering::Acquire)

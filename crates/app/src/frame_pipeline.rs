@@ -3748,7 +3748,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     let tip = crate::command::by_action(action)
                         .map(|c| c.tip())
                         .unwrap_or_default();
-                    if resp.on_hover_text(tip).clicked() && on {
+                    if ui_kit::on_hover_command_tip(resp, &tip).clicked() && on {
                         host.ctx_mut().chrome.undo_history_popup = None;
                         host.command_exec(action, ctx);
                     }
@@ -4074,7 +4074,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         2,
                         if ribbon_dark { 0.6 } else { 0.45 },
                     );
-                    egui::Frame::NONE
+                    let ribbon_card = egui::Frame::NONE
                         .fill(ribbon_pal.ribbon_bg)
                         .stroke(Stroke::new(1.0_f32, ribbon_pal.chrome_separator()))
                         .corner_radius(8.0)
@@ -4217,6 +4217,13 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             }
                             ui.allocate_rect(card, Sense::hover());
                         });
+                    ui_kit::paint_dark_top_specular(
+                        ui.painter(),
+                        ribbon_card.response.rect,
+                        8.0,
+                        ribbon_pal,
+                        1.0,
+                    );
                 }
             });
     }
@@ -4707,22 +4714,50 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     egui::pos2(fx_left + 88.0, rect.top() + 4.0),
                     egui::pos2(rect.right() - 28.0, rect.bottom() - 4.0),
                 );
-                if locked_by_other.is_none()
-                    && host
+                if locked_by_other.is_none() {
+                    let fx_editing = host
                         .ctx()
                         .editing
                         .as_ref()
-                        .is_some_and(|ed| ed.spot == EditSpot::FormulaBar)
-                {
-                    let border = Stroke::new(
-                        1.5_f32,
+                        .is_some_and(|ed| ed.spot == EditSpot::FormulaBar);
+                    if fx_editing {
+                        let border = Stroke::new(
+                            1.5_f32,
+                            if fx_pal.theme == theme::AppTheme::HighContrast {
+                                fx_pal.text
+                            } else {
+                                fx_pal.accent
+                            },
+                        );
+                        painter.rect(ed_rect, 4.0, fx_pal.card_bg, border, egui::StrokeKind::Inside);
+                    } else {
+                        let fx_hot = !host.ctx().chrome.dialog_modal && ui.rect_contains_pointer(ed_rect);
+                        let fx_hov_t = ui_kit::anim_hover(ctx, egui::Id::new("fx_ed_hov"), fx_hot);
                         if fx_pal.theme == theme::AppTheme::HighContrast {
-                            fx_pal.text
+                            painter.rect(
+                                ed_rect,
+                                4.0,
+                                fx_pal.grid_bg,
+                                Stroke::new(1.0_f32, if fx_hot { fx_pal.accent } else { fx_pal.card_border }),
+                                egui::StrokeKind::Inside,
+                            );
                         } else {
-                            fx_pal.accent
-                        },
-                    );
-                    painter.rect(ed_rect, 4.0, fx_pal.card_bg, border, egui::StrokeKind::Inside);
+                            let fill = ui_kit::lerp_color(
+                                Color32::TRANSPARENT,
+                                fx_pal.surface_subtle(),
+                                fx_hov_t,
+                            );
+                            let idle_stroke = fx_pal.chrome_separator().gamma_multiply(0.55);
+                            let stroke = ui_kit::lerp_color(idle_stroke, fx_pal.card_border, fx_hov_t);
+                            painter.rect(
+                                ed_rect,
+                                4.0,
+                                fill,
+                                Stroke::new(1.0_f32, stroke),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    }
                 }
                 if let Some(holder) = &locked_by_other {
                     painter.rect(
@@ -5693,6 +5728,11 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         rect.bottom() - 0.5,
                         Stroke::new(1.5_f32, fx_pal.accent),
                     );
+                    let grip = Rect::from_center_size(
+                        egui::pos2(rect.center().x, rect.bottom() - 1.5),
+                        Vec2::new(32.0, 3.0),
+                    );
+                    painter.rect_filled(grip, 1.5, fx_pal.accent);
                 }
                 if fx_rs.dragged() {
                     let target_h = fx_rs
@@ -5879,11 +5919,19 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     } else {
                         status_pal.text
                     };
+                    let zoom_font = FontId::new(
+                        11.0,
+                        crate::system_fonts::tabular_family_in(
+                            ui.ctx(),
+                            false,
+                            egui::FontFamily::Monospace,
+                        ),
+                    );
                     ui.painter().text(
                         egui::pos2(zr.center().x - 4.0, zr.center().y),
                         Align2::CENTER_CENTER,
                         ztext,
-                        FontId::monospace(11.0),
+                        zoom_font,
                         z_text_col,
                     );
                     let z_caret_c = egui::pos2(zr.right() - 7.0, zr.center().y);

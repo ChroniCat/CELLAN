@@ -1160,6 +1160,60 @@ impl SheetApp {
                 let pointer = ctx.pointer_interact_pos();
                 self.preview_axis_drag(columns, base, pointer);
                 if ctx.input(|i| i.pointer.any_down()) {
+                    let grid_pal = self.effective_grid_palette();
+                    let guide_col = grid_pal.canvas_ui_palette().accent;
+                    let guide_clip = Rect::from_min_max(
+                        egui::pos2(origin.x + head_w, origin.y + hh),
+                        view.rect.max,
+                    )
+                    .intersect(surface.painter.clip_rect());
+                    let ppp = ctx.pixels_per_point().max(1.0);
+                    let guide_stroke = Stroke::new((1.0 / ppp).max(1.0), guide_col);
+                    if columns {
+                        if let Some(d) = self.interaction.col_drag.as_ref() {
+                            let edge_x = d
+                                .preview
+                                .as_ref()
+                                .map(|(sz, _)| view.x.position(d.anchor) + sz * self.doc.view.zoom)
+                                .unwrap_or_else(|| view.x.end_position(d.anchor));
+                            let sx = headers::snap_hairline(edge_x, ppp);
+                            if sx >= guide_clip.left() - 1.0 && sx <= guide_clip.right() + 1.0 {
+                                surface.painter.with_clip_rect(guide_clip).extend(
+                                    egui::Shape::dashed_line(
+                                        &[
+                                            egui::pos2(sx, guide_clip.top()),
+                                            egui::pos2(sx, guide_clip.bottom()),
+                                        ],
+                                        guide_stroke,
+                                        4.0,
+                                        3.0,
+                                    ),
+                                );
+                            }
+                        }
+                    } else if let Some(d) = self.interaction.row_drag.as_ref() {
+                        let row_scale =
+                            self.doc.view.zoom * crate::grid::density_row_scale(self.app.prefs.grid_density);
+                        let edge_y = d
+                            .preview
+                            .as_ref()
+                            .map(|(sz, _)| view.y.position(d.anchor) + sz * row_scale)
+                            .unwrap_or_else(|| view.y.end_position(d.anchor));
+                        let sy = headers::snap_hairline(edge_y, ppp);
+                        if sy >= guide_clip.top() - 1.0 && sy <= guide_clip.bottom() + 1.0 {
+                            surface.painter.with_clip_rect(guide_clip).extend(
+                                egui::Shape::dashed_line(
+                                    &[
+                                        egui::pos2(guide_clip.left(), sy),
+                                        egui::pos2(guide_clip.right(), sy),
+                                    ],
+                                    guide_stroke,
+                                    4.0,
+                                    3.0,
+                                ),
+                            );
+                        }
+                    }
                     if let Some(p) = pointer {
                         let tip_anchor = if columns {
                             egui::pos2(p.x + 8.0, origin.y + hh + 4.0)
