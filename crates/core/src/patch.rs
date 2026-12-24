@@ -5279,7 +5279,10 @@ pub fn set_workbook_protection(
     let ns = root.tag_name().namespace();
     let elements = || root.children().filter(|n| n.is_element() && n.tag_name().namespace() == ns);
     let existing = elements().find(|n| n.tag_name().name()=="workbookProtection");
-    let mut tag = prot.map(|p| p.to_xml()).unwrap_or_default();
+    let mut tag = prot
+        .filter(|p| p.is_active())
+        .map(|p| p.to_xml())
+        .unwrap_or_default();
     if let Some(ns) = ns && root.default_namespace() != Some(ns) && !tag.is_empty() {
         tag.insert_str("<workbookProtection".len(), &format!(r#" xmlns="{}""#,crate::model::xml_escape(ns)));
     }

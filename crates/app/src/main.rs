@@ -4142,6 +4142,38 @@ impl SheetApp {
                         );
                         continue;
                     }
+                    if self.wb.document_signature_source.is_some() {
+                        self.app.backup_center.set_feedback(
+                            "当前文档包含数字签名，禁止通过历史快照直接覆盖原文件（防止静默破坏数字签名）；请改用「在新标签打开」，核对后再另存或重新签名",
+                            true,
+                        );
+                        continue;
+                    }
+                    if self
+                        .wb
+                        .file_sharing
+                        .as_ref()
+                        .is_some_and(|f| f.requires_password())
+                    {
+                        self.app.backup_center.set_feedback(
+                            "当前文档受修改密码保护且尚未通过修改密码验证，禁止直接覆盖恢复；请先验证修改密码，或改用「在新标签打开」",
+                            true,
+                        );
+                        continue;
+                    }
+                    if (self.wb.encryption.is_some() || self.wb.source_encryption.is_some())
+                        && self.wb.path.as_deref().is_some_and(|dest| {
+                            self.app
+                                .backup_center
+                                .snapshot_is_known_unencrypted_same_ext(&doc_id, &snap_id, dest)
+                        })
+                    {
+                        self.app.backup_center.set_feedback(
+                            "当前文档已加密，而所选历史快照为未加密明文，禁止直接覆盖原文件（防止静默降级加密保护）；请改用「在新标签打开」，或重新设置打开密码后另存",
+                            true,
+                        );
+                        continue;
+                    }
                     if self.tasks.has_io() || self.tasks.busy || self.pivot_ui.bg_rx.is_some() {
                         self.app.backup_center.set_feedback(
                             "当前文档正在执行保存、打开或透视表刷新任务，请稍后再恢复",
@@ -5314,7 +5346,26 @@ impl SheetApp {
             self.leave_session();
         }
         self.wb.encryption = Some(sheetcore::crypto::EncryptionSettings::new(password));
-        self.wb.dirty = true;
+        self.finish_post_mutation_effects(&sheetcore::tx::RecalcScope::None, false, false, false, None);
+        self.tasks.autosave_paused_for_format = None;
+        let had_recovery = self.app.recovery_saved_gen.remove(&self.doc_uid).is_some()
+            || self.app.recovery_inflight_gen.contains_key(&self.doc_uid);
+        if had_recovery {
+            let base_interval = std::time::Duration::from_secs(u64::from(
+                self.app.prefs.autorecover_secs.clamp(10, 3600),
+            ));
+            let cells: usize = self.wb.sheets.iter().map(|s| s.len()).sum();
+            let interval = if cells >= 100_000 {
+                base_interval.max(std::time::Duration::from_secs(180))
+            } else {
+                base_interval
+            };
+            let rewind = interval.saturating_add(std::time::Duration::from_secs(61));
+            let now = std::time::Instant::now();
+            if let Some(ts) = now.checked_sub(rewind).or_else(|| now.checked_sub(interval)) {
+                self.app.recovery_last_tick = ts;
+            }
+        }
         self.status = if shared {
             "已断开协作并设置打开密码，保存后生效"
         } else {
@@ -21848,6 +21899,185 @@ mod lock_host_ocr_tests {
         }
         assert!(!notice_tag_preserved_across_save_as(Some("save_failed")));
         assert!(!notice_tag_preserved_across_save_as(None));
+    }
+
+    #[test]
+    fn h10_request_restore_current_blocks_signed_file_sharing_and_plaintext_downgrade() {
+        let env = test_env::TestEnv::new("h10-request-restore-ui-guards");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        let path = env.path("guarded.xlsx");
+        app.wb.path = Some(path.clone());
+
+        let fire = |app: &mut SheetApp| {
+            app.apply_backup_host_effects(
+                &ctx,
+                vec![backup_center::BackupHostEffect::RequestRestoreCurrent {
+                    doc_id: "doc-guard".into(),
+                    snap_id: "snap-plain".into(),
+                    password: None,
+                }],
+            );
+        };
+
+        // (a) Digitally signed workbook is rejected before dispatching worker job.
+        app.wb.document_signature_source = Some([0x22; 32]);
+        fire(&mut app);
+        assert_eq!(app.app.backup_center.pending_job_count_for_test(), 0);
+        let (msg_a, err_a) = app.app.backup_center.last_feedback_for_test().unwrap();
+        assert!(err_a && msg_a.contains("数字签名") && msg_a.contains("在新标签打开"), "{msg_a}");
+        app.wb.document_signature_source = None;
+
+        // (b) Unauthorized write-reservation (`file_sharing.requires_password()`) is rejected.
+        let mut sharing = sheetcore::file_sharing::FileSharing::new(
+            false,
+            "Owner".into(),
+            Some(sheetcore::protection::legacy_hash("modpw")),
+        );
+        assert!(sharing.requires_password());
+        app.wb.file_sharing = Some(sharing.clone());
+        fire(&mut app);
+        assert_eq!(app.app.backup_center.pending_job_count_for_test(), 0);
+        let (msg_b, err_b) = app.app.backup_center.last_feedback_for_test().unwrap();
+        assert!(err_b && msg_b.contains("修改密码") && msg_b.contains("在新标签打开"), "{msg_b}");
+        assert!(sharing.authorize("modpw"));
+        app.wb.file_sharing = None;
+
+        // (c) Encrypted workbook refuses known same-extension plaintext snapshot in catalog.
+        app.wb.encryption = Some(sheetcore::crypto::EncryptionSettings {
+            password: "open-pw".into(),
+            spin: 1000,
+        });
+        app.app
+            .backup_center
+            .seed_current_doc_snapshots_for_test(vec![
+                backup_center::types::BackupSnapshotItem {
+                    doc_id: "doc-guard".into(),
+                    snap_id: "snap-plain".into(),
+                    ext: "xlsx".into(),
+                    is_encrypted: false,
+                    ..Default::default()
+                },
+            ]);
+        fire(&mut app);
+        assert_eq!(app.app.backup_center.pending_job_count_for_test(), 0);
+        let (msg_c, err_c) = app.app.backup_center.last_feedback_for_test().unwrap();
+        assert!(err_c && msg_c.contains("明文") && msg_c.contains("在新标签打开"), "{msg_c}");
+    }
+
+    #[test]
+    fn h13_set_workbook_open_password_invalidates_recovery_and_overwrites_plaintext_draft() {
+        let env = test_env::TestEnv::new("h13-open-pw-recovery-encrypt");
+        let saved_path = env.path("payroll.xlsx");
+        let seed = sheetcore::Workbook::new_blank();
+        sheetcore::xlsx::save_atomic(&saved_path, &seed).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.wb = sheetcore::xlsx::load(&saved_path).unwrap();
+        app.app.autosave = false;
+        app.app.prefs.autorecover = true;
+        app.app.prefs.autorecover_secs = 60;
+        let uid = app.doc_uid;
+        let entry = recovery::build_entry(uid, "payroll.xlsx", Some(&saved_path), false);
+
+        // 1. Edit workbook and let AutoRecover write a plaintext draft on disk.
+        app.wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::text("机密工资单"),
+                formula: None,
+            },
+        );
+        app.wb.dirty = true;
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        app.app.recovery_last_tick =
+            std::time::Instant::now() - std::time::Duration::from_secs(130);
+
+        let wait_saved = |app: &mut SheetApp, expected_gen: u64| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while app.app.recovery_saved_gen.get(&uid) != Some(&expected_gen) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "recovery snapshot for gen {expected_gen} timed out (saved={:?}, inflight={:?})",
+                    app.app.recovery_saved_gen.get(&uid),
+                    app.app.recovery_inflight_gen.get(&uid)
+                );
+                app.tick_recovery(&ctx);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        let gen1 = app.doc_gen;
+        wait_saved(&mut app, gen1);
+        assert!(entry.snapshot_path().is_file());
+        assert!(
+            !sheetcore::crypto::needs_password(&entry.snapshot_path()),
+            "initial draft before encryption should be plaintext"
+        );
+
+        // Arm autosave_paused_for_format to verify set_workbook_open_password clears it.
+        app.tasks.arm_format_pause(&app.wb, app.doc_gen);
+        assert!(app.tasks.autosave_paused_for_format.is_some());
+
+        // 2. Set open password: must bump doc_gen, evict recovery_saved_gen, clear format pause,
+        //    and cause tick_recovery to immediately overwrite the plaintext draft with encrypted bytes.
+        app.set_workbook_open_password("FirstPass#1".into());
+        assert!(app.doc_gen > gen1, "set_workbook_open_password must increment doc_gen");
+        assert!(
+            !app.app.recovery_saved_gen.contains_key(&uid),
+            "set_workbook_open_password must invalidate recovery_saved_gen"
+        );
+        assert!(
+            app.tasks.autosave_paused_for_format.is_none(),
+            "set_workbook_open_password must clear autosave_paused_for_format"
+        );
+        // Use fast spin for test speed while keeping the newly set password.
+        app.wb.encryption.as_mut().unwrap().spin = 1000;
+
+        let gen2 = app.doc_gen;
+        wait_saved(&mut app, gen2);
+        assert!(
+            sheetcore::crypto::needs_password(&entry.snapshot_path()),
+            "recovery draft on disk must now be encrypted"
+        );
+        assert!(
+            sheetcore::xlsx::load(&entry.snapshot_path()).is_err(),
+            "plaintext load must fail after open password is set"
+        );
+        assert_eq!(
+            sheetcore::xlsx::load_with_password(&entry.snapshot_path(), "FirstPass#1")
+                .unwrap()
+                .sheets[0]
+                .value(0, 0),
+            sheetcore::Value::text("机密工资单")
+        );
+        assert!(
+            !entry.wal_path().exists(),
+            "no plaintext WAL sidecar may remain after encrypted compaction"
+        );
+
+        // 3. Changing the open password again must also overwrite the old-password recovery draft.
+        app.set_workbook_open_password("SecondPass#2".into());
+        app.wb.encryption.as_mut().unwrap().spin = 1000;
+        let gen3 = app.doc_gen;
+        assert!(gen3 > gen2);
+        wait_saved(&mut app, gen3);
+        assert!(
+            sheetcore::xlsx::load_with_password(&entry.snapshot_path(), "FirstPass#1").is_err(),
+            "old password must no longer unlock updated recovery draft"
+        );
+        assert_eq!(
+            sheetcore::xlsx::load_with_password(&entry.snapshot_path(), "SecondPass#2")
+                .unwrap()
+                .sheets[0]
+                .value(0, 0),
+            sheetcore::Value::text("机密工资单")
+        );
     }
 }
 
