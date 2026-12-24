@@ -441,7 +441,7 @@ pub(crate) fn build_shared_cache(
         );
     }
 
-    let groups = crate::pivot_groups::Groups::new(wb, source_sheet, host, &shared, &names);
+    let groups = crate::pivot_groups::Groups::new(wb, source_sheet, host, peers, &shared, &names);
 
     // 缓存字段 XML（含计算字段）
     let total_shared_items: usize = shared.iter().map(|s| s.values.len()).sum();
@@ -566,12 +566,54 @@ pub(crate) fn build_table_xml_from_cache(
     let shared = &cache.shared;
     let groups = &cache.groups;
     let calc_field_base_idx = cache.calc_field_base_idx;
-    let valid_calc_fields: Vec<(usize, &String)> = cache.valid_calc_fields.iter().enumerate()
-        .filter(|(_, (name, _))| opts.calc_fields.iter().any(|(own, _)| own.eq_ignore_ascii_case(name)))
-        .map(|(i, (name, _))| (calc_field_base_idx + i, name))
-        .collect();
+    let mut measure_remap: Vec<Option<usize>> =
+        Vec::with_capacity(spec.values.len() + opts.calc_fields.len());
+    let mut valid_value_entries: Vec<(usize, usize)> = Vec::with_capacity(spec.values.len());
+    let mut next_measure = 0usize;
+    for (idx, v) in spec.values.iter().enumerate() {
+        if let Some(fi) = v
+            .col
+            .checked_sub(c1)
+            .map(|d| d as usize)
+            .filter(|&fi| fi < n_fields)
+        {
+            measure_remap.push(Some(next_measure));
+            valid_value_entries.push((idx, fi));
+            next_measure += 1;
+        } else {
+            measure_remap.push(None);
+        }
+    }
+    let mut valid_calc_fields: Vec<(usize, &str)> = Vec::new();
+    let mut seen_calc: Vec<&str> = Vec::new();
+    for (own_name, _) in &opts.calc_fields {
+        if seen_calc.iter().any(|s| s.eq_ignore_ascii_case(own_name)) {
+            measure_remap.push(None);
+            continue;
+        }
+        if let Some((ci, (cname, _))) = cache
+            .valid_calc_fields
+            .iter()
+            .enumerate()
+            .find(|(_, (name, _))| name.eq_ignore_ascii_case(own_name))
+        {
+            seen_calc.push(cname.as_str());
+            valid_calc_fields.push((calc_field_base_idx + ci, cname.as_str()));
+            measure_remap.push(Some(next_measure));
+            next_measure += 1;
+        } else {
+            measure_remap.push(None);
+        }
+    }
+    let emitted_data_fields_count = next_measure;
+    let remap_measure = |old_idx: usize| -> Option<usize> {
+        measure_remap.get(old_idx).copied().flatten()
+    };
     let total_cache_fields = cache.total_cache_fields;
-    let value_cols: Vec<u32> = spec.values.iter().map(|v| v.col).collect();
+    let value_cols: Vec<u32> = valid_value_entries
+        .iter()
+        .map(|&(idx, _)| spec.values[idx].col)
+        .collect();
 
     let computed_owned = model.last_meta.row_kinds.is_empty().then(|| {
         crate::formula::with_date_system(wb.date_system, || {
@@ -617,6 +659,8 @@ pub(crate) fn build_table_xml_from_cache(
     let mut item_captions_xml = String::new();
     // References elsewhere in the part name a position in `<items>`, not a shared item index.
     let mut item_positions: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut emitted_pivot_field_items: Vec<usize> = vec![0; total_cache_fields];
+    let mut cache_field_items: Vec<usize> = vec![0; total_cache_fields];
     for i in 0..total_cache_fields {
         if i >= calc_field_base_idx {
             let used = valid_calc_fields.iter().any(|&(field, _)| field == i);
@@ -625,9 +669,24 @@ pub(crate) fn build_table_xml_from_cache(
         }
         let group = groups.at(i);
         let items = group.map(|level| &level.items).unwrap_or_else(|| &shared[i].member_keys);
+        cache_field_items[i] = group.map_or_else(|| shared[i].values.len(), |level| level.items.len());
         let row_pos = row_fields.iter().position(|&f| f == i);
         let col_pos = col_fields.iter().position(|&f| f == i);
         let page_pos = page_fields.iter().position(|(f, _)| *f == i);
+        let col_for_field = (i < n_fields).then_some(c1 + i as u32);
+        let has_regular_slicer = col_for_field.is_some_and(|col| {
+            opts.slicers.iter().any(|s| !s.timeline && s.col == col)
+        });
+        let has_timeline_only = col_for_field.is_some_and(|col| {
+            !has_regular_slicer && opts.slicers.iter().any(|s| s.timeline && s.col == col)
+        });
+        let slicer_keep = col_for_field
+            .filter(|_| !has_timeline_only && group.is_none())
+            .and_then(|col| opts.slicer_filters.get(&col))
+            .filter(|keep| !keep.is_empty());
+        let on_slicer = has_regular_slicer
+            || (col_for_field.is_some_and(|col| opts.slicer_filters.contains_key(&col))
+                && !has_timeline_only);
         let is_val = i < n_fields && value_cols.contains(&(c1 + i as u32));
         let mut attrs = String::new();
         let mut hidden_set: HashSet<&str> = HashSet::new();
@@ -689,6 +748,16 @@ pub(crate) fn build_table_xml_from_cache(
                 }
             }
         }
+        if page_pos.is_none()
+            && let Some(keep) = slicer_keep
+        {
+            let keep_set: HashSet<&str> = keep.iter().map(String::as_str).collect();
+            for s in items {
+                if !member_is_selected(s, &keep_set) {
+                    hidden_set.insert(s.as_str());
+                }
+            }
+        }
         if is_val {
             attrs.push_str(" dataField=\"1\"");
         }
@@ -697,14 +766,23 @@ pub(crate) fn build_table_xml_from_cache(
             .and_then(|p| opts.row_ext.get(p))
             .or_else(|| col_pos.and_then(|p| opts.col_ext.get(p)));
         if let Some(ext) = axis_ext {
-            let sort_type = match ext.sort {
+            let effective_sort = match ext.sort {
+                FieldSortMode::ValueAsc(idx) => {
+                    remap_measure(idx).map_or(FieldSortMode::Source, FieldSortMode::ValueAsc)
+                }
+                FieldSortMode::ValueDesc(idx) => {
+                    remap_measure(idx).map_or(FieldSortMode::Source, FieldSortMode::ValueDesc)
+                }
+                other => other,
+            };
+            let sort_type = match effective_sort {
                 FieldSortMode::PinyinDesc | FieldSortMode::ValueDesc(_) => "descending",
                 FieldSortMode::PinyinAsc | FieldSortMode::ValueAsc(_) => "ascending",
                 FieldSortMode::Source | FieldSortMode::Manual => "manual",
             };
             // Groups are listed in their natural order, which Excel keeps unless told to sort:
             // it would sort their captions as text and put November before February.
-            if !(ext.sort == FieldSortMode::PinyinAsc && groups.at(i).is_some()) {
+            if !(effective_sort == FieldSortMode::PinyinAsc && groups.at(i).is_some()) {
                 let _ = write!(attrs, r#" sortType="{sort_type}""#);
             }
             if ext.sort == FieldSortMode::Manual && !ext.manual_order.is_empty() {
@@ -727,12 +805,12 @@ pub(crate) fn build_table_xml_from_cache(
             if opts.subtotal_pos == crate::pivot_engine::SubtotalPos::Bottom {
                 attrs.push_str(r#" subtotalTop="0""#);
             }
-            if let FieldSortMode::ValueAsc(idx) | FieldSortMode::ValueDesc(idx) = ext.sort {
-                sort_scope = format!(r#"<autoSortScope><pivotArea fieldPosition="0"><references count="1"><reference field="4294967294" count="1" selected="0"><x v="{idx}"/></reference></references></pivotArea></autoSortScope>"#);
+            if let FieldSortMode::ValueAsc(new_idx) | FieldSortMode::ValueDesc(new_idx) =
+                effective_sort
+            {
+                sort_scope = format!(r#"<autoSortScope><pivotArea fieldPosition="0"><references count="1"><reference field="4294967294" count="1" selected="0"><x v="{new_idx}"/></reference></references></pivotArea></autoSortScope>"#);
             }
-            if ext.top_n.is_some() || ext.value_filter.is_some() {
-                attrs.push_str(r#" measureFilter="1""#);
-            }
+            let mut emitted_measure_filter = false;
             if let Some(date) = ext.date_filter
                 && let Some(xml) = crate::pivot_field_filter::date::write_filter(
                     i, filters.len() + 1, date, wb.date_system,
@@ -746,10 +824,14 @@ pub(crate) fn build_table_xml_from_cache(
                 filters.push(xml);
             }
             if let Some((vi, condition)) = &ext.value_filter
-                && let Some(xml) = crate::pivot_field_filter::write_filter(i, filters.len() + 1, Some(*vi), condition) {
+                && let Some(new_vi) = remap_measure(*vi)
+                && let Some(xml) = crate::pivot_field_filter::write_filter(i, filters.len() + 1, Some(new_vi), condition) {
                 filters.push(xml);
+                emitted_measure_filter = true;
             }
-            if let Some(rank) = ext.top_n {
+            if let Some(rank) = ext.top_n
+                && let Some(new_vi) = remap_measure(rank.value_idx)
+            {
                 // WPS treats the presence of top as Bottom even when its value is 1.
                 // The OOXML default is Top.
                 let direction = if rank.kind == TopNKind::Top { "" } else { r#" top="0""# };
@@ -760,7 +842,11 @@ pub(crate) fn build_table_xml_from_cache(
                 };
                 let id = filters.len() + 1;
                 let threshold = rank.threshold;
-                filters.push(format!(r#"<filter evalOrder="-1" fld="{i}" type="{mode}" id="{id}" iMeasureFld="{}"><autoFilter ref="A1"><filterColumn colId="0"><top10{direction}{percent} filterVal="{threshold}" val="{threshold}"/></filterColumn></autoFilter></filter>"#, rank.value_idx));
+                filters.push(format!(r#"<filter evalOrder="-1" fld="{i}" type="{mode}" id="{id}" iMeasureFld="{new_vi}"><autoFilter ref="A1"><filterColumn colId="0"><top10{direction}{percent} filterVal="{threshold}" val="{threshold}"/></filterColumn></autoFilter></filter>"#));
+                emitted_measure_filter = true;
+            }
+            if emitted_measure_filter {
+                attrs.push_str(r#" measureFilter="1""#);
             }
         }
         let timeline = (i < n_fields)
@@ -769,7 +855,7 @@ pub(crate) fn build_table_xml_from_cache(
             .and_then(|date| crate::pivot_field_filter::date::write_timeline_filter(i, filters.len() + 1, date, wb.date_system));
         let on_timeline = timeline.is_some();
         filters.extend(timeline);
-        if row_pos.is_some() || col_pos.is_some() || page_pos.is_some() || on_timeline {
+        if row_pos.is_some() || col_pos.is_some() || page_pos.is_some() || on_timeline || on_slicer {
             let (saved, ext, depth) = if let Some(r) = row_pos {
                 (&opts.collapsed_rows, opts.row_ext.get(r), r)
             } else {
@@ -867,10 +953,11 @@ pub(crate) fn build_table_xml_from_cache(
             let layout_ext = if repeat {
                 r#"<extLst><ext uri="{2946ED86-A175-432a-8AC1-64E0C546D7DE}"><x14:pivotField xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" fillDownLabels="1"/></ext></extLst>"#
             } else { "" };
+            emitted_pivot_field_items[i] = items.len() + extra_sub_items;
             let _ = write!(
                 pfields,
                 "<pivotField{attrs} compact=\"{pf_compact}\" outline=\"{pf_outline}\" showAll=\"{pf_show_all}\"><items count=\"{}\">{items_xml}</items>{sort_scope}{layout_ext}</pivotField>",
-                items.len() + extra_sub_items
+                emitted_pivot_field_items[i]
             );
         } else {
             let _ = write!(pfields, "<pivotField{attrs} compact=\"0\" outline=\"0\" showAll=\"0\"/>");
@@ -878,7 +965,7 @@ pub(crate) fn build_table_xml_from_cache(
     }
 
     // rowFields / colFields / pageFields / dataFields
-    let k = spec.values.len() + valid_calc_fields.len();
+    let k = emitted_data_fields_count;
     let values_on_rows = k > 1 && opts.values_axis == crate::pivot_engine::ValuesAxis::Row;
     let val_row_pos = opts.values_pos.unwrap_or(row_fields.len()).min(row_fields.len());
     let val_col_pos = opts.values_pos.unwrap_or(col_fields.len()).min(col_fields.len());
@@ -1085,11 +1172,9 @@ pub(crate) fn build_table_xml_from_cache(
     // trailing blank that keeps its caption looking the same.
     let mut used_names: HashSet<String> = cache.names.iter().chain(&captions)
         .chain(cache.valid_calc_fields.iter().map(|(name, _)| name)).map(|name| name.to_lowercase()).collect();
-    for (idx, (v, caption)) in spec.values.iter().zip(captions).enumerate() {
-        let fi = v.col.saturating_sub(c1) as usize;
-        if fi >= n_fields {
-            continue;
-        }
+    for &(idx, fi) in &valid_value_entries {
+        let v = &spec.values[idx];
+        let caption = &captions[idx];
         let sub = match v.agg.ooxml_subtotal() {
             Some("sum") | None => String::new(),
             Some(s) => format!(" subtotal=\"{s}\""),
@@ -1367,9 +1452,46 @@ pub(crate) fn build_table_xml_from_cache(
     let item_print_titles = u8::from(opts.item_print_titles);
     let field_print_titles_attr = if opts.field_print_titles { r#" fieldPrintTitles="1""# } else { "" };
     let enable_drill_attr = if opts.enable_drill { "" } else { r#" enableDrill="0""# };
-    let preserved_formats = model.preserved_formats_xml.as_deref().unwrap_or("");
-    let preserved_cf = model.preserved_cf_xml.as_deref().unwrap_or("");
-    let preserved_chart_formats = model.preserved_chart_formats_xml.as_deref().unwrap_or("");
+    let measures_shifted = measure_remap
+        .iter()
+        .enumerate()
+        .any(|(old, new)| *new != Some(old));
+    let val_remap_fn: Option<&dyn Fn(usize) -> Option<usize>> =
+        measures_shifted.then_some(&remap_measure as &dyn Fn(usize) -> Option<usize>);
+    let target_pivot_cf_priorities = collect_target_pivot_cf_priorities(wb, model.target_sheet);
+    let preserved_formats = sanitize_preserved_pivot_xml(
+        model.preserved_formats_xml.as_deref(),
+        "formats",
+        "format",
+        total_cache_fields,
+        &emitted_pivot_field_items,
+        &cache_field_items,
+        emitted_data_fields_count,
+        val_remap_fn,
+        None,
+    );
+    let preserved_cf = sanitize_preserved_pivot_xml(
+        model.preserved_cf_xml.as_deref(),
+        "conditionalFormats",
+        "conditionalFormat",
+        total_cache_fields,
+        &emitted_pivot_field_items,
+        &cache_field_items,
+        emitted_data_fields_count,
+        val_remap_fn,
+        Some(&target_pivot_cf_priorities),
+    );
+    let preserved_chart_formats = sanitize_preserved_pivot_xml(
+        model.preserved_chart_formats_xml.as_deref(),
+        "chartFormats",
+        "chartFormat",
+        total_cache_fields,
+        &emitted_pivot_field_items,
+        &cache_field_items,
+        emitted_data_fields_count,
+        val_remap_fn,
+        None,
+    );
     let preserved_has = |needle: &str| {
         preserved_formats.contains(needle)
             || preserved_cf.contains(needle)
@@ -1408,6 +1530,452 @@ pub(crate) fn build_table_xml_from_cache(
     );
 
     Ok(table)
+}
+
+const PRESERVED_XML_WRAP_OPEN: &str = concat!(
+    r#"<root xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main""#,
+    r#" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#,
+    r#" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#,
+    r#" xmlns:xr="http://schemas.microsoft.com/office/spreadsheetml/2014/revision""#,
+    r#" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main""#,
+    r#" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main">"#,
+);
+const PRESERVED_XML_WRAP_CLOSE: &str = "</root>";
+const DATA_FIELD_SENTINEL: u32 = 4_294_967_294;
+
+fn find_open_tag_end(s: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i + 1);
+        }
+    }
+    None
+}
+
+fn rebuild_preserved_container(
+    wrapped: &str,
+    container: roxmltree::Node<'_, '_>,
+    kept: &[String],
+) -> Option<String> {
+    if kept.is_empty() {
+        return None;
+    }
+    let c_range = container.range();
+    let c_slice = wrapped.get(c_range.clone())?;
+    let open_rel_end = find_open_tag_end(c_slice)?;
+    let mut open_tag = c_slice[..open_rel_end].to_owned();
+    let count_text = kept.len().to_string();
+    if let Some(count_attr) = container.attribute_node("count") {
+        let vrange = count_attr.range_value();
+        if vrange.start >= c_range.start && vrange.end <= c_range.start + open_rel_end {
+            open_tag.replace_range(
+                (vrange.start - c_range.start)..(vrange.end - c_range.start),
+                &count_text,
+            );
+        }
+    } else if let Some(gt) = open_tag.rfind('>') {
+        open_tag.insert_str(gt, &format!(r#" count="{count_text}""#));
+    }
+    let close_start = c_slice.rfind("</")?;
+    let close_tag = &c_slice[close_start..];
+    Some(format!("{open_tag}{}{close_tag}", kept.concat()))
+}
+
+fn apply_range_edits(
+    base: &str,
+    base_offset: usize,
+    mut edits: Vec<(std::ops::Range<usize>, String)>,
+) -> String {
+    if edits.is_empty() {
+        return base.to_owned();
+    }
+    edits.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
+    let mut out = base.to_owned();
+    let mut last_start = usize::MAX;
+    for (r, repl) in edits {
+        if r.start < base_offset || r.end < r.start {
+            continue;
+        }
+        let rel_start = r.start - base_offset;
+        let rel_end = r.end - base_offset;
+        if rel_end > out.len() || rel_end > last_start {
+            continue;
+        }
+        out.replace_range(rel_start..rel_end, &repl);
+        last_start = rel_start;
+    }
+    out
+}
+
+pub(crate) fn remap_preserved_xml_fragment(
+    raw: &str,
+    container_tag: &str,
+    child_tag: &str,
+    old_n_fields: usize,
+    schema_changed: bool,
+    field_map: &dyn Fn(usize) -> Option<usize>,
+    val_map: Option<&dyn Fn(usize) -> Option<usize>>,
+) -> Option<String> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let wrapped = format!("{PRESERVED_XML_WRAP_OPEN}{raw}{PRESERVED_XML_WRAP_CLOSE}");
+    let doc = roxmltree::Document::parse(&wrapped).ok()?;
+    let container = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name(container_tag))?;
+    let mut kept = Vec::new();
+    for child in container.children().filter(|n| n.has_tag_name(child_tag)) {
+        let child_range = child.range();
+        let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        let mut valid = true;
+        for area in child.descendants().filter(|n| n.has_tag_name("pivotArea")) {
+            if let Some(attr) = area.attribute_node("field") {
+                match attr.value().parse::<i64>() {
+                    Ok(f) if f == -2 || f == i64::from(DATA_FIELD_SENTINEL) => {}
+                    Ok(f) if f >= 0 && (f as usize) < old_n_fields => {
+                        match field_map(f as usize) {
+                            Some(nf) => {
+                                if nf != f as usize {
+                                    edits.push((attr.range_value(), nf.to_string()));
+                                }
+                            }
+                            None => {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        if schema_changed {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            for ref_node in area.descendants().filter(|n| n.has_tag_name("reference")) {
+                if let Some(attr) = ref_node.attribute_node("field") {
+                    match attr.value().parse::<i64>() {
+                        Ok(f) if f == i64::from(DATA_FIELD_SENTINEL) || f == -2 => {
+                            if let Some(vm) = val_map {
+                                for x in ref_node.children().filter(|n| n.has_tag_name("x")) {
+                                    if let Some(v_attr) = x.attribute_node("v") {
+                                        let Ok(old_v) = v_attr.value().parse::<usize>() else {
+                                            valid = false;
+                                            break;
+                                        };
+                                        match vm(old_v) {
+                                            Some(nv) => {
+                                                if nv != old_v {
+                                                    edits.push((
+                                                        v_attr.range_value(),
+                                                        nv.to_string(),
+                                                    ));
+                                                }
+                                            }
+                                            None => {
+                                                valid = false;
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        match vm(0) {
+                                            Some(0) => {}
+                                            Some(nv) => {
+                                                let xr = x.range();
+                                                if let Some(slice) = wrapped.get(xr.clone())
+                                                    && let Some(end_off) = slice
+                                                        .rfind("/>")
+                                                        .or_else(|| slice.rfind('>'))
+                                                {
+                                                    let at = xr.start + end_off;
+                                                    edits.push((at..at, format!(r#" v="{nv}""#)));
+                                                } else {
+                                                    valid = false;
+                                                    break;
+                                                }
+                                            }
+                                            None => {
+                                                valid = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if !valid {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(f) if f >= 0 && (f as usize) < old_n_fields => {
+                            match field_map(f as usize) {
+                                Some(nf) => {
+                                    if nf != f as usize {
+                                        edits.push((attr.range_value(), nf.to_string()));
+                                    }
+                                }
+                                None => {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(_) => {
+                            if schema_changed {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !valid {
+                break;
+            }
+        }
+        if valid && let Some(slice) = wrapped.get(child_range.clone()) {
+            kept.push(apply_range_edits(slice, child_range.start, edits));
+        }
+    }
+    rebuild_preserved_container(&wrapped, container, &kept)
+}
+
+fn collect_target_pivot_cf_priorities(wb: &Workbook, target_sheet: usize) -> HashSet<u32> {
+    let Some(sh) = wb.sheets.get(target_sheet) else {
+        return HashSet::new();
+    };
+    let blocks = &sh.cf.blocks;
+    let mut used: HashSet<u32> = blocks
+        .iter()
+        .flat_map(|b| b.rules.iter().map(|r| r.priority).filter(|p| *p > 0))
+        .collect();
+    let mut next = 1u32;
+    let mut pivot_priorities = HashSet::new();
+    for b in blocks {
+        let mut block_prios = Vec::with_capacity(b.rules.len());
+        for r in &b.rules {
+            if r.priority > 0 {
+                block_prios.push(r.priority);
+            } else {
+                while used.contains(&next) {
+                    next += 1;
+                }
+                used.insert(next);
+                block_prios.push(next);
+            }
+        }
+        if b.pivot && !b.ranges.is_empty() && !b.rules.is_empty() {
+            pivot_priorities.extend(block_prios);
+        }
+    }
+    pivot_priorities
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sanitize_preserved_pivot_xml(
+    raw: Option<&str>,
+    container_tag: &str,
+    child_tag: &str,
+    total_cache_fields: usize,
+    pivot_field_items: &[usize],
+    cache_field_items: &[usize],
+    data_fields_count: usize,
+    val_remap: Option<&dyn Fn(usize) -> Option<usize>>,
+    required_cf_priorities: Option<&HashSet<u32>>,
+) -> String {
+    let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
+        return String::new();
+    };
+    let wrapped = format!("{PRESERVED_XML_WRAP_OPEN}{raw}{PRESERVED_XML_WRAP_CLOSE}");
+    let Ok(doc) = roxmltree::Document::parse(&wrapped) else {
+        return String::new();
+    };
+    let Some(container) = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name(container_tag))
+    else {
+        return String::new();
+    };
+    let mut kept = Vec::new();
+    for child in container.children().filter(|n| n.has_tag_name(child_tag)) {
+        if let Some(valid_prios) = required_cf_priorities {
+            let prio_ok = child
+                .attribute("priority")
+                .and_then(|s| s.parse::<u32>().ok())
+                .is_some_and(|p| valid_prios.contains(&p));
+            if !prio_ok {
+                continue;
+            }
+        }
+        let child_range = child.range();
+        let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        let mut valid = true;
+        let mut area_count = 0usize;
+        for area in child.descendants().filter(|n| n.has_tag_name("pivotArea")) {
+            area_count += 1;
+            let area_is_data_field = if let Some(raw_f) = area.attribute("field") {
+                match raw_f.parse::<i64>() {
+                    Ok(f) if f == -2 || f == i64::from(DATA_FIELD_SENTINEL) => {
+                        if data_fields_count == 0 {
+                            valid = false;
+                            break;
+                        }
+                        true
+                    }
+                    Ok(f) if f >= 0 && (f as usize) < total_cache_fields => false,
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            } else {
+                false
+            };
+            let use_cache_index = matches!(area.attribute("cacheIndex"), Some("1" | "true"));
+            for ref_node in area.descendants().filter(|n| n.has_tag_name("reference")) {
+                if let Some(raw_f) = ref_node.attribute("field") {
+                    match raw_f.parse::<i64>() {
+                        Ok(f) if f == i64::from(DATA_FIELD_SENTINEL) || f == -2 => {
+                            if data_fields_count == 0 {
+                                valid = false;
+                                break;
+                            }
+                            for x in ref_node.children().filter(|n| n.has_tag_name("x")) {
+                                let old_v = match x.attribute("v") {
+                                    Some(s) => match s.parse::<usize>() {
+                                        Ok(v) => v,
+                                        Err(_) => {
+                                            valid = false;
+                                            break;
+                                        }
+                                    },
+                                    None => 0,
+                                };
+                                let resolved_v = match val_remap {
+                                    Some(vm) => match vm(old_v) {
+                                        Some(nv) => {
+                                            if nv != old_v {
+                                                if let Some(v_attr) = x.attribute_node("v") {
+                                                    edits.push((
+                                                        v_attr.range_value(),
+                                                        nv.to_string(),
+                                                    ));
+                                                } else if let Some(slice) =
+                                                    wrapped.get(x.range())
+                                                    && let Some(end_off) = slice
+                                                        .rfind("/>")
+                                                        .or_else(|| slice.rfind('>'))
+                                                {
+                                                    let at = x.range().start + end_off;
+                                                    edits.push((at..at, format!(r#" v="{nv}""#)));
+                                                } else {
+                                                    valid = false;
+                                                    break;
+                                                }
+                                            }
+                                            nv
+                                        }
+                                        None => {
+                                            valid = false;
+                                            break;
+                                        }
+                                    },
+                                    None => old_v,
+                                };
+                                if resolved_v >= data_fields_count {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(f) if f >= 0 && (f as usize) < total_cache_fields => {
+                            let fi = f as usize;
+                            let limit = if use_cache_index {
+                                cache_field_items.get(fi).copied().unwrap_or(0)
+                            } else {
+                                pivot_field_items.get(fi).copied().unwrap_or(0)
+                            };
+                            for x in ref_node.children().filter(|n| n.has_tag_name("x")) {
+                                let v = match x.attribute("v") {
+                                    Some(s) => match s.parse::<usize>() {
+                                        Ok(v) => v,
+                                        Err(_) => {
+                                            valid = false;
+                                            break;
+                                        }
+                                    },
+                                    None => 0,
+                                };
+                                if v >= limit {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                } else {
+                    let mut x_iter = ref_node.children().filter(|n| n.has_tag_name("x"));
+                    if let Some(first_x) = x_iter.next() {
+                        if !area_is_data_field {
+                            valid = false;
+                            break;
+                        }
+                        for x in std::iter::once(first_x).chain(x_iter) {
+                            let v = match x.attribute("v") {
+                                Some(s) => match s.parse::<usize>() {
+                                    Ok(v) => v,
+                                    Err(_) => {
+                                        valid = false;
+                                        break;
+                                    }
+                                },
+                                None => 0,
+                            };
+                            if v >= data_fields_count {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !valid {
+                    break;
+                }
+            }
+            if !valid {
+                break;
+            }
+        }
+        if required_cf_priorities.is_some() && area_count == 0 {
+            valid = false;
+        }
+        if valid && let Some(slice) = wrapped.get(child_range.clone()) {
+            kept.push(apply_range_edits(slice, child_range.start, edits));
+        }
+    }
+    rebuild_preserved_container(&wrapped, container, &kept).unwrap_or_default()
 }
 
 fn ooxml_field_subtotal_attr(agg: crate::pivot::Agg) -> Option<(&'static str, &'static str)> {
@@ -2335,5 +2903,330 @@ fn build_records_xml(n_records: usize, cols: &[RecCol]) -> String {
         write_record_rows_chunk(&mut out, cols, 0, n_records);
         out.extend_from_slice(SUFFIX);
         String::from_utf8(out).expect("pivotCacheRecords XML is pure ASCII/UTF-8")
+    }
+}
+
+#[cfg(test)]
+mod rt_pivot_tests {
+    use super::*;
+    use crate::cf::{CfBlock, CfKind, CfOp, CfRule};
+    use crate::model::{Cell, Sheet, Value, Workbook};
+    use crate::pivot::{Agg, GroupBy};
+    use crate::pivot_engine::{
+        FieldSortMode, PivotSlicerSpec, PivotTableModel, TopNFilter, TopNKind, TopNMode,
+        next_pivot_id,
+    };
+    use crate::pivot_field_filter::PivotPredicate;
+    use crate::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
+    use crate::sort_filter::CmpOp;
+
+    fn sample_wb() -> Workbook {
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = &mut wb.sheets[0];
+            sh.name = "Data".into();
+            for (c, h) in ["Region", "Category", "Sales", "Qty"].iter().enumerate() {
+                sh.set(0, c as u32, Cell { value: Value::Text((*h).into()), formula: None });
+            }
+            let rows = [
+                ("East", "Food", 100.0, 2.0),
+                ("West", "Tech", 250.0, 5.0),
+                ("East", "Tech", 150.0, 3.0),
+            ];
+            for (idx, (reg, cat, sales, qty)) in rows.iter().enumerate() {
+                let r = (idx + 1) as u32;
+                sh.set(r, 0, Cell { value: Value::Text((*reg).into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Text((*cat).into()), formula: None });
+                sh.set(r, 2, Cell { value: Value::Number(*sales), formula: None });
+                sh.set(r, 3, Cell { value: Value::Number(*qty), formula: None });
+            }
+        }
+        wb.sheets.push(Sheet::new("Report"));
+        wb
+    }
+
+    #[test]
+    fn pivot_h21_remap_source_columns_remaps_and_drops_preserved_xml() {
+        let wb = sample_wb();
+        let mut model = PivotTableModel::new(
+            "P1".into(),
+            "Data".into(),
+            Some(wb.sheets[0].identity),
+            1,
+            (0, 0),
+            PivotSpec2 {
+                source: (0, 0, 3, 3),
+                rows: vec![AxisField { col: 0, group: GroupBy::None }],
+                cols: vec![],
+                filters: vec![],
+                values: vec![
+                    ValueField { col: 1, agg: Agg::Count, label: None, show_as: ShowAs::Normal, base: None },
+                    ValueField { col: 2, agg: Agg::Sum, label: None, show_as: ShowAs::Normal, base: None },
+                ],
+                layout: PivotLayout::default(),
+            },
+        );
+        model.preserved_formats_xml = Some(
+            r#"<formats count="4"><format dxfId="0"><pivotArea><references count="1"><reference field="1" count="1"><x v="0"/></reference></references></pivotArea></format><format dxfId="1"><pivotArea><references count="1"><reference field="2" count="1"><x v="0"/></reference></references></pivotArea></format><format dxfId="2"><pivotArea><references count="1"><reference field="4294967294" count="1"><x v="0"/></reference></references></pivotArea></format><format dxfId="3" xr:uid="{11111111-1111-1111-1111-111111111111}"><pivotArea><references count="1"><reference field="4294967294" count="1"><x v="1"/></reference></references></pivotArea></format></formats>"#.into(),
+        );
+        model.preserved_cf_xml = Some(
+            r#"<conditionalFormats count="2"><conditionalFormat priority="1"><pivotAreas count="1"><pivotArea field="1"><references count="1"><reference field="1" count="1"><x v="0"/></reference></references></pivotArea></pivotAreas></conditionalFormat><conditionalFormat priority="2"><pivotAreas count="1"><pivotArea field="3"><references count="1"><reference field="3" count="1"><x v="0"/></reference></references></pivotArea></pivotAreas></conditionalFormat></conditionalFormats>"#.into(),
+        );
+        model.preserved_chart_formats_xml = Some(
+            r#"<chartFormats count="1"><chartFormat chart="0" format="0"><pivotArea><references count="1"><reference field="1" count="1"><x v="0"/></reference></references></pivotArea></chartFormat></chartFormats>"#.into(),
+        );
+
+        // Delete col 1 (field 1): col 0 -> 0, col 1 -> None, col 2 -> 1, col 3 -> 2
+        let changed = model.remap_source_columns_between(
+            (0, 0, 3, 3),
+            (0, 0, 3, 2),
+            &|col| match col {
+                0 => Some(0),
+                1 => None,
+                c => Some(c - 1),
+            },
+        );
+        assert!(changed);
+        let fmt = model.preserved_formats_xml.as_deref().unwrap();
+        assert!(fmt.contains(r#"<formats count="2">"#), "expected 2 surviving formats: {fmt}");
+        assert!(fmt.contains(r#"dxfId="1""#) && fmt.contains(r#"field="1""#), "old field 2 must remap to field 1: {fmt}");
+        assert!(fmt.contains(r#"dxfId="3""#) && fmt.contains(r#"<x v="0"/>"#), "old data field 1 must remap to 0: {fmt}");
+        assert!(!fmt.contains(r#"dxfId="0""#), "deleted field 1 format must be dropped: {fmt}");
+        assert!(!fmt.contains(r#"dxfId="2""#), "deleted value 0 format must be dropped: {fmt}");
+
+        let cf = model.preserved_cf_xml.as_deref().unwrap();
+        assert!(cf.contains(r#"<conditionalFormats count="1">"#), "{cf}");
+        assert!(cf.contains(r#"priority="2""#) && cf.contains(r#"field="2""#), "old field 3 must remap to 2: {cf}");
+        assert!(!cf.contains(r#"priority="1""#), "{cf}");
+
+        assert!(model.preserved_chart_formats_xml.is_none(), "all-dropped chartFormats must become None");
+    }
+
+    #[test]
+    fn pivot_h21_build_table_validates_preserved_xml_items_cf_priority_and_chart_format_attr() {
+        let mut wb = sample_wb();
+        // Target sheet has non-pivot CF priority 1 and pivot CF priority 2.
+        wb.sheets[1].cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 3, 0)],
+            rules: vec![CfRule {
+                kind: CfKind::CellIs { op: CfOp::Greater, a: "10".into(), b: String::new(), dxf: 0 },
+                stop: false,
+                priority: 1,
+            }],
+            pivot: false,
+        });
+        wb.sheets[1].cf.blocks.push(CfBlock {
+            ranges: vec![(1, 1, 3, 1)],
+            rules: vec![CfRule {
+                kind: CfKind::CellIs { op: CfOp::Greater, a: "50".into(), b: String::new(), dxf: 0 },
+                stop: false,
+                priority: 2,
+            }],
+            pivot: true,
+        });
+
+        let mut model = PivotTableModel::new(
+            "PivotH21".into(),
+            "Data".into(),
+            Some(wb.sheets[0].identity),
+            1,
+            (0, 0),
+            PivotSpec2 {
+                source: (0, 0, 3, 3),
+                rows: vec![AxisField { col: 0, group: GroupBy::None }], // 2 items + default => count 3
+                cols: vec![],
+                filters: vec![],
+                values: vec![ValueField {
+                    col: 2,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                }],
+                layout: PivotLayout::default(),
+            },
+        );
+        model.ensure_ext_synced();
+        model.preserved_formats_xml = Some(concat!(
+            r#"<formats count="5">"#,
+            r#"<format dxfId="1"><pivotArea><references count="1"><reference field="0" count="1"><x v="1"/></reference></references></pivotArea></format>"#,
+            r#"<format dxfId="2"><pivotArea><references count="1"><reference field="0" count="1"><x v="9"/></reference></references></pivotArea></format>"#,
+            r#"<format dxfId="3"><pivotArea><references count="1"><reference field="1" count="1"><x v="0"/></reference></references></pivotArea></format>"#,
+            r#"<format dxfId="4"><pivotArea><references count="1"><reference field="4294967294" count="1"><x v="0"/></reference></references></pivotArea></format>"#,
+            r#"<format dxfId="5"><pivotArea><references count="1"><reference field="4294967294" count="1"><x v="4"/></reference></references></pivotArea></format>"#,
+            r#"</formats>"#,
+        ).into());
+        model.preserved_cf_xml = Some(concat!(
+            r#"<conditionalFormats count="3">"#,
+            r#"<conditionalFormat priority="1"><pivotAreas count="1"><pivotArea><references count="1"><reference field="0" count="1"><x v="0"/></reference></references></pivotArea></pivotAreas></conditionalFormat>"#,
+            r#"<conditionalFormat priority="2"><pivotAreas count="1"><pivotArea><references count="1"><reference field="0" count="1"><x v="0"/></reference></references></pivotArea></pivotAreas></conditionalFormat>"#,
+            r#"<conditionalFormat priority="99"><pivotAreas count="1"><pivotArea><references count="1"><reference field="0" count="1"><x v="0"/></reference></references></pivotArea></pivotAreas></conditionalFormat>"#,
+            r#"</conditionalFormats>"#,
+        ).into());
+        // Invalid chartFormat only -> chartFormat="1" MUST NOT be emitted!
+        model.preserved_chart_formats_xml = Some(
+            r#"<chartFormats count="1"><chartFormat chart="0" format="0"><pivotArea><references count="1"><reference field="99" count="1"><x v="0"/></reference></references></pivotArea></chartFormat></chartFormats>"#.into(),
+        );
+
+        let (_, _, table) = build_model_wb(&wb, &model, 1, "PivotH21", "test").unwrap();
+        assert!(table.contains(r#"<formats count="2">"#), "only valid field/sentinel formats survive: {table}");
+        assert!(table.contains(r#"dxfId="1""#) && table.contains(r#"dxfId="4""#), "{table}");
+        assert!(!table.contains(r#"dxfId="2""#) && !table.contains(r#"dxfId="3""#) && !table.contains(r#"dxfId="5""#), "{table}");
+        assert!(table.contains(r#"<conditionalFormats count="1">"#), "{table}");
+        assert!(table.contains(r#"priority="2""#), "{table}");
+        assert!(!table.contains(r#"priority="1""#) && !table.contains(r#"priority="99""#), "{table}");
+        assert!(!table.contains("<chartFormats"), "invalid chartFormats must be dropped: {table}");
+        assert!(!table.contains(r#"chartFormat="1""#), "chartFormat=1 must NOT be emitted without valid chartFormats: {table}");
+
+        // Valid chartFormat -> both <chartFormats count="1"> AND chartFormat="1" MUST be emitted.
+        model.preserved_chart_formats_xml = Some(
+            r#"<chartFormats count="1"><chartFormat chart="0" format="0"><pivotArea><references count="1"><reference field="0" count="1"><x v="0"/></reference></references></pivotArea></chartFormat></chartFormats>"#.into(),
+        );
+        let (_, _, table2) = build_model_wb(&wb, &model, 1, "PivotH21", "test").unwrap();
+        assert!(table2.contains(r#"<chartFormats count="1">"#), "{table2}");
+        assert!(table2.contains(r#"chartFormat="1""#), "{table2}");
+    }
+
+    #[test]
+    fn pivot_h24_build_table_remaps_and_drops_measure_sort_and_filters() {
+        let wb = sample_wb();
+        let make_model = |sort: FieldSortMode, vf: Option<usize>, top_n: Option<usize>| {
+            let mut m = PivotTableModel::new(
+                "PivotH24".into(),
+                "Data".into(),
+                Some(wb.sheets[0].identity),
+                1,
+                (0, 0),
+                PivotSpec2 {
+                    source: (0, 0, 3, 3),
+                    rows: vec![AxisField { col: 0, group: GroupBy::None }],
+                    cols: vec![],
+                    filters: vec![],
+                    values: vec![
+                        // Old idx 0: invalid column outside source (skipped!)
+                        ValueField { col: 99, agg: Agg::Sum, label: None, show_as: ShowAs::Normal, base: None },
+                        // Old idx 1: Sales -> new idx 0
+                        ValueField { col: 2, agg: Agg::Sum, label: None, show_as: ShowAs::Normal, base: None },
+                    ],
+                    layout: PivotLayout::default(),
+                },
+            );
+            m.options.calc_fields = vec![
+                // Old idx 2: invalid formula (skipped!)
+                ("BadCalc".into(), "=1/".into()),
+                // Old idx 3: valid calc field -> new idx 1
+                ("GoodCalc".into(), "=Sales*2".into()),
+            ];
+            m.ensure_ext_synced();
+            m.options.row_ext[0].sort = sort;
+            m.options.row_ext[0].value_filter = vf.map(|vi| (vi, PivotPredicate::new(CmpOp::Gt, "50")));
+            m.options.row_ext[0].top_n = top_n.map(|vi| TopNFilter {
+                kind: TopNKind::Top,
+                mode: TopNMode::Items,
+                threshold: 5.0,
+                value_idx: vi,
+            });
+            m
+        };
+
+        // 1) Surviving measures remap: old 1 -> 0, old 3 -> 1
+        let m_valid = make_model(FieldSortMode::ValueDesc(3), Some(1), Some(3));
+        let (_, _, xml_valid) = build_model_wb(&wb, &m_valid, 1, "PivotH24", "test").unwrap();
+        assert!(xml_valid.contains(r#"<dataFields count="2">"#), "must count only emitted dataFields: {xml_valid}");
+        assert!(xml_valid.contains(r#"<reference field="4294967294" count="1" selected="0"><x v="1"/></reference>"#), "autoSortScope must remap 3 -> 1: {xml_valid}");
+        assert!(xml_valid.contains(r#"iMeasureFld="0""#), "value_filter must remap 1 -> 0: {xml_valid}");
+        assert!(xml_valid.contains(r#"iMeasureFld="1""#), "top_n must remap 3 -> 1: {xml_valid}");
+        assert!(xml_valid.contains(r#"measureFilter="1""#), "{xml_valid}");
+
+        // 2) Dropped measures: old 0 (bad col) and old 2 (bad calc) -> omit sortScope, filters, AND measureFilter="1"!
+        let m_dropped = make_model(FieldSortMode::ValueDesc(2), Some(0), Some(2));
+        let (_, _, xml_dropped) = build_model_wb(&wb, &m_dropped, 1, "PivotH24", "test").unwrap();
+        assert!(!xml_dropped.contains("<autoSortScope"), "dropped sort measure must omit autoSortScope: {xml_dropped}");
+        assert!(!xml_dropped.contains("<filters"), "dropped measure filters must be omitted: {xml_dropped}");
+        assert!(!xml_dropped.contains(r#"measureFilter="1""#), "must NOT emit measureFilter=1 when no valid measure filter remains: {xml_dropped}");
+
+        // 3) Shared cache with reversed calc_fields order preserves each table's own opts.calc_fields order
+        let mut host = PivotTableModel::new(
+            "Host".into(),
+            "Data".into(),
+            Some(wb.sheets[0].identity),
+            1,
+            (0, 0),
+            PivotSpec2 {
+                source: (0, 0, 3, 3),
+                rows: vec![AxisField { col: 0, group: GroupBy::None }],
+                cols: vec![],
+                filters: vec![],
+                values: vec![ValueField { col: 2, agg: Agg::Sum, label: None, show_as: ShowAs::Normal, base: None }],
+                layout: PivotLayout::default(),
+            },
+        );
+        host.options.calc_fields = vec![("CalcA".into(), "=Sales*2".into()), ("CalcB".into(), "=Qty*3".into())];
+        host.ensure_ext_synced();
+        let mut peer = host.clone();
+        peer.id = next_pivot_id();
+        peer.name = "Peer".into();
+        peer.options.calc_fields = vec![("CalcB".into(), "=Qty*3".into()), ("CalcA".into(), "=Sales*2".into())];
+        peer.options.row_ext[0].sort = FieldSortMode::ValueDesc(1); // CalcB in peer's own order (index 1 after Sales)
+        let shared = build_shared_cache(&wb, &host, &[&host, &peer]).unwrap();
+        let peer_xml = build_table_xml_from_cache(&wb, &peer, &shared, 1, "Peer", &[]).unwrap();
+        let pos_b = peer_xml.find(r#"name="CalcB "#).unwrap();
+        let pos_a = peer_xml.find(r#"name="CalcA "#).unwrap();
+        assert!(pos_b < pos_a, "peer dataFields must follow peer's opts.calc_fields order: {peer_xml}");
+        assert!(peer_xml.contains(r#"<reference field="4294967294" count="1" selected="0"><x v="1"/></reference>"#), "{peer_xml}");
+    }
+
+    #[test]
+    fn pivot_h27_off_axis_regular_slicer_emits_pivot_field_items_matching_slicer_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h27_off_axis.xlsx");
+        let mut wb = sample_wb();
+        // Region (col 0) is OFF-AXIS; Category (col 1) is on rows; regular slicer filters col 0 to ["East"].
+        let mut model = PivotTableModel::new(
+            "PivotH27".into(),
+            "Data".into(),
+            Some(wb.sheets[0].identity),
+            1,
+            (0, 0),
+            PivotSpec2 {
+                source: (0, 0, 3, 3),
+                rows: vec![AxisField { col: 1, group: GroupBy::None }],
+                cols: vec![],
+                filters: vec![],
+                values: vec![ValueField { col: 2, agg: Agg::Sum, label: None, show_as: ShowAs::Normal, base: None }],
+                layout: PivotLayout::default(),
+            },
+        );
+        model.options.slicers.push(PivotSlicerSpec {
+            id: next_pivot_id(),
+            col: 0,
+            title: "Region".into(),
+            native_name: "Slicer_Region".into(),
+            cache_name: "Slicer_Region_Cache".into(),
+            ..Default::default()
+        });
+        model.options.slicer_filters.insert(0, vec!["East".into()]);
+        model.ensure_ext_synced();
+        model.modified = true;
+        wb.pivots.push(model);
+
+        crate::xlsx::save(&path, &wb).unwrap();
+        let table_xml = String::from_utf8(
+            crate::xlsx::read_part(&path, "xl/pivotTables/pivotTable1.xml").unwrap(),
+        ).unwrap();
+        let slicer_cache_xml = String::from_utf8(
+            crate::xlsx::read_part(&path, "xl/slicerCaches/slicerCache1.xml").unwrap(),
+        ).unwrap();
+        let tdoc = roxmltree::Document::parse(&table_xml).unwrap();
+        let pf0 = tdoc.descendants().filter(|n| n.has_tag_name("pivotField")).next().unwrap();
+        let items = pf0.children().find(|n| n.has_tag_name("items")).expect("off-axis slicer pivotField must emit <items>");
+        let item_nodes: Vec<_> = items.children().filter(|n| n.has_tag_name("item")).collect();
+        assert_eq!(item_nodes.len(), 3, "expected East, West, default: {table_xml}");
+        assert_eq!(item_nodes[0].attribute("x"), Some("0"));
+        assert_eq!(item_nodes[0].attribute("h"), None);
+        assert_eq!(item_nodes[1].attribute("x"), Some("1"));
+        assert_eq!(item_nodes[1].attribute("h"), Some("1"));
+        assert_eq!(item_nodes[2].attribute("t"), Some("default"));
+        assert!(slicer_cache_xml.contains(r#"<i x="0" s="1"/><i x="1" s="0"/>"#), "{slicer_cache_xml}");
     }
 }

@@ -372,6 +372,9 @@ impl SheetApp {
                     page.options.page_multiple.remove(&col);
                     page.anchor = (0, 0);
                     page.options.slicers.clear();
+                    page.preserved_formats_xml = None;
+                    page.preserved_cf_xml = None;
+                    page.preserved_chart_formats_xml = None;
                     page.source_sheet_id = Some(source_id);
                     page.last_source_rev = source_rev;
                     page.modified = true;
@@ -919,5 +922,37 @@ mod tests {
         let err = app.show_pivot_filter_pages(id, 0).unwrap_err();
         assert!(err.contains("256"), "expected sheet-count cap error, got: {err}");
         assert_eq!(app.wb.sheets.len(), sheets_before);
+    }
+
+    #[test]
+    fn pivot_h21_show_filter_pages_clears_preserved_xml() {
+        let _env = TestEnv::new("pivot-h21-filter-pages-preserved");
+        let (mut app, id) = report();
+        app.wb.pivots[0].preserved_formats_xml = Some(
+            r#"<formats count="1"><format dxfId="0"><pivotArea><references count="1"><reference field="0" count="1"><x v="0"/></reference></references></pivotArea></format></formats>"#.into(),
+        );
+        app.wb.pivots[0].preserved_cf_xml = Some(
+            r#"<conditionalFormats count="1"><conditionalFormat priority="1"><pivotAreas count="1"><pivotArea><references count="1"><reference field="0" count="1"><x v="0"/></reference></references></pivotArea></pivotAreas></conditionalFormat></conditionalFormats>"#.into(),
+        );
+        app.wb.pivots[0].preserved_chart_formats_xml = Some(
+            r#"<chartFormats count="1"><chartFormat chart="0" format="0"><pivotArea><references count="1"><reference field="0" count="1"><x v="0"/></reference></references></pivotArea></chartFormat></chartFormats>"#.into(),
+        );
+        let created = app.show_pivot_filter_pages(id, 0).unwrap();
+        assert!(created > 0);
+        for p in &app.wb.pivots {
+            if p.id == id {
+                assert!(p.preserved_formats_xml.is_some());
+                assert!(p.preserved_cf_xml.is_some());
+                assert!(p.preserved_chart_formats_xml.is_some());
+            } else {
+                assert!(p.preserved_formats_xml.is_none(), "cloned page must clear preserved_formats_xml");
+                assert!(p.preserved_cf_xml.is_none(), "cloned page must clear preserved_cf_xml");
+                assert!(p.preserved_chart_formats_xml.is_none(), "cloned page must clear preserved_chart_formats_xml");
+            }
+        }
+        let file = _env.path("filter-pages-h21.xlsx");
+        sheetcore::xlsx::save(&file, &app.wb).unwrap();
+        let reloaded = sheetcore::xlsx::load(&file).unwrap();
+        assert_eq!(reloaded.pivots.len(), created + 1);
     }
 }
