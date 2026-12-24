@@ -1277,29 +1277,152 @@ pub fn prune_orphans(path: &Path) -> Result<Vec<String>> {
     Ok(removed)
 }
 
-/// 阶段感知孤立媒体清理：扫描当前暂存包内全部 `.rels` 文件收集所有被引用的目标路径，
-/// 仅移除 `xl/media/` 下零引用的冗余媒体部件（完整保护图表、VML、SmartArt、页眉页脚等未建模部件引用的图片）。
+struct StrictRel {
+    target: String,
+    external: bool,
+}
+
+/// 严格 XML 解析 `.rels` 关系表：完整支持非自闭合 `<Relationship></Relationship>`、
+/// 单双引号属性、命名空间前缀（如 `<r:Relationship>`）、XML 注释与实体解码（`&amp;` 等）。
+/// 解析失败或缺少必需属性时返回 `Err`，供孤立媒体裁剪保守中止。
+fn parse_rels_strict(xml: &str) -> Result<Vec<StrictRel>> {
+    let trimmed = xml.trim_start_matches('\u{feff}');
+    let doc = roxmltree::Document::parse(trimmed)?;
+    let root = doc.root_element();
+    anyhow::ensure!(
+        root.tag_name().name() == "Relationships",
+        "unexpected rels root element: {}",
+        root.tag_name().name()
+    );
+    let mut out = Vec::new();
+    for node in root
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
+    {
+        let target = node
+            .attribute("Target")
+            .ok_or_else(|| anyhow::anyhow!("Relationship element missing Target attribute"))?;
+        let external = node
+            .attribute("TargetMode")
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("external"));
+        out.push(StrictRel {
+            target: target.to_owned(),
+            external,
+        });
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 对 OOXML `.rels` 的 URI 百分号编码（如 `%20`、`%26`、`%E5%85%AC%E5%8F%B8`）做 UTF-8 解码，
+/// 非法 `%` 序列与非 UTF-8 字节原样保留，绝不 panic。
+fn percent_decode_uri(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut raw: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            raw.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        raw.push(bytes[i]);
+        i += 1;
+    }
+    match String::from_utf8(raw) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
+}
+
+fn collect_rel_target_variants(rels_part: &str, raw_target: &str, referenced: &mut HashSet<String>) {
+    let norm = raw_target.trim().replace('\\', "/");
+    if norm.is_empty() {
+        return;
+    }
+    let mut record = |candidate: &str| {
+        if !candidate.is_empty() {
+            referenced.insert(resolve_target(rels_part, candidate).to_ascii_lowercase());
+        }
+    };
+    record(&norm);
+    let no_frag = norm.split_once('#').map_or(norm.as_str(), |(p, _)| p);
+    if no_frag != norm {
+        record(no_frag);
+    }
+    let decoded_full = percent_decode_uri(no_frag);
+    if decoded_full != no_frag {
+        record(&decoded_full);
+    }
+    // 同步按段解码（同时兼容字面 `%2F`、大小写 `_rels/` 与标准路径分隔符）
+    let mut dir_parts = if no_frag.starts_with('/') {
+        Vec::new()
+    } else {
+        let lower_rels = rels_part.to_ascii_lowercase();
+        let dir = lower_rels
+            .rfind("_rels/")
+            .map(|idx| &rels_part[..idx])
+            .unwrap_or("");
+        split_path(dir)
+    };
+    for seg in no_frag.split('/').filter(|s| !s.is_empty()) {
+        let dec_seg = percent_decode_uri(seg);
+        match dec_seg.as_str() {
+            ".." => {
+                dir_parts.pop();
+            }
+            "." => {}
+            other => dir_parts.push(other.to_owned()),
+        }
+    }
+    if !dir_parts.is_empty() {
+        referenced.insert(dir_parts.join("/").to_ascii_lowercase());
+    }
+}
+
+/// 阶段感知孤立媒体清理：严格 XML 解析当前暂存包内全部 `.rels` 文件收集所有被引用的目标路径
+/// （含 XML 实体解码与 URI 百分号解码），仅移除 `xl/media/` 下零引用的冗余媒体部件；
+/// 若任意 `.rels` 读取或解析失败则保守中止本次清理，绝不误删活媒体。
 pub(crate) fn prune_orphan_media_staged(path: &Path) -> Result<Vec<String>> {
     let all = crate::patch::stage_entries(path);
     let media_parts: Vec<String> = all
         .iter()
-        .filter(|n| n.starts_with("xl/media/") && !n.ends_with('/'))
+        .filter(|n| n.to_ascii_lowercase().starts_with("xl/media/") && !n.ends_with('/'))
         .cloned()
         .collect();
     if media_parts.is_empty() {
         return Ok(Vec::new());
     }
     let mut referenced: HashSet<String> = HashSet::new();
-    for rels_part in all.iter().filter(|n| n.ends_with(".rels")) {
+    for rels_part in all
+        .iter()
+        .filter(|n| n.to_ascii_lowercase().ends_with(".rels"))
+    {
         let Some(bytes) = crate::patch::stage_read_part(path, rels_part) else {
-            continue;
+            return Ok(Vec::new());
         };
         let Ok(xml) = String::from_utf8(bytes) else {
-            continue;
+            return Ok(Vec::new());
         };
-        for (_id, (_ty, target)) in parse_rels(&xml) {
-            let resolved = resolve_target(rels_part, &target);
-            referenced.insert(resolved.to_ascii_lowercase());
+        let Ok(rels) = parse_rels_strict(&xml) else {
+            return Ok(Vec::new());
+        };
+        for rel in rels {
+            if rel.external {
+                continue;
+            }
+            collect_rel_target_variants(rels_part, &rel.target, &mut referenced);
         }
     }
     let removed: Vec<String> = media_parts
@@ -2146,5 +2269,97 @@ mod f04_tests {
         let huge = "A".repeat(48 * 1024 * 1024 + 4);
         let err = crate::audit::AuditLog::decode_base64(&huge).unwrap_err();
         assert!(err.to_string().contains("上限"), "unexpected error: {err:#}");
+    }
+
+    #[test]
+    fn c3_prune_orphan_media_staged_handles_valid_xml_variants_and_aborts_on_malformed_rels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c3_media_rels.xlsx");
+
+        let make_zip = |target: &Path, extra_rels: &[(&str, &str)], media: &[&str]| {
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(target).unwrap());
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, body) in extra_rels {
+                zw.start_file(*name, opts).unwrap();
+                zw.write_all(body.as_bytes()).unwrap();
+            }
+            for m in media {
+                zw.start_file(*m, opts).unwrap();
+                zw.write_all(b"PNGDATA").unwrap();
+            }
+            zw.finish().unwrap();
+        };
+
+        // 1. Live media referenced via expanded <Relationship></Relationship>, single quotes,
+        //    namespace prefixes, XML entities (&amp;), and UTF-8 / space percent-encoding (%20, %E5...).
+        let vml_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/header_expanded.png"></Relationship>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/after_expanded.png"/>
+  <Relationship Id='rId3' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/image' Target='../media/single_quote.png'/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/Company%20Logo%20&amp;%20Co.png"/>
+  <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/%E5%85%AC%E5%8F%B8.png"/>
+  <Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/media/orphan_unused.png" TargetMode="External"/>
+</Relationships>"#;
+        let diagram_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<r:Relationships xmlns:r="http://schemas.openxmlformats.org/package/2006/relationships">
+  <r:Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/smartart_ns.png"></r:Relationship>
+</r:Relationships>"#;
+
+        let live_media = [
+            "xl/media/header_expanded.png",
+            "xl/media/after_expanded.png",
+            "xl/media/single_quote.png",
+            "xl/media/Company Logo & Co.png",
+            "xl/media/公司.png",
+            "xl/media/smartart_ns.png",
+        ];
+        let mut all_media = live_media.to_vec();
+        all_media.push("xl/media/orphan_unused.png");
+
+        make_zip(
+            &path,
+            &[
+                ("xl/drawings/_rels/vmlDrawing1.vml.rels", vml_rels),
+                ("xl/diagrams/_rels/drawing1.xml.rels", diagram_rels),
+            ],
+            &all_media,
+        );
+
+        crate::patch::begin_stage_for(&path);
+        let removed = prune_orphan_media_staged(&path).unwrap();
+        crate::patch::commit_stage(&path).unwrap();
+
+        assert_eq!(removed, vec!["xl/media/orphan_unused.png".to_owned()]);
+        for m in &live_media {
+            assert!(
+                read_part_file(&path, m).is_some(),
+                "live media {m} must never be deleted by prune_orphan_media_staged"
+            );
+        }
+        assert!(read_part_file(&path, "xl/media/orphan_unused.png").is_none());
+
+        // 2. Malformed .rels anywhere in the package must conservatively abort pruning.
+        let corrupt_path = dir.path().join("c3_corrupt_rels.xlsx");
+        make_zip(
+            &corrupt_path,
+            &[
+                ("xl/drawings/_rels/vmlDrawing1.vml.rels", vml_rels),
+                (
+                    "xl/charts/_rels/chart1.xml.rels",
+                    "<Relationships><Relationship Id=\"rId1\" Target=\"../media/x.png\"",
+                ),
+            ],
+            &["xl/media/header_expanded.png", "xl/media/orphan_unused.png"],
+        );
+        crate::patch::begin_stage_for(&corrupt_path);
+        let removed_corrupt = prune_orphan_media_staged(&corrupt_path).unwrap();
+        crate::patch::commit_stage(&corrupt_path).unwrap();
+        assert!(
+            removed_corrupt.is_empty(),
+            "malformed .rels must abort orphan media pruning: {removed_corrupt:?}"
+        );
+        assert!(read_part_file(&corrupt_path, "xl/media/orphan_unused.png").is_some());
     }
 }

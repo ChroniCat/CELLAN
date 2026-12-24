@@ -111,6 +111,7 @@ pub(crate) struct WbSlimmerDialog {
     pub(crate) wb_epoch: u64,
     pub(crate) opts: SlimOptions,
     pub(crate) unref_names_expanded: bool,
+    pub(crate) ref_broken_names_expanded: bool,
     pub(crate) ghost_sheets_expanded: bool,
     phase: DialogPhase,
 }
@@ -123,6 +124,7 @@ impl WbSlimmerDialog {
             wb_epoch,
             opts: SlimOptions::default(),
             unref_names_expanded: false,
+            ref_broken_names_expanded: false,
             ghost_sheets_expanded: false,
             phase: DialogPhase::PendingScan,
         }
@@ -141,6 +143,7 @@ impl WbSlimmerDialog {
             wb_epoch,
             opts: SlimOptions::default(),
             unref_names_expanded: false,
+            ref_broken_names_expanded: false,
             ghost_sheets_expanded: false,
             phase: DialogPhase::Scanning(handle),
         }
@@ -157,6 +160,7 @@ impl WbSlimmerDialog {
             wb_epoch,
             opts: SlimOptions::default(),
             unref_names_expanded: false,
+            ref_broken_names_expanded: false,
             ghost_sheets_expanded: false,
             phase: DialogPhase::Ready {
                 analysis: Box::new(analysis),
@@ -680,6 +684,7 @@ impl WbSlimmerDialog {
                     analysis_ref,
                     &mut self.opts,
                     &mut self.unref_names_expanded,
+                    &mut self.ref_broken_names_expanded,
                     est.estimated_name_bytes,
                 );
                 ui.add_space(tokens::space::M);
@@ -1261,9 +1266,11 @@ fn draw_names_card(
     a: &SlimAnalysis,
     opts: &mut SlimOptions,
     expanded: &mut bool,
+    ref_broken_expanded: &mut bool,
     est_bytes: u64,
 ) {
     let broken_cnt = a.broken_names.len();
+    let ref_broken_cnt = a.referenced_broken_names.len();
     let unref_cnt = a.unreferenced_names.len();
     ui_kit::dialog_card_frame(pal).inner_margin(10.0).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -1296,9 +1303,60 @@ fn draw_names_card(
             &mut opts.clean_broken_names,
             &format!(
                 "{}（{broken_cnt} 个，高安全级，默认勾选）",
-                pick(en, "清理失效定义名称 (#REF! / 无效作用域)", "Remove broken names (#REF!)")
+                pick(en, "清理未被引用的失效定义名称 (#REF! / 无效作用域)", "Remove unreferenced broken names (#REF!)")
             ),
         );
+
+        if ref_broken_cnt > 0 {
+            ui.add_space(tokens::space::XS);
+            ui_kit::state_banner(
+                ui,
+                ui_kit::StateKind::Warn,
+                &format!(
+                    "{}{ref_broken_cnt}{}",
+                    pick(en, "已自动保护 ", "Protected "),
+                    pick(
+                        en,
+                        " 个仍被引用的含 #REF! 定义名称",
+                        " still-referenced #REF! defined name(s)"
+                    )
+                ),
+                pick(
+                    en,
+                    "这些名称定义中包含 #REF!（例如 IFERROR/IF 分支），但仍被活公式或对象引用；默认跳过不删，防止引用公式变为 #NAME?。",
+                    "These names contain #REF! (e.g. inside IFERROR/IF) but are still referenced; skipped to avoid #NAME? errors.",
+                ),
+            );
+            let txt = if *ref_broken_expanded {
+                pick(en, "收起受保护含 #REF! 名称", "Hide protected #REF! names")
+            } else {
+                pick(en, "查看受保护含 #REF! 名称…", "Inspect protected #REF! names…")
+            };
+            if ui_kit::link_button(ui, txt).clicked() {
+                *ref_broken_expanded = !*ref_broken_expanded;
+            }
+            if *ref_broken_expanded {
+                ui.add_space(tokens::space::XS);
+                ui_kit::dialog_list_frame(pal).inner_margin(6.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("wb_slim_ref_broken_names_scroll")
+                        .max_height(120.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for item in &a.referenced_broken_names {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "• {} [{}] = {}",
+                                        item.name, item.scope_label, item.formula
+                                    ))
+                                    .size(tokens::text::SMALL)
+                                    .color(pal.text),
+                                );
+                            }
+                        });
+                });
+            }
+        }
 
         ui.horizontal(|ui| {
             ui_kit::checkbox_enabled(
