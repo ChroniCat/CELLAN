@@ -8270,7 +8270,7 @@ pub(super) fn rebuild_from_base(
     let mut buckets: HashMap<String, SheetBucket> = HashMap::with_capacity(wb.sheets.len());
     let mut rebuild_ordered: Vec<(String, &Sheet)> = Vec::new();
     let mut all_ordered: Vec<(String, &Sheet)> = Vec::with_capacity(wb.sheets.len());
-    let mut any_cell_or_struct_change = wb.names_dirty;
+    let mut any_cell_or_struct_change = wb.names_dirty || targets.len() != wb.sheets.len();
 
     for sheet in &wb.sheets {
         let part = targets
@@ -8278,10 +8278,10 @@ pub(super) fn rebuild_from_base(
             .with_context(|| format!("基准包缺少工作表部件: {}", sheet.name))?
             .clone();
         all_ordered.push((part.clone(), sheet));
-        if sheet.source_part.is_none() || sheet.cell_data_needs_save() {
+        let same_part = sheet.source_part.as_deref() == Some(part.as_str());
+        if !same_part || sheet.cell_data_needs_save() {
             any_cell_or_struct_change = true;
         }
-        let same_part = sheet.source_part.as_deref() == Some(part.as_str());
         let grid_style_meta_clean = !compact_styles
             && !(compact_sheets && sheet.layout_dirty)
             && !sheet.styles_dirty
@@ -8357,10 +8357,11 @@ pub(super) fn rebuild_from_base(
     if let Some((part, bytes)) = patched_meta_part {
         extra_parts.insert(part, bytes);
     }
-    if any_cell_or_struct_change
-        && let Some((chain_parts, removed)) =
-            super::delta::invalidate_chain(&mut zip, wb.calc_manual)?
-    {
+    if any_cell_or_struct_change {
+        let (chain_parts, removed) = match super::delta::invalidate_chain(&mut zip, wb.calc_manual)? {
+            Some(pair) => pair,
+            None => super::structure::force_invalidate_calc_chain(&mut zip, wb.calc_manual)?,
+        };
         extra_parts.extend(chain_parts);
         deleted_parts.extend(removed);
     }
@@ -10251,5 +10252,115 @@ mod tests {
             !xml.contains("r=\"B2\"") && !xml.contains("r=\"B3\""),
             "streaming writer with cm_index=None must omit dynamic spilled tails: {xml}"
         );
+    }
+
+    #[test]
+    fn c2b_rebuild_from_base_strips_noncanonical_calc_chain_when_invalidate_chain_declines() {
+        for manual in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join(format!("c2b_base_{manual}.xlsx"));
+            let out = dir.path().join(format!("c2b_out_{manual}.xlsx"));
+            let mut seed = Workbook::new_blank();
+            seed.sheets[0].set(
+                0,
+                0,
+                Cell {
+                    value: Value::Number(2.0),
+                    formula: Some("=1+1".into()),
+                },
+            );
+            crate::xlsx::save_atomic(&base, &seed).unwrap();
+
+            // Create a non-canonical calcChain setup where `delta::invalidate_chain` returns Ok(None):
+            // 1) Orphan xl/calcChain.xml with no rel pointing to it, AND
+            // 2) A /calcChain rel pointing to xl/calculation/altChain.xml whose ContentType Override is missing.
+            let rels_name = "xl/_rels/workbook.xml.rels";
+            let ct_name = "[Content_Types].xml";
+            let alt_chain = "xl/calculation/altChain.xml";
+            let std_chain = "xl/calcChain.xml";
+            let rels = String::from_utf8(crate::xlsx::read_part(&base, rels_name).unwrap())
+                .unwrap()
+                .replace(
+                    "</Relationships>",
+                    r#"<Relationship Id="rIdCalc" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain" Target="calculation/altChain.xml"/></Relationships>"#,
+                );
+            let types = String::from_utf8(crate::xlsx::read_part(&base, ct_name).unwrap())
+                .unwrap()
+                .replace(
+                    "</Types>",
+                    r#"<Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/></Types>"#,
+                );
+            let wb_xml_orig =
+                String::from_utf8(crate::xlsx::read_part(&base, "xl/workbook.xml").unwrap())
+                    .unwrap();
+            let calc_pr_tag = if manual {
+                r#"<calcPr calcId="191029" calcMode="manual"/>"#
+            } else {
+                r#"<calcPr calcId="191029"/>"#
+            };
+            let wb_xml = if let Some(start) = wb_xml_orig.find("<calcPr") {
+                let end = wb_xml_orig[start..].find("/>").unwrap() + start + 2;
+                format!("{}{calc_pr_tag}{}", &wb_xml_orig[..start], &wb_xml_orig[end..])
+            } else {
+                wb_xml_orig.replace("</workbook>", &format!("{calc_pr_tag}</workbook>"))
+            };
+            let chain_xml = br#"<calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><c r="A1" i="1"/></calcChain>"#;
+            crate::fixups::write_parts(
+                &base,
+                &[
+                    (rels_name.into(), rels.into_bytes()),
+                    (ct_name.into(), types.into_bytes()),
+                    ("xl/workbook.xml".into(), wb_xml.into_bytes()),
+                    (alt_chain.into(), chain_xml.to_vec()),
+                    (std_chain.into(), chain_xml.to_vec()),
+                ],
+            )
+            .unwrap();
+
+            {
+                let mut z = ZipArchive::new(File::open(&base).unwrap()).unwrap();
+                assert!(
+                    crate::xlsx::delta::invalidate_chain(&mut z, manual)
+                        .unwrap()
+                        .is_none(),
+                    "precondition: delta::invalidate_chain must decline this non-canonical base"
+                );
+            }
+
+            let mut wb = crate::xlsx::load(&base).unwrap();
+            wb.calc_manual = manual;
+            wb.sheets[0].set(
+                0,
+                0,
+                Cell {
+                    value: Value::Number(5.0),
+                    formula: Some("=2+3".into()),
+                },
+            );
+
+            rebuild_from_base(&base, &out, &wb).unwrap();
+            assert!(
+                crate::xlsx::read_part(&out, std_chain).is_none(),
+                "orphan xl/calcChain.xml must be removed"
+            );
+            assert!(
+                crate::xlsx::read_part(&out, alt_chain).is_none(),
+                "custom /calcChain target must be removed"
+            );
+            let out_rels =
+                String::from_utf8(crate::xlsx::read_part(&out, rels_name).unwrap()).unwrap();
+            assert!(!out_rels.contains("/calcChain"), "{out_rels}");
+            let out_ct = String::from_utf8(crate::xlsx::read_part(&out, ct_name).unwrap()).unwrap();
+            assert!(!out_ct.contains("calcChain"), "{out_ct}");
+            let out_wb =
+                String::from_utf8(crate::xlsx::read_part(&out, "xl/workbook.xml").unwrap())
+                    .unwrap();
+            assert!(out_wb.contains(r#"calcId="0""#), "{out_wb}");
+            if manual {
+                assert!(!out_wb.contains(r#"fullCalcOnLoad="1""#), "{out_wb}");
+            } else {
+                assert!(out_wb.contains(r#"fullCalcOnLoad="1""#), "{out_wb}");
+            }
+        }
     }
 }
