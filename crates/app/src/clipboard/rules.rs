@@ -682,6 +682,15 @@ impl SheetApp {
             tile,
         })
     }
+    /// Rule and calculated column texts follow moved cells on protected sheets as well. Before
+    /// protocol generation 13 a room's host refused the whole cut for it, so such a room keeps
+    /// the old behavior.
+    pub(crate) fn follows_moves_on_protected_sheets(&self) -> bool {
+        self.net.as_ref().map_or(!self.doc.collab.room_lost, |net| {
+            net.host_accepts_moved_rule_texts()
+        })
+    }
+
     pub(crate) fn can_paste_rules(&mut self, carry: bool) -> bool {
         if !carry {
             return true;
@@ -732,9 +741,10 @@ impl SheetApp {
                 super::cut::CutRange::new(&clip, &self.wb, si, (dest_r, plan.dst_col), dest_rows);
             let ext_move = movement.to_external_ref_change();
             let cleared = plan.target_rects();
-            // Match `MoveReferences::plan`, which leaves the rules of protected sheets alone.
-            let editable = |wb: &sheetcore::Workbook, sheet: usize| {
-                wb.sheet(sheet).protection.as_ref().is_none_or(|p| !p.sheet)
+            // Match `MoveReferences::plan`.
+            let follow_protected = self.follows_moves_on_protected_sheets();
+            let follows = |wb: &sheetcore::Workbook, sheet: usize| {
+                follow_protected || wb.sheet(sheet).protection.as_ref().is_none_or(|p| !p.sheet)
             };
             let dst_id = self.wb.sheet(si).identity;
             let dst_name = self.wb.sheet(si).name.clone();
@@ -755,7 +765,7 @@ impl SheetApp {
                 if !cleared.is_empty() && !next_cf.blocks.is_empty() {
                     remove_rules_from_cf(&mut next_cf, &dst_name, &cleared);
                 }
-                if editable(&self.wb, si) {
+                if follows(&self.wb, si) {
                     sheetcore::undo::MoveReferences::rewrite_cf_sheet(
                         &mut next_cf,
                         &dst_name,
@@ -789,7 +799,7 @@ impl SheetApp {
                     clip.source_rows.as_deref(),
                     clip.source_cols.as_deref(),
                 );
-                if editable(&self.wb, clip.sheet) {
+                if follows(&self.wb, clip.sheet) {
                     sheetcore::undo::MoveReferences::rewrite_cf_sheet(
                         &mut next_src,
                         &src_name,
@@ -1168,6 +1178,11 @@ mod ocr_m4_tests {
             sheet.protection = Some(sheetcore::protection::SheetProtection::new_with_password("pw"));
             wb.sheets.push(sheet);
         });
+        // A host older than protocol generation 13 would refuse the whole cut for the rule.
+        let older = sheetcore::sync::PROTOCOL_GEN_PASTE_ARRAYS_LINKS - 1;
+        guest.net.as_ref().unwrap().set_protocol_negotiation_for_test(Some(
+            sheetcore::sync::negotiate_with_current(older, older - 1),
+        ));
         crate::clear_test_clipboard();
         guest.sel = (0, 0);
         guest.sel_end = (0, 0);

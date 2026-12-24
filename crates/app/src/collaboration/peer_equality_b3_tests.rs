@@ -902,10 +902,17 @@ fn room_break_link_refuses_names_and_rules_and_syncs_plain_formulas() {
     let wb = sheetcore::xlsx::load(&path).expect("reload seed xlsx");
     assert_eq!(wb.links.len(), 2);
 
-    let (mut host, mut guest, _port) = connect_room(wb, "room_break.xlsx", Some(path.clone()));
+    let (mut host, mut guest, port) = connect_room(wb, "room_break.xlsx", Some(path.clone()));
     assert_eq!(guest.wb.links.len(), 2);
+    let older = sheetcore::sync::PROTOCOL_GEN_PASTE_ARRAYS_LINKS - 1;
+    let joining =
+        std::thread::spawn(move || handshake_peer(port, "room_break.xlsx", 7, older, true));
+    poll_until(&mut [&mut host, &mut guest], 6000, "older member joins", |p| {
+        joining.is_finished() && !p[0].net.as_ref().unwrap().supports_paste_arrays_links()
+    });
+    let _older_member = joining.join().unwrap();
 
-    // Breaking [1] renumbers the name on [2], which members would not receive.
+    // Breaking [1] renumbers the name on [2], which the older member would not receive.
     let names = host.wb.names.clone();
     assert!(host.execute_break_link_tx(0).is_none());
     assert_eq!(host.wb.links.len(), 2);

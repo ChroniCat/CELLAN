@@ -2655,6 +2655,9 @@ impl SheetApp {
         if patch.needs_band_delete_gen10() && !net.supports_band_delete_tx() {
             return Err(crate::net::BAND_DELETE_NEEDS_UPGRADE.into());
         }
+        if patch.needs_arrays_links_gen13() && !net.supports_paste_arrays_links() {
+            return Err(crate::net::PASTE_ARRAYS_LINKS_NEEDS_UPGRADE.into());
+        }
         self.check_room_tx_inner(net.site, CellShiftPhase::Forward, &patch, skip_wb_matches)?;
         let Ok(id) = getrandom::u64() else {
             return Err("无法创建本次协作操作，请重试".into());
@@ -3146,6 +3149,9 @@ impl SheetApp {
                 }
                 for s in &p.sheets {
                     if let Some(protection) = &self.wb.sheet(s.sheet).protection {
+                        // Texts that only follow the moved cells need no permission here.
+                        let rest = p.beyond_move(s);
+                        let s = &*rest;
                         if s.table_edit.is_some() {
                             return Err("工作表受保护，不能扩展表格或更改计算列".into());
                         }
@@ -3176,6 +3182,17 @@ impl SheetApp {
                             )
                         }) {
                             return Err("受保护工作表的条件格式或合并区域包含锁定单元格".into());
+                        }
+                        let sheet = self.wb.sheet(s.sheet);
+                        if s.changed_array_ranges().any(|area| {
+                            crate::column_clip::rect_has_any_locked_with_ranges(
+                                &self.wb,
+                                sheet,
+                                area,
+                                |pr| self.range_edit_allowed_for_site(site, sheet.identity, pr),
+                            )
+                        }) {
+                            return Err("工作表受保护，无法更改锁定单元格上的数组公式区域".into());
                         }
                         if !s.widths.is_empty()
                             && !protection.can(sheetcore::protection::ProtOp::FormatColumns)
@@ -3712,6 +3729,9 @@ impl SheetApp {
                     && crate::collab_session::doc_room_has_every_edit(
                         self.doc_uid, self.doc_gen, &self.wb, &self.doc.collab,
                     );
+                // Names, rules, arrays and links of one edit stay covered by the host's receipt.
+                let coverage =
+                    p.needs_arrays_links_gen13().then(|| self.capture_pre_structural_coverage());
                 if local && !p.cells.is_empty() {
                     self.doc.collab.shift_intro
                         .committed_shift_ts_ranges
@@ -3765,6 +3785,10 @@ impl SheetApp {
                 p.apply_metadata(&mut self.wb, forward, |s, r, c| !newer.contains(&(s, r, c)));
                 if p.uses_validations() {
                     self.caches.invalid_gen = u64::MAX;
+                }
+                if p.breaks_link() {
+                    // The remaining links were renumbered; they are resolved again on demand.
+                    self.clear_doc_xlink_tracking(self.doc_uid);
                 }
                 if local && !local_deltas.is_empty() {
                     self.record_revision(label, &local_deltas);
@@ -3834,6 +3858,9 @@ impl SheetApp {
                         }
                     }
                     self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+                }
+                if let Some(pre) = coverage {
+                    self.record_post_structural_coverage(pre);
                 }
                 self.status = format!(
                     "已{}{}",

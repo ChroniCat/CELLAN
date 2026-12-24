@@ -1,11 +1,15 @@
 //! Reversible clipboard changes for a room. Styles and differential formats travel
 //! by value because style indices belong to the workbook that interned them.
+mod array_regions;
+mod broken_link;
 mod moved_refs;
 mod reorder;
+use array_regions::ArrayRegions;
+use broken_link::BrokenLink;
 use reorder::ReorderGuard;
 use super::*;
 use crate::cf::CfSheet;
-use moved_refs::{PasteReferences, only_calculated_text_differs};
+use moved_refs::{ColumnRewrite, PasteReferences, only_calculated_text_differs};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PasteSheet {
@@ -28,6 +32,9 @@ pub struct PasteSheet {
     /// `(row, before, after)` with each state as `(height, auto_fitted)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub row_heights: Vec<(u32, (f32, bool), (f32, bool))>,
+    /// Gen 13. Array formula regions that the edit replaced as a whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    arrays: Option<ArrayRegions>,
 }
 
 /// The table and its attached filter move together with the edited cells. Tracking
@@ -276,6 +283,9 @@ pub struct ConditionalPastePatch {
     // retained declared row. None keeps ordinary Gen 6 request hashes stable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     declarations: Option<Vec<(u32, bool, bool)>>,
+    // Gen 13. The external link this edit broke, together with everything that read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    broken_link: Option<Box<BrokenLink>>,
     pub sheets: Vec<PasteSheet>,
 }
 
@@ -298,6 +308,8 @@ struct ConditionalPastePatchWire {
     cells: Vec<ShiftCell>,
     #[serde(default)]
     declarations: Option<Vec<(u32, bool, bool)>>,
+    #[serde(default)]
+    broken_link: Option<Box<BrokenLink>>,
     sheets: Vec<PasteSheet>,
 }
 
@@ -316,6 +328,7 @@ impl From<ConditionalPastePatchWire> for ConditionalPastePatch {
             style_palette,
             cells: w.cells,
             declarations: w.declarations,
+            broken_link: w.broken_link,
             sheets: w.sheets,
         }
     }
@@ -346,6 +359,7 @@ impl ConditionalPastePatch {
                 .move_range
                 .as_deref()
                 .map_or(0, PortableMoveRange::estimated_bytes)
+            + self.broken_link.as_deref().map_or(0, BrokenLink::estimated_bytes)
             + images_bytes
             + added_bytes
             + self.references.estimated_bytes()
@@ -599,6 +613,12 @@ impl PasteSheet {
             + self.widths.capacity() * size_of::<(u32, f32, f32)>()
             + self.hidden_rows_user.capacity() * size_of::<(u32, bool, bool)>()
             + self.row_heights.capacity() * size_of::<(u32, (f32, bool), (f32, bool))>()
+            + self.arrays.as_ref().map_or(0, ArrayRegions::estimated_bytes)
+    }
+
+    /// Array formula regions that the edit adds or removes.
+    pub fn changed_array_ranges(&self) -> impl Iterator<Item = Rect> + '_ {
+        self.arrays.iter().flat_map(ArrayRegions::rects)
     }
 
     pub fn changed_format_ranges(&self) -> Vec<Rect> {
@@ -758,6 +778,30 @@ impl ConditionalPastePatch {
         rich_edit: bool,
         cut_targets: impl IntoIterator<Item = (u32, u32)>,
     ) -> Option<Self> {
+        Self::between_states(before, after, destination, cut, rich_edit, cut_targets, None)
+    }
+
+    /// `after` is `before` with the link at `link_idx` broken by [`crate::xlinks::break_link`].
+    pub fn between_broken_link(
+        before: &Workbook,
+        after: &Workbook,
+        destination: usize,
+        link_idx: usize,
+    ) -> Option<Self> {
+        let broken = BrokenLink::between(before, after, link_idx)?;
+        Self::between_states(before, after, destination, false, false, [], Some(Box::new(broken)))
+    }
+
+    fn between_states(
+        before: &Workbook,
+        after: &Workbook,
+        destination: usize,
+        cut: bool,
+        rich_edit: bool,
+        cut_targets: impl IntoIterator<Item = (u32, u32)>,
+        broken_link: Option<Box<BrokenLink>>,
+    ) -> Option<Self> {
+        let rewrite = Self::column_rewrite_of(cut, broken_link.is_some());
         // The destination may already contain the value being moved. Its lease and
         // input still have to match before the host is allowed to clear the source.
         let mut target_cells = CellJournal::default();
@@ -766,7 +810,7 @@ impl ConditionalPastePatch {
                 target_cells.insert(CellRef::new(row, col));
             }
         }
-        let references = PasteReferences::between(before, after, cut);
+        let references = PasteReferences::between(before, after, rewrite);
         let reference_sheets: BTreeSet<_> = references.affected_sheets().collect();
         let mut style_palette = ShiftStylePaletteBuilder::new();
         let mut cells = Vec::new();
@@ -784,7 +828,7 @@ impl ConditionalPastePatch {
                     return None;
                 }
                 let mut changes = a.tables.iter().zip(&b.tables)
-                    .filter(|(x, y)| x != y && !(cut && only_calculated_text_differs(x, y)));
+                    .filter(|(x, y)| x != y && !only_calculated_text_differs(x, y, rewrite));
                 let edited = changes.next();
                 if changes.next().is_some() {
                     return None;
@@ -893,7 +937,9 @@ impl ConditionalPastePatch {
             } else {
                 Vec::new()
             };
+            let arrays = ArrayRegions::between(a, b);
             if sheet == destination
+                || arrays.is_some()
                 || table_edit.is_some()
                 || reference_sheets.contains(&sheet)
                 || start != cells.len()
@@ -920,6 +966,7 @@ impl ConditionalPastePatch {
                     widths,
                     hidden_rows_user: Vec::new(),
                     row_heights: Vec::new(),
+                    arrays,
                 });
             }
         }
@@ -943,12 +990,30 @@ impl ConditionalPastePatch {
             style_palette: palette,
             cells,
             declarations,
+            broken_link,
             sheets,
         };
-        if cut {
+        if patch.keeps_formula_values() {
             patch.carry_manual_formula_values(before, after);
         }
         patch.wire_valid().then_some(patch)
+    }
+
+    fn column_rewrite_of(cut: bool, broken_link: bool) -> ColumnRewrite {
+        match (cut, broken_link) {
+            (_, true) => ColumnRewrite::BrokenLink,
+            (true, false) => ColumnRewrite::Cut,
+            (false, false) => ColumnRewrite::None,
+        }
+    }
+
+    fn column_rewrite(&self) -> ColumnRewrite {
+        Self::column_rewrite_of(self.cut, self.broken_link.is_some())
+    }
+
+    /// Whether formula inputs may carry the result that a manual workbook keeps showing.
+    fn keeps_formula_values(&self) -> bool {
+        self.cut || self.reorder.is_some() || self.broken_link.is_some()
     }
 
     // Manual workbooks retain the last calculated result when a formula moves.
@@ -1013,6 +1078,42 @@ impl ConditionalPastePatch {
             .and_then(|m| m.to_external_ref_change(forward))
     }
 
+    /// True when a client below [`crate::sync::PROTOCOL_GEN_PASTE_ARRAYS_LINKS`] would drop
+    /// a part of this patch.
+    pub fn needs_arrays_links_gen13(&self) -> bool {
+        self.broken_link.is_some() || self.sheets.iter().any(|s| s.arrays.is_some())
+    }
+
+    pub fn breaks_link(&self) -> bool {
+        self.broken_link.is_some()
+    }
+
+    /// `s` without the rule texts that only follow the cells moved by this cut. Those need no
+    /// permission on a protected sheet; whatever remains does.
+    pub fn beyond_move<'a>(&self, s: &'a PasteSheet) -> std::borrow::Cow<'a, PasteSheet> {
+        use std::borrow::Cow;
+        if s.rules.is_none() && s.validations.is_none() {
+            return Cow::Borrowed(s);
+        }
+        let Some(change) = self.external_ref_change(true) else {
+            return Cow::Borrowed(s);
+        };
+        let mut rest = s.clone();
+        if let Some((before, after)) = &mut rest.rules {
+            crate::undo::MoveReferences::rewrite_cf_sheet(before, &s.name, &change);
+            if before == after {
+                rest.rules = None;
+            }
+        }
+        if let Some((before, after)) = &mut rest.validations {
+            crate::undo::MoveReferences::rewrite_dv_rules(before, &s.name, &change);
+            if before == after {
+                rest.validations = None;
+            }
+        }
+        Cow::Owned(rest)
+    }
+
     pub fn needs_dynamic_array_sync(&self) -> bool {
         self.declarations.is_some()
     }
@@ -1053,6 +1154,7 @@ impl ConditionalPastePatch {
             || s.widths.iter().any(|(col, ..)| *col == c)
             || s.hidden_rows_user.iter().any(|&(row, ..)| row == r)
             || s.row_heights.iter().any(|&(row, ..)| row == r)
+            || s.changed_array_ranges().any(|rect| covers(&rect))
             || s.changed_format_ranges().iter().any(covers)
             || s.changed_validation_ranges().iter().any(covers)
     }
@@ -1074,7 +1176,7 @@ impl ConditionalPastePatch {
     }
 
     pub fn references_allowed(&self, wb: &Workbook) -> bool {
-        self.references.allowed(wb)
+        self.references.allowed(wb, self.external_ref_change(true).as_ref())
     }
     pub fn target_sheet(&self) -> usize {
         self.destination
@@ -1087,7 +1189,10 @@ impl ConditionalPastePatch {
         ordered
             && self.reorder.as_ref().is_none_or(|g| valid_rect(&g.rect) && !self.cut && !self.rich_edit)
             && self.move_range.as_deref().is_none_or(|m| self.cut && m.valid())
-            && self.references.valid()
+            && self.references.valid(self.column_rewrite())
+            && self.broken_link.as_deref().is_none_or(|link| {
+                !self.cut && !self.rich_edit && self.reorder.is_none() && link.valid()
+            })
             && self.images.len() <= MAX_ENTRIES
             && self.added_images.iter().all(|id| self.images.contains_key(id))
             && self
@@ -1121,7 +1226,7 @@ impl ConditionalPastePatch {
                 self.sheets
                     .binary_search_by_key(&c.sheet, |s| s.sheet)
                     .is_ok()
-                    && valid_cell_with_palette(c, &self.style_palette, self.cut || self.reorder.is_some())
+                    && valid_cell_with_palette(c, &self.style_palette, self.keeps_formula_values())
             })
             && self.sheets.iter().all(|s| {
                 s.sheet < crate::sync::MAX_SHEET_INDEX
@@ -1175,6 +1280,7 @@ impl ConditionalPastePatch {
                     && s.hidden_rows_user
                         .iter()
                         .all(|&(r, a, b)| r < crate::sync::MAX_ROWS && a != b)
+                    && s.arrays.as_ref().is_none_or(ArrayRegions::valid)
                     && s.row_heights.len() <= MAX_ENTRIES
                     && s.row_heights.windows(2).all(|w| w[0].0 < w[1].0)
                     && s.row_heights.iter().all(|&(r, a, b)| {
@@ -1227,6 +1333,7 @@ impl ConditionalPastePatch {
         self.can_install(wb)
             && self.reorder.as_ref().is_none_or(|g| g.matches(wb, self.destination, forward))
             && self.references.matches(wb, forward)
+            && self.broken_link.as_deref().is_none_or(|link| link.matches(wb, forward))
             && self.cells.iter().enumerate().all(|(i, c)| {
                 // A newly spilled value can equal the requested literal. Legacy
                 // replay would treat that write as a no-op, so require a retry.
@@ -1260,6 +1367,7 @@ impl ConditionalPastePatch {
                     && s.merges.as_ref().is_none_or(|(a, b)| {
                         sh.merges.as_slice() == pick(a, b, !forward).as_slice()
                     })
+                    && s.arrays.as_ref().is_none_or(|regions| regions.matches(sh, forward))
                     && map_matches(&sh.hyperlinks, &s.hyperlinks, forward)
                     && map_matches(&sh.notes, &s.notes, forward)
                     && map_matches(&sh.threads, &s.threads, forward)
@@ -1366,6 +1474,9 @@ impl ConditionalPastePatch {
                 sh.dv.clone_from(pick(a, b, forward));
                 sh.dv_dirty = true;
             }
+            if let Some(regions) = &s.arrays {
+                regions.apply(sh, forward);
+            }
             if let Some((a, b)) = &s.merges {
                 sh.merges = pick(a, b, forward).clone().into();
                 sh.merges_dirty = true;
@@ -1416,10 +1527,14 @@ impl ConditionalPastePatch {
             }
         }
         self.references.apply(wb, forward);
+        if let Some(link) = self.broken_link.as_deref() {
+            link.apply(wb, forward);
+        }
         wb.dirty = true;
     }
     pub fn is_empty(&self) -> bool {
         self.images.is_empty()
+            && !self.needs_arrays_links_gen13()
             && self.references.is_empty()
             && self.cells.is_empty()
             && self.sheets.iter().all(|s| {
@@ -1439,6 +1554,8 @@ impl ConditionalPastePatch {
     pub fn label(&self) -> &'static str {
         if let Some(g) = &self.reorder {
             if g.dedup { "删除重复" } else { "排序" }
+        } else if self.breaks_link() {
+            "断开外部链接"
         } else if !self.images.is_empty() {
             "插入单元格图片"
         } else if self.sheets.iter().any(|s| s.table_edit.is_some()) {
@@ -2049,6 +2166,7 @@ fn changed_validation_ranges_handles_duplicates_swaps_and_large_rule_lists() {
         widths: Vec::new(),
         hidden_rows_user: Vec::new(),
         row_heights: Vec::new(),
+        arrays: None,
     };
 
     // Duplicates: [R, R] -> [R] must report R's range instead of empty.

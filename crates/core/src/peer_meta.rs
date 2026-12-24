@@ -1446,8 +1446,8 @@ mod tests {
     #[test]
     fn gen6_peer_eq_wire_roundtrip_bounds_redaction_and_audit_mode_req() {
         // The Gen 6 metadata wire format is still supported without another Hello flag.
-        assert_eq!(PROTOCOL_GEN_CURRENT, 12);
-        assert_eq!(PROTOCOL_GEN_MIN_SUPPORTED, 11);
+        assert_eq!(PROTOCOL_GEN_CURRENT, 13);
+        assert_eq!(PROTOCOL_GEN_MIN_SUPPORTED, 12);
         assert_eq!(crate::sync::PROTOCOL_GEN_PEER_EQ_META, 6);
         assert_eq!(HELLO_CAPABILITY_REGISTRY.len(), 14);
 

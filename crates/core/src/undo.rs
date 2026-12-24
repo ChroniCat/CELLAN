@@ -21120,6 +21120,74 @@ mod array_edit_tests {
     }
 
     #[test]
+    fn v217_break_link_drops_column_formulas_that_use_it_and_undo_restores_them() {
+        let link = |index: usize, target: &str| {
+            let mut link = crate::xlinks::ExternalBook {
+                index,
+                target: target.into(),
+                sheets: vec!["Sheet1".into()],
+                ..Default::default()
+            };
+            link.cache.insert((0, 0, 0), Value::Number(3.0));
+            link
+        };
+        let mut wb = Workbook::new_blank();
+        wb.links = vec![link(1, "A.xlsx"), link(2, "B.xlsx")];
+        let sh = wb.sheet_mut(0);
+        sh.tables.push(crate::table::Table {
+            name: "T".into(),
+            display: "T".into(),
+            range: (0, 0, 1, 1),
+            columns: vec!["FromA".into(), "FromB".into()],
+            column_ids: vec![1, 2],
+            header_row: true,
+            calculated_columns: [
+                ("FromA".to_string(), "[1]Sheet1!A1+1".to_string()),
+                ("FromB".to_string(), "[2]Sheet1!A1+1".to_string()),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        for (c, (head, f)) in
+            [("FromA", "=[1]Sheet1!A1+1"), ("FromB", "=[2]Sheet1!A1+1")].into_iter().enumerate()
+        {
+            sh.set(0, c as u32, Cell { value: Value::Text(head.into()), formula: None });
+            sh.set(1, c as u32, Cell { value: Value::Empty, formula: Some(f.into()) });
+        }
+        crate::formula::recalc_all_force(&mut wb);
+        let columns = |wb: &Workbook| wb.sheet(0).tables[0].calculated_columns.clone();
+        let original = columns(&wb);
+        let mut history = UndoStack::new();
+        history.push_tx(
+            crate::tx::WorkbookTx::execute(
+                &mut wb,
+                crate::tx::TxIntent::BreakLink { link_idx: 0 },
+                (0, 0, 0),
+            )
+            .expect("break link"),
+        );
+        let broken = columns(&wb);
+        assert_eq!(broken.len(), 1);
+        assert_eq!(broken.get("FromB").map(String::as_str), Some("[1]Sheet1!A1+1"));
+        assert_eq!(wb.sheet(0).value(1, 0), Value::Number(4.0));
+        assert_eq!(wb.sheet(0).formula_of(1, 0), None);
+
+        // The remaining column still names the right workbook after a save.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.xlsx");
+        crate::xlsx::save(&path, &wb).expect("save");
+        let reopened = crate::xlsx::load(&path).expect("load");
+        assert_eq!(columns(&reopened), broken);
+        assert_eq!(reopened.links.len(), 1);
+        assert!(reopened.links[0].target.ends_with("B.xlsx"));
+
+        assert!(history.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(columns(&wb), original);
+        assert!(history.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(columns(&wb), broken);
+    }
+
+    #[test]
     fn break_link_undo_survives_refreshed_and_added_links() {
         let link = |index: usize, target: &str, value: f64| {
             let mut link = crate::xlinks::ExternalBook {

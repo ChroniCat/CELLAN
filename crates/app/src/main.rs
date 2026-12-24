@@ -2015,6 +2015,10 @@ impl fill_ops::FillOpHost for SheetApp {
         self.net.is_some() || self.doc.collab.room_lost
     }
 
+    fn follows_moves_on_protected_sheets(&self) -> bool {
+        SheetApp::follows_moves_on_protected_sheets(self)
+    }
+
     fn collab_blocks_validation_sync(&self) -> bool {
         (self.net.is_some() || self.doc.collab.room_lost)
             && self

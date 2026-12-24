@@ -41,9 +41,31 @@ impl PastedValidation {
     }
 
     pub(super) fn matches(&self, sheet: &Sheet, redo: bool) -> bool {
+        self.matches_rules(sheet, redo) && sheet.protection.as_ref().is_none_or(|p| !p.sheet)
+    }
+
+    fn matches_rules(&self, sheet: &Sheet, redo: bool) -> bool {
         self.sheet_id == sheet.identity
-            && sheet.protection.as_ref().is_none_or(|p| !p.sheet)
             && &sheet.dv == if redo { &self.before } else { &self.after }
+    }
+
+    /// Whether more changed than the formulas that follow moved cells.
+    fn changes_shape(&self) -> bool {
+        let shape = |rules: &[DataValidation]| {
+            let mut rules = rules.to_vec();
+            for rule in &mut rules {
+                let inline = rule.kind == crate::dv::DvKind::List
+                    && crate::dv::inline_list_literal(&rule.f1).is_some();
+                if !inline && !rule.f1.is_empty() {
+                    rule.f1 = "=0".into();
+                }
+                if !rule.f2.is_empty() {
+                    rule.f2 = "=0".into();
+                }
+            }
+            rules
+        };
+        shape(&self.before) != shape(&self.after)
     }
 
     pub(super) fn apply(&self, sheet: &mut Sheet, redo: bool) {
@@ -145,6 +167,30 @@ fn relocate_dv_rules(
     changed
 }
 
+/// `(column, before, after)` for every calculated column definition that follows the move.
+fn relocate_table_columns(
+    table: &crate::table::Table,
+    split_rows: bool,
+    rewrite: &dyn Fn(&str) -> String,
+) -> Vec<(String, String, String)> {
+    if table.calculated_columns.is_empty() {
+        return Vec::new();
+    }
+    let (top, left, bottom, _) = table.range;
+    let first = top + u32::from(table.header_row);
+    let last = bottom.saturating_sub(u32::from(table.totals_row)).max(first);
+    let mut out = Vec::new();
+    for (offset, col) in table.columns.iter().enumerate() {
+        let Some(formula) = table.calculated_columns.get(col) else { continue };
+        let c = left + offset as u32;
+        let areas = [((first, c), (first, c, last, c))];
+        if let Some(new) = relocate_shared_formula(formula, &areas, split_rows, rewrite) {
+            out.push((col.clone(), formula.clone(), new));
+        }
+    }
+    out
+}
+
 fn move_rewriter<'a>(
     own_sheet: &'a str,
     change: &'a crate::xlinks::ExternalRefChange,
@@ -183,9 +229,12 @@ pub struct MoveReferences {
 
 impl MoveReferences {
     /// `split_rows` says that the moved rows do not map as one block (a filtered cut).
+    /// Rule and calculated column texts follow the cells on protected sheets too, as in Excel.
+    /// `follow_protected` is false only for a room whose host still refuses such a patch.
     pub fn plan(
         wb: &Workbook,
         split_rows: bool,
+        follow_protected: bool,
         rewrite: impl Fn(&str, &str) -> String,
     ) -> Self {
         let mut edits = Self::default();
@@ -216,8 +265,7 @@ impl MoveReferences {
                     }
                 }
             }
-            // A room refuses these edits on a protected sheet, so keep offline moves consistent.
-            if sh.protection.as_ref().is_some_and(|p| p.sheet) {
+            if !follow_protected && sh.protection.as_ref().is_some_and(|p| p.sheet) {
                 continue;
             }
             let rewrite_own = |f: &str| rewrite(f, &sh.name);
@@ -238,29 +286,16 @@ impl MoveReferences {
                 }
             }
             for table in &sh.tables {
-                if table.calculated_columns.is_empty() {
-                    continue;
-                }
-                let (top, left, bottom, _) = table.range;
-                let first = top + u32::from(table.header_row);
-                let last = bottom.saturating_sub(u32::from(table.totals_row)).max(first);
-                for (offset, col) in table.columns.iter().enumerate() {
-                    let Some(formula) = table.calculated_columns.get(col) else {
-                        continue;
-                    };
-                    let c = left + offset as u32;
-                    let areas = [((first, c), (first, c, last, c))];
-                    if let Some(new) =
-                        relocate_shared_formula(formula, &areas, split_rows, &rewrite_own)
-                    {
-                        edits.table_calc_cols.push((
-                            sh.identity,
-                            table.name.clone(),
-                            col.clone(),
-                            formula.clone(),
-                            new,
-                        ));
-                    }
+                for (col, before, after) in
+                    relocate_table_columns(table, split_rows, &rewrite_own)
+                {
+                    edits.table_calc_cols.push((
+                        sh.identity,
+                        table.name.clone(),
+                        col,
+                        before,
+                        after,
+                    ));
                 }
             }
         }
@@ -304,9 +339,6 @@ impl MoveReferences {
 
     /// Rewrite surviving conditional-formatting formulas on `sheet` for a range move.
     pub fn rewrite_sheet_cf(sheet: &mut Sheet, change: &crate::xlinks::ExternalRefChange) -> bool {
-        if sheet.protection.as_ref().is_some_and(|p| p.sheet) {
-            return false;
-        }
         let own = sheet.name.clone();
         let changed = Self::rewrite_cf_sheet(&mut sheet.cf, &own, change);
         if changed {
@@ -320,14 +352,37 @@ impl MoveReferences {
     /// (skipping inline `DvKind::List` literals).
     pub fn rewrite_sheet_dv(sheet: &mut Sheet, change: &crate::xlinks::ExternalRefChange) -> bool {
         let own = sheet.name.clone();
-        let Some((split_rows, rewrite)) = move_rewriter(&own, change) else {
-            return false;
-        };
-        let changed = relocate_dv_rules(&mut sheet.dv, split_rows, &rewrite);
+        let changed = Self::rewrite_dv_rules(&mut sheet.dv, &own, change);
         if changed {
             sheet.dv_dirty = true;
         }
         changed
+    }
+
+    pub(crate) fn rewrite_dv_rules(
+        rules: &mut [DataValidation],
+        own_sheet: &str,
+        change: &crate::xlinks::ExternalRefChange,
+    ) -> bool {
+        move_rewriter(own_sheet, change)
+            .is_some_and(|(split_rows, rewrite)| relocate_dv_rules(rules, split_rows, &rewrite))
+    }
+
+    /// Whether `after` is exactly what the move makes of the `before` text of a calculated column.
+    pub(crate) fn column_follows_move(
+        table: &crate::table::Table,
+        own_sheet: &str,
+        column: &str,
+        (before, after): (&str, &str),
+        change: &crate::xlinks::ExternalRefChange,
+    ) -> bool {
+        let mut probe = table.clone();
+        probe.calculated_columns = [(column.to_owned(), before.to_owned())].into();
+        move_rewriter(own_sheet, change).is_some_and(|(split_rows, rewrite)| {
+            relocate_table_columns(&probe, split_rows, &rewrite)
+                .iter()
+                .any(|(col, _, new)| col == column && new == after)
+        })
     }
 
     pub fn record_pasted_cf(&mut self, sheet: &crate::Sheet, before: crate::cf::CfSheet) {
@@ -364,24 +419,7 @@ impl MoveReferences {
 
     /// Validation counterpart of [`Self::sheets_with_pasted_cf`].
     pub(super) fn sheets_with_pasted_dv(&self) -> impl Iterator<Item = u64> + '_ {
-        let shape = |rules: &[DataValidation]| {
-            let mut rules = rules.to_vec();
-            for rule in &mut rules {
-                let inline = rule.kind == crate::dv::DvKind::List
-                    && crate::dv::inline_list_literal(&rule.f1).is_some();
-                if !inline && !rule.f1.is_empty() {
-                    rule.f1 = "=0".into();
-                }
-                if !rule.f2.is_empty() {
-                    rule.f2 = "=0".into();
-                }
-            }
-            rules
-        };
-        self.pasted_dv
-            .iter()
-            .filter(move |e| shape(&e.before) != shape(&e.after))
-            .map(|e| e.sheet_id)
+        self.pasted_dv.iter().filter(|e| e.changes_shape()).map(|e| e.sheet_id)
     }
 
     pub(super) fn changes_conditional_formats(&self) -> bool {
@@ -545,7 +583,9 @@ impl MoveReferences {
                 .find(|s| s.identity == *id)
                 .is_some_and(|s| &s.cf == if redo { before } else { after })
         }) && self.pasted_dv.iter().all(|edit| {
-            wb.sheets.iter().any(|sh| edit.matches(sh, redo))
+            wb.sheets.iter().any(|sh| {
+                edit.matches(sh, redo) || (edit.matches_rules(sh, redo) && !edit.changes_shape())
+            })
         }) && self.names.iter().all(|(key, scope, before, after)| {
             wb.names.iter().any(|(n, s, text)| {
                 n == key && s == scope && text == if redo { before } else { after }
@@ -703,7 +743,7 @@ mod tests {
         });
         wb.sheets.push(ext);
 
-        let mut refs = MoveReferences::plan(&wb, false, |f, own| {
+        let mut refs = MoveReferences::plan(&wb, false, true, |f, own| {
             crate::refs::relocate_moved_rect(f, own, "Src", (0, 0, 2, 0), "Src", 0, 3)
         });
         assert!(!refs.is_empty());
@@ -770,7 +810,7 @@ mod tests {
     }
 
     fn move_cells(wb: &mut Workbook, src: (u32, u32, u32, u32), rows: Option<Vec<u32>>) -> MoveReferences {
-        let mut refs = MoveReferences::plan(wb, has_row_gaps(rows.as_deref()), |f, own| {
+        let mut refs = MoveReferences::plan(wb, has_row_gaps(rows.as_deref()), true, |f, own| {
             crate::refs::relocate_mapped_rows(
                 f, own, "Src", src, "Src", 0, 10, rows.as_deref(), None, false, false,
             )
@@ -820,11 +860,37 @@ mod tests {
 
     #[test]
     fn v216_move_leaves_rules_and_calculated_columns_of_protected_sheets() {
+        // Only for rooms whose host is older than protocol generation 13.
+        let mut wb = shared_rules_book();
+        let plan = |wb: &Workbook| {
+            MoveReferences::plan(wb, false, false, |f, _| f.replace('A', "K"))
+        };
+        assert!(!plan(&wb).is_empty());
+        wb.sheet_mut(0).protection =
+            Some(crate::protection::SheetProtection::new_with_password("pw"));
+        assert!(plan(&wb).is_empty());
+    }
+
+    #[test]
+    fn v217_move_updates_rules_and_calculated_columns_of_protected_sheets() {
         let mut wb = shared_rules_book();
         wb.sheet_mut(0).protection =
             Some(crate::protection::SheetProtection::new_with_password("pw"));
-        assert!(move_cells(&mut wb, (0, 0, 12, 0), None).is_empty());
-        assert_eq!(cf_text(&wb, 1), "=$A$1>10");
+        let mut refs = move_cells(&mut wb, (0, 0, 12, 0), None);
+        assert_eq!((cf_text(&wb, 0), cf_text(&wb, 1)), ("=$K1>10", "=$K$1>10"));
+        assert_eq!(wb.sheet(0).dv[0].f1, "=K1>0");
+        assert_eq!(wb.sheet(0).tables[0].calculated_columns["Calc"], "K11*2");
+        assert!(refs.matches(&wb, false));
+        refs.replay(&mut wb, false);
+        assert_eq!((cf_text(&wb, 1), wb.sheet(0).dv[0].f1.as_str()), ("=$A$1>10", "=A1>0"));
         assert_eq!(wb.sheet(0).tables[0].calculated_columns["Calc"], "A11*2");
+        assert!(refs.matches(&wb, true));
+
+        // Replaying a rule that was itself pasted still needs an unprotected sheet.
+        let before = wb.sheet(0).dv.clone();
+        wb.sheet_mut(0).dv[0].ranges.pop();
+        let mut pasted = MoveReferences::default();
+        pasted.record_pasted_dv(wb.sheet(0), before);
+        assert!(!pasted.matches(&wb, false));
     }
 }

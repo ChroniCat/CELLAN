@@ -56,6 +56,10 @@ pub(crate) trait FillOpHost {
     fn has_net(&self) -> bool;
     fn in_room(&self) -> bool;
     fn collab_blocks_validation_sync(&self) -> bool;
+    /// Whether rules on protected sheets may follow moved cells.
+    fn follows_moves_on_protected_sheets(&self) -> bool {
+        true
+    }
 
     fn edit_blocked(&mut self) -> bool;
     fn commit_edit(&mut self);
@@ -4119,6 +4123,7 @@ pub(crate) fn move_selection_with_history(
     if host.edit_blocked() {
         return false;
     }
+    let follow_protected = host.follows_moves_on_protected_sheets();
     let raw_sel = host.sel_rect();
     let (si, (r1, c1, r2, c2)) = {
         let ctx = host.ctx_mut();
@@ -4332,7 +4337,7 @@ pub(crate) fn move_selection_with_history(
         );
         let movement = clipboard::cut::CutRange::drag(ctx.wb, si, (r1, c1, r2, c2), (nr1, nc1));
         let rich = movement.rich_changes_for_policy(ctx.wb, si, &policy);
-        let mut refs = movement.workbook_references(ctx.wb);
+        let mut refs = movement.workbook_references(ctx.wb, follow_protected);
         {
             let sh = ctx.wb.sheet_mut(si);
             let in_dst = |r: u32, c: u32| r >= nr1 && r <= nr2 && c >= nc1 && c <= nc2;
@@ -4444,7 +4449,9 @@ pub(crate) fn move_selection_with_history(
                     for rect in &cleared {
                         clipboard::CopiedRules::remove_from_source(sh, *rect, None, None);
                     }
-                    sheetcore::undo::MoveReferences::rewrite_sheet_cf(sh, &ext_move);
+                    if follow_protected || sh.protection.as_ref().is_none_or(|p| !p.sheet) {
+                        sheetcore::undo::MoveReferences::rewrite_sheet_cf(sh, &ext_move);
+                    }
                     if moved_cf.paste_cut_plan(
                         &mut sh.cf,
                         &own_name,

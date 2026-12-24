@@ -1319,8 +1319,8 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
 #[test]
 fn b2_zero_host_only_functional_edit_restrictions_sweep() {
     // 1. Protocol generation advances independently from the overlay format.
-    assert_eq!(sheetcore::sync::PROTOCOL_GEN_CURRENT, 12);
-    assert_eq!(sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, 11);
+    assert_eq!(sheetcore::sync::PROTOCOL_GEN_CURRENT, 13);
+    assert_eq!(sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, 12);
     assert_eq!(
         sheetcore::cell_shift_patch::CURRENT_OVERLAY_FORMAT_VERSION,
         1

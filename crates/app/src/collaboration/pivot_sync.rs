@@ -759,7 +759,7 @@ impl SheetApp {
                                 net.ack_pivot_sync(seq);
                             }
                         } else {
-                            self.doc.collab.shift_intro.applied_seq = self.doc.collab.shift_intro.applied_seq.max(seq);
+                            self.advance_seq_with_unmoved_cells(seq);
                         }
                         mark_patch_sheets_synced(self, &patch);
                         if self.doc.collab.shift_intro.pending_pivot_sync.is_empty()
@@ -866,7 +866,7 @@ impl SheetApp {
                 net.ack_pivot_sync(seq);
             }
         } else {
-            self.doc.collab.shift_intro.applied_seq = self.doc.collab.shift_intro.applied_seq.max(seq);
+            self.advance_seq_with_unmoved_cells(seq);
         }
 
         if self.doc.collab.shift_intro.pending_pivot_sync.is_empty()

@@ -1079,7 +1079,9 @@ impl SheetApp {
         let target_keys: Vec<(u32, u32)> = target_coord_set.iter().copied().collect();
         let rewrites = movement.as_ref().map_or_else(Vec::new, |m|
             m.external_formulas(&self.wb, si, (target_rect.2,target_rect.3)));
-        let mut move_refs = movement.as_ref().map_or_else(Default::default, |m| m.workbook_references(&self.wb));
+        let mut move_refs = movement.as_ref().map_or_else(Default::default, |m| {
+            m.workbook_references(&self.wb, self.follows_moves_on_protected_sheets())
+        });
         let cut_links = movement.as_ref().map_or_else(Vec::new, |m| m.link_changes_for_policy(&self.wb, si, &policy));
         let cut_rich = movement.as_ref().map_or_else(Vec::new, |m| m.rich_changes_for_policy(&self.wb, si, &policy));
 

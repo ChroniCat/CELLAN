@@ -22,7 +22,8 @@ mod net_cursor;
 #[path = "net_snapshot_cache.rs"]
 mod net_snapshot_cache;
 pub(crate) use cell_shift::{
-    BAND_DELETE_NEEDS_UPGRADE, cell_shift_ops, paste_cell_ops, pivot_sync_ops,
+    BAND_DELETE_NEEDS_UPGRADE, PASTE_ARRAYS_LINKS_NEEDS_UPGRADE, ROOM_EDIT_RACED, cell_shift_ops,
+    paste_cell_ops, pivot_sync_ops,
 };
 use cell_shift::{
     CellShiftHost, RoomTxPending, ShiftPending, finish_shift_snapshot, reject_pending_room_tx,
@@ -10607,6 +10608,23 @@ impl Net {
             })
         }
     }
+    pub(crate) fn supports_paste_arrays_links(&self) -> bool {
+        if self.hosting {
+            self.shift_host.as_ref().is_none_or(|host| {
+                lock_unpoison(&host.roster).all_peers_have_cap(|c| c.supports_paste_arrays_links())
+            })
+        } else {
+            self.supports_room_tx() && self.host_accepts_moved_rule_texts()
+        }
+    }
+    /// Only the host checks permissions, so the other members' versions do not matter here.
+    pub(crate) fn host_accepts_moved_rule_texts(&self) -> bool {
+        self.hosting
+            || self.protocol_negotiation().is_some_and(|n| {
+                n.is_allowed()
+                    && n.peer_gen() >= sheetcore::sync::PROTOCOL_GEN_PASTE_ARRAYS_LINKS
+            })
+    }
     pub fn protocol_upgrade_notice(&self) -> Option<String> {
         lock_unpoison(&self.protocol_upgrade_notice).clone()
     }
@@ -18306,6 +18324,7 @@ fn join_session(
                 let mut shift_seq = 0;
                 let mut room_tx_seq = 0;
                 let mut dynamic_array_tx = false;
+                let mut paste_arrays_links = false;
                 let mut shift_receipt = false;
                 let mut overlay_complete = false;
                 let mut pending_snap_ops: Vec<Op> = Vec::new();
@@ -18701,6 +18720,7 @@ fn join_session(
                             let upgrade_notice = negotiation
                                 .upgrade_notice(sheetcore::sync::ProtocolRole::Guest, None);
                             dynamic_array_tx = caps.supports_dynamic_array_tx();
+                            paste_arrays_links = caps.supports_paste_arrays_links();
                             axis_spans = caps.supports_axis_spans();
                             *lock_unpoison(&protocol_negotiation_for_reader) = Some(negotiation);
                             *lock_unpoison(&protocol_upgrade_notice_for_reader) =
@@ -18983,6 +19003,7 @@ fn join_session(
                             if patch.needs_inserted_border_sync() && !inserted_borders_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_chart_filter_sync() && !chart_filter_sync_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_dynamic_array_sync() && !dynamic_array_tx { break; }
+                            if patch.needs_arrays_links_gen13() && !paste_arrays_links { break; }
                             if in_initial_snapshot || !room_tx_cap_reader.load(Ordering::Acquire) || (patch.needs_table_image_sync() && !table_image_sync_cap_reader.load(Ordering::Acquire)) || (patch.needs_validation_sync() && !validation_sync_cap_reader.load(Ordering::Acquire)) || (matches!(*patch,RoomTxPatch::ConditionalPaste(_)) && !conditional_paste_cap_reader.load(Ordering::Acquire)) { break; }
                             if seq > room_tx_seq {
                                 room_tx_seq = seq;
@@ -19006,6 +19027,7 @@ fn join_session(
                             if patch.needs_inserted_border_sync() && !inserted_borders_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_chart_filter_sync() && !chart_filter_sync_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_dynamic_array_sync() && !dynamic_array_tx { break; }
+                            if patch.needs_arrays_links_gen13() && !paste_arrays_links { break; }
                             if !in_initial_snapshot || author != site { break; }
                             let pending = lock_unpoison(&room_tx_pending_reader);
                             if pending.as_ref().is_some_and(|(tid, p, _)| *tid == id && *p == phase) {
@@ -25528,7 +25550,17 @@ mod integrity_tests {
 
         // An N-1 peer that omits style_wire_version still gets per-axis frames.
         let mut legacy = RawCompactPeer::connect(
-            port, 3, "Legacy", "AxisDoc", "pw-axis", 11, 10, true, true, true, true,
+            port,
+            3,
+            "Legacy",
+            "AxisDoc",
+            "pw-axis",
+            sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED - 1,
+            true,
+            true,
+            true,
+            true,
         );
         let caps = legacy.welcome.effective_capabilities().unwrap();
         assert!(caps.supports_media_channel());
@@ -25595,8 +25627,8 @@ mod integrity_tests {
                 nonce: 77,
                 salt: sheetcore::wire::b64_encode(&salt),
                 room_salt: sheetcore::wire::b64_encode(&room_salt),
-                protocol_gen: 11,
-                min_protocol_gen: 10,
+                protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+                min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED - 1,
             };
             write_line(&mut w, &serde_json::to_string(&challenge).unwrap()).unwrap();
             let mut session = sheetcore::wire::Session::host_side(&rk, &salt);
@@ -25604,7 +25636,7 @@ mod integrity_tests {
             let hello: Msg = serde_json::from_str(&session.open(&hello).unwrap()).unwrap();
             assert!(hello.effective_capabilities().unwrap().supports_axis_spans());
             // Literal old Welcome deliberately has no knowledge of the new field.
-            let welcome = r#"{"t":"Welcome","site":2,"doc":"AxisDoc","peers":[[1,"Host",1]],"protocol_gen":11,"min_protocol_gen":10}"#;
+            let welcome = r#"{"t":"Welcome","site":2,"doc":"AxisDoc","peers":[[1,"Host",1]],"protocol_gen":12,"min_protocol_gen":11}"#;
             write_line(&mut w, &session.seal(welcome)).unwrap();
             write_line(&mut w, &session.seal(r#"{"t":"Snapshot","ops":[]}"#)).unwrap();
             let mut cols = 0;

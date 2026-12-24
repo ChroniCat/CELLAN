@@ -54,11 +54,30 @@ pub(super) struct PasteReferences {
     table_calc_cols: Vec<TableCalcColChange>,
 }
 
-/// A cut rewrites references inside calculated column definitions and nothing else, so any
-/// number of tables on a sheet may change without a structural table edit.
-pub(super) fn only_calculated_text_differs(a: &crate::table::Table, b: &crate::table::Table) -> bool {
+/// What besides cells the patch rewrites: a cut moves references inside calculated column
+/// definitions, a broken link renumbers them or drops the ones that read it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ColumnRewrite {
+    None,
+    Cut,
+    BrokenLink,
+}
+
+/// Whether two tables differ only by such a rewrite, so any number of tables on a sheet may
+/// change without a structural table edit.
+pub(super) fn only_calculated_text_differs(
+    a: &crate::table::Table,
+    b: &crate::table::Table,
+    rewrite: ColumnRewrite,
+) -> bool {
     a.calculated_columns != b.calculated_columns
-        && a.calculated_columns.keys().eq(b.calculated_columns.keys())
+        && match rewrite {
+            ColumnRewrite::None => false,
+            ColumnRewrite::Cut => a.calculated_columns.keys().eq(b.calculated_columns.keys()),
+            ColumnRewrite::BrokenLink => {
+                b.calculated_columns.keys().all(|col| a.calculated_columns.contains_key(col))
+            }
+        }
         && {
             let mut probe = a.clone();
             probe.calculated_columns.clone_from(&b.calculated_columns);
@@ -67,7 +86,7 @@ pub(super) fn only_calculated_text_differs(a: &crate::table::Table, b: &crate::t
 }
 
 impl PasteReferences {
-    pub(super) fn between(before: &Workbook, after: &Workbook, cut: bool) -> Self {
+    pub(super) fn between(before: &Workbook, after: &Workbook, rewrite: ColumnRewrite) -> Self {
         let mut out = Self::default();
         let names: HashMap<_, _> = after
             .names
@@ -106,21 +125,20 @@ impl PasteReferences {
             }
             for (ta, tb) in a.tables.iter().zip(&b.tables) {
                 // Any other table change already travels as a whole `TableEdit`.
-                if !(cut && only_calculated_text_differs(ta, tb)) {
+                if !only_calculated_text_differs(ta, tb, rewrite) {
                     continue;
                 }
                 for col in &ta.columns {
-                    if let (Some(x), Some(y)) = (
-                        ta.calculated_columns.get(col),
-                        tb.calculated_columns.get(col),
-                    ) && x != y
-                    {
+                    let Some(x) = ta.calculated_columns.get(col) else { continue };
+                    // An empty text stands for a definition that a broken link removed.
+                    let y = tb.calculated_columns.get(col).map_or("", String::as_str);
+                    if x != y {
                         out.table_calc_cols.push(TableCalcColChange {
                             sheet,
                             table: ta.name.clone(),
                             column: col.clone(),
                             before: x.clone(),
-                            after: y.clone(),
+                            after: y.to_owned(),
                         });
                     }
                 }
@@ -165,7 +183,7 @@ impl PasteReferences {
             .saturating_add(table_bytes)
     }
 
-    pub(super) fn valid(&self) -> bool {
+    pub(super) fn valid(&self, rewrite: ColumnRewrite) -> bool {
         let mut names = HashSet::new();
         let mut charts = HashSet::new();
         let mut table_cols = HashSet::new();
@@ -193,19 +211,39 @@ impl PasteReferences {
                     && valid_excel_label(&t.column)
                     && t.before != t.after
                     && valid_name_formula(&t.before)
+                    && !t.before.is_empty()
                     && valid_name_formula(&t.after)
+                    && (!t.after.is_empty() || rewrite == ColumnRewrite::BrokenLink)
                     && table_cols.insert((t.sheet, t.table.to_lowercase(), t.column.to_lowercase()))
             })
     }
 
-    pub(super) fn allowed(&self, wb: &Workbook) -> bool {
+    /// On a protected sheet a calculated column may still follow the cells of `moved`.
+    pub(super) fn allowed(
+        &self,
+        wb: &Workbook,
+        moved: Option<&crate::xlinks::ExternalRefChange>,
+    ) -> bool {
         (self.names.is_empty() || !wb.protection.as_ref().is_some_and(|p| p.lock_structure))
             && self.charts.iter().all(|c| wb.sheets.get(c.sheet).is_some_and(|sh|
                 sh.protection.as_ref().is_none_or(|p| p.can(crate::protection::ProtOp::EditObjects))))
             && self.table_calc_cols.iter().all(|t| {
                 wb.sheets
                     .get(t.sheet)
-                    .is_some_and(|sh| sh.protection.as_ref().is_none_or(|p| !p.sheet))
+                    .is_some_and(|sh| {
+                        sh.protection.as_ref().is_none_or(|p| !p.sheet)
+                            || moved.is_some_and(|change| {
+                                sh.tables.iter().find(|tb| tb.name == t.table).is_some_and(|tb| {
+                                    crate::undo::MoveReferences::column_follows_move(
+                                        tb,
+                                        &sh.name,
+                                        &t.column,
+                                        (&t.before, &t.after),
+                                        change,
+                                    )
+                                })
+                            })
+                    })
             })
     }
 
@@ -222,7 +260,7 @@ impl PasteReferences {
             wb.sheets
                 .get(t.sheet)
                 .and_then(|sh| sh.tables.iter().find(|tb| tb.name == t.table))
-                .is_some_and(|tb| tb.calculated_columns.contains_key(&t.column))
+                .is_some_and(|tb| t.after.is_empty() || tb.calculated_columns.contains_key(&t.column))
         })
     }
 
@@ -244,8 +282,8 @@ impl PasteReferences {
             wb.sheets
                 .get(t.sheet)
                 .and_then(|sh| sh.tables.iter().find(|tb| tb.name == t.table))
-                .and_then(|tb| tb.calculated_columns.get(&t.column))
-                == Some(if forward { &t.before } else { &t.after })
+                .map(|tb| tb.calculated_columns.get(&t.column).map_or("", String::as_str))
+                == Some(if forward { t.before.as_str() } else { t.after.as_str() })
         })
     }
 
@@ -280,10 +318,13 @@ impl PasteReferences {
         for t in &self.table_calc_cols {
             if let Some(sh) = wb.sheets.get_mut(t.sheet)
                 && let Some(tb) = sh.tables.iter_mut().find(|tb| tb.name == t.table)
-                && let Some(slot) = tb.calculated_columns.get_mut(&t.column)
             {
                 let value = if forward { &t.after } else { &t.before };
-                slot.clone_from(value);
+                if value.is_empty() {
+                    tb.calculated_columns.remove(&t.column);
+                } else {
+                    tb.calculated_columns.insert(t.column.clone(), value.clone());
+                }
                 sh.tables_dirty = true;
             }
         }
@@ -309,8 +350,8 @@ fn reference_cas_checks_changed_fields_and_preserves_independent_edits() {
     let mut after = original.clone();
     after.names[0].2 = "Sheet1!$B$1".into();
     after.sheet_mut(0).charts[0].series[0].val_ref = "Sheet1!$B$1".into();
-    let patch = PasteReferences::between(&original, &after, true);
-    assert!(patch.valid());
+    let patch = PasteReferences::between(&original, &after, ColumnRewrite::Cut);
+    assert!(patch.valid(ColumnRewrite::Cut));
     let mut peer = original.clone();
     peer.sheet_mut(0).charts[0].series[0].cat_ref = "Sheet1!$C$4".into();
     peer.sheet_mut(0).charts.insert(0, Chart::default());
@@ -348,9 +389,9 @@ fn ocr_m4_paste_references_tracks_table_calc_cols_with_legacy_serde_compat() {
         .calculated_columns
         .insert("Sum".into(), "Sheet1!$D$1*2".into());
 
-    let refs = PasteReferences::between(&before, &after, true);
+    let refs = PasteReferences::between(&before, &after, ColumnRewrite::Cut);
     assert!(!refs.is_empty());
-    assert!(refs.valid());
+    assert!(refs.valid(ColumnRewrite::Cut));
     let json = serde_json::to_string(&refs).unwrap();
     let decoded: PasteReferences = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, refs);
@@ -403,4 +444,82 @@ fn v216_cut_carries_calculated_text_of_several_tables_without_table_edits() {
     one.sheet_mut(0).tables[0].calculated_columns.insert("Sum".into(), "$B$1".into());
     let patch = ConditionalPastePatch::between(&before, &one, 0, false, false).unwrap();
     assert!(patch.sheets[0].table_edit.is_some() && patch.references.is_empty());
+}
+
+#[test]
+fn v217_only_texts_that_follow_the_cut_are_free_of_sheet_permissions() {
+    use super::{ConditionalPastePatch, PortableMoveRange};
+    use crate::cf::{CfBlock, CfKind, CfRule, Dxf};
+    use crate::model::{Cell, Value};
+
+    let rule = |text: &str| CfRule {
+        priority: 1,
+        stop: false,
+        kind: CfKind::Expr { formula: text.into(), dxf: 0 },
+    };
+    let mut before = Workbook::new_blank();
+    before.sheet_mut(0).set(0, 0, Cell { value: Value::Number(1.), formula: None });
+    let mut locked = crate::Sheet::new("Locked");
+    locked.cf.dxfs.push(Dxf::default());
+    locked.cf.blocks.push(CfBlock {
+        ranges: vec![(0, 0, 0, 0)],
+        rules: vec![rule("=Sheet1!$A$1>0")],
+        pivot: false,
+    });
+    locked.dv.push(crate::dv::DataValidation {
+        ranges: vec![(1, 0, 1, 0)],
+        kind: crate::dv::DvKind::Custom,
+        f1: "=Sheet1!$A$1>0".into(),
+        ..Default::default()
+    });
+    locked.tables.push(crate::table::Table {
+        name: "T1".into(),
+        display: "T1".into(),
+        range: (5, 0, 7, 0),
+        columns: vec!["Sum".into()],
+        column_ids: vec![1],
+        header_row: true,
+        calculated_columns: [("Sum".to_string(), "Sheet1!$A$1*2".to_string())].into(),
+        ..Default::default()
+    });
+    locked.protection = Some(crate::protection::SheetProtection::new_with_password("pw"));
+    before.sheets.push(locked);
+
+    let moved = PortableMoveRange {
+        src_sheet: "Sheet1".into(),
+        src_rect: (0, 0, 0, 0),
+        dst_sheet: "Sheet1".into(),
+        dr: 0,
+        dc: 5,
+        rows: None,
+        dest_rows: None,
+    };
+    let patch = |cell: &str| {
+        let mut after = before.clone();
+        let sh = after.sheet_mut(0);
+        sh.set(0, 0, Cell::default());
+        sh.set(0, 5, Cell { value: Value::Number(1.), formula: None });
+        let sh = after.sheet_mut(1);
+        sh.cf.blocks[0].rules[0] = rule(&format!("=Sheet1!{cell}>0"));
+        sh.dv[0].f1 = format!("=Sheet1!{cell}>0");
+        sh.tables[0].calculated_columns.insert("Sum".into(), format!("Sheet1!{cell}*2"));
+        ConditionalPastePatch::between(&before, &after, 0, true, false)
+            .and_then(|p| p.with_move_range(Some(moved.clone())))
+            .unwrap()
+    };
+
+    let follows = patch("$F$1");
+    let sheet = follows.sheets.iter().find(|s| s.sheet == 1).unwrap();
+    assert!(sheet.rules.is_some() && sheet.validations.is_some());
+    let rest = follows.beyond_move(sheet);
+    assert!(rest.rules.is_none() && rest.validations.is_none());
+    assert!(follows.references_allowed(&before));
+
+    // A patch that points the texts somewhere else is still an edit of the protected sheet.
+    let forged = patch("$G$1");
+    let sheet = forged.sheets.iter().find(|s| s.sheet == 1).unwrap();
+    let rest = forged.beyond_move(sheet);
+    assert!(rest.rules.is_some() && rest.validations.is_some());
+    assert_eq!(rest.changed_format_ranges(), [(0, 0, 0, 0)]);
+    assert!(!forged.references_allowed(&before));
 }

@@ -1,0 +1,19 @@
+# v2.17: room pastes over array formulas, broken links that change names and rules, protected-sheet rules after a cut.
+core-lib undo::move_refs::tests::v217_move_updates_rules_and_calculated_columns_of_protected_sheets
+core-lib undo::array_edit_tests::v217_break_link_drops_column_formulas_that_use_it_and_undo_restores_them
+core-lib cell_shift_patch::conditional_paste::array_regions::tests::v217_paste_over_an_array_replaces_it_for_peers_and_undo_restores_it
+core-lib cell_shift_patch::conditional_paste::array_regions::tests::v217_patches_without_array_changes_keep_the_older_wire_form
+core-lib cell_shift_patch::conditional_paste::broken_link::tests::v217_broken_link_patch_moves_names_rules_and_columns_with_the_link
+core-lib cell_shift_patch::conditional_paste::broken_link::tests::v217_a_removed_column_formula_is_only_valid_with_a_broken_link
+core-lib cell_shift_patch::conditional_paste::moved_refs::v217_only_texts_that_follow_the_cut_are_free_of_sheet_permissions
+app-bin collaboration::arrays_links_room_tests::v217_room_compound_paste_replaces_an_array_and_undo_restores_it
+app-bin collaboration::arrays_links_room_tests::v217_room_values_over_an_array_with_rich_text_clear_both
+app-bin collaboration::arrays_links_room_tests::v217_room_paste_over_part_of_an_array_or_locked_cells_is_refused_whole
+app-bin collaboration::arrays_links_room_tests::v217_room_break_link_syncs_names_rules_undo_and_late_joiners
+app-bin collaboration::arrays_links_room_tests::v217_older_members_keep_arrays_and_links_out_of_one_paste
+app-bin collaboration::arrays_links_room_tests::v217_room_cut_updates_rules_and_columns_of_a_protected_sheet
+# Host liveness and takeover. These no longer depend on the real network, so they also run behind a VPN.
+app-bin session_lock::tests::probe_host_for_file_is_unc_path_and_has_fresh_election
+app-bin session_lock::tests::remote_network_share_detects_unc_and_mapped_drives_and_probe_cache_deduplicates
+app-bin session_lock::tests::multi_nic_rst_with_dead_virtual_nic_timeout_reports_dead_while_all_timeout_stays_fresh
+app-bin collaboration::session::collab_outbox_session_tests::async_host_start_takeover_and_cancellation_via_tick_session_monitor

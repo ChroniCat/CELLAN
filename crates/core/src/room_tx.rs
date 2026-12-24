@@ -2390,6 +2390,12 @@ impl RoomTxPatch {
         matches!(self, Self::DeleteBandRows(_))
     }
 
+    /// True for pastes that replace array formulas and for broken external links, which clients
+    /// below `PROTOCOL_GEN_PASTE_ARRAYS_LINKS` would apply only in part.
+    pub fn needs_arrays_links_gen13(&self) -> bool {
+        matches!(self, Self::ConditionalPaste(p) if p.needs_arrays_links_gen13())
+    }
+
     /// Number of per-cell LWW op timestamps consumed by this patch on commit.
     pub fn cell_op_count(&self) -> usize {
         self.cell_op_count_for_phase(true)

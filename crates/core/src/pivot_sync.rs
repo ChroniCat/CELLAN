@@ -2689,7 +2689,7 @@ mod tests {
             None,
             Some(Note { r: 0, c: 0, author: "Alice".into(), text: "moved".into() }),
         ));
-        let mut refs = MoveReferences::plan(&host, false, |s, _| s.replace("$A$1:$C$5", "$A$1:$C$6"));
+        let mut refs = MoveReferences::plan(&host, false, true, |s, _| s.replace("$A$1:$C$5", "$A$1:$C$6"));
         refs.replay(&mut host, true);
 
         let edit = PivotUndoEdit {

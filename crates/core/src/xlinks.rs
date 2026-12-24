@@ -4175,6 +4175,35 @@ pub struct BreakLinkSheetDelta {
     pub removed_arrays: Vec<(crate::model::CellRef, (u32, u32, u32, u32))>,
     pub cf: Option<(crate::cf::CfSheet, crate::cf::CfSheet)>,
     pub dv: Option<(Vec<crate::dv::DataValidation>, Vec<crate::dv::DataValidation>)>,
+    /// `(table, column, before, after)` for calculated columns that used the link or a later one.
+    /// `after` is `None` where the column read the broken link: its cells are now plain values,
+    /// so new rows must not receive a formula either.
+    pub calculated_columns: Vec<(String, String, String, Option<String>)>,
+}
+
+impl BreakLinkSheetDelta {
+    fn column_matches(&self, sheet: &crate::model::Sheet, redo: bool) -> bool {
+        self.calculated_columns.iter().all(|(table, col, before, after)| {
+            let expected = if redo { Some(before) } else { after.as_ref() };
+            sheet
+                .tables
+                .iter()
+                .find(|t| t.name == *table)
+                .is_some_and(|t| t.calculated_columns.get(col) == expected)
+        })
+    }
+
+    fn apply_columns(&self, sheet: &mut crate::model::Sheet, redo: bool) {
+        for (table, col, before, after) in &self.calculated_columns {
+            let Some(t) = sheet.tables.iter_mut().find(|t| t.name == *table) else { continue };
+            let next = if redo { after.as_ref() } else { Some(before) };
+            match next {
+                Some(formula) => t.calculated_columns.insert(col.clone(), formula.clone()),
+                None => t.calculated_columns.remove(col),
+            };
+            sheet.tables_dirty = true;
+        }
+    }
 }
 
 /// Complete reversible delta for breaking an external link (`Ctrl+Z` / `Ctrl+Y`).
@@ -4240,6 +4269,13 @@ impl BreakLinkUndoDelta {
             if let Some((a, b)) = &sh.dv {
                 bytes += (a.len() + b.len()) * std::mem::size_of::<crate::dv::DataValidation>();
             }
+            for (table, col, before, after) in &sh.calculated_columns {
+                bytes += table.len()
+                    + col.len()
+                    + before.len()
+                    + after.as_ref().map_or(0, String::len)
+                    + 96;
+            }
         }
         bytes
     }
@@ -4247,7 +4283,9 @@ impl BreakLinkUndoDelta {
     /// Whether the edit also rewrote formulas that rooms do not exchange with cell edits.
     pub fn changes_names_or_rules(&self) -> bool {
         self.names_before != self.names_after
-            || self.sheets.iter().any(|sh| sh.cf.is_some() || sh.dv.is_some())
+            || self.sheets.iter().any(|sh| {
+                sh.cf.is_some() || sh.dv.is_some() || !sh.calculated_columns.is_empty()
+            })
     }
 
     /// The link list after replaying this edit on `live`, or `None` when `live` no longer
@@ -4313,6 +4351,9 @@ impl BreakLinkUndoDelta {
                 if sheet.dv != *exp_dv {
                     return false;
                 }
+            }
+            if !sh.column_matches(sheet, redo) {
+                return false;
             }
             for d in &sh.cell_deltas {
                 let key = crate::model::CellRef::new(d.row, d.col);
@@ -4422,6 +4463,7 @@ impl BreakLinkUndoDelta {
                 sheet.dv = if redo { a.clone() } else { b.clone() };
                 sheet.dv_dirty = true;
             }
+            sh.apply_columns(sheet, redo);
         }
         wb.dirty = true;
         touched
@@ -4772,6 +4814,27 @@ pub fn break_link_with_undo(wb: &mut Workbook, link_idx: usize) -> Option<BreakL
             None
         };
 
+        let mut calculated_columns = Vec::new();
+        for table in &mut sheet.tables {
+            table.calculated_columns.retain(|col, formula| {
+                let next = rewrite(formula, si, true);
+                if next.as_ref() == Some(formula) {
+                    return true;
+                }
+                calculated_columns.push((
+                    table.name.clone(),
+                    col.clone(),
+                    formula.clone(),
+                    next.clone(),
+                ));
+                sheet.tables_dirty = true;
+                next.is_some_and(|text| {
+                    *formula = text;
+                    true
+                })
+            });
+        }
+
         detached_spills.sort_unstable();
         detached_spills.dedup();
         if !cell_deltas.is_empty()
@@ -4780,6 +4843,7 @@ pub fn break_link_with_undo(wb: &mut Workbook, link_idx: usize) -> Option<BreakL
             || !removed_arrays.is_empty()
             || cf.is_some()
             || dv.is_some()
+            || !calculated_columns.is_empty()
         {
             sheet_deltas.push(BreakLinkSheetDelta {
                 sheet: si,
@@ -4790,6 +4854,7 @@ pub fn break_link_with_undo(wb: &mut Workbook, link_idx: usize) -> Option<BreakL
                 removed_arrays,
                 cf,
                 dv,
+                calculated_columns,
             });
         }
     }

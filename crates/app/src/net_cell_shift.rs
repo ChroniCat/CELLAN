@@ -70,6 +70,10 @@ pub(super) type RoomTxPending = Arc<Mutex<Option<(u64, CellShiftPhase, Arc<RoomT
 
 pub(crate) const BAND_DELETE_NEEDS_UPGRADE: &str =
     "房间中有旧版本客户端，请所有成员升级后再一次删除多段单元格";
+pub(crate) const PASTE_ARRAYS_LINKS_NEEDS_UPGRADE: &str =
+    "房间中有旧版本客户端，请所有成员升级后再覆盖数组公式或断开外部链接";
+/// Another edit landed while the host was checking this one. Nothing was written.
+pub(crate) const ROOM_EDIT_RACED: &str = "核对期间工作簿已有新编辑，请重新执行";
 const MAX_SHIFT_JOURNAL_ENTRIES: usize = 4_096;
 const MAX_SHIFT_JOURNAL_LATEST: usize = 64;
 const MAX_DEPARTED_SHIFT_LATEST: usize = 16;
@@ -113,6 +117,7 @@ pub(super) struct ShiftJournal {
     used_axis_structural_tx: bool,
     used_subtotal_tx: bool,
     used_band_delete_tx: bool,
+    used_paste_arrays_links: bool,
     latest: HashMap<u32, CommittedShift>,
     acks: HashMap<u32, (u64, u64)>,
     #[cfg(test)]
@@ -2140,6 +2145,11 @@ impl CellShiftHost {
         {
             return Err(BAND_DELETE_NEEDS_UPGRADE.into());
         }
+        if patch.needs_arrays_links_gen13()
+            && !roster.all_peers_have_cap(|c| c.supports_paste_arrays_links())
+        {
+            return Err(PASTE_ARRAYS_LINKS_NEEDS_UPGRADE.into());
+        }
         if patch.needs_sheet_tab_sync() && !roster.all_peers_have_cap(|c| c.supports_sheet_tab_tx()) {
             return Err(
                 "房间中有旧版本客户端，请所有成员升级后再增删、改名、移动、复制或隐藏工作表".into(),
@@ -2606,7 +2616,7 @@ impl CellShiftHost {
         self.check_cells(site, phase, &canonical)?;
         let mut wm = lock_unpoison(&self.wm);
         if wm.seq != observed {
-            return Err("核对期间工作簿已有新编辑，请重新执行".into());
+            return Err(ROOM_EDIT_RACED.into());
         }
         let first_ts = self.clock.load(Ordering::Acquire).max(1) + 1;
         if first_ts + canonical.cells.len() as u64 > sheetcore::sync::MAX_LOGICAL_TS {
@@ -3022,7 +3032,7 @@ impl CellShiftHost {
         self.check_room_tx_locks(site, phase, &canonical)?;
         let mut wm = lock_unpoison(&self.wm);
         if wm.seq != observed {
-            return Err("核对期间工作簿已有新编辑，请重新执行".into());
+            return Err(ROOM_EDIT_RACED.into());
         }
         let forward = phase != CellShiftPhase::Undo;
         let mut first_ts = 0;
@@ -3317,6 +3327,7 @@ impl CellShiftHost {
         journal.used_axis_structural_tx |= matches!(*canonical, RoomTxPatch::AxisStructural(_));
         journal.used_subtotal_tx |= matches!(*canonical, RoomTxPatch::Subtotal(_));
         journal.used_band_delete_tx |= canonical.needs_band_delete_gen10();
+        journal.used_paste_arrays_links |= canonical.needs_arrays_links_gen13();
         if canonical_requires_full_overlay {
             journal.used_full_overlay_tx = true;
         }
@@ -4582,6 +4593,9 @@ impl CellShiftHost {
                 if j.used_band_delete_tx && !caps.supports_band_delete_tx() {
                     return Err("该房间已使用多段单元格删除同步，请升级客户端后加入".into());
                 }
+                if j.used_paste_arrays_links && !caps.supports_paste_arrays_links() {
+                    return Err("该房间已同步数组公式覆盖或断开外部链接，请升级客户端后加入".into());
+                }
                 let rec = j.latest.get_mut(&site).map(|receipt| {
                     receipt.departed_at = None;
                     let (phase, first_ts, rseq) = receipt.stamp;
@@ -5129,6 +5143,9 @@ impl Net {
         }
         if patch.needs_band_delete_gen10() && !self.supports_band_delete_tx() {
             return Err(BAND_DELETE_NEEDS_UPGRADE.into());
+        }
+        if patch.needs_arrays_links_gen13() && !self.supports_paste_arrays_links() {
+            return Err(PASTE_ARRAYS_LINKS_NEEDS_UPGRADE.into());
         }
         if let Some(host) = self.shift_host.clone() {
             if self.pending_structure.swap(true, Ordering::AcqRel) {

@@ -205,7 +205,10 @@ impl SheetApp {
             .filter(|k| rect_contains(from, k.row, k.col))
             .map(|k| (k.row, k.col))
             .collect();
-        let mut workbook_refs = movement.workbook_references(&self.wb);
+        // Pivot patches carry names and charts only, so rules on protected sheets stay as they
+        // are in a room instead of differing between members.
+        let mut workbook_refs = movement
+            .workbook_references(&self.wb, self.net.is_none() && !self.doc.collab.room_lost);
         let fresh_sources: Vec<_> = self
             .wb
             .pivots

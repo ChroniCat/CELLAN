@@ -2435,6 +2435,7 @@ fn pivot_collab_rejected_pivot_edit_recovers_the_saved_state() {
                 && !apps[1].doc.collab.in_snapshot
                 && !apps[1].doc.collab.room_lost
                 && pivots_digest(&apps[1].wb) == pivots_digest(&apps[0].wb)
+                && apps[1].wb.sheets.len() == apps[0].wb.sheets.len()
         });
         assert_eq!(guest.wb.pivots[0].spec.values[0].label.as_deref(), Some("主机标题"), "{case}");
         assert_eq!(sheet_names(&guest), sheet_names(&host), "{case}");

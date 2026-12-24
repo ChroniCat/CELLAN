@@ -5,6 +5,9 @@ use sheetcore::{
 };
 use std::sync::Arc;
 
+/// Automatic retries of an edit that lost a race against another member's edit.
+const MAX_RACE_RETRIES: u8 = 5;
+
 #[derive(Debug)]
 enum State {
     Waiting,
@@ -20,6 +23,7 @@ pub(crate) struct QueuedPaste {
     patch: Arc<RoomTxPatch>,
     coord: crate::cell_shift::OutboxCoord,
     state: State,
+    race_retries: u8,
     badge: Option<LastPasteState>,
     pub(crate) local_image_redo: Option<u64>,
     ai_undo: Option<(usize, u64)>,
@@ -197,6 +201,10 @@ impl SheetApp {
             self.status = "协作成员版本较旧，无法同步动态数组声明。请所有成员升级后重试".into();
             return false;
         }
+        if patch.needs_arrays_links_gen13() && !net.supports_paste_arrays_links() {
+            self.status = crate::net::PASTE_ARRAYS_LINKS_NEEDS_UPGRADE.into();
+            return false;
+        }
         if self
             .doc.collab.shift_intro
             .conditional_queue
@@ -236,6 +244,7 @@ impl SheetApp {
             patch,
             coord,
             state,
+            race_retries: 0,
             badge,
             local_image_redo: None,
             ai_undo: None,
@@ -325,13 +334,31 @@ impl SheetApp {
         if let Some(q) = self.doc.collab.shift_intro.conditional_queue.front_mut()
             && matches!(q.state, State::Submitted)
         {
-            q.state = if reason.contains("重连后宿主未确认")
+            // The retry checks the whole patch again, so an edit to the same cells still stops it.
+            let raced = reason == crate::net::ROOM_EDIT_RACED && q.race_retries < MAX_RACE_RETRIES;
+            q.race_retries += u8::from(raced);
+            q.state = if raced
+                || reason.contains("重连后宿主未确认")
                 || reason.contains("重连后主持人未确认")
             {
                 State::Waiting
             } else {
                 State::Conflict(reason.into())
             };
+        }
+    }
+    /// A commit that moved no cells advances the sequence. Queued edits keep their place.
+    pub(crate) fn advance_seq_with_unmoved_cells(&mut self, seq: u64) {
+        let intro = &mut self.doc.collab.shift_intro;
+        let old = intro.applied_seq;
+        if seq <= old {
+            return;
+        }
+        intro.applied_seq = seq;
+        for q in &mut intro.conditional_queue {
+            if q.coord.epoch.shift_seq == old {
+                q.coord.epoch.shift_seq = seq;
+            }
         }
     }
     pub(crate) fn poll_queued_paste(&mut self) {
@@ -410,6 +437,7 @@ impl SheetApp {
                 .on_hover_text(reason)
                 .clicked()
             {
+                q.race_retries = 0;
                 q.state = State::Waiting;
             }
             if crate::ui_kit::small_action(ui, "放弃此笔编辑").clicked() {

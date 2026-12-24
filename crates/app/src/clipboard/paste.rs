@@ -1556,7 +1556,9 @@ impl SheetApp {
         let cut_rewrites = cut_move.as_ref().map_or_else(Vec::new, |movement| {
             movement.external_formulas(&self.wb, si, (target_last_row, c + w - 1))
         });
-        let mut move_refs = cut_move.as_ref().map_or_else(Default::default, |m| m.workbook_references(&self.wb));
+        let mut move_refs = cut_move.as_ref().map_or_else(Default::default, |m| {
+            m.workbook_references(&self.wb, self.follows_moves_on_protected_sheets())
+        });
 
         if !cut_rewrites.is_empty() {
             touched.extend(cut_rewrites.iter().map(|&(s, rr, cc, _)| (s, rr, cc)));

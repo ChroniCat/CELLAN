@@ -195,10 +195,15 @@ impl CutRange {
         )
     }
 
-    pub(crate) fn workbook_references(&self, wb: &Workbook) -> sheetcore::undo::MoveReferences {
+    /// `follow_protected`: see [`crate::SheetApp::follows_moves_on_protected_sheets`].
+    pub(crate) fn workbook_references(
+        &self,
+        wb: &Workbook,
+        follow_protected: bool,
+    ) -> sheetcore::undo::MoveReferences {
         let split_rows = sheetcore::undo::has_row_gaps(self.rows.as_deref())
             || sheetcore::undo::has_row_gaps(self.dest_rows.as_deref());
-        sheetcore::undo::MoveReferences::plan(wb, split_rows, |f, own| {
+        sheetcore::undo::MoveReferences::plan(wb, split_rows, follow_protected, |f, own| {
             self.rewrite(f, own, false, true)
         })
     }

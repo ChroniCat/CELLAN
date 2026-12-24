@@ -1806,6 +1806,11 @@ impl SheetApp {
         let link_idx = self.wb.links[i].index;
         let name = sheetcore::xlinks::label(&self.wb.links[i]);
         let before_links = self.wb.capture_external_links();
+        if (self.net.is_some() || self.doc.collab.room_lost)
+            && sheetcore::xlinks::break_link_changes_names_or_rules(&self.wb, i)
+        {
+            return self.submit_room_break_link(i).map(|converted| (name, converted));
+        }
         if let Some(reason) = self.break_link_room_conflict(i, &before_links) {
             self.status = reason;
             return None;
@@ -1851,8 +1856,50 @@ impl SheetApp {
         Some((name, converted))
     }
 
-    /// Members receive the changed cells and the new link list, nothing else. Refuse a break
-    /// that would leave them with names or rules numbered for the old list.
+    /// Names, rules and calculated columns change together with the link, so the whole edit is
+    /// one room transaction. Nothing is written until the host confirms it.
+    fn submit_room_break_link(&mut self, i: usize) -> Option<usize> {
+        if self.net.is_none() {
+            self.status = crate::i18n::pick(
+                "协作会话已关闭，未断开链接",
+                "The shared session has ended. The link was not broken",
+            )
+            .into();
+            return None;
+        }
+        let mut draft = self.wb.clone();
+        let converted = sheetcore::xlinks::break_link(&mut draft, i);
+        let Some(patch) = sheetcore::cell_shift_patch::ConditionalPastePatch::between_broken_link(
+            &self.wb,
+            &draft,
+            self.sheet_idx,
+            i,
+        ) else {
+            self.status = crate::i18n::pick(
+                "断开该链接涉及的内容超出协作事务范围，请退出共享后再操作",
+                "Breaking this link changes too much for a shared session. Leave it to break this link",
+            )
+            .into();
+            return None;
+        };
+        let Ok(id) = getrandom::u64() else {
+            self.status = crate::i18n::pick(
+                "无法创建协作事务，请重试",
+                "Cannot create the shared edit. Try again",
+            )
+            .into();
+            return None;
+        };
+        self.queue_room_paste(
+            id,
+            sheetcore::sync::CellShiftPhase::Forward,
+            std::sync::Arc::new(sheetcore::tx::RoomTxPatch::ConditionalPaste(patch)),
+            None,
+        )
+        .then_some(converted)
+    }
+
+    /// Members receive the changed cells and the new link list, nothing else.
     fn break_link_room_conflict(
         &self,
         i: usize,
@@ -1860,12 +1907,6 @@ impl SheetApp {
     ) -> Option<String> {
         if self.net.is_none() && !self.doc.collab.room_lost {
             return None;
-        }
-        if sheetcore::xlinks::break_link_changes_names_or_rules(&self.wb, i) {
-            return Some(crate::i18n::pick(
-                "定义名称、条件格式、数据验证或表格计算列引用了外部链接，协作期间无法同步断开，请退出共享后再操作",
-                "Names, conditional formats, validations or table columns use external links. Leave the shared session to break this link",
-            ).into());
         }
         let mut after = before.0.clone();
         after.remove(i);
@@ -3020,20 +3061,6 @@ impl SheetApp {
             .collect()
     }
 
-    fn content_coords_clear_any_array(&self, sheet: usize, content_coords: &[(u32, u32)]) -> bool {
-        if sheet >= self.wb.sheets.len()
-            || self.wb.sheet(sheet).arrays.is_empty()
-            || content_coords.is_empty()
-        {
-            return false;
-        }
-        let mut sorted = content_coords.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
-        let mut after_arrays = self.wb.sheet(sheet).arrays.clone();
-        sheetcore::tx::remove_fully_covered_arrays(&mut after_arrays, &sorted)
-    }
-
     /// Check the two permissions independently. A style-only target can be locked for
     /// content, and a target that receives both kinds of edits must pass both checks.
     pub(crate) fn preflight_cell_write_access(
@@ -3353,19 +3380,6 @@ impl SheetApp {
         let prepared = self.prepare_cell_batch_tx_with_options(intent, label, None, true)?;
         if clears_target_rich && (self.net.is_some() || self.doc.collab.room_lost) {
             prepared.guard.verify(self)?;
-            let content_coords: Vec<(u32, u32)> = prepared
-                .intent
-                .writes
-                .iter()
-                .filter(|w| w.cell.is_some())
-                .map(|w| (w.row, w.col))
-                .collect();
-            if self.content_coords_clear_any_array(sheet, &content_coords) {
-                self.status = format!(
-                    "协作房间内暂不支持在覆盖数组公式的同时清除富文本，请先清除数组公式后再{label}"
-                );
-                return Err(TxError::CollabRejected);
-            }
             let mut draft = self.wb.clone();
             let commit = WorkbookTx::execute_with_label(
                 &mut draft,
@@ -3439,28 +3453,9 @@ impl SheetApp {
                 Ok(ValuesBatchOutcome::Committed(outcome))
             };
         }
-        let sheet = intent.sheet;
-        let clears_cse_array = in_room
-            && sheet < self.wb.sheets.len()
-            && !self.wb.sheet(sheet).arrays.is_empty()
-            && {
-                let coords: Vec<(u32, u32)> = intent
-                    .writes
-                    .iter()
-                    .filter(|w| w.cell.is_some())
-                    .map(|w| (w.row, w.col))
-                    .collect();
-                self.content_coords_clear_any_array(sheet, &coords)
-            };
         let tx = TxIntent::SheetPaste(Box::new(intent));
         WorkbookTx::preflight(&self.wb, &tx)?;
         if in_room {
-            if clears_cse_array {
-                self.status = format!(
-                    "协作房间内暂不支持通过复合粘贴覆盖数组公式，请先清除数组公式后再{label}"
-                );
-                return Err(TxError::CollabRejected);
-            }
             let mut draft = self.wb.clone();
             let commit =
                 WorkbookTx::execute_with_label(&mut draft, tx, Some(label.into()), focus)?;
