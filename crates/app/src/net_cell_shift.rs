@@ -631,6 +631,7 @@ pub(super) fn workbook_overlay_hash(
         hash_debug(&mut h, &wb.biff8_row_ops);
     }
     wb.protection_dirty.hash(&mut h);
+    wb.file_sharing_dirty.hash(&mut h);
     wb.protection.is_some().hash(&mut h);
     if let Some(p) = &wb.protection {
         hash_debug(&mut h, p);
@@ -1130,6 +1131,7 @@ fn workbook_fast_sync_stamp(
     wb.try_shared_disk_digest_for_current_path().hash(&mut h);
     wb.biff8_row_ops.len().hash(&mut h);
     wb.protection_dirty.hash(&mut h);
+    wb.file_sharing_dirty.hash(&mut h);
     wb.protection.is_some().hash(&mut h);
     wb.file_sharing.is_some().hash(&mut h);
     wb.sheets.len().hash(&mut h);

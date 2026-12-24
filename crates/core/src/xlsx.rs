@@ -1469,6 +1469,7 @@ fn load_rust_inner_opts<'a>(
         protection: crate::protection::parse_workbook_tag(&workbook_xml),
         file_sharing: crate::file_sharing::FileSharing::parse(&workbook_xml),
         protection_dirty: false,
+        file_sharing_dirty: false,
         dirty: false,
         styles: crate::style::StyleTable::new(),
         chart_edits: Vec::new(),
@@ -2773,6 +2774,7 @@ pub struct SaveReceipt {
         Option<crate::protection::WorkbookProtection>,
         Option<crate::file_sharing::FileSharing>,
     )>,
+    ooxml_committed_file_sharing: Option<Option<crate::file_sharing::FileSharing>>,
     ooxml_committed_active_sheet: Option<Option<usize>>,
     ooxml_committed_pivots: Vec<SavedPivot>,
     ooxml_committed_removed_pivots: Vec<String>,
@@ -2975,7 +2977,15 @@ impl SaveReceipt {
                 && wb.biff8_row_ops.is_empty()
                 && wb.pivot_shifts.is_empty()
             {
+                let biff8_sharing_same = crate::file_sharing::FileSharing::same_option_policy(
+                    &wb.file_sharing,
+                    &self.biff8_source_file_sharing,
+                );
+                if biff8_sharing_same {
+                    wb.file_sharing_dirty = false;
+                }
                 let mut any_post_snapshot_dirty = wb.protection_dirty
+                    || (wb.file_sharing_dirty && !biff8_sharing_same)
                     || tabs_changed
                     || !wb.pivots.iter()
                         .map(|p| crate::pivot_sync::PortablePivotModel::from_model(p, wb))
@@ -3480,13 +3490,20 @@ impl SaveReceipt {
             }
             if let Some((saved_prot, saved_sharing)) = &self.ooxml_committed_protection
                 && wb.protection == *saved_prot
-                && match (&wb.file_sharing, saved_sharing) {
-                    (Some(a), Some(b)) => a.same_policy(b),
-                    (None, None) => true,
-                    _ => false,
-                }
+                && crate::file_sharing::FileSharing::same_option_policy(
+                    &wb.file_sharing,
+                    saved_sharing,
+                )
             {
                 wb.protection_dirty = false;
+            }
+            if let Some(saved_sharing) = &self.ooxml_committed_file_sharing
+                && crate::file_sharing::FileSharing::same_option_policy(
+                    &wb.file_sharing,
+                    saved_sharing,
+                )
+            {
+                wb.file_sharing_dirty = false;
             }
             if let Some(saved_active) = self.ooxml_committed_active_sheet
                 && wb.active_sheet == saved_active
@@ -3501,8 +3518,8 @@ impl SaveReceipt {
             let all_unchanged = prefix >= saved_table.len();
             (saved_table, prefix, all_unchanged)
         });
-        let mut any_post_snapshot_dirty =
-            !self.sheets.is_empty() && (wb.names_dirty || wb.protection_dirty);
+        let mut any_post_snapshot_dirty = !self.sheets.is_empty()
+            && (wb.names_dirty || wb.protection_dirty || wb.file_sharing_dirty);
         let mut retired = Vec::new();
         let wb_styles = &wb.styles;
         for sheet in &mut wb.sheets {
@@ -4039,6 +4056,8 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
         ooxml_committed_protection: wb
             .protection_dirty
             .then(|| (wb.protection.clone(), wb.file_sharing.clone())),
+        ooxml_committed_file_sharing: (wb.file_sharing_dirty || wb.protection_dirty)
+            .then(|| wb.file_sharing.clone()),
         ooxml_committed_active_sheet: wb.active_sheet_dirty.then_some(wb.active_sheet),
         ooxml_committed_pivots: write.committed_pivots,
         ooxml_committed_removed_pivots: write.committed_removed_pivots,
@@ -5434,6 +5453,7 @@ fn bind_shared_package(wb: &mut Cow<'_, Workbook>, source: &crate::model::Packag
         let snapshot = wb.to_mut();
         snapshot.names_dirty = true;
         snapshot.protection_dirty = true;
+        snapshot.file_sharing_dirty = true;
         for sheet in &mut snapshot.sheets {
             rewrite_shared_sheet(sheet);
         }
@@ -5508,6 +5528,7 @@ fn bind_shared_package(wb: &mut Cow<'_, Workbook>, source: &crate::model::Packag
     if base.full_rewrite {
         snapshot.names_dirty = true;
         snapshot.protection_dirty = true;
+        snapshot.file_sharing_dirty = true;
         for sheet in &mut snapshot.sheets {
             sheet.source_part = targets.get(&sheet.name).cloned();
             sheet.source_needs_dom_repair = false;
@@ -7060,6 +7081,7 @@ fn try_save_encrypted_delta_in_memory(
         || !wb.unsaved_shifts().is_empty()
         || wb.names_dirty
         || wb.protection_dirty
+        || wb.file_sharing_dirty
         || wb.active_sheet_dirty
         || wb.audit.log.is_some()
         || wb.audit.strip_on_save
@@ -7633,6 +7655,7 @@ fn try_load_ooxml_from_memory(
         protection: crate::protection::parse_workbook_tag(&workbook_xml),
         file_sharing: crate::file_sharing::FileSharing::parse(&workbook_xml),
         protection_dirty: false,
+        file_sharing_dirty: false,
         dirty: false,
         styles: crate::style::StyleTable::new(),
         chart_edits: Vec::new(),
@@ -8786,6 +8809,7 @@ fn save_plain_base(
         let snapshot = input.to_mut();
         snapshot.names_dirty = true;
         snapshot.protection_dirty = true;
+        snapshot.file_sharing_dirty = true;
         for sheet in &mut snapshot.sheets {
             sheet.saved_cells = None;
             sheet.source_cells = None;
@@ -9745,13 +9769,17 @@ fn save_plain_at(
     must_save!("sheet-states", crate::patch::apply_sheet_states(path, wb));
     must_save!("sheet-views", crate::patch::apply_sheet_views(path, wb));
     must_save!("active-tab", crate::patch::apply_workbook_active_tab(path, wb));
-    if wb.protection_dirty || (fresh_base && wb.protection.is_some()) {
+    if wb.protection_dirty
+        || wb.file_sharing_dirty
+        || (fresh_base && (wb.protection.is_some() || wb.file_sharing.is_some()))
+    {
         let mut wb_prot_tmp;
-        let wb_ref = if wb.protection_dirty {
+        let wb_ref = if wb.protection_dirty || wb.file_sharing_dirty {
             wb
         } else {
             wb_prot_tmp = wb.clone();
-            wb_prot_tmp.protection_dirty = true;
+            wb_prot_tmp.protection_dirty = wb.protection.is_some();
+            wb_prot_tmp.file_sharing_dirty = wb.file_sharing.is_some();
             &wb_prot_tmp
         };
         must_save!(
@@ -9765,6 +9793,7 @@ fn save_plain_at(
         && delta_summary.handled_workbook_calc_props
         && !wb.names_dirty
         && !wb.protection_dirty
+        && !wb.file_sharing_dirty
         && !fail_step_active);
     if need_stage3_calc_props
         && let Some(wb_bytes) = crate::patch::stage_read_part(path, "xl/workbook.xml")
@@ -9881,6 +9910,7 @@ fn save_plain_at(
         && !any_rels_dirty
         && !wb.names_dirty
         && !wb.protection_dirty
+        && !wb.file_sharing_dirty
         && !wants_macro
         && target_is_xlsx
         && base_ct_is_xlsx

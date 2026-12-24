@@ -1604,6 +1604,9 @@ fn describe_remaining_dirty_flags(wb: &Workbook) -> String {
     if wb.protection_dirty {
         parts.push("protection".into());
     }
+    if wb.file_sharing_dirty {
+        parts.push("file_sharing".into());
+    }
     if !wb.pivots_removed_parts.is_empty() {
         parts.push("pivots_removed".into());
     }

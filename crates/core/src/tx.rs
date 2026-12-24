@@ -1806,7 +1806,7 @@ pub enum TxDelta {
     DiagonalHeader(Box<DiagonalHeaderUndoDelta>),
     /// Reversible single-step external link break delta (`wb.links`, `wb.names`, cells, spills, CF/DV).
     BreakLink(Box<crate::xlinks::BreakLinkUndoDelta>),
-    /// Reversible single-step workbook `file_sharing` + `protection_dirty` delta.
+    /// Reversible single-step workbook `file_sharing` delta (`file_sharing_dirty` is always marked true on apply/undo/redo).
     FileSharing(Box<FileSharingUndoDelta>),
 }
 
@@ -1815,14 +1815,11 @@ pub enum TxDelta {
 pub struct FileSharingUndoDelta {
     pub before: Option<crate::file_sharing::FileSharing>,
     pub after: Option<crate::file_sharing::FileSharing>,
-    pub protection_dirty_before: bool,
-    pub protection_dirty_after: bool,
 }
 
 impl FileSharingUndoDelta {
     pub fn is_empty(&self) -> bool {
         crate::file_sharing::FileSharing::same_option_policy(&self.before, &self.after)
-            && self.protection_dirty_before == self.protection_dirty_after
     }
 
     pub fn payload_bytes(&self) -> usize {
@@ -1830,13 +1827,14 @@ impl FileSharingUndoDelta {
     }
 
     pub fn replay(&self, wb: &mut Workbook, redo: bool) {
-        if redo {
-            wb.file_sharing = self.after.clone();
-            wb.protection_dirty = self.protection_dirty_after;
+        wb.file_sharing = if redo {
+            self.after.clone()
         } else {
-            wb.file_sharing = self.before.clone();
-            wb.protection_dirty = self.protection_dirty_before;
-        }
+            self.before.clone()
+        };
+        // Always mark `file_sharing_dirty = true` on apply, undo, and redo so Save -> Undo -> Save
+        // always persists the reverted `<fileSharing>` state without touching `wb.protection_dirty`.
+        wb.file_sharing_dirty = true;
     }
 }
 
@@ -4579,20 +4577,7 @@ impl WorkbookTx {
                     return Err(TxError::NoOp);
                 }
                 let before = wb.file_sharing.clone();
-                let protection_dirty_before = wb.protection_dirty;
-                let matches_biff8_baseline = wb.biff8_source.is_some()
-                    && wb.protection.is_none()
-                    && crate::file_sharing::FileSharing::same_option_policy(
-                        &after,
-                        &wb.biff8_source_file_sharing,
-                    );
-                let protection_dirty_after = !matches_biff8_baseline;
-                let delta = FileSharingUndoDelta {
-                    before,
-                    after,
-                    protection_dirty_before,
-                    protection_dirty_after,
-                };
+                let delta = FileSharingUndoDelta { before, after };
                 delta.replay(wb, true);
                 Ok(TxCommit {
                     label,

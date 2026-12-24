@@ -786,13 +786,15 @@ mod tests {
         let ro = FileSharing::new(true, "审计".into(), None);
         app.apply_workbook_file_sharing(Some(ro.clone()), "已启用建议只读".into());
         assert_eq!(app.undo.depth().0, 1);
-        assert!(app.wb.protection_dirty);
+        assert!(app.wb.file_sharing_dirty);
+        assert!(!app.wb.protection_dirty);
         assert!(sheetcore::xlsx::save_atomic(&xls_path, &app.wb).is_err());
 
-        // 取消设置回 None：清除 file_sharing 横幅、恢复 protection_dirty = false、允许 .xls 原地保存
+        // 取消设置回 None：清除 file_sharing 横幅、不污染 protection_dirty、允许 .xls 原地保存
         app.apply_workbook_file_sharing(None, "已取消修改密码与建议只读".into());
         assert_eq!(app.undo.depth().0, 2);
         assert!(app.wb.file_sharing.is_none());
+        assert!(app.wb.file_sharing_dirty);
         assert!(!app.wb.protection_dirty);
         assert!(
             app.doc.load.notice.is_none(),
@@ -803,15 +805,18 @@ mod tests {
         // 撤销回到建议只读，再撤销回到无保护，再重做回到建议只读
         assert!(app.apply_undo(false));
         assert!(app.wb.file_sharing.as_ref().is_some_and(|f| f.same_policy(&ro)));
-        assert!(app.wb.protection_dirty);
+        assert!(app.wb.file_sharing_dirty);
+        assert!(!app.wb.protection_dirty);
 
         assert!(app.apply_undo(false));
         assert!(app.wb.file_sharing.is_none());
+        assert!(app.wb.file_sharing_dirty);
         assert!(!app.wb.protection_dirty);
         sheetcore::xlsx::save_atomic(&xls_path, &app.wb).unwrap();
 
         assert!(app.apply_undo(true));
         assert!(app.wb.file_sharing.as_ref().is_some_and(|f| f.same_policy(&ro)));
+        assert!(app.wb.file_sharing_dirty);
 
         // 协作断连状态下禁止撤销 FileSharing 历史
         app.doc.collab.room_lost = true;

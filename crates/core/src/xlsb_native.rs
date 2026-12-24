@@ -381,6 +381,7 @@ pub(crate) fn stage_with_meta(
             && wb.protection.is_none()
             && wb.file_sharing.is_none()
             && !wb.protection_dirty
+            && !wb.file_sharing_dirty
             && !wb.names_dirty
             && !wb.links_removed
             && wb.pivot_shifts.is_empty()
