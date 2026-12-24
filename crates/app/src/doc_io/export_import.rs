@@ -251,6 +251,12 @@ pub(crate) fn finish_import_workbook(host: &mut impl DocIoHost, other: Workbook)
                 .entry(sid)
                 .or_insert_with(|| dst_styles.copy_from(&other.styles, sid))
         };
+        let mut other_media = other
+            .sheets
+            .iter()
+            .any(|s| s.pictures.iter().any(|p| p.data.is_none() && !p.part.is_empty()))
+            .then(|| other.open_media_zip_source())
+            .flatten();
         for src in other.sheets.iter() {
             let base = src.name.clone();
             let mut name = base.clone();
@@ -265,6 +271,17 @@ pub(crate) fn finish_import_workbook(host: &mut impl DocIoHost, other: Workbook)
                 n += 1;
             }
             let mut sheet = src.clone();
+            if let Some(zip_src) = other_media.as_mut() {
+                const HYDRATE_CAP: usize = 64 * 1024 * 1024;
+                for pic in &mut sheet.pictures {
+                    if pic.data.is_none()
+                        && !pic.part.is_empty()
+                        && let Some(bytes) = zip_src.read_part(&pic.part, HYDRATE_CAP)
+                    {
+                        pic.data = Some(std::sync::Arc::new(bytes));
+                    }
+                }
+            }
             sheet.name = name.clone();
             // 重映射全部单元格、行、列样式到目标工作簿样式表，避免跨簿样式号错乱。
             // 沿压缩区间与均匀列页运行重映射，避免百万行/整列样式在 UI 线程逐格展开。

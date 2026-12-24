@@ -649,6 +649,9 @@ impl Default for ReferenceLine {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AxisConfig {
     pub title: String,
+    /// 动态坐标轴标题单元格公式引用（`<c:title><c:tx><c:strRef><c:f>` 或 `<cx:axis><cx:title><cx:tx><cx:txData><cx:f>`）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title_ref: String,
     pub min: Option<f64>,
     pub max: Option<f64>,
     pub major_unit: Option<f64>,
@@ -672,6 +675,7 @@ impl PartialEq for AxisConfig {
     fn eq(&self, other: &Self) -> bool {
         let Self {
             title,
+            title_ref,
             min,
             max,
             major_unit,
@@ -687,6 +691,7 @@ impl PartialEq for AxisConfig {
             minor_time_unit,
         } = self;
         *title == other.title
+            && *title_ref == other.title_ref
             && opt_f64_eq(*min, other.min)
             && opt_f64_eq(*max, other.max)
             && opt_f64_eq(*major_unit, other.major_unit)
@@ -707,6 +712,7 @@ impl Default for AxisConfig {
     fn default() -> Self {
         Self {
             title: String::new(),
+            title_ref: String::new(),
             min: None,
             max: None,
             major_unit: None,
@@ -1196,6 +1202,11 @@ pub struct LabelOpts {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ChartFormula {
     Source,
+    Title,
+    XAxisTitle,
+    YAxisTitle,
+    Y2AxisTitle,
+    Extra(usize),
     Name(usize),
     Categories(usize),
     Values(usize),
@@ -1204,7 +1215,16 @@ pub enum ChartFormula {
 
 impl ChartFormula {
     pub(crate) fn fields(chart: &Chart) -> impl Iterator<Item = Self> {
-        std::iter::once(Self::Source).chain((0..chart.series.len()).flat_map(|n| {
+        [
+            Self::Source,
+            Self::Title,
+            Self::XAxisTitle,
+            Self::YAxisTitle,
+            Self::Y2AxisTitle,
+        ]
+        .into_iter()
+        .chain((0..chart.extra_refs.len()).map(Self::Extra))
+        .chain((0..chart.series.len()).flat_map(|n| {
             [
                 Self::Name(n),
                 Self::Categories(n),
@@ -1216,6 +1236,11 @@ impl ChartFormula {
     pub(crate) fn get(self, ch: &Chart) -> Option<&str> {
         Some(match self {
             Self::Source => &ch.source_range,
+            Self::Title => &ch.title_ref,
+            Self::XAxisTitle => &ch.x_axis.title_ref,
+            Self::YAxisTitle => &ch.y_axis.title_ref,
+            Self::Y2AxisTitle => &ch.y2_axis.title_ref,
+            Self::Extra(n) => ch.extra_refs.get(n)?.as_str(),
             Self::Name(n) => &ch.series.get(n)?.name_ref,
             Self::Categories(n) => &ch.series.get(n)?.cat_ref,
             Self::Values(n) => &ch.series.get(n)?.val_ref,
@@ -1225,6 +1250,11 @@ impl ChartFormula {
     pub(crate) fn set(self, ch: &mut Chart, text: &str) -> Option<()> {
         let slot = match self {
             Self::Source => &mut ch.source_range,
+            Self::Title => &mut ch.title_ref,
+            Self::XAxisTitle => &mut ch.x_axis.title_ref,
+            Self::YAxisTitle => &mut ch.y_axis.title_ref,
+            Self::Y2AxisTitle => &mut ch.y2_axis.title_ref,
+            Self::Extra(n) => ch.extra_refs.get_mut(n)?,
             Self::Name(n) => ch.series.get_mut(n).map(|s| &mut s.name_ref)?,
             Self::Categories(n) => ch.series.get_mut(n).map(|s| &mut s.cat_ref)?,
             Self::Values(n) => ch.series.get_mut(n).map(|s| &mut s.val_ref)?,
@@ -1515,6 +1545,10 @@ pub struct Chart {
     pub picture_depth: usize,
     pub kind: ChartKind,
     pub title: String,
+    /// 动态图表标题单元格公式引用（`<c:title><c:tx><c:strRef><c:f>` 或 `<cx:title><cx:tx><cx:txData><cx:f>`）
+    pub title_ref: String,
+    /// ChartEx 额外公开公式（如多级 `<cx:strDim>`、多余 `<cx:numDim>`、未建模 `<cx:txData>` 或 Unknown ChartEx 公式）
+    pub extra_refs: Vec<String>,
     pub series: Vec<Series>,
     pub legend: bool,
     /// 锚点（单元格坐标，含右下角 `(r1, c1, r2, c2)`）
@@ -1582,6 +1616,8 @@ impl PartialEq for Chart {
             picture_depth,
             kind,
             title,
+            title_ref,
+            extra_refs,
             series,
             legend,
             anchor,
@@ -1619,6 +1655,8 @@ impl PartialEq for Chart {
             && *picture_depth == other.picture_depth
             && *kind == other.kind
             && *title == other.title
+            && *title_ref == other.title_ref
+            && *extra_refs == other.extra_refs
             && *series == other.series
             && *legend == other.legend
             && *anchor == other.anchor
@@ -1661,6 +1699,8 @@ impl Default for Chart {
             picture_depth: usize::MAX,
             kind: ChartKind::Column,
             title: String::new(),
+            title_ref: String::new(),
+            extra_refs: Vec::new(),
             series: Vec::new(),
             legend: true,
             anchor: (0, 0, 14, 8),
@@ -2329,6 +2369,8 @@ impl Chart {
             picture_depth: self.picture_depth,
             kind: self.kind,
             title: self.title.clone(),
+            title_ref: self.title_ref.clone(),
+            extra_refs: self.extra_refs.clone(),
             series: self.series.iter().map(Series::clone_without_data).collect(),
             legend: self.legend,
             anchor: self.anchor,
@@ -2388,6 +2430,7 @@ impl Chart {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let hash_axis = |ax: &AxisConfig, h: &mut std::collections::hash_map::DefaultHasher| {
             ax.title.hash(h);
+            ax.title_ref.hash(h);
             ax.min.map(f64::to_bits).hash(h);
             ax.max.map(f64::to_bits).hash(h);
             ax.major_unit.map(f64::to_bits).hash(h);
@@ -2405,6 +2448,8 @@ impl Chart {
         self.rotation.hash(&mut h);
         self.kind.hash(&mut h);
         self.title.hash(&mut h);
+        self.title_ref.hash(&mut h);
+        self.extra_refs.hash(&mut h);
         self.subtitle.hash(&mut h);
         self.legend.hash(&mut h);
         self.legend_pos.hash(&mut h);
@@ -2679,6 +2724,33 @@ impl Chart {
                 }
             }
         }
+        for r in [
+            &mut self.title_ref,
+            &mut self.x_axis.title_ref,
+            &mut self.y_axis.title_ref,
+            &mut self.y2_axis.title_ref,
+        ] {
+            if r.is_empty() {
+                continue;
+            }
+            let nf = rewrite(r);
+            if nf != *r {
+                self.ref_fixes.push((r.clone(), nf.clone()));
+                *r = nf;
+                changed = true;
+            }
+        }
+        for r in self.extra_refs.iter_mut() {
+            if r.is_empty() {
+                continue;
+            }
+            let nf = rewrite(r);
+            if nf != *r {
+                self.ref_fixes.push((r.clone(), nf.clone()));
+                *r = nf;
+                changed = true;
+            }
+        }
         if !self.source_range.is_empty() {
             let nf = rewrite(&self.source_range);
             if nf != self.source_range {
@@ -2843,6 +2915,11 @@ fn load_charts_for_part<R: std::io::Read + std::io::Seek>(
                 chartex_title(&cx)
             } else {
                 String::new()
+            },
+            extra_refs: if is_ex {
+                extract_chartex_public_refs(&cx)
+            } else {
+                Vec::new()
             },
             legend: false,
             legend_pos: String::new(),
@@ -3789,7 +3866,41 @@ fn post_fill(ch: &mut Chart, xml: &str, theme: Option<&crate::style_theme::Theme
         ax.show_minor_grid = seg.contains("minorGridlines");
         ax.hidden = seg.contains("delete val=\"1\"");
         ax.reverse = seg.contains("orientation val=\"maxMin\"");
-        if let Some(t) = seg.find("<a:t>") {
+        if let Some(t_start) = seg.find("<c:title").or_else(|| seg.find("<title")) {
+            let t_seg = &seg[t_start..];
+            let t_end = t_seg
+                .find("</c:title>")
+                .or_else(|| t_seg.find("</title>"))
+                .unwrap_or(t_seg.len());
+            let title_block = &t_seg[..t_end];
+            if let Some(t) = title_block.find("<a:t>") {
+                let v = &title_block[t + 5..];
+                if let Some(q) = v.find("</a:t>") {
+                    ax.title = crate::model::xml_unescape(&v[..q]);
+                }
+            }
+            if let Some((open_len, f_start)) = title_block
+                .find("<c:f>")
+                .map(|p| (5, p))
+                .or_else(|| title_block.find("<f>").map(|p| (3, p)))
+            {
+                let v = &title_block[f_start + open_len..];
+                if let Some(q) = v.find("</c:f>").or_else(|| v.find("</f>")) {
+                    ax.title_ref = crate::model::xml_unescape(v[..q].trim());
+                }
+            }
+            if ax.title.is_empty()
+                && let Some((open_len, v_start)) = title_block
+                    .find("<c:v>")
+                    .map(|p| (5, p))
+                    .or_else(|| title_block.find("<v>").map(|p| (3, p)))
+            {
+                let v = &title_block[v_start + open_len..];
+                if let Some(q) = v.find("</c:v>").or_else(|| v.find("</v>")) {
+                    ax.title = crate::model::xml_unescape(v[..q].trim());
+                }
+            }
+        } else if let Some(t) = seg.find("<a:t>") {
             let v = &seg[t + 5..];
             if let Some(q) = v.find("</a:t>") {
                 ax.title = crate::model::xml_unescape(&v[..q]);
@@ -4138,6 +4249,7 @@ pub fn parse_chart_with_theme(
     let mut radar_style = String::new();
     let mut bar_dir = String::new();
     let mut title = String::new();
+    let mut title_ref = String::new();
     let mut series: Vec<Series> = Vec::new();
     let mut legend = false;
     let mut legend_pos = String::new();
@@ -4432,6 +4544,8 @@ pub fn parse_chart_with_theme(
                             } else if in_val && s.val_ref.is_empty() {
                                 s.val_ref = text.clone();
                             }
+                        } else if in_title && title_ref.is_empty() && !text.is_empty() {
+                            title_ref = text.clone();
                         }
                     }
                     "barChart" | "bar3DChart" | "lineChart" | "line3DChart" | "areaChart"
@@ -4542,6 +4656,7 @@ pub fn parse_chart_with_theme(
         kind: final_k,
         pivot_source,
         title,
+        title_ref,
         series,
         legend,
         anchor: (0, 0, 14, 8),
@@ -4613,120 +4728,273 @@ fn resolve_plot_kind(base: ChartKind, bar_dir: &str, grouping: &str) -> ChartKin
     }
 }
 
+/// 收集 `chartEx` XML 中所有非内部私有（非 `_xlchart.*`）的 `<cx:strDim>` / `<cx:numDim>` / `<cx:txData>` 公式。
+fn extract_chartex_public_refs(xml: &str) -> Vec<String> {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return Vec::new();
+    };
+    let mut refs = Vec::new();
+    for node in doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "f") {
+        let Some(parent) = node.parent_element() else {
+            continue;
+        };
+        if !matches!(parent.tag_name().name(), "strDim" | "numDim" | "txData") {
+            continue;
+        }
+        let text: String = node.children().filter(|c| c.is_text()).filter_map(|c| c.text()).collect();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with("_xlchart.") {
+            refs.push(trimmed.to_owned());
+        }
+    }
+    refs
+}
+
 /// 尝试原生解析 Excel 2016+ `chartEx`（瀑布图/漏斗图/树图/直方图/箱线图）。
 /// 若该 `chartEx` 仅含 Excel 内部私有公式 `_xlchart.v1.*` 且无内联缓存数据点，返回 `None`，
 /// 交由上层保持 `ChartKind::Unknown` 并逐字节无损保留原部件。
-fn parse_chartex(xml: &str) -> Option<Chart> {
-    let mut r = Reader::from_str(xml);
-    let mut layout_id = String::new();
-    let mut has_binning = false;
-    let mut title = chartex_title(xml);
-    let mut series_name = String::new();
-    let mut cat_ref = String::new();
-    let mut val_ref = String::new();
-    let mut cats = Vec::new();
-    let mut vals = Vec::new();
-    let mut subtotals = Vec::new();
-    let mut in_str_dim = false;
-    let mut in_num_dim = false;
-    let mut in_tx = false;
-    let mut in_f = false;
-    let mut in_pt = false;
-    let mut pt_idx: Option<usize> = None;
-    let mut buf = String::new();
-
-    loop {
-        match r.read_event() {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                let nm = e.name();
-                let name = local(nm.as_ref());
-                match name {
-                    "series" => {
-                        for a in e.attributes().flatten() {
-                            if a.key.as_ref().ends_with("layoutId") {
-                                layout_id = crate::model::xml_unescape(&a.value.to_string());
+pub(crate) fn parse_chartex(xml: &str) -> Option<Chart> {
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    let root = doc.root_element();
+    let ns = root.tag_name().namespace();
+    let tag = |n: roxmltree::Node, name: &str| {
+        n.is_element() && n.tag_name().name() == name && n.tag_name().namespace() == ns
+    };
+    let elem_text = |n: roxmltree::Node| -> String {
+        n.children()
+            .filter(|c| c.is_text())
+            .filter_map(|c| c.text())
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    };
+    let parse_tx_node = |tx_parent: roxmltree::Node| -> (String, String) {
+        let mut formula = String::new();
+        let mut text = String::new();
+        for tx in tx_parent.children().filter(|n| tag(*n, "tx")) {
+            for child in tx.children().filter(|n| n.is_element()) {
+                if tag(child, "txData") {
+                    for sub in child.children().filter(|n| n.is_element()) {
+                        if tag(sub, "f") && formula.is_empty() {
+                            let f = elem_text(sub);
+                            if !f.is_empty() && !f.starts_with("_xlchart.") {
+                                formula = f;
                             }
+                        } else if tag(sub, "v") && text.is_empty() {
+                            text = elem_text(sub);
                         }
                     }
-                    "binning" => has_binning = true,
-                    "strDim" => in_str_dim = true,
-                    "numDim" => in_num_dim = true,
-                    "txData" => in_tx = true,
-                    "f" => in_f = true,
-                    "pt" => {
-                        in_pt = true;
-                        pt_idx = e.attributes().flatten().find_map(|a| {
-                            a.key
-                                .as_ref()
-                                .ends_with("idx")
-                                .then(|| a.value.to_string().parse::<usize>().ok())
-                                .flatten()
-                        });
+                } else if child.tag_name().name() == "rich" && text.is_empty() {
+                    let rich: String = child
+                        .descendants()
+                        .filter(|n| n.is_element() && n.tag_name().name() == "t")
+                        .map(elem_text)
+                        .collect();
+                    if !rich.is_empty() {
+                        text = rich;
                     }
-                    "idx" => {
-                        if let Some(v) = e.attributes().flatten().find_map(|a| {
-                            a.key
-                                .as_ref()
-                                .ends_with("val")
-                                .then(|| a.value.to_string().parse::<usize>().ok())
-                                .flatten()
-                        }) {
-                            subtotals.push(v);
-                        }
-                    }
-                    _ => {}
                 }
             }
-            Ok(Event::Text(t)) => buf.push_str(&crate::model::xml_unescape(&t)),
-            Ok(Event::End(e)) => {
-                let nm = e.name();
-                let name = local(nm.as_ref());
-                let text = buf.trim().to_string();
-                match name {
-                    "strDim" => in_str_dim = false,
-                    "numDim" => in_num_dim = false,
-                    "txData" => in_tx = false,
-                    "f" => {
-                        in_f = false;
-                        if !text.starts_with("_xlchart.") {
-                            if in_str_dim && cat_ref.is_empty() {
-                                cat_ref = text.clone();
-                            } else if in_num_dim && val_ref.is_empty() {
-                                val_ref = text.clone();
-                            }
+        }
+        (formula, text)
+    };
+
+    struct DataBlock {
+        id: Option<String>,
+        str_dims: Vec<(String, Vec<String>)>,
+        num_dims: Vec<(String, Vec<f64>)>,
+    }
+
+    let mut data_blocks: Vec<DataBlock> = Vec::new();
+    for data_node in doc.descendants().filter(|n| tag(*n, "data")) {
+        let id = data_node.attribute("id").map(str::to_owned);
+        let mut str_dims = Vec::new();
+        let mut num_dims = Vec::new();
+        for child in data_node.children().filter(|n| n.is_element()) {
+            if tag(child, "strDim") {
+                let mut f = String::new();
+                let mut cats = Vec::new();
+                for sub in child.children().filter(|n| n.is_element()) {
+                    if tag(sub, "f") && f.is_empty() {
+                        let raw = elem_text(sub);
+                        if !raw.is_empty() && !raw.starts_with("_xlchart.") {
+                            f = raw;
                         }
-                    }
-                    "v" => {
-                        if in_tx && series_name.is_empty() {
-                            series_name = text.clone();
-                        }
-                    }
-                    "pt" => {
-                        in_pt = false;
-                        if in_str_dim {
-                            let idx = pt_idx.unwrap_or(cats.len());
+                    } else if tag(sub, "lvl") {
+                        for pt in sub.children().filter(|n| tag(*n, "pt")) {
+                            let idx = pt
+                                .attribute("idx")
+                                .and_then(|v| v.parse::<usize>().ok())
+                                .unwrap_or(cats.len());
                             if cats.len() <= idx {
                                 cats.resize(idx + 1, String::new());
                             }
-                            cats[idx] = text.clone();
-                        } else if in_num_dim {
-                            let v = text.parse::<f64>().unwrap_or(f64::NAN);
-                            let idx = pt_idx.unwrap_or(vals.len());
+                            cats[idx] = elem_text(pt);
+                        }
+                    }
+                }
+                if !f.is_empty() || !cats.is_empty() {
+                    str_dims.push((f, cats));
+                }
+            } else if tag(child, "numDim") {
+                let mut f = String::new();
+                let mut vals = Vec::new();
+                for sub in child.children().filter(|n| n.is_element()) {
+                    if tag(sub, "f") && f.is_empty() {
+                        let raw = elem_text(sub);
+                        if !raw.is_empty() && !raw.starts_with("_xlchart.") {
+                            f = raw;
+                        }
+                    } else if tag(sub, "lvl") {
+                        for pt in sub.children().filter(|n| tag(*n, "pt")) {
+                            let idx = pt
+                                .attribute("idx")
+                                .and_then(|v| v.parse::<usize>().ok())
+                                .unwrap_or(vals.len());
                             if vals.len() <= idx {
                                 vals.resize(idx + 1, f64::NAN);
                             }
-                            vals[idx] = v;
+                            vals[idx] = elem_text(pt).parse::<f64>().unwrap_or(f64::NAN);
                         }
                     }
-                    _ => {}
                 }
-                if in_f || in_pt {
-                    // handled above
+                if !f.is_empty() || !vals.is_empty() {
+                    num_dims.push((f, vals));
                 }
-                buf.clear();
             }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
+        }
+        data_blocks.push(DataBlock {
+            id,
+            str_dims,
+            num_dims,
+        });
+    }
+
+    let chart_node = doc.descendants().find(|n| tag(*n, "chart"));
+    let (title_ref, mut title) = chart_node
+        .and_then(|cn| cn.children().find(|n| tag(*n, "title")))
+        .map(parse_tx_node)
+        .unwrap_or_default();
+    if title.is_empty() {
+        title = chartex_title(xml);
+    }
+
+    let mut x_axis = AxisConfig {
+        show_major_grid: false,
+        ..AxisConfig::default()
+    };
+    let mut y_axis = AxisConfig::default();
+    let mut y2_axis = AxisConfig {
+        show_major_grid: false,
+        ..AxisConfig::default()
+    };
+    let mut extra_refs: Vec<String> = Vec::new();
+    let mut axis_idx = 0usize;
+    if let Some(cn) = chart_node {
+        for ax in cn.descendants().filter(|n| tag(*n, "axis")) {
+            if let Some(ax_title_node) = ax.children().find(|n| tag(*n, "title")) {
+                let (f, t) = parse_tx_node(ax_title_node);
+                if !f.is_empty() || !t.is_empty() {
+                    match axis_idx {
+                        0 => {
+                            x_axis.title_ref = f;
+                            x_axis.title = t;
+                        }
+                        1 => {
+                            y_axis.title_ref = f;
+                            y_axis.title = t;
+                        }
+                        2 => {
+                            y2_axis.title_ref = f;
+                            y2_axis.title = t;
+                        }
+                        _ => {
+                            if !f.is_empty() {
+                                extra_refs.push(f);
+                            }
+                        }
+                    }
+                }
+            }
+            axis_idx += 1;
+        }
+    }
+
+    let mut layout_id = String::new();
+    let mut has_binning = false;
+    let mut subtotals = Vec::new();
+    let mut series_out: Vec<Series> = Vec::new();
+    let mut used_data = vec![false; data_blocks.len()];
+    let ser_nodes: Vec<_> = doc.descendants().filter(|n| tag(*n, "series")).collect();
+    for (si, ser) in ser_nodes.iter().enumerate() {
+        if layout_id.is_empty()
+            && let Some(lid) = ser.attribute("layoutId")
+        {
+            layout_id = lid.to_owned();
+        }
+        if ser.descendants().any(|n| tag(n, "binning")) {
+            has_binning = true;
+        }
+        for idx_node in ser.descendants().filter(|n| tag(*n, "idx")) {
+            if let Some(v) = idx_node.attribute("val").and_then(|v| v.parse::<usize>().ok()) {
+                subtotals.push(v);
+            }
+        }
+        let (name_ref, series_name) = parse_tx_node(*ser);
+        let data_id = ser
+            .children()
+            .find(|n| tag(*n, "dataId"))
+            .and_then(|n| n.attribute("val"));
+        let data_pos = data_id
+            .and_then(|id| data_blocks.iter().position(|d| d.id.as_deref() == Some(id)))
+            .or_else(|| (si < data_blocks.len()).then_some(si));
+        let (mut cat_ref, mut cats, mut val_ref, mut vals) =
+            (String::new(), Vec::new(), String::new(), Vec::new());
+        if let Some(dp) = data_pos {
+            used_data[dp] = true;
+            let db = &data_blocks[dp];
+            if let Some((f, c)) = db.str_dims.first() {
+                cat_ref = f.clone();
+                cats = c.clone();
+            }
+            for (f, _) in db.str_dims.iter().skip(1) {
+                if !f.is_empty() {
+                    extra_refs.push(f.clone());
+                }
+            }
+            if let Some((f, v)) = db.num_dims.first() {
+                val_ref = f.clone();
+                vals = v.clone();
+            }
+            for (f, _) in db.num_dims.iter().skip(1) {
+                if !f.is_empty() {
+                    extra_refs.push(f.clone());
+                }
+            }
+        }
+        series_out.push(Series {
+            name: series_name,
+            name_ref,
+            cats,
+            vals,
+            cat_ref,
+            val_ref,
+            ..Series::default()
+        });
+    }
+    for (di, db) in data_blocks.iter().enumerate() {
+        if used_data[di] {
+            continue;
+        }
+        for (f, _) in &db.str_dims {
+            if !f.is_empty() {
+                extra_refs.push(f.clone());
+            }
+        }
+        for (f, _) in &db.num_dims {
+            if !f.is_empty() {
+                extra_refs.push(f.clone());
+            }
         }
     }
 
@@ -4738,27 +5006,33 @@ fn parse_chartex(xml: &str) -> Option<Chart> {
         "clusteredColumn" | "paretoLine" if has_binning => ChartKind::Histogram,
         _ => return None,
     };
-    if vals.is_empty() && val_ref.is_empty() {
+    if series_out.iter().all(|s| s.vals.is_empty() && s.val_ref.is_empty()) {
         return None;
     }
-    if title.is_empty() {
-        title = series_name.clone();
+    for s in &mut series_out {
+        if s.name.is_empty() {
+            s.name = kind.label().into();
+        }
     }
+    if title.is_empty()
+        && let Some(first) = series_out.first()
+        && first.name != kind.label()
+    {
+        title = first.name.clone();
+    }
+    let axis_x = x_axis.title.clone();
+    let axis_y = y_axis.title.clone();
     let mut ch = Chart {
         kind,
         title,
-        series: vec![Series {
-            name: if series_name.is_empty() {
-                kind.label().into()
-            } else {
-                series_name
-            },
-            cats,
-            vals,
-            cat_ref,
-            val_ref,
-            ..Series::default()
-        }],
+        title_ref,
+        extra_refs,
+        series: series_out,
+        axis_x,
+        axis_y,
+        x_axis,
+        y_axis,
+        y2_axis,
         is_chartex: true,
         ..Chart::default()
     };
@@ -5085,6 +5359,26 @@ pub fn resolve_series_in(
     sys: crate::model::DateSystem,
 ) {
     let is_pivot_chart = !chart.pivot_source.is_empty();
+    if !chart.title_ref.is_empty() && chart.title.is_empty()
+        && let Some(cells) = read_ref_in_vis(sheet, &chart.title_ref, styles, sys, false)
+        && let Some((_, first)) = cells.first()
+    {
+        chart.title = first.clone();
+    }
+    for ax in [&mut chart.x_axis, &mut chart.y_axis, &mut chart.y2_axis] {
+        if !ax.title_ref.is_empty() && ax.title.is_empty()
+            && let Some(cells) = read_ref_in_vis(sheet, &ax.title_ref, styles, sys, false)
+            && let Some((_, first)) = cells.first()
+        {
+            ax.title = first.clone();
+        }
+    }
+    if chart.axis_x.is_empty() && !chart.x_axis.title.is_empty() {
+        chart.axis_x = chart.x_axis.title.clone();
+    }
+    if chart.axis_y.is_empty() && !chart.y_axis.title.is_empty() {
+        chart.axis_y = chart.y_axis.title.clone();
+    }
     let mut cat_cache: std::collections::HashMap<String, Option<Vec<String>>> =
         std::collections::HashMap::new();
     for s in chart.series.iter_mut() {

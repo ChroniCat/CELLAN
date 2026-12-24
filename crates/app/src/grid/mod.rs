@@ -1658,7 +1658,7 @@ impl SheetApp {
                                     Some(rules) if rules.row == r => rules,
                                     slot => slot.insert(self.caches.cf_inputs.index.row(&sheet.cf, r)),
                                 };
-                                let ov = rules.overlay_at_with_eval_gated(
+                                let ov = rules.overlay_at_with_eval_gated_in(
                                     &self.caches.cf_stats,
                                     sheet,
                                     c,
@@ -1683,6 +1683,7 @@ impl SheetApp {
                                         })
                                     },
                                     allow_dup_fallback,
+                                    self.wb.date_system,
                                 );
                                 seen.insert((r, c));
                                 if ov.is_empty() {
@@ -1800,7 +1801,7 @@ impl SheetApp {
                                 Some(rules) if rules.row == r => rules,
                                 slot => slot.insert(self.caches.cf_inputs.index.row(&sheet.cf, r)),
                             };
-                            let ov = rules.overlay_at_with_eval_gated(
+                            let ov = rules.overlay_at_with_eval_gated_in(
                                 &self.caches.cf_stats,
                                 sheet,
                                 c,
@@ -1828,6 +1829,7 @@ impl SheetApp {
                                     })
                                 },
                                 allow_dup_fallback,
+                                self.wb.date_system,
                             );
                             if !ov.is_empty() {
                                 overlays.insert((r, c), ov);

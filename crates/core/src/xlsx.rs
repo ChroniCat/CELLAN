@@ -8753,6 +8753,31 @@ fn save_plain_at(
     };
     // 先在基准包上协调工作表的增删改名与重排，保留既有工作表部件路径与非网格部件。
     let mut prepared_base = structure::prepare_base(&original_base, path, wb)?;
+    let sheet_renames: Vec<(String, Option<String>)> =
+        if prepared_base.path != original_base && original_base.exists() {
+            crate::patch::sheet_targets(&original_base)
+                .ok()
+                .map(|old_targets| {
+                    old_targets
+                        .into_iter()
+                        .filter_map(|(old_name, old_part)| {
+                            let new_name = wb
+                                .sheets
+                                .iter()
+                                .find(|s| s.source_part.as_deref() == Some(old_part.as_str()))
+                                .map(|s| s.name.clone());
+                            if new_name.as_deref() == Some(old_name.as_str()) {
+                                None
+                            } else {
+                                Some((old_name, new_name))
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
     let base = prepared_base.path.clone();
     // Single ZIP probe on `base`: check VBA presence, reusability metadata, custom source props,
     // and main Content-Type together, eliminating redundant `File::open` + ZIP central directory scans.
@@ -9269,10 +9294,27 @@ fn save_plain_at(
             base_zip_parts = crate::patch::stage_entries(path).into_iter().collect();
         }
 
-        // 图表删除、内容改写、锚点移动与引用改写（均已阶段感知，与后续表格/CF/DV/外链合并为单次 ZIP 落盘）
+        // 图表删除、内容改写、锚点移动、引用改写与数据缓存同步（均已阶段感知，与后续表格/CF/DV/外链合并为单次 ZIP 落盘）
         if !fresh_base {
+            let edited_sheets: Vec<&str> = wb
+                .sheets
+                .iter()
+                .filter(|s| s.cell_data_needs_save())
+                .map(|s| s.name.as_str())
+                .collect();
             for sheet in wb.sheets.iter() {
-                if !sheet.charts_dirty && sheet.deleted_charts.is_empty() {
+                let sheet_has_linked_edits = !edited_sheets.is_empty()
+                    && sheet.charts.iter().any(|ch| {
+                        !ch.part.is_empty()
+                            && base_zip_parts.contains(&ch.part)
+                            && ch.pivot_source.is_empty()
+                            && crate::chart_write::chart_references_any_sheet(
+                                ch,
+                                &sheet.name,
+                                &edited_sheets,
+                            )
+                    });
+                if !sheet.charts_dirty && sheet.deleted_charts.is_empty() && !sheet_has_linked_edits {
                     continue;
                 }
                 // 1. 先摘除已删除的旧图表部件（若撤销恢复后仍在 live 列表中或不在当前基准包中则跳过）
@@ -9285,7 +9327,7 @@ fn save_plain_at(
                     }
                     let _ = crate::chart_write::delete_chart(path, drawing, part);
                 }
-                // 2. 更新当前基准包内已有图表的锚点、内容或引用
+                // 2. 更新当前基准包内已有图表的锚点、内容、引用、pivotSource 或过期缓存
                 for ch in &sheet.charts {
                     if ch.part.is_empty() || !base_zip_parts.contains(&ch.part) {
                         continue;
@@ -9304,13 +9346,36 @@ fn save_plain_at(
                         }
                         must_save!(
                             "chart-replace",
-                            crate::chart_write::replace_chart(path, &ch.part, &committed)
+                            crate::chart_write::replace_chart_in(
+                                path,
+                                &ch.part,
+                                &committed,
+                                wb.date_system,
+                            )
                         );
-                    } else if !ch.ref_fixes.is_empty() {
-                        must_save!(
-                            "chart-refs",
-                            crate::chart_write::write_series_refs(path, ch)
-                        );
+                    } else {
+                        let linked_data_edited = !edited_sheets.is_empty()
+                            && ch.pivot_source.is_empty()
+                            && crate::chart_write::chart_references_any_sheet(
+                                ch,
+                                &sheet.name,
+                                &edited_sheets,
+                            );
+                        if !ch.ref_fixes.is_empty() || sheet.charts_dirty || linked_data_edited {
+                            must_save!(
+                                "chart-refs",
+                                crate::chart_write::patch_existing_chart_in_place(
+                                    path,
+                                    wb,
+                                    &sheet.name,
+                                    ch,
+                                    !ch.ref_fixes.is_empty(),
+                                    sheet.charts_dirty,
+                                    linked_data_edited,
+                                    &edited_sheets,
+                                )
+                            );
+                        }
                     }
                 }
             }
@@ -9558,6 +9623,17 @@ fn save_plain_at(
     must_save!("tab-colors", crate::patch::apply_tab_colors(path, wb));
     must_save!("protection", crate::patch::apply_protection(path, wb));
     must_save!("sparkline", crate::sparkline::apply(path, wb));
+    if !fresh_base && (!wb.pivot_shifts.is_empty() || !sheet_renames.is_empty()) {
+        must_save!(
+            "x14-ext",
+            crate::patch::sync_worksheet_x14_extensions(
+                path,
+                wb,
+                &sheet_renames,
+                &wb.pivot_shifts,
+            )
+        );
+    }
 
     must_save!("hyperlinks", crate::hyperlinks::apply_after_save(path, wb, has_new_sheet));
     must_save!("textbox", crate::textbox::apply(path, wb));
@@ -9882,8 +9958,12 @@ fn save_plain_at(
                             &mut committed,
                         );
                     }
-                    let (part, drawing) =
-                        crate::chart_write::insert_chart_returning(path, &sheet.name, &committed)?;
+                    let (part, drawing) = crate::chart_write::insert_chart_returning(
+                        path,
+                        &sheet.name,
+                        &committed,
+                        wb.date_system,
+                    )?;
                     created_charts.insert((sheet.identity, i), (part, drawing));
                 }
             }

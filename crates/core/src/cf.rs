@@ -289,7 +289,18 @@ impl TimePeriod {
     }
     /// 按 Excel 1900 日期序列号判断某天是否命中目标日期段
     pub fn matches_serial(self, serial: f64, today_serial: i64) -> bool {
-        if !serial.is_finite() || serial < 1.0 {
+        self.matches_serial_in(serial, today_serial, crate::model::DateSystem::D1900)
+    }
+
+    /// 按指定日期系统（1900 / 1904）的序列号判断某天是否命中目标日期段
+    pub fn matches_serial_in(
+        self,
+        serial: f64,
+        today_serial: i64,
+        sys: crate::model::DateSystem,
+    ) -> bool {
+        let min_serial = if sys.is_1904() { 0.0 } else { 1.0 };
+        if !serial.is_finite() || serial < min_serial {
             return false;
         }
         let d = serial.floor() as i64;
@@ -299,9 +310,13 @@ impl TimePeriod {
             TimePeriod::Tomorrow => d == today_serial + 1,
             TimePeriod::Last7Days => d >= today_serial - 6 && d <= today_serial,
             TimePeriod::ThisWeek | TimePeriod::LastWeek | TimePeriod::NextWeek => {
-                // Excel 1900 serial: 1900-01-01 = 1 (Mon? serial 1 is Sun-offset; serial 44927 = 2023-01-01 Sunday, 44927 % 7 == 1)
-                // Verify: 2023-01-01 is Sunday. serial(2023,1,1) = 44927. (44927 - 1) % 7 = 0 -> Sunday = 0, Monday = 1 ... Saturday = 6.
-                let dow = (today_serial - 1).rem_euclid(7);
+                // D1900: 2023-01-01 (Sunday) = 44927 => (44927 - 1) % 7 = 0 -> Sun=0..Sat=6.
+                // D1904: 1904-01-01 (Friday) = 0, 2023-01-01 (Sunday) = 43465 => (43465 + 5) % 7 = 0.
+                let dow = if sys.is_1904() {
+                    (today_serial + 5).rem_euclid(7)
+                } else {
+                    (today_serial - 1).rem_euclid(7)
+                };
                 let week_start = today_serial - dow;
                 let (lo, hi) = match self {
                     TimePeriod::ThisWeek => (week_start, week_start + 6),
@@ -312,8 +327,15 @@ impl TimePeriod {
                 d >= lo && d <= hi
             }
             TimePeriod::ThisMonth | TimePeriod::LastMonth | TimePeriod::NextMonth => {
-                let (ty, tm, _) = serial_to_ymd_1900(today_serial);
-                let (y, m, _) = serial_to_ymd_1900(d);
+                let Some((ty, tm, _)) =
+                    crate::formula::functions::serial_to_date_in(sys, today_serial as f64)
+                else {
+                    return false;
+                };
+                let Some((y, m, _)) = crate::formula::functions::serial_to_date_in(sys, d as f64)
+                else {
+                    return false;
+                };
                 let (want_y, want_m) = match self {
                     TimePeriod::ThisMonth => (ty, tm),
                     TimePeriod::LastMonth => {
@@ -330,39 +352,14 @@ impl TimePeriod {
     }
 }
 
-/// 纯整数 Excel 1900 序列号转 (年, 月, 日)（兼容 1900-02-29 历史闰年槽）
-fn serial_to_ymd_1900(serial: i64) -> (i32, u32, u32) {
-    if serial <= 60 {
-        if serial == 60 {
-            return (1900, 2, 29);
-        }
-        if serial <= 31 {
-            return (1900, 1, serial.max(1) as u32);
-        }
-        return (1900, 2, (serial - 31) as u32);
-    }
-    // 1899-12-30 + serial days -> Howard Hinnant civil_from_days (days since 1970-01-01 = serial - 25569)
-    let z = serial - 25569 + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = y + i64::from(m <= 2);
-    (y as i32, m as u32, d as u32)
+/// 当前日期在指定日期系统（1900 / 1904）下的序列号（本地天粒度，与 `TODAY()` 同源）
+pub fn today_excel_serial_in(sys: crate::model::DateSystem) -> i64 {
+    crate::formula::functions::now_serial_uncached_in(sys).floor() as i64
 }
 
 /// 当前日期的 Excel 1900 序列号（天粒度）
 pub fn today_excel_serial() -> i64 {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    // 1970-01-01 在 Excel 1900 序列中是 25569
-    25569 + secs.div_euclid(86_400)
+    today_excel_serial_in(crate::model::DateSystem::D1900)
 }
 
 /// 数据条双向渲染几何信息（支持正负双向、零轴线与隐藏数值）
@@ -2302,7 +2299,23 @@ pub fn overlay_at_with_eval<FV>(
 where
     FV: FnMut(&str, u32, u32) -> Option<Value>,
 {
-    RowRules::new(cf, r).overlay_at_with_eval_on_day(stats, sheet, c, eval_val, None)
+    overlay_at_with_eval_in(cf, stats, sheet, r, c, eval_val, crate::model::DateSystem::D1900)
+}
+
+/// 同 `overlay_at_with_eval`，显式指定工作簿日期系统（1900 / 1904）以正确求值 `TimePeriod` 规则。
+pub fn overlay_at_with_eval_in<FV>(
+    cf: &CfSheet,
+    stats: &CfStats,
+    sheet: &Sheet,
+    r: u32,
+    c: u32,
+    eval_val: FV,
+    date_system: crate::model::DateSystem,
+) -> Overlay
+where
+    FV: FnMut(&str, u32, u32) -> Option<Value>,
+{
+    RowRules::new(cf, r).overlay_at_with_eval_on_day_in(stats, sheet, c, eval_val, None, date_system)
 }
 
 /// 同 `overlay_at_with_eval`，额外允许注入 `today_serial` 以便日期规则单元测试可完全确定性复现。
@@ -2318,7 +2331,40 @@ pub fn overlay_at_with_eval_on_day<FV>(
 where
     FV: FnMut(&str, u32, u32) -> Option<Value>,
 {
-    RowRules::new(cf, r).overlay_at_with_eval_on_day(stats, sheet, c, eval_val, Some(today_serial))
+    overlay_at_with_eval_on_day_in(
+        cf,
+        stats,
+        sheet,
+        r,
+        c,
+        eval_val,
+        today_serial,
+        crate::model::DateSystem::D1900,
+    )
+}
+
+/// 同 `overlay_at_with_eval_on_day`，显式指定工作簿日期系统（1900 / 1904）。
+pub fn overlay_at_with_eval_on_day_in<FV>(
+    cf: &CfSheet,
+    stats: &CfStats,
+    sheet: &Sheet,
+    r: u32,
+    c: u32,
+    eval_val: FV,
+    today_serial: i64,
+    date_system: crate::model::DateSystem,
+) -> Overlay
+where
+    FV: FnMut(&str, u32, u32) -> Option<Value>,
+{
+    RowRules::new(cf, r).overlay_at_with_eval_on_day_in(
+        stats,
+        sheet,
+        c,
+        eval_val,
+        Some(today_serial),
+        date_system,
+    )
 }
 
 type RowRuleEntry = (u32, usize, usize, u32, u32); // (priority, bi, ri, c_min, c_max)
@@ -2542,7 +2588,21 @@ impl<'a> RowRules<'a> {
     where
         FV: FnMut(&str, u32, u32) -> Option<Value>,
     {
-        self.overlay_at_with_eval_on_day_opts(stats, sheet, c, eval_val, None, true)
+        self.overlay_at_with_eval_in(stats, sheet, c, eval_val, crate::model::DateSystem::D1900)
+    }
+
+    pub fn overlay_at_with_eval_in<FV>(
+        &self,
+        stats: &CfStats,
+        sheet: &Sheet,
+        c: u32,
+        eval_val: FV,
+        date_system: crate::model::DateSystem,
+    ) -> Overlay
+    where
+        FV: FnMut(&str, u32, u32) -> Option<Value>,
+    {
+        self.overlay_at_with_eval_on_day_opts(stats, sheet, c, eval_val, None, true, date_system)
     }
 
     /// 同 `overlay_at_with_eval`，但允许关闭缺失统计时的 `CfKind::Dup` 同步全表暴力扫描回退
@@ -2558,7 +2618,38 @@ impl<'a> RowRules<'a> {
     where
         FV: FnMut(&str, u32, u32) -> Option<Value>,
     {
-        self.overlay_at_with_eval_on_day_opts(stats, sheet, c, eval_val, None, allow_dup_fallback)
+        self.overlay_at_with_eval_gated_in(
+            stats,
+            sheet,
+            c,
+            eval_val,
+            allow_dup_fallback,
+            crate::model::DateSystem::D1900,
+        )
+    }
+
+    /// 同 `overlay_at_with_eval_gated`，显式指定工作簿日期系统（1900 / 1904）。
+    pub fn overlay_at_with_eval_gated_in<FV>(
+        &self,
+        stats: &CfStats,
+        sheet: &Sheet,
+        c: u32,
+        eval_val: FV,
+        allow_dup_fallback: bool,
+        date_system: crate::model::DateSystem,
+    ) -> Overlay
+    where
+        FV: FnMut(&str, u32, u32) -> Option<Value>,
+    {
+        self.overlay_at_with_eval_on_day_opts(
+            stats,
+            sheet,
+            c,
+            eval_val,
+            None,
+            allow_dup_fallback,
+            date_system,
+        )
     }
 
     pub fn overlay_at_with_eval_on_day<FV>(
@@ -2572,7 +2663,37 @@ impl<'a> RowRules<'a> {
     where
         FV: FnMut(&str, u32, u32) -> Option<Value>,
     {
-        self.overlay_at_with_eval_on_day_opts(stats, sheet, c, eval_val, today_override, true)
+        self.overlay_at_with_eval_on_day_in(
+            stats,
+            sheet,
+            c,
+            eval_val,
+            today_override,
+            crate::model::DateSystem::D1900,
+        )
+    }
+
+    pub fn overlay_at_with_eval_on_day_in<FV>(
+        &self,
+        stats: &CfStats,
+        sheet: &Sheet,
+        c: u32,
+        eval_val: FV,
+        today_override: Option<i64>,
+        date_system: crate::model::DateSystem,
+    ) -> Overlay
+    where
+        FV: FnMut(&str, u32, u32) -> Option<Value>,
+    {
+        self.overlay_at_with_eval_on_day_opts(
+            stats,
+            sheet,
+            c,
+            eval_val,
+            today_override,
+            true,
+            date_system,
+        )
     }
 
     fn overlay_at_with_eval_on_day_opts<FV>(
@@ -2583,6 +2704,7 @@ impl<'a> RowRules<'a> {
         mut eval_val: FV,
         today_override: Option<i64>,
         allow_dup_fallback: bool,
+        date_system: crate::model::DateSystem,
     ) -> Overlay
     where
         FV: FnMut(&str, u32, u32) -> Option<Value>,
@@ -2680,8 +2802,9 @@ impl<'a> RowRules<'a> {
                 }
                 CfKind::TimePeriod { period, dxf } => {
                     if let Value::Number(v) = raw {
-                        let today = *cached_today.get_or_insert_with(today_excel_serial);
-                        if period.matches_serial(*v, today) {
+                        let today = *cached_today
+                            .get_or_insert_with(|| today_excel_serial_in(date_system));
+                        if period.matches_serial_in(*v, today, date_system) {
                             apply_dxf(cf, *dxf, &mut out);
                             hit = true;
                         }
@@ -5193,5 +5316,74 @@ mod wave5_cf_incremental_tests {
             |f, _, _| eval_cfvo(&wb, f),
         );
         assert!((ov.bar.unwrap().0 - 0.4).abs() < 1e-5, "40 / 100 = 0.40, got {:?}", ov.bar);
+    }
+
+    #[test]
+    fn m9_time_period_supports_date1904_including_serial_zero_and_week_month_boundaries() {
+        use crate::model::DateSystem;
+
+        // 1904-01-01 is serial 0 (Friday) in D1904; 1904-01-02 is serial 1 (Saturday); 1904-01-03 is serial 2 (Sunday).
+        assert!(TimePeriod::Today.matches_serial_in(0.0, 0, DateSystem::D1904));
+        assert!(!TimePeriod::Today.matches_serial_in(0.0, 0, DateSystem::D1900));
+        assert!(TimePeriod::Yesterday.matches_serial_in(0.0, 1, DateSystem::D1904));
+        assert!(TimePeriod::ThisWeek.matches_serial_in(0.0, 1, DateSystem::D1904));
+        assert!(
+            !TimePeriod::ThisWeek.matches_serial_in(0.0, 2, DateSystem::D1904),
+            "1904-01-03 is Sunday (next week), so Friday serial 0 must be LastWeek, not ThisWeek"
+        );
+        assert!(TimePeriod::LastWeek.matches_serial_in(0.0, 2, DateSystem::D1904));
+
+        // 2023-01-01 (Sunday) is 44927 in D1900 and 43465 (44927 - 1462) in D1904.
+        let sun_2023_01_01 = 43465i64;
+        assert!(TimePeriod::ThisWeek.matches_serial_in(43465.0, sun_2023_01_01, DateSystem::D1904));
+        assert!(TimePeriod::ThisWeek.matches_serial_in(43471.0, sun_2023_01_01, DateSystem::D1904));
+        assert!(!TimePeriod::ThisWeek.matches_serial_in(43464.0, sun_2023_01_01, DateSystem::D1904));
+        assert!(TimePeriod::LastWeek.matches_serial_in(43464.0, sun_2023_01_01, DateSystem::D1904));
+        assert!(TimePeriod::NextWeek.matches_serial_in(43472.0, sun_2023_01_01, DateSystem::D1904));
+        // Month boundaries: 2023-01-01 (43465), 2022-12-31 (43464), 2023-02-01 (43496).
+        assert!(TimePeriod::ThisMonth.matches_serial_in(43495.0, sun_2023_01_01, DateSystem::D1904));
+        assert!(!TimePeriod::ThisMonth.matches_serial_in(43496.0, sun_2023_01_01, DateSystem::D1904));
+        assert!(TimePeriod::LastMonth.matches_serial_in(43464.0, sun_2023_01_01, DateSystem::D1904));
+        assert!(TimePeriod::NextMonth.matches_serial_in(43496.0, sun_2023_01_01, DateSystem::D1904));
+
+        // End-to-end overlay_at_with_eval_on_day_in with TimePeriod::Today on serial 0.0 (1904-01-01).
+        let mut sh = Sheet::new("D1904Cf");
+        sh.set(0, 0, crate::model::Cell { value: Value::Number(0.0), formula: None });
+        sh.cf.dxfs.push(Dxf { fill: Some([10, 20, 30]), ..Default::default() });
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 0, 0)],
+            rules: vec![CfRule {
+                priority: 1,
+                stop: false,
+                kind: CfKind::TimePeriod {
+                    period: TimePeriod::Today,
+                    dxf: 0,
+                },
+            }],
+            pivot: false,
+        });
+        let st = CfStats::default();
+        let ov_1904 = overlay_at_with_eval_on_day_in(
+            &sh.cf,
+            &st,
+            &sh,
+            0,
+            0,
+            |_, _, _| None,
+            0,
+            DateSystem::D1904,
+        );
+        assert_eq!(ov_1904.fill, Some([10, 20, 30]));
+        let ov_1900 = overlay_at_with_eval_on_day_in(
+            &sh.cf,
+            &st,
+            &sh,
+            0,
+            0,
+            |_, _, _| None,
+            0,
+            DateSystem::D1900,
+        );
+        assert!(ov_1900.fill.is_none());
     }
 }

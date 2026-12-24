@@ -790,14 +790,34 @@ pub fn strip_cf(xml: &str) -> String {
     strip_tag_for_prefix(xml, "conditionalFormatting", pfx)
 }
 
-/// 把条件格式块插到 worksheet 里正确的位置（mergeCells 之后、dataValidations 之前），支持 `<x:worksheet>` 等命名空间前缀
+/// 把条件格式块插到 worksheet 里正确的位置（mergeCells 之后、dataValidations 之前），支持 `<x:worksheet>` 等命名空间前缀；
+/// 同时保留原有 `<cfRule><extLst><ext><x14:id>` GUID 关联并同步根 `<extLst>` 内配对的 `<x14:conditionalFormatting>` `<xm:sqref>`。
 pub fn insert_cf(xml: &str, blocks_xml: &str) -> String {
-    let xml = strip_cf(xml);
+    let pfx = worksheet_root_prefix(xml);
+    let old_links = extract_main_cf_id_links(xml, pfx);
+    let stripped = strip_cf(xml);
     if blocks_xml.is_empty() {
-        return xml;
+        if old_links.is_empty() {
+            return stripped;
+        }
+        let removed: std::collections::HashSet<String> = old_links
+            .into_iter()
+            .map(|l| l.guid.to_ascii_uppercase())
+            .collect();
+        return sync_paired_x14_cf_guids(&stripped, &HashMap::new(), &removed);
     }
-    let pfx = worksheet_root_prefix(&xml);
-    let blocks_out = apply_xml_prefix(blocks_xml, pfx);
+    let mut blocks_out = apply_xml_prefix(blocks_xml, pfx);
+    let mut matched_sqrefs: HashMap<String, String> = HashMap::new();
+    let mut removed_guids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if !old_links.is_empty() {
+        blocks_out = reattach_cf_id_links(
+            &blocks_out,
+            pfx,
+            &old_links,
+            &mut matched_sqrefs,
+            &mut removed_guids,
+        );
+    }
     const AFTER_CF: &[&str] = &[
         "dataValidations",
         "hyperlinks",
@@ -821,11 +841,14 @@ pub fn insert_cf(xml: &str, blocks_xml: &str) -> String {
         "tableParts",
         "extLst",
     ];
-    let at = find_worksheet_insert_pos(&xml, pfx, AFTER_CF);
-    let mut out = String::with_capacity(xml.len() + blocks_out.len());
-    out.push_str(&xml[..at]);
+    let at = find_worksheet_insert_pos(&stripped, pfx, AFTER_CF);
+    let mut out = String::with_capacity(stripped.len() + blocks_out.len());
+    out.push_str(&stripped[..at]);
     out.push_str(&blocks_out);
-    out.push_str(&xml[at..]);
+    out.push_str(&stripped[at..]);
+    if !matched_sqrefs.is_empty() || !removed_guids.is_empty() {
+        out = sync_paired_x14_cf_guids(&out, &matched_sqrefs, &removed_guids);
+    }
     out
 }
 
@@ -1166,40 +1189,314 @@ pub fn strip_dv(xml: &str) -> String {
     strip_tag_for_prefix(xml, "dataValidations", pfx)
 }
 
-pub fn insert_dv(xml: &str, dv: &str) -> String {
-    let xml = strip_dv(xml);
-    if dv.is_empty() {
-        return xml;
+fn is_x14_dv_ext(item: &RootExtItem<'_>) -> bool {
+    item.uri
+        .as_deref()
+        .is_some_and(|u| u.eq_ignore_ascii_case("{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}"))
+        || item.child_locals.iter().any(|l| l == "dataValidations")
+}
+
+fn is_x14_cf_ext(item: &RootExtItem<'_>) -> bool {
+    item.uri.as_deref().is_some_and(|u| {
+        u.eq_ignore_ascii_case("{78C0D931-6437-407d-A8EE-F0AAD7539E65}")
+            || u.eq_ignore_ascii_case("{78C0D931-6437-407d-A8EE-F3AAD75D9E67}")
+    }) || item
+        .child_locals
+        .iter()
+        .any(|l| l == "conditionalFormattings")
+}
+
+/// 判断数据验证公式是否引用了其他工作表（需要按 MS-XLSX 写入 `<x14:dataValidations>`）。
+fn dv_formula_needs_x14(formula: &str, had_x14_dv: bool) -> bool {
+    if formula.is_empty() {
+        return false;
     }
-    let pfx = worksheet_root_prefix(&xml);
-    let dv_out = apply_xml_prefix(dv, pfx);
-    const AFTER_DV: &[&str] = &[
-        "hyperlinks",
-        "printOptions",
-        "pageMargins",
-        "pageSetup",
-        "headerFooter",
-        "rowBreaks",
-        "colBreaks",
-        "customProperties",
-        "cellWatches",
-        "ignoredErrors",
-        "smartTags",
-        "drawing",
-        "legacyDrawing",
-        "drawingHF",
-        "picture",
-        "oleObjects",
-        "controls",
-        "webPublishItems",
-        "tableParts",
-        "extLst",
-    ];
-    let at = find_worksheet_insert_pos(&xml, pfx, AFTER_DV);
-    let mut out = String::with_capacity(xml.len() + dv_out.len());
-    out.push_str(&xml[..at]);
-    out.push_str(&dv_out);
-    out.push_str(&xml[at..]);
+    if had_x14_dv && formula.contains("#REF!") {
+        return true;
+    }
+    let bytes = formula.as_bytes();
+    let mut i = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b'!' => {
+                // 排除 Excel 错误字面量（#REF! / #DIV/0! / #VALUE! / #NUM! / #NULL! / #SPILL! / #CALC!）
+                let prefix = &formula[..=i];
+                let is_err = [
+                    "#REF!", "#DIV/0!", "#VALUE!", "#NUM!", "#NULL!", "#SPILL!", "#CALC!",
+                ]
+                .iter()
+                .any(|e| {
+                    prefix.len() >= e.len()
+                        && prefix[prefix.len() - e.len()..].eq_ignore_ascii_case(e)
+                });
+                if !is_err {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+struct ParsedDvItem {
+    raw: String,
+    open_attrs: String,
+    sqref: String,
+    f1: Option<String>,
+    f2: Option<String>,
+    is_x14: bool,
+}
+
+fn parse_dv_block_items(dv: &str, had_x14_dv: bool) -> Vec<ParsedDvItem> {
+    let mut items = Vec::new();
+    let mut r = Reader::from_str(dv);
+    let mut depth = 0usize;
+    let mut cur_start: Option<usize> = None;
+    let mut cur_attrs = String::new();
+    let mut cur_sqref = String::new();
+    let mut cur_f1: Option<String> = None;
+    let mut cur_f2: Option<String> = None;
+    let mut field: Option<u8> = None; // 1 = f1, 2 = f2
+    let mut buf = String::new();
+
+    let extract_attrs_without_sqref = |open_tag: &str| -> (String, String) {
+        let mut attrs = String::new();
+        let mut sqref = String::new();
+        let mut inner = Reader::from_str(open_tag);
+        if let Ok(Event::Start(e)) | Ok(Event::Empty(e)) = inner.read_event() {
+            for a in e.attributes().flatten() {
+                let k = a.key.as_ref();
+                if k == "sqref" {
+                    sqref = crate::model::xml_unescape(a.value.as_ref());
+                } else {
+                    attrs.push(' ');
+                    attrs.push_str(k);
+                    attrs.push_str("=\"");
+                    attrs.push_str(a.value.as_ref());
+                    attrs.push('"');
+                }
+            }
+        }
+        (attrs, sqref)
+    };
+
+    loop {
+        let start = r.buffer_position() as usize;
+        let ev = match r.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(ev) => ev,
+        };
+        let end = r.buffer_position() as usize;
+        match ev {
+            Event::Start(e) => {
+                depth += 1;
+                let local = e.local_name();
+                if depth == 2 && local.as_ref() == "dataValidation" {
+                    cur_start = Some(start);
+                    let (attrs, sqref) = extract_attrs_without_sqref(&dv[start..end]);
+                    cur_attrs = attrs;
+                    cur_sqref = sqref;
+                    cur_f1 = None;
+                    cur_f2 = None;
+                    field = None;
+                    buf.clear();
+                } else if cur_start.is_some() && depth == 3 {
+                    match local.as_ref() {
+                        "formula1" => {
+                            field = Some(1);
+                            buf.clear();
+                        }
+                        "formula2" => {
+                            field = Some(2);
+                            buf.clear();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::Empty(e) => {
+                let local = e.local_name();
+                if depth == 1 && local.as_ref() == "dataValidation" {
+                    let (attrs, sqref) = extract_attrs_without_sqref(&dv[start..end]);
+                    items.push(ParsedDvItem {
+                        raw: dv[start..end].to_string(),
+                        open_attrs: attrs,
+                        sqref,
+                        f1: None,
+                        f2: None,
+                        is_x14: false,
+                    });
+                }
+            }
+            Event::Text(t) if field.is_some() => {
+                buf.push_str(&crate::model::xml_unescape(&t));
+            }
+            Event::GeneralRef(e) if field.is_some() => {
+                let name = e.into_inner().to_string();
+                buf.push_str(&crate::model::resolve_entity(&name));
+            }
+            Event::End(e) => {
+                let local = e.local_name();
+                if cur_start.is_some() && depth == 3 {
+                    if field == Some(1) && local.as_ref() == "formula1" {
+                        cur_f1 = Some(buf.clone());
+                        field = None;
+                        buf.clear();
+                    } else if field == Some(2) && local.as_ref() == "formula2" {
+                        cur_f2 = Some(buf.clone());
+                        field = None;
+                        buf.clear();
+                    }
+                } else if depth == 2 && local.as_ref() == "dataValidation" {
+                    if let Some(s) = cur_start.take() {
+                        let is_x14 = cur_f1
+                            .as_deref()
+                            .is_some_and(|f| dv_formula_needs_x14(f, had_x14_dv))
+                            || cur_f2
+                                .as_deref()
+                                .is_some_and(|f| dv_formula_needs_x14(f, had_x14_dv));
+                        items.push(ParsedDvItem {
+                            raw: dv[s..end].to_string(),
+                            open_attrs: std::mem::take(&mut cur_attrs),
+                            sqref: std::mem::take(&mut cur_sqref),
+                            f1: cur_f1.take(),
+                            f2: cur_f2.take(),
+                            is_x14,
+                        });
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    items
+}
+
+pub fn insert_dv(xml: &str, dv: &str) -> String {
+    let pfx = worksheet_root_prefix(xml);
+    let had_x14_dv = find_root_extlst_span(xml, pfx).is_some_and(|span| {
+        parse_root_ext_items(&xml[span])
+            .iter()
+            .any(|(_, item)| is_x14_dv_ext(item))
+    });
+    let mut base = strip_dv(xml);
+    if had_x14_dv {
+        base = upsert_root_ext(&base, is_x14_dv_ext, None);
+    }
+    if dv.is_empty() {
+        return base;
+    }
+    let items = parse_dv_block_items(dv, had_x14_dv);
+    let (main_items, x14_items): (Vec<&ParsedDvItem>, Vec<&ParsedDvItem>) =
+        items.iter().partition(|it| !it.is_x14);
+
+    let pfx = worksheet_root_prefix(&base).to_owned();
+    let mut out = if !main_items.is_empty() || items.is_empty() {
+        let main_block = if items.is_empty() {
+            dv.to_string()
+        } else {
+            let mut b = format!("<dataValidations count=\"{}\">", main_items.len());
+            for it in &main_items {
+                b.push_str(&it.raw);
+            }
+            b.push_str("</dataValidations>");
+            b
+        };
+        let dv_out = apply_xml_prefix(&main_block, &pfx);
+        const AFTER_DV: &[&str] = &[
+            "hyperlinks",
+            "printOptions",
+            "pageMargins",
+            "pageSetup",
+            "headerFooter",
+            "rowBreaks",
+            "colBreaks",
+            "customProperties",
+            "cellWatches",
+            "ignoredErrors",
+            "smartTags",
+            "drawing",
+            "legacyDrawing",
+            "drawingHF",
+            "picture",
+            "oleObjects",
+            "controls",
+            "webPublishItems",
+            "tableParts",
+            "extLst",
+        ];
+        let at = find_worksheet_insert_pos(&base, &pfx, AFTER_DV);
+        let mut s = String::with_capacity(base.len() + dv_out.len());
+        s.push_str(&base[..at]);
+        s.push_str(&dv_out);
+        s.push_str(&base[at..]);
+        s
+    } else {
+        base
+    };
+
+    if !x14_items.is_empty() {
+        let mut x14 = format!(
+            "<ext uri=\"{{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}}\" \
+             xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\">\
+             <x14:dataValidations count=\"{}\" \
+             xmlns:xm=\"http://schemas.microsoft.com/office/excel/2006/main\">",
+            x14_items.len()
+        );
+        for it in &x14_items {
+            x14.push_str("<x14:dataValidation");
+            x14.push_str(&it.open_attrs);
+            x14.push('>');
+            if let Some(f1) = &it.f1 {
+                x14.push_str("<x14:formula1><xm:f>");
+                x14.push_str(&esc(f1));
+                x14.push_str("</xm:f></x14:formula1>");
+            }
+            if let Some(f2) = &it.f2 {
+                x14.push_str("<x14:formula2><xm:f>");
+                x14.push_str(&esc(f2));
+                x14.push_str("</xm:f></x14:formula2>");
+            }
+            if !it.sqref.is_empty() {
+                x14.push_str("<xm:sqref>");
+                x14.push_str(&esc(&it.sqref));
+                x14.push_str("</xm:sqref>");
+            }
+            x14.push_str("</x14:dataValidation>");
+        }
+        x14.push_str("</x14:dataValidations></ext>");
+        out = upsert_root_ext(&out, is_x14_dv_ext, Some(&x14));
+    }
     out
 }
 
@@ -1299,7 +1596,7 @@ fn root_element_prefix<'a>(xml: &'a str, expected_local: &str) -> &'a str {
     }
 }
 
-fn worksheet_root_prefix(xml: &str) -> &str {
+pub(crate) fn worksheet_root_prefix(xml: &str) -> &str {
     root_element_prefix(xml, "worksheet")
 }
 
@@ -2116,7 +2413,7 @@ fn find_sheet_data_end(xml: &str, pfx: &str) -> usize {
     0
 }
 
-fn apply_xml_prefix(fragment: &str, pfx: &str) -> String {
+pub(crate) fn apply_xml_prefix(fragment: &str, pfx: &str) -> String {
     if pfx.is_empty() || fragment.is_empty() {
         return fragment.to_owned();
     }
@@ -2215,7 +2512,7 @@ pub fn strip_auto_filter(xml: &str) -> String {
     out
 }
 
-fn strip_tag_for_prefix(xml: &str, local: &str, pfx: &str) -> String {
+pub(crate) fn strip_tag_for_prefix(xml: &str, local: &str, pfx: &str) -> String {
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
     let open_prefixed = (!pfx.is_empty()).then(|| format!("<{pfx}{local}"));
@@ -2256,7 +2553,7 @@ fn strip_tag_for_prefix(xml: &str, local: &str, pfx: &str) -> String {
     out
 }
 
-fn find_worksheet_insert_pos(xml: &str, pfx: &str, anchors: &[&str]) -> usize {
+pub(crate) fn find_worksheet_insert_pos(xml: &str, pfx: &str, anchors: &[&str]) -> usize {
     // Only worksheet children are valid anchors. In particular a data-bar
     // cfRule can contain its own extLst before the worksheet's extLst.
     // Scan the metadata tail only, without tokenizing all the cells.
@@ -2292,6 +2589,1158 @@ fn find_root_child_insert_pos(xml: &str, pfx: &str, anchors: &[&str], offset: us
         }
     }
     None
+}
+
+/// 根 `<worksheet>` 直接子 `<extLst>` 内的单条 `<ext>` 条目视图。
+pub(crate) struct RootExtItem<'a> {
+    pub uri: Option<String>,
+    pub child_locals: Vec<String>,
+    #[allow(dead_code)]
+    pub raw: &'a str,
+}
+
+/// 查找根 `<worksheet>` 直接子 `<extLst>` 的字节范围（忽略 `<cfRule><extLst>` 等深层嵌套块）。
+pub(crate) fn find_root_extlst_span(xml: &str, pfx: &str) -> Option<std::ops::Range<usize>> {
+    let offset = find_sheet_data_end(xml, pfx);
+    let mut reader = Reader::from_str(&xml[offset..]);
+    reader.config_mut().allow_unmatched_ends = offset != 0;
+    let mut depth = usize::from(offset != 0);
+    let mut extlst_start: Option<usize> = None;
+    loop {
+        let at = offset + reader.buffer_position() as usize;
+        let event = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(event) => event,
+        };
+        let after = offset + reader.buffer_position() as usize;
+        match &event {
+            Event::Empty(tag) => {
+                let raw = tag.name().0;
+                let is_extlst = if pfx.is_empty() {
+                    raw == "extLst"
+                } else {
+                    raw.strip_prefix(pfx) == Some("extLst") || raw == "extLst"
+                };
+                if depth == 1 && is_extlst {
+                    return Some(at..after);
+                }
+            }
+            Event::Start(tag) => {
+                let raw = tag.name().0;
+                let is_extlst = if pfx.is_empty() {
+                    raw == "extLst"
+                } else {
+                    raw.strip_prefix(pfx) == Some("extLst") || raw == "extLst"
+                };
+                if depth == 1 && is_extlst {
+                    extlst_start = Some(at);
+                }
+                depth += 1;
+            }
+            Event::End(_) => {
+                if depth == 2 && let Some(start) = extlst_start {
+                    return Some(start..after);
+                }
+                if depth == 1 {
+                    break;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_root_ext_items(extlst_xml: &str) -> Vec<(std::ops::Range<usize>, RootExtItem<'_>)> {
+    let mut out = Vec::new();
+    let mut r = Reader::from_str(extlst_xml);
+    let mut depth = 0usize;
+    let mut cur_start: Option<usize> = None;
+    let mut cur_uri: Option<String> = None;
+    let mut cur_locals: Vec<String> = Vec::new();
+    loop {
+        let at = r.buffer_position() as usize;
+        let ev = match r.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(ev) => ev,
+        };
+        let after = r.buffer_position() as usize;
+        match ev {
+            Event::Start(e) => {
+                depth += 1;
+                if depth == 2 && e.local_name().as_ref() == "ext" {
+                    cur_start = Some(at);
+                    cur_uri = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| a.key.as_ref() == "uri")
+                        .map(|a| crate::model::xml_unescape(a.value.as_ref()));
+                    cur_locals.clear();
+                } else if depth == 3 && cur_start.is_some() {
+                    cur_locals.push(e.local_name().as_ref().to_string());
+                }
+            }
+            Event::Empty(e) => {
+                if depth == 1 && e.local_name().as_ref() == "ext" {
+                    let uri = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| a.key.as_ref() == "uri")
+                        .map(|a| crate::model::xml_unescape(a.value.as_ref()));
+                    out.push((
+                        at..after,
+                        RootExtItem {
+                            uri,
+                            child_locals: Vec::new(),
+                            raw: &extlst_xml[at..after],
+                        },
+                    ));
+                } else if depth == 2 && cur_start.is_some() {
+                    cur_locals.push(e.local_name().as_ref().to_string());
+                }
+            }
+            Event::End(_) => {
+                if depth == 2 && let Some(start) = cur_start.take() {
+                    out.push((
+                        start..after,
+                        RootExtItem {
+                            uri: cur_uri.take(),
+                            child_locals: std::mem::take(&mut cur_locals),
+                            raw: &extlst_xml[start..after],
+                        },
+                    ));
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 更新或删除根 `<worksheet>` 直接子 `<extLst>` 中匹配 `matches_old` 的 `<ext>` 块；
+/// 支持 `<x:worksheet>` 等命名空间前缀，绝不误匹配 `<cfRule><extLst>`，且 `<extLst>` 变空时自动清理外壳。
+pub(crate) fn upsert_root_ext<F>(xml: &str, matches_old: F, new_ext_raw: Option<&str>) -> String
+where
+    F: Fn(&RootExtItem<'_>) -> bool,
+{
+    let pfx = worksheet_root_prefix(xml);
+    if let Some(span) = find_root_extlst_span(xml, pfx) {
+        let extlst_slice = &xml[span.clone()];
+        let items = parse_root_ext_items(extlst_slice);
+        let remove_ranges: Vec<std::ops::Range<usize>> = items
+            .iter()
+            .filter(|(_, item)| matches_old(item))
+            .map(|(r, _)| r.clone())
+            .collect();
+        if remove_ranges.is_empty() && new_ext_raw.is_none() {
+            return xml.to_string();
+        }
+        let mut out = xml.to_string();
+        if remove_ranges.len() == items.len() && new_ext_raw.is_none() {
+            out.replace_range(span, "");
+            return out;
+        }
+        let mut extlst_mut = extlst_slice.to_string();
+        for r in remove_ranges.into_iter().rev() {
+            extlst_mut.replace_range(r, "");
+        }
+        if let Some(raw) = new_ext_raw {
+            let prefixed = apply_xml_prefix(raw, pfx);
+            if extlst_mut.trim_end().ends_with("/>") {
+                if let Some(slash) = extlst_mut.rfind("/>") {
+                    let close = format!(">{prefixed}</{pfx}extLst>");
+                    extlst_mut.replace_range(slash..slash + 2, &close);
+                }
+            } else if let Some(close_pos) = extlst_mut.rfind("</") {
+                extlst_mut.insert_str(close_pos, &prefixed);
+            }
+        }
+        out.replace_range(span, &extlst_mut);
+        return out;
+    }
+
+    let Some(raw) = new_ext_raw else {
+        return xml.to_string();
+    };
+    let prefixed = apply_xml_prefix(raw, pfx);
+    let block = format!("<{pfx}extLst>{prefixed}</{pfx}extLst>");
+    let close_ws = format!("</{pfx}worksheet>");
+    if let Some(at) = find_root_child_insert_pos(xml, pfx, &[], find_sheet_data_end(xml, pfx))
+        .or_else(|| xml.rfind(&close_ws))
+    {
+        let mut out = String::with_capacity(xml.len() + block.len());
+        out.push_str(&xml[..at]);
+        out.push_str(&block);
+        out.push_str(&xml[at..]);
+        return out;
+    }
+    if let Some(ws_pos) = find_exact_open_tag(xml, &format!("<{pfx}worksheet"))
+        && let Some(gt) = open_tag_end(xml, ws_pos)
+        && xml[ws_pos..=gt].ends_with("/>")
+    {
+        let mut out = xml.to_string();
+        out.replace_range(gt - 1..=gt, &format!(">{block}{close_ws}"));
+        return out;
+    }
+    let mut out = String::with_capacity(xml.len() + block.len());
+    out.push_str(xml);
+    out.push_str(&block);
+    out
+}
+
+#[derive(Clone, Debug)]
+struct MainCfIdLink {
+    rule_type: String,
+    priority: Option<u32>,
+    dxf_id: Option<u32>,
+    ordinal: usize,
+    sqref: String,
+    guid: String,
+    extlst_xml: String,
+}
+
+fn extract_main_cf_id_links(xml: &str, pfx: &str) -> Vec<MainCfIdLink> {
+    if !xml.contains("B025F937") && !xml.contains(":id>") && !xml.contains("x14:id") {
+        return Vec::new();
+    }
+    let offset = find_sheet_data_end(xml, pfx);
+    let mut reader = Reader::from_str(&xml[offset..]);
+    reader.config_mut().allow_unmatched_ends = offset != 0;
+    let mut depth = usize::from(offset != 0);
+    let mut out = Vec::new();
+    let mut cur_sqref = String::new();
+    let mut in_cf = false;
+    let mut ordinal = 0usize;
+    let mut cur_rule: Option<(String, Option<u32>, Option<u32>, usize)> = None;
+    let mut extlst_start: Option<usize> = None;
+    let mut in_id = false;
+    let mut id_buf = String::new();
+    let mut cur_guid: Option<String> = None;
+
+    loop {
+        let at = offset + reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(ev) => ev,
+        };
+        let after = offset + reader.buffer_position() as usize;
+        match ev {
+            Event::Start(e) => {
+                let local = e.local_name();
+                if depth == 1 && local.as_ref() == "conditionalFormatting" {
+                    in_cf = true;
+                    cur_sqref = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| a.key.as_ref() == "sqref")
+                        .map(|a| crate::model::xml_unescape(a.value.as_ref()))
+                        .unwrap_or_default();
+                } else if in_cf && depth == 2 && local.as_ref() == "cfRule" {
+                    let mut rtype = String::new();
+                    let mut prio = None;
+                    let mut dxf = None;
+                    for a in e.attributes().flatten() {
+                        match a.key.as_ref() {
+                            "type" => rtype = a.value.to_string(),
+                            "priority" => prio = a.value.parse::<u32>().ok(),
+                            "dxfId" => dxf = a.value.parse::<u32>().ok(),
+                            _ => {}
+                        }
+                    }
+                    cur_rule = Some((rtype, prio, dxf, ordinal));
+                    ordinal += 1;
+                    extlst_start = None;
+                    cur_guid = None;
+                } else if cur_rule.is_some() && depth == 3 && local.as_ref() == "extLst" {
+                    extlst_start = Some(at);
+                    cur_guid = None;
+                } else if extlst_start.is_some() && local.as_ref() == "id" {
+                    in_id = true;
+                    id_buf.clear();
+                }
+                depth += 1;
+            }
+            Event::Empty(e) => {
+                if in_cf && depth == 2 && e.local_name().as_ref() == "cfRule" {
+                    ordinal += 1;
+                }
+            }
+            Event::Text(t) if in_id => {
+                id_buf.push_str(&crate::model::xml_unescape(&t));
+            }
+            Event::GeneralRef(e) if in_id => {
+                let name = e.into_inner().to_string();
+                id_buf.push_str(&crate::model::resolve_entity(&name));
+            }
+            Event::End(e) => {
+                let local = e.local_name();
+                if in_id && local.as_ref() == "id" {
+                    let g = id_buf.trim().to_string();
+                    if !g.is_empty() {
+                        cur_guid = Some(g);
+                    }
+                    in_id = false;
+                    id_buf.clear();
+                } else if depth == 4
+                    && extlst_start.is_some()
+                    && local.as_ref() == "extLst"
+                {
+                    if let (Some(es), Some(guid), Some((rtype, prio, dxf, ord))) =
+                        (extlst_start.take(), cur_guid.take(), cur_rule.as_ref())
+                    {
+                        out.push(MainCfIdLink {
+                            rule_type: rtype.clone(),
+                            priority: *prio,
+                            dxf_id: *dxf,
+                            ordinal: *ord,
+                            sqref: cur_sqref.clone(),
+                            guid,
+                            extlst_xml: xml[es..after].to_string(),
+                        });
+                    }
+                } else if depth == 3 && cur_rule.is_some() && local.as_ref() == "cfRule" {
+                    cur_rule = None;
+                    extlst_start = None;
+                    cur_guid = None;
+                } else if depth == 2 && in_cf && local.as_ref() == "conditionalFormatting" {
+                    in_cf = false;
+                    cur_sqref.clear();
+                } else if depth == 1 {
+                    break;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn reattach_cf_id_links(
+    blocks_out: &str,
+    pfx: &str,
+    old_links: &[MainCfIdLink],
+    matched_sqrefs: &mut HashMap<String, String>,
+    removed_guids: &mut std::collections::HashSet<String>,
+) -> String {
+    struct NewRuleSlot {
+        rule_type: String,
+        priority: Option<u32>,
+        dxf_id: Option<u32>,
+        ordinal: usize,
+        sqref: String,
+        insert_pos: usize,
+        self_closing: bool,
+    }
+    let mut slots = Vec::new();
+    let mut r = Reader::from_str(blocks_out);
+    let mut depth = 0usize;
+    let mut cur_sqref = String::new();
+    let mut cur_rule_meta: Option<(String, Option<u32>, Option<u32>, usize)> = None;
+    let mut ordinal = 0usize;
+    loop {
+        let at = r.buffer_position() as usize;
+        let ev = match r.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(ev) => ev,
+        };
+        let after = r.buffer_position() as usize;
+        match ev {
+            Event::Start(e) => {
+                depth += 1;
+                let local = e.local_name();
+                if depth == 1 && local.as_ref() == "conditionalFormatting" {
+                    cur_sqref = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| a.key.as_ref() == "sqref")
+                        .map(|a| crate::model::xml_unescape(a.value.as_ref()))
+                        .unwrap_or_default();
+                } else if depth == 2 && local.as_ref() == "cfRule" {
+                    let mut rtype = String::new();
+                    let mut prio = None;
+                    let mut dxf = None;
+                    for a in e.attributes().flatten() {
+                        match a.key.as_ref() {
+                            "type" => rtype = a.value.to_string(),
+                            "priority" => prio = a.value.parse::<u32>().ok(),
+                            "dxfId" => dxf = a.value.parse::<u32>().ok(),
+                            _ => {}
+                        }
+                    }
+                    cur_rule_meta = Some((rtype, prio, dxf, ordinal));
+                    ordinal += 1;
+                }
+            }
+            Event::Empty(e) => {
+                if depth == 1 && e.local_name().as_ref() == "cfRule" {
+                    let mut rtype = String::new();
+                    let mut prio = None;
+                    let mut dxf = None;
+                    for a in e.attributes().flatten() {
+                        match a.key.as_ref() {
+                            "type" => rtype = a.value.to_string(),
+                            "priority" => prio = a.value.parse::<u32>().ok(),
+                            "dxfId" => dxf = a.value.parse::<u32>().ok(),
+                            _ => {}
+                        }
+                    }
+                    slots.push(NewRuleSlot {
+                        rule_type: rtype,
+                        priority: prio,
+                        dxf_id: dxf,
+                        ordinal,
+                        sqref: cur_sqref.clone(),
+                        insert_pos: after - 2,
+                        self_closing: true,
+                    });
+                    ordinal += 1;
+                }
+            }
+            Event::End(e) => {
+                if depth == 2 && e.local_name().as_ref() == "cfRule" {
+                    if let Some((rtype, prio, dxf, ord)) = cur_rule_meta.take() {
+                        slots.push(NewRuleSlot {
+                            rule_type: rtype,
+                            priority: prio,
+                            dxf_id: dxf,
+                            ordinal: ord,
+                            sqref: cur_sqref.clone(),
+                            insert_pos: at,
+                            self_closing: false,
+                        });
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    let mut used_slots = vec![false; slots.len()];
+    let mut insertions: Vec<(usize, bool, String)> = Vec::new();
+    for link in old_links {
+        let pick = slots
+            .iter()
+            .enumerate()
+            .find(|(i, s)| {
+                !used_slots[*i]
+                    && s.rule_type == link.rule_type
+                    && s.priority == link.priority
+                    && s.dxf_id == link.dxf_id
+            })
+            .or_else(|| {
+                slots.iter().enumerate().find(|(i, s)| {
+                    !used_slots[*i]
+                        && s.rule_type == link.rule_type
+                        && s.priority == link.priority
+                })
+            })
+            .or_else(|| {
+                slots.iter().enumerate().find(|(i, s)| {
+                    !used_slots[*i]
+                        && s.rule_type == link.rule_type
+                        && s.ordinal == link.ordinal
+                })
+            })
+            .or_else(|| {
+                slots.iter().enumerate().find(|(i, s)| {
+                    !used_slots[*i]
+                        && s.rule_type == link.rule_type
+                        && s.dxf_id == link.dxf_id
+                })
+            })
+            .map(|(i, _)| i);
+
+        let key = link.guid.to_ascii_uppercase();
+        if let Some(si) = pick {
+            used_slots[si] = true;
+            let slot = &slots[si];
+            matched_sqrefs.insert(key, slot.sqref.clone());
+            insertions.push((slot.insert_pos, slot.self_closing, link.extlst_xml.clone()));
+        } else {
+            removed_guids.insert(key);
+        }
+    }
+    if insertions.is_empty() {
+        return blocks_out.to_string();
+    }
+    insertions.sort_by_key(|(pos, _, _)| *pos);
+    let mut out = blocks_out.to_string();
+    for (pos, self_closing, ext_xml) in insertions.into_iter().rev() {
+        if self_closing {
+            out.replace_range(pos..pos + 2, &format!(">{ext_xml}</{pfx}cfRule>"));
+        } else {
+            out.insert_str(pos, &ext_xml);
+        }
+    }
+    out
+}
+
+fn sync_paired_x14_cf_guids(
+    xml: &str,
+    matched_sqrefs: &HashMap<String, String>,
+    removed_guids: &std::collections::HashSet<String>,
+) -> String {
+    let pfx = worksheet_root_prefix(xml);
+    let Some(span) = find_root_extlst_span(xml, pfx) else {
+        return xml.to_string();
+    };
+    let extlst = &xml[span.clone()];
+    let items = parse_root_ext_items(extlst);
+    let mut updated_exts: Vec<(std::ops::Range<usize>, Option<String>)> = Vec::new();
+    for (range, item) in &items {
+        if !is_x14_cf_ext(item) {
+            continue;
+        }
+        let next = patch_x14_cf_ext_block(
+            item.raw,
+            "",
+            &[],
+            &[],
+            Some(matched_sqrefs),
+            Some(removed_guids),
+        );
+        if next.as_deref() != Some(item.raw) {
+            updated_exts.push((range.clone(), next));
+        }
+    }
+    if updated_exts.is_empty() {
+        return xml.to_string();
+    }
+    let mut extlst_mut = extlst.to_string();
+    let mut remaining = items.len();
+    for (range, repl) in updated_exts.into_iter().rev() {
+        match repl {
+            Some(s) => extlst_mut.replace_range(range, &s),
+            None => {
+                extlst_mut.replace_range(range, "");
+                remaining = remaining.saturating_sub(1);
+            }
+        }
+    }
+    let mut out = xml.to_string();
+    if remaining == 0 {
+        out.replace_range(span, "");
+    } else {
+        out.replace_range(span, &extlst_mut);
+    }
+    out
+}
+
+fn rewrite_x14_formula(
+    formula: &str,
+    own_sheet: &str,
+    sheet_renames: &[(String, Option<String>)],
+    shifts: &[(String, u8, u32, u32, bool)],
+) -> String {
+    let mut cur = formula.to_string();
+    if !sheet_renames.is_empty() {
+        // 2-pass swap-safe sheet rename (and delete -> #REF!)
+        let mut temps: Vec<(String, String)> = Vec::new();
+        for (i, (old, new)) in sheet_renames.iter().enumerate() {
+            match new {
+                Some(new_name) => {
+                    let placeholder = format!("__cln_x14_rn_{i}__");
+                    let next = crate::refs::rewrite_sheet(&cur, old, Some(&placeholder));
+                    if next != cur {
+                        cur = next;
+                        temps.push((placeholder, new_name.clone()));
+                    }
+                }
+                None => {
+                    cur = crate::refs::rewrite_sheet(&cur, old, None);
+                }
+            }
+        }
+        for (placeholder, new_name) in temps {
+            cur = crate::refs::rewrite_sheet(&cur, &placeholder, Some(&new_name));
+        }
+    }
+    for (sheet, axis, at, n, delete) in shifts {
+        let sh = crate::refs::Shift {
+            axis: if *axis == 0 {
+                crate::refs::Axis::Row
+            } else {
+                crate::refs::Axis::Col
+            },
+            at: *at,
+            n: *n,
+            delete: *delete,
+            target_sheet: sheet.clone(),
+            own_sheet: own_sheet.to_string(),
+            translate: None,
+            row_filter: None,
+            col_filter: None,
+        };
+        cur = crate::refs::rewrite(&cur, &sh);
+    }
+    cur
+}
+
+fn shift_x14_sqref(
+    sqref: &str,
+    own_sheet: &str,
+    shifts: &[(String, u8, u32, u32, bool)],
+) -> Option<String> {
+    let mut ranges = crate::cf::parse_sqref(sqref);
+    if ranges.is_empty() {
+        return Some(sqref.to_string());
+    }
+    let mut changed = false;
+    for (sheet, axis, at, n, delete) in shifts {
+        if !sheet.eq_ignore_ascii_case(own_sheet) {
+            continue;
+        }
+        let sh = crate::refs::Shift {
+            axis: if *axis == 0 {
+                crate::refs::Axis::Row
+            } else {
+                crate::refs::Axis::Col
+            },
+            at: *at,
+            n: *n,
+            delete: *delete,
+            target_sheet: sheet.clone(),
+            own_sheet: own_sheet.to_string(),
+            translate: None,
+            row_filter: None,
+            col_filter: None,
+        };
+        let max_idx = if *axis == 0 {
+            crate::sync::MAX_ROWS - 1
+        } else {
+            crate::sync::MAX_COLS - 1
+        };
+        let map_axis = |lo: u32, hi: u32| -> Option<(u32, u32)> {
+            let (lo, hi) = (lo.min(hi), lo.max(hi));
+            if lo == 0 && hi == max_idx {
+                return Some((0, max_idx));
+            }
+            if !*delete && hi == max_idx {
+                let mapped_lo = sh.map_bounded(lo)?;
+                return Some((mapped_lo, max_idx));
+            }
+            let (x, y) = sh.map_range(lo, hi)?;
+            (x <= max_idx).then_some((x, y.min(max_idx)))
+        };
+        let mut next = Vec::with_capacity(ranges.len());
+        for (r1, c1, r2, c2) in ranges {
+            let mapped = if *axis == 0 {
+                map_axis(r1, r2).map(|(x, y)| (x, c1, y, c2))
+            } else {
+                map_axis(c1, c2).map(|(x, y)| (r1, x, r2, y))
+            };
+            if let Some(m) = mapped {
+                if m != (r1, c1, r2, c2) {
+                    changed = true;
+                }
+                next.push(m);
+            } else {
+                changed = true;
+            }
+        }
+        ranges = next;
+        if ranges.is_empty() {
+            return None;
+        }
+    }
+    if !changed {
+        return Some(sqref.to_string());
+    }
+    let parts: Vec<String> = ranges.iter().map(range_sqref).collect();
+    Some(parts.join(" "))
+}
+
+/// 改写单条 `<ext>...<x14:conditionalFormattings>...</x14:conditionalFormattings></ext>`。
+/// 若所有 `<x14:conditionalFormatting>` 均被删空则返回 `None`。
+fn patch_x14_cf_ext_block(
+    ext_raw: &str,
+    own_sheet: &str,
+    sheet_renames: &[(String, Option<String>)],
+    shifts: &[(String, u8, u32, u32, bool)],
+    paired_guid_sqrefs: Option<&HashMap<String, String>>,
+    removed_guids: Option<&std::collections::HashSet<String>>,
+) -> Option<String> {
+    // 找出每个 `<x14:conditionalFormatting>...</x14:conditionalFormatting>` 块并逐个处理
+    let mut cf_spans: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut r = Reader::from_str(ext_raw);
+    let mut depth = 0usize;
+    let mut block_start: Option<usize> = None;
+    loop {
+        let at = r.buffer_position() as usize;
+        let ev = match r.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(ev) => ev,
+        };
+        let after = r.buffer_position() as usize;
+        match ev {
+            Event::Start(e) => {
+                depth += 1;
+                if e.local_name().as_ref() == "conditionalFormatting" && block_start.is_none() {
+                    block_start = Some(at);
+                }
+            }
+            Event::End(e) => {
+                if e.local_name().as_ref() == "conditionalFormatting"
+                    && let Some(s) = block_start.take()
+                {
+                    cf_spans.push(s..after);
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    if cf_spans.is_empty() {
+        return Some(ext_raw.to_string());
+    }
+    let mut out = ext_raw.to_string();
+    let mut kept_blocks = 0usize;
+    for span in cf_spans.into_iter().rev() {
+        let block = &ext_raw[span.clone()];
+        match rewrite_single_x14_cf_block(
+            block,
+            own_sheet,
+            sheet_renames,
+            shifts,
+            paired_guid_sqrefs,
+            removed_guids,
+        ) {
+            Some(next) => {
+                kept_blocks += 1;
+                if next != block {
+                    out.replace_range(span, &next);
+                }
+            }
+            None => {
+                out.replace_range(span, "");
+            }
+        }
+    }
+    if kept_blocks == 0 {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn rewrite_single_x14_cf_block(
+    block: &str,
+    own_sheet: &str,
+    sheet_renames: &[(String, Option<String>)],
+    shifts: &[(String, u8, u32, u32, bool)],
+    paired_guid_sqrefs: Option<&HashMap<String, String>>,
+    removed_guids: Option<&std::collections::HashSet<String>>,
+) -> Option<String> {
+    let mut r = Reader::from_str(block);
+    let mut depth = 0usize;
+    let mut rule_start: Option<usize> = None;
+    let mut rule_guid: Option<String> = None;
+    let mut total_rules = 0usize;
+    let mut remove_rule_spans: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut paired_sqref_override: Option<String> = None;
+    let mut sqref_text_span: Option<(std::ops::Range<usize>, String)> = None;
+    let mut f_edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut in_text_tag: Option<(u8, usize)> = None; // 1 = sqref, 2 = f
+    let mut buf = String::new();
+
+    loop {
+        let at = r.buffer_position() as usize;
+        let ev = match r.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(ev) => ev,
+        };
+        let after = r.buffer_position() as usize;
+        match ev {
+            Event::Start(e) => {
+                depth += 1;
+                let local = e.local_name();
+                if depth == 2 && local.as_ref() == "cfRule" {
+                    total_rules += 1;
+                    rule_start = Some(at);
+                    rule_guid = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| a.key.as_ref() == "id")
+                        .map(|a| crate::model::xml_unescape(a.value.as_ref()).to_ascii_uppercase());
+                    if let Some(g) = rule_guid.as_deref()
+                        && let Some(map) = paired_guid_sqrefs
+                        && let Some(sq) = map.get(g)
+                    {
+                        paired_sqref_override = Some(sq.clone());
+                    }
+                } else if depth == 2 && local.as_ref() == "sqref" {
+                    in_text_tag = Some((1, after));
+                    buf.clear();
+                } else if local.as_ref() == "f" {
+                    in_text_tag = Some((2, after));
+                    buf.clear();
+                }
+            }
+            Event::Empty(e) => {
+                if depth == 1 && e.local_name().as_ref() == "cfRule" {
+                    total_rules += 1;
+                    let guid = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| a.key.as_ref() == "id")
+                        .map(|a| crate::model::xml_unescape(a.value.as_ref()).to_ascii_uppercase());
+                    if let Some(g) = guid.as_deref() {
+                        if removed_guids.is_some_and(|set| set.contains(g)) {
+                            remove_rule_spans.push(at..after);
+                        } else if let Some(map) = paired_guid_sqrefs
+                            && let Some(sq) = map.get(g)
+                        {
+                            paired_sqref_override = Some(sq.clone());
+                        }
+                    }
+                }
+            }
+            Event::Text(t) if in_text_tag.is_some() => {
+                buf.push_str(&crate::model::xml_unescape(&t));
+            }
+            Event::GeneralRef(e) if in_text_tag.is_some() => {
+                let name = e.into_inner().to_string();
+                buf.push_str(&crate::model::resolve_entity(&name));
+            }
+            Event::End(e) => {
+                let local = e.local_name();
+                if let Some((kind, content_start)) = in_text_tag {
+                    if kind == 1 && local.as_ref() == "sqref" {
+                        sqref_text_span = Some((content_start..at, buf.clone()));
+                        in_text_tag = None;
+                        buf.clear();
+                    } else if kind == 2 && local.as_ref() == "f" {
+                        if !sheet_renames.is_empty() || !shifts.is_empty() {
+                            let next =
+                                rewrite_x14_formula(&buf, own_sheet, sheet_renames, shifts);
+                            if next != buf {
+                                f_edits.push((content_start..at, esc(&next)));
+                            }
+                        }
+                        in_text_tag = None;
+                        buf.clear();
+                    }
+                }
+                if depth == 2 && local.as_ref() == "cfRule" {
+                    if let Some(rs) = rule_start.take() {
+                        if let Some(g) = rule_guid.take()
+                            && removed_guids.is_some_and(|set| set.contains(&g))
+                        {
+                            remove_rule_spans.push(rs..after);
+                        }
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    if total_rules > 0 && remove_rule_spans.len() >= total_rules {
+        return None;
+    }
+
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for rs in &remove_rule_spans {
+        edits.push((rs.clone(), String::new()));
+    }
+    for (fr, repl) in f_edits {
+        // 跳过已被删除的 cfRule 内的 f 编辑，避免区间重叠
+        if !remove_rule_spans
+            .iter()
+            .any(|rs| fr.start >= rs.start && fr.end <= rs.end)
+        {
+            edits.push((fr, repl));
+        }
+    }
+    if let Some((sq_span, old_sq)) = sqref_text_span {
+        if let Some(new_sq) = paired_sqref_override {
+            if new_sq != old_sq {
+                edits.push((sq_span, esc(&new_sq)));
+            }
+        } else if !shifts.is_empty() && !own_sheet.is_empty() {
+            match shift_x14_sqref(&old_sq, own_sheet, shifts) {
+                None => return None,
+                Some(new_sq) if new_sq != old_sq => {
+                    edits.push((sq_span, esc(&new_sq)));
+                }
+                _ => {}
+            }
+        }
+    }
+    if edits.is_empty() {
+        return Some(block.to_string());
+    }
+    edits.sort_by_key(|(r, _)| r.start);
+    let mut out = block.to_string();
+    for (r, repl) in edits.into_iter().rev() {
+        out.replace_range(r, &repl);
+    }
+    Some(out)
+}
+
+fn patch_x14_dv_ext_block(
+    ext_raw: &str,
+    own_sheet: &str,
+    sheet_renames: &[(String, Option<String>)],
+    shifts: &[(String, u8, u32, u32, bool)],
+) -> Option<String> {
+    let mut dv_spans: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut r = Reader::from_str(ext_raw);
+    let mut item_start: Option<usize> = None;
+    let mut container_open: Option<std::ops::Range<usize>> = None;
+    loop {
+        let at = r.buffer_position() as usize;
+        let ev = match r.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(ev) => ev,
+        };
+        let after = r.buffer_position() as usize;
+        match ev {
+            Event::Start(e) => {
+                let local = e.local_name();
+                if local.as_ref() == "dataValidations" && container_open.is_none() {
+                    container_open = Some(at..after);
+                } else if local.as_ref() == "dataValidation" && item_start.is_none() {
+                    item_start = Some(at);
+                }
+            }
+            Event::End(e) => {
+                if e.local_name().as_ref() == "dataValidation"
+                    && let Some(s) = item_start.take()
+                {
+                    dv_spans.push(s..after);
+                }
+            }
+            _ => {}
+        }
+    }
+    if dv_spans.is_empty() {
+        return Some(ext_raw.to_string());
+    }
+    let mut out = ext_raw.to_string();
+    let mut kept = 0usize;
+    let orig_len = dv_spans.len();
+    for span in dv_spans.into_iter().rev() {
+        let block = &ext_raw[span.clone()];
+        let mut ir = Reader::from_str(block);
+        let mut in_text: Option<(u8, usize)> = None; // 1 = sqref, 2 = f
+        let mut buf = String::new();
+        let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        let mut drop_item = false;
+        loop {
+            let at = ir.buffer_position() as usize;
+            let ev = match ir.read_event() {
+                Ok(Event::Eof) | Err(_) => break,
+                Ok(ev) => ev,
+            };
+            let after = ir.buffer_position() as usize;
+            match ev {
+                Event::Start(e) => match e.local_name().as_ref() {
+                    "sqref" => {
+                        in_text = Some((1, after));
+                        buf.clear();
+                    }
+                    "f" => {
+                        in_text = Some((2, after));
+                        buf.clear();
+                    }
+                    _ => {}
+                },
+                Event::Text(t) if in_text.is_some() => {
+                    buf.push_str(&crate::model::xml_unescape(&t));
+                }
+                Event::GeneralRef(e) if in_text.is_some() => {
+                    let name = e.into_inner().to_string();
+                    buf.push_str(&crate::model::resolve_entity(&name));
+                }
+                Event::End(e) => {
+                    if let Some((kind, content_start)) = in_text {
+                        if kind == 1 && e.local_name().as_ref() == "sqref" {
+                            if !shifts.is_empty() && !own_sheet.is_empty() {
+                                match shift_x14_sqref(&buf, own_sheet, shifts) {
+                                    None => {
+                                        drop_item = true;
+                                        break;
+                                    }
+                                    Some(next) if next != buf => {
+                                        edits.push((content_start..at, esc(&next)));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            in_text = None;
+                            buf.clear();
+                        } else if kind == 2 && e.local_name().as_ref() == "f" {
+                            let next =
+                                rewrite_x14_formula(&buf, own_sheet, sheet_renames, shifts);
+                            if next != buf {
+                                edits.push((content_start..at, esc(&next)));
+                            }
+                            in_text = None;
+                            buf.clear();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if drop_item {
+            out.replace_range(span, "");
+        } else {
+            kept += 1;
+            if !edits.is_empty() {
+                edits.sort_by_key(|(r, _)| r.start);
+                let mut item_mut = block.to_string();
+                for (r, repl) in edits.into_iter().rev() {
+                    item_mut.replace_range(r, &repl);
+                }
+                out.replace_range(span, &item_mut);
+            }
+        }
+    }
+    if kept == 0 {
+        return None;
+    }
+    if kept != orig_len
+        && let Some(open_span) = container_open
+        && let Some(tag_slice) = out.get(open_span.clone())
+        && let Some(cpos) = tag_slice.find("count=\"")
+    {
+        let vstart = open_span.start + cpos + "count=\"".len();
+        if let Some(vend) = out[vstart..open_span.end].find('"') {
+            out.replace_range(vstart..vstart + vend, &kept.to_string());
+        }
+    }
+    Some(out)
+}
+
+/// 在工作表 XML 的根 `<extLst>` 中同步位移/重命名 `<x14:conditionalFormattings>` 及可选的 `<x14:dataValidations>`。
+pub(crate) fn rewrite_worksheet_x14_extensions_xml(
+    xml: &str,
+    own_sheet: &str,
+    sheet_renames: &[(String, Option<String>)],
+    shifts: &[(String, u8, u32, u32, bool)],
+    cf_rewritten: bool,
+    rewrite_x14_dv: bool,
+) -> String {
+    if sheet_renames.is_empty() && shifts.is_empty() {
+        return xml.to_string();
+    }
+    let has_cf = xml.contains("conditionalFormattings");
+    let has_dv = rewrite_x14_dv && xml.contains("dataValidations");
+    if !has_cf && !has_dv {
+        return xml.to_string();
+    }
+    let pfx = worksheet_root_prefix(xml);
+    let Some(span) = find_root_extlst_span(xml, pfx) else {
+        return xml.to_string();
+    };
+    let paired_sqrefs: Option<HashMap<String, String>> = if has_cf && cf_rewritten {
+        let map: HashMap<String, String> = extract_main_cf_id_links(xml, pfx)
+            .into_iter()
+            .map(|l| (l.guid.to_ascii_uppercase(), l.sqref))
+            .collect();
+        (!map.is_empty()).then_some(map)
+    } else {
+        None
+    };
+
+    let extlst = &xml[span.clone()];
+    let items = parse_root_ext_items(extlst);
+    let mut updated_exts: Vec<(std::ops::Range<usize>, Option<String>)> = Vec::new();
+    for (range, item) in &items {
+        if has_cf && is_x14_cf_ext(item) {
+            let next = patch_x14_cf_ext_block(
+                item.raw,
+                own_sheet,
+                sheet_renames,
+                shifts,
+                paired_sqrefs.as_ref(),
+                None,
+            );
+            if next.as_deref() != Some(item.raw) {
+                updated_exts.push((range.clone(), next));
+            }
+        } else if has_dv && is_x14_dv_ext(item) {
+            let next = patch_x14_dv_ext_block(item.raw, own_sheet, sheet_renames, shifts);
+            if next.as_deref() != Some(item.raw) {
+                updated_exts.push((range.clone(), next));
+            }
+        }
+    }
+    if updated_exts.is_empty() {
+        return xml.to_string();
+    }
+    let mut extlst_mut = extlst.to_string();
+    let mut remaining = items.len();
+    for (range, repl) in updated_exts.into_iter().rev() {
+        match repl {
+            Some(s) => extlst_mut.replace_range(range, &s),
+            None => {
+                extlst_mut.replace_range(range, "");
+                remaining = remaining.saturating_sub(1);
+            }
+        }
+    }
+    let mut out = xml.to_string();
+    if remaining == 0 {
+        out.replace_range(span, "");
+    } else {
+        out.replace_range(span, &extlst_mut);
+    }
+    out
+}
+
+/// 增量保存收尾：将工作表重命名/删除与行列结构位移同步至各工作表根 `<extLst>` 内的
+/// `<x14:conditionalFormattings>` 与未由 `insert_dv` 重写的 `<x14:dataValidations>`。
+pub(crate) fn sync_worksheet_x14_extensions(
+    path: &Path,
+    wb: &crate::model::Workbook,
+    sheet_renames: &[(String, Option<String>)],
+    shifts: &[(String, u8, u32, u32, bool)],
+) -> Result<()> {
+    if sheet_renames.is_empty() && shifts.is_empty() {
+        return Ok(());
+    }
+    let targets = sheet_targets(path)?;
+    let mut map: HashMap<String, (String, bool, bool)> = HashMap::new();
+    for sheet in &wb.sheets {
+        if let Some(part) = targets.get(&sheet.name) {
+            let cf_rewritten = sheet.cf_dirty || sheet.source_part.is_none();
+            let rewrite_x14_dv = !sheet.dv_dirty && sheet.source_part.is_some();
+            map.insert(part.clone(), (sheet.name.clone(), cf_rewritten, rewrite_x14_dv));
+        }
+    }
+    if map.is_empty() {
+        return Ok(());
+    }
+    rewrite_zip_borrowed(
+        path,
+        |name| map.contains_key(name),
+        |name, bytes| {
+            let (own_sheet, cf_rewritten, rewrite_x14_dv) = &map[name];
+            let has_x14 = bytes.windows(22).any(|w| w == b"conditionalFormattings")
+                || (*rewrite_x14_dv && bytes.windows(15).any(|w| w == b"dataValidations"));
+            if !has_x14 {
+                return Ok(None);
+            }
+            transform_worksheet(name, bytes, true, |shell| {
+                Ok(rewrite_worksheet_x14_extensions_xml(
+                    shell,
+                    own_sheet,
+                    sheet_renames,
+                    shifts,
+                    *cf_rewritten,
+                    *rewrite_x14_dv,
+                ))
+            })
+        },
+    )
 }
 
 /// autoFilter 在 schema 里紧跟 sheetData（在 sortState / mergeCells 之前），支持 `<x:worksheet>` 等命名空间前缀
@@ -4272,11 +5721,12 @@ fn pivot_source_ref_edit(
     xml: &str,
     source: PivotCacheSource,
 ) -> Option<(std::ops::Range<usize>, String)> {
-    let tag = find_exact_open_tag(xml, "<worksheetSource")?;
-    let end = open_tag_end(xml, tag).unwrap_or(xml.len());
-    let start = tag + xml[tag..end].find(" ref=\"")? + " ref=\"".len();
-    let range = start..start + xml[start..end].find('"')?;
-    let text = &xml[range.clone()];
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    let ws = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "worksheetSource")?;
+    let ref_attr = ws.attribute_node("ref")?;
+    let text = ref_attr.value();
     let cell_range = crate::pivot_parse::parse_a1_range(text);
     let current = cell_range.or_else(|| crate::pivot_parse::parse_whole_columns(text))?;
     let (r1, c1, r2, c2) = source.rect;
@@ -4298,7 +5748,106 @@ fn pivot_source_ref_edit(
             crate::model::cell_name(target.2, target.3)
         )
     };
-    Some((range, next))
+    Some((ref_attr.range_value(), next))
+}
+
+/// 按结构位移改写单个 `pivotCacheDefinition*.xml` 中的 `<worksheetSource ref="..."/>`；
+/// 支持任意命名空间前缀、单/双引号、XML 实体解码（如 `P&amp;L`）及整列范围（如 `A:D`）。
+pub(crate) fn shift_pivot_cache_xml(
+    xml: &str,
+    shifts: &[(String, u8, u32, u32, bool)],
+) -> String {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return xml.to_string();
+    };
+    let Some(ws) = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "worksheetSource")
+    else {
+        return xml.to_string();
+    };
+    let Some(ws_sheet) = ws.attribute("sheet") else {
+        return xml.to_string();
+    };
+    let Some(ref_attr) = ws.attribute_node("ref") else {
+        return xml.to_string();
+    };
+    let rtext = ref_attr.value();
+    let cell_range = crate::pivot_parse::parse_a1_range(rtext);
+    let Some((mut r1, mut c1, mut r2, mut c2)) =
+        cell_range.or_else(|| crate::pivot_parse::parse_whole_columns(rtext))
+    else {
+        return xml.to_string();
+    };
+    let is_whole_cols = cell_range.is_none();
+    let initial = (r1, c1, r2, c2);
+    for (sheet, axis, at, n, delete) in shifts {
+        if !ws_sheet.eq_ignore_ascii_case(sheet) {
+            continue;
+        }
+        let sh = crate::refs::Shift {
+            axis: if *axis == 0 {
+                crate::refs::Axis::Row
+            } else {
+                crate::refs::Axis::Col
+            },
+            at: *at,
+            n: *n,
+            delete: *delete,
+            target_sheet: sheet.clone(),
+            own_sheet: sheet.clone(),
+            translate: None,
+            row_filter: None,
+            col_filter: None,
+        };
+        let max_idx = if *axis == 0 {
+            crate::sync::MAX_ROWS - 1
+        } else {
+            crate::sync::MAX_COLS - 1
+        };
+        let map_axis = |lo: u32, hi: u32| -> Option<(u32, u32)> {
+            let (lo, hi) = (lo.min(hi), lo.max(hi));
+            if lo == 0 && hi == max_idx {
+                return Some((0, max_idx));
+            }
+            if !*delete && hi == max_idx {
+                let mapped_lo = sh.map_bounded(lo)?;
+                return Some((mapped_lo, max_idx));
+            }
+            let (x, y) = sh.map_range(lo, hi)?;
+            (x <= max_idx).then_some((x, y.min(max_idx)))
+        };
+        if *axis == 0 {
+            if let Some((x, y)) = map_axis(r1, r2) {
+                r1 = x;
+                r2 = y;
+            }
+        } else if let Some((x, y)) = map_axis(c1, c2) {
+            c1 = x;
+            c2 = y;
+        }
+    }
+    if (r1, c1, r2, c2) == initial {
+        return xml.to_string();
+    }
+    let newr = if is_whole_cols && r1 == 0 && r2 == crate::sync::MAX_ROWS - 1 {
+        format!(
+            "{}:{}",
+            crate::model::col_label(c1),
+            crate::model::col_label(c2)
+        )
+    } else if !rtext.contains(':') && r1 == r2 && c1 == c2 {
+        crate::model::cell_name(r1, c1)
+    } else {
+        format!(
+            "{}:{}",
+            crate::model::cell_name(r1, c1),
+            crate::model::cell_name(r2, c2)
+        )
+    };
+    let mut updated = xml.to_string();
+    updated.replace_range(ref_attr.range_value(), &newr);
+    updated
 }
 
 /// 把透视表缓存里的 worksheetSource ref 按结构改动搬一下
@@ -4339,97 +5888,7 @@ pub fn shift_pivot_caches_skip_session(
         if s.is_empty() {
             continue;
         }
-        // <worksheetSource ref="A1:C6" sheet="表格"/>
-        let mut xml = s.clone();
-        for (sheet, axis, at, n, delete) in shifts {
-            if let Some(pos) = find_exact_open_tag(&xml, "<worksheetSource") {
-                let end = open_tag_end(&xml, pos).unwrap_or(xml.len());
-                let block = xml[pos..end].to_string();
-                let sheet_ok = block
-                    .split("sheet=\"")
-                    .nth(1)
-                    .and_then(|s| s.split('"').next())
-                    .map(|s| s.eq_ignore_ascii_case(sheet))
-                    .unwrap_or(false);
-                if !sheet_ok {
-                    continue;
-                }
-                let Some(rtext) = block.split("ref=\"").nth(1).and_then(|s| s.split('"').next()) else {
-                    continue;
-                };
-                if let Some((a, b)) = rtext.split_once(':') {
-                    let parse = |s: &str| -> Option<(u32, u32)> {
-                        let mut col = 0u32;
-                        let mut i = 0usize;
-                        let bs = s.as_bytes();
-                        while i < bs.len() && bs[i].is_ascii_alphabetic() {
-                            col = col * 26 + (bs[i].to_ascii_uppercase() - b'A') as u32 + 1;
-                            i += 1;
-                        }
-                        let row: u32 = s[i..].parse().ok()?;
-                        if col == 0 || row == 0 {
-                            return None;
-                        }
-                        Some((row - 1, col - 1))
-                    };
-                    let (Some((r1, c1)), Some((r2, c2))) = (parse(a), parse(b)) else {
-                        continue;
-                    };
-                    let sh = crate::refs::Shift {
-                        axis: if *axis == 0 {
-                            crate::refs::Axis::Row
-                        } else {
-                            crate::refs::Axis::Col
-                        },
-                        at: *at,
-                        n: *n,
-                        delete: *delete,
-                        target_sheet: sheet.clone(),
-                        own_sheet: sheet.clone(),
-                        translate: None,
-                        row_filter: None,
-                        col_filter: None,
-                    };
-                    let max_idx = if *axis == 0 {
-                        crate::sync::MAX_ROWS - 1
-                    } else {
-                        crate::sync::MAX_COLS - 1
-                    };
-                    let map_axis = |lo: u32, hi: u32| -> Option<(u32, u32)> {
-                        let (lo, hi) = (lo.min(hi), lo.max(hi));
-                        if lo == 0 && hi == max_idx {
-                            return Some((0, max_idx));
-                        }
-                        if !*delete && hi == max_idx {
-                            let mapped_lo = sh.map_bounded(lo)?;
-                            return Some((mapped_lo, max_idx));
-                        }
-                        let (x, y) = sh.map_range(lo, hi)?;
-                        (x <= max_idx).then_some((x, y.min(max_idx)))
-                    };
-                    let (nr1, nc1, nr2, nc2) = if *axis == 0 {
-                        match map_axis(r1, r2) {
-                            Some((x, y)) => (x, c1, y, c2),
-                            None => continue,
-                        }
-                    } else {
-                        match map_axis(c1, c2) {
-                            Some((x, y)) => (r1, x, r2, y),
-                            None => continue,
-                        }
-                    };
-                    let newr = format!(
-                        "{}{}:{}{}",
-                        crate::model::col_label(nc1),
-                        nr1 + 1,
-                        crate::model::col_label(nc2),
-                        nr2 + 1
-                    );
-                    let nb = block.replace(&format!("ref=\"{rtext}\""), &format!("ref=\"{newr}\""));
-                    xml.replace_range(pos..end, &nb);
-                }
-            }
-        }
+        let xml = shift_pivot_cache_xml(&s, shifts);
         if xml != s {
             bodies.push((t.clone(), xml.into_bytes()));
         }
@@ -5474,7 +6933,7 @@ pub fn set_page_setup(xml: &str, p: &crate::page::PageSetup) -> String {
     x
 }
 
-/// 保存收尾：只给改过页面设置的表写回
+/// 保存收尾：只给改过页面设置的表写回（含工作簿级 Print_Area / Print_Titles 定义名称）
 pub fn apply_page_setup(path: &std::path::Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
     if !wb.sheets.iter().any(|s| s.page_dirty) {
         return Ok(());
@@ -5489,10 +6948,22 @@ pub fn apply_page_setup(path: &std::path::Path, wb: &crate::model::Workbook) -> 
             }
         }
     }
-    if map.is_empty() {
-        return Ok(());
+    if !map.is_empty() {
+        rewrite_sheet_metadata(path, &map, |xml, p| Ok(set_page_setup(xml, p)))?;
     }
-    rewrite_sheet_metadata(path, &map, |xml, p| Ok(set_page_setup(xml, p)))
+    if let Some(wb_bytes) = stage_read_part(path, "xl/workbook.xml") {
+        let wb_xml = crate::xlsx::patch_xml_text(&wb_bytes, "xl/workbook.xml")?;
+        let mut next = wb_xml.to_string();
+        for (idx, sheet) in wb.sheets.iter().enumerate() {
+            if sheet.page_dirty {
+                next = set_print_names(&next, idx as u32, &sheet.name, &sheet.page);
+            }
+        }
+        if next != wb_xml {
+            append_entry(path, "xl/workbook.xml", next.as_bytes())?;
+        }
+    }
+    Ok(())
 }
 
 /// 保存收尾：把改过的富文本单元格写成 inlineStr
@@ -6512,5 +7983,132 @@ mod scmh2_tests {
         assert!(!ws_cleared.contains("tabSelected"));
         assert!(ws_cleared.contains("workbookViewId=\"0\""));
         assert!(ws_cleared.contains("<v>42</v>"));
+    }
+
+    #[test]
+    fn m4_pivot_source_ref_and_shift_handle_prefixes_quotes_entities_and_whole_cols() {
+        let xml = r#"<x:pivotCacheDefinition xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:cacheSource type="worksheet"><x:worksheetSource ref='A:D' sheet='P&amp;L'/></x:cacheSource></x:pivotCacheDefinition>"#;
+        // 1) Whole-column shift on column insert at col 0 (A:D -> B:E), preserving single quotes & entity sheet match.
+        let shifted = shift_pivot_cache_xml(xml, &[("P&L".into(), 1, 0, 1, false)]);
+        assert!(shifted.contains("ref='B:E'"), "expected whole-col B:E, got: {shifted}");
+        // Row insert on P&L must keep whole-column B:E intact.
+        let shifted_row = shift_pivot_cache_xml(&shifted, &[("P&L".into(), 0, 2, 3, false)]);
+        assert!(shifted_row.contains("ref='B:E'"), "row insert must preserve whole-col ref: {shifted_row}");
+        // 2) pivot_source_ref_edit also handles prefixed tag + single quotes + whole_columns.
+        let edit = pivot_source_ref_edit(
+            &shifted,
+            PivotCacheSource {
+                rect: (0, 2, 50, 5),
+                whole_columns: true,
+            },
+        )
+        .expect("whole-col source edit must match prefixed single-quoted worksheetSource");
+        let mut updated = shifted.clone();
+        updated.replace_range(edit.0, &edit.1);
+        assert!(updated.contains("ref='C:F'"), "{updated}");
+
+        // 3) Finite range with XML entity sheet name shifts on row/col insert.
+        let finite = r#"<x:pivotCacheDefinition xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:cacheSource type="worksheet"><x:worksheetSource ref='A2:C6' sheet='P&amp;L'/></x:cacheSource></x:pivotCacheDefinition>"#;
+        let finite_shifted = shift_pivot_cache_xml(
+            finite,
+            &[("P&L".into(), 0, 0, 2, false), ("P&L".into(), 1, 0, 1, false)],
+        );
+        assert!(finite_shifted.contains("ref='B4:D8'"), "{finite_shifted}");
+    }
+
+    #[test]
+    fn h6_x14_dv_and_cf_shift_rename_delete_and_preserve_guid_links() {
+        // 1) Paired <cfRule><extLst><ext><x14:id> preservation & <xm:sqref> sync across insert_cf.
+        let guid = "{11111111-2222-3333-4444-555555555555}";
+        let ws_cf = format!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><sheetData/><conditionalFormatting sqref="A2:A5"><cfRule type="dataBar" priority="1"><dataBar><cfvo type="min"/><cfvo type="max"/><color rgb="FF638EC6"/></dataBar><extLst><ext uri="{{B025F937-C7B1-47D3-B67F-A62EFF666E3E}}"><x14:id>{guid}</x14:id></ext></extLst></cfRule></conditionalFormatting><extLst><ext uri="{{78C0D931-6437-407d-A8EE-F0AAD7539E65}}"><x14:conditionalFormattings><x14:conditionalFormatting><x14:cfRule type="dataBar" id="{guid}"><x14:dataBar><x14:cfvo type="formula"><xm:f>Lists!$C$2</xm:f></x14:cfvo></x14:dataBar></x14:cfRule><xm:sqref>A2:A5</xm:sqref></x14:conditionalFormatting><x14:conditionalFormatting><x14:cfRule type="expression" priority="2"><xm:f>Lists!$D$2&gt;0</xm:f></x14:cfRule><xm:sqref>B2:B5</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst></worksheet>"#
+        );
+        let new_cf_block = r#"<conditionalFormatting sqref="A4:A7"><cfRule type="dataBar" priority="1"><dataBar><cfvo type="min"/><cfvo type="max"/><color rgb="FF638EC6"/></dataBar></cfRule></conditionalFormatting>"#;
+        let after_insert = insert_cf(&ws_cf, new_cf_block);
+        assert!(
+            after_insert.contains(&format!("<x14:id>{guid}</x14:id>")),
+            "insert_cf must preserve <x14:id> GUID on patched <cfRule>: {after_insert}"
+        );
+        assert!(
+            after_insert.contains("<xm:sqref>A4:A7</xm:sqref>"),
+            "insert_cf must sync paired <x14:conditionalFormatting><xm:sqref>: {after_insert}"
+        );
+        // Now run rewrite_worksheet_x14_extensions_xml with cf_rewritten=true, row shift +2 on Sheet1 & +1 on Lists,
+        // and sheet rename Lists -> "Ref Lists": paired sqref must stay A4:A7 (no double-shift!), standalone sqref
+        // shifts B2:B5 -> B4:B7, and BOTH <xm:f> formulas update to 'Ref Lists'!$C$3 / 'Ref Lists'!$D$3>0!
+        let after_sync = rewrite_worksheet_x14_extensions_xml(
+            &after_insert,
+            "Sheet1",
+            &[("Lists".into(), Some("Ref Lists".into()))],
+            &[("Sheet1".into(), 0, 0, 2, false), ("Ref Lists".into(), 0, 0, 1, false)],
+            true,
+            true,
+        );
+        assert!(after_sync.contains("<xm:sqref>A4:A7</xm:sqref>"), "paired sqref must not double shift: {after_sync}");
+        assert!(after_sync.contains("<xm:sqref>B4:B7</xm:sqref>"), "standalone x14 sqref must shift: {after_sync}");
+        assert!(after_sync.contains("<xm:f>'Ref Lists'!$C$3</xm:f>"), "{after_sync}");
+        assert!(after_sync.contains("<xm:f>'Ref Lists'!$D$3&gt;0</xm:f>"), "{after_sync}");
+        // Deleting all main CF rules prunes the paired x14 rule while keeping the standalone x14 rule!
+        let after_clear = insert_cf(&after_sync, "");
+        assert!(!after_clear.contains(guid), "deleted main CF must prune paired x14 cfRule: {after_clear}");
+        assert!(after_clear.contains("<xm:sqref>B4:B7</xm:sqref>"), "standalone x14 rule must survive: {after_clear}");
+
+        // 2) End-to-end incremental `.xlsx` save roundtrip for <x14:dataValidations> + <x14:conditionalFormattings>.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h6_x14_roundtrip.xlsx");
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].name = "Main".into();
+        wb.sheets.push(crate::model::Sheet::new("Lists"));
+        wb.sheets[1].set(0, 0, crate::model::Cell { value: crate::model::Value::Text("Opt1".into()), formula: None });
+        wb.sheets[1].set(1, 0, crate::model::Cell { value: crate::model::Value::Text("Opt2".into()), formula: None });
+        wb.sheets[0].dv.push(crate::dv::DataValidation {
+            ranges: vec![(1, 1, 4, 1)],
+            kind: crate::dv::DvKind::List,
+            f1: "Lists!$A$1:$A$2".into(),
+            ..Default::default()
+        });
+        wb.sheets[0].dv_dirty = true;
+        crate::xlsx::save(&path, &wb).unwrap();
+
+        // Cross-sheet DV must be emitted in root <extLst> <x14:dataValidations> (not bare <dataValidations>).
+        let s1_xml = String::from_utf8(crate::fixups::read_part(&path, "xl/worksheets/sheet1.xml").unwrap()).unwrap();
+        assert!(s1_xml.contains("<x14:dataValidations"), "{s1_xml}");
+        assert!(s1_xml.contains("<xm:f>Lists!$A$1:$A$2</xm:f>"), "{s1_xml}");
+        assert!(s1_xml.contains("<xm:sqref>B2:B5</xm:sqref>"), "{s1_xml}");
+
+        // Also inject a standalone <x14:conditionalFormattings> referencing Lists!$A$1 into sheet1.xml.
+        let x14_cf_ext = r#"<ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:conditionalFormattings><x14:conditionalFormatting xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:cfRule type="expression" priority="1"><xm:f>Lists!$A$1&lt;&gt;""</xm:f></x14:cfRule><xm:sqref>C2:C5</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext>"#;
+        let s1_with_cf = upsert_root_ext(&s1_xml, is_x14_cf_ext, Some(x14_cf_ext));
+        append_entry(&path, "xl/worksheets/sheet1.xml", s1_with_cf.as_bytes()).unwrap();
+
+        // Load -> parse_validations loads <x14:dataValidation> -> insert rows on Main & Lists -> rename Lists -> incremental save.
+        let mut loaded = crate::xlsx::load(&path).unwrap();
+        assert_eq!(loaded.sheets[0].dv.len(), 1);
+        assert_eq!(loaded.sheets[0].dv[0].ranges, vec![(1, 1, 4, 1)]);
+        assert_eq!(loaded.sheets[0].dv[0].f1, "Lists!$A$1:$A$2");
+
+        crate::structural::apply_structural_wb(
+            &mut loaded,
+            0,
+            &crate::structural::Structural::InsertRows { at: 0, n: 2 },
+        );
+        crate::structural::apply_structural_wb(
+            &mut loaded,
+            1,
+            &crate::structural::Structural::InsertRows { at: 0, n: 1 },
+        );
+        let _ = crate::sheet_ops::rename_with_history(&mut loaded, 1, "Ref Lists").unwrap();
+        crate::xlsx::save(&path, &loaded).unwrap();
+
+        let s1_after = String::from_utf8(crate::fixups::read_part(&path, "xl/worksheets/sheet1.xml").unwrap()).unwrap();
+        assert!(s1_after.contains("<xm:f>'Ref Lists'!$A$2:$A$3</xm:f>"), "{s1_after}");
+        assert!(s1_after.contains("<xm:sqref>B4:B7</xm:sqref>"), "{s1_after}");
+        assert!(s1_after.contains("<xm:sqref>C4:C7</xm:sqref>"), "{s1_after}");
+        assert!(s1_after.contains("'Ref Lists'!$A$2&lt;&gt;&quot;&quot;"), "{s1_after}");
+
+        let reopened = crate::xlsx::load(&path).unwrap();
+        assert_eq!(reopened.sheets[0].dv.len(), 1);
+        assert_eq!(reopened.sheets[0].dv[0].ranges, vec![(3, 1, 6, 1)]);
+        assert_eq!(reopened.sheets[0].dv[0].f1, "'Ref Lists'!$A$2:$A$3");
     }
 }

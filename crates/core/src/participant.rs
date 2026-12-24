@@ -69,6 +69,7 @@ pub(crate) struct CellShiftMetaDiffView<'a> {
     pub(crate) foreign_tables_changed: bool,
     pub(crate) foreign_charts_changed: bool,
     pub(crate) foreign_sparklines_changed: bool,
+    pub(crate) foreign_hyperlinks_changed: bool,
 }
 
 #[inline]
@@ -99,6 +100,11 @@ pub(crate) fn chart_refs_match(
             a.part == b.part
                 && (!check_anchor || a.anchor == b.anchor)
                 && a.source_range == b.source_range
+                && a.title_ref == b.title_ref
+                && a.x_axis.title_ref == b.x_axis.title_ref
+                && a.y_axis.title_ref == b.y_axis.title_ref
+                && a.y2_axis.title_ref == b.y2_axis.title_ref
+                && a.extra_refs == b.extra_refs
                 && a.hidden_categories == b.hidden_categories
                 && a.series.len() == b.series.len()
                 && a.series.iter().zip(&b.series).all(|(s, t)| {
@@ -889,15 +895,14 @@ impl CoordParticipant {
                 if ctx.is_band {
                     let target = &mut wb.sheets[ctx.sheet_idx];
                     crate::transform::rewrite_target_hyperlink_locations(target, tx);
-                } else {
-                    for (si, sheet) in wb.sheets.iter_mut().enumerate() {
-                        if si != ctx.sheet_idx {
-                            crate::transform::rewrite_foreign_hyperlink_locations(
-                                sheet,
-                                &ctx.target_name,
-                                tx,
-                            );
-                        }
+                }
+                for (si, sheet) in wb.sheets.iter_mut().enumerate() {
+                    if si != ctx.sheet_idx {
+                        crate::transform::rewrite_foreign_hyperlink_locations(
+                            sheet,
+                            &ctx.target_name,
+                            tx,
+                        );
                     }
                 }
             }
@@ -994,7 +999,9 @@ impl CoordParticipant {
         };
         match self {
             Self::CellNotesAndThreads => !target.notes.is_empty() || !target.threads.is_empty(),
-            Self::RichAndHyperlinks => !target.rich.is_empty() || !target.hyperlinks.is_empty(),
+            Self::RichAndHyperlinks => {
+                !target.rich.is_empty() || wb.sheets.iter().any(|sh| !sh.hyperlinks.is_empty())
+            }
             Self::Merges => !target.merges.is_empty(),
             Self::IgnoredErrors => !target.ignored_errors.is_empty(),
             Self::ConditionalAndValidation => wb.sheets.iter().any(|sh| {
@@ -1034,6 +1041,7 @@ impl CoordParticipant {
             Self::RichAndHyperlinks => {
                 view.target_before.rich != view.target_after.rich
                     || view.target_before.hyperlinks != view.target_after.hyperlinks
+                    || view.foreign_hyperlinks_changed
             }
             Self::Merges => view.target_before.merges != view.target_after.merges,
             Self::IgnoredErrors => {
@@ -1098,8 +1106,8 @@ impl CoordParticipant {
             Self::RichAndHyperlinks => {
                 if is_target {
                     dst.rich = src.rich.clone();
-                    dst.hyperlinks = src.hyperlinks.clone();
                 }
+                dst.hyperlinks = src.hyperlinks.clone();
             }
             Self::Merges => {
                 if is_target {

@@ -737,91 +737,46 @@ fn rewrite_rels_single_pass(
     }
 }
 
-/// 单遍剥离旧 `<hyperlinks>…</hyperlinks>` 并按 schema 位置插入新块，避免双倍克隆整个工作表 XML。
+/// 剥离旧 `<hyperlinks>…</hyperlinks>`（支持 `<x:worksheet>` 等命名空间前缀）并按 schema 位置插入新块。
 fn splice_links(xml: &str, new_block: Option<&str>) -> String {
-    let tail_start = xml
-        .rfind("</sheetData>")
-        .map_or(0, |p| p + "</sheetData>".len());
-    let mut remove: Vec<std::ops::Range<usize>> = Vec::new();
-    let mut scan = tail_start;
-    while let Some(rel) = xml[scan..].find("<hyperlinks") {
-        let i = scan + rel;
-        let Some(gt) = xml[i..].find('>').map(|e| i + e) else {
-            break;
-        };
-        if xml[i..=gt].ends_with("/>") {
-            remove.push(i..gt + 1);
-            scan = gt + 1;
-            continue;
-        }
-        let Some(end) = xml[gt..].find("</hyperlinks>").map(|e| gt + e + "</hyperlinks>".len()) else {
-            break;
-        };
-        remove.push(i..end);
-        scan = end;
-    }
-    if remove.is_empty() && new_block.is_none() {
-        return xml.to_string();
-    }
-    let insert_at = if let Some(first) = remove.first() {
-        first.start
-    } else {
-        find_insert(xml)
+    let pfx = crate::patch::worksheet_root_prefix(xml);
+    let stripped = crate::patch::strip_tag_for_prefix(xml, "hyperlinks", pfx);
+    let Some(block) = new_block else {
+        return stripped;
     };
-    let removed_len: usize = remove.iter().map(|r| r.len()).sum();
-    let add_len = new_block.map_or(0, str::len);
-    let mut out = String::with_capacity(xml.len().saturating_sub(removed_len).saturating_add(add_len));
-    let mut pos = 0usize;
-    let mut inserted = false;
-    for range in remove {
-        if !inserted && insert_at >= pos && insert_at <= range.start {
-            out.push_str(&xml[pos..insert_at]);
-            if let Some(b) = new_block {
-                out.push_str(b);
-            }
-            inserted = true;
-            out.push_str(&xml[insert_at..range.start]);
-        } else if range.start > pos {
-            out.push_str(&xml[pos..range.start]);
-        }
-        pos = pos.max(range.end);
-    }
-    if !inserted {
-        let split = insert_at.max(pos).min(xml.len());
-        out.push_str(&xml[pos..split]);
-        if let Some(b) = new_block {
-            out.push_str(b);
-        }
-        out.push_str(&xml[split..]);
-    } else {
-        out.push_str(&xml[pos..]);
-    }
+    let block_out = crate::patch::apply_xml_prefix(block, pfx);
+    let at = find_insert(&stripped, pfx);
+    let mut out = String::with_capacity(stripped.len() + block_out.len());
+    out.push_str(&stripped[..at]);
+    out.push_str(&block_out);
+    out.push_str(&stripped[at..]);
     out
 }
 
-/// schema 位置：在 dataValidations 之后，printOptions/pageMargins/pageSetup 之前
-fn find_insert(xml: &str) -> usize {
-    let start = xml
-        .rfind("</sheetData>")
-        .map_or(0, |p| p + "</sheetData>".len());
-    let tail = &xml[start..];
-    for tag in [
-        "<printOptions",
-        "<pageMargins",
-        "<pageSetup",
-        "<headerFooter",
-        "<rowBreaks",
-        "<colBreaks",
-        "<drawing",
-        "<legacyDrawing",
-        "<tableParts",
-        "</worksheet>",
-    ] {
-        if let Some(i) = tail.find(tag) {
-            return start + i;
-        }
-    }
-    xml.len()
+/// schema 位置：在 dataValidations 之后，printOptions/pageMargins/pageSetup 之前（支持命名空间前缀且不误匹配嵌套 extLst）
+fn find_insert(xml: &str, pfx: &str) -> usize {
+    const AFTER_HYPERLINKS: &[&str] = &[
+        "printOptions",
+        "pageMargins",
+        "pageSetup",
+        "headerFooter",
+        "rowBreaks",
+        "colBreaks",
+        "customProperties",
+        "cellWatches",
+        "ignoredErrors",
+        "smartTags",
+        "drawing",
+        "legacyDrawing",
+        "drawingHF",
+        "picture",
+        "oleObjects",
+        "controls",
+        "webPublishItems",
+        "tableParts",
+        "extLst",
+    ];
+    crate::patch::find_worksheet_insert_pos(xml, pfx, AFTER_HYPERLINKS)
 }
 
 fn esc(s: &str) -> String {
@@ -894,5 +849,29 @@ mod tests {
         assert_eq!(link.location, "/sheets/1");
         assert!(lookup_with_hint(&map, 3, 1, false).is_none());
         assert!(lookup_with_hint(&map, 1, 1, false).is_some());
+    }
+
+    #[test]
+    fn h7_splice_links_handles_prefixed_worksheet_and_schema_order() {
+        let ws = r#"<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><x:sheetData/><x:conditionalFormatting sqref="A1"><x:cfRule type="dataBar" priority="1"><x:extLst/></x:cfRule></x:conditionalFormatting><x:pageMargins left="0.7"/><x:extLst/></x:worksheet>"#;
+        let block = r#"<hyperlinks xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><hyperlink ref="A1" r:id="rId1"/></hyperlinks>"#;
+        let inserted = splice_links(ws, Some(block));
+        let doc = roxmltree::Document::parse(&inserted).expect("prefixed worksheet with hyperlinks must be well-formed");
+        let root_children: Vec<&str> = doc
+            .root_element()
+            .children()
+            .filter(|n| n.is_element())
+            .map(|n| n.tag_name().name())
+            .collect();
+        assert_eq!(
+            root_children,
+            vec!["sheetData", "conditionalFormatting", "hyperlinks", "pageMargins", "extLst"]
+        );
+        assert!(inserted.contains("<x:hyperlinks") && inserted.contains("<x:hyperlink "));
+
+        let replaced = splice_links(&inserted, Some(r#"<hyperlinks><hyperlink ref="B2" location="Sheet2!A1"/></hyperlinks>"#));
+        assert!(!replaced.contains("rId1") && replaced.contains("<x:hyperlink ref=\"B2\""));
+        let cleared = splice_links(&replaced, None);
+        assert!(!cleared.contains("hyperlinks") && cleared.contains("<x:pageMargins"));
     }
 }

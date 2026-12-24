@@ -2153,17 +2153,31 @@ fn validation_attribute(key: &str, raw: &str) -> String {
     crate::model::xml_unescape(raw)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DvSubField {
+    Formula1,
+    Formula2,
+    Sqref,
+}
+
+fn xml_local_name(qname: &str) -> &str {
+    qname.rsplit_once(':').map_or(qname, |(_, local)| local)
+}
+
 pub fn parse_validations(xml: &str) -> Vec<DataValidation> {
     if !xml.contains("dataValidation") {
         return Vec::new();
     }
-    // Preserve root `<worksheet ...>` namespace declarations while skipping multi-MB `<sheetData>...</sheetData>`.
-    let trimmed_xml: std::borrow::Cow<'_, str> = if let Some(sd_end) = xml.rfind("</sheetData>") {
-        let after_sd = sd_end + "</sheetData>".len();
-        if let Some(ws_start) = xml.find("<worksheet")
-            && let Some(ws_gt_rel) = xml[ws_start..].find('>')
+    // Preserve root `<worksheet ...>` (or `<x:worksheet ...>`) namespace declarations while skipping multi-MB `<sheetData>...</sheetData>`.
+    let pfx = crate::patch::worksheet_root_prefix(xml);
+    let sd_close = format!("</{pfx}sheetData>");
+    let ws_open = format!("<{pfx}worksheet");
+    let trimmed_xml: std::borrow::Cow<'_, str> = if let Some(sd_end) = xml.rfind(&sd_close) {
+        let after_sd = sd_end + sd_close.len();
+        if let Some(ws_start) = crate::patch::find_exact_open_tag(xml, &ws_open)
+            && let Some(ws_gt) = crate::patch::open_tag_end(xml, ws_start)
         {
-            let head = &xml[ws_start..=ws_start + ws_gt_rel];
+            let head = &xml[ws_start..=ws_gt];
             if head.ends_with("/>") {
                 std::borrow::Cow::Borrowed(xml)
             } else {
@@ -2182,11 +2196,11 @@ pub fn parse_validations(xml: &str) -> Vec<DataValidation> {
     let mut r = NsReader::from_str(&trimmed_xml);
     let mut cur: Option<DataValidation> = None;
     let mut has_range = false;
-    let mut field: Option<String> = None;
+    let mut field: Option<DvSubField> = None;
     let mut buf = String::new();
     loop {
         match r.read_event() {
-            Ok(Event::Start(e)) if e.name().as_ref().ends_with("dataValidation") => {
+            Ok(Event::Start(e)) if xml_local_name(e.name().as_ref()) == "dataValidation" => {
                 let mut dv = DataValidation::default();
                 has_range = false;
                 let mut show_dropdown_attr: Option<bool> = None;
@@ -2227,7 +2241,7 @@ pub fn parse_validations(xml: &str) -> Vec<DataValidation> {
                 dv.show_dropdown = !show_dropdown_attr.unwrap_or(false);
                 cur = Some(dv);
             }
-            Ok(Event::Empty(e)) if e.name().as_ref().ends_with("dataValidation") => {
+            Ok(Event::Empty(e)) if xml_local_name(e.name().as_ref()) == "dataValidation" => {
                 let mut dv = DataValidation::default();
                 has_range = false;
                 let mut show_dropdown_attr: Option<bool> = None;
@@ -2270,15 +2284,23 @@ pub fn parse_validations(xml: &str) -> Vec<DataValidation> {
                     out.push(dv);
                 }
             }
-            Ok(Event::Start(e))
-                if cur.is_some()
-                    && matches!(
-                        e.name().as_ref() as &str,
-                        x if x.ends_with("formula1") || x.ends_with("formula2")
-                    ) =>
-            {
-                field = Some(e.name().as_ref().to_string());
-                buf.clear();
+            Ok(Event::Start(e)) if cur.is_some() => {
+                match xml_local_name(e.name().as_ref()) {
+                    "formula1" => {
+                        field = Some(DvSubField::Formula1);
+                        buf.clear();
+                    }
+                    "formula2" => {
+                        field = Some(DvSubField::Formula2);
+                        buf.clear();
+                    }
+                    "sqref" => {
+                        field = Some(DvSubField::Sqref);
+                        buf.clear();
+                    }
+                    // `<x14:formula1><xm:f>...</xm:f></x14:formula1>`: keep `field` active so `<xm:f>` text is captured.
+                    _ => {}
+                }
             }
             Ok(Event::Text(t)) if field.is_some() => {
                 let raw: &str = &t;
@@ -2290,7 +2312,9 @@ pub fn parse_validations(xml: &str) -> Vec<DataValidation> {
                 let name: String = e.into_inner().to_string();
                 buf.push_str(&crate::model::resolve_entity(&name));
             }
-            Ok(Event::End(e)) if e.name().as_ref().ends_with("dataValidation") => {
+            Ok(Event::End(e)) if xml_local_name(e.name().as_ref()) == "dataValidation" => {
+                field = None;
+                buf.clear();
                 if let Some(dv) = cur.take() {
                     if has_range {
                         out.push(dv);
@@ -2298,16 +2322,35 @@ pub fn parse_validations(xml: &str) -> Vec<DataValidation> {
                 }
             }
             Ok(Event::End(e)) if field.is_some() => {
-                if let Some(dv) = cur.as_mut() {
-                    let is_f1 = e.name().as_ref().ends_with("formula1");
-                    if is_f1 {
-                        dv.f1 = buf.trim().to_string();
-                    } else if e.name().as_ref().ends_with("formula2") {
-                        dv.f2 = buf.trim().to_string();
+                let qname = e.name();
+                let local = xml_local_name(qname.as_ref());
+                let matched = match (field, local) {
+                    (Some(DvSubField::Formula1), "formula1") => {
+                        if let Some(dv) = cur.as_mut() {
+                            dv.f1 = buf.trim().to_string();
+                        }
+                        true
                     }
+                    (Some(DvSubField::Formula2), "formula2") => {
+                        if let Some(dv) = cur.as_mut() {
+                            dv.f2 = buf.trim().to_string();
+                        }
+                        true
+                    }
+                    (Some(DvSubField::Sqref), "sqref") => {
+                        if let Some(dv) = cur.as_mut() {
+                            dv.ranges = crate::cf::parse_sqref(buf.trim());
+                            has_range = !dv.ranges.is_empty();
+                        }
+                        true
+                    }
+                    // Ignore inner `</xm:f>` so buffered formula text survives until `</x14:formula1|2>`.
+                    _ => false,
+                };
+                if matched {
+                    field = None;
+                    buf.clear();
                 }
-                field = None;
-                buf.clear();
             }
             Ok(Event::Eof) => break,
             Err(_) => break,

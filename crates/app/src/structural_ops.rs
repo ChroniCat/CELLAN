@@ -3405,8 +3405,25 @@ pub(crate) fn transfer_sheet_to_workbook(
             && target_doc < ctx.tabs.len()
             && target_doc != ctx.active_tab
             && matches!(&ctx.tabs[target_doc], TabSlot::Parked(doc) if doc.core.net.is_some());
+        let mut cloned = ctx.wb.sheets[from].clone();
+        if cloned
+            .pictures
+            .iter()
+            .any(|p| p.data.is_none() && !p.part.is_empty())
+            && let Some(mut zip_src) = ctx.wb.open_media_zip_source()
+        {
+            const HYDRATE_CAP: usize = 64 * 1024 * 1024;
+            for pic in &mut cloned.pictures {
+                if pic.data.is_none()
+                    && !pic.part.is_empty()
+                    && let Some(bytes) = zip_src.read_part(&pic.part, HYDRATE_CAP)
+                {
+                    pic.data = Some(std::sync::Arc::new(bytes));
+                }
+            }
+        }
         (
-            ctx.wb.sheets[from].clone(),
+            cloned,
             ctx.wb.styles.clone(),
             ctx.doc_uid,
             target_is_collab.then(|| ctx.wb.clone()),

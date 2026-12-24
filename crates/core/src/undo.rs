@@ -10181,6 +10181,7 @@ impl StructureSnapshot {
         let mut foreign_tables_changed = false;
         let mut foreign_charts_changed = false;
         let mut foreign_sparklines_changed = false;
+        let mut foreign_hyperlinks_changed = false;
         for scope in &self.foreign {
             let sheet = &wb.sheets[scope.sheet];
             foreign_cf_changed |= scope.cf.as_ref().is_some_and(|cf| *cf != sheet.cf);
@@ -10194,6 +10195,10 @@ impl StructureSnapshot {
                 .sparklines
                 .as_ref()
                 .is_some_and(|sp| *sp != sheet.sparklines);
+            foreign_hyperlinks_changed |= scope
+                .hyperlinks
+                .as_ref()
+                .is_some_and(|hl| *hl != sheet.hyperlinks);
         }
         let view = crate::participant::CellShiftMetaDiffView {
             target_before: &self.target,
@@ -10206,6 +10211,7 @@ impl StructureSnapshot {
             foreign_tables_changed,
             foreign_charts_changed,
             foreign_sparklines_changed,
+            foreign_hyperlinks_changed,
         };
         crate::participant::CoordParticipant::any_cell_shift_metadata_changed(&view)
     }

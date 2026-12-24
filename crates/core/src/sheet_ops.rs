@@ -194,6 +194,7 @@ pub struct DeletedSheetPivots {
     pub(crate) local_name_positions: Vec<usize>,
     pub(crate) local_hidden_names: Vec<String>,
     pub(crate) pivots: Vec<(usize, crate::pivot_engine::PivotTableModel)>,
+    pub(crate) external_pivots: Vec<(usize, crate::pivot_parse::external::ExternalPivot)>,
     pub(crate) pivot_shifts: Vec<(usize, (String, u8, u32, u32, bool))>,
     pub(crate) pivot_calc_fields: Vec<(usize, (usize, String, String))>,
 }
@@ -202,6 +203,7 @@ impl std::fmt::Debug for DeletedSheetPivots {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeletedSheetPivots")
             .field("pivots", &self.pivots.len())
+            .field("external_pivots", &self.external_pivots.len())
             .field("pivot_shifts", &self.pivot_shifts.len())
             .field("pivot_calc_fields", &self.pivot_calc_fields.len())
             .finish()
@@ -315,7 +317,19 @@ pub(crate) fn delete_with_history(wb: &mut Workbook, idx: usize) -> Option<Delet
             }
         }
     }
-    wb.external_pivots.retain(|p| p.sheet_id != removed_sid);
+    let mut deleted_external_pivots = Vec::new();
+    let mut kept_external_pivots = Vec::with_capacity(wb.external_pivots.len());
+    for (orig_pos, p) in std::mem::take(&mut wb.external_pivots).into_iter().enumerate() {
+        if p.sheet_id == removed_sid {
+            if !p.part.is_empty() {
+                removed_parts.push(p.part.clone());
+            }
+            deleted_external_pivots.push((orig_pos, p));
+        } else {
+            kept_external_pivots.push(p);
+        }
+    }
+    wb.external_pivots = kept_external_pivots;
     wb.pivots_removed_parts.extend(removed_parts.iter().cloned());
 
     wb.bump_coord_epoch();
@@ -329,6 +343,7 @@ pub(crate) fn delete_with_history(wb: &mut Workbook, idx: usize) -> Option<Delet
             local_name_positions,
             local_hidden_names,
             pivots: deleted_pivots,
+            external_pivots: deleted_external_pivots,
             pivot_shifts: deleted_shifts,
             pivot_calc_fields: deleted_calc_fields,
         },
@@ -351,6 +366,20 @@ pub(crate) fn restore_sheet_pivots(wb: &mut Workbook, idx: usize, deleted: &Dele
         }
         let pos = (*orig_pos).min(wb.pivots.len());
         wb.pivots.insert(pos, p);
+    }
+    let restored_sid = wb.sheets.get(idx).map(|s| s.identity);
+    for (orig_pos, ep) in &deleted.external_pivots {
+        let mut ep = ep.clone();
+        if let Some(sid) = restored_sid {
+            ep.sheet_id = sid;
+        }
+        if !ep.part.is_empty()
+            && let Some(pos) = wb.pivots_removed_parts.iter().position(|r| r == &ep.part)
+        {
+            wb.pivots_removed_parts.remove(pos);
+        }
+        let pos = (*orig_pos).min(wb.external_pivots.len());
+        wb.external_pivots.insert(pos, ep);
     }
 }
 
@@ -498,6 +527,118 @@ pub fn prepare_cloned_sheet_objects(wb: &Workbook, sheet: &mut Sheet, orig_name:
     if !sheet.threads.is_empty() {
         sheet.threads_dirty = true;
     }
+    if sheet.page != crate::page::PageSetup::default() {
+        sheet.page_dirty = true;
+    }
+    if sheet.freeze.is_some() {
+        sheet.freeze_dirty = true;
+    }
+    if sheet.filter.is_some() || !sheet.hidden_rows.is_empty() {
+        sheet.filter_dirty = true;
+    }
+    if !sheet.cols.is_empty()
+        || !sheet.rows.is_empty()
+        || (sheet.cols.default_size() - crate::layout::DEFAULT_COL_W).abs() > 1e-4
+        || (sheet.rows.default_size() - crate::layout::DEFAULT_ROW_H).abs() > 1e-4
+        || !sheet.hidden_rows.is_empty()
+        || !sheet.hidden_rows_user.is_empty()
+        || !sheet.hidden_cols.is_empty()
+        || !sheet.auto_row_heights.is_empty()
+        || !sheet.row_levels.is_empty()
+        || !sheet.col_levels.is_empty()
+    {
+        sheet.layout_dirty = true;
+    }
+    if !sheet.sparklines.is_empty() {
+        let new_name = sheet.name.clone();
+        if !orig_name.eq_ignore_ascii_case(&new_name) {
+            for sp in &mut sheet.sparklines {
+                if sp
+                    .source_sheet
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(orig_name))
+                {
+                    sp.source_sheet = Some(new_name.clone());
+                }
+            }
+        }
+        sheet.sparklines_dirty = true;
+    }
+    if !sheet.textboxes.is_empty() {
+        sheet.textboxes_dirty = true;
+    }
+    if !sheet.pictures.is_empty() {
+        if sheet
+            .pictures
+            .iter()
+            .any(|p| p.data.is_none() && !p.part.is_empty())
+            && let Some(mut zip_src) = wb.open_media_zip_source()
+        {
+            const HYDRATE_CAP: usize = 64 * 1024 * 1024;
+            for pic in &mut sheet.pictures {
+                if pic.data.is_none()
+                    && !pic.part.is_empty()
+                    && let Some(bytes) = zip_src.read_part(&pic.part, HYDRATE_CAP)
+                {
+                    pic.data = Some(std::sync::Arc::new(bytes));
+                }
+            }
+        }
+        sheet.pictures_dirty = true;
+    }
+    if sheet.protection.is_some() {
+        sheet.protect_dirty = true;
+    }
+    if !sheet.protected_ranges.is_empty() {
+        sheet.protected_ranges_dirty = true;
+    }
+    if sheet.tab_color.is_some() {
+        sheet.tab_color_dirty = true;
+    }
+    if !sheet.ignored_errors.is_empty() {
+        sheet.ignored_errors_dirty = true;
+    }
+    if sheet.zoom_scale != 100 || !sheet.show_gridlines || !sheet.show_headings {
+        sheet.view_dirty = true;
+    }
+    if !sheet.outline_summary_below || !sheet.outline_summary_right || !sheet.outline_symbols {
+        sheet.outline_pr_dirty = true;
+    }
+    if !sheet.hyperlinks.is_empty() {
+        sheet.hyperlinks_dirty = true;
+    }
+    if !sheet.merges.is_empty() {
+        sheet.merges_dirty = true;
+    }
+    if !sheet.cf.blocks.is_empty() {
+        sheet.cf_dirty = true;
+    }
+    if !sheet.dv.is_empty() {
+        sheet.dv_dirty = true;
+    }
+    if !sheet.styles.is_empty() {
+        sheet.styles_dirty = true;
+    }
+    if !sheet.row_styles.is_empty() {
+        sheet.row_styles_dirty = true;
+        sheet.styles_dirty = true;
+    }
+    if !sheet.col_styles.is_empty() {
+        sheet.col_styles_dirty = true;
+        sheet.styles_dirty = true;
+    }
+    if !sheet.rich.is_empty() {
+        sheet.rich_dirty = true;
+    }
+    if !sheet.scenarios.is_empty()
+        || sheet.scenario_settings != crate::scenarios::ScenarioSettings::default()
+        || sheet.scenario_settings.has_source()
+    {
+        sheet.scenarios_dirty = true;
+    }
+    if sheet.hidden || sheet.very_hidden {
+        sheet.hidden_dirty = true;
+    }
     // 表格对象：保留并保证表名在目标工作簿内全局唯一
     if !sheet.tables.is_empty() {
         let mut taken: std::collections::HashSet<String> = wb
@@ -596,6 +737,9 @@ fn cloned_reports(wb: &Workbook, from: usize, copy: &mut Sheet) -> Vec<crate::pi
         };
         report.imported_part = None;
         report.modified = true;
+        report.preserved_formats_xml = None;
+        report.preserved_cf_xml = None;
+        report.preserved_chart_formats_xml = None;
         // Reports of this sheet that share a cache or a slicer go on sharing one among the copies.
         report.imported_cache = original.imported_cache.as_ref()
             .filter(|key| wb.pivots.iter().filter(|p| p.target_sheet == from && p.imported_cache.as_ref() == Some(key)).count() > 1)
@@ -617,7 +761,13 @@ fn cloned_reports(wb: &Workbook, from: usize, copy: &mut Sheet) -> Vec<crate::pi
                 None => !chart.pivot_source.is_empty() && chart.pivot_source.eq_ignore_ascii_case(&original.name),
             };
             if linked {
-                chart.pivot_source = format!("{}!{}", copy.name, report.name);
+                let needs_quote = copy.name.contains([' ', '\'', '!', '[', ']']);
+                let sheet_ref = if needs_quote {
+                    format!("'{}'", copy.name.replace('\'', "''"))
+                } else {
+                    copy.name.clone()
+                };
+                chart.pivot_source = format!("{sheet_ref}!{}", report.name);
             }
         }
         out.push(report);
@@ -782,11 +932,19 @@ fn read_reference_field<'a>(wb: &'a Workbook, field: &ReferenceField) -> Option<
         }
         &ReferenceField::Chart(si, ci, series_idx, fi) => {
             let chart = wb.sheets.get(si)?.charts.get(ci)?;
-            if series_idx == usize::MAX && fi == 0 {
-                return (!chart.source_range.is_empty()).then_some(chart.source_range.as_str());
-            }
-            if series_idx == usize::MAX && fi == 1 {
-                return (!chart.pivot_source.is_empty()).then_some(chart.pivot_source.as_str());
+            if series_idx == usize::MAX {
+                return match fi {
+                    0 => (!chart.source_range.is_empty()).then_some(chart.source_range.as_str()),
+                    1 => Some(chart.pivot_source.as_str()),
+                    2 => (!chart.title_ref.is_empty()).then_some(chart.title_ref.as_str()),
+                    3 => (!chart.x_axis.title_ref.is_empty()).then_some(chart.x_axis.title_ref.as_str()),
+                    4 => (!chart.y_axis.title_ref.is_empty()).then_some(chart.y_axis.title_ref.as_str()),
+                    5 => (!chart.y2_axis.title_ref.is_empty()).then_some(chart.y2_axis.title_ref.as_str()),
+                    extra => chart
+                        .extra_refs
+                        .get(extra.saturating_sub(6))
+                        .map(String::as_str),
+                };
             }
             let series = chart.series.get(series_idx)?;
             match fi {
@@ -896,12 +1054,44 @@ fn write_reference_field(wb: &mut Workbook, field: &ReferenceField, next: &str) 
             if let Some(sheet) = wb.sheets.get_mut(si)
                 && let Some(chart) = sheet.charts.get_mut(ci)
             {
-                if series_idx == usize::MAX && fi == 0 {
-                    chart.source_range = next.to_owned();
-                    sheet.charts_dirty = true;
-                } else if series_idx == usize::MAX && fi == 1 {
-                    chart.pivot_source = next.to_owned();
-                    sheet.charts_dirty = true;
+                if series_idx == usize::MAX {
+                    match fi {
+                        0 => {
+                            chart.source_range = next.to_owned();
+                            sheet.charts_dirty = true;
+                        }
+                        1 => {
+                            chart.pivot_source = next.to_owned();
+                            sheet.charts_dirty = true;
+                        }
+                        2 => {
+                            let old = std::mem::replace(&mut chart.title_ref, next.to_owned());
+                            chart.ref_fixes.push((old, next.to_owned()));
+                            sheet.charts_dirty = true;
+                        }
+                        3 => {
+                            let old = std::mem::replace(&mut chart.x_axis.title_ref, next.to_owned());
+                            chart.ref_fixes.push((old, next.to_owned()));
+                            sheet.charts_dirty = true;
+                        }
+                        4 => {
+                            let old = std::mem::replace(&mut chart.y_axis.title_ref, next.to_owned());
+                            chart.ref_fixes.push((old, next.to_owned()));
+                            sheet.charts_dirty = true;
+                        }
+                        5 => {
+                            let old = std::mem::replace(&mut chart.y2_axis.title_ref, next.to_owned());
+                            chart.ref_fixes.push((old, next.to_owned()));
+                            sheet.charts_dirty = true;
+                        }
+                        extra => {
+                            if let Some(slot) = chart.extra_refs.get_mut(extra.saturating_sub(6)) {
+                                let old = std::mem::replace(slot, next.to_owned());
+                                chart.ref_fixes.push((old, next.to_owned()));
+                                sheet.charts_dirty = true;
+                            }
+                        }
+                    }
                 } else if let Some(series) = chart.series.get_mut(series_idx) {
                     let slot = match fi {
                         0 => Some(&mut series.name_ref),
@@ -995,15 +1185,19 @@ fn rewrite_qualifiers(
                 if !raw_sheet.eq_ignore_ascii_case(old) {
                     return None;
                 }
-                let new_name = new?;
-                let needs_quote = quoted
-                    || new_name.contains([' ', '\'', '!', '[', ']'])
-                    || book.contains([' ', '\'']);
-                if needs_quote {
-                    let body = format!("{book}{new_name}").replace('\'', "''");
-                    format!("'{body}'!{pivot_name}")
-                } else {
-                    format!("{book}{new_name}!{pivot_name}")
+                match new {
+                    None => String::new(),
+                    Some(new_name) => {
+                        let needs_quote = quoted
+                            || new_name.contains([' ', '\'', '!', '[', ']'])
+                            || book.contains([' ', '\'']);
+                        if needs_quote {
+                            let body = format!("{book}{new_name}").replace('\'', "''");
+                            format!("'{body}'!{pivot_name}")
+                        } else {
+                            format!("{book}{new_name}!{pivot_name}")
+                        }
+                    }
                 }
             }
             ReferenceField::Hyperlink(..) => {
@@ -1160,6 +1354,28 @@ fn visit_metadata_references(wb: &mut Workbook, mut update: impl FnMut(Reference
             {
                 chart.pivot_source = new;
                 sheet.charts_dirty = true;
+            }
+            for (fi, slot) in [
+                (2usize, &mut chart.title_ref),
+                (3, &mut chart.x_axis.title_ref),
+                (4, &mut chart.y_axis.title_ref),
+                (5, &mut chart.y2_axis.title_ref),
+            ] {
+                if !slot.is_empty()
+                    && let Some(new) = update(ReferenceField::Chart(si, ci, usize::MAX, fi), slot)
+                {
+                    chart.ref_fixes.push((std::mem::replace(slot, new.clone()), new));
+                    sheet.charts_dirty = true;
+                }
+            }
+            for (ei, slot) in chart.extra_refs.iter_mut().enumerate() {
+                if !slot.is_empty()
+                    && let Some(new) =
+                        update(ReferenceField::Chart(si, ci, usize::MAX, 6 + ei), slot)
+                {
+                    chart.ref_fixes.push((std::mem::replace(slot, new.clone()), new));
+                    sheet.charts_dirty = true;
+                }
             }
         }
     }
@@ -1502,5 +1718,415 @@ mod tests {
         assert!(wb.calc_pending_sheets.contains(&0));
         assert!(wb.calc_pending_sheets.contains(&1));
         assert_eq!(wb.calc_pending_sheets.len(), 2);
+    }
+
+    #[test]
+    fn h2_delete_sheet_tracks_external_pivots_removed_parts_and_undo_restores() {
+        let mut wb = Workbook::new_blank();
+        let pivot_sheet = Sheet::new("ExtPivotSheet");
+        let pivot_sid = pivot_sheet.identity;
+        wb.sheets.push(pivot_sheet);
+        wb.external_pivots
+            .push(crate::pivot_parse::external::ExternalPivot::stub_for_test(
+                pivot_sid,
+                "ExtPivot1".into(),
+                "xl/pivotTables/pivotTable9.xml".into(),
+                (1, 1, 6, 4),
+            ));
+
+        let rec = delete_with_history(&mut wb, 1).expect("delete sheet with external pivot");
+        assert!(wb.external_pivots.is_empty());
+        assert!(
+            wb.pivots_removed_parts
+                .iter()
+                .any(|p| p == "xl/pivotTables/pivotTable9.xml"),
+            "removed external pivot part must be registered in pivots_removed_parts"
+        );
+        assert_eq!(rec.pivots.external_pivots.len(), 1);
+
+        assert!(restore_deleted_sheet(
+            &mut wb,
+            1,
+            rec.sheet,
+            &rec.local_names,
+            &rec.references,
+            &rec.pivots,
+        ));
+        assert_eq!(wb.external_pivots.len(), 1);
+        assert_eq!(wb.external_pivots[0].part, "xl/pivotTables/pivotTable9.xml");
+        assert_eq!(wb.external_pivots[0].sheet_id, wb.sheets[1].identity);
+        assert!(
+            !wb.pivots_removed_parts
+                .iter()
+                .any(|p| p == "xl/pivotTables/pivotTable9.xml"),
+            "undo must remove restored external pivot part from pivots_removed_parts"
+        );
+    }
+
+    #[test]
+    fn h5_duplicate_sheet_incremental_save_persists_all_cloned_metadata() {
+        // Minimal valid 1x1 PNG bytes for disk-backed picture roundtrip.
+        const PNG_1X1: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+            0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A',
+            b'T', 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+            0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N',
+            b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h5_clone_meta.xlsx");
+        let mut wb = Workbook::new_blank();
+        let bold_sid = wb.styles.intern(crate::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        let fill_sid = wb.styles.intern(crate::style::CellStyle {
+            fill: Some([220, 235, 250]),
+            ..Default::default()
+        });
+        {
+            let sh = &mut wb.sheets[0];
+            sh.name = "Orig".into();
+            sh.set(0, 0, Cell { value: Value::Text("Header".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(2, 0, Cell { value: Value::Number(20.0), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("RichAB".into()), formula: None });
+            sh.styles.insert(crate::model::CellRef { row: 0, col: 0 }, bold_sid);
+            sh.styles_dirty = true;
+            sh.row_styles.insert(2, fill_sid);
+            sh.row_styles_dirty = true;
+            sh.col_styles.insert(3, bold_sid);
+            sh.col_styles_dirty = true;
+            sh.rich.insert(
+                (0, 1),
+                vec![
+                    crate::richtext::RichRun {
+                        text: "Rich".into(),
+                        bold: true,
+                        italic: false,
+                        underline: false,
+                        strikethrough: false,
+                        vert_align: 0,
+                        color: None,
+                        size: None,
+                        font: None,
+                    },
+                    crate::richtext::RichRun {
+                        text: "AB".into(),
+                        bold: false,
+                        italic: true,
+                        underline: false,
+                        strikethrough: false,
+                        vert_align: 0,
+                        color: None,
+                        size: None,
+                        font: None,
+                    },
+                ],
+            );
+            sh.rich_dirty = true;
+            sh.page.landscape = true;
+            sh.page.print_area = Some((0, 0, 5, 3));
+            sh.page.title_rows = Some((0, 0));
+            sh.page.title_cols = Some((0, 0));
+            sh.page_dirty = true;
+            sh.freeze = Some((1, 1));
+            sh.freeze_dirty = true;
+            sh.filter = Some(crate::sort_filter::Filter {
+                range: (0, 0, 2, 1),
+                ..Default::default()
+            });
+            sh.filter_dirty = true;
+            sh.cols.set(0, 140.0);
+            sh.rows.set(1, 36.0);
+            sh.hidden_cols.insert(5);
+            sh.hidden_rows_user.insert(7);
+            sh.row_levels.insert(2, 1);
+            sh.layout_dirty = true;
+            sh.sparklines.push(crate::sparkline::Sparkline {
+                r: 1,
+                c: 2,
+                source_sheet: Some("Orig".into()),
+                rect: (1, 0, 2, 0),
+                ..Default::default()
+            });
+            sh.sparklines_dirty = true;
+            sh.textboxes.push(crate::textbox::TextBox {
+                from: (4, 0, 0, 0),
+                to: (6, 0, 2, 0),
+                text: "ClonedNote".into(),
+                ..Default::default()
+            });
+            sh.textboxes_dirty = true;
+            sh.pictures.push(crate::pic::Picture {
+                rect: (3, 4, 6, 6),
+                off: [0; 4],
+                part: String::new(),
+                ext: "png".into(),
+                name: "Logo".into(),
+                data: Some(std::sync::Arc::new(PNG_1X1.to_vec())),
+                crop: [0.0; 4],
+                rot_deg: 0.0,
+            });
+            sh.pictures_dirty = true;
+            sh.protection = Some(crate::protection::SheetProtection::default());
+            sh.protect_dirty = true;
+            sh.protected_ranges.push(crate::protection::ProtectedRange {
+                title: "Editable".into(),
+                security_descriptor: String::new(),
+                sqref: vec![(1, 0, 2, 1)],
+                algorithm: String::new(),
+                hash: String::new(),
+                salt: String::new(),
+                spin: 0,
+                legacy: None,
+            });
+            sh.protected_ranges_dirty = true;
+            sh.tab_color = Some([0x12, 0x34, 0x56]);
+            sh.tab_color_dirty = true;
+            sh.ignored_errors.insert((1, 0));
+            sh.ignored_errors_dirty = true;
+            sh.zoom_scale = 125;
+            sh.show_gridlines = false;
+            sh.show_headings = false;
+            sh.view_dirty = true;
+            sh.outline_summary_below = false;
+            sh.outline_summary_right = false;
+            sh.outline_pr_dirty = true;
+            sh.hyperlinks.insert(
+                (0, 2),
+                crate::hyperlinks::Hyperlink {
+                    target: "https://example.com".into(),
+                    external: true,
+                    ..Default::default()
+                },
+            );
+            sh.hyperlinks_dirty = true;
+            sh.merges.push((4, 0, 4, 2));
+            sh.merges_dirty = true;
+            sh.cf.dxfs.push(crate::cf::Dxf { fill: Some([255, 200, 200]), ..Default::default() });
+            sh.cf.blocks.push(crate::cf::CfBlock {
+                ranges: vec![(1, 0, 2, 0)],
+                rules: vec![crate::cf::CfRule {
+                    priority: 1,
+                    stop: false,
+                    kind: crate::cf::CfKind::CellIs {
+                        op: crate::cf::CfOp::Greater,
+                        a: "5".into(),
+                        b: String::new(),
+                        dxf: 0,
+                    },
+                }],
+                pivot: false,
+            });
+            sh.cf_dirty = true;
+            sh.dv.push(crate::dv::DataValidation {
+                ranges: vec![(1, 1, 2, 1)],
+                kind: crate::dv::DvKind::List,
+                f1: "A,B".into(),
+                ..Default::default()
+            });
+            sh.dv_dirty = true;
+            let mut sc = crate::scenarios::Scenario::new("BaseCase");
+            sc.comment = "Initial".into();
+            sc.cells = vec![((1, 0), "15".into())];
+            sh.scenarios.push(sc);
+            sh.scenarios_dirty = true;
+        }
+
+        crate::xlsx::save(&path, &wb).unwrap();
+        let mut reopened = crate::xlsx::load(&path).unwrap();
+        assert_eq!(reopened.sheets[0].pictures.len(), 1);
+        assert!(
+            reopened.sheets[0].pictures[0].data.is_none(),
+            "loaded picture should be disk-backed so clone hydration is exercised"
+        );
+        assert!(reopened.sheets[0].source_part.is_some());
+
+        assert!(duplicate_sheet_in_workbook(&mut reopened, 0, 1, "Cloned"));
+        // Incremental save back into the existing `.xlsx` (fresh_base == false).
+        crate::xlsx::save(&path, &reopened).unwrap();
+
+        let reloaded = crate::xlsx::load(&path).unwrap();
+        assert_eq!(reloaded.sheets.len(), 2);
+        let cl = &reloaded.sheets[1];
+        assert_eq!(cl.name, "Cloned");
+        assert!(cl.page.landscape);
+        assert_eq!(cl.page.print_area, Some((0, 0, 5, 3)));
+        assert_eq!(cl.page.title_rows, Some((0, 0)));
+        assert_eq!(cl.page.title_cols, Some((0, 0)));
+        assert_eq!(cl.freeze, Some((1, 1)));
+        assert_eq!(cl.filter.as_ref().map(|f| f.range), Some((0, 0, 2, 1)));
+        assert!((cl.cols.size(0) - 140.0).abs() < 2.0);
+        assert!((cl.rows.size(1) - 36.0).abs() < 2.0);
+        assert!(cl.hidden_cols.contains(&5));
+        assert!(cl.hidden_rows_user.contains(&7));
+        assert_eq!(cl.row_levels.get(&2), Some(&1));
+        assert_eq!(cl.sparklines.len(), 1);
+        assert_eq!(cl.sparklines[0].source_sheet.as_deref(), Some("Cloned"));
+        assert_eq!(cl.textboxes.len(), 1);
+        assert_eq!(cl.textboxes[0].text, "ClonedNote");
+        assert_eq!(cl.pictures.len(), 1);
+        assert!(cl.protection.is_some());
+        assert_eq!(cl.protected_ranges.len(), 1);
+        assert_eq!(cl.tab_color, Some([0x12, 0x34, 0x56]));
+        assert!(cl.ignored_errors.contains(&(1, 0)));
+        assert_eq!(cl.zoom_scale, 125);
+        assert!(!cl.show_gridlines);
+        assert!(!cl.show_headings);
+        assert!(!cl.outline_summary_below);
+        assert!(!cl.outline_summary_right);
+        assert_eq!(
+            cl.hyperlinks.get(&(0, 2)).map(|h| h.target.as_str()),
+            Some("https://example.com")
+        );
+        assert!(cl.merges.iter().any(|&m| m == (4, 0, 4, 2)));
+        assert_eq!(cl.cf.blocks.len(), 1);
+        assert_eq!(cl.dv.len(), 1);
+        assert!(reloaded.styles.get(cl.style_of(0, 0)).bold);
+        assert!(cl.row_styles.contains_key(&2));
+        assert!(cl.col_styles.contains_key(&3));
+        assert!(cl.rich.contains_key(&(0, 1)));
+        assert_eq!(cl.scenarios.len(), 1);
+        assert_eq!(cl.scenarios[0].name, "BaseCase");
+    }
+
+    #[test]
+    fn h26_and_h21_cloned_reports_quotes_special_sheet_name_and_clears_preserved_xml() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Orig".into();
+        let mut model = crate::pivot_engine::PivotTableModel::new(
+            "PivotTable1".into(),
+            "Orig".into(),
+            Some(wb.sheets[0].identity),
+            0,
+            (0, 0),
+            crate::pivot_multi::PivotSpec2 {
+                source: (0, 0, 5, 2),
+                rows: vec![crate::pivot_multi::AxisField::plain(0)],
+                cols: Vec::new(),
+                values: vec![crate::pivot_multi::ValueField {
+                    col: 1,
+                    agg: crate::pivot::Agg::Sum,
+                    label: None,
+                    show_as: crate::pivot_multi::ShowAs::Normal,
+                    base: None,
+                }],
+                filters: Vec::new(),
+                layout: crate::pivot_multi::PivotLayout::default(),
+            },
+        );
+        model.preserved_formats_xml = Some("<formats count=\"1\"/>".into());
+        model.preserved_cf_xml = Some("<conditionalFormats count=\"1\"/>".into());
+        model.preserved_chart_formats_xml = Some("<chartFormats count=\"1\"/>".into());
+        wb.pivots.push(model);
+        wb.sheets[0].charts.push(crate::charts::Chart {
+            pivot_source: "[0]Orig!PivotTable1".into(),
+            ..Default::default()
+        });
+
+        let mut copy = wb.sheets[0].clone();
+        copy.name = "Q1's [Sales]!".into();
+        let cloned = cloned_reports(&wb, 0, &mut copy);
+        assert_eq!(cloned.len(), 1);
+        assert!(cloned[0].preserved_formats_xml.is_none());
+        assert!(cloned[0].preserved_cf_xml.is_none());
+        assert!(cloned[0].preserved_chart_formats_xml.is_none());
+        assert_eq!(
+            copy.charts[0].pivot_source,
+            format!("'Q1''s [Sales]!'!{}", cloned[0].name)
+        );
+    }
+
+    #[test]
+    fn h26_pivot_chart_sheet_rename_and_delete_incremental_save_and_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h26_pivot_chart.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Pivot Sheet".into();
+        wb.sheets.push(Sheet::new("Dashboard"));
+        wb.sheets[1].charts.push(crate::charts::Chart {
+            kind: crate::charts::ChartKind::Column,
+            title: "Sales".into(),
+            pivot_source: "'[0]Pivot Sheet'!PivotTable1".into(),
+            anchor: (1, 1, 10, 6),
+            series: vec![crate::charts::Series {
+                name: "S1".into(),
+                vals: vec![10.0, 20.0],
+                cats: vec!["A".into(), "B".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        wb.sheets[1].charts_dirty = true;
+        crate::xlsx::save(&path, &wb).unwrap();
+
+        // Inject a custom native PivotChart extension marker into chart1.xml to prove in-place
+        // patching preserves native XML instead of rebuilding when content_dirty == false.
+        let loaded = crate::xlsx::load(&path).unwrap();
+        let chart_part = loaded.sheets[1].charts[0].part.clone();
+        assert!(!chart_part.is_empty());
+        let orig_chart_xml =
+            String::from_utf8(crate::fixups::read_part(&path, &chart_part).unwrap()).unwrap();
+        let marker = r#"<c:extLst><c:ext uri="{H26-NATIVE-KEEP}"/></c:extLst>"#;
+        let patched_xml = orig_chart_xml.replace("</c:chartSpace>", &format!("{marker}</c:chartSpace>"));
+        crate::patch::append_entry(&path, &chart_part, patched_xml.as_bytes()).unwrap();
+
+        // 1) Rename sheet with content_dirty == false -> in-place <c:pivotSource><c:name> update!
+        let mut wb2 = crate::xlsx::load(&path).unwrap();
+        assert!(!wb2.sheets[1].charts[0].content_dirty);
+        let _rn = rename_with_history(&mut wb2, 0, "Q2 Pivot").unwrap();
+        assert_eq!(wb2.sheets[1].charts[0].pivot_source, "'[0]Q2 Pivot'!PivotTable1");
+        assert!(!wb2.sheets[1].charts[0].content_dirty);
+        crate::xlsx::save(&path, &wb2).unwrap();
+
+        let after_rename_xml =
+            String::from_utf8(crate::fixups::read_part(&path, &chart_part).unwrap()).unwrap();
+        assert!(
+            after_rename_xml.contains("<c:name>'[0]Q2 Pivot'!PivotTable1</c:name>"),
+            "rename must patch <c:pivotSource><c:name> in place: {after_rename_xml}"
+        );
+        assert!(
+            after_rename_xml.contains(marker),
+            "in-place pivotSource patch must preserve native PivotChart XML: {after_rename_xml}"
+        );
+
+        // 2) Delete pivot sheet -> unlink pivot_source & strip <c:pivotSource>; undo restores it!
+        let mut wb3 = crate::xlsx::load(&path).unwrap();
+        let del = delete_with_history(&mut wb3, 0).unwrap();
+        assert!(
+            wb3.sheets[0].charts[0].pivot_source.is_empty(),
+            "deleting pivot sheet must unlink chart.pivot_source"
+        );
+        crate::xlsx::save(&path, &wb3).unwrap();
+        let after_del_xml =
+            String::from_utf8(crate::fixups::read_part(&path, &chart_part).unwrap()).unwrap();
+        assert!(
+            !after_del_xml.contains("<c:pivotSource"),
+            "deleted pivot sheet must strip <c:pivotSource>: {after_del_xml}"
+        );
+        assert!(after_del_xml.contains(marker));
+
+        assert!(restore_deleted_sheet(
+            &mut wb3,
+            0,
+            del.sheet,
+            &del.local_names,
+            &del.references,
+            &del.pivots,
+        ));
+        assert_eq!(wb3.sheets[1].charts[0].pivot_source, "'[0]Q2 Pivot'!PivotTable1");
+        crate::xlsx::save(&path, &wb3).unwrap();
+        let after_undo_xml =
+            String::from_utf8(crate::fixups::read_part(&path, &chart_part).unwrap()).unwrap();
+        assert!(
+            after_undo_xml.contains("<c:name>'[0]Q2 Pivot'!PivotTable1</c:name>"),
+            "undoing sheet delete must restore <c:pivotSource>: {after_undo_xml}"
+        );
     }
 }

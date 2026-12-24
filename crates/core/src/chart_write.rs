@@ -547,15 +547,32 @@ fn scatter_or_bubble_body(ch: &Chart, is_bubble: bool, indices: &[usize]) -> Str
     out
 }
 
-fn axis_title_xml(t: &str) -> String {
-    if t.is_empty() {
-        String::new()
-    } else {
+fn title_xml(title: &str, title_ref: &str) -> String {
+    if !title_ref.is_empty() {
+        let cache = if title.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<c:strCache><c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>{}</c:v></c:pt></c:strCache>",
+                esc(title)
+            )
+        };
+        format!(
+            "<c:title><c:tx><c:strRef><c:f>{}</c:f>{cache}</c:strRef></c:tx><c:overlay val=\"0\"/></c:title>",
+            esc(title_ref)
+        )
+    } else if !title.is_empty() {
         format!(
             "<c:title><c:tx><c:rich><a:bodyPr/><a:p><a:r><a:t>{}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val=\"0\"/></c:title>",
-            esc(t)
+            esc(title)
         )
+    } else {
+        String::new()
     }
+}
+
+fn axis_title_xml(t: &str, title_ref: &str) -> String {
+    title_xml(t, title_ref)
 }
 
 fn scaling_xml(ax: &AxisConfig) -> String {
@@ -589,7 +606,7 @@ fn cat_ax_xml(ax_id: usize, cross_ax: usize, pos: &str, ax: &AxisConfig, hidden:
     if ax.show_minor_grid {
         s.push_str("<c:minorGridlines/>");
     }
-    s.push_str(&axis_title_xml(&ax.title));
+    s.push_str(&axis_title_xml(&ax.title, &ax.title_ref));
     if !ax.num_fmt.is_empty() {
         s.push_str(&format!(
             "<c:numFmt formatCode=\"{}\" sourceLinked=\"0\"/>",
@@ -635,7 +652,7 @@ fn val_ax_xml(
     if ax.show_minor_grid {
         s.push_str("<c:minorGridlines/>");
     }
-    s.push_str(&axis_title_xml(&ax.title));
+    s.push_str(&axis_title_xml(&ax.title, &ax.title_ref));
     if !ax.num_fmt.is_empty() {
         s.push_str(&format!(
             "<c:numFmt formatCode=\"{}\" sourceLinked=\"0\"/>",
@@ -805,10 +822,25 @@ fn cellan_ext_xml(ch: &Chart) -> String {
 
 /// 测试用：直接拿到整段 chart XML
 pub fn chart_xml_for_test(ch: &Chart) -> String {
-    chart_xml(ch)
+    chart_xml(ch, crate::model::DateSystem::D1900)
 }
 
-fn chart_xml(ch: &Chart) -> String {
+/// 测试用：按指定日期体系生成整段 chart XML
+pub fn chart_xml_for_test_in(ch: &Chart, date_system: crate::model::DateSystem) -> String {
+    chart_xml(ch, date_system)
+}
+
+fn normalize_pivot_source(raw: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = raw.strip_prefix("[]") {
+        std::borrow::Cow::Owned(format!("[0]{rest}"))
+    } else if let Some(rest) = raw.strip_prefix("'[]") {
+        std::borrow::Cow::Owned(format!("'[0]{rest}"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    }
+}
+
+fn chart_xml(ch: &Chart, date_system: crate::model::DateSystem) -> String {
     use ChartKind::*;
     let x_ax = ch.effective_x_axis();
     let y_ax = ch.effective_y_axis();
@@ -820,21 +852,20 @@ fn chart_xml(ch: &Chart) -> String {
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
          <c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" \
          xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" \
-         xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"{extra_ns}>\
-         <c:chart>",
+         xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"{extra_ns}>",
     );
-    if !ch.pivot_source.is_empty() {
-        let source=ch.pivot_source.strip_prefix("[]").map(|s|format!("[0]{s}"));
-        let source=source.as_deref().unwrap_or(&ch.pivot_source);
-        out.truncate(out.len() - "<c:chart>".len());
-        out.push_str(&format!("<c:pivotSource><c:name>{}</c:name><c:fmtId val=\"0\"/></c:pivotSource><c:chart>",esc(source)));
+    if date_system.is_1904() {
+        out.push_str("<c:date1904 val=\"1\"/>");
     }
-    if !ch.title.is_empty() {
+    if !ch.pivot_source.is_empty() {
+        let source = normalize_pivot_source(&ch.pivot_source);
         out.push_str(&format!(
-            "<c:title><c:tx><c:rich><a:bodyPr/><a:p><a:r><a:t>{}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val=\"0\"/></c:title>",
-            esc(&ch.title)
+            "<c:pivotSource><c:name>{}</c:name><c:fmtId val=\"0\"/></c:pivotSource>",
+            esc(&source)
         ));
     }
+    out.push_str("<c:chart>");
+    out.push_str(&title_xml(&ch.title, &ch.title_ref));
     out.push_str("<c:plotArea><c:layout/>");
 
     let is_multi_series_combo = matches!(ch.kind, Combo)
@@ -1257,7 +1288,7 @@ fn read_part_utf8(path: &Path, part: &str) -> Result<String> {
 
 /// 把图表写进文件（新增 chart/drawing 部件，并挂到工作表上）
 pub fn insert_chart(path: &Path, sheet_name: &str, ch: &Chart) -> Result<()> {
-    insert_chart_returning(path, sheet_name, ch).map(|_| ())
+    insert_chart_returning(path, sheet_name, ch, crate::model::DateSystem::D1900).map(|_| ())
 }
 
 /// 阶段感知版 `insert_chart`：直接返回新写入的 `(chart_part, drawing_part)`，
@@ -1266,6 +1297,7 @@ pub(crate) fn insert_chart_returning(
     path: &Path,
     sheet_name: &str,
     ch: &Chart,
+    date_system: crate::model::DateSystem,
 ) -> Result<(String, String)> {
     let targets = crate::patch::sheet_targets(path)?;
     let Some(sheet_path) = targets.get(sheet_name).cloned() else {
@@ -1426,7 +1458,7 @@ pub(crate) fn insert_chart_returning(
         let chart_name = format!("chart{chart_no}.xml");
         let mut additions = vec![(
             chart_part.clone(),
-            chart_xml(ch).into_bytes(),
+            chart_xml(ch, date_system).into_bytes(),
         )];
         let dpart_c = dpart.clone();
         let drels_c = drels_part.clone();
@@ -1465,7 +1497,7 @@ pub(crate) fn insert_chart_returning(
         return Ok((chart_part, dpart));
     }
 
-    let chart_body = chart_xml(ch);
+    let chart_body = chart_xml(ch, date_system);
     let drawing_body = drawing_xml(ch, "rId1");
     let drawing_rels = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"../charts/chart{chart_no}.xml\"/></Relationships>"
@@ -1605,12 +1637,21 @@ pub fn refresh_series_from_refs(
         let mut sizes = Vec::new();
         for (k, &(r, c)) in val_cells.iter().enumerate() {
             let y = sheet.get(r, c).and_then(|cell| num(&cell.value));
-            let xcell = cat_cells
+            let cat_coord = cat_cells
                 .as_ref()
                 .and_then(|list| list.get(k).or_else(|| list.last()))
-                .and_then(|&(rr, cc)| sheet.get(rr, cc));
-            if let Some(cell) = xcell.as_deref() {
-                cats.push(cell.value.display());
+                .copied();
+            let xcell = cat_coord.and_then(|(rr, cc)| sheet.get(rr, cc));
+            if let Some((rr, cc)) = cat_coord
+                && xcell.is_some()
+            {
+                cats.push(crate::style::format_cell_display(
+                    sheet,
+                    &wb.styles,
+                    wb.date_system,
+                    rr,
+                    cc,
+                ));
             }
             if matches!(skind, ChartKind::Scatter | ChartKind::Bubble) {
                 let x = xcell.as_deref().and_then(|cell| num(&cell.value));
@@ -1646,10 +1687,11 @@ pub fn refresh_series_from_refs(
     Ok(())
 }
 
-/// Update exact formula nodes once per batch, leaving cached values, labels and markup alone.
+/// Update exact formula nodes once per batch, stripping stale caches on patched refs.
 pub fn replace_refs(path: &Path, chart_part: &str, pairs: &[(String, String)]) -> Result<()> {
     if pairs.is_empty() { return Ok(()); }
-    patch_series_refs(path, chart_part, |_, _, old| {
+    let xml = read_part_utf8(path, chart_part)?;
+    let target = |_: usize, _: &str, old: &str| {
         pairs.iter().find(|(from, _)| {
             if from == old { return true; }
             // Some spreadsheet writers omit the optional quotes around a sheet name.
@@ -1660,111 +1702,915 @@ pub fn replace_refs(path: &Path, chart_part: &str, pairs: &[(String, String)]) -
                 cell == address && quoted.replace("''", "'") == sheet
             })
         }).map(|(_, to)| to.as_str())
-    })
-}
-
-/// Use the current field of each series: a sequence of edits and undos can have
-/// the same old reference in two different roles with different final values.
-pub(crate) fn write_series_refs(path: &Path, chart: &Chart) -> Result<()> {
-    patch_series_refs(path, &chart.part, |index, field, _| {
-        let series = chart.series.get(index)?;
-        let value = match field {
-            "tx" => &series.name_ref,
-            "cat" | "xVal" | "strDim" => &series.cat_ref,
-            "val" | "yVal" | "numDim" => &series.val_ref,
-            "bubbleSize" => &series.size_ref,
-            _ => return None,
-        };
-        (!value.is_empty()).then_some(value.as_str())
-    })
-}
-
-fn patch_series_refs<'a>(path: &Path, part: &str,
-    target: impl Fn(usize, &str, &str) -> Option<&'a str>,
-) -> Result<()> {
-    let xml = read_part_utf8(path, part)?;
-    if let Some(updated) = series_refs_xml(&xml, target)? {
-        crate::patch::append_entry(path, part, updated.as_bytes())?;
+    };
+    if let Some(updated) = series_refs_xml_inner(&xml, target, None, true, false, &[])? {
+        crate::patch::append_entry(path, chart_part, updated.as_bytes())?;
     }
     Ok(())
 }
 
-fn series_refs_xml<'a>(xml: &str, target: impl Fn(usize, &str, &str) -> Option<&'a str>)
-    -> Result<Option<String>> {
+/// Check whether `chart` references any sheet in `edited_sheets` (treating unqualified refs as `own_sheet`).
+pub(crate) fn chart_references_any_sheet(
+    ch: &Chart,
+    own_sheet: &str,
+    edited_sheets: &[&str],
+) -> bool {
+    if edited_sheets.is_empty() {
+        return false;
+    }
+    let ref_hits = |r: &str| -> bool {
+        let r = r.trim();
+        if r.is_empty() {
+            return false;
+        }
+        let target_sheet = match crate::charts::parse_ref_rect(r) {
+            Some((Some(sn), _)) => sn,
+            Some((None, _)) => own_sheet.to_owned(),
+            None => return false,
+        };
+        edited_sheets
+            .iter()
+            .any(|&ed| ed.eq_ignore_ascii_case(&target_sheet))
+    };
+    ref_hits(&ch.source_range)
+        || ref_hits(&ch.title_ref)
+        || ref_hits(&ch.x_axis.title_ref)
+        || ref_hits(&ch.y_axis.title_ref)
+        || ref_hits(&ch.y2_axis.title_ref)
+        || ch.extra_refs.iter().any(|r| ref_hits(r))
+        || ch.series.iter().any(|s| {
+            ref_hits(&s.name_ref)
+                || ref_hits(&s.cat_ref)
+                || ref_hits(&s.val_ref)
+                || ref_hits(&s.size_ref)
+        })
+}
+
+/// Single-pass in-place patch for an existing chart part (`!ch.content_dirty` or ChartEx/Unknown):
+/// - Updates series / title / axis-title / ChartEx formulas when `update_refs` is true;
+/// - Refreshes (from live `wb`) or cleanly strips stale `<c:numCache>` / `<c:strCache>` /
+///   `<cx:lvl>` / `<cx:v>` when refs change OR when linked sheet cells were edited/sorted;
+/// - Updates or removes `<c:pivotSource>` in place when `sync_pivot_source` is true.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn patch_existing_chart_in_place(
+    path: &Path,
+    wb: &crate::model::Workbook,
+    sheet_name: &str,
+    chart: &Chart,
+    update_refs: bool,
+    sync_pivot_source: bool,
+    refresh_linked_caches: bool,
+    edited_sheets: &[&str],
+) -> Result<()> {
+    let xml = read_part_utf8(path, &chart.part)?;
+    let mut cur = xml;
+    let mut changed = false;
+    if update_refs || refresh_linked_caches {
+        let updated = if update_refs {
+            let target = chart_field_target(chart);
+            series_refs_xml_inner(
+                &cur,
+                target,
+                Some((wb, sheet_name)),
+                true,
+                refresh_linked_caches,
+                edited_sheets,
+            )?
+        } else {
+            series_refs_xml_inner(
+                &cur,
+                |_, _, _| None,
+                Some((wb, sheet_name)),
+                false,
+                true,
+                edited_sheets,
+            )?
+        };
+        if let Some(next) = updated {
+            cur = next;
+            changed = true;
+        }
+    }
+    if sync_pivot_source
+        && let Some(next) = sync_pivot_source_xml(&cur, &chart.pivot_source)?
+    {
+        cur = next;
+        changed = true;
+    }
+    if changed {
+        crate::patch::append_entry(path, &chart.part, cur.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn chart_field_target<'a>(chart: &'a Chart) -> impl Fn(usize, &str, &str) -> Option<&'a str> + 'a {
+    move |index: usize, field: &str, old: &str| -> Option<&'a str> {
+        match field {
+            "chartTitle" => (!chart.title_ref.is_empty()).then_some(chart.title_ref.as_str()),
+            "xAxisTitle" => (!chart.x_axis.title_ref.is_empty()).then_some(chart.x_axis.title_ref.as_str()),
+            "yAxisTitle" => (!chart.y_axis.title_ref.is_empty()).then_some(chart.y_axis.title_ref.as_str()),
+            "y2AxisTitle" => (!chart.y2_axis.title_ref.is_empty()).then_some(chart.y2_axis.title_ref.as_str()),
+            "extra" => chart
+                .extra_refs
+                .get(index)
+                .filter(|v| !v.is_empty())
+                .map(String::as_str)
+                .or_else(|| {
+                    chart
+                        .ref_fixes
+                        .iter()
+                        .rev()
+                        .find(|(from, _)| from == old)
+                        .map(|(_, to)| to.as_str())
+                }),
+            _ => {
+                let series = chart.series.get(index)?;
+                let value = match field {
+                    "tx" => &series.name_ref,
+                    "cat" | "xVal" | "strDim" => &series.cat_ref,
+                    "val" | "yVal" | "numDim" => &series.val_ref,
+                    "bubbleSize" => &series.size_ref,
+                    _ => return None,
+                };
+                (!value.is_empty()).then_some(value.as_str())
+            }
+        }
+    }
+}
+
+/// Patch or remove `<c:pivotSource>` directly under `<c:chartSpace>` without rewriting the rest
+/// of a native PivotChart XML part.
+pub(crate) fn sync_pivot_source_xml(xml: &str, pivot_source: &str) -> Result<Option<String>> {
+    if pivot_source.is_empty() && !xml.contains("pivotSource") {
+        return Ok(None);
+    }
     let doc = roxmltree::Document::parse(xml)?;
-    let ns = doc.root_element().tag_name().namespace();
+    let root = doc.root_element();
+    if root.tag_name().name() != "chartSpace" {
+        return Ok(None);
+    }
+    let ns = root.tag_name().namespace();
     let tag = |n: roxmltree::Node, name: &str| {
         n.is_element() && n.tag_name().name() == name && n.tag_name().namespace() == ns
     };
-    let mut edits = Vec::new();
-    let mut patch = |index, field: &str, node: roxmltree::Node| -> Result<()> {
-        let text: String = node.children().filter(|c| c.is_text()).filter_map(|c| c.text()).collect();
-        let old = text.trim();
-        if let Some(new) = target(index, field, old).filter(|new| *new != old) {
-            // roxmltree coalesces adjacent text and CDATA. Use XML token byte spans
-            // so character entities, split CDATA and intervening comments stay valid.
-            let range = node.range();
-            let mut reader = quick_xml::Reader::from_str(&xml[range.clone()]);
-            let mut replacement = Some(esc(new));
-            loop {
-                let start = range.start + reader.buffer_position() as usize;
-                match reader.read_event()? {
-                    quick_xml::events::Event::Text(_) | quick_xml::events::Event::CData(_)
-                    | quick_xml::events::Event::GeneralRef(_) => {
-                        let end = range.start + reader.buffer_position() as usize;
-                        edits.push((start..end, replacement.take().unwrap_or_default()));
-                    }
-                    quick_xml::events::Event::Eof => break,
-                    _ => {}
-                }
+    let ps_node = root.children().find(|n| tag(*n, "pivotSource"));
+    if pivot_source.is_empty() {
+        let Some(ps) = ps_node else {
+            return Ok(None);
+        };
+        let mut out = xml.to_owned();
+        out.replace_range(ps.range(), "");
+        return Ok(Some(out));
+    }
+    let normalized = normalize_pivot_source(pivot_source);
+    if let Some(ps) = ps_node {
+        if let Some(name_node) = ps.children().find(|n| tag(*n, "name")) {
+            let old: String = name_node
+                .children()
+                .filter(|c| c.is_text())
+                .filter_map(|c| c.text())
+                .collect();
+            if old.trim() == normalized.as_ref() {
+                return Ok(None);
             }
+            let mut edits = Vec::new();
+            collect_text_token_edits(xml, name_node, normalized.as_ref(), &mut edits)?;
+            if edits.is_empty() {
+                // Empty `<c:name></c:name>` or `<c:name/>`
+                let pfx = node_prefix(xml, name_node);
+                let mut out = xml.to_owned();
+                out.replace_range(
+                    name_node.range(),
+                    &format!("<{pfx}name>{}</{pfx}name>", esc(&normalized)),
+                );
+                return Ok(Some(out));
+            }
+            return Ok(Some(apply_byte_edits(xml, edits)));
         }
-        Ok(())
+        return Ok(None);
+    }
+    // `<c:pivotSource>` was previously stripped (e.g. sheet delete saved, then undone): re-insert before `<c:chart>`.
+    let Some(chart_node) = root.children().find(|n| tag(*n, "chart")) else {
+        return Ok(None);
     };
-    // Classic chart series occur in plot order, including combo charts.
-    let series = doc.descendants().filter(|n| tag(*n, "ser")
-        && n.parent_element().is_some_and(|p| p.tag_name().namespace() == ns
-            && p.tag_name().name().ends_with("Chart") && p.ancestors().any(|a| tag(a, "plotArea"))));
-    for (i, series) in series.enumerate() {
-        for field in series.children().filter(|n| n.is_element() && n.tag_name().namespace() == ns) {
-            let label = field.tag_name().name();
-            if !matches!(label, "tx" | "cat" | "xVal" | "val" | "yVal" | "bubbleSize") { continue; }
-            if let Some(f) = field.children()
-                .filter(|n| n.is_element() && n.tag_name().namespace() == ns
-                    && matches!(n.tag_name().name(), "strRef" | "numRef" | "multiLvlStrRef"))
-                .flat_map(|n| n.children())
-                .find(|n| tag(*n, "f")) {
-                patch(i, label, f)?;
+    let pfx = node_prefix(xml, root);
+    let insert = format!(
+        "<{pfx}pivotSource><{pfx}name>{}</{pfx}name><{pfx}fmtId val=\"0\"/></{pfx}pivotSource>",
+        esc(&normalized)
+    );
+    let mut out = String::with_capacity(xml.len() + insert.len());
+    out.push_str(&xml[..chart_node.range().start]);
+    out.push_str(&insert);
+    out.push_str(&xml[chart_node.range().start..]);
+    Ok(Some(out))
+}
+
+fn node_prefix<'a>(xml: &'a str, node: roxmltree::Node) -> &'a str {
+    let raw = &xml[node.range()];
+    let Some(after_lt) = raw.strip_prefix('<') else {
+        return "";
+    };
+    let qname = after_lt
+        .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+        .next()
+        .unwrap_or("");
+    match qname.find(':') {
+        Some(pos) => &qname[..=pos],
+        None => "",
+    }
+}
+
+fn collect_text_token_edits(
+    xml: &str,
+    node: roxmltree::Node,
+    new_text: &str,
+    edits: &mut Vec<(std::ops::Range<usize>, String)>,
+) -> Result<()> {
+    // roxmltree coalesces adjacent text and CDATA. Use XML token byte spans
+    // so character entities, split CDATA and intervening comments stay valid.
+    let range = node.range();
+    let mut reader = quick_xml::Reader::from_str(&xml[range.clone()]);
+    let mut replacement = Some(esc(new_text));
+    loop {
+        let start = range.start + reader.buffer_position() as usize;
+        match reader.read_event()? {
+            quick_xml::events::Event::Text(_)
+            | quick_xml::events::Event::CData(_)
+            | quick_xml::events::Event::GeneralRef(_) => {
+                let end = range.start + reader.buffer_position() as usize;
+                edits.push((start..end, replacement.take().unwrap_or_default()));
             }
+            quick_xml::events::Event::Eof => break,
+            _ => {}
         }
     }
-    // The chartEx model stores the first public formula of each data dimension.
-    for label in ["strDim", "numDim"] {
-        let f = doc.descendants().filter(|n| tag(*n, label))
-            .filter(|n| n.parent_element().is_some_and(|p| tag(p, "data")))
-            .flat_map(|n| n.children()).find(|n| tag(*n, "f")
-                && n.text().is_some_and(|t| !t.trim().starts_with("_xlchart.")));
-        if let Some(f) = f { patch(0, label, f)?; }
-    }
-    if edits.is_empty() { return Ok(None); }
+    Ok(())
+}
+
+fn apply_byte_edits(xml: &str, mut edits: Vec<(std::ops::Range<usize>, String)>) -> String {
     edits.sort_unstable_by_key(|(r, _)| r.start);
     let mut out = String::with_capacity(xml.len());
     let mut pos = 0;
     for (range, replacement) in edits {
+        if range.start < pos {
+            continue;
+        }
         out.push_str(&xml[pos..range.start]);
         out.push_str(&replacement);
         pos = range.end;
     }
     out.push_str(&xml[pos..]);
-    Ok(Some(out))
+    out
+}
+
+fn resolve_live_sheet_and_rect<'a>(
+    wb: &'a crate::model::Workbook,
+    own_sheet: &str,
+    formula: &str,
+) -> Option<(&'a crate::model::Sheet, (u32, u32, u32, u32))> {
+    let (sn, rect) = crate::charts::parse_ref_rect(formula)?;
+    let target_name = sn.as_deref().unwrap_or(own_sheet);
+    let sheet = wb
+        .sheets
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(target_name))?;
+    let count = (rect.2 - rect.0 + 1) as u64 * (rect.3 - rect.1 + 1) as u64;
+    if count > 200_000 {
+        return None;
+    }
+    Some((sheet, rect))
+}
+
+fn live_str_cache_points(
+    wb: &crate::model::Workbook,
+    own_sheet: &str,
+    formula: &str,
+) -> Option<(usize, Vec<(usize, String)>)> {
+    let (sheet, (r1, c1, r2, c2)) = resolve_live_sheet_and_rect(wb, own_sheet, formula)?;
+    let mut pts = Vec::new();
+    let mut total = 0usize;
+    for r in r1..=r2 {
+        for c in c1..=c2 {
+            let s = crate::style::format_cell_display(sheet, &wb.styles, wb.date_system, r, c);
+            if !s.is_empty() {
+                pts.push((total, s));
+            }
+            total += 1;
+        }
+    }
+    Some((total, pts))
+}
+
+fn live_num_cache_points(
+    wb: &crate::model::Workbook,
+    own_sheet: &str,
+    formula: &str,
+) -> Option<(usize, Vec<(usize, f64)>)> {
+    let (sheet, (r1, c1, r2, c2)) = resolve_live_sheet_and_rect(wb, own_sheet, formula)?;
+    let mut pts = Vec::new();
+    let mut total = 0usize;
+    for r in r1..=r2 {
+        for c in c1..=c2 {
+            if let Some(cell) = sheet.get_view(r, c) {
+                let val = cell.value();
+                let n = match val.as_ref() {
+                    crate::model::Value::Number(v) => Some(*v),
+                    crate::model::Value::Text(t) => t.trim().parse::<f64>().ok(),
+                    _ => None,
+                };
+                if let Some(v) = n.filter(|v| v.is_finite()) {
+                    pts.push((total, v));
+                }
+            }
+            total += 1;
+        }
+    }
+    Some((total, pts))
+}
+
+fn existing_str_cache_matches(
+    cache_node: roxmltree::Node,
+    ns: Option<&str>,
+    total: usize,
+    pts: &[(usize, String)],
+) -> bool {
+    let tag = |n: roxmltree::Node, name: &str| {
+        n.is_element() && n.tag_name().name() == name && n.tag_name().namespace() == ns
+    };
+    let pt_count = cache_node
+        .children()
+        .find(|n| tag(*n, "ptCount"))
+        .and_then(|n| n.attribute("val"))
+        .and_then(|v| v.parse::<usize>().ok());
+    if pt_count != Some(total) {
+        return false;
+    }
+    let existing: Vec<(usize, String)> = cache_node
+        .children()
+        .filter(|n| tag(*n, "pt"))
+        .filter_map(|pt| {
+            let idx = pt.attribute("idx")?.parse::<usize>().ok()?;
+            let v = pt
+                .children()
+                .find(|c| tag(*c, "v"))
+                .map(|c| {
+                    c.children()
+                        .filter(|t| t.is_text())
+                        .filter_map(|t| t.text())
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            Some((idx, v))
+        })
+        .collect();
+    existing == pts
+}
+
+fn existing_num_cache_matches(
+    cache_node: roxmltree::Node,
+    ns: Option<&str>,
+    total: usize,
+    pts: &[(usize, f64)],
+) -> bool {
+    let tag = |n: roxmltree::Node, name: &str| {
+        n.is_element() && n.tag_name().name() == name && n.tag_name().namespace() == ns
+    };
+    let pt_count = cache_node
+        .children()
+        .find(|n| tag(*n, "ptCount"))
+        .and_then(|n| n.attribute("val"))
+        .and_then(|v| v.parse::<usize>().ok());
+    if pt_count != Some(total) {
+        return false;
+    }
+    let existing: Vec<(usize, f64)> = cache_node
+        .children()
+        .filter(|n| tag(*n, "pt"))
+        .filter_map(|pt| {
+            let idx = pt.attribute("idx")?.parse::<usize>().ok()?;
+            let v: f64 = pt
+                .children()
+                .find(|c| tag(*c, "v"))
+                .and_then(|c| {
+                    let text: String = c
+                        .children()
+                        .filter(|t| t.is_text())
+                        .filter_map(|t| t.text())
+                        .collect();
+                    text.trim().parse::<f64>().ok()
+                })?;
+            Some((idx, v))
+        })
+        .collect();
+    existing.len() == pts.len()
+        && existing
+            .iter()
+            .zip(pts)
+            .all(|((i1, v1), (i2, v2))| i1 == i2 && (v1 - v2).abs() <= 1e-12)
+}
+
+fn build_str_cache_xml(pfx: &str, total: usize, pts: &[(usize, String)]) -> String {
+    let mut s = format!("<{pfx}strCache><{pfx}ptCount val=\"{total}\"/>");
+    for (idx, val) in pts {
+        s.push_str(&format!(
+            "<{pfx}pt idx=\"{idx}\"><{pfx}v>{}</{pfx}v></{pfx}pt>",
+            esc(val)
+        ));
+    }
+    s.push_str(&format!("</{pfx}strCache>"));
+    s
+}
+
+fn build_num_cache_xml(
+    pfx: &str,
+    fmt_code: &str,
+    total: usize,
+    pts: &[(usize, f64)],
+) -> String {
+    let mut s = format!(
+        "<{pfx}numCache><{pfx}formatCode>{}</{pfx}formatCode><{pfx}ptCount val=\"{total}\"/>",
+        esc(fmt_code)
+    );
+    for (idx, val) in pts {
+        s.push_str(&format!(
+            "<{pfx}pt idx=\"{idx}\"><{pfx}v>{val}</{pfx}v></{pfx}pt>"
+        ));
+    }
+    s.push_str(&format!("</{pfx}numCache>"));
+    s
+}
+
+fn build_cx_lvl_str_xml(pfx: &str, total: usize, pts: &[(usize, String)]) -> String {
+    let mut s = format!("<{pfx}lvl ptCount=\"{total}\">");
+    for (idx, val) in pts {
+        s.push_str(&format!("<{pfx}pt idx=\"{idx}\">{}</{pfx}pt>", esc(val)));
+    }
+    s.push_str(&format!("</{pfx}lvl>"));
+    s
+}
+
+fn build_cx_lvl_num_xml(pfx: &str, total: usize, pts: &[(usize, f64)]) -> String {
+    let mut s = format!("<{pfx}lvl ptCount=\"{total}\">");
+    for (idx, val) in pts {
+        s.push_str(&format!("<{pfx}pt idx=\"{idx}\">{val}</{pfx}pt>"));
+    }
+    s.push_str(&format!("</{pfx}lvl>"));
+    s
+}
+
+fn formula_hits_edited_sheet(formula: &str, own_sheet: &str, edited_sheets: &[&str]) -> bool {
+    if edited_sheets.is_empty() {
+        return false;
+    }
+    let Some((sn, _)) = crate::charts::parse_ref_rect(formula) else {
+        return false;
+    };
+    let target = sn.as_deref().unwrap_or(own_sheet);
+    edited_sheets
+        .iter()
+        .any(|&ed| ed.eq_ignore_ascii_case(target))
+}
+
+#[cfg(test)]
+fn series_refs_xml<'a>(
+    xml: &str,
+    target: impl Fn(usize, &str, &str) -> Option<&'a str>,
+) -> Result<Option<String>> {
+    series_refs_xml_inner(xml, target, None, false, false, &[])
+}
+
+fn series_refs_xml_inner<'a>(
+    xml: &str,
+    target: impl Fn(usize, &str, &str) -> Option<&'a str>,
+    live_wb: Option<(&crate::model::Workbook, &str)>,
+    strip_or_refresh_patched_caches: bool,
+    refresh_linked_caches: bool,
+    edited_sheets: &[&str],
+) -> Result<Option<String>> {
+    let doc = roxmltree::Document::parse(xml)?;
+    let root = doc.root_element();
+    let ns = root.tag_name().namespace();
+    let tag = |n: roxmltree::Node, name: &str| {
+        n.is_element() && n.tag_name().name() == name && n.tag_name().namespace() == ns
+    };
+    let mut edits = Vec::new();
+
+    let mut patch_classic_ref = |index: usize,
+                                 field: &str,
+                                 ref_node: roxmltree::Node,
+                                 f_node: roxmltree::Node|
+     -> Result<()> {
+        let text: String = f_node
+            .children()
+            .filter(|c| c.is_text())
+            .filter_map(|c| c.text())
+            .collect();
+        let old = text.trim();
+        let new_opt = target(index, field, old).filter(|new| *new != old);
+        let formula_changed = new_opt.is_some();
+        let effective_formula = new_opt.unwrap_or(old);
+        if let Some(new) = new_opt {
+            collect_text_token_edits(xml, f_node, new, &mut edits)?;
+        }
+        let want_cache_sync = (formula_changed && strip_or_refresh_patched_caches)
+            || (refresh_linked_caches
+                && live_wb.is_some_and(|(_, own)| {
+                    formula_hits_edited_sheet(effective_formula, own, edited_sheets)
+                }));
+        if !want_cache_sync {
+            return Ok(());
+        }
+        let ref_kind = ref_node.tag_name().name();
+        let pfx = node_prefix(xml, f_node);
+        let cache_tag = match ref_kind {
+            "strRef" => "strCache",
+            "numRef" => "numCache",
+            "multiLvlStrRef" => "multiLvlStrCache",
+            _ => return Ok(()),
+        };
+        let cache_node = ref_node.children().find(|n| tag(*n, cache_tag));
+        let Some(cache) = cache_node else {
+            return Ok(());
+        };
+        match (ref_kind, live_wb) {
+            ("strRef", Some((wb, own))) => {
+                if let Some((total, pts)) = live_str_cache_points(wb, own, effective_formula) {
+                    if !existing_str_cache_matches(cache, ns, total, &pts) {
+                        edits.push((cache.range(), build_str_cache_xml(pfx, total, &pts)));
+                    }
+                } else if formula_changed {
+                    edits.push((cache.range(), String::new()));
+                }
+            }
+            ("numRef", Some((wb, own))) => {
+                if let Some((total, pts)) = live_num_cache_points(wb, own, effective_formula) {
+                    if !existing_num_cache_matches(cache, ns, total, &pts) {
+                        let fmt_code = cache
+                            .children()
+                            .find(|n| tag(*n, "formatCode"))
+                            .map(|n| {
+                                n.children()
+                                    .filter(|c| c.is_text())
+                                    .filter_map(|c| c.text())
+                                    .collect::<String>()
+                            })
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "General".into());
+                        edits.push((
+                            cache.range(),
+                            build_num_cache_xml(pfx, fmt_code.trim(), total, &pts),
+                        ));
+                    }
+                } else if formula_changed {
+                    edits.push((cache.range(), String::new()));
+                }
+            }
+            _ => {
+                if formula_changed {
+                    edits.push((cache.range(), String::new()));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    // 1. Classic chart series: map XML `<c:ser>` nodes via `<c:order val="..."/>` using the
+    //    exact same stable sort as `charts::parse_chart` (`charts.rs:4565-4569`).
+    let ser_nodes: Vec<roxmltree::Node> = doc
+        .descendants()
+        .filter(|n| {
+            tag(*n, "ser")
+                && n.parent_element().is_some_and(|p| {
+                    p.tag_name().namespace() == ns
+                        && p.tag_name().name().ends_with("Chart")
+                        && p.ancestors().any(|a| tag(a, "plotArea"))
+                })
+        })
+        .collect();
+    let mut order_pairs: Vec<(usize, usize)> = ser_nodes
+        .iter()
+        .enumerate()
+        .map(|(doc_idx, &ser)| {
+            let ord = ser
+                .children()
+                .find(|c| tag(*c, "order"))
+                .and_then(|c| c.attribute("val"))
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(doc_idx);
+            (ord, doc_idx)
+        })
+        .collect();
+    if !order_pairs.is_sorted_by_key(|(ord, _)| *ord) {
+        order_pairs.sort_by_key(|(ord, _)| *ord);
+    }
+    for (logical_idx, &(_, doc_idx)) in order_pairs.iter().enumerate() {
+        let series = ser_nodes[doc_idx];
+        for field in series
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().namespace() == ns)
+        {
+            let label = field.tag_name().name();
+            if !matches!(label, "tx" | "cat" | "xVal" | "val" | "yVal" | "bubbleSize") {
+                continue;
+            }
+            if let Some(ref_node) = field.children().find(|n| {
+                n.is_element()
+                    && n.tag_name().namespace() == ns
+                    && matches!(n.tag_name().name(), "strRef" | "numRef" | "multiLvlStrRef")
+            }) && let Some(f) = ref_node.children().find(|n| tag(*n, "f"))
+            {
+                patch_classic_ref(logical_idx, label, ref_node, f)?;
+            }
+        }
+    }
+
+    // 2. Classic chart dynamic chart title & axis title `<c:title><c:tx><c:strRef><c:f>`.
+    if let Some(chart_node) = root.children().find(|n| tag(*n, "chart")) {
+        if let Some(title_node) = chart_node.children().find(|n| tag(*n, "title"))
+            && let Some(ref_node) = title_node
+                .children()
+                .filter(|n| tag(*n, "tx"))
+                .flat_map(|n| n.children())
+                .find(|n| tag(*n, "strRef"))
+            && let Some(f) = ref_node.children().find(|n| tag(*n, "f"))
+        {
+            patch_classic_ref(usize::MAX, "chartTitle", ref_node, f)?;
+        }
+        if let Some(plot_area) = chart_node.children().find(|n| tag(*n, "plotArea")) {
+            let is_xy = plot_area
+                .children()
+                .any(|n| tag(n, "scatterChart") || tag(n, "bubbleChart"));
+            let mut val_ax_seen = 0usize;
+            for ax in plot_area.children().filter(|n| {
+                n.is_element()
+                    && n.tag_name().namespace() == ns
+                    && matches!(n.tag_name().name(), "catAx" | "dateAx" | "valAx" | "serAx")
+            }) {
+                let ax_name = ax.tag_name().name();
+                let ax_pos = ax
+                    .children()
+                    .find(|n| tag(*n, "axPos"))
+                    .and_then(|n| n.attribute("val"))
+                    .unwrap_or("");
+                let field_name = match ax_name {
+                    "catAx" | "dateAx" => "xAxisTitle",
+                    "valAx" => {
+                        let res = if ax_pos == "r" {
+                            "y2AxisTitle"
+                        } else if is_xy && (ax_pos == "b" || val_ax_seen == 0) {
+                            "xAxisTitle"
+                        } else {
+                            "yAxisTitle"
+                        };
+                        val_ax_seen += 1;
+                        res
+                    }
+                    _ => "xAxisTitle",
+                };
+                if let Some(title_node) = ax.children().find(|n| tag(*n, "title"))
+                    && let Some(ref_node) = title_node
+                        .children()
+                        .filter(|n| tag(*n, "tx"))
+                        .flat_map(|n| n.children())
+                        .find(|n| tag(*n, "strRef"))
+                    && let Some(f) = ref_node.children().find(|n| tag(*n, "f"))
+                {
+                    patch_classic_ref(usize::MAX, field_name, ref_node, f)?;
+                }
+            }
+        }
+    }
+
+    // 3. ChartEx: patch ALL `<cx:strDim>`, `<cx:numDim>`, and `<cx:txData><cx:f>` formulas.
+    let mut patch_cx_f = |index: usize,
+                          field: &str,
+                          parent_node: roxmltree::Node,
+                          f_node: roxmltree::Node|
+     -> Result<()> {
+        let text: String = f_node
+            .children()
+            .filter(|c| c.is_text())
+            .filter_map(|c| c.text())
+            .collect();
+        let old = text.trim();
+        if old.is_empty() || old.starts_with("_xlchart.") {
+            return Ok(());
+        }
+        let new_opt = target(index, field, old).filter(|new| *new != old);
+        let formula_changed = new_opt.is_some();
+        let effective_formula = new_opt.unwrap_or(old);
+        if let Some(new) = new_opt {
+            collect_text_token_edits(xml, f_node, new, &mut edits)?;
+        }
+        let want_cache_sync = (formula_changed && strip_or_refresh_patched_caches)
+            || (refresh_linked_caches
+                && live_wb.is_some_and(|(_, own)| {
+                    formula_hits_edited_sheet(effective_formula, own, edited_sheets)
+                }));
+        if !want_cache_sync {
+            return Ok(());
+        }
+        let pfx = node_prefix(xml, f_node);
+        let parent_kind = parent_node.tag_name().name();
+        match parent_kind {
+            "strDim" => {
+                let lvls: Vec<_> = parent_node.children().filter(|n| tag(*n, "lvl")).collect();
+                if lvls.len() == 1 {
+                    if let Some((wb, own)) = live_wb
+                        && let Some((total, pts)) = live_str_cache_points(wb, own, effective_formula)
+                    {
+                        let rebuilt = build_cx_lvl_str_xml(pfx, total, &pts);
+                        if xml[lvls[0].range()] != rebuilt {
+                            edits.push((lvls[0].range(), rebuilt));
+                        }
+                    } else if formula_changed {
+                        edits.push((lvls[0].range(), String::new()));
+                    }
+                } else if formula_changed {
+                    for lvl in lvls {
+                        edits.push((lvl.range(), String::new()));
+                    }
+                }
+            }
+            "numDim" => {
+                let lvls: Vec<_> = parent_node.children().filter(|n| tag(*n, "lvl")).collect();
+                if lvls.len() == 1 {
+                    if let Some((wb, own)) = live_wb
+                        && let Some((total, pts)) = live_num_cache_points(wb, own, effective_formula)
+                    {
+                        let rebuilt = build_cx_lvl_num_xml(pfx, total, &pts);
+                        if xml[lvls[0].range()] != rebuilt {
+                            edits.push((lvls[0].range(), rebuilt));
+                        }
+                    } else if formula_changed {
+                        edits.push((lvls[0].range(), String::new()));
+                    }
+                } else if formula_changed {
+                    for lvl in lvls {
+                        edits.push((lvl.range(), String::new()));
+                    }
+                }
+            }
+            "txData" => {
+                if let Some(v_node) = parent_node.children().find(|n| tag(*n, "v")) {
+                    if let Some((wb, own)) = live_wb
+                        && let Some((_, pts)) = live_str_cache_points(wb, own, effective_formula)
+                        && let Some((_, first)) = pts.first()
+                    {
+                        let rebuilt = format!("<{pfx}v>{}</{pfx}v>", esc(first));
+                        if xml[v_node.range()] != rebuilt {
+                            edits.push((v_node.range(), rebuilt));
+                        }
+                    } else if formula_changed {
+                        edits.push((v_node.range(), String::new()));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    };
+
+    let cx_data_nodes: Vec<roxmltree::Node> = doc
+        .descendants()
+        .filter(|n| tag(*n, "data") && n.parent_element().is_some_and(|p| tag(p, "chartData")))
+        .collect();
+    let cx_series_nodes: Vec<roxmltree::Node> = doc
+        .descendants()
+        .filter(|n| tag(*n, "series"))
+        .collect();
+    if !cx_data_nodes.is_empty() || !cx_series_nodes.is_empty() {
+        let mut extra_idx = 0usize;
+        // Map each `<cx:data>` position to its owning series index (if any), matching `parse_chartex`.
+        let mut data_to_series: Vec<Option<usize>> = vec![None; cx_data_nodes.len()];
+        if cx_series_nodes.is_empty() {
+            for (di, slot) in data_to_series.iter_mut().enumerate() {
+                *slot = Some(di);
+            }
+        } else {
+            for (si, ser) in cx_series_nodes.iter().enumerate() {
+                let data_id = ser
+                    .children()
+                    .find(|n| tag(*n, "dataId"))
+                    .and_then(|n| n.attribute("val"));
+                let pos = data_id
+                    .and_then(|id| {
+                        cx_data_nodes
+                            .iter()
+                            .position(|d| d.attribute("id") == Some(id))
+                    })
+                    .or_else(|| (si < cx_data_nodes.len()).then_some(si));
+                if let Some(p) = pos
+                    && data_to_series[p].is_none()
+                {
+                    data_to_series[p] = Some(si);
+                }
+            }
+        }
+        // Axis titles first so `extra_idx` order mirrors `parse_chartex`.
+        if let Some(cn) = root.children().find(|n| tag(*n, "chart")) {
+            if let Some(title_node) = cn.children().find(|n| tag(*n, "title")) {
+                for tx in title_node.children().filter(|n| tag(*n, "tx")) {
+                    for tx_data in tx.children().filter(|n| tag(*n, "txData")) {
+                        if let Some(f) = tx_data.children().find(|n| tag(*n, "f")) {
+                            patch_cx_f(usize::MAX, "chartTitle", tx_data, f)?;
+                        }
+                    }
+                }
+            }
+            let mut axis_idx = 0usize;
+            for ax in cn.descendants().filter(|n| tag(*n, "axis")) {
+                if let Some(ax_title) = ax.children().find(|n| tag(*n, "title")) {
+                    for tx in ax_title.children().filter(|n| tag(*n, "tx")) {
+                        for tx_data in tx.children().filter(|n| tag(*n, "txData")) {
+                            if let Some(f) = tx_data.children().find(|n| tag(*n, "f")) {
+                                match axis_idx {
+                                    0 => patch_cx_f(usize::MAX, "xAxisTitle", tx_data, f)?,
+                                    1 => patch_cx_f(usize::MAX, "yAxisTitle", tx_data, f)?,
+                                    2 => patch_cx_f(usize::MAX, "y2AxisTitle", tx_data, f)?,
+                                    _ => {
+                                        let cur_extra = extra_idx;
+                                        extra_idx += 1;
+                                        patch_cx_f(cur_extra, "extra", tx_data, f)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                axis_idx += 1;
+            }
+        }
+        // Series `<cx:tx><cx:txData><cx:f>` and each series's `<cx:data>` dims.
+        for (si, ser) in cx_series_nodes.iter().enumerate() {
+            for tx in ser.children().filter(|n| tag(*n, "tx")) {
+                for tx_data in tx.children().filter(|n| tag(*n, "txData")) {
+                    if let Some(f) = tx_data.children().find(|n| tag(*n, "f")) {
+                        patch_cx_f(si, "tx", tx_data, f)?;
+                    }
+                }
+            }
+        }
+        for (di, data_node) in cx_data_nodes.iter().enumerate() {
+            let owner_series = data_to_series[di];
+            let mut saw_str = false;
+            let mut saw_num = false;
+            for child in data_node.children().filter(|n| n.is_element()) {
+                let kind = child.tag_name().name();
+                if kind != "strDim" && kind != "numDim" {
+                    continue;
+                }
+                if child.tag_name().namespace() != ns {
+                    continue;
+                }
+                let Some(f) = child.children().find(|n| {
+                    tag(*n, "f")
+                        && n.text()
+                            .is_some_and(|t| !t.trim().is_empty() && !t.trim().starts_with("_xlchart."))
+                }) else {
+                    continue;
+                };
+                if let Some(si) = owner_series {
+                    if kind == "strDim" && !saw_str {
+                        saw_str = true;
+                        patch_cx_f(si, "strDim", child, f)?;
+                        continue;
+                    }
+                    if kind == "numDim" && !saw_num {
+                        saw_num = true;
+                        patch_cx_f(si, "numDim", child, f)?;
+                        continue;
+                    }
+                }
+                let cur_extra = extra_idx;
+                extra_idx += 1;
+                patch_cx_f(cur_extra, "extra", child, f)?;
+            }
+        }
+    }
+
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(apply_byte_edits(xml, edits)))
 }
 
 /// 换掉已有图表的内容，保留锚点与部件路径
 pub fn replace_chart(path: &Path, chart_part: &str, ch: &Chart) -> Result<()> {
+    replace_chart_in(path, chart_part, ch, crate::model::DateSystem::D1900)
+}
+
+/// 换掉已有图表的内容（按指定日期体系写出 `<c:date1904/>`），保留锚点与部件路径
+pub(crate) fn replace_chart_in(
+    path: &Path,
+    chart_part: &str,
+    ch: &Chart,
+    date_system: crate::model::DateSystem,
+) -> Result<()> {
     if matches!(ch.kind, ChartKind::Unknown) || ch.is_chartex {
         anyhow::bail!("该图表类型不受支持，只能保留原图");
     }
-    let body = chart_xml(ch);
+    let body = chart_xml(ch, date_system);
     crate::patch::append_entry(path, chart_part, body.as_bytes())?;
     Ok(())
 }
@@ -1877,8 +2723,85 @@ fn delete_chart_inner(path: &Path, drawing_part: &str, chart_part: &str) -> Resu
         }
         crate::patch::append_entry(path, &rels_part, new_rels.as_bytes())?;
     }
+    let chart_rels = match chart_part.rsplit_once('/') {
+        Some((d, b)) => format!("{d}/_rels/{b}.rels"),
+        None => format!("_rels/{chart_part}.rels"),
+    };
+    let mut removed_override_parts: Vec<String> = vec![format!("/{chart_part}")];
+    let mut orphan_companions: Vec<String> = Vec::new();
+    let has_chart_rels = if let Some(rels_bytes) = crate::patch::stage_read_part(path, &chart_rels) {
+        if let Ok(rels_text) = String::from_utf8(rels_bytes)
+            && let Ok(doc) = roxmltree::Document::parse(&rels_text)
+        {
+            let mut candidates: Vec<String> = Vec::new();
+            for rel in doc
+                .descendants()
+                .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
+            {
+                if rel
+                    .attribute("TargetMode")
+                    .is_some_and(|m| m.eq_ignore_ascii_case("external"))
+                {
+                    continue;
+                }
+                let Some(target) = rel.attribute("Target") else {
+                    continue;
+                };
+                let resolved = crate::fixups::resolve_target(&chart_rels, target);
+                let fname = resolved
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&resolved)
+                    .to_ascii_lowercase();
+                let ty = rel.attribute("Type").unwrap_or("").to_ascii_lowercase();
+                let is_companion = (fname.starts_with("style") && fname.ends_with(".xml"))
+                    || (fname.starts_with("colors") && fname.ends_with(".xml"))
+                    || ty.ends_with("/chartstyle")
+                    || ty.ends_with("/chartcolorstyle");
+                if is_companion && !candidates.contains(&resolved) {
+                    candidates.push(resolved);
+                }
+            }
+            if !candidates.is_empty() {
+                let mut still_referenced: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for entry in crate::patch::stage_entries(path) {
+                    if !entry.ends_with(".rels") || entry == chart_rels {
+                        continue;
+                    }
+                    if let Some(other_bytes) = crate::patch::stage_read_part(path, &entry)
+                        && let Ok(other_text) = String::from_utf8(other_bytes)
+                        && let Ok(other_doc) = roxmltree::Document::parse(&other_text)
+                    {
+                        for rel in other_doc
+                            .descendants()
+                            .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
+                        {
+                            if let Some(t) = rel.attribute("Target") {
+                                still_referenced.insert(crate::fixups::resolve_target(&entry, t));
+                            }
+                        }
+                    }
+                }
+                for cand in candidates {
+                    if !still_referenced.contains(&cand) {
+                        removed_override_parts.push(format!("/{cand}"));
+                        orphan_companions.push(cand);
+                    }
+                }
+            }
+        }
+        true
+    } else {
+        false
+    };
     crate::patch::remove_entry(path, chart_part)?;
-    let part_name = format!("/{chart_part}");
+    if has_chart_rels {
+        crate::patch::remove_entry(path, &chart_rels)?;
+    }
+    for companion in &orphan_companions {
+        crate::patch::remove_entry(path, companion)?;
+    }
     crate::patch::rewrite_zip_where(path, |part| part == "[Content_Types].xml", |name, buf| {
         if name == "[Content_Types].xml" {
             if let Ok(xml) = String::from_utf8(buf.clone()) {
@@ -1890,7 +2813,11 @@ fn delete_chart_inner(path: &Path, drawing_part: &str, chart_part: &str) -> Resu
                     }
                     let end = chunk.1.find("/>").map(|p| p + 2).unwrap_or(chunk.1.len());
                     let block = &chunk.1[..end];
-                    if block.contains(&part_name) {
+                    let drop_override = removed_override_parts.iter().any(|pn| {
+                        block.contains(&format!("PartName=\"{pn}\""))
+                            || block.contains(&format!("PartName='{pn}'"))
+                    });
+                    if drop_override {
                         out.push_str(&chunk.1[end..]);
                     } else {
                         out.push_str("<Override ");
@@ -2342,5 +3269,318 @@ mod series_reference_tests {
             "strDim" => Some("S!C1"), "numDim" => Some("S!D1"), _ => None
         }).unwrap().unwrap();
         assert_eq!(out, xml.replace(">S!A1<", ">S!C1<").replace(">S!B1<", ">S!D1<"));
+    }
+
+    #[test]
+    fn h4_series_refs_xml_maps_by_c_order_not_document_order() {
+        let xml = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart>
+<c:ser><c:idx val="1"/><c:order val="1"/><c:val><c:numRef><c:f>Data!$C$2:$C$5</c:f></c:numRef></c:val></c:ser>
+<c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:f>Data!$B$2:$B$5</c:f></c:numRef></c:val></c:ser>
+</c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
+        let parsed = crate::charts::parse_chart(xml).unwrap();
+        assert_eq!(parsed.series[0].val_ref, "Data!$B$2:$B$5");
+        assert_eq!(parsed.series[1].val_ref, "Data!$C$2:$C$5");
+
+        let next = ["Data!$B$3:$B$6", "Data!$C$3:$C$6"];
+        let out = series_refs_xml(xml, |logical_idx, field, _| {
+            (field == "val").then_some(next[logical_idx])
+        })
+        .unwrap()
+        .unwrap();
+        let reparsed = crate::charts::parse_chart(&out).unwrap();
+        assert_eq!(reparsed.series[0].val_ref, "Data!$B$3:$B$6");
+        assert_eq!(reparsed.series[1].val_ref, "Data!$C$3:$C$6");
+        assert!(
+            out.contains(r#"<c:order val="1"/><c:val><c:numRef><c:f>Data!$C$3:$C$6</c:f>"#),
+            "order=1 node must receive logical series[1]: {out}"
+        );
+        assert!(
+            out.contains(r#"<c:order val="0"/><c:val><c:numRef><c:f>Data!$B$3:$B$6</c:f>"#),
+            "order=0 node must receive logical series[0]: {out}"
+        );
+    }
+
+    #[test]
+    fn h26_normalize_pivot_source_handles_quoted_and_unquoted_empty_brackets() {
+        let mut ch1 = Chart {
+            kind: ChartKind::Column,
+            pivot_source: "[]Sheet1!PivotTable1".into(),
+            ..Default::default()
+        };
+        let xml1 = chart_xml_for_test(&ch1);
+        assert!(xml1.contains("<c:name>[0]Sheet1!PivotTable1</c:name>"), "{xml1}");
+
+        ch1.pivot_source = "'[]My Sheet'!PivotTable1".into();
+        let xml2 = chart_xml_for_test(&ch1);
+        assert!(xml2.contains("<c:name>'[0]My Sheet'!PivotTable1</c:name>"), "{xml2}");
+    }
+
+    #[test]
+    fn m1_delete_chart_cleans_chart_rels_unreferenced_style_colors_and_content_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m1_chart_cleanup.xlsx");
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].set(0, 0, crate::model::Cell { value: crate::model::Value::Text("A".into()), formula: None });
+        wb.sheets[0].set(0, 1, crate::model::Cell { value: crate::model::Value::Number(10.0), formula: None });
+        let mut ch1 = chart_from_selection(&wb.sheets[0], "Sheet1", (0, 0, 0, 1), "C1", ChartKind::Column);
+        ch1.anchor = (1, 1, 8, 5);
+        let mut ch2 = chart_from_selection(&wb.sheets[0], "Sheet1", (0, 0, 0, 1), "C2", ChartKind::Line);
+        ch2.anchor = (10, 1, 17, 5);
+        wb.sheets[0].charts.push(ch1);
+        wb.sheets[0].charts.push(ch2);
+        wb.sheets[0].charts_dirty = true;
+        crate::xlsx::save(&path, &wb).unwrap();
+
+        let loaded = crate::xlsx::load(&path).unwrap();
+        let drawing = loaded.sheets[0].charts[0].drawing.clone();
+        let part1 = loaded.sheets[0].charts[0].part.clone();
+        let part2 = loaded.sheets[0].charts[1].part.clone();
+        let f1 = part1.rsplit('/').next().unwrap();
+        let f2 = part2.rsplit('/').next().unwrap();
+        let rels1 = format!("xl/charts/_rels/{f1}.rels");
+        let rels2 = format!("xl/charts/_rels/{f2}.rels");
+        let rels1_xml = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/office/2011/relationships/chartStyle" Target="style1.xml"/><Relationship Id="rId2" Type="http://schemas.microsoft.com/office/2011/relationships/chartColorStyle" Target="colors1.xml"/><Relationship Id="rId3" Type="http://schemas.microsoft.com/office/2011/relationships/chartStyle" Target="styleShared.xml"/></Relationships>"#;
+        let rels2_xml = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/office/2011/relationships/chartStyle" Target="styleShared.xml"/></Relationships>"#;
+        let ct = String::from_utf8(crate::fixups::read_part(&path, "[Content_Types].xml").unwrap()).unwrap();
+        let ct_ext = ct.replace(
+            "</Types>",
+            r#"<Override PartName="/xl/charts/style1.xml" ContentType="application/vnd.ms-office.chartstyle+xml"/><Override PartName="/xl/charts/colors1.xml" ContentType="application/vnd.ms-office.chartcolorstyle+xml"/><Override PartName="/xl/charts/styleShared.xml" ContentType="application/vnd.ms-office.chartstyle+xml"/></Types>"#,
+        );
+        crate::patch::append_entries(
+            &path,
+            &[
+                (rels1.clone(), rels1_xml.as_bytes().to_vec()),
+                (rels2.clone(), rels2_xml.as_bytes().to_vec()),
+                ("xl/charts/style1.xml".into(), b"<cs:chartStyle/>".to_vec()),
+                ("xl/charts/colors1.xml".into(), b"<cs:colorStyle/>".to_vec()),
+                ("xl/charts/styleShared.xml".into(), b"<cs:chartStyle/>".to_vec()),
+                ("[Content_Types].xml".into(), ct_ext.into_bytes()),
+            ],
+        )
+        .unwrap();
+
+        delete_chart(&path, &drawing, &part1).unwrap();
+
+        assert!(crate::fixups::read_part(&path, &part1).is_none());
+        assert!(crate::fixups::read_part(&path, &rels1).is_none());
+        assert!(crate::fixups::read_part(&path, "xl/charts/style1.xml").is_none());
+        assert!(crate::fixups::read_part(&path, "xl/charts/colors1.xml").is_none());
+        // Shared style and surviving chart2 must remain intact.
+        assert!(crate::fixups::read_part(&path, &part2).is_some());
+        assert!(crate::fixups::read_part(&path, &rels2).is_some());
+        assert!(crate::fixups::read_part(&path, "xl/charts/styleShared.xml").is_some());
+
+        let ct_after = String::from_utf8(crate::fixups::read_part(&path, "[Content_Types].xml").unwrap()).unwrap();
+        assert!(!ct_after.contains("/xl/charts/style1.xml"), "{ct_after}");
+        assert!(!ct_after.contains("/xl/charts/colors1.xml"), "{ct_after}");
+        assert!(ct_after.contains("/xl/charts/styleShared.xml"), "{ct_after}");
+    }
+
+    #[test]
+    fn m6_dynamic_chart_and_axis_titles_shift_rename_and_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m6_dynamic_titles.xlsx");
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].name = "Data".into();
+        wb.sheets[0].set(0, 0, crate::model::Cell { value: crate::model::Value::Text("TitleCell".into()), formula: None });
+        wb.sheets[0].set(0, 1, crate::model::Cell { value: crate::model::Value::Text("YAxisCell".into()), formula: None });
+        wb.sheets[0].set(1, 0, crate::model::Cell { value: crate::model::Value::Text("Jan".into()), formula: None });
+        wb.sheets[0].set(1, 1, crate::model::Cell { value: crate::model::Value::Number(10.0), formula: None });
+        let mut ch = Chart {
+            kind: ChartKind::Column,
+            title_ref: "Data!$A$1".into(),
+            anchor: (2, 3, 12, 8),
+            series: vec![crate::charts::Series {
+                cat_ref: "Data!$A$2:$A$2".into(),
+                val_ref: "Data!$B$2:$B$2".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        ch.y_axis.title_ref = "Data!$B$1".into();
+        wb.sheets[0].charts.push(ch);
+        wb.sheets[0].charts_dirty = true;
+        crate::xlsx::save(&path, &wb).unwrap();
+
+        let mut loaded = crate::xlsx::load(&path).unwrap();
+        assert_eq!(loaded.sheets[0].charts[0].title_ref, "Data!$A$1");
+        assert_eq!(loaded.sheets[0].charts[0].y_axis.title_ref, "Data!$B$1");
+        let chart_part = loaded.sheets[0].charts[0].part.clone();
+
+        // Insert 2 rows at top (row 0) and rename sheet "Data" -> "Sales Q1".
+        crate::structural::apply_structural_wb(
+            &mut loaded,
+            0,
+            &crate::structural::Structural::InsertRows { at: 0, n: 2 },
+        );
+        let _ = crate::sheet_ops::rename_with_history(&mut loaded, 0, "Sales Q1").unwrap();
+        assert_eq!(loaded.sheets[0].charts[0].title_ref, "'Sales Q1'!$A$3");
+        assert_eq!(loaded.sheets[0].charts[0].y_axis.title_ref, "'Sales Q1'!$B$3");
+        crate::xlsx::save(&path, &loaded).unwrap();
+
+        let saved_xml = String::from_utf8(crate::fixups::read_part(&path, &chart_part).unwrap()).unwrap();
+        assert!(saved_xml.contains("'Sales Q1'!$A$3"), "{saved_xml}");
+        assert!(saved_xml.contains("'Sales Q1'!$B$3"), "{saved_xml}");
+        let reopened = crate::xlsx::load(&path).unwrap();
+        assert_eq!(reopened.sheets[0].charts[0].title_ref, "'Sales Q1'!$A$3");
+        assert_eq!(reopened.sheets[0].charts[0].y_axis.title_ref, "'Sales Q1'!$B$3");
+    }
+
+    #[test]
+    fn m6_chartex_patches_all_dims_and_txdata_formulas() {
+        let cx_xml = r#"<cx:chartSpace xmlns:cx="http://schemas.microsoft.com/office/drawing/2014/chartex">
+<cx:chartData>
+  <cx:data id="0">
+    <cx:strDim type="cat"><cx:f>Data!$A$2:$A$4</cx:f><cx:lvl ptCount="1"><cx:pt idx="0">Old</cx:pt></cx:lvl></cx:strDim>
+    <cx:strDim type="colorStr"><cx:f>Data!$C$2:$C$4</cx:f></cx:strDim>
+    <cx:numDim type="val"><cx:f>Data!$B$2:$B$4</cx:f></cx:numDim>
+  </cx:data>
+  <cx:data id="1">
+    <cx:strDim type="cat"><cx:f>Data!$A$2:$A$4</cx:f></cx:strDim>
+    <cx:numDim type="val"><cx:f>Data!$D$2:$D$4</cx:f></cx:numDim>
+  </cx:data>
+</cx:chartData>
+<cx:chart>
+  <cx:title><cx:tx><cx:txData><cx:f>Data!$A$1</cx:f><cx:v>OldTitle</cx:v></cx:txData></cx:tx></cx:title>
+  <cx:plotArea>
+    <cx:plotAreaRegion>
+      <cx:series layoutId="waterfall">
+        <cx:tx><cx:txData><cx:f>Data!$B$1</cx:f></cx:txData></cx:tx>
+        <cx:dataId val="0"/>
+      </cx:series>
+      <cx:series layoutId="waterfall">
+        <cx:tx><cx:txData><cx:f>Data!$D$1</cx:f></cx:txData></cx:tx>
+        <cx:dataId val="1"/>
+      </cx:series>
+    </cx:plotAreaRegion>
+    <cx:axis id="1"><cx:title><cx:tx><cx:txData><cx:f>Data!$E$1</cx:f></cx:txData></cx:tx></cx:title></cx:axis>
+  </cx:plotArea>
+</cx:chart>
+</cx:chartSpace>"#;
+        let ch = crate::charts::parse_chartex(cx_xml).unwrap();
+        assert!(ch.is_chartex);
+        assert_eq!(ch.title_ref, "Data!$A$1");
+        assert_eq!(ch.series.len(), 2);
+        assert_eq!(ch.series[0].name_ref, "Data!$B$1");
+        assert_eq!(ch.series[0].cat_ref, "Data!$A$2:$A$4");
+        assert_eq!(ch.series[0].val_ref, "Data!$B$2:$B$4");
+        assert_eq!(ch.series[1].name_ref, "Data!$D$1");
+        assert_eq!(ch.series[1].val_ref, "Data!$D$2:$D$4");
+        assert!(ch.extra_refs.iter().any(|r| r == "Data!$C$2:$C$4"));
+
+        // Rename Data -> Rev across all refs in ChartEx.
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].name = "Data".into();
+        wb.sheets[0].charts.push(ch);
+        let _ = crate::sheet_ops::rename_with_history(&mut wb, 0, "Rev").unwrap();
+        let renamed = &wb.sheets[0].charts[0];
+        let patched = series_refs_xml_inner(
+            cx_xml,
+            chart_field_target(renamed),
+            None,
+            true,
+            false,
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!patched.contains("Data!"), "EVERY <cx:f> must be updated: {patched}");
+        assert!(!patched.contains("<cx:lvl"), "stale <cx:lvl> cache must be stripped: {patched}");
+        assert!(!patched.contains("<cx:v>OldTitle</cx:v>"), "stale <cx:v> title cache must be stripped: {patched}");
+        assert!(patched.contains("'Rev'!$A$1"), "{patched}");
+        assert!(patched.contains("'Rev'!$B$1"), "{patched}");
+        assert!(patched.contains("'Rev'!$D$1"), "{patched}");
+        assert!(patched.contains("'Rev'!$E$1"), "{patched}");
+        assert!(patched.contains("'Rev'!$A$2:$A$4"), "{patched}");
+        assert!(patched.contains("'Rev'!$B$2:$B$4"), "{patched}");
+        assert!(patched.contains("'Rev'!$C$2:$C$4"), "{patched}");
+        assert!(patched.contains("'Rev'!$D$2:$D$4"), "{patched}");
+    }
+
+    #[test]
+    fn m6_chart_cache_refreshes_on_linked_data_edit_and_strips_on_invalid_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m6_cache_refresh.xlsx");
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].set(0, 0, crate::model::Cell { value: crate::model::Value::Text("Cat".into()), formula: None });
+        wb.sheets[0].set(0, 1, crate::model::Cell { value: crate::model::Value::Text("Val".into()), formula: None });
+        for (i, (k, v)) in [("A", 10.0), ("B", 20.0), ("C", 30.0)].into_iter().enumerate() {
+            let r = (i + 1) as u32;
+            wb.sheets[0].set(r, 0, crate::model::Cell { value: crate::model::Value::Text(k.into()), formula: None });
+            wb.sheets[0].set(r, 1, crate::model::Cell { value: crate::model::Value::Number(v), formula: None });
+        }
+        let ch = chart_from_selection(&wb.sheets[0], "Sheet1", (0, 0, 3, 1), "Sales", ChartKind::Column);
+        wb.sheets[0].charts.push(ch);
+        wb.sheets[0].charts_dirty = true;
+        crate::xlsx::save(&path, &wb).unwrap();
+
+        // Reload -> chart is clean (content_dirty == false). Edit cell values in Sheet1 (simulating sort/edit).
+        let mut loaded = crate::xlsx::load(&path).unwrap();
+        let chart_part = loaded.sheets[0].charts[0].part.clone();
+        assert!(!loaded.sheets[0].charts[0].content_dirty);
+        loaded.sheets[0].set(1, 0, crate::model::Cell { value: crate::model::Value::Text("C".into()), formula: None });
+        loaded.sheets[0].set(1, 1, crate::model::Cell { value: crate::model::Value::Number(300.0), formula: None });
+        loaded.sheets[0].set(2, 1, crate::model::Cell { value: crate::model::Value::Number(200.0), formula: None });
+        loaded.sheets[0].set(3, 1, crate::model::Cell { value: crate::model::Value::Number(100.0), formula: None });
+        crate::xlsx::save(&path, &loaded).unwrap();
+
+        let saved_xml = String::from_utf8(crate::fixups::read_part(&path, &chart_part).unwrap()).unwrap();
+        assert!(saved_xml.contains("<c:v>300</c:v>"), "numCache must refresh to live values: {saved_xml}");
+        assert!(!saved_xml.contains("<c:v>10</c:v>"), "stale numCache point must not survive: {saved_xml}");
+
+        // Invalid ref (#REF!) must cleanly strip stale <c:numCache> / <c:strCache>.
+        let stripped = series_refs_xml_inner(
+            &saved_xml,
+            |_, field, _| (field == "val").then_some("#REF!"),
+            Some((&loaded, "Sheet1")),
+            true,
+            false,
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(stripped.contains("<c:f>#REF!</c:f>"));
+        assert!(!stripped.contains("<c:numCache"), "stale numCache must be stripped on #REF!: {stripped}");
+    }
+
+    #[test]
+    fn m10_date1904_chart_xml_emits_date1904_and_formats_categories() {
+        let mut ch = Chart {
+            kind: ChartKind::Column,
+            title: "Dates".into(),
+            pivot_source: "[0]Sheet1!PT1".into(),
+            series: vec![crate::charts::Series {
+                cat_ref: "Sheet1!$A$1:$A$2".into(),
+                val_ref: "Sheet1!$B$1:$B$2".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let xml_1900 = chart_xml_for_test_in(&ch, crate::model::DateSystem::D1900);
+        assert!(!xml_1900.contains("date1904"));
+
+        let xml_1904 = chart_xml_for_test_in(&ch, crate::model::DateSystem::D1904);
+        let d_pos = xml_1904
+            .find("<c:date1904 val=\"1\"/>")
+            .expect("D1904 chartSpace must emit <c:date1904 val=\"1\"/>");
+        let ps_pos = xml_1904.find("<c:pivotSource>").unwrap();
+        let ch_pos = xml_1904.find("<c:chart>").unwrap();
+        assert!(d_pos < ps_pos && ps_pos < ch_pos, "schema order: date1904 < pivotSource < chart");
+
+        // Category cell formatting via format_cell_display respects D1904.
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.date_system = crate::model::DateSystem::D1904;
+        let date_sid = wb.styles.intern(crate::style::CellStyle {
+            format: "yyyy-mm-dd".into(),
+            ..Default::default()
+        });
+        wb.sheets[0].set(0, 0, crate::model::Cell { value: crate::model::Value::Number(0.0), formula: None });
+        wb.sheets[0].set(1, 0, crate::model::Cell { value: crate::model::Value::Number(366.0), formula: None });
+        wb.sheets[0].styles.insert(crate::model::CellRef { row: 0, col: 0 }, date_sid);
+        wb.sheets[0].styles.insert(crate::model::CellRef { row: 1, col: 0 }, date_sid);
+        wb.sheets[0].set(0, 1, crate::model::Cell { value: crate::model::Value::Number(10.0), formula: None });
+        wb.sheets[0].set(1, 1, crate::model::Cell { value: crate::model::Value::Number(20.0), formula: None });
+        refresh_series_from_refs(&wb, "Sheet1", &mut ch).unwrap();
+        assert_eq!(ch.series[0].cats, vec!["1904-01-01", "1905-01-01"]);
     }
 }
