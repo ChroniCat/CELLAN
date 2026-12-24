@@ -1625,10 +1625,11 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
             }
             let vis_intervals = mapped_rows.intervals();
             let gate = mapped_rows.keys(c1, c1);
-            let sh = host.ctx_mut().wb.sheet(si);
+            let ctx = host.ctx_mut();
+            let (styles, sh) = (&ctx.wb.styles, ctx.wb.sheet(si));
             let runs_change = fill_runs_change(sh, &vis_intervals, c1, c1, src_col, false);
             let styles_change = runs_change || (policy.writes_styles() && gate.iter()
-                .any(|&(row, _)| sh.style_of(row, c1) != sh.style_of(row, src_col)));
+                .any(|&(row, _)| !styles.same_except_protection(sh.style_of(row, c1), sh.style_of(row, src_col))));
             let req = fill_access_requirements(
                 si,
                 &vis_intervals,
@@ -2366,10 +2367,10 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
     );
     let styles_change = runs_change || policy.writes_styles() && {
         let ctx = host.ctx_mut();
-        let sh = ctx.wb.sheet(si);
+        let (styles, sh) = (&ctx.wb.styles, ctx.wb.sheet(si));
         gate.iter().any(|&(row, col)| {
             let (sr, sc) = if down { (src_row, col) } else { (row, c1) };
-            sh.style_of(row, col) != sh.style_of(sr, sc)
+            !styles.same_except_protection(sh.style_of(row, col), sh.style_of(sr, sc))
         })
     };
     let req = fill_access_requirements(
