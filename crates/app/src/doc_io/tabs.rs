@@ -1075,6 +1075,7 @@ pub(crate) fn replace_active_workbook_with_restored(
 ) {
     host.release_lock();
     host.finish_pivot_refreshes_before_park();
+    host.on_workbook_replaced_in_place();
     host.clear_transient_on_doc_switch(false);
     host.invalidate_caches_on_doc_switch();
     host.drop_merge_confirmation();
@@ -2466,6 +2467,7 @@ pub(crate) fn reload_tab_from_disk(host: &mut impl DocIoHost, uid: u64) -> bool 
         return false;
     }
     save_tab_position(host, host.io_ref().0.workspace.active_tab);
+    host.abort_ai_for_reload();
     open::open_path(host, path);
     true
 }

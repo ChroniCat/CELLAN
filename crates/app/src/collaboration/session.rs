@@ -1259,6 +1259,9 @@ impl SheetApp {
                 elapsed: Duration::ZERO,
             };
             if reason == SessionExitReason::LeaveRoom {
+                let had_collab_state = self.doc.collab.room_lost
+                    || self.doc.collab.joined_doc
+                    || self.doc.collab.in_snapshot;
                 self.tasks.shared_autosave = None;
                 self.doc.collab.auto_share = false;
                 self.doc.collab.collab_ui_cache = None;
@@ -1286,6 +1289,11 @@ impl SheetApp {
                 self.doc.collab.lock_beat = None;
                 self.doc.calc.deps_pending = false;
                 self.status = "已退出局域网协作会话".into();
+                if had_collab_state {
+                    self.on_collab_session_boundary_changed(
+                        "已退出局域网协作会话，当前 AI 会话已重置。",
+                    );
+                }
             }
             self.doc.collab.last_exit_report = Some(report.clone());
             self.app.last_collab_exit = Some(report.clone());
@@ -1384,6 +1392,7 @@ impl SheetApp {
 
         self.doc.collab.last_exit_report = Some(report.clone());
         self.app.last_collab_exit = Some(report.clone());
+        self.on_collab_session_boundary_changed("已退出局域网协作会话，当前 AI 会话已重置。");
         report
     }
 
@@ -2182,6 +2191,7 @@ impl SheetApp {
         self.doc.collab.fw_blocked_peer = None;
         self.doc.collab.lock_beat = None;
         self.doc.calc.deps_pending = false;
+        self.on_collab_session_boundary_changed("协作角色已变更，当前 AI 会话已重置。");
     }
 
     /// 放行协作端口：弹 UAC 让用户确认，成功后同事才连得进来。
@@ -2483,6 +2493,7 @@ impl SheetApp {
                 self.doc.collab.join_backoff = None;
                 self.doc.collab.host_resume = None;
                 self.undo.begin_host_history(site);
+                self.on_collab_session_boundary_changed("已开启局域网协作共享，当前 AI 会话已重置。");
                 let ips = session_lock::local_lan_ips();
                 let primary_addr = format!("{}:{port}", ips[0]);
                 // 在隐藏协作目录放占用卡并拉起独立后台宿主心跳线程：
@@ -2900,6 +2911,7 @@ impl SheetApp {
                 self.dialogs.collab_chart_app.join_addr = info.host.clone();
                 self.status = format!("正在与 {} 实时协作…", who);
                 eprintln!("[net] {}", self.status);
+                self.on_collab_session_boundary_changed("正在加入局域网协作会话，当前 AI 会话已重置。");
             }
             Err(e) => {
                 let msg = format!("{} 正在编辑，但连不上 {}（{}）", who, info.host, e);
@@ -3972,6 +3984,7 @@ impl SheetApp {
                 self.clear_notice_tag("collab_join_denied");
                 self.clear_notice_tag("collab_lease_lost");
                 self.status = format!("正在后台连接 {addr} …");
+                self.on_collab_session_boundary_changed("正在加入局域网协作会话，当前 AI 会话已重置。");
             }
             Err(e) => {
                 let msg = format!("连接失败: {e}");

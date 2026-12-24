@@ -15775,6 +15775,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.find.clear_session_transient();
         self.chrome.on_doc_switch_reset();
         self.dialogs.close_doc_bound_on_switch(preserve_edit);
+        self.on_doc_switch_clear_ai();
     }
 
     /// 切换文档或重置工作簿时统一失效所有派生渲染、布局、条件格式与校验缓存。
@@ -20264,6 +20265,20 @@ impl doc_io::DocIoHost for SheetApp {
             || self.dialogs.security.modify_password_prompt.is_some()
     }
     fn ai_sync_sandbox_mounts(&mut self, doc_uid: u64) { self.ai.sync_sandbox_mounts_for_doc(doc_uid); }
+    fn on_workbook_replaced_in_place(&mut self) {
+        self.doc.bump_instance_epoch();
+        self.on_ai_session_boundary_changed(
+            "工作簿已从恢复副本替换，当前 AI 会话已重置。",
+            true,
+        );
+        self.ai.clear_sandbox_mounts();
+    }
+    fn abort_ai_for_reload(&mut self) {
+        self.on_ai_session_boundary_changed(
+            "正在从磁盘重新加载工作簿，当前 AI 会话已终止。",
+            true,
+        );
+    }
     fn ai_recalculated(&mut self, previous_gen: u64) { SheetApp::ai_recalculated(self, previous_gen); }
     fn try_drop_on_ai_panel(
         &mut self,
@@ -20450,6 +20465,7 @@ impl doc_io::DocIoHost for SheetApp {
         let _ = SheetApp::sync_external_links_meta(self, before, was_shared_only);
     }
     fn forget_closed_doc_caches(&mut self, doc_uid: u64) {
+        self.on_closed_doc_clear_ai(doc_uid);
         self.caches.image_links.forget(doc_uid);
         self.caches.img_cache.forget_document(doc_uid);
         self.caches.cf_inputs.forget_document(doc_uid);

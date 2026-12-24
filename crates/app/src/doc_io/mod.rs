@@ -123,6 +123,8 @@ pub(crate) trait DocIoHost {
     fn ai_is_busy(&self) -> bool;
     fn has_pending_update_writes(&self) -> bool { false }
     fn ai_sync_sandbox_mounts(&mut self, doc_uid: u64);
+    fn on_workbook_replaced_in_place(&mut self) {}
+    fn abort_ai_for_reload(&mut self) {}
     fn ai_recalculated(&mut self, _previous_gen: u64) {}
     fn try_drop_on_ai_panel(
         &mut self,

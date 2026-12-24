@@ -1176,6 +1176,8 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                 // already detects (`Rules::refresh_responsive`); cross-sheet CF formulas follow
                 // the `doc_gen` bump below.
                 *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+                ctx.calc.silent_recalc_gen_bumps =
+                    ctx.calc.silent_recalc_gen_bumps.wrapping_add(1);
                 RecalcFollowup::None
             }
             ApplyOutcome::PartialUntaintedAdopted

@@ -838,6 +838,10 @@ pub struct AiState {
     pub(crate) stick_bottom_active: bool,
     pub(crate) ui_ctx: Option<egui::Context>,
     pub(crate) bound_doc_uid: Option<u64>,
+    /// Exact `(doc_uid, doc.instance_epoch, doc.collab.collab_session_epoch)` tuple bound to
+    /// the current AI session; changes across tab switches, in-place restores, and collab
+    /// session transitions even when `doc_uid` is preserved.
+    pub(crate) bound_session_key: Option<(u64, u64, u64)>,
     pub(crate) request_input_focus: bool,
     pub(super) card_heights: std::collections::HashMap<usize, (u64, f32)>,
     pub(super) markdown_cache: markdown::MarkdownRenderCache,
@@ -1167,6 +1171,7 @@ impl Default for AiState {
             stick_bottom_active: false,
             ui_ctx: None,
             bound_doc_uid: None,
+            bound_session_key: None,
             request_input_focus: false,
             card_heights: std::collections::HashMap::new(),
             markdown_cache: markdown::MarkdownRenderCache::default(),
@@ -1505,6 +1510,7 @@ impl AiState {
         self.pending_turbo_confirm = None;
         self.last_quick_action_wire = None;
         self.pending_images.clear();
+        self.bound_session_key = None;
         self.clear_render_caches();
         self.clear_sandbox_mounts();
     }
@@ -2146,9 +2152,14 @@ impl SheetApp {
     }
 
     // Until Loaded installs the new workbook, the old UID and revision still match.
+    // While a collab guest is still joining or downloading a snapshot (`in_snapshot` or
+    // `!joined_doc`), sheets may be cleared or partially populated.
     fn check_ai_workbook_ready(&self) -> Result<(), &'static str> {
         if self.tasks.awaiting_open_workbook() {
             return Err("正在打开工作簿，请在加载完成后重试。");
+        }
+        if self.doc.collab.in_snapshot || (self.is_collab_guest() && !self.doc.collab.joined_doc) {
+            return Err("正在同步协作工作簿快照，请在同步完成后重试。");
         }
         Ok(())
     }
@@ -2166,7 +2177,7 @@ impl SheetApp {
     }
 
     pub(crate) fn undo_ai_message(&mut self, msg_idx: usize) {
-        if self.ai.busy || self.ai.bound_doc_uid != Some(self.doc_uid) {
+        if self.ai.busy || !self.ai_session_matches_active_doc() {
             self.ai.status_hint = "请回到原工作簿并等待 AI 操作完成".into();
             return;
         }
@@ -3489,6 +3500,7 @@ impl SheetApp {
                 // 1.8 会话运行时工具条（压缩上下文 / 恢复上次会话 / Token 与缓存命中率 / 已记住规则数）
                 {
                     let can_compact = !self.ai.busy
+                        && self.ai_session_matches_active_doc()
                         && self.ai.runtime_session.is_some()
                         && !self.ai.messages.is_empty();
                     let latest_rollout = (!self.ai.busy && self.ai.messages.is_empty())
@@ -4464,7 +4476,9 @@ impl SheetApp {
                 }
 
                 // 2b. 操作确认卡片（区分红色高风险与琥珀常规确认；固定顶栏 + 限高滚动预览 + 固定底部按钮）
-                if let Some(label) = self.ai.confirmation_label.clone() {
+                if self.ai_session_matches_active_doc()
+                    && let Some(label) = self.ai.confirmation_label.clone()
+                {
                     let is_python_confirm = self.ai.pending_python.is_some();
                     let is_high_risk = self.pending_confirmation_is_high_risk();
                     let (card_bg, card_border, accent_fg, badge_bg, badge_fg, risk_badge) =
@@ -5903,7 +5917,7 @@ impl SheetApp {
                                             let can_retry = is_last && last_can_retry;
                                             let usteps = self.ai.messages[idx].undo_ids.len();
                                             let group_undoable = if usteps > 0
-                                                && self.ai.bound_doc_uid == Some(self.doc_uid)
+                                                && self.ai_session_matches_active_doc()
                                             {
                                                 let ids = &self.ai.messages[idx].undo_ids;
                                                 let ids_sig = (
@@ -7592,7 +7606,7 @@ impl SheetApp {
         if let Some(idx) = undo_requested_idx {
             self.undo_ai_message(idx);
         }
-        if jump_preview {
+        if jump_preview && self.ai_session_matches_active_doc() {
             if let Some(prev) = self.ai.pending_preview.clone() {
                 if prev.sheet_idx < self.wb.sheets.len() && prev.sheet_idx != self.sheet_idx {
                     self.switch_sheet_view(prev.sheet_idx);
@@ -10224,6 +10238,7 @@ mod grouped_undo_tests {
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
         app.ai.open = true;
+        app.ai.bound_doc_uid = Some(app.doc_uid);
         app.ai.cfg.confirm_blank_writes = false; // Even with blank-write auto-confirm ON, run_python MUST confirm!
         app.ai.add_sandbox_mount(app.doc_uid, photos.clone());
         app.ai.set_sandbox_output_dir(app.doc_uid, Some(export_dir.clone()));

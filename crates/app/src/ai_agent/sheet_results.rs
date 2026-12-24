@@ -73,11 +73,33 @@ impl AiToolCalculation {
     pub(super) fn take_precomputed_read(&mut self) -> Option<PrecomputedRead> {
         self.precomputed.take()
     }
+
+    pub(super) fn allow_same_session_edits(&mut self) {
+        if let CalcKind::Live {
+            allow_same_session_edits,
+            ..
+        } = &mut self.kind
+        {
+            *allow_same_session_edits = true;
+        }
+    }
 }
 
 const EVAL_PREVIEW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 type SearchWorkerOutput = Option<(String, JsonValue, SearchCacheState)>;
+
+/// Automatic calculation fingerprint distinguishing pure silent background
+/// recalculation completion from local/remote edits, structural changes, restores,
+/// tab switches, or collaboration transitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CalcLiveToken {
+    pub(super) revision: (u64, u64, u64),
+    pub(super) silent_recalc_bumps: u64,
+    pub(super) undo_checkpoint: u64,
+    pub(super) coord_epoch: u64,
+    pub(super) sheet_count: usize,
+}
 
 enum CalcKind {
     Verification {
@@ -111,7 +133,11 @@ enum CalcKind {
     },
     /// Automatic calculation: the app's background job (incremental where possible)
     /// writes its result into the live workbook, then the tool reads that.
-    Live(Option<ToolRead>),
+    Live {
+        read: Option<ToolRead>,
+        token: CalcLiveToken,
+        allow_same_session_edits: bool,
+    },
     /// Manual calculation: calculate a private copy without touching the visible values.
     Snapshot {
         rx: mpsc::Receiver<SnapshotDone>,
@@ -460,8 +486,61 @@ impl SheetApp {
         }))
     }
 
+    /// Combined monotonic epoch token incorporating workspace `wb_epoch`, in-place
+    /// `doc.instance_epoch`, and per-document `doc.collab.collab_session_epoch`.
+    pub(super) fn ai_revision_epoch(&self) -> u64 {
+        #[inline]
+        fn mix64(mut x: u64) -> u64 {
+            x ^= x >> 30;
+            x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x ^= x >> 27;
+            x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^ (x >> 31)
+        }
+        mix64(
+            self.workspace.wb_epoch
+                ^ mix64(self.doc.instance_epoch ^ mix64(self.doc.collab.collab_session_epoch)),
+        )
+    }
+
     pub(super) fn ai_calc_revision(&self) -> (u64, u64, u64) {
-        (self.doc_uid, self.doc_gen, self.workspace.wb_epoch)
+        (self.doc_uid, self.doc_gen, self.ai_revision_epoch())
+    }
+
+    pub(super) fn capture_calc_live_token(&self) -> CalcLiveToken {
+        CalcLiveToken {
+            revision: self.ai_calc_revision(),
+            silent_recalc_bumps: self.doc.calc.silent_recalc_gen_bumps,
+            undo_checkpoint: self.undo.checkpoint(),
+            coord_epoch: self.wb.coord_epoch(),
+            sheet_count: self.wb.sheets.len(),
+        }
+    }
+
+    /// Returns `Ok(settled_calc)` iff no non-recalc edit (including remote collab edits),
+    /// structural change, restore, tab switch, or collaboration boundary transition occurred
+    /// since `before`. `settled_calc` is `true` iff pure silent recalc completed in the interim.
+    pub(super) fn verify_calc_live_token(&self, before: CalcLiveToken) -> Result<bool, String> {
+        let cur_rev = self.ai_calc_revision();
+        if cur_rev.0 != before.revision.0 || cur_rev.2 != before.revision.2 {
+            return Err("计算核对期间工作簿已切换、恢复或协作会话已变更，请重新核对。".into());
+        }
+        if self.undo.checkpoint() != before.undo_checkpoint
+            || self.wb.coord_epoch() != before.coord_epoch
+            || self.wb.sheets.len() != before.sheet_count
+        {
+            return Err("计算核对期间工作簿内容已发生变更，请重新核对。".into());
+        }
+        let gen_delta = cur_rev.1.wrapping_sub(before.revision.1);
+        let recalc_delta = self
+            .doc
+            .calc
+            .silent_recalc_gen_bumps
+            .wrapping_sub(before.silent_recalc_bumps);
+        if gen_delta != recalc_delta {
+            return Err("计算核对期间工作簿发生非重算编辑，请重新核对。".into());
+        }
+        Ok(gen_delta > 0)
     }
 
     pub(super) fn ai_values_calculated(&self) -> bool {
@@ -485,6 +564,21 @@ impl SheetApp {
             && workbook_supports_incremental_ai_calc(&self.wb)
     }
 
+    /// Post-write readback variant: strictly fails on doc switch, in-place restore,
+    /// collaboration boundary change, or `in_snapshot`/`awaiting_open`, while allowing
+    /// same-session sheet reordering so `WrittenCells::result` can follow by `sheet.identity`.
+    pub(super) fn with_calculated_ai_view_for_write_readback(
+        &mut self,
+        ctx: &egui::Context,
+        read: ToolRead,
+    ) -> AiToolOutput {
+        let mut out = self.with_calculated_ai_view(ctx, read);
+        if let AiToolOutput::Calculating(job) = &mut out {
+            job.allow_same_session_edits();
+        }
+        out
+    }
+
     pub(super) fn with_calculated_ai_view(
         &mut self,
         ctx: &egui::Context,
@@ -497,13 +591,16 @@ impl SheetApp {
         if !self.wb.calc_manual {
             // Reuse the regular background recalculation instead of cancelling it and
             // calculating the whole workbook again; its result also clears the pending state.
+            let token = self.capture_calc_live_token();
             if !self.tasks.recalc_pending() {
                 self.request_silent_bg_recalc();
             }
             ctx.request_repaint();
-            return AiToolOutput::Calculating(AiToolCalculation::new(
-                CalcKind::Live(Some(read)),
-            ));
+            return AiToolOutput::Calculating(AiToolCalculation::new(CalcKind::Live {
+                read: Some(read),
+                token,
+                allow_same_session_edits: false,
+            }));
         }
         let revision = self.ai_calc_revision();
         let base = self.ai.calc_base.take().filter(|b| b.revision == revision);
@@ -744,9 +841,30 @@ impl SheetApp {
                     Err(mpsc::TryRecvError::Empty) => CalcPoll::Pending(None),
                 }
             }
-            CalcKind::Live(read) => {
+            CalcKind::Live {
+                read,
+                token,
+                allow_same_session_edits,
+            } => {
+                if let Err(err) = self.check_ai_workbook_ready() {
+                    return CalcPoll::Failed(err.into());
+                }
                 if self.wb.calc_manual {
                     return CalcPoll::Failed("计算模式在核对期间已切换为手动".into());
+                }
+                let check_live = |app: &Self| -> Result<(), String> {
+                    if *allow_same_session_edits {
+                        let cur_rev = app.ai_calc_revision();
+                        if cur_rev.0 != token.revision.0 || cur_rev.2 != token.revision.2 {
+                            return Err("核对表格期间工作簿已切换、恢复或协作会话已变更".into());
+                        }
+                        Ok(())
+                    } else {
+                        app.verify_calc_live_token(*token).map(|_| ())
+                    }
+                };
+                if let Err(err) = check_live(self) {
+                    return CalcPoll::Failed(err);
                 }
                 if !self.ai_values_calculated() {
                     if !self.tasks.recalc_pending() {
@@ -755,9 +873,15 @@ impl SheetApp {
                     // Idempotent with the frame loop; also drives the job in headless tests.
                     self.poll_silent_recalc();
                     self.start_silent_recalc(ctx);
+                    if let Err(err) = check_live(self) {
+                        return CalcPoll::Failed(err);
+                    }
                     if !self.ai_values_calculated() {
                         return CalcPoll::Pending(self.silent_recalc_progress());
                     }
+                }
+                if let Err(err) = check_live(self) {
+                    return CalcPoll::Failed(err);
                 }
                 let Some(read) = read.take() else {
                     return CalcPoll::Failed("公式复核任务已结束".into());
@@ -765,7 +889,11 @@ impl SheetApp {
                 let (label, result) = read(WorkbookToolView { wb: &self.wb, sheet_idx: self.sheet_idx });
                 CalcPoll::Ready(label, result)
             }
-            CalcKind::Snapshot { rx, progress, revision, .. } => match rx.try_recv() {
+            CalcKind::Snapshot { rx, progress, revision, .. } => {
+                if let Err(err) = self.check_ai_workbook_ready() {
+                    return CalcPoll::Failed(err.into());
+                }
+                match rx.try_recv() {
                 Ok(((label, result), wb, deps, read)) => {
                     let current = self.ai_calc_revision();
                     if revision.0 != current.0 || revision.2 != current.2 {
@@ -797,7 +925,8 @@ impl SheetApp {
                     CalcPoll::Pending((total > 0).then(|| (progress.0.load(Ordering::Relaxed), total)))
                 }
                 Err(mpsc::TryRecvError::Disconnected) => CalcPoll::Failed("公式复核任务意外退出".into()),
-            },
+            }
+            }
         }
     }
 }

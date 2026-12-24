@@ -259,8 +259,18 @@ impl SheetApp {
         if let Some(undo_id) = self.undo.room_tx_undo_id(id) {
             return Some(Ok(undo_id));
         }
+        if self.doc.collab.room_lost
+            || self.doc.collab.in_snapshot
+            || !self.net.as_ref().is_some_and(|n| n.is_live())
+        {
+            return Some(Err(format!(
+                "协作会话已断开或正在同步，无法核实{label}，请先核对工作簿再重试"
+            )));
+        }
         let queue = &mut self.doc.collab.shift_intro.conditional_queue;
-        let Some(index) = queue.iter().position(|item| item.id == id && item.phase == CellShiftPhase::Forward) else {
+        let Some(index) = queue.iter().position(|item| {
+            item.id == id && item.phase == CellShiftPhase::Forward && item.doc == self.doc_uid
+        }) else {
             return Some(Err(format!("未获得本次协作{label}的确认，请先核对工作簿再重试")));
         };
         if let State::Conflict(reason) = &queue[index].state {
