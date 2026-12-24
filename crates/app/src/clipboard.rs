@@ -122,7 +122,11 @@ impl CopyOutline {
 
 impl Clip {
     pub(super) fn cells(&self) -> &[Vec<(Cell, u16)>] {
-        self.deferred.as_ref().map_or(self.cells.as_slice(), |s| s.cells())
+        if !self.cells.is_empty() {
+            self.cells.as_slice()
+        } else {
+            self.deferred.as_ref().map_or(&[], |s| s.cells())
+        }
     }
 
     pub(super) fn live_sheet_index(&self, wb: &Workbook) -> Option<usize> {
@@ -842,6 +846,9 @@ impl SheetApp {
             tabs: &self.workspace.tabs,
             xlink_tab_uids: &self.app.xlink_tab_uids,
             xlink_resolved: &self.app.xlink_resolved,
+            cell_images: &self.wb.cell_images,
+            cell_image_catalog: &self.wb.cell_image_catalog,
+            retired_cell_images: &self.wb.retired_cell_images,
         };
         cross_book::CrossBookPasteSession::for_deferred(
             target,
@@ -859,8 +866,78 @@ impl SheetApp {
             tabs: &self.workspace.tabs,
             xlink_tab_uids: &self.app.xlink_tab_uids,
             xlink_resolved: &self.app.xlink_resolved,
+            cell_images: &self.wb.cell_images,
+            cell_image_catalog: &self.wb.cell_image_catalog,
+            retired_cell_images: &self.wb.retired_cell_images,
         };
         cross_book::CrossBookPasteSession::for_xmlss(target)
+    }
+
+    /// Stage imported cross-workbook `DISPIMG` assets directly into the active workbook's
+    /// image collections before commit/recalc, returning a rollback token for NoOp/error cleanup.
+    pub(crate) fn stage_cross_book_cell_images(
+        &mut self,
+        session: &cross_book::CrossBookPasteSession,
+    ) -> Option<cross_book::StagedCellImageRollback> {
+        if !session.has_staged_cell_images() {
+            return None;
+        }
+        let mut added_images = sheetcore::cell_images::Assets::new();
+        let mut added_catalog = Vec::new();
+        let mut removed_retired = Vec::new();
+        let mut changed = false;
+        for (id, asset) in session.staged_cell_images() {
+            if self.wb.retired_cell_images.remove(id) {
+                removed_retired.push(id.clone());
+                changed = true;
+            }
+            if self.wb.cell_image_catalog.insert(id.clone()) {
+                added_catalog.push(id.clone());
+                changed = true;
+            }
+            if !self.wb.cell_images.contains_key(id) {
+                self.wb.cell_images.insert(id.clone(), asset.clone());
+                added_images.insert(id.clone(), asset.clone());
+                changed = true;
+            }
+        }
+        Some(cross_book::StagedCellImageRollback {
+            added_images,
+            added_catalog,
+            removed_retired,
+            changed,
+        })
+    }
+
+    /// Roll back staged cross-workbook `DISPIMG` assets when a paste ends as NoOp or rejected.
+    pub(crate) fn rollback_staged_cell_images(
+        &mut self,
+        stage: cross_book::StagedCellImageRollback,
+    ) {
+        for id in stage.added_images.keys() {
+            self.wb.cell_images.remove(id);
+        }
+        for id in stage.added_catalog {
+            self.wb.cell_image_catalog.remove(&id);
+        }
+        for id in stage.removed_retired {
+            self.wb.retired_cell_images.insert(id);
+        }
+    }
+
+    /// Attach newly imported cross-workbook `DISPIMG` cell images to the committed undo entry
+    /// and invalidate the retained viewport image cache so pasted pictures render immediately.
+    pub(crate) fn finalize_staged_cell_images(
+        &mut self,
+        entry_id: u64,
+        stage: cross_book::StagedCellImageRollback,
+    ) {
+        if !stage.added_images.is_empty() && entry_id != 0 {
+            self.undo.attach_added_images(entry_id, stage.added_images);
+        }
+        if stage.changed {
+            self.caches.cf_inputs.grid.viewport.key = None;
+        }
     }
 
     /// Install staged cross-workbook external links & open-tab bindings, immediately refresh

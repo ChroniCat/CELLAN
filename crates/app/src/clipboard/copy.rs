@@ -568,8 +568,27 @@ impl SheetApp {
                 Some(&source_rows),
                 source_cols.as_deref(),
             );
+            let r_max = row_bands.last().map_or(r_min, |b| b.1);
+            let c_max = col_bands.last().map_or(c_min, |b| b.1);
+            let multi_deferred = (!self.wb.cell_images.is_empty()).then(|| {
+                let (link_tab_uids, link_resolved) = super::cross_book::capture_source_link_bindings(
+                    self.doc_uid,
+                    &self.wb.links,
+                    &self.app.xlink_tab_uids,
+                    &self.app.xlink_resolved,
+                );
+                let range = office_clipboard::delayed::Range::new_filtered_with_cols(
+                    &self.wb,
+                    si,
+                    (r_min, c_min, r_max, c_max),
+                    source_rows.clone(),
+                    source_cols.as_deref(),
+                )
+                .with_link_bindings(link_tab_uids, link_resolved);
+                (!range.cell_images().is_empty()).then(|| std::sync::Arc::new(range))
+            }).flatten();
             self.clipboard.clip = Some(Clip {
-                deferred: None,
+                deferred: multi_deferred,
                 sheet: si,
                 rect: (r_min, c_min, r_min + h - 1, c_min + w - 1),
                 source_rows: Some(source_rows),
@@ -779,7 +798,26 @@ impl SheetApp {
                 &self.wb, si, rect, visible_rows.clone(),
             )));
             self.capture_clip_metadata(si, (r1, c1, r2, c2), Some(&visible_rows), None);
-            self.clipboard.clip = Some(Clip { deferred: None,
+            let small_filtered_deferred = (!self.wb.cell_images.is_empty())
+                .then(|| {
+                    let (link_tab_uids, link_resolved) =
+                        super::cross_book::capture_source_link_bindings(
+                            self.doc_uid,
+                            &self.wb.links,
+                            &self.app.xlink_tab_uids,
+                            &self.app.xlink_resolved,
+                        );
+                    let range = office_clipboard::delayed::Range::new_filtered(
+                        &self.wb,
+                        si,
+                        rect,
+                        visible_rows.clone(),
+                    )
+                    .with_link_bindings(link_tab_uids, link_resolved);
+                    (!range.cell_images().is_empty()).then(|| std::sync::Arc::new(range))
+                })
+                .flatten();
+            self.clipboard.clip = Some(Clip { deferred: small_filtered_deferred,
                 sheet: si,
                 rect: (r1, c1, r2, c2),
                 source_rows: Some(visible_rows),
@@ -832,7 +870,21 @@ impl SheetApp {
         self.clipboard.clip_pic = None;
         self.clipboard.eager_cut_source = cut.then(|| Box::new(office_clipboard::delayed::Range::new(&self.wb, si, rect)));
         self.capture_clip_metadata(si, (r1, c1, r2, c2), None, None);
-        self.clipboard.clip = Some(Clip { deferred: None, sheet: si, rect: (r1, c1, r2, c2), source_rows: None, source_cols: None, cells, merges, cut });
+        let small_deferred = (!self.wb.cell_images.is_empty())
+            .then(|| {
+                let (link_tab_uids, link_resolved) =
+                    super::cross_book::capture_source_link_bindings(
+                        self.doc_uid,
+                        &self.wb.links,
+                        &self.app.xlink_tab_uids,
+                        &self.app.xlink_resolved,
+                    );
+                let range = office_clipboard::delayed::Range::new(&self.wb, si, rect)
+                    .with_link_bindings(link_tab_uids, link_resolved);
+                (!range.cell_images().is_empty()).then(|| std::sync::Arc::new(range))
+            })
+            .flatten();
+        self.clipboard.clip = Some(Clip { deferred: small_deferred, sheet: si, rect: (r1, c1, r2, c2), source_rows: None, source_cols: None, cells, merges, cut });
         self.status = format_copy_status(cut, (r1, c1, r2, c2));
     }
 }

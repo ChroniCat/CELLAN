@@ -534,6 +534,76 @@ impl PortableNewSheet {
         }
     }
 
+    /// Return Chinese labels of objects/features on `sh` that `PortableNewSheet` does not
+    /// currently serialize into a collaborative `SheetTabOp::Insert` patch. Callers transferring
+    /// or importing sheets into a collaborating workbook must reject sheets with any unmodeled
+    /// object rather than silently stripping charts/pictures/shapes/rules or deleting sources.
+    pub fn unmodeled_collab_objects(sh: &Sheet) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if !sh.charts.is_empty() {
+            out.push("图表");
+        }
+        if !sh.pictures.is_empty() {
+            out.push("浮动图片");
+        }
+        if !sh.textboxes.is_empty() {
+            out.push("形状/文本框");
+        }
+        if !sh.tables.is_empty() {
+            out.push("超级表");
+        }
+        if !sh.cf.blocks.is_empty() {
+            out.push("条件格式");
+        }
+        if !sh.dv.is_empty() {
+            out.push("数据验证");
+        }
+        if !sh.sparklines.is_empty() {
+            out.push("迷你图");
+        }
+        if sh.protection.is_some() || !sh.protected_ranges.is_empty() {
+            out.push("工作表保护");
+        }
+        if !sh.foreign_anchors.is_empty() {
+            out.push("外部绘图对象");
+        }
+        out
+    }
+
+    /// Deterministically remap any `cell_images` ID that collides with a different asset in
+    /// `existing` and rewrite matching literal `DISPIMG` formulas in `self.cells`.
+    pub fn remap_colliding_image_ids(
+        &mut self,
+        existing: &crate::cell_images::Assets,
+        used: &mut HashSet<String>,
+    ) {
+        if self.cell_images.is_empty() {
+            return;
+        }
+        for (id, _) in &self.cell_images {
+            used.insert(id.clone());
+        }
+        let mut remap: HashMap<String, String> = HashMap::new();
+        for (id, asset) in &mut self.cell_images {
+            if let Some(prev) = existing.get(id.as_str())
+                && prev != asset
+            {
+                let new_id = crate::cell_images::allocate_non_colliding_id(id, used);
+                used.insert(new_id.clone());
+                remap.insert(id.clone(), new_id.clone());
+                *id = new_id;
+            }
+        }
+        if remap.is_empty() {
+            return;
+        }
+        for cell in &mut self.cells {
+            if let Some(formula) = &mut cell.formula {
+                *formula = crate::cell_images::rewrite_formula_image_ids(formula, &remap);
+            }
+        }
+    }
+
     /// 从内存 `Sheet` 与当前 `Workbook` 样式表/图片池捕获便携快照（仅采纳真实作者输入 `authored_input`，不泄露派生溢出缓存）。
     pub fn capture(wb: &Workbook, sh: &Sheet) -> Self {
         // 编号由其他单元格算出的图片（如 `DISPIMG(A2,1)`）要在所属工作簿里求值才知道是哪一张。
@@ -541,7 +611,7 @@ impl PortableNewSheet {
             .sheets
             .iter()
             .position(|s| s.identity == sh.identity)
-            .map(|si| crate::cell_images::sheet_image_ids(wb, si).into_iter().collect())
+            .map(|si| crate::cell_images::sheet_image_ids(wb, si))
             .unwrap_or_default();
         Self::capture_with_images(&wb.styles, &wb.cell_images, sh, image_ids)
     }
@@ -872,11 +942,18 @@ impl PortableNewSheet {
             sh.tab_color = Some(tc);
             sh.tab_color_dirty = true;
         }
-        for (id, asset) in &self.cell_images {
-            wb.cell_image_catalog.insert(id.clone());
-            wb.cell_images
-                .entry(id.clone())
-                .or_insert_with(|| asset.clone());
+        if !self.cell_images.is_empty() {
+            let mut src_assets = crate::cell_images::Assets::new();
+            let mut needed_ids = HashSet::with_capacity(self.cell_images.len());
+            for (id, asset) in &self.cell_images {
+                needed_ids.insert(id.clone());
+                src_assets.insert(id.clone(), asset.clone());
+            }
+            let (remap, _) =
+                crate::cell_images::import_cell_images_into_workbook(wb, &src_assets, &needed_ids);
+            if !remap.is_empty() {
+                crate::cell_images::rewrite_sheet_image_ids(&mut sh, &remap);
+            }
         }
         sh.edited = true;
         sh
@@ -1194,7 +1271,17 @@ impl SheetTabPatch {
         sheet: &Sheet,
         index: usize,
     ) -> Option<Self> {
-        let portable = PortableNewSheet::from_sheet(src_wb, sheet);
+        let mut portable = PortableNewSheet::from_sheet(src_wb, sheet);
+        if !portable.cell_images.is_empty() {
+            let mut used: HashSet<String> = dst_wb
+                .cell_images
+                .keys()
+                .chain(dst_wb.cell_image_catalog.iter())
+                .chain(dst_wb.retired_cell_images.iter())
+                .cloned()
+                .collect();
+            portable.remap_colliding_image_ids(&dst_wb.cell_images, &mut used);
+        }
         Self::prepare_ops(
             dst_wb,
             vec![SheetTabOp::Insert {
@@ -1448,7 +1535,45 @@ impl SheetTabPatch {
     }
 
     pub fn canonical_forward(&self, wb: &Workbook) -> Option<Self> {
-        self.matches(wb, true).then(|| self.clone())
+        if !self.matches(wb, true) {
+            return None;
+        }
+        let has_insert_images = self
+            .ops
+            .iter()
+            .any(|op| matches!(op, SheetTabOp::Insert { sheet, .. } if !sheet.cell_images.is_empty()));
+        if !has_insert_images {
+            return Some(self.clone());
+        }
+        let mut out = self.clone();
+        let mut staged_images = wb.cell_images.clone();
+        let mut used: HashSet<String> = wb
+            .cell_images
+            .keys()
+            .chain(wb.cell_image_catalog.iter())
+            .chain(wb.retired_cell_images.iter())
+            .cloned()
+            .collect();
+        for op in &out.ops {
+            if let SheetTabOp::Insert { sheet, .. } = op {
+                for (id, _) in &sheet.cell_images {
+                    used.insert(id.clone());
+                }
+            }
+        }
+        for op in &mut out.ops {
+            if let SheetTabOp::Insert { sheet, .. } = op
+                && !sheet.cell_images.is_empty()
+            {
+                sheet.remap_colliding_image_ids(&staged_images, &mut used);
+                for (id, asset) in &sheet.cell_images {
+                    staged_images
+                        .entry(id.clone())
+                        .or_insert_with(|| asset.clone());
+                }
+            }
+        }
+        out.wire_valid().then_some(out)
     }
 
     pub fn matches(&self, wb: &Workbook, forward: bool) -> bool {

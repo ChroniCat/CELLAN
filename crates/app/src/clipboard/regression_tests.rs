@@ -7165,6 +7165,9 @@ fn multi_select_paste_col_widths_staggered_hidden_r1_queued_links_and_skip_blank
         tabs: &guest.workspace.tabs,
         xlink_tab_uids: &guest.app.xlink_tab_uids,
         xlink_resolved: &guest.app.xlink_resolved,
+        cell_images: &guest.wb.cell_images,
+        cell_image_catalog: &guest.wb.cell_image_catalog,
+        retired_cell_images: &guest.wb.retired_cell_images,
     };
     let mut cross_book = crate::clipboard::cross_book::CrossBookPasteSession::for_deferred(
         target,
@@ -7296,4 +7299,306 @@ fn multi_select_paste_col_widths_staggered_hidden_r1_queued_links_and_skip_blank
     assert!(built.intent.merges.is_none(), "existing destination merges must stay intact");
     assert_eq!(built.written_cells, 2, "only non-blank row 0 cells (C1 and F1) written");
     assert_eq!(built.req.content_cells, vec![(0, 2), (0, 5)]);
+}
+
+#[test]
+fn c9_cross_workbook_copy_paste_dispimg_ordinary_collision_undo_and_save_roundtrip() {
+    use sheetcore::cell_images::CellImage;
+    use std::sync::Arc;
+
+    let env = TestEnv::new("c9-cross-wb-dispimg-ordinary");
+    let ctx = egui::Context::default();
+    crate::clear_test_clipboard();
+
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+
+    let png_src_dup = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+    let png_src_revive = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 5, 6, 7, 8];
+    let png_dst_orig = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 9, 9, 9];
+
+    // Tab 0 (Source workbook): A1 = DISPIMG("ID_SHARED",1), A2 = _xlfn.DISPIMG("ID_REVIVE",1)
+    app.wb.cell_images.insert(
+        "ID_SHARED".into(),
+        CellImage {
+            data: Arc::new(png_src_dup.clone()),
+            ext: "png".into(),
+            alt: "src-shared".into(),
+            width: 16,
+            height: 16,
+        },
+    );
+    app.wb.cell_image_catalog.insert("ID_SHARED".into());
+    app.wb.cell_images.insert(
+        "ID_REVIVE".into(),
+        CellImage {
+            data: Arc::new(png_src_revive.clone()),
+            ext: "png".into(),
+            alt: "src-revive".into(),
+            width: 16,
+            height: 16,
+        },
+    );
+    app.wb.cell_image_catalog.insert("ID_REVIVE".into());
+    app.wb
+        .sheet_mut(0)
+        .set(0, 0, formula(r#"=DISPIMG("ID_SHARED",1)"#));
+    app.wb
+        .sheet_mut(0)
+        .set(1, 0, formula(r#"=_xlfn.DISPIMG("ID_REVIVE",1)"#));
+
+    // Copy A1:A2 from Tab 0
+    app.sel = (0, 0);
+    app.sel_end = (1, 0);
+    app.clip_copy(false, &ctx);
+    let stamp = app.clipboard.clip_stamp.clone();
+
+    // Open Tab 1 (Destination workbook) with colliding ID_SHARED (different bytes) + retired ID_REVIVE
+    app.new_document();
+    let dst_existing = CellImage {
+        data: Arc::new(png_dst_orig),
+        ext: "png".into(),
+        alt: "dst-orig".into(),
+        width: 16,
+        height: 16,
+    };
+    app.wb
+        .cell_images
+        .insert("ID_SHARED".into(), dst_existing.clone());
+    app.wb.cell_image_catalog.insert("ID_SHARED".into());
+    app.wb.retired_cell_images.insert("ID_REVIVE".into());
+
+    // 1) Protected sheet rejection must NOT leak any images into destination workbook!
+    app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection::default());
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.clip_paste(false, stamp.clone());
+    assert!(!app.wb.cell_images.contains_key("ID_SHARED_2"));
+    assert!(!app.wb.cell_images.contains_key("ID_REVIVE"));
+    assert!(app.wb.retired_cell_images.contains("ID_REVIVE"));
+    app.wb.sheet_mut(0).protection = None;
+
+    // 2) Paste Values must NOT import unused DISPIMG bytes into destination workbook!
+    app.sel = (0, 3);
+    app.sel_end = (0, 3);
+    app.clip_paste(true, stamp.clone());
+    assert!(!app.wb.cell_images.contains_key("ID_SHARED_2"));
+    assert!(!app.wb.cell_images.contains_key("ID_REVIVE"));
+
+    // 3) Ordinary cross-workbook paste imports & remaps colliding ID, clears retired, updates catalog!
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.clip_paste(false, stamp);
+    assert_eq!(app.wb.cell_images.get("ID_SHARED"), Some(&dst_existing));
+    assert_eq!(
+        app.wb.cell_images.get("ID_SHARED_2").map(|i| i.data.as_slice()),
+        Some(png_src_dup.as_slice())
+    );
+    assert_eq!(
+        app.wb.cell_images.get("ID_REVIVE").map(|i| i.data.as_slice()),
+        Some(png_src_revive.as_slice())
+    );
+    assert!(app.wb.cell_image_catalog.contains("ID_SHARED_2"));
+    assert!(app.wb.cell_image_catalog.contains("ID_REVIVE"));
+    assert!(!app.wb.retired_cell_images.contains("ID_REVIVE"));
+    assert_eq!(
+        app.wb.sheet(0).formula_of(0, 0),
+        Some(r#"=DISPIMG("ID_SHARED_2",1)"#)
+    );
+    assert_eq!(
+        app.wb.sheet(0).formula_of(1, 0),
+        Some(r#"=_xlfn.DISPIMG("ID_REVIVE",1)"#)
+    );
+
+    // 4) Undo removes newly added images while preserving pre-existing destination ID_SHARED; Redo restores!
+    app.do_undo(false);
+    assert_eq!(app.wb.cell_images.get("ID_SHARED"), Some(&dst_existing));
+    assert!(!app.wb.cell_images.contains_key("ID_SHARED_2"));
+    assert!(!app.wb.cell_images.contains_key("ID_REVIVE"));
+
+    app.do_undo(true);
+    assert!(app.wb.cell_images.contains_key("ID_SHARED_2"));
+    assert!(app.wb.cell_images.contains_key("ID_REVIVE"));
+    assert_eq!(
+        app.wb.sheet(0).formula_of(0, 0),
+        Some(r#"=DISPIMG("ID_SHARED_2",1)"#)
+    );
+
+    // 5) Save & reload roundtrip preserves both remapped & original assets cleanly.
+    let out_path = env.path("c9_roundtrip.xlsx");
+    sheetcore::xlsx::save_atomic(&out_path, &app.wb).unwrap();
+    let reloaded = sheetcore::xlsx::load(&out_path).unwrap();
+    assert!(reloaded.cell_images.contains_key("ID_SHARED"));
+    assert!(reloaded.cell_images.contains_key("ID_SHARED_2"));
+    assert!(reloaded.cell_images.contains_key("ID_REVIVE"));
+    assert_eq!(
+        reloaded.sheet(0).formula_of(0, 0),
+        Some(r#"=DISPIMG("ID_SHARED_2",1)"#)
+    );
+}
+
+#[test]
+fn c9_cross_workbook_paste_dispimg_multi_area_paste_special_and_collab_room() {
+    use sheetcore::cell_images::CellImage;
+    use std::sync::Arc;
+
+    let env = TestEnv::new("c9-cross-wb-dispimg-special-room");
+    let ctx = egui::Context::default();
+    crate::clear_test_clipboard();
+
+    let encode_png = |rgba: [u8; 4]| -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba(rgba));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        buf.into_inner()
+    };
+    let png_a = encode_png([220, 40, 40, 255]);
+    let png_b = encode_png([40, 80, 220, 255]);
+
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.wb.cell_images.insert(
+        "ID_MULTI".into(),
+        CellImage {
+            data: Arc::new(png_a.clone()),
+            ext: "png".into(),
+            alt: "multi".into(),
+            width: 8,
+            height: 8,
+        },
+    );
+    app.wb.cell_image_catalog.insert("ID_MULTI".into());
+    app.wb
+        .sheet_mut(0)
+        .set(0, 0, formula(r#"=DISPIMG("ID_MULTI",1)"#));
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.clip_copy(false, &ctx);
+    let stamp = app.clipboard.clip_stamp.clone();
+
+    // 1) Multi-area destination paste across workbooks (with collision!).
+    app.new_document();
+    app.wb.cell_images.insert(
+        "ID_MULTI".into(),
+        CellImage {
+            data: Arc::new(png_b.clone()),
+            ext: "png".into(),
+            alt: "existing".into(),
+            width: 8,
+            height: 8,
+        },
+    );
+    app.wb.cell_image_catalog.insert("ID_MULTI".into());
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.doc.view.extra_sel = vec![(2, 1, 2, 1)];
+    app.clip_paste(false, stamp.clone());
+    assert!(app.wb.cell_images.contains_key("ID_MULTI_2"));
+    assert_eq!(
+        app.wb.sheet(0).formula_of(0, 0),
+        Some(r#"=DISPIMG("ID_MULTI_2",1)"#)
+    );
+    assert_eq!(
+        app.wb.sheet(0).formula_of(2, 1),
+        Some(r#"=DISPIMG("ID_MULTI_2",1)"#)
+    );
+    app.doc.view.extra_sel.clear();
+
+    // 2) Paste Special -> Formulas (ps_kind = 2) into a third blank workbook imports ID_MULTI!
+    app.new_document();
+    app.sel = (1, 1);
+    app.sel_end = (1, 1);
+    app.dialogs.cell_sheet.ps_kind = 2;
+    app.dialogs.cell_sheet.ps_op = 0;
+    app.dialogs.cell_sheet.ps_transpose = false;
+    app.dialogs.cell_sheet.ps_skip_blanks = false;
+    app.paste_special_apply_text(&ctx, stamp.clone());
+    assert_eq!(
+        app.wb.cell_images.get("ID_MULTI").map(|i| i.data.as_slice()),
+        Some(png_a.as_slice())
+    );
+    assert_eq!(
+        app.wb.sheet(0).formula_of(1, 1),
+        Some(r#"=DISPIMG("ID_MULTI",1)"#)
+    );
+    assert_eq!(
+        app.wb.sheet(0).value(1, 1),
+        Value::text("multi"),
+        "Paste Special -> Formulas must stage cell_images BEFORE recalc so DISPIMG does not evaluate to #REF!"
+    );
+
+    // 2b) Paste Special -> All (ps_kind = 0, transpose = true) into a fourth blank workbook also imports ID_MULTI!
+    app.new_document();
+    app.sel = (0, 2);
+    app.sel_end = (0, 2);
+    app.dialogs.cell_sheet.ps_kind = 0;
+    app.dialogs.cell_sheet.ps_op = 0;
+    app.dialogs.cell_sheet.ps_transpose = true;
+    app.dialogs.cell_sheet.ps_skip_blanks = false;
+    app.paste_special_apply_text(&ctx, stamp.clone());
+    assert_eq!(
+        app.wb.cell_images.get("ID_MULTI").map(|i| i.data.as_slice()),
+        Some(png_a.as_slice())
+    );
+    assert_eq!(
+        app.wb.sheet(0).formula_of(0, 2),
+        Some(r#"=DISPIMG("ID_MULTI",1)"#)
+    );
+    assert_eq!(
+        app.wb.sheet(0).value(0, 2),
+        Value::text("multi"),
+        "Paste Special -> All (transpose) must stage cell_images BEFORE recalc so DISPIMG does not evaluate to #REF!"
+    );
+
+    // 3) Collab room cross-workbook paste via ConditionalPastePatch syncs DISPIMG bytes to Guest!
+    let (mut host, mut guest) = crate::data_reorder::sort_apps_with_baseline(&env, |wb| {
+        wb.cell_images.insert(
+            "ID_MULTI".into(),
+            CellImage {
+                data: Arc::new(png_b.clone()),
+                ext: "png".into(),
+                alt: "room-orig".into(),
+                width: 8,
+                height: 8,
+            },
+        );
+        wb.cell_image_catalog.insert("ID_MULTI".into());
+    });
+    // Transfer the source clip (from Tab 0, different doc_uid) into Host's clipboard and paste!
+    std::mem::swap(&mut host.clipboard, &mut app.clipboard);
+    host.sel = (3, 0);
+    host.sel_end = (3, 0);
+    host.clip_paste(false, stamp);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !(guest.wb.cell_images.contains_key("ID_MULTI_2")
+        && guest.wb.sheet(0).formula_of(3, 0) == Some(r#"=DISPIMG("ID_MULTI_2",1)"#))
+    {
+        host.poll_net();
+        guest.poll_net();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "guest did not receive room-pasted DISPIMG: host_status={:?}, guest_status={:?}, host_formula={:?}, guest_formula={:?}, host_imgs={:?}, guest_imgs={:?}",
+            host.status,
+            guest.status,
+            host.wb.sheet(0).formula_of(3, 0),
+            guest.wb.sheet(0).formula_of(3, 0),
+            host.wb.cell_images.keys().collect::<Vec<_>>(),
+            guest.wb.cell_images.keys().collect::<Vec<_>>()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        guest.wb.cell_images.get("ID_MULTI_2").map(|i| i.data.as_slice()),
+        Some(png_a.as_slice())
+    );
+    assert_eq!(
+        guest.wb.cell_images.get("ID_MULTI").map(|i| i.data.as_slice()),
+        Some(png_b.as_slice())
+    );
+
+    guest.leave_session();
+    host.leave_session();
 }

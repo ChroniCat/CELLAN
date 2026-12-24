@@ -2801,6 +2801,7 @@ pub struct SaveReceipt {
     pub cleared_audit: bool,
     ooxml_committed_compaction: crate::workbook_slim::SaveCompactionFlags,
     ooxml_committed_cell_images_dirty: bool,
+    ooxml_committed_retired_cell_images: std::collections::BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -3361,6 +3362,14 @@ impl SaveReceipt {
             }
             if self.ooxml_committed_cell_images_dirty {
                 wb.cell_images_dirty = false;
+            }
+            if !self.ooxml_committed_retired_cell_images.is_empty() {
+                for id in &self.ooxml_committed_retired_cell_images {
+                    wb.retired_cell_images.remove(id);
+                }
+            }
+            if !wb.retired_cell_images.is_empty() {
+                wb.dirty = true;
             }
         }
         (package_template, package_current, displaced_xlsb_baseline)
@@ -4061,6 +4070,7 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
         cleared_audit: wb.audit.strip_on_save,
         ooxml_committed_compaction: wb.save_compaction,
         ooxml_committed_cell_images_dirty: wb.cell_images_dirty,
+        ooxml_committed_retired_cell_images: wb.retired_cell_images.clone(),
         committed_charts: wb.sheets.iter().filter(|s| s.charts_dirty || !s.deleted_charts.is_empty() || write.created_charts.keys().any(|(id, _)| *id == s.identity)).map(|sheet| {
             let charts = sheet.charts.iter().enumerate().map(|(i, chart)| {
                 let created = write.created_charts.get(&(sheet.identity, i)).map(|(part, drawing)| (chart.clone(), part.clone(), drawing.clone()));
