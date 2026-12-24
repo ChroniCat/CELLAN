@@ -233,7 +233,7 @@ pub(crate) struct AuditSyncAsyncResult {
     pub verified: Option<(
         std::sync::Arc<sheetcore::audit::AuditLog>,
         Option<sheetcore::audit::AuditVerification>,
-        std::sync::Arc<Workbook>,
+        Option<std::sync::Arc<Workbook>>,
     )>,
 }
 
@@ -2392,6 +2392,7 @@ impl DocumentTasks {
                 committed_rev_len: usize,
                 compacted_this_save: bool,
                 clean_state_hash: Option<String>,
+                rebind_non_strict_path: bool,
             }
             let mut audit_saved_meta: Option<AuditSavePendingMeta> = None;
             if is_xls {
@@ -2408,6 +2409,7 @@ impl DocumentTasks {
                         committed_rev_len: ctx.committed_rev_len,
                         compacted_this_save: false,
                         clean_state_hash: None,
+                        rebind_non_strict_path: false,
                     });
                 }
             } else if let Some(ctx) = audit_ctx
@@ -2425,6 +2427,8 @@ impl DocumentTasks {
                         .stripped_marker
                         .as_deref()
                         .is_none_or(|m| !m.ends_with("|strict"));
+                let rebind_non_strict_path =
+                    can_init_from_opt_in && snapshot.path.as_deref() == Some(target.as_path());
                 if can_init_from_opt_in {
                     let strict_mode = ctx.strict_tamper_alert;
                     let enable_res = if let Some(base) = ctx.baseline.as_deref() {
@@ -2691,6 +2695,7 @@ impl DocumentTasks {
                         committed_rev_len: ctx.committed_rev_len,
                         compacted_this_save,
                         clean_state_hash,
+                        rebind_non_strict_path,
                     });
                 }
             }
@@ -2863,14 +2868,25 @@ impl DocumentTasks {
                     if let (Some(_), Some(meta)) = (audit_base_tx.as_ref(), audit_saved_meta.as_ref()) {
                         if !meta.cleared_for_xls && let Some(log) = snapshot.audit.log.as_ref() {
                             let ver = if let Some(clean_hash) = meta.clean_state_hash.as_ref() {
-                                Some(crate::audit_store::verify_after_clean_save(
+                                Some(crate::audit_store::verify_after_clean_save_with_rebind(
                                     Some(&target),
                                     log,
                                     clean_hash.clone(),
                                     audit_my_pubkey.as_deref(),
+                                    meta.rebind_non_strict_path,
                                 ))
                             } else {
-                                crate::audit_store::record_verified_watermark(Some(&target), log);
+                                if meta.rebind_non_strict_path {
+                                    crate::audit_store::record_rebound_non_strict_watermark(
+                                        Some(&target),
+                                        log,
+                                    );
+                                } else {
+                                    crate::audit_store::record_verified_watermark(
+                                        Some(&target),
+                                        log,
+                                    );
+                                }
                                 crate::audit_store::verify_workbook_full(
                                     Some(&target),
                                     &snapshot,

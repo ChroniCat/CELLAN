@@ -11191,6 +11191,16 @@ impl Net {
         self.note_local_watermark_edit();
     }
 
+    #[cfg(test)]
+    pub(crate) fn hold_pending_host_write_for_test(&self) -> Option<ApplyingHostWrite> {
+        let pending = self.evt_tx.pending_host_writes.as_ref()?;
+        pending.fetch_add(1, Ordering::Release);
+        Some(ApplyingHostWrite {
+            pending: pending.clone(),
+            units: 1,
+        })
+    }
+
     pub(crate) fn has_unconfirmed_guest_edits(&self) -> bool {
         let _room = lock_unpoison(&self.connected_room_id);
         self.min_saved_watermark.load(Ordering::Acquire) > self.last_watermark_seq.load(Ordering::Acquire)

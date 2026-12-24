@@ -1099,13 +1099,17 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     // A save or an AI read must treat first-paint caches as pending until
                     // the open worker certifies them or publishes its calculation.
                     c.tasks.checking_open_formulas = checking_formulas;
-                    c.tasks.refresh_pivots_on_open = c
-                        .wb
-                        .pivots
-                        .iter()
-                        .filter(|p| p.options.refresh_on_load)
-                        .map(|p| p.id)
-                        .collect();
+                    c.tasks.refresh_pivots_on_open =
+                        if c.wb.document_signature_source.is_some() {
+                            Vec::new()
+                        } else {
+                            c.wb
+                                .pivots
+                                .iter()
+                                .filter(|p| p.options.refresh_on_load)
+                                .map(|p| p.id)
+                                .collect()
+                        };
                     c.workspace.wb_epoch += 1;
                     *c.doc_uid = next_doc_uid();
                     replace_deps(
@@ -1933,14 +1937,18 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                         doc.state.view.sheet_views = resolved.sheet_views;
                         doc.state.calc.deps_built = false;
                         doc.core.tasks.checking_open_formulas = checking_formulas;
-                        doc.core.tasks.refresh_pivots_on_open = doc
-                            .core
-                            .wb
-                            .pivots
-                            .iter()
-                            .filter(|p| p.options.refresh_on_load)
-                            .map(|p| p.id)
-                            .collect();
+                        doc.core.tasks.refresh_pivots_on_open =
+                            if doc.core.wb.document_signature_source.is_some() {
+                                Vec::new()
+                            } else {
+                                doc.core
+                                    .wb
+                                    .pivots
+                                    .iter()
+                                    .filter(|p| p.options.refresh_on_load)
+                                    .map(|p| p.id)
+                                    .collect()
+                            };
                         doc.core.tasks.open_recalc_revs = doc
                             .core
                             .wb

@@ -17,12 +17,176 @@ use std::path::{Path, PathBuf};
 const IDENTITY_FILE: &str = "audit_identity.dpapi";
 const WATERMARKS_FILE: &str = "audit_watermarks.json";
 const TRUST_FILE: &str = "audit_trust.json";
+const STORE_LOCK_FILE: &str = "audit_store.lock";
 const KEY_ENTROPY: &[u8] = b"CELLAN-AUDIT-DEVICE-KEY-V1";
 const MAX_WATERMARK_DOCS: usize = 2000;
 const MAX_TRUST_ENTRIES: usize = 1000;
 
 fn audit_path(name: &str) -> PathBuf {
     crate::update::app_dir().join(name)
+}
+
+#[cfg(windows)]
+mod cross_process_lock {
+    use std::fs::{File, OpenOptions};
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+    pub(super) const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut core::ffi::c_void,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LockFileEx(
+            h_file: *mut core::ffi::c_void,
+            dw_flags: u32,
+            dw_reserved: u32,
+            n_number_of_bytes_to_lock_low: u32,
+            n_number_of_bytes_to_lock_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+        fn UnlockFileEx(
+            h_file: *mut core::ffi::c_void,
+            dw_reserved: u32,
+            n_number_of_bytes_to_unlock_low: u32,
+            n_number_of_bytes_to_unlock_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+
+    pub(super) struct FileLock {
+        file: File,
+    }
+
+    impl FileLock {
+        pub(super) fn acquire(lock_path: &Path, flags: u32) -> std::io::Result<Self> {
+            if let Some(parent) = lock_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(lock_path)?;
+            let mut ov = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: std::ptr::null_mut(),
+            };
+            let ok = unsafe {
+                LockFileEx(
+                    file.as_raw_handle() as *mut core::ffi::c_void,
+                    LOCKFILE_EXCLUSIVE_LOCK | flags,
+                    0,
+                    u32::MAX,
+                    u32::MAX,
+                    &mut ov,
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Self { file })
+        }
+
+        pub(super) fn acquire_blocking(lock_path: &Path) -> std::io::Result<Self> {
+            Self::acquire(lock_path, 0)
+        }
+    }
+
+    impl Drop for FileLock {
+        fn drop(&mut self) {
+            let mut ov = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: std::ptr::null_mut(),
+            };
+            unsafe {
+                let _ = UnlockFileEx(
+                    self.file.as_raw_handle() as *mut core::ffi::c_void,
+                    0,
+                    u32::MAX,
+                    u32::MAX,
+                    &mut ov,
+                );
+            }
+        }
+    }
+}
+
+/// Combined in-process (`AUDIT_STORE_IO_LOCK`) + cross-process (`LockFileEx` on `audit_store.lock`)
+/// guard. Drop order releases the OS file lock BEFORE releasing the in-process mutex.
+struct AuditStoreLockGuard {
+    #[cfg(windows)]
+    _file: Option<cross_process_lock::FileLock>,
+    _mem: std::sync::MutexGuard<'static, ()>,
+}
+
+impl AuditStoreLockGuard {
+    fn lock_dir(dir: &Path) -> Self {
+        let mem = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(windows)]
+        let file = cross_process_lock::FileLock::acquire_blocking(&dir.join(STORE_LOCK_FILE)).ok();
+        #[cfg(not(windows))]
+        let _ = dir;
+        Self {
+            #[cfg(windows)]
+            _file: file,
+            _mem: mem,
+        }
+    }
+
+    fn lock_for_file(path: &Path) -> Self {
+        let fallback = crate::update::app_dir();
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(&fallback);
+        Self::lock_dir(dir)
+    }
+
+    fn lock_default() -> Self {
+        Self::lock_dir(&crate::update::app_dir())
+    }
+}
+
+fn quarantine_corrupt_store_file(path: &Path) -> Option<PathBuf> {
+    let fname = path.file_name()?.to_string_lossy();
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let ts = sheetcore::revision::now_ms();
+    let pid = std::process::id();
+    for _ in 0..8 {
+        let seq = AUDIT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let bak = parent.join(format!("{fname}.corrupt-{ts}-{pid}-{seq}.bak"));
+        if bak.exists() {
+            continue;
+        }
+        if std::fs::rename(path, &bak).is_ok() {
+            eprintln!(
+                "[audit_store] quarantined corrupt store {} -> {}",
+                path.display(),
+                bak.display()
+            );
+            return Some(bak);
+        }
+    }
+    None
 }
 
 pub fn os_username() -> String {
@@ -98,7 +262,7 @@ pub fn load_or_create_device_keypair() -> Result<AuditKeyPair> {
     {
         return Ok(kp.clone());
     }
-    let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = AuditStoreLockGuard::lock_for_file(&path);
     if let Some((len, mtime)) = key_file_stamp(&path)
         && let Ok(cache) = DEVICE_KEYPAIR_CACHE.lock()
         && let Some((c_path, c_len, c_mtime, kp)) = cache.as_ref()
@@ -124,9 +288,11 @@ pub fn load_or_create_device_keypair() -> Result<AuditKeyPair> {
                 }
             }
         }
-        // 若密钥文件损坏或跨 Windows 账户迁移，备份旧文件并生成新密钥对
-        let bak = path.with_extension("dpapi.bak");
-        let _ = std::fs::rename(&path, &bak);
+        // 若密钥文件损坏或跨 Windows 账户迁移，隔离旧文件再生成新密钥对（避免覆盖历史备份）
+        if quarantine_corrupt_store_file(&path).is_none() {
+            let bak = path.with_extension("dpapi.bak");
+            let _ = std::fs::rename(&path, &bak);
+        }
     }
 
     let kp = sheetcore::audit::generate_keypair()?;
@@ -260,6 +426,8 @@ impl PathWatermark {
 struct WatermarkStore {
     by_doc_id: HashMap<String, WatermarkEntry>,
     by_path_hash: HashMap<String, PathWatermark>,
+    /// True when reading or quarantining an existing file failed; prevents overwriting disk data.
+    unwritable: bool,
 }
 
 struct WatermarkStoreCacheEntry {
@@ -301,11 +469,11 @@ impl WatermarkStore {
                 return std::sync::Arc::clone(&entry.store);
             }
         }
-        let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = AuditStoreLockGuard::lock_for_file(path);
         Self::load_arc_under_io_lock(path)
     }
 
-    /// Callers must hold `AUDIT_STORE_IO_LOCK`.
+    /// Callers must hold `AuditStoreLockGuard`.
     fn load_arc_under_io_lock(path: &Path) -> std::sync::Arc<Self> {
         let stamp = trust_file_stamp(path);
         {
@@ -318,23 +486,49 @@ impl WatermarkStore {
             }
         }
         let store = std::sync::Arc::new(Self::parse_from_disk(path));
-        let mut guard = WATERMARK_STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(WatermarkStoreCacheEntry {
-            path: path.to_path_buf(),
-            stamp,
-            store: std::sync::Arc::clone(&store),
-        });
+        if !store.unwritable {
+            let post_stamp = trust_file_stamp(path);
+            let mut guard = WATERMARK_STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(WatermarkStoreCacheEntry {
+                path: path.to_path_buf(),
+                stamp: post_stamp,
+                store: std::sync::Arc::clone(&store),
+            });
+        }
         store
     }
 
     fn parse_from_disk(path: &Path) -> Self {
         #[cfg(test)]
         WATERMARK_DISK_PARSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return Self::default();
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(_) => {
+                return Self {
+                    unwritable: true,
+                    ..Self::default()
+                };
+            }
         };
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            return Self::default();
+        let parsed = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .filter(|val| {
+                val.is_object()
+                    && val.get("by_doc_id").is_none_or(|v| v.is_object())
+                    && val.get("by_path_hash").is_none_or(|v| v.is_object())
+            });
+        let Some(val) = parsed else {
+            // Corrupt JSON/UTF-8 or non-object payload: quarantine the raw bytes before
+            // initializing a fresh store; if quarantine fails, refuse to overwrite disk.
+            if quarantine_corrupt_store_file(path).is_some() {
+                return Self::default();
+            }
+            return Self {
+                unwritable: true,
+                ..Self::default()
+            };
         };
         let mut store = Self::default();
         if let Some(map) = val.get("by_doc_id").and_then(|v| v.as_object()) {
@@ -359,6 +553,11 @@ impl WatermarkStore {
     }
 
     fn save_at(&mut self, path: &Path) {
+        if self.unwritable {
+            let mut guard = WATERMARK_STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+            return;
+        }
         // LRU 裁剪，保证本地配置目录也有严格上界
         if self.by_doc_id.len() > MAX_WATERMARK_DOCS {
             let mut items: Vec<(String, u64)> = self
@@ -443,7 +642,13 @@ pub fn has_path_watermark(path: Option<&Path>) -> bool {
 
 /// 推进本机防回滚水印（仅在保存成功或通过验签的正常打开/协作同步时调用）
 pub fn record_verified_watermark(path: Option<&Path>, log: &AuditLog) {
-    record_verified_watermark_at(&audit_path(WATERMARKS_FILE), path, log);
+    record_verified_watermark_at_inner(&audit_path(WATERMARKS_FILE), path, log, false);
+}
+
+/// 仅在普通编辑审计（非严格防篡改）被外部软件清理后、用户主动在原路径重新开启审计并就地保存时，
+/// 允许将本机路径水印从旧的非严格 `doc_id` 重新绑定到新生成的创世链；严格防篡改路径绝不允许覆盖。
+pub fn record_rebound_non_strict_watermark(path: Option<&Path>, log: &AuditLog) {
+    record_verified_watermark_at_inner(&audit_path(WATERMARKS_FILE), path, log, true);
 }
 
 struct WatermarkJob {
@@ -517,9 +722,21 @@ pub fn flush_background_watermarks() {
 }
 
 fn record_verified_watermark_at(store_path: &Path, path: Option<&Path>, log: &AuditLog) {
+    record_verified_watermark_at_inner(store_path, path, log, false);
+}
+
+fn record_verified_watermark_at_inner(
+    store_path: &Path,
+    path: Option<&Path>,
+    log: &AuditLog,
+    allow_rebind_non_strict_path: bool,
+) {
     let path_hash = path.map(normalized_path_hash).unwrap_or_default();
-    let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = AuditStoreLockGuard::lock_for_file(store_path);
     let mut store = WatermarkStore::load_at(store_path);
+    if store.unwritable {
+        return;
+    }
     let seq = log.head_seq();
     let head_hash = log.head_hash().to_string();
     let now_ms = sheetcore::revision::now_ms();
@@ -554,8 +771,15 @@ fn record_verified_watermark_at(store_path: &Path, path: Option<&Path>, log: &Au
         );
     }
     if !path_hash.is_empty() {
+        // Never overwrite an existing path watermark belonging to a different `doc_id`
+        // (especially strict-mode path watermarks) and never overwrite on a same-`seq` fork.
+        // Only explicit in-place re-opt-in on a previously non-strict path may rebind.
         let path_ok = store.by_path_hash.get(&path_hash).is_none_or(|prev| {
-            prev.doc_id != log.doc_id || seq >= prev.max_seq
+            if prev.doc_id == log.doc_id {
+                seq > prev.max_seq || (seq == prev.max_seq && head_hash == prev.head_hash)
+            } else {
+                allow_rebind_non_strict_path && !prev.strict
+            }
         });
         if path_ok {
             let path_strict = effective_strict
@@ -635,6 +859,8 @@ impl TrustRecord {
 struct TrustStore {
     /// 标准化名字/账号键 -> 已知的公钥列表（首个视为首次信任基准）
     by_identity: HashMap<String, Vec<TrustRecord>>,
+    /// True when reading or quarantining an existing file failed; prevents overwriting disk data.
+    unwritable: bool,
 }
 
 struct TrustStoreCacheEntry {
@@ -657,11 +883,30 @@ fn trust_file_stamp(path: &Path) -> Option<(Option<std::time::SystemTime>, u64)>
 
 impl TrustStore {
     fn parse_from_disk(path: &Path) -> Self {
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return Self::default();
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(_) => {
+                return Self {
+                    unwritable: true,
+                    ..Self::default()
+                };
+            }
         };
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            return Self::default();
+        let parsed = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .filter(|val| {
+                val.is_object() && val.get("by_identity").is_none_or(|v| v.is_object())
+            });
+        let Some(val) = parsed else {
+            if quarantine_corrupt_store_file(path).is_some() {
+                return Self::default();
+            }
+            return Self {
+                unwritable: true,
+                ..Self::default()
+            };
         };
         let mut store = Self::default();
         if let Some(map) = val.get("by_identity").and_then(|v| v.as_object()) {
@@ -691,13 +936,16 @@ impl TrustStore {
             }
         }
         let store = std::sync::Arc::new(Self::parse_from_disk(path));
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(TrustStoreCacheEntry {
-            path: path.to_path_buf(),
-            stamp,
-            checked_at: std::time::Instant::now(),
-            store: std::sync::Arc::clone(&store),
-        });
+        if !store.unwritable {
+            let post_stamp = trust_file_stamp(path);
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(TrustStoreCacheEntry {
+                path: path.to_path_buf(),
+                stamp: post_stamp,
+                checked_at: std::time::Instant::now(),
+                store: std::sync::Arc::clone(&store),
+            });
+        }
         store
     }
 
@@ -720,7 +968,7 @@ impl TrustStore {
                 }
             }
         }
-        let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = AuditStoreLockGuard::lock_for_file(&path);
         Self::load_under_io_lock(&path)
     }
 
@@ -730,6 +978,13 @@ impl TrustStore {
     }
 
     fn save(&mut self) {
+        let path = audit_path(TRUST_FILE);
+        let cache = TRUST_STORE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if self.unwritable {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+            return;
+        }
         if self.by_identity.len() > MAX_TRUST_ENTRIES {
             let mut items: Vec<(String, u64)> = self
                 .by_identity
@@ -750,14 +1005,13 @@ impl TrustStore {
         let val = serde_json::json!({
             "by_identity": by_identity,
         });
-        let path = audit_path(TRUST_FILE);
-        if let Ok(bytes) = serde_json::to_vec_pretty(&val) {
-            let _ = write_atomic(&path, &bytes);
-        }
+        let written = serde_json::to_vec_pretty(&val)
+            .ok()
+            .is_some_and(|bytes| write_atomic(&path, &bytes).is_ok());
         let stamp = trust_file_stamp(&path);
-        let cache = TRUST_STORE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(TrustStoreCacheEntry {
+        // Only cache what actually landed on disk; a failed write must invalidate stale memory.
+        *guard = written.then(|| TrustStoreCacheEntry {
             path,
             stamp,
             checked_at: std::time::Instant::now(),
@@ -908,20 +1162,23 @@ pub fn verify_workbook_full(
         return Some(verification);
     };
 
-    let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = AuditStoreLockGuard::lock_default();
     let mut wm_store = WatermarkStore::load();
 
-    // 1. 去中心化防回滚 / 分叉 / 策略降级水印核验
+    // 1. 去中心化防回滚 / 分叉 / 策略降级 / 路径 doc_id 替换水印核验
     let seq = log.head_seq();
     let head_hash = log.head_hash();
     let log_strict = log.is_strict_tamper_alert();
-    let prev_strict = wm_store
+    let prev_doc_strict = wm_store
         .by_doc_id
         .get(&log.doc_id)
         .is_some_and(|p| p.strict);
-    let effective_strict = log_strict || prev_strict;
+    let mut saw_rollback = false;
+    let mut saw_fork = false;
+    let mut saw_downgrade = false;
     if let Some(prev) = wm_store.by_doc_id.get(&log.doc_id) {
         if seq < prev.max_seq {
+            saw_rollback = true;
             verification.push_issue(AuditIssue {
                 severity: AuditSeverity::Tampered,
                 kind: AuditIssueKind::RollbackDetected,
@@ -932,6 +1189,7 @@ pub fn verify_workbook_full(
                 ),
             });
         } else if seq == prev.max_seq && head_hash != prev.head_hash {
+            saw_fork = true;
             verification.push_issue(AuditIssue {
                 severity: AuditSeverity::Tampered,
                 kind: AuditIssueKind::ForkDetected,
@@ -945,6 +1203,7 @@ pub fn verify_workbook_full(
             });
         }
         if prev.strict && !log_strict {
+            saw_downgrade = true;
             verification.strict_tamper_alert = true;
             verification.push_issue(AuditIssue {
                 severity: AuditSeverity::Tampered,
@@ -954,6 +1213,73 @@ pub fn verify_workbook_full(
             });
         }
     }
+    let mut allow_path_watermark_update = true;
+    let mut prev_path_same_doc_strict = false;
+    if let Some(prev_path) = path_hash
+        .as_deref()
+        .and_then(|ph| wm_store.by_path_hash.get(ph))
+    {
+        if prev_path.doc_id != log.doc_id {
+            allow_path_watermark_update = false;
+            if prev_path.strict {
+                verification.strict_tamper_alert = true;
+                verification.push_issue(AuditIssue {
+                    severity: AuditSeverity::Tampered,
+                    kind: AuditIssueKind::RollbackDetected,
+                    seq: Some(seq),
+                    message: format!(
+                        "高危告警：此路径文件曾启用严格防篡改审计（原文档已见证至第 #{} 版），当前文件却换成了全新的审计链！疑似被剥离后重建审计链或被其他文件覆盖。",
+                        prev_path.max_seq
+                    ),
+                });
+            } else {
+                verification.push_issue(AuditIssue {
+                    severity: AuditSeverity::Warning,
+                    kind: AuditIssueKind::RollbackDetected,
+                    seq: Some(seq),
+                    message: format!(
+                        "审计链身份变更：此路径文件此前见证的审计文档（第 #{} 版）与当前文件的审计链标识不一致（可能被其他副本覆盖，或经外部软件清除后重新开启了审计）",
+                        prev_path.max_seq
+                    ),
+                });
+            }
+        } else {
+            prev_path_same_doc_strict = prev_path.strict;
+            if !saw_rollback && seq < prev_path.max_seq {
+                verification.push_issue(AuditIssue {
+                    severity: AuditSeverity::Tampered,
+                    kind: AuditIssueKind::RollbackDetected,
+                    seq: Some(seq),
+                    message: format!(
+                        "检测到版本回退！本机曾见证此路径文档达到第 #{} 版，当前文件仅为第 #{} 版（疑似被旧备份覆盖）",
+                        prev_path.max_seq, seq
+                    ),
+                });
+            } else if !saw_fork && seq == prev_path.max_seq && head_hash != prev_path.head_hash {
+                verification.push_issue(AuditIssue {
+                    severity: AuditSeverity::Tampered,
+                    kind: AuditIssueKind::ForkDetected,
+                    seq: Some(seq),
+                    message: format!(
+                        "检测到审计链分叉！同为第 #{} 版，当前提交哈希（{}…）与本机路径水印此前见证（{}…）不一致",
+                        seq,
+                        &head_hash[..head_hash.len().min(10)],
+                        &prev_path.head_hash[..prev_path.head_hash.len().min(10)],
+                    ),
+                });
+            }
+            if !saw_downgrade && prev_path.strict && !log_strict {
+                verification.strict_tamper_alert = true;
+                verification.push_issue(AuditIssue {
+                    severity: AuditSeverity::Tampered,
+                    kind: AuditIssueKind::RollbackDetected,
+                    seq: Some(seq),
+                    message: "检测到严格防篡改策略被降级！本机路径水印曾见证此文档开启严格防篡改模式，但当前文件显示为普通审计模式".to_string(),
+                });
+            }
+        }
+    }
+    let effective_strict = log_strict || prev_doc_strict || prev_path_same_doc_strict;
 
     // 2. TOFU 作者身份公钥指纹核验
     let mut trust_store = TrustStore::load();
@@ -998,34 +1324,48 @@ pub fn verify_workbook_full(
             .map(|a| a.short_label())
             .unwrap_or_default();
         let ph_str = path_hash.clone().unwrap_or_default();
-        wm_store.by_doc_id.insert(
-            log.doc_id.clone(),
-            WatermarkEntry {
-                doc_id: log.doc_id.clone(),
-                max_seq: seq,
-                head_hash: head_hash.to_string(),
-                last_seen_ms: now_ms,
-                last_author,
-                last_path_hash: ph_str.clone(),
-                strict: effective_strict,
-            },
-        );
-        if let Some(ph) = path_hash {
-            let path_strict = effective_strict
-                || wm_store
-                    .by_path_hash
-                    .get(&ph)
-                    .is_some_and(|p| p.doc_id == log.doc_id && p.strict);
-            wm_store.by_path_hash.insert(
-                ph,
-                PathWatermark {
+        let doc_ok = wm_store
+            .by_doc_id
+            .get(&log.doc_id)
+            .is_none_or(|p| seq > p.max_seq || (seq == p.max_seq && head_hash == p.head_hash));
+        if doc_ok {
+            wm_store.by_doc_id.insert(
+                log.doc_id.clone(),
+                WatermarkEntry {
                     doc_id: log.doc_id.clone(),
                     max_seq: seq,
                     head_hash: head_hash.to_string(),
                     last_seen_ms: now_ms,
-                    strict: path_strict,
+                    last_author,
+                    last_path_hash: ph_str.clone(),
+                    strict: effective_strict,
                 },
             );
+        }
+        if allow_path_watermark_update
+            && let Some(ph) = path_hash
+        {
+            let path_ok = wm_store.by_path_hash.get(&ph).is_none_or(|p| {
+                p.doc_id == log.doc_id
+                    && (seq > p.max_seq || (seq == p.max_seq && head_hash == p.head_hash))
+            });
+            if path_ok {
+                let path_strict = effective_strict
+                    || wm_store
+                        .by_path_hash
+                        .get(&ph)
+                        .is_some_and(|p| p.doc_id == log.doc_id && p.strict);
+                wm_store.by_path_hash.insert(
+                    ph,
+                    PathWatermark {
+                        doc_id: log.doc_id.clone(),
+                        max_seq: seq,
+                        head_hash: head_hash.to_string(),
+                        last_seen_ms: now_ms,
+                        strict: path_strict,
+                    },
+                );
+            }
         }
         wm_store.save();
 
@@ -1072,6 +1412,16 @@ pub fn verify_after_clean_save(
     current_state_hash: String,
     my_pubkey: Option<&str>,
 ) -> AuditVerification {
+    verify_after_clean_save_with_rebind(path, log, current_state_hash, my_pubkey, false)
+}
+
+pub fn verify_after_clean_save_with_rebind(
+    path: Option<&Path>,
+    log: &AuditLog,
+    current_state_hash: String,
+    my_pubkey: Option<&str>,
+    allow_rebind_non_strict_path: bool,
+) -> AuditVerification {
     let path_hash = path.map(normalized_path_hash);
     let embedded_bytes = log.encoded_compact_len().unwrap_or(0);
     let mut verification = AuditVerification {
@@ -1089,19 +1439,22 @@ pub fn verify_after_clean_save(
         issues: Vec::new(),
     };
 
-    let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = AuditStoreLockGuard::lock_default();
     let mut wm_store = WatermarkStore::load();
 
     let seq = log.head_seq();
     let head_hash = log.head_hash();
     let log_strict = log.is_strict_tamper_alert();
-    let prev_strict = wm_store
+    let prev_doc_strict = wm_store
         .by_doc_id
         .get(&log.doc_id)
         .is_some_and(|p| p.strict);
-    let effective_strict = log_strict || prev_strict;
+    let mut saw_rollback = false;
+    let mut saw_fork = false;
+    let mut saw_downgrade = false;
     if let Some(prev) = wm_store.by_doc_id.get(&log.doc_id) {
         if seq < prev.max_seq {
+            saw_rollback = true;
             verification.push_issue(AuditIssue {
                 severity: AuditSeverity::Tampered,
                 kind: AuditIssueKind::RollbackDetected,
@@ -1112,6 +1465,7 @@ pub fn verify_after_clean_save(
                 ),
             });
         } else if seq == prev.max_seq && head_hash != prev.head_hash {
+            saw_fork = true;
             verification.push_issue(AuditIssue {
                 severity: AuditSeverity::Tampered,
                 kind: AuditIssueKind::ForkDetected,
@@ -1125,6 +1479,7 @@ pub fn verify_after_clean_save(
             });
         }
         if prev.strict && !log_strict {
+            saw_downgrade = true;
             verification.strict_tamper_alert = true;
             verification.push_issue(AuditIssue {
                 severity: AuditSeverity::Tampered,
@@ -1134,6 +1489,74 @@ pub fn verify_after_clean_save(
             });
         }
     }
+    let mut allow_path_watermark_update = true;
+    let mut prev_path_same_doc_strict = false;
+    if let Some(prev_path) = path_hash
+        .as_deref()
+        .and_then(|ph| wm_store.by_path_hash.get(ph))
+    {
+        if prev_path.doc_id != log.doc_id {
+            if prev_path.strict {
+                allow_path_watermark_update = false;
+                verification.strict_tamper_alert = true;
+                verification.push_issue(AuditIssue {
+                    severity: AuditSeverity::Tampered,
+                    kind: AuditIssueKind::RollbackDetected,
+                    seq: Some(seq),
+                    message: format!(
+                        "高危告警：此路径文件曾启用严格防篡改审计（原文档已见证至第 #{} 版），当前保存的文档属于另一条审计链，未覆盖原有严格路径水印。",
+                        prev_path.max_seq
+                    ),
+                });
+            } else if !allow_rebind_non_strict_path {
+                allow_path_watermark_update = false;
+                verification.push_issue(AuditIssue {
+                    severity: AuditSeverity::Warning,
+                    kind: AuditIssueKind::RollbackDetected,
+                    seq: Some(seq),
+                    message: format!(
+                        "审计链身份变更：此路径文件此前见证的审计文档（第 #{} 版）与当前文件的审计链标识不一致",
+                        prev_path.max_seq
+                    ),
+                });
+            }
+        } else {
+            prev_path_same_doc_strict = prev_path.strict;
+            if !saw_rollback && seq < prev_path.max_seq {
+                verification.push_issue(AuditIssue {
+                    severity: AuditSeverity::Tampered,
+                    kind: AuditIssueKind::RollbackDetected,
+                    seq: Some(seq),
+                    message: format!(
+                        "检测到版本回退！本机曾见证此路径文档达到第 #{} 版，当前文件仅为第 #{} 版",
+                        prev_path.max_seq, seq
+                    ),
+                });
+            } else if !saw_fork && seq == prev_path.max_seq && head_hash != prev_path.head_hash {
+                verification.push_issue(AuditIssue {
+                    severity: AuditSeverity::Tampered,
+                    kind: AuditIssueKind::ForkDetected,
+                    seq: Some(seq),
+                    message: format!(
+                        "检测到审计链分叉！同为第 #{} 版，当前提交哈希（{}…）与本机路径水印此前见证（{}…）不一致",
+                        seq,
+                        &head_hash[..head_hash.len().min(10)],
+                        &prev_path.head_hash[..prev_path.head_hash.len().min(10)],
+                    ),
+                });
+            }
+            if !saw_downgrade && prev_path.strict && !log_strict {
+                verification.strict_tamper_alert = true;
+                verification.push_issue(AuditIssue {
+                    severity: AuditSeverity::Tampered,
+                    kind: AuditIssueKind::RollbackDetected,
+                    seq: Some(seq),
+                    message: "检测到严格防篡改策略被降级！本机路径水印曾见证此文档开启严格防篡改模式，但当前文件显示为普通审计模式".to_string(),
+                });
+            }
+        }
+    }
+    let effective_strict = log_strict || prev_doc_strict || prev_path_same_doc_strict;
 
     let mut trust_store = TrustStore::load();
     let now_ms = sheetcore::revision::now_ms();
@@ -1176,34 +1599,51 @@ pub fn verify_after_clean_save(
             .map(|a| a.short_label())
             .unwrap_or_default();
         let ph_str = path_hash.clone().unwrap_or_default();
-        wm_store.by_doc_id.insert(
-            log.doc_id.clone(),
-            WatermarkEntry {
-                doc_id: log.doc_id.clone(),
-                max_seq: seq,
-                head_hash: head_hash.to_string(),
-                last_seen_ms: now_ms,
-                last_author,
-                last_path_hash: ph_str,
-                strict: effective_strict,
-            },
-        );
-        if let Some(ph) = path_hash {
-            let path_strict = effective_strict
-                || wm_store
-                    .by_path_hash
-                    .get(&ph)
-                    .is_some_and(|p| p.doc_id == log.doc_id && p.strict);
-            wm_store.by_path_hash.insert(
-                ph,
-                PathWatermark {
+        let doc_ok = wm_store
+            .by_doc_id
+            .get(&log.doc_id)
+            .is_none_or(|p| seq > p.max_seq || (seq == p.max_seq && head_hash == p.head_hash));
+        if doc_ok {
+            wm_store.by_doc_id.insert(
+                log.doc_id.clone(),
+                WatermarkEntry {
                     doc_id: log.doc_id.clone(),
                     max_seq: seq,
                     head_hash: head_hash.to_string(),
                     last_seen_ms: now_ms,
-                    strict: path_strict,
+                    last_author,
+                    last_path_hash: ph_str,
+                    strict: effective_strict,
                 },
             );
+        }
+        if allow_path_watermark_update
+            && let Some(ph) = path_hash
+        {
+            let path_ok = wm_store.by_path_hash.get(&ph).is_none_or(|p| {
+                if p.doc_id == log.doc_id {
+                    seq > p.max_seq || (seq == p.max_seq && head_hash == p.head_hash)
+                } else {
+                    allow_rebind_non_strict_path && !p.strict
+                }
+            });
+            if path_ok {
+                let path_strict = effective_strict
+                    || wm_store
+                        .by_path_hash
+                        .get(&ph)
+                        .is_some_and(|p| p.doc_id == log.doc_id && p.strict);
+                wm_store.by_path_hash.insert(
+                    ph,
+                    PathWatermark {
+                        doc_id: log.doc_id.clone(),
+                        max_seq: seq,
+                        head_hash: head_hash.to_string(),
+                        last_seen_ms: now_ms,
+                        strict: path_strict,
+                    },
+                );
+            }
         }
         wm_store.save();
 
@@ -1326,39 +1766,79 @@ pub fn load_archives(log: &AuditLog, limited: bool) -> LoadedArchives {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
     let seq = AUDIT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    if std::fs::rename(&tmp, path).is_err() {
-        let replaced = {
-            #[cfg(windows)]
-            {
-                use std::os::windows::ffi::OsStrExt;
-                use windows_sys::Win32::Storage::FileSystem::{
-                    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-                };
-                let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-                let dst_w: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-                unsafe {
-                    MoveFileExW(
-                        src_w.as_ptr(),
-                        dst_w.as_ptr(),
-                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                    ) != 0
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                false
-            }
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "store".into());
+    let tmp = parent.join(format!(".{fname}.tmp-{}-{seq}", std::process::id()));
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+
+    #[cfg(windows)]
+    let replace_res: std::io::Result<()> = {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
         };
-        if !replaced {
-            std::fs::write(path, bytes)?;
-            let _ = std::fs::remove_file(&tmp);
+        let src_w: Vec<u16> = tmp
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        const BACKOFF_MS: [u64; 8] = [5, 10, 20, 40, 80, 100, 150, 200];
+        let mut last_err = None;
+        for (attempt, &delay_ms) in std::iter::once(&0u64).chain(BACKOFF_MS.iter()).enumerate() {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            let ok = unsafe {
+                MoveFileExW(
+                    src_w.as_ptr(),
+                    dst_w.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                ) != 0
+            };
+            if ok {
+                last_err = None;
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            let retryable = matches!(err.raw_os_error(), Some(5 | 32 | 33));
+            last_err = Some(err);
+            if !retryable {
+                break;
+            }
         }
+        match last_err {
+            None => Ok(()),
+            Some(err) => Err(err),
+        }
+    };
+
+    #[cfg(not(windows))]
+    let replace_res: std::io::Result<()> = std::fs::rename(&tmp, path);
+
+    if let Err(err) = replace_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("原子写入 {} 失败", path.display()));
     }
     Ok(())
 }
@@ -1521,5 +2001,242 @@ mod tests {
         let nfc = Path::new("/Volumes/SharedNAS/財務/レポート_が_Café.xlsx");
         let nfd = Path::new("/Volumes/SharedNAS/財務/レホ\u{309A}ート_か\u{3099}_Cafe\u{0301}.xlsx");
         assert_eq!(normalized_path_hash(nfc), normalized_path_hash(nfd));
+    }
+
+    #[test]
+    fn c12_cross_process_lock_write_atomic_fail_closed_quarantine_and_trust_cache() {
+        let env = crate::test_env::TestEnv::new("audit-store-c12");
+        let app_dir = env.profile().join("CELLAN");
+        std::fs::create_dir_all(&app_dir).unwrap();
+
+        // 1. OS-level exclusive cross-process file lock blocks a second handle until released.
+        #[cfg(windows)]
+        {
+            let lock_path = app_dir.join(STORE_LOCK_FILE);
+            let guard1 = cross_process_lock::FileLock::acquire_blocking(&lock_path)
+                .expect("first lock acquisition must succeed");
+            let second = cross_process_lock::FileLock::acquire(
+                &lock_path,
+                cross_process_lock::LOCKFILE_FAIL_IMMEDIATELY,
+            );
+            assert!(
+                second.is_err(),
+                "second non-blocking lock on audit_store.lock must fail while held"
+            );
+            drop(guard1);
+            let third = cross_process_lock::FileLock::acquire(
+                &lock_path,
+                cross_process_lock::LOCKFILE_FAIL_IMMEDIATELY,
+            );
+            assert!(third.is_ok(), "lock must succeed immediately after holder drops");
+        }
+
+        // 2. Corrupt non-empty watermark & trust JSON are quarantined to `.corrupt-*.bak`
+        //    instead of silently wiped by `Self::default()`.
+        let wm_path = app_dir.join(WATERMARKS_FILE);
+        let corrupt_wm = b"{\"by_doc_id\": CORRUPT_TRUNCATED";
+        std::fs::write(&wm_path, corrupt_wm).unwrap();
+        {
+            let _g = AuditStoreLockGuard::lock_for_file(&wm_path);
+            let loaded = WatermarkStore::load_at(&wm_path);
+            assert!(!loaded.unwritable);
+            assert!(loaded.by_doc_id.is_empty());
+        }
+        let wm_quarantined = std::fs::read_dir(&app_dir)
+            .unwrap()
+            .flatten()
+            .find(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with("audit_watermarks.json.corrupt-") && n.ends_with(".bak")
+            })
+            .expect("corrupt watermark store must be quarantined to .corrupt-*.bak");
+        assert_eq!(std::fs::read(wm_quarantined.path()).unwrap(), corrupt_wm);
+
+        let trust_path = app_dir.join(TRUST_FILE);
+        let corrupt_trust = b"not-valid-json-at-all";
+        std::fs::write(&trust_path, corrupt_trust).unwrap();
+        {
+            let _g = AuditStoreLockGuard::lock_for_file(&trust_path);
+            let loaded = TrustStore::load();
+            assert!(!loaded.unwritable);
+            assert!(loaded.by_identity.is_empty());
+        }
+        let trust_quarantined = std::fs::read_dir(&app_dir)
+            .unwrap()
+            .flatten()
+            .find(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with("audit_trust.json.corrupt-") && n.ends_with(".bak")
+            })
+            .expect("corrupt trust store must be quarantined to .corrupt-*.bak");
+        assert_eq!(std::fs::read(trust_quarantined.path()).unwrap(), corrupt_trust);
+
+        // 3. `write_atomic` fails closed without leaving temp files or falling back to std::fs::write.
+        let dir_as_target = app_dir.join("cannot_replace_dir");
+        std::fs::create_dir_all(&dir_as_target).unwrap();
+        assert!(write_atomic(&dir_as_target, b"payload").is_err());
+        assert!(
+            !std::fs::read_dir(&app_dir)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().contains(".tmp-")),
+            "failed write_atomic must clean up its temp file"
+        );
+
+        // 4. Failed `TrustStore::save` must NOT cache unsaved entries in `TRUST_STORE_CACHE`.
+        let _ = std::fs::remove_file(&trust_path);
+        std::fs::create_dir_all(&trust_path).unwrap(); // make TRUST_FILE a directory so save fails
+        let mut fake_trust = TrustStore::default();
+        fake_trust.by_identity.insert(
+            "name:ghost".into(),
+            vec![TrustRecord {
+                pubkey_hex: "aa".repeat(64),
+                fingerprint: "AAAA".into(),
+                first_seen_ms: 1,
+                last_seen_ms: 1,
+                display_name: "Ghost".into(),
+                os_user: "g".into(),
+                machine: "m".into(),
+            }],
+        );
+        {
+            let _g = AuditStoreLockGuard::lock_for_file(&trust_path);
+            fake_trust.save();
+        }
+        let ghost = AuditAuthor {
+            display_name: "Ghost".into(),
+            os_user: "g".into(),
+            machine: "m".into(),
+            pubkey_hex: "bb".repeat(64),
+        };
+        assert_eq!(
+            trust_badge_for_author(&ghost, None),
+            AuthorTrustBadge::FirstSeen,
+            "failed TrustStore::save must not poison in-memory TRUST_STORE_CACHE"
+        );
+        let _ = std::fs::remove_dir(&trust_path);
+        drop(env);
+    }
+
+    #[test]
+    fn h15_path_watermark_blocks_new_doc_id_bypass_and_same_seq_fork() {
+        let env = crate::test_env::TestEnv::new("audit-store-h15");
+        let kp = sheetcore::audit::generate_keypair().unwrap();
+        let author = AuditAuthor {
+            display_name: "张审核".into(),
+            os_user: "zhang".into(),
+            machine: "FIN-09".into(),
+            pubkey_hex: kp.pubkey_hex.clone(),
+        };
+
+        // Witness strict-audited doc A (#2, strict=true) at `strict_path`.
+        let strict_path = env.root().join("strict_budget.xlsx");
+        let mut wb_a1 = Workbook::new_blank();
+        wb_a1.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        let mut log_a =
+            AuditLog::enable_with_policy(&wb_a1, author.clone(), &kp, 1_700_000_000_000, true)
+                .unwrap();
+        let mut wb_a2 = wb_a1.clone();
+        wb_a2.sheets[0].set(0, 0, Cell { value: Value::Number(20.0), formula: None });
+        let diff_a = compute_net_diff(&wb_a1, &wb_a2, &author, &HashMap::new(), &[]);
+        log_a
+            .append_commit(&wb_a2, author.clone(), &kp, "保存", &diff_a, &[], None, 1_700_000_060_000)
+            .unwrap();
+        let doc_a_id = log_a.doc_id.clone();
+        let doc_a_hash = log_a.head_hash().to_string();
+        wb_a2.audit.log = Some(Arc::new(log_a.clone()));
+        let v_a = verify_workbook_full(Some(&strict_path), &wb_a2, None).unwrap();
+        assert_eq!(v_a.severity, AuditSeverity::Verified);
+
+        // Attacker strips audit, re-enables fresh non-strict audit -> brand-new doc B at SAME path.
+        let mut wb_b = Workbook::new_blank();
+        wb_b.sheets[0].set(0, 0, Cell { value: Value::Number(999.0), formula: None });
+        let log_b =
+            AuditLog::enable_with_policy(&wb_b, author.clone(), &kp, 1_700_000_120_000, false)
+                .unwrap();
+        assert_ne!(log_b.doc_id, doc_a_id);
+        wb_b.audit.log = Some(Arc::new(log_b.clone()));
+
+        // 1. `verify_workbook_full` MUST flag Tampered + RollbackDetected and NOT overwrite path watermark.
+        let v_bypass = verify_workbook_full(Some(&strict_path), &wb_b, None).unwrap();
+        assert_eq!(v_bypass.severity, AuditSeverity::Tampered);
+        assert!(v_bypass.strict_tamper_alert);
+        assert!(v_bypass.should_show_top_banner());
+        assert!(
+            v_bypass.issues.iter().any(|i| i.kind == AuditIssueKind::RollbackDetected),
+            "replacing strict-audited path with new doc_id must raise RollbackDetected"
+        );
+
+        // 2. `verify_after_clean_save` and `record_verified_watermark` MUST ALSO refuse overwriting doc A.
+        let v_save = verify_after_clean_save(
+            Some(&strict_path),
+            &log_b,
+            sheetcore::audit::workbook_state_hash(&wb_b),
+            None,
+        );
+        assert_eq!(v_save.severity, AuditSeverity::Tampered);
+        assert!(v_save.issues.iter().any(|i| i.kind == AuditIssueKind::RollbackDetected));
+
+        record_verified_watermark(Some(&strict_path), &log_b);
+        let ph = normalized_path_hash(&strict_path);
+        {
+            let _g = AuditStoreLockGuard::lock_default();
+            let store = WatermarkStore::load();
+            let pw = store.by_path_hash.get(&ph).expect("path watermark must remain");
+            assert_eq!(pw.doc_id, doc_a_id, "strict path watermark must NOT be overwritten by doc B");
+            assert!(pw.strict);
+            assert_eq!(pw.max_seq, 2);
+            assert_eq!(pw.head_hash, doc_a_hash);
+        }
+
+        // 3. Same-seq fork on doc A at `strict_path`: `record_verified_watermark` must NOT overwrite head_hash.
+        let mut wb_fork = wb_a1.clone();
+        wb_fork.sheets[0].set(0, 0, Cell { value: Value::Number(777.0), formula: None });
+        let mut log_fork =
+            AuditLog::enable_with_policy(&wb_a1, author.clone(), &kp, 1_700_000_000_000, true)
+                .unwrap();
+        log_fork.doc_id = doc_a_id.clone();
+        let diff_f = compute_net_diff(&wb_a1, &wb_fork, &author, &HashMap::new(), &[]);
+        log_fork
+            .append_commit(&wb_fork, author.clone(), &kp, "分叉", &diff_f, &[], None, 1_700_000_060_000)
+            .unwrap();
+        assert_eq!(log_fork.head_seq(), 2);
+        assert_ne!(log_fork.head_hash(), doc_a_hash);
+        record_verified_watermark(Some(&strict_path), &log_fork);
+        {
+            let _g = AuditStoreLockGuard::lock_default();
+            let store = WatermarkStore::load();
+            let pw = store.by_path_hash.get(&ph).unwrap();
+            assert_eq!(pw.head_hash, doc_a_hash, "same-seq fork must NOT overwrite path watermark");
+        }
+
+        // 4. Non-strict path replaced by a different doc_id -> Warning + RollbackDetected, path watermark preserved.
+        let normal_path = env.root().join("normal_budget.xlsx");
+        let mut wb_c = Workbook::new_blank();
+        wb_c.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        let log_c =
+            AuditLog::enable_with_policy(&wb_c, author.clone(), &kp, 1_700_000_000_000, false)
+                .unwrap();
+        let doc_c_id = log_c.doc_id.clone();
+        wb_c.audit.log = Some(Arc::new(log_c));
+        assert_eq!(
+            verify_workbook_full(Some(&normal_path), &wb_c, None).unwrap().severity,
+            AuditSeverity::Verified
+        );
+
+        let v_norm_swap = verify_workbook_full(Some(&normal_path), &wb_b, None).unwrap();
+        assert_eq!(v_norm_swap.severity, AuditSeverity::Warning);
+        assert!(v_norm_swap.issues.iter().any(|i| i.kind == AuditIssueKind::RollbackDetected));
+        let ph_norm = normalized_path_hash(&normal_path);
+        {
+            let _g = AuditStoreLockGuard::lock_default();
+            let store = WatermarkStore::load();
+            assert_eq!(
+                store.by_path_hash.get(&ph_norm).unwrap().doc_id,
+                doc_c_id,
+                "non-strict path watermark must NOT be silently overwritten on doc_id mismatch"
+            );
+        }
+        drop(env);
     }
 }

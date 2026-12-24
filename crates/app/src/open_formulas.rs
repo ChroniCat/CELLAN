@@ -37,7 +37,7 @@ pub(super) fn spawn_calculation(
 /// Only links whose cached values actually changed invalidate Excel's cached formula values;
 /// untrusted or missing links keep their cached values untouched instead of forcing a full recalc.
 fn prepare_open_links(mut snapshot: Workbook, offline_binary: bool) -> (Workbook, Vec<usize>, bool) {
-    if snapshot.links.is_empty() || offline_binary {
+    if snapshot.links.is_empty() || offline_binary || snapshot.document_signature_source.is_some() {
         return (snapshot, Vec::new(), false);
     }
     let was_refreshed: Vec<bool> = snapshot.links.iter().map(|l| l.refreshed).collect();
@@ -528,9 +528,10 @@ pub(super) fn finish_open_with_aux_xlinks(
 
     if cancelled() { return; }
     // Retained BIFF8/XLSB files keep their original binary container and cannot rewrite
-    // `SUPBOOK`/`XCT`/`CRN` external-link caches on in-place save; keep their links offline.
+    // `SUPBOOK`/`XCT`/`CRN` external-link caches on in-place save; signed workbooks must
+    // also never silently mutate external link caches on open.
     let offline_binary = preserved_references
-        || crate::doc_io::xlinks::is_offline_binary_xlinks(&wb);
+        || crate::doc_io::xlinks::is_auto_xlinks_suppressed(&wb);
     let (wb, changed_links, has_untrusted_xlinks) = prepare_open_links(wb, offline_binary);
     if let Some(flag) = untrusted_xlinks.as_ref() {
         flag.store(

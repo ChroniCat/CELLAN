@@ -205,6 +205,13 @@ pub(crate) trait DocIoHost {
 
     // Delegate actions onto existing sibling subsystems
     fn ensure_audit_keypair(&mut self) -> Result<sheetcore::audit::AuditKeyPair, String>;
+    fn sync_audit_undo_steps(
+        _wb: &Workbook,
+        _undo: &sheetcore::undo::UndoStack,
+        _audit_state: &mut DocAuditState,
+        _my_name: &str,
+        _keypair_cache: Option<&sheetcore::audit::AuditKeyPair>,
+    ) {}
     fn prepare_audit_save_ctx(
         wb: &Workbook,
         audit_state: &DocAuditState,

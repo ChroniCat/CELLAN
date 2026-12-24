@@ -3273,6 +3273,10 @@ impl SheetApp {
     /// 带 GUI 上下文的自动刷新巡检：在连续录入期间将自动刷新防抖 200ms，
     /// 避免每次敲 Enter 立刻在 UI 线程重算透视表造成「打字慢半拍」。
     pub(crate) fn tick_pivot_auto_refresh_with_ctx(&mut self, ctx: Option<&egui::Context>) {
+        if self.wb.document_signature_source.is_some() {
+            self.tasks.refresh_pivots_on_open.clear();
+            return;
+        }
         if self.wb.pivots.is_empty() && self.tasks.refresh_pivots_on_open.is_empty() {
             return;
         }

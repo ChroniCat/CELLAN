@@ -117,6 +117,14 @@ pub(crate) trait FillOpHost {
         deltas: &[sheetcore::undo::CellDelta],
         total: usize,
     );
+    fn record_cow_batch_revision_and_audit(
+        &mut self,
+        _label: &str,
+        _sheet_idx: usize,
+        _before: &sheetcore::Sheet,
+        _sample: &[sheetcore::undo::CellDelta],
+        _total: usize,
+    ) {}
     #[allow(clippy::too_many_arguments)]
     fn commit_fill_move_references_tx(
         &mut self,
@@ -1516,9 +1524,6 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                     (before_sheet, changed, sample, has_formula, dv_changed, col_style_changed)
                 };
                 if changed > 0 || dv_changed || col_style_changed {
-                    if !sample.is_empty() {
-                        host.record_revision_sample(label, &sample, changed);
-                    }
                     let (focus, recalc) = {
                         let ctx = host.ctx_mut();
                         ctx.wb.calc_manual |= ctx.manual_calc;
@@ -1533,6 +1538,13 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                         .commit_fill_cow_batch_tx(label, si, &before_sheet, focus, recalc, dv_changed)
                         .is_some()
                     {
+                        host.record_cow_batch_revision_and_audit(
+                            label,
+                            si,
+                            &before_sheet,
+                            &sample,
+                            changed,
+                        );
                         host.set_repeat_action(RepeatAction::FillRight);
                     }
                 }
@@ -2160,9 +2172,6 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
             (before_sheet, changed, sample, has_formula, dv_changed)
         };
         if changed > 0 || dv_changed {
-            if !sample.is_empty() {
-                host.record_revision_sample(label, &sample, changed);
-            }
             let (focus, recalc) = {
                 let ctx = host.ctx_mut();
                 ctx.wb.calc_manual |= ctx.manual_calc;
@@ -2177,6 +2186,13 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 .commit_fill_cow_batch_tx(label, si, &before_sheet, focus, recalc, dv_changed)
                 .is_some()
             {
+                host.record_cow_batch_revision_and_audit(
+                    label,
+                    si,
+                    &before_sheet,
+                    &sample,
+                    changed,
+                );
                 host.set_repeat_action(if down {
                     RepeatAction::FillDown
                 } else {

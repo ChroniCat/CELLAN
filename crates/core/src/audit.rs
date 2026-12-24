@@ -2902,6 +2902,96 @@ fn compute_net_diff_metadata(
 }
 
 /// 逐页（CoW O(1) 跳过未改页）以零堆分配 `CellView` 流式回调每格净变更（严格保持 `(sheet, page, row, col)` 顺序）。
+/// Fast CoW page-and-slab diff between two snapshots of the same sheet:
+/// invokes `on_cell(row, col)` for every cell whose audited value/formula changed,
+/// skipping identical pages (`same_page`) and identical column slabs (`Arc::ptr_eq`) in O(1).
+pub fn for_each_changed_cell(
+    before: &Sheet,
+    after: &Sheet,
+    mut on_cell: impl FnMut(u32, u32),
+) {
+    let max_row_b = before.used_bounds().map(|b| b.2);
+    let max_row_c = after.used_bounds().map(|b| b.2);
+    let Some(max_row) = (match (max_row_b, max_row_c) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }) else {
+        return;
+    };
+    let last_page = max_row / PAGE_ROWS;
+    for page_idx in 0..=last_page {
+        if before.same_page(after, page_idx) {
+            continue;
+        }
+        let base_row = page_idx * PAGE_ROWS;
+        let bp = before.cells().page(page_idx);
+        let cp = after.cells().page(page_idx);
+        crate::store::PageCols::for_each_union_col_in(
+            bp.map(|p| &p.cols),
+            cp.map(|p| &p.cols),
+            0,
+            u32::MAX,
+            |col, sa, sb| match (sa, sb) {
+                (Some(a), Some(b)) => {
+                    if Arc::ptr_eq(a, b) {
+                        return;
+                    }
+                    let ma = a.row_mask();
+                    let mb = b.row_mask();
+                    for w in 0..4 {
+                        let mut bits = ma[w] | mb[w];
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros();
+                            bits &= bits - 1;
+                            let ro = (w as u32) * 64 + tz;
+                            let diff = match (a.get_view(ro), b.get_view(ro)) {
+                                (Some(vb), Some(vc)) => !cells_audit_equal(vb, vc),
+                                (Some(vb), None) => !cell_view_is_empty(vb),
+                                (None, Some(vc)) => !cell_view_is_empty(vc),
+                                (None, None) => false,
+                            };
+                            if diff {
+                                on_cell(base_row + ro, col);
+                            }
+                        }
+                    }
+                }
+                (Some(a), None) => {
+                    let ma = a.row_mask();
+                    for w in 0..4 {
+                        let mut bits = ma[w];
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros();
+                            bits &= bits - 1;
+                            let ro = (w as u32) * 64 + tz;
+                            if a.get_view(ro).is_some_and(|vb| !cell_view_is_empty(vb)) {
+                                on_cell(base_row + ro, col);
+                            }
+                        }
+                    }
+                }
+                (None, Some(b)) => {
+                    let mb = b.row_mask();
+                    for w in 0..4 {
+                        let mut bits = mb[w];
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros();
+                            bits &= bits - 1;
+                            let ro = (w as u32) * 64 + tz;
+                            if b.get_view(ro).is_some_and(|vc| !cell_view_is_empty(vc)) {
+                                on_cell(base_row + ro, col);
+                            }
+                        }
+                    }
+                }
+                (None, None) => {}
+            },
+        );
+    }
+}
+
 fn stream_net_diff_cells<'a>(
     baseline: &'a Workbook,
     current: &'a Workbook,

@@ -773,3 +773,123 @@ fn h12_untrusted_unc_and_missing_local_xlinks_preserve_cached_values_on_open() {
         assert_eq!(app.wb.sheets[0].value(0, 3), Value::Number(43.0), "downstream of [2] stays 43");
     }
 }
+
+#[test]
+fn h14_signed_workbook_skips_auto_open_and_idle_xlinks_and_pivot_refresh() {
+    let env = TestEnv::new("h14-signed-auto-refresh");
+
+    // 1. External link sibling file whose live value differs from signed workbook's cache.
+    let src_path = env.path("source_live.xlsx");
+    let mut src_wb = Workbook::new_blank();
+    src_wb.sheets[0].name = "Src".into();
+    src_wb.sheets[0].set(0, 0, Cell { value: Value::Number(999.0), formula: None });
+    sheetcore::xlsx::save(&src_path, &src_wb).unwrap();
+
+    let signed_path = env.path("signed_with_links.xlsx");
+    write_fixture(&signed_path, COMPLETED, "<f>[1]Src!A1</f>", Some(42), 43, 1);
+    let mut local_link = sheetcore::xlinks::ExternalBook {
+        index: 1,
+        target: "source_live.xlsx".into(),
+        sheets: vec!["Src".into()],
+        ..Default::default()
+    };
+    local_link.cache.insert((0, 0, 0), Value::Number(42.0));
+    sheetcore::xlinks::ensure_parts(&signed_path, &[local_link]).unwrap();
+    sheetcore::patch::append_entry(&signed_path, "_xmlsignatures/origin.sigs", b"").unwrap();
+
+    let (mut app, ctx) = start_open(&signed_path);
+    settle(&mut app, &ctx, &signed_path);
+
+    assert!(app.wb.document_signature_source.is_some());
+    assert!(!app.wb.dirty, "opening signed workbook must not dirty it");
+    assert!(
+        !app.wb.links[0].refreshed,
+        "signed workbook must NOT auto-refresh external links on open"
+    );
+    assert_eq!(
+        app.wb.links[0].cache.get(&(0, 0, 0)),
+        Some(&Value::Number(42.0)),
+        "signed workbook must preserve cached external link value on open"
+    );
+    assert_eq!(app.wb.sheets[0].value(0, 1), Value::Number(42.0));
+    assert_eq!(app.wb.sheets[0].value(0, 2), Value::Number(43.0));
+
+    // Idle frames with `poll_auto_xlinks` must never start a background watcher or dirty the file.
+    app.app.xlink_last_check = None;
+    for _ in 0..5 {
+        let _ = frame(&mut app, &ctx, vec![]);
+    }
+    assert!(
+        app.app.xlink_bg_rx.is_none(),
+        "poll_auto_xlinks must NOT spawn persistent watcher on signed workbook"
+    );
+    assert!(!app.wb.dirty);
+    assert_eq!(app.wb.sheets[0].value(0, 1), Value::Number(42.0));
+
+    // 2. Signed workbook with `refresh_on_load` and `auto_refresh` PivotTable must NOT mutate on tick or open.
+    let mut p_app = SheetApp::new_with_context(&ctx, None);
+    p_app.wb.sheets[0].set(0, 0, Cell { value: Value::Text("Cat".into()), formula: None });
+    p_app.wb.sheets[0].set(0, 1, Cell { value: Value::Text("Val".into()), formula: None });
+    p_app.wb.sheets[0].set(1, 0, Cell { value: Value::Text("A".into()), formula: None });
+    p_app.wb.sheets[0].set(1, 1, Cell { value: Value::Number(500.0), formula: None });
+    p_app.wb.sheets.push(sheetcore::model::Sheet::new("Pivot"));
+    p_app.wb.sheets[1].set(0, 0, Cell { value: Value::Text("STALE-PIVOT".into()), formula: None });
+    let mut model = sheetcore::pivot_engine::PivotTableModel::new(
+        "SignedPivot".into(),
+        p_app.wb.sheet(0).name.clone(),
+        Some(p_app.wb.sheet(0).identity),
+        1,
+        (0, 0),
+        sheetcore::pivot_multi::PivotSpec2 {
+            source: (0, 0, 1, 1),
+            rows: vec![sheetcore::pivot_multi::AxisField::plain(0)],
+            cols: vec![],
+            filters: vec![],
+            values: vec![sheetcore::pivot_multi::ValueField {
+                col: 1,
+                agg: sheetcore::pivot::Agg::Sum,
+                label: None,
+                show_as: sheetcore::pivot_multi::ShowAs::Normal,
+                base: None,
+            }],
+            layout: Default::default(),
+        },
+    );
+    model.id = 7;
+    model.options.refresh_on_load = true;
+    model.options.auto_refresh = true;
+    model.last_source_rev = 0; // force mismatch with sheet revision
+    p_app.wb.pivots.push(model);
+
+    // First verify open_any path on a disk-signed workbook containing `refresh_on_load` pivot.
+    let signed_pivot_path = env.path("signed_with_pivot.xlsx");
+    sheetcore::xlsx::save(&signed_pivot_path, &p_app.wb).unwrap();
+    sheetcore::patch::append_entry(&signed_pivot_path, "_xmlsignatures/origin.sigs", b"").unwrap();
+    let (mut open_p_app, open_p_ctx) = start_open(&signed_pivot_path);
+    settle(&mut open_p_app, &open_p_ctx, &signed_pivot_path);
+    assert!(open_p_app.wb.document_signature_source.is_some());
+    assert!(
+        open_p_app.tasks.refresh_pivots_on_open.is_empty(),
+        "opening signed workbook must NOT queue refresh_on_load pivots"
+    );
+    assert!(!open_p_app.wb.dirty, "opening signed workbook with refresh_on_load pivot must stay clean");
+    assert_eq!(
+        open_p_app.wb.sheets[1].value(0, 0),
+        Value::Text("STALE-PIVOT".into()),
+        "signed workbook pivot table must NOT be recomputed on open"
+    );
+
+    // Also verify `tick_pivot_auto_refresh` skips both `refresh_pivots_on_open` and `auto_refresh`.
+    p_app.wb.document_signature_source = Some([0xAB; 32]);
+    p_app.wb.dirty = false;
+    p_app.tasks.refresh_pivots_on_open = vec![7];
+
+    p_app.tick_pivot_auto_refresh();
+    assert!(p_app.tasks.refresh_pivots_on_open.is_empty());
+    assert!(!p_app.wb.dirty, "signed workbook must stay clean after tick_pivot_auto_refresh");
+    assert_eq!(
+        p_app.wb.sheets[1].value(0, 0),
+        Value::Text("STALE-PIVOT".into()),
+        "signed workbook pivot table must NOT be silently recomputed on open/idle"
+    );
+}

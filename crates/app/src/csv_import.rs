@@ -1239,6 +1239,12 @@ impl SheetApp {
             crate::recalc_sched::dispose_large_value(update);
             return;
         }
+        let audit_before = self
+            .doc
+            .audit
+            .audit_state
+            .tracking_active(&self.wb)
+            .then(|| self.wb.sheet(idx).clone());
         let live = self.wb.sheet_mut(idx);
         if !whole_snapshot_matches {
             if use_rects {
@@ -1275,7 +1281,6 @@ impl SheetApp {
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.tasks.last_edit = Some(std::time::Instant::now());
-        self.record_revision_sample(update.label, &update.revision_sample, update.changed);
         match update.history {
             PreparedHistory::Action(action) => self.undo.push_prepared(action),
             PreparedHistory::Cow(Some(batch)) => self.undo.push_prepared_cow_batch(batch),
@@ -1283,6 +1288,25 @@ impl SheetApp {
         }
         if let Some(source) = registered_link {
             self.undo.record_link_registration(prior, (idx, source.at.0, source.at.1), source);
+        }
+        if let Some(before_sheet) = audit_before {
+            self.record_cow_batch_revision_and_audit(
+                update.label,
+                idx,
+                &before_sheet,
+                &update.revision_sample,
+                update.changed,
+            );
+            crate::recalc_sched::dispose_large_value(before_sheet);
+        } else {
+            self.audit_sync_undo_steps();
+            if !update.revision_sample.is_empty() {
+                self.record_revision_sample_only(
+                    update.label,
+                    &update.revision_sample,
+                    update.changed,
+                );
+            }
         }
         self.broadcast_cells(&update.broadcast);
         self.sync_external_sources_meta(before_sources, was_shared_only);

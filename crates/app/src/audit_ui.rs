@@ -21,15 +21,30 @@ use std::sync::Arc;
 
 use crate::audit_view::{self, AuditTimeRange};
 
-/// 未落盘的样式/保护/恢复缺口等批量摘要事件（带单调序号与可选撤销 ID，确保保存并发安全且支持 Ctrl+Z 还原）
+/// 未落盘的样式/保护/恢复缺口等批量摘要事件（带单调序号、工作表稳定 ID 与可选撤销 ID，确保保存并发安全、重命名不串表且支持 Ctrl+Z 还原）
 #[derive(Clone)]
 pub(crate) struct PendingBulkOp {
     pub seq: u64,
     pub undo_id: Option<u64>,
+    pub sheet_id: Option<u64>,
     pub sheet_name: String,
     pub author: AuditAuthor,
     pub kind: String,
     pub summary: String,
+}
+
+fn resolve_bulk_op_sheet_name(wb: &Workbook, b: &PendingBulkOp) -> String {
+    if let Some(id) = b.sheet_id {
+        if let Some(sh) = wb.sheets.iter().find(|sh| sh.identity == id) {
+            return sh.name.clone();
+        }
+        // Original sheet was deleted; if a newly created sheet now reuses the same name,
+        // disambiguate so `assemble_bulk_ops` never attributes old ops to the new sheet.
+        if wb.sheets.iter().any(|sh| sh.name == b.sheet_name) {
+            return format!("{} (已删除)", b.sheet_name);
+        }
+    }
+    b.sheet_name.clone()
 }
 
 /// 尚未随提交签入的一步操作。`step.structural_before` 在保存时按 `seq` 计算。
@@ -548,6 +563,70 @@ impl DirtyCellAuthors {
             Arc::new(this.shifted_structural(sheet_id, op))
         }
     }
+
+    /// Returns `true` if any entry in this overlay chain lies inside the deleted row/col band of `op`.
+    pub(crate) fn any_in_deleted_band(
+        &self,
+        sheet_id: u64,
+        op: &sheetcore::structural::Structural,
+    ) -> bool {
+        let (is_row, at, end) = match *op {
+            sheetcore::structural::Structural::DeleteRows { at, n } => (true, at, at.saturating_add(n)),
+            sheetcore::structural::Structural::DeleteCols { at, n } => (false, at, at.saturating_add(n)),
+            _ => return false,
+        };
+        let top = self.cells.keys().any(|&(sid, r, c)| {
+            sid == sheet_id && if is_row { r >= at && r < end } else { c >= at && c < end }
+        });
+        top || self
+            .base
+            .as_deref()
+            .is_some_and(|b| b.any_in_deleted_band(sheet_id, op))
+    }
+
+    /// Restore ONLY cell attributions from `prev` that fell inside the deleted row/col band
+    /// of `op`, preserving all newer remote/local edits outside that band.
+    pub(crate) fn restore_deleted_band_from(
+        &mut self,
+        prev: &Self,
+        sheet_id: u64,
+        op: &sheetcore::structural::Structural,
+    ) {
+        let (is_row, at, end) = match *op {
+            sheetcore::structural::Structural::DeleteRows { at, n } => (true, at, at.saturating_add(n)),
+            sheetcore::structural::Structural::DeleteCols { at, n } => (false, at, at.saturating_add(n)),
+            _ => return,
+        };
+        if let Some(base) = prev.base.as_deref() {
+            self.restore_deleted_band_from(base, sheet_id, op);
+        }
+        if prev.cells.is_empty() {
+            return;
+        }
+        let mut slot_remap: Vec<Option<u16>> = vec![None; prev.authors.len()];
+        for (&(sid, r, c), &old_idx) in &prev.cells {
+            if sid != sheet_id {
+                continue;
+            }
+            let in_band = if is_row { r >= at && r < end } else { c >= at && c < end };
+            if !in_band {
+                continue;
+            }
+            let Some(author) = prev.authors.get(old_idx as usize) else {
+                continue;
+            };
+            let new_idx = if let Some(mapped) = slot_remap.get(old_idx as usize).copied().flatten() {
+                mapped
+            } else {
+                let idx = self.intern_author(author);
+                if let Some(slot) = slot_remap.get_mut(old_idx as usize) {
+                    *slot = Some(idx);
+                }
+                idx
+            };
+            self.insert_idx((sid, r, c), new_idx);
+        }
+    }
 }
 
 /// 未落盘的插删行列结构操作（不直接改写内存 `wb.audit.log.blame`，仅在落盘签名时提交；支持 Ctrl+Z/Ctrl+Y 精确回滚）
@@ -961,28 +1040,50 @@ fn run_audit_sync_verify_slot(slot: &AuditSyncVerifySlot) {
                     drop(_budget_job);
                     crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
                 } else {
-                    arc.bind_workbook_sheets(&mut wb_snap);
-                    wb_snap.audit.log = Some(arc.clone());
-                    wb_snap.audit.stripped_marker = None;
-                    wb_snap.audit.parse_error = None;
-                    audit_store::record_verified_watermark(path.as_deref(), &arc);
-                    let ver = audit_store::verify_workbook_full(
-                        path.as_deref(),
-                        &wb_snap,
-                        my_pk.as_deref(),
-                    );
-                    drop(_serial);
-                    drop(_budget_job);
-                    if is_cancelled() {
-                        crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
+                    let state_matches = !core_check.has_external_gap()
+                        && core_check.expected_state_hash.as_deref()
+                            == Some(core_check.current_state_hash.as_str());
+                    if state_matches {
+                        arc.bind_workbook_sheets(&mut wb_snap);
+                        wb_snap.audit.log = Some(arc.clone());
+                        wb_snap.audit.stripped_marker = None;
+                        wb_snap.audit.parse_error = None;
+                        audit_store::record_verified_watermark(path.as_deref(), &arc);
+                        let ver = audit_store::verify_workbook_full(
+                            path.as_deref(),
+                            &wb_snap,
+                            my_pk.as_deref(),
+                        );
+                        drop(_serial);
+                        drop(_budget_job);
+                        if is_cancelled() {
+                            crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
+                        } else {
+                            let baseline = into_audit_baseline_arc(wb_snap);
+                            let _ = tx.send(crate::document_tasks::AuditSyncAsyncResult {
+                                doc_uid,
+                                doc_gen,
+                                event_seq,
+                                verified: Some((arc, ver, Some(baseline))),
+                            });
+                        }
                     } else {
-                        let baseline = into_audit_baseline_arc(wb_snap);
-                        let _ = tx.send(crate::document_tasks::AuditSyncAsyncResult {
-                            doc_uid,
-                            doc_gen,
-                            event_seq,
-                            verified: Some((arc, ver, baseline)),
-                        });
+                        // `wb_snap` already contains uncommitted concurrent edits whose state hash
+                        // differs from `arc.head_state_hash()`. Record the verified chain watermark
+                        // and deliver `arc`, but NEVER promote the dirty `wb_snap` into `baseline`
+                        // or wipe pending attributions.
+                        audit_store::record_verified_watermark(path.as_deref(), &arc);
+                        drop(_serial);
+                        drop(_budget_job);
+                        crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
+                        if !is_cancelled() {
+                            let _ = tx.send(crate::document_tasks::AuditSyncAsyncResult {
+                                doc_uid,
+                                doc_gen,
+                                event_seq,
+                                verified: Some((arc, None, None)),
+                            });
+                        }
                     }
                 }
             }
@@ -1501,6 +1602,7 @@ impl DocAuditState {
     pub(crate) fn push_bulk_op(
         &mut self,
         undo_id: Option<u64>,
+        sheet_id: Option<u64>,
         sheet_name: String,
         author: AuditAuthor,
         kind: impl Into<String>,
@@ -1513,6 +1615,7 @@ impl DocAuditState {
         self.dirty_bulk_ops.push(PendingBulkOp {
             seq,
             undo_id,
+            sheet_id,
             sheet_name,
             author,
             kind: kind.into(),
@@ -2087,6 +2190,7 @@ impl SheetApp {
             });
             self.doc.audit.audit_state.push_bulk_op(
                 None,
+                None,
                 "(工作簿)".into(),
                 author,
                 "恢复缺口",
@@ -2179,6 +2283,7 @@ impl SheetApp {
                     {
                         match res.verified {
                             Some((arc, ver, verified_base)) => {
+                                let state_matched = verified_base.is_some();
                                 let had_concurrent = res.doc_gen != self.doc_gen || self.wb.dirty;
                                 Self::apply_verified_audit_sync_for(
                                     &mut self.wb,
@@ -2192,7 +2297,7 @@ impl SheetApp {
                                     res.event_seq,
                                     had_concurrent,
                                 );
-                                if !had_concurrent {
+                                if state_matched && !had_concurrent {
                                     self.doc
                                         .audit
                                         .audit_state
@@ -2204,7 +2309,7 @@ impl SheetApp {
                                 self.status = "收到异常审计同步包（哈希链或签名校验失败），已拒绝".into();
                             }
                         }
-                    } else if let Some((_, _, base)) = res.verified {
+                    } else if let Some((_, _, Some(base))) = res.verified {
                         drop_audit_baseline_arc(base);
                     }
                     if let Some(c) = ctx {
@@ -2236,6 +2341,7 @@ impl SheetApp {
                                 ..Default::default()
                             });
                             self.doc.audit.audit_state.push_bulk_op(
+                                None,
                                 None,
                                 "(工作簿)".into(),
                                 author,
@@ -2328,6 +2434,7 @@ impl SheetApp {
                             .finish_in_flight(res.doc_uid, doc.core.doc_uid)
                         {
                             if let Some((arc, ver, verified_base)) = res.verified {
+                                let state_matched = verified_base.is_some();
                                 let had_concurrent = res.doc_gen != doc.core.doc_gen || doc.core.wb.dirty;
                                 Self::apply_verified_audit_sync_for(
                                     &mut doc.core.wb,
@@ -2341,7 +2448,7 @@ impl SheetApp {
                                     res.event_seq,
                                     had_concurrent,
                                 );
-                                if !had_concurrent {
+                                if state_matched && !had_concurrent {
                                     doc.state
                                         .audit
                                         .audit_state
@@ -2349,7 +2456,7 @@ impl SheetApp {
                                         .note_verified(doc.core.doc_gen, accepted_digest);
                                 }
                             }
-                        } else if let Some((_, _, base)) = res.verified {
+                        } else if let Some((_, _, Some(base))) = res.verified {
                             drop_audit_baseline_arc(base);
                         }
                     }
@@ -2393,6 +2500,7 @@ impl SheetApp {
                                     ..Default::default()
                                 };
                                 doc.state.audit.audit_state.push_bulk_op(
+                                    None,
                                     None,
                                     "(工作簿)".into(),
                                     author,
@@ -2640,7 +2748,7 @@ impl SheetApp {
         rev_len: usize,
         arc: Arc<AuditLog>,
         ver: Option<AuditVerification>,
-        verified_baseline: Arc<Workbook>,
+        verified_baseline: Option<Arc<Workbook>>,
         synced_event_seq: u64,
         had_concurrent_edits: bool,
     ) {
@@ -2648,6 +2756,15 @@ impl SheetApp {
         wb.audit.log = Some(arc);
         wb.audit.stripped_marker = None;
         wb.audit.parse_error = None;
+        let Some(verified_baseline) = verified_baseline else {
+            // `wb_snap` had uncommitted concurrent edits not yet covered by `arc.head_state_hash()`.
+            // Keep existing `baseline` and all pending attributions/structural ops/steps intact.
+            audit_state
+                .audit_sync_verifier
+                .last_accepted_cell_authors_id
+                .take();
+            return;
+        };
         replace_audit_baseline(&mut audit_state.baseline, Some(verified_baseline));
         if !had_concurrent_edits {
             if !audit_state.dirty_cell_authors.is_empty() {
@@ -2825,6 +2942,9 @@ impl SheetApp {
         name: &str,
         strict: bool,
     ) -> Result<Arc<AuditLog>, String> {
+        if self.tasks.saving.is_some() {
+            return Err("主持人正在保存工作簿，请稍后再试".into());
+        }
         if let Some(existing) = self.wb.audit.log.clone() {
             if !strict || existing.is_strict_tamper_alert() {
                 return Ok(existing);
@@ -2832,31 +2952,178 @@ impl SheetApp {
             if !self.doc.audit.audit_state.can_upgrade_to_strict(&self.wb) {
                 return Err("当前文档存在高危异常或已待升级，无法升级严格防篡改模式".into());
             }
+            self.audit_sync_undo_steps();
             let kp = self.ensure_audit_keypair()?;
-            let author = audit_store::current_author(&self.app.my_name, &kp);
+            let committer = audit_store::current_author(&self.app.my_name, &kp);
+            let normalize_author = |au: &AuditAuthor| -> AuditAuthor {
+                normalize_dirty_author(au, &committer).clone()
+            };
+            let cur_state_hash = sheetcore::audit::workbook_state_hash(&self.wb);
+            let existing_head_hash = existing.head_state_hash();
+            let state_changed = match existing_head_hash {
+                Some(exp) if !sheetcore::audit::is_v2_state_hash(exp) => {
+                    !sheetcore::audit::workbook_state_hash_matches(&self.wb, exp)
+                }
+                Some(exp) => exp != cur_state_hash.as_str(),
+                None => true,
+            };
+            let mut bulk_ops: Vec<(String, AuditAuthor, String, String)> = self
+                .doc
+                .audit
+                .audit_state
+                .dirty_bulk_ops
+                .iter()
+                .map(|b| {
+                    (
+                        resolve_bulk_op_sheet_name(&self.wb, b),
+                        normalize_author(&b.author),
+                        b.kind.clone(),
+                        b.summary.clone(),
+                    )
+                })
+                .collect();
+            bulk_ops.push((
+                "(工作簿)".into(),
+                committer.clone(),
+                "升级严格防篡改".into(),
+                format!("已应协作成员「{name}」请求升级为严格防篡改模式：外部软件修改或清除审计记录将触发高危红警"),
+            ));
+            let structural_ops: Vec<(String, AuditAuthor, sheetcore::structural::Structural)> =
+                structural_op_tuples(&self.wb, &self.doc.audit.audit_state.pending_structural_ops)
+                    .into_iter()
+                    .map(|(sname, au, op)| (sname, normalize_author(&au), op))
+                    .collect();
+            let merge_attributions: HashMap<(u64, (u32, u32, u32, u32)), AuditAuthor> = self
+                .doc
+                .audit
+                .audit_state
+                .dirty_merge_authors
+                .iter()
+                .map(|(&k, (_, au))| (k, normalize_author(au)))
+                .collect();
+            let steps: Vec<sheetcore::audit_ops::OpStep> = self
+                .doc
+                .audit
+                .audit_state
+                .pending_steps
+                .iter()
+                .map(|s| {
+                    let mut step = self.doc.audit.audit_state.with_structural_before(s);
+                    step.author = normalize_author(&step.author);
+                    if let Some(sh) = self.wb.sheets.iter().find(|sh| sh.identity == s.sheet_id) {
+                        step.sheet_name.clone_from(&sh.name);
+                    }
+                    step
+                })
+                .collect();
+            let co_signers: Vec<PeerAttestationInput> = self
+                .doc
+                .audit
+                .audit_state
+                .peer_attestations
+                .values()
+                .map(|(_, att)| att.clone())
+                .collect();
+            let external_gap_hash = self.doc.audit.audit_state.pending_external_gap.clone();
+            let now_ms = sheetcore::revision::now_ms();
             let mut upgraded = (*existing).clone();
+            upgraded.staged_steps = steps;
             upgraded.set_strict_tamper_alert();
-            let delta = sheetcore::audit::PendingAuditDelta::default();
+            let commit_ts = now_ms.max(upgraded.head().map(|c| c.ts_ms).unwrap_or(0));
             let action = format!("升级严格防篡改（{name}请求）");
-            upgraded
-                .append_commit(
-                    &self.wb,
-                    author,
-                    &kp,
-                    &action,
-                    &delta,
-                    &[],
-                    None,
-                    sheetcore::revision::now_ms(),
-                )
-                .map_err(|e| format!("升级严格防篡改失败：{e:#}"))?;
+            if let Some(base) = self.doc.audit.audit_state.baseline.as_deref() {
+                let cell_attributions = self
+                    .doc
+                    .audit
+                    .audit_state
+                    .dirty_cell_authors
+                    .materialize_non_committer_map(&committer);
+                upgraded
+                    .append_commit_from_diff_with_state_hash(
+                        base,
+                        &self.wb,
+                        cur_state_hash,
+                        committer,
+                        &kp,
+                        &action,
+                        &cell_attributions,
+                        &merge_attributions,
+                        &bulk_ops,
+                        &structural_ops,
+                        &co_signers,
+                        external_gap_hash,
+                        commit_ts,
+                        true,
+                    )
+                    .map_err(|e| format!("升级严格防篡改失败：{e:#}"))?;
+            } else if state_changed {
+                return Err(
+                    "当前工作簿有未保存改动且缺少审计基线，请先由主持人保存后再升级严格防篡改模式"
+                        .into(),
+                );
+            } else {
+                let mut delta = sheetcore::audit::PendingAuditDelta::default();
+                for (sname, au, kind, summary) in &bulk_ops {
+                    delta.bulk_ops.push((
+                        sname.clone(),
+                        au.clone(),
+                        kind.clone(),
+                        summary.clone(),
+                        String::new(),
+                    ));
+                }
+                delta.structural_ops.extend(structural_ops);
+                for sh in &self.wb.sheets {
+                    delta.sheet_bindings.push(sheetcore::audit::SheetAuditBinding {
+                        identity: sh.identity,
+                        audit_slot_hint: sh.audit_sheet_idx,
+                        old_name: sh.audit_sheet_idx.map(|_| sh.name.clone()),
+                        new_name: sh.name.clone(),
+                    });
+                }
+                upgraded
+                    .append_commit_with_state_hash(
+                        &self.wb,
+                        cur_state_hash,
+                        committer,
+                        &kp,
+                        &action,
+                        &delta,
+                        &co_signers,
+                        external_gap_hash,
+                        commit_ts,
+                    )
+                    .map_err(|e| format!("升级严格防篡改失败：{e:#}"))?;
+            }
+            audit_store::archive_folded(&mut upgraded);
             let arc = upgraded.into_shared();
             for sh in self.wb.sheets.iter_mut() {
                 sh.audit_sheet_idx = arc.resolve_sheet_slot_by_name(&sh.name);
             }
             self.wb.audit.log = Some(arc.clone());
+            self.wb.audit.stripped_marker = None;
+            self.wb.audit.parse_error = None;
             self.doc.audit.audit_state.pending_upgrade_strict = false;
-            self.doc.audit.audit_state.baseline = Some(Arc::new(self.wb.clone()));
+            replace_audit_baseline(
+                &mut self.doc.audit.audit_state.baseline,
+                Some(into_audit_baseline_arc(self.wb.clone())),
+            );
+            if !self.doc.audit.audit_state.dirty_cell_authors.is_empty() {
+                let old = std::mem::replace(
+                    &mut self.doc.audit.audit_state.dirty_cell_authors,
+                    Arc::new(DirtyCellAuthors::default()),
+                );
+                drop_dirty_cell_authors_arc(old);
+            }
+            self.doc.audit.audit_state.dirty_merge_authors.clear();
+            self.doc.audit.audit_state.dirty_bulk_ops.clear();
+            self.doc.audit.audit_state.pending_steps.clear();
+            self.doc.audit.audit_state.redo_bulk_ops.clear();
+            self.doc.audit.audit_state.settle_structural_ops(u64::MAX);
+            self.doc.audit.audit_state.peer_attestations.clear();
+            self.doc.audit.audit_state.pending_external_gap = None;
+            self.doc.audit.audit_state.guest_attest_first_dirty = None;
+            self.doc.audit.audit_state.guest_attest_last_dirty = None;
             self.doc.audit.audit_state.verification =
                 Some(arc.verify_against_workbook(&self.wb));
             self.finish_post_mutation_effects(
@@ -2899,7 +3166,10 @@ impl SheetApp {
         self.doc.audit.audit_state.auto_enable_disabled = false;
         self.doc.audit.audit_state.pending_strict_tamper_alert = false;
         self.doc.audit.audit_state.pending_upgrade_strict = false;
-        self.doc.audit.audit_state.baseline = Some(Arc::new(self.wb.clone()));
+        replace_audit_baseline(
+            &mut self.doc.audit.audit_state.baseline,
+            Some(into_audit_baseline_arc(self.wb.clone())),
+        );
         if !self.doc.audit.audit_state.dirty_cell_authors.is_empty() {
             let old = std::mem::replace(
                 &mut self.doc.audit.audit_state.dirty_cell_authors,
@@ -2911,9 +3181,15 @@ impl SheetApp {
         self.doc.audit.audit_state.dirty_bulk_ops.clear();
         self.doc.audit.audit_state.pending_steps.clear();
         self.doc.audit.audit_state.redo_bulk_ops.clear();
-        self.doc.audit.audit_state.pending_structural_ops.clear();
-        self.doc.audit.audit_state.redo_structural_ops.clear();
+        clear_pending_structural_ops(&mut self.doc.audit.audit_state.pending_structural_ops);
+        clear_pending_structural_ops(&mut self.doc.audit.audit_state.redo_structural_ops);
+        self.doc.audit.audit_state.saved_structural_ops.clear();
+        self.doc.audit.audit_state.popped_structural_ops.clear();
+        self.doc.audit.audit_state.peer_attestations.clear();
         self.doc.audit.audit_state.pending_external_gap = None;
+        self.doc.audit.audit_state.guest_attest_first_dirty = None;
+        self.doc.audit.audit_state.guest_attest_last_dirty = None;
+        self.doc.audit.audit_state.step_cursor = self.undo.checkpoint();
         self.doc.audit.audit_state.verification =
             Some(arc.verify_against_workbook(&self.wb));
         self.finish_post_mutation_effects(
@@ -3054,11 +3330,9 @@ impl SheetApp {
             }
         }
         if only_style {
-            let sheet_name = deltas
-                .first()
-                .and_then(|d| self.wb.sheets.get(d.sheet))
-                .map(|s| s.name.clone())
-                .unwrap_or_default();
+            let first_sh = deltas.first().and_then(|d| self.wb.sheets.get(d.sheet));
+            let sheet_id = first_sh.map(|s| s.identity);
+            let sheet_name = first_sh.map(|s| s.name.clone()).unwrap_or_default();
             let first = &deltas[0];
             let (mut r1, mut c1, mut r2, mut c2) = (first.row, first.col, first.row, first.col);
             for d in deltas {
@@ -3079,6 +3353,7 @@ impl SheetApp {
             let undo_id = self.undo.top_undo_id();
             self.doc.audit.audit_state.push_bulk_op(
                 undo_id,
+                sheet_id,
                 sheet_name,
                 author,
                 "格式变更",
@@ -3091,6 +3366,153 @@ impl SheetApp {
             let now = std::time::Instant::now();
             self.doc.audit.audit_state.guest_attest_first_dirty.get_or_insert(now);
             self.doc.audit.audit_state.guest_attest_last_dirty = Some(now);
+        }
+    }
+
+    /// 本地大批量 CoW 单表编辑（粘贴/排序/去重/填充/导入，可能超过 200 格采样上限）全量审计归属：
+    /// 利用页级/列块级 `Arc::ptr_eq` 快路径精确登记所有发生值/公式变更的单元格（绝不按 200 格截断），
+    /// 若纯样式改动则按当前 `undo.top_undo_id()` 登记单条批量格式摘要，并在访客侧标记待联署。
+    pub(crate) fn audit_note_local_cow_sheet_diff(
+        &mut self,
+        label: &str,
+        sheet_idx: usize,
+        before: &sheetcore::Sheet,
+        sample: &[sheetcore::undo::CellDelta],
+        total: usize,
+    ) {
+        if !self.doc.audit.audit_state.tracking_active(&self.wb) {
+            return;
+        }
+        let Some(author) = self.local_audit_author_lightweight() else {
+            return;
+        };
+        let Some(sh) = self.wb.sheets.get(sheet_idx) else {
+            return;
+        };
+        let sheet_id = sh.identity;
+        let sheet_name = sh.name.clone();
+        let mut changed_cells = 0usize;
+        let mut author_idx: Option<u16> = None;
+        sheetcore::audit::for_each_changed_cell(before, sh, |r, c| {
+            let map = DirtyCellAuthors::fork_or_mut(&mut self.doc.audit.audit_state.dirty_cell_authors);
+            let idx = *author_idx.get_or_insert_with(|| map.intern_author(&author));
+            map.insert_idx((sheet_id, r, c), idx);
+            changed_cells += 1;
+        });
+        if changed_cells > 0 {
+            if self.net.as_ref().is_some_and(|n| !n.hosting) {
+                let now = std::time::Instant::now();
+                self.doc.audit.audit_state.guest_attest_first_dirty.get_or_insert(now);
+                self.doc.audit.audit_state.guest_attest_last_dirty = Some(now);
+            }
+        } else if !sample.is_empty() || total > 0 {
+            let range = if let Some(first) = sample.first() {
+                let (mut r1, mut c1, mut r2, mut c2) = (first.row, first.col, first.row, first.col);
+                for d in sample {
+                    r1 = r1.min(d.row);
+                    c1 = c1.min(d.col);
+                    r2 = r2.max(d.row);
+                    c2 = c2.max(d.col);
+                }
+                if (r1, c1) == (r2, c2) {
+                    sheetcore::model::cell_name(r1, c1)
+                } else {
+                    format!(
+                        "{}:{}",
+                        sheetcore::model::cell_name(r1, c1),
+                        sheetcore::model::cell_name(r2, c2)
+                    )
+                }
+            } else {
+                String::new()
+            };
+            let count = total.max(sample.len());
+            let undo_id = self.undo.top_undo_id();
+            self.doc.audit.audit_state.push_bulk_op(
+                undo_id,
+                Some(sheet_id),
+                sheet_name,
+                author,
+                "格式变更",
+                if range.is_empty() {
+                    format!("{label}（{count} 格）")
+                } else {
+                    format!("{label} {range}（{count} 格）")
+                },
+            );
+        }
+    }
+
+    /// 本地跨表批量按键归属（如「全部替换」修改超过 200 格）：
+    /// 逐格登记所有 `keys` 中值/公式相对 `before` 发生变更的单元格；纯样式替换按工作表登记格式摘要。
+    pub(crate) fn audit_note_local_sheet_keys_diff<'a>(
+        &mut self,
+        label: &str,
+        before: &Workbook,
+        sheets_keys: impl IntoIterator<Item = (usize, &'a [(u32, u32)])>,
+        sample: &[sheetcore::undo::CellDelta],
+        total: usize,
+    ) {
+        if !self.doc.audit.audit_state.tracking_active(&self.wb) {
+            return;
+        }
+        let Some(author) = self.local_audit_author_lightweight() else {
+            return;
+        };
+        let mut changed_cells = 0usize;
+        let mut author_idx: Option<u16> = None;
+        let mut first_sheet: Option<(u64, String)> = None;
+        for (si, keys) in sheets_keys {
+            let Some(after_sh) = self.wb.sheets.get(si) else {
+                continue;
+            };
+            let before_sh = before.sheets.get(si);
+            let sheet_id = after_sh.identity;
+            if first_sheet.is_none() && !keys.is_empty() {
+                first_sheet = Some((sheet_id, after_sh.name.clone()));
+            }
+            for &(r, c) in keys {
+                let b_val = before_sh.and_then(|s| s.get_view(r, c));
+                let a_val = after_sh.get_view(r, c);
+                let changed = match (b_val, a_val) {
+                    (Some(bv), Some(av)) => bv.value() != av.value() || bv.formula() != av.formula(),
+                    (None, Some(_)) | (Some(_), None) => true,
+                    (None, None) => false,
+                };
+                if changed {
+                    let map = DirtyCellAuthors::fork_or_mut(
+                        &mut self.doc.audit.audit_state.dirty_cell_authors,
+                    );
+                    let idx = *author_idx.get_or_insert_with(|| map.intern_author(&author));
+                    map.insert_idx((sheet_id, r, c), idx);
+                    changed_cells += 1;
+                }
+            }
+        }
+        if changed_cells > 0 {
+            if self.net.as_ref().is_some_and(|n| !n.hosting) {
+                let now = std::time::Instant::now();
+                self.doc.audit.audit_state.guest_attest_first_dirty.get_or_insert(now);
+                self.doc.audit.audit_state.guest_attest_last_dirty = Some(now);
+            }
+        } else if !sample.is_empty() || total > 0 {
+            let (sheet_id, sheet_name) = first_sheet.map_or_else(
+                || {
+                    let sh = sample.first().and_then(|d| self.wb.sheets.get(d.sheet));
+                    (sh.map(|s| s.identity), sh.map(|s| s.name.clone()).unwrap_or_default())
+                },
+                |(id, name)| (Some(id), name),
+            );
+            let count = total.max(sample.len());
+            let undo_id = self.undo.top_undo_id();
+            self.doc.audit.audit_state.push_bulk_op(
+                undo_id,
+                sheet_id,
+                sheet_name,
+                author,
+                "格式变更",
+                format!("{label}（{count} 格）"),
+            );
         }
     }
 
@@ -3108,6 +3530,7 @@ impl SheetApp {
         let Some(sh) = self.wb.sheets.get(sheet_idx) else {
             return;
         };
+        let sheet_id = sh.identity;
         let sheet_name = sh.name.clone();
         let Some(author) = self.local_audit_author_lightweight() else {
             return;
@@ -3142,6 +3565,7 @@ impl SheetApp {
         }
         self.doc.audit.audit_state.push_bulk_op(
             undo_id,
+            Some(sheet_id),
             sheet_name,
             author,
             "格式变更",
@@ -3163,10 +3587,11 @@ impl SheetApp {
         let Some(sh) = self.wb.sheets.get(sheet_idx) else {
             return;
         };
+        let sheet_id = sh.identity;
         let sheet_name = sh.name.clone();
         let author = self.audit_author_for_site(site);
         self.doc.audit.audit_state
-            .push_bulk_op(None, sheet_name, author, kind, summary);
+            .push_bulk_op(None, Some(sheet_id), sheet_name, author, kind, summary);
     }
 
     /// 本地或远端协作合并/取消合并操作归属登记（使净差中的合并变更精确归属真实操作者）
@@ -3346,19 +3771,53 @@ impl SheetApp {
     /// 从撤销栈取走新增动作登记为操作步骤。所有可撤销的编辑都会进撤销栈，
     /// 因此排序、合并、图表、改表名等无需各自登记。没有新动作时只比较一次计数器。
     pub(crate) fn audit_sync_undo_steps(&mut self) {
-        let next = self.undo.checkpoint();
-        let cursor = std::mem::replace(&mut self.doc.audit.audit_state.step_cursor, next);
-        if cursor == next || !self.doc.audit.audit_state.tracking_active(&self.wb) {
+        Self::audit_sync_undo_steps_for(
+            &self.wb,
+            &self.undo,
+            &mut self.doc.audit.audit_state,
+            &self.app.my_name,
+            self.app.audit_keypair.as_ref(),
+        );
+    }
+
+    /// 无须持有整应用借用即可为活动或后台停放标签页同步撤销栈步骤（供保存前统一调用）。
+    pub(crate) fn audit_sync_undo_steps_for(
+        wb: &Workbook,
+        undo: &sheetcore::undo::UndoStack,
+        audit_state: &mut DocAuditState,
+        my_name: &str,
+        keypair: Option<&sheetcore::audit::AuditKeyPair>,
+    ) {
+        let next = undo.checkpoint();
+        let cursor = std::mem::replace(&mut audit_state.step_cursor, next);
+        if cursor == next || !audit_state.tracking_active(wb) {
             return;
         }
-        for info in self.undo.steps_since(cursor) {
-            self.push_undo_step(info, None);
+        let author = match keypair {
+            Some(kp) => audit_store::current_author(my_name, kp),
+            None => AuditAuthor {
+                display_name: my_name.to_string(),
+                ..Default::default()
+            },
+        };
+        for info in undo.steps_since(cursor) {
+            Self::push_undo_step_for(wb, audit_state, author.clone(), info, None);
         }
     }
 
     fn push_undo_step(&mut self, info: sheetcore::undo::StepInfo, replay: Option<bool>) {
         let Some(author) = self.local_audit_author_lightweight() else { return };
-        let Some(sh) = self.wb.sheets.get(info.sheet).or_else(|| self.wb.sheets.last()) else { return };
+        Self::push_undo_step_for(&self.wb, &mut self.doc.audit.audit_state, author, info, replay);
+    }
+
+    fn push_undo_step_for(
+        wb: &Workbook,
+        state: &mut DocAuditState,
+        author: AuditAuthor,
+        info: sheetcore::undo::StepInfo,
+        replay: Option<bool>,
+    ) {
+        let Some(sh) = wb.sheets.get(info.sheet).or_else(|| wb.sheets.last()) else { return };
         let detail = match info.single.as_ref() {
             Some((b, a)) if b.value != a.value || b.formula != a.formula => {
                 let (from, to) = if replay == Some(false) { (a, b) } else { (b, a) };
@@ -3386,7 +3845,6 @@ impl SheetApp {
             merged: 1,
         };
         let sheet_id = sh.identity;
-        let state = &mut self.doc.audit.audit_state;
         if replay.is_none() && let Some(hint) = state.step_hint.take_if(|h| h.undo_id == info.id) {
             DocAuditState::fill_step(&mut step, &hint);
         }
@@ -3530,9 +3988,16 @@ impl SheetApp {
         let mut matched = false;
         while let Some(entry) = self.doc.audit.audit_state.pop_structural_op(undone_id, false) {
             matched = true;
-            match entry.prev_dirty_cell_authors.as_ref() {
-                Some(prev) => self.doc.audit.audit_state.dirty_cell_authors = Arc::clone(prev),
-                None => self.shift_dirty_authors(entry.sheet_id, &sheetcore::audit_ops::inverse_structural(&entry.op)),
+            // Shift current live authors inversely instead of blindly restoring `prev`,
+            // so newer remote/local edits made after the structural op are preserved;
+            // then restore ONLY deleted-band entries from `prev` (for DeleteRows/DeleteCols).
+            let inv = sheetcore::audit_ops::inverse_structural(&entry.op);
+            self.shift_dirty_authors(entry.sheet_id, &inv);
+            if let Some(prev) = entry.prev_dirty_cell_authors.as_ref()
+                && prev.any_in_deleted_band(entry.sheet_id, &entry.op)
+            {
+                DirtyCellAuthors::fork_or_mut(&mut self.doc.audit.audit_state.dirty_cell_authors)
+                    .restore_deleted_band_from(prev, entry.sheet_id, &entry.op);
             }
             // 重做已落盘操作时登记的条目由 `saved_structural_ops` 再次生成，不进重做栈。
             if !self.doc.audit.audit_state.is_saved_structural(&entry) {
@@ -3542,15 +4007,16 @@ impl SheetApp {
         if !matched {
             self.audit_note_saved_structural(undone_id, false);
         }
-        while self
-            .doc.audit.audit_state
+        while let Some(pos) = self
+            .doc
+            .audit
+            .audit_state
             .dirty_bulk_ops
-            .last()
-            .is_some_and(|e| e.undo_id == Some(undone_id))
+            .iter()
+            .rposition(|e| e.undo_id == Some(undone_id))
         {
-            if let Some(entry) = self.doc.audit.audit_state.dirty_bulk_ops.pop() {
-                self.doc.audit.audit_state.redo_bulk_ops.push(entry);
-            }
+            let entry = self.doc.audit.audit_state.dirty_bulk_ops.remove(pos);
+            self.doc.audit.audit_state.redo_bulk_ops.push(entry);
         }
     }
 
@@ -3580,16 +4046,64 @@ impl SheetApp {
         if !matched {
             self.audit_note_saved_structural(redone_id, true);
         }
-        while self
-            .doc.audit.audit_state
+        while let Some(pos) = self
+            .doc
+            .audit
+            .audit_state
             .redo_bulk_ops
-            .last()
-            .is_some_and(|e| e.undo_id == Some(redone_id))
+            .iter()
+            .rposition(|e| e.undo_id == Some(redone_id))
         {
-            if let Some(mut entry) = self.doc.audit.audit_state.redo_bulk_ops.pop() {
-                entry.seq = self.doc.audit.audit_state.alloc_seq();
-                self.doc.audit.audit_state.dirty_bulk_ops.push(entry);
+            let mut entry = self.doc.audit.audit_state.redo_bulk_ops.remove(pos);
+            entry.seq = self.doc.audit.audit_state.alloc_seq();
+            self.doc.audit.audit_state.dirty_bulk_ops.push(entry);
+        }
+    }
+
+    /// 撤销/重做实际改动了单元格或合并区域时，同步更新 `dirty_cell_authors`、`dirty_merge_authors`
+    /// 与访客待联署标记，避免已保存后的撤销/重做归属错配或漏联署。
+    pub(crate) fn audit_note_undo_applied(&mut self, applied: &sheetcore::undo::Applied) {
+        if !self.doc.audit.audit_state.tracking_active(&self.wb) {
+            return;
+        }
+        if !applied.style_only {
+            let mut recorded_cells = false;
+            if let Some(author) = self.local_audit_author_lightweight() {
+                if let Some((si, journal)) = applied.recalc_journal.as_ref() {
+                    if !journal.is_empty()
+                        && let Some(sh) = self.wb.sheets.get(*si)
+                    {
+                        let sheet_id = sh.identity;
+                        let map = DirtyCellAuthors::fork_or_mut(
+                            &mut self.doc.audit.audit_state.dirty_cell_authors,
+                        );
+                        let idx = map.intern_author(&author);
+                        for cell_ref in journal.iter() {
+                            map.insert_idx((sheet_id, cell_ref.row, cell_ref.col), idx);
+                            recorded_cells = true;
+                        }
+                    }
+                } else if !applied.touched.is_empty() {
+                    let map = DirtyCellAuthors::fork_or_mut(
+                        &mut self.doc.audit.audit_state.dirty_cell_authors,
+                    );
+                    let idx = map.intern_author(&author);
+                    for &(si, r, c) in &applied.touched {
+                        if let Some(sh) = self.wb.sheets.get(si) {
+                            map.insert_idx((sh.identity, r, c), idx);
+                            recorded_cells = true;
+                        }
+                    }
+                }
             }
+            if recorded_cells && self.net.as_ref().is_some_and(|n| !n.hosting) {
+                let now = std::time::Instant::now();
+                self.doc.audit.audit_state.guest_attest_first_dirty.get_or_insert(now);
+                self.doc.audit.audit_state.guest_attest_last_dirty = Some(now);
+            }
+        }
+        for &(si, rect, _on) in &applied.merge_changes {
+            self.audit_note_merge(None, si, rect);
         }
     }
 
@@ -3714,7 +4228,7 @@ impl SheetApp {
             .iter()
             .map(|b| {
                 (
-                    b.sheet_name.clone(),
+                    resolve_bulk_op_sheet_name(wb, b),
                     normalize_author(&b.author),
                     b.kind.clone(),
                     b.summary.clone(),
@@ -8603,7 +9117,7 @@ mod tests {
                 doc_uid: stale_doc_uid,
                 doc_gen: guest.doc_gen,
                 event_seq: 0,
-                verified: Some((stale_log, None, stale_wb)),
+                verified: Some((stale_log, None, Some(stale_wb))),
             })
             .unwrap();
         guest.poll_audit_async();
@@ -8866,6 +9380,7 @@ mod tests {
             let (verified_log, ver, baseline) = res.verified.expect("payload must verify cleanly");
             assert_eq!(verified_log.head_seq(), 1);
             assert_eq!(ver.map(|v| v.severity), Some(AuditSeverity::Verified));
+            let baseline = baseline.expect("clean state must produce verified baseline");
             assert!(
                 baseline.sheets[0].styles.is_empty(),
                 "verified baseline must strip non-audit visual styles"
@@ -8991,6 +9506,516 @@ mod tests {
             log_after_second.verify_cold_archive(&reimported).valid,
             "exported cold archive must still verify cryptographically"
         );
+        drop(env);
+    }
+
+    #[test]
+    fn c11_guest_strict_upgrade_on_dirty_workbook_commits_real_diff_and_avoids_double_shift() {
+        let env = crate::test_env::TestEnv::new("audit-c11-strict-upgrade");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.app.my_name = "Host".into();
+        app.wb.sheets[0].set(1, 0, Cell { value: Value::Number(100.0), formula: None }); // A2 = 100
+        app.enable_audit_for_current_workbook();
+        assert_eq!(app.wb.audit.log.as_ref().unwrap().head_seq(), 1);
+        assert!(!app.wb.audit.log.as_ref().unwrap().is_strict_tamper_alert());
+
+        // Perform an unsaved structural op (insert row 0 -> A2 moves to A3) + a guest cell edit
+        // at B3 (row 2, col 1) + a bulk format op.
+        let ins_op = sheetcore::structural::Structural::InsertRows { at: 0, n: 1 };
+        sheetcore::structural::apply_structural_wb(&mut app.wb, 0, &ins_op);
+        app.audit_note_structural(None, 0, &ins_op, Some(7001));
+        assert_eq!(app.wb.sheets[0].value(2, 0), Value::Number(100.0));
+
+        let guest_kp = sheetcore::audit::generate_keypair().unwrap();
+        let guest_author = AuditAuthor {
+            display_name: "李四".into(),
+            os_user: "lisi".into(),
+            machine: "PC-2".into(),
+            pubkey_hex: guest_kp.pubkey_hex.clone(),
+        };
+        app.wb.sheets[0].set(2, 1, Cell { value: Value::Number(777.0), formula: None });
+        let sid = app.wb.sheets[0].identity;
+        DirtyCellAuthors::fork_or_mut(&mut app.doc.audit.audit_state.dirty_cell_authors)
+            .insert((sid, 2, 1), &guest_author);
+        // Attach a valid peer attestation for guest's B3=777 edit so C11 also verifies
+        // co-signer forwarding & clearing (producing strict `Verified` with zero warnings).
+        {
+            let log_ref = app.wb.audit.log.as_ref().unwrap();
+            let guest_cells = vec![(
+                "Sheet1".to_string(),
+                2u32,
+                1u32,
+                sheetcore::audit::AuditSnap::Empty,
+                sheetcore::audit::AuditSnap::Num(777.0),
+            )];
+            let g_digest = sheetcore::audit::author_contribution_digest(
+                &log_ref.doc_id,
+                log_ref.head_seq(),
+                &guest_cells,
+            );
+            let g_sig = guest_kp.sign_digest(&g_digest).unwrap();
+            let g_hex: String = g_digest.iter().map(|b| format!("{b:02x}")).collect();
+            app.doc.audit.audit_state.record_peer_attestation(
+                2,
+                sheetcore::audit::PeerAttestationInput {
+                    author: guest_author.clone(),
+                    changes_digest: g_hex,
+                    sig_hex: g_sig,
+                    attested_by_peer: true,
+                },
+            );
+        }
+        app.doc.audit.audit_state.push_bulk_op(
+            None,
+            Some(sid),
+            app.wb.sheets[0].name.clone(),
+            guest_author.clone(),
+            "格式变更",
+            "加粗 B3",
+        );
+
+        // Upgrade via guest request while dirty: MUST record real diff & settle all pending buffers.
+        let upgraded = app
+            .handle_guest_audit_mode_request("李四", true)
+            .expect("strict upgrade on dirty workbook must succeed");
+        assert!(upgraded.is_strict_tamper_alert());
+        assert_eq!(upgraded.head_seq(), 2);
+        assert_eq!(
+            upgraded.verify_against_workbook(&app.wb).severity,
+            AuditSeverity::Verified
+        );
+
+        // Commit #2 must include B3=777 attributed to Guest AND the InsertRows structural op (not empty!).
+        let c2 = upgraded.head().unwrap();
+        assert!(
+            c2.cells.iter().any(|c| c.row == 2 && c.col == 1
+                && upgraded.author_of(c.author_idx).is_some_and(|a| a.display_name == "李四")),
+            "C11: dirty guest cell edit B3=777 must NOT be laundered out of commit #2"
+        );
+        assert!(
+            c2.bulk_ops.iter().any(|b| b.kind == "结构变更"),
+            "C11: pending structural op must be committed in #2"
+        );
+        assert!(
+            c2.bulk_ops.iter().any(|b| b.kind == "格式变更" && b.summary == "加粗 B3"),
+            "C11: pending bulk format op must be committed in #2"
+        );
+
+        // All dirty/pending buffers must be settled so next save never double-shifts!
+        assert!(app.doc.audit.audit_state.pending_structural_ops.is_empty());
+        assert!(app.doc.audit.audit_state.dirty_cell_authors.is_empty());
+        assert!(app.doc.audit.audit_state.dirty_bulk_ops.is_empty());
+        assert!(app.doc.audit.audit_state.peer_attestations.is_empty());
+        assert!(
+            app.doc.audit.audit_state.saved_structural_ops.iter().any(|o| o.undo_id == Some(7001)),
+            "committed undoable structural op must move to saved_structural_ops"
+        );
+
+        // Saving to disk next must NOT double-shift or emit duplicate structural ops.
+        let path = env.path("c11_after_upgrade.xlsx");
+        app.wb.path = Some(path.clone());
+        app.wb.dirty = true;
+        app.save(false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while app.tasks.saving.is_some() && std::time::Instant::now() < deadline {
+            app.poll_save();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let disk = sheetcore::xlsx::load(&path).unwrap();
+        let disk_log = disk.audit.log.as_ref().expect("audit log persisted");
+        assert_eq!(disk_log.head_seq(), 2, "clean follow-up save must not append duplicate structural commit");
+        assert!(disk_log.is_strict_tamper_alert());
+        assert_eq!(disk_log.verify_against_workbook(&disk).severity, AuditSeverity::Verified);
+        drop(env);
+    }
+
+    #[test]
+    fn h16_audit_sync_with_dirty_concurrent_wb_does_not_poison_baseline_or_wipe_authors() {
+        let env = crate::test_env::TestEnv::new("audit-h16-concurrent-sync");
+        let ctx = egui::Context::default();
+        let kp = sheetcore::audit::generate_keypair().unwrap();
+        let host_author = AuditAuthor {
+            display_name: "Host".into(),
+            os_user: "h".into(),
+            machine: "m1".into(),
+            pubkey_hex: kp.pubkey_hex.clone(),
+        };
+        let guest_kp = sheetcore::audit::generate_keypair().unwrap();
+        let guest_author = AuditAuthor {
+            display_name: "Guest".into(),
+            os_user: "g".into(),
+            machine: "m2".into(),
+            pubkey_hex: guest_kp.pubkey_hex.clone(),
+        };
+
+        let mut base_wb = Workbook::new_blank();
+        base_wb.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        let mut log = AuditLog::enable(&base_wb, host_author.clone(), &kp, 1_700_000_000_000).unwrap();
+
+        let mut host_v2 = base_wb.clone();
+        host_v2.sheets[0].set(0, 0, Cell { value: Value::Number(20.0), formula: None });
+        let diff = sheetcore::audit::compute_net_diff(&base_wb, &host_v2, &host_author, &HashMap::new(), &[]);
+        log.append_commit(&host_v2, host_author.clone(), &kp, "保存", &diff, &[], None, 1_700_000_060_000)
+            .unwrap();
+        let payload_v2 = log.encode_base64().unwrap();
+
+        let mut guest = SheetApp::new_with_context(&ctx, None);
+        guest.wb = host_v2.clone();
+        guest.doc.audit.audit_state.baseline = Some(Arc::new(base_wb.clone()));
+        // Guest has an uncommitted local concurrent edit C1 = 555 that is NOT in commit #2.
+        let sid = guest.wb.sheets[0].identity;
+        guest.wb.sheets[0].set(0, 2, Cell { value: Value::Number(555.0), formula: None });
+        guest.wb.dirty = true;
+        DirtyCellAuthors::fork_or_mut(&mut guest.doc.audit.audit_state.dirty_cell_authors)
+            .insert((sid, 0, 2), &guest_author);
+
+        guest.on_receive_audit_sync(&payload_v2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while guest.tasks.audit_sync_rx.is_some() && std::time::Instant::now() < deadline {
+            guest.poll_audit_async();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(guest.tasks.audit_sync_rx.is_none());
+        // Log must advance to #2, while dirty `wb_snap` must NOT replace `baseline` or wipe `dirty_cell_authors`.
+        assert_eq!(guest.wb.audit.log.as_ref().map(|l| l.head_seq()), Some(2));
+        assert_eq!(
+            guest.doc.audit.audit_state.baseline.as_deref().unwrap().sheets[0].value(0, 2),
+            Value::Empty,
+            "H16: dirty concurrent wb_snap must NOT poison guest baseline"
+        );
+        assert_eq!(
+            guest.doc.audit.audit_state.dirty_cell_authors.get(&(sid, 0, 2)),
+            Some(&guest_author),
+            "H16: uncommitted dirty_cell_authors must NOT be wiped on mismatched AuditSync"
+        );
+
+        // Once guest's workbook matches commit #2 cleanly, AuditSync advances baseline cleanly.
+        guest.wb = host_v2.clone();
+        guest.wb.dirty = false;
+        guest.on_receive_audit_sync(&payload_v2);
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while guest.tasks.audit_sync_rx.is_some() && std::time::Instant::now() < deadline2 {
+            guest.poll_audit_async();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            guest.doc.audit.audit_state.baseline.as_deref().unwrap().sheets[0].value(0, 0),
+            Value::Number(20.0),
+            "clean matching AuditSync must advance baseline"
+        );
+        assert!(guest.doc.audit.audit_state.dirty_cell_authors.is_empty());
+        drop(env);
+    }
+
+    #[test]
+    fn h17_large_batch_over_200_cells_attributes_all_cells_and_syncs_undo_steps() {
+        let env = crate::test_env::TestEnv::new("audit-h17-large-batch");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.app.my_name = "Alice".into();
+        app.enable_audit_for_current_workbook();
+        let sid = app.wb.sheets[0].identity;
+
+        // 1. CoW batch modifying 350 cells (>200 revision sample cap): ALL 350 must be attributed!
+        let before_sheet = app.wb.sheets[0].clone();
+        let mut sample = Vec::with_capacity(sheetcore::revision::MAX_CELLS);
+        for r in 0..350u32 {
+            let after = Cell { value: Value::Number(r as f64 + 1.0), formula: None };
+            if sample.len() < sheetcore::revision::MAX_CELLS {
+                sample.push(sheetcore::undo::CellDelta {
+                    dynamic: None,
+                    sheet: 0,
+                    row: r,
+                    col: 0,
+                    before: Cell::default(),
+                    after: after.clone(),
+                    before_style: 0,
+                    after_style: 0,
+                });
+            }
+            app.wb.sheets[0].set(r, 0, after);
+        }
+        assert_eq!(sample.len(), sheetcore::revision::MAX_CELLS);
+        let entry_id = app
+            .commit_cow_batch_tx(
+                "大批量填充",
+                0,
+                &before_sheet,
+                (0, 0, 0),
+                sheetcore::tx::RecalcScope::None,
+                false,
+            )
+            .expect("CoW batch must push undo entry");
+        app.record_cow_batch_revision_and_audit("大批量填充", 0, &before_sheet, &sample, 350);
+
+        assert_eq!(
+            app.doc.audit.audit_state.dirty_cell_authors.len(),
+            350,
+            "H17: all 350 modified cells (not just 200-cell sample) must be attributed"
+        );
+        assert!(app.doc.audit.audit_state.dirty_cell_authors.get(&(sid, 349, 0)).is_some());
+        assert!(
+            app.doc.audit.audit_state.pending_steps.iter().any(|s| s.undo_id == Some(entry_id)),
+            "H17: undo step must be pushed BEFORE audit sync so pending_steps captures entry_id"
+        );
+
+        // 2. Style-only CoW batch (>200 cells) gets matching `undo_id` so Ctrl+Z pops it cleanly.
+        let before_style_sheet = app.wb.sheets[0].clone();
+        let bold_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        let mut style_sample = Vec::with_capacity(sheetcore::revision::MAX_CELLS);
+        for r in 0..250u32 {
+            app.wb.sheets[0].set_style(r, 1, bold_sid);
+            if style_sample.len() < sheetcore::revision::MAX_CELLS {
+                style_sample.push(sheetcore::undo::CellDelta {
+                    dynamic: None,
+                    sheet: 0,
+                    row: r,
+                    col: 1,
+                    before: Cell::default(),
+                    after: Cell::default(),
+                    before_style: 0,
+                    after_style: bold_sid,
+                });
+            }
+        }
+        let style_entry_id = app
+            .commit_cow_batch_tx(
+                "批量样式",
+                0,
+                &before_style_sheet,
+                (0, 0, 1),
+                sheetcore::tx::RecalcScope::None,
+                false,
+            )
+            .expect("style CoW batch must push undo entry");
+        app.record_cow_batch_revision_and_audit("批量样式", 0, &before_style_sheet, &style_sample, 250);
+        assert_eq!(
+            app.doc.audit.audit_state.dirty_bulk_ops.last().and_then(|b| b.undo_id),
+            Some(style_entry_id),
+            "H17: style-only CoW batch bulk op must tag the newly pushed undo_id"
+        );
+
+        // 3. `audit_sync_undo_steps_for` syncs an unsynced undo entry prior to `prepare_audit_save_ctx_for`.
+        app.wb.sheets[0].set(0, 5, Cell { value: Value::Number(99.0), formula: None });
+        app.undo.push(sheetcore::undo::Action {
+            label: "未同步步骤".into(),
+            deltas: vec![sheetcore::undo::CellDelta {
+                dynamic: None,
+                sheet: 0,
+                row: 0,
+                col: 5,
+                before: Cell::default(),
+                after: Cell { value: Value::Number(99.0), formula: None },
+                before_style: 0,
+                after_style: 0,
+            }],
+            focus: (0, 0, 5),
+            merges: None,
+            snap_before: None,
+            snap_after: None,
+            by_site: 0,
+            pictures: None,
+            shapes: None,
+            refresh_sizes: None,
+        });
+        let extra_id = app.undo.top_undo_id().expect("pushed unsynced undo entry");
+        assert!(!app.doc.audit.audit_state.pending_steps.iter().any(|s| s.undo_id == Some(extra_id)));
+        SheetApp::audit_sync_undo_steps_for(
+            &app.wb,
+            &app.undo,
+            &mut app.doc.audit.audit_state,
+            &app.app.my_name,
+            app.app.audit_keypair.as_ref(),
+        );
+        assert!(app.doc.audit.audit_state.pending_steps.iter().any(|s| s.undo_id == Some(extra_id)));
+        drop(env);
+    }
+
+    #[test]
+    fn h18_undo_preserves_remote_authors_pops_interleaved_bulk_and_tracks_local_merges() {
+        let env = crate::test_env::TestEnv::new("audit-h18-undo-and-merge");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.app.my_name = "Host".into();
+        app.enable_audit_for_current_workbook();
+        let sid = app.wb.sheets[0].identity;
+
+        let host_author = app.my_audit_author().unwrap();
+        let remote_kp = sheetcore::audit::generate_keypair().unwrap();
+        let remote_author = AuditAuthor {
+            display_name: "RemotePeer".into(),
+            os_user: "peer".into(),
+            machine: "PC-R".into(),
+            pubkey_hex: remote_kp.pubkey_hex.clone(),
+        };
+
+        // (a) Structural undo MUST shift newer remote edits inversely AND restore deleted-band entries
+        //     instead of blindly restoring `prev_dirty_cell_authors` (which wiped newer remote edits).
+        {
+            let map = DirtyCellAuthors::fork_or_mut(&mut app.doc.audit.audit_state.dirty_cell_authors);
+            map.insert((sid, 4, 0), &host_author); // A5 = Host
+            map.insert((sid, 1, 1), &remote_author); // B2 (inside deleted row 2) = RemotePeer
+        }
+        let del_row2 = sheetcore::structural::Structural::DeleteRows { at: 1, n: 1 };
+        app.audit_note_structural(None, 0, &del_row2, Some(8001));
+        assert_eq!(app.doc.audit.audit_state.dirty_cell_authors.get(&(sid, 3, 0)), Some(&host_author));
+        assert_eq!(app.doc.audit.audit_state.dirty_cell_authors.get(&(sid, 1, 1)), None);
+
+        // Remote peer edits C10 (row 9, col 2) AFTER host's DeleteRows.
+        DirtyCellAuthors::fork_or_mut(&mut app.doc.audit.audit_state.dirty_cell_authors)
+            .insert((sid, 9, 2), &remote_author);
+
+        app.audit_on_undo(8001);
+        assert_eq!(
+            app.doc.audit.audit_state.dirty_cell_authors.get(&(sid, 10, 2)),
+            Some(&remote_author),
+            "H18a: newer remote edit C10 must shift to C11 and survive structural undo"
+        );
+        assert_eq!(
+            app.doc.audit.audit_state.dirty_cell_authors.get(&(sid, 4, 0)),
+            Some(&host_author),
+            "H18a: A4 must shift back to A5"
+        );
+        assert_eq!(
+            app.doc.audit.audit_state.dirty_cell_authors.get(&(sid, 1, 1)),
+            Some(&remote_author),
+            "H18a: deleted-row entry B2 must be restored from prev snapshot"
+        );
+
+        // (b) Interleaved remote bulk op after local bulk op: undo must scan via rposition, not .last().
+        app.doc.audit.audit_state.push_bulk_op(
+            Some(8002),
+            Some(sid),
+            app.wb.sheets[0].name.clone(),
+            host_author.clone(),
+            "格式变更",
+            "本地加粗",
+        );
+        app.doc.audit.audit_state.push_bulk_op(
+            None,
+            Some(sid),
+            app.wb.sheets[0].name.clone(),
+            remote_author.clone(),
+            "格式变更",
+            "远端边框",
+        );
+        app.audit_on_undo(8002);
+        assert!(
+            !app.doc.audit.audit_state.dirty_bulk_ops.iter().any(|b| b.undo_id == Some(8002)),
+            "H18b: undone local bulk op must be removed even when followed by a remote bulk op"
+        );
+        assert!(
+            app.doc.audit.audit_state.dirty_bulk_ops.iter().any(|b| b.summary == "远端边框"),
+            "H18b: intervening remote bulk op must remain intact"
+        );
+
+        // (c) Local merge commits through `commit_cell_action_tx` MUST populate `dirty_merge_authors`,
+        //     and `apply_undo` MUST attribute touched cells & merge changes.
+        let before_merges = app.wb.sheets[0].merges.clone();
+        app.wb.sheets[0].set(0, 0, Cell { value: Value::Text("合并".into()), formula: None });
+        app.wb.sheets[0].merges.push((0, 0, 1, 1));
+        let merge_edit =
+            sheetcore::undo::MergeEdit::between(0, &before_merges, &app.wb.sheets[0].merges);
+        app.commit_cell_action_tx(
+            sheetcore::undo::Action {
+                label: "合并单元格".into(),
+                deltas: vec![sheetcore::undo::CellDelta {
+                    dynamic: None,
+                    sheet: 0,
+                    row: 0,
+                    col: 0,
+                    before: Cell::default(),
+                    after: Cell { value: Value::Text("合并".into()), formula: None },
+                    before_style: 0,
+                    after_style: 0,
+                }],
+                focus: (0, 0, 0),
+                merges: merge_edit,
+                snap_before: None,
+                snap_after: None,
+                by_site: 0,
+                pictures: None,
+                shapes: None,
+                refresh_sizes: None,
+            },
+            true,
+            sheetcore::tx::RecalcScope::None,
+            false,
+        );
+        assert!(
+            app.doc.audit.audit_state.dirty_merge_authors.contains_key(&(sid, (0, 0, 1, 1))),
+            "H18d: local merge must record local author in dirty_merge_authors"
+        );
+
+        // Clear dirty maps (simulating post-save state) then run `apply_undo(false)`:
+        app.doc.audit.audit_state.dirty_cell_authors = Arc::new(DirtyCellAuthors::default());
+        app.doc.audit.audit_state.dirty_merge_authors.clear();
+        assert!(app.apply_undo(false));
+        assert!(
+            app.doc.audit.audit_state.dirty_cell_authors.get(&(sid, 0, 0)).is_some(),
+            "H18c: apply_undo must record touched cell in dirty_cell_authors"
+        );
+        assert!(
+            app.doc.audit.audit_state.dirty_merge_authors.contains_key(&(sid, (0, 0, 1, 1))),
+            "H18c: apply_undo must record merge change in dirty_merge_authors"
+        );
+        drop(env);
+    }
+
+    #[test]
+    fn m6_pending_bulk_op_resolves_live_sheet_id_after_rename_and_recreate() {
+        let env = crate::test_env::TestEnv::new("audit-m6-bulk-sheet-id");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.app.my_name = "Alice".into();
+        app.enable_audit_for_current_workbook();
+
+        // Record a style bulk op on Sheet1 (identity = id0).
+        let id0 = app.wb.sheets[0].identity;
+        app.audit_note_style_rects("设置百分比", 0, &[(0, 0, 9, 0)], Some(9001));
+        assert_eq!(app.doc.audit.audit_state.dirty_bulk_ops.last().unwrap().sheet_id, Some(id0));
+
+        // Rename original Sheet1 -> "历史表" and create a NEW sheet named "Sheet1".
+        app.wb.sheets[0].name = "历史表".into();
+        app.wb.sheets.push(sheetcore::model::Sheet::new("Sheet1"));
+
+        let mut tasks = DocumentTasks::default();
+        let mut kp_cache = app.app.audit_keypair.clone();
+        SheetApp::prepare_audit_save_ctx_for(
+            &app.wb,
+            &app.doc.audit.audit_state,
+            &mut tasks,
+            None,
+            &app.app.my_name,
+            &mut kp_cache,
+            0,
+        );
+        let save_ctx = tasks.next_audit_ctx.take().expect("AuditSaveContext");
+        assert!(
+            save_ctx
+                .bulk_ops
+                .iter()
+                .any(|(sname, _, kind, _)| sname == "历史表" && kind == "格式变更"),
+            "M6: bulk op must resolve via sheet_id to live renamed sheet '历史表', got: {:?}",
+            save_ctx.bulk_ops.iter().map(|(s, _, k, _)| (s, k)).collect::<Vec<_>>()
+        );
+        assert!(
+            !save_ctx.bulk_ops.iter().any(|(sname, _, _, _)| sname == "Sheet1"),
+            "M6: bulk op must NOT misattribute to newly recreated 'Sheet1'"
+        );
+
+        // Edge case: deleting original sheet while new "Sheet1" exists must still disambiguate.
+        app.wb.sheets.remove(0);
+        assert_eq!(app.wb.sheets[0].name, "Sheet1");
+        let resolved = resolve_bulk_op_sheet_name(
+            &app.wb,
+            app.doc.audit.audit_state.dirty_bulk_ops.last().unwrap(),
+        );
+        assert_eq!(resolved, "Sheet1 (已删除)");
         drop(env);
     }
 }

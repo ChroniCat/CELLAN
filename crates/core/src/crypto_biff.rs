@@ -310,6 +310,10 @@ fn transform_stream(raw: &mut [u8], key: &Key, encrypt: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn filepass_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
+    cfb::open(path).ok().and_then(|mut cf| filepass(&mut cf))
+}
+
 pub(crate) struct WriteCipher {
     pub(crate) header: Vec<u8>,
     key: Key,
@@ -319,16 +323,22 @@ impl WriteCipher {
         let Some(settings) = &wb.encryption else {
             return Ok(None);
         };
-        let original = wb
-            .path
-            .as_ref()
-            .and_then(|p| cfb::open(p).ok())
-            .and_then(|mut cf| filepass(&mut cf));
+        let original = wb.path.as_deref().and_then(filepass_bytes);
+        Ok(Some(Self::from_settings_and_original(
+            settings,
+            original.as_deref(),
+        )?))
+    }
+
+    pub(crate) fn from_settings_and_original(
+        settings: &super::EncryptionSettings,
+        original: Option<&[u8]>,
+    ) -> Result<Self> {
         let pw = &settings.password;
         let mut hdr = Vec::new();
         // Legacy XOR only supports 1..=15 ASCII characters; longer or non-ASCII passwords
         // transparently upgrade to 128-bit CryptoAPI RC4 instead of failing save.
-        let key = if original.as_ref().is_some_and(|h| h.starts_with(&[0, 0]))
+        let key = if original.is_some_and(|h| h.starts_with(&[0, 0]))
             && let Ok((k, verify, mask)) = xor::derive(pw)
         {
             hdr.extend([0, 0]);
@@ -338,9 +348,7 @@ impl WriteCipher {
         } else {
             let salt = super::random_bytes(16)?;
             let mut verifier = super::random_bytes(16)?;
-            let is_standard = original
-                .as_ref()
-                .is_some_and(|s| s.starts_with(&[1, 0, 1, 0, 1, 0]));
+            let is_standard = original.is_some_and(|s| s.starts_with(&[1, 0, 1, 0, 1, 0]));
             let (key, hash) = if is_standard {
                 hdr.extend([1, 0, 1, 0, 1, 0]);
                 hdr.extend(&salt);
@@ -381,11 +389,154 @@ impl WriteCipher {
             hdr.extend(&verifier[16..]);
             key
         };
-        Ok(Some(Self { header: hdr, key }))
+        Ok(Self { header: hdr, key })
     }
+
     pub(crate) fn encrypt(&self, data: &mut [u8]) -> Result<()> {
         transform_stream(data, &self.key, true)
     }
+}
+
+/// Encrypt a plain (unencrypted) BIFF8 CFB container's `/Workbook` (or `/Book`) stream
+/// in-place with a fresh `FILEPASS` header.
+///
+/// Reuses a zeroed `0x003C` (`CONTINUE`) placeholder left by [`decrypt`] when its length
+/// matches `cipher.header.len()` (zero byte shift); otherwise inserts/resizes `FILEPASS`
+/// right after `BOF` (+ optional `WriteProtect`) and relocates all absolute stream offsets
+/// (`BOUNDSHEET`, `EXTSST`, and worksheet `INDEX` records) before encrypting.
+pub(crate) fn encrypt_container_file(
+    path: &std::path::Path,
+    settings: &super::EncryptionSettings,
+    original_filepass: Option<&[u8]>,
+) -> Result<()> {
+    let cipher = WriteCipher::from_settings_and_original(settings, original_filepass)?;
+    ensure!(
+        cipher.header.len() <= usize::from(u16::MAX),
+        "BIFF8 加密头过长"
+    );
+    let mut package = cfb::open_rw(path)?;
+    let name = stream_name(&package).context("没有 BIFF 工作簿流")?;
+    let mut raw = Vec::new();
+    package.open_stream(name)?.read_to_end(&mut raw)?;
+    ensure!(raw.len() >= 4 && word(&raw, 0)? == 0x0809, "只支持加密 BIFF8 工作簿流");
+
+    // Locate insertion point right after BOF (0x0809) and any WriteProtect (0x0086).
+    let mut insert_pos = 0usize;
+    while insert_pos + 4 <= raw.len() {
+        let id = word(&raw, insert_pos)?;
+        let len = usize::from(word(&raw, insert_pos + 2)?);
+        let next = insert_pos
+            .checked_add(4 + len)
+            .filter(|&n| n <= raw.len())
+            .context("BIFF8 记录截断")?;
+        if id == 0x0809 || id == 0x0086 {
+            insert_pos = next;
+        } else {
+            ensure!(id != FILEPASS, "BIFF8 工作簿流已含加密记录");
+            break;
+        }
+    }
+
+    // Check whether a zeroed CONTINUE (0x003C) placeholder left by `decrypt` sits at `insert_pos`.
+    let placeholder_total = if insert_pos + 4 <= raw.len() && word(&raw, insert_pos)? == 0x003c {
+        let plen = usize::from(word(&raw, insert_pos + 2)?);
+        let pend = insert_pos + 4 + plen;
+        if pend <= raw.len() && raw[insert_pos + 4..pend].iter().all(|&b| b == 0) {
+            Some(4 + plen)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let new_rec_total = 4 + cipher.header.len();
+    let mut updated = if placeholder_total == Some(new_rec_total) {
+        // Exact same-size placeholder: zero offset shift needed.
+        raw[insert_pos..insert_pos + 2].copy_from_slice(&FILEPASS.to_le_bytes());
+        raw[insert_pos + 2..insert_pos + 4]
+            .copy_from_slice(&(cipher.header.len() as u16).to_le_bytes());
+        raw[insert_pos + 4..insert_pos + new_rec_total].copy_from_slice(&cipher.header);
+        raw
+    } else {
+        let layout = crate::xlsx::biff8_reloc::WorkbookLayout::parse(&raw)?;
+        layout.ensure_relocatable()?;
+        let removed_total = placeholder_total.unwrap_or(0);
+        let delta: isize = new_rec_total as isize - removed_total as isize;
+        let shift_u32 = |val: u32| -> Result<u32> {
+            let shifted = (val as isize)
+                .checked_add(delta)
+                .context("BIFF8 加密偏移溢出")?;
+            u32::try_from(shifted).context("BIFF8 加密偏移越界")
+        };
+        let shift_pos = |pos: usize| -> Result<usize> {
+            let shifted = (pos as isize)
+                .checked_add(delta)
+                .context("BIFF8 加密位置溢出")?;
+            usize::try_from(shifted).context("BIFF8 加密位置越界")
+        };
+
+        let new_len = shift_pos(raw.len())?;
+        let mut buf = Vec::with_capacity(new_len);
+        buf.extend_from_slice(&raw[..insert_pos]);
+        buf.extend_from_slice(&FILEPASS.to_le_bytes());
+        buf.extend_from_slice(&(cipher.header.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&cipher.header);
+        buf.extend_from_slice(&raw[insert_pos + removed_total..]);
+
+        // Relocate EXTSST (0x00FF) absolute stream offsets (ISSTINF.ib) when EXTSST follows insert_pos.
+        if let Some(ext_range) = &layout.extsst_range
+            && ext_range.start >= insert_pos + removed_total
+        {
+            let ext_start = shift_pos(ext_range.start)?;
+            let ext_end = shift_pos(ext_range.end)?;
+            let mut cursor = ext_start + 6; // skip 4-byte header + 2-byte DsStrings
+            while cursor + 8 <= ext_end {
+                let old_ib = dword(&buf, cursor)?;
+                let new_ib = shift_u32(old_ib)?;
+                buf[cursor..cursor + 4].copy_from_slice(&new_ib.to_le_bytes());
+                cursor += 8;
+            }
+        }
+
+        // Relocate every BOUNDSHEET lbPlyPos and every worksheet INDEX (0x020B) absolute offset.
+        for sub in &layout.substreams {
+            let bs_field = shift_pos(sub.boundsheet_pos_field)?;
+            let old_lb = dword(&buf, bs_field)?;
+            let new_lb = shift_u32(old_lb)?;
+            buf[bs_field..bs_field + 4].copy_from_slice(&new_lb.to_le_bytes());
+
+            if let Some(idx) = &sub.index {
+                let new_sub_start = shift_pos(sub.range.start)?;
+                let idx_body = new_sub_start + idx.record_rel + 4;
+                ensure!(
+                    idx_body + idx.body_len <= buf.len() && idx.body_len >= 16,
+                    "BIFF8 INDEX 记录越界"
+                );
+                if idx.ibnm_is_defcol {
+                    let new_ibnm = shift_u32(idx.ibnm_raw)?;
+                    buf[idx_body + 12..idx_body + 16].copy_from_slice(&new_ibnm.to_le_bytes());
+                }
+                let mut pos = 16;
+                while pos + 4 <= idx.body_len {
+                    let old_db = dword(&buf, idx_body + pos)?;
+                    let new_db = shift_u32(old_db)?;
+                    buf[idx_body + pos..idx_body + pos + 4].copy_from_slice(&new_db.to_le_bytes());
+                    pos += 4;
+                }
+            }
+        }
+        buf
+    };
+
+    cipher.encrypt(&mut updated)?;
+    let mut stream = package.open_stream(name)?;
+    stream.set_len(updated.len() as u64)?;
+    stream.rewind()?;
+    stream.write_all(&updated)?;
+    drop(stream);
+    package.flush()?;
+    Ok(())
 }
 
 /// The password family and effective key length in a BIFF8 FilePass header.

@@ -2306,6 +2306,15 @@ impl SheetApp {
         if after_id == before_id {
             return None;
         }
+        if let Some(merge_diff) = sheetcore::undo::MergeEdit::between(
+            sheet_idx,
+            &before_sheet.merges,
+            &self.wb.sheet(sheet_idx).merges,
+        ) {
+            for (si, rect) in merge_diff.iter_rects() {
+                self.audit_note_merge(None, si, rect);
+            }
+        }
         // Narrow `RecalcScope::Full` to exact incremental cell seeds from the CoW diff when
         // no spill/array/table/precision-as-displayed condition requires a full recalculation.
         let recalc = match recalc {
@@ -4359,12 +4368,20 @@ impl SheetApp {
         } else {
             Vec::new()
         };
+        let local_merge_rects: Vec<(usize, (u32, u32, u32, u32))> = action
+            .merges
+            .as_ref()
+            .map(|m| m.iter_rects().collect())
+            .unwrap_or_default();
         let note_sync = if broadcast_notes { notes.clone() } else { None };
         let before_id = self.undo.top_undo_id();
         if !refs.is_empty() || notes.is_some() {
             self.undo.push_with_move_references(action, notes, refs);
         } else {
             self.undo.push(action);
+        }
+        for (si, rect) in local_merge_rects {
+            self.audit_note_merge(None, si, rect);
         }
         let after_id = self.undo.top_undo_id();
         let pre_broadcast = crate::collab_session::take_delegated_pre_broadcast_cell_action();
@@ -5067,12 +5084,25 @@ impl SheetApp {
                 history.set_arrays(array_edits);
             }
             let rich_notes_for_cov = (!rich_notes.is_empty()).then(|| rich_notes.clone());
-            self.record_revision_sample("全部替换", &prepared.sample, prepared.changes);
             self.undo.push_prepared_replacement_with_notes(
                 history,
                 &prepared.before,
                 (!rich_notes.is_empty()).then_some(rich_notes),
             );
+            self.audit_sync_undo_steps();
+            self.audit_note_local_sheet_keys_diff(
+                "全部替换",
+                &prepared.before,
+                prepared
+                    .sheets
+                    .iter()
+                    .map(|(&si, (_, keys))| (si, keys.as_slice())),
+                &prepared.sample,
+                prepared.changes,
+            );
+            if !prepared.sample.is_empty() {
+                self.record_revision_sample_only("全部替换", &prepared.sample, prepared.changes);
+            }
             let recalc = if cleared_any_arrays {
                 RecalcScope::Full
             } else if prepared.large {

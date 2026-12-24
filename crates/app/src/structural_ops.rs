@@ -541,6 +541,7 @@ pub(crate) trait StructuralOpsHost {
     fn broadcast_cell_styles(&mut self, keys: &[(usize, u32, u32)]);
     fn audit_on_undo(&mut self, undone_id: u64);
     fn audit_on_redo(&mut self, redone_id: u64);
+    fn audit_note_undo_applied(&mut self, _applied: &sheetcore::undo::Applied) {}
     fn audit_note_structural(
         &mut self,
         site: Option<u32>,
@@ -6284,6 +6285,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             host.audit_on_undo(eid);
         }
     }
+    host.audit_note_undo_applied(&applied);
 
     // 回到出事的格（先恢复工作表索引与选区，再由共享后处理统一刷新透视侧栏与缓存）
     let (sheet, row, col) = applied.focus;
