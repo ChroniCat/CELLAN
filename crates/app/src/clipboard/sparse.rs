@@ -481,16 +481,6 @@ impl SheetApp {
             if target_format_needed {
                 req = req.with_format_cells();
             }
-            if full_column_styles {
-                req = req.with_format_cols();
-            } else if policy.writes_styles()
-                && !preserve_protection_flags
-                && c == 0
-                && w == sheetcore::sync::MAX_COLS
-                && !range.book().sheet(0).row_styles.is_empty()
-            {
-                req = req.with_format_rows();
-            }
             if !self.preflight_paste_access(&req, "粘贴") {
                 return;
             }
@@ -2636,5 +2626,40 @@ mod tests {
         app.paste_deferred_sparse_for_op(TransferOpKind::PasteValues);
         assert_eq!(app.wb.sheet(0).value(0, 61), Value::Empty, "deferred PasteValues must not write merge slave");
         assert!(app.status.contains("合并"), "{}", app.status);
+    }
+
+    #[test]
+    fn v216_full_column_paste_needs_cell_formatting_but_not_column_formatting() {
+        use sheetcore::protection::SheetProtection;
+        use sheetcore::style::CellStyle;
+        use sheetcore::sync::MAX_ROWS;
+
+        let _env = TestEnv::new("v216-full-column-format-permission");
+        let ctx = eframe::egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let style = |fill| CellStyle { locked: false, fill, ..Default::default() };
+        let green = app.wb.styles.intern(style(Some([0, 200, 0])));
+        let plain = app.wb.styles.intern(style(None));
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set_col_style(1, green);
+            sh.set_col_style(3, plain);
+            sh.set(2, 1, Cell { value: Value::Number(5.0), formula: None });
+        }
+        app.sel = (0, 1);
+        app.sel_end = (MAX_ROWS - 1, 1);
+        app.clip_copy(false, &ctx);
+        for allowed in [false, true] {
+            let mut prot = SheetProtection::new_with_password("pw");
+            prot.perms.format_cells = allowed;
+            prot.perms.format_columns = false;
+            app.wb.sheet_mut(0).protection = Some(prot);
+            app.sel = (0, 3);
+            app.sel_end = (MAX_ROWS - 1, 3);
+            app.clip_paste(false, None);
+            let pasted = app.wb.sheet(0).value(2, 3) == Value::Number(5.0);
+            assert_eq!(pasted, allowed, "{}", app.status);
+        }
+        assert_eq!(app.wb.sheet(0).style_of(500_000, 3), green);
     }
 }

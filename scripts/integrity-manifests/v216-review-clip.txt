@@ -1,0 +1,12 @@
+# v2.16 review: single-cell paste into merges, shared rule texts after a cut, protected-sheet and link rollback parity.
+core-lib undo::move_refs::tests::v216_shared_relative_rules_move_only_with_their_whole_reference_area
+core-lib undo::move_refs::tests::v216_shared_relative_rules_stay_when_a_filtered_cut_splits_rows
+core-lib undo::move_refs::tests::v216_move_leaves_rules_and_calculated_columns_of_protected_sheets
+core-lib cell_shift_patch::conditional_paste::moved_refs::v216_cut_carries_calculated_text_of_several_tables_without_table_edits
+app-bin clipboard::rules::ocr_m4_tests::v216_cutting_one_cell_keeps_relative_rules_of_the_other_rows
+app-bin clipboard::rules::ocr_m4_tests::v216_room_cut_leaves_rules_of_a_protected_sheet_and_still_commits
+app-bin clipboard::special::tests::v216_single_cell_paste_reaches_merged_cells_through_every_entry
+app-bin clipboard::special::tests::v216_ribbon_paste_variants_never_write_under_a_merge
+app-bin clipboard::special::tests::h22_paste_special_all_handles_merges_and_values_reject_partial_or_slave_merge_writes
+app-bin clipboard::sparse::tests::v216_full_column_paste_needs_cell_formatting_but_not_column_formatting
+app-bin cell_edit::f09_calculated_column_tests::v216_refused_room_formula_takes_back_registered_links_on_every_peer

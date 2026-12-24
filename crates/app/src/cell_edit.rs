@@ -25,6 +25,34 @@ fn cse_broadcast_keys(
     keys
 }
 
+/// State touched by registering the workbooks of an external formula.
+struct LinkRegistration {
+    links: (Vec<sheetcore::xlinks::ExternalBook>, bool),
+    tab_uids: std::collections::HashMap<(u64, usize), u64>,
+    resolved: std::collections::HashMap<(u64, usize), Option<std::path::PathBuf>>,
+}
+
+impl SheetApp {
+    fn link_registration_snapshot(&self) -> LinkRegistration {
+        LinkRegistration {
+            links: self.wb.capture_external_links(),
+            tab_uids: self.app.xlink_tab_uids.clone(),
+            resolved: self.app.xlink_resolved.clone(),
+        }
+    }
+
+    /// Take back a registration whose formula was refused. Peers have already received the
+    /// new links, so send them the previous list too.
+    fn revert_link_registration(&mut self, before: LinkRegistration) {
+        let was_shared = self.only_shared_cell_edits();
+        let registered = self.wb.capture_external_links();
+        (self.wb.links, self.wb.links_removed) = before.links;
+        self.app.xlink_tab_uids = before.tab_uids;
+        self.app.xlink_resolved = before.resolved;
+        let _ = self.sync_external_links_meta(registered, was_shared);
+    }
+}
+
 impl SheetApp {
     fn formula_input_at(&self, row: u32, col: u32, draft: &str) -> Option<String> {
         let trimmed = draft.trim_end();
@@ -1023,9 +1051,17 @@ impl SheetApp {
                 self.restore_edit_origin_markers();
                 return false;
             }
-            let before_ext_links = pending_ext_formula
-                .as_ref()
-                .map(|_| self.wb.capture_external_links());
+            if submit_via_room
+                && pending_ext_formula.is_some()
+                && self.net.as_ref().is_some_and(|n| !n.supports_conditional_paste())
+            {
+                self.status = "协作主持人版本较旧，请升级后再执行此编辑".into();
+                self.editing = Some(ed);
+                self.restore_edit_origin_markers();
+                return false;
+            }
+            let before_ext_links =
+                pending_ext_formula.as_ref().map(|_| self.link_registration_snapshot());
             if let Some(ext_text) = pending_ext_formula.take() {
                 let added = self.register_external_books_for_formula(&ext_text);
                 if added > 0 {
@@ -1184,9 +1220,8 @@ impl SheetApp {
             }
             if let Some(original) = room_original {
                 if !self.submit_room_paste(original, false, !rich_changes.is_empty()) {
-                    if let Some((prev_links, prev_removed)) = before_ext_links {
-                        self.wb.links = prev_links;
-                        self.wb.links_removed = prev_removed;
+                    if let Some(before) = before_ext_links {
+                        self.revert_link_registration(before);
                     }
                     self.editing = Some(ed);
                     self.restore_edit_origin_markers();
@@ -2016,7 +2051,7 @@ impl SheetApp {
             }
         }
         let before_rich = possible_rich.then(|| self.wb.sheet(si).clone());
-        let room_original = self.room_paste_original(possible_rich);
+        let mut room_original = self.room_paste_original(possible_rich);
         let mut rich_changes = Vec::new();
         let is_formula = normalized_formula.is_some();
         let mut has_ext_formula = false;
@@ -2103,7 +2138,7 @@ impl SheetApp {
                     self.restore_edit_origin_markers();
                     return false;
                 }
-                let snap = self.wb.capture_external_links();
+                let snap = self.link_registration_snapshot();
                 let _ = self.register_external_books_for_formula(&ext_text);
                 base_formula = sheetcore::xlinks::raw_formula(&self.wb, &ext_text);
                 Some(snap)
@@ -2158,9 +2193,8 @@ impl SheetApp {
                 )
                 .is_err()
             {
-                if let Some((prev_links, prev_removed)) = before_ext_links {
-                    self.wb.links = prev_links;
-                    self.wb.links_removed = prev_removed;
+                if let Some(before) = before_ext_links {
+                    self.revert_link_registration(before);
                 }
                 self.editing = Some(ed);
                 self.restore_edit_origin_markers();
@@ -2185,9 +2219,13 @@ impl SheetApp {
             return false;
         }
         let before_ext_links = if let Some(ext_text) = pending_ext_formula.take() {
-            let snap = self.wb.capture_external_links();
+            let snap = self.link_registration_snapshot();
             let _ = self.register_external_books_for_formula(&ext_text);
             base_formula = sheetcore::xlinks::raw_formula(&self.wb, &ext_text);
+            // Links travel apart from the cell patch, which restores this copy while it waits.
+            if let Some(original) = &mut room_original {
+                (original.links, original.links_removed) = self.wb.capture_external_links();
+            }
             Some(snap)
         } else {
             None
@@ -2251,9 +2289,8 @@ impl SheetApp {
         }
         if let Some(original) = room_original && !rich_changes.is_empty() {
             if !self.submit_room_paste(original, false, true) {
-                if let Some((prev_links, prev_removed)) = before_ext_links {
-                    self.wb.links = prev_links;
-                    self.wb.links_removed = prev_removed;
+                if let Some(before) = before_ext_links {
+                    self.revert_link_registration(before);
                 }
                 self.editing = Some(ed);
                 self.restore_edit_origin_markers();
@@ -3614,6 +3651,50 @@ mod f09_calculated_column_tests {
             "rejected commit_edit_fill_selection must NOT pollute wb.links: {:?}",
             app.wb.links
         );
+    }
+
+    #[test]
+    fn v216_refused_room_formula_takes_back_registered_links_on_every_peer() {
+        use crate::data_reorder::{sort_apps_with_baseline, until};
+        use sheetcore::richtext::RichRun;
+
+        let env = crate::test_env::TestEnv::new("v216-refused-room-formula-links");
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+            let sh = wb.sheet_mut(0);
+            sh.set(4, 0, Cell { value: Value::Text("Rich".into()), formula: None });
+            sh.rich.insert((4, 0), vec![RichRun { bold: true, ..RichRun::plain("Rich") }]);
+        });
+        guest.net.as_ref().unwrap().set_conditional_paste_for_test(false);
+        let maps = guest.app.xlink_resolved.len() + guest.app.xlink_tab_uids.len();
+
+        // One cell: refused before anything is registered.
+        guest.sel = (4, 0);
+        guest.sel_end = (4, 0);
+        guest.begin_edit(Some("=[Alone.xlsx]Sheet1!A1".into()));
+        assert!(!guest.commit_edit(None), "{}", guest.status);
+        assert!(guest.wb.links.is_empty());
+        guest.editing = None;
+
+        // Ctrl+Enter: refused at submission, after peers were told about the new link.
+        guest.sel = (4, 0);
+        guest.sel_end = (5, 0);
+        guest.begin_edit(Some("=[Filled.xlsx]Sheet1!A1".into()));
+        assert!(!guest.commit_edit_fill_selection(), "{}", guest.status);
+        assert!(guest.wb.links.is_empty());
+        assert_eq!(guest.app.xlink_resolved.len() + guest.app.xlink_tab_uids.len(), maps);
+        guest.editing = None;
+
+        // Accepted, the same edit keeps the link on both sides.
+        guest.net.as_ref().unwrap().set_conditional_paste_for_test(true);
+        guest.begin_edit(Some("=[Kept.xlsx]Sheet1!A1".into()));
+        assert!(guest.commit_edit_fill_selection(), "{}", guest.status);
+        until(&mut host, &mut guest, |h, g| {
+            [h, g].iter().all(|a| {
+                a.wb.sheet(0).formula_of(5, 0) == Some("=[1]Sheet1!A2")
+                    && a.wb.links.len() == 1
+                    && a.wb.links[0].target == "Kept.xlsx"
+            })
+        });
     }
 
     #[test]

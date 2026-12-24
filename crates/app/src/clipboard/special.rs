@@ -408,6 +408,11 @@ impl SheetApp {
                 && !clip.cut
                 && clip_h > 0
                 && clip_w > 0
+                // A single cell goes into the anchor of a merge without splitting it.
+                && !((clip_h, clip_w) == (1, 1) && {
+                    let (r1, c1, r2, c2) = self.sel_rect();
+                    !self.wb.sheet(self.sheet_idx).merges.overlapping_rect(r1, c1, r2, c2).is_empty()
+                })
             {
                 if matches!(
                     resolve_tiling(
@@ -1061,6 +1066,15 @@ impl SheetApp {
             self.status = "不能粘贴覆盖数据透视表区域".into();
             return;
         }
+        let scalar = (base_rows, base_cols) == (1, 1) && !matrix[0][0].0.is_blank();
+        if scalar && policy.writes_cells() {
+            super::blank_merge_slaves(
+                self.wb.sheet(si_cur),
+                &mut matrix,
+                |i| mapped_rows.at(i as u32),
+                c0,
+            );
+        }
         let mut keys = mapped_rows.keys(c0, c0 + cols - 1);
         let skip_blanks = self.dialogs.cell_sheet.ps_skip_blanks;
         if skip_blanks {
@@ -1325,7 +1339,10 @@ impl SheetApp {
         // `clip_paste` above. Remaining Paste Special modes preserve intact destination
         // merges and reject partial merge overlaps or non-blank writes/ops into slave cells.
         if !policy.is_metadata_only() && !self.wb.sheet(si_cur).merges.is_empty() {
-            let merge_cuts: Vec<(u32, u32, u32, u32)> = if skip_blanks {
+            // Judge a tiled single cell by the whole selection, not by the emptied covered cells.
+            let merge_cuts: Vec<(u32, u32, u32, u32)> = if scalar {
+                plan.dst_rows.rects(c0, c0 + cols - 1).collect()
+            } else if skip_blanks {
                 let mut ranges = Vec::new();
                 for (i, row) in matrix.iter().enumerate() {
                     let rr = plan.dst_rows.at(i as u32);
@@ -2100,15 +2117,22 @@ mod tests {
         assert_eq!(app.wb.sheet(0).value(0, 4), Value::Empty);
         assert!(app.status.contains("合并"), "{}", app.status);
 
-        // (e) Partial overlap: 1x1 PasteValues onto D1 (0,3) only -> rejected
+        // (e) Clicking a merge selects only its anchor: a single value goes there.
         app.sel = (2, 0);
         app.sel_end = (2, 0);
         app.clip_copy(false, &ctx);
         let scalar_stamp = app.clipboard.clip_stamp.clone();
         app.sel = (0, 3);
         app.sel_end = (0, 3);
+        app.clip_paste(true, scalar_stamp.clone());
+        assert_eq!(app.wb.sheet(0).value(0, 3), Value::Number(100.0), "{}", app.status);
+        assert_eq!(app.wb.sheet(0).value(0, 4), Value::Empty);
+
+        // (f) A selection that holds only the covered cell E1 is still a partial overlap.
+        app.sel = (0, 4);
+        app.sel_end = (0, 4);
         app.clip_paste(true, scalar_stamp);
-        assert_eq!(app.wb.sheet(0).value(0, 3), Value::Number(10.0));
+        assert_eq!(app.wb.sheet(0).value(0, 4), Value::Empty);
         assert!(app.status.contains("部分合并"), "{}", app.status);
     }
 
@@ -2234,5 +2258,130 @@ mod tests {
             "insert_copied_axis must resolve compacted clip.merges via source_rows, got {:?}",
             app2.wb.sheet(0).merges
         );
+    }
+
+    #[test]
+    fn v216_single_cell_paste_reaches_merged_cells_through_every_entry() {
+        use crate::wps_menus::PasteMode;
+        use sheetcore::model::{Cell, Value};
+
+        let _env = crate::test_env::TestEnv::new("v216-single-cell-into-merge");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let text = |s: &str| Cell { value: Value::Text(s.into()), formula: None };
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, text("one"));
+            sh.set(4, 0, text("a"));
+            sh.set(4, 1, text("b"));
+            sh.merges.push((0, 3, 1, 4)); // D1:E2
+        }
+        let copy = |app: &mut SheetApp, from: (u32, u32), to: (u32, u32)| {
+            app.sel = from;
+            app.sel_end = to;
+            app.clip_copy(false, &ctx);
+            app.clipboard.clip_stamp.clone()
+        };
+        let select = |app: &mut SheetApp, end: (u32, u32)| {
+            app.sel = (0, 3);
+            app.sel_end = end;
+        };
+        let check = |app: &mut SheetApp, expected: &str, what: &str| {
+            let sh = app.wb.sheet(0);
+            assert_eq!(sh.value(0, 3), Value::Text(expected.into()), "{what}: {}", app.status);
+            for (r, c) in [(0, 4), (1, 3), (1, 4)] {
+                assert_eq!(sh.value(r, c), Value::Empty, "{what}: covered cell {r},{c}");
+            }
+            assert_eq!(sh.merges.to_vec(), vec![(0, 3, 1, 4)], "{what}");
+            assert!(app.apply_undo(false), "{what}: {}", app.status);
+            assert_eq!(app.wb.sheet(0).value(0, 3), Value::Empty, "{what}: undo");
+        };
+
+        // Clicking the merge selects D1 only; dragging selects all of D1:E2.
+        for end in [(0, 3), (1, 4)] {
+            select(&mut app, end);
+            app.clip_paste(false, Some("typed elsewhere".into()));
+            check(&mut app, "typed elsewhere", "plain text");
+
+            let stamp = copy(&mut app, (0, 0), (0, 0));
+            select(&mut app, end);
+            app.clip_paste(true, stamp.clone());
+            check(&mut app, "one", "paste values");
+
+            for (kind, skip) in [(0, false), (1, false), (1, true), (2, false)] {
+                app.dialogs.cell_sheet.ps_kind = kind;
+                app.dialogs.cell_sheet.ps_op = 0;
+                app.dialogs.cell_sheet.ps_transpose = false;
+                app.dialogs.cell_sheet.ps_skip_blanks = skip;
+                select(&mut app, end);
+                app.paste_special_apply_text(&ctx, stamp.clone());
+                check(&mut app, "one", &format!("special kind {kind} skip {skip}"));
+            }
+            app.dialogs.cell_sheet.ps_skip_blanks = false;
+
+            select(&mut app, end);
+            app.paste_values_visible_ext(stamp.clone(), None);
+            check(&mut app, "one", "visible values");
+
+            for mode in [PasteMode::Values, PasteMode::Formulas, PasteMode::NoBorders] {
+                select(&mut app, end);
+                app.apply_wps_paste_variant_rich(mode, stamp.clone(), None);
+                check(&mut app, "one", "ribbon variant");
+            }
+        }
+
+        // Multi-selection: the merge plus an ordinary cell.
+        let stamp = copy(&mut app, (0, 0), (0, 0));
+        select(&mut app, (1, 4));
+        app.doc.view.extra_sel = vec![(3, 6, 3, 6)];
+        app.doc.view.bump_extra_sel_rev();
+        app.clip_paste(true, stamp);
+        assert_eq!(app.wb.sheet(0).value(3, 6), Value::Text("one".into()), "{}", app.status);
+        check(&mut app, "one", "multi selection");
+        app.doc.view.extra_sel.clear();
+        app.doc.view.bump_extra_sel_rev();
+    }
+
+    #[test]
+    fn v216_ribbon_paste_variants_never_write_under_a_merge() {
+        use crate::wps_menus::PasteMode;
+        use sheetcore::model::{Cell, Value};
+
+        let _env = crate::test_env::TestEnv::new("v216-ribbon-variants-merge");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = app.wb.sheet_mut(0);
+            for (r, c, n) in [(0, 0, 10.), (0, 1, 20.), (1, 0, 30.), (1, 1, 40.)] {
+                sh.set(r, c, Cell { value: Value::Number(n), formula: None });
+            }
+            sh.merges.push((0, 3, 1, 4)); // D1:E2
+        }
+        app.sel = (0, 0);
+        app.sel_end = (1, 1);
+        app.clip_copy(false, &ctx);
+        let stamp = app.clipboard.clip_stamp.clone();
+        let history = app.undo.depth();
+        for mode in [
+            PasteMode::Values,
+            PasteMode::ValuesNumFmt,
+            PasteMode::ValuesSourceFmt,
+            PasteMode::Formulas,
+            PasteMode::FormulasNumFmt,
+            PasteMode::NoBorders,
+            PasteMode::ColWidths,
+        ] {
+            // The full merge, then a block that cuts through it.
+            for start in [(0, 3), (1, 3)] {
+                app.sel = start;
+                app.sel_end = (start.0 + 1, 4);
+                app.apply_wps_paste_variant_rich(mode, stamp.clone(), None);
+                assert!(app.status.contains("合并"), "{}", app.status);
+                for (r, c) in [(0, 3), (0, 4), (1, 3), (1, 4), (2, 3)] {
+                    assert_eq!(app.wb.sheet(0).value(r, c), Value::Empty);
+                }
+                assert_eq!(app.undo.depth(), history);
+            }
+        }
     }
 }

@@ -5,7 +5,7 @@ mod reorder;
 use reorder::ReorderGuard;
 use super::*;
 use crate::cf::CfSheet;
-use moved_refs::PasteReferences;
+use moved_refs::{PasteReferences, only_calculated_text_differs};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PasteSheet {
@@ -762,7 +762,7 @@ impl ConditionalPastePatch {
                 target_cells.insert(CellRef::new(row, col));
             }
         }
-        let references = PasteReferences::between(before, after);
+        let references = PasteReferences::between(before, after, cut);
         let reference_sheets: BTreeSet<_> = references.affected_sheets().collect();
         let mut style_palette = ShiftStylePaletteBuilder::new();
         let mut cells = Vec::new();
@@ -779,12 +779,13 @@ impl ConditionalPastePatch {
                 if a.tables.len() != b.tables.len() {
                     return None;
                 }
-                let mut changes = a.tables.iter().zip(&b.tables).filter(|(x, y)| x != y);
-                let (old, new) = changes.next()?;
+                let mut changes = a.tables.iter().zip(&b.tables)
+                    .filter(|(x, y)| x != y && !(cut && only_calculated_text_differs(x, y)));
+                let edited = changes.next();
                 if changes.next().is_some() {
                     return None;
                 }
-                Some(TableEdit {
+                edited.map(|(old, new)| TableEdit {
                     before: old.clone(),
                     after: new.clone(),
                     filter: old.range != new.range

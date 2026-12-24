@@ -374,6 +374,16 @@ pub(super) fn build_multi_paste(
     let cuts = target.disjoint_physical_rects();
     let blank_cell = Cell::default();
 
+    let scalar = (base_h, base_w) == (1, 1)
+        && source.matrix.first().and_then(|row| row.first()).is_some_and(|(c, _)| !c.is_blank());
+    // One copied cell spread over a merge that stays in place belongs to its anchor.
+    let blank_slave = |rr: u32, cc: u32| {
+        scalar
+            && !(source.handle_merges && policy.writes_merges())
+            && policy.writes_cells()
+            && super::is_merge_slave(sh, rr, cc)
+    };
+
     // 1. Plan merges before cells (so partial merges & conflicts fail cleanly before any work).
     // When `skip_blanks && handle_merges`, blank-skipped destination cells must not break or
     // partially intersect existing destination merges; only non-skipped cells (and active source
@@ -431,7 +441,7 @@ pub(super) fn build_multi_paste(
         }
     } else {
         if !policy.is_metadata_only() && !sh.merges.is_empty() {
-            let active_cuts = if source.skip_blanks {
+            let active_cuts = if source.skip_blanks && !scalar {
                 let mut non_skipped: Vec<(u32, u32)> = Vec::new();
                 target.for_each_cell(base_h, base_w, |rr, cc, src_i, src_j| {
                     let is_blank = source
@@ -455,6 +465,9 @@ pub(super) fn build_multi_paste(
                 policy.writes_cells(),
                 || {
                     let mut hit_slave = false;
+                    if scalar {
+                        return false;
+                    }
                     target.for_each_cell(base_h, base_w, |rr, cc, src_i, src_j| {
                         if hit_slave {
                             return;
@@ -559,6 +572,8 @@ pub(super) fn build_multi_paste(
             .get(src_i as usize)
             .and_then(|row| row.get(src_j as usize))
             .map_or((&blank_cell, 0u16), |(c, s)| (c, *s));
+        let slave = blank_slave(rr, cc);
+        let src_cell = if slave { &blank_cell } else { src_cell };
         if source.skip_blanks && src_cell.is_blank() {
             return;
         }
@@ -828,7 +843,9 @@ pub(super) fn build_multi_paste(
             }
             PasteRichWrite::Clear
         } else if let Some(runs_map) = source.copied_runs {
-            let src_runs = if source.pre_transpose_tile.0 > 0 && source.pre_transpose_tile.1 > 0 {
+            let src_runs = if slave {
+                None
+            } else if source.pre_transpose_tile.0 > 0 && source.pre_transpose_tile.1 > 0 {
                 runs_map.get(&(
                     pre_ij.0 % source.pre_transpose_tile.0,
                     pre_ij.1 % source.pre_transpose_tile.1,

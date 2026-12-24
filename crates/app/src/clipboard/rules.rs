@@ -732,6 +732,10 @@ impl SheetApp {
                 super::cut::CutRange::new(&clip, &self.wb, si, (dest_r, plan.dst_col), dest_rows);
             let ext_move = movement.to_external_ref_change();
             let cleared = plan.target_rects();
+            // Match `MoveReferences::plan`, which leaves the rules of protected sheets alone.
+            let editable = |wb: &sheetcore::Workbook, sheet: usize| {
+                wb.sheet(sheet).protection.as_ref().is_none_or(|p| !p.sheet)
+            };
             let dst_id = self.wb.sheet(si).identity;
             let dst_name = self.wb.sheet(si).name.clone();
             if clip.sheet == si {
@@ -751,11 +755,13 @@ impl SheetApp {
                 if !cleared.is_empty() && !next_cf.blocks.is_empty() {
                     remove_rules_from_cf(&mut next_cf, &dst_name, &cleared);
                 }
-                sheetcore::undo::MoveReferences::rewrite_cf_sheet(
-                    &mut next_cf,
-                    &dst_name,
-                    &ext_move,
-                );
+                if editable(&self.wb, si) {
+                    sheetcore::undo::MoveReferences::rewrite_cf_sheet(
+                        &mut next_cf,
+                        &dst_name,
+                        &ext_move,
+                    );
+                }
                 self.clipboard.clip_cf.paste_cut_plan(
                     &mut next_cf,
                     &dst_name,
@@ -783,11 +789,13 @@ impl SheetApp {
                     clip.source_rows.as_deref(),
                     clip.source_cols.as_deref(),
                 );
-                sheetcore::undo::MoveReferences::rewrite_cf_sheet(
-                    &mut next_src,
-                    &src_name,
-                    &ext_move,
-                );
+                if editable(&self.wb, clip.sheet) {
+                    sheetcore::undo::MoveReferences::rewrite_cf_sheet(
+                        &mut next_src,
+                        &src_name,
+                        &ext_move,
+                    );
+                }
                 if next_src != self.wb.sheet(clip.sheet).cf {
                     self.wb.apply_move_cf_update(clip.sheet, next_src);
                 }
@@ -1083,5 +1091,98 @@ mod ocr_m4_tests {
             app.wb.sheet(0).cf.blocks[0].rules[0].kind,
             CfKind::Expr { formula: "=A1>$A$1".into(), dxf: 0 }
         );
+    }
+
+    #[test]
+    fn v216_cutting_one_cell_keeps_relative_rules_of_the_other_rows() {
+        let _env = TestEnv::new("v216-cut-one-cell-relative-rules");
+        let ctx = eframe::egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = app.wb.sheet_mut(0);
+            for r in 0..5u32 {
+                sh.set(r, 0, Cell { value: Value::Number(20.0), formula: None });
+            }
+            sh.cf.dxfs.push(Dxf { fill: Some([255, 220, 180]), ..Default::default() });
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(0, 1, 4, 1)],
+                rules: vec![CfRule {
+                    priority: 1,
+                    stop: false,
+                    kind: CfKind::Expr { formula: "=A1>10".into(), dxf: 0 },
+                }],
+                pivot: false,
+            });
+            sh.dv.push(DataValidation {
+                ranges: vec![(0, 1, 4, 1)],
+                kind: DvKind::Custom,
+                f1: "=A1>0".into(),
+                ..Default::default()
+            });
+        }
+        let texts = |app: &SheetApp| {
+            let sh = app.wb.sheet(0);
+            (sh.cf.blocks[0].rules[0].kind.clone(), sh.dv[0].f1.clone())
+        };
+        let expr = |f: &str| CfKind::Expr { formula: f.into(), dxf: 0 };
+        let before = (expr("=A1>10"), "=A1>0".to_string());
+        for (last, drag, expected) in [
+            (0, false, before.clone()),
+            (0, true, before.clone()),
+            (4, false, (expr("=Sheet1!F1>10"), "=Sheet1!F1>0".to_string())),
+        ] {
+            app.sel = (0, 0);
+            app.sel_end = (last, 0);
+            if drag {
+                crate::fill_ops::move_selection_by(&mut *app, 0, 5);
+            } else {
+                app.clip_copy(true, &ctx);
+                app.sel = (0, 5);
+                app.sel_end = (0, 5);
+                app.clip_paste(false, None);
+            }
+            assert_eq!(app.wb.sheet(0).value(0, 5), Value::Number(20.0), "{}", app.status);
+            assert_eq!(texts(&app), expected, "rows 1..={}", last + 1);
+            assert!(app.apply_undo(false), "{}", app.status);
+            assert_eq!(texts(&app), before);
+        }
+    }
+
+    #[test]
+    fn v216_room_cut_leaves_rules_of_a_protected_sheet_and_still_commits() {
+        use crate::data_reorder::{sort_apps_with_baseline, until};
+        let env = TestEnv::new("v216-room-cut-protected-rules");
+        let ctx = eframe::egui::Context::default();
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+            let mut sheet = Sheet::new("Locked");
+            sheet.cf.dxfs.push(Dxf { fill: Some([255, 220, 180]), ..Default::default() });
+            sheet.cf.blocks.push(CfBlock {
+                ranges: vec![(0, 0, 0, 0)],
+                rules: vec![CfRule {
+                    priority: 1,
+                    stop: false,
+                    kind: CfKind::Expr { formula: "=Sheet1!$A$1>0".into(), dxf: 0 },
+                }],
+                pivot: false,
+            });
+            sheet.protection = Some(sheetcore::protection::SheetProtection::new_with_password("pw"));
+            wb.sheets.push(sheet);
+        });
+        crate::clear_test_clipboard();
+        guest.sel = (0, 0);
+        guest.sel_end = (0, 0);
+        guest.clip_copy(true, &ctx);
+        guest.sel = (0, 5);
+        guest.sel_end = (0, 5);
+        guest.clip_paste(false, None);
+        until(&mut host, &mut guest, |h, g| {
+            [h, g].iter().all(|a| a.wb.sheet(0).value(0, 5) == Value::Number(2.0))
+        });
+        for app in [&host, &guest] {
+            assert_eq!(
+                app.wb.sheet(1).cf.blocks[0].rules[0].kind,
+                CfKind::Expr { formula: "=Sheet1!$A$1>0".into(), dxf: 0 }
+            );
+        }
     }
 }
