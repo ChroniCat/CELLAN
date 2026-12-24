@@ -11,3 +11,5 @@ core-lib xls_write::tests::same_named_external_books_do_not_lend_each_other_cach
 core-lib xlinks::tests::placeholder_link_parts_are_schema_valid
 core-lib xlsx::fresh::tests::orphan_spills_scale_with_spilled_cells_not_arrays_times_cells
 app-bin collaboration::peer_equality_b3_tests::room_break_link_refuses_names_and_rules_and_syncs_plain_formulas
+core-lib xlinks::tests::placeholder_link_part_lists_the_sheets_its_formulas_use
+core-lib xls_write::tests::cached_external_text_stays_within_the_length_excel_accepts

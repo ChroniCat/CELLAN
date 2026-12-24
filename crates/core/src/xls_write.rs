@@ -248,6 +248,8 @@ fn biff_serar_err_code(e: crate::formula::ErrKind) -> u8 {
     }
 }
 
+const MAX_CRN_TEXT: usize = 255;
+
 fn encode_crn_serar(out: &mut Vec<u8>, val: &Value) {
     match val {
         Value::Empty => {
@@ -264,7 +266,16 @@ fn encode_crn_serar(out: &mut Vec<u8>, val: &Value) {
         }
         Value::Text(s) => {
             out.push(0x02);
-            push_unicode_str_capped(out, s, 32_767);
+            // Excel refuses the whole file when a cached external text is longer than this.
+            let mut units = 0;
+            let end = s
+                .char_indices()
+                .find(|(_, ch)| {
+                    units += ch.len_utf16();
+                    units > MAX_CRN_TEXT
+                })
+                .map_or(s.len(), |(at, _)| at);
+            push_unicode_str_capped(out, &s[..end], MAX_CRN_TEXT);
         }
         Value::Bool(b) => {
             out.push(0x04);
@@ -4319,6 +4330,15 @@ mod tests {
         assert_eq!(loaded.sheet(0).value(0, 4), Value::Number(100.0));
         assert_eq!(loaded.sheet(0).value(0, 5), Value::Text("MetaOK".into()));
         assert_eq!(loaded.sheet(0).value(0, 6), Value::Number(142.5));
+    }
+
+    #[test]
+    fn cached_external_text_stays_within_the_length_excel_accepts() {
+        for (text, units) in [("a".repeat(300), 255), ("\u{1F600}".repeat(200), 254), ("b".repeat(255), 255)] {
+            let mut out = Vec::new();
+            encode_crn_serar(&mut out, &Value::Text(text.as_str().into()));
+            assert_eq!(u16::from_le_bytes([out[1], out[2]]), units);
+        }
     }
 
     #[test]

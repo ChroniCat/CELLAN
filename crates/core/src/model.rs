@@ -4098,6 +4098,14 @@ impl Sheet {
         }
     }
 
+    /// A detached copy with one authored cell replaced, for staging a guarded replacement.
+    pub fn with_replaced_cell(&self, r: u32, c: u32, cell: Cell, style: u16) -> Self {
+        let mut staged = self.clone();
+        staged.set(r, c, cell);
+        staged.set_style(r, c, style);
+        staged
+    }
+
     /// 用户改样式（标记脏，保存时回写）
     pub fn set_style(&mut self, r: u32, c: u32, id: u16) {
         let explicit = (id != 0 || self.row_styles.contains_key(&r) || self.col_styles.contains_key(&c)).then_some(id);

@@ -4557,6 +4557,7 @@ fn shared_guest(path: &std::path::Path) -> Box<SheetApp> {
 }
 
 /// Drives the background discovery of `guest` until `done`, polling `host` alongside.
+#[cfg(test)]
 fn monitor_until(
     host: Option<&mut SheetApp>,
     guest: &mut SheetApp,

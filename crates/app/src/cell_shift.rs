@@ -3205,17 +3205,17 @@ impl SheetApp {
                                 (c.before != c.after
                                     || p.declaration_at(idx, false)
                                         != p.declaration_at(idx, true))
-                                    && self.cell_locked_on(c.sheet, c.row, c.col)
+                                    && self.cell_locked_for_site(site, c.sheet, c.row, c.col)
                             })
                             || (p.rich_edit
                                 && s.rich_positions()
-                                    .any(|(r, c)| self.cell_locked_on(s.sheet, r, c)))
+                                    .any(|(r, c)| self.cell_locked_for_site(site, s.sheet, r, c)))
                             || s.notes
                                 .iter()
-                                .any(|p| self.cell_locked_on(s.sheet, p.row, p.col))
+                                .any(|p| self.cell_locked_for_site(site, s.sheet, p.row, p.col))
                             || s.threads
                                 .iter()
-                                .any(|p| self.cell_locked_on(s.sheet, p.row, p.col))
+                                .any(|p| self.cell_locked_for_site(site, s.sheet, p.row, p.col))
                         {
                             return Err("工作表受保护，不能编辑锁定单元格".into());
                         }

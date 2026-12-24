@@ -4756,15 +4756,14 @@ impl SheetApp {
         new_style: Option<u16>,
     ) -> Result<bool, TxError> {
         let guard = self.capture_replacement_guard(None);
-        let mut staged = self.wb.sheet(sheet).clone();
-        let before = staged.authored_input(r, c).map(|v| v.into_owned()).unwrap_or_default();
-        let before_style = staged.style_of(r, c);
+        let source = self.wb.sheet(sheet);
+        let before = source.authored_input(r, c).map(|v| v.into_owned()).unwrap_or_default();
+        let before_style = source.style_of(r, c);
         let after_style = new_style.unwrap_or(before_style);
         if before.same_input(&after) && before_style == after_style {
             return Ok(false);
         }
-        staged.set(r, c, after.clone());
-        staged.set_style(r, c, after_style);
+        let staged = source.with_replaced_cell(r, c, after.clone(), after_style);
         let deltas = vec![CellDelta {
             dynamic: None,
             sheet,
@@ -7704,13 +7703,11 @@ mod tests {
         // Applying online with row_height must apply and sync row_height to guest too!
         host.execute_diagonal_header_tx(0, make_plan(Some((0, 58.0))))
             .expect("online diagonal header with row_height");
-        assert!(
-            (host.wb.sheet(0).rows.size(0) - 58.0).abs() < 0.05,
-            "online host must apply plan.row_height"
-        );
-        until(&mut host, &mut guest, |_, g| {
-            (g.wb.sheet(0).rows.size(0) - 58.0).abs() < 0.05
-                && g.wb.sheet(0).value(0, 0) == Value::Text("项目 / 金额".into())
+        until(&mut host, &mut guest, |h, g| {
+            [h, g].iter().all(|a| {
+                (a.wb.sheet(0).rows.size(0) - 58.0).abs() < 0.05
+                    && a.wb.sheet(0).value(0, 0) == Value::Text("项目 / 金额".into())
+            })
         });
     }
 
@@ -7740,8 +7737,10 @@ mod tests {
         assert_eq!(height(&guest), original, "nothing may change before the host confirms");
         until(&mut host, &mut guest, |_, g| {
             !g.net.as_ref().is_some_and(crate::net::Net::pending_structure)
-                && g.doc.collab.shift_intro.conditional_queue.is_empty()
         });
+        // A refused edit stays queued until the user retries or drops it. Drop it here.
+        assert_eq!(guest.doc.collab.shift_intro.conditional_queue.len(), 1);
+        guest.doc.collab.shift_intro.conditional_queue.clear();
         assert_eq!(height(&guest), original);
         assert_eq!(height(&host), original);
         assert_eq!(guest.undo.depth(), (0, 0));

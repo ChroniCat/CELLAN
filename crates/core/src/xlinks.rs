@@ -746,6 +746,21 @@ pub struct ResolvedFilter {
     pub fallback_all: bool,
 }
 
+impl BookFilter {
+    /// Sheets of the external workbook that formulas name, sorted and without duplicates.
+    fn referenced_sheet_names(&self) -> Vec<String> {
+        let names: std::collections::BTreeSet<&str> = self
+            .by_sheet
+            .keys()
+            .chain(self.three_d.iter().flat_map(|(first, last, _)| [first, last]))
+            .chain(self.names.iter().filter_map(|(sheet, _)| sheet.as_ref()))
+            .map(String::as_str)
+            .filter(|name| !name.is_empty())
+            .collect();
+        names.into_iter().map(str::to_owned).collect()
+    }
+}
+
 fn unquote_sheet_name(raw: &str) -> std::borrow::Cow<'_, str> {
     let trimmed = raw.trim();
     if let Some(inner) = trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
@@ -2194,10 +2209,11 @@ fn sheet_data_xml_filtered(link: &ExternalBook, filter: Option<&ResolvedFilter>)
     if cur_row.is_some() {
         out.push_str("</row>");
     }
-    if cur_sid.is_some() {
-        out.push_str("</sheetData>");
+    if cur_sid.is_none() {
+        // Excel refuses the whole file when `sheetDataSet` has no child.
+        return String::new();
     }
-    out.push_str("</sheetDataSet>");
+    out.push_str("</sheetData></sheetDataSet>");
     out
 }
 
@@ -2336,11 +2352,22 @@ fn ensure_parts_inner(
             crate::patch::stage_read_part(path, &part)
         };
         if existing_part_bytes.is_none() {
-            let resolved = wb_for_filters
+            let filter = wb_for_filters
                 .map(|wb| lazy_filters.get_or_insert_with(|| build_book_filters(wb)))
-                .and_then(|fs| fs.get(i))
-                .map(|bf| bf.resolve(&link.sheets, &link.defined_names));
-            crate::patch::append_entry(path, &part, link_xml(link, resolved.as_ref()).as_bytes())
+                .and_then(|fs| fs.get(i));
+            // The sheet list of a missing part is unknown. Excel refuses the file when a formula
+            // names a sheet that the part does not list, so list the ones formulas use.
+            let mut listed = std::borrow::Cow::Borrowed(link);
+            if link.sheets.is_empty()
+                && let Some(bf) = filter
+            {
+                let names = bf.referenced_sheet_names();
+                if !names.is_empty() {
+                    listed.to_mut().sheets = names;
+                }
+            }
+            let resolved = filter.map(|bf| bf.resolve(&listed.sheets, &listed.defined_names));
+            crate::patch::append_entry(path, &part, link_xml(&listed, resolved.as_ref()).as_bytes())
                 .with_context(|| format!("写 {part} 失败"))?;
             let rels_name = part_rels(&part);
             crate::patch::append_entry(path, &rels_name, link_rels_xml(link).as_bytes())
@@ -8233,6 +8260,25 @@ mod tests {
         assert!(!xml.contains("sheetNames"), "{xml}");
         let rels = link_rels_xml(&ExternalBook { index: 1, ..Default::default() });
         assert!(rels.contains("Target=\"missing-link-1.xlsx\""), "{rels}");
+    }
+
+    /// Excel refuses to open a file whose formula names a sheet missing from the link part.
+    #[test]
+    fn placeholder_link_part_lists_the_sheets_its_formulas_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("placeholder.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.links = vec![ExternalBook { index: 1, ..Default::default() }];
+        for (r, f) in ["=[1]Rates!A1", "=SUM([1]Costs!A1:B2)", "=[1]Rates!B2"].into_iter().enumerate() {
+            let cell = crate::Cell { value: Value::Empty, formula: Some(f.into()) };
+            wb.sheet_mut(0).set(r as u32, 0, cell);
+        }
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+        let bytes = crate::patch::stage_read_part(&path, "xl/externalLinks/externalLink1.xml").unwrap();
+        let xml = String::from_utf8(bytes).unwrap().to_lowercase();
+        assert_eq!(xml.matches("<sheetname ").count(), 2, "{xml}");
+        assert!(xml.contains("val=\"costs\"") && xml.contains("val=\"rates\""), "{xml}");
+        assert!(!xml.contains("<sheetdataset"), "an empty data set makes Excel refuse the file: {xml}");
     }
 
     #[test]

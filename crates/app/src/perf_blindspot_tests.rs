@@ -250,8 +250,10 @@ fn blindspot_ctrl_a_axis_anti_explosion() {
     );
     assert_eq!(explicit_tail_styles, 0);
 
-    // (e) Whole-column Advanced Filter copy-to-location on Sheet1.
+    // (e) Whole-column Advanced Filter copy-to-location on Sheet1. The output may not land on
+    // rows a filter hides, so lift the filter's hidden rows for the copy.
     app.switch_sheet_view(0);
+    let filtered_rows = std::mem::take(&mut app.wb.sheet_mut(0).hidden_rows);
     app.apply_adv_filter_dlg(&AdvFilterDlg {
         list_range: "A1:B1048576".into(),
         criteria_range: "G1:G2".into(),
@@ -263,6 +265,7 @@ fn blindspot_ctrl_a_axis_anti_explosion() {
     .expect("whole-column advanced filter copy-to-location must succeed quickly");
     assert_eq!(app.wb.sheet(0).value(0, 8), Value::Text("Key".into()));
     assert_eq!(app.wb.sheet(0).value(1, 8), Value::Text("Keep".into()));
+    app.wb.sheet_mut(0).hidden_rows = filtered_rows;
 
     // (f) Collab Host seed_snapshot + Guest loopback join with Ctrl+A col_styles intact.
     let (host, port) = net::host_for_test(1, "Host", "ctrl_a_room", "pw");
