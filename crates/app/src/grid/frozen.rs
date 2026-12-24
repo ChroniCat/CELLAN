@@ -592,23 +592,21 @@ impl SheetApp {
             }
             // 冻结线 vs 拆分窗格双实线（拆分窗格可拖动 / 双击取消）
             if is_split {
+                let canvas_pal = grid_pal.canvas_ui_palette();
                 let bar_fill = grid_pal.header_bg;
                 let bar_edge = if grid_pal.theme == theme::AppTheme::HighContrast {
                     grid_pal.card_border
                 } else {
-                    grid_pal.canvas_ui_palette().text_muted
+                    canvas_pal.text_muted
                 };
                 if fx > 0 {
                     let bx = (body_x - 2.5).round();
                     let vbar = Rect::from_min_max(egui::pos2(bx, origin.y + hh), egui::pos2(bx + 5.0, origin.y + avail.y));
-                    painter.rect_filled(vbar, 0.0, bar_fill);
-                    let lx = super::headers::snap_hairline(vbar.left(), ppp);
-                    let rx = super::headers::snap_hairline(vbar.right(), ppp);
-                    painter.line_segment([egui::pos2(lx, vbar.top()), egui::pos2(lx, vbar.bottom())], Stroke::new(lines.pixel, bar_edge));
-                    painter.line_segment([egui::pos2(rx, vbar.top()), egui::pos2(rx, vbar.bottom())], Stroke::new(lines.pixel, bar_edge));
+                    let mut v_hov = false;
                     if !readonly {
                         let sr = ui.interact(vbar.expand2(Vec2::new(3.0, 0.0)), egui::Id::new("split_bar_v"), Sense::click_and_drag());
-                        if sr.hovered() || sr.dragged() {
+                        v_hov = sr.hovered() || sr.dragged();
+                        if v_hov {
                             ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                         }
                         if sr.dragged() {
@@ -625,18 +623,30 @@ impl SheetApp {
                             }
                         }
                     }
+                    let vt = ui_kit::anim_hover(ctx, egui::Id::new("split_bar_v_hov"), v_hov);
+                    let edge_col = ui_kit::lerp_color(bar_edge, canvas_pal.accent, vt);
+                    let fill_col = ui_kit::lerp_color(bar_fill, canvas_pal.accent_tint, vt * 0.7);
+                    painter.rect_filled(vbar, 0.0, fill_col);
+                    let lx = super::headers::snap_hairline(vbar.left(), ppp);
+                    let rx = super::headers::snap_hairline(vbar.right(), ppp);
+                    painter.line_segment([egui::pos2(lx, vbar.top()), egui::pos2(lx, vbar.bottom())], Stroke::new(lines.pixel, edge_col));
+                    painter.line_segment([egui::pos2(rx, vbar.top()), egui::pos2(rx, vbar.bottom())], Stroke::new(lines.pixel, edge_col));
+                    if vbar.height() >= 36.0 {
+                        let c = vbar.center();
+                        let dot_col = ui_kit::lerp_color(canvas_pal.text_weak, canvas_pal.accent, vt);
+                        for dy in [-5.0f32, 0.0, 5.0] {
+                            painter.circle_filled(egui::pos2(c.x, c.y + dy), 1.1, dot_col);
+                        }
+                    }
                 }
                 if fy > 0 {
                     let by = (body_y - 2.5).round();
                     let hbar = Rect::from_min_max(egui::pos2(origin.x + head_w, by), egui::pos2(origin.x + avail.x, by + 5.0));
-                    painter.rect_filled(hbar, 0.0, bar_fill);
-                    let ty = super::headers::snap_hairline(hbar.top(), ppp);
-                    let by_e = super::headers::snap_hairline(hbar.bottom(), ppp);
-                    painter.line_segment([egui::pos2(hbar.left(), ty), egui::pos2(hbar.right(), ty)], Stroke::new(lines.pixel, bar_edge));
-                    painter.line_segment([egui::pos2(hbar.left(), by_e), egui::pos2(hbar.right(), by_e)], Stroke::new(lines.pixel, bar_edge));
+                    let mut h_hov = false;
                     if !readonly {
                         let sr = ui.interact(hbar.expand2(Vec2::new(0.0, 3.0)), egui::Id::new("split_bar_h"), Sense::click_and_drag());
-                        if sr.hovered() || sr.dragged() {
+                        h_hov = sr.hovered() || sr.dragged();
+                        if h_hov {
                             ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
                         }
                         if sr.dragged() {
@@ -651,6 +661,21 @@ impl SheetApp {
                             if let Some((_, c0)) = self.doc.view.split_panes {
                                 self.doc.view.split_panes = if c0 == 0 { None } else { Some((0, c0)) };
                             }
+                        }
+                    }
+                    let ht = ui_kit::anim_hover(ctx, egui::Id::new("split_bar_h_hov"), h_hov);
+                    let edge_col = ui_kit::lerp_color(bar_edge, canvas_pal.accent, ht);
+                    let fill_col = ui_kit::lerp_color(bar_fill, canvas_pal.accent_tint, ht * 0.7);
+                    painter.rect_filled(hbar, 0.0, fill_col);
+                    let ty = super::headers::snap_hairline(hbar.top(), ppp);
+                    let by_e = super::headers::snap_hairline(hbar.bottom(), ppp);
+                    painter.line_segment([egui::pos2(hbar.left(), ty), egui::pos2(hbar.right(), ty)], Stroke::new(lines.pixel, edge_col));
+                    painter.line_segment([egui::pos2(hbar.left(), by_e), egui::pos2(hbar.right(), by_e)], Stroke::new(lines.pixel, edge_col));
+                    if hbar.width() >= 36.0 {
+                        let c = hbar.center();
+                        let dot_col = ui_kit::lerp_color(canvas_pal.text_weak, canvas_pal.accent, ht);
+                        for dx in [-5.0f32, 0.0, 5.0] {
+                            painter.circle_filled(egui::pos2(c.x + dx, c.y), 1.1, dot_col);
                         }
                     }
                 }

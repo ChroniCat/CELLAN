@@ -2609,12 +2609,58 @@ impl SheetApp {
             .merges
             .ensure(self.wb.sheet(self.sheet_idx), self.doc_gen, self.workspace.wb_epoch);
         let head_font = FontId::new(12.0, family_named("latin"));
+        let head_font_sel = ui_kit::medium_in(ctx, 12.0);
         let head_fonts_gen = system_fonts::generation();
         let head_font_atlas = if self.doc.view.show_headings {
             grid_render_cache::FontAtlasId::current(ctx)
         } else {
             grid_render_cache::FontAtlasId::default()
         };
+        let head_hover_bg = if grid_pal.theme == theme::AppTheme::HighContrast {
+            grid_pal.hover
+        } else {
+            grid_pal.hover_on_page
+        };
+        let (hovered_col_header, hovered_row_header, hovered_select_all) =
+            if let Some(p) = outline_hover_pos
+                && self.doc.view.show_headings
+                && hovered_col_group.is_none()
+                && hovered_row_group.is_none()
+            {
+                let in_corner = p.x >= row_hdr_left
+                    && p.x < origin.x + head_w
+                    && p.y >= col_hdr_top
+                    && p.y < origin.y + hh;
+                let hcol = if !in_corner
+                    && p.y >= col_hdr_top
+                    && p.y < origin.y + hh
+                    && p.x >= origin.x + head_w
+                    && p.x < resp.rect.max.x
+                {
+                    let in_frozen = fx > 0 && p.x < body_x;
+                    Some((in_frozen, view.x.index_at(p.x)))
+                } else {
+                    None
+                };
+                let hrow = if !in_corner
+                    && p.x >= row_hdr_left
+                    && p.x < origin.x + head_w
+                    && p.y >= origin.y + hh
+                    && p.y < resp.rect.max.y
+                {
+                    let in_frozen = fy > 0 && p.y < body_y;
+                    Some((in_frozen, view.y.index_at(p.y)))
+                } else {
+                    None
+                };
+                (hcol, hrow, in_corner)
+            } else {
+                (None, None, false)
+            };
+        let mut header_accent_mesh = egui::Mesh::default();
+        let header_accent_col = grid_pal.accent;
+        let header_accent_w = 2.0_f32;
+        let root_clip = painter.clip_rect();
         // 列标题
         // Excel：选区覆盖到的列在列头上整块加深（不是只有活动格那一列）。
         let (sr1, sc1, sr2, sc2) = self.expand_single_merge_rect(self.sel_rect());
@@ -2694,11 +2740,27 @@ impl SheetApp {
                     );
                 }
             }
+            let is_col_hov = !is_col_sel && hovered_col_header == Some((true, c));
             if is_col_sel && col_hdr_h > 0.0 {
                 frozen_colhead.rect_filled(
                     Rect::from_min_size(egui::pos2(x, col_hdr_top), Vec2::new(w, col_hdr_h)),
                     0.0,
                     head_sel,
+                );
+                let bar = Rect::from_min_max(
+                    egui::pos2(x, (origin.y + hh - header_accent_w).max(col_hdr_top)),
+                    egui::pos2(x + w, origin.y + hh),
+                )
+                .intersect(frozen_colhead_clip)
+                .intersect(root_clip);
+                if bar.is_positive() {
+                    header_accent_mesh.add_colored_rect(bar, header_accent_col);
+                }
+            } else if is_col_hov && col_hdr_h > 0.0 {
+                frozen_colhead.rect_filled(
+                    Rect::from_min_size(egui::pos2(x, col_hdr_top), Vec2::new(w, col_hdr_h)),
+                    0.0,
+                    head_hover_bg,
                 );
             }
             if let Some((gs, ge, _)) = hovered_col_group
@@ -2724,14 +2786,15 @@ impl SheetApp {
                     frozen_colhead.clone()
                 };
                 let fg = if is_col_sel { selected_head_fg } else { head_fg };
-                let g = self.caches.cf_inputs.header_galley_with_atlas(
+                let g = self.caches.cf_inputs.header_galley_emphasized_with_atlas(
                     &painter,
-                    &head_font,
+                    if is_col_sel { &head_font_sel } else { &head_font },
                     head_fonts_gen,
                     &head_font_atlas,
                     true,
                     c,
                     fg,
+                    is_col_sel,
                 );
                 let pos = Align2::CENTER_CENTER
                     .anchor_size(
@@ -2777,11 +2840,27 @@ impl SheetApp {
                 );
             }
             if x + w > origin.x + head_w + frozen_w {
+                let is_col_hov = !is_col_sel && hovered_col_header == Some((false, c));
                 if is_col_sel && col_hdr_h > 0.0 {
                     colhead.rect_filled(
                         Rect::from_min_size(egui::pos2(x, col_hdr_top), Vec2::new(w, col_hdr_h)),
                         0.0,
                         head_sel,
+                    );
+                    let bar = Rect::from_min_max(
+                        egui::pos2(x, (origin.y + hh - header_accent_w).max(col_hdr_top)),
+                        egui::pos2(x + w, origin.y + hh),
+                    )
+                    .intersect(colhead_clip)
+                    .intersect(root_clip);
+                    if bar.is_positive() {
+                        header_accent_mesh.add_colored_rect(bar, header_accent_col);
+                    }
+                } else if is_col_hov && col_hdr_h > 0.0 {
+                    colhead.rect_filled(
+                        Rect::from_min_size(egui::pos2(x, col_hdr_top), Vec2::new(w, col_hdr_h)),
+                        0.0,
+                        head_hover_bg,
                     );
                 }
                 if let Some((gs, ge, _)) = hovered_col_group
@@ -2807,14 +2886,15 @@ impl SheetApp {
                         colhead.clone()
                     };
                     let fg = if is_col_sel { selected_head_fg } else { head_fg };
-                    let g = self.caches.cf_inputs.header_galley_with_atlas(
+                    let g = self.caches.cf_inputs.header_galley_emphasized_with_atlas(
                         &painter,
-                        &head_font,
+                        if is_col_sel { &head_font_sel } else { &head_font },
                         head_fonts_gen,
                         &head_font_atlas,
                         true,
                         c,
                         fg,
+                        is_col_sel,
                     );
                     let pos = Align2::CENTER_CENTER
                         .anchor_size(
@@ -2867,11 +2947,27 @@ impl SheetApp {
                     );
                 }
             }
+            let is_row_hov = !is_row_sel && hovered_row_header == Some((true, r));
             if is_row_sel && row_hdr_w > 0.0 {
                 frozen_rowhead.rect_filled(
                     Rect::from_min_size(egui::pos2(row_hdr_left, y), Vec2::new(row_hdr_w, h)),
                     0.0,
                     head_sel,
+                );
+                let bar = Rect::from_min_max(
+                    egui::pos2((origin.x + head_w - header_accent_w).max(row_hdr_left), y),
+                    egui::pos2(origin.x + head_w, y + h),
+                )
+                .intersect(frozen_rowhead_clip)
+                .intersect(root_clip);
+                if bar.is_positive() {
+                    header_accent_mesh.add_colored_rect(bar, header_accent_col);
+                }
+            } else if is_row_hov && row_hdr_w > 0.0 {
+                frozen_rowhead.rect_filled(
+                    Rect::from_min_size(egui::pos2(row_hdr_left, y), Vec2::new(row_hdr_w, h)),
+                    0.0,
+                    head_hover_bg,
                 );
             }
             if let Some((gs, ge, _)) = hovered_row_group
@@ -2897,14 +2993,15 @@ impl SheetApp {
                     frozen_rowhead.clone()
                 };
                 let fg = row_num_fg(r, is_row_sel);
-                let g = self.caches.cf_inputs.header_galley_with_atlas(
+                let g = self.caches.cf_inputs.header_galley_emphasized_with_atlas(
                     &painter,
-                    &head_font,
+                    if is_row_sel { &head_font_sel } else { &head_font },
                     head_fonts_gen,
                     &head_font_atlas,
                     false,
                     r,
                     fg,
+                    is_row_sel,
                 );
                 let pos = Align2::CENTER_CENTER
                     .anchor_size(
@@ -2953,11 +3050,27 @@ impl SheetApp {
                 continue;
             }
             if y + h > origin.y + hh + frozen_h {
+                let is_row_hov = !is_row_sel && hovered_row_header == Some((false, r));
                 if is_row_sel && row_hdr_w > 0.0 {
                     gutter.rect_filled(
                         Rect::from_min_size(egui::pos2(row_hdr_left, y), Vec2::new(row_hdr_w, h)),
                         0.0,
                         head_sel,
+                    );
+                    let bar = Rect::from_min_max(
+                        egui::pos2((origin.x + head_w - header_accent_w).max(row_hdr_left), y),
+                        egui::pos2(origin.x + head_w, y + h),
+                    )
+                    .intersect(gutter_clip)
+                    .intersect(root_clip);
+                    if bar.is_positive() {
+                        header_accent_mesh.add_colored_rect(bar, header_accent_col);
+                    }
+                } else if is_row_hov && row_hdr_w > 0.0 {
+                    gutter.rect_filled(
+                        Rect::from_min_size(egui::pos2(row_hdr_left, y), Vec2::new(row_hdr_w, h)),
+                        0.0,
+                        head_hover_bg,
                     );
                 }
                 if let Some((gs, ge, _)) = hovered_row_group
@@ -2983,14 +3096,15 @@ impl SheetApp {
                         gutter.clone()
                     };
                     let fg = row_num_fg(r, is_row_sel);
-                    let g = self.caches.cf_inputs.header_galley_with_atlas(
+                    let g = self.caches.cf_inputs.header_galley_emphasized_with_atlas(
                         &painter,
-                        &head_font,
+                        if is_row_sel { &head_font_sel } else { &head_font },
                         head_fonts_gen,
                         &head_font_atlas,
                         false,
                         r,
                         fg,
+                        is_row_sel,
                     );
                     let pos = Align2::CENTER_CENTER
                         .anchor_size(
@@ -3039,9 +3153,29 @@ impl SheetApp {
         if !grid_mesh.is_empty() {
             painter.add(egui::Shape::mesh(grid_mesh));
         }
+        if !header_accent_mesh.is_empty() {
+            painter.add(egui::Shape::mesh(header_accent_mesh));
+        }
 
-        // 左上角全选角标（始终位于纯列标与纯行号交汇处，不被分级按钮遮挡）
+        // 左上角全选角标（始终位于纯列标与纯行号交汇处，不被分级按钮遮挡；支持全选强调与悬停微亮）
         if self.doc.view.show_headings && row_hdr_w > 0.0 && col_hdr_h > 0.0 {
+            let all_selected = sr1 == 0 && sc1 == 0 && sr2 == 1_048_575 && sc2 == 16_383;
+            let corner_rect = Rect::from_min_max(
+                egui::pos2(row_hdr_left, col_hdr_top),
+                egui::pos2(origin.x + head_w - lines.pixel, origin.y + hh - lines.pixel),
+            );
+            if all_selected && corner_rect.is_positive() {
+                painter.rect_filled(corner_rect, 0.0, head_sel);
+            } else if hovered_select_all && corner_rect.is_positive() {
+                painter.rect_filled(corner_rect, 0.0, head_hover_bg);
+            }
+            let tri_col = if all_selected {
+                grid_pal.accent
+            } else if hovered_select_all {
+                grid_pal.text_weak
+            } else {
+                grid_pal.text_muted
+            };
             let x2 = origin.x + head_w - 4.0;
             let y2 = origin.y + hh - 4.0;
             painter.add(egui::Shape::convex_polygon(
@@ -3050,7 +3184,7 @@ impl SheetApp {
                     egui::pos2(x2, y2),
                     egui::pos2(x2 - 7.5, y2),
                 ],
-                grid_pal.text_muted,
+                tri_col,
                 Stroke::NONE,
             ));
         }

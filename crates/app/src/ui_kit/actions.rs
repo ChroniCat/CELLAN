@@ -53,26 +53,41 @@ fn action_sized(
         min = Vec2::new(custom_min.x.max(0.0), custom_min.y.max(0.0));
     }
     let outline = |color| Stroke::new(crate::tokens::stroke::HAIR, color);
+    let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
+    let is_dark = pal.theme.is_dark();
+    let solid_rim = |fill: Color32| {
+        if is_hc {
+            Stroke::NONE
+        } else if is_dark {
+            outline(Color32::from_white_alpha(24))
+        } else {
+            outline(lerp_color(fill, Color32::BLACK, 0.14))
+        }
+    };
     let (ink, idle, hover, pressed) = match tone {
         Tone::Accent => {
-            let down = if pal.theme == crate::theme::AppTheme::HighContrast {
+            let down = if is_hc {
                 Color32::from_rgb(220, 195, 0)
             } else {
                 pal.accent_hover.lerp_to_gamma(pal.on_accent(), 0.09)
             };
             (
                 pal.on_accent(),
-                (pal.accent, Stroke::NONE),
-                (pal.accent_hover, Stroke::NONE),
-                (down, Stroke::NONE),
+                (pal.accent, solid_rim(pal.accent)),
+                (pal.accent_hover, solid_rim(pal.accent_hover)),
+                (down, solid_rim(down)),
             )
         }
-        Tone::DangerSolid => (
-            pal.on_err(),
-            (pal.err_fg, Stroke::NONE),
-            (lerp_color(pal.err_fg, Color32::BLACK, 0.14), Stroke::NONE),
-            (lerp_color(pal.err_fg, Color32::BLACK, 0.24), Stroke::NONE),
-        ),
+        Tone::DangerSolid => {
+            let hov_fill = lerp_color(pal.err_fg, Color32::BLACK, 0.14);
+            let down_fill = lerp_color(pal.err_fg, Color32::BLACK, 0.24);
+            (
+                pal.on_err(),
+                (pal.err_fg, solid_rim(pal.err_fg)),
+                (hov_fill, solid_rim(hov_fill)),
+                (down_fill, solid_rim(down_fill)),
+            )
+        }
         Tone::Danger => (
             pal.err_fg,
             (pal.err_bg, outline(pal.err_border())),
@@ -155,6 +170,22 @@ fn action_sized(
         button = button.fill(fill).stroke(outline(border));
     }
     let resp = ui.add(button);
+    if enabled
+        && !is_hc
+        && matches!(tone, Tone::Accent | Tone::DangerSolid)
+        && !resp.is_pointer_button_down_on()
+        && resp.rect.width() > radius * 2.0 + 4.0
+    {
+        let ppp = ui.ctx().pixels_per_point().max(1.0);
+        let px = 1.0 / ppp;
+        let inset = (radius * 0.72).max(2.0);
+        let spec_alpha = if is_dark { 44 } else { 36 };
+        ui.painter().hline(
+            (resp.rect.left() + inset)..=(resp.rect.right() - inset),
+            resp.rect.top() + px * 1.5,
+            Stroke::new(px, Color32::from_white_alpha(spec_alpha)),
+        );
+    }
     ui.spacing_mut().button_padding = prev_padding;
     {
         let w = &mut ui.visuals_mut().widgets;

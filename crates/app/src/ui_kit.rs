@@ -1215,6 +1215,168 @@ pub fn anim_enter(ctx: &egui::Context, id: egui::Id) -> f32 {
     eased
 }
 
+/// 深色模式下在浮层卡片/弹窗顶部内沿绘制 1 物理像素柔和顶部高光棱线（Fluent 2 光学受光面）。
+/// 浅色、护眼与高对比主题自动跳过（零开销）。
+pub fn paint_dark_top_specular(
+    painter: &egui::Painter,
+    rect: Rect,
+    corner_radius: f32,
+    pal: crate::theme::ThemePalette,
+    alpha_scale: f32,
+) {
+    if pal.theme != crate::theme::AppTheme::Dark
+        || !alpha_scale.is_finite()
+        || alpha_scale <= 0.01
+    {
+        return;
+    }
+    let inset = (corner_radius * 0.72).max(2.0);
+    if rect.width() <= inset * 2.0 + 4.0 || rect.height() <= 4.0 {
+        return;
+    }
+    let ppp = painter.pixels_per_point().max(1.0);
+    let px = 1.0 / ppp;
+    let alpha = (20.0 * alpha_scale.clamp(0.0, 1.0)).round().clamp(0.0, 255.0) as u8;
+    if alpha == 0 {
+        return;
+    }
+    painter.hline(
+        (rect.left() + inset)..=(rect.right() - inset),
+        rect.top() + px * 1.5,
+        Stroke::new(px, Color32::from_white_alpha(alpha)),
+    );
+}
+
+/// 拆分命令提示末尾的快捷键后缀（例如 `"保存 (Ctrl+S)"` → `("保存", Some("Ctrl+S"), None)`），
+/// 以及多行说明（`\n` 之后为次级说明文案）。仅识别真实键盘组合，避免误拆普通中文括号说明。
+pub fn split_tip_shortcut(tip: &str) -> (&str, Option<&str>, Option<&str>) {
+    let (first_line, rest) = match tip.split_once('\n') {
+        Some((head, tail)) => (head.trim_end(), Some(tail.trim()).filter(|s| !s.is_empty())),
+        None => (tip.trim_end(), None),
+    };
+    let extract = |open: char, close: char| -> Option<(&str, &str)> {
+        let stripped = first_line.strip_suffix(close)?;
+        let idx = stripped.rfind(open)?;
+        let title = stripped[..idx].trim_end();
+        let sc = stripped[idx + open.len_utf8()..].trim();
+        if title.is_empty() || sc.is_empty() || sc.len() > 28 || !sc.is_ascii() {
+            return None;
+        }
+        let is_shortcut = sc.contains("Ctrl")
+            || sc.contains("Alt")
+            || sc.contains("Shift")
+            || matches!(sc, "Esc" | "Tab" | "Enter" | "Del" | "Delete" | "Home" | "End")
+            || (sc.starts_with('F')
+                && sc.len() <= 3
+                && sc[1..].bytes().all(|b| b.is_ascii_digit()));
+        is_shortcut.then_some((title, sc))
+    };
+    if let Some((title, sc)) = extract('(', ')').or_else(|| extract('（', '）')) {
+        (title, Some(sc), rest)
+    } else {
+        (first_line, None, rest)
+    }
+}
+
+/// 为命令类控件附加带键帽徽标的精巧悬停气泡（自动将 `"保存 (Ctrl+S)"` 拆成标题 + 右侧键帽；
+/// 无快捷键且单行时无缝退回轻量 `on_hover_text`，保持零额外开销）。
+pub fn on_hover_command_tip(resp: Response, tip: &str) -> Response {
+    if tip.is_empty() {
+        return resp;
+    }
+    let (title, shortcut, detail) = split_tip_shortcut(tip);
+    if shortcut.is_none() && detail.is_none() {
+        return resp.on_hover_text(tip);
+    }
+    let title_owned = title.to_owned();
+    let sc_owned = shortcut.map(str::to_owned);
+    let detail_owned = detail.map(str::to_owned);
+    resp.on_hover_ui(move |ui| {
+        ui.set_max_width(320.0);
+        let pal = crate::theme::palette();
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new(&title_owned)
+                        .font(medium_in(ui.ctx(), T_BODY))
+                        .color(pal.text),
+                );
+                if let Some(sc) = sc_owned.as_deref() {
+                    let cap_w = (ui
+                        .painter()
+                        .layout_no_wrap(sc.to_owned(), FontId::monospace(11.0), Color32::PLACEHOLDER)
+                        .size()
+                        .x
+                        + 10.0)
+                        .max(24.0);
+                    let (cap_r, _) = ui.allocate_exact_size(Vec2::new(cap_w, 18.0), Sense::hover());
+                    paint_keycap(ui.painter(), cap_r, sc, pal, false);
+                }
+            });
+            if let Some(sub) = detail_owned.as_deref() {
+                ui.label(RichText::new(sub).size(T_SMALL).color(pal.text_weak));
+            }
+        });
+    })
+}
+
+/// 绘制功能区切换按钮（加粗/斜体/对齐/换行/冻结等）的柔和背景与开启态描边，并返回对应前景色。
+/// - 关闭态：悬停中性柔灰、按下 `pressed`；
+/// - 开启态：平滑过渡到主题 `accent_tint` 底色 + 1px `accent_border` 细边 + `brand_ink` 前景（高对比自动强化）。
+fn paint_ribbon_toggle_surface(
+    ui: &egui::Ui,
+    rect: Rect,
+    radius: f32,
+    resp: &Response,
+    enabled: bool,
+    on: bool,
+    base_ink: Color32,
+) -> Color32 {
+    let pal = crate::theme::palette();
+    let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
+    let hover_t = anim_hover(ui.ctx(), resp.id.with("__hov"), enabled && resp.hovered());
+    let on_t = anim_toggle(ui.ctx(), resp.id.with("__on"), enabled && on);
+    if !enabled {
+        return disabled_color(pal);
+    }
+    let down = resp.is_pointer_button_down_on();
+    let on_fill = if is_hc {
+        pal.accent_tint
+    } else if resp.hovered() {
+        lerp_color(pal.accent_tint, pal.header_sel, 0.45)
+    } else {
+        pal.accent_tint
+    };
+    let bg = if down {
+        if on {
+            lerp_color(pal.accent_tint, pal.pressed, 0.55)
+        } else {
+            pal.pressed
+        }
+    } else {
+        let hover_col = lerp_color(Color32::TRANSPARENT, pal.hover, hover_t);
+        lerp_color(hover_col, on_fill, on_t)
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, radius, bg);
+    }
+    if on_t > 0.01 {
+        let border_target = if is_hc { pal.accent } else { pal.accent_border() };
+        let border_col = lerp_color(Color32::TRANSPARENT, border_target, on_t);
+        let stroke_w = if is_hc { crate::tokens::stroke::FOCUS } else { 1.0_f32 };
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(stroke_w, border_col),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let active_ink = if is_hc { pal.accent } else { pal.brand_ink() };
+    lerp_color(base_ink, active_ink, on_t)
+}
+
 /// Smoothly animated control surface background:
 /// disabled → transparent, pointer down → immediate crisp `pressed`,
 /// hover → 110ms alpha-safe fade to `hover`, toggled `on` → 140ms fade to `pressed`.
@@ -1303,11 +1465,14 @@ pub fn apply_theme(ctx: &egui::Context) {
     base.spacing.interact_size.y = 24.0;
     base.spacing.scroll.floating = false;
     base.spacing.scroll.foreground_color = false;
-    base.spacing.scroll.bar_width = 8.0;
-    base.spacing.scroll.bar_inner_margin = 2.0;
-    base.spacing.scroll.bar_outer_margin = 0.0;
+    base.spacing.scroll.bar_width = 6.0;
+    base.spacing.scroll.bar_inner_margin = 3.0;
+    base.spacing.scroll.bar_outer_margin = 1.0;
     base.spacing.scroll.handle_min_length = 24.0;
     base.spacing.menu_margin = egui::Margin::same(6);
+    base.interaction.show_tooltips_only_when_still = true;
+    base.interaction.tooltip_delay = 0.42;
+    base.interaction.tooltip_grace_time = 0.25;
 
     let build_visuals = |base_vis: egui::Visuals, pal: crate::theme::ThemePalette| {
         let mut v = base_vis;
@@ -1420,7 +1585,7 @@ pub fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) ->
         ui.painter().vline(
             x,
             top..=bot,
-            Stroke::new(crate::tokens::stroke::HAIR, pal.card_border),
+            Stroke::new(crate::tokens::stroke::HAIR, pal.chrome_separator()),
         );
         ui.add_space(3.0);
     }
@@ -1783,26 +1948,13 @@ pub fn big_sized_split_on_galley(
     (resp, aresp)
 }
 pub fn small_on(ui: &mut egui::Ui, icon: Icon, on: bool, tip: &str) -> Response {
-    let pal = crate::theme::palette();
     let txt_col = text_color(ui.visuals());
     let enabled = ui.is_enabled();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
-    let bg = anim_state_bg(
-        ui.ctx(),
-        resp.id,
-        enabled,
-        on,
-        resp.hovered(),
-        resp.is_pointer_button_down_on(),
-        pal.theme.is_dark(),
-    );
-    if bg != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, 3.0, bg);
-    }
-    let col = if !enabled { disabled_color(pal) } else { txt_col };
+    let col = paint_ribbon_toggle_surface(ui, rect, 4.0, &resp, enabled, on, txt_col);
     ui_icons::draw_control(ui, rect.shrink(4.0), icon, col, enabled);
     if !tip.is_empty() && (resp.hovered() || resp.contains_pointer()) {
-        resp.on_hover_text(tip)
+        on_hover_command_tip(resp, tip)
     } else {
         resp
     }
@@ -1904,23 +2056,10 @@ pub fn labeled_w_on_galley(
     on: bool,
     tip: &str,
 ) -> Response {
-    let pal = crate::theme::palette();
     let txt_col = text_color(ui.visuals());
     let enabled = ui.is_enabled();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
-    let bg = anim_state_bg(
-        ui.ctx(),
-        resp.id,
-        enabled,
-        on,
-        resp.hovered(),
-        resp.is_pointer_button_down_on(),
-        pal.theme.is_dark(),
-    );
-    if bg != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, 3.0, bg);
-    }
-    let col = if enabled { txt_col } else { disabled_color(pal) };
+    let col = paint_ribbon_toggle_surface(ui, rect, 4.0, &resp, enabled, on, txt_col);
     let ir = egui::Rect::from_min_size(
         egui::pos2(rect.left() + 4.0, rect.center().y - 8.0),
         Vec2::splat(16.0),
@@ -1930,10 +2069,10 @@ pub fn labeled_w_on_galley(
         let pos = Align2::LEFT_CENTER
             .anchor_size(egui::pos2(rect.left() + 24.0, rect.center().y), g.size())
             .min;
-        ui.painter().galley(pos, g, col);
+        ui.painter().galley_with_override_text_color(pos, g, col);
     }
     if !tip.is_empty() && (resp.hovered() || resp.contains_pointer()) {
-        resp.on_hover_text(tip)
+        on_hover_command_tip(resp, tip)
     } else {
         resp
     }
@@ -2457,25 +2596,11 @@ pub fn text_toggle(
     italic: bool,
     underline: bool,
 ) -> Response {
-    let pal = crate::theme::palette();
-    let dark = ui.visuals().dark_mode || pal.theme.is_dark();
     let txt_col = text_color(ui.visuals());
     let enabled = ui.is_enabled();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
-    let bg = anim_state_bg(
-        ui.ctx(),
-        resp.id,
-        enabled,
-        on,
-        resp.hovered(),
-        resp.is_pointer_button_down_on(),
-        dark,
-    );
-    if bg != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, 3.0, bg);
-    }
-    focus_ring(ui, &resp, rect, 3.0);
-    let col = if enabled { txt_col } else { disabled_color(pal) };
+    let col = paint_ribbon_toggle_surface(ui, rect, 4.0, &resp, enabled, on, txt_col);
+    focus_ring(ui, &resp, rect, 4.0);
     let pos = rect.center() - Vec2::new(0.0, 0.5);
     if italic {
         if let Some(italic_font) = ui_italic_in(ui.ctx(), 13.0) {
@@ -5497,6 +5622,7 @@ impl Dlg {
                         }
                         (inner, tresp)
                     });
+                paint_dark_top_specular(ui.painter(), fr.response.rect, f32::from(radius), pal, dlg_alpha);
                 // UI-24.1：模态对话框把 Tab/Shift+Tab 锁在本层内；
                 // 非模态浮动工具窗（查找替换、监视窗口、协作面板等）绝不设 modal_layer，允许自由编辑主表格。
                 let layer = ui.layer_id();
@@ -6566,13 +6692,39 @@ pub fn paint_keycap(
     } else {
         pal.text_weak
     };
+    let corner_r = f32::from(crate::tokens::surface::CONTROL_R);
     painter.rect(
         rect,
-        f32::from(crate::tokens::surface::CONTROL_R),
+        corner_r,
         bg,
         Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
+    if !is_hc && rect.width() > 8.0 && rect.height() > 6.0 {
+        let ppp = painter.pixels_per_point().max(1.0);
+        let px = 1.0 / ppp;
+        let inset = (corner_r * 0.65).max(2.0);
+        let top_hi = if pal.theme.is_dark() {
+            Color32::from_white_alpha(18)
+        } else {
+            Color32::from_white_alpha(140)
+        };
+        let bot_lip = if pal.theme.is_dark() {
+            Color32::from_black_alpha(72)
+        } else {
+            lerp_color(border, Color32::BLACK, 0.16)
+        };
+        painter.hline(
+            (rect.left() + inset)..=(rect.right() - inset),
+            rect.top() + px * 1.5,
+            Stroke::new(px, top_hi),
+        );
+        painter.hline(
+            (rect.left() + inset)..=(rect.right() - inset),
+            rect.bottom() - px * 1.5,
+            Stroke::new(px, bot_lip),
+        );
+    }
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -7119,6 +7271,7 @@ pub(crate) fn draw_floating_toast_with_action(
         Stroke::new(if is_hc { crate::tokens::stroke::FOCUS } else { 1.0_f32 }, border),
         egui::StrokeKind::Inside,
     );
+    paint_dark_top_specular(&painter, rect, corner_r, pal, alpha);
 
     let icon_c = egui::pos2(rect.left() + pad_l + icon_w * 0.5, rect.center().y);
     let tick = lerp_color(Color32::TRANSPARENT, pal.on_accent(), alpha);
@@ -7448,7 +7601,9 @@ impl SidePanelCard {
                             child.set_min_width(inner_w);
                             child.set_max_width(inner_w);
                             child.spacing_mut().scroll.floating = false;
-                            child.spacing_mut().scroll.bar_width = 7.0;
+                            child.spacing_mut().scroll.bar_width = 6.0;
+                            child.spacing_mut().scroll.bar_inner_margin = 3.0;
+                            child.spacing_mut().scroll.bar_outer_margin = 1.0;
                             if self.lock_height {
                                 child.set_min_height(locked_h);
                                 child.set_max_height(locked_h);
@@ -7462,6 +7617,50 @@ impl SidePanelCard {
                                 Stroke::new(1.0_f32, pal.card_border),
                                 egui::StrokeKind::Inside,
                             );
+                        }
+                        paint_dark_top_specular(
+                            host_ui.painter(),
+                            card_resp.response.rect,
+                            f32::from(CARD_R),
+                            pal,
+                            panel_alpha,
+                        );
+                        // 侧栏与主画布 6px 接缝处的居中微握把（不抢占 SidePanel 原生拖拽命中区）
+                        let seam_x = if left {
+                            card_resp.response.rect.right() + 3.0
+                        } else {
+                            card_resp.response.rect.left() - 3.0
+                        };
+                        let seam_zone = Rect::from_min_max(
+                            egui::pos2(seam_x - 5.0, card_resp.response.rect.top() + 12.0),
+                            egui::pos2(seam_x + 5.0, card_resp.response.rect.bottom() - 12.0),
+                        );
+                        let seam_hot = host_ui.ctx().input(|i| {
+                            let pt = i.pointer.hover_pos().or_else(|| i.pointer.interact_pos());
+                            pt.is_some_and(|p| seam_zone.contains(p))
+                        });
+                        let seam_t = anim_hover(
+                            host_ui.ctx(),
+                            self.id.with("resize_grip_hov"),
+                            seam_hot,
+                        );
+                        let grip_h = egui::lerp(24.0_f32..=38.0_f32, seam_t);
+                        let grip_w = egui::lerp(2.0_f32..=3.0_f32, seam_t);
+                        let grip_col = if pal.theme == crate::theme::AppTheme::HighContrast {
+                            if seam_hot { pal.accent } else { pal.card_border }
+                        } else {
+                            let rest = pal.card_border.gamma_multiply(0.55);
+                            lerp_color(rest, pal.accent, seam_t)
+                        };
+                        if card_resp.response.rect.height() >= 80.0 {
+                            let grip_rect = Rect::from_center_size(
+                                egui::pos2(seam_x, card_resp.response.rect.center().y),
+                                Vec2::new(grip_w, grip_h),
+                            );
+                            host_ui
+                                .painter()
+                                .with_clip_rect(panel_clip.expand(8.0))
+                                .rect_filled(grip_rect, grip_w * 0.5, grip_col);
                         }
                         card_resp.inner
                     };
@@ -7506,7 +7705,9 @@ impl SidePanelCard {
                     child.set_min_width(inner_w);
                     child.set_max_width(inner_w);
                     child.spacing_mut().scroll.floating = false;
-                    child.spacing_mut().scroll.bar_width = 7.0;
+                    child.spacing_mut().scroll.bar_width = 6.0;
+                    child.spacing_mut().scroll.bar_inner_margin = 3.0;
+                    child.spacing_mut().scroll.bar_outer_margin = 1.0;
                     if self.lock_height {
                         child.set_min_height(locked_h);
                         child.set_max_height(locked_h);
@@ -7521,12 +7722,14 @@ impl SidePanelCard {
 // 统一滚动列表框与标准筛选勾选列表（普通自动筛选 + 透视筛选 + 字段设置共用）
 // ---------------------------------------------------------------------------
 
-/// 为弹出列表/侧边栏滚动区套用清晰柔和的中灰滚动条样式（非浮动、不刺眼、也不过浅隐身）。
+/// 为弹出列表/侧边栏滚动区套用与主网格胶囊滚动条同源的柔和纤细样式（非浮动、不遮挡右侧操作按钮）。
 pub fn style_list_scrollbar(ui: &mut egui::Ui) {
     let pal = crate::theme::palette();
     ui.spacing_mut().scroll.floating = false;
     ui.spacing_mut().scroll.foreground_color = false;
-    ui.spacing_mut().scroll.bar_width = 7.0;
+    ui.spacing_mut().scroll.bar_width = 6.0;
+    ui.spacing_mut().scroll.bar_inner_margin = 3.0;
+    ui.spacing_mut().scroll.bar_outer_margin = 1.0;
     let (thumb_idle, thumb_hover, thumb_active) = match pal.theme.resolve() {
         crate::theme::AppTheme::HighContrast => (
             Color32::from_rgb(180, 180, 180),
@@ -7534,19 +7737,19 @@ pub fn style_list_scrollbar(ui: &mut egui::Ui) {
             pal.accent,
         ),
         crate::theme::AppTheme::Dark => (
-            Color32::from_rgb(124, 134, 150),
-            Color32::from_rgb(156, 166, 182),
-            Color32::from_rgb(186, 196, 210),
+            lerp_color(pal.card_bg, pal.text_muted, 0.58),
+            pal.text_weak,
+            pal.accent,
         ),
         crate::theme::AppTheme::EyeCare => (
-            Color32::from_rgb(132, 154, 136),
-            Color32::from_rgb(98, 122, 104),
-            Color32::from_rgb(74, 98, 80),
+            lerp_color(pal.card_bg, pal.text_muted, 0.62),
+            pal.text_weak,
+            pal.accent,
         ),
         crate::theme::AppTheme::Light | crate::theme::AppTheme::System => (
-            Color32::from_rgb(144, 154, 168),
-            Color32::from_rgb(112, 124, 140),
-            Color32::from_rgb(84, 96, 112),
+            lerp_color(pal.card_bg, pal.text_muted, 0.62),
+            pal.text_weak,
+            pal.accent,
         ),
     };
     ui.visuals_mut().widgets.inactive.bg_fill = thumb_idle;
