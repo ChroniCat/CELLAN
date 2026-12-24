@@ -8692,12 +8692,10 @@ mod state_tests {
         for via in [Via::Button, Via::Escape, Via::Caller, Via::Nothing, Via::EscapeLocked] {
             let ctx = egui::Context::default();
             let mut open = true;
+            let mut close = Rect::NOTHING;
             for frame in 0..5 {
                 let events = match (via, frame) {
-                    (Via::Button, 2 | 3) => {
-                        let close = ctx.read_response(id.with("close")).expect("close button").rect;
-                        click_at(close.center(), frame == 2)
-                    }
+                    (Via::Button, 2 | 3) => click_at(close.center(), frame == 2),
                     (Via::Escape | Via::EscapeLocked, 3) => key_press(egui::Key::Escape),
                     _ => Vec::new(),
                 };
@@ -8719,6 +8717,10 @@ mod state_tests {
                             frame
                         })
                         .map(|shown| shown.inner);
+                    // 两帧之间读到的是更早一帧的位置，必须在本帧内取。
+                    if let Some(r) = ctx.read_response(id.with("close")) {
+                        close = r.rect;
+                    }
                 });
                 assert_eq!(inner, was_open.then_some(frame), "{via:?}, frame {frame}");
                 let closes = matches!(via, Via::Button | Via::Escape | Via::Caller);
@@ -8731,7 +8733,9 @@ mod state_tests {
     fn modal_dialog_keeps_tab_focus_inside_its_own_layer() {
         let _env = crate::test_env::TestEnv::new("dlg-tab-lock");
         let ctx = egui::Context::default();
-        let mut inside = Vec::new();
+        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new(("dlgwin", "焦点")).with("area"));
+        let mut buttons = Vec::new();
+        let mut focus = None;
         let mut visited = std::collections::HashSet::new();
         for frame in 0..14 {
             // 焦点从末项绕回首项要多等一帧，所以每次 Tab 后留一个空闲帧再检查。
@@ -8741,18 +8745,18 @@ mod state_tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let _ = ui.button("背景");
                 });
-                inside = window(ctx, "焦点", 320.0).fade_in(false).show(ctx, |ui| {
+                buttons = window(ctx, "焦点", 320.0).fade_in(false).show(ctx, |ui| {
                     vec![ui.button("甲").id, ui.button("乙").id]
                 }).unwrap().inner;
-                inside.push(egui::Id::new(("dlgwin", "焦点")).with("close"));
+                focus = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id));
             });
             if frame > 2 && !tab {
-                let focus = ctx.memory(|m| m.focused()).expect("Tab must land on a control");
-                assert!(inside.contains(&focus), "frame {frame}: focus escaped the modal");
-                visited.insert(focus);
+                let focus = focus.as_ref().expect("Tab must land on a control");
+                assert_eq!(focus.layer_id, layer, "frame {frame}: focus escaped the modal");
+                visited.insert(focus.id);
             }
         }
-        assert!(visited.contains(&inside[0]) && visited.contains(&inside[1]));
+        assert!(buttons.iter().all(|id| visited.contains(id)));
     }
 
     #[test]
