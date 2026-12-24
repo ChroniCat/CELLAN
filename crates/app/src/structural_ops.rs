@@ -3517,6 +3517,8 @@ pub(crate) fn transfer_sheet_to_workbook(
         let mut new_wb = Workbook::new_blank();
         new_wb.sheets.clear();
         let (mut sh, placed) = build_remapped_sheet(&mut new_wb);
+        // Source workbook `xl/metadata.xml` vm indices cannot alias into a brand-new workbook.
+        sh.rich_vm.clear();
         host.prepare_cloned_sheet_objects(&new_wb, &mut sh, &orig_name);
         let idx = new_wb.sheets.len();
         sheetcore::sheet_ops::insert_sheet(&mut new_wb, idx, sh);
@@ -3654,6 +3656,7 @@ pub(crate) fn transfer_sheet_to_workbook(
         sh.name = placed.clone();
         sh.hidden = false;
         sh.very_hidden = false;
+        sh.rich_vm.clear();
         host.prepare_cloned_sheet_objects(&dst_snapshot, &mut sh, &orig_name);
         let Some(patch) = sheetcore::tx::SheetTabPatch::prepare_insert_sheet(
             &dst_snapshot,
@@ -3715,6 +3718,7 @@ pub(crate) fn transfer_sheet_to_workbook(
     let Some((mut sh, placed, dst_snapshot)) = prepared else {
         return false;
     };
+    sh.rich_vm.clear();
     host.prepare_cloned_sheet_objects(&dst_snapshot, &mut sh, &orig_name);
     let dst_title = {
         let ctx = host.ctx_mut();

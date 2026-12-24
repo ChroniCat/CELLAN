@@ -238,6 +238,11 @@ impl Sheet {
             self.dv_dirty |= dv.f1 != f1 || dv.f2 != f2;
             (dv.f1, dv.f2) = (f1, f2);
         }
+        for tb in self.textboxes.iter_mut() {
+            if tb.rewrite_textlink(|r| crate::refs::rewrite_mapped(r, shift)) {
+                self.textboxes_dirty = true;
+            }
+        }
     }
 
     /// 只搬结构（合并/条件格式/数据验证/冻结/行列尺寸），不动格子。
@@ -1589,6 +1594,11 @@ impl Sheet {
             for ch in self.charts.iter_mut() {
                 if ch.rewrite_with_transform(&transform, &own_name, &own_name) {
                     self.charts_dirty = true;
+                }
+            }
+            for tb in self.textboxes.iter_mut() {
+                if tb.rewrite_textlink(|r| transform.rewrite_formula(r, &own_name, &own_name)) {
+                    self.textboxes_dirty = true;
                 }
             }
             transform.remap_sheet_qualified_sparklines(self, &own_name);
@@ -4786,7 +4796,10 @@ pub fn delete_row_intervals_wb(
                             s.cat_ref.as_str(),
                             s.val_ref.as_str(),
                             s.size_ref.as_str(),
+                            s.raw_ser_ext.as_str(),
                         ]
+                        .into_iter()
+                        .chain(s.raw_custom_err_bars.iter().map(String::as_str))
                     })),
                 );
                 for &(at, n) in steps.iter().rev() {
@@ -4810,6 +4823,11 @@ pub fn delete_row_intervals_wb(
                 {
                     sheet.charts_dirty = true;
                 }
+            }
+        }
+        for tb in sheet.textboxes.iter_mut() {
+            if tb.rewrite_textlink(|r| del_map.rewrite_formula(r, &own_name, &target_name)) {
+                sheet.textboxes_dirty = true;
             }
         }
         for sp in sheet.sparklines.iter_mut() {

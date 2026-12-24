@@ -483,6 +483,7 @@ pub(crate) fn restore_deleted_sheet(
             ReferenceField::TableCalcCol(si, ti, col) => ReferenceField::TableCalcCol(if *si >= idx { *si + 1 } else { *si }, *ti, col.clone()),
             &ReferenceField::Hyperlink(si, r, c) => ReferenceField::Hyperlink(if si >= idx { si + 1 } else { si }, r, c),
             &ReferenceField::Chart(si, ci, s, fi) => ReferenceField::Chart(if si >= idx { si + 1 } else { si }, ci, s, fi),
+            &ReferenceField::TextBoxLink(si, ti) => ReferenceField::TextBoxLink(if si >= idx { si + 1 } else { si }, ti),
             &ReferenceField::Name(i) => ReferenceField::Name(i),
             &ReferenceField::SourceInput(i) => ReferenceField::SourceInput(i),
             &ReferenceField::SourceTarget(i) => ReferenceField::SourceTarget(i),
@@ -643,6 +644,12 @@ pub fn prepare_cloned_sheet_objects(wb: &Workbook, sheet: &mut Sheet, orig_name:
         sheet.sparklines_dirty = true;
     }
     if !sheet.textboxes.is_empty() {
+        let new_name = sheet.name.clone();
+        if !orig_name.eq_ignore_ascii_case(&new_name) {
+            for tb in sheet.textboxes.iter_mut() {
+                tb.rewrite_textlink(|r| crate::refs::rewrite_sheet(r, orig_name, Some(&new_name)));
+            }
+        }
         sheet.textboxes_dirty = true;
     }
     if !sheet.pictures.is_empty() {
@@ -894,6 +901,7 @@ enum ReferenceField {
     TableCalcCol(usize, usize, String),
     Hyperlink(usize, u32, u32),
     Chart(usize, usize, usize, usize),
+    TextBoxLink(usize, usize),
     Name(usize),
     SourceInput(usize),
     SourceTarget(usize),
@@ -1038,6 +1046,12 @@ fn read_reference_field<'a>(wb: &'a Workbook, field: &ReferenceField) -> Option<
                 _ => None,
             }
         }
+        &ReferenceField::TextBoxLink(si, ti) => wb
+            .sheets
+            .get(si)?
+            .textboxes
+            .get(ti)
+            .map(|tb| tb.textlink.as_str()),
         &ReferenceField::Name(i) => wb.names.get(i).map(|(_, _, t)| t.as_str()),
         &ReferenceField::SourceInput(i) => match &wb.sources.get(i)?.kind {
             crate::external::Kind::Internal { sheet, .. } => Some(sheet.as_str()),
@@ -1189,6 +1203,14 @@ fn write_reference_field(wb: &mut Workbook, field: &ReferenceField, next: &str) 
                         sheet.charts_dirty = true;
                     }
                 }
+            }
+        }
+        &ReferenceField::TextBoxLink(si, ti) => {
+            if let Some(sheet) = wb.sheets.get_mut(si)
+                && let Some(tb) = sheet.textboxes.get_mut(ti)
+            {
+                tb.textlink = next.to_owned();
+                sheet.textboxes_dirty = true;
             }
         }
         &ReferenceField::Name(i) => {
@@ -1515,6 +1537,14 @@ fn visit_metadata_references(wb: &mut Workbook, mut update: impl FnMut(Reference
                     chart.ref_fixes.push((std::mem::replace(slot, new.clone()), new));
                     sheet.charts_dirty = true;
                 }
+            }
+        }
+        for (ti, tb) in sheet.textboxes.iter_mut().enumerate() {
+            if !tb.textlink.is_empty()
+                && let Some(new) = update(ReferenceField::TextBoxLink(si, ti), &tb.textlink)
+            {
+                tb.textlink = new;
+                sheet.textboxes_dirty = true;
             }
         }
     }

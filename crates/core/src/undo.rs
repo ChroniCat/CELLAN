@@ -3921,6 +3921,8 @@ fn estimate_structural_undo_delta_bytes(u: &crate::tx::PortableStructuralUndoDel
             .sum::<usize>()
         + u.pictures.capacity() * size_of::<(usize, (u32, u32, u32, u32), [i64; 4])>()
         + u.textboxes.capacity() * size_of::<(usize, (u32, i64, u32, i64), (u32, i64, u32, i64))>()
+        + u.textbox_links.capacity() * size_of::<(usize, usize, String)>()
+        + u.textbox_links.iter().map(|(_, _, l)| l.len()).sum::<usize>()
         + u.foreign_anchors.capacity()
             * size_of::<(usize, (u32, i64, u32, i64), Option<(u32, i64, u32, i64)>)>()
         + u.display_shapes.capacity()
@@ -3949,6 +3951,8 @@ fn estimate_portable_textbox_bytes(tb: &crate::canvas_sync::PortableTextBox) -> 
     std::mem::size_of::<crate::canvas_sync::PortableTextBox>()
         + tb.name.len()
         + tb.text.len()
+        + tb.textlink.len()
+        + tb.macro_name.len()
         + tb.imported_guides
             .as_ref()
             .map_or(0, |g| g.preset.len() + g.av_lst.len())
@@ -3972,14 +3976,21 @@ fn estimate_portable_chart_bytes(ch: &crate::canvas_sync::PortableChart) -> usiz
                     * size_of::<Option<f64>>()
                 + s.trendlines.capacity() * size_of::<crate::charts::Trendline>()
                 + s.point_colors.capacity() * size_of::<(usize, [u8; 3])>()
+                + s.raw_custom_err_bars.capacity() * size_of::<String>()
+                + s.raw_custom_err_bars.iter().map(String::len).sum::<usize>()
                 + s.raw_dpts.capacity() * size_of::<String>()
                 + s.raw_dpts.iter().map(String::len).sum::<usize>()
                 + s.raw_dlbls.capacity() * size_of::<String>()
                 + s.raw_dlbls.iter().map(String::len).sum::<usize>()
+                + s.raw_dlbls_ext.len()
+                + s.raw_ser_ext.len()
         })
         .sum();
     size_of::<crate::canvas_sync::PortableChart>()
         + ch.title.len()
+        + ch.title_ref.len()
+        + ch.extra_refs.capacity() * size_of::<String>()
+        + ch.extra_refs.iter().map(String::len).sum::<usize>()
         + ch.legend_pos.len()
         + ch.part.len()
         + ch.drawing.len()
@@ -10002,6 +10013,7 @@ struct ForeignReferences {
     dv: Option<Vec<crate::dv::DataValidation>>,
     tables: Option<Vec<crate::table::Table>>,
     charts: Option<crate::model::SharedList<crate::charts::Chart>>,
+    textboxes: Option<Vec<crate::textbox::TextBox>>,
     sparklines: Option<Vec<crate::sparkline::Sparkline>>,
     hyperlinks: Option<crate::model::CellMetadata<(u32, u32), crate::hyperlinks::Hyperlink>>,
 }
@@ -10146,20 +10158,30 @@ impl StructureSnapshot {
                         .then(|| (key, cell.into_owned(), declared_dynamic))
                 }).collect();
             let charts_changed = !chart_refs_match(&old.charts, &new.charts, false);
+            let textboxes_changed =
+                !crate::participant::textbox_links_match(&old.textboxes, &new.textboxes);
             let hyperlinks_changed = old.hyperlinks != new.hyperlinks;
             let tables_changed = old.tables != new.tables;
-            if cells.is_empty() && !charts_changed && !hyperlinks_changed && !tables_changed { continue; }
+            if cells.is_empty()
+                && !charts_changed
+                && !textboxes_changed
+                && !hyperlinks_changed
+                && !tables_changed
+            {
+                continue;
+            }
             let scope = if let Some(i) = self.foreign.iter().position(|s| s.sheet == index) {
                 &mut self.foreign[i]
             } else {
                 self.foreign.push(ForeignReferences { sheet: index, identity: old.identity,
-                    cells: Vec::new(), cf: None, dv: None, tables: None, charts: None, sparklines: None, hyperlinks: None });
+                    cells: Vec::new(), cf: None, dv: None, tables: None, charts: None, textboxes: None, sparklines: None, hyperlinks: None });
                 self.foreign.last_mut().unwrap()
             };
             let known: HashSet<_> = scope.cells.iter().map(|(k, _, _)| *k).collect();
             scope.cells.extend(cells.into_iter().filter(|(k, _, _)| !known.contains(k)));
             if tables_changed { scope.tables = Some(old.tables.clone()); }
             if charts_changed { scope.charts = Some(old.charts.clone()); }
+            if textboxes_changed { scope.textboxes = Some(old.textboxes.clone()); }
             if hyperlinks_changed { scope.hyperlinks = Some(old.hyperlinks.clone()); }
         }
     }
@@ -10194,6 +10216,7 @@ impl StructureSnapshot {
         let mut foreign_dv_changed = false;
         let mut foreign_tables_changed = false;
         let mut foreign_charts_changed = false;
+        let mut foreign_textboxes_changed = false;
         let mut foreign_sparklines_changed = false;
         let mut foreign_hyperlinks_changed = false;
         for scope in &self.foreign {
@@ -10205,6 +10228,10 @@ impl StructureSnapshot {
                 .charts
                 .as_ref()
                 .is_some_and(|ch| !crate::participant::chart_refs_match(&sheet.charts, ch, false));
+            foreign_textboxes_changed |= scope
+                .textboxes
+                .as_ref()
+                .is_some_and(|tbs| !crate::participant::textbox_links_match(&sheet.textboxes, tbs));
             foreign_sparklines_changed |= scope
                 .sparklines
                 .as_ref()
@@ -10224,6 +10251,7 @@ impl StructureSnapshot {
             foreign_dv_changed,
             foreign_tables_changed,
             foreign_charts_changed,
+            foreign_textboxes_changed,
             foreign_sparklines_changed,
             foreign_hyperlinks_changed,
         };
@@ -10281,6 +10309,7 @@ impl StructureSnapshot {
                 dv: scope.dv.as_ref().map(|_| sheet.dv.clone()),
                 tables: scope.tables.as_ref().map(|_| sheet.tables.clone()),
                 charts: scope.charts.as_ref().map(|_| sheet.charts.clone()),
+                textboxes: scope.textboxes.as_ref().map(|_| sheet.textboxes.clone()),
                 sparklines: scope.sparklines.as_ref().map(|_| sheet.sparklines.clone()),
                 hyperlinks: scope.hyperlinks.as_ref().map(|_| sheet.hyperlinks.clone()),
             }
@@ -10386,6 +10415,52 @@ fn restored_charts(
                     from.clone_from(to);
                 }
             }
+            if series.raw_custom_err_bars != dest.raw_custom_err_bars {
+                for (old_eb, new_eb) in series
+                    .raw_custom_err_bars
+                    .iter()
+                    .zip(&dest.raw_custom_err_bars)
+                {
+                    crate::charts::push_xml_fragment_ref_fixes(
+                        &mut chart.ref_fixes,
+                        old_eb,
+                        new_eb,
+                        "numRef",
+                    );
+                }
+                series
+                    .raw_custom_err_bars
+                    .clone_from(&dest.raw_custom_err_bars);
+            }
+            if series.raw_ser_ext != dest.raw_ser_ext {
+                if series.raw_ser_ext.contains("datalabelsRange")
+                    || dest.raw_ser_ext.contains("datalabelsRange")
+                {
+                    crate::charts::push_xml_fragment_ref_fixes(
+                        &mut chart.ref_fixes,
+                        &series.raw_ser_ext,
+                        &dest.raw_ser_ext,
+                        "datalabelsRange",
+                    );
+                }
+                series.raw_ser_ext.clone_from(&dest.raw_ser_ext);
+            }
+        }
+    }
+    restored
+}
+
+fn restored_foreign_textboxes(
+    current: &[crate::textbox::TextBox],
+    desired: &[crate::textbox::TextBox],
+) -> Vec<crate::textbox::TextBox> {
+    if crate::participant::textbox_links_match(current, desired) {
+        return current.to_vec();
+    }
+    let mut restored = current.to_vec();
+    for (tb, dest) in restored.iter_mut().zip(desired.iter()) {
+        if tb.textlink != dest.textlink {
+            tb.textlink.clone_from(&dest.textlink);
         }
     }
     restored
@@ -10445,7 +10520,7 @@ fn target_matches(a: &Sheet, b: &Sheet) -> bool {
         && a.outline_symbols == b.outline_symbols && a.row_levels == b.row_levels && a.col_levels == b.col_levels
         && a.page == b.page && chart_refs_match(&a.charts, &b.charts, true) && a.tab_color == b.tab_color
         && a.protection == b.protection && a.protected_ranges == b.protected_ranges
-        && a.rich == b.rich && a.hyperlinks == b.hyperlinks
+        && a.rich == b.rich && a.rich_vm == b.rich_vm && a.hyperlinks == b.hyperlinks
         && a.sparklines == b.sparklines && a.textboxes == b.textboxes
         && a.display_shapes == b.display_shapes && a.foreign_anchors == b.foreign_anchors
         && a.hidden == b.hidden && a.very_hidden == b.very_hidden
@@ -10477,6 +10552,7 @@ impl StructureSnapshot {
                     && expected.dv.as_ref().is_none_or(|dv| &sheet.dv == dv)
                     && expected.tables.as_ref().is_none_or(|tb| &sheet.tables == tb)
                     && expected.charts.as_ref().is_none_or(|ch| chart_refs_match(&sheet.charts, ch, false))
+                    && expected.textboxes.as_ref().is_none_or(|tbs| crate::participant::textbox_links_match(&sheet.textboxes, tbs))
                     && expected.sparklines.as_ref().is_none_or(|sp| &sheet.sparklines == sp)
                     && expected.hyperlinks.as_ref().is_none_or(|hl| &sheet.hyperlinks == hl)
             })
@@ -11010,6 +11086,10 @@ fn restore_structure(
         if let Some(charts) = &foreign.charts {
             sheet.charts = restored_charts(&sheet.charts, charts, false);
             sheet.charts_dirty = true;
+        }
+        if let Some(textboxes) = &foreign.textboxes {
+            sheet.textboxes = restored_foreign_textboxes(&sheet.textboxes, textboxes);
+            sheet.textboxes_dirty = true;
         }
         if let Some(sparklines) = &foreign.sparklines {
             sheet.sparklines = sparklines.clone();

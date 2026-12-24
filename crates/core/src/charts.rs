@@ -3908,6 +3908,29 @@ pub(crate) fn extract_xml_fragment_formulas(
     out
 }
 
+/// Compare `<*:f>` formulas between two preserved XML fragments (`old_xml` -> `new_xml`)
+/// and append changed `(old_f, new_f)` pairs to `out` (deduping against existing pairs).
+pub(crate) fn push_xml_fragment_ref_fixes(
+    out: &mut Vec<(String, String)>,
+    old_xml: &str,
+    new_xml: &str,
+    parent_local_name: &str,
+) {
+    if old_xml == new_xml || old_xml.is_empty() || new_xml.is_empty() {
+        return;
+    }
+    let old_refs = extract_xml_fragment_formulas(old_xml, parent_local_name);
+    let new_refs = extract_xml_fragment_formulas(new_xml, parent_local_name);
+    for (o, n) in old_refs.into_iter().zip(new_refs) {
+        if !o.is_empty() && !n.is_empty() && o != n {
+            let pair = (o, n);
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
+        }
+    }
+}
+
 /// 捕获 `<c:dPt>` / `<c:dLbl>` / `<c:extLst>` / `<c:errBars>` / `<c:pivotFmts>` 原样片段，并确保在 `chart_write` 的
 /// `<c:chartSpace xmlns:c="...">` 下保持合法 OOXML 命名空间（自动为无前缀默认命名空间片段补 `xmlns`，
 /// 为非标准自定义前缀补局部声明，并通过 `roxmltree` 校验不产生未绑定前缀）。

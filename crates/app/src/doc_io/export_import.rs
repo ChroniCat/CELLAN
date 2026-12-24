@@ -371,6 +371,8 @@ pub(crate) fn finish_import_workbook(host: &mut impl DocIoHost, other: Workbook)
                     sheet.set_col_styles_ranges(col_ranges);
                 }
             }
+            // Source workbook `xl/metadata.xml` vm indices cannot alias into destination workbook.
+            sheet.rich_vm.clear();
             prepare_cloned_sheet_objects(c.wb, &mut sheet, &base);
             let at = c.wb.sheets.len();
             if sheetcore::sheet_ops::insert_sheet(c.wb, at, sheet) {

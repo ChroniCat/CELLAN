@@ -3634,6 +3634,31 @@ impl CellShiftOverlay {
                                                             .push((old.clone(), new.clone()));
                                                     }
                                                 }
+                                                for (old_eb, new_eb) in ls
+                                                    .raw_custom_err_bars
+                                                    .iter()
+                                                    .zip(&cs.raw_custom_err_bars)
+                                                {
+                                                    crate::charts::push_xml_fragment_ref_fixes(
+                                                        &mut ch.ref_fixes,
+                                                        old_eb,
+                                                        new_eb,
+                                                        "numRef",
+                                                    );
+                                                }
+                                                if ls.raw_ser_ext != cs.raw_ser_ext
+                                                    && (ls.raw_ser_ext.contains("datalabelsRange")
+                                                        || cs
+                                                            .raw_ser_ext
+                                                            .contains("datalabelsRange"))
+                                                {
+                                                    crate::charts::push_xml_fragment_ref_fixes(
+                                                        &mut ch.ref_fixes,
+                                                        &ls.raw_ser_ext,
+                                                        &cs.raw_ser_ext,
+                                                        "datalabelsRange",
+                                                    );
+                                                }
                                             }
                                             for (old, new) in
                                                 live.extra_refs.iter().zip(&ch.extra_refs)

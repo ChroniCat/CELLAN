@@ -341,6 +341,10 @@ pub struct PortableTextBox {
     pub shadow: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub lock_aspect: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub textlink: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub macro_name: String,
 }
 
 impl PortableTextBox {
@@ -378,6 +382,8 @@ impl PortableTextBox {
             wrap: tb.wrap,
             shadow: tb.shadow,
             lock_aspect: tb.lock_aspect,
+            textlink: tb.textlink.clone(),
+            macro_name: tb.macro_name.clone(),
         }
     }
 
@@ -415,14 +421,16 @@ impl PortableTextBox {
             wrap: self.wrap,
             shadow: self.shadow,
             lock_aspect: self.lock_aspect,
-            textlink: String::new(),
-            macro_name: String::new(),
+            textlink: self.textlink.clone(),
+            macro_name: self.macro_name.clone(),
         }
     }
 
     pub fn valid(&self) -> bool {
         self.name.len() <= MAX_SHORT_TEXT
             && self.text.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
+            && self.textlink.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
+            && self.macro_name.len() <= MAX_SHORT_TEXT
             && self.from.0 < MAX_COLS
             && self.from.2 < MAX_ROWS
             && self.to.0 < MAX_COLS
@@ -690,6 +698,10 @@ fn valid_portable_series(s: &PortableChartSeries) -> bool {
         && s.trendlines.len() <= MAX_CHART_TRENDLINES
         && s.trendlines.iter().all(valid_trendline)
         && s.error_bars.as_ref().is_none_or(valid_error_bar)
+        && s.raw_custom_err_bars.len() <= 8
+        && s.raw_custom_err_bars
+            .iter()
+            .all(|x| x.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
         && s.point_colors.len() <= MAX_CHART_RAW_XML_ITEMS
         && s.raw_dpts.len() <= MAX_CHART_RAW_XML_ITEMS
         && s.raw_dpts
@@ -734,6 +746,7 @@ fn series_matches_live(want: &PortableChartSeries, live: &PortableChartSeries) -
         && want.hidden == live.hidden
         && want.trendlines == live.trendlines
         && want.error_bars == live.error_bars
+        && want.raw_custom_err_bars == live.raw_custom_err_bars
         && want.point_colors == live.point_colors
         && want.raw_dpts == live.raw_dpts
         && want.raw_dlbls == live.raw_dlbls
@@ -1399,6 +1412,20 @@ fn append_chart_ref_fixes(out: &mut Vec<(String, String)>, old: &Chart, new: &Ch
         push_chart_ref_fix(out, &os.cat_ref, &ns.cat_ref);
         push_chart_ref_fix(out, &os.val_ref, &ns.val_ref);
         push_chart_ref_fix(out, &os.size_ref, &ns.size_ref);
+        for (o_eb, n_eb) in os.raw_custom_err_bars.iter().zip(ns.raw_custom_err_bars.iter()) {
+            crate::charts::push_xml_fragment_ref_fixes(out, o_eb, n_eb, "numRef");
+        }
+        if os.raw_ser_ext != ns.raw_ser_ext
+            && (os.raw_ser_ext.contains("datalabelsRange")
+                || ns.raw_ser_ext.contains("datalabelsRange"))
+        {
+            crate::charts::push_xml_fragment_ref_fixes(
+                out,
+                &os.raw_ser_ext,
+                &ns.raw_ser_ext,
+                "datalabelsRange",
+            );
+        }
     }
 }
 

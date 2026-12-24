@@ -681,6 +681,8 @@ pub struct PostOpMetaDigests {
     pub charts: Vec<(usize, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub textboxes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub foreign_textboxes: Vec<(usize, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pictures: Option<u64>,
 }
@@ -827,6 +829,7 @@ impl PostOpMetaDigests {
             && self.hyperlinks.is_empty()
             && self.charts.is_empty()
             && self.textboxes.is_none()
+            && self.foreign_textboxes.is_empty()
             && self.pictures.is_none()
     }
 
@@ -880,7 +883,17 @@ impl PostOpMetaDigests {
                 undo.charts.iter().map(|c| c.0).collect(),
                 &digest_sheet_charts,
             )?,
-            textboxes: (!undo.textboxes.is_empty()).then(|| digest_sheet_textboxes(sh)),
+            textboxes: (!undo.textboxes.is_empty()
+                || undo.textbox_links.iter().any(|t| t.0 == sheet))
+            .then(|| digest_sheet_textboxes(sh)),
+            foreign_textboxes: per_sheet(
+                undo.textbox_links
+                    .iter()
+                    .filter(|t| t.0 != sheet)
+                    .map(|t| t.0)
+                    .collect(),
+                &digest_sheet_textboxes,
+            )?,
             pictures: (!undo.pictures.is_empty()).then(|| digest_sheet_pictures(sh)),
         })
     }
@@ -896,6 +909,7 @@ impl PostOpMetaDigests {
             && ok(&self.sparklines)
             && ok(&self.hyperlinks)
             && ok(&self.charts)
+            && ok(&self.foreign_textboxes)
     }
 
     pub(crate) fn matches(
@@ -984,6 +998,8 @@ pub struct PortableStructuralUndoDelta {
     pub pictures: Vec<(usize, Rect, [i64; 4])>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub textboxes: Vec<(usize, AnchorPoint, AnchorPoint)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub textbox_links: Vec<(usize, usize, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub foreign_anchors: Vec<(usize, AnchorPoint, Option<AnchorPoint>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1336,6 +1352,13 @@ impl PortableStructuralUndoDelta {
                 out.textboxes.push((ti, bt.from, bt.to));
             }
         }
+        for (si, (bs, rs)) in before.sheets.iter().zip(&reconstructed.sheets).enumerate() {
+            for (ti, (bt, rt)) in bs.textboxes.iter().zip(rs.textboxes.iter()).enumerate() {
+                if bt.textlink != rt.textlink {
+                    out.textbox_links.push((si, ti, bt.textlink.clone()));
+                }
+            }
+        }
         for (fi, (bf, rf)) in b_sh
             .foreign_anchors
             .iter()
@@ -1424,6 +1447,7 @@ impl PortableStructuralUndoDelta {
             || self.charts.len() > 4_096
             || self.pictures.len() > 4_096
             || self.textboxes.len() > 4_096
+            || self.textbox_links.len() > 4_096
             || self.foreign_anchors.len() > 16_384
             || self.display_shapes.len() > 16_384
             || self.sources.len() > 1_024
@@ -1592,6 +1616,10 @@ impl PortableStructuralUndoDelta {
                 .textboxes
                 .iter()
                 .all(|(_, f, t)| valid_anchor_point(f) && valid_anchor_point(t))
+            || !self
+                .textbox_links
+                .iter()
+                .all(|(si, _, link)| *si < sheet_count && link.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
             || !self
                 .foreign_anchors
                 .iter()
@@ -2091,6 +2119,15 @@ impl PortableStructuralUndoDelta {
                     changed = true;
                 }
                 sh.charts_dirty |= changed;
+            }
+        }
+        for (si, ti, link) in &self.textbox_links {
+            if let Some(sh) = wb.sheets.get_mut(*si)
+                && let Some(tb) = sh.textboxes.get_mut(*ti)
+                && tb.textlink != *link
+            {
+                tb.textlink.clone_from(link);
+                sh.textboxes_dirty = true;
             }
         }
 

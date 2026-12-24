@@ -68,6 +68,7 @@ pub(crate) struct CellShiftMetaDiffView<'a> {
     pub(crate) foreign_dv_changed: bool,
     pub(crate) foreign_tables_changed: bool,
     pub(crate) foreign_charts_changed: bool,
+    pub(crate) foreign_textboxes_changed: bool,
     pub(crate) foreign_sparklines_changed: bool,
     pub(crate) foreign_hyperlinks_changed: bool,
 }
@@ -112,8 +113,23 @@ pub(crate) fn chart_refs_match(
                         && s.cat_ref == t.cat_ref
                         && s.val_ref == t.val_ref
                         && s.size_ref == t.size_ref
+                        && s.raw_custom_err_bars == t.raw_custom_err_bars
+                        && s.raw_ser_ext == t.raw_ser_ext
                 })
         })
+}
+
+/// Compare two textbox slices purely by formula link reference (`textlink`),
+/// ignoring presentation and anchor geometry.
+pub(crate) fn textbox_links_match(
+    current: &[crate::textbox::TextBox],
+    expected: &[crate::textbox::TextBox],
+) -> bool {
+    current.len() == expected.len()
+        && current
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| a.textlink == b.textlink)
 }
 
 impl CoordParticipant {
@@ -926,6 +942,12 @@ impl CoordParticipant {
                             sheet.charts_dirty = true;
                         }
                     }
+                    for tb in sheet.textboxes.iter_mut() {
+                        if tb.rewrite_textlink(|r| tx.rewrite_formula(r, &ctx.target_name, &own_name))
+                        {
+                            sheet.textboxes_dirty = true;
+                        }
+                    }
                 }
             }
             Self::Sparklines => {
@@ -1009,7 +1031,9 @@ impl CoordParticipant {
                     || !sh.dv.is_empty()
                     || sh.tables.iter().any(|t| !t.calculated_columns.is_empty())
             }),
-            Self::Charts => wb.sheets.iter().any(|sh| !sh.charts.is_empty()),
+            Self::Charts => wb.sheets.iter().any(|sh| {
+                !sh.charts.is_empty() || sh.textboxes.iter().any(|tb| !tb.textlink.is_empty())
+            }),
             Self::Sparklines => wb.sheets.iter().any(|sh| !sh.sparklines.is_empty()),
             Self::DefinedNames => !wb.names.is_empty(),
             Self::ExternalSources => !wb.sources.is_empty(),
@@ -1058,6 +1082,11 @@ impl CoordParticipant {
             Self::Charts => {
                 !chart_refs_match(&view.target_before.charts, &view.target_after.charts, false)
                     || view.foreign_charts_changed
+                    || !textbox_links_match(
+                        &view.target_before.textboxes,
+                        &view.target_after.textboxes,
+                    )
+                    || view.foreign_textboxes_changed
             }
             Self::Sparklines => {
                 view.target_before.sparklines != view.target_after.sparklines
@@ -1120,6 +1149,9 @@ impl CoordParticipant {
             }
             Self::Charts => {
                 dst.charts = src.charts.clone();
+                if src.textboxes.iter().any(|tb| !tb.textlink.is_empty()) {
+                    dst.textboxes = src.textboxes.clone();
+                }
             }
             Self::Sparklines => {
                 dst.sparklines = src.sparklines.clone();

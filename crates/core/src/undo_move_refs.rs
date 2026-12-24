@@ -262,6 +262,7 @@ pub struct MoveReferences {
     pasted_cf: Vec<(u64, crate::cf::CfSheet, crate::cf::CfSheet)>,
     pasted_dv: Vec<PastedValidation>,
     charts: Vec<(u64, u64, ChartFormula, String, String)>,
+    textboxes: Vec<(u64, usize, u32, String, String)>,
 }
 
 impl MoveReferences {
@@ -300,6 +301,21 @@ impl MoveReferences {
                             new,
                         ));
                     }
+                }
+            }
+            for (ti, tb) in sh.textboxes.iter().enumerate() {
+                if tb.textlink.is_empty() {
+                    continue;
+                }
+                let new = rewrite(&tb.textlink, &sh.name);
+                if new != tb.textlink {
+                    edits.textboxes.push((
+                        sh.identity,
+                        ti,
+                        tb.id,
+                        tb.textlink.clone(),
+                        new,
+                    ));
                 }
             }
             if !follow_protected && sh.protection.as_ref().is_some_and(|p| p.sheet) {
@@ -581,11 +597,15 @@ impl MoveReferences {
     pub fn chart_edits(&self) -> &[(u64, u64, ChartFormula, String, String)] {
         &self.charts
     }
+    pub fn textbox_edits(&self) -> &[(u64, usize, u32, String, String)] {
+        &self.textboxes
+    }
     pub fn is_empty(&self) -> bool {
         self.table.is_none()
             && self.table_calc_cols.is_empty()
             && self.names.is_empty()
             && self.charts.is_empty()
+            && self.textboxes.is_empty()
             && self.pasted_cf.is_empty()
             && self.pasted_dv.is_empty()
             && self.cut_rich.is_empty()
@@ -639,6 +659,13 @@ impl MoveReferences {
                 .iter()
                 .map(|(_, _, _, a, b)| a.len() + b.len())
                 .sum::<usize>()
+            + self.textboxes.capacity()
+                * std::mem::size_of::<(u64, usize, u32, String, String)>()
+            + self
+                .textboxes
+                .iter()
+                .map(|(_, _, _, a, b)| a.len() + b.len())
+                .sum::<usize>()
     }
 
     fn apply_charts(&mut self, wb: &mut Workbook, redo: bool) {
@@ -658,6 +685,38 @@ impl MoveReferences {
                 return false;
             }
             sh.charts_dirty = true;
+            true
+        });
+    }
+
+    fn apply_textboxes(&mut self, wb: &mut Workbook, redo: bool) {
+        self.textboxes.retain(|(sheet, idx, tb_id, before, after)| {
+            let Some(sh) = wb.sheets.iter_mut().find(|sh| sh.identity == *sheet) else {
+                return false;
+            };
+            let pos = sh
+                .textboxes
+                .get(*idx)
+                .is_some_and(|t| *tb_id == 0 || t.id == *tb_id)
+                .then_some(*idx)
+                .or_else(|| {
+                    (*tb_id != 0)
+                        .then(|| sh.textboxes.iter().position(|t| t.id == *tb_id))
+                        .flatten()
+                });
+            let Some(tb) = pos.and_then(|i| sh.textboxes.get_mut(i)) else {
+                return false;
+            };
+            let (expected, new) = if redo {
+                (before, after)
+            } else {
+                (after, before)
+            };
+            if tb.textlink != *expected {
+                return false;
+            }
+            tb.textlink.clone_from(new);
+            sh.textboxes_dirty = true;
             true
         });
     }
@@ -715,6 +774,30 @@ impl MoveReferences {
                         after.as_str()
                     })
             })
+            && self
+            .textboxes
+            .iter()
+            .all(|(sheet, idx, tb_id, before, after)| {
+                wb.sheets
+                    .iter()
+                    .find(|sh| sh.identity == *sheet)
+                    .and_then(|sh| {
+                        sh.textboxes
+                            .get(*idx)
+                            .filter(|t| *tb_id == 0 || t.id == *tb_id)
+                            .or_else(|| {
+                                (*tb_id != 0)
+                                    .then(|| sh.textboxes.iter().find(|t| t.id == *tb_id))
+                                    .flatten()
+                            })
+                    })
+                    .map(|tb| tb.textlink.as_str())
+                    == Some(if redo {
+                        before.as_str()
+                    } else {
+                        after.as_str()
+                    })
+            })
     }
 
     pub fn replay(&mut self, wb: &mut Workbook, redo: bool) -> bool {
@@ -765,6 +848,7 @@ impl MoveReferences {
             }
         }
         self.apply_charts(wb, redo);
+        self.apply_textboxes(wb, redo);
         if let Some((id, before, after, filter)) = &self.table {
             let wanted = if redo { after } else { before };
             if let Some(si) = wb.sheets.iter().position(|s| s.identity == *id) {
