@@ -3285,6 +3285,10 @@ impl SheetApp {
     /// 带 GUI 上下文的自动刷新巡检：在连续录入期间将自动刷新防抖 200ms，
     /// 避免每次敲 Enter 立刻在 UI 线程重算透视表造成「打字慢半拍」。
     pub(crate) fn tick_pivot_auto_refresh_with_ctx(&mut self, ctx: Option<&egui::Context>) {
+        if self.wb.document_signature_source.is_some() {
+            self.tasks.refresh_pivots_on_open.clear();
+            return;
+        }
         if self.wb.pivots.is_empty() && self.tasks.refresh_pivots_on_open.is_empty() {
             return;
         }
@@ -9933,6 +9937,7 @@ impl SheetApp {
                     && self.editing.is_none()
                     && self.pivot_ui.bg_rx.is_none()
                     && !self.pivot_auto_refresh_blocked()
+                    && self.wb.document_signature_source.is_none()
                     && !self.is_pivot_sync_deferred_guest()
                     && self.wb.sheet(sheet_idx).protection.is_none()
                     && self.pivot_ui.last_auto_check_rev.get(&model.id) != Some(&rev);
@@ -10481,9 +10486,34 @@ impl SheetApp {
         checked: Vec<u32>,
         profiles: &[sheetcore::pivot_engine::FieldProfile],
     ) {
-        let Some(target_sheet) = self.wb.pivots.get(pidx).map(|p| p.target_sheet) else {
+        if self.edit_blocked() {
+            return;
+        }
+        let Some((target_sheet, pivot_rect)) = self
+            .wb
+            .pivots
+            .get(pidx)
+            .map(|p| (p.target_sheet, p.rect))
+        else {
             return;
         };
+        let op_lbl = if is_timeline {
+            "插入日程表"
+        } else {
+            "插入切片器"
+        };
+        if !self.write_preflight_on_op(
+            target_sheet,
+            &[],
+            op_lbl,
+            Some(sheetcore::protection::ProtOp::EditObjects),
+        ) {
+            return;
+        }
+        if let Err(reason) = self.check_pivot_write(target_sheet, pivot_rect) {
+            self.status = reason;
+            return;
+        }
         let mut initial_slicer_keeps: Vec<(u32, Vec<String>)> = Vec::new();
         if !is_timeline {
             let snapshot = self.wb.pivots[pidx].clone_for_compute();

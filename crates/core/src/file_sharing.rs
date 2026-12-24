@@ -83,11 +83,16 @@ impl FileSharing {
             && self.verifier == other.verifier
     }
 
-    /// Compare two optional `FileSharing` policies (ignoring local per-session `authorized`).
+    /// Compare two optional policies, ignoring the per-session `authorized` flag.
     pub fn same_option_policy(a: &Option<Self>, b: &Option<Self>) -> bool {
+        Self::same_policy_opt(a.as_ref(), b.as_ref())
+    }
+
+    /// Compare two optional `FileSharing` values by persistent OOXML policy fields only.
+    pub fn same_policy_opt(a: Option<&Self>, b: Option<&Self>) -> bool {
         match (a, b) {
+            (Some(x), Some(y)) => x.same_policy(y),
             (None, None) => true,
-            (Some(fa), Some(fb)) => fa.same_policy(fb),
             _ => false,
         }
     }

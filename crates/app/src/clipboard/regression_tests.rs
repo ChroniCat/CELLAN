@@ -6537,7 +6537,7 @@ fn multi_select_paste_rejections_noop_protection_pivots_arrays_and_partial_merge
         sh.hidden_rows_user.insert(18);
         sh.protection = Some(SheetProtection {
             sheet: true,
-            perms: ProtPerms { format_cells: false, ..ProtPerms::default() },
+            perms: ProtPerms { format_cells: false, ..ProtPerms::select_only() },
             ..SheetProtection::default()
         });
     }

@@ -3510,7 +3510,7 @@ pub fn fill_missing_dv_row_mask(sh: &Sheet, row: u32, left: u32, right: u32) -> 
 
 /// Intern `imported_source` while preserving the destination cell's original `(locked, hidden)`
 /// protection flags (used by `PasteFormats` on protected sheets).
-fn intern_protected_format_id(
+pub(crate) fn intern_protected_format_id(
     styles: &mut crate::style::StyleTable,
     dst_locked: bool,
     dst_hidden: bool,
@@ -3608,7 +3608,7 @@ fn plan_protected_paste_format_runs(
     }
 }
 
-impl crate::Workbook {
+impl crate::style::StyleTable {
     /// Intern `imported_source` while preserving `(old_locked, old_hidden)` from `old_sid`.
     pub fn protected_format_id(
         &mut self,
@@ -3617,10 +3617,23 @@ impl crate::Workbook {
         cache: &mut std::collections::HashMap<(bool, bool, u16), u16>,
     ) -> u16 {
         let (locked, hidden) = {
-            let old_st = self.styles.get(old_sid);
+            let old_st = self.get(old_sid);
             (old_st.locked, old_st.hidden)
         };
-        intern_protected_format_id(&mut self.styles, locked, hidden, imported_source, cache)
+        intern_protected_format_id(self, locked, hidden, imported_source, cache)
+    }
+}
+
+impl crate::Workbook {
+    /// Intern `imported_source` while preserving `(old_locked, old_hidden)` from `old_sid`.
+    pub fn protected_format_id(
+        &mut self,
+        old_sid: u16,
+        imported_source: u16,
+        cache: &mut std::collections::HashMap<(bool, bool, u16), u16>,
+    ) -> u16 {
+        self.styles
+            .protected_format_id(old_sid, imported_source, cache)
     }
 
     /// Apply a streaming deferred `PasteFormats` transfer onto a protected sheet while

@@ -521,3 +521,163 @@ fn drafts_and_backups_blame_the_password_only_when_it_is_wrong() {
     };
     assert!(!text.contains("密码不正确"), "{text}");
 }
+
+#[test]
+fn c1_host_open_password_blocks_autorecover_backup_and_templates() {
+    let env = TestEnv::new("c1-host-pw-no-plaintext-leak");
+    let ctx = egui::Context::default();
+    let mut app = new_app(&ctx);
+    app.wb = book("机密薪资", None);
+    app.wb.host_has_open_password = true;
+    app.wb.dirty = true;
+    app.doc_gen = app.doc_gen.wrapping_add(1);
+    app.app.autosave = false;
+    app.app.prefs.autorecover = true;
+    app.app.prefs.autorecover_secs = 10;
+    app.app.prefs.backup_enabled = true;
+    app.app.prefs.backup_interval_secs = 60;
+    assert!(app.wb.password_protected());
+    assert!(app.wb.lacks_local_open_password());
+
+    // 1. AutoRecover: the draft is sealed with a machine-local key, never written as plaintext,
+    //    and opens again without asking for the host's password.
+    let entry = crate::recovery::build_entry(app.doc_uid, "机密薪资", None, false);
+    crate::recovery::write_recovery_snapshot(&entry, &app.wb).unwrap();
+    let draft = entry.snapshot_path();
+    assert!(crypto::needs_password(&draft), "the draft must not be plaintext");
+    assert!(crate::recovery::draft_has_local_key(&draft));
+    assert!(!entry.wal_path().exists(), "a plaintext delta log must not exist");
+    match crate::recovery::load_recovery_workbook(&entry, None).unwrap() {
+        crate::recovery::LoadRecoveryOutcome::Ready(wb) => {
+            assert_eq!(wb.sheet(0).value(1, 0), Value::text("机密薪资"));
+            assert!(wb.encryption.is_none() && wb.lacks_local_open_password());
+        }
+        crate::recovery::LoadRecoveryOutcome::Password(why) => panic!("asked for a password: {why}"),
+    }
+
+    // 2. Backup Center: manual backup, timed backup, and pre-slim backup all refuse / skip.
+    app.trigger_manual_backup_now("手动尝试".into());
+    assert_eq!(app.app.backup_center.pending_job_count_for_test(), 0);
+    let (fb_msg, fb_err) = app.app.backup_center.last_feedback_for_test().unwrap();
+    assert!(fb_err && fb_msg.contains("打开密码") && fb_msg.contains("另存为"), "{fb_msg}");
+
+    app.app
+        .backup_center
+        .rewind_timed_tick_for_test(Duration::from_secs(600));
+    app.tick_backup_center(&ctx);
+    assert_eq!(
+        app.app.backup_center.pending_job_count_for_test(),
+        0,
+        "tick_backup_center must skip host_has_open_password tabs without local password"
+    );
+
+    assert!(!app.app.backup_center.trigger_pre_slim_backup(
+        Some(&ctx),
+        app.doc_uid,
+        "机密薪资".into(),
+        &app.wb,
+        &app.app.prefs,
+    ));
+    let slim_err = app
+        .app
+        .backup_center
+        .take_pre_slim_backup_outcome(app.doc_uid)
+        .expect("pre-slim rejection should record an error outcome")
+        .expect_err("pre-slim must fail closed");
+    assert!(slim_err.contains("打开密码"), "{slim_err}");
+
+    // 3. My Templates: store::check & store::save_workbook refuse without writing anything.
+    let tpl_dir = env.path("templates");
+    let check_err = crate::my_templates::store::check(&app.wb)
+        .expect_err("my_templates::store::check must reject host_has_open_password");
+    assert!(check_err.contains("密码"), "{check_err}");
+    let save_err = crate::my_templates::store::save_workbook(&tpl_dir, &app.wb, "薪资模板", false)
+        .expect_err("save_workbook must reject host_has_open_password");
+    assert!(save_err.contains("密码"), "{save_err}");
+    assert!(crate::my_templates::store::list(&tpl_dir).is_empty());
+}
+
+#[test]
+fn c1_saving_an_own_copy_ends_the_host_password_state() {
+    let env = TestEnv::new("c1-own-copy");
+    let ctx = egui::Context::default();
+    let mut app = new_app(&ctx);
+    app.wb = book("受邀机密", None);
+    app.wb.host_has_open_password = true;
+    app.wb.dirty = true;
+    let path = env.path("own.xlsx");
+    let target = xlsx::SaveTarget::for_workbook(&app.wb, &path).unwrap();
+    doc_io::save::save_guest_copy(&mut *app, true, target, None);
+    until(&mut app, |a| {
+        a.poll_save();
+        a.tasks.saving.is_none()
+    });
+    assert!(path.is_file(), "{}", app.status);
+    assert!(!app.wb.lacks_local_open_password(), "backups must work again for the saved copy");
+}
+
+#[test]
+fn m2_save_guest_copy_does_not_mutate_live_encryption_before_or_after_async_failure() {
+    let env = TestEnv::new("m2-guest-copy-async-failure");
+    let ctx = egui::Context::default();
+    let mut app = new_app(&ctx);
+    app.wb = book("受邀机密", None);
+    app.wb.host_has_open_password = true;
+    app.wb.dirty = true;
+    assert!(app.wb.encryption.is_none() && !app.wb.has_open_password());
+
+    // Bind SaveTarget before creating a blocking directory at the destination so `save_guest_copy`
+    // launches the async save worker and the worker deterministically fails asynchronously.
+    let blocked_dir = env.path("occupied_dir.xlsx");
+    let bad_target = xlsx::SaveTarget::for_workbook(&app.wb, &blocked_dir).unwrap();
+    std::fs::create_dir_all(&blocked_dir).unwrap();
+
+    doc_io::save::save_guest_copy(&mut *app, true, bad_target, Some("FailedCopyPw#1".into()));
+    assert!(
+        app.tasks.saving.is_some(),
+        "expected async save worker to start for bad_target: {}",
+        app.status
+    );
+    // While async save is in flight, live `wb.encryption` MUST remain untouched (`None`).
+    assert!(
+        app.wb.encryption.is_none() && !app.wb.has_open_password(),
+        "live wb.encryption must not be mutated before async save succeeds"
+    );
+
+    // Wait for async save failure; live `wb.encryption` MUST stay `None` (never stuck!).
+    until(&mut app, |a| {
+        a.poll_save();
+        a.tasks.saving.is_none()
+    });
+    assert!(
+        app.wb.encryption.is_none()
+            && app.wb.source_encryption.is_none()
+            && !app.wb.has_open_password(),
+        "failed async save_guest_copy must leave live wb.encryption clean, status={}",
+        app.status
+    );
+    assert!(app.wb.lacks_local_open_password());
+
+    // Now save_guest_copy to a valid path with a copy password: live `wb.encryption` is adopted
+    // ONLY after the async save succeeds, and the written file is encrypted with that password.
+    let good_copy = env.path("valid_copy.xlsx");
+    let good_target = xlsx::SaveTarget::for_workbook(&app.wb, &good_copy).unwrap();
+    doc_io::save::save_guest_copy(&mut *app, true, good_target, Some("GoodCopyPw#2".into()));
+    assert!(app.tasks.saving.is_some());
+    assert!(
+        app.wb.encryption.is_none(),
+        "live wb.encryption must still wait until async save returns Ok"
+    );
+    until(&mut app, |a| {
+        a.poll_save();
+        a.tasks.saving.is_none()
+    });
+    assert_eq!(
+        app.wb.encryption.as_ref().map(|e| e.password.as_str()),
+        Some("GoodCopyPw#2")
+    );
+    assert!(app.wb.has_open_password() && !app.wb.lacks_local_open_password());
+    assert!(crypto::needs_password(&good_copy));
+    let reopened = xlsx::load_with_password(&good_copy, "GoodCopyPw#2").unwrap();
+    assert_eq!(reopened.sheet(0).value(1, 0), Value::text("受邀机密"));
+}

@@ -2695,6 +2695,7 @@ impl SheetApp {
                     touched_cells.push((si, r, c));
                 }
                 if let Some(nsid) = new_style_id {
+                    let nsid = self.paste_only_format_id_on(si, dst_sid, nsid);
                     self.wb.sheet_mut(si).set_style(r, c, nsid);
                     if self.net.is_some() || self.doc.collab.room_lost {
                         wire_styles.push((r, c, self.wb.styles.get(nsid).clone()));
@@ -3230,12 +3231,19 @@ impl SheetApp {
         }
         let sh = self.wb.sheet(si);
         let rich_change = crate::fill_ops::fill_runs_change(sh, &vis_rows, c1, c2, src_row, true);
-        let formats = rich_change || crate::fill_ops::fill_down_rect_styles_change(sh, src_row, c1, c2, &vis_rows);
+        let formats = rich_change || crate::fill_ops::fill_down_rect_styles_change(&self.wb.styles, sh, src_row, c1, c2, &vis_rows);
         let req = crate::fill_ops::fill_access_requirements(si, &vis_rows, c1, c2, true, formats);
         if self.preflight_access(&req, "向上填充").is_err() {
             return;
         }
-        if self.net.is_none() && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
+        let sh = self.wb.sheet(si);
+        if sh.copy_reveals_hidden_formula(&self.wb.styles, (src_row, c1, src_row, c2), (r1, c1, src_row - 1, c2)) {
+            self.status = crate::fill_ops::HIDDEN_FORMULA_COPY_MSG.into();
+            return;
+        }
+        // 受保护的表要逐格保留目标原有的锁定和隐藏属性，走逐格写入。
+        let protected = sh.protection.as_ref().is_some_and(|p| p.sheet);
+        if self.net.is_none() && !protected && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
             let w = c2 - c1 + 1;
             let dv_clip = crate::clipboard::CopiedValidations::capture(
                 self.wb.sheet(si),
@@ -3323,23 +3331,31 @@ impl SheetApp {
             }
             let dv_changed = before_sheet.dv != self.wb.sheet(si).dv;
             if changed > 0 || style_changed || dv_changed {
-                if !sample.is_empty() {
-                    self.record_revision_sample("向上填充", &sample, changed.max(1));
-                }
                 self.wb.calc_manual |= self.doc.calc.manual_calc;
                 let recalc = if has_formula || !self.doc.calc.deps.is_empty() {
                     sheetcore::tx::RecalcScope::Full
                 } else {
                     sheetcore::tx::RecalcScope::None
                 };
-                self.commit_cow_batch_tx(
-                    "向上填充",
-                    si,
-                    &before_sheet,
-                    (si, self.sel.0, self.sel.1),
-                    recalc,
-                    dv_changed || style_changed,
-                );
+                if self
+                    .commit_cow_batch_tx(
+                        "向上填充",
+                        si,
+                        &before_sheet,
+                        (si, self.sel.0, self.sel.1),
+                        recalc,
+                        dv_changed || style_changed,
+                    )
+                    .is_some()
+                {
+                    self.record_cow_batch_revision_and_audit(
+                        "向上填充",
+                        si,
+                        &before_sheet,
+                        &sample,
+                        changed.max(1),
+                    );
+                }
             }
             self.set_repeat_action(crate::RepeatAction::FillUp);
             crate::recalc_sched::dispose_large_value(before_sheet);
@@ -3383,6 +3399,7 @@ impl SheetApp {
                 if has_hidden && self.wb.sheet(self.sheet_idx).hidden_rows.contains(&r) {
                     continue;
                 }
+                let sid = self.paste_only_format_id_on(si, self.wb.sheet(si).style_of(r, c), sid);
                 let sh = self.wb.sheet_mut(si);
                 if let Some(ref s) = src {
                     let mut cell = s.clone();
@@ -3480,12 +3497,19 @@ impl SheetApp {
         }
         let sh = self.wb.sheet(si);
         let rich_change = crate::fill_ops::fill_runs_change(sh, &vis_rows, c1, c2 - 1, c2, false);
-        let formats = rich_change || crate::fill_ops::multi_col_fill_right_styles_change(sh, c2, c1, c2 - 1, &vis_rows);
+        let formats = rich_change || crate::fill_ops::multi_col_fill_right_styles_change(&self.wb.styles, sh, c2, c1, c2 - 1, &vis_rows);
         let req = crate::fill_ops::fill_access_requirements(si, &vis_rows, c1, c2 - 1, true, formats);
         if self.preflight_access(&req, "向左填充").is_err() {
             return;
         }
-        if self.net.is_none() && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
+        let sh = self.wb.sheet(si);
+        if sh.copy_reveals_hidden_formula(&self.wb.styles, (r1, c2, r2, c2), (r1, c1, r2, c2 - 1)) {
+            self.status = crate::fill_ops::HIDDEN_FORMULA_COPY_MSG.into();
+            return;
+        }
+        // 受保护的表要逐格保留目标原有的锁定和隐藏属性，走逐格写入。
+        let protected = sh.protection.as_ref().is_some_and(|p| p.sheet);
+        if self.net.is_none() && !protected && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
             let carry_dv = crate::clipboard::CopiedValidations::touches_horizontal_intervals(
                 self.wb.sheet(si),
                 c2,
@@ -3569,23 +3593,31 @@ impl SheetApp {
             }
             let dv_changed = before_sheet.dv != self.wb.sheet(si).dv;
             if changed > 0 || style_changed || dv_changed {
-                if !sample.is_empty() {
-                    self.record_revision_sample("向左填充", &sample, changed.max(1));
-                }
                 self.wb.calc_manual |= self.doc.calc.manual_calc;
                 let recalc = if has_formula || !self.doc.calc.deps.is_empty() {
                     sheetcore::tx::RecalcScope::Full
                 } else {
                     sheetcore::tx::RecalcScope::None
                 };
-                self.commit_cow_batch_tx(
-                    "向左填充",
-                    si,
-                    &before_sheet,
-                    (si, self.sel.0, self.sel.1),
-                    recalc,
-                    dv_changed || style_changed,
-                );
+                if self
+                    .commit_cow_batch_tx(
+                        "向左填充",
+                        si,
+                        &before_sheet,
+                        (si, self.sel.0, self.sel.1),
+                        recalc,
+                        dv_changed || style_changed,
+                    )
+                    .is_some()
+                {
+                    self.record_cow_batch_revision_and_audit(
+                        "向左填充",
+                        si,
+                        &before_sheet,
+                        &sample,
+                        changed.max(1),
+                    );
+                }
             }
             self.set_repeat_action(crate::RepeatAction::FillLeft);
             crate::recalc_sched::dispose_large_value(before_sheet);
@@ -3628,6 +3660,7 @@ impl SheetApp {
             let src = self.wb.sheet(self.sheet_idx).authored_input(r, c2).map(|c| c.into_owned());
             let sid = self.wb.sheet(self.sheet_idx).style_of(r, c2);
             for c in c1..c2 {
+                let sid = self.paste_only_format_id_on(si, self.wb.sheet(si).style_of(r, c), sid);
                 let sh = self.wb.sheet_mut(si);
                 if let Some(ref s) = src {
                     let mut cell = s.clone();
@@ -3744,7 +3777,7 @@ impl SheetApp {
         self.apply_fill_series(&cfg);
     }
 
-    fn apply_fill_series(&mut self, cfg: &FillSeriesDlgState) {
+    pub(crate) fn apply_fill_series(&mut self, cfg: &FillSeriesDlgState) {
         self.commit_edit(None);
         let step = cfg.step.trim().parse::<f64>().unwrap_or(1.0);
         let is_date = cfg.kind == 2;
@@ -3907,6 +3940,15 @@ impl SheetApp {
         let si = self.sheet_idx;
         let has_hidden = !self.wb.sheet(si).hidden_rows.is_empty()
             && self.wb.sheet(si).hidden_rows.intersects_range(r1, r2);
+        let vis_rows = if has_hidden {
+            crate::visible_row_intervals_in_range(&self.wb.sheet(si).hidden_rows, r1, r2)
+        } else {
+            vec![(r1, r2)]
+        };
+        if vis_rows.is_empty() {
+            self.status = "选区内没有可填充的可见行（筛选隐藏行已保留）".into();
+            return;
+        }
         let src_sid = self.wb.sheet(si).style_of(r1, c1);
         let target_sid = if is_date && self.wb.styles.get(src_sid).format.is_empty() {
             let mut st = self.wb.styles.get(src_sid).clone();
@@ -3915,21 +3957,54 @@ impl SheetApp {
         } else {
             src_sid
         };
+        let protected = self
+            .wb
+            .sheet(si)
+            .protection
+            .as_ref()
+            .is_some_and(|p| p.sheet);
+        let need_fmt_check = self.wb.sheet(si).protection.as_ref().is_some_and(|p| {
+            p.sheet && !p.can(sheetcore::protection::ProtOp::FormatCells)
+        });
+        let styles_change = need_fmt_check && target_sid != 0 && {
+            let sh = self.wb.sheet(si);
+            let target_st = self.wb.styles.get(target_sid);
+            let mut cmp = target_st.clone();
+            vis_rows.iter().any(|&(vr1, vr2)| {
+                (vr1..=vr2).any(|r| {
+                    (c1..=c2).any(|c| {
+                        let old_sid = sh.style_of(r, c);
+                        if old_sid == target_sid {
+                            return false;
+                        }
+                        let old_st = self.wb.styles.get(old_sid);
+                        (cmp.locked, cmp.hidden) = (old_st.locked, old_st.hidden);
+                        &cmp != old_st
+                    })
+                })
+            })
+        };
+        let mut fill_req = crate::tx_exec::AccessRequirements::for_sheet(si);
+        for &(vr1, vr2) in &vis_rows {
+            fill_req = fill_req.with_content_rect((vr1, c1, vr2, c2));
+            if styles_change {
+                fill_req = fill_req.with_format_rect((vr1, c1, vr2, c2));
+            }
+        }
+        if self.preflight_access(&fill_req, "序列填充").is_err() {
+            return;
+        }
 
         if self.net.is_none() && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
-            if !self.check_sparse_rect_preflight(si, (r1, c1, r2, c2), &[], "序列填充") {
-                return;
-            }
             let before_sheet = self.wb.sheet(si).clone();
             let mut written = 0usize;
             let mut sample = Vec::with_capacity(sheetcore::revision::MAX_CELLS);
+            let mut prot_cache: std::collections::HashMap<(bool, bool, u16), u16> =
+                std::collections::HashMap::new();
+            let mut styles =
+                std::mem::replace(&mut self.wb.styles, sheetcore::style::StyleTable::new());
             {
                 let sh = self.wb.sheet_mut(si);
-                let vis_rows = if has_hidden {
-                    crate::visible_row_intervals_in_range(&sh.hidden_rows, r1, r2)
-                } else {
-                    vec![(r1, r2)]
-                };
                 if cfg.by_row {
                     for &(vr1, vr2) in &vis_rows {
                         for r in vr1..=vr2 {
@@ -3956,6 +4031,19 @@ impl SheetApp {
                                 if sample.len() < sheetcore::revision::MAX_CELLS {
                                     let before = sh.get(r, c).map(|x| x.into_owned()).unwrap_or_default();
                                     let before_style = sh.style_of(r, c);
+                                    let after_style = if target_sid != 0 {
+                                        if protected {
+                                            styles.protected_format_id(
+                                                before_style,
+                                                target_sid,
+                                                &mut prot_cache,
+                                            )
+                                        } else {
+                                            target_sid
+                                        }
+                                    } else {
+                                        before_style
+                                    };
                                     sample.push(sheetcore::undo::CellDelta {
                                         dynamic: None,
                                         sheet: si,
@@ -3964,7 +4052,7 @@ impl SheetApp {
                                         before,
                                         after: after.clone(),
                                         before_style,
-                                        after_style: if target_sid != 0 { target_sid } else { before_style },
+                                        after_style,
                                     });
                                 }
                                 sh.set(r, c, after);
@@ -3974,7 +4062,17 @@ impl SheetApp {
                             if target_sid != 0
                                 && let Some(lc) = last_c
                             {
-                                sh.set_style_rect(r, c1, r, lc, target_sid);
+                                if protected {
+                                    sheetcore::model::Workbook::apply_style_id_rect_preserving_protection_on(
+                                        sh,
+                                        &mut styles,
+                                        (r, c1, r, lc),
+                                        target_sid,
+                                        &mut prot_cache,
+                                    );
+                                } else {
+                                    sh.set_style_rect(r, c1, r, lc, target_sid);
+                                }
                             }
                         }
                     }
@@ -4000,7 +4098,17 @@ impl SheetApp {
                                         if target_sid != 0
                                             && let Some(lr) = last_r
                                         {
-                                            sh.set_style_rect(vr1, c, lr, c, target_sid);
+                                            if protected {
+                                                sheetcore::model::Workbook::apply_style_id_rect_preserving_protection_on(
+                                                    sh,
+                                                    &mut styles,
+                                                    (vr1, c, lr, c),
+                                                    target_sid,
+                                                    &mut prot_cache,
+                                                );
+                                            } else {
+                                                sh.set_style_rect(vr1, c, lr, c, target_sid);
+                                            }
                                         }
                                         break 'col_fill;
                                     }
@@ -4012,6 +4120,19 @@ impl SheetApp {
                                 if sample.len() < sheetcore::revision::MAX_CELLS {
                                     let before = sh.get(r, c).map(|x| x.into_owned()).unwrap_or_default();
                                     let before_style = sh.style_of(r, c);
+                                    let after_style = if target_sid != 0 {
+                                        if protected {
+                                            styles.protected_format_id(
+                                                before_style,
+                                                target_sid,
+                                                &mut prot_cache,
+                                            )
+                                        } else {
+                                            target_sid
+                                        }
+                                    } else {
+                                        before_style
+                                    };
                                     sample.push(sheetcore::undo::CellDelta {
                                         dynamic: None,
                                         sheet: si,
@@ -4020,7 +4141,7 @@ impl SheetApp {
                                         before,
                                         after: after.clone(),
                                         before_style,
-                                        after_style: if target_sid != 0 { target_sid } else { before_style },
+                                        after_style,
                                     });
                                 }
                                 sh.set(r, c, after);
@@ -4030,34 +4151,57 @@ impl SheetApp {
                             if target_sid != 0
                                 && let Some(lr) = last_r
                             {
-                                sh.set_style_rect(vr1, c, lr, c, target_sid);
+                                if protected {
+                                    sheetcore::model::Workbook::apply_style_id_rect_preserving_protection_on(
+                                        sh,
+                                        &mut styles,
+                                        (vr1, c, lr, c),
+                                        target_sid,
+                                        &mut prot_cache,
+                                    );
+                                } else {
+                                    sh.set_style_rect(vr1, c, lr, c, target_sid);
+                                }
                             }
                         }
                     }
                 }
             }
+            self.wb.styles = styles;
             if written > 0 {
-                self.record_revision_sample("序列填充", &sample, written);
                 self.wb.calc_manual |= self.doc.calc.manual_calc;
                 let recalc = if !self.doc.calc.deps.is_empty() {
                     sheetcore::tx::RecalcScope::Full
                 } else {
                     sheetcore::tx::RecalcScope::None
                 };
-                self.commit_cow_batch_tx(
-                    "序列填充",
-                    si,
-                    &before_sheet,
-                    (si, self.sel.0, self.sel.1),
-                    recalc,
-                    false,
-                );
+                if self
+                    .commit_cow_batch_tx(
+                        "序列填充",
+                        si,
+                        &before_sheet,
+                        (si, self.sel.0, self.sel.1),
+                        recalc,
+                        false,
+                    )
+                    .is_some()
+                {
+                    self.record_cow_batch_revision_and_audit(
+                        "序列填充",
+                        si,
+                        &before_sheet,
+                        &sample,
+                        written,
+                    );
+                }
             } else {
                 self.wb.dirty = true;
                 self.doc_gen = self.doc_gen.wrapping_add(1);
             }
             crate::recalc_sched::dispose_large_value(before_sheet);
-            self.sel_end = (r2, c2);
+            if !self.rect_sel_blocked(self.sel, (r2, c2)) {
+                self.sel_end = (r2, c2);
+            }
             self.status = if crate::i18n::is_en() {
                 format!("Filled series ({written} cells)")
             } else {
@@ -4075,11 +4219,10 @@ impl SheetApp {
             self.status = "选区内没有可填充的可见行（筛选隐藏行已保留）".into();
             return;
         }
-        if !self.write_preflight(&keys, "序列填充") {
-            return;
-        }
         let txn = self.txn_begin(&keys);
         let mut touched = Vec::new();
+        let mut prot_cache: std::collections::HashMap<(bool, bool, u16), u16> =
+            std::collections::HashMap::new();
 
         if cfg.by_row {
             for r in r1..=r2 {
@@ -4102,6 +4245,13 @@ impl SheetApp {
                             break;
                         }
                     }
+                    let target_sid = if target_sid != 0 && protected {
+                        let old_sid = self.wb.sheet(self.sheet_idx).style_of(r, c);
+                        self.wb
+                            .protected_format_id(old_sid, target_sid, &mut prot_cache)
+                    } else {
+                        target_sid
+                    };
                     self.wb.sheet_mut(self.sheet_idx).set(
                         r,
                         c,
@@ -4142,6 +4292,13 @@ impl SheetApp {
                             break;
                         }
                     }
+                    let target_sid = if target_sid != 0 && protected {
+                        let old_sid = self.wb.sheet(self.sheet_idx).style_of(r, c);
+                        self.wb
+                            .protected_format_id(old_sid, target_sid, &mut prot_cache)
+                    } else {
+                        target_sid
+                    };
                     self.wb.sheet_mut(self.sheet_idx).set(
                         r,
                         c,
@@ -4164,7 +4321,9 @@ impl SheetApp {
         if target_sid != 0 && !touched.is_empty() {
             self.sync_collab_cell_styles(&touched);
         }
-        self.sel_end = (r2, c2);
+        if !self.rect_sel_blocked(self.sel, (r2, c2)) {
+            self.sel_end = (r2, c2);
+        }
         self.status = if crate::i18n::is_en() {
             format!("Filled series ({} cells)", touched.len())
         } else {
@@ -4410,18 +4569,29 @@ impl SheetApp {
         match target {
             SpecialTarget::CurrentRegion => {
                 let (r1, c1, r2, c2) = self.current_region_rect(self.sel.0, self.sel.1);
-                self.push_goto_history(si, self.sel.0, self.sel.1);
-                self.interaction.nav_rect = None;
-                self.sel = (r1, c1);
-                self.sel_end = (r2, c2);
-                self.doc.view.extra_sel.clear();
-                self.doc.view.bump_extra_sel_rev();
-                self.ensure_visible();
-                self.status = if en {
-                    format!("Selected current region {}:{}", cell_name(r1, c1), cell_name(r2, c2))
-                } else {
-                    format!("已选中当前区域 {}:{}", cell_name(r1, c1), cell_name(r2, c2))
-                };
+                let (ar, ac) = self.sel;
+                if !self.rect_sel_blocked((r1, c1), (r2, c2)) {
+                    self.push_goto_history(si, ar, ac);
+                    self.interaction.nav_rect = None;
+                    self.sel = (r1, c1);
+                    self.sel_end = (r2, c2);
+                    self.doc.view.extra_sel.clear();
+                    self.doc.view.bump_extra_sel_rev();
+                    self.ensure_visible();
+                    self.status = if en {
+                        format!("Selected current region {}:{}", cell_name(r1, c1), cell_name(r2, c2))
+                    } else {
+                        format!("已选中当前区域 {}:{}", cell_name(r1, c1), cell_name(r2, c2))
+                    };
+                } else if let Some(total) =
+                    self.apply_special_selection(si, ar, ac, vec![(r1, c1, r2, c2)])
+                {
+                    self.status = if en {
+                        format!("Selected {total} selectable cell(s) in current region")
+                    } else {
+                        format!("已选中当前区域中 {total} 个允许选择的单元格")
+                    };
+                }
                 return;
             }
             SpecialTarget::LastCell => {
@@ -4436,6 +4606,10 @@ impl SheetApp {
                 for k in sh.notes.keys() {
                     mr = mr.max(k.row);
                     mc = mc.max(k.col);
+                }
+                if self.sel_blocked_at(mr, mc) {
+                    self.block_selection();
+                    return;
                 }
                 self.push_goto_history(si, self.sel.0, self.sel.1);
                 self.interaction.nav_rect = None;
@@ -4469,18 +4643,28 @@ impl SheetApp {
                         })
                     });
                 if let Some((r1, c1, r2, c2)) = found {
-                    self.push_goto_history(si, ar, ac);
-                    self.interaction.nav_rect = None;
-                    self.sel = (r1, c1);
-                    self.sel_end = (r2, c2);
-                    self.doc.view.extra_sel.clear();
-                    self.doc.view.bump_extra_sel_rev();
-                    self.ensure_visible();
-                    self.status = if en {
-                        format!("Selected current array {}:{}", cell_name(r1, c1), cell_name(r2, c2))
-                    } else {
-                        format!("已选中当前数组 {}:{}", cell_name(r1, c1), cell_name(r2, c2))
-                    };
+                    if !self.rect_sel_blocked((r1, c1), (r2, c2)) {
+                        self.push_goto_history(si, ar, ac);
+                        self.interaction.nav_rect = None;
+                        self.sel = (r1, c1);
+                        self.sel_end = (r2, c2);
+                        self.doc.view.extra_sel.clear();
+                        self.doc.view.bump_extra_sel_rev();
+                        self.ensure_visible();
+                        self.status = if en {
+                            format!("Selected current array {}:{}", cell_name(r1, c1), cell_name(r2, c2))
+                        } else {
+                            format!("已选中当前数组 {}:{}", cell_name(r1, c1), cell_name(r2, c2))
+                        };
+                    } else if let Some(total) =
+                        self.apply_special_selection(si, ar, ac, vec![(r1, c1, r2, c2)])
+                    {
+                        self.status = if en {
+                            format!("Selected {total} selectable cell(s) in current array")
+                        } else {
+                            format!("已选中当前数组中 {total} 个允许选择的单元格")
+                        };
+                    }
                 } else {
                     self.status = tr(
                         "当前单元格不属于任何数组或溢出区域",
@@ -4536,8 +4720,11 @@ impl SheetApp {
             }
         };
         if target == SpecialTarget::MergedCells {
-            let merge_cnt = rects.len();
-            self.apply_special_selection(si, active_r, active_c, rects);
+            let filtered = self.filter_selectable_rects_on(si, rects);
+            let merge_cnt = filtered.len();
+            if self.apply_special_selection(si, active_r, active_c, filtered).is_none() {
+                return;
+            }
             self.status = if en {
                 format!("Selected {merge_cnt} merged cell area(s)")
             } else {
@@ -4547,11 +4734,14 @@ impl SheetApp {
         }
         // 按同列区段垂直合并相邻矩形，大幅减少多选区碎片；再按行列顺序排好使活动格落在最左上命中处。
         let merged = if presorted { rects } else { coalesce_special_rects(rects) };
-        self.apply_special_selection(si, active_r, active_c, merged);
+        let Some(selected_count) = self.apply_special_selection(si, active_r, active_c, merged) else {
+            return;
+        };
+        let shown_count = selected_count.min(count as u64);
         self.status = if en {
-            format!("Selected {count} \"{}\" cell(s)", target.label())
+            format!("Selected {shown_count} \"{}\" cell(s)", target.label())
         } else {
-            format!("已选中 {count} 个「{}」单元格", target.label())
+            format!("已选中 {shown_count} 个「{}」单元格", target.label())
         };
     }
 
@@ -4617,11 +4807,11 @@ impl SheetApp {
             return;
         }
         let union = union_disjoint_rects(all);
-        let total = union
-            .iter()
-            .map(|&(r1, c1, r2, c2)| u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1))
-            .fold(0u64, u64::saturating_add);
-        self.apply_special_selection(si, active_r, active_c, coalesce_special_rects(union));
+        let Some(total) =
+            self.apply_special_selection(si, active_r, active_c, coalesce_special_rects(union))
+        else {
+            return;
+        };
         let detail: Vec<String> = parts.iter().map(|(t, n)| format!("{} {n}", t.label())).collect();
         self.status = if en {
             format!("Selected {total} cell(s) ({})", detail.join(", "))
@@ -4630,20 +4820,37 @@ impl SheetApp {
         };
     }
 
-    /// 用定位结果替换选区（首个矩形为主选区，其余进入 `extra_sel`），并写入返回栈。
-    fn apply_special_selection(&mut self, si: usize, active_r: u32, active_c: u32, mut rects: Vec<GotoRect>) {
+    /// 用定位结果替换选区（首个矩形为主选区，其余进入 `extra_sel`），过滤禁止选择的单元格并写入返回栈。
+    /// 返回实际选中的单元格总数；若全被工作表选择权限拦截则提示并返回 `None`。
+    fn apply_special_selection(
+        &mut self,
+        si: usize,
+        active_r: u32,
+        active_c: u32,
+        rects: Vec<GotoRect>,
+    ) -> Option<u64> {
         if rects.is_empty() {
-            return;
+            return None;
         }
+        let mut filtered = self.filter_selectable_rects_on(si, rects);
+        if filtered.is_empty() {
+            self.block_selection();
+            return None;
+        }
+        let total = filtered
+            .iter()
+            .map(|&(r1, c1, r2, c2)| u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1))
+            .fold(0u64, u64::saturating_add);
         self.push_goto_history(si, active_r, active_c);
         self.interaction.nav_rect = None;
-        let rest = rects.split_off(1);
-        let first = rects[0];
+        let rest = filtered.split_off(1);
+        let first = filtered[0];
         self.sel = (first.0, first.1);
         self.sel_end = (first.2, first.3);
         self.doc.view.extra_sel = rest;
         self.doc.view.bump_extra_sel_rev();
         self.ensure_visible();
+        Some(total)
     }
 
     /// 扫描单个可组合定位条件在本表的命中区域，不改动选区与状态栏。
@@ -6916,7 +7123,10 @@ impl SheetApp {
                     r1,
                     c1,
                 );
-                if reg.2 > reg.0 && reg.3 > reg.1 {
+                if reg.2 > reg.0
+                    && reg.3 > reg.1
+                    && !self.rect_sel_blocked((reg.0, reg.1), (reg.2, reg.3))
+                {
                     self.sel = (reg.0, reg.1);
                     self.sel_end = (reg.2, reg.3);
                 }
@@ -7203,6 +7413,9 @@ impl SheetApp {
         }
         matched.sort_by_key(|(pos, _)| *pos);
         let gate: Vec<(u32, u32)> = matched.iter().map(|&(pos, _)| pos).collect();
+        if self.prot_denied(sheetcore::protection::ProtOp::InsertHyperlinks, "清除超链接") {
+            return;
+        }
         if !self.write_preflight(&gate, "清除超链接") {
             return;
         }
@@ -7902,9 +8115,22 @@ impl SheetApp {
     }
 
     pub(crate) fn insert_quick_symbol(&mut self, ch: char) {
+        if self.editing.is_none() {
+            let (r, c) = self.sel;
+            let has_formula = self.wb.sheet(self.sheet_idx).formula_of(r, c).is_some();
+            if has_formula && self.wb.is_formula_hidden(self.sheet_idx, r, c) {
+                // 编辑框看不到隐藏的公式，直接提交会用符号把它整个换掉。
+                self.status = "工作表受保护：此单元格的公式已隐藏，不能插入符号".into();
+                return;
+            }
+        }
         self.insert_symbol(ch);
-        self.commit_edit(None);
-        self.status = format!("已插入符号 {ch}");
+        if self.editing.is_none() {
+            return;
+        }
+        if self.commit_edit(None) {
+            self.status = format!("已插入符号 {ch}");
+        }
     }
 
     pub(crate) fn clear_dv_in_sel(&mut self) {

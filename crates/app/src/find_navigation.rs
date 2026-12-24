@@ -18,6 +18,8 @@ struct SearchSheetRevision {
     coordinates: u64,
     // Filtering, manual row hiding and column hiding each invalidate visible-only results.
     visibility: [u64; 3],
+    // Sheet protection changes whether hidden formulas are searchable/visible.
+    protected: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -48,7 +50,9 @@ impl Query {
             && self.rects == other.rects
             && self.dates == other.dates
             && self.revisions.iter().zip(&other.revisions).all(|(a, b)| {
-                a.coordinates == b.coordinates && a.visibility == b.visibility
+                a.coordinates == b.coordinates
+                    && a.visibility == b.visibility
+                    && a.protected == b.protected
             })
     }
 
@@ -788,20 +792,28 @@ impl SheetApp {
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| sheet.is_none_or(|si| si == *i))
-                .map(|(_, sh)| SearchSheetRevision {
-                    identity: sh.identity,
-                    cells: sh.cell_version().clone(),
-                    styles: if track_style { sh.display_style_revision() } else { 0 },
-                    coordinates: sh.coordinate_revision(),
-                    visibility: if skip_hidden {
-                        [
-                            sh.hidden_rows.revision(),
-                            sh.hidden_rows_user.revision(),
-                            sh.hidden_cols.revision(),
-                        ]
-                    } else {
-                        [0; 3]
-                    },
+                .map(|(_, sh)| {
+                    let protected = sh.protection.as_ref().is_some_and(|p| p.sheet);
+                    SearchSheetRevision {
+                        identity: sh.identity,
+                        cells: sh.cell_version().clone(),
+                        styles: if track_style || protected {
+                            sh.display_style_revision()
+                        } else {
+                            0
+                        },
+                        coordinates: sh.coordinate_revision(),
+                        visibility: if skip_hidden {
+                            [
+                                sh.hidden_rows.revision(),
+                                sh.hidden_rows_user.revision(),
+                                sh.hidden_cols.revision(),
+                            ]
+                        } else {
+                            [0; 3]
+                        },
+                        protected,
+                    }
                 })
                 .collect(),
             dates: if self.find.in_formula { Default::default() } else { self.wb.date_system },
@@ -815,6 +827,10 @@ impl SheetApp {
         backwards: bool,
         wrapped: bool,
     ) {
+        if self.sel_blocked_on(hit.sheet, hit.row, hit.col) {
+            self.block_selection();
+            return;
+        }
         if hit.sheet != self.sheet_idx && !self.switch_sheet_view(hit.sheet) {
             return;
         }
@@ -838,6 +854,10 @@ impl SheetApp {
             self.lock_find_rects();
         }
         let target = hit.sheet.min(self.wb.sheets.len().saturating_sub(1));
+        if self.sel_blocked_on(target, hit.row, hit.col) {
+            self.block_selection();
+            return;
+        }
         if target != self.sheet_idx && !self.switch_sheet_view(target) {
             return;
         }
@@ -923,8 +943,22 @@ impl SheetApp {
         }
         let mut target_sheet = self.sheet_idx;
         if sheet_slice(&hits, target_sheet).is_empty() {
-            let first_sheet = hits[0].sheet.min(self.wb.sheets.len().saturating_sub(1));
-            if first_sheet != self.sheet_idx && !self.switch_sheet_view(first_sheet) {
+            let first_selectable_sheet = hits
+                .iter()
+                .find(|h| {
+                    let si = h.sheet.min(self.wb.sheets.len().saturating_sub(1));
+                    !self.wb.sheet(si).is_hidden() && !self.sel_blocked_on(si, h.row, h.col)
+                })
+                .map(|h| h.sheet.min(self.wb.sheets.len().saturating_sub(1)));
+            let Some(next_sheet) = first_selectable_sheet else {
+                if hits.iter().all(|h| self.wb.sheets.get(h.sheet).is_none_or(|s| s.is_hidden())) {
+                    self.status = "可见的工作表中没有命中，命中单元格都在隐藏的工作表里".into();
+                } else {
+                    self.block_selection();
+                }
+                return 0;
+            };
+            if next_sheet != self.sheet_idx && !self.switch_sheet_view(next_sheet) {
                 return 0;
             }
             target_sheet = self.sheet_idx;
@@ -934,19 +968,28 @@ impl SheetApp {
         let other_sheets = hits.len().saturating_sub(sheet_total);
         let mut coords: Vec<(u32, u32)> = Vec::with_capacity(sheet_total.min(MAX_SELECT_ALL_HITS));
         let mut prev: Option<(u32, u32)> = None;
+        let mut blocked_any = false;
         for h in target_hits.iter() {
             let pos = (h.row, h.col);
             if prev == Some(pos) {
                 continue;
             }
             prev = Some(pos);
+            if self.sel_blocked_on(target_sheet, pos.0, pos.1) {
+                blocked_any = true;
+                continue;
+            }
             coords.push(pos);
             if coords.len() >= MAX_SELECT_ALL_HITS {
                 break;
             }
         }
         if coords.is_empty() {
-            self.status = "当前工作表没有可全选的命中单元格".into();
+            if blocked_any {
+                self.block_selection();
+            } else {
+                self.status = "当前工作表没有可全选的命中单元格".into();
+            }
             return 0;
         }
         let first = coords[0];
@@ -1000,7 +1043,12 @@ impl SheetApp {
     fn search_workbook(&self, query: &Query) -> Arc<Workbook> {
         let mut snapshot = Workbook::new_blank();
         snapshot.date_system = self.wb.date_system;
-        let needs_styles = !query.options.in_formula || query.options.has_format_filter();
+        let any_protected = self.wb.sheets.iter().enumerate().any(|(i, sh)| {
+            query.sheet.is_none_or(|si| si == i)
+                && sh.protection.as_ref().is_some_and(|p| p.sheet)
+        });
+        let needs_styles =
+            !query.options.in_formula || query.options.has_format_filter() || any_protected;
         if needs_styles {
             snapshot.styles = self.wb.styles.clone();
         }
@@ -1218,9 +1266,44 @@ impl SheetApp {
             if self.find.open || self.find.find_all_open {
                 self.find.find_all = nav.hits.clone();
             }
-            if let Some((i, wrap)) = step.index(&self.wb, &nav.hits, cur, nav.query.order) {
-                let (hit, total) = (nav.hits[i], nav.hits.len());
-                self.navigate_to_hit(hit, Some((i, total)), backwards, wrap);
+            if let Some((start_i, start_wrap)) =
+                step.index(&self.wb, &nav.hits, cur, nav.query.order)
+            {
+                let hits_arc = Arc::clone(&nav.hits);
+                let total = hits_arc.len();
+                let mut chosen: Option<(usize, bool)> = None;
+                let mut wrap = start_wrap;
+                let mut idx = start_i;
+                for step_n in 0..total {
+                    if step_n > 0 {
+                        if backwards {
+                            if idx == 0 {
+                                idx = total - 1;
+                                wrap = true;
+                            } else {
+                                idx -= 1;
+                            }
+                        } else if idx + 1 >= total {
+                            idx = 0;
+                            wrap = true;
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                    let h = hits_arc[idx];
+                    if h.sheet < self.wb.sheets.len()
+                        && !self.wb.sheet(h.sheet).is_hidden()
+                        && !self.sel_blocked_on(h.sheet, h.row, h.col)
+                    {
+                        chosen = Some((idx, wrap));
+                        break;
+                    }
+                }
+                if let Some((i, w)) = chosen {
+                    self.navigate_to_hit(hits_arc[i], Some((i, total)), backwards, w);
+                } else {
+                    self.block_selection();
+                }
             } else if nav.hits.is_empty() {
                 self.status = "没找到".into();
             } else {

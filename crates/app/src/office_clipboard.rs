@@ -1954,7 +1954,9 @@ pub fn build_xmlss_rows(
             let col_sid = col_style_map.get(&c).copied().unwrap_or(0);
             let explicit_sid = sh.explicit_style_of(r, c);
             let style = sh.style_of(r, c);
-            let formula_opt = view_opt.as_ref().and_then(|v| v.formula());
+            let formula_opt = (!wb.is_formula_hidden(si, r, c))
+                .then(|| view_opt.as_ref().and_then(|v| v.formula()))
+                .flatten();
             let val_cow = view_opt.as_ref().map(|v| v.value());
             let has_formula = formula_opt.is_some();
             let has_value = val_cow

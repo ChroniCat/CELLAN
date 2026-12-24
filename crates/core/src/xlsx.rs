@@ -2890,6 +2890,12 @@ impl SaveReceipt {
         self.source_encryption = settings;
     }
 
+    pub(crate) fn clear_biff8_source(&mut self) {
+        self.biff8_source = None;
+        self.biff8_source_file_sharing = None;
+        self.biff8_unmodeled_objects.clear();
+    }
+
     pub(crate) fn set_document_signature_source(&mut self, digest: [u8;32]) {
         self.package_revision = None;
         self.document_signature_source = Some(digest);
@@ -3500,9 +3506,9 @@ impl SaveReceipt {
             }
             if let Some((saved_prot, saved_sharing)) = &self.ooxml_committed_protection
                 && wb.protection == *saved_prot
-                && crate::file_sharing::FileSharing::same_option_policy(
-                    &wb.file_sharing,
-                    saved_sharing,
+                && crate::file_sharing::FileSharing::same_policy_opt(
+                    wb.file_sharing.as_ref(),
+                    saved_sharing.as_ref(),
                 )
             {
                 wb.protection_dirty = false;
@@ -6728,7 +6734,10 @@ fn retain_package(path: &Path, mut input: impl std::io::Read) -> Result<crate::m
     ))
 }
 
-pub(crate) fn private_workbook_dir() -> Result<tempfile::TempDir> {
+/// RAII handle to an owner-only private scratch directory (`cellan-workbook-<pid>-*`) under `%TEMP%`.
+pub type PrivateWorkbookDir = tempfile::TempDir;
+
+pub fn private_workbook_dir() -> Result<PrivateWorkbookDir> {
     let base_tmp = std::env::temp_dir();
     let _ = std::fs::create_dir_all(&base_tmp);
     let mut builder = tempfile::Builder::new();
@@ -8366,8 +8375,30 @@ pub fn can_save_to(path: &Path) -> bool {
 fn refuse_overwrite_of_source(wb: &Workbook, target: &Path) -> Result<()> {
     anyhow::ensure!(wb.document_signature_source.is_none(),
         "此工作簿带有整簿签名。请使用「保存并重新签名」选择本人的证书");
-    if target.is_file() && crate::document_sign::is_signed(target)? {
-        anyhow::bail!("目标文件带有整簿签名，请打开该文件并使用「保存并重新签名」");
+    if target.is_file() {
+        match crate::document_sign::signature_status(target)? {
+            crate::document_sign::SignatureStatus::Signed => {
+                anyhow::bail!("目标文件带有整簿签名，请打开该文件并使用「保存并重新签名」");
+            }
+            crate::document_sign::SignatureStatus::EncryptedUninspectable => {
+                // The opened original was inspected on load; its retained digest proves that these
+                // are still the same bytes.
+                let verified_original = wb.source_encryption.is_some()
+                    && wb.path.as_deref().is_some_and(|source| same_file(source, target))
+                    && wb
+                        .package_revision
+                        .snapshot(Some(target))
+                        .and_then(|s| s.expected_digest())
+                        .is_some();
+                if !verified_original {
+                    crate::document_sign::ensure_encrypted_target_replaceable(
+                        target,
+                        [wb.source_encryption.as_ref(), wb.encryption.as_ref()],
+                    )?;
+                }
+            }
+            crate::document_sign::SignatureStatus::Unsigned => {}
+        }
     }
     if wb.file_sharing.as_ref().is_some_and(|f| f.requires_password())
         && wb.path.as_deref().is_some_and(|source| same_file(source,target)) {
@@ -16540,6 +16571,58 @@ mod tests {
             assert!(conflict.to_string().contains("其他进程"));
             assert!(!conflict.to_string().contains("打开占用"));
         }
+    }
+
+    #[test]
+    fn h3_save_receipt_keeps_protection_dirty_on_concurrent_file_sharing_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h3_file_sharing.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.file_sharing = Some(crate::file_sharing::FileSharing::with_sha512_password(
+            false,
+            "Alice".into(),
+            "first-mod-pw",
+        ));
+        wb.protection_dirty = true;
+        let receipt = save_atomic_with_receipt(&path, &wb).unwrap();
+
+        // Concurrent modification of `wb.file_sharing` while save was in flight:
+        // adopting the older receipt MUST keep `protection_dirty = true` and `wb.dirty = true`.
+        let mut concurrent = wb.clone();
+        concurrent.dirty = false;
+        concurrent.file_sharing = Some(crate::file_sharing::FileSharing::with_sha512_password(
+            true,
+            "Alice".into(),
+            "second-mod-pw",
+        ));
+        let _retired = receipt.adopt_document_disposing_old(&mut concurrent, &path, true);
+        assert!(
+            concurrent.protection_dirty,
+            "SaveReceipt must not clear protection_dirty when live file_sharing changed concurrently"
+        );
+        assert!(
+            concurrent.dirty,
+            "workbook must remain dirty when concurrent file_sharing change was not yet saved"
+        );
+
+        // When persistent file_sharing policy matches (even if runtime `authorized` flipped),
+        // adopting the receipt MUST clear `protection_dirty = false`.
+        let mut matching = wb.clone();
+        matching.dirty = false;
+        let mut same_policy_unauth = crate::file_sharing::FileSharing::new(
+            false,
+            "Alice".into(),
+            None,
+        );
+        same_policy_unauth.verifier = wb.file_sharing.as_ref().unwrap().verifier.clone();
+        assert!(same_policy_unauth.requires_password());
+        matching.file_sharing = Some(same_policy_unauth);
+        let _retired2 = receipt.adopt_document_disposing_old(&mut matching, &path, true);
+        assert!(
+            !matching.protection_dirty,
+            "SaveReceipt must clear protection_dirty when persistent file_sharing policy matches"
+        );
+        assert!(!matching.dirty);
     }
 }
 

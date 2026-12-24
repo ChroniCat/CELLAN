@@ -562,12 +562,23 @@ impl SheetApp {
         current: u16,
         source: u16,
     ) -> u16 {
-        if self.wb.sheet(sheet_idx).protection.is_none() {
+        if !self
+            .wb
+            .sheet(sheet_idx)
+            .protection
+            .as_ref()
+            .is_some_and(|p| p.sheet)
+        {
             return source;
         }
         let old = self.wb.styles.get(current);
-        let mut style = self.wb.styles.get(source).clone();
-        (style.locked, style.hidden) = (old.locked, old.hidden);
+        let src = self.wb.styles.get(source);
+        if src.locked == old.locked && src.hidden == old.hidden {
+            return source;
+        }
+        let (locked, hidden) = (old.locked, old.hidden);
+        let mut style = src.clone();
+        (style.locked, style.hidden) = (locked, hidden);
         self.wb.styles.intern_derived(source, style)
     }
 

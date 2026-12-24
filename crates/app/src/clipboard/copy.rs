@@ -403,7 +403,9 @@ impl SheetApp {
                     out.push_str(css);
                     out.push('"');
                 }
-                if let Some(f) = &cell.formula {
+                if !wb.is_formula_hidden(si, r, c)
+                    && let Some(f) = &cell.formula
+                {
                     out.push_str(" x:fmla=\"");
                     html_escape_into(&mut out, f);
                     out.push('"');
@@ -515,12 +517,15 @@ impl SheetApp {
                     }
                     let mut row = Vec::with_capacity(cols_list.len());
                     for (ci, &col) in cols_list.iter().enumerate() {
-                        let cell = self
+                        let mut cell = self
                             .wb
                             .sheet(si)
                             .get(r, col)
                             .map(|x| x.into_owned())
                             .unwrap_or_default();
+                        if self.wb.is_formula_hidden(si, r, col) {
+                            cell.formula = None;
+                        }
                         let st = self.wb.sheet(si).style_of(r, col);
                         let style = self.wb.styles.get(st);
                         if ci > 0 {
@@ -609,6 +614,10 @@ impl SheetApp {
             std::env::var_os("SC_CLIP_LOG").is_some() || std::env::var_os("SC_CLIP_DUMP").is_some();
         if !full_columns && (cut || eager_debug) && area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64 {
             self.status = "选区太大（超过 50 万格），请缩小区域或使用整列复制".into();
+            return;
+        }
+        if cut && self.wb.sheet(si).has_hidden_formula_in(&self.wb.styles, rect) {
+            self.status = "工作表受保护：选区含已隐藏的公式，不能剪切。请先撤销工作表保护".into();
             return;
         }
         if !full_columns && !cut && self.net.is_some() && area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64 {
@@ -749,10 +758,13 @@ impl SheetApp {
         for &r in &visible_rows {
             let mut row = Vec::with_capacity((c2 - c1 + 1) as usize);
             for c in c1..=c2 {
-                let cell = self.wb.sheet(si).get(r, c).map(|c| c.into_owned()).unwrap_or(sheetcore::model::Cell {
+                let mut cell = self.wb.sheet(si).get(r, c).map(|c| c.into_owned()).unwrap_or(sheetcore::model::Cell {
                     value: sheetcore::model::Value::Empty,
                     formula: None,
                 });
+                if self.wb.is_formula_hidden(si, r, c) {
+                    cell.formula = None;
+                }
                 let st = self.wb.sheet(si).style_of(r, c);
                 let style = self.wb.styles.get(st);
                 if c != c1 { tsv.push('\t'); }
@@ -989,5 +1001,53 @@ mod tests {
         assert!(prefix.is_ascii());
         // Exact boundary at 401 includes '中'.
         assert_eq!(utf8_preview_prefix(&s, 401), format!("{}中", "a".repeat(398)));
+    }
+
+    #[test]
+    fn h9_clipboard_copy_strips_hidden_formulas_on_protected_sheet() {
+        let _env = crate::test_env::TestEnv::new("h9-clip-copy-hidden-formula");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let hidden_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            hidden: true,
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(3.0), formula: Some("=1+2".into()) });
+            sh.set_style(0, 0, hidden_sid);
+            sh.set(1, 0, Cell { value: Value::Number(9.0), formula: Some("=4+5".into()) });
+            sh.protection = Some(sheetcore::protection::SheetProtection::default());
+        }
+        app.sel = (0, 0);
+        app.sel_end = (1, 0);
+        app.clip_copy(false, &ctx);
+
+        // 1) Internal Clip strips hidden A1 formula while keeping visible A2 formula.
+        let clip = app.clipboard.clip.as_ref().expect("clip present");
+        assert_eq!(clip.cells[0][0].0.formula, None, "hidden A1 formula must be stripped in Clip");
+        assert_eq!(clip.cells[0][0].0.value, Value::Number(3.0));
+        assert_eq!(clip.cells[1][0].0.formula.as_deref(), Some("=4+5"));
+
+        // 2) HTML export strips x:fmla for hidden A1, retains for visible A2.
+        let html = SheetApp::clipboard_html_filtered(&app.wb, 0, (0, 0, 1, 0), None);
+        assert!(!html.contains("=1+2"), "HTML leaked hidden formula: {html}");
+        assert!(html.contains("=4+5"), "HTML should retain visible formula: {html}");
+
+        // 3) XMLSS export strips ss:Formula for hidden A1, retains for visible A2.
+        let xmlss = crate::office_clipboard::build_xmlss_rows(&app.wb, 0, (0, 0, 1, 0), None, &|_| {
+            "Default".into()
+        });
+        assert!(!xmlss.contains("=1+2"), "XMLSS leaked hidden formula: {xmlss}");
+        assert!(xmlss.contains("=4+5"), "XMLSS should retain visible formula: {xmlss}");
+
+        // 4) Delayed clipboard Range strips hidden A1 formula while keeping cached value.
+        let delayed_hidden_only =
+            crate::office_clipboard::delayed::Range::new(&app.wb, 0, (0, 0, 0, 0));
+        assert!(!delayed_hidden_only.has_formula_in_scope());
+        assert_eq!(delayed_hidden_only.cells()[0][0].0.formula, None);
+        assert_eq!(delayed_hidden_only.cells()[0][0].0.value, Value::Number(3.0));
+        let sparse = delayed_hidden_only.sparse_entries_with_limit(Some(10)).unwrap();
+        assert_eq!(sparse[0].3.as_ref().unwrap().formula, None);
     }
 }

@@ -211,6 +211,8 @@ mod hang_guard_tests;
 #[cfg(test)]
 mod password_files_tests;
 #[cfg(test)]
+mod sec_rereview_tests;
+#[cfg(test)]
 mod arch_guard_tests;
 #[cfg(test)]
 mod test_env;
@@ -1558,6 +1560,20 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         SheetApp::rect_sel_blocked(self, a, b)
     }
 
+    fn filter_selectable_rects(
+        &self,
+        rects: Vec<(u32, u32, u32, u32)>,
+    ) -> Vec<(u32, u32, u32, u32)> {
+        SheetApp::filter_selectable_rects(self, rects)
+    }
+
+    fn local_has_any_locked_on(&self, sheet: usize, rect: (u32, u32, u32, u32)) -> bool {
+        self.wb
+            .sheets
+            .get(sheet)
+            .is_some_and(|sh| self.local_has_any_locked(sh, rect))
+    }
+
     fn extend_selection_to(&mut self, target: (u32, u32)) -> bool {
         self.apply_selection_span(self.sel, target, false)
     }
@@ -1825,6 +1841,10 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         SheetApp::audit_on_redo(self, redone_id);
     }
 
+    fn audit_note_undo_applied(&mut self, applied: &sheetcore::undo::Applied) {
+        SheetApp::audit_note_undo_applied(self, applied);
+    }
+
     fn audit_note_structural(
         &mut self,
         site: Option<u32>,
@@ -2007,6 +2027,18 @@ impl recalc_sched::RecalcSchedHost for SheetApp {
     fn ensure_visible(&mut self) {
         SheetApp::ensure_visible(self);
     }
+
+    fn filter_selectable_rects_on(
+        &self,
+        sheet: usize,
+        rects: Vec<(u32, u32, u32, u32)>,
+    ) -> Vec<(u32, u32, u32, u32)> {
+        SheetApp::filter_selectable_rects_on(self, sheet, rects)
+    }
+
+    fn block_selection(&mut self) {
+        SheetApp::block_selection(self);
+    }
 }
 
 impl fill_ops::FillOpHost for SheetApp {
@@ -2180,6 +2212,17 @@ impl fill_ops::FillOpHost for SheetApp {
         total: usize,
     ) {
         SheetApp::record_revision_sample(self, label, deltas, total);
+    }
+
+    fn record_cow_batch_revision_and_audit(
+        &mut self,
+        label: &str,
+        sheet_idx: usize,
+        before: &sheetcore::Sheet,
+        sample: &[sheetcore::undo::CellDelta],
+        total: usize,
+    ) {
+        SheetApp::record_cow_batch_revision_and_audit(self, label, sheet_idx, before, sample, total);
     }
 
     fn commit_fill_move_references_tx(
@@ -3675,6 +3718,12 @@ impl SheetApp {
             self.status = msg;
             return;
         }
+        if self.wb.lacks_local_open_password() {
+            let msg = "原协作工作簿设有打开密码，本机不持有原密码，无法创建未加密的本地备份；请先使用「另存为」为副本设置打开密码".to_string();
+            self.app.backup_center.set_feedback(msg.clone(), true);
+            self.status = msg;
+            return;
+        }
         let title = self.tab_title(self.workspace.active_tab);
         if self.app.backup_center.trigger_manual_backup(
             None,
@@ -3699,29 +3748,40 @@ impl SheetApp {
         old_path: Option<PathBuf>,
         new_path: PathBuf,
     ) {
-        let (is_autosave, local_source, saved_fp) = if self.doc_uid == doc_uid {
-            let is_auto = self.tasks.take_last_save_was_autosave();
-            let local =
-                sheetcore::backup::vault::local_package_source_for_path(&self.wb, &new_path);
-            let fp = (!self.wb.dirty && self.wb.path.as_deref() == Some(new_path.as_path()))
-                .then(|| sheetcore::backup::vault::workbook_fingerprint(&self.wb));
-            (is_auto, local, fp)
-        } else if let Some(TabSlot::Parked(doc)) = self
-            .workspace
-            .tabs
-            .iter_mut()
-            .find(|t| matches!(t, TabSlot::Parked(d) if d.core.doc_uid == doc_uid))
-        {
-            let is_auto = doc.core.tasks.take_last_save_was_autosave();
-            let local =
-                sheetcore::backup::vault::local_package_source_for_path(&doc.core.wb, &new_path);
-            let fp = (!doc.core.wb.dirty
-                && doc.core.wb.path.as_deref() == Some(new_path.as_path()))
-            .then(|| sheetcore::backup::vault::workbook_fingerprint(&doc.core.wb));
-            (is_auto, local, fp)
-        } else {
-            (false, None, None)
-        };
+        let (is_autosave, local_source, saved_fp, skip_unencrypted_host_pw) =
+            if self.doc_uid == doc_uid {
+                let is_auto = self.tasks.take_last_save_was_autosave();
+                let skip = self.wb.lacks_local_open_password();
+                let local =
+                    sheetcore::backup::vault::local_package_source_for_path(&self.wb, &new_path);
+                let fp = (!self.wb.dirty && self.wb.path.as_deref() == Some(new_path.as_path()))
+                    .then(|| sheetcore::backup::vault::workbook_fingerprint(&self.wb));
+                (is_auto, local, fp, skip)
+            } else if let Some(TabSlot::Parked(doc)) = self
+                .workspace
+                .tabs
+                .iter_mut()
+                .find(|t| matches!(t, TabSlot::Parked(d) if d.core.doc_uid == doc_uid))
+            {
+                let is_auto = doc.core.tasks.take_last_save_was_autosave();
+                let skip = doc.core.wb.lacks_local_open_password();
+                let local = sheetcore::backup::vault::local_package_source_for_path(
+                    &doc.core.wb,
+                    &new_path,
+                );
+                let fp = (!doc.core.wb.dirty
+                    && doc.core.wb.path.as_deref() == Some(new_path.as_path()))
+                .then(|| sheetcore::backup::vault::workbook_fingerprint(&doc.core.wb));
+                (is_auto, local, fp, skip)
+            } else {
+                (false, None, None, false)
+            };
+        if skip_unencrypted_host_pw {
+            if let Some(src) = local_source {
+                crate::recalc_sched::dispose_large_value(src);
+            }
+            return;
+        }
         self.app.backup_center.on_doc_saved_with_options(
             None,
             doc_uid,
@@ -3768,12 +3828,14 @@ impl SheetApp {
 
         if self.app.prefs.backup_enabled && self.workspace.has_open_workbook {
             let mut candidates = Vec::with_capacity(self.workspace.tabs.len().max(1));
-            if !is_live_collab_guest(
-                self.doc_uid,
-                self.wb.path.as_ref(),
-                self.net.as_ref(),
-                &self.doc.collab,
-            ) {
+            if !self.wb.lacks_local_open_password()
+                && !is_live_collab_guest(
+                    self.doc_uid,
+                    self.wb.path.as_ref(),
+                    self.net.as_ref(),
+                    &self.doc.collab,
+                )
+            {
                 let active_title = self.tab_title(self.workspace.active_tab);
                 candidates.push(backup_center::TimedBackupCandidate {
                     doc_uid: self.doc_uid,
@@ -3784,6 +3846,7 @@ impl SheetApp {
             }
             for tab in &self.workspace.tabs {
                 if let TabSlot::Parked(doc) = tab
+                    && !doc.core.wb.lacks_local_open_password()
                     && !is_live_collab_guest(
                         doc.core.doc_uid,
                         doc.core.wb.path.as_ref(),
@@ -3840,8 +3903,23 @@ impl SheetApp {
             doc_uid: self.doc_uid,
             title,
             path: self.wb.path.clone(),
-            is_collab: self.net.is_some(),
+            is_collab: self.net.is_some()
+                || self.doc.collab.room_lost
+                || self.shared_source_requires_host()
+                || self.doc.collab.awaiting_initial_discovery
+                || self.doc.collab.pending_host_start.is_some()
+                || self.doc.collab.ready_host_start.is_some(),
             is_busy: self.tasks.has_io() || self.tasks.busy || self.pivot_ui.bg_rx.is_some(),
+            is_signed: self.wb.document_signature_source.is_some(),
+            requires_modify_password: self
+                .wb
+                .file_sharing
+                .as_ref()
+                .is_some_and(|f| f.requires_password()),
+            is_encrypted: self.wb.password_protected()
+                || self.wb.encryption.is_some()
+                || self.wb.source_encryption.is_some(),
+            lacks_local_open_password: self.wb.lacks_local_open_password(),
             crash_orphans: &self.app.recovery_orphans,
             prefs: &self.app.prefs,
         };
@@ -4188,7 +4266,16 @@ impl SheetApp {
                         );
                         continue;
                     }
-                    if (self.wb.encryption.is_some() || self.wb.source_encryption.is_some())
+                    if self.wb.lacks_local_open_password() {
+                        self.app.backup_center.set_feedback(
+                            "原协作工作簿设有打开密码且本机不持有原密码，禁止直接覆盖当前文档；请改用「在新标签打开」",
+                            true,
+                        );
+                        continue;
+                    }
+                    if (self.wb.password_protected()
+                        || self.wb.encryption.is_some()
+                        || self.wb.source_encryption.is_some())
                         && self.wb.path.as_deref().is_some_and(|dest| {
                             self.app
                                 .backup_center
@@ -4932,7 +5019,7 @@ impl SheetApp {
         if !pr.has_password() {
             return true;
         }
-        if self.net.as_ref().is_some_and(|n| n.site == site) {
+        if (self.net.is_none() && site == 0) || self.net.as_ref().is_some_and(|n| n.site == site) {
             return self.range_edit_allowed(identity, pr);
         }
         self.doc
@@ -5019,25 +5106,40 @@ impl SheetApp {
         })
     }
 
-    /// 受保护表的选择权限：Excel 的「选定锁定单元格 / 选定未锁定单元格」被关掉时点不进去。
-    fn sel_blocked_at(&self, r: u32, c: u32) -> bool {
-        let Some(p) = self.wb.sheet(self.sheet_idx).protection.as_ref() else {
+    /// 受保护表的选择权限（指定工作表）：Excel 的「选定锁定单元格 / 选定未锁定单元格」被关掉时点不进去。
+    pub(crate) fn sel_blocked_on(&self, sheet: usize, r: u32, c: u32) -> bool {
+        let Some(sh) = self.wb.sheets.get(sheet) else {
+            return true;
+        };
+        let Some(p) = sh.protection.as_ref() else {
             return false;
         };
         if !p.sheet {
             return false;
         }
-        if self.cell_locked_on(self.sheet_idx, r, c) {
+        if self.cell_locked_on(sheet, r, c) {
             !p.perms.select_locked
         } else {
             !p.perms.select_unlocked
         }
     }
 
-    /// 整块选区门禁：名称框、鼠标拖选、Shift+点击、Shift+方向键都走这里；
+    /// 受保护表的选择权限：Excel 的「选定锁定单元格 / 选定未锁定单元格」被关掉时点不进去。
+    pub(crate) fn sel_blocked_at(&self, r: u32, c: u32) -> bool {
+        self.sel_blocked_on(self.sheet_idx, r, c)
+    }
+
+    /// 整块选区门禁（指定工作表）：名称框、鼠标拖选、Shift+点击、Shift+方向键与跨表跳转都走这里；
     /// 走稀疏样式分层索引精确判定任意大小选区（消除 200k 逐格循环与超大选区误判）。
-    fn rect_sel_blocked(&self, a: (u32, u32), b: (u32, u32)) -> bool {
-        let sh = self.wb.sheet(self.sheet_idx);
+    pub(crate) fn rect_sel_blocked_on(
+        &self,
+        sheet: usize,
+        a: (u32, u32),
+        b: (u32, u32),
+    ) -> bool {
+        let Some(sh) = self.wb.sheets.get(sheet) else {
+            return true;
+        };
         let Some(p) = sh.protection.as_ref() else {
             return false;
         };
@@ -5055,7 +5157,226 @@ impl SheetApp {
         }
     }
 
-    fn block_selection(&mut self) {
+    /// 整块选区门禁：名称框、鼠标拖选、Shift+点击、Shift+方向键都走这里；
+    /// 走稀疏样式分层索引精确判定任意大小选区（消除 200k 逐格循环与超大选区误判）。
+    pub(crate) fn rect_sel_blocked(&self, a: (u32, u32), b: (u32, u32)) -> bool {
+        self.rect_sel_blocked_on(self.sheet_idx, a, b)
+    }
+
+    /// 批注/线程写操作统一预检：同时校验 `ProtOp::EditObjects` 与目标格锁定/协作写权限。
+    pub(crate) fn preflight_comment_write_on(
+        &mut self,
+        sheet: usize,
+        keys: &[(u32, u32)],
+        what: &str,
+    ) -> bool {
+        self.write_preflight_on_op(
+            sheet,
+            &[],
+            what,
+            Some(sheetcore::protection::ProtOp::EditObjects),
+        ) && self.write_preflight_on(sheet, keys, what)
+    }
+
+    /// 按当前工作表选择权限过滤矩形集合，剔除禁止选择的锁定/未锁定单元格（支持超大区域 O(sparse) 分解）。
+    pub(crate) fn filter_selectable_rects(
+        &self,
+        rects: Vec<(u32, u32, u32, u32)>,
+    ) -> Vec<(u32, u32, u32, u32)> {
+        self.filter_selectable_rects_on(self.sheet_idx, rects)
+    }
+
+    /// 按指定工作表选择权限过滤矩形集合，剔除禁止选择的锁定/未锁定单元格（支持超大区域 O(sparse) 分解）。
+    pub(crate) fn filter_selectable_rects_on(
+        &self,
+        sheet: usize,
+        rects: Vec<(u32, u32, u32, u32)>,
+    ) -> Vec<(u32, u32, u32, u32)> {
+        const MAX_FILTERED_RECTS: usize = 2_000;
+        let Some(sh) = self.wb.sheets.get(sheet) else {
+            return Vec::new();
+        };
+        let Some(p) = sh.protection.as_ref().filter(|p| p.sheet) else {
+            return rects;
+        };
+        if p.perms.select_locked && p.perms.select_unlocked {
+            return rects;
+        }
+        if !p.perms.select_locked && !p.perms.select_unlocked {
+            return Vec::new();
+        }
+        let want_unlocked = !p.perms.select_locked && p.perms.select_unlocked;
+        let mut out: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for (ra, ca, rb, cb) in rects {
+            if out.len() >= MAX_FILTERED_RECTS {
+                break;
+            }
+            let rect = (ra.min(rb), ca.min(cb), ra.max(rb), ca.max(cb));
+            let (r1, c1, r2, c2) = rect;
+            if !self.rect_sel_blocked_on(sheet, (r1, c1), (r2, c2)) {
+                out.push(rect);
+                continue;
+            }
+            if want_unlocked {
+                if !self.local_has_any_unlocked(sh, rect) {
+                    continue;
+                }
+            } else if !self.local_has_any_locked(sh, rect) {
+                continue;
+            }
+            let area = u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
+            if area <= 65_536 {
+                let mut local: Vec<(u32, u32, u32, u32)> = Vec::new();
+                for r in r1..=r2 {
+                    let mut c = c1;
+                    while c <= c2 {
+                        if self.sel_blocked_on(sheet, r, c) {
+                            c += 1;
+                            continue;
+                        }
+                        let start = c;
+                        while c < c2 && !self.sel_blocked_on(sheet, r, c + 1) {
+                            c += 1;
+                        }
+                        local.push((r, start, r, c));
+                        c += 1;
+                    }
+                }
+                local.sort_unstable_by_key(|&(a, b, _, d)| (b, d, a));
+                for seg in local {
+                    if let Some(last) = out.last_mut()
+                        && last.1 == seg.1
+                        && last.3 == seg.3
+                        && last.2.checked_add(1) == Some(seg.0)
+                    {
+                        last.2 = seg.2;
+                    } else {
+                        if out.len() >= MAX_FILTERED_RECTS {
+                            break;
+                        }
+                        out.push(seg);
+                    }
+                }
+                continue;
+            }
+            // Large mixed rect (> 65,536 cells): compute exact unlocked sub-rectangles in O(sparse),
+            // strictly bounded to avoid O(N^2) fragmentation and ALWAYS validated fail-closed.
+            const MAX_WORK_RECTS: usize = 1_024;
+            const MAX_EXPLICIT_RUNS: usize = 4_096;
+            let mut unlocked: Vec<(u32, u32, u32, u32)> = Vec::new();
+            let mut truncated = false;
+            sh.col_styles.visit_range_segments(c1, c2, |lo, hi, opt| {
+                if !self.wb.styles.get(opt.unwrap_or(0)).locked {
+                    if unlocked.len() >= MAX_WORK_RECTS {
+                        truncated = true;
+                    } else {
+                        unlocked.push((r1, lo, r2, hi));
+                    }
+                }
+            });
+            for sp in sh.row_styles.spans_in_range(r1, r2) {
+                if unlocked.len() >= MAX_WORK_RECTS {
+                    truncated = true;
+                    break;
+                }
+                let rr = (sp.start.max(r1), c1, sp.end.min(r2), c2);
+                if rr.0 > rr.2 {
+                    continue;
+                }
+                if !unlocked.is_empty() {
+                    unlocked = sheetcore::cf::subtract_rect(&unlocked, rr);
+                }
+                if !self.wb.styles.get(sp.style_id).locked {
+                    if unlocked.len() >= MAX_WORK_RECTS {
+                        truncated = true;
+                        break;
+                    }
+                    unlocked.push(rr);
+                }
+            }
+            let base_had_unlocked = !unlocked.is_empty();
+            let mut explicit_budget = 0usize;
+            if !truncated {
+                sh.styles.visit_rect_style_runs(rect, |col, r_lo, r_hi, sid| {
+                    explicit_budget += 1;
+                    if explicit_budget > MAX_EXPLICIT_RUNS || unlocked.len() >= MAX_WORK_RECTS {
+                        truncated = true;
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    let er = (r_lo, col, r_hi, col);
+                    if base_had_unlocked && !unlocked.is_empty() {
+                        unlocked = sheetcore::cf::subtract_rect(&unlocked, er);
+                        if unlocked.len() >= MAX_WORK_RECTS {
+                            truncated = true;
+                            return std::ops::ControlFlow::Break(());
+                        }
+                    }
+                    if !self.wb.styles.get(sid).locked {
+                        unlocked.push(er);
+                    }
+                    std::ops::ControlFlow::Continue(())
+                });
+            }
+            if !truncated {
+                for pr in &sh.protected_ranges {
+                    if !self.range_edit_allowed(sh.identity, pr) {
+                        continue;
+                    }
+                    for &(pr1, pc1, pr2, pc2) in &pr.sqref {
+                        if unlocked.len() >= MAX_WORK_RECTS {
+                            truncated = true;
+                            break;
+                        }
+                        let a = pr1.min(pr2).max(r1);
+                        let b = pc1.min(pc2).max(c1);
+                        let d = pr1.max(pr2).min(r2);
+                        let e = pc1.max(pc2).min(c2);
+                        if a <= d && b <= e {
+                            let clipped = (a, b, d, e);
+                            if !unlocked.is_empty() {
+                                unlocked = sheetcore::cf::subtract_rect(&unlocked, clipped);
+                            }
+                            if unlocked.len() >= MAX_WORK_RECTS {
+                                truncated = true;
+                                break;
+                            }
+                            unlocked.push(clipped);
+                        }
+                    }
+                    if truncated {
+                        break;
+                    }
+                }
+            }
+            let mut pieces = if want_unlocked {
+                unlocked
+            } else {
+                let mut locked = vec![rect];
+                for u in unlocked {
+                    locked = sheetcore::cf::subtract_rect(&locked, u);
+                    if locked.is_empty() || locked.len() >= MAX_WORK_RECTS {
+                        break;
+                    }
+                }
+                locked
+            };
+            pieces.sort_unstable_by_key(|&(a, b, d, e)| (a, b, d, e));
+            for piece in pieces {
+                if out.len() >= MAX_FILTERED_RECTS {
+                    break;
+                }
+                // Fail-closed invariant: never emit any rectangle containing a blocked cell,
+                // even if sparse decomposition hit `MAX_WORK_RECTS` / `MAX_EXPLICIT_RUNS`.
+                if self.rect_sel_blocked_on(sheet, (piece.0, piece.1), (piece.2, piece.3)) {
+                    continue;
+                }
+                out.push(piece);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn block_selection(&mut self) {
         self.status = "工作表受保护：不允许选择该区域的单元格（审阅 → 撤销保护后可改）".into();
     }
 
@@ -5130,7 +5451,16 @@ impl SheetApp {
             self.status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
             return false;
         }
-        if let Some(p) = self.wb.sheet(sheet).protection.as_ref() {
+        if let Some(p) = self.wb.sheet(sheet).protection.as_ref()
+            && (p.sheet
+                || matches!(
+                    op,
+                    Some(
+                        sheetcore::protection::ProtOp::EditObjects
+                            | sheetcore::protection::ProtOp::EditScenarios
+                    )
+                ))
+        {
             let allowed = match op {
                 Some(op) => p.can(op),
                 None => !keys.iter().any(|(r, c)| self.cell_locked_on(sheet, *r, *c)),
@@ -5375,8 +5705,15 @@ impl SheetApp {
         self.wb.encryption = Some(sheetcore::crypto::EncryptionSettings::new(password));
         self.finish_post_mutation_effects(&sheetcore::tx::RecalcScope::None, false, false, false, None);
         self.tasks.autosave_paused_for_format = None;
-        let had_recovery = self.app.recovery_saved_gen.remove(&self.doc_uid).is_some()
-            || self.app.recovery_inflight_gen.contains_key(&self.doc_uid);
+        let was_saved = self.app.recovery_saved_gen.remove(&self.doc_uid).is_some();
+        let was_inflight = self.app.recovery_inflight_gen.remove(&self.doc_uid).is_some();
+        let had_recovery = was_saved || was_inflight;
+        // Immediately retire any prior plaintext AutoRecover snapshot/WAL so plaintext drafts
+        // never remain on disk if AutoRecover is disabled or the process exits before the next tick.
+        recovery::retire(self.app.recovery_worker.as_ref(), self.doc_uid);
+        if !was_inflight {
+            recovery::remove_for_doc(self.doc_uid);
+        }
         if had_recovery {
             let base_interval = std::time::Duration::from_secs(u64::from(
                 self.app.prefs.autorecover_secs.clamp(10, 3600),
@@ -5640,6 +5977,32 @@ impl SheetApp {
     fn record_revision_sample(&mut self, label: &str, deltas: &[sheetcore::undo::CellDelta], total: usize) {
         self.audit_sync_undo_steps();
         self.audit_note_local_deltas(label, deltas);
+        self.record_revision_sample_only(label, deltas, total);
+    }
+
+    /// CoW 大批量编辑（可能超过 200 格采样上限）提交撤销栈之后调用：
+    /// 同步撤销步骤、按 CoW 整表差异全量归属审计作者，并写入 200 格 UI 修订采样。
+    pub(crate) fn record_cow_batch_revision_and_audit(
+        &mut self,
+        label: &str,
+        sheet_idx: usize,
+        before: &sheetcore::Sheet,
+        sample: &[sheetcore::undo::CellDelta],
+        total: usize,
+    ) {
+        self.audit_sync_undo_steps();
+        self.audit_note_local_cow_sheet_diff(label, sheet_idx, before, sample, total);
+        if !sample.is_empty() {
+            self.record_revision_sample_only(label, sample, total);
+        }
+    }
+
+    pub(crate) fn record_revision_sample_only(
+        &mut self,
+        label: &str,
+        deltas: &[sheetcore::undo::CellDelta],
+        total: usize,
+    ) {
         let Some(path) = self.wb.path.clone() else {
             return; // 没保存过的新文件还不知道日志放哪
         };
@@ -6191,7 +6554,9 @@ impl SheetApp {
         let raw = self.sel_rect();
         let table = (tab == 0).then(|| self.selected_table_sort_range()).flatten();
         let (r1, c1, r2, c2) =
-            if let Some(reg) = table {
+            if let Some(reg) =
+                table.filter(|t| !self.rect_sel_blocked((t.0, t.1), (t.2, t.3)))
+            {
                 self.sel = (reg.0, reg.1);
                 self.sel_end = (reg.2, reg.3);
                 reg
@@ -6201,7 +6566,9 @@ impl SheetApp {
                     raw.0,
                     raw.1,
                 );
-                if reg.2 > reg.0 || reg.3 > reg.1 {
+                if (reg.2 > reg.0 || reg.3 > reg.1)
+                    && !self.rect_sel_blocked((reg.0, reg.1), (reg.2, reg.3))
+                {
                     self.sel = (reg.0, reg.1);
                     self.sel_end = (reg.2, reg.3);
                     reg
@@ -6412,10 +6779,44 @@ impl SheetApp {
                     self.interaction.clear_grid_focus = true;
                 }
                 command_palette::CommandPaletteAction::RunRibbonAction(action) => {
-                    self.ribbon_action(&action, ctx);
+                    let _ = self.run_palette_ribbon_action(&action, &all, ctx);
                 }
             }
         }
+    }
+
+    /// 命令面板派发功能区动作前二次核验 `ctl_state(...).enabled`，禁止绕过禁用/保护态。
+    pub(crate) fn run_palette_ribbon_action(
+        &mut self,
+        action: &str,
+        entries: &[palette::Entry],
+        ctx: &egui::Context,
+    ) -> bool {
+        let entry_opt = entries.iter().find(|e| e.action == action);
+        let action_st = self.ctl_state(action);
+        let ctl_st = entry_opt
+            .filter(|e| e.ctl_id != action)
+            .map(|e| self.ctl_state(&e.ctl_id));
+        let enabled = action_st.enabled
+            && ctl_st.as_ref().is_none_or(|st| st.enabled)
+            && entry_opt.is_none_or(|e| e.enabled);
+        if !enabled {
+            let reason = ctl_st
+                .and_then(|st| st.tip)
+                .or(action_st.tip)
+                .or_else(|| entry_opt.and_then(|e| e.disabled_tip.clone()))
+                .unwrap_or_else(|| {
+                    i18n::pick(
+                        "当前状态下该命令不可用（工作表受保护或上下文不适用）",
+                        "This command is unavailable in the current state",
+                    )
+                    .to_string()
+                });
+            self.status = reason;
+            return false;
+        }
+        self.ribbon_action(action, ctx);
+        true
     }
     fn run_split(&mut self, dlg: &DataDlg) {
         let Some((r1, c1, r2, c2)) = self.clamp_rect_to_used(self.sel_rect()) else {
@@ -6659,7 +7060,14 @@ impl SheetApp {
             );
             return false;
         }
-        if Self::rect_has_protected_locked_cell(&self.wb, self.wb.sheet(si), rect) {
+        if self
+            .wb
+            .sheet(si)
+            .protection
+            .as_ref()
+            .is_some_and(|p| p.sheet)
+            && self.local_has_any_locked(self.wb.sheet(si), rect)
+        {
             self.status = format!("工作表受保护：目标区域含锁定单元格，不能{op}");
             return false;
         }
@@ -6901,8 +7309,12 @@ impl SheetApp {
                     row: r,
                     col: c,
                 } => {
-                    if sh < self.wb.sheets.len() && sh != self.sheet_idx {
-                        let _ = self.switch_sheet_view(sh);
+                    if sh >= self.wb.sheets.len() || self.sel_blocked_on(sh, r, c) {
+                        self.block_selection();
+                        continue;
+                    }
+                    if sh != self.sheet_idx && !self.switch_sheet_view(sh) {
+                        continue;
                     }
                     self.sel = (r, c);
                     self.sel_end = (r, c);
@@ -7205,6 +7617,10 @@ impl SheetApp {
                     }
                 }
                 data_dialogs_ui::CfManagerAction::GotoRanges(ranges) => {
+                    let ranges = self.filter_selectable_rects(ranges);
+                    if ranges.is_empty() {
+                        self.block_selection();
+                    }
                     if let Some(&(r1, c1, r2, c2)) = ranges.first() {
                         self.sel = (r1, c1);
                         self.sel_end = (r2, c2);
@@ -7926,19 +8342,23 @@ impl SheetApp {
         let Some(&(first_a, first_b)) = ranges.first() else {
             return Err("引用位置为空".into());
         };
-        let prev = (self.sheet_idx, self.sel.0, self.sel.1);
-        if let Some(idx) = sheet_opt {
-            if idx != self.sheet_idx && !self.switch_sheet_view(idx) {
-                return Err("目标工作表已隐藏或不可访问".into());
-            }
+        let target_si = sheet_opt.unwrap_or(self.sheet_idx);
+        if target_si >= self.wb.sheets.len()
+            || (sheet_opt.is_some() && target_si != self.sheet_idx && self.wb.sheet(target_si).is_hidden())
+        {
+            return Err("目标工作表已隐藏或不可访问".into());
         }
-        self.commit_edit(None);
         for &(a, b) in ranges {
-            if self.rect_sel_blocked(a, b) {
+            if self.rect_sel_blocked_on(target_si, a, b) {
                 self.block_selection();
                 return Err(self.status.clone());
             }
         }
+        let prev = (self.sheet_idx, self.sel.0, self.sel.1);
+        if target_si != self.sheet_idx && !self.switch_sheet_view(target_si) {
+            return Err("目标工作表已隐藏或不可访问".into());
+        }
+        self.commit_edit(None);
         if prev != (self.sheet_idx, first_a.0, first_a.1) {
             self.push_goto_history(prev.0, prev.1, prev.2);
         }
@@ -11188,16 +11608,18 @@ impl SheetApp {
     }
 
     /// 关于窗口：版本、协作方式、常用快捷键、许可
-    /// 把一个符号插进当前编辑框；没在编辑就先进入编辑、接在原内容后面
+    /// 把一个符号插进当前编辑框；没在编辑就先通过 `begin_edit(None)` 进入编辑（继承锁定、透视表、隐藏行与隐藏公式守卫）
     fn insert_symbol(&mut self, ch: char) {
+        if self.editing.is_none() {
+            self.begin_edit(None);
+        }
         if let Some(e) = self.editing.as_mut() {
             e.buf.push(ch);
-            return;
+            let caret = e.buf.chars().count();
+            e.caret = caret;
+            e.caret_override = Some(caret);
+            e.focus_requested = true;
         }
-        let (r, c) = self.sel;
-        let mut buf = self.format_cell_edit_text(r, c);
-        buf.push(ch);
-        self.editing = Some(EditState::new(buf));
     }
 
     /// 单元格当前数值（数字才算，其它返回 None）
@@ -11849,7 +12271,7 @@ impl SheetApp {
         }
         if !self.thread_change_allowed(targets.iter().any(|key| self.wb.sheet(self.sheet_idx).threads.contains_key(key))) { return; }
         let gate: Vec<(u32, u32)> = targets.iter().map(|k| (k.row, k.col)).collect();
-        if !self.write_preflight(&gate, label) {
+        if !self.preflight_comment_write_on(self.sheet_idx, &gate, label) {
             return;
         }
         let si = self.sheet_idx;
@@ -12167,7 +12589,7 @@ impl SheetApp {
             return;
         }
         let (r, c) = self.note_anchor(self.sel.0, self.sel.1);
-        if !self.write_preflight(&[(r, c)], "编辑批注") {
+        if !self.preflight_comment_write_on(self.sheet_idx, &[(r, c)], "编辑批注") {
             return;
         }
         if self.needs_display_name_onboarding() {
@@ -12188,7 +12610,7 @@ impl SheetApp {
             return;
         }
         let (r, c) = self.note_anchor(self.sel.0, self.sel.1);
-        if !self.write_preflight(&[(r, c)], "编辑批注") {
+        if !self.preflight_comment_write_on(self.sheet_idx, &[(r, c)], "编辑批注") {
             return;
         }
         let key = sheetcore::model::CellRef::new(r, c);
@@ -12223,15 +12645,17 @@ impl SheetApp {
         }
     }
 
-    /// 上一条/下一条批注：按行列排序在当前表里找（涵盖传统批注与线程批注，单趟 O(M) 零分配）
+    /// 上一条/下一条批注：按行列排序在当前表里找（涵盖传统批注与线程批注，受保护表遵守选区门禁）
     fn note_step(&mut self, forward: bool) {
         let cur = self.note_anchor(self.sel.0, self.sel.1);
         let Some(target) = self.sheet_next_comment_key(self.sheet_idx, cur, forward) else {
             self.status = "当前表没有批注".into();
             return;
         };
-        self.sel = target;
-        self.sel_end = target;
+        if !self.apply_selection_span(target, target, false) {
+            return;
+        }
+        self.doc.view.extra_sel.clear();
         self.ensure_visible();
         let sid = self.wb.sheet(self.sheet_idx).identity;
         self.reveal_comment_display(sid, sheetcore::model::CellRef::new(target.0, target.1));
@@ -12265,19 +12689,19 @@ impl SheetApp {
                 self.toggle_pin_comment(si, r, c);
             }
         } else {
-            let first = self
+            let keys: Vec<_> = self
                 .wb
                 .sheets
                 .get(si)
-                .and_then(|sh| {
-                    sh.notes
-                        .keys()
-                        .chain(sh.threads.keys())
-                        .map(|k| (k.row, k.col))
-                        .min()
-                });
+                .map(|sh| sh.notes.keys().chain(sh.threads.keys()).map(|k| (k.row, k.col)).collect())
+                .unwrap_or_default();
+            let first = keys.iter().copied().filter(|&(r, c)| !self.sel_blocked_on(si, r, c)).min();
             let Some(t) = first else {
-                self.status = "当前表没有批注".into();
+                if keys.is_empty() {
+                    self.status = "当前表没有批注".into();
+                } else {
+                    self.block_selection();
+                }
                 return;
             };
             self.sel = t;
@@ -14378,6 +14802,15 @@ impl note_editor_dialog::NoteDialogHost for SheetApp {
 
     fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], what: &str) -> bool {
         SheetApp::write_preflight_on(self, sheet, keys, what)
+    }
+
+    fn comment_write_preflight_on(
+        &mut self,
+        sheet: usize,
+        keys: &[(u32, u32)],
+        what: &str,
+    ) -> bool {
+        SheetApp::preflight_comment_write_on(self, sheet, keys, what)
     }
 
     fn open_comments_sidebar(&mut self) {
@@ -18477,6 +18910,15 @@ impl find_replace::FindReplaceHost for SheetApp {
         self.preflight_access(&req, action).is_ok()
     }
 
+    fn comment_write_preflight_on(
+        &mut self,
+        sheet: usize,
+        keys: &[(u32, u32)],
+        action: &str,
+    ) -> bool {
+        SheetApp::preflight_comment_write_on(self, sheet, keys, action)
+    }
+
     fn execute_single_replace(
         &mut self,
         sheet: usize,
@@ -18682,6 +19124,15 @@ impl small_dialogs::cell_sheet::CellSheetHost for SheetApp {
     fn ensure_visible(&mut self) {
         SheetApp::ensure_visible(self);
     }
+    fn sel_blocked_on(&self, sheet: usize, r: u32, c: u32) -> bool {
+        SheetApp::sel_blocked_on(self, sheet, r, c)
+    }
+    fn apply_selection_span(&mut self, anchor: (u32, u32), target: (u32, u32)) -> bool {
+        SheetApp::apply_selection_span(self, anchor, target, false)
+    }
+    fn block_selection(&mut self) {
+        SheetApp::block_selection(self);
+    }
     fn switch_sheet_view(&mut self, idx: usize) -> bool {
         SheetApp::switch_sheet_view(self, idx)
     }
@@ -18831,6 +19282,9 @@ impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
     fn write_preflight(&mut self, keys: &[(u32, u32)], label: &str) -> bool {
         SheetApp::write_preflight(self, keys, label)
     }
+    fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], label: &str) -> bool {
+        SheetApp::write_preflight_on(self, sheet, keys, label)
+    }
     fn write_preflight_op(
         &mut self,
         keys: &[(u32, u32)],
@@ -18838,6 +19292,38 @@ impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
         op: sheetcore::protection::ProtOp,
     ) -> bool {
         SheetApp::write_preflight_op(self, keys, label, op)
+    }
+    fn commit_goal_seek_value(
+        &mut self,
+        sheet: usize,
+        r: u32,
+        c: u32,
+        val: f64,
+        label: &str,
+    ) -> Result<bool, String> {
+        let intent = sheetcore::tx::CellBatchIntent::new(
+            sheet,
+            vec![sheetcore::tx::CellWrite::cell(
+                r,
+                c,
+                sheetcore::model::Cell {
+                    value: sheetcore::model::Value::Number(val),
+                    formula: None,
+                },
+            )],
+        );
+        self.execute_cell_batch_edit(intent, label, (sheet, r, c))
+            .map(|_| true)
+            .map_err(|_| self.status.clone())
+    }
+    fn rect_sel_blocked_on(&self, sheet: usize, a: (u32, u32), b: (u32, u32)) -> bool {
+        SheetApp::rect_sel_blocked_on(self, sheet, a, b)
+    }
+    fn apply_selection_span(&mut self, anchor: (u32, u32), target: (u32, u32)) -> bool {
+        SheetApp::apply_selection_span(self, anchor, target, false)
+    }
+    fn block_selection(&mut self) {
+        SheetApp::block_selection(self);
     }
     fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta> {
         SheetApp::txn_begin(self, keys)
@@ -18984,8 +19470,52 @@ impl small_dialogs::review_security::ReviewSecurityHost for SheetApp {
     fn edit_blocked(&mut self) -> bool {
         SheetApp::edit_blocked(self)
     }
+    fn edit_blocked_non_lock(&mut self) -> bool {
+        SheetApp::edit_blocked_non_lock(self)
+    }
     fn write_preflight(&mut self, keys: &[(u32, u32)], label: &str) -> bool {
         SheetApp::write_preflight(self, keys, label)
+    }
+    fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], label: &str) -> bool {
+        SheetApp::write_preflight_on(self, sheet, keys, label)
+    }
+    fn write_preflight_on_op(
+        &mut self,
+        sheet: usize,
+        keys: &[(u32, u32)],
+        label: &str,
+        op: sheetcore::protection::ProtOp,
+    ) -> bool {
+        SheetApp::write_preflight_on_op(self, sheet, keys, label, Some(op))
+    }
+    fn is_cell_locked_on(&self, sheet: usize, r: u32, c: u32) -> bool {
+        self.wb
+            .sheets
+            .get(sheet)
+            .and_then(|s| s.protection.as_ref())
+            .is_some_and(|p| p.sheet)
+            && SheetApp::cell_locked_on(self, sheet, r, c)
+    }
+    fn sel_blocked_on(&self, sheet: usize, r: u32, c: u32) -> bool {
+        SheetApp::sel_blocked_on(self, sheet, r, c)
+    }
+    fn block_selection(&mut self) {
+        SheetApp::block_selection(self);
+    }
+    fn execute_sheet_batches(
+        &mut self,
+        batches: Vec<sheetcore::tx::CellBatchIntent>,
+        label: &str,
+        focus: (usize, u32, u32),
+    ) -> Result<bool, String> {
+        match self.prepare_sheet_batches(batches, label) {
+            Ok(Some(prepared)) => self
+                .commit_sheet_batches(prepared, label, focus)
+                .map(|_| true)
+                .map_err(|_| self.status.clone()),
+            Ok(None) => Ok(false),
+            Err(_) => Err(self.status.clone()),
+        }
     }
     fn keys_overlap_any_pivot(&self, sheet: usize, keys: &[(u32, u32)]) -> bool {
         SheetApp::keys_overlap_any_pivot(self, sheet, keys)
@@ -20609,6 +21139,15 @@ impl doc_io::DocIoHost for SheetApp {
     fn ensure_audit_keypair(&mut self) -> Result<sheetcore::audit::AuditKeyPair, String> {
         SheetApp::ensure_audit_keypair(self)
     }
+    fn sync_audit_undo_steps(
+        wb: &Workbook,
+        undo: &sheetcore::undo::UndoStack,
+        audit_state: &mut audit_ui::DocAuditState,
+        my_name: &str,
+        keypair_cache: Option<&sheetcore::audit::AuditKeyPair>,
+    ) {
+        SheetApp::audit_sync_undo_steps_for(wb, undo, audit_state, my_name, keypair_cache);
+    }
     fn prepare_audit_save_ctx(
         wb: &Workbook,
         audit_state: &audit_ui::DocAuditState,
@@ -20719,41 +21258,25 @@ impl doc_io::DocIoHost for SheetApp {
     fn on_doc_renamed(&mut self, doc_uid: u64, old_path: PathBuf, new_path: PathBuf) {
         self.app
             .backup_center
-            .on_doc_renamed(None, old_path, new_path.clone());
+            .on_doc_renamed(None, old_path.clone(), new_path.clone());
         if self.doc_uid == doc_uid {
             let is_open =
                 self.app.non_ai_sidebar() == Some(app_state::RightSidebarSlot::VersionHistory);
             self.app
                 .version_history
                 .sync_source_path(is_open, Some(new_path.as_path()));
-            if let Some(log) = self.wb.audit.log.as_ref()
-                && self
-                    .doc
-                    .audit
-                    .audit_state
-                    .verification
-                    .as_ref()
-                    .is_none_or(|v| v.severity != sheetcore::audit::AuditSeverity::Tampered)
-            {
-                audit_store::record_verified_watermark_in_background(new_path.clone(), std::sync::Arc::clone(log));
-            }
+            audit_ui::move_audit_watermark(
+                &self.wb, &self.doc.audit.audit_state, old_path, new_path,
+            );
         } else if let Some(TabSlot::Parked(doc)) = self
             .workspace
             .tabs
             .iter()
             .find(|t| matches!(t, TabSlot::Parked(d) if d.core.doc_uid == doc_uid))
         {
-            if let Some(log) = doc.core.wb.audit.log.as_ref()
-                && doc
-                    .state
-                    .audit
-                    .audit_state
-                    .verification
-                    .as_ref()
-                    .is_none_or(|v| v.severity != sheetcore::audit::AuditSeverity::Tampered)
-            {
-                audit_store::record_verified_watermark_in_background(new_path.clone(), std::sync::Arc::clone(log));
-            }
+            audit_ui::move_audit_watermark(
+                &doc.core.wb, &doc.state.audit.audit_state, old_path, new_path,
+            );
         }
     }
     fn poll_reorder(&mut self) { SheetApp::poll_reorder(self); }
@@ -22165,6 +22688,121 @@ mod lock_host_ocr_tests {
                 .value(0, 0),
             sheetcore::Value::text("机密工资单")
         );
+    }
+
+    #[test]
+    fn h2_set_workbook_open_password_immediately_retires_plaintext_draft_even_when_autorecover_off() {
+        let env = test_env::TestEnv::new("h2-immediate-retire-plaintext");
+        let saved_path = env.path("board_pack.xlsx");
+        let seed = sheetcore::Workbook::new_blank();
+        sheetcore::xlsx::save_atomic(&saved_path, &seed).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.wb = sheetcore::xlsx::load(&saved_path).unwrap();
+        app.app.autosave = false;
+        app.app.prefs.autorecover = true;
+        app.app.prefs.autorecover_secs = 60;
+        let uid = app.doc_uid;
+        let entry = recovery::build_entry(uid, "board_pack.xlsx", Some(&saved_path), false);
+
+        app.wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::text("未加密草稿"),
+                formula: None,
+            },
+        );
+        app.wb.dirty = true;
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        app.app.recovery_last_tick =
+            std::time::Instant::now() - std::time::Duration::from_secs(130);
+
+        let gen1 = app.doc_gen;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while app.app.recovery_saved_gen.get(&uid) != Some(&gen1) {
+            assert!(std::time::Instant::now() < deadline);
+            app.tick_recovery(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(entry.snapshot_path().is_file());
+        assert!(!sheetcore::crypto::needs_password(&entry.snapshot_path()));
+
+        // Disable AutoRecover BEFORE setting open password and do NOT call tick_recovery again.
+        app.app.prefs.autorecover = false;
+        app.set_workbook_open_password("BoardSecret#9".into());
+
+        // Prior plaintext draft MUST be immediately retired/deleted from disk.
+        assert!(
+            !entry.snapshot_path().exists()
+                && !entry.wal_path().exists()
+                && !entry.meta_path().exists(),
+            "set_workbook_open_password must immediately delete prior plaintext recovery files"
+        );
+    }
+
+    #[test]
+    fn h3_synced_wb_protection_requires_matching_file_sharing_policy() {
+        let _env = test_env::TestEnv::new("h3-synced-wb-prot-file-sharing");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        let uid = app.doc_uid;
+
+        let prot = Some(sheetcore::protection::WorkbookProtection::new_with_password(
+            "wb-struct",
+            true,
+            false,
+        ));
+        let fs_v1 = sheetcore::file_sharing::FileSharing::new(
+            false,
+            "Alice".into(),
+            Some(sheetcore::protection::legacy_hash("mod-1")),
+        );
+        let mut fs_v1_auth = fs_v1.clone();
+        assert!(fs_v1_auth.authorize("mod-1"));
+        let fs_v2 = sheetcore::file_sharing::FileSharing::with_sha512_password(
+            true,
+            "Alice".into(),
+            "mod-2",
+        );
+
+        app.wb.dirty = true;
+        app.wb.protection = prot.clone();
+        app.wb.file_sharing = Some(fs_v2);
+        app.wb.protection_dirty = true;
+        app.doc.collab.shared_cell_generation = Some((uid, app.doc_gen));
+        // Synced protection matches `wb.protection`, but `file_sharing` is stale (`fs_v1` != `fs_v2`).
+        app.doc.collab.synced_wb_protection =
+            Some(Box::new((uid, prot.clone(), Some(fs_v1.clone()))));
+        assert!(
+            !crate::collab_session::doc_host_receipt_covers_workbook(
+                uid,
+                app.doc_gen,
+                &app.wb,
+                &app.doc.collab,
+            ),
+            "stale file_sharing policy must prevent host receipt from covering protection_dirty"
+        );
+
+        // Matching persistent file_sharing policy (even when runtime `authorized` differs) IS covered.
+        app.wb.file_sharing = Some(fs_v1_auth);
+        assert!(
+            crate::collab_session::doc_host_receipt_covers_workbook(
+                uid,
+                app.doc_gen,
+                &app.wb,
+                &app.doc.collab,
+            ),
+            "matching persistent file_sharing policy should allow host receipt coverage"
+        );
+
+        // Keep `fs_v1` alive for readability assertions.
+        assert!(fs_v1.requires_password());
     }
 }
 

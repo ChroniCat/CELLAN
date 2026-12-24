@@ -411,8 +411,26 @@ impl Workbook {
             | SheetMetaKind::HiddenRows(_)
             | SheetMetaKind::ExternalLinks { .. }
             | SheetMetaKind::LegacyArrays { .. } => !self.calc_manual,
+            SheetMetaKind::SheetProtection { .. } => {
+                !self.calc_manual && self.reads_formula_text()
+            }
             _ => false,
         }
+    }
+
+    /// FORMULATEXT stops returning hidden formulas while a sheet is protected, so its results
+    /// change with protection.
+    pub fn reads_formula_text(&self) -> bool {
+        const NAME: &[u8] = b"FORMULATEXT";
+        let uses = |f: &str| {
+            f.len() > NAME.len()
+                && f.as_bytes().windows(NAME.len()).any(|w| w.eq_ignore_ascii_case(NAME))
+        };
+        self.sheets.iter().any(|sheet| {
+            sheet
+                .formula_cells()
+                .any(|(_, view)| view.formula_ref().is_some_and(|f| uses(f.as_cow().as_ref())))
+        })
     }
 
     /// Host-side admission check for incoming (and local) `SheetMetaKind` mutations:
@@ -1442,6 +1460,27 @@ mod tests {
         tx::{RecalcScope, TxCollabPayload, WorkbookTx},
         undo::UndoStack,
     };
+
+    #[test]
+    fn h9_protecting_a_sheet_recalculates_formulatext() {
+        let mut wb = Workbook::new_blank();
+        let kind = SheetMetaKind::SheetProtection {
+            before: None,
+            after: Some(Box::default()),
+            before_ranges: Vec::new(),
+            after_ranges: Vec::new(),
+            password: None,
+        };
+        assert!(!wb.meta_kind_needs_recalc(&kind));
+        wb.sheet_mut(0).set(
+            0,
+            0,
+            crate::Cell { value: crate::Value::Empty, formula: Some("=formulatext(B1)".into()) },
+        );
+        assert!(wb.meta_kind_needs_recalc(&kind));
+        wb.calc_manual = true;
+        assert!(!wb.meta_kind_needs_recalc(&kind));
+    }
 
     #[test]
     fn gen6_peer_eq_wire_roundtrip_bounds_redaction_and_audit_mode_req() {

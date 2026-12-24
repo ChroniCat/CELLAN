@@ -2207,6 +2207,7 @@ impl SheetApp {
         self.doc.collab.fw_blocked_peer = None;
         self.doc.collab.lock_beat = None;
         self.doc.calc.deps_pending = false;
+        self.realign_audit_after_takeover();
         self.on_collab_session_boundary_changed("协作角色已变更，当前 AI 会话已重置。");
     }
 

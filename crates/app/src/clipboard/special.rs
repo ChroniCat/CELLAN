@@ -1291,12 +1291,13 @@ impl SheetApp {
             }
         }
         let mut req = crate::tx_exec::AccessRequirements::for_sheet(si_cur);
+        let has_extra_comment_anchors = !extra_comment_anchors.is_empty();
         let preflight_label = if policy.op == TransferOpKind::PasteFormats {
             req.format_cell_coords = keys.clone();
             "粘贴单元格格式"
         } else {
             req.content_cells = keys.clone();
-            if !extra_comment_anchors.is_empty() {
+            if has_extra_comment_anchors {
                 req.content_cells.extend(extra_comment_anchors);
                 req.content_cells.sort_unstable();
                 req.content_cells.dedup();
@@ -1316,6 +1317,25 @@ impl SheetApp {
             let run_changes = carry_runs && self.needs_copied_runs_permission(&plan);
             if style_changes || run_changes {
                 req = req.with_format_cells();
+            }
+            let dst_has_existing_comments = carry_all_comments && {
+                let target_rows = dst_rows.as_deref();
+                let dst_sh = self.wb.sheet(si_cur);
+                let in_rect = |k: &sheetcore::model::CellRef| {
+                    (r0..=target_last_row).contains(&k.row)
+                        && (c0..=c0 + cols - 1).contains(&k.col)
+                        && target_rows.is_none_or(|vr| vr.binary_search(&k.row).is_ok())
+                };
+                dst_sh.notes.keys().any(in_rect) || dst_sh.threads.keys().any(in_rect)
+            };
+            if comments_only
+                || (carry_all_comments
+                    && (!all_clip_notes.is_empty()
+                        || !all_clip_threads.is_empty()
+                        || has_extra_comment_anchors
+                        || dst_has_existing_comments))
+            {
+                req = req.with_edit_objects();
             }
             "选择性粘贴"
         };
@@ -1528,15 +1548,16 @@ impl SheetApp {
                 let style = if policy.op == TransferOpKind::PasteFormats {
                     self.paste_only_format_id(dst_sid, *sid)
                 } else if policy.strips_style_borders() {
-                    *no_border_cache.entry(*sid).or_insert_with(|| {
+                    let raw = *no_border_cache.entry(*sid).or_insert_with(|| {
                         super::paste_style(&mut self.wb.styles, policy.style, dst_sid, *sid)
-                    })
+                    });
+                    self.paste_only_format_id(dst_sid, raw)
                 } else if policy.copies_number_format_only() {
                     *fmt_merge_cache.entry((dst_sid, *sid)).or_insert_with(|| {
                         super::paste_style(&mut self.wb.styles, policy.style, dst_sid, *sid)
                     })
                 } else {
-                    *sid
+                    self.paste_only_format_id(dst_sid, *sid)
                 };
                 if self.dialogs.cell_sheet.ps_op != 0 && policy.writes_cells() {
                     // Excel 的“运算”语义：目标原值 op 剪贴板值；

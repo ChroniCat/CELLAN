@@ -4278,8 +4278,18 @@ fn undo_reverts_every_edit_a_protected_sheet_accepted_in_unlocked_cells() {
         round_trip(&mut app, input);
         app.undo.clear();
     }
+    // H6：未授予「设置单元格格式」时，即便单元格本身已解锁，纯样式操作也必须被拒绝。
+    crate::cell_edit_ops::apply_style(&mut *app, |st| st.bold = true);
+    assert_eq!(app.wb.sheet(0).style_of(0, 0), unlocked, "FormatCells=false must reject bold");
+    assert_eq!(app.undo.depth(), (0, 0));
+    // 授予「设置单元格格式」后，解锁格的纯样式改动应放行并支持撤销/重做，收回权限后不可撤销。
+    app.wb.sheet_mut(0).protection.as_mut().unwrap().perms.format_cells = true;
     crate::cell_edit_ops::apply_style(&mut *app, |st| st.bold = true);
     round_trip(&mut app, "bold");
+    assert!(app.apply_undo(true), "redo bold while format_cells=true");
+    app.wb.sheet_mut(0).protection.as_mut().unwrap().perms.format_cells = false;
+    assert!(!app.apply_undo(false), "revoking format_cells must block undoing pure style edit");
+    assert_eq!(app.undo.depth(), (1, 0));
 
     // 锁定格上锁前的格式改动仍然不能在上锁后撤销。
     app.undo.clear();
@@ -24985,4 +24995,825 @@ fn insert_sheet_after_tab_ribbon_shortcut_undo_protection_and_xlsx_roundtrip() {
         "reopened local defined name must stay bound to 科目整理 at index 5: {:?}",
         reopened.names
     );
+}
+
+#[test]
+fn c3_insert_symbol_quick_symbol_and_commit_edit_enforce_locks_and_hidden_formula() {
+    use sheetcore::protection::SheetProtection;
+    use sheetcore::style::CellStyle;
+
+    let _env = crate::test_env::TestEnv::new("c3-insert-symbol-commit-edit-locks-hidden");
+    let ctx = egui::Context::default();
+    let mut app = app();
+
+    let locked_hidden = app.wb.styles.intern(CellStyle {
+        locked: true,
+        hidden: true,
+        ..Default::default()
+    });
+    let unlocked_hidden = app.wb.styles.intern(CellStyle {
+        locked: false,
+        hidden: true,
+        ..Default::default()
+    });
+    let unlocked_plain = app.wb.styles.intern(CellStyle {
+        locked: false,
+        hidden: false,
+        ..Default::default()
+    });
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, formula("=10+20"));
+        sh.set_style(0, 0, locked_hidden);
+        sh.set(0, 1, formula("=30+40"));
+        sh.set_style(0, 1, unlocked_hidden);
+        sh.set(0, 2, text("orig"));
+        sh.set_style(0, 2, unlocked_plain);
+        sh.protection = Some(SheetProtection::default());
+    }
+    sheetcore::formula::recalc_all(&mut app.wb);
+
+    // 1) Locked + hidden formula cell: insert_symbol & insert_quick_symbol & Ribbon SymRmb
+    //    must reject cleanly, never enter edit mode, never leak formula, never overwrite status with success.
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.insert_symbol('€');
+    assert!(app.editing.is_none(), "insert_symbol on locked cell must not open editor");
+    assert_eq!(app.wb.sheet(0).formula_of(0, 0), Some("=10+20"));
+    assert!(app.status.contains("受保护"), "unexpected status: {}", app.status);
+
+    app.insert_quick_symbol('¥');
+    assert!(app.editing.is_none(), "insert_quick_symbol on locked cell must not open editor");
+    assert!(!app.status.contains("已插入符号"), "must not report success on locked cell: {}", app.status);
+    assert_eq!(app.wb.sheet(0).formula_of(0, 0), Some("=10+20"));
+
+    app.ribbon_action("SymRmb", &ctx);
+    assert!(app.editing.is_none());
+    assert_eq!(app.wb.sheet(0).formula_of(0, 0), Some("=10+20"));
+
+    // 2) Unlocked + Style::hidden formula cell: insert_symbol starts editing WITHOUT leaking "=30+40"!
+    app.sel = (0, 1);
+    app.sel_end = (0, 1);
+    app.insert_symbol('€');
+    let ed_buf = app.editing.as_ref().map(|e| e.buf.clone());
+    assert_eq!(
+        ed_buf.as_deref(),
+        Some("€"),
+        "insert_symbol on protected Style::hidden cell must not leak formula into EditState.buf"
+    );
+    app.editing = None;
+
+    // 3) Mid-edit protection tightening: begin edit on unlocked cell, then lock it before commit_edit.
+    app.sel = (0, 2);
+    app.sel_end = (0, 2);
+    app.begin_edit(None);
+    assert!(app.editing.is_some());
+    app.editing.as_mut().unwrap().buf = "tampered".into();
+    // Lock cell mid-edit (simulating remote protection change in collab or alternate entry).
+    app.wb.sheet_mut(0).set_style(0, 2, 0);
+    assert!(
+        !app.commit_edit(None),
+        "commit_edit must enforce unconditional cell-lock preflight"
+    );
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::Text("orig".into()));
+    assert!(app.status.contains("受保护"), "{}", app.status);
+}
+
+#[test]
+fn c4_protected_sheet_preserves_locked_and_hidden_bits_across_all_style_clear_paste_and_fill_paths() {
+    use sheetcore::protection::{ProtPerms, SheetProtection};
+    use sheetcore::style::CellStyle;
+
+    let _env = crate::test_env::TestEnv::new("c4-preserve-locked-hidden-all-paths");
+    let ctx = egui::Context::default();
+    let mut app = app();
+
+    let unlocked_vis = app.wb.styles.intern(CellStyle {
+        locked: false,
+        hidden: false,
+        bold: true,
+        fill: Some([255, 220, 220]),
+        ..Default::default()
+    });
+    let unlocked_hid = app.wb.styles.intern(CellStyle {
+        locked: false,
+        hidden: true,
+        italic: true,
+        ..Default::default()
+    });
+    let locked_hid = app.wb.styles.intern(CellStyle {
+        locked: true,
+        hidden: true,
+        bold: true,
+        ..Default::default()
+    });
+    let locked_vis = app.wb.styles.intern(CellStyle {
+        locked: true,
+        hidden: false,
+        fill: Some([10, 80, 160]),
+        ..Default::default()
+    });
+
+    {
+        let sh = app.wb.sheet_mut(0);
+        // Row 0: A1..D1 cover all 4 (locked, hidden) combinations!
+        sh.set(0, 0, number(10.0));
+        sh.set_style(0, 0, unlocked_vis);
+        sh.set(0, 1, number(20.0));
+        sh.set_style(0, 1, unlocked_hid);
+        sh.set(0, 2, number(30.0));
+        sh.set_style(0, 2, locked_hid);
+        sh.set(0, 3, number(40.0));
+        sh.set_style(0, 3, locked_vis);
+
+        let mut prot = SheetProtection::default();
+        prot.perms = ProtPerms {
+            format_cells: true,
+            format_rows: true,
+            format_columns: true,
+            ..ProtPerms::select_only()
+        };
+        sh.protection = Some(prot);
+    }
+
+    let expected_row0 = [(false, false), (false, true), (true, true), (true, false)];
+    let assert_row0_bits = |app: &SheetApp, label: &str| {
+        for (c, &want) in expected_row0.iter().enumerate() {
+            let st = app.wb.styles.get(app.wb.sheet(0).style_of(0, c as u32));
+            assert_eq!(
+                (st.locked, st.hidden),
+                want,
+                "{label}: cell (0, {c}) lost (locked, hidden) flags"
+            );
+        }
+    };
+
+    // 1) ToggleLockCells disabled in ribbon state AND rejected on execution.
+    app.sel = (0, 0);
+    app.sel_end = (0, 3);
+    let cur_st = app.current_style();
+    assert!(!app.ctl_state_with_style("ToggleLockCells", &cur_st).enabled);
+    assert!(!app.ctl_state_with_style("FmtLockCells", &cur_st).enabled);
+    app.ribbon_action("ToggleLockCells", &ctx);
+    assert!(app.status.contains("受保护"), "ToggleLockCells: {}", app.status);
+    assert_row0_bits(&app, "ToggleLockCells");
+
+    // 2) Ctrl+1 Format Dialog Protection patch: protection-only rejected; mixed applies underline while preserving bits.
+    let mut base_fmt = crate::FmtState::default();
+    base_fmt.locked = false;
+    base_fmt.hidden = false;
+    let mut prot_only = crate::cell_edit_ops::FormatDialogRepeat {
+        st: base_fmt.clone(),
+        orig: base_fmt,
+        touched: crate::FmtTouched::default(),
+        edited: [false; 8],
+        lines: [sheetcore::style::Border::default(); 8],
+        pen: sheetcore::style::Border::default(),
+    };
+    prot_only.st.locked = true;
+    prot_only.st.hidden = true;
+    prot_only.touched.locked = true;
+    prot_only.touched.hidden = true;
+    assert!(!crate::cell_edit_ops::apply_format_dialog_patch(&mut *app, &prot_only));
+    assert_row0_bits(&app, "format_dialog protection-only");
+
+    let mut mixed_patch = prot_only.clone();
+    mixed_patch.st.underline = true;
+    mixed_patch.touched.underline = true;
+    assert!(crate::cell_edit_ops::apply_format_dialog_patch(&mut *app, &mixed_patch));
+    assert!(app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).underline);
+    assert_row0_bits(&app, "format_dialog mixed");
+
+    // 3) StyleNormal preset preserves (locked, hidden).
+    app.apply_wps_cell_style("StyleNormal");
+    assert!(!app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).underline);
+    assert_row0_bits(&app, "StyleNormal");
+
+    // 4) ClearFormats (dense) preserves (locked, hidden).
+    app.sel = (0, 0);
+    app.sel_end = (0, 3);
+    crate::fill_ops::clear_rects(&mut *app, crate::ClearPart::Formats);
+    assert_row0_bits(&app, "ClearFormats dense");
+
+    // 5) ClearAll (dense) on unlocked A1:B1 preserves (locked=false, hidden=false/true).
+    app.sel = (0, 0);
+    app.sel_end = (0, 1);
+    crate::fill_ops::clear_rects(&mut *app, crate::ClearPart::All);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+    assert_row0_bits(&app, "ClearAll dense");
+
+    // 6) ClearFormats (>16k CoW path) on rows 0..=20000 preserves row 0 bits!
+    app.sel = (0, 0);
+    app.sel_end = (20_000, 3);
+    crate::fill_ops::clear_rects(&mut *app, crate::ClearPart::Formats);
+    assert_row0_bits(&app, "ClearFormats CoW");
+
+    // 7) Format Painter from locked_vis (0, 3) onto unlocked_vis (0, 0) & unlocked_hid (0, 1)
+    //    preserves destination (locked, hidden) while copying fill!
+    app.wb.sheet_mut(0).set_style(0, 3, locked_vis);
+    app.sel = (0, 3);
+    app.sel_end = (0, 3);
+    app.ribbon_action("FormatPainter", &ctx);
+    app.sel = (0, 0);
+    app.sel_end = (0, 2);
+    crate::cell_edit_ops::apply_format_painter(&mut *app);
+    assert_eq!(app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).fill, Some([10, 80, 160]));
+    assert_row0_bits(&app, "FormatPainter");
+
+    // 8) Unmerge and fill on unlocked cells preserves destination hidden flag!
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(2, 0, number(55.0));
+        sh.set_style(2, 0, unlocked_vis);
+        sh.set_style(2, 1, unlocked_hid);
+        sh.merges.push((2, 0, 2, 1));
+    }
+    app.sel = (2, 0);
+    app.sel_end = (2, 1);
+    crate::cell_edit_ops::unmerge_and_fill(&mut *app);
+    assert_eq!(app.wb.sheet(0).value(2, 1), Value::Number(55.0));
+    let st_u = app.wb.styles.get(app.wb.sheet(0).style_of(2, 1));
+    assert_eq!((st_u.locked, st_u.hidden), (false, true), "unmerge_and_fill must preserve (locked, hidden)");
+
+    // 9) Copy from locked_vis (0, 3) -> Paste All / Paste Special Formats / Paste NoBorders /
+    //    multi-select paste onto unlocked (3, 0) & unlocked_hid (3, 1) preserves destination bits!
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 3, number(99.0));
+        sh.set_style(0, 3, locked_vis);
+        sh.set_style(3, 0, unlocked_vis);
+        sh.set_style(3, 1, unlocked_hid);
+    }
+    crate::clear_test_clipboard();
+    app.sel = (0, 3);
+    app.sel_end = (0, 3);
+    app.clip_copy(false, &ctx);
+    let stamp = app.clipboard.clip_stamp.clone();
+
+    app.sel = (3, 0);
+    app.sel_end = (3, 1);
+    app.clip_paste(false, stamp.clone());
+    assert_eq!(app.wb.sheet(0).value(3, 0), Value::Number(99.0));
+    assert_eq!(app.wb.styles.get(app.wb.sheet(0).style_of(3, 0)).fill, Some([10, 80, 160]));
+    assert!(!app.wb.styles.get(app.wb.sheet(0).style_of(3, 0)).locked, "PasteAll unlocked");
+    assert!(!app.wb.styles.get(app.wb.sheet(0).style_of(3, 1)).locked, "PasteAll unlocked_hid.locked");
+    assert!(app.wb.styles.get(app.wb.sheet(0).style_of(3, 1)).hidden, "PasteAll unlocked_hid.hidden");
+
+    // Multi-select paste onto (3, 0) and (3, 1)
+    app.sel = (3, 0);
+    app.sel_end = (3, 0);
+    app.doc.view.extra_sel = vec![(3, 1, 3, 1)];
+    app.clip_paste(false, stamp.clone());
+    app.doc.view.extra_sel.clear();
+    assert!(!app.wb.styles.get(app.wb.sheet(0).style_of(3, 1)).locked, "MultiPaste locked");
+    assert!(app.wb.styles.get(app.wb.sheet(0).style_of(3, 1)).hidden, "MultiPaste hidden");
+
+    // PasteSpecial (NoBorders = ps_kind 5) onto (3, 1)
+    app.sel = (3, 1);
+    app.sel_end = (3, 1);
+    app.dialogs.cell_sheet.ps_kind = 5;
+    app.dialogs.cell_sheet.ps_op = 0;
+    app.dialogs.cell_sheet.ps_transpose = false;
+    app.dialogs.cell_sheet.ps_skip_blanks = false;
+    app.paste_special_apply(&ctx);
+    let st_ps = app.wb.styles.get(app.wb.sheet(0).style_of(3, 1));
+    assert_eq!((st_ps.locked, st_ps.hidden), (false, true), "PasteSpecial NoBorders bits");
+
+    // 10) Fill Down, Copy Selection, Move Selection (including cut-source clear), and Fill Series
+    //     all preserve destination & source (locked, hidden)!
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(5, 0, number(1.0));
+        sh.set_style(5, 0, unlocked_vis);
+        sh.set_style(6, 0, unlocked_hid);
+        sh.set_style(7, 0, unlocked_hid);
+    }
+    app.sel = (5, 0);
+    app.sel_end = (6, 0);
+    crate::fill_ops::fill_cmd(&mut *app, true);
+    let st_fd = app.wb.styles.get(app.wb.sheet(0).style_of(6, 0));
+    assert_eq!((st_fd.locked, st_fd.hidden), (false, true), "fill_cmd down bits");
+
+    app.sel = (5, 0);
+    app.sel_end = (7, 0);
+    app.apply_fill_series(&crate::wps_menus::FillSeriesDlgState {
+        by_row: false,
+        kind: 0,
+        date_unit: 0,
+        step: "1".into(),
+        stop: String::new(),
+    });
+    assert_eq!(app.wb.sheet(0).value(7, 0), Value::Number(3.0));
+    let st_fs = app.wb.styles.get(app.wb.sheet(0).style_of(7, 0));
+    assert_eq!((st_fs.locked, st_fs.hidden), (false, true), "apply_fill_series bits");
+
+    // Move selection (5, 0) [unlocked_vis] -> (6, 0) [unlocked_hid]:
+    // source (5, 0) keeps unlocked_vis (locked=false, hidden=false), dest (6, 0) keeps (locked=false, hidden=true)!
+    app.sel = (5, 0);
+    app.sel_end = (5, 0);
+    crate::fill_ops::move_selection_by(&mut *app, 1, 0);
+    let st_src = app.wb.styles.get(app.wb.sheet(0).style_of(5, 0));
+    let st_dst = app.wb.styles.get(app.wb.sheet(0).style_of(6, 0));
+    assert_eq!((st_src.locked, st_src.hidden), (false, false), "move_selection cut-source bits");
+    assert_eq!((st_dst.locked, st_dst.hidden), (false, true), "move_selection dest bits");
+
+    // 11) External Office HTML/XMLSS (`paste_office_block`) and Sparse XMLSS (`paste_sparse_xmlss`)
+    //     date fallback + bold + col_styles onto `(locked=false, hidden=true)` cells preserve both bits!
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set_style(8, 0, unlocked_hid);
+        sh.set_style(8, 1, unlocked_hid);
+        sh.set_style(9, 0, unlocked_hid);
+        sh.set_style(9, 1, unlocked_hid);
+    }
+    let office_block = crate::office_clipboard::OfficeBlock {
+        rows: vec![vec![
+            crate::office_clipboard::OfficeCell {
+                text: "2026-05-01T00:00:00.000".into(),
+                kind: 3,
+                ..Default::default()
+            },
+            crate::office_clipboard::OfficeCell {
+                text: "OfficeStyled".into(),
+                kind: 1,
+                bold: true,
+                fill: Some([12, 34, 56]),
+                ..Default::default()
+            },
+        ]],
+    };
+    app.sel = (8, 0);
+    app.sel_end = (8, 0);
+    assert!(app.paste_office_block(&office_block), "paste_office_block: {}", app.status);
+    let st_off_date = app.wb.styles.get(app.wb.sheet(0).style_of(8, 0));
+    assert_eq!(st_off_date.format, "yyyy-mm-dd");
+    assert_eq!((st_off_date.locked, st_off_date.hidden), (false, true), "office date fallback bits");
+    let st_off_bold = app.wb.styles.get(app.wb.sheet(0).style_of(8, 1));
+    assert!(st_off_bold.bold);
+    assert_eq!((st_off_bold.locked, st_off_bold.hidden), (false, true), "office styled cell bits");
+
+    let xmlss_sparse = sheetcore::clipboard_xmlss::SparseBlock {
+        rows: 1,
+        cols: 2,
+        full_columns: false,
+        date1904: false,
+        styles: vec![
+            sheetcore::clipboard_xmlss::Style::default(),
+            sheetcore::clipboard_xmlss::Style {
+                bold: true,
+                fill: Some([90, 80, 70]),
+                ..Default::default()
+            },
+            sheetcore::clipboard_xmlss::Style {
+                italic: true,
+                ..Default::default()
+            },
+        ],
+        col_styles: vec![(0, 2), (1, 2)],
+        cells: vec![
+            sheetcore::clipboard_xmlss::SparseCell {
+                row: 0,
+                col: 0,
+                text: "2026-06-15T00:00:00.000".into(),
+                kind: sheetcore::clipboard_xmlss::Kind::DateTime,
+                r1c1_formula: None,
+                style_idx: 0,
+                has_explicit_style: true,
+                colspan: 1,
+                rowspan: 1,
+            },
+            sheetcore::clipboard_xmlss::SparseCell {
+                row: 0,
+                col: 1,
+                text: "XmlssStyled".into(),
+                kind: sheetcore::clipboard_xmlss::Kind::Text,
+                r1c1_formula: None,
+                style_idx: 1,
+                has_explicit_style: true,
+                colspan: 1,
+                rowspan: 1,
+            },
+        ],
+    };
+    app.sel = (9, 0);
+    app.sel_end = (9, 0);
+    assert!(app.paste_sparse_xmlss(&xmlss_sparse), "paste_sparse_xmlss: {}", app.status);
+    let st_xs_date = app.wb.styles.get(app.wb.sheet(0).style_of(9, 0));
+    assert_eq!(st_xs_date.format, "yyyy-mm-dd");
+    assert_eq!((st_xs_date.locked, st_xs_date.hidden), (false, true), "xmlss sparse date fallback bits");
+    let st_xs_bold = app.wb.styles.get(app.wb.sheet(0).style_of(9, 1));
+    assert!(st_xs_bold.bold);
+    assert_eq!((st_xs_bold.locked, st_xs_bold.hidden), (false, true), "xmlss sparse styled cell bits");
+}
+
+#[test]
+fn c8_move_axis_headers_requires_insert_and_delete_perms_and_unlocked_span() {
+    use sheetcore::protection::{ProtectedRange, SheetProtection};
+    use sheetcore::style::CellStyle;
+
+    let _env = crate::test_env::TestEnv::new("c8-move-axis-headers-protection");
+    let mut app = app();
+    let unlocked = app.wb.styles.intern(CellStyle {
+        locked: false,
+        ..Default::default()
+    });
+    for r in 0..4u32 {
+        app.wb.sheet_mut(0).set(r, 0, number(f64::from((r + 1) * 10)));
+        app.wb.sheet_mut(0).set_row_style(r, unlocked);
+    }
+
+    // 1) Rows: only InsertRows -> rejected; only DeleteRows -> rejected.
+    let mut p_ins = SheetProtection::default();
+    p_ins.perms.insert_rows = true;
+    app.wb.sheet_mut(0).protection = Some(p_ins);
+    assert!(!app.move_axis_headers(true, 0, 1, 3), "InsertRows alone must fail");
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(10.0));
+
+    let mut p_del = SheetProtection::default();
+    p_del.perms.delete_rows = true;
+    app.wb.sheet_mut(0).protection = Some(p_del);
+    assert!(!app.move_axis_headers(true, 0, 1, 3), "DeleteRows alone must fail");
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(10.0));
+
+    // 2) Both InsertRows + DeleteRows, but a single locked cell (1, 4) lies in span rows 0..=2 -> rejected!
+    let mut p_both = SheetProtection::default();
+    p_both.perms.insert_rows = true;
+    p_both.perms.delete_rows = true;
+    app.wb.sheet_mut(0).protection = Some(p_both);
+    app.wb.sheet_mut(0).set_style(1, 4, 0); // locked!
+    assert!(!app.move_axis_headers(true, 0, 1, 3), "locked cell in row move span must fail");
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(10.0));
+
+    // 3) Grant unlocked ProtectedRange over (1, 4) -> succeeds!
+    let pr = ProtectedRange::new("UnlockRowSpan", vec![(1, 4, 1, 4)], "pw");
+    let sid = app.wb.sheet(0).identity;
+    app.wb.sheet_mut(0).protected_ranges.push(pr.clone());
+    app.doc.analysis.range_grants.push((app.doc_uid, sid, pr));
+    assert!(app.move_axis_headers(true, 0, 1, 3), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(20.0));
+    assert_eq!(app.wb.sheet(0).value(2, 0), Value::Number(10.0));
+
+    // 4) Columns: require InsertColumns + DeleteColumns AND unlocked span [0..=2].
+    let mut app_c = self::app();
+    let uc = app_c.wb.styles.intern(CellStyle { locked: false, ..Default::default() });
+    for c in 0..4u32 {
+        app_c.wb.sheet_mut(0).set(0, c, number(f64::from((c + 1) * 100)));
+        app_c.wb.sheet_mut(0).set_col_style(c, uc);
+    }
+    let mut pc_ins = SheetProtection::default();
+    pc_ins.perms.insert_columns = true;
+    app_c.wb.sheet_mut(0).protection = Some(pc_ins);
+    assert!(!app_c.move_axis_headers(false, 0, 1, 3), "InsertColumns alone must fail");
+
+    let mut pc_both = SheetProtection::default();
+    pc_both.perms.insert_columns = true;
+    pc_both.perms.delete_columns = true;
+    app_c.wb.sheet_mut(0).protection = Some(pc_both);
+    app_c.wb.sheet_mut(0).set_style(5, 1, 0); // locked cell inside col span 0..=2
+    assert!(!app_c.move_axis_headers(false, 0, 1, 3), "locked cell in col move span must fail");
+
+    app_c.wb.sheet_mut(0).set_style(5, 1, uc);
+    assert!(app_c.move_axis_headers(false, 0, 1, 3), "{}", app_c.status);
+    assert_eq!(app_c.wb.sheet(0).value(0, 0), Value::Number(200.0));
+    assert_eq!(app_c.wb.sheet(0).value(0, 2), Value::Number(100.0));
+}
+
+#[test]
+fn h6_h7_format_cells_denied_blocks_all_formatting_on_unlocked_cells_and_shift_insert_requires_insert_perm() {
+    use sheetcore::protection::{ProtectedRange, SheetProtection};
+    use sheetcore::style::CellStyle;
+
+    let _env = crate::test_env::TestEnv::new("h6-h7-format-cells-and-shift-insert");
+    let mut app = app();
+    let unlocked = app.wb.styles.intern(CellStyle { locked: false, ..Default::default() });
+    let unlocked_bold = app.wb.styles.intern(CellStyle {
+        locked: false,
+        bold: true,
+        ..Default::default()
+    });
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, number(1.0));
+        sh.set_style(0, 0, unlocked);
+        sh.set(0, 1, number(2.0));
+        sh.set_style(0, 1, unlocked_bold);
+        // (0, 2) locked by default, unlocked via ProtectedRange!
+        sh.set(0, 2, number(3.0));
+        let pr = ProtectedRange::new("PR", vec![(0, 2, 0, 2)], "");
+        sh.protected_ranges.push(pr);
+        let mut prot = SheetProtection::default();
+        prot.perms.format_cells = false;
+        sh.protection = Some(prot);
+    }
+
+    // H6: With FormatCells=false, ALL formatting paths reject on unlocked cell (0,0) AND PR cell (0,2)!
+    for target in [(0, 0), (0, 2)] {
+        app.sel = target;
+        app.sel_end = target;
+        let sid_before = app.wb.sheet(0).style_of(target.0, target.1);
+
+        crate::cell_edit_ops::apply_style(&mut *app, |st| st.italic = true);
+        assert_eq!(app.wb.sheet(0).style_of(target.0, target.1), sid_before, "apply_style at {target:?}");
+
+        crate::cell_edit_ops::apply_style_xy(&mut *app, |st, _, _| st.underline = true);
+        assert_eq!(app.wb.sheet(0).style_of(target.0, target.1), sid_before, "apply_style_xy at {target:?}");
+
+        crate::cell_edit_ops::outer_border(&mut *app, 1, [0, 0, 0]);
+        assert_eq!(app.wb.sheet(0).style_of(target.0, target.1), sid_before, "outer_border at {target:?}");
+
+        app.paint_border_drag(
+            crate::border_brush::BorderHit { row: target.0, col: target.1, side: None },
+            crate::border_brush::BorderHit { row: target.0, col: target.1, side: None },
+            crate::border_brush::BorderBrush::Grid,
+        );
+        assert_eq!(app.wb.sheet(0).style_of(target.0, target.1), sid_before, "border_brush at {target:?}");
+    }
+
+    // Format painter from (0, 1) [unlocked_bold] onto (0, 0) [unlocked] rejects when FormatCells=false.
+    let ctx = egui::Context::default();
+    app.sel = (0, 1);
+    app.sel_end = (0, 1);
+    app.ribbon_action("FormatPainter", &ctx);
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    crate::cell_edit_ops::apply_format_painter(&mut *app);
+    assert_eq!(app.wb.sheet(0).style_of(0, 0), unlocked, "format painter must obey FormatCells=false");
+
+    // apply_fill_series changing style (from unlocked_bold to unlocked) rejects when FormatCells=false,
+    // while non-style-changing series fill on matching styles succeeds!
+    app.wb.sheet_mut(0).set_style(1, 1, unlocked);
+    app.sel = (0, 1);
+    app.sel_end = (1, 1);
+    app.apply_fill_series(&crate::wps_menus::FillSeriesDlgState {
+        by_row: false,
+        kind: 0,
+        date_unit: 0,
+        step: "1".into(),
+        stop: String::new(),
+    });
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty, "fill_series style change must obey FormatCells=false");
+
+    app.wb.sheet_mut(0).set_style(1, 0, unlocked);
+    app.sel = (0, 0);
+    app.sel_end = (1, 0);
+    app.apply_fill_series(&crate::wps_menus::FillSeriesDlgState {
+        by_row: false,
+        kind: 0,
+        date_unit: 0,
+        step: "1".into(),
+        stop: String::new(),
+    });
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(2.0), "fill_series with unchanged style succeeds");
+
+    // H7: shift_insert_by requires InsertRows (vertical) / InsertColumns (horizontal) even when all cells unlocked!
+    let mut app_h7 = self::app();
+    let u7 = app_h7.wb.styles.intern(CellStyle { locked: false, ..Default::default() });
+    {
+        let sh = app_h7.wb.sheet_mut(0);
+        // Unlock the entire sheet (plus row 0 row_style so newly inserted col inherits unlocked).
+        sh.set_col_style_range(0, sheetcore::sync::MAX_COLS - 1, u7);
+        sh.set_row_style(0, u7);
+        sh.set(0, 0, number(10.0));
+        sh.set(2, 0, number(20.0));
+        sh.set(0, 2, number(30.0));
+        let mut prot = SheetProtection::default();
+        prot.perms.format_cells = true;
+        prot.perms.insert_rows = false;
+        prot.perms.insert_columns = false;
+        sh.protection = Some(prot);
+    }
+    // Vertical shift_insert_by without InsertRows -> rejected!
+    app_h7.sel = (0, 0);
+    app_h7.sel_end = (0, 0);
+    crate::fill_ops::shift_insert_by(&mut *app_h7, 3, 0);
+    assert_eq!(app_h7.wb.sheet(0).value(0, 0), Value::Number(10.0), "vertical shift_insert_by requires InsertRows");
+    assert!(app_h7.status.contains("插入行"), "{}", app_h7.status);
+
+    // Grant InsertRows -> vertical succeeds!
+    app_h7.wb.sheet_mut(0).protection.as_mut().unwrap().perms.insert_rows = true;
+    app_h7.sel = (0, 0);
+    app_h7.sel_end = (0, 0);
+    crate::fill_ops::shift_insert_by(&mut *app_h7, 3, 0);
+    assert_eq!(app_h7.wb.sheet(0).value(3, 0), Value::Number(10.0), "vertical shift_insert_by with InsertRows: {}", app_h7.status);
+
+    // Horizontal shift_insert_by without InsertColumns -> rejected!
+    app_h7.sel = (0, 2);
+    app_h7.sel_end = (0, 2);
+    crate::fill_ops::shift_insert_by(&mut *app_h7, 0, 2);
+    assert_eq!(app_h7.wb.sheet(0).value(0, 2), Value::Number(30.0), "horizontal shift_insert_by requires InsertColumns");
+    assert!(app_h7.status.contains("插入列"), "{}", app_h7.status);
+
+    // Grant InsertColumns -> horizontal succeeds!
+    app_h7.wb.sheet_mut(0).protection.as_mut().unwrap().perms.insert_columns = true;
+    app_h7.sel = (0, 2);
+    app_h7.sel_end = (0, 2);
+    crate::fill_ops::shift_insert_by(&mut *app_h7, 0, 2);
+    assert_eq!(app_h7.wb.sheet(0).value(0, 4), Value::Number(30.0), "horizontal shift_insert_by with InsertColumns: {}", app_h7.status);
+}
+
+#[test]
+fn m3_programmatic_selection_shortcuts_and_jumps_honor_select_locked_and_unlocked_perms() {
+    use sheetcore::protection::{ProtPerms, SheetProtection};
+    use sheetcore::style::CellStyle;
+
+    let _env = crate::test_env::TestEnv::new("m3-selection-perms-shortcuts-and-jumps");
+    let ctx = egui::Context::default();
+    let mut app = app();
+    let unlocked = app.wb.styles.intern(CellStyle { locked: false, ..Default::default() });
+    {
+        let sh = app.wb.sheet_mut(0);
+        // Region A1:B2 where (0,0) and (1,1) are unlocked, (0,1) and (1,0) are locked.
+        sh.set(0, 0, text("needle"));
+        sh.set_style(0, 0, unlocked);
+        sh.set(0, 1, text("needle")); // locked
+        sh.set(1, 0, formula("=A1")); // locked, depends on A1
+        sh.set(1, 1, formula("=B1")); // unlocked, depends on locked B1
+        sh.set_style(1, 1, unlocked);
+        // Table covering A1:B2
+        sh.tables.push(sheetcore::table::Table {
+            name: "T1".into(),
+            display: "T1".into(),
+            range: (0, 0, 1, 1),
+            columns: vec!["C1".into(), "C2".into()],
+            column_ids: vec![1, 2],
+            header_row: true,
+            totals_row: false,
+            style_name: "TableStyleMedium2".into(),
+            ..Default::default()
+        });
+        sh.protection = Some(SheetProtection {
+            sheet: true,
+            perms: ProtPerms {
+                select_locked: false,
+                select_unlocked: true,
+                ..ProtPerms::default()
+            },
+            ..SheetProtection::default()
+        });
+    }
+    // Second sheet with locked A1 and select_locked=false
+    let mut sh2 = sheetcore::Sheet::new("Sheet2");
+    sh2.set(0, 0, text("secret"));
+    sh2.protection = Some(SheetProtection {
+        sheet: true,
+        perms: ProtPerms {
+            select_locked: false,
+            select_unlocked: true,
+            ..ProtPerms::default()
+        },
+        ..SheetProtection::default()
+    });
+    app.wb.sheets.push(sh2);
+    sheetcore::formula::recalc_all(&mut app.wb);
+
+    let assert_no_blocked_selected = |app: &SheetApp, label: &str| {
+        for &(r1, c1, r2, c2) in &app.sel_rects() {
+            assert!(
+                !app.rect_sel_blocked((r1, c1), (r2, c2)),
+                "{label}: selection ({r1},{c1})..=({r2},{c2}) contains blocked cells!"
+            );
+        }
+    };
+
+    // 1) select_region_or_all (1st & 2nd Ctrl+A) filters to ONLY unlocked cells!
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    crate::structural_ops::select_region_or_all(&mut *app);
+    assert_no_blocked_selected(&app, "Ctrl+A 1st");
+    crate::structural_ops::select_region_or_all(&mut *app);
+    assert_no_blocked_selected(&app, "Ctrl+A 2nd");
+
+    // 2) select_whole_row & select_whole_col filter to unlocked cells (never select locked cols/rows)!
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.doc.view.extra_sel.clear();
+    crate::structural_ops::select_whole_row(&mut *app);
+    assert_no_blocked_selected(&app, "Shift+Space whole row");
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.doc.view.extra_sel.clear();
+    crate::structural_ops::select_whole_col(&mut *app);
+    assert_no_blocked_selected(&app, "Ctrl+Space whole col");
+
+    // 3) Select Special (CurrentRegion, LastCell, Constants, Formulas) never selects locked cells!
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.doc.view.extra_sel.clear();
+    app.select_special(crate::wps_menus::SpecialTarget::CurrentRegion);
+    assert_no_blocked_selected(&app, "Special CurrentRegion");
+    app.select_special(crate::wps_menus::SpecialTarget::Constants);
+    assert_no_blocked_selected(&app, "Special Constants");
+    app.select_special(crate::wps_menus::SpecialTarget::Formulas);
+    assert_no_blocked_selected(&app, "Special Formulas");
+    // LastCell is (1, 1) which is unlocked; lock (2, 2) as new LastCell -> LastCell must block!
+    app.wb.sheet_mut(0).set(2, 2, number(9.0)); // locked!
+    let sel_before = app.sel;
+    app.select_special(crate::wps_menus::SpecialTarget::LastCell);
+    assert_eq!(app.sel, sel_before, "LastCell on locked cell must refuse");
+    assert_no_blocked_selected(&app, "Special LastCell");
+
+    // 4) Find Next / Select All Find Hits / Jump to Find Hit skip/refuse locked hits!
+    //    (0,0)="needle" unlocked, (0,1)="needle" locked, (1,0)="=A1"->"needle" locked, (1,1)="=B1"->"needle" unlocked:
+    //    out of 4 "needle" matches, ONLY the 2 unlocked cells (0,0) and (1,1) may be selected!
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.doc.view.extra_sel.clear();
+    app.find.find = "needle".into();
+    let count = app.select_all_find_hits();
+    assert_eq!(count, 2, "only unlocked A1 & B2 should be selected out of 4 'needle' hits");
+    assert_eq!(app.sel, (0, 0));
+    assert_eq!(app.doc.view.extra_sel, vec![(1, 1, 1, 1)]);
+    assert_no_blocked_selected(&app, "select_all_find_hits");
+    // Direct jump to locked hit (0, 1) must refuse!
+    app.jump_to_find_hit(
+        sheetcore::search::Hit {
+            sheet: 0,
+            row: 0,
+            col: 1,
+        },
+        None,
+    );
+    assert_eq!(app.sel, (0, 0), "jump_to_find_hit onto locked cell must refuse");
+
+    // 5) jump_precedents_or_dependents: B2 (=B1) has locked precedent B1 -> must refuse!
+    app.sel = (1, 1);
+    app.sel_end = (1, 1);
+    app.doc.view.extra_sel.clear();
+    app.jump_precedents_or_dependents(true, false);
+    assert_eq!(app.sel, (1, 1), "jump_precedents onto locked B1 must refuse");
+    assert_no_blocked_selected(&app, "jump_precedents");
+
+    // 6) TableSelect filters to unlocked cells of T1!
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+    app.doc.view.extra_sel.clear();
+    app.ribbon_action("TableSelect", &ctx);
+    assert_no_blocked_selected(&app, "TableSelect");
+
+    // 7) spark_commit onto unlocked cell (3, 0) when select_unlocked=false must NOT move selection there!
+    app.wb.sheet_mut(0).set_style(3, 0, unlocked);
+    app.wb.sheet_mut(0).protection.as_mut().unwrap().perms.select_locked = true;
+    app.wb.sheet_mut(0).protection.as_mut().unwrap().perms.select_unlocked = false;
+    app.sel = (0, 1); // locked (selectable now)
+    app.sel_end = (0, 1);
+    app.doc.view.extra_sel.clear();
+    let mut sd = crate::spark_edit::SparkDlg::default();
+    sd.source = "A1:B1".into();
+    sd.location = "A4".into();
+    let _ = app.spark_commit(&sd);
+    assert_ne!(app.sel, (3, 0), "spark_commit must not move selection onto blocked unlocked A4");
+    assert_no_blocked_selected(&app, "spark_commit");
+
+    // 8) Cross-sheet apply_goto_ranges to locked Sheet2!A1 (select_locked=false) must refuse
+    //    WITHOUT switching sheet_idx away from Sheet1!
+    app.sheet_idx = 0;
+    app.sel = (0, 1);
+    app.sel_end = (0, 1);
+    let goto_res = app.apply_goto_ranges(Some(1), &[((0, 0), (0, 0))]);
+    assert!(goto_res.is_err(), "cross-sheet goto to blocked Sheet2!A1 must fail");
+    assert_eq!(app.sheet_idx, 0, "blocked cross-sheet goto must not switch active sheet");
+
+    // 9) >8,192 alternating locked/unlocked explicit runs on a >65k-cell rect must fail closed
+    //    (NEVER emit any rect containing a blocked cell) for BOTH select_locked=false and select_unlocked=false!
+    let mut app_big = self::app();
+    let u_big = app_big.wb.styles.intern(CellStyle { locked: false, ..Default::default() });
+    {
+        let sh = app_big.wb.sheet_mut(0);
+        // Col 0: unlocked column with 9,000 alternating explicit locked rows (0, 2, 4, ..., 17_998).
+        sh.set_col_style(0, u_big);
+        // Col 1: default locked column with 9,000 alternating explicit unlocked rows (0, 2, 4, ..., 17_998).
+        for i in 0..9_000u32 {
+            sh.set_style(i * 2, 0, 0);
+            sh.set_style(i * 2, 1, u_big);
+        }
+        sh.protection = Some(SheetProtection {
+            sheet: true,
+            perms: ProtPerms {
+                select_locked: false,
+                select_unlocked: true,
+                ..ProtPerms::default()
+            },
+            ..SheetProtection::default()
+        });
+    }
+    let filtered_unlocked = app_big.filter_selectable_rects_on(0, vec![(0, 0, 100_000, 0)]);
+    assert!(!filtered_unlocked.is_empty(), "must still select bounded unlocked pieces");
+    for &(r1, c1, r2, c2) in &filtered_unlocked {
+        assert!(
+            !app_big.rect_sel_blocked_on(0, (r1, c1), (r2, c2)),
+            "select_locked=false emitted blocked rect ({r1},{c1})..=({r2},{c2})"
+        );
+    }
+
+    // Symmetric case: select_locked=true, select_unlocked=false over col 1 (9,000 explicit unlocked runs).
+    app_big.wb.sheet_mut(0).protection.as_mut().unwrap().perms.select_locked = true;
+    app_big.wb.sheet_mut(0).protection.as_mut().unwrap().perms.select_unlocked = false;
+    let filtered_locked = app_big.filter_selectable_rects_on(0, vec![(0, 1, 100_000, 1)]);
+    assert!(!filtered_locked.is_empty(), "must still select bounded locked pieces");
+    for &(r1, c1, r2, c2) in &filtered_locked {
+        assert!(
+            !app_big.rect_sel_blocked_on(0, (r1, c1), (r2, c2)),
+            "select_unlocked=false emitted blocked rect ({r1},{c1})..=({r2},{c2})"
+        );
+    }
 }

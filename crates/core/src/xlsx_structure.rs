@@ -12,6 +12,7 @@ pub(super) struct PreparedBase {
     pub removed_pivot_parts: HashSet<String>,
     pub modified_parts: HashSet<String>,
     temporary: bool,
+    _scratch: Option<tempfile::TempDir>,
 }
 
 impl PreparedBase {
@@ -509,6 +510,7 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
         removed_pivot_parts: HashSet::new(),
         modified_parts: HashSet::new(),
         temporary: false,
+        _scratch: None,
     };
     if !base.exists() {
         return Ok(original());
@@ -878,17 +880,16 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
     }
     let content_types = writer.into_inner();
 
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let _ = output;
-    let path = std::env::temp_dir().join(format!(
-        "cellan-base-{}-{seq}.xlsx", std::process::id()));
+    let scratch = crate::xlsx::private_workbook_dir()?;
+    let path = scratch.path().join("prepared-base.xlsx");
     let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
     let mut prepared = PreparedBase {
         path,
         removed_pivot_parts: owned.removed,
         modified_parts: HashSet::new(),
         temporary: true,
+        _scratch: Some(scratch),
     };
     let mut zip = zip::ZipArchive::new(std::io::BufReader::with_capacity(
         64 * 1024,
@@ -1130,5 +1131,40 @@ mod tests {
         assert_eq!(reopened.sheets[0].value(0, 0), Value::Number(7.0));
         assert_eq!(reopened.sheets[1].name, "AddedSheet");
         assert_eq!(reopened.sheets[1].value(0, 0), Value::Text("hello".into()));
+    }
+
+    #[test]
+    fn h1_prepare_base_uses_private_workbook_dir_not_bare_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("h1_struct_base.xlsx");
+        let mut seed = Workbook::new_blank();
+        seed.sheets[0].set(0, 0, Cell { value: Value::Text("绝密数据".into()), formula: None });
+        crate::xlsx::save_atomic(&base, &seed).unwrap();
+
+        let mut wb = crate::xlsx::load(&base).unwrap();
+        wb.sheets[0].name = "RenamedSecret".into();
+
+        let out = dir.path().join("h1_struct_out.xlsx");
+        let prepared = prepare_base(&base, &out, &wb).unwrap();
+        let parent = prepared.path.parent().expect("prepared base must have a parent dir");
+        assert_ne!(
+            parent,
+            std::env::temp_dir().as_path(),
+            "prepare_base must not drop plaintext archives directly into raw %TEMP%"
+        );
+        let dir_name = parent
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        assert!(
+            dir_name.starts_with(&format!("cellan-workbook-{}-", std::process::id())),
+            "prepare_base must stage inside owner-only private_workbook_dir, got {dir_name}"
+        );
+        let parent_buf = parent.to_path_buf();
+        let file_buf = prepared.path.clone();
+        assert!(file_buf.is_file());
+        drop(prepared);
+        assert!(!file_buf.exists(), "prepared base file must be removed on drop");
+        assert!(!parent_buf.exists(), "private scratch dir must be removed on drop");
     }
 }

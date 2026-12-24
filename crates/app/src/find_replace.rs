@@ -444,6 +444,7 @@ pub(crate) trait FindReplaceHost {
     fn plan_single_replace(&self, sheet: usize, r: u32, c: u32) -> SingleReplacePlan;
     fn find_next(&mut self, backwards: bool);
     fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], action: &str) -> bool;
+    fn comment_write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], action: &str) -> bool;
     fn execute_single_replace(
         &mut self,
         sheet: usize,
@@ -692,7 +693,7 @@ pub(crate) fn replace_comment_text_at_opts(
         *host.ctx_mut().status = err.clone();
         return Err(err);
     }
-    if !host.write_preflight_on(sheet, &[(r, c)], "替换批注") {
+    if !host.comment_write_preflight_on(sheet, &[(r, c)], "替换批注") {
         return Err(host.ctx_mut().status.clone());
     }
     {
@@ -1421,7 +1422,11 @@ pub(crate) fn formula_review_dialog(
             });
             let d = &impact.example;
             let address = format!("{}!{}", wb.sheet(d.sheet).name, cell_name(d.row, d.col));
-            let formula = d.before.formula.as_deref().unwrap_or_default();
+            let formula = if wb.is_formula_hidden(d.sheet, d.row, d.col) {
+                ""
+            } else {
+                d.before.formula.as_deref().unwrap_or_default()
+            };
             let result = if matches!(d.after.value, sheetcore::Value::Empty) {
                 if en { "(cleared)" } else { "（清空）" }.to_owned()
             } else {
@@ -2963,7 +2968,9 @@ fn render_find_results_list(
                             h.row,
                             h.col,
                         );
-                        let fml = s.formula_of(h.row, h.col);
+                        let fml = (!wb.is_formula_hidden(h.sheet, h.row, h.col))
+                            .then(|| s.formula_of(h.row, h.col))
+                            .flatten();
                         let ckey = sheetcore::model::CellRef::new(h.row, h.col);
                         let thread = s.threads.get(&ckey);
                         let note = s.notes.get(&ckey);
@@ -3701,6 +3708,21 @@ mod tests {
 
         fn write_preflight_on(&mut self, _sheet: usize, _keys: &[(u32, u32)], _action: &str) -> bool {
             self.preflight_ok
+        }
+
+        fn comment_write_preflight_on(
+            &mut self,
+            sheet: usize,
+            _keys: &[(u32, u32)],
+            _action: &str,
+        ) -> bool {
+            self.preflight_ok
+                && self
+                    .wb
+                    .sheets
+                    .get(sheet)
+                    .and_then(|s| s.protection.as_ref())
+                    .is_none_or(|p| p.can(sheetcore::protection::ProtOp::EditObjects))
         }
 
         fn execute_single_replace(
@@ -4479,6 +4501,98 @@ mod tests {
         assert_eq!(
             app.find.find, "Z",
             "Typing immediately after reopening compact find bar must replace selected previous query"
+        );
+    }
+
+    #[test]
+    fn h9_find_results_redact_hidden_formula_and_h10_blocks_comment_replace() {
+        let _env = crate::test_env::TestEnv::new("h9-h10-find-replace");
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::font_defs());
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        let hidden_unlocked = app.wb.styles.intern(sheetcore::style::CellStyle {
+            hidden: true,
+            locked: false,
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(
+                0,
+                0,
+                Cell {
+                    value: Value::Number(42.0),
+                    formula: Some("=SECRET_FIND_FML+1".into()),
+                },
+            );
+            sh.set_style(0, 0, hidden_unlocked);
+            sh.notes.insert(
+                CellRef::new(0, 0),
+                Note {
+                    r: 0,
+                    c: 0,
+                    text: "alpha-note".into(),
+                    author: "Tester".into(),
+                },
+            );
+            let mut prot = sheetcore::protection::SheetProtection::default();
+            prot.perms.edit_objects = false;
+            sh.protection = Some(prot);
+        }
+
+        // H9(e): Find in values finds A1 (value 42), but rendered results list must NOT leak "=SECRET_FIND_FML+1".
+        app.find.open = true;
+        app.find.find = "42".into();
+        app.find.in_formula = false;
+        let hits = app.find_hits();
+        assert_eq!(hits.len(), 1);
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1024.0, 768.0),
+                )),
+                ..Default::default()
+            },
+            |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    let _ = render_find_results_list(
+                        ui,
+                        c,
+                        &app.wb,
+                        0,
+                        (0, 0),
+                        (0, 0, 0, 0),
+                        &[],
+                        &mut app.find,
+                        &hits,
+                        100.0,
+                        false,
+                    );
+                });
+            },
+        );
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(ts) => out.push(ts.galley.text().to_owned()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect_texts(s, out)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        out.shapes.iter().for_each(|cs| collect_texts(&cs.shape, &mut texts));
+        let joined = texts.join("\n");
+        assert!(
+            !joined.contains("SECRET_FIND_FML"),
+            "find results list leaked hidden formula: {joined}"
+        );
+
+        // H10: replace_comment_text_at_opts on unlocked A1 must fail when EditObjects == false!
+        let opts = SearchOpts::default();
+        assert!(replace_comment_text_at_opts(&mut *app, 0, 0, 0, "alpha", "beta", &opts).is_err());
+        assert_eq!(
+            app.wb.sheet(0).notes.get(&CellRef::new(0, 0)).unwrap().text,
+            "alpha-note"
         );
     }
 }

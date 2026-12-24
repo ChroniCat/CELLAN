@@ -260,25 +260,29 @@ pub(crate) fn show_with_usage(
                             let shortcut_col_w = if any_shortcut { 92.0_f32 } else { 0.0_f32 };
                             for index in rows {
                                 let entry = &hits[index];
+                                let enabled = entry.enabled;
                                 let selected = index == *state.selected_idx;
                                 let path = entry.path();
                                 let (rect, resp) = ui.allocate_exact_size(
                                     Vec2::new((ui.available_width() - sb_pad).max(120.0), row_height),
-                                    Sense::click(),
+                                    if enabled { Sense::click() } else { Sense::hover() },
                                 );
                                 let row_hov = ui_kit::anim_hover(
                                     ui.ctx(),
                                     resp.id.with(("cp_hov", index)),
-                                    !selected && resp.hovered(),
+                                    enabled && !selected && resp.hovered(),
                                 );
-                                let row_bg = if selected {
+                                let row_bg = if selected && enabled {
                                     selected_fill
+                                } else if selected {
+                                    pal.hover.gamma_multiply(0.5)
                                 } else {
                                     ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, row_hov)
                                 };
                                 if row_bg != Color32::TRANSPARENT {
                                     ui.painter().rect_filled(rect, 4.0, row_bg);
                                 }
+                                let disabled_fg = pal.text_muted;
                                 // 左侧命令图标（与功能区保持一致）
                                 let icon_cx = rect.left() + 16.0;
                                 if let Some(ic) = entry.icon {
@@ -286,14 +290,26 @@ pub(crate) fn show_with_usage(
                                         ui.painter(),
                                         Rect::from_center_size(egui::pos2(icon_cx, rect.center().y), Vec2::splat(15.0)),
                                         ic,
-                                        if selected { selected_ink } else { pal.text },
-                                        true,
+                                        if !enabled {
+                                            disabled_fg
+                                        } else if selected {
+                                            selected_ink
+                                        } else {
+                                            pal.text
+                                        },
+                                        enabled,
                                     );
                                 } else {
                                     ui.painter().circle_filled(
                                         egui::pos2(icon_cx, rect.center().y),
                                         2.5,
-                                        if selected { selected_ink } else { pal.text_muted },
+                                        if !enabled {
+                                            disabled_fg
+                                        } else if selected {
+                                            selected_ink
+                                        } else {
+                                            pal.text_muted
+                                        },
                                     );
                                 }
                                 let right_edge = rect.right() - 8.0;
@@ -314,7 +330,13 @@ pub(crate) fn show_with_usage(
                                         egui::pos2(right_edge - sc_w, rect.center().y - 10.0),
                                         Vec2::new(sc_w, 20.0),
                                     );
-                                    ui_kit::paint_keycap(ui.painter(), sc_r, &entry.shortcut, pal, selected);
+                                    ui_kit::paint_keycap(
+                                        ui.painter(),
+                                        sc_r,
+                                        &entry.shortcut,
+                                        pal,
+                                        selected && enabled,
+                                    );
                                 }
                                 let path_right = if shortcut_col_w > 0.0 {
                                     right_edge - shortcut_col_w - 8.0
@@ -344,33 +366,52 @@ pub(crate) fn show_with_usage(
                                     ui.painter(),
                                     label_rect,
                                     &entry.label,
-                                    if selected {
+                                    if selected && enabled {
                                         ui_kit::medium_in(ctx, 12.0)
                                     } else {
                                         FontId::proportional(12.0)
                                     },
-                                    if selected { selected_ink } else { pal.text },
+                                    if !enabled {
+                                        disabled_fg
+                                    } else if selected {
+                                        selected_ink
+                                    } else {
+                                        pal.text
+                                    },
                                 );
                                 paint_fitted_label(
                                     ui.painter(),
                                     path_rect,
                                     &path,
                                     path_font,
-                                    if selected && (is_hc || !pal.theme.is_dark()) {
+                                    if !enabled {
+                                        disabled_fg
+                                    } else if selected && (is_hc || !pal.theme.is_dark()) {
                                         selected_ink
                                     } else {
                                         pal.text_weak
                                     },
                                 );
-                                ui_kit::a11y_name(&resp, &entry.label, true, Some(selected));
-                                ui_kit::tab_focus_ring(ui, &resp, rect, f32::from(crate::tokens::surface::CONTROL_R), selected);
-                                if resp.gained_focus() && !down && !up {
+                                ui_kit::a11y_name(&resp, &entry.label, enabled, Some(selected));
+                                ui_kit::tab_focus_ring(ui, &resp, rect, f32::from(crate::tokens::surface::CONTROL_R), selected && enabled);
+                                if enabled && resp.gained_focus() && !down && !up {
                                     *state.selected_idx = index;
                                 }
-                                if resp
-                                    .on_hover_text(format!("{} · {path}", entry.label))
-                                    .clicked()
-                                {
+                                let hover_tip = if !enabled {
+                                    entry
+                                        .disabled_tip
+                                        .clone()
+                                        .unwrap_or_else(|| {
+                                            format!(
+                                                "{} · {path}（{}）",
+                                                entry.label,
+                                                crate::i18n::pick("当前不可用", "Unavailable")
+                                            )
+                                        })
+                                } else {
+                                    format!("{} · {path}", entry.label)
+                                };
+                                if resp.on_hover_text(hover_tip).clicked() && enabled {
                                     run = Some(entry.action.clone());
                                 }
                             }
@@ -378,7 +419,9 @@ pub(crate) fn show_with_usage(
                         });
                     }
                     if run.is_none() && submit {
-                        if let Some(entry) = hits.get(*state.selected_idx) {
+                        if let Some(entry) = hits.get(*state.selected_idx)
+                            && entry.enabled
+                        {
                             run = Some(entry.action.clone());
                         }
                     }
@@ -421,21 +464,27 @@ mod tests {
         vec![
             palette::Entry {
                 action: "SortAsc".into(),
+                ctl_id: "SortAsc".into(),
                 label: "升序排序".into(),
                 group: "排序和筛选".into(),
                 tab: "数据".into(),
                 icon: None,
                 shortcut: String::new(),
                 order: 0,
+                enabled: true,
+                disabled_tip: None,
             },
             palette::Entry {
                 action: "InsertPivot".into(),
+                ctl_id: "InsertPivot".into(),
                 label: "数据透视表".into(),
                 group: "表格".into(),
                 tab: "插入".into(),
                 icon: None,
                 shortcut: String::new(),
                 order: 1,
+                enabled: true,
+                disabled_tip: None,
             },
         ]
     }
@@ -560,5 +609,97 @@ mod tests {
         });
         assert!(!open);
         assert_eq!(emitted, vec![CommandPaletteAction::ClearGridFocus]);
+    }
+
+    #[test]
+    fn m4_command_palette_blocks_disabled_entries_and_ribbon_dispatch() {
+        let _env = crate::test_env::TestEnv::new("m4-command-palette-disabled");
+        let ctx = egui::Context::default();
+
+        // 1) Pure palette UI: Enter on a disabled entry must NOT emit RunRibbonAction.
+        let disabled_entries = vec![palette::Entry {
+            action: "Bold".into(),
+            ctl_id: "Bold".into(),
+            label: "加粗".into(),
+            group: "字体".into(),
+            tab: "开始".into(),
+            icon: None,
+            shortcut: "Ctrl+B".into(),
+            order: 0,
+            enabled: false,
+            disabled_tip: Some("工作表受保护".into()),
+        }];
+        let mut open = true;
+        let mut query = String::new();
+        let mut selected_idx = 0usize;
+        let mut dialog_modal = false;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1024.0, 768.0))),
+            events: vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut emitted = Vec::new();
+        let _ = ctx.run(raw, |ctx| {
+            emitted = show_with_usage(
+                ctx,
+                &mut CommandPaletteCtx {
+                    open: &mut open,
+                    query: &mut query,
+                    selected_idx: &mut selected_idx,
+                    dialog_modal: &mut dialog_modal,
+                    entries: &disabled_entries,
+                    shortcut_triggered: true,
+                },
+                &HashMap::new(),
+            );
+        });
+        assert!(emitted.is_empty(), "disabled command must not emit RunRibbonAction: {emitted:?}");
+        assert!(open, "pressing Enter on disabled command must not silently close & run");
+
+        // 2) SheetApp integration: palette::entries reflects ctl_state(...).enabled and
+        //    run_palette_ribbon_action refuses disabled commands (both contextual & edit-blocked)!
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.wb.dirty = false;
+        let all = palette::entries(&app);
+        let merge_entry = all
+            .iter()
+            .find(|e| e.action == "MergeCells")
+            .expect("MergeCells entry exists in ribbon palette");
+        assert!(!merge_entry.enabled, "MergeCells must be disabled on a single cell");
+        assert!(!app.run_palette_ribbon_action("MergeCells", &all, &ctx));
+        assert!(app.wb.sheet(0).merges.is_empty());
+
+        // Protected sheet disables MergeCenter even on a multi-cell selection.
+        app.sel = (0, 0);
+        app.sel_end = (0, 1);
+        app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection::default());
+        let blocked_entries = palette::entries(&app);
+        let mc_entry = blocked_entries
+            .iter()
+            .find(|e| e.action == "MergeCenter")
+            .expect("MergeCenter entry exists in ribbon palette");
+        assert!(!mc_entry.enabled, "MergeCenter must be disabled on protected locked selection");
+        assert!(!app.run_palette_ribbon_action("MergeCenter", &blocked_entries, &ctx));
+        assert!(app.wb.sheet(0).merges.is_empty());
+        assert!(!app.wb.dirty);
+
+        // When unprotected, MergeCenter executes normally through run_palette_ribbon_action.
+        app.wb.sheet_mut(0).protection = None;
+        let enabled_entries = palette::entries(&app);
+        let mc_ok = enabled_entries
+            .iter()
+            .find(|e| e.action == "MergeCenter")
+            .expect("MergeCenter entry exists");
+        assert!(mc_ok.enabled);
+        assert!(app.run_palette_ribbon_action("MergeCenter", &enabled_entries, &ctx));
+        assert_eq!(app.wb.sheet(0).merges.len(), 1);
     }
 }

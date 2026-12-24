@@ -995,32 +995,137 @@ fn handle_cmd(
                     None
                 };
 
-                let same_ext_overwrite = current_path.as_ref().is_some_and(|dest| {
-                    let dest_ext = dest
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    let snap_ext = mat.meta().ext.to_ascii_lowercase();
-                    !dest_ext.is_empty() && dest_ext == snap_ext
-                });
-                if same_ext_overwrite {
-                    if current_book.document_signature_source.is_some() {
-                        return Err(LoadSnapError::Other(
-                            "当前文件包含数字签名，已阻止恢复覆盖原文件（防止静默破坏数字签名）；请改用「在新标签打开」，核对后再另存或重新签名".into(),
-                        ));
-                    }
-                    if current_book
+                // Layer 3 无条件安全护栏（与 Layer 1/2 一致，均在写入恢复前保护快照之前执行）：
+                // 1) 禁止对含数字签名、未通过修改密码验证、或缺少本地打开密码的受邀协作文档执行恢复覆盖/替换；
+                if current_book.document_signature_source.is_some() {
+                    return Err(LoadSnapError::Other(
+                        "当前文件包含数字签名，已阻止恢复覆盖原文件（防止静默破坏数字签名）；请改用「在新标签打开」，核对后再另存或重新签名".into(),
+                    ));
+                }
+                if current_book
+                    .file_sharing
+                    .as_ref()
+                    .is_some_and(|f| f.requires_password())
+                {
+                    return Err(LoadSnapError::Other(
+                        "当前文件受修改密码保护且尚未通过修改密码验证，已阻止恢复覆盖原文件；请先验证修改密码，或改用「在新标签打开」".into(),
+                    ));
+                }
+                if current_book.lacks_local_open_password() {
+                    return Err(LoadSnapError::Other(
+                        "原协作工作簿设有打开密码且本机不持有原密码，已阻止覆盖当前文档；请改用「在新标签打开」".into(),
+                    ));
+                }
+
+                let snap_ext = mat.meta().ext.to_ascii_lowercase();
+                let dest_ext = current_path
+                    .as_ref()
+                    .and_then(|dest| dest.extension())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let same_ext_overwrite = !dest_ext.is_empty() && dest_ext == snap_ext;
+                let can_losslessly_convert_to_xls = current_path.is_some()
+                    && !same_ext_overwrite
+                    && dest_ext == "xls"
+                    && !current_book.has_vba
+                    && !current_book.has_biff8_unmodeled_objects()
+                    && current_book.document_signature_source.is_none()
+                    && !current_book.password_protected()
+                    && current_book.encryption.is_none()
+                    && current_book.source_encryption.is_none()
+                    && current_book.protection.is_none()
+                    && current_book.audit.log.is_none()
+                    && current_book
                         .file_sharing
                         .as_ref()
-                        .is_some_and(|f| f.requires_password())
-                    {
-                        return Err(LoadSnapError::Other(
-                            "当前文件受修改密码保护且尚未通过修改密码验证，已阻止恢复覆盖原文件；请先验证修改密码，或改用「在新标签打开」".into(),
-                        ));
+                        .is_none_or(|f| !f.requires_password())
+                    && !loaded.has_vba
+                    && loaded.document_signature_source.is_none()
+                    && !loaded.password_protected()
+                    && loaded.encryption.is_none()
+                    && loaded.source_encryption.is_none()
+                    && loaded.file_sharing.is_none()
+                    && loaded.audit.log.is_none()
+                    && loaded.sheets.len() <= 255
+                    && !loaded
+                        .sheets
+                        .iter()
+                        .any(|s| !s.dynamic_formula_declarations().is_empty())
+                    && !sheetcore::xls_write::has_modern_protection_for_xls(&loaded)
+                    && sheetcore::xls_write::native_lossy_features(&loaded).is_empty();
+                let will_overwrite_disk = same_ext_overwrite || can_losslessly_convert_to_xls;
+
+                if will_overwrite_disk {
+                    if let Some(dest) = current_path.as_deref() {
+                        match sheetcore::document_sign::signature_status(dest) {
+                            Ok(sheetcore::document_sign::SignatureStatus::Signed) => {
+                                return Err(LoadSnapError::Other(
+                                    "磁盘原文件包含数字签名，已阻止恢复覆盖原文件（防止静默破坏数字签名）；请改用「在新标签打开」，核对后再另存或重新签名".into(),
+                                ));
+                            }
+                            Ok(
+                                sheetcore::document_sign::SignatureStatus::EncryptedUninspectable,
+                            ) => {
+                                let mut candidates: Vec<&str> = Vec::new();
+                                for pw in [
+                                    current_book
+                                        .source_encryption
+                                        .as_ref()
+                                        .map(|e| e.password.as_str()),
+                                    current_book
+                                        .encryption
+                                        .as_ref()
+                                        .map(|e| e.password.as_str()),
+                                    verified_pw.as_deref(),
+                                ]
+                                .into_iter()
+                                .flatten()
+                                {
+                                    if !pw.is_empty() && !candidates.contains(&pw) {
+                                        candidates.push(pw);
+                                    }
+                                }
+                                let mut inspected_unsigned = false;
+                                for pw in candidates {
+                                    match sheetcore::document_sign::is_signed_with_password(
+                                        dest, pw,
+                                    ) {
+                                        Ok(true) => {
+                                            return Err(LoadSnapError::Other(
+                                                "磁盘原文件包含数字签名，已阻止恢复覆盖原文件（防止静默破坏数字签名）；请改用「在新标签打开」，核对后再另存或重新签名".into(),
+                                            ));
+                                        }
+                                        Ok(false) => {
+                                            inspected_unsigned = true;
+                                            break;
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
+                                if !inspected_unsigned {
+                                    return Err(LoadSnapError::Other(
+                                        "磁盘原文件已加密，无法核验是否包含数字签名，已阻止恢复覆盖原文件；请改用「在新标签打开」".into(),
+                                    ));
+                                }
+                            }
+                            Ok(sheetcore::document_sign::SignatureStatus::Unsigned) => {}
+                            Err(err)
+                                if err.chain().any(|c| {
+                                    c.downcast_ref::<io::Error>()
+                                        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+                                }) => {}
+                            Err(err) => {
+                                return Err(LoadSnapError::Other(format!(
+                                    "无法核验原文件数字签名状态，已阻止恢复覆盖原文件：{err:#}；请改用「在新标签打开」"
+                                )));
+                            }
+                        }
                     }
-                    if (current_book.encryption.is_some()
+                    if (current_book.password_protected()
+                        || current_book.encryption.is_some()
                         || current_book.source_encryption.is_some())
+                        && !loaded.password_protected()
                         && loaded.encryption.is_none()
                         && loaded.source_encryption.is_none()
                     {
@@ -1058,39 +1163,7 @@ fn handle_cmd(
                 //    无损转写回原 `.xls` 磁盘路径并重载，保持原路径不断链；
                 // 3) 跨格式且无法无损写回原路径时，绝不静默清空当前标签页的 `wb.path`，改为打开独立恢复副本标签。
                 if let Some(dest) = current_path {
-                    let dest_ext = dest
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    let snap_ext = mat.meta().ext.to_ascii_lowercase();
-                    let can_losslessly_convert_to_xls = !same_ext_overwrite
-                        && dest_ext == "xls"
-                        && !current_book.has_vba
-                        && !current_book.has_biff8_unmodeled_objects()
-                        && current_book.document_signature_source.is_none()
-                        && current_book.encryption.is_none()
-                        && current_book.source_encryption.is_none()
-                        && current_book.protection.is_none()
-                        && current_book.audit.log.is_none()
-                        && current_book
-                            .file_sharing
-                            .as_ref()
-                            .is_none_or(|f| !f.requires_password())
-                        && !loaded.has_vba
-                        && loaded.document_signature_source.is_none()
-                        && loaded.encryption.is_none()
-                        && loaded.source_encryption.is_none()
-                        && loaded.file_sharing.is_none()
-                        && loaded.audit.log.is_none()
-                        && loaded.sheets.len() <= 255
-                        && !loaded
-                            .sheets
-                            .iter()
-                            .any(|s| !s.dynamic_formula_declarations().is_empty())
-                        && !sheetcore::xls_write::has_modern_protection_for_xls(&loaded)
-                        && sheetcore::xls_write::native_lossy_features(&loaded).is_empty();
-                    if same_ext_overwrite || can_losslessly_convert_to_xls {
+                    if will_overwrite_disk {
                         if let Some(msg) = crate::doc_io::save::check_save_host(&dest, None) {
                             return Err(LoadSnapError::Other(format!(
                                 "{msg}（已保留恢复前保护快照）；请改用「在新标签打开」"

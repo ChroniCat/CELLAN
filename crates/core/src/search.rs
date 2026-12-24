@@ -1001,6 +1001,9 @@ impl CompiledSearch {
                 .prep
                 .matches_comment_at(wb, self.style_cache.as_ref(), sh, row, col);
         }
+        if self.prep.opts.in_formula && sh.is_formula_hidden(&wb.styles, row, col) {
+            return false;
+        }
         if let Some(cell) = sh.get(row, col) {
             let sid = sh.style_of(row, col);
             let (info, all_verbatim) = match self.style_cache.as_ref() {
@@ -1283,6 +1286,15 @@ fn scan_slab_in_range(
         return true;
     }
 
+    let sheet_protected = sh.protection.as_ref().is_some_and(|p| p.sheet);
+    if prep.opts.in_formula
+        && sheet_protected
+        && let Some(sid) = uniform_sid
+        && wb.styles.get(sid).hidden
+    {
+        return true;
+    }
+
     // Fast path 1: pure `ColSlab::Numbers` (covers >50% of cells in large financial sheets).
     if !prep.opts.in_formula
         && let ColSlab::Numbers(ns) = slab
@@ -1433,6 +1445,19 @@ fn scan_slab_in_range(
                     return false;
                 }
                 if prep.opts.in_formula && !prep.has_format_filter() {
+                    if sheet_protected {
+                        let sid = if let Some(u) = uniform_sid {
+                            u
+                        } else {
+                            sparse_sc
+                                .and_then(|sc| sc.get(r_off).copied())
+                                .or_else(|| has_row_styles.then(|| sh.row_styles.get(&row).copied()).flatten())
+                                .unwrap_or(col_fb)
+                        };
+                        if wb.styles.get(sid).hidden {
+                            continue;
+                        }
+                    }
                     if cell.formula().is_some_and(|f| prep.matches_str(f)) {
                         out.push(Hit { sheet: si, row, col });
                     }
@@ -1446,6 +1471,9 @@ fn scan_slab_in_range(
                         .or_else(|| has_row_styles.then(|| sh.row_styles.get(&row).copied()).flatten())
                         .unwrap_or(col_fb)
                 };
+                if prep.opts.in_formula && sheet_protected && wb.styles.get(sid).hidden {
+                    continue;
+                }
                 if prep.matches_cell_with_sid(wb, style_cache, sid, cell) {
                     out.push(Hit { sheet: si, row, col });
                 }
@@ -3914,5 +3942,78 @@ mod wave5_search_tests {
             elapsed < budget,
             "60k-char wildcard replacement must be O(L·M), took {elapsed:?} (budget {budget:?})"
         );
+    }
+
+    #[test]
+    fn h9_search_in_formula_skips_hidden_formulas_on_protected_sheet() {
+        let mut wb = Workbook::new_blank();
+        let hidden_bold = wb.styles.intern(crate::style::CellStyle {
+            hidden: true,
+            bold: true,
+            ..Default::default()
+        });
+        let visible_bold = wb.styles.intern(crate::style::CellStyle {
+            hidden: false,
+            bold: true,
+            ..Default::default()
+        });
+        {
+            let sh = &mut wb.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Number(6.0), formula: None });
+            sh.set(
+                0,
+                1,
+                Cell {
+                    value: Value::Number(1005.0),
+                    formula: Some("=SECRET_TAG+999".into()),
+                },
+            );
+            sh.set_style(0, 1, hidden_bold);
+            sh.set(
+                1,
+                1,
+                Cell {
+                    value: Value::Number(1005.0),
+                    formula: Some("=SECRET_TAG+999".into()),
+                },
+            );
+            sh.set_style(1, 1, visible_bold);
+            sh.protection = Some(crate::protection::SheetProtection::default());
+        }
+
+        // 1. Formula search skips hidden formula on protected sheet (both fast & format-filtered paths)
+        let cancel = AtomicBool::new(false);
+        let f_opts = SearchOpts {
+            in_formula: true,
+            ..Default::default()
+        };
+        let cs = CompiledSearch::new(&wb, Some(0), &[], "SECRET_TAG", &f_opts);
+        let hits = cs.scoped_hits(&wb, SearchOrder::RowMajor, &cancel);
+        assert_eq!(hits, vec![Hit { sheet: 0, row: 1, col: 1 }]);
+        assert!(!cs.matches_cell(&wb, 0, 0, 1));
+        assert!(cs.matches_cell(&wb, 0, 1, 1));
+
+        let mut fmt_opts = f_opts.clone();
+        fmt_opts.match_bold = Some(true);
+        let cs_fmt = CompiledSearch::new(&wb, Some(0), &[], "SECRET_TAG", &fmt_opts);
+        let fmt_hits = cs_fmt.scoped_hits(&wb, SearchOrder::RowMajor, &cancel);
+        assert_eq!(fmt_hits, vec![Hit { sheet: 0, row: 1, col: 1 }]);
+
+        // 2. Value search still matches cached value on hidden-formula cells
+        let v_opts = SearchOpts {
+            in_formula: false,
+            ..Default::default()
+        };
+        let v_hits = CompiledSearch::new(&wb, Some(0), &[], "1005", &v_opts).scoped_hits(
+            &wb,
+            SearchOrder::RowMajor,
+            &cancel,
+        );
+        assert_eq!(v_hits.len(), 2);
+
+        // 3. Unprotecting restores formula search hits on B1
+        wb.sheets[0].protection = None;
+        let unprotected_hits = cs.scoped_hits(&wb, SearchOrder::RowMajor, &cancel);
+        assert_eq!(unprotected_hits.len(), 2);
     }
 }

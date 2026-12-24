@@ -794,7 +794,7 @@ pub(crate) fn apply_format_dialog_patch(
     let want_hidden = st.hidden != orig.hidden || touched.hidden;
     let inside_h_changed = touched.border_inside_h;
     let inside_v_changed = touched.border_inside_v;
-    let style_changed = edited[6]
+    let non_prot_style_changed = edited[6]
         || edited[7]
         || border_changed
         || inside_h_changed
@@ -819,9 +819,27 @@ pub(crate) fn apply_format_dialog_patch(
         || want_wrap
         || want_shrink
         || want_indent
-        || want_format
-        || want_locked
-        || want_hidden;
+        || want_format;
+    let any_protected = {
+        let ctx = host.ctx_mut();
+        let si = ctx.sheet_idx;
+        ctx.wb.sheet(si).protection.as_ref().is_some_and(|p| p.sheet)
+            || (ctx.selected_sheets.len() > 1
+                && ctx.selected_sheets.contains(&si)
+                && ctx.selected_sheets.iter().any(|&osi| {
+                    osi != si
+                        && osi < ctx.wb.sheets.len()
+                        && !ctx.wb.sheet(osi).is_hidden()
+                        && ctx.wb.sheet(osi).protection.as_ref().is_some_and(|p| p.sheet)
+                }))
+    };
+    if any_protected && (want_locked || want_hidden) && !non_prot_style_changed {
+        *host.ctx_mut().status = "工作表已受保护，不能更改单元格锁定或隐藏公式属性".into();
+        return false;
+    }
+    let want_locked = want_locked && !any_protected;
+    let want_hidden = want_hidden && !any_protected;
+    let style_changed = non_prot_style_changed || want_locked || want_hidden;
 
     if style_changed {
         let borders = st.border;
@@ -1405,19 +1423,24 @@ pub(crate) fn preflight_style_non_axis_rects(
             .sheet(si)
             .protection
             .as_ref()
-            .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::FormatCells));
+            .is_some_and(|p| p.sheet && !p.can(sheetcore::protection::ProtOp::FormatCells));
         (si, ctx.deps_pending, prot_denied)
     };
     if deps_pending {
         *host.ctx_mut().status = "大型工作簿正在后台构建依赖图，请稍候再编辑".into();
         return false;
     }
-    if prot_denied && host.rects_have_locked(rects) {
+    if prot_denied {
         *host.ctx_mut().status =
-            "工作表受保护：选区含锁定单元格，且未授予「设置单元格格式」权限".into();
+            "工作表受保护：未授予「设置单元格格式」权限，不能设置单元格格式".into();
         return false;
     }
-    if !host.write_preflight_on_op(si, &[], "设置格式", None) {
+    if !host.write_preflight_on_op(
+        si,
+        &[],
+        "设置格式",
+        Some(sheetcore::protection::ProtOp::FormatCells),
+    ) {
         return false;
     }
     for &rect in rects {
@@ -1672,11 +1695,11 @@ fn apply_style_cached_dyn(
             .sheet(ctx.sheet_idx)
             .protection
             .as_ref()
-            .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::FormatCells))
+            .is_some_and(|p| p.sheet && !p.can(sheetcore::protection::ProtOp::FormatCells))
     };
-    if prot_denied && !rects.is_empty() && host.rects_have_locked(&rects) {
+    if prot_denied && !rects.is_empty() {
         *host.ctx_mut().status =
-            "工作表受保护：选区含锁定单元格，且未授予「设置单元格格式」权限".into();
+            "工作表受保护：未授予「设置单元格格式」权限，不能设置单元格格式".into();
         return false;
     }
     if !has_grouped_extra && !host.has_net() && rects.iter().any(|&rc| is_axis_rect(rc)) {
@@ -1865,11 +1888,11 @@ fn apply_style_rect_edges_dyn(
                     .sheet(ctx.sheet_idx)
                     .protection
                     .as_ref()
-                    .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::FormatCells))
+                    .is_some_and(|p| p.sheet && !p.can(sheetcore::protection::ProtOp::FormatCells))
             };
-            if prot_denied && host.rects_have_locked(&rects) {
+            if prot_denied {
                 *host.ctx_mut().status =
-                    "工作表受保护：选区含锁定单元格，且未授予「设置单元格格式」权限".into();
+                    "工作表受保护：未授予「设置单元格格式」权限，不能设置单元格格式".into();
                 return false;
             }
             let total: u64 = rects
@@ -2028,12 +2051,12 @@ fn apply_style_rect_edges_grouped(
     if sheet_plans.is_empty() {
         return false;
     }
-    for (s, keys, _, perm) in &sheet_plans {
+    for (s, keys, _, _) in &sheet_plans {
         if !host.write_preflight_on_op(
             *s,
             keys,
             "设置格式",
-            perm.then_some(sheetcore::protection::ProtOp::FormatCells),
+            Some(sheetcore::protection::ProtOp::FormatCells),
         ) {
             return false;
         }
@@ -2159,11 +2182,11 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
             .sheet(si)
             .protection
             .as_ref()
-            .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::FormatCells))
+            .is_some_and(|p| p.sheet && !p.can(sheetcore::protection::ProtOp::FormatCells))
     };
-    if !rects.is_empty() && prot_denied && host.rects_have_locked(&rects) {
+    if !rects.is_empty() && prot_denied {
         *host.ctx_mut().status =
-            "工作表受保护：选区含锁定单元格，且未授予「设置单元格格式」权限".into();
+            "工作表受保护：未授予「设置单元格格式」权限，不能设置单元格格式".into();
         return false;
     }
     if rects.iter().any(|&rc| is_axis_rect(rc)) {
@@ -2397,25 +2420,25 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
             extra_key_sets.push((osi, ekeys, e_fmt_perm));
         }
     }
-    // 受保护表上如果给了「设置单元格格式」权限，锁定格也要放行；
-    // 没给权限时锁定格在进入本函数前就已被拒，未锁定格照常可改。
+    // 受保护表上必须授予「设置单元格格式」权限才允许改格式（无论单元格是否解锁）。
+    let _ = fmt_perm;
     if !keys.is_empty() {
         let ok = host.write_preflight_on_op(
             si,
             &keys,
             "设置格式",
-            fmt_perm.then_some(sheetcore::protection::ProtOp::FormatCells),
+            Some(sheetcore::protection::ProtOp::FormatCells),
         );
         if !ok {
             return false;
         }
     }
-    for (osi, ekeys, e_fmt_perm) in &extra_key_sets {
+    for (osi, ekeys, _e_fmt_perm) in &extra_key_sets {
         let eok = host.write_preflight_on_op(
             *osi,
             ekeys,
             "设置格式",
-            e_fmt_perm.then_some(sheetcore::protection::ProtOp::FormatCells),
+            Some(sheetcore::protection::ProtOp::FormatCells),
         );
         if !eok {
             return false;
@@ -3402,6 +3425,13 @@ pub(crate) fn unmerge_and_fill(host: &mut impl CellStyleHost) {
         let mut filled_cells: Vec<(u32, u32)> = Vec::new();
         let mut style_wire: Vec<(u32, u32, sheetcore::style::CellStyle)> = Vec::new();
         let mut unmerged_bulk = false;
+        let preserve_prot = ctx
+            .wb
+            .sheet(si)
+            .protection
+            .as_ref()
+            .is_some_and(|p| p.sheet);
+        let mut prot_cache: HashMap<(bool, bool, u16), u16> = HashMap::new();
         for &(mr1, mc1, mr2, mc2) in &matching_merges {
             let (anchor_cell, anchor_sid) = {
                 let sh = ctx.wb.sheet(si);
@@ -3412,7 +3442,10 @@ pub(crate) fn unmerge_and_fill(host: &mut impl CellStyleHost) {
                     sh.style_of(mr1, mc1),
                 )
             };
-            let anchor_style = need_style_wire.then(|| ctx.wb.styles.get(anchor_sid).clone());
+            let anchor_style = (!preserve_prot && need_style_wire)
+                .then(|| ctx.wb.styles.get(anchor_sid).clone());
+            let mut styles =
+                std::mem::replace(&mut ctx.wb.styles, sheetcore::style::StyleTable::new());
             let sh = ctx.wb.sheet_mut(si);
             if !unmerged_bulk {
                 // Bulk unmerge once before filling to eliminate O(M^2) per-merge Vec::retain.
@@ -3434,14 +3467,22 @@ pub(crate) fn unmerge_and_fill(host: &mut impl CellStyleHost) {
                     } else {
                         anchor_cell.clone()
                     };
+                    let anchor_sid = if preserve_prot {
+                        styles.protected_format_id(sh.style_of(r, c), anchor_sid, &mut prot_cache)
+                    } else {
+                        anchor_sid
+                    };
                     sh.set(r, c, next_cell);
                     sh.set_style(r, c, anchor_sid);
                     filled_cells.push((r, c));
-                    if let Some(st) = anchor_style.as_ref() {
+                    if preserve_prot && need_style_wire {
+                        style_wire.push((r, c, styles.get(anchor_sid).clone()));
+                    } else if let Some(st) = anchor_style.as_ref() {
                         style_wire.push((r, c, st.clone()));
                     }
                 }
             }
+            ctx.wb.styles = styles;
         }
         let after_merges = ctx.wb.sheet(si).merges.clone();
         let deltas = sheetcore::undo::finish(deltas, ctx.wb.sheet(si));
@@ -3688,9 +3729,6 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
         }
         p
     };
-    if host.edit_blocked() {
-        return;
-    }
     let (sr1, sc1, sr2, sc2) = p.rect;
     let sh = sr2 - sr1 + 1;
     let sw = sc2 - sc1 + 1;
@@ -3699,6 +3737,13 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
         return;
     }
     let si = host.ctx_mut().sheet_idx;
+    let sheet_protected = host
+        .ctx_mut()
+        .wb
+        .sheet(si)
+        .protection
+        .as_ref()
+        .is_some_and(|pr| pr.sheet);
     let row_uniform = (1..p.styles.len()).all(|r| p.styles[r] == p.styles[0]);
     let raw_sel_rects = host.sel_rects();
     let mut targets: Vec<((u32, u32, u32, u32), (u32, u32), bool)> = Vec::new();
@@ -3713,7 +3758,8 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
             && is_full_sheet
             && {
                 let sh = host.ctx_mut().wb.sheet(si);
-                sh.hidden_rows.len() < sheetcore::sync::MAX_ROWS as usize
+                (!sheet_protected || sh.hidden_rows.is_empty())
+                    && sh.hidden_rows.len() < sheetcore::sync::MAX_ROWS as usize
                     && (sh.hidden_rows.is_empty()
                         || sh.full_uniform_col_style().is_some()
                         || (sh.col_styles.is_empty() && p.styles[0].iter().all(|&sid| sid == 0)))
@@ -3747,6 +3793,20 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
         *host.ctx_mut().status = "目标区域太大（超过 50 万格），格式刷不执行".into();
         return;
     }
+    let mut paint_req = crate::tx_exec::AccessRequirements::for_sheet(si);
+    for &rect in &visible_rects {
+        paint_req = paint_req.with_format_rect(rect);
+    }
+    if !p.merges.is_empty() {
+        for &(rect, _, allow_merges) in &targets {
+            if allow_merges {
+                paint_req = paint_req.with_content_rect(rect);
+            }
+        }
+    }
+    if !host.preflight_access(&paint_req, "格式刷") {
+        return;
+    }
     let can_format_cf = !p.cf_blocks.is_empty()
         && host
             .ctx_mut()
@@ -3754,13 +3814,8 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
             .sheet(si)
             .protection
             .as_ref()
-            .is_none_or(|pr| pr.can(sheetcore::protection::ProtOp::FormatCells));
+            .is_none_or(|pr| !pr.sheet || pr.can(sheetcore::protection::ProtOp::FormatCells));
     if !host.has_net() && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
-        for &rect in &visible_rects {
-            if !host.check_sparse_rect_preflight(si, rect, &[], "格式刷") {
-                return;
-            }
-        }
         let cow_targets: Vec<((u32, u32, u32, u32), bool)> = targets
             .iter()
             .map(|&(rect, _, allow_merges)| (rect, allow_merges))
@@ -3803,17 +3858,6 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
             *ctx.format_painter = None;
             *ctx.status = "已套用格式".into();
         }
-        return;
-    }
-    let mut keys: Vec<(u32, u32)> = Vec::with_capacity(area as usize);
-    for &(vr1, vc1, vr2, vc2) in &visible_rects {
-        keys.extend(sheetcore::undo::rect_keys(vr1, vc1, vr2, vc2));
-    }
-    if visible_rects.len() > 1 {
-        keys.sort_unstable();
-        keys.dedup();
-    }
-    if !host.write_preflight_on_op(si, &keys, "格式刷", None) {
         return;
     }
     let has_net = host.has_net();

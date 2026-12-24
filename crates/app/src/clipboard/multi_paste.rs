@@ -789,6 +789,9 @@ pub(super) fn build_multi_paste(
             } else if policy.strips_style_borders() {
                 let mut st: CellStyle = source.source_styles.get(src_sid).clone();
                 st.clear_borders();
+                if sheet_protected {
+                    (st.locked, st.hidden) = (dst_style.locked, dst_style.hidden);
+                }
                 let q = source.source_styles.quote_of(src_sid);
                 if &st == dst_style && q == dst_quote {
                     None
@@ -810,6 +813,24 @@ pub(super) fn build_multi_paste(
                     Some(PasteStyleWrite::Style {
                         style: st,
                         quote_prefix: dst_quote,
+                    })
+                }
+            } else if sheet_protected {
+                let mut st = source.source_styles.get(src_sid).clone();
+                (st.locked, st.hidden) = (dst_style.locked, dst_style.hidden);
+                let q = source.source_styles.quote_of(src_sid);
+                if &st == dst_style && q == dst_quote {
+                    None
+                } else if source.styles_already_in_wb
+                    && &st == source.source_styles.get(src_sid)
+                {
+                    any_style_changed = true;
+                    Some(PasteStyleWrite::Id(src_sid))
+                } else {
+                    any_style_changed = true;
+                    Some(PasteStyleWrite::Style {
+                        style: st,
+                        quote_prefix: q,
                     })
                 }
             } else if styles_visually_equal(
@@ -1008,6 +1029,12 @@ pub(super) fn build_multi_paste(
     }
     if !intent.col_widths.is_empty() {
         req = req.with_format_cols();
+    }
+    if policy.op == TransferOpKind::PasteComments
+        || !intent.notes.is_empty()
+        || !intent.threads.is_empty()
+    {
+        req = req.with_edit_objects();
     }
 
     Ok(BuiltMultiPaste {

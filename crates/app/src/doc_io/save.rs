@@ -355,14 +355,22 @@ pub(crate) fn receive_host_save_with_watermark(
             .collab
             .synced_structural_meta
             .retain(|&(uid, _), _| uid != doc_uid);
-        if c.wb.protection_dirty
+        if (c.wb.protection_dirty || c.wb.file_sharing_dirty)
             && c.doc
                 .collab
                 .synced_wb_protection
-                .as_ref()
-                .is_some_and(|(uid, prot)| *uid == doc_uid && *prot == c.wb.protection)
+                .as_deref()
+                .is_some_and(|(uid, prot, sharing)| {
+                    *uid == doc_uid
+                        && *prot == c.wb.protection
+                        && sheetcore::file_sharing::FileSharing::same_policy_opt(
+                            c.wb.file_sharing.as_ref(),
+                            sharing.as_ref(),
+                        )
+                })
         {
             c.wb.protection_dirty = false;
+            c.wb.file_sharing_dirty = false;
         }
         if c.wb.encryption.is_none()
             && c.doc.collab.synced_open_password_cleared == Some(doc_uid)
@@ -372,8 +380,8 @@ pub(crate) fn receive_host_save_with_watermark(
         if c.doc
             .collab
             .synced_wb_protection
-            .as_ref()
-            .is_some_and(|(uid, _)| *uid == doc_uid)
+            .as_deref()
+            .is_some_and(|(uid, _, _)| *uid == doc_uid)
         {
             c.doc.collab.synced_wb_protection = None;
         }
@@ -827,23 +835,37 @@ pub(crate) fn save_committed<H: DocIoHost>(
     }
     let save_host_info = save_host(host);
     if same_as_current
-        && certificate.is_none()
         && save_host_info.as_ref().is_some_and(|(_, _, cursor)| cursor.is_none())
     {
         let (c, _) = host.io_mut();
         if c.wb.path.is_some() {
-            c.tasks.manual_save_queued = true;
-            *c.status = crate::i18n::pick(
-                "正在同步协作成员编辑，完成后将自动保存…",
-                "Syncing collaborator edits; saving right after…",
-            )
-            .into();
+            if certificate.is_some() || c.wb.document_signature_source.is_some() {
+                *c.status = crate::i18n::pick(
+                    "正在同步协作成员编辑，请稍候重新确认签名并保存",
+                    "Syncing collaborator edits; please confirm signing and save again shortly",
+                )
+                .into();
+            } else {
+                c.tasks.manual_save_queued = true;
+                *c.status = crate::i18n::pick(
+                    "正在同步协作成员编辑，完成后将自动保存…",
+                    "Syncing collaborator edits; saving right after…",
+                )
+                .into();
+            }
             return;
         }
     }
     let deps_for_save = host.fresh_deps_for_worker();
     let revision_barrier = host.revision_barrier();
     let (c, a) = host.io_mut();
+    H::sync_audit_undo_steps(
+        c.wb,
+        c.undo,
+        &mut c.doc.audit.audit_state,
+        a.my_name,
+        a.audit_keypair.as_ref(),
+    );
     H::prepare_audit_save_ctx(
         c.wb,
         &c.doc.audit.audit_state,
@@ -898,23 +920,19 @@ fn ask_guest_copy_password(
     true
 }
 
-/// 用户答完副本要不要加密，按选好的位置保存。没存成就不留下密码。
+/// 用户答完副本要不要加密，按选好的位置保存。密码只在异步保存真正成功后才写入活动工作簿，
+/// 避免保存失败或被拒时把未落盘密码残留在内存状态里。
 pub(crate) fn save_guest_copy(
     host: &mut impl DocIoHost,
     force_dialog: bool,
     target: sheetcore::xlsx::SaveTarget,
     password: Option<String>,
 ) {
-    let before = host.io_ref().0.wb.encryption.clone();
-    if let Some(password) = password {
-        host.io_mut().0.wb.encryption =
-            Some(sheetcore::crypto::EncryptionSettings::new(password));
-    }
+    host.io_mut().0.tasks.next_save_encryption_override =
+        password.map(sheetcore::crypto::EncryptionSettings::new);
     save_after_media(host, force_dialog, Some(target));
-    let (c, _) = host.io_mut();
-    if c.tasks.saving.is_none() {
-        c.wb.encryption = before;
-    }
+    // Clear any unconsumed override if `save_after_media` returned early before starting a save.
+    host.io_mut().0.tasks.next_save_encryption_override = None;
 }
 
 /// Resume a local Save-As that was deferred until remote media backfill finished.
@@ -1041,6 +1059,13 @@ fn save_after_media<H: DocIoHost>(
         *c.status = "仍有远端图片未同步完成或拉取失败，已取消自动另存".into();
         return;
     }
+    H::sync_audit_undo_steps(
+        c.wb,
+        c.undo,
+        &mut c.doc.audit.audit_state,
+        a.my_name,
+        a.audit_keypair.as_ref(),
+    );
     H::prepare_audit_save_ctx(
         c.wb,
         &c.doc.audit.audit_state,
@@ -1475,8 +1500,9 @@ pub(crate) fn start_document_save_to(
     let source = wb.path.clone().filter(|_| same_as_current);
     let original = !force_dialog && same_as_current;
     // Saving over the original file keeps its container or fails; it never rebuilds the file.
-    let preserving_biff = (same_as_current && wb.biff8_source.is_some())
-        || sheetcore::xlsx::will_preserve_biff8_container(wb, &path);
+    let preserving_biff = tasks.next_save_encryption_override.is_none()
+        && ((same_as_current && wb.biff8_source.is_some())
+            || sheetcore::xlsx::will_preserve_biff8_container(wb, &path));
     let biff_unmodeled_warns = if !preserving_biff
         && wb.has_biff8_unmodeled_objects()
         && !tasks.automatic_history_save
@@ -1799,9 +1825,11 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
         let previous = saved_host
             .filter(|_| c.wb.biff8_source.is_none())
             .and_then(|_| c.wb.shared_disk_digest_for_current_path());
+        c.tasks.save_in_room = c.net.is_some();
         let poll_res = c.tasks.poll_save(c.wb);
         c.tasks.save_poll_deps = None;
         if let Some(result) = poll_res {
+            let save_requesters = std::mem::take(&mut c.tasks.pending_save_requesters);
             match result {
                 Ok((path, applied)) => {
                     let receipt_check = c.tasks.take_last_save_receipt_check();
@@ -1975,6 +2003,13 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                 }
                 Err(error) => {
                     let detail = format_save_error_detail(c.wb, error);
+                    if !save_requesters.is_empty()
+                        && let Some(net) = c.net.as_ref().filter(|n| n.hosting)
+                    {
+                        for site in save_requesters {
+                            net.reject_save_request(site, format!("主持人保存失败：{detail}"));
+                        }
+                    }
                     if c.workspace.save_all_before_exit
                         || c.workspace.pending_tab_closes.contains(c.doc_uid)
                     {
@@ -2043,7 +2078,9 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             let previous = saved_host
                 .filter(|_| doc.core.wb.biff8_source.is_none())
                 .and_then(|_| doc.core.wb.shared_disk_digest_for_current_path());
+            doc.core.tasks.save_in_room = doc.core.net.is_some();
             if let Some(result) = doc.core.tasks.poll_save(&mut doc.core.wb) {
+                let save_requesters = std::mem::take(&mut doc.core.tasks.pending_save_requesters);
                 match result {
                     Ok((path, applied)) => {
                         let receipt_check = doc.core.tasks.take_last_save_receipt_check();
@@ -2215,6 +2252,13 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                     }
                     Err(error) => {
                         let detail = format_save_error_detail(&doc.core.wb, error);
+                        if !save_requesters.is_empty()
+                            && let Some(net) = doc.core.net.as_ref().filter(|n| n.hosting)
+                        {
+                            for site in save_requesters {
+                                net.reject_save_request(site, format!("主持人保存失败：{detail}"));
+                            }
+                        }
                         if c.workspace.save_all_before_exit
                             || c.workspace.pending_tab_closes.contains(&doc.core.doc_uid)
                         {
@@ -2872,6 +2916,13 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
         let mut kp_cache = a.audit_keypair.clone();
         let (wb, tasks, diagnostic, generation, deps) = match &mut c.workspace.tabs[index] {
             TabSlot::Active => {
+                H::sync_audit_undo_steps(
+                    c.wb,
+                    c.undo,
+                    &mut c.doc.audit.audit_state,
+                    &my_name,
+                    kp_cache.as_ref(),
+                );
                 H::prepare_audit_save_ctx(
                     c.wb,
                     &c.doc.audit.audit_state,
@@ -2893,6 +2944,13 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                 )
             }
             TabSlot::Parked(doc) => {
+                H::sync_audit_undo_steps(
+                    &doc.core.wb,
+                    &doc.core.undo,
+                    &mut doc.state.audit.audit_state,
+                    &my_name,
+                    kp_cache.as_ref(),
+                );
                 H::prepare_audit_save_ctx(
                     &doc.core.wb,
                     &doc.state.audit.audit_state,
@@ -3641,6 +3699,13 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
         let mut kp_cache = a.audit_keypair.clone();
         let result = match &mut c.workspace.tabs[idx] {
             TabSlot::Active => {
+                H::sync_audit_undo_steps(
+                    c.wb,
+                    c.undo,
+                    &mut c.doc.audit.audit_state,
+                    &my_name,
+                    kp_cache.as_ref(),
+                );
                 H::prepare_audit_save_ctx(
                     c.wb,
                     &c.doc.audit.audit_state,
@@ -3668,6 +3733,13 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                 )
             }
             TabSlot::Parked(doc) => {
+                H::sync_audit_undo_steps(
+                    &doc.core.wb,
+                    &doc.core.undo,
+                    &mut doc.state.audit.audit_state,
+                    &my_name,
+                    kp_cache.as_ref(),
+                );
                 H::prepare_audit_save_ctx(
                     &doc.core.wb,
                     &doc.state.audit.audit_state,

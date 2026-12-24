@@ -521,11 +521,18 @@ impl SheetApp {
                 && wb.pivots_removed_parts.is_empty()
                 && wb.pivot_calc_fields.is_empty()
                 && wb.pivot_shifts.is_empty());
-        let was_wb_protection_covered = !wb.protection_dirty
+        let was_wb_protection_covered = !(wb.protection_dirty || wb.file_sharing_dirty)
             || collab
                 .synced_wb_protection
-                .as_ref()
-                .is_some_and(|(uid, prot)| *uid == doc_uid && *prot == wb.protection);
+                .as_deref()
+                .is_some_and(|(uid, prot, sharing)| {
+                    *uid == doc_uid
+                        && *prot == wb.protection
+                        && sheetcore::file_sharing::FileSharing::same_policy_opt(
+                            wb.file_sharing.as_ref(),
+                            sharing.as_ref(),
+                        )
+                });
         let was_encryption_covered = wb.encryption.as_ref().map(|e| (&e.password, e.spin))
             == wb.source_encryption.as_ref().map(|e| (&e.password, e.spin))
             || (wb.encryption.is_none() && collab.synced_open_password_cleared == Some(doc_uid));
@@ -623,9 +630,14 @@ impl SheetApp {
                 self.wb.hidden_names.clone(),
             ));
         }
-        if pre.was_wb_protection_covered && self.wb.protection_dirty {
-            self.doc.collab.synced_wb_protection =
-                Some((doc_uid, self.wb.protection.clone()));
+        if pre.was_wb_protection_covered
+            && (self.wb.protection_dirty || self.wb.file_sharing_dirty)
+        {
+            self.doc.collab.synced_wb_protection = Some(Box::new((
+                doc_uid,
+                self.wb.protection.clone(),
+                self.wb.file_sharing.clone(),
+            )));
         }
         if pre.was_encryption_covered
             && self.wb.encryption.is_none()
@@ -3991,10 +4003,20 @@ impl SheetApp {
                                 }
                             } else {
                                 self.tasks.manual_save_queued |= self.wb.dirty;
+                                if !self.tasks.pending_save_requesters.contains(&site) {
+                                    self.tasks.pending_save_requesters.push(site);
+                                }
                             }
                         } else if self.wb.dirty {
                             if self.wb.document_signature_source.is_some() {
                                 if self.workspace.polling_parked_collab {
+                                    if let Some(net) = self.net.as_ref() {
+                                        net.reject_save_request(
+                                            site,
+                                            "该已签名工作簿位于主持人的后台标签页，已提醒主持人切换标签页并选择证书签署保存。"
+                                                .into(),
+                                        );
+                                    }
                                     self.set_notice(NoticeBanner {
                                         level: NoticeLevel::Warn,
                                         title: "协作成员请求保存已签名工作簿".into(),
@@ -4005,7 +4027,7 @@ impl SheetApp {
                                     });
                                 } else {
                                     self.status = "协作成员请求保存，请选择签署此工作簿的证书".into();
-                                    self.open_resign_dialog();
+                                    self.open_resign_dialog_for_guest(site);
                                 }
                                 continue;
                             }
@@ -4017,6 +4039,7 @@ impl SheetApp {
                                 }
                                 continue;
                             }
+                            self.audit_sync_undo_steps();
                             Self::prepare_audit_save_ctx_for(
                                 &self.wb,
                                 &self.doc.audit.audit_state,
@@ -4039,6 +4062,9 @@ impl SheetApp {
                                 Ok(_) => {
                                     if let Some(pending) = &mut self.tasks.saving {
                                         pending.quiet = true;
+                                    }
+                                    if !self.tasks.pending_save_requesters.contains(&site) {
+                                        self.tasks.pending_save_requesters.push(site);
                                     }
                                 }
                                 Err(msg) => {

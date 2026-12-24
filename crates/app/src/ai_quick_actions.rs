@@ -61,7 +61,7 @@ pub(crate) fn formula_hidden(
     r: u32,
     c: u32,
 ) -> bool {
-    sheet.protection.is_some() && styles.get(sheet.style_of(r, c)).hidden
+    sheet.is_formula_hidden(styles, r, c)
 }
 
 fn is_unsafe_control_char(ch: char) -> bool {

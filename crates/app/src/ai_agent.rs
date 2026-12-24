@@ -1918,10 +1918,11 @@ fn build_workbook_context(app: &SheetApp, sheet_idx: usize, selection: (u32, u32
                             &cell.value,
                             &st.format,
                         );
-                        let hidden = active_sh.protection.is_some() && st.hidden;
-                        let desc = match cell.formula.as_ref().filter(|_| !hidden) {
-                            Some(f) => format!("{}=[={f} -> {disp}]", cell_name(rr, cc)),
-                            None => format!("{}={disp}", cell_name(rr, cc)),
+                        let desc = match &cell.formula {
+                            Some(f) if !app.wb.is_formula_hidden(sheet_idx, rr, cc) => {
+                                format!("{}=[={f} -> {disp}]", cell_name(rr, cc))
+                            }
+                            _ => format!("{}={disp}", cell_name(rr, cc)),
                         };
                         sel_items.push(desc);
                         if sel_items.len() >= 32 {
@@ -1960,10 +1961,11 @@ fn build_workbook_context(app: &SheetApp, sheet_idx: usize, selection: (u32, u32
                             &cell.value,
                             &st.format,
                         );
-                        let hidden = active_sh.protection.is_some() && st.hidden;
-                        cols.push(match cell.formula.as_ref().filter(|_| !hidden) {
-                            Some(f) => format!("{}:{} [={f}]", cell_name(rr, cc), disp),
-                            None => format!("{}:{}", cell_name(rr, cc), disp),
+                        cols.push(match &cell.formula {
+                            Some(f) if !app.wb.is_formula_hidden(sheet_idx, rr, cc) => {
+                                format!("{}:{} [={f}]", cell_name(rr, cc), disp)
+                            }
+                            _ => format!("{}:{}", cell_name(rr, cc), disp),
                         });
                     }
                 }
@@ -8019,10 +8021,17 @@ impl SheetApp {
         }
         if jump_preview && self.ai_session_matches_active_doc() {
             if let Some(prev) = self.ai.pending_preview.clone() {
-                if prev.sheet_idx < self.wb.sheets.len() && prev.sheet_idx != self.sheet_idx {
-                    self.switch_sheet_view(prev.sheet_idx);
+                let blocked = prev.rects.first().is_some_and(|&(r1, c1, r2, c2)| {
+                    self.rect_sel_blocked_on(prev.sheet_idx, (r1, c1), (r2, c2))
+                });
+                let shown = !blocked
+                    && (prev.sheet_idx == self.sheet_idx
+                        || (prev.sheet_idx < self.wb.sheets.len()
+                            && self.switch_sheet_view(prev.sheet_idx)));
+                if blocked {
+                    self.block_selection();
                 }
-                if let Some(&(r1, c1, r2, c2)) = prev.rects.first() {
+                if shown && let Some(&(r1, c1, r2, c2)) = prev.rects.first() {
                     self.doc.view.extra_sel.clear();
                     self.sel = (r1, c1);
                     self.sel_end = (r2, c2);

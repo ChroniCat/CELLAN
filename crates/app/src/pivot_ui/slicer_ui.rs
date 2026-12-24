@@ -356,6 +356,13 @@ pub(super) fn set_slicer_keep_non_intrusive(model: &mut PivotTableModel, col: u3
 }
 
 impl SheetApp {
+    fn slicer_display_sheet_index(&self, model: &PivotTableModel, sl: &PivotSlicerSpec) -> usize {
+        sl.display_sheet
+            .and_then(|id| self.wb.sheets.iter().position(|s| s.identity == id))
+            .unwrap_or(model.target_sheet)
+            .min(self.wb.sheets.len().saturating_sub(1))
+    }
+
     pub(crate) fn open_pivot_report_connections_dialog(&mut self, host_pid: u64, slicer_id: u64) {
         let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == host_pid) else {
             return;
@@ -423,6 +430,48 @@ impl SheetApp {
             })
             .map(|p| p.id)
             .collect();
+        // 原子预检：在修改任何透视表/切片器前，检查宿主及受影响切片器所在表的 EditObjects 权限，
+        // 以及宿主透视表和所有新增/更新/断开连接的目标透视表所在表的 PivotTables/锁定权限。
+        let host_sl_ref = &self.wb.pivots[hidx].options.slicers[sidx];
+        let existing_cache = host_sl_ref.cache_name.clone();
+        let mut obj_sheets: Vec<usize> = vec![self.slicer_display_sheet_index(&self.wb.pivots[hidx], host_sl_ref)];
+        let mut affected_pivots: Vec<usize> = vec![hidx];
+        for (pidx, p) in self.wb.pivots.iter().enumerate() {
+            if p.id == host_pid {
+                continue;
+            }
+            let existing_pos = (!existing_cache.is_empty())
+                .then(|| p.options.slicers.iter().position(|s| s.cache_name == existing_cache))
+                .flatten();
+            let compatible = compatible_pids.contains(&p.id);
+            let will_connect = connected_pids.contains(&p.id) && (compatible || existing_pos.is_some());
+            let will_disconnect = !will_connect && existing_pos.is_some();
+            if will_connect || will_disconnect {
+                affected_pivots.push(pidx);
+                if let Some(pos) = existing_pos {
+                    obj_sheets.push(self.slicer_display_sheet_index(p, &p.options.slicers[pos]));
+                }
+            }
+        }
+        obj_sheets.sort_unstable();
+        obj_sheets.dedup();
+        for disp_si in obj_sheets {
+            if !self.write_preflight_on_op(
+                disp_si,
+                &[],
+                "更新切片器报表连接",
+                Some(sheetcore::protection::ProtOp::EditObjects),
+            ) {
+                return;
+            }
+        }
+        for pidx in affected_pivots {
+            let p = &self.wb.pivots[pidx];
+            if let Err(reason) = self.check_pivot_write(p.target_sheet, p.rect) {
+                self.status = reason;
+                return;
+            }
+        }
         let pivots_before = self.wb.pivots.clone();
         let removed_before = self.wb.pivots_removed_parts.clone();
 
@@ -691,57 +740,91 @@ impl SheetApp {
             self.open_pivot_report_connections_dialog(dlg.pivot_id, dlg.slicer_id);
             return;
         }
-        if apply && !self.edit_blocked() {
-            if let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == dlg.pivot_id)
-                && let Some(sidx) = self.wb.pivots[pidx]
-                    .options
-                    .slicers
-                    .iter()
-                    .position(|s| s.id == dlg.slicer_id)
-            {
-                let pivots_before = self.wb.pivots.clone();
-                let removed_before = self.wb.pivots_removed_parts.clone();
-                let cache = self.wb.pivots[pidx].options.slicers[sidx].cache_name.clone();
-                let target_sheet = self.wb.pivots[pidx].target_sheet;
-                let title = dlg.title.trim().to_string();
-                for p in &mut self.wb.pivots {
-                    for s in &mut p.options.slicers {
-                        let same = (p.id == dlg.pivot_id && s.id == dlg.slicer_id)
-                            || (!cache.is_empty() && s.cache_name == cache);
-                        if same {
-                            if !title.is_empty() {
-                                s.title = title.clone();
-                            }
-                            s.columns = dlg.columns.clamp(1, 6);
-                            s.style_preset = dlg.style_preset.min(5);
-                            p.modified = true;
-                        }
-                    }
-                }
-                if self.wb.pivots != pivots_before {
-                    self.commit_pivot_tx(
-                        "修改切片器设置".to_string(),
-                        (self.sheet_idx, self.sel.0, self.sel.1),
-                        PivotUndoEdit {
-                            relocation: None,
-                            target_sheet,
-                            inserted_sheets: Vec::new(),
-                            linked_charts: Vec::new(),
-                            deltas: Vec::new(),
-                            col_widths: Vec::new(),
-                            pivots_before,
-                            pivots_after: self.wb.pivots.clone(),
-                            removed_before,
-                            removed_after: self.wb.pivots_removed_parts.clone(),
-                        },
-                    );
-                }
-            }
+        if apply {
+            let _ = self.apply_pivot_slicer_settings(&dlg);
             return;
         }
         if !close_now && open {
             self.pivot_ui.slicer_settings_dialog = Some(dlg);
         }
+    }
+
+    pub(crate) fn apply_pivot_slicer_settings(&mut self, dlg: &PivotSlicerSettingsDialog) -> bool {
+        if self.edit_blocked() {
+            return false;
+        }
+        let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == dlg.pivot_id) else {
+            return false;
+        };
+        let Some(sidx) = self.wb.pivots[pidx]
+            .options
+            .slicers
+            .iter()
+            .position(|s| s.id == dlg.slicer_id)
+        else {
+            return false;
+        };
+        let cache = self.wb.pivots[pidx].options.slicers[sidx].cache_name.clone();
+        let mut obj_sheets: Vec<usize> = Vec::new();
+        for p in &self.wb.pivots {
+            for s in &p.options.slicers {
+                let same = (p.id == dlg.pivot_id && s.id == dlg.slicer_id)
+                    || (!cache.is_empty() && s.cache_name == cache);
+                if same {
+                    obj_sheets.push(self.slicer_display_sheet_index(p, s));
+                }
+            }
+        }
+        obj_sheets.sort_unstable();
+        obj_sheets.dedup();
+        for disp_si in obj_sheets {
+            if !self.write_preflight_on_op(
+                disp_si,
+                &[],
+                "修改切片器设置",
+                Some(sheetcore::protection::ProtOp::EditObjects),
+            ) {
+                return false;
+            }
+        }
+        let pivots_before = self.wb.pivots.clone();
+        let removed_before = self.wb.pivots_removed_parts.clone();
+        let target_sheet = self.wb.pivots[pidx].target_sheet;
+        let title = dlg.title.trim().to_string();
+        for p in &mut self.wb.pivots {
+            for s in &mut p.options.slicers {
+                let same = (p.id == dlg.pivot_id && s.id == dlg.slicer_id)
+                    || (!cache.is_empty() && s.cache_name == cache);
+                if same {
+                    if !title.is_empty() {
+                        s.title = title.clone();
+                    }
+                    s.columns = dlg.columns.clamp(1, 6);
+                    s.style_preset = dlg.style_preset.min(5);
+                    p.modified = true;
+                }
+            }
+        }
+        if self.wb.pivots != pivots_before {
+            self.commit_pivot_tx(
+                "修改切片器设置".to_string(),
+                (self.sheet_idx, self.sel.0, self.sel.1),
+                PivotUndoEdit {
+                    relocation: None,
+                    target_sheet,
+                    inserted_sheets: Vec::new(),
+                    linked_charts: Vec::new(),
+                    deltas: Vec::new(),
+                    col_widths: Vec::new(),
+                    pivots_before,
+                    pivots_after: self.wb.pivots.clone(),
+                    removed_before,
+                    removed_after: self.wb.pivots_removed_parts.clone(),
+                },
+            );
+            return true;
+        }
+        false
     }
 
     pub(crate) fn draw_pivot_report_connections_dialog(&mut self, ctx: &egui::Context) {
@@ -971,6 +1054,13 @@ impl SheetApp {
         let blocked = self.is_edit_blocked()
             || self.chrome.dialog_modal
             || ui_kit::is_dialog_blocking(ctx);
+        let can_edit_objects = self
+            .wb
+            .sheet(sheet_idx)
+            .protection
+            .as_ref()
+            .is_none_or(|p| p.can(sheetcore::protection::ProtOp::EditObjects));
+        let obj_blocked = blocked || !can_edit_objects;
         let mut to_refresh: Vec<(u64, u32, Vec<String>, Option<Option<(String, String)>>)> =
             Vec::new();
         let mut drawn: HashSet<(String, String)> = HashSet::new();
@@ -1081,7 +1171,11 @@ impl SheetApp {
                                 // 拖拽标题条
                                 let (trect, tresp) = ui.allocate_exact_size(
                                     Vec2::new(card_w, 28.0),
-                                    Sense::click_and_drag(),
+                                    if obj_blocked {
+                                        Sense::hover()
+                                    } else {
+                                        Sense::click_and_drag()
+                                    },
                                 );
                                 ui.painter().rect_filled(
                                     trect,
@@ -1104,13 +1198,13 @@ impl SheetApp {
                                 let x_resp = ui.interact(
                                     x_rect,
                                     area_id.with("x"),
-                                    if blocked { Sense::hover() } else { Sense::click() },
+                                    if obj_blocked { Sense::hover() } else { Sense::click() },
                                 );
-                                if !blocked && x_resp.hovered() {
+                                if !obj_blocked && x_resp.hovered() {
                                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     ui.painter().rect_filled(x_rect, 4.0, pal.hover);
                                 }
-                                if !blocked
+                                if !obj_blocked
                                     && x_resp
                                         .on_hover_text(crate::i18n::pick(
                                             "删除此控件",
@@ -1136,13 +1230,13 @@ impl SheetApp {
                                 let cfg_resp = ui.interact(
                                     cfg_rect,
                                     area_id.with("cfg"),
-                                    if blocked { Sense::hover() } else { Sense::click() },
+                                    if obj_blocked { Sense::hover() } else { Sense::click() },
                                 );
-                                if !blocked && cfg_resp.hovered() {
+                                if !obj_blocked && cfg_resp.hovered() {
                                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     ui.painter().rect_filled(cfg_rect, 4.0, pal.hover);
                                 }
-                                if !blocked
+                                if !obj_blocked
                                     && cfg_resp
                                         .on_hover_text(crate::i18n::pick(
                                             "设置标题、列数、配色与报表连接…",
@@ -1213,7 +1307,7 @@ impl SheetApp {
                                     let ms_resp = ui.interact(
                                         ms_rect,
                                         area_id.with("multi"),
-                                        if blocked { Sense::hover() } else { Sense::click() },
+                                        if obj_blocked { Sense::hover() } else { Sense::click() },
                                     );
                                     if sl.multi_select {
                                         ui.painter().rect_filled(ms_rect, 3.0, active_fill);
@@ -1223,13 +1317,13 @@ impl SheetApp {
                                             Stroke::new(1.0_f32, accent),
                                             egui::StrokeKind::Inside,
                                         );
-                                    } else if !blocked && ms_resp.hovered() {
+                                    } else if !obj_blocked && ms_resp.hovered() {
                                         ui.painter().rect_filled(ms_rect, 3.0, pal.hover);
                                     }
-                                    if !blocked && ms_resp.hovered() {
+                                    if !obj_blocked && ms_resp.hovered() {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     }
-                                    if !blocked
+                                    if !obj_blocked
                                         && ms_resp
                                             .on_hover_text(crate::i18n::pick(
                                                 "切换多选模式（Alt+S）",
@@ -1270,15 +1364,15 @@ impl SheetApp {
                                     trect.center().y - title_g.size().y * 0.5,
                                 );
                                 ui.painter().galley(title_pos, title_g, pal.text);
-                                if tresp.drag_started() && !blocked {
+                                if tresp.drag_started() && !obj_blocked {
                                     drag_started = true;
                                 }
-                                if tresp.dragged() && !blocked {
+                                if tresp.dragged() && !obj_blocked {
                                     let d = tresp.drag_delta() / scale;
                                     sl.pos[0] = (sl.pos[0] + d.x).max(0.0);
                                     sl.pos[1] = (sl.pos[1] + d.y).max(0.0);
                                 }
-                                if tresp.drag_stopped() && !blocked {
+                                if tresp.drag_stopped() && !obj_blocked {
                                     drag_stopped = true;
                                 }
 
@@ -1358,7 +1452,7 @@ impl SheetApp {
                                                     egui::Layout::right_to_left(egui::Align::Center),
                                                     |ui| {
                                                         let mut lvl = cur_lvl;
-                                                        ui.add_enabled_ui(!blocked, |ui| {
+                                                        ui.add_enabled_ui(!obj_blocked, |ui| {
                                                             let lvl_opts = [
                                                                 (0u8, crate::i18n::pick("年", "Year")),
                                                                 (1, crate::i18n::pick("季度", "Quarter")),
@@ -1782,7 +1876,7 @@ impl SheetApp {
 
                 // 右下角拖拽缩放手柄（同时调整 width / height）
                 let card_rect = area_resp.response.rect;
-                if card_rect.is_positive() && !blocked {
+                if card_rect.is_positive() && !obj_blocked {
                     let grip = Rect::from_min_max(
                         Pos2::new(card_rect.right() - 12.0, card_rect.bottom() - 12.0),
                         card_rect.max,
@@ -1822,15 +1916,16 @@ impl SheetApp {
                 }
 
                 let sl_col = sl.col;
-                if drag_started && self.pivot_ui.slicer_drag_before.is_none() {
+                if drag_started && !obj_blocked && self.pivot_ui.slicer_drag_before.is_none() {
                     self.pivot_ui.slicer_drag_before = Some(self.wb.pivots.clone());
                 }
-                if !blocked && self.wb.pivots[pidx].options.slicers[si] != sl {
+                if !obj_blocked && self.wb.pivots[pidx].options.slicers[si] != sl {
                     self.wb.pivots[pidx].modified = true;
                     self.wb.dirty = true;
                     self.wb.pivots[pidx].options.slicers[si] = sl;
                 }
                 if drag_stopped
+                    && !obj_blocked
                     && let Some(pivots_before) = self.pivot_ui.slicer_drag_before.take()
                     && pivots_before != self.wb.pivots
                 {
@@ -1879,9 +1974,41 @@ impl SheetApp {
             && let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pid)
         {
             let target_sheet = self.wb.pivots[pidx].target_sheet;
-            if let Err(reason) = self.check_pivot_write(target_sheet, self.wb.pivots[pidx].rect) {
-                self.status = reason;
-                return;
+            let mut obj_sheets: Vec<usize> = vec![sheet_idx];
+            let mut affected_pivots: Vec<usize> = vec![pidx];
+            for (mi, model) in self.wb.pivots.iter().enumerate() {
+                for s in &model.options.slicers {
+                    let drop_it = if !cache_name.is_empty() {
+                        s.cache_name == cache_name
+                    } else {
+                        model.id == pid && s.id == sid
+                    };
+                    if drop_it {
+                        obj_sheets.push(self.slicer_display_sheet_index(model, s));
+                        affected_pivots.push(mi);
+                    }
+                }
+            }
+            obj_sheets.sort_unstable();
+            obj_sheets.dedup();
+            affected_pivots.sort_unstable();
+            affected_pivots.dedup();
+            for disp_si in obj_sheets {
+                if !self.write_preflight_on_op(
+                    disp_si,
+                    &[],
+                    "删除透视表切片器",
+                    Some(sheetcore::protection::ProtOp::EditObjects),
+                ) {
+                    return;
+                }
+            }
+            for mi in affected_pivots {
+                let p = &self.wb.pivots[mi];
+                if let Err(reason) = self.check_pivot_write(p.target_sheet, p.rect) {
+                    self.status = reason;
+                    return;
+                }
             }
             let pivots_before = self.wb.pivots.clone();
             let removed_before = self.wb.pivots_removed_parts.clone();
@@ -2859,5 +2986,172 @@ mod tests {
         // Cache sharedItems order is East(0), West(1), North(2)
         assert!(sc.contains(r#"<i x="0" s="1"/><i x="1" s="0"/><i x="2" s="1"/>"#), "{sc}");
         assert!(pt.contains(r#"<item h="1" x="1"/>"#), "{pt}");
+    }
+
+    #[test]
+    fn h10_slicer_settings_connections_picker_and_drag_enforce_edit_objects_and_pivot_perms() {
+        use sheetcore::model::Workbook;
+        use sheetcore::pivot::Agg;
+        use sheetcore::pivot_multi::{AxisField, PivotLayout, ShowAs, ValueField};
+
+        let _env = crate::test_env::TestEnv::new("h10-slicer-edit-objects");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb = Workbook::new_blank();
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.name = "Data".into();
+            sh.set(0, 0, Cell { value: Value::Text("Region".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Sales".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("East".into()), formula: None });
+            sh.set(1, 1, Cell { value: Value::Number(100.0), formula: None });
+            sh.set(2, 0, Cell { value: Value::Text("West".into()), formula: None });
+            sh.set(2, 1, Cell { value: Value::Number(200.0), formula: None });
+        }
+        app.wb.sheets.push(sheetcore::model::Sheet::new("Report1"));
+        app.wb.sheets.push(sheetcore::model::Sheet::new("Report2"));
+
+        let unlocked_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            locked: false,
+            ..Default::default()
+        });
+        for si in [1usize, 2usize] {
+            let sh = app.wb.sheet_mut(si);
+            for r in 0..8u32 {
+                for c in 0..4u32 {
+                    sh.set_style(r, c, unlocked_sid);
+                }
+            }
+        }
+
+        let make = |wb: &Workbook, name: &str, sheet: usize| {
+            let mut m = PivotTableModel::new(
+                name.into(),
+                "Data".into(),
+                Some(wb.sheets[0].identity),
+                sheet,
+                (0, 0),
+                PivotSpec2 {
+                    source: (0, 0, 2, 1),
+                    rows: vec![AxisField { col: 0, group: GroupBy::None }],
+                    cols: vec![],
+                    filters: vec![],
+                    values: vec![ValueField {
+                        col: 1,
+                        agg: Agg::Sum,
+                        label: None,
+                        show_as: ShowAs::Normal,
+                        base: None,
+                    }],
+                    layout: PivotLayout::default(),
+                },
+            );
+            m.ensure_ext_synced();
+            m
+        };
+        let mut p1 = make(&app.wb, "P1", 1);
+        let p2 = make(&app.wb, "P2", 2);
+        let slicer_id = next_pivot_id();
+        p1.options.slicers.push(PivotSlicerSpec {
+            id: slicer_id,
+            col: 0,
+            title: "Region".into(),
+            pos: [20.0, 20.0],
+            width: 220.0,
+            height: 180.0,
+            columns: 1,
+            timeline: false,
+            ..Default::default()
+        });
+        let p1_id = p1.id;
+        let p2_id = p2.id;
+        app.wb.pivots.push(p1);
+        app.wb.pivots.push(p2);
+
+        // 1) Report1 protected with PivotTables=true, EditObjects=false:
+        //    settings, report connections, picker add/remove, and drag/resize/delete must all be blocked!
+        let mut prot1 = sheetcore::protection::SheetProtection::default();
+        prot1.perms.pivot_tables = true;
+        prot1.perms.edit_objects = false;
+        app.wb.sheet_mut(1).protection = Some(prot1);
+        app.sheet_idx = 1;
+        app.wb.dirty = false;
+
+        let dlg = PivotSlicerSettingsDialog {
+            pivot_id: p1_id,
+            slicer_id,
+            title: "Hacked".into(),
+            columns: 3,
+            style_preset: 2,
+            timeline: false,
+        };
+        assert!(!app.apply_pivot_slicer_settings(&dlg));
+        assert_eq!(app.wb.pivots[0].options.slicers[0].title, "Region");
+        assert!(!app.wb.dirty);
+
+        app.apply_pivot_report_connections(p1_id, slicer_id, &[p1_id, p2_id]);
+        assert!(app.wb.pivots[1].options.slicers.is_empty());
+        assert!(!app.wb.dirty);
+
+        let p0_snap = app.wb.pivots[0].clone_for_compute();
+        let profiles = app.profiles_for_pivot(&p0_snap);
+        app.apply_pivot_slicer_picker_selection(0, false, vec![], &profiles);
+        assert_eq!(app.wb.pivots[0].options.slicers.len(), 1);
+        assert!(!app.wb.dirty);
+
+        // Simulate dragging across slicer header when EditObjects == false -> pos unchanged!
+        let run = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                    events,
+                    ..Default::default()
+                },
+                |c| app.draw_modern_pivot_slicers(c),
+            );
+        };
+        run(&mut app, vec![]);
+        run(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(Pos2::new(60.0, 32.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(60.0, 32.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run(&mut app, vec![egui::Event::PointerMoved(Pos2::new(160.0, 120.0))]);
+        run(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(160.0, 120.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.wb.pivots[0].options.slicers[0].pos, [20.0, 20.0]);
+        assert!(!app.wb.dirty);
+
+        // 2) Enable EditObjects=true on Report1, but protect Report2 with PivotTables=false:
+        //    apply_pivot_report_connections connecting P2 must be rejected atomically!
+        app.wb.sheet_mut(1).protection.as_mut().unwrap().perms.edit_objects = true;
+        let mut prot2 = sheetcore::protection::SheetProtection::default();
+        prot2.perms.pivot_tables = false;
+        prot2.perms.edit_objects = true;
+        app.wb.sheet_mut(2).protection = Some(prot2);
+        app.apply_pivot_report_connections(p1_id, slicer_id, &[p1_id, p2_id]);
+        assert!(app.wb.pivots[1].options.slicers.is_empty());
+        assert!(!app.wb.dirty);
+
+        // 3) Allowing PivotTables=true on Report2 lets settings & report connections succeed!
+        app.wb.sheet_mut(2).protection.as_mut().unwrap().perms.pivot_tables = true;
+        assert!(app.apply_pivot_slicer_settings(&dlg));
+        assert_eq!(app.wb.pivots[0].options.slicers[0].title, "Hacked");
+        app.apply_pivot_report_connections(p1_id, slicer_id, &[p1_id, p2_id]);
+        assert_eq!(app.wb.pivots[1].options.slicers.len(), 1);
     }
 }

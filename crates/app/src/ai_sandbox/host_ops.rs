@@ -1940,6 +1940,7 @@ impl WorkbookBridge {
                 if let Some(cell) = sh.get(r, c) {
                     vrow.push(RangeCellValue::from_sheet_value(&cell.value));
                     if include_formulas
+                        && !self.working_wb.is_formula_hidden(si, r, c)
                         && let Some(f) = cell.formula.as_deref()
                         && !f.is_empty()
                         && !crate::ai_quick_actions::formula_hidden(&self.working_wb.styles, sh, r, c)
@@ -5095,5 +5096,60 @@ assert bad_type
             assert_eq!(app.wb.sheet(1).value(0, 0), Value::Number(777.0));
             assert!((app.wb.sheet(0).rows.size(0) - 44.0).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn h9_sandbox_read_range_redacts_hidden_formulas() {
+        let _env = crate::test_env::TestEnv::new("h9-sandbox-hidden-formulas");
+        let mut wb = Workbook::new_blank();
+        let hidden_sid = wb.styles.intern(sheetcore::style::CellStyle {
+            hidden: true,
+            ..Default::default()
+        });
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(5.0), formula: None });
+            sh.set(
+                0,
+                1,
+                Cell {
+                    value: Value::Number(45.0),
+                    formula: Some("=A1*9".into()),
+                },
+            );
+            sh.set_style(0, 1, hidden_sid);
+            sh.set(
+                1,
+                1,
+                Cell {
+                    value: Value::Number(6.0),
+                    formula: Some("=A1+1".into()),
+                },
+            );
+            sh.protection = Some(sheetcore::protection::SheetProtection::default());
+        }
+
+        let mut bridge = WorkbookBridge::from_workbook(&wb, 0, &[], None).unwrap();
+        let resp = bridge.handle_call(req(
+            "wb_read_range",
+            vec![json!("Sheet1"), json!("A1:B2")],
+            vec![],
+        ));
+        let HostResponse::RangeData(data) = resp else {
+            panic!("expected RangeData, got {resp:?}");
+        };
+        assert!(data.include_formulas);
+        assert!(
+            data.sparse_formulas.iter().all(|&(r, c, _)| (r, c) != (0, 1)),
+            "hidden formula B1 must be omitted from sparse_formulas: {:?}",
+            data.sparse_formulas
+        );
+        assert!(
+            data.sparse_formulas
+                .iter()
+                .any(|(r, c, f)| (*r, *c) == (1, 1) && f == "=A1+1"),
+            "visible formula B2 must remain in sparse_formulas: {:?}",
+            data.sparse_formulas
+        );
     }
 }

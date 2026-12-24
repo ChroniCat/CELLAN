@@ -380,6 +380,14 @@ impl SheetApp {
                 cloned
             });
         let block = normalized_block.as_ref().unwrap_or(block);
+        let dst_protected = self
+            .wb
+            .sheet(si)
+            .protection
+            .as_ref()
+            .is_some_and(|p| p.sheet);
+        let mut prot_cache: std::collections::HashMap<(bool, bool, u16), u16> =
+            std::collections::HashMap::new();
         let mut style_cache: std::collections::HashMap<OfficeStyleKey<'_>, Option<u16>> =
             std::collections::HashMap::new();
         let parse_office_num = |s: &str| -> Result<f64, std::num::ParseFloatError> {
@@ -444,10 +452,17 @@ impl SheetApp {
                     match sheetcore::clipboard_xmlss::iso_to_serial(self.wb.date_system, text) {
                         Some((serial, _)) => {
                             if cell.num_format.trim().is_empty() {
-                                let sid = self.wb.styles.intern(sheetcore::style::CellStyle {
+                                let mut date_st = sheetcore::style::CellStyle {
                                     format: "yyyy-mm-dd".into(),
                                     ..Default::default()
-                                });
+                                };
+                                if dst_protected {
+                                    let old_st =
+                                        self.wb.styles.get(self.wb.sheet(si).style_of(r, c));
+                                    (date_st.locked, date_st.hidden) =
+                                        (old_st.locked, old_st.hidden);
+                                }
+                                let sid = self.wb.styles.intern(date_st);
                                 self.wb.sheet_mut(si).set_style(r, c, sid);
                             }
                             Value::Number(serial)
@@ -490,6 +505,11 @@ impl SheetApp {
                     }
                 };
                 if let Some(id) = resolved_id {
+                    let id = if dst_protected {
+                        self.wb.protected_format_id(base_id, id, &mut prot_cache)
+                    } else {
+                        id
+                    };
                     self.wb.sheet_mut(si).set_style(r, c, id);
                 }
         }

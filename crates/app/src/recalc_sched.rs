@@ -99,6 +99,14 @@ pub(crate) trait RecalcSchedHost {
     fn push_goto_history(&mut self, si: usize, r: u32, c: u32);
     fn switch_sheet_view(&mut self, idx: usize) -> bool;
     fn ensure_visible(&mut self);
+    fn filter_selectable_rects_on(
+        &self,
+        _sheet: usize,
+        rects: Vec<(u32, u32, u32, u32)>,
+    ) -> Vec<(u32, u32, u32, u32)> {
+        rects
+    }
+    fn block_selection(&mut self) {}
 }
 
 // ============================================================================
@@ -2610,24 +2618,55 @@ pub(crate) fn jump_precedents_or_dependents(
             };
             return;
         }
-        let target_sheet = targets
-            .iter()
-            .find(|t| t.0 == si)
-            .map(|t| t.0)
-            .unwrap_or(targets[0].0);
-        let on_sheet: Vec<(u32, u32, u32, u32)> = targets
-            .iter()
-            .filter(|t| t.0 == target_sheet)
-            .map(|&(_, a, b, c2, d)| (a, b, c2, d))
+        let mut sheet_order: Vec<usize> = Vec::new();
+        if targets.iter().any(|t| t.0 == si) {
+            sheet_order.push(si);
+        }
+        for t in &targets {
+            if !sheet_order.contains(&t.0) {
+                sheet_order.push(t.0);
+            }
+        }
+        let grouped: Vec<(usize, Vec<(u32, u32, u32, u32)>)> = sheet_order
+            .into_iter()
+            .map(|tsi| {
+                let rects = targets
+                    .iter()
+                    .filter(|t| t.0 == tsi)
+                    .map(|&(_, a, b, c2, d)| (a, b, c2, d))
+                    .collect();
+                (tsi, rects)
+            })
             .collect();
-        (si, ar, ac, target_sheet, on_sheet)
+        (si, ar, ac, grouped)
     };
 
-    let (si, ar, ac, target_sheet, on_sheet) = jump_plan;
-    host.push_goto_history(si, ar, ac);
-    if target_sheet != host.ctx_mut().sheet_idx {
-        host.switch_sheet_view(target_sheet);
+    let (si, ar, ac, grouped) = jump_plan;
+    let mut selected_target: Option<(usize, Vec<(u32, u32, u32, u32)>)> = None;
+    let mut only_hidden = true;
+    for (tsi, rects) in grouped {
+        if host.ctx_mut().wb.sheet(tsi).is_hidden() {
+            continue;
+        }
+        only_hidden = false;
+        let filtered = host.filter_selectable_rects_on(tsi, rects);
+        if !filtered.is_empty() {
+            selected_target = Some((tsi, filtered));
+            break;
+        }
     }
+    let Some((target_sheet, on_sheet)) = selected_target else {
+        if only_hidden {
+            *host.ctx_mut().status = "相关单元格都在隐藏的工作表里，请先取消隐藏".into();
+        } else {
+            host.block_selection();
+        }
+        return;
+    };
+    if target_sheet != host.ctx_mut().sheet_idx && !host.switch_sheet_view(target_sheet) {
+        return;
+    }
+    host.push_goto_history(si, ar, ac);
     let first = on_sheet[0];
     {
         let ctx = host.ctx_mut();
@@ -3484,6 +3523,7 @@ mod tests {
             used_dirty_graph: false,
             host: None,
             original: None,
+            adopted_encryption: None,
         });
         host.tasks.save_recalculating = true;
         poll_silent_recalc(&mut host);
@@ -3512,6 +3552,7 @@ mod tests {
             used_dirty_graph: false,
             host: None,
             original: None,
+            adopted_encryption: None,
         });
         host.tasks.save_recalculating = false;
         host.wb.sheet_mut(0).set(

@@ -560,7 +560,64 @@ pub fn workbook_fingerprint(wb: &crate::model::Workbook) -> u64 {
     }
     mix(&mut h, u64::from(wb.calc_manual));
     mix(&mut h, u64::from(wb.calc_pending));
-    mix(&mut h, u64::from(wb.encryption.is_some()));
+    match &wb.encryption {
+        Some(enc) => {
+            mix(&mut h, 1);
+            // Non-reversible cryptographic digest of `(password, spin)` so password or spin changes
+            // always invalidate idle-skip fingerprints without exposing plaintext bytes.
+            let mut enc_hash = Sha256::new();
+            enc_hash.update(b"cellan-wb-fp-open-pw-v1\0");
+            enc_hash.update(enc.spin.to_le_bytes());
+            enc_hash.update((enc.password.len() as u64).to_le_bytes());
+            enc_hash.update(enc.password.as_bytes());
+            let digest = enc_hash.finalize();
+            mix(&mut h, u64::from_le_bytes(digest[0..8].try_into().unwrap()));
+            mix(&mut h, u64::from_le_bytes(digest[8..16].try_into().unwrap()));
+        }
+        None => mix(&mut h, 0),
+    }
+    match &wb.file_sharing {
+        Some(fs) => {
+            mix(&mut h, 1);
+            mix(&mut h, u64::from(fs.read_only_recommended));
+            mix_bytes(&mut h, fs.user_name.as_bytes());
+            mix_bytes(&mut h, fs.verifier.algorithm.as_bytes());
+            mix_bytes(&mut h, fs.verifier.hash.as_bytes());
+            mix_bytes(&mut h, fs.verifier.salt.as_bytes());
+            mix(&mut h, u64::from(fs.verifier.spin));
+            mix(
+                &mut h,
+                fs.verifier.legacy.map_or(0, |v| (u64::from(v) << 1) | 1),
+            );
+        }
+        None => mix(&mut h, 0),
+    }
+    match &wb.protection {
+        Some(prot) => {
+            mix(&mut h, 1);
+            mix(
+                &mut h,
+                u64::from(prot.lock_structure)
+                    | (u64::from(prot.lock_windows) << 1)
+                    | (u64::from(prot.lock_revision) << 2),
+            );
+            mix_bytes(&mut h, prot.algorithm.as_bytes());
+            mix_bytes(&mut h, prot.hash.as_bytes());
+            mix_bytes(&mut h, prot.salt.as_bytes());
+            mix(&mut h, u64::from(prot.spin));
+            mix(&mut h, prot.legacy.map_or(0, |v| (u64::from(v) << 1) | 1));
+            mix_bytes(&mut h, prot.revisions_algorithm.as_bytes());
+            mix_bytes(&mut h, prot.revisions_hash.as_bytes());
+            mix_bytes(&mut h, prot.revisions_salt.as_bytes());
+            mix(&mut h, u64::from(prot.revisions_spin));
+            mix(
+                &mut h,
+                prot.revisions_legacy
+                    .map_or(0, |v| (u64::from(v) << 1) | 1),
+            );
+        }
+        None => mix(&mut h, 0),
+    }
     mix(&mut h, wb.styles.len() as u64);
     mix(&mut h, wb.names.len() as u64);
     mix(&mut h, wb.pivots.len() as u64);
@@ -1646,6 +1703,11 @@ impl Vault {
         wb: &crate::model::Workbook,
         req: CaptureWorkbookRequest,
     ) -> Result<CaptureOutcome, VaultError> {
+        if wb.lacks_local_open_password() {
+            return Err(VaultError::Other(
+                "原协作工作簿设有打开密码，本机不持有原密码，已阻止写入未加密的本地备份快照；请先使用「另存为」为副本设置打开密码".into(),
+            ));
+        }
         let mut ext = preferred_workbook_capture_ext(wb, req.ext.as_deref());
         let mut note = req.note;
 
@@ -1728,6 +1790,11 @@ impl Vault {
         req: CaptureWorkbookRequest,
         low_cpu: bool,
     ) -> Result<CaptureOutcome, VaultError> {
+        if wb.lacks_local_open_password() {
+            return Err(VaultError::Other(
+                "原协作工作簿设有打开密码，本机不持有原密码，已阻止写入未加密的本地备份快照；请先使用「另存为」为副本设置打开密码".into(),
+            ));
+        }
         let mut ext = preferred_workbook_capture_ext(&wb, req.ext.as_deref());
         let mut note = req.note;
 
@@ -5624,5 +5691,125 @@ mod perf_w3_tests {
         let nfd = tmp.path().join("財務部").join("レホ\u{309A}ート_か\u{3099}_Cafe\u{0301}.xlsx");
         assert_eq!(normalize_doc_path(&nfc), normalize_doc_path(&nfd));
         assert_eq!(doc_id_for_path(&nfc), doc_id_for_path(&nfd));
+    }
+
+    #[test]
+    fn c1_vault_rejects_host_open_password_without_local_password() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = Vault::open(tmp.path().join("vault")).unwrap();
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("机密协作表".into()), formula: None });
+        wb.host_has_open_password = true;
+        wb.encryption = None;
+        assert!(wb.password_protected());
+        assert!(wb.lacks_local_open_password());
+
+        let make_req = || CaptureWorkbookRequest {
+            doc_key: DocKey::Untitled("host-pw-guest-1".into()),
+            title: "机密协作表".into(),
+            original_path: None,
+            ext: Some("xlsx".into()),
+            trigger: BackupTrigger::Manual,
+            note: String::new(),
+        };
+
+        let err1 = vault
+            .capture_workbook(&wb, make_req())
+            .expect_err("capture_workbook must reject host_has_open_password without local password");
+        assert!(err1.to_string().contains("打开密码"), "{err1}");
+
+        let err2 = vault
+            .capture_workbook_owned(wb.clone(), make_req(), true)
+            .expect_err("capture_workbook_owned must reject host_has_open_password without local password");
+        assert!(err2.to_string().contains("打开密码"), "{err2}");
+
+        assert!(
+            vault.list_docs().unwrap().is_empty(),
+            "rejected captures must leave zero snapshots in vault"
+        );
+
+        // Once the guest sets a local copy password, capture succeeds and stores encrypted bytes.
+        wb.encryption = Some(crate::crypto::EncryptionSettings {
+            password: "GuestCopy#1".into(),
+            spin: 1000,
+        });
+        assert!(!wb.lacks_local_open_password());
+        let outcome = vault.capture_workbook_owned(wb, make_req(), false).unwrap();
+        assert!(outcome.meta().is_encrypted);
+    }
+
+    #[test]
+    fn h2_workbook_fingerprint_tracks_open_password_spin_and_file_sharing_policy() {
+        let mut wb = Workbook::new_blank();
+        let fp_plain = workbook_fingerprint(&wb);
+
+        wb.encryption = Some(crate::crypto::EncryptionSettings {
+            password: "PassA#1".into(),
+            spin: 1000,
+        });
+        let fp_pass_a = workbook_fingerprint(&wb);
+        assert_ne!(fp_plain, fp_pass_a);
+
+        wb.encryption = Some(crate::crypto::EncryptionSettings {
+            password: "PassB#2".into(),
+            spin: 1000,
+        });
+        let fp_pass_b = workbook_fingerprint(&wb);
+        assert_ne!(
+            fp_pass_a, fp_pass_b,
+            "changing open password text must change workbook_fingerprint"
+        );
+
+        wb.encryption = Some(crate::crypto::EncryptionSettings {
+            password: "PassB#2".into(),
+            spin: 5000,
+        });
+        let fp_spin = workbook_fingerprint(&wb);
+        assert_ne!(
+            fp_pass_b, fp_spin,
+            "changing encryption spin count must change workbook_fingerprint"
+        );
+
+        // FileSharing persistent policy fields must affect fingerprint, while runtime `authorized` must not.
+        let mut sharing = crate::file_sharing::FileSharing::new(
+            false,
+            "Owner".into(),
+            Some(crate::protection::legacy_hash("modpw1")),
+        );
+        wb.file_sharing = Some(sharing.clone());
+        let fp_fs_locked = workbook_fingerprint(&wb);
+        assert_ne!(fp_spin, fp_fs_locked);
+
+        assert!(sharing.authorize("modpw1"));
+        wb.file_sharing = Some(sharing.clone());
+        assert_eq!(
+            fp_fs_locked,
+            workbook_fingerprint(&wb),
+            "runtime-only FileSharing::authorized must not perturb workbook_fingerprint"
+        );
+
+        let mut sharing_ro = sharing.clone();
+        sharing_ro.read_only_recommended = true;
+        wb.file_sharing = Some(sharing_ro);
+        let fp_fs_ro = workbook_fingerprint(&wb);
+        assert_ne!(fp_fs_locked, fp_fs_ro);
+
+        let mut sharing_pw2 = sharing.clone();
+        sharing_pw2.set_password("modpw2");
+        wb.file_sharing = Some(sharing_pw2);
+        let fp_fs_pw2 = workbook_fingerprint(&wb);
+        assert_ne!(fp_fs_locked, fp_fs_pw2);
+
+        // Workbook structure/window protection changes must also change fingerprint.
+        wb.protection = Some(crate::protection::WorkbookProtection::new_with_password(
+            "struct1", true, false,
+        ));
+        let fp_prot1 = workbook_fingerprint(&wb);
+        assert_ne!(fp_fs_pw2, fp_prot1);
+        wb.protection = Some(crate::protection::WorkbookProtection::new_with_password(
+            "struct2", true, true,
+        ));
+        let fp_prot2 = workbook_fingerprint(&wb);
+        assert_ne!(fp_prot1, fp_prot2);
     }
 }

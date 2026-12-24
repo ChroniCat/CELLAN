@@ -1,0 +1,74 @@
+# Security, sheet-protection, e-signature & audit-chain 36-defect OCR remediation suite (C1-C12, H1-H18, M1-M6; 68 required regressions).
+# --- Crypto, Password, Backup, Recovery & Temp-file Isolation (C1-C2, H1-H3, H5, M1-M2; 7 core-lib + 6 app-bin) ---
+core-lib backup::recovery_wal::tests::c1_host_open_password_blocks_wal_delta_and_password_protected_flag
+core-lib backup::vault::perf_w3_tests::c1_vault_rejects_host_open_password_without_local_password
+core-lib backup::vault::perf_w3_tests::h2_workbook_fingerprint_tracks_open_password_spin_and_file_sharing_policy
+core-lib xlsx::delta::tests::h1_stage_grid_edits_writes_inside_caller_temp_dir_not_global_temp
+core-lib xlsx::structure::tests::h1_prepare_base_uses_private_workbook_dir_not_bare_temp
+core-lib xlsx::tests::h3_save_receipt_keeps_protection_dirty_on_concurrent_file_sharing_change
+core-lib xlsx::office::tests::h5_verify_biff_output_cipher_allows_password_removal_and_fails_closed_on_residual_cipher
+app-bin password_files_tests::c1_host_open_password_blocks_autorecover_backup_and_templates
+app-bin backup_center::tests::c2_restore_to_current_enforced_across_ui_host_and_worker_disk_signature
+app-bin lock_host_ocr_tests::h2_set_workbook_open_password_immediately_retires_plaintext_draft_even_when_autorecover_off
+app-bin lock_host_ocr_tests::h3_synced_wb_protection_requires_matching_file_sharing_policy
+app-bin ai_sandbox::io_helpers::perf_tests::m1_temp_file_guard_uses_private_workbook_dir_and_cleans_up_on_drop
+app-bin password_files_tests::m2_save_guest_copy_does_not_mutate_live_encryption_before_or_after_async_failure
+# --- Sheet Protection: Edits, Styles, Undo, Drag, Sort & Selection (C3-C5, C8, H6-H8, M3; 2 core-lib + 7 app-bin) ---
+core-lib model::store_edit_perf_regression_tests::c4_core_style_helpers_preserve_locked_and_hidden_on_protected_sheet
+core-lib undo::array_edit_tests::c5_c8_undo_rejects_hidden_bit_flip_format_cells_denied_and_locked_axis_permute
+app-bin cell_shift::track_d_tests::c5_c8_offline_room_tx_and_axis_permute_enforce_protection_atomically
+app-bin data_reorder::track_d_sort_tests::h8_sort_all_variants_require_sort_perm_and_unlocked_cells_and_reject_midflight_protection
+app-bin edit_regression_tests::c3_insert_symbol_quick_symbol_and_commit_edit_enforce_locks_and_hidden_formula
+app-bin edit_regression_tests::c4_protected_sheet_preserves_locked_and_hidden_bits_across_all_style_clear_paste_and_fill_paths
+app-bin edit_regression_tests::c8_move_axis_headers_requires_insert_and_delete_perms_and_unlocked_span
+app-bin edit_regression_tests::h6_h7_format_cells_denied_blocks_all_formatting_on_unlocked_cells_and_shift_insert_requires_insert_perm
+app-bin edit_regression_tests::m3_programmatic_selection_shortcuts_and_jumps_honor_select_locked_and_unlocked_perms
+# --- Sheet Protection: Dialogs, Hidden Formulas, Objects, Links & Palette (C6-C7, C9-C10, H9-H12, M4; 4 core-lib + 16 app-bin) ---
+core-lib clipboard_xmlss::columns::tests::h9_sparse_column_xmlss_omits_hidden_formula_on_protected_sheet
+core-lib search::wave5_search_tests::h9_search_in_formula_skips_hidden_formulas_on_protected_sheet
+core-lib formula::eval_steps::tests::h9_eval_steps_refuses_step_in_to_hidden_formula_on_protected_sheet
+core-lib formula::calc_sheet_tests::h9_formulatext_redacts_hidden_formulas_on_protected_sheet
+app-bin ai_agent::confirmation::perf_tests::h9_ai_confirmation_preview_redacts_hidden_formulas
+app-bin ai_agent::sheet_results::tests::h9_ai_inspect_search_and_context_redact_hidden_formulas
+app-bin ai_sandbox::host_ops::unit_tests::h9_sandbox_read_range_redacts_hidden_formulas
+app-bin app_dialogs::formulas::tests::h12_change_external_link_source_enforces_cross_sheet_and_structure_protection
+app-bin clipboard::copy::tests::h9_clipboard_copy_strips_hidden_formulas_on_protected_sheet
+app-bin clipboard::sparse::tests::h10_sparse_deferred_paste_with_comments_enforces_edit_objects
+app-bin command_palette::tests::m4_command_palette_blocks_disabled_entries_and_ribbon_dispatch
+app-bin comments_panel::ux_safety_onboarding_tests::h10_edit_objects_blocks_local_comment_thread_and_paste_comment_ops
+app-bin find_replace::tests::h9_find_results_redact_hidden_formula_and_h10_blocks_comment_replace
+app-bin pivot_ui::slicer_ui::tests::h10_slicer_settings_connections_picker_and_drag_enforce_edit_objects_and_pivot_perms
+app-bin small_dialogs::cell_sheet::tests::h11_hyperlink_perm_and_m3_internal_jump_guards
+app-bin small_dialogs::review_security::tests::c10_proof_fix_and_m3_jump_enforce_protection
+app-bin small_dialogs::review_security::tests::c7_revert_revision_enforces_protection_format_perm_and_preserves_lock_bits
+app-bin small_dialogs::review_security::tests::c9_zh_preview_and_convert_enforce_cross_sheet_protection_and_atomic_undo
+app-bin small_dialogs::what_if_formula::tests::c6_goal_seek_enforces_protection_and_isolates_preview_from_live_wb
+app-bin small_dialogs::what_if_formula::tests::h9_watch_window_redacts_hidden_formulas_and_m3_guards_jumps
+# --- Electronic Document Signing & Edit Audit Chain (C11-C12, H4, H13-H18, M5-M6; 3 core-lib + 9 app-bin) ---
+core-lib document_sign::replacement_tests::h4_signed_encrypted_biff8_private_edit_patches_and_reencrypts_cleanly
+core-lib document_sign::replacement_tests::h13_encrypted_signed_ooxml_status_and_overwrite_protection
+core-lib document_sign::replacement_tests::m5_signed_workbook_advances_signature_source_on_shared_revision_and_failover
+app-bin audit_store::tests::c12_cross_process_lock_write_atomic_fail_closed_quarantine_and_trust_cache
+app-bin audit_store::tests::h15_path_watermark_blocks_new_doc_id_bypass_and_same_seq_fork
+app-bin audit_ui::tests::c11_guest_strict_upgrade_on_dirty_workbook_commits_real_diff_and_avoids_double_shift
+app-bin audit_ui::tests::h16_audit_sync_with_dirty_concurrent_wb_does_not_poison_baseline_or_wipe_authors
+app-bin audit_ui::tests::h17_large_batch_over_200_cells_attributes_all_cells_and_syncs_undo_steps
+app-bin audit_ui::tests::h18_undo_preserves_remote_authors_pops_interleaved_bulk_and_tracks_local_merges
+app-bin audit_ui::tests::m6_pending_bulk_op_resolves_live_sheet_id_after_rename_and_recreate
+app-bin document_sign_ui::tests::m5_signed_resign_respects_watermark_cursor_and_rejects_guest_save_on_cancel_or_parked
+app-bin open_formula_tests::h14_signed_workbook_skips_auto_open_and_idle_xlinks_and_pivot_refresh
+# --- Re-review: fixes must not break ordinary use (3 core-lib + 11 app-bin) ---
+core-lib document_sign::replacement_tests::h13_encrypted_target_with_a_known_password_can_be_replaced
+core-lib document_sign::replacement_tests::m5_disk_digest_follows_the_signature_after_signing_again
+core-lib peer_meta::tests::h9_protecting_a_sheet_recalculates_formulatext
+app-bin password_files_tests::c1_saving_an_own_copy_ends_the_host_password_state
+app-bin sec_rereview_tests::c3_quick_symbol_does_not_replace_a_hidden_formula
+app-bin sec_rereview_tests::c4_fill_up_left_paste_variants_and_grouped_typing_keep_protection_bits
+app-bin sec_rereview_tests::c7_c10_revert_and_proofing_ignore_the_lock_of_the_current_cell
+app-bin sec_rereview_tests::h6_unlocked_cells_stay_editable_and_undoable_without_format_permission
+app-bin sec_rereview_tests::h9_hidden_formulas_cannot_be_filled_dragged_or_cut_into_view
+app-bin sec_rereview_tests::h12_change_source_only_checks_cells_that_use_the_link
+app-bin sec_rereview_tests::h15_confirmed_replacement_and_rename_do_not_raise_a_permanent_alarm
+app-bin sec_rereview_tests::h16_takeover_realigns_to_the_last_saved_version
+app-bin sec_rereview_tests::h17_h18_room_edits_and_structural_undo_keep_the_real_author
+app-bin sec_rereview_tests::m3_dedup_does_not_expand_the_selection_onto_locked_cells

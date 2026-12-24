@@ -1443,6 +1443,10 @@ impl SheetApp {
             CellShiftPhase::Undo
         };
         let Some(net) = &self.net else {
+            if let Err(reason) = self.check_room_cell_shift_protection(0, phase, &patch) {
+                self.status = reason;
+                return false;
+            }
             let effective_op = sheetcore::structural::CellShift::new(
                 patch.rect,
                 if patch.horizontal {
@@ -1594,13 +1598,19 @@ impl SheetApp {
         // Inserted and vacated cells fall back to the locked default, so an undo is judged by
         // the styles the original shift was allowed to move.
         let locked = if matches!(phase, CellShiftPhase::Undo) {
-            target.protection.is_some()
+            target.protection.as_ref().is_some_and(|p| p.sheet)
                 && patch.cells.iter().filter(|c| c.sheet == sheet).any(|c| {
                     let style = c.resolve_style(false, &patch.style_palette).0;
                     self.original_cell_locked(sheet, c.row, c.col, style)
                 })
         } else {
-            Self::rect_has_protected_locked_cell(&self.wb, target, rect)
+            target.protection.as_ref().is_some_and(|p| p.sheet)
+                && crate::column_clip::rect_has_any_locked_with_ranges(
+                    &self.wb,
+                    target,
+                    rect,
+                    |pr| self.range_edit_allowed_for_site(site, target.identity, pr),
+                )
         };
         if locked {
             return Err("位移区域包含受保护的单元格".into());
@@ -1618,8 +1628,8 @@ impl SheetApp {
             // Formulas on other sheets only follow the moved cells, as in Excel.
             let protected = si == sheet
                 && !matches!(phase, CellShiftPhase::Undo)
-                && target.protection.is_some()
-                && self.cell_locked_on(si, r, c);
+                && target.protection.as_ref().is_some_and(|p| p.sheet)
+                && self.cell_locked_for_site(site, si, r, c);
             if protected || self.doc.collab.locks.is_locked_by_other(si, r, c, site)
             {
                 return Err("关联单元格已锁定，已保留历史记录".into());
@@ -1691,6 +1701,7 @@ impl SheetApp {
         }
         let ops = crate::net::cell_shift_ops(site, first_ts, &patch, phase);
         let mut newer_on_target = std::collections::HashSet::new();
+        let mut changed = Vec::new();
         for (cell, op) in patch.cells.iter().zip(ops) {
             let value = sheetcore::Cell {
                 value: (&op.value).into(),
@@ -1703,6 +1714,7 @@ impl SheetApp {
                     .map_or_else(|| value.is_blank(), |old| old.same_input(&value))
                 {
                     sheet.set(cell.row, cell.col, value);
+                    changed.push((cell.sheet, cell.row, cell.col));
                 }
                 cell.apply_style(&mut self.wb, forward);
             } else if cell.sheet == sheet {
@@ -1712,6 +1724,7 @@ impl SheetApp {
         patch.replay_metadata_for_cells(&mut self.wb, forward, |row, col| {
             !newer_on_target.contains(&(row, col))
         });
+        self.audit_note_room_cells(site, &changed);
         self.finish_shift_edit();
         let ext_changes: Vec<_> =
             sheetcore::xlinks::ExternalRefChange::from_cell_shift_patch(&patch, forward)
@@ -2686,6 +2699,10 @@ impl SheetApp {
             CellShiftPhase::Undo
         };
         let Some(net) = &self.net else {
+            if let Err(reason) = self.check_room_tx_protection(0, phase, &patch) {
+                self.status = reason;
+                return false;
+            }
             let label = patch.label().to_owned();
             if let RoomTxPatch::SheetTab(st) = &*patch {
                 if !st.matches_replica(&self.wb, redo)
@@ -3057,6 +3074,311 @@ impl SheetApp {
         Ok(canonical)
     }
 
+    fn check_room_cell_shift_protection(
+        &self,
+        site: u32,
+        phase: CellShiftPhase,
+        patch: &CellShiftPatch,
+    ) -> Result<(), String> {
+        let forward = !matches!(phase, CellShiftPhase::Undo);
+        let sheet = patch.target_sheet();
+        let target = self
+            .wb
+            .sheets
+            .get(sheet)
+            .ok_or("目标工作表已更改，已保留历史记录")?;
+        if !target.protection.as_ref().is_some_and(|p| p.sheet) {
+            return Ok(());
+        }
+        let (r1, c1, r2, c2) = patch.rect;
+        let distance = if patch.insert == forward {
+            if patch.horizontal {
+                c2 - c1 + 1
+            } else {
+                r2 - r1 + 1
+            }
+        } else {
+            0
+        };
+        let rect = moved_extent(target, patch.rect, patch.horizontal, distance);
+        let locked = if matches!(phase, CellShiftPhase::Undo) {
+            patch.cells.iter().filter(|c| c.sheet == sheet).any(|c| {
+                let style = c.resolve_style(false, &patch.style_palette).0;
+                self.original_cell_locked(sheet, c.row, c.col, style)
+            })
+        } else {
+            crate::column_clip::rect_has_any_locked_with_ranges(&self.wb, target, rect, |pr| {
+                self.range_edit_allowed_for_site(site, target.identity, pr)
+            })
+        };
+        if locked {
+            return Err("位移区域包含受保护的单元格".into());
+        }
+        if !matches!(phase, CellShiftPhase::Undo)
+            && patch
+                .cells
+                .iter()
+                .filter(|c| c.sheet == sheet)
+                .any(|c| self.cell_locked_for_site(site, c.sheet, c.row, c.col))
+        {
+            return Err("关联单元格已锁定，已保留历史记录".into());
+        }
+        Ok(())
+    }
+
+    fn check_room_axis_permute_protection(
+        &self,
+        site: u32,
+        forward: bool,
+        ap: &AxisPermutePatch,
+    ) -> Result<(), String> {
+        let Some(sh) = self.wb.sheets.get(ap.sheet) else {
+            return Err("目标工作表已变更，无法移动行或列".into());
+        };
+        let Some(p) = sh.protection.as_ref().filter(|p| p.sheet) else {
+            return Ok(());
+        };
+        let (axis, eff_from, eff_n, eff_at) = ap.effective_move(forward);
+        let (ins_op, del_op, perm_msg, lock_msg) = match axis {
+            Axis::Row => (
+                sheetcore::protection::ProtOp::InsertRows,
+                sheetcore::protection::ProtOp::DeleteRows,
+                "工作表受保护：移动行需要同时授予「插入行」和「删除行」权限",
+                "工作表受保护：移动范围包含锁定单元格，不能移动行",
+            ),
+            Axis::Col => (
+                sheetcore::protection::ProtOp::InsertColumns,
+                sheetcore::protection::ProtOp::DeleteColumns,
+                "工作表受保护：移动列需要同时授予「插入列」和「删除列」权限",
+                "工作表受保护：移动范围包含锁定单元格，不能移动列",
+            ),
+        };
+        if !p.can(ins_op) || !p.can(del_op) {
+            return Err(perm_msg.into());
+        }
+        let lo = eff_from.min(eff_at);
+        let hi = eff_from
+            .saturating_add(eff_n)
+            .max(eff_at.saturating_add(eff_n))
+            .saturating_sub(1);
+        let span_rect = match axis {
+            Axis::Row => (lo, 0, hi, sheetcore::sync::MAX_COLS - 1),
+            Axis::Col => (0, lo, sheetcore::sync::MAX_ROWS - 1, hi),
+        };
+        if crate::column_clip::rect_has_any_locked_with_ranges(&self.wb, sh, span_rect, |pr| {
+            self.range_edit_allowed_for_site(site, sh.identity, pr)
+        }) {
+            return Err(lock_msg.into());
+        }
+        Ok(())
+    }
+
+    fn check_room_conditional_paste_protection(
+        &self,
+        site: u32,
+        p: &sheetcore::cell_shift_patch::ConditionalPastePatch,
+    ) -> Result<(), String> {
+        if let Some(rect) = p.reorder_rect() {
+            let Some(sh) = self.wb.sheets.get(p.destination) else {
+                return Err("数据重排的目标工作表已变更".into());
+            };
+            if p.reorder_is_sort()
+                && sh
+                    .protection
+                    .as_ref()
+                    .is_some_and(|prot| prot.sheet && !prot.can(sheetcore::protection::ProtOp::Sort))
+            {
+                return Err("工作表受保护，不能排序".into());
+            }
+            if sh.protection.as_ref().is_some_and(|prot| prot.sheet)
+                && crate::column_clip::rect_has_any_locked_with_ranges(&self.wb, sh, rect, |pr| {
+                    self.range_edit_allowed_for_site(site, sh.identity, pr)
+                })
+            {
+                return Err("数据重排选区包含受保护单元格".into());
+            }
+        }
+        if !p.references_allowed(&self.wb) {
+            return Err("工作簿或图表受保护，无法更新其引用".into());
+        }
+        for s in &p.sheets {
+            let Some(sheet_ref) = self.wb.sheets.get(s.sheet) else {
+                continue;
+            };
+            if let Some(protection) = sheet_ref.protection.as_ref().filter(|pr| pr.sheet) {
+                let rest = p.beyond_move(s);
+                let s = &*rest;
+                if s.table_edit.is_some() {
+                    return Err("工作表受保护，不能扩展表格或更改计算列".into());
+                }
+                if s.validations.is_some() {
+                    return Err("工作表受保护，无法更改数据验证".into());
+                }
+                if p.adds_images()
+                    && s.sheet == p.destination
+                    && !protection.can(sheetcore::protection::ProtOp::EditObjects)
+                {
+                    return Err("工作表受保护，不能插入单元格图片".into());
+                }
+                let rich_requires_format_perm =
+                    s.changes_rich_text() && (!p.rich_edit || s.rich_changes_formatting());
+                if (s.rules.is_some()
+                    || s.merges.is_some()
+                    || rich_requires_format_perm
+                    || p.cells
+                        .iter()
+                        .any(|c| c.sheet == s.sheet && c.changes_style()))
+                    && !protection.can(sheetcore::protection::ProtOp::FormatCells)
+                {
+                    return Err("工作表受保护，不能更改粘贴格式".into());
+                }
+                if p.cells.iter().filter(|c| c.sheet == s.sheet).any(|c| {
+                    if !c.changes_style() {
+                        return false;
+                    }
+                    let b = c.resolve_style(false, &p.style_palette).0;
+                    let a = c.resolve_style(true, &p.style_palette).0;
+                    let inherited_sid = sheet_ref
+                        .row_styles
+                        .get(&c.row)
+                        .or_else(|| sheet_ref.col_styles.get(&c.col))
+                        .copied()
+                        .unwrap_or(0);
+                    let inherited_st = self.wb.styles.get(inherited_sid);
+                    let b_bits = b.map_or(
+                        (inherited_st.locked, inherited_st.hidden),
+                        |st| (st.locked, st.hidden),
+                    );
+                    let a_bits = a.map_or(
+                        (inherited_st.locked, inherited_st.hidden),
+                        |st| (st.locked, st.hidden),
+                    );
+                    b_bits != a_bits
+                }) {
+                    return Err("工作表受保护，不能更改单元格保护属性".into());
+                }
+                if s.changed_format_ranges().into_iter().any(|area| {
+                    crate::column_clip::rect_has_any_locked_with_ranges(
+                        &self.wb,
+                        sheet_ref,
+                        area,
+                        |pr| self.range_edit_allowed_for_site(site, sheet_ref.identity, pr),
+                    )
+                }) {
+                    return Err("受保护工作表的条件格式或合并区域包含锁定单元格".into());
+                }
+                if s.changed_array_ranges().any(|area| {
+                    crate::column_clip::rect_has_any_locked_with_ranges(
+                        &self.wb,
+                        sheet_ref,
+                        area,
+                        |pr| self.range_edit_allowed_for_site(site, sheet_ref.identity, pr),
+                    )
+                }) {
+                    return Err("工作表受保护，无法更改锁定单元格上的数组公式区域".into());
+                }
+                if !s.widths.is_empty()
+                    && !protection.can(sheetcore::protection::ProtOp::FormatColumns)
+                {
+                    return Err("工作表受保护，不能更改列宽".into());
+                }
+                if !s.row_heights.is_empty()
+                    && !protection.can(sheetcore::protection::ProtOp::FormatRows)
+                {
+                    return Err("工作表受保护，不能更改行高".into());
+                }
+                if !s.hidden_rows_user.is_empty()
+                    && !protection.can(sheetcore::protection::ProtOp::FormatRows)
+                {
+                    return Err("工作表受保护，不能更改隐藏行".into());
+                }
+                if s.hyperlinks.iter().any(|hp| {
+                    hp.before.iter().chain(&hp.after).any(|link| {
+                        crate::column_clip::rect_has_any_locked_with_ranges(
+                            &self.wb,
+                            sheet_ref,
+                            link.rect((hp.row, hp.col)),
+                            |pr| self.range_edit_allowed_for_site(site, sheet_ref.identity, pr),
+                        )
+                    })
+                }) {
+                    return Err("受保护的超链接区域包含锁定单元格".into());
+                }
+                if p.cells
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.sheet == s.sheet)
+                    .any(|(idx, c)| {
+                        (c.before != c.after
+                            || p.declaration_at(idx, false) != p.declaration_at(idx, true))
+                            && self.cell_locked_for_site(site, c.sheet, c.row, c.col)
+                    })
+                    || (p.rich_edit
+                        && s.rich_positions()
+                            .any(|(r, c)| self.cell_locked_for_site(site, s.sheet, r, c)))
+                    || s.notes
+                        .iter()
+                        .any(|np| self.cell_locked_for_site(site, s.sheet, np.row, np.col))
+                    || s.threads
+                        .iter()
+                        .any(|tp| self.cell_locked_for_site(site, s.sheet, tp.row, tp.col))
+                {
+                    return Err("工作表受保护，不能编辑锁定单元格".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_room_tx_protection(
+        &self,
+        site: u32,
+        phase: CellShiftPhase,
+        patch: &RoomTxPatch,
+    ) -> Result<(), String> {
+        let forward = !matches!(phase, CellShiftPhase::Undo);
+        match patch {
+            RoomTxPatch::ConditionalPaste(p) => self.check_room_conditional_paste_protection(site, p),
+            RoomTxPatch::DefinedNames(_) => Ok(()),
+            RoomTxPatch::AxisPermute(ap) => {
+                self.check_room_axis_permute_protection(site, forward, ap)
+            }
+            RoomTxPatch::CellShift(cs) => self.check_room_cell_shift_protection(site, phase, cs),
+            RoomTxPatch::SheetTab(_) => {
+                if self.wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
+                    return Err("工作簿结构已受保护，无法增删、改名、移动、复制或隐藏工作表".into());
+                }
+                Ok(())
+            }
+            RoomTxPatch::CanvasObjects(co) => {
+                for (si, name) in &co.sheet_names {
+                    let Some(sh) = self.wb.sheets.get(*si) else {
+                        return Err("目标工作表已变更，请重新操作".into());
+                    };
+                    if sh.name != *name {
+                        return Err("目标工作表已变更，请重新操作".into());
+                    }
+                    if sh.protection.as_ref().is_some_and(|p| {
+                        p.sheet && !p.can(sheetcore::protection::ProtOp::EditObjects)
+                    }) {
+                        return Err("工作表已受保护，不允许编辑对象".into());
+                    }
+                }
+                if let Some(embed) = &co.cell_embed {
+                    if let Err(reason) = embed.cell_write_allowed(&self.wb) {
+                        return Err(reason.into());
+                    }
+                }
+                Ok(())
+            }
+            RoomTxPatch::Table(tp) => tp.check_protection_and_conflicts(&self.wb, forward),
+            RoomTxPatch::DeleteRowIntervals(_) => Ok(()),
+            RoomTxPatch::AxisStructural(ap) => ap.check_protection_and_conflicts(&self.wb, forward),
+            RoomTxPatch::Subtotal(sp) => sp.check_protection_and_conflicts(&self.wb, forward),
+            RoomTxPatch::DeleteBandRows(bd) => self.check_band_delete(bd, forward),
+        }
+    }
+
     pub(super) fn check_room_tx(
         &self,
         site: u32,
@@ -3174,6 +3496,34 @@ impl SheetApp {
                         {
                             return Err("工作表受保护，不能更改粘贴格式".into());
                         }
+                        if protection.sheet {
+                            let sheet_ref = self.wb.sheet(s.sheet);
+                            if p.cells.iter().filter(|c| c.sheet == s.sheet).any(|c| {
+                                if !c.changes_style() {
+                                    return false;
+                                }
+                                let b = c.resolve_style(false, &p.style_palette).0;
+                                let a = c.resolve_style(true, &p.style_palette).0;
+                                let inherited_sid = sheet_ref
+                                    .row_styles
+                                    .get(&c.row)
+                                    .or_else(|| sheet_ref.col_styles.get(&c.col))
+                                    .copied()
+                                    .unwrap_or(0);
+                                let inherited_st = self.wb.styles.get(inherited_sid);
+                                let b_bits = b.map_or(
+                                    (inherited_st.locked, inherited_st.hidden),
+                                    |st| (st.locked, st.hidden),
+                                );
+                                let a_bits = a.map_or(
+                                    (inherited_st.locked, inherited_st.hidden),
+                                    |st| (st.locked, st.hidden),
+                                );
+                                b_bits != a_bits
+                            }) {
+                                return Err("工作表受保护，不能更改单元格保护属性".into());
+                            }
+                        }
                         if s.changed_format_ranges().into_iter().any(|area| {
                             crate::column_clip::rect_has_any_locked(
                                 &self.wb,
@@ -3257,9 +3607,7 @@ impl SheetApp {
                 } else {
                     return Err("移动范围无效".into());
                 }
-                if self.wb.sheet(ap.sheet).protection.is_some() {
-                    return Err("工作表已受保护，无法移动行或列".into());
-                }
+                self.check_room_axis_permute_protection(site, forward, ap)?;
                 let (axis, eff_from, eff_n, eff_at) = ap.effective_move(forward);
                 if let Some(((r, c), holder)) = self.doc.collab.locks.conflicts_axis_permute(
                     ap.sheet,
@@ -3756,6 +4104,7 @@ impl SheetApp {
                 }
                 let mut newer = std::collections::HashSet::new();
                 let mut local_deltas = Vec::new();
+                let mut changed = Vec::new();
                 for (i, (c, op)) in p
                     .cells
                     .iter()
@@ -3780,6 +4129,7 @@ impl SheetApp {
                             || (carries_formula_values && value.formula.is_some() && prev.value != value.value);
                         if changed_cell {
                             sh.set(c.row, c.col, value.clone());
+                            changed.push((c.sheet, c.row, c.col));
                         }
                         c.apply_style(&mut self.wb, forward);
                         let after_sid = self.wb.sheet(c.sheet).style_of(c.row, c.col);
@@ -3799,6 +4149,7 @@ impl SheetApp {
                         newer.insert((c.sheet, c.row, c.col));
                     }
                 }
+                self.audit_note_room_cells(site, &changed);
                 p.apply_metadata(&mut self.wb, forward, |s, r, c| !newer.contains(&(s, r, c)));
                 if p.uses_validations() {
                     self.caches.invalid_gen = u64::MAX;
@@ -6451,6 +6802,185 @@ mod track_d_tests {
             app.check_room_tx_inner(1, CellShiftPhase::Forward, &room_patch, false)
                 .is_ok(),
             "must allow hidden_rows_user change when FormatRows is granted"
+        );
+    }
+
+    #[test]
+    fn c5_c8_offline_room_tx_and_axis_permute_enforce_protection_atomically() {
+        use sheetcore::protection::{ProtectedRange, SheetProtection, WorkbookProtection};
+        use sheetcore::style::CellStyle;
+
+        let _env = crate::test_env::TestEnv::new("c5-c8-offline-room-tx-and-axis-permute");
+        let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+
+        // 1) C5: Disconnected RoomTxPatch::SheetTab (Append) rejects when lock_structure=true.
+        let tab_patch = RoomTxPatch::SheetTab(
+            sheetcore::room_tx::SheetTabPatch::prepare_intent(
+                &app.wb,
+                &sheetcore::tx::SheetTabIntent::Append {
+                    sheet: Box::new(sheetcore::Sheet::new("Sheet2")),
+                },
+            )
+            .expect("prepare SheetTabPatch"),
+        );
+        app.wb.protection = Some(WorkbookProtection {
+            lock_structure: true,
+            ..Default::default()
+        });
+        assert!(
+            app.check_room_tx_protection(0, CellShiftPhase::Forward, &tab_patch)
+                .is_err(),
+            "disconnected SheetTab replay must enforce WorkbookProtection::lock_structure"
+        );
+        app.wb.protection = None;
+        assert!(app.check_room_tx_protection(0, CellShiftPhase::Forward, &tab_patch).is_ok());
+
+        // 2) C4/C5: RoomTxPatch::ConditionalPaste rejects (locked, hidden) flip on protected sheet
+        //    even when FormatCells == true.
+        let unlocked = app.wb.styles.intern(CellStyle { locked: false, hidden: false, ..Default::default() });
+        let unlocked_hidden = app.wb.styles.intern(CellStyle { locked: false, hidden: true, ..Default::default() });
+        app.wb.sheets[0].set_style(0, 0, unlocked);
+        let mut after_hidden = app.wb.clone();
+        after_hidden.sheets[0].set_style(0, 0, unlocked_hidden);
+        let hidden_cp = sheetcore::cell_shift_patch::ConditionalPastePatch::between_reorder(
+            &app.wb,
+            &after_hidden,
+            0,
+            (0, 0, 0, 0),
+            false,
+        )
+        .expect("conditional paste patch changing hidden flag");
+        let hidden_room_patch = RoomTxPatch::ConditionalPaste(hidden_cp);
+        let mut prot_fmt = SheetProtection::default();
+        prot_fmt.perms.format_cells = true;
+        prot_fmt.perms.sort = true;
+        app.wb.sheets[0].protection = Some(prot_fmt);
+        assert!(
+            app.check_room_tx_protection(0, CellShiftPhase::Forward, &hidden_room_patch)
+                .is_err(),
+            "ConditionalPaste must reject Style::hidden flip on protected sheet"
+        );
+
+        // 2b) Inherited col_style/row_style resolution in ConditionalPaste protection check:
+        //     (i) False-rejection guard: col 2 inherits unlocked (locked=false, hidden=false);
+        //         writing explicit unlocked+bold (b=None -> a=Some(unlocked+bold)) MUST be accepted
+        //         by BOTH check_room_tx_protection and check_room_tx_inner!
+        //     (ii) Security-bypass guard: col 3 inherits (locked=false, hidden=true);
+        //         writing explicit default (locked=true, hidden=false) (b=None -> a=Some(default))
+        //         MUST be rejected by BOTH check_room_tx_protection and check_room_tx_inner!
+        let unlocked_bold = app.wb.styles.intern(CellStyle {
+            locked: false,
+            hidden: false,
+            bold: true,
+            ..Default::default()
+        });
+        let locked_default_bold = app.wb.styles.intern(CellStyle {
+            locked: true,
+            hidden: false,
+            bold: true,
+            ..Default::default()
+        });
+        app.wb.sheets[0].set_col_style(2, unlocked);
+        app.wb.sheets[0].set_col_style(3, unlocked_hidden);
+        let mut after_ok = app.wb.clone();
+        after_ok.sheets[0].set_style(0, 2, unlocked_bold);
+        let ok_cp = sheetcore::cell_shift_patch::ConditionalPastePatch::between_reorder(
+            &app.wb,
+            &after_ok,
+            0,
+            (0, 2, 0, 2),
+            false,
+        )
+        .expect("patch from inherited unlocked col_style to explicit unlocked bold");
+        let ok_room_patch = RoomTxPatch::ConditionalPaste(ok_cp);
+        assert!(
+            app.check_room_tx_protection(0, CellShiftPhase::Forward, &ok_room_patch)
+                .is_ok(),
+            "inherited unlocked col_style -> explicit unlocked bold must not be falsely rejected"
+        );
+        assert!(
+            app.check_room_tx_inner(1, CellShiftPhase::Forward, &ok_room_patch, false)
+                .is_ok(),
+            "check_room_tx_inner must accept inherited unlocked -> explicit unlocked bold"
+        );
+
+        let mut after_bypass = app.wb.clone();
+        after_bypass.sheets[0].set_style(0, 3, locked_default_bold);
+        let bypass_cp = sheetcore::cell_shift_patch::ConditionalPastePatch::between_reorder(
+            &app.wb,
+            &after_bypass,
+            0,
+            (0, 3, 0, 3),
+            false,
+        )
+        .expect("patch attempting to flip inherited (locked=false, hidden=true) to (locked=true, hidden=false)");
+        let bypass_room_patch = RoomTxPatch::ConditionalPaste(bypass_cp);
+        assert!(
+            app.check_room_tx_protection(0, CellShiftPhase::Forward, &bypass_room_patch)
+                .is_err(),
+            "must reject flipping inherited (locked=false, hidden=true) to (locked=true, hidden=false)"
+        );
+        assert!(
+            app.check_room_tx_inner(1, CellShiftPhase::Forward, &bypass_room_patch, false)
+                .is_err(),
+            "check_room_tx_inner must reject flipping inherited (locked=false, hidden=true)"
+        );
+
+        // 3) C8: RoomTxPatch::AxisPermute (MoveRows) requires BOTH InsertRows + DeleteRows AND
+        //    zero locked cells in span [lo..=hi], honoring unlocked ProtectedRange.
+        app.wb.sheets[0].protection = None;
+        for r in 0..4u32 {
+            app.wb.sheets[0].set(r, 0, num_cell(f64::from(r + 1)));
+            app.wb.sheets[0].set_row_style(r, unlocked);
+        }
+        let perm_patch = RoomTxPatch::AxisPermute(
+            sheetcore::room_tx::AxisPermutePatch::prepare(
+                &app.wb,
+                0,
+                sheetcore::refs::Axis::Row,
+                0,
+                1,
+                2,
+            )
+            .expect("prepare AxisPermutePatch"),
+        );
+
+        // Only InsertRows -> rejected.
+        let mut p_ins = SheetProtection::default();
+        p_ins.perms.insert_rows = true;
+        app.wb.sheets[0].protection = Some(p_ins);
+        assert!(app.check_room_tx_protection(0, CellShiftPhase::Forward, &perm_patch).is_err());
+
+        // Only DeleteRows -> rejected.
+        let mut p_del = SheetProtection::default();
+        p_del.perms.delete_rows = true;
+        app.wb.sheets[0].protection = Some(p_del);
+        assert!(app.check_room_tx_protection(0, CellShiftPhase::Forward, &perm_patch).is_err());
+
+        // Both InsertRows + DeleteRows, all rows in span unlocked -> allowed!
+        let mut p_both = SheetProtection::default();
+        p_both.perms.insert_rows = true;
+        p_both.perms.delete_rows = true;
+        app.wb.sheets[0].protection = Some(p_both);
+        assert!(app.check_room_tx_protection(0, CellShiftPhase::Forward, &perm_patch).is_ok());
+
+        // Lock a single cell (1, 3) in the moved span -> rejected!
+        app.wb.sheets[0].set_style(1, 3, 0);
+        assert!(
+            app.check_room_tx_protection(0, CellShiftPhase::Forward, &perm_patch)
+                .is_err(),
+            "AxisPermute must reject when a locked cell lies in the moved span"
+        );
+
+        // Grant unlocked ProtectedRange over (1, 3) -> allowed!
+        let pr = ProtectedRange::new("AllowRowSpan", vec![(1, 3, 1, 3)], "pw");
+        app.wb.sheets[0].protected_ranges.push(pr.clone());
+        let id = app.wb.sheets[0].identity;
+        app.doc.analysis.range_grants.push((app.doc_uid, id, pr));
+        assert!(
+            app.check_room_tx_protection(0, CellShiftPhase::Forward, &perm_patch)
+                .is_ok(),
+            "AxisPermute must honor unlocked ProtectedRange"
         );
     }
 }

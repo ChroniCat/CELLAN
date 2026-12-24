@@ -282,9 +282,13 @@ impl SheetApp {
                     }
                 }
             }
-            SheetMetaKind::WorkbookProtection { .. } => {
-                self.doc.collab.synced_wb_protection =
-                    Some((doc_uid, self.wb.protection.clone()));
+            // An unsaved local write-reservation change is not on the host, so nothing covers it.
+            SheetMetaKind::WorkbookProtection { .. } if !self.wb.file_sharing_dirty => {
+                self.doc.collab.synced_wb_protection = Some(Box::new((
+                    doc_uid,
+                    self.wb.protection.clone(),
+                    self.wb.file_sharing.clone(),
+                )));
             }
             SheetMetaKind::ClearOpenPassword { .. } => {
                 if self.wb.encryption.is_none() {

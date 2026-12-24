@@ -1414,8 +1414,9 @@ impl WorkbookToolView<'_> {
                             "cell": cell_name(rr, cc),
                             "value": disp,
                         });
-                        let hidden = sh.protection.is_some() && st.hidden;
-                        if let Some(f) = cell.formula.as_ref().filter(|_| !hidden) {
+                        if let Some(f) = &cell.formula
+                            && !self.wb.is_formula_hidden(si, rr, cc)
+                        {
                             item["formula"] = json!(format!("={f}"));
                         }
                         if !st.format.is_empty() {
@@ -1688,9 +1689,15 @@ pub(super) fn verify_or_update_search_cache(
             .zip(state.entries.iter())
             .all(|(&si, entry)| {
                 let sh = wb.sheet(si);
+                let prot_now = sh.protection.as_ref().is_some_and(|p| p.sheet);
+                let prot_was = entry.snapshot.protection.as_ref().is_some_and(|p| p.sheet);
                 sh.identity == entry.identity
                     && sh.name == entry.snapshot.name
                     && sh.cell_version() == entry.snapshot.cell_version()
+                    && prot_now == prot_was
+                    && (!prot_now
+                        || sh.display_style_revision()
+                            == entry.snapshot.display_style_revision())
             })
     {
         return SearchVerifyOutcome::Computed {
@@ -1727,7 +1734,13 @@ pub(super) fn verify_or_update_search_cache(
             next_entries.push(entry);
             continue;
         };
-        let same_ver = sh.cell_version() == entry.snapshot.cell_version();
+        let prot_now = sh.protection.as_ref().is_some_and(|p| p.sheet);
+        let prot_was = entry.snapshot.protection.as_ref().is_some_and(|p| p.sheet);
+        let same_prot_and_styles = prot_now == prot_was
+            && (!prot_now
+                || sh.display_style_revision() == entry.snapshot.display_style_revision());
+        let same_ver =
+            sh.cell_version() == entry.snapshot.cell_version() && same_prot_and_styles;
         if same_ver && entry.scanned_bands > last_band {
             for band_vec in entry.bands.values() {
                 for (r, c, val, form) in band_vec {
@@ -1757,6 +1770,7 @@ pub(super) fn verify_or_update_search_cache(
             let band_end = band_start.saturating_add(SEARCH_BAND_ROWS - 1);
             let rect = [(band_start, 0, band_end, u32::MAX)];
             let reuse_band = b < entry.scanned_bands
+                && same_prot_and_styles
                 && (same_ver
                     || (sh.same_cells_in(&entry.snapshot, &rect, false)
                         && sh.same_cells_in(&entry.snapshot, &rect, true)));
@@ -2328,5 +2342,72 @@ mod tests {
                 "async eval_preview leaked UNC path for {f}: {s}"
             );
         }
+    }
+
+    #[test]
+    fn h9_ai_inspect_search_and_context_redact_hidden_formulas() {
+        let _env = crate::test_env::TestEnv::new("h9-ai-hidden-formulas");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let hidden_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+            hidden: true,
+            ..Default::default()
+        });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(6.0), formula: None });
+            sh.set(
+                0,
+                1,
+                Cell {
+                    value: Value::Number(42.0),
+                    formula: Some("=SECRET_TOKEN*7".into()),
+                },
+            );
+            sh.set_style(0, 1, hidden_sid);
+            sh.set(
+                1,
+                1,
+                Cell {
+                    value: Value::Number(12.0),
+                    formula: Some("=VISIBLE_TOKEN*2".into()),
+                },
+            );
+            sh.protection = Some(sheetcore::protection::SheetProtection::default());
+        }
+
+        // 1) tool_inspect_sheet omits formula for hidden B1, includes for visible B2.
+        let view = WorkbookToolView {
+            wb: &app.wb,
+            sheet_idx: 0,
+        };
+        let (_, insp) = view.tool_inspect_sheet(&json!({"range": "A1:B2"}));
+        let insp_s = insp.to_string();
+        assert!(!insp_s.contains("SECRET_TOKEN"), "inspect_sheet leaked hidden formula: {insp_s}");
+        assert!(insp_s.contains("VISIBLE_TOKEN"), "inspect_sheet should include visible formula: {insp_s}");
+
+        // 2) Sync tool_search_cells skips hidden formula text and omits formula field on value match.
+        let (_, secret_res) = view.tool_search_cells(&json!({"query": "SECRET_TOKEN"}));
+        assert_eq!(secret_res["hits"].as_array().unwrap().len(), 0);
+        let (_, val_res) = view.tool_search_cells(&json!({"query": "42"}));
+        let val_hits = val_res["hits"].as_array().unwrap();
+        assert_eq!(val_hits.len(), 1);
+        assert!(val_hits[0]["formula"].is_null(), "value hit must not expose hidden formula: {val_hits:?}");
+        let (_, vis_res) = view.tool_search_cells(&json!({"query": "VISIBLE_TOKEN"}));
+        assert_eq!(vis_res["hits"].as_array().unwrap().len(), 1);
+
+        // 3) Async start_ai_search_cells also redacts hidden formulas.
+        let out_secret = app.start_ai_search_cells(&ctx, &json!({"query": "SECRET_TOKEN"}));
+        let res_secret = calculated(&mut app, &ctx, out_secret);
+        assert_eq!(res_secret["hits"].as_array().unwrap().len(), 0);
+        let out_val = app.start_ai_search_cells(&ctx, &json!({"query": "42"}));
+        let res_val = calculated(&mut app, &ctx, out_val);
+        assert_eq!(res_val["hits"].as_array().unwrap().len(), 1);
+        assert!(res_val["hits"][0]["formula"].is_null(), "{res_val}");
+
+        // 4) build_workbook_context must not leak hidden formula text.
+        let wb_ctx = super::super::build_workbook_context(&app, 0, (0, 0, 1, 1));
+        assert!(!wb_ctx.contains("SECRET_TOKEN"), "build_workbook_context leaked hidden formula: {wb_ctx}");
+        assert!(wb_ctx.contains("VISIBLE_TOKEN"), "build_workbook_context should retain visible formula: {wb_ctx}");
     }
 }

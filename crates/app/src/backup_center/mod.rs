@@ -115,6 +115,10 @@ pub(crate) struct ActiveDocContext<'a> {
     pub(crate) path: Option<PathBuf>,
     pub(crate) is_collab: bool,
     pub(crate) is_busy: bool,
+    pub(crate) is_signed: bool,
+    pub(crate) requires_modify_password: bool,
+    pub(crate) is_encrypted: bool,
+    pub(crate) lacks_local_open_password: bool,
     pub(crate) crash_orphans: &'a [RecoveryEntry],
     pub(crate) prefs: &'a UiPrefs,
 }
@@ -526,6 +530,13 @@ impl BackupCenterState {
         note: String,
         prefs: &UiPrefs,
     ) -> bool {
+        if wb.lacks_local_open_password() {
+            self.set_feedback(
+                "原协作工作簿设有打开密码，本机不持有原密码，无法创建未加密的本地备份；请先使用「另存为」为副本设置打开密码",
+                true,
+            );
+            return false;
+        }
         let (doc_key, _doc_id) = doc_key_and_id(doc_uid, wb.path.as_deref());
         let fp = workbook_fingerprint(wb);
         let ext = wb
@@ -575,6 +586,16 @@ impl BackupCenterState {
         prefs: &UiPrefs,
     ) -> bool {
         self.pre_slim_outcomes.remove(&doc_uid);
+        if wb.lacks_local_open_password() {
+            self.pre_slim_outcomes.insert(
+                doc_uid,
+                Err(
+                    "原协作工作簿设有打开密码，本机不持有原密码，无法创建未加密的瘦身前备份；请先使用「另存为」为副本设置打开密码"
+                        .into(),
+                ),
+            );
+            return false;
+        }
         let (doc_key, _doc_id) = doc_key_and_id(doc_uid, wb.path.as_deref());
         let fp = workbook_fingerprint(wb);
         let ext = wb
@@ -892,7 +913,10 @@ impl BackupCenterState {
         let mut any_io = false;
         for cand in candidates {
             any_io |= cand.opening_or_saving;
-            if cand.opening_or_saving || self.inflight_capture_uids.contains(&cand.doc_uid) {
+            if cand.opening_or_saving
+                || cand.wb.lacks_local_open_password()
+                || self.inflight_capture_uids.contains(&cand.doc_uid)
+            {
                 continue;
             }
             // 未保存空白新表无任何内容时不制造噪音备份
@@ -1514,7 +1538,9 @@ impl BackupCenterState {
             .map(|e| {
                 let p = e.snapshot_path();
                 let size_bytes = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                let is_encrypted = p.is_file() && sheetcore::crypto::needs_password(&p);
+                let is_encrypted = p.is_file()
+                    && sheetcore::crypto::needs_password(&p)
+                    && !crate::recovery::draft_has_local_key(&p);
                 CrashDraftItem {
                     token: e.token.clone(),
                     title: e.title.clone(),
@@ -1535,13 +1561,25 @@ impl BackupCenterState {
         }
         usage.quota_bytes = u64::from(active.prefs.backup_max_mb.clamp(128, 10_240)) * 1024 * 1024;
 
+        let active_doc_path_ext = active
+            .path
+            .as_deref()
+            .and_then(|p| p.extension())
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+
         BackupCenterView {
             open: self.open,
             has_active_doc: active.has_active_doc,
             active_doc_id,
             active_doc_title: active.title.clone(),
+            active_doc_path_ext,
             active_doc_is_collab: active.is_collab,
             active_doc_busy: active.is_busy,
+            active_doc_is_signed: active.is_signed,
+            active_doc_requires_modify_password: active.requires_modify_password,
+            active_doc_is_encrypted: active.is_encrypted,
+            active_doc_lacks_local_open_password: active.lacks_local_open_password,
             backup_in_progress: self.is_busy(),
             status_message: self.status_message.clone(),
             docs: self.docs.clone(),

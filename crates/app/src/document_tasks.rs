@@ -233,7 +233,7 @@ pub(crate) struct AuditSyncAsyncResult {
     pub verified: Option<(
         std::sync::Arc<sheetcore::audit::AuditLog>,
         Option<sheetcore::audit::AuditVerification>,
-        std::sync::Arc<Workbook>,
+        Option<std::sync::Arc<Workbook>>,
     )>,
 }
 
@@ -245,6 +245,7 @@ pub(crate) struct AuditRecoveryAsyncResult {
     pub baseline: std::sync::Arc<Workbook>,
     pub verification: Option<sheetcore::audit::AuditVerification>,
     pub external_gap_hash: Option<String>,
+    pub gap_note: &'static str,
     pub rev_count_at_last_save: usize,
 }
 
@@ -561,6 +562,12 @@ pub(crate) struct DocumentTasks {
     /// A former guest must not automatically overwrite a shared workbook.
     pub autosave_after_detach: Option<bool>,
     pub saving: Option<PendingSave>,
+    /// Guest `site` IDs waiting on the currently in-flight `saving` task so async failure
+    /// sends `Msg::SaveRejected` instead of leaving guests stuck in `delegated_save_pending`.
+    pub pending_save_requesters: Vec<u32>,
+    /// Most recent `(undo_id, changed_cells)` already attributed by `commit_cow_batch_tx`,
+    /// reused by an immediately following `record_cow_batch_revision_and_audit` to avoid rescanning.
+    pub(crate) last_cow_audit_undo: Option<(u64, usize)>,
     /// Ordered after the edits represented by the next user-document save.
     pub(crate) revision_barrier: crate::RevisionBarrier,
     /// Set only by a user-document save, never for temporary exports or recovery snapshots.
@@ -631,6 +638,8 @@ pub(crate) struct DocumentTasks {
     pub(crate) save_concurrent_edits: Vec<sheetcore::formula::deps::CellKey>,
     /// Set if an untracked, structural, or >2048-cell mutation occurred during a recalculating save.
     pub(crate) save_concurrent_edits_overflow: bool,
+    /// 正在协作中。此时另存的副本仍会收到主持人的内容，下次另存还要询问是否加密。
+    pub(crate) save_in_room: bool,
     /// Optional fresh `Deps` supplied by `doc_io/save.rs` for the current `poll_save` call so
     /// concurrent edits during save can adopt untainted cross-sheet results without changing
     /// `poll_save`'s public signature.
@@ -653,6 +662,9 @@ pub(crate) struct DocumentTasks {
     /// Count of consecutive close-time saves that completed without a concurrent edit yet still
     /// left `wb.dirty == true` after receipt adoption.
     pub(crate) close_save_stall_count: u8,
+    /// One-shot open-password override applied only to the next background save snapshot
+    /// (used by `save_guest_copy` so live `wb.encryption` is never mutated before save succeeds).
+    pub(crate) next_save_encryption_override: Option<sheetcore::crypto::EncryptionSettings>,
 }
 
 impl DocumentTasks {
@@ -762,6 +774,9 @@ pub(crate) struct PendingSave {
     /// The document path when the save started, if it names the same file as `target`.
     /// Decided once: `poll_save` runs every frame and must not resolve paths on a share.
     pub original: Option<PathBuf>,
+    /// Open-password override carried by the save snapshot; adopted onto live `wb.encryption`
+    /// only when the async save completes with `Ok`.
+    pub adopted_encryption: Option<sheetcore::crypto::EncryptionSettings>,
 }
 
 impl PendingSave {
@@ -2230,7 +2245,11 @@ impl DocumentTasks {
         debug_assert!(self.saving.is_none());
         let large_auto = self.automatic_history_save && Self::large_for_autosave(wb);
         self.large_autosave_running = large_auto;
+        let encryption_override = self.next_save_encryption_override.take();
         let mut snapshot = wb.clone();
+        if let Some(ref enc) = encryption_override {
+            snapshot.encryption = Some(enc.clone());
+        }
         let (tx, rx) = mpsc::channel();
         let path_changed_with_env =
             wb.path.as_deref() != Some(target.as_path()) && workbook_has_env_formula(wb);
@@ -2239,6 +2258,7 @@ impl DocumentTasks {
             && !snapshot.calc_iterate
             && !path_changed_with_env;
         let used_dirty_graph = deps.is_some() && use_graph;
+        self.pending_save_requesters.clear();
         self.saving = Some(PendingSave {
             target: target.clone(),
             rx,
@@ -2246,6 +2266,7 @@ impl DocumentTasks {
             used_dirty_graph,
             host: None,
             original: None,
+            adopted_encryption: encryption_override,
         });
         self.save_start_generation = generation;
         self.autosave_paused_for_format = None;
@@ -2392,7 +2413,10 @@ impl DocumentTasks {
                 committed_rev_len: usize,
                 compacted_this_save: bool,
                 clean_state_hash: Option<String>,
+                path_rebind: crate::audit_store::PathRebind,
             }
+            let saved_elsewhere = !automatic_history_save
+                && !crate::audit_store::same_document_path(snapshot.path.as_deref(), &target);
             let mut audit_saved_meta: Option<AuditSavePendingMeta> = None;
             if is_xls {
                 if let Some(ctx) = audit_ctx {
@@ -2408,6 +2432,7 @@ impl DocumentTasks {
                         committed_rev_len: ctx.committed_rev_len,
                         compacted_this_save: false,
                         clean_state_hash: None,
+                        path_rebind: crate::audit_store::PathRebind::Never,
                     });
                 }
             } else if let Some(ctx) = audit_ctx
@@ -2425,6 +2450,13 @@ impl DocumentTasks {
                         .stripped_marker
                         .as_deref()
                         .is_none_or(|m| !m.ends_with("|strict"));
+                let path_rebind = if saved_elsewhere {
+                    crate::audit_store::PathRebind::Confirmed
+                } else if can_init_from_opt_in {
+                    crate::audit_store::PathRebind::NonStrict
+                } else {
+                    crate::audit_store::PathRebind::Never
+                };
                 if can_init_from_opt_in {
                     let strict_mode = ctx.strict_tamper_alert;
                     let enable_res = if let Some(base) = ctx.baseline.as_deref() {
@@ -2691,6 +2723,7 @@ impl DocumentTasks {
                         committed_rev_len: ctx.committed_rev_len,
                         compacted_this_save,
                         clean_state_hash,
+                        path_rebind,
                     });
                 }
             }
@@ -2859,18 +2892,29 @@ impl DocumentTasks {
                             ));
                         }
                     }
+                    if saved_elsewhere
+                        && audit_saved_meta.as_ref().is_none_or(|m| m.cleared_for_xls)
+                    {
+                        // 覆盖后的文件不带审计记录，旧文件在这个路径上的见证随之作废。
+                        crate::audit_store::trust_current_file(&target, None);
+                    }
                     let mut precomputed_verification = None;
                     if let (Some(_), Some(meta)) = (audit_base_tx.as_ref(), audit_saved_meta.as_ref()) {
                         if !meta.cleared_for_xls && let Some(log) = snapshot.audit.log.as_ref() {
                             let ver = if let Some(clean_hash) = meta.clean_state_hash.as_ref() {
-                                Some(crate::audit_store::verify_after_clean_save(
+                                Some(crate::audit_store::verify_after_clean_save_with_rebind(
                                     Some(&target),
                                     log,
                                     clean_hash.clone(),
                                     audit_my_pubkey.as_deref(),
+                                    meta.path_rebind,
                                 ))
                             } else {
-                                crate::audit_store::record_verified_watermark(Some(&target), log);
+                                crate::audit_store::record_rebound_watermark(
+                                    Some(&target),
+                                    log,
+                                    meta.path_rebind,
+                                );
                                 crate::audit_store::verify_workbook_full(
                                     Some(&target),
                                     &snapshot,
@@ -3098,11 +3142,21 @@ impl DocumentTasks {
                 let room_pivots_before = (pending.host.is_some()
                     && !(wb.pivots.is_empty() && wb.pivots_removed_parts.is_empty()))
                 .then(|| sheetcore::pivot_sync::pivots_digest(wb));
+                let saved_own_copy = pending.changes_path(wb.path.as_deref());
                 let retired = receipt.adopt_document_disposing_old(
                     wb,
                     &pending.target,
                     !calculated_on_save || applied,
                 );
+                if let Some(enc) = pending.adopted_encryption
+                    && wb.encryption.is_none()
+                {
+                    wb.encryption = Some(enc);
+                }
+                if saved_own_copy && !self.save_in_room {
+                    // 副本是否加密已由用户决定，不再受主持人原文件的密码约束。
+                    wb.host_has_open_password = false;
+                }
                 self.last_save_pivots_rebase = room_pivots_before
                     .map(|before| (before, sheetcore::pivot_sync::pivots_digest(wb)));
                 self.last_ooxml_chart_save_receipt = receipt.ooxml_chart_save_receipt(wb);
