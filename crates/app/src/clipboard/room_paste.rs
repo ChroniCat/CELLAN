@@ -347,20 +347,6 @@ impl SheetApp {
             };
         }
     }
-    /// A commit that moved no cells advances the sequence. Queued edits keep their place.
-    pub(crate) fn advance_seq_with_unmoved_cells(&mut self, seq: u64) {
-        let intro = &mut self.doc.collab.shift_intro;
-        let old = intro.applied_seq;
-        if seq <= old {
-            return;
-        }
-        intro.applied_seq = seq;
-        for q in &mut intro.conditional_queue {
-            if q.coord.epoch.shift_seq == old {
-                q.coord.epoch.shift_seq = seq;
-            }
-        }
-    }
     pub(crate) fn poll_queued_paste(&mut self) {
         // Continue only after the preceding receipt handler has returned. Never
         // finish a new user draft or reorder unrelated history on its behalf.

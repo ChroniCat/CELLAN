@@ -40,6 +40,30 @@ fn pivot_not_shared_notice(doc_uid: u64, reason: &str) -> NoticeBanner {
 }
 
 impl SheetApp {
+    pub(crate) fn room_drops_moved_rules(&self) -> bool {
+        crate::collab_session::drops_moved_rules(self.net.as_ref(), self.doc.collab.room_lost)
+    }
+
+    /// Whoever saves the room also saves the rules that moved with a report.
+    fn mark_moved_rules_synced(&mut self, patch: &sheetcore::pivot_sync::PivotSyncPatch) {
+        for rules in patch.moved_rules() {
+            let Some(sh) = self.wb.sheets.get(rules.sheet) else { continue };
+            let key = (self.doc_uid, sh.identity);
+            let collab = &mut self.doc.collab;
+            if rules.formats.is_some() {
+                collab.synced_cf.insert(key, sh.cf.clone());
+            }
+            if rules.validations.is_some() {
+                collab.synced_validations.insert(key, sh.dv.clone());
+            }
+            if !rules.columns.is_empty() {
+                collab
+                    .synced_tables
+                    .insert(key, (sh.tables.clone(), sh.filter.clone(), sh.hidden_rows.clone()));
+            }
+        }
+    }
+
     /// Returns `true` when the active document has queued offline pivot edits awaiting replay.
     pub(crate) fn has_doc_rejoin_pivot_outbox(&self) -> bool {
         let uid = self.doc_uid;
@@ -338,6 +362,9 @@ impl SheetApp {
             match res {
                 Ok((first_ts, seq)) => {
                     self.stamp_pivot_sync_peer_ops(site, first_ts, &patch_arc);
+                    if was_shared_only {
+                        self.mark_moved_rules_synced(&patch_arc);
+                    }
                     if has_recompute {
                         let mut touched = Vec::new();
                         for t in &patch_arc.recompute_targets {
@@ -430,11 +457,12 @@ impl SheetApp {
                             already_local: true,
                             base_sheet_names,
                             after_sheet_names,
-                            patch: patch_arc,
+                            patch: patch_arc.clone(),
                         });
                     // Later edits build on this one, so they must not see it as unshared. Until
                     // the host confirms, the pending entry keeps the workbook unsaved.
                     if was_shared_only {
+                        self.mark_moved_rules_synced(&patch_arc);
                         self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
                     }
                 }
@@ -563,6 +591,13 @@ impl SheetApp {
                 .any(|t| t.old_sheet >= final_sheets)
         {
             return Err("透视表工作表索引超出范围，已自动同步最新状态".into());
+        }
+
+        if !patch.moved_rules_match(&self.wb) {
+            return Err("条件格式、数据验证或计算列已由其他成员更新，已自动同步最新状态".into());
+        }
+        if !patch.moved_rules_allowed(&self.wb) {
+            return Err("目标工作表已开启保护，规则只能跟随透视表移动".into());
         }
 
         // Check sheet protection (`ProtOp::PivotTables`) and local edit leases in pre-change
@@ -758,8 +793,6 @@ impl SheetApp {
                                 net.set_shift_seq(seq);
                                 net.ack_pivot_sync(seq);
                             }
-                        } else {
-                            self.advance_seq_with_unmoved_cells(seq);
                         }
                         mark_patch_sheets_synced(self, &patch);
                         if self.doc.collab.shift_intro.pending_pivot_sync.is_empty()
@@ -852,6 +885,8 @@ impl SheetApp {
             }
         }
 
+        // `applied_seq` names the coordinates of queued and offline edits. A commit that moves no
+        // cells must not change it, or those edits would be cancelled as outdated.
         if apply_res.sheets_changed {
             self.doc.collab.shift_intro.record_live_shift(
                 is_local_guest_author,
@@ -865,8 +900,6 @@ impl SheetApp {
                 net.set_shift_seq(seq);
                 net.ack_pivot_sync(seq);
             }
-        } else {
-            self.advance_seq_with_unmoved_cells(seq);
         }
 
         if self.doc.collab.shift_intro.pending_pivot_sync.is_empty()
@@ -903,6 +936,7 @@ impl SheetApp {
         }
         mark_patch_sheets_synced(self, &patch);
         if shared_cells_only {
+            self.mark_moved_rules_synced(&patch);
             self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
         }
         self.pivot_ui.profiles_cache = None;
@@ -978,6 +1012,13 @@ impl SheetApp {
                 }
             }
             self.pump_next_replay_pivot();
+            return;
+        }
+        if entry.patch.needs_moved_rules_gen13() && !net.supports_paste_arrays_links() {
+            self.doc.collab.shift_intro.replay_pivot_queue.clear();
+            let reason = net::MOVED_RULES_NEED_UPGRADE;
+            self.set_notice(pivot_refused_notice(self.doc_uid, reason));
+            self.status = reason.into();
             return;
         }
         let id = self.doc.collab.shift_intro.alloc_pivot_sync_id();

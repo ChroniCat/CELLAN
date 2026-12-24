@@ -2519,3 +2519,267 @@ fn pivot_collab_long_names_and_duplicated_sheets_reach_every_peer() {
     guest.leave_session();
     host.leave_session();
 }
+
+/// Rules on a second sheet that read the report's cell F2, or F2 moved to `cell`.
+fn report_rules(cell: &str) -> (String, String, String) {
+    (format!("=Data!{cell}>0"), format!("=Data!{cell}>1"), format!("Data!{cell}*2"))
+}
+
+fn with_report_rules(protected: bool) -> Workbook {
+    let mut wb = make_sales_workbook();
+    let (format, validation, column) = report_rules("$F$2");
+    let mut sheet = sheetcore::Sheet::new("Rules");
+    sheet.cf.dxfs.push(sheetcore::cf::Dxf { fill: Some([255, 220, 180]), ..Default::default() });
+    sheet.cf.blocks.push(sheetcore::cf::CfBlock {
+        ranges: vec![(0, 0, 0, 0)],
+        rules: vec![sheetcore::cf::CfRule {
+            priority: 1,
+            stop: false,
+            kind: sheetcore::cf::CfKind::Expr { formula: format, dxf: 0 },
+        }],
+        pivot: false,
+    });
+    sheet.dv.push(sheetcore::dv::DataValidation {
+        ranges: vec![(1, 0, 1, 0)],
+        kind: sheetcore::dv::DvKind::Custom,
+        f1: validation,
+        ..Default::default()
+    });
+    sheet.set(5, 0, cell_text("Sum"));
+    sheet.tables.push(sheetcore::table::Table {
+        name: "T1".into(),
+        display: "T1".into(),
+        range: (5, 0, 7, 0),
+        columns: vec!["Sum".into()],
+        column_ids: vec![1],
+        header_row: true,
+        calculated_columns: [("Sum".to_string(), column)].into(),
+        ..Default::default()
+    });
+    if protected {
+        sheet.protection =
+            Some(sheetcore::protection::SheetProtection::new_with_password("pw"));
+    }
+    wb.sheets.push(sheet);
+    wb
+}
+
+fn rule_texts(wb: &Workbook) -> (String, String, String) {
+    let sh = wb.sheets.iter().find(|s| s.name == "Rules").unwrap();
+    let sheetcore::cf::CfKind::Expr { formula, .. } = &sh.cf.blocks[0].rules[0].kind else {
+        panic!("rule kind changed")
+    };
+    let eq = |f: &str| format!("={}", f.trim_start_matches('='));
+    (
+        eq(formula),
+        eq(&sh.dv[0].f1),
+        sh.tables[0].calculated_columns["Sum"].trim_start_matches('=').to_owned(),
+    )
+}
+
+/// Moves the report to `Data!cell`, or to a new sheet.
+fn move_report(app: &mut SheetApp, pid: u64, cell: Option<&str>) -> Result<(), String> {
+    app.open_pivot_create_wizard(None);
+    let mut wiz = app.pivot_ui.create_wizard.take().expect("wizard should open");
+    wiz.moving = Some(pid);
+    wiz.dest_new_sheet = cell.is_none();
+    wiz.dest_sheet_idx = 0;
+    wiz.dest_cell_text = cell.unwrap_or("A3").into();
+    app.try_create_pivot_from_plan(&wiz, None).map(|_| ())
+}
+
+fn rules_settled(apps: &[&mut SheetApp], texts: &(String, String, String)) -> bool {
+    apps.iter().all(|a| {
+        a.doc.collab.shift_intro.pending_pivot_sync.is_empty()
+            && !a.doc.collab.in_snapshot
+            && rule_texts(&a.wb) == *texts
+    })
+}
+
+#[test]
+fn v217_room_pivot_move_updates_rules_for_every_member() {
+    let env = crate::test_env::TestEnv::new("v217-pivot-move-rules");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    for (case, (by_guest, protected)) in
+        [(true, true), (true, false), (false, true)].into_iter().enumerate()
+    {
+        let path = env.path(&format!("rules-{case}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &with_report_rules(protected)).unwrap();
+        let (mut host, mut guest) = start_disk_room(&path);
+        let (pid, name) =
+            create_preset_pivot_with(&mut host, false, "E1", |o| o.autofit_cols = false);
+        settle_pivots(&mut host, &mut guest, &[&name]);
+        save_room(&mut host, &mut guest, false);
+        let before = report_rules("$F$2");
+        assert_eq!(rule_texts(&host.wb), before);
+
+        let actor = if by_guest { &mut guest } else { &mut host };
+        move_report(actor, pid, Some("K1")).expect("move");
+        let after = report_rules("$L$2");
+        for (step, texts) in [(None, &after), (Some(false), &before), (Some(true), &after)] {
+            if let Some(redo) = step {
+                let actor = if by_guest { &mut guest } else { &mut host };
+                assert!(actor.apply_undo(redo), "case {case}: {}", actor.status);
+            }
+            poll_all(&mut [&mut host, &mut guest], |apps| rules_settled(apps, texts));
+        }
+
+        // Members who join later and the saved file have the same rules.
+        let mut late = make_app_with_wb(sheetcore::xlsx::load(&path).unwrap());
+        late.app.my_name = "Late".into();
+        late.join_lock(&session_lock::read(&path).unwrap());
+        poll_all(&mut [&mut host, &mut guest, &mut late], |apps| {
+            apps[2].doc.collab.joined_doc && rules_settled(apps, &after)
+        });
+        late.leave_session();
+        save_room(&mut host, &mut guest, by_guest);
+        assert_eq!(rule_texts(&sheetcore::xlsx::load(&path).unwrap()), after);
+
+        // A new sheet shifts nothing here, but its name replaces the old one in every text.
+        let actor = if by_guest { &mut guest } else { &mut host };
+        move_report(actor, pid, None).expect("move to a new sheet");
+        let on_new_sheet = rule_texts(&actor.wb);
+        assert!(!on_new_sheet.0.contains("Data!"), "{on_new_sheet:?}");
+        poll_all(&mut [&mut host, &mut guest], |apps| rules_settled(apps, &on_new_sheet));
+        let actor = if by_guest { &mut guest } else { &mut host };
+        assert!(actor.apply_undo(false), "case {case}: {}", actor.status);
+        poll_all(&mut [&mut host, &mut guest], |apps| {
+            rules_settled(apps, &after) && apps.iter().all(|a| a.wb.sheets.len() == 2)
+        });
+        guest.leave_session();
+        host.leave_session();
+    }
+}
+
+#[test]
+fn v217_room_pivot_move_never_overwrites_rules_it_does_not_own() {
+    let env = crate::test_env::TestEnv::new("v217-pivot-move-rules-refused");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("rules.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &with_report_rules(true)).unwrap();
+    let (mut host, mut guest) = start_disk_room(&path);
+    let (pid, name) = create_preset_pivot(&mut host, false, "E1");
+    settle_pivots(&mut host, &mut guest, &[&name]);
+
+    // The host only accepts texts that follow the report on a protected sheet.
+    move_report(&mut guest, pid, Some("K1")).expect("move");
+    let sent = guest.doc.collab.shift_intro.pending_pivot_sync.back().unwrap().patch.clone();
+    assert!(host.validate_pivot_sync_request(guest.net.as_ref().unwrap().site, sent.clone()).is_ok());
+    let mut forged = (*sent).clone();
+    let rules = &mut forged.relocation.as_mut().unwrap().rules[0];
+    rules.validations.as_mut().unwrap().1[0].f1 = "=TRUE".into();
+    let refused = host.validate_pivot_sync_request(2, Arc::new(forged)).unwrap_err();
+    assert!(refused.contains("保护"), "{refused}");
+    poll_all(&mut [&mut host, &mut guest], |apps| rules_settled(apps, &report_rules("$L$2")));
+
+    // Undo restores recorded rules, so it stops when somebody changed them.
+    let own = guest.wb.sheets[1].dv.clone();
+    guest.wb.sheets[1].dv[0].error_msg = "peer".into();
+    assert!(!guest.apply_undo(false));
+    assert!(guest.status.contains("已由其他成员更新"), "{}", guest.status);
+    assert_eq!(guest.wb.sheets[1].dv[0].error_msg, "peer");
+    guest.wb.sheets[1].dv = own;
+    assert!(host.validate_pivot_sync_request(2, sent).is_err(), "stale rules");
+
+    // An older version would drop the rules, so the report stays where it is.
+    use sheetcore::sync::{PROTOCOL_GEN_PASTE_ARRAYS_LINKS, negotiate_with_current};
+    let older = PROTOCOL_GEN_PASTE_ARRAYS_LINKS - 1;
+    guest
+        .net
+        .as_ref()
+        .unwrap()
+        .set_protocol_negotiation_for_test(Some(negotiate_with_current(older, older - 1)));
+    let depth = guest.undo.depth();
+    let reason = move_report(&mut guest, pid, Some("P1")).unwrap_err();
+    assert_eq!(reason, net::MOVED_RULES_NEED_UPGRADE);
+    assert!(!guest.apply_undo(false));
+    assert_eq!(guest.status, net::MOVED_RULES_NEED_UPGRADE);
+    assert_eq!((guest.undo.depth(), guest.wb.pivots[0].anchor), (depth, (0, 10)));
+    assert_eq!(rule_texts(&guest.wb), report_rules("$L$2"));
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn v217_offline_pivot_move_brings_its_rules_back_to_the_room() {
+    let env = crate::test_env::TestEnv::new("v217-pivot-move-rules-offline");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    for older in [false, true] {
+        let path = env.path(&format!("rules-{older}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &with_report_rules(true)).unwrap();
+        let (mut host, mut guest) = start_disk_room(&path);
+        let (pid, name) = create_preset_pivot(&mut host, false, "E1");
+        settle_pivots(&mut host, &mut guest, &[&name]);
+
+        guest.doc.collab.room_lost = true;
+        move_report(&mut guest, pid, Some("K1")).expect("move offline");
+        assert_eq!(rule_texts(&guest.wb), report_rules("$L$2"));
+        let queue = std::mem::take(&mut guest.doc.collab.rejoin_pivot_outbox);
+        assert_eq!(queue.len(), 1);
+        assert!(queue[0].patch.needs_moved_rules_gen13());
+
+        if older {
+            // The room's version dropped meanwhile: nothing is sent, and the member is told.
+            guest.doc.collab.room_lost = false;
+            use sheetcore::sync::{PROTOCOL_GEN_PASTE_ARRAYS_LINKS, negotiate_with_current};
+            let gen12 = PROTOCOL_GEN_PASTE_ARRAYS_LINKS - 1;
+            guest.net.as_ref().unwrap().set_protocol_negotiation_for_test(Some(
+                negotiate_with_current(gen12, gen12 - 1),
+            ));
+            let mut queue = queue;
+            queue[0].base_sheet_names = sheet_names(&guest);
+            guest.doc.collab.shift_intro.replay_pivot_queue.extend(queue);
+            guest.pump_next_replay_pivot();
+            assert!(guest.doc.collab.shift_intro.pending_pivot_sync.is_empty());
+            assert_eq!(guest.status, net::MOVED_RULES_NEED_UPGRADE);
+        } else {
+            guest.doc.collab.rejoin_pivot_outbox = queue;
+            guest.net.as_ref().unwrap().force_full_snapshot_on_reconnect();
+            guest.net.as_ref().unwrap().disconnect_socket_for_test();
+            poll_all(&mut [&mut host, &mut guest], |apps| {
+                !apps[1].doc.collab.room_lost
+                    && apps[1].doc.collab.rejoin_pivot_outbox.is_empty()
+                    && apps[1].doc.collab.shift_intro.replay_pivot_queue.is_empty()
+                    && rules_settled(apps, &report_rules("$L$2"))
+                    && apps.iter().all(|a| a.wb.pivots[0].anchor == (0, 10))
+            });
+        }
+        guest.leave_session();
+        host.leave_session();
+    }
+}
+
+/// A pivot edit without new sheets moves no cells, so edits made offline afterwards still fit.
+#[test]
+fn v217_pivot_commits_keep_offline_cell_edits_valid() {
+    let env = crate::test_env::TestEnv::new("v217-pivot-then-offline-cells");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    for by_guest in [false, true] {
+        let path = env.path(&format!("cells-{by_guest}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &make_sales_workbook()).unwrap();
+        let (mut host, mut guest) = start_disk_room(&path);
+        let actor = if by_guest { &mut guest } else { &mut host };
+        let (_, name) = create_preset_pivot(actor, false, "E1");
+        settle_pivots(&mut host, &mut guest, &[&name]);
+
+        guest
+            .net
+            .as_ref()
+            .unwrap()
+            .inject_event_for_test(net::NetEvent::Disconnected("网络闪断".into()));
+        guest.poll_net();
+        assert!(guest.doc.collab.room_lost);
+        use sheetcore::tx::{CellBatchIntent, CellWrite};
+        let edit = CellBatchIntent::new(0, vec![CellWrite::cell(20, 0, cell_num(7.0))]);
+        assert!(guest.execute_cell_batch_edit(edit, "输入", (0, 20, 0)).is_ok());
+        guest.net.as_ref().unwrap().disconnect_socket_for_test();
+        poll_all(&mut [&mut host, &mut guest], |apps| {
+            !apps[1].doc.collab.room_lost
+                && !apps[1].doc.collab.in_snapshot
+                && apps.iter().all(|a| a.wb.sheet(0).value(20, 0) == Value::Number(7.0))
+        });
+        assert!(guest.doc.collab.cancelled_offline_drafts.is_empty());
+        guest.leave_session();
+        host.leave_session();
+    }
+}

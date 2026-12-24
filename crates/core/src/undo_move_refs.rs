@@ -1,5 +1,5 @@
 //! Individual workbook references changed by a cut, kept with the cell action.
-use crate::{charts::ChartFormula, dv::DataValidation, model::{Sheet, Workbook}};
+use crate::{charts::ChartFormula, dv::DataValidation, model::{Sheet, Workbook}, pivot_sync::MovedSheetRules};
 
 impl Workbook {
     /// Apply the dependents already checked and captured by a cut or drag transaction.
@@ -80,7 +80,7 @@ impl PastedValidation {
     }
 }
 
-type Area = (u32, u32, u32, u32);
+pub type Area = (u32, u32, u32, u32);
 
 /// Whether a filtered row list leaves gaps, so a rectangle no longer moves as one block.
 pub fn has_row_gaps(rows: Option<&[u32]>) -> bool {
@@ -216,6 +216,43 @@ fn move_rewriter<'a>(
     }))
 }
 
+/// Where a pivot report moves.
+#[derive(Clone, Debug)]
+pub struct ReportMove {
+    pub source_sheet: String,
+    pub source: Area,
+    pub target_sheet: String,
+    pub rows: i64,
+    pub cols: i64,
+}
+
+impl ReportMove {
+    /// The move that brings the report back from `area` on the target sheet.
+    pub(crate) fn back(&self, area: Area) -> Self {
+        Self {
+            source_sheet: self.target_sheet.clone(),
+            source: area,
+            target_sheet: self.source_sheet.clone(),
+            rows: -self.rows,
+            cols: -self.cols,
+        }
+    }
+
+    fn rewrite(&self, formula: &str, own_sheet: &str) -> String {
+        crate::refs::relocate_pivot_report(
+            formula,
+            own_sheet,
+            &self.source_sheet,
+            self.source,
+            &self.target_sheet,
+            self.rows,
+            self.cols,
+            false,
+            true,
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct MoveReferences {
     names: Vec<(String, Option<usize>, String, String)>,
@@ -300,6 +337,67 @@ impl MoveReferences {
             }
         }
         edits
+    }
+
+    /// Whether the edit rewrites conditional formats, validations or calculated columns.
+    pub fn changes_rules(&self) -> bool {
+        !(self.pasted_cf.is_empty() && self.pasted_dv.is_empty() && self.table_calc_cols.is_empty())
+    }
+
+    /// The rule changes in wire form, by the sheet positions in `wb`.
+    pub fn portable_rules(&self, wb: &Workbook, forward: bool) -> Vec<MovedSheetRules> {
+        fn pair<T: Clone>(before: &T, after: &T, forward: bool) -> (T, T) {
+            if forward { (before.clone(), after.clone()) } else { (after.clone(), before.clone()) }
+        }
+        let mut out = Vec::new();
+        for (sheet, sh) in wb.sheets.iter().enumerate() {
+            let id = sh.identity;
+            let formats = self
+                .pasted_cf
+                .iter()
+                .find(|(s, _, _)| *s == id)
+                .map(|(_, a, b)| Box::new(pair(a, b, forward)));
+            let validations = self
+                .pasted_dv
+                .iter()
+                .find(|e| e.sheet_id == id)
+                .map(|e| pair(&e.before, &e.after, forward));
+            let columns: Vec<_> = self
+                .table_calc_cols
+                .iter()
+                .filter(|(s, ..)| *s == id)
+                .map(|(_, table, column, a, b)| {
+                    let (before, after) = pair(a, b, forward);
+                    (table.clone(), column.clone(), before, after)
+                })
+                .collect();
+            if formats.is_some() || validations.is_some() || !columns.is_empty() {
+                out.push(MovedSheetRules { sheet, formats, validations, columns });
+            }
+        }
+        out
+    }
+
+    /// Whether `rules` is exactly what the move makes of the texts on `sheet`.
+    pub(crate) fn rules_follow(sheet: &Sheet, rules: &MovedSheetRules, to: &ReportMove) -> bool {
+        let rewrite = |f: &str| to.rewrite(f, &sheet.name);
+        rules.formats.as_ref().is_none_or(|formats| {
+            let mut cf = formats.0.clone();
+            relocate_cf_rules(&mut cf, false, &rewrite);
+            cf == formats.1
+        }) && rules.validations.as_ref().is_none_or(|(before, after)| {
+            let mut dv = before.clone();
+            relocate_dv_rules(&mut dv, false, &rewrite);
+            dv == *after
+        }) && rules.columns.iter().all(|(table, column, before, after)| {
+            sheet.tables.iter().find(|t| t.name == *table).is_some_and(|t| {
+                let mut probe = t.clone();
+                probe.calculated_columns = [(column.clone(), before.clone())].into();
+                relocate_table_columns(&probe, false, &rewrite)
+                    .iter()
+                    .any(|(_, _, new)| new == after)
+            })
+        })
     }
 
     pub fn original_cf(&self, sheet_id: u64) -> Option<&crate::cf::CfSheet> {

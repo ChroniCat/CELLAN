@@ -12,6 +12,14 @@ app-bin collaboration::arrays_links_room_tests::v217_room_paste_over_part_of_an_
 app-bin collaboration::arrays_links_room_tests::v217_room_break_link_syncs_names_rules_undo_and_late_joiners
 app-bin collaboration::arrays_links_room_tests::v217_older_members_keep_arrays_and_links_out_of_one_paste
 app-bin collaboration::arrays_links_room_tests::v217_room_cut_updates_rules_and_columns_of_a_protected_sheet
+# Links broken before sharing, rules that follow a moved pivot report, offline edits after a pivot commit.
+core-lib undo::room_links::tests::v217_links_broken_before_sharing_become_room_steps_in_order
+app-bin collaboration::arrays_links_room_tests::v217_links_broken_before_sharing_can_be_undone_in_the_room
+app-bin collaboration::arrays_links_room_tests::v217_links_broken_before_sharing_keep_room_limits
+app-bin pivot_collab_sync_tests::v217_room_pivot_move_updates_rules_for_every_member
+app-bin pivot_collab_sync_tests::v217_room_pivot_move_never_overwrites_rules_it_does_not_own
+app-bin pivot_collab_sync_tests::v217_offline_pivot_move_brings_its_rules_back_to_the_room
+app-bin pivot_collab_sync_tests::v217_pivot_commits_keep_offline_cell_edits_valid
 # Host liveness and takeover. These no longer depend on the real network, so they also run behind a VPN.
 app-bin session_lock::tests::probe_host_for_file_is_unc_path_and_has_fresh_election
 app-bin session_lock::tests::remote_network_share_detects_unc_and_mapped_drives_and_probe_cache_deduplicates

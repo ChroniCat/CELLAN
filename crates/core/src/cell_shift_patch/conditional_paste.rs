@@ -732,7 +732,7 @@ impl PasteSheet {
         ranges
     }
 }
-fn valid_rules(cf: &CfSheet) -> bool {
+pub(crate) fn valid_rules(cf: &CfSheet) -> bool {
     cf.dxfs.len() <= MAX_ENTRIES
         && cf.blocks.len() <= MAX_ENTRIES
         && cf.blocks.iter().all(|b| {
@@ -742,7 +742,7 @@ fn valid_rules(cf: &CfSheet) -> bool {
                     .all(|r| r.kind.dxf_id().is_none_or(|i| i < cf.dxfs.len()))
         })
 }
-fn valid_validations(rules: &[crate::dv::DataValidation]) -> bool {
+pub(crate) fn valid_validations(rules: &[crate::dv::DataValidation]) -> bool {
     let mut total_ranges = 0usize;
     rules.len() <= MAX_ENTRIES
         && rules.iter().all(|d| {

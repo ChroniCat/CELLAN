@@ -1882,7 +1882,7 @@ pub const PROTOCOL_GEN_MEDIA_CHANNEL: u16 = 9;
 /// 引入多段单元格删除协作事务（`RoomTxPatch::DeleteBandRows`）的协议代际。
 pub const PROTOCOL_GEN_BAND_DELETE: u16 = 10;
 
-/// 引入数组公式区域、断开外部链接随粘贴事务同步，以及受保护表引用跟随剪切的协议代际。
+/// 引入数组公式区域、断开外部链接随粘贴事务同步，受保护表引用跟随剪切，以及规则跟随透视表移动的协议代际。
 pub const PROTOCOL_GEN_PASTE_ARRAYS_LINKS: u16 = 13;
 
 /// 首次支持可选样式编码协商的协议代际。早期 Gen 9 只支持逐项编码。

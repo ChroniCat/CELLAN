@@ -205,10 +205,11 @@ impl SheetApp {
             .filter(|k| rect_contains(from, k.row, k.col))
             .map(|k| (k.row, k.col))
             .collect();
-        // Pivot patches carry names and charts only, so rules on protected sheets stay as they
-        // are in a room instead of differing between members.
-        let mut workbook_refs = movement
-            .workbook_references(&self.wb, self.net.is_none() && !self.doc.collab.room_lost);
+        // The host lets rules on protected sheets follow the report and nothing else.
+        let mut workbook_refs = movement.workbook_references(&self.wb, true);
+        if workbook_refs.changes_rules() && self.room_drops_moved_rules() {
+            return Err(crate::net::MOVED_RULES_NEED_UPGRADE.into());
+        }
         let fresh_sources: Vec<_> = self
             .wb
             .pivots

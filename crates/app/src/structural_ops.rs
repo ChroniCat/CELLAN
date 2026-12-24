@@ -6006,7 +6006,21 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             } else {
                 true
             };
-            if !pivots_ok || !sheets_ok || !prot_ok {
+            // Replaying writes the recorded rules, so a peer's change to them must not be lost.
+            let rules = edit
+                .relocation
+                .as_ref()
+                .map_or_else(Vec::new, |m| m.references.portable_rules(ctx.wb, redo));
+            let rules_ok = rules
+                .iter()
+                .all(|r| ctx.wb.sheets.get(r.sheet).is_some_and(|sh| r.matches(sh)));
+            if !rules.is_empty()
+                && crate::collab_session::drops_moved_rules(ctx.net, ctx.collab.room_lost)
+            {
+                *ctx.status = crate::net::MOVED_RULES_NEED_UPGRADE.into();
+                return false;
+            }
+            if !pivots_ok || !sheets_ok || !prot_ok || !rules_ok {
                 *ctx.status = format!(
                     "无法{}透视表操作：工作表或透视表已由其他成员更新，已保留当前内容和历史记录",
                     if redo { "重做" } else { "撤销" }

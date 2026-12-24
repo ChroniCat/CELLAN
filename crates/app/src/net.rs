@@ -22,7 +22,7 @@ mod net_cursor;
 #[path = "net_snapshot_cache.rs"]
 mod net_snapshot_cache;
 pub(crate) use cell_shift::{
-    BAND_DELETE_NEEDS_UPGRADE, PASTE_ARRAYS_LINKS_NEEDS_UPGRADE, ROOM_EDIT_RACED, cell_shift_ops,
+    BAND_DELETE_NEEDS_UPGRADE, MOVED_RULES_NEED_UPGRADE, PASTE_ARRAYS_LINKS_NEEDS_UPGRADE, ROOM_EDIT_RACED, cell_shift_ops,
     paste_cell_ops, pivot_sync_ops,
 };
 use cell_shift::{

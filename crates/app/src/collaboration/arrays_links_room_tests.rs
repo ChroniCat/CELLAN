@@ -421,3 +421,107 @@ fn v217_room_cut_updates_rules_and_columns_of_a_protected_sheet() {
         assert_eq!(host.wb.sheet(0).value(0, 5), Value::Number(2.0));
     }
 }
+
+fn opened(path: &std::path::Path, name: &str) -> Box<SheetApp> {
+    let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.wb = sheetcore::xlsx::load(path).unwrap();
+    app.app.my_name = name.into();
+    app
+}
+
+/// Shares `host`'s workbook the way the user does, and lets a guest join.
+fn share(host: &mut SheetApp, path: &std::path::Path) -> Box<SheetApp> {
+    host.start_host();
+    let info = crate::session_lock::read(path).expect("host lock card");
+    let mut guest = opened(path, "Guest");
+    guest.join_lock(&info);
+    poll_until(&mut [host, &mut guest], WAIT, "guest joins", |p| {
+        p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot
+    });
+    guest
+}
+
+#[test]
+fn v217_links_broken_before_sharing_can_be_undone_in_the_room() {
+    let env = TestEnv::new("v217-share-after-break");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    // (names and rules use the links, the last break is undone before sharing)
+    for (case, (rules, undone)) in [(true, false), (true, true), (false, false)].iter().enumerate() {
+        let path = env.path(&format!("share-{case}.xlsx"));
+        let mut seed = linked_book(&path);
+        if !rules {
+            seed.names.clear();
+            seed.sheet_mut(0).cf.blocks.clear();
+            seed.sheet_mut(0).dv.clear();
+            seed.sheet_mut(0).set(0, 2, formula("=B1*2"));
+            sheetcore::formula::recalc_all_force(&mut seed);
+            sheetcore::xlsx::save(&path, &seed).unwrap();
+        }
+        let mut host = opened(&path, "Host");
+        let mut states = vec![link_texts(&host.wb)];
+        for _ in 0..2 {
+            assert!(host.execute_break_link_tx(0).is_some(), "{}", host.status);
+            states.push(link_texts(&host.wb));
+        }
+        assert!(host.wb.links.is_empty());
+        let mut at = 2;
+        if *undone {
+            assert!(host.apply_undo(false), "{}", host.status);
+            at = 1;
+        }
+        assert_eq!(link_texts(&host.wb), states[at]);
+
+        let mut guest = share(&mut host, &path);
+        assert_eq!(link_texts(&guest.wb), states[at], "case {case}");
+        let steps: &[bool] =
+            if *undone { &[true, false, false, true] } else { &[false, false, true, true] };
+        for &redo in steps {
+            assert!(host.apply_undo(redo), "case {case} redo={redo}: {}", host.status);
+            at = if redo { at + 1 } else { at - 1 };
+            poll_until(&mut [&mut host, &mut guest], WAIT, "links follow the history", |p| {
+                p.iter().all(|a| link_texts(&a.wb) == states[at] && settled(a))
+            });
+        }
+        guest.leave_session();
+        host.leave_session();
+    }
+}
+
+#[test]
+fn v217_links_broken_before_sharing_keep_room_limits() {
+    let env = TestEnv::new("v217-share-after-break-limits");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("limits.xlsx");
+    linked_book(&path);
+
+    // A peer's later edit of a changed cell keeps the step, but it no longer applies.
+    let mut host = opened(&path, "Host");
+    assert!(host.execute_break_link_tx(0).is_some());
+    let broken = link_texts(&host.wb);
+    let mut guest = share(&mut host, &path);
+    use sheetcore::tx::{CellBatchIntent, CellWrite};
+    let edit = CellBatchIntent::new(0, vec![CellWrite::cell(0, 0, number(7.0))]);
+    assert!(guest.execute_cell_batch_edit(edit, "输入", (0, 0, 0)).is_ok());
+    poll_until(&mut [&mut host, &mut guest], WAIT, "peer edit arrives", |p| {
+        p[0].wb.sheet(0).value(0, 0) == Value::Number(7.0)
+    });
+    assert!(!host.apply_undo(false));
+    assert_eq!(host.wb.names[0].1, None);
+    assert_eq!(host.wb.links.len(), 1, "nothing is restored halfway");
+    assert_eq!(host.undo.depth(), (1, 0));
+    guest.leave_session();
+    host.leave_session();
+
+    // Steps under another edit are dropped like every other local step.
+    linked_book(&path);
+    let mut host = opened(&path, "Host");
+    assert!(host.execute_break_link_tx(0).is_some());
+    let edit = CellBatchIntent::new(0, vec![CellWrite::cell(9, 9, number(1.0))]);
+    assert!(host.execute_cell_batch_edit(edit, "输入", (0, 9, 9)).is_ok());
+    host.start_host();
+    assert_eq!(host.undo.depth(), (0, 0));
+    assert_eq!(link_texts(&host.wb), broken);
+    host.leave_session();
+}

@@ -42,6 +42,9 @@ use crate::sync::{
 };
 use crate::undo::PivotUndoEdit;
 
+mod moved_rules;
+pub use moved_rules::MovedSheetRules;
+
 type Rect = (u32, u32, u32, u32);
 
 /// Conservative payload cap for a single serialized `PivotSyncPatch` (24 MiB,
@@ -970,6 +973,9 @@ pub struct PortablePivotRelocation {
     pub links: Vec<(usize, u32, u32, Option<Hyperlink>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rich: Vec<(usize, u32, u32, Option<Vec<RichRun>>)>,
+    /// Protocol generation 13.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<MovedSheetRules>,
 }
 
 impl PortablePivotRelocation {
@@ -980,6 +986,7 @@ impl PortablePivotRelocation {
             && self.threads.is_empty()
             && self.links.is_empty()
             && self.rich.is_empty()
+            && self.rules.is_empty()
     }
 
     pub fn item_count(&self) -> usize {
@@ -990,6 +997,7 @@ impl PortablePivotRelocation {
             .saturating_add(self.threads.len())
             .saturating_add(self.links.len())
             .saturating_add(self.rich.len())
+            .saturating_add(self.rules.iter().map(MovedSheetRules::item_count).sum())
     }
 
     pub fn valid(&self) -> bool {
@@ -1029,6 +1037,7 @@ impl PortablePivotRelocation {
                     && valid_point(*r, *c)
                     && runs.as_ref().is_none_or(|rs| rs.len() <= 4_096)
             })
+            && self.rules.iter().all(MovedSheetRules::valid)
     }
 }
 
@@ -1639,6 +1648,7 @@ impl PivotSyncPatch {
                 rel.rich
                     .push((si, r, c, if forward { after.clone() } else { before.clone() }));
             }
+            rel.rules = moved.references.portable_rules(wb_after, forward);
             (!rel.is_empty()).then_some(rel)
         });
 
@@ -1916,6 +1926,9 @@ impl PivotSyncPatch {
         {
             return Err("pivot sync sheet index out of bounds");
         }
+        if !self.moved_rules_match(wb) {
+            return Err("pivot sync rules changed meanwhile");
+        }
 
         let mut result = PivotSyncApplyResult {
             touched_cells: Vec::with_capacity(self.cell_op_count()),
@@ -2065,8 +2078,13 @@ impl PivotSyncPatch {
             }
         }
 
-        // 9. Apply relocation side effects (names, chart formulas, annotations).
+        // 9. Apply relocation side effects (names, chart formulas, rules, annotations).
         if let Some(rel) = &self.relocation {
+            for rules in &rel.rules {
+                if let Some(sh) = wb.sheets.get_mut(rules.sheet) {
+                    rules.apply(sh);
+                }
+            }
             for (name, scope, formula) in &rel.names {
                 if let Some((_, _, text)) = wb
                     .names

@@ -2430,7 +2430,8 @@ impl SheetApp {
                 if let Some(guard) = election.as_mut() {
                     guard.disarm();
                 }
-                if self.net.is_some() || self.doc.collab.room_lost {
+                let was_in_room = self.net.is_some() || self.doc.collab.room_lost;
+                if was_in_room {
                     self.finish_guest_promotion();
                     n.sync_app_overlay_state(&self.wb, self.doc.calc.manual_calc);
                     if !self.wb.dirty && !self.doc.collab.wb_base_hash.is_empty() {
@@ -2482,7 +2483,16 @@ impl SheetApp {
                 self.doc.collab.guest_rejoin = None;
                 self.doc.collab.join_backoff = None;
                 self.doc.collab.host_resume = None;
-                self.undo.begin_host_history(site);
+                if was_in_room {
+                    self.undo.begin_host_history(site);
+                } else {
+                    let carried = self.undo.begin_host_history_with_links(site, &self.wb, || {
+                        getrandom::u64().ok().filter(|id| *id != 0)
+                    });
+                    if let Some(net) = &self.net {
+                        carried.iter().for_each(|step| net.seed_room_history(step));
+                    }
+                }
                 let ips = session_lock::local_lan_ips();
                 let primary_addr = format!("{}:{port}", ips[0]);
                 // 在隐藏协作目录放占用卡并拉起独立后台宿主心跳线程：

@@ -72,6 +72,8 @@ pub(crate) const BAND_DELETE_NEEDS_UPGRADE: &str =
     "房间中有旧版本客户端，请所有成员升级后再一次删除多段单元格";
 pub(crate) const PASTE_ARRAYS_LINKS_NEEDS_UPGRADE: &str =
     "房间中有旧版本客户端，请所有成员升级后再覆盖数组公式或断开外部链接";
+pub(crate) const MOVED_RULES_NEED_UPGRADE: &str =
+    "有条件格式、数据验证或计算列引用了该透视表，请房间所有成员升级后再移动";
 /// Another edit landed while the host was checking this one. Nothing was written.
 pub(crate) const ROOM_EDIT_RACED: &str = "核对期间工作簿已有新编辑，请重新执行";
 const MAX_SHIFT_JOURNAL_ENTRIES: usize = 4_096;
@@ -2209,10 +2211,12 @@ impl CellShiftHost {
                     {
                         return Err("关联单元格正由其他成员编辑".into());
                     }
+                    // Without an entry nobody has written the cell since the room started, as
+                    // after a step from before sharing. Its content is compared separately.
                     if phase != CellShiftPhase::Forward
                         && state
                             .get(&(c.sheet, c.row, c.col))
-                            .is_none_or(|op| op.site != site)
+                            .is_some_and(|op| op.site != site)
                     {
                         return Err("粘贴区域已由其他成员更改，已保留历史记录".into());
                     }
@@ -4246,6 +4250,7 @@ impl CellShiftHost {
         if id == 0 || !patch.wire_valid() {
             return Err("无效的透视表同步操作".into());
         }
+        self.check_moved_rules_support(&patch)?;
         let has_pivot_peers = self.has_pivot_sync_peers();
         if !has_pivot_peers {
             check_pivot_sync_wire_len(&patch)?;
@@ -4314,6 +4319,34 @@ impl CellShiftHost {
         Ok((first_ts, seq))
     }
 
+    fn check_moved_rules_support(
+        &self,
+        patch: &sheetcore::pivot_sync::PivotSyncPatch,
+    ) -> Result<(), String> {
+        if patch.needs_moved_rules_gen13()
+            && !lock_unpoison(&self.roster).all_peers_have_cap(|c| c.supports_paste_arrays_links())
+        {
+            return Err(MOVED_RULES_NEED_UPGRADE.into());
+        }
+        Ok(())
+    }
+
+    /// Remember a step from before the room, so that it can be replayed like a room edit.
+    fn seed_room_history(
+        &self,
+        site: u32,
+        id: u64,
+        patch: &RoomTxPatch,
+        undone: bool,
+    ) -> Result<(), String> {
+        let digest = fingerprint_room_tx(patch)?;
+        let _order = lock_unpoison(&self.order);
+        let seq = lock_unpoison(&self.wm).seq;
+        let phase = if undone { CellShiftPhase::Undo } else { CellShiftPhase::Forward };
+        lock_unpoison(&self.transactions).record_entry((site, id), digest, (phase, 0, seq));
+        Ok(())
+    }
+
     /// Guest-originated `PivotSyncRequest` validation & commit path on host. An edit that lands
     /// during the check only makes it stale, so check again against the current workbook. Real
     /// conflicts still fail there.
@@ -4375,6 +4408,7 @@ impl CellShiftHost {
                 return Err("工作表结构已变更，已自动同步最新状态".into());
             }
             self.check_pivot_sync_locks(site, &patch)?;
+            self.check_moved_rules_support(&patch)?;
             let seq = lock_unpoison(&self.wm).seq;
             self.events
                 .send(NetEvent::CheckPivotSync {
@@ -4426,6 +4460,7 @@ impl CellShiftHost {
             return Err("工作表结构已变更，已自动同步最新状态".into());
         }
         self.check_pivot_sync_locks(site, &canonical)?;
+        self.check_moved_rules_support(&canonical)?;
         let mut wm = lock_unpoison(&self.wm);
         if wm.seq != observed {
             return Ok(false);
@@ -5224,6 +5259,18 @@ impl Net {
             return Err("仅宿主可直接提交透视表同步".into());
         };
         host.commit_host_pivot_sync(self.site, id, patch, fresh_overlay)
+    }
+
+    /// See [`sheetcore::undo::UndoStack::begin_host_history_with_links`].
+    pub(crate) fn seed_room_history(&self, step: &sheetcore::undo::CarriedRoomStep) {
+        if let Some(host) = &self.shift_host {
+            let patch = RoomTxPatch::from((*step.patch).clone());
+            if let Err(reason) =
+                host.seed_room_history(self.site, step.transaction, &patch, step.undone)
+            {
+                eprintln!("[room] step from before sharing cannot be replayed: {reason}");
+            }
+        }
     }
 
     pub(crate) fn sync_host_pivot_recompute_cells(

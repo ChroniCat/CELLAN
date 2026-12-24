@@ -366,6 +366,12 @@ pub(crate) fn mark_sent_pivot_widths(
     }
 }
 
+/// Whether the room cannot take rules that follow a moved pivot report: a member with an older version would keep the rules as they were.
+pub(crate) fn drops_moved_rules(net: Option<&crate::net::Net>, room_lost: bool) -> bool {
+    // Offline the version is checked when the edit is sent after reconnecting.
+    !room_lost && net.is_some_and(|n| n.is_live() && !n.supports_paste_arrays_links())
+}
+
 /// Forget the pivot edits still waiting for the host, because the room will not confirm them.
 /// Edits count as shared from when they are sent, so losing a pivot edit which the workbook
 /// already shows (`local_lost`, or any still queued) takes that back until a full snapshot
