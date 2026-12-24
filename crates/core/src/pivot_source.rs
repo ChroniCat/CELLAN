@@ -808,9 +808,116 @@ impl PivotTableOptions {
 }
 
 impl PivotTableModel {
+    /// Whether `self` and `other` can safely share one PivotCache (and therefore a single
+    /// slicer/timeline cache) in OOXML.
+    pub fn can_share_slicer_cache(&self, other: &Self, wb: &crate::model::Workbook) -> bool {
+        crate::pivot_parts2::cache_share_key(self, wb)
+            == crate::pivot_parts2::cache_share_key(other, wb)
+            && crate::pivot_parts2::can_share_cache(self, other, wb)
+    }
+
     /// Moves every reference to a source column. Fields whose column is gone (`None`) are
     /// dropped together with the settings that depend on them. Returns whether anything changed.
     pub fn remap_source_columns(&mut self, map: &dyn Fn(u32) -> Option<u32>) -> bool {
+        let old_src = self.spec.source;
+        let mut min_new: Option<u32> = None;
+        let mut max_new: Option<u32> = None;
+        for col in old_src.1..=old_src.3 {
+            if let Some(nc) = map(col) {
+                min_new = Some(min_new.map_or(nc, |m| m.min(nc)));
+                max_new = Some(max_new.map_or(nc, |m| m.max(nc)));
+            }
+        }
+        if let (Some(lo), Some(hi)) = (min_new, max_new) {
+            self.remap_source_columns_between(old_src, (old_src.0, lo, old_src.2, hi), map)
+        } else {
+            let mut changed = self.remap_source_columns_core(map).0;
+            for preserved in [
+                &mut self.preserved_formats_xml,
+                &mut self.preserved_cf_xml,
+                &mut self.preserved_chart_formats_xml,
+            ] {
+                if preserved.take().is_some() {
+                    changed = true;
+                }
+            }
+            changed
+        }
+    }
+
+    /// Like [`Self::remap_source_columns`], using explicit pre-/post-transform source rectangles
+    /// so relative cache-field indices in preserved `<formats>` / `<conditionalFormats>` /
+    /// `<chartFormats>` fragments are accurately remapped or dropped.
+    pub fn remap_source_columns_between(
+        &mut self,
+        old_source: (u32, u32, u32, u32),
+        new_source: (u32, u32, u32, u32),
+        map: &dyn Fn(u32) -> Option<u32>,
+    ) -> bool {
+        let (mut changed, kept_values) = self.remap_source_columns_core(map);
+        if self.preserved_formats_xml.is_none()
+            && self.preserved_cf_xml.is_none()
+            && self.preserved_chart_formats_xml.is_none()
+        {
+            return changed;
+        }
+        let old_c1 = old_source.1;
+        let old_n_fields = (old_source.3.saturating_sub(old_source.1) + 1) as usize;
+        let new_c1 = new_source.1;
+        let new_n_fields = (new_source.3.saturating_sub(new_source.1) + 1) as usize;
+        let field_map = |old_f: usize| -> Option<usize> {
+            let old_col = old_c1.checked_add(u32::try_from(old_f).ok()?)?;
+            let new_col = map(old_col)?;
+            let new_f = new_col.checked_sub(new_c1)? as usize;
+            (new_f < new_n_fields).then_some(new_f)
+        };
+        let schema_changed = old_n_fields != new_n_fields
+            || (0..old_n_fields).any(|old_f| field_map(old_f) != Some(old_f));
+        let values_dropped = kept_values.contains(&false);
+        if !schema_changed && !values_dropped {
+            return changed;
+        }
+        let val_remap = |old: usize| -> Option<usize> {
+            match kept_values.get(old) {
+                Some(false) => None,
+                _ => Some(old - kept_values.iter().take(old).filter(|k| !**k).count()),
+            }
+        };
+        let val_map_opt: Option<&dyn Fn(usize) -> Option<usize>> =
+            values_dropped.then_some(&val_remap as &dyn Fn(usize) -> Option<usize>);
+        for (slot, container_tag, child_tag) in [
+            (&mut self.preserved_formats_xml, "formats", "format"),
+            (
+                &mut self.preserved_cf_xml,
+                "conditionalFormats",
+                "conditionalFormat",
+            ),
+            (
+                &mut self.preserved_chart_formats_xml,
+                "chartFormats",
+                "chartFormat",
+            ),
+        ] {
+            if let Some(raw) = slot.as_deref() {
+                let updated = crate::pivot_parts2::remap_preserved_xml_fragment(
+                    raw,
+                    container_tag,
+                    child_tag,
+                    old_n_fields,
+                    schema_changed,
+                    &field_map,
+                    val_map_opt,
+                );
+                if updated.as_deref() != Some(raw) {
+                    *slot = updated;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn remap_source_columns_core(&mut self, map: &dyn Fn(u32) -> Option<u32>) -> (bool, Vec<bool>) {
         self.ensure_ext_synced();
         let mut changed = false;
         let mut follow = |col: &mut u32| match map(*col) {
@@ -869,7 +976,7 @@ impl PivotTableModel {
                 options.page_groups.insert(col, rule);
             }
         }
-        changed
+        (changed, kept)
     }
 }
 

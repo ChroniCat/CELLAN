@@ -613,6 +613,29 @@ fn unprefixed_chart_a14_and_pivot_xr_uid_namespaces_roundtrip() {
     // 2) PivotTable preserved <conditionalFormats> with xr:uid + x14: must emit valid XML with xmlns:mc/xr/x14
     let src = pivot_fixture("native-pivot-controls.xlsx");
     let mut wb = xlsx::load(&src).expect("load fixture");
+    let target = wb.pivots[0].target_sheet;
+    {
+        let sh = wb.sheet_mut(target);
+        sh.cf.dxfs.push(Dxf {
+            bold: true,
+            ..Dxf::default()
+        });
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(6, 2, 7, 4)],
+            rules: vec![CfRule {
+                kind: CfKind::CellIs {
+                    op: CfOp::Greater,
+                    a: "25".into(),
+                    b: String::new(),
+                    dxf: 0,
+                },
+                stop: false,
+                priority: 1,
+            }],
+            pivot: true,
+        });
+        sh.cf_dirty = true;
+    }
     wb.pivots[0].preserved_cf_xml = Some(
         r#"<conditionalFormats count="1"><conditionalFormat priority="1" xr:uid="{11111111-2222-3333-4444-555555555555}"><pivotAreas count="1"><pivotArea type="data" outline="0"/></pivotAreas></conditionalFormat></conditionalFormats>"#.into(),
     );

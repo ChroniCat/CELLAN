@@ -1495,7 +1495,8 @@ impl CoordTransform {
                 || p.source_sheet.eq_ignore_ascii_case(target_name);
             let mut changed = false;
             if is_src {
-                let Some(new_src) = self.map_rect_preserving_full_axis(p.spec.source, true) else {
+                let old_src = p.spec.source;
+                let Some(new_src) = self.map_rect_preserving_full_axis(old_src, true) else {
                     if let Some(part) = p.imported_part.take() {
                         wb.pivots_removed_parts.push(part);
                     }
@@ -1505,12 +1506,28 @@ impl CoordTransform {
                     p.spec.source = new_src;
                     changed = true;
                 }
+                let mut col_schema_changed = false;
                 if axis == Axis::Col {
                     // Positions of the recorded headers moved with their columns.
                     p.options.source_fields.clear();
-                    changed |= p.remap_source_columns(&|col| self.map_index(col));
+                    let remapped = p.remap_source_columns_between(
+                        old_src,
+                        new_src,
+                        &|col| self.map_index(col),
+                    );
+                    changed |= remapped;
+                    let width_changed =
+                        new_src.3.saturating_sub(new_src.1) != old_src.3.saturating_sub(old_src.1);
+                    let col_layout_changed = width_changed
+                        || (old_src.1..=old_src.3).any(|col| match self.map_index(col) {
+                            None => true,
+                            Some(new_col) => {
+                                new_col.saturating_sub(new_src.1) != col.saturating_sub(old_src.1)
+                            }
+                        });
+                    col_schema_changed = col_layout_changed;
                 }
-                if p.imported_part.is_none() || (is_permute && changed) {
+                if p.imported_part.is_none() || (is_permute && changed) || col_schema_changed {
                     p.modified = true;
                 }
             }
@@ -2178,5 +2195,131 @@ mod prefilter_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pivot_c4_col_insert_delete_inside_imported_source_rebuilds_cache_and_prunes_slicer() {
+        use crate::model::{Cell, Sheet, Value, Workbook};
+        use crate::pivot::{Agg, GroupBy};
+        use crate::pivot_engine::{PivotSlicerSpec, PivotTableModel, next_pivot_id};
+        use crate::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
+        use crate::structural::{Structural, apply_structural_wb};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path1 = dir.path().join("c4_initial.xlsx");
+        let path2 = dir.path().join("c4_deleted.xlsx");
+        let path3 = dir.path().join("c4_inserted.xlsx");
+
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = &mut wb.sheets[0];
+            sh.name = "Data".into();
+            for (c, h) in ["Region", "Category", "Sales", "Notes"].iter().enumerate() {
+                sh.set(0, c as u32, Cell { value: Value::Text((*h).into()), formula: None });
+            }
+            let rows = [
+                ("East", "Food", 100.0, "ok"),
+                ("West", "Tech", 200.0, "ok"),
+                ("East", "Tech", 150.0, "ok"),
+            ];
+            for (idx, (reg, cat, sales, note)) in rows.iter().enumerate() {
+                let r = (idx + 1) as u32;
+                sh.set(r, 0, Cell { value: Value::Text((*reg).into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Text((*cat).into()), formula: None });
+                sh.set(r, 2, Cell { value: Value::Number(*sales), formula: None });
+                sh.set(r, 3, Cell { value: Value::Text((*note).into()), formula: None });
+            }
+        }
+        wb.sheets.push(Sheet::new("Report"));
+        let mut model = PivotTableModel::new(
+            "PivotC4".into(),
+            "Data".into(),
+            Some(wb.sheets[0].identity),
+            1,
+            (0, 0),
+            PivotSpec2 {
+                source: (0, 0, 3, 3),
+                rows: vec![AxisField { col: 0, group: GroupBy::None }],
+                cols: vec![],
+                filters: vec![],
+                values: vec![ValueField {
+                    col: 2,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                }],
+                layout: PivotLayout::default(),
+            },
+        );
+        model.options.slicers.push(PivotSlicerSpec {
+            id: next_pivot_id(),
+            col: 1, // Category (will be deleted!)
+            title: "Category".into(),
+            native_name: "Slicer_Cat".into(),
+            cache_name: "Slicer_Cat_Cache".into(),
+            ..Default::default()
+        });
+        model.ensure_ext_synced();
+        model.modified = true;
+        wb.pivots.push(model);
+
+        crate::xlsx::save(&path1, &wb).unwrap();
+        let mut loaded = crate::xlsx::load(&path1).unwrap();
+        assert_eq!(loaded.pivots.len(), 1);
+        assert!(loaded.pivots[0].imported_part.is_some());
+        assert!(!loaded.pivots[0].modified);
+
+        // 1) Delete column 1 (Category) inside source A1:D4 -> A1:C4
+        apply_structural_wb(&mut loaded, 0, &Structural::DeleteCols { at: 1, n: 1 });
+        assert!(loaded.pivots[0].modified, "deleting a column inside source must mark imported pivot modified");
+        assert_eq!(loaded.pivots[0].spec.source, (0, 0, 3, 2));
+        assert!(loaded.pivots[0].options.slicers.is_empty(), "slicer on deleted column must be dropped");
+
+        crate::xlsx::save(&path2, &loaded).unwrap();
+        {
+            let cache_def = String::from_utf8(
+                crate::xlsx::read_part(&path2, "xl/pivotCache/pivotCacheDefinition1.xml").unwrap(),
+            )
+            .unwrap();
+            assert!(cache_def.contains(r#"ref="A1:C4""#), "cache source ref must match 3 cols: {cache_def}");
+            assert!(cache_def.contains(r#"<cacheFields count="3">"#), "cacheFields must be rebuilt to 3: {cache_def}");
+            let records = String::from_utf8(
+                crate::xlsx::read_part(&path2, "xl/pivotCache/pivotCacheRecords1.xml").unwrap(),
+            )
+            .unwrap();
+            let rdoc = roxmltree::Document::parse(&records).unwrap();
+            for rec in rdoc.descendants().filter(|n| n.has_tag_name("r")) {
+                assert_eq!(rec.children().filter(|c| c.is_element()).count(), 3, "every record must have 3 fields: {records}");
+            }
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&path2).unwrap()).unwrap();
+            let has_slicer_cache = (0..zip.len())
+                .filter_map(|i| zip.by_index(i).ok().map(|f| f.name().to_owned()))
+                .any(|name| name.starts_with("xl/slicerCaches/"));
+            assert!(!has_slicer_cache, "stale slicerCache for deleted column must be pruned");
+        }
+
+        // 2) Reload 3-col file and insert column at index 1 (inside A1:C4 -> A1:D4)
+        let mut loaded2 = crate::xlsx::load(&path2).unwrap();
+        assert!(!loaded2.pivots[0].modified);
+        apply_structural_wb(&mut loaded2, 0, &Structural::InsertCols { at: 1, n: 1 });
+        assert!(loaded2.pivots[0].modified, "inserting a column inside source must mark imported pivot modified");
+        assert_eq!(loaded2.pivots[0].spec.source, (0, 0, 3, 3));
+        crate::xlsx::save(&path3, &loaded2).unwrap();
+        {
+            let cache_def = String::from_utf8(
+                crate::xlsx::read_part(&path3, "xl/pivotCache/pivotCacheDefinition1.xml").unwrap(),
+            )
+            .unwrap();
+            assert!(cache_def.contains(r#"ref="A1:D4""#), "{cache_def}");
+            assert!(cache_def.contains(r#"<cacheFields count="4">"#), "{cache_def}");
+        }
+
+        // 3) Pure uniform column insert BEFORE source (A1:D4 -> B1:E4) does NOT change field layout
+        let mut loaded3 = crate::xlsx::load(&path3).unwrap();
+        assert!(!loaded3.pivots[0].modified);
+        apply_structural_wb(&mut loaded3, 0, &Structural::InsertCols { at: 0, n: 1 });
+        assert_eq!(loaded3.pivots[0].spec.source, (0, 1, 3, 4));
+        assert!(!loaded3.pivots[0].modified, "uniform column shift before source should not force rebuild");
     }
 }

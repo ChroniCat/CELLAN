@@ -497,13 +497,150 @@ fn drawing_frame(s: &PivotSlicerSpec, name: &str, id: u32) -> String {
         r#"<xdr:twoCellAnchor xmlns:xdr="{XDR}" xmlns:a="{DRAW}">{from}{to}<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{id}" name="{name}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="{uri}"><sle:{tag} xmlns:sle="{uri}" name="{name}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>"#
     )
 }
-fn date(s: &str, ds: crate::model::DateSystem) -> Option<String> {
-    let v = crate::pivot::member_date(s).or_else(|| s.parse::<f64>().ok())
-        .map(crate::model::Value::Number)
-        .unwrap_or_else(|| crate::model::Value::Text(s.into()));
-    let (y, m, d) = crate::formula::with_date_system(ds, || crate::pivot::parse_date_ymd(&v))?;
+struct SharedItemNode {
+    tag: String,
+    raw_v: String,
+    raw_xml: String,
+    member_key: Option<String>,
+}
+
+fn date_for_cache_item(
+    tag: &str,
+    raw_v: &str,
+    has_dates: bool,
+    ds: crate::model::DateSystem,
+) -> Option<String> {
+    let parse_tag = if has_dates {
+        if tag == "d" { "d" } else { return None }
+    } else {
+        match tag {
+            "d" | "n" | "s" => tag,
+            _ => return None,
+        }
+    };
+    let value = crate::pivot_parts2::cache_items::parse_cache_value(parse_tag, raw_v, ds)?;
+    let (y, m, d) = crate::formula::with_date_system(ds, || crate::pivot::parse_date_ymd(&value))?;
     Some(format!("{y:04}-{m:02}-{d:02}T00:00:00"))
 }
+
+fn rewrite_timeline_shared_items(
+    item_nodes: &[SharedItemNode],
+    parsed_dates: &[Option<String>],
+    min_date: &str,
+    max_date: &str,
+) -> String {
+    use std::fmt::Write as _;
+    let mut has_blank = false;
+    let mut has_string = false;
+    let mut long_text = false;
+    let mut fraction = false;
+    let mut numbers: Option<(f64, f64)> = None;
+    let mut field_items = String::new();
+    for (node, parsed) in item_nodes.iter().zip(parsed_dates) {
+        if let Some(iso) = parsed {
+            let _ = write!(field_items, r#"<d v="{iso}"/>"#);
+            continue;
+        }
+        match node.tag.as_str() {
+            "m" => {
+                has_blank = true;
+                field_items.push_str("<m/>");
+            }
+            "b" | "e" => {
+                has_string = true;
+                field_items.push_str(&node.raw_xml);
+            }
+            "n" => {
+                if let Ok(n) = node.raw_v.parse::<f64>()
+                    && n.is_finite()
+                {
+                    fraction |= n.fract() != 0.0;
+                    numbers = Some(numbers.map_or((n, n), |(lo, hi)| (lo.min(n), hi.max(n))));
+                    field_items.push_str(&node.raw_xml);
+                } else {
+                    has_string = true;
+                    field_items.push_str(&node.raw_xml);
+                }
+            }
+            "s" => {
+                has_string = true;
+                let decoded = crate::xlsx::decode_xstring(&node.raw_v);
+                long_text |= decoded.len() > 255 && decoded.encode_utf16().count() > 255;
+                field_items.push_str(&node.raw_xml);
+            }
+            _ => {
+                has_string = true;
+                field_items.push_str(&node.raw_xml);
+            }
+        }
+    }
+    let has_numbers = numbers.is_some();
+    let mut flags = String::new();
+    if !has_string && !has_blank {
+        flags.push_str(r#" containsSemiMixedTypes="0""#);
+    }
+    if !has_string && !has_numbers {
+        flags.push_str(r#" containsNonDate="0""#);
+    }
+    flags.push_str(r#" containsDate="1""#);
+    if !has_string {
+        flags.push_str(r#" containsString="0""#);
+    }
+    if has_blank {
+        flags.push_str(r#" containsBlank="1""#);
+    }
+    if [has_string, has_numbers, true]
+        .iter()
+        .filter(|&&kind| kind)
+        .count()
+        > 1
+    {
+        flags.push_str(r#" containsMixedTypes="1""#);
+    }
+    if !has_numbers {
+        let _ = write!(flags, r#" minDate="{min_date}" maxDate="{max_date}""#);
+    }
+    if let Some((lo, hi)) = numbers {
+        flags.push_str(r#" containsNumber="1""#);
+        if !fraction {
+            flags.push_str(r#" containsInteger="1""#);
+        }
+        let _ = write!(flags, r#" minValue="{lo}" maxValue="{hi}""#);
+    }
+    if long_text {
+        flags.push_str(r#" longText="1""#);
+    }
+    format!(
+        r#"<sharedItems xmlns="{MAIN}" count="{}"{flags}>{field_items}</sharedItems>"#,
+        item_nodes.len()
+    )
+}
+
+fn ensure_pivot_cache_ext(cache_def: &mut String, extended_id: u32) -> Result<()> {
+    let has_pivot_cache_ext = roxmltree::Document::parse(cache_def)?
+        .descendants()
+        .any(|n| n.has_tag_name((X14, "pivotCacheDefinition")));
+    if !has_pivot_cache_ext {
+        let ext = format!(
+            r#"<ext xmlns="{MAIN}" uri="{{725AE2AE-9491-48be-B2B4-4EB974FC3084}}"><x14:pivotCacheDefinition xmlns:x14="{X14}" pivotCacheId="{extended_id}"/></ext>"#
+        );
+        if roxmltree::Document::parse(cache_def)?
+            .root_element()
+            .children()
+            .any(|n| n.has_tag_name("extLst"))
+        {
+            insert(cache_def, "extLst", &ext)?;
+        } else {
+            insert(
+                cache_def,
+                "pivotCacheDefinition",
+                &format!(r#"<extLst xmlns="{MAIN}">{ext}</extLst>"#),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn save(
     path: &Path,
     wb: &Workbook,
@@ -524,41 +661,266 @@ pub(crate) fn save(
     let extended_id = 1_000_000_000u32
         .checked_add(cache_id)
         .context("缓存编号溢出")?;
-    let has_pivot_cache_ext = roxmltree::Document::parse(&cache_def)?
-        .descendants()
-        .any(|n| n.has_tag_name((X14, "pivotCacheDefinition")));
-    if !has_pivot_cache_ext {
-        let ext = format!(
-            r#"<ext xmlns="{MAIN}" uri="{{725AE2AE-9491-48be-B2B4-4EB974FC3084}}"><x14:pivotCacheDefinition xmlns:x14="{X14}" pivotCacheId="{extended_id}"/></ext>"#
-        );
-        if roxmltree::Document::parse(&cache_def)?
-            .root_element()
-            .children()
-            .any(|n| n.has_tag_name("extLst"))
-        {
-            insert(&mut cache_def, "extLst", &ext)?;
-        } else {
-            insert(
-                &mut cache_def,
-                "pivotCacheDefinition",
-                &format!(r#"<extLst xmlns="{MAIN}">{ext}</extLst>"#),
-            )?;
-        }
-    }
+    let extended_id_str = extended_id.to_string();
     let source = wb
         .sheets
         .iter()
-        .find(|s| s.name == model.source_sheet)
+        .find(|s| {
+            model.source_sheet_id == Some(s.identity)
+                || s.name.eq_ignore_ascii_case(&model.source_sheet)
+        })
         .context("透视表源工作表不存在")?;
+    let field_names = crate::pivot_engine::source_field_names(source, model.spec.source);
     let workbook = pkg.read(WB).context("工作簿不存在")?;
     let wd = roxmltree::Document::parse(&workbook)?;
+    let mut wrote_any_control = false;
+    let mut skipped_timelines: Vec<(String, String)> = Vec::new();
     for s in &model.options.slicers {
         let host = s
             .display_sheet
             .and_then(|i| wb.sheets.iter().find(|sh| sh.identity == i))
             .unwrap_or_else(|| wb.sheet(model.target_sheet));
         let sheet = targets.get(&host.name).context("切片器工作表不存在")?;
-        let (name, cache) = control_names(s);
+        let (raw_name, mut cache) = control_names(s);
+        // Blank and repeated headers have a generated cache field name.
+        let field = s
+            .col
+            .checked_sub(model.spec.source.1)
+            .and_then(|i| field_names.get(i as usize))
+            .cloned()
+            .context("切片器字段不存在")?;
+        let (ns, year, kind, root, obj, clist, cref, sguid, cguid, slist, sref) = if s.timeline {
+            (
+                X15,
+                2011,
+                "timeline",
+                "timelines",
+                "timeline",
+                "timelineCacheRefs",
+                "timelineCacheRef",
+                "{7E03D99C-DC04-49d9-9315-930204A7B6E9}",
+                "{D0CA8CA8-9F24-4464-BF8E-62219DCF47F9}",
+                "timelineRefs",
+                "timelineRef",
+            )
+        } else {
+            (
+                X14,
+                2007,
+                "slicer",
+                "slicers",
+                "slicer",
+                "slicerCaches",
+                "slicerCache",
+                "{A8765BA9-456A-4dab-B4F3-ACF838C121DE}",
+                "{BBE1A952-AA13-448e-AADC-164F8A28A991}",
+                "slicerList",
+                "slicer",
+            )
+        };
+        let prefix = format!("http://schemas.microsoft.com/office/{year}/relationships/");
+        let ckind = format!("{kind}Cache");
+        let (item_nodes, items_range) = {
+            let d = roxmltree::Document::parse(&cache_def)?;
+            let f = d
+                .descendants()
+                .find(|n| {
+                    n.has_tag_name("cacheField")
+                        && crate::xlsx::decode_xstring(attr(*n, "name")) == field
+                })
+                .context("切片器字段不存在")?;
+            let items = f
+                .children()
+                .find(|n| n.has_tag_name("sharedItems"))
+                .context("缓存缺少项")?;
+            let nodes: Vec<SharedItemNode> = items
+                .children()
+                .filter(|n| n.is_element())
+                .map(|n| SharedItemNode {
+                    tag: n.tag_name().name().to_owned(),
+                    raw_v: attr(n, "v").to_owned(),
+                    raw_xml: cache_def[n.range()].to_owned(),
+                    member_key: cache_member(n, wb.date_system),
+                })
+                .collect();
+            (nodes, items.range())
+        };
+        let member_keys: Vec<String> = item_nodes
+            .iter()
+            .filter_map(|n| n.member_key.clone())
+            .collect();
+        let keep: &[String] = model
+            .spec
+            .filters
+            .iter()
+            .find(|f| f.col == s.col)
+            .map(|f| f.keep.as_slice())
+            .or_else(|| model.options.slicer_filters.get(&s.col).map(Vec::as_slice))
+            .unwrap_or(&[]);
+        let selected = keep
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::HashSet<_>>();
+        let style_name = style_name_for_preset(s.timeline, s.style_preset);
+        let (data, attrs) = if s.timeline {
+            let has_dates = item_nodes.iter().any(|n| n.tag == "d");
+            let parsed_dates: Vec<Option<String>> = item_nodes
+                .iter()
+                .map(|n| date_for_cache_item(&n.tag, &n.raw_v, has_dates, wb.date_system))
+                .collect();
+            let valid_dates: Vec<&str> = parsed_dates
+                .iter()
+                .filter_map(|d| d.as_deref())
+                .collect();
+            let (Some(&min), Some(&max)) = (valid_dates.iter().min(), valid_dates.iter().max())
+            else {
+                skipped_timelines.push((raw_name, cache));
+                continue;
+            };
+            let min = min.to_owned();
+            let max = max.to_owned();
+            let selection: Vec<&str> = item_nodes
+                .iter()
+                .zip(&parsed_dates)
+                .filter(|(node, _)| {
+                    node.member_key
+                        .as_deref()
+                        .is_some_and(|key| member_is_selected(key, &selected))
+                })
+                .filter_map(|(_, d)| d.as_deref())
+                .collect();
+            let filt = if let Some((lo, hi)) = &s.timeline_range {
+                let lo_iso = if lo.contains('T') {
+                    lo.clone()
+                } else {
+                    format!("{lo}T00:00:00")
+                };
+                let hi_iso = if hi.contains('T') {
+                    hi.clone()
+                } else {
+                    format!("{hi}T00:00:00")
+                };
+                format!(r#"<selection startDate="{lo_iso}" endDate="{hi_iso}"/>"#)
+            } else if let (Some(&lo), Some(&hi)) = (selection.iter().min(), selection.iter().max())
+            {
+                format!(r#"<selection startDate="{lo}" endDate="{hi}"/>"#)
+            } else {
+                String::new()
+            };
+            // Date cells are already stored as dates. Dates typed as text or bare numbers are
+            // rewritten, because a timeline only accepts a date field.
+            if !has_dates {
+                let rewritten =
+                    rewrite_timeline_shared_items(&item_nodes, &parsed_dates, &min, &max);
+                cache_def.replace_range(items_range, &rewritten);
+            }
+            let lvl = s.timeline_level.min(3);
+            let filter_type = if crate::pivot_field_filter::date::timeline_filter(
+                model,
+                s.col,
+                &member_keys,
+                wb.date_system,
+            )
+            .is_some()
+            {
+                "dateBetween"
+            } else {
+                "unknown"
+            };
+            (
+                format!(
+                    r#"<state minimalRefreshVersion="6" lastRefreshVersion="6" pivotCacheId="{extended_id}" filterType="{filter_type}">{filt}<bounds startDate="{min}" endDate="{max}"/></state>"#
+                ),
+                format!(
+                    r#"level="{lvl}" selectionLevel="{lvl}" scrollPosition="{min}" styleName="{style_name}""#
+                ),
+            )
+        } else {
+            let axis_hidden: std::collections::HashSet<&str> = model
+                .spec
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.col == s.col && f.group == crate::pivot::GroupBy::None)
+                .filter_map(|(idx, _)| model.options.row_ext.get(idx))
+                .chain(
+                    model
+                        .spec
+                        .cols
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| f.col == s.col && f.group == crate::pivot::GroupBy::None)
+                        .filter_map(|(idx, _)| model.options.col_ext.get(idx)),
+                )
+                .flat_map(|ext| ext.hidden_items.iter().map(String::as_str))
+                .collect();
+            let items = member_keys
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    let is_selected = (keep.is_empty() || member_is_selected(v, &selected))
+                        && !member_is_selected(v, &axis_hidden);
+                    format!(r#"<i x="{i}" s="{}"/>"#, u8::from(is_selected))
+                })
+                .collect::<String>();
+            (
+                format!(
+                    r#"<data><tabular pivotCacheId="{extended_id}"><items count="{}">{items}</items></tabular></data>"#,
+                    member_keys.len()
+                ),
+                format!(
+                    r#"rowHeight="209550" columnCount="{}" styleName="{style_name}""#,
+                    s.columns.max(1)
+                ),
+            )
+        };
+        // Avoid clobbering an incompatible pivot's slicer/timeline cache if two formerly
+        // linked pivots split into separate PivotCaches with the same legacy cache_name.
+        let existing_cache = pkg
+            .rels(WB)
+            .into_iter()
+            .filter(|(_, k, _)| k == &format!("{prefix}{ckind}"))
+            .find_map(|(_, _, p)| {
+                let x = pkg.read(&p)?;
+                let d = roxmltree::Document::parse(&x).ok()?;
+                if attr(d.root_element(), "name") != cache {
+                    return None;
+                }
+                let other_cache_id = d
+                    .descendants()
+                    .find_map(|n| n.attribute("pivotCacheId"))
+                    .is_some_and(|cid| cid != extended_id_str);
+                let lists_model = d.descendants().any(|n| {
+                    n.has_tag_name("pivotTable")
+                        && crate::xlsx::decode_xstring(attr(n, "name"))
+                            .eq_ignore_ascii_case(&model.name)
+                });
+                let owned_by_incompatible_live_peer = other_cache_id
+                    && !lists_model
+                    && d.descendants()
+                        .filter(|n| n.has_tag_name("pivotTable"))
+                        .any(|n| {
+                            let pname = crate::xlsx::decode_xstring(attr(n, "name"));
+                            wb.pivots.iter().any(|other| {
+                                other.id != model.id
+                                    && other.name.eq_ignore_ascii_case(&pname)
+                                    && !model.can_share_slicer_cache(other, wb)
+                            })
+                        });
+                Some((p, owned_by_incompatible_live_peer))
+            });
+        let cache_path = match existing_cache {
+            Some((_, true)) => {
+                cache = format!("{cache}_c{cache_id}");
+                pkg.fresh(&format!("{ckind}s"), &ckind)
+            }
+            Some((p, false)) => p,
+            None => pkg.fresh(&format!("{ckind}s"), &ckind),
+        };
+        if !wrote_any_control {
+            ensure_pivot_cache_ext(&mut cache_def, extended_id)?;
+            wrote_any_control = true;
+        }
         // Excel resolves each slicer/timeline cache through its workbook name, even
         // though the name's value is the #N/A sentinel.
         let mut wx = pkg.read(WB).context("工作簿不存在")?;
@@ -613,166 +975,12 @@ pub(crate) fn save(
             }
             pkg.put(WB, wx);
         }
-        let name = esc(&name);
-        // Blank and repeated headers have a generated cache field name.
-        let field = s.col.checked_sub(model.spec.source.1)
-            .and_then(|i| crate::pivot_engine::source_field_names(source, model.spec.source).into_iter().nth(i as usize))
-            .context("切片器字段不存在")?;
-        let (ns, year, kind, root, obj, clist, cref, sguid, cguid, slist, sref) = if s.timeline {
-            (
-                X15,
-                2011,
-                "timeline",
-                "timelines",
-                "timeline",
-                "timelineCacheRefs",
-                "timelineCacheRef",
-                "{7E03D99C-DC04-49d9-9315-930204A7B6E9}",
-                "{D0CA8CA8-9F24-4464-BF8E-62219DCF47F9}",
-                "timelineRefs",
-                "timelineRef",
-            )
-        } else {
-            (
-                X14,
-                2007,
-                "slicer",
-                "slicers",
-                "slicer",
-                "slicerCaches",
-                "slicerCache",
-                "{A8765BA9-456A-4dab-B4F3-ACF838C121DE}",
-                "{BBE1A952-AA13-448e-AADC-164F8A28A991}",
-                "slicerList",
-                "slicer",
-            )
-        };
-        let prefix = format!("http://schemas.microsoft.com/office/{year}/relationships/");
-        let ckind = format!("{kind}Cache");
-        let cache_path = pkg
-            .rels(WB)
-            .into_iter()
-            .filter(|(_, k, _)| k == &format!("{prefix}{ckind}"))
-            .find_map(|(_, _, p)| {
-                let x = pkg.read(&p)?;
-                let d = roxmltree::Document::parse(&x).ok()?;
-                (attr(d.root_element(), "name") == cache).then_some(p)
-            })
-            .unwrap_or_else(|| pkg.fresh(&format!("{ckind}s"), &ckind));
-        let d = roxmltree::Document::parse(&cache_def)?;
-        let f = d
-            .descendants()
-            .find(|n| n.has_tag_name("cacheField") && crate::xlsx::decode_xstring(attr(*n, "name")) == field)
-            .context("切片器字段不存在")?;
-        let items = f
-            .children()
-            .find(|n| n.has_tag_name("sharedItems"))
-            .context("缓存缺少项")?;
-        let labels: Vec<_> = items
-            .children()
-            .filter(|n| n.is_element())
-            .map(|n| attr(n, "v").to_owned())
-            .collect();
-        let member_keys: Vec<_> = items.children().filter(|n| n.is_element())
-            .filter_map(|n| cache_member(n, wb.date_system)).collect();
-        let keep: &[String] = model
-            .spec
-            .filters
-            .iter()
-            .find(|f| f.col == s.col)
-            .map(|f| f.keep.as_slice())
-            .or_else(|| model.options.slicer_filters.get(&s.col).map(Vec::as_slice))
-            .unwrap_or(&[]);
-        let selected = keep.iter().map(String::as_str).collect::<std::collections::HashSet<_>>();
-        let style_name = style_name_for_preset(s.timeline, s.style_preset);
-        let (data, attrs) = if s.timeline {
-            let has_dates = member_keys.iter().any(|k| crate::pivot::member_date(k).is_some());
-            let parsed: Vec<(&String, Option<String>)> = labels.iter().zip(&member_keys)
-                .map(|(v, key)| (v, if has_dates { date(key, wb.date_system) } else { date(v, wb.date_system) }))
-                .collect();
-            let valid_dates: Vec<&String> = parsed
-                .iter()
-                .filter_map(|(_, d)| d.as_ref())
-                .collect();
-            let min = valid_dates.iter().copied().min().context("日程表要求日期字段")?;
-            let max = valid_dates.iter().copied().max().unwrap();
-            let selection: Vec<&String> = parsed
-                .iter()
-                .zip(&member_keys)
-                .filter(|(_, key)| member_is_selected(key, &selected))
-                .filter_map(|((_, d), _)| d.as_ref())
-                .collect();
-            let filt = if let Some((lo, hi)) = &s.timeline_range {
-                let lo_iso = if lo.contains('T') { lo.clone() } else { format!("{lo}T00:00:00") };
-                let hi_iso = if hi.contains('T') { hi.clone() } else { format!("{hi}T00:00:00") };
-                format!(r#"<selection startDate="{lo_iso}" endDate="{hi_iso}"/>"#)
-            } else if let (Some(lo), Some(hi)) = (selection.iter().min(), selection.iter().max()) {
-                format!(r#"<selection startDate="{lo}" endDate="{hi}"/>"#)
-            } else {
-                String::new()
-            };
-            // Date cells are already stored as dates. Dates typed as text or bare numbers are
-            // rewritten, because a timeline only accepts a date field.
-            if !has_dates {
-                let blank = labels.iter().any(String::is_empty);
-                let text = parsed.iter().any(|(raw, d)| d.is_none() && !raw.is_empty());
-                let mut flags = String::new();
-                if !blank && !text { flags.push_str(r#" containsSemiMixedTypes="0""#); }
-                if !text { flags.push_str(r#" containsNonDate="0" containsString="0""#); }
-                flags.push_str(r#" containsDate="1""#);
-                if blank { flags.push_str(r#" containsBlank="1""#); }
-                if text { flags.push_str(r#" containsMixedTypes="1""#); }
-                let field_items = parsed
-                    .iter()
-                    .map(|(raw, d)| match d {
-                        Some(v) => format!(r#"<d v="{v}"/>"#),
-                        None if raw.is_empty() => "<m/>".to_string(),
-                        None => format!(r#"<s v="{}"/>"#, esc(&crate::xlsx::decode_xstring(raw))),
-                    })
-                    .collect::<String>();
-                cache_def.replace_range(
-                    items.range(),
-                    &format!(
-                        r#"<sharedItems xmlns="{MAIN}" count="{}"{flags} minDate="{min}" maxDate="{max}">{field_items}</sharedItems>"#,
-                        labels.len()
-                    ),
-                );
-            }
-            let lvl = s.timeline_level.min(3);
-            let filter_type = if crate::pivot_field_filter::date::timeline_filter(model, s.col, &member_keys, wb.date_system).is_some() {
-                "dateBetween"
-            } else {
-                "unknown"
-            };
-            (
-                format!(
-                    r#"<state minimalRefreshVersion="6" lastRefreshVersion="6" pivotCacheId="{extended_id}" filterType="{filter_type}">{filt}<bounds startDate="{min}" endDate="{max}"/></state>"#
-                ),
-                format!(r#"level="{lvl}" selectionLevel="{lvl}" scrollPosition="{min}" styleName="{style_name}""#),
-            )
-        } else {
-            let items = member_keys
-                .iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    format!(
-                        r#"<i x="{i}" s="{}"/>"#,
-                        u8::from(keep.is_empty() || member_is_selected(v, &selected))
-                    )
-                })
-                .collect::<String>();
-            (
-                format!(
-                    r#"<data><tabular pivotCacheId="{extended_id}"><items count="{}">{items}</items></tabular></data>"#,
-                    member_keys.len()
-                ),
-                format!(r#"rowHeight="209550" columnCount="{}" styleName="{style_name}""#, s.columns.max(1)),
-            )
-        };
+        let name = esc(&raw_name);
         let mut peers = Vec::new();
         for p in &wb.pivots {
             if p.id != model.id
                 && !(model.shares_cache(p)
+                    && model.can_share_slicer_cache(p, wb)
                     && p.options
                         .slicers
                         .iter()
@@ -906,19 +1114,8 @@ pub(crate) fn save(
         }
         let dr = pkg.link(sheet, &drawing, &format!("{REL}/drawing"))?;
         if !linked.iter().any(|(_, k, _)| k.ends_with("/drawing")) {
-            let mut sx = pkg.read(sheet).context("工作表不存在")?;
-            let sd = roxmltree::Document::parse(&sx)?;
-            let before = sd
-                .root_element()
-                .children()
-                .find(|n| n.has_tag_name("extLst") || n.has_tag_name("tableParts"))
-                .map(|n| n.range().start);
-            let child = format!(r#"<drawing xmlns="{MAIN}" xmlns:r="{REL}" r:id="{dr}"/>"#);
-            if let Some(i) = before {
-                sx.insert_str(i, &child)
-            } else {
-                insert(&mut sx, "worksheet", &child)?;
-            }
+            let sx = pkg.read(sheet).context("工作表不存在")?;
+            let sx = crate::textbox::insert_drawing_tag(&sx, &dr)?;
             pkg.put(sheet, sx);
         }
         pkg.override_part(
@@ -926,14 +1123,155 @@ pub(crate) fn save(
             "application/vnd.openxmlformats-officedocument.drawing+xml",
         )?;
     }
-    pkg.put(&cache_part, cache_def);
+    if wrote_any_control {
+        pkg.put(&cache_part, cache_def);
+    }
+    let mut removed_parts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if !skipped_timelines.is_empty() {
+        let skipped_caches: std::collections::HashSet<String> = skipped_timelines
+            .iter()
+            .map(|(_, c)| c.clone())
+            .collect();
+        let skipped_names: std::collections::HashSet<String> = skipped_timelines
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        let mut owners: Vec<(String, String)> = Vec::new();
+        let mut gone_caches: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (rid, kind, part) in pkg.rels(WB) {
+            if !kind.ends_with("/timelineCache") {
+                continue;
+            }
+            let Some(x) = pkg.read(&part) else { continue };
+            let Ok(d) = roxmltree::Document::parse(&x) else {
+                continue;
+            };
+            let cname = attr(d.root_element(), "name").to_owned();
+            if skipped_caches.contains(&cname) {
+                gone_caches.insert(cname);
+                removed_parts.insert(part);
+                owners.push((WB.to_owned(), rid));
+            }
+        }
+        if !gone_caches.is_empty()
+            && let Some(wx) = pkg.read(WB)
+        {
+            let cleaned = omit(&wx, |n| {
+                n.has_tag_name("definedName")
+                    && gone_caches.contains(attr(n, "name"))
+                    && n.text() == Some("#N/A")
+            })?;
+            if cleaned != wx {
+                pkg.put(WB, cleaned);
+            }
+        }
+        for sheet_part in targets.values() {
+            let mut gone_objs: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let rels = pkg.rels(sheet_part);
+            for (rid, kind, part) in &rels {
+                if !kind.ends_with("/timeline") {
+                    continue;
+                }
+                let Some(x) = pkg.read(part) else { continue };
+                let Ok(doc) = roxmltree::Document::parse(&x) else {
+                    continue;
+                };
+                for n in doc.root_element().children().filter(|n| n.is_element()) {
+                    let obj_name = attr(n, "name").to_owned();
+                    let obj_cache = attr(n, "cache").to_owned();
+                    if skipped_caches.contains(&obj_cache) || skipped_names.contains(&obj_name) {
+                        gone_objs.insert(obj_name);
+                    }
+                }
+                let rest = omit(&x, |n| {
+                    n.has_tag_name("timeline") && gone_objs.contains(attr(n, "name"))
+                })?;
+                if rest == x {
+                    continue;
+                }
+                if roxmltree::Document::parse(&rest)?
+                    .root_element()
+                    .children()
+                    .any(|n| n.is_element())
+                {
+                    pkg.put(part, rest);
+                } else {
+                    removed_parts.insert(part.clone());
+                    owners.push((sheet_part.clone(), rid.clone()));
+                }
+            }
+            if gone_objs.is_empty() {
+                continue;
+            }
+            for (_, kind, part) in &rels {
+                if !kind.ends_with("/drawing") {
+                    continue;
+                }
+                let Some(x) = pkg.read(part) else { continue };
+                let out = omit(&x, |n| {
+                    matches!(
+                        n.tag_name().name(),
+                        "oneCellAnchor" | "twoCellAnchor" | "absoluteAnchor"
+                    ) && n.descendants().any(|q| {
+                        q.has_tag_name("timeslicer") && gone_objs.contains(attr(q, "name"))
+                    })
+                })?;
+                if x != out {
+                    pkg.put(part, out);
+                }
+            }
+        }
+        for (p, id) in owners {
+            if let Some(x) = pkg.read(&p) {
+                let rest = omit(&x, |n| n.attribute((REL, "id")) == Some(id.as_str()))?;
+                let clean = omit(&rest, |n| {
+                    n.has_tag_name("ext")
+                        && n.children().any(|c| {
+                            matches!(c.tag_name().name(), "timelineRefs" | "timelineCacheRefs")
+                                && !c.children().any(|v| v.is_element())
+                        })
+                })?;
+                pkg.put(&p, clean);
+            }
+            let rp = rels_path(&p);
+            if let Some(x) = pkg.read(&rp) {
+                pkg.put(
+                    &rp,
+                    omit(&x, |n| {
+                        n.has_tag_name("Relationship") && attr(n, "Id") == id
+                    })?,
+                );
+            }
+        }
+        if !removed_parts.is_empty() {
+            for part in &removed_parts {
+                pkg.writes.remove(part);
+            }
+            let types = "[Content_Types].xml";
+            if let Some(x) = pkg.read(types) {
+                let out = omit(&x, |n| {
+                    n.has_tag_name("Override")
+                        && removed_parts.contains(attr(n, "PartName").trim_start_matches('/'))
+                })?;
+                if x != out {
+                    pkg.put(types, out);
+                }
+            }
+        }
+    }
     let output = pkg
         .writes
         .into_iter()
         .map(|(k, v)| (k, v.into_bytes()))
         .collect::<Vec<_>>();
     drop(zip);
-    crate::patch::append_entries(path, &output)
+    if !output.is_empty() {
+        crate::patch::append_entries(path, &output)?;
+    }
+    if !removed_parts.is_empty() {
+        crate::patch::remove_entries(path, &removed_parts.into_iter().collect::<Vec<_>>())?;
+    }
+    Ok(())
 }
 
 fn omit(xml: &str, test: impl Fn(roxmltree::Node) -> bool) -> Result<String> {
@@ -993,9 +1331,22 @@ pub(crate) fn prune(
             }
         }
     }
-    if changed.is_empty() {
+    let has_removed_parts = !wb.pivots_removed_parts.is_empty()
+        || extra_removed_base.is_some_and(|(_, parts)| !parts.is_empty());
+    if changed.is_empty() && !has_removed_parts {
         return Ok(());
     }
+    let live_pivots: HashSet<String> = wb
+        .pivots
+        .iter()
+        .map(|p| p.name.to_ascii_lowercase())
+        .chain(
+            wb.external_pivots
+                .iter()
+                .map(|p| p.name.to_ascii_lowercase()),
+        )
+        .collect();
+    let changed_lower: HashSet<String> = changed.iter().map(|s| s.to_ascii_lowercase()).collect();
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
     let mut pkg = Parts {
         zip: &mut zip,
@@ -1004,6 +1355,7 @@ pub(crate) fn prune(
     let mut removed = HashSet::new();
     let mut affected = HashSet::new();
     let mut gone_caches = HashSet::new();
+    let mut modified_caches = false;
     let kept: HashSet<_> = wb
         .pivots
         .iter()
@@ -1016,23 +1368,66 @@ pub(crate) fn prune(
         }
         let Some(x) = pkg.read(&cache) else { continue };
         let d = roxmltree::Document::parse(&x)?;
-        let names: Vec<_> = d
+        let names: Vec<String> = d
             .descendants()
             .filter(|n| n.has_tag_name("pivotTable"))
-            .map(|n| attr(n, "name"))
+            .map(|n| crate::xlsx::decode_xstring(attr(n, "name")).into_owned())
             .collect();
-        if names.is_empty() || !names.iter().all(|s| changed.contains(*s)) {
+        if names.is_empty() {
             continue;
         }
         let cache_name = attr(d.root_element(), "name").to_owned();
-        affected.insert(cache_name.clone());
-        if !kept.iter().any(|(_, c)| *c == cache_name) {
-            gone_caches.insert(cache_name);
-            removed.insert(cache);
-            owners.push((WB.to_owned(), id));
+        let kept_by_pivot = |pivot_name: &str| -> bool {
+            if let Some(p) = wb
+                .pivots
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(pivot_name))
+            {
+                !p.modified
+                    || p.options
+                        .slicers
+                        .iter()
+                        .any(|s| control_names(s).1 == cache_name)
+            } else {
+                live_pivots.contains(&pivot_name.to_ascii_lowercase())
+            }
+        };
+        let dead_names: HashSet<String> = names
+            .iter()
+            .filter(|n| !kept_by_pivot(n))
+            .map(|n| n.to_ascii_lowercase())
+            .collect();
+        let surviving = names.len().saturating_sub(dead_names.len());
+        if surviving == 0 {
+            affected.insert(cache_name.clone());
+            if !kept.iter().any(|(_, c)| *c == cache_name) {
+                gone_caches.insert(cache_name);
+                removed.insert(cache);
+                owners.push((WB.to_owned(), id));
+            }
+        } else if !dead_names.is_empty() {
+            let cleaned = omit(&x, |n| {
+                n.has_tag_name("pivotTable")
+                    && dead_names
+                        .contains(&crate::xlsx::decode_xstring(attr(n, "name")).to_ascii_lowercase())
+            })?;
+            if cleaned != x {
+                pkg.put(&cache, cleaned);
+                modified_caches = true;
+            }
+        } else if names
+            .iter()
+            .all(|s| changed_lower.contains(&s.to_ascii_lowercase()))
+        {
+            affected.insert(cache_name.clone());
+            if !kept.iter().any(|(_, c)| *c == cache_name) {
+                gone_caches.insert(cache_name);
+                removed.insert(cache);
+                owners.push((WB.to_owned(), id));
+            }
         }
     }
-    if affected.is_empty() {
+    if affected.is_empty() && !modified_caches {
         return Ok(());
     }
     if !gone_caches.is_empty() {
@@ -1046,7 +1441,11 @@ pub(crate) fn prune(
             })?,
         );
     }
-    let sheets = crate::patch::sheet_targets(path)?;
+    let sheets = if affected.is_empty() {
+        HashMap::new()
+    } else {
+        crate::patch::sheet_targets(path)?
+    };
     for sheet in sheets.values() {
         let mut gone = HashSet::new();
         let rels = pkg.rels(sheet);
@@ -1352,4 +1751,429 @@ pub(crate) fn share(path: &Path, wb: &Workbook) -> Result<Vec<(String, String)>>
         crate::patch::remove_entries(path, &removed_parts.into_iter().collect::<Vec<_>>())?;
     }
     Ok(remapped)
+}
+
+#[cfg(test)]
+mod rt_controls_tests {
+    use super::*;
+    use crate::formula::ErrKind;
+    use crate::model::{Cell, Sheet, Value, Workbook};
+    use crate::pivot::{Agg, GroupBy};
+    use crate::pivot_engine::{PivotSlicerSpec, PivotTableModel, next_pivot_id};
+    use crate::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
+
+    fn make_base_wb() -> Workbook {
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = &mut wb.sheets[0];
+            sh.name = "Data".into();
+            sh.set(0, 0, Cell { value: Value::Text("Region".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Date".into()), formula: None });
+            sh.set(0, 2, Cell { value: Value::Text("Sales".into()), formula: None });
+            let date_sid = wb.styles.intern(crate::style::CellStyle {
+                format: "yyyy-mm-dd".into(),
+                ..Default::default()
+            });
+            for (i, (reg, serial, sales)) in [
+                ("East", 45658.0, 100.0), // 2025-01-01
+                ("West", 45689.0, 200.0), // 2025-02-01
+            ]
+            .iter()
+            .enumerate()
+            {
+                let r = (i + 1) as u32;
+                let sh = &mut wb.sheets[0];
+                sh.set(r, 0, Cell { value: Value::Text((*reg).into()), formula: None });
+                sh.set(r, 1, Cell { value: Value::Number(*serial), formula: None });
+                sh.set_style(r, 1, date_sid);
+                sh.set(r, 2, Cell { value: Value::Number(*sales), formula: None });
+            }
+        }
+        wb.sheets.push(Sheet::new("Report"));
+        wb
+    }
+
+    fn make_pivot(wb: &Workbook, name: &str, anchor: (u32, u32)) -> PivotTableModel {
+        let mut m = PivotTableModel::new(
+            name.into(),
+            "Data".into(),
+            Some(wb.sheets[0].identity),
+            1,
+            anchor,
+            PivotSpec2 {
+                source: (0, 0, 2, 2),
+                rows: vec![AxisField { col: 0, group: GroupBy::None }],
+                cols: vec![],
+                filters: vec![],
+                values: vec![ValueField {
+                    col: 2,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                }],
+                layout: PivotLayout::default(),
+            },
+        );
+        m.ensure_ext_synced();
+        m.modified = true;
+        m
+    }
+
+    #[test]
+    fn pivot_h22_prune_strips_dead_pivot_table_from_partially_surviving_shared_slicer_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path1 = dir.path().join("h22_both.xlsx");
+        let path2 = dir.path().join("h22_one_deleted.xlsx");
+        let path3 = dir.path().join("h22_all_deleted.xlsx");
+
+        let mut wb = make_base_wb();
+        let mut p1 = make_pivot(&wb, "PivotA", (0, 0));
+        let mut p2 = make_pivot(&wb, "PivotB", (0, 5));
+        p1.imported_cache = Some("shared_cache_key".into());
+        p2.imported_cache = Some("shared_cache_key".into());
+        let shared_sl = PivotSlicerSpec {
+            id: next_pivot_id(),
+            col: 0,
+            title: "Region".into(),
+            native_name: "Slicer_Shared".into(),
+            cache_name: "Slicer_Shared_Cache".into(),
+            ..Default::default()
+        };
+        p1.options.slicers.push(shared_sl.clone());
+        let mut sl2 = shared_sl;
+        sl2.id = next_pivot_id();
+        p2.options.slicers.push(sl2);
+        wb.pivots.push(p1);
+        wb.pivots.push(p2);
+
+        crate::xlsx::save(&path1, &wb).unwrap();
+        {
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&path1).unwrap()).unwrap();
+            let sc = String::from_utf8(read_zip_part(&mut zip, "xl/slicerCaches/slicerCache1.xml").unwrap()).unwrap();
+            assert!(sc.contains(r#"name="PivotA""#) && sc.contains(r#"name="PivotB""#), "{sc}");
+        }
+
+        // Reload: delete ONLY PivotB while leaving PivotA untouched (modified = false)
+        let mut loaded = crate::xlsx::load(&path1).unwrap();
+        assert_eq!(loaded.pivots.len(), 2);
+        let b_idx = loaded.pivots.iter().position(|p| p.name == "PivotB").unwrap();
+        let removed_b = loaded.pivots.remove(b_idx);
+        loaded.pivots_removed_parts.push(removed_b.imported_part.unwrap());
+        assert!(!loaded.pivots[0].modified, "PivotA must stay untouched");
+
+        crate::xlsx::save(&path2, &loaded).unwrap();
+        {
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&path2).unwrap()).unwrap();
+            let sc = String::from_utf8(read_zip_part(&mut zip, "xl/slicerCaches/slicerCache1.xml").unwrap()).unwrap();
+            assert!(sc.contains(r#"name="PivotA""#), "surviving PivotA must remain in slicerCache: {sc}");
+            assert!(!sc.contains(r#"name="PivotB""#), "dead PivotB must be stripped from slicerCache: {sc}");
+            assert!(read_zip_part(&mut zip, "xl/slicers/slicer1.xml").is_some(), "slicer part must survive");
+        }
+
+        // Reload again and delete PivotA too -> zero surviving pivots -> whole slicer cache/part/anchor deleted
+        let mut loaded2 = crate::xlsx::load(&path2).unwrap();
+        let removed_a = loaded2.pivots.remove(0);
+        loaded2.pivots_removed_parts.push(removed_a.imported_part.unwrap());
+        crate::xlsx::save(&path3, &loaded2).unwrap();
+        {
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&path3).unwrap()).unwrap();
+            assert!(read_zip_part(&mut zip, "xl/slicerCaches/slicerCache1.xml").is_none(), "empty slicerCache must be deleted");
+            assert!(read_zip_part(&mut zip, "xl/slicers/slicer1.xml").is_none(), "empty slicer part must be deleted");
+            let wb_xml = String::from_utf8(read_zip_part(&mut zip, "xl/workbook.xml").unwrap()).unwrap();
+            assert!(!wb_xml.contains("Slicer_Shared_Cache"), "definedName must be removed: {wb_xml}");
+        }
+    }
+
+    #[test]
+    fn pivot_h23_controls_save_never_lists_incompatible_pivot_in_slicer_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h23_incompat.xlsx");
+        let mut wb = make_base_wb();
+        let mut p1 = make_pivot(&wb, "PivotA", (0, 0));
+        let mut p2 = make_pivot(&wb, "PivotB", (0, 5));
+        // Force conflicting cache_share_key (PivotB has date grouping on col 1) while sharing legacy imported_cache & slicer cache_name.
+        p2.spec.rows.push(AxisField { col: 1, group: GroupBy::Year });
+        p2.ensure_ext_synced();
+        p1.imported_cache = Some("legacy_shared".into());
+        p2.imported_cache = Some("legacy_shared".into());
+        assert!(!p1.can_share_slicer_cache(&p2, &wb));
+
+        p1.options.slicers.push(PivotSlicerSpec {
+            id: next_pivot_id(),
+            col: 0,
+            title: "Region".into(),
+            native_name: "Slicer_A".into(),
+            cache_name: "Slicer_Shared_Cache".into(),
+            ..Default::default()
+        });
+        p2.options.slicers.push(PivotSlicerSpec {
+            id: next_pivot_id(),
+            col: 0,
+            title: "Region".into(),
+            native_name: "Slicer_B".into(),
+            cache_name: "Slicer_Shared_Cache".into(),
+            ..Default::default()
+        });
+        wb.pivots.push(p1);
+        wb.pivots.push(p2);
+
+        crate::xlsx::save(&path, &wb).unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut table_cache_ids = HashMap::new();
+        for name in (0..zip.len())
+            .filter_map(|i| zip.by_index(i).ok().map(|f| f.name().to_owned()))
+            .collect::<Vec<_>>()
+        {
+            if name.starts_with("xl/pivotTables/") && name.ends_with(".xml") {
+                let s = String::from_utf8(read_zip_part(&mut zip, &name).unwrap()).unwrap();
+                let d = roxmltree::Document::parse(&s).unwrap();
+                let root = d.root_element();
+                let cid: u32 = root.attribute("cacheId").unwrap().parse().unwrap();
+                table_cache_ids.insert(root.attribute("name").unwrap().to_owned(), 1_000_000_000 + cid);
+            }
+        }
+        assert_ne!(table_cache_ids["PivotA"], table_cache_ids["PivotB"], "incompatible pivots must use distinct caches");
+
+        let slicer_cache_parts: Vec<String> = (0..zip.len())
+            .filter_map(|i| zip.by_index(i).ok().map(|f| f.name().to_owned()))
+            .filter(|n| n.starts_with("xl/slicerCaches/") && n.ends_with(".xml"))
+            .collect();
+        assert!(!slicer_cache_parts.is_empty());
+        for part in slicer_cache_parts {
+            let s = String::from_utf8(read_zip_part(&mut zip, &part).unwrap()).unwrap();
+            let d = roxmltree::Document::parse(&s).unwrap();
+            let sc_cid: u32 = d
+                .descendants()
+                .find_map(|n| n.attribute("pivotCacheId"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            for pt in d.descendants().filter(|n| n.has_tag_name("pivotTable")) {
+                let pname = pt.attribute("name").unwrap();
+                assert_eq!(
+                    table_cache_ids.get(pname).copied(),
+                    Some(sc_cid),
+                    "slicerCache {part} must NEVER list pivot {pname} on a different pivotCacheId: {s}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pivot_h25_slicer_drawing_inserted_before_legacy_drawing_and_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h25_drawing_order.xlsx");
+        let mut wb = make_base_wb();
+        // Add a cell note on Report sheet so xl/worksheets/sheet2.xml contains <legacyDrawing r:id="..."/>.
+        wb.sheets[1].notes.insert(
+            crate::model::CellRef::new(10, 0),
+            crate::notes::Note {
+                r: 10,
+                c: 0,
+                author: "tester".into(),
+                text: "comment".into(),
+            },
+        );
+        wb.sheets[1].notes_dirty = true;
+        let mut p1 = make_pivot(&wb, "PivotH25", (0, 0));
+        p1.options.slicers.push(PivotSlicerSpec {
+            id: next_pivot_id(),
+            col: 0,
+            title: "Region".into(),
+            native_name: "Slicer_H25".into(),
+            cache_name: "Slicer_H25_Cache".into(),
+            ..Default::default()
+        });
+        wb.pivots.push(p1);
+
+        crate::xlsx::save(&path, &wb).unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let sheet2 = String::from_utf8(read_zip_part(&mut zip, "xl/worksheets/sheet2.xml").unwrap()).unwrap();
+        let drawing_pos = sheet2.find("<drawing ").expect("sheet2 must have <drawing>");
+        let legacy_pos = sheet2.find("<legacyDrawing ").expect("sheet2 must have <legacyDrawing>");
+        assert!(
+            drawing_pos < legacy_pos,
+            "<drawing> must precede <legacyDrawing> per CT_Worksheet schema: {sheet2}"
+        );
+    }
+
+    #[test]
+    fn pivot_h27_slicer_save_respects_ungrouped_axis_hidden_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h27_axis_hidden.xlsx");
+        let mut wb = make_base_wb();
+        let mut p1 = make_pivot(&wb, "PivotH27Axis", (0, 0));
+        p1.options.row_ext[0].hidden_items = vec!["West".into()];
+        // Regular slicer on col 0 with NO slicer_filters or spec.filters entry.
+        p1.options.slicers.push(PivotSlicerSpec {
+            id: next_pivot_id(),
+            col: 0,
+            title: "Region".into(),
+            native_name: "Slicer_Axis".into(),
+            cache_name: "Slicer_Axis_Cache".into(),
+            ..Default::default()
+        });
+        wb.pivots.push(p1);
+
+        crate::xlsx::save(&path, &wb).unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let sc = String::from_utf8(read_zip_part(&mut zip, "xl/slicerCaches/slicerCache1.xml").unwrap()).unwrap();
+        let pt = String::from_utf8(read_zip_part(&mut zip, "xl/pivotTables/pivotTable1.xml").unwrap()).unwrap();
+        assert!(sc.contains(r#"<i x="0" s="1"/><i x="1" s="0"/>"#), "slicerCache must hide West matching row_ext.hidden_items: {sc}");
+        assert!(pt.contains(r#"<item h="1" x="1"/>"#), "pivotTable must hide West: {pt}");
+    }
+
+    #[test]
+    fn pivot_m17_timeline_on_non_date_column_skips_and_prunes_instead_of_failing_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path1 = dir.path().join("m17_initial_bad.xlsx");
+        let path2 = dir.path().join("m17_valid_tl.xlsx");
+        let path3 = dir.path().join("m17_pruned_tl.xlsx");
+
+        // 1) Fresh workbook with timeline on text-only column + valid regular slicer -> save succeeds, bad timeline skipped
+        let mut wb = make_base_wb();
+        let mut p1 = make_pivot(&wb, "PivotM17", (0, 0));
+        p1.options.slicers.push(PivotSlicerSpec {
+            id: next_pivot_id(),
+            col: 0, // Region ("East", "West") -> NO valid dates!
+            title: "BadTimeline".into(),
+            native_name: "Timeline_Bad".into(),
+            cache_name: "Timeline_Bad_Cache".into(),
+            timeline: true,
+            ..Default::default()
+        });
+        p1.options.slicers.push(PivotSlicerSpec {
+            id: next_pivot_id(),
+            col: 0,
+            title: "Region".into(),
+            native_name: "Slicer_Good".into(),
+            cache_name: "Slicer_Good_Cache".into(),
+            timeline: false,
+            ..Default::default()
+        });
+        wb.pivots.push(p1);
+        crate::xlsx::save(&path1, &wb).expect("incompatible timeline must NOT abort workbook save");
+        {
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&path1).unwrap()).unwrap();
+            assert!(read_zip_part(&mut zip, "xl/slicerCaches/slicerCache1.xml").is_some(), "valid slicer must still be saved");
+            assert!(read_zip_part(&mut zip, "xl/timelineCaches/timelineCache1.xml").is_none(), "invalid timeline cache must not be written");
+            let wb_xml = String::from_utf8(read_zip_part(&mut zip, "xl/workbook.xml").unwrap()).unwrap();
+            assert!(!wb_xml.contains("Timeline_Bad_Cache"), "dangling definedName must not be written: {wb_xml}");
+        }
+
+        // 2) Previously saved valid timeline whose column later becomes text-only -> old timeline parts pruned on save
+        let mut wb2 = make_base_wb();
+        let mut p2 = make_pivot(&wb2, "PivotM17Prune", (0, 0));
+        p2.options.slicers.push(PivotSlicerSpec {
+            id: next_pivot_id(),
+            col: 1, // Date column
+            title: "Date".into(),
+            native_name: "Timeline_Date".into(),
+            cache_name: "Timeline_Date_Cache".into(),
+            timeline: true,
+            ..Default::default()
+        });
+        wb2.pivots.push(p2);
+        crate::xlsx::save(&path2, &wb2).unwrap();
+        {
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&path2).unwrap()).unwrap();
+            assert!(read_zip_part(&mut zip, "xl/timelineCaches/timelineCache1.xml").is_some());
+        }
+
+        let mut loaded = crate::xlsx::load(&path2).unwrap();
+        let plain_sid = loaded.styles.intern(crate::style::CellStyle::default());
+        for r in 1..=2u32 {
+            loaded.sheets[0].set(r, 1, Cell { value: Value::Text("TBD".into()), formula: None });
+            loaded.sheets[0].set_style(r, 1, plain_sid);
+        }
+        loaded.pivots[0].modified = true;
+        crate::xlsx::save(&path3, &loaded).expect("save must succeed when timeline column loses all dates");
+        {
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&path3).unwrap()).unwrap();
+            assert!(read_zip_part(&mut zip, "xl/timelineCaches/timelineCache1.xml").is_none(), "stale timelineCache must be pruned");
+            assert!(read_zip_part(&mut zip, "xl/timelines/timeline1.xml").is_none(), "stale timeline part must be pruned");
+            let wb_xml = String::from_utf8(read_zip_part(&mut zip, "xl/workbook.xml").unwrap()).unwrap();
+            assert!(!wb_xml.contains("Timeline_Date_Cache"), "stale timeline definedName must be pruned: {wb_xml}");
+        }
+    }
+
+    #[test]
+    fn pivot_m17_timeline_rewrite_preserves_bool_and_error_shared_items_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m17_mixed_timeline.xlsx");
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = &mut wb.sheets[0];
+            sh.name = "Data".into();
+            sh.set(0, 0, Cell { value: Value::Text("When".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Sales".into()), formula: None });
+            let mixed_vals = [
+                Value::Text("2025-01-01".into()),
+                Value::Text("2025-02-01".into()),
+                Value::Bool(true),
+                Value::Bool(false),
+                Value::Error(ErrKind::Div0),
+                Value::Empty,
+                Value::Text("1".into()),
+            ];
+            for (idx, val) in mixed_vals.into_iter().enumerate() {
+                let r = (idx + 1) as u32;
+                sh.set(r, 0, Cell { value: val, formula: None });
+                sh.set(r, 1, Cell { value: Value::Number(10.0), formula: None });
+            }
+        }
+        wb.sheets.push(Sheet::new("Report"));
+        let mut model = PivotTableModel::new(
+            "PivotM17Mixed".into(),
+            "Data".into(),
+            Some(wb.sheets[0].identity),
+            1,
+            (0, 0),
+            PivotSpec2 {
+                source: (0, 0, 7, 1),
+                rows: vec![AxisField { col: 0, group: GroupBy::None }],
+                cols: vec![],
+                filters: vec![],
+                values: vec![ValueField {
+                    col: 1,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                }],
+                layout: PivotLayout::default(),
+            },
+        );
+        model.options.slicers.push(PivotSlicerSpec {
+            id: next_pivot_id(),
+            col: 0,
+            title: "When".into(),
+            native_name: "Timeline_Mixed".into(),
+            cache_name: "Timeline_Mixed_Cache".into(),
+            timeline: true,
+            ..Default::default()
+        });
+        model.ensure_ext_synced();
+        model.modified = true;
+        wb.pivots.push(model);
+
+        crate::xlsx::save(&path, &wb).unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let cache_def = String::from_utf8(
+            read_zip_part(&mut zip, "xl/pivotCache/pivotCacheDefinition1.xml").unwrap(),
+        ).unwrap();
+        let tl_cache = String::from_utf8(
+            read_zip_part(&mut zip, "xl/timelineCaches/timelineCache1.xml").unwrap(),
+        ).unwrap();
+        assert!(cache_def.contains(r#"<d v="2025-01-01T00:00:00"/>"#), "{cache_def}");
+        assert!(cache_def.contains(r#"<d v="2025-02-01T00:00:00"/>"#), "{cache_def}");
+        assert!(cache_def.contains(r#"<b v="1"/>"#), "bool true must be preserved verbatim, not coerced to 1900-01-01: {cache_def}");
+        assert!(cache_def.contains(r#"<b v="0"/>"#), "bool false must be preserved verbatim: {cache_def}");
+        assert!(cache_def.contains(r##"<e v="#DIV/0!"/>"##), "error must be preserved verbatim: {cache_def}");
+        assert!(cache_def.contains("<m/>"), "blank must be preserved verbatim: {cache_def}");
+        assert!(cache_def.contains(r#"<s v="1"/>"#), "text '1' must be preserved verbatim: {cache_def}");
+        assert!(!cache_def.contains("1900-01-01"), "must NEVER coerce <b v=1> or <s v=1> to 1900-01-01: {cache_def}");
+        assert!(tl_cache.contains(r#"startDate="2025-01-01T00:00:00" endDate="2025-02-01T00:00:00""#), "{tl_cache}");
+    }
 }
