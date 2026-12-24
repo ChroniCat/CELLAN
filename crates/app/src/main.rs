@@ -3191,6 +3191,7 @@ impl SheetApp {
                     spark_dlg: None,
                     rich_dlg: None,
                     hyper_dlg: None,
+                    hyper_confirm_dlg: None,
                     symbol_dlg: false,
                     rename_sheet: None,
                     sheet_move_dlg: None,
@@ -17262,6 +17263,7 @@ impl SheetApp {
             || self.dialogs.note.note_edit.is_some()
             || self.dialogs.formula.link_dlg.is_some()
             || self.dialogs.cell_sheet.hyper_dlg.is_some()
+            || self.dialogs.cell_sheet.hyper_confirm_dlg.is_some()
             || self.dialogs.cell_sheet.goto_dlg.is_some()
             || self.dialogs.cell_sheet.shift_cells_dlg.is_some()
             || self.dialogs.formula.eval_formula_dlg.is_some()
@@ -17453,7 +17455,8 @@ impl SheetApp {
         let bits3: u64 = (self.print_studio.has_open_image_export_dialog() as u64)
             | ((self.dialogs.data.batch_image_tools.is_some() as u64) << 1)
             | ((self.dialogs.data.cascade_dv_wizard.is_some() as u64) << 2)
-            | ((self.dialogs.data.wb_slimmer_dlg.is_some() as u64) << 3);
+            | ((self.dialogs.data.wb_slimmer_dlg.is_some() as u64) << 3)
+            | ((self.dialogs.cell_sheet.hyper_confirm_dlg.is_some() as u64) << 4);
         mix(bits3);
         mix(self
             .app

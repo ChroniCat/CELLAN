@@ -13,7 +13,7 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,8 @@ struct CancelInner {
     stopped: AtomicBool,
     external_stop: Option<Arc<AtomicBool>>,
     interrupts: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    /// Cumulative unconfirmed non-blank cell overwrites committed during this turn.
+    turn_unconfirmed_overwrites: AtomicUsize,
 }
 
 /// Cooperative and preemptive cancellation token shared across model streams,
@@ -51,6 +53,15 @@ struct CancelInner {
 pub struct CancelToken {
     inner: Arc<CancelInner>,
     tool_grant: Option<u64>,
+    /// Optional session-wide unconfirmed overwrite counter (shared with `SessionApprovalStore`)
+    /// so `ApprovalRule::SheetOperation` auto-approvals cannot chunk across turns either.
+    session_unconfirmed_overwrites: Option<Arc<AtomicUsize>>,
+    /// Per-tool staged overwrite count recorded during `prepare`/`execute` and applied
+    /// once the mutation commits cleanly.
+    pending_tool_overwrites: Option<Arc<AtomicUsize>>,
+    /// Set to `true` if a tool explicitly prompted and received user approval mid-execution
+    /// (e.g. `RunPythonTool` post-execution bulk/clear confirmation).
+    tool_explicitly_approved: Option<Arc<AtomicBool>>,
 }
 
 impl Default for CancelToken {
@@ -84,6 +95,9 @@ impl CancelToken {
     fn new_inner(external_stop: Option<Arc<AtomicBool>>) -> Self {
         Self {
             tool_grant: None,
+            session_unconfirmed_overwrites: None,
+            pending_tool_overwrites: None,
+            tool_explicitly_approved: None,
             inner: Arc::new(CancelInner {
                 attempt: {
                     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -94,6 +108,7 @@ impl CancelToken {
                 stopped: AtomicBool::new(false),
                 external_stop,
                 interrupts: Mutex::new(Vec::new()),
+                turn_unconfirmed_overwrites: AtomicUsize::new(0),
             }),
         }
     }
@@ -131,9 +146,89 @@ impl CancelToken {
     }
 
     pub(crate) fn for_tool(&self) -> Self {
+        self.for_tool_with_session_overwrites(None)
+    }
+
+    pub(crate) fn for_tool_with_session_overwrites(
+        &self,
+        session_unconfirmed_overwrites: Option<Arc<AtomicUsize>>,
+    ) -> Self {
         Self {
             inner: self.inner.clone(),
             tool_grant: Some(self.inner.approval.load(Ordering::Acquire)),
+            session_unconfirmed_overwrites,
+            pending_tool_overwrites: Some(Arc::new(AtomicUsize::new(0))),
+            tool_explicitly_approved: Some(Arc::new(AtomicBool::new(false))),
+        }
+    }
+
+    /// Returns the cumulative unconfirmed non-blank cells already overwritten
+    /// in this turn (and, when attached to a `SessionApprovalStore`, across
+    /// session-rule auto-approved calls).
+    #[must_use]
+    pub(crate) fn prior_unconfirmed_overwrites(&self) -> usize {
+        let turn = self.inner.turn_unconfirmed_overwrites.load(Ordering::Acquire);
+        let sess = self
+            .session_unconfirmed_overwrites
+            .as_ref()
+            .map_or(0, |c| c.load(Ordering::Acquire));
+        turn.max(sess)
+    }
+
+    /// Records the number of non-blank cells this tool call will overwrite so
+    /// the orchestrator can credit the cumulative counter upon commit.
+    pub(crate) fn note_pending_overwrites(&self, count: usize) {
+        if let Some(slot) = &self.pending_tool_overwrites {
+            slot.store(count, Ordering::Release);
+        }
+    }
+
+    /// Marks that this tool call obtained explicit interactive user approval
+    /// during execution (e.g. post-execution sandbox bulk confirmation).
+    pub(crate) fn mark_tool_explicitly_approved(&self) {
+        if let Some(flag) = &self.tool_explicitly_approved {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn take_pending_overwrites(&self) -> usize {
+        self.pending_tool_overwrites
+            .as_ref()
+            .map_or(0, |slot| slot.swap(0, Ordering::AcqRel))
+    }
+
+    #[must_use]
+    pub(crate) fn was_tool_explicitly_approved(&self) -> bool {
+        self.tool_explicitly_approved
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    /// Advances cumulative unconfirmed overwrite counters after a committed
+    /// auto-approved write (`OnRequest` or session rule).
+    pub(crate) fn record_unconfirmed_overwrites(&self, count: usize, via_session_rule: bool) {
+        if count == 0 {
+            return;
+        }
+        self.inner
+            .turn_unconfirmed_overwrites
+            .fetch_add(count, Ordering::AcqRel);
+        if via_session_rule
+            && let Some(sess) = &self.session_unconfirmed_overwrites
+        {
+            sess.fetch_add(count, Ordering::AcqRel);
+        }
+    }
+
+    /// Resets unconfirmed overwrite counters after the user explicitly approved
+    /// a write prompt.
+    pub(crate) fn reset_unconfirmed_overwrites(&self) {
+        self.inner
+            .turn_unconfirmed_overwrites
+            .store(0, Ordering::Release);
+        if let Some(sess) = &self.session_unconfirmed_overwrites {
+            sess.store(0, Ordering::Release);
         }
     }
 
@@ -149,7 +244,13 @@ impl CancelToken {
     // A receipt reports a transaction that has already left the UI thread.
     // Its outcome must survive a policy change while waiting for the host.
     pub(crate) fn for_receipt(&self) -> Self {
-        Self { inner: self.inner.clone(), tool_grant: None }
+        Self {
+            inner: self.inner.clone(),
+            tool_grant: None,
+            session_unconfirmed_overwrites: None,
+            pending_tool_overwrites: None,
+            tool_explicitly_approved: None,
+        }
     }
 
     // Set synchronously by the UI. Blocking interrupt hooks run on the dispatcher.
@@ -463,6 +564,7 @@ impl SandboxSnapshot {
 pub struct StagedSandboxPatchBox {
     pub summary_lines: Vec<String>,
     pub overwritten_non_blank_cells: usize,
+    pub cleared_non_blank_cells: usize,
     pub requires_room_receipt: bool,
     payload: Box<dyn Any + Send>,
 }
@@ -471,6 +573,8 @@ impl std::fmt::Debug for StagedSandboxPatchBox {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StagedSandboxPatchBox")
             .field("summary_lines", &self.summary_lines)
+            .field("overwritten_non_blank_cells", &self.overwritten_non_blank_cells)
+            .field("cleared_non_blank_cells", &self.cleared_non_blank_cells)
             .field("requires_room_receipt", &self.requires_room_receipt)
             .finish_non_exhaustive()
     }
@@ -487,21 +591,30 @@ impl StagedSandboxPatchBox {
         Self {
             summary_lines,
             overwritten_non_blank_cells,
+            cleared_non_blank_cells: 0,
             requires_room_receipt,
             payload: Box::new(payload),
         }
+    }
+
+    #[must_use]
+    pub fn with_cleared_non_blank_cells(mut self, cleared_non_blank_cells: usize) -> Self {
+        self.cleared_non_blank_cells = cleared_non_blank_cells;
+        self
     }
 
     pub fn downcast<T: Any + 'static>(self) -> Result<Box<T>, Self> {
         let Self {
             summary_lines,
             overwritten_non_blank_cells,
+            cleared_non_blank_cells,
             requires_room_receipt,
             payload,
         } = self;
         payload.downcast::<T>().map_err(|payload| Self {
             summary_lines,
             overwritten_non_blank_cells,
+            cleared_non_blank_cells,
             requires_room_receipt,
             payload,
         })

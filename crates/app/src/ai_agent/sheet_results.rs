@@ -424,25 +424,18 @@ impl SheetApp {
             )
                 .into();
         };
-        let snapshot: Arc<Workbook> = if !self.ai_values_calculated()
+        let wb_path_for_scrub = self.wb.path.clone();
+        let src_wb: &Workbook = if !self.ai_values_calculated()
             && let Some(base) = self.ai.calc_base.as_ref()
             && self.wb.calc_manual
             && base.revision == self.ai_calc_revision()
             && base.replay.is_empty()
         {
-            base.wb.clone()
+            base.wb.as_ref()
         } else {
-            let mut snap = sheetcore::sync::calc_snapshot_workbook(&self.wb);
-            if !self.wb.pivots.is_empty()
-                && formula_str
-                    .as_bytes()
-                    .windows(12)
-                    .any(|w| w.eq_ignore_ascii_case(b"getpivotdata"))
-            {
-                snap.pivots = self.wb.pivots.clone();
-            }
-            Arc::new(snap)
+            &self.wb
         };
+        let snapshot = Arc::new(build_scrubbed_eval_snapshot(src_wb, formula_str));
         let formula_owned = formula_str.to_owned();
         let wake = ctx.clone();
         let (tx, rx) = mpsc::channel();
@@ -459,10 +452,16 @@ impl SheetApp {
                     Some(&worker_cancel),
                     Some(deadline),
                 ) {
-                    Some(fv) => Some((
-                        format!("试算 {formula_owned} = {}", fv.display()),
-                        json!({"ok": !matches!(fv, FValue::Error(_)), "result": fv.display()}),
-                    )),
+                    Some(fv) => {
+                        let displayed = scrub_eval_preview_output(
+                            &fv.display(),
+                            wb_path_for_scrub.as_deref(),
+                        );
+                        Some((
+                            format!("试算 {formula_owned} = {displayed}"),
+                            json!({"ok": !matches!(fv, FValue::Error(_)), "result": displayed}),
+                        ))
+                    }
                     None if worker_cancel.load(Ordering::Relaxed) => None,
                     None => Some((
                         "公式试算超时".into(),
@@ -1470,12 +1469,94 @@ impl WorkbookToolView<'_> {
         let Some(si) = self.resolve_sheet_index(args.get("sheet").and_then(|v| v.as_str())) else {
             return ("公式试算失败".into(), json!({"ok": false, "error": "未找到工作表"}));
         };
-        let fv = formula::eval_formula(self.wb, si, f);
+        let snap = build_scrubbed_eval_snapshot(self.wb, f);
+        let fv = formula::eval_formula(&snap, si, f);
+        let displayed = scrub_eval_preview_output(&fv.display(), self.wb.path.as_deref());
         (
-            format!("试算 {f} = {}", fv.display()),
-            json!({"ok": !matches!(fv, FValue::Error(_)), "result": fv.display()}),
+            format!("试算 {f} = {displayed}"),
+            json!({"ok": !matches!(fv, FValue::Error(_)), "result": displayed}),
         )
     }
+}
+
+/// Builds a lightweight formula-evaluation snapshot with `wb.path = None` so
+/// `=INFO("directory")` and `=CELL("filename")` never expose local/UNC host paths
+/// or Windows usernames to the LLM.
+fn build_scrubbed_eval_snapshot(wb: &Workbook, formula_str: &str) -> Workbook {
+    let mut snap = sheetcore::sync::calc_snapshot_workbook(wb);
+    snap.path = None;
+    if !wb.pivots.is_empty()
+        && formula_str
+            .as_bytes()
+            .windows(12)
+            .any(|w| w.eq_ignore_ascii_case(b"getpivotdata"))
+    {
+        snap.pivots = wb.pivots.clone();
+    }
+    snap
+}
+
+/// Redacts host workbook parent directories and Windows profile prefixes from
+/// `eval_preview` output strings (defense-in-depth when a formula reads a cell
+/// whose cached string previously captured a local/UNC path).
+fn scrub_eval_preview_output(raw: &str, wb_path: Option<&std::path::Path>) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut needles: Vec<String> = Vec::new();
+    let mut push_path_variants = |path: &std::path::Path| {
+        let s = path.to_string_lossy();
+        let clean = s.strip_prefix(r"\\?\").unwrap_or(&s).trim_end_matches(['\\', '/']);
+        if clean.len() < 4 {
+            return;
+        }
+        needles.push(format!("{clean}\\"));
+        needles.push(format!("{clean}/"));
+        needles.push(clean.to_owned());
+        let fwd = clean.replace('\\', "/");
+        if fwd != clean {
+            needles.push(format!("{fwd}/"));
+            needles.push(fwd);
+        }
+    };
+    if let Some(p) = wb_path {
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            push_path_variants(parent);
+        }
+        push_path_variants(p);
+    }
+    for env_key in ["USERPROFILE", "HOME", "LOCALAPPDATA", "APPDATA"] {
+        if let Some(val) = std::env::var_os(env_key) {
+            let p = std::path::PathBuf::from(val);
+            if p.components().count() >= 2 {
+                push_path_variants(&p);
+            }
+        }
+    }
+    needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    needles.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+
+    let mut out = raw.to_owned();
+    for needle in &needles {
+        let needle_lower = needle.to_ascii_lowercase();
+        let cur_lower = out.to_ascii_lowercase();
+        if !cur_lower.contains(&needle_lower) {
+            continue;
+        }
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut cursor = 0usize;
+        while let Some(rel) = cur_lower[cursor..].find(&needle_lower) {
+            let start = cursor + rel;
+            rebuilt.push_str(&out[cursor..start]);
+            rebuilt.push_str("<redacted_path>");
+            cursor = start + needle_lower.len();
+        }
+        rebuilt.push_str(&out[cursor..]);
+        out = rebuilt;
+    }
+    out
 }
 
 const SEARCH_HIT_LIMIT: usize = 30;
@@ -2100,6 +2181,72 @@ mod tests {
             CalcPoll::Failed(msg) => assert!(msg.contains("变化"), "{msg}"),
             CalcPoll::Ready(_, _) => panic!("stale eval_preview result must not be accepted"),
             CalcPoll::Pending(_) => panic!("stale revision check must reject immediately"),
+        }
+    }
+
+    #[test]
+    fn eval_preview_scrubs_host_path_and_username_in_sync_and_async_paths() {
+        let _env = crate::test_env::TestEnv::new("ai_eval_preview_scrub_paths");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.path = Some(std::path::PathBuf::from(
+            r"C:\Users\secret_alice\Documents\Finance\budget.xlsx",
+        ));
+        app.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Text(
+                    r"C:\Users\secret_alice\Documents\Finance\[budget.xlsx]Sheet1".into(),
+                ),
+                formula: None,
+            },
+        );
+
+        let check_no_leak = |text: &str, label: &str| {
+            for secret in ["secret_alice", "Documents", r"C:\Users"] {
+                assert!(
+                    !text.contains(secret),
+                    "{label} leaked `{secret}`: {text}"
+                );
+            }
+        };
+
+        // 1. Sync tool_eval_preview
+        let view = WorkbookToolView {
+            wb: &app.wb,
+            sheet_idx: 0,
+        };
+        for f in [r#"=INFO("directory")"#, r#"=CELL("filename")"#, "=A1"] {
+            let (lbl, res) = view.tool_eval_preview(&json!({"formula": f}));
+            check_no_leak(&lbl, f);
+            check_no_leak(&res.to_string(), f);
+        }
+        let (_, math_res) = view.tool_eval_preview(&json!({"formula": "=21+21"}));
+        assert_eq!(math_res, json!({"ok": true, "result": "42"}));
+
+        // 2. Async eval_preview_async (including UNC path)
+        app.wb.path = Some(std::path::PathBuf::from(
+            r"\\corp-nas\finance\secret_bob\ledger.xlsx",
+        ));
+        app.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Text(
+                    r"\\corp-nas\finance\secret_bob\[ledger.xlsx]Sheet1".into(),
+                ),
+                formula: None,
+            },
+        );
+        for f in [r#"=INFO("directory")"#, r#"=CELL("filename")"#, "=A1"] {
+            let out = app.start_ai_eval_preview(&ctx, &json!({"formula": f}));
+            let res = calculated(&mut app, &ctx, out);
+            let s = res.to_string();
+            assert!(
+                !s.contains("corp-nas") && !s.contains("secret_bob"),
+                "async eval_preview leaked UNC path for {f}: {s}"
+            );
         }
     }
 }

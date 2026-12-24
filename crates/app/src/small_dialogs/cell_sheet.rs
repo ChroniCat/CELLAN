@@ -2017,6 +2017,7 @@ fn uri_scheme(s: &str) -> Option<&str> {
         "mailto",
         "tel",
         "sms",
+        "file",
         "onenote",
         "ms-excel",
         "ms-word",
@@ -2025,6 +2026,11 @@ fn uri_scheme(s: &str) -> Option<&str> {
         "javascript",
         "vbscript",
         "data",
+        "ms-msdt",
+        "search-ms",
+        "ms-officecmd",
+        "mhtml",
+        "mk",
     ]
     .iter()
     .any(|known| scheme.eq_ignore_ascii_case(known))
@@ -2036,9 +2042,138 @@ fn uri_scheme(s: &str) -> Option<&str> {
 
 #[inline]
 fn is_blocked_uri_scheme(scheme: &str) -> bool {
-    scheme.eq_ignore_ascii_case("javascript")
-        || scheme.eq_ignore_ascii_case("vbscript")
-        || scheme.eq_ignore_ascii_case("data")
+    [
+        "javascript",
+        "vbscript",
+        "data",
+        "ms-msdt",
+        "search-ms",
+        "ms-officecmd",
+        "mhtml",
+        "mk",
+    ]
+    .iter()
+    .any(|blocked| scheme.eq_ignore_ascii_case(blocked))
+}
+
+#[inline]
+fn is_safe_direct_launch_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("http")
+        || scheme.eq_ignore_ascii_case("https")
+        || scheme.eq_ignore_ascii_case("mailto")
+}
+
+const DANGEROUS_EXECUTABLE_EXTS: &[&str] = &[
+    "exe", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "hta", "lnk", "scr", "msi", "com",
+    "pif", "cpl", "reg", "wsf",
+];
+
+fn percent_decode_ascii_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn has_dangerous_executable_extension(target: &str) -> Option<&'static str> {
+    let trimmed = target.trim();
+    let without_scheme = if let Some(scheme) = uri_scheme(trimmed) {
+        if !scheme.eq_ignore_ascii_case("file") {
+            return None;
+        }
+        &trimmed[scheme.len() + 1..]
+    } else {
+        trimmed
+    };
+    let decoded = percent_decode_ascii_lossy(without_scheme);
+    let no_frag = decoded
+        .split(['#', '?'])
+        .next()
+        .unwrap_or(decoded.as_str());
+    // Strip a leading Windows drive prefix (`C:evil.exe`, `D:payload.bat`, `file:///C:evil.exe`)
+    // before stripping NTFS alternate data streams (`evil.exe::$DATA` or `evil.exe:stream`).
+    fn strip_drive(s: &str) -> &str {
+        let b = s.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            &s[2..]
+        } else {
+            s
+        }
+    }
+    let no_drive = strip_drive(no_frag);
+    let last_seg = strip_drive(no_drive.rsplit(['\\', '/']).next().unwrap_or(no_drive));
+    let base_name = last_seg.split(':').next().unwrap_or(last_seg);
+    let cleaned = base_name.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+    let (_, ext) = cleaned.rsplit_once('.')?;
+    DANGEROUS_EXECUTABLE_EXTS
+        .iter()
+        .copied()
+        .find(|blocked| ext.eq_ignore_ascii_case(blocked))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExternalTargetPolicy {
+    DirectLaunch,
+    ConfirmRequired,
+    Blocked(String),
+}
+
+/// Classifies an external hyperlink target before launching via OS shell:
+/// - `http://`, `https://`, `mailto:` launch directly without friction;
+/// - dangerous URI schemes (`javascript:`, `vbscript:`, `data:`, `ms-msdt:`, `search-ms:`,
+///   `ms-officecmd:`, `mhtml:`, `mk:`) and dangerous executable extensions (`.exe`, `.bat`,
+///   `.cmd`, `.ps1`, `.vbs`, `.vbe`, `.js`, `.jse`, `.hta`, `.lnk`, `.scr`, `.msi`, `.com`,
+///   `.pif`, `.cpl`, `.reg`, `.wsf`) are blocked outright;
+/// - remaining non-web targets (`file://`, UNC `\\...`, local files, custom schemes) require
+///   explicit user confirmation showing the full raw target path/URI.
+pub(crate) fn classify_external_launch_target(target: &str) -> ExternalTargetPolicy {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|ch| matches!(ch, '\0' | '\r' | '\n')) {
+        return ExternalTargetPolicy::Blocked(
+            crate::i18n::pick("无效或包含控制字符的链接目标", "Invalid link target").to_owned(),
+        );
+    }
+    if let Some(scheme) = uri_scheme(trimmed) {
+        if is_blocked_uri_scheme(scheme) {
+            return ExternalTargetPolicy::Blocked(if crate::i18n::is_en() {
+                format!("Blocked dangerous URI scheme: {scheme}:")
+            } else {
+                format!("已阻止危险协议链接：{scheme}:")
+            });
+        }
+        if is_safe_direct_launch_scheme(scheme) {
+            return ExternalTargetPolicy::DirectLaunch;
+        }
+        if let Some(ext) = has_dangerous_executable_extension(trimmed) {
+            return ExternalTargetPolicy::Blocked(if crate::i18n::is_en() {
+                format!("Blocked executable target (.{ext})")
+            } else {
+                format!("已阻止可执行文件目标（.{ext}）")
+            });
+        }
+        return ExternalTargetPolicy::ConfirmRequired;
+    }
+    if let Some(ext) = has_dangerous_executable_extension(trimmed) {
+        return ExternalTargetPolicy::Blocked(if crate::i18n::is_en() {
+            format!("Blocked executable target (.{ext})")
+        } else {
+            format!("已阻止可执行文件目标（.{ext}）")
+        });
+    }
+    ExternalTargetPolicy::ConfirmRequired
 }
 
 #[inline]
@@ -2501,6 +2636,9 @@ fn shell_execute_open(target: &str) -> bool {
 }
 
 fn launch_external_target(target: String) -> Result<(), String> {
+    if let ExternalTargetPolicy::Blocked(reason) = classify_external_launch_target(&target) {
+        return Err(reason);
+    }
     #[cfg(test)]
     {
         TEST_LAUNCHED_HYPERLINKS.with(|slot| slot.borrow_mut().push(target));
@@ -2641,6 +2779,18 @@ pub(crate) fn open_hyperlink<H: CellSheetHost>(
 ) -> bool {
     let wb_path = host.ctx_mut().wb.path.clone();
     let Some(resolved) = resolve_hyperlink_target(link, wb_path.as_deref()) else {
+        let raw_target = link.target.trim();
+        if !raw_target.is_empty()
+            && let Some(scheme) = uri_scheme(raw_target)
+            && is_blocked_uri_scheme(scheme)
+        {
+            let en = crate::i18n::is_en();
+            *host.ctx_mut().status = if en {
+                format!("Security block: refused to open dangerous URI scheme `{scheme}:`")
+            } else {
+                format!("安全拦截：已阻止打开危险协议链接（{scheme}:）")
+            };
+        }
         return false;
     };
     match resolved {
@@ -2751,29 +2901,141 @@ pub(crate) fn open_hyperlink<H: CellSheetHost>(
         }
         ResolvedHyperlink::External(target) => {
             let en = crate::i18n::is_en();
-            match launch_external_target(target.clone()) {
-                Ok(()) => {
+            match classify_external_launch_target(&target) {
+                ExternalTargetPolicy::Blocked(reason) => {
                     *host.ctx_mut().status = if en {
-                        format!("Opened {target}")
+                        format!("Security block: {reason}")
                     } else {
-                        format!("已打开 {target}")
+                        format!("安全拦截：{reason}")
                     };
                 }
-                Err(err) => {
-                    *host.ctx_mut().status = if en {
-                        format!("Failed to open {target}: {err}")
+                ExternalTargetPolicy::ConfirmRequired => {
+                    let ctx = host.ctx_mut();
+                    ctx.cell_sheet.hyper_confirm_dlg = Some(target.clone());
+                    *ctx.status = if en {
+                        format!("Confirm before opening external target: {target}")
                     } else {
-                        format!("无法打开链接 {target}：{err}")
+                        format!("请先确认是否打开外部目标：{target}")
                     };
                 }
+                ExternalTargetPolicy::DirectLaunch => match launch_external_target(target.clone()) {
+                    Ok(()) => {
+                        *host.ctx_mut().status = if en {
+                            format!("Opened {target}")
+                        } else {
+                            format!("已打开 {target}")
+                        };
+                    }
+                    Err(err) => {
+                        *host.ctx_mut().status = if en {
+                            format!("Failed to open {target}: {err}")
+                        } else {
+                            format!("无法打开链接 {target}：{err}")
+                        };
+                    }
+                },
             }
             false
         }
     }
 }
 
+/// 非网页外部超链接二次确认弹窗：展示完整原始路径/URI，仅在用户显式点击确认后启动外部目标。
+fn hyperlink_confirm_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let Some(target) = host.ctx_mut().cell_sheet.hyper_confirm_dlg.take() else {
+        return;
+    };
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
+    let mut open = true;
+    let mut confirm = false;
+    let mut cancel = false;
+    ui_kit::window(
+        egui_ctx,
+        tr("确认打开外部目标", "Confirm External Target"),
+        if en { 480.0_f32 } else { 460.0_f32 },
+    )
+    .id_salt("hyperlink_external_confirm")
+    .collapsible(false)
+    .resizable(false)
+    .open(&mut open)
+    .show(egui_ctx, |ui| {
+        let pal = theme::palette();
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui_kit::state_banner(
+            ui,
+            ui_kit::StateKind::Warn,
+            tr(
+                "此链接指向非网页外部目标（本地文件、网络共享或自定义协议）",
+                "This hyperlink points to a non-web external target (local file, network share, or custom URI scheme).",
+            ),
+            tr(
+                "打开不受信任的外部路径或共享位置可能带来安全风险，请核对下方完整原始目标后再决定是否继续。",
+                "Opening untrusted local files, UNC shares, or custom protocols can be unsafe. Verify the full raw target below before continuing.",
+            ),
+        );
+        ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui_kit::dialog_section_title(ui, tr("完整目标路径 / URI", "Full Target Path / URI"));
+            egui::ScrollArea::both()
+                .id_salt("hyperlink_confirm_raw_target")
+                .max_height(96.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&target)
+                                .font(FontId::monospace(12.0))
+                                .color(pal.text),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                });
+        });
+        ui_kit::footer_split(
+            ui,
+            |_| {},
+            |ui| {
+                if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
+                    cancel = true;
+                }
+                if ui_kit::primary_button(ui, tr("确认打开", "Open Anyway")).clicked() {
+                    confirm = true;
+                }
+            },
+        );
+    });
+    if confirm {
+        match launch_external_target(target.clone()) {
+            Ok(()) => {
+                *host.ctx_mut().status = if en {
+                    format!("Opened {target}")
+                } else {
+                    format!("已打开 {target}")
+                };
+            }
+            Err(err) => {
+                *host.ctx_mut().status = if en {
+                    format!("Failed to open {target}: {err}")
+                } else {
+                    format!("无法打开链接 {target}：{err}")
+                };
+            }
+        }
+        return;
+    }
+    if cancel || !open {
+        *host.ctx_mut().status = tr("已取消打开外部链接", "Cancelled opening external link").into();
+        return;
+    }
+    host.ctx_mut().cell_sheet.hyper_confirm_dlg = Some(target);
+}
+
 /// 插入/编辑超链接对话框（支持编辑预填、悬停提示 ScreenTip 与移除链接）。
 pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context) {
+    hyperlink_confirm_dialog(host, egui_ctx);
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
     let (mut url, text, tooltip, open, apply, remove, close) = {
@@ -4735,5 +4997,204 @@ mod tests {
         // 7. Win64 SHELLEXECUTEINFOW ABI size verification
         #[cfg(all(windows, target_pointer_width = "64"))]
         assert_eq!(std::mem::size_of::<ShellExecuteInfoW>(), 112);
+    }
+
+    #[test]
+    fn external_hyperlink_security_blocks_dangerous_schemes_and_executables_and_confirms_non_web() {
+        let env = crate::test_env::TestEnv::new("hyperlink-security-guard");
+        let _ = take_test_launched_hyperlinks();
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.wb.path = Some(env.path("ledger.xlsx"));
+
+        // 1. Safe web & mailto links launch directly without confirmation dialog.
+        for safe in [
+            "https://example.com/report",
+            "http://localhost:8080/status",
+            "mailto:finance@example.com",
+        ] {
+            assert_eq!(
+                classify_external_launch_target(safe),
+                ExternalTargetPolicy::DirectLaunch
+            );
+            let link = sheetcore::hyperlinks::Hyperlink {
+                external: true,
+                target: safe.into(),
+                ..Default::default()
+            };
+            assert!(!open_hyperlink(&mut *app, &link));
+            assert!(app.dialogs.cell_sheet.hyper_confirm_dlg.is_none());
+        }
+        assert_eq!(take_test_launched_hyperlinks().len(), 3);
+
+        // 2. Dangerous URI schemes are blocked outright (never resolved, never confirmed, never launched).
+        for dangerous_scheme in [
+            "javascript:alert(1)",
+            "vbscript:msgbox(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "ms-msdt:/id PCWDiagnostic /skip force",
+            "search-ms:query=passwords&crumb=location:\\\\evil\\share",
+            "ms-officecmd:%7B%22cmd%22:1%7D",
+            "mhtml:http://evil.example/doc.mht!x.html",
+            "mk:@MSITStore:C:\\evil.chm::/a.htm",
+        ] {
+            let link = sheetcore::hyperlinks::Hyperlink {
+                external: true,
+                target: dangerous_scheme.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_hyperlink_target(&link, app.wb.path.as_deref()),
+                None,
+                "dangerous scheme must be blocked: {dangerous_scheme}"
+            );
+            assert!(matches!(
+                classify_external_launch_target(dangerous_scheme),
+                ExternalTargetPolicy::Blocked(_)
+            ));
+            assert!(!open_hyperlink(&mut *app, &link));
+            assert!(app.dialogs.cell_sheet.hyper_confirm_dlg.is_none());
+            assert!(
+                !app.status.is_empty(),
+                "blocking {dangerous_scheme} must report status warning"
+            );
+        }
+        assert!(take_test_launched_hyperlinks().is_empty());
+
+        // 3. Dangerous executable extensions (local, UNC, file://, percent-encoded, NTFS ADS) blocked outright.
+        for ext in [
+            "exe", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "hta", "lnk", "scr", "msi",
+            "com", "pif", "cpl", "reg", "wsf",
+        ] {
+            let local_target = format!(r"C:\Temp\payload.{ext}");
+            assert!(
+                matches!(
+                    classify_external_launch_target(&local_target),
+                    ExternalTargetPolicy::Blocked(_)
+                ),
+                "extension .{ext} must be blocked"
+            );
+        }
+        for tricky in [
+            r"\\evil\share\run.lnk",
+            "file:///C:/Temp/evil.ps1",
+            "file:///C:/Temp/evil%2eexe",
+            r"C:\Temp\evil.bat::$DATA",
+            r"C:\Temp\evil.cmd. ",
+            "C:evil.exe",
+            "D:payload.bat",
+            "C:evil.ps1::$DATA",
+            "file:C:evil.exe",
+            "file:///C:evil.vbs",
+            "file:///C%3Aevil.exe",
+        ] {
+            assert!(
+                matches!(
+                    classify_external_launch_target(tricky),
+                    ExternalTargetPolicy::Blocked(_)
+                ),
+                "executable `{tricky}` must be classified as Blocked"
+            );
+            let link = sheetcore::hyperlinks::Hyperlink {
+                external: true,
+                target: tricky.into(),
+                ..Default::default()
+            };
+            assert!(!open_hyperlink(&mut *app, &link));
+            assert!(
+                app.dialogs.cell_sheet.hyper_confirm_dlg.is_none(),
+                "blocked executable `{tricky}` must not open confirm dialog"
+            );
+            assert!(launch_external_target(tricky.to_owned()).is_err());
+        }
+        assert!(take_test_launched_hyperlinks().is_empty());
+
+        // 4. Non-web benign targets (file://, UNC, local PDF, drive-relative PDF, custom scheme) require confirmation!
+        for confirm_target in [
+            "file:///C:/docs/report.pdf",
+            r"\\fileserver\finance\q1.xlsx",
+            r"C:\docs\invoice.pdf",
+            "C:report.pdf",
+            "feishu://open/doc/123",
+        ] {
+            assert_eq!(
+                classify_external_launch_target(confirm_target),
+                ExternalTargetPolicy::ConfirmRequired,
+                "expected ConfirmRequired for {confirm_target}"
+            );
+            let link = sheetcore::hyperlinks::Hyperlink {
+                external: true,
+                target: confirm_target.into(),
+                ..Default::default()
+            };
+            assert!(!open_hyperlink(&mut *app, &link));
+            assert_eq!(
+                app.dialogs.cell_sheet.hyper_confirm_dlg.as_deref(),
+                Some(confirm_target)
+            );
+            app.dialogs.cell_sheet.hyper_confirm_dlg = None;
+        }
+        assert!(
+            take_test_launched_hyperlinks().is_empty(),
+            "non-web external targets must NOT launch before user confirmation"
+        );
+
+        // 5. Render the confirmation dialog (2 frames so egui Window completes initial layout),
+        //    verify modal gating & overlay fingerprint update, and confirm full raw target is shown.
+        assert!(!app.has_any_non_grid_overlay());
+        let fp_closed = app.overlay_state_fingerprint();
+        let unc_doc = r"\\fileserver\finance\q1_summary.xlsx";
+        let link = sheetcore::hyperlinks::Hyperlink {
+            external: true,
+            target: unc_doc.into(),
+            ..Default::default()
+        };
+        open_hyperlink(&mut *app, &link);
+        assert_eq!(
+            app.dialogs.cell_sheet.hyper_confirm_dlg.as_deref(),
+            Some(unc_doc)
+        );
+        assert!(
+            app.has_any_non_grid_overlay(),
+            "hyper_confirm_dlg must register in SheetApp::has_any_non_grid_overlay()"
+        );
+        assert_ne!(
+            app.overlay_state_fingerprint(),
+            fp_closed,
+            "hyper_confirm_dlg must change overlay_state_fingerprint for immediate redraw"
+        );
+        let run_dlg_frame = |app: &mut crate::SheetApp| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| hyperlink_dialog(app, ctx),
+            )
+        };
+        let _ = run_dlg_frame(&mut app);
+        let out = run_dlg_frame(&mut app);
+        fn collect_texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => out.push(ts.galley.job.text.clone()),
+                    egui::epaint::Shape::Vec(inner) => collect_texts(inner, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_texts(std::slice::from_ref(&clipped.shape), &mut texts);
+        }
+        let joined = texts.join("\n");
+        assert!(
+            joined.contains(unc_doc),
+            "confirmation dialog must display full raw target `{unc_doc}`, got:\n{joined}"
+        );
+        assert!(take_test_launched_hyperlinks().is_empty());
     }
 }

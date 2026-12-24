@@ -21,7 +21,8 @@
 //!    head+tail output byte caps.
 
 use std::collections::HashSet;
-use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Instant;
 
 use serde_json::{Value as JsonValue, json};
@@ -57,6 +58,9 @@ fn read_pool() -> Option<&'static rayon_core::ThreadPool> {
 #[derive(Default)]
 pub struct SessionApprovalStore {
     rules: RwLock<HashSet<ApprovalRule>>,
+    /// Cumulative non-blank cells auto-approved via session rules since the
+    /// last explicit user approval (prevents `<= 49`-cell chunking across turns).
+    unconfirmed_overwrites: Arc<AtomicUsize>,
 }
 
 impl SessionApprovalStore {
@@ -73,6 +77,12 @@ impl SessionApprovalStore {
     pub fn clear(&self) {
         let mut guard = self.rules.write().unwrap_or_else(|e| e.into_inner());
         guard.clear();
+        self.unconfirmed_overwrites.store(0, Ordering::Release);
+    }
+
+    #[must_use]
+    pub(crate) fn unconfirmed_overwrites_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.unconfirmed_overwrites)
     }
 
     #[must_use]
@@ -332,7 +342,9 @@ impl ToolOrchestrator {
         ctx: &ToolExecutionContext<'_>,
         prompter: &dyn ApprovalPrompter,
     ) -> OrchestratedCallOutcome {
-        let scoped = ctx.cancel.for_tool();
+        let scoped = ctx
+            .cancel
+            .for_tool_with_session_overwrites(Some(self.approvals.unconfirmed_overwrites_counter()));
         let ctx = &ToolExecutionContext {
             cancel: &scoped,
             approval_policy: scoped.effective_policy(ctx.approval_policy),
@@ -416,6 +428,8 @@ impl ToolOrchestrator {
 
         let mut revision_to_verify = None;
         let mut pending_grant = None;
+        let mut was_prompted = false;
+        let mut used_session_rule = false;
 
         match assessment {
             ApprovalRequirement::Approved => {}
@@ -454,16 +468,20 @@ impl ToolOrchestrator {
                 let requires_private_parts_consent = preview
                     .as_ref()
                     .is_some_and(|p| p.requires_private_parts_consent);
-                let auto_approved = ctx.approval_policy == ApprovalPolicy::Never
-                    || (!requires_private_parts_consent
-                        && suggested_rule.is_some()
-                        && self.approvals.is_tool_approved(
-                            &inv.name,
-                            suggested_rule.as_ref(),
-                            risk,
-                        ));
+                let approved_by_session_rule = !requires_private_parts_consent
+                    && suggested_rule.is_some()
+                    && self.approvals.is_tool_approved(
+                        &inv.name,
+                        suggested_rule.as_ref(),
+                        risk,
+                    );
+                let auto_approved =
+                    ctx.approval_policy == ApprovalPolicy::Never || approved_by_session_rule;
+                used_session_rule = approved_by_session_rule
+                    && ctx.approval_policy != ApprovalPolicy::Never;
 
                 if !auto_approved {
+                    was_prompted = true;
                     if ctx.cancel.is_cancelled() {
                         return cancelled_outcome(inv);
                     }
@@ -522,9 +540,8 @@ impl ToolOrchestrator {
         }
 
         // Anti-drift re-check: verify workbook revision did not change while awaiting approval.
-        if !tool.is_read_only()
-            && let Some(expected_rev) = revision_to_verify
-        {
+        // Fail closed if a prompted non-read-only tool did not capture a baseline revision.
+        if let Some(expected_rev) = revision_to_verify {
             match ctx.host.check_staleness(expected_rev) {
                 Ok(stale) if stale.is_stale => {
                     let detail = stale
@@ -568,6 +585,18 @@ impl ToolOrchestrator {
                     };
                 }
             }
+        } else if !tool.is_read_only() && was_prompted {
+            return OrchestratedCallOutcome {
+                call_id: inv.call_id.clone(),
+                tool_name: inv.name.clone(),
+                is_denied: false,
+                duration_ms: elapsed_ms_since(exec_started),
+                result: ToolExecutionResult::failure(
+                    format!("工具 {} 缺少审批前工作簿版本基线，已中止执行", inv.name),
+                    "missing_captured_revision",
+                    "审批前未捕获工作簿版本基线（captured_revision），为防状态漂移已拒绝执行。",
+                ),
+            };
         }
 
         if ctx.cancel.is_cancelled() {
@@ -575,10 +604,19 @@ impl ToolOrchestrator {
         }
         match run(prompter) {
             Ok(mut result) => {
-                if result.ok && !ctx.cancel.is_cancelled()
-                    && let Some(rule) = pending_grant
-                {
-                    self.approvals.remember(rule);
+                if result.ok && !ctx.cancel.is_cancelled() {
+                    let pending_overwrites = ctx.cancel.take_pending_overwrites();
+                    let explicitly_approved =
+                        was_prompted || ctx.cancel.was_tool_explicitly_approved();
+                    if explicitly_approved {
+                        ctx.cancel.reset_unconfirmed_overwrites();
+                    } else if pending_overwrites > 0 {
+                        ctx.cancel
+                            .record_unconfirmed_overwrites(pending_overwrites, used_session_rule);
+                    }
+                    if let Some(rule) = pending_grant {
+                        self.approvals.remember(rule);
+                    }
                 }
                 let duration_ms = elapsed_ms_since(exec_started);
                 let (bounded_output, was_truncated) =
@@ -1580,6 +1618,74 @@ mod tests {
         assert_eq!(
             outcomes[1].result.output["error_code"],
             json!("skipped_after_room_rejection")
+        );
+    }
+
+    #[test]
+    fn prompted_mutation_without_captured_revision_fails_closed() {
+        struct MissingRevMutTool {
+            executed: Arc<AtomicUsize>,
+        }
+        impl ToolRuntime for MissingRevMutTool {
+            fn name(&self) -> &str {
+                "missing_rev_mut"
+            }
+            fn definition(&self) -> ToolDefinition {
+                ToolDefinition {
+                    name: "missing_rev_mut".to_owned(),
+                    description: "test".to_owned(),
+                    parameters: json!({"type": "object"}),
+                    strict: false,
+                }
+            }
+            fn is_read_only(&self) -> bool {
+                false
+            }
+            fn assess_approval(
+                &self,
+                _invocation: &ToolInvocation,
+                _ctx: &ToolExecutionContext<'_>,
+            ) -> Result<ApprovalRequirement, String> {
+                Ok(ApprovalRequirement::NeedsApproval {
+                    risk: RiskLevel::DestructiveOrExternal,
+                    summary: "missing rev".to_owned(),
+                    detail: None,
+                    suggested_rule: None,
+                    preview: None,
+                    captured_revision: None,
+                })
+            }
+            fn execute(
+                &self,
+                _invocation: &ToolInvocation,
+                _ctx: &ToolExecutionContext<'_>,
+            ) -> Result<ToolExecutionResult, String> {
+                self.executed.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolExecutionResult::success("ran", json!({"ok": true})))
+            }
+        }
+
+        let executed = Arc::new(AtomicUsize::new(0));
+        let router = ToolRouter::new();
+        router.register(Arc::new(MissingRevMutTool {
+            executed: Arc::clone(&executed),
+        }));
+        let host = DummyHost::new(WorkbookRevision::new(1, 1, 1));
+        let cancel = CancelToken::new();
+        let ctx = make_ctx(&host, &cancel, ApprovalPolicy::OnRequest);
+        let prompter = ScriptedPrompter::new(vec![ApprovalDecision::Approve]);
+        let orch = ToolOrchestrator::new();
+
+        let out = orch.execute_single(&inv("m1", "missing_rev_mut"), &router, &ctx, &prompter);
+        assert!(!out.result.ok);
+        assert_eq!(
+            out.result.output["error_code"],
+            json!("missing_captured_revision")
+        );
+        assert_eq!(
+            executed.load(Ordering::SeqCst),
+            0,
+            "prompted mutation without captured_revision must fail closed"
         );
     }
 }

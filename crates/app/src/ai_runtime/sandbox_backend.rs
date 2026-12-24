@@ -11,7 +11,7 @@
 //!   coupling; all workbook reads use immutable snapshots and all writes return
 //!   atomic [`StagedSandboxPatchBox`] values committed via [`WorkbookHostPort`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -182,18 +182,22 @@ pub(super) fn exported_records_from_created(
 pub(super) fn box_staged_patch(
     patch: StagedWorkbookPatch,
     snapshot: &Workbook,
+    cleared_non_blank_cells: usize,
 ) -> Option<StagedSandboxPatchBox> {
     if patch.is_empty() {
         return None;
     }
     let summary_lines = patch.summary_lines();
     let requires_room_receipt = patch.requires_room_receipt();
-    Some(StagedSandboxPatchBox::new(
-        summary_lines,
-        requires_room_receipt,
-        patch.overwritten_non_blank_cells(snapshot),
-        patch,
-    ))
+    Some(
+        StagedSandboxPatchBox::new(
+            summary_lines,
+            requires_room_receipt,
+            patch.overwritten_non_blank_cells(snapshot),
+            patch,
+        )
+        .with_cleared_non_blank_cells(cleared_non_blank_cells),
+    )
 }
 
 /// Bridges `ai_runtime::CancelToken` to `ai_sandbox::SandboxCancel` without
@@ -287,11 +291,19 @@ pub(super) struct GuardedSandboxHost<'a> {
     slice_total: Option<usize>,
     last_progress_emit: Option<Instant>,
     on_progress: &'a mut dyn FnMut(SandboxProgressEvent),
+    /// Tracks sheet names & active sheet mirroring `WorkbookBridge` so we can
+    /// accurately count non-blank cells cleared via `wb_set_cell(..., None)` / `wb_set_cells`.
+    sheet_names: Vec<String>,
+    active_sheet_idx: usize,
+    /// Latest content write per `(sheet_idx, row, col)`: `true` if cleared to empty, `false` otherwise.
+    cell_clear_state: BTreeMap<(usize, u32, u32), bool>,
 }
 
 impl<'a> GuardedSandboxHost<'a> {
     pub(super) fn new(
         bridge: WorkbookBridge,
+        snapshot: &Workbook,
+        active_sheet_idx: usize,
         allow_workbook_writes: bool,
         allow_disk_exports: bool,
         progress: Arc<SandboxProgress>,
@@ -300,6 +312,7 @@ impl<'a> GuardedSandboxHost<'a> {
         slice_total: Option<usize>,
         on_progress: &'a mut dyn FnMut(SandboxProgressEvent),
     ) -> Self {
+        let sheet_names = snapshot.sheets.iter().map(|s| s.name.clone()).collect();
         Self {
             bridge,
             allow_workbook_writes,
@@ -310,6 +323,173 @@ impl<'a> GuardedSandboxHost<'a> {
             slice_total,
             last_progress_emit: None,
             on_progress,
+            sheet_names,
+            active_sheet_idx,
+            cell_clear_state: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn cleared_non_blank_cells(&self, snapshot: &Workbook) -> usize {
+        self.cell_clear_state
+            .iter()
+            .filter(|&(&(si, r, c), &is_clear)| {
+                is_clear
+                    && snapshot
+                        .sheets
+                        .get(si)
+                        .and_then(|sh| sh.get(r, c))
+                        .is_some_and(|cell| !cell.is_blank())
+            })
+            .count()
+    }
+
+    fn resolve_sheet_idx_local(&self, sheet: Option<&str>) -> Option<usize> {
+        match sheet.map(str::trim).filter(|s| !s.is_empty()) {
+            None => (self.active_sheet_idx < self.sheet_names.len()).then_some(self.active_sheet_idx),
+            Some(name) => self
+                .sheet_names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(name)),
+        }
+    }
+
+    fn parse_row_0based(v: &JsonValue) -> Option<u32> {
+        let n = v.as_i64()?;
+        (n >= 1).then(|| (n - 1) as u32)
+    }
+
+    fn parse_col_0based(v: &JsonValue) -> Option<u32> {
+        if let Some(n) = v.as_i64() {
+            return (n >= 1).then(|| (n - 1) as u32);
+        }
+        let s = v.as_str()?.trim();
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        let mut col: u32 = 0;
+        for b in s.bytes() {
+            let d = u32::from(b.to_ascii_uppercase() - b'A') + 1;
+            col = col.checked_mul(26)?.checked_add(d)?;
+        }
+        col.checked_sub(1)
+    }
+
+    fn parse_a1_cell(addr: &str) -> Option<(u32, u32)> {
+        let s = addr.trim().replace('$', "");
+        let split = s.bytes().position(|b| b.is_ascii_digit())?;
+        if split == 0 {
+            return None;
+        }
+        let col = Self::parse_col_0based(&JsonValue::String(s[..split].to_owned()))?;
+        let row_1: u32 = s[split..].parse().ok()?;
+        (row_1 >= 1).then(|| (row_1 - 1, col))
+    }
+
+    fn track_successful_mutation(&mut self, req: &HostRequest) {
+        match req.name.as_str() {
+            "wb_manage_sheet" => {
+                let Some(op) = req.arg_str(0, "op").map(str::trim) else {
+                    return;
+                };
+                let Some(name) = req.arg_str(1, "name").map(str::trim) else {
+                    return;
+                };
+                match op.to_ascii_lowercase().as_str() {
+                    "create" => {
+                        self.sheet_names.push(name.to_owned());
+                    }
+                    "switch" => {
+                        if let Some(si) = self.resolve_sheet_idx_local(Some(name)) {
+                            self.active_sheet_idx = si;
+                        }
+                    }
+                    "rename" => {
+                        if let Some(new_name) = req.arg_str(2, "new_name").map(str::trim)
+                            && let Some(si) = self.resolve_sheet_idx_local(Some(name))
+                        {
+                            self.sheet_names[si] = new_name.to_owned();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "wb_set_cell" => {
+                let Some(r) = req.param(0, "row").and_then(Self::parse_row_0based) else {
+                    return;
+                };
+                let Some(c) = req.param(1, "col").and_then(Self::parse_col_0based) else {
+                    return;
+                };
+                let sheet = req.arg_str(3, "sheet");
+                let Some(si) = self.resolve_sheet_idx_local(sheet) else {
+                    return;
+                };
+                let formula = req
+                    .arg_str(4, "formula")
+                    .map(|f| f.trim().strip_prefix('=').unwrap_or(f.trim()))
+                    .filter(|f| !f.is_empty());
+                let has_style = req.param(5, "format").is_some_and(|v| !v.is_null())
+                    || req.param(6, "bold").is_some_and(|v| !v.is_null())
+                    || req.param(7, "fill_hex").is_some_and(|v| !v.is_null())
+                    || req.param(8, "font_hex").is_some_and(|v| !v.is_null());
+                if formula.is_some() {
+                    self.cell_clear_state.insert((si, r, c), false);
+                } else if let Some(val) = req.param(2, "value") {
+                    if val.is_null() {
+                        if !has_style {
+                            self.cell_clear_state.insert((si, r, c), true);
+                        }
+                    } else if val.as_str().is_some_and(str::is_empty) {
+                        // `json_to_cell_value("")` always writes `Value::Empty`, even when
+                        // style kwargs are supplied on `wb_set_cell`.
+                        self.cell_clear_state.insert((si, r, c), true);
+                    } else {
+                        self.cell_clear_state.insert((si, r, c), false);
+                    }
+                }
+            }
+            "wb_set_cells" => {
+                let Some(items) = req.param(0, "edits").and_then(JsonValue::as_array) else {
+                    return;
+                };
+                let default_si = self.resolve_sheet_idx_local(req.arg_str(1, "sheet"));
+                for item in items {
+                    let Some(obj) = item.as_object() else {
+                        continue;
+                    };
+                    let si = match obj.get("sheet").and_then(JsonValue::as_str) {
+                        Some(s) => self.resolve_sheet_idx_local(Some(s)),
+                        None => default_si,
+                    };
+                    let Some(si) = si else {
+                        continue;
+                    };
+                    let rc = if let Some(addr) = obj.get("cell").and_then(JsonValue::as_str) {
+                        Self::parse_a1_cell(addr)
+                    } else {
+                        obj.get("row")
+                            .and_then(Self::parse_row_0based)
+                            .zip(obj.get("col").and_then(Self::parse_col_0based))
+                    };
+                    let Some((r, c)) = rc else {
+                        continue;
+                    };
+                    let formula = obj
+                        .get("formula")
+                        .and_then(JsonValue::as_str)
+                        .map(|f| f.trim().strip_prefix('=').unwrap_or(f.trim()))
+                        .filter(|f| !f.is_empty());
+                    if formula.is_some() {
+                        self.cell_clear_state.insert((si, r, c), false);
+                    } else if let Some(val) = obj.get("value") {
+                        self.cell_clear_state.insert(
+                            (si, r, c),
+                            val.is_null() || val.as_str().is_some_and(str::is_empty),
+                        );
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -426,7 +606,17 @@ impl SandboxHost for GuardedSandboxHost<'_> {
                 req.name
             ));
         }
+        let track_req = matches!(
+            req.name.as_str(),
+            "wb_set_cell" | "wb_set_cells" | "wb_manage_sheet"
+        )
+        .then(|| req.clone());
         let resp = self.bridge.handle_call(req);
+        if matches!(&resp, HostResponse::Ok { .. })
+            && let Some(tracked) = track_req
+        {
+            self.track_successful_mutation(&tracked);
+        }
         self.emit_progress(false);
         resp
     }
@@ -1346,6 +1536,8 @@ impl MontyBackend {
 
         let mut guarded_host = GuardedSandboxHost::new(
             bridge,
+            wb,
+            snapshot.active_sheet_idx,
             req.allow_workbook_writes,
             req.allow_disk_exports,
             Arc::clone(&progress),
@@ -1480,6 +1672,7 @@ impl MontyBackend {
             }
             return guarded_host.rejected_reads(snapshot_revision, err, session_reset);
         }
+        let cleared_non_blank = guarded_host.cleared_non_blank_cells(wb);
         let bridge = guarded_host.into_bridge();
         match run_res {
             Ok(SandboxResult {
@@ -1500,7 +1693,7 @@ impl MontyBackend {
                 let exported_files =
                     exported_records_from_created(output_root.as_deref(), &created_files);
                 let patch = bridge.into_patch();
-                let staged_patch = box_staged_patch(patch, wb);
+                let staged_patch = box_staged_patch(patch, wb, cleared_non_blank);
 
                 let extra_metadata = json!({
                     "backend": "monty",
@@ -2055,7 +2248,34 @@ impl CodeExecutionBackend for CompositeCodeBackend {
             SandboxBackendKind::Monty => self.monty.execute(req, host, cancel, on_progress),
             SandboxBackendKind::OsPython => match &self.os_python {
                 Some(os_py) if os_py.is_available() => {
-                    os_py.execute(req, host, cancel, on_progress)
+                    let fallback_req = self.fallback_to_monty.then(|| req.clone());
+                    match os_py.execute(req, host, cancel, on_progress) {
+                        Ok(outcome) => Ok(outcome),
+                        Err(err)
+                            if super::os_python::is_app_container_unavailable_error(&err)
+                                && fallback_req.is_some() =>
+                        {
+                            let mut monty_req = fallback_req.expect("checked");
+                            monty_req.backend = SandboxBackendKind::Monty;
+                            let mut outcome =
+                                self.monty.execute(monty_req, host, cancel, on_progress)?;
+                            if let Some(obj) = outcome.extra_metadata.as_object_mut() {
+                                obj.insert("requested_backend".to_owned(), json!("os_python"));
+                                obj.insert("actual_backend".to_owned(), json!("monty"));
+                                obj.insert("fallback_from_os_python".to_owned(), json!(true));
+                                obj.insert("fallback_reason".to_owned(), json!(err));
+                            } else {
+                                outcome.extra_metadata = json!({
+                                    "requested_backend": "os_python",
+                                    "actual_backend": "monty",
+                                    "fallback_from_os_python": true,
+                                    "fallback_reason": err,
+                                });
+                            }
+                            Ok(outcome)
+                        }
+                        Err(err) => Err(err),
+                    }
                 }
                 _ if self.fallback_to_monty => {
                     req.backend = SandboxBackendKind::Monty;
@@ -2656,5 +2876,97 @@ mod tests {
         assert_eq!(rejected.error_code.as_deref(), Some("read_validation_failed"));
         assert_eq!(rejected.exported_files.len(), 1);
         assert!(rejected.exported_files[0].host_path.is_file());
+    }
+
+    #[test]
+    fn guarded_sandbox_host_counts_cleared_non_blank_cells_without_style_only_false_positives() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None }); // A1 non-blank
+        wb.sheets[0].set(0, 1, Cell { value: Value::Text("keep".into()), formula: None }); // B1 non-blank
+        wb.sheets[0].set(0, 2, Cell { value: Value::Number(30.0), formula: None }); // C1 non-blank
+        wb.sheets[0].set(0, 3, Cell { value: Value::Number(40.0), formula: None }); // D1 non-blank
+        wb.sheets[0].set(0, 5, Cell { value: Value::Text("wipe-empty-str".into()), formula: None }); // F1 non-blank
+        wb.sheets[0].set(0, 6, Cell { value: Value::Text("wipe-empty-str-styled".into()), formula: None }); // G1 non-blank
+        wb.sheets[0].set(0, 7, Cell { value: Value::Text("wipe-batch-empty-str".into()), formula: None }); // H1 non-blank
+
+        let bridge = WorkbookBridge::from_workbook(&wb, 0, &[], None).unwrap();
+        let progress = Arc::new(SandboxProgress::new());
+        let mut nop = |_ev: SandboxProgressEvent| {};
+        let mut host = GuardedSandboxHost::new(
+            bridge,
+            &wb,
+            0,
+            true,
+            false,
+            progress,
+            "clear-track",
+            None,
+            None,
+            &mut nop,
+        );
+
+        // 1. Clear non-blank A1 via wb_set_cell(1, 1, None) -> counts as 1.
+        let r1 = host.handle_call(HostRequest {
+            name: "wb_set_cell".to_owned(),
+            args: vec![json!(1), json!(1), JsonValue::Null],
+            kwargs: BTreeMap::new(),
+        });
+        assert!(matches!(r1, HostResponse::Ok { .. }));
+
+        // 2. Style-only wb_set_cell(1, 2, None, fill_hex="#FFF8E1") on non-blank B1 -> NOT a clear.
+        let mut kw_style = BTreeMap::new();
+        kw_style.insert("fill_hex".to_owned(), json!("#FFF8E1"));
+        let r2 = host.handle_call(HostRequest {
+            name: "wb_set_cell".to_owned(),
+            args: vec![json!(1), json!(2), JsonValue::Null],
+            kwargs: kw_style.clone(),
+        });
+        assert!(matches!(r2, HostResponse::Ok { .. }));
+
+        // 3. Clear blank cell E1 -> NOT a non-blank clear.
+        let r3 = host.handle_call(HostRequest {
+            name: "wb_set_cell".to_owned(),
+            args: vec![json!(1), json!(5), JsonValue::Null],
+            kwargs: BTreeMap::new(),
+        });
+        assert!(matches!(r3, HostResponse::Ok { .. }));
+
+        // 4. Clear C1 then rewrite C1 with a value -> final state is NOT cleared; clear D1 via wb_set_cells.
+        let r4 = host.handle_call(HostRequest {
+            name: "wb_set_cells".to_owned(),
+            args: vec![json!([
+                {"cell": "C1", "value": null},
+                {"cell": "C1", "value": 99},
+                {"cell": "D1", "value": null}
+            ])],
+            kwargs: BTreeMap::new(),
+        });
+        assert!(matches!(r4, HostResponse::Ok { .. }));
+
+        // 5. Empty string `""` clears F1 (bare), G1 (even with fill_hex!), and H1 (via wb_set_cells).
+        let r5 = host.handle_call(HostRequest {
+            name: "wb_set_cell".to_owned(),
+            args: vec![json!(1), json!(6), json!("")],
+            kwargs: BTreeMap::new(),
+        });
+        assert!(matches!(r5, HostResponse::Ok { .. }));
+        let r6 = host.handle_call(HostRequest {
+            name: "wb_set_cell".to_owned(),
+            args: vec![json!(1), json!(7), json!("")],
+            kwargs: kw_style,
+        });
+        assert!(matches!(r6, HostResponse::Ok { .. }));
+        let r7 = host.handle_call(HostRequest {
+            name: "wb_set_cells".to_owned(),
+            args: vec![json!([
+                {"cell": "H1", "value": ""},
+                {"cell": "I1", "value": ""}
+            ])],
+            kwargs: BTreeMap::new(),
+        });
+        assert!(matches!(r7, HostResponse::Ok { .. }));
+
+        // A1, D1, F1, G1, and H1 remain cleared non-blank cells (B1 style-only, C1 rewritten, E1/I1 originally blank).
+        assert_eq!(host.cleared_non_blank_cells(&wb), 5);
     }
 }
