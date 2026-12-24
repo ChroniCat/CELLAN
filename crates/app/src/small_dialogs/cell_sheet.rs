@@ -2103,8 +2103,18 @@ fn has_dangerous_executable_extension(target: &str) -> Option<&'static str> {
         .split(['#', '?'])
         .next()
         .unwrap_or(decoded.as_str());
-    // Strip NTFS alternate data stream suffix (`evil.exe::$DATA` or `evil.exe:stream`).
-    let last_seg = no_frag.rsplit(['\\', '/']).next().unwrap_or(no_frag);
+    // Strip a leading Windows drive prefix (`C:evil.exe`, `D:payload.bat`, `file:///C:evil.exe`)
+    // before stripping NTFS alternate data streams (`evil.exe::$DATA` or `evil.exe:stream`).
+    fn strip_drive(s: &str) -> &str {
+        let b = s.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            &s[2..]
+        } else {
+            s
+        }
+    }
+    let no_drive = strip_drive(no_frag);
+    let last_seg = strip_drive(no_drive.rsplit(['\\', '/']).next().unwrap_or(no_drive));
     let base_name = last_seg.split(':').next().unwrap_or(last_seg);
     let cleaned = base_name.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
     let (_, ext) = cleaned.rsplit_once('.')?;
@@ -5071,7 +5081,20 @@ mod tests {
             "file:///C:/Temp/evil%2eexe",
             r"C:\Temp\evil.bat::$DATA",
             r"C:\Temp\evil.cmd. ",
+            "C:evil.exe",
+            "D:payload.bat",
+            "C:evil.ps1::$DATA",
+            "file:C:evil.exe",
+            "file:///C:evil.vbs",
+            "file:///C%3Aevil.exe",
         ] {
+            assert!(
+                matches!(
+                    classify_external_launch_target(tricky),
+                    ExternalTargetPolicy::Blocked(_)
+                ),
+                "executable `{tricky}` must be classified as Blocked"
+            );
             let link = sheetcore::hyperlinks::Hyperlink {
                 external: true,
                 target: tricky.into(),
@@ -5086,11 +5109,12 @@ mod tests {
         }
         assert!(take_test_launched_hyperlinks().is_empty());
 
-        // 4. Non-web benign targets (file://, UNC, local PDF, custom scheme) require confirmation!
+        // 4. Non-web benign targets (file://, UNC, local PDF, drive-relative PDF, custom scheme) require confirmation!
         for confirm_target in [
             "file:///C:/docs/report.pdf",
             r"\\fileserver\finance\q1.xlsx",
             r"C:\docs\invoice.pdf",
+            "C:report.pdf",
             "feishu://open/doc/123",
         ] {
             assert_eq!(
@@ -5115,8 +5139,10 @@ mod tests {
             "non-web external targets must NOT launch before user confirmation"
         );
 
-        // 5. Render the confirmation dialog (2 frames so egui Window completes initial layout)
-        //    and verify it displays the full raw target path without launching.
+        // 5. Render the confirmation dialog (2 frames so egui Window completes initial layout),
+        //    verify modal gating & overlay fingerprint update, and confirm full raw target is shown.
+        assert!(!app.has_any_non_grid_overlay());
+        let fp_closed = app.overlay_state_fingerprint();
         let unc_doc = r"\\fileserver\finance\q1_summary.xlsx";
         let link = sheetcore::hyperlinks::Hyperlink {
             external: true,
@@ -5127,6 +5153,15 @@ mod tests {
         assert_eq!(
             app.dialogs.cell_sheet.hyper_confirm_dlg.as_deref(),
             Some(unc_doc)
+        );
+        assert!(
+            app.has_any_non_grid_overlay(),
+            "hyper_confirm_dlg must register in SheetApp::has_any_non_grid_overlay()"
+        );
+        assert_ne!(
+            app.overlay_state_fingerprint(),
+            fp_closed,
+            "hyper_confirm_dlg must change overlay_state_fingerprint for immediate redraw"
         );
         let run_dlg_frame = |app: &mut crate::SheetApp| {
             ctx.run(

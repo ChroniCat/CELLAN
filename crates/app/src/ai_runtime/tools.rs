@@ -1067,8 +1067,8 @@ impl ToolRuntime for PatchTool {
 /// Detects whether any `PatchOp::SetCells` edit clears an existing non-blank cell.
 ///
 /// Matches `DataOperation::ClearContents` safety guarantees so clearing non-blank
-/// cells via `set_cells(value: null)` cannot silently bypass confirmation in `Auto`
-/// mode or under `ApprovalRule::SheetOperation`.
+/// cells via `set_cells(value: null)` or `set_cells(value: "")` cannot silently
+/// bypass confirmation in `Auto` mode or under `ApprovalRule::SheetOperation`.
 fn patch_clears_existing_non_blank_cells(
     patch: &WorkbookPatch,
     preview: &PatchPreview,
@@ -1080,7 +1080,9 @@ fn patch_clears_existing_non_blank_cells(
     for op in &patch.ops {
         if let PatchOp::SetCells { sheet, edits } = op {
             for edit in edits {
-                if matches!(edit.value, Some(CellInputValue::Empty))
+                let is_clear_value = matches!(edit.value, Some(CellInputValue::Empty))
+                    || matches!(&edit.value, Some(CellInputValue::Text(s)) if s.is_empty());
+                if is_clear_value
                     && edit.formula.is_none()
                     && edit.embed_image_id.is_none()
                 {
@@ -4698,13 +4700,23 @@ mod tests {
             RiskLevel::BulkOrStructural
         );
 
-        // 3. Clearing existing non-blank cells via set_cells(value: null) escalates to DestructiveOrExternal!
-        let prompter_clear = RecordingPrompter::new(vec![ApprovalDecision::Approve]);
+        // 3. Clearing existing non-blank cells via set_cells(value: null) OR set_cells(value: "")
+        //    escalates to DestructiveOrExternal with no session-rule auto-grant!
+        let prompter_clear = RecordingPrompter::new(vec![
+            ApprovalDecision::Approve,
+            ApprovalDecision::Approve,
+        ]);
         let clear_inv = ToolInvocation {
             turn_id: 1,
             call_id: "clr1".to_owned(),
             name: "set_cells".to_owned(),
             arguments: json!({ "edits": [{ "cell": "A1", "value": null }] }),
+        };
+        let clear_empty_str_inv = ToolInvocation {
+            turn_id: 1,
+            call_id: "clr_empty_str".to_owned(),
+            name: "set_cells".to_owned(),
+            arguments: json!({ "edits": [{ "cell": "A1", "value": "" }] }),
         };
         let fresh_cancel = CancelToken::new();
         let orch_clear = ToolOrchestrator::new();
@@ -4726,8 +4738,35 @@ mod tests {
             prompter_clear.requests.lock().unwrap()[0].risk,
             RiskLevel::DestructiveOrExternal
         );
+        assert!(
+            prompter_clear.requests.lock().unwrap()[0]
+                .suggested_session_rule
+                .is_none()
+        );
 
-        // Clearing an ALREADY blank cell (overwritten_non_blank_cells == 0) does NOT spuriously prompt.
+        let clr_empty_str_res = orch_clear.execute_single(
+            &clear_empty_str_inv,
+            &router,
+            &ctx_clear_non_blank,
+            &prompter_clear,
+        );
+        assert!(clr_empty_str_res.result.ok);
+        assert_eq!(
+            prompter_clear.prompt_count(),
+            2,
+            "set_cells(value: \"\") on non-blank cell must prompt"
+        );
+        assert_eq!(
+            prompter_clear.requests.lock().unwrap()[1].risk,
+            RiskLevel::DestructiveOrExternal
+        );
+        assert!(
+            prompter_clear.requests.lock().unwrap()[1]
+                .suggested_session_rule
+                .is_none()
+        );
+
+        // Clearing an ALREADY blank cell (overwritten_non_blank_cells == 0) via null or "" does NOT spuriously prompt.
         let blank_host = MockHost::new();
         let ctx_clear_blank = ToolExecutionContext {
             host: &blank_host,
@@ -4736,7 +4775,14 @@ mod tests {
         let clr_blank_res =
             orch_clear.execute_single(&clear_inv, &router, &ctx_clear_blank, &prompter_clear);
         assert!(clr_blank_res.result.ok);
-        assert_eq!(prompter_clear.prompt_count(), 1);
+        let clr_blank_str_res = orch_clear.execute_single(
+            &clear_empty_str_inv,
+            &router,
+            &ctx_clear_blank,
+            &prompter_clear,
+        );
+        assert!(clr_blank_str_res.result.ok);
+        assert_eq!(prompter_clear.prompt_count(), 2);
 
         // 4. RunPythonTool cumulative 49 + 49 overwrite AND clearing non-blank cell prompt under OnRequest!
         struct ClearAndOverwriteBackend {

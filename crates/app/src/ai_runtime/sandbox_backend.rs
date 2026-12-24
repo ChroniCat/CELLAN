@@ -439,6 +439,10 @@ impl<'a> GuardedSandboxHost<'a> {
                         if !has_style {
                             self.cell_clear_state.insert((si, r, c), true);
                         }
+                    } else if val.as_str().is_some_and(str::is_empty) {
+                        // `json_to_cell_value("")` always writes `Value::Empty`, even when
+                        // style kwargs are supplied on `wb_set_cell`.
+                        self.cell_clear_state.insert((si, r, c), true);
                     } else {
                         self.cell_clear_state.insert((si, r, c), false);
                     }
@@ -478,7 +482,10 @@ impl<'a> GuardedSandboxHost<'a> {
                     if formula.is_some() {
                         self.cell_clear_state.insert((si, r, c), false);
                     } else if let Some(val) = obj.get("value") {
-                        self.cell_clear_state.insert((si, r, c), val.is_null());
+                        self.cell_clear_state.insert(
+                            (si, r, c),
+                            val.is_null() || val.as_str().is_some_and(str::is_empty),
+                        );
                     }
                 }
             }
@@ -2878,6 +2885,9 @@ mod tests {
         wb.sheets[0].set(0, 1, Cell { value: Value::Text("keep".into()), formula: None }); // B1 non-blank
         wb.sheets[0].set(0, 2, Cell { value: Value::Number(30.0), formula: None }); // C1 non-blank
         wb.sheets[0].set(0, 3, Cell { value: Value::Number(40.0), formula: None }); // D1 non-blank
+        wb.sheets[0].set(0, 5, Cell { value: Value::Text("wipe-empty-str".into()), formula: None }); // F1 non-blank
+        wb.sheets[0].set(0, 6, Cell { value: Value::Text("wipe-empty-str-styled".into()), formula: None }); // G1 non-blank
+        wb.sheets[0].set(0, 7, Cell { value: Value::Text("wipe-batch-empty-str".into()), formula: None }); // H1 non-blank
 
         let bridge = WorkbookBridge::from_workbook(&wb, 0, &[], None).unwrap();
         let progress = Arc::new(SandboxProgress::new());
@@ -2909,7 +2919,7 @@ mod tests {
         let r2 = host.handle_call(HostRequest {
             name: "wb_set_cell".to_owned(),
             args: vec![json!(1), json!(2), JsonValue::Null],
-            kwargs: kw_style,
+            kwargs: kw_style.clone(),
         });
         assert!(matches!(r2, HostResponse::Ok { .. }));
 
@@ -2933,7 +2943,30 @@ mod tests {
         });
         assert!(matches!(r4, HostResponse::Ok { .. }));
 
-        // Only A1 and D1 remain cleared non-blank cells.
-        assert_eq!(host.cleared_non_blank_cells(&wb), 2);
+        // 5. Empty string `""` clears F1 (bare), G1 (even with fill_hex!), and H1 (via wb_set_cells).
+        let r5 = host.handle_call(HostRequest {
+            name: "wb_set_cell".to_owned(),
+            args: vec![json!(1), json!(6), json!("")],
+            kwargs: BTreeMap::new(),
+        });
+        assert!(matches!(r5, HostResponse::Ok { .. }));
+        let r6 = host.handle_call(HostRequest {
+            name: "wb_set_cell".to_owned(),
+            args: vec![json!(1), json!(7), json!("")],
+            kwargs: kw_style,
+        });
+        assert!(matches!(r6, HostResponse::Ok { .. }));
+        let r7 = host.handle_call(HostRequest {
+            name: "wb_set_cells".to_owned(),
+            args: vec![json!([
+                {"cell": "H1", "value": ""},
+                {"cell": "I1", "value": ""}
+            ])],
+            kwargs: BTreeMap::new(),
+        });
+        assert!(matches!(r7, HostResponse::Ok { .. }));
+
+        // A1, D1, F1, G1, and H1 remain cleared non-blank cells (B1 style-only, C1 rewritten, E1/I1 originally blank).
+        assert_eq!(host.cleared_non_blank_cells(&wb), 5);
     }
 }
