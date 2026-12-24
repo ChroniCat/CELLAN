@@ -464,17 +464,24 @@ fn wb_slimmer_dialog_headless_ui_smoke_light_and_high_contrast() {
     });
     app.wb.sheet_mut(0).set_style(120, 0, st);
     app.wb.names.push(("DeadName".into(), None, "Sheet1!#REF!".into()));
+    app.wb
+        .names
+        .push(("TaxFallback".into(), None, "IFERROR(OldSheet!#REF!, 0.06)".into()));
     app.wb.names.push(("UnusedArea".into(), None, "Sheet1!$A$1:$A$5".into()));
     app.wb.sheet_mut(0).set(
         0,
         0,
         Cell {
             value: Value::Empty,
-            formula: Some("=INDIRECT(\"A1\")".into()),
+            formula: Some("=INDIRECT(\"A1\")+TaxFallback".into()),
         },
     );
 
     let analysis = analyze_workbook_with_disk(&app.wb);
+    assert_eq!(analysis.broken_names.len(), 1);
+    assert_eq!(analysis.broken_names[0].name, "DeadName");
+    assert_eq!(analysis.referenced_broken_names.len(), 1);
+    assert_eq!(analysis.referenced_broken_names[0].name, "TaxFallback");
     let view = WbSlimmerView {
         doc_uid: app.doc_uid,
         wb_epoch: app.workspace.wb_epoch,
@@ -490,6 +497,7 @@ fn wb_slimmer_dialog_headless_ui_smoke_light_and_high_contrast() {
         let mut dlg =
             WbSlimmerDialog::new_ready_for_test(app.doc_uid, app.workspace.wb_epoch, analysis.clone());
         dlg.unref_names_expanded = true;
+        dlg.ref_broken_names_expanded = true;
         dlg.ghost_sheets_expanded = true;
         dlg.opts.clean_unreferenced_names = true;
 

@@ -53,11 +53,13 @@ pub(crate) enum CoalesceEnqueue {
 pub(crate) enum BackupWorkerCmd {
     CaptureWorkbook {
         doc_uid: u64,
+        capture_id: u64,
         fingerprint: u64,
         book: Box<Workbook>,
         req: CaptureWorkbookRequest,
         policy: Option<RetentionPolicy>,
         manual: bool,
+        pre_slim: bool,
     },
     RekeyAndCaptureSaved {
         untitled_uid: u64,
@@ -173,8 +175,10 @@ pub(crate) enum LoadSnapError {
 pub(crate) enum BackupWorkerResult {
     CapturedWorkbook {
         doc_uid: u64,
+        capture_id: u64,
         fingerprint: u64,
         manual: bool,
+        pre_slim: bool,
         outcome: Result<CaptureOutcome, String>,
     },
     SavedDocCaptured {
@@ -233,6 +237,7 @@ pub(crate) enum BackupWorkerResult {
     },
     WorkerPanicked {
         capture_doc_uid: Option<u64>,
+        capture_id: Option<u64>,
         post_save_doc_id: Option<String>,
         message: String,
     },
@@ -529,9 +534,13 @@ fn worker_loop(
                 }
             }
         };
-        let capture_doc_uid = match &cmd {
-            BackupWorkerCmd::CaptureWorkbook { doc_uid, .. } => Some(*doc_uid),
-            _ => None,
+        let (capture_doc_uid, capture_id) = match &cmd {
+            BackupWorkerCmd::CaptureWorkbook {
+                doc_uid,
+                capture_id,
+                ..
+            } => (Some(*doc_uid), Some(*capture_id)),
+            _ => (None, None),
         };
         let post_save_doc_id = match &cmd {
             BackupWorkerCmd::RekeyAndCaptureSaved { doc_id, .. } => Some(doc_id.clone()),
@@ -577,6 +586,7 @@ fn worker_loop(
                 cached_vault = None;
                 BackupWorkerResult::WorkerPanicked {
                     capture_doc_uid,
+                    capture_id,
                     post_save_doc_id,
                     message: "本地备份后台任务异常中断，请重试".into(),
                 }
@@ -634,11 +644,13 @@ fn handle_cmd(
     match cmd {
         BackupWorkerCmd::CaptureWorkbook {
             doc_uid,
+            capture_id,
             fingerprint,
             book,
             req,
             policy,
             manual,
+            pre_slim,
         } => {
             let outcome = (|| -> Result<CaptureOutcome, String> {
                 let vault = open_or_reuse_vault(root, cached_vault).map_err(|e| e.to_string())?;
@@ -663,8 +675,10 @@ fn handle_cmd(
             }
             BackupWorkerResult::CapturedWorkbook {
                 doc_uid,
+                capture_id,
                 fingerprint,
                 manual,
+                pre_slim,
                 outcome,
             }
         }

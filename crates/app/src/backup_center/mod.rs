@@ -194,6 +194,10 @@ pub(crate) struct BackupCenterState {
     last_post_save_at: HashMap<String, Instant>,
     /// 正在后台写入增量快照的文档集合（防止并发重复排队）。
     inflight_capture_uids: HashSet<u64>,
+    /// 单调递增的 `CaptureWorkbook` 作业编号（精确配对并发/取消中的瘦身前备份）。
+    next_capture_id: u64,
+    /// 在途的 `capture_id -> doc_uid` 映射（支持同文档多笔并发备份时准确维护 `inflight_capture_uids`）。
+    inflight_captures: HashMap<u64, u64>,
     /// 各文档最近一次定时备份调度时间（用于多标签错峰轮询/最久未备份优先，避免饥饿）。
     last_timed_attempt_at: HashMap<u64, Instant>,
     /// 当前是否处于多标签/大表错峰波次中（波次内每帧严格只派发 1 本，直至本波全部完成）。
@@ -220,8 +224,8 @@ pub(crate) struct BackupCenterState {
     pending_crash_restore: bool,
     /// 供异步任务在主循环未传 `ctx` 时仍可唤醒 UI 线程的缓存上下文。
     last_wake_ctx: Option<egui::Context>,
-    /// 正在等待工作簿瘦身前自动备份完成的文档集合。
-    pending_pre_slim_uids: HashSet<u64>,
+    /// 正在等待工作簿瘦身前自动备份完成的文档及其唯一 `capture_id`（`doc_uid -> capture_id`）。
+    pending_pre_slim: HashMap<u64, u64>,
     /// 已完成的工作簿瘦身前自动备份结果（按 `doc_uid` 隔离）。
     pre_slim_outcomes: HashMap<u64, Result<PreSlimBackupReceipt, String>>,
 }
@@ -238,6 +242,8 @@ impl Default for BackupCenterState {
             last_captured_fp: HashMap::new(),
             last_post_save_at: HashMap::new(),
             inflight_capture_uids: HashSet::new(),
+            next_capture_id: 1,
+            inflight_captures: HashMap::new(),
             last_timed_attempt_at: HashMap::new(),
             stagger_wave_active: false,
             last_backup_hhmm: None,
@@ -256,7 +262,7 @@ impl Default for BackupCenterState {
             pending_preview_password: None,
             pending_crash_restore: false,
             last_wake_ctx: None,
-            pending_pre_slim_uids: HashSet::new(),
+            pending_pre_slim: HashMap::new(),
             pre_slim_outcomes: HashMap::new(),
         }
     }
@@ -487,6 +493,29 @@ impl BackupCenterState {
         );
     }
 
+    fn alloc_capture_id(&mut self) -> u64 {
+        let id = self.next_capture_id.max(1);
+        self.next_capture_id = id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn track_inflight_capture(&mut self, capture_id: u64, doc_uid: u64) {
+        self.inflight_captures.insert(capture_id, doc_uid);
+        self.inflight_capture_uids.insert(doc_uid);
+    }
+
+    fn finish_inflight_capture(&mut self, capture_id: Option<u64>, doc_uid: u64) {
+        if let Some(cid) = capture_id {
+            self.inflight_captures.remove(&cid);
+            if !self.inflight_captures.values().any(|&u| u == doc_uid) {
+                self.inflight_capture_uids.remove(&doc_uid);
+            }
+        } else {
+            self.inflight_captures.retain(|_, &mut u| u != doc_uid);
+            self.inflight_capture_uids.remove(&doc_uid);
+        }
+    }
+
     /// 手动立即备份当前工作簿（即使内容与上次一致，也显式创建手动检查点，但内容块 100% 复用）。
     pub(crate) fn trigger_manual_backup(
         &mut self,
@@ -515,25 +544,28 @@ impl BackupCenterState {
             note,
         };
         let policy = Some(retention_policy_from_prefs(prefs));
-        self.inflight_capture_uids.insert(doc_uid);
+        let capture_id = self.alloc_capture_id();
+        self.track_inflight_capture(capture_id, doc_uid);
         let ok = self.dispatch(
             ctx,
             BackupWorkerCmd::CaptureWorkbook {
                 doc_uid,
+                capture_id,
                 fingerprint: fp,
                 book: Box::new(wb.clone()),
                 req,
                 policy,
                 manual: true,
+                pre_slim: false,
             },
         );
         if !ok {
-            self.inflight_capture_uids.remove(&doc_uid);
+            self.finish_inflight_capture(Some(capture_id), doc_uid);
         }
         ok
     }
 
-    /// 触发工作簿瘦身前保护快照（串行复用 `BackupWorker` 并返回结果给瘦身对话框）。
+    /// 触发工作簿瘦身前保护快照（串行复用 `BackupWorker` 并按唯一 `capture_id` 精确配对结果）。
     pub(crate) fn trigger_pre_slim_backup(
         &mut self,
         ctx: Option<&egui::Context>,
@@ -561,22 +593,27 @@ impl BackupCenterState {
             note: "工作簿瘦身前自动备份".into(),
         };
         let policy = Some(retention_policy_from_prefs(prefs));
-        self.inflight_capture_uids.insert(doc_uid);
-        self.pending_pre_slim_uids.insert(doc_uid);
+        let capture_id = self.alloc_capture_id();
+        self.track_inflight_capture(capture_id, doc_uid);
+        self.pending_pre_slim.insert(doc_uid, capture_id);
         let ok = self.dispatch(
             ctx,
             BackupWorkerCmd::CaptureWorkbook {
                 doc_uid,
+                capture_id,
                 fingerprint: fp,
                 book: Box::new(wb.clone()),
                 req,
                 policy,
                 manual: true,
+                pre_slim: true,
             },
         );
         if !ok {
-            self.inflight_capture_uids.remove(&doc_uid);
-            self.pending_pre_slim_uids.remove(&doc_uid);
+            self.finish_inflight_capture(Some(capture_id), doc_uid);
+            if self.pending_pre_slim.get(&doc_uid) == Some(&capture_id) {
+                self.pending_pre_slim.remove(&doc_uid);
+            }
             self.pre_slim_outcomes.insert(
                 doc_uid,
                 Err("无法启动本地备份中心（请检查本机存储目录权限）".into()),
@@ -595,7 +632,7 @@ impl BackupCenterState {
 
     /// 取消或关闭瘦身对话框时清理等待状态。
     pub(crate) fn clear_pre_slim_backup(&mut self, doc_uid: u64) {
-        self.pending_pre_slim_uids.remove(&doc_uid);
+        self.pending_pre_slim.remove(&doc_uid);
         self.pre_slim_outcomes.remove(&doc_uid);
     }
 
@@ -989,21 +1026,24 @@ impl BackupCenterState {
                 trigger: BackupTrigger::TimedIncremental,
                 note: String::new(),
             };
-            self.inflight_capture_uids.insert(cand.doc_uid);
+            let capture_id = self.alloc_capture_id();
+            self.track_inflight_capture(capture_id, cand.doc_uid);
             self.last_timed_attempt_at.insert(cand.doc_uid, now);
             let sent = self.dispatch(
                 Some(ctx),
                 BackupWorkerCmd::CaptureWorkbook {
                     doc_uid: cand.doc_uid,
+                    capture_id,
                     fingerprint: fp,
                     book: Box::new(cand.wb.clone()),
                     req,
                     policy: policy.clone(),
                     manual: false,
+                    pre_slim: false,
                 },
             );
             if !sent {
-                self.inflight_capture_uids.remove(&cand.doc_uid);
+                self.finish_inflight_capture(Some(capture_id), cand.doc_uid);
                 failed_send = true;
                 break;
             }
@@ -1051,12 +1091,18 @@ impl BackupCenterState {
             match res {
                 BackupWorkerResult::CapturedWorkbook {
                     doc_uid,
+                    capture_id,
                     fingerprint,
                     manual,
+                    pre_slim,
                     outcome,
                 } => {
-                    self.inflight_capture_uids.remove(&doc_uid);
-                    let was_pre_slim = self.pending_pre_slim_uids.remove(&doc_uid);
+                    self.finish_inflight_capture(Some(capture_id), doc_uid);
+                    let matches_pending_pre_slim =
+                        pre_slim && self.pending_pre_slim.get(&doc_uid) == Some(&capture_id);
+                    if matches_pending_pre_slim {
+                        self.pending_pre_slim.remove(&doc_uid);
+                    }
                     match outcome {
                         Ok(out) => {
                             self.last_captured_fp.insert(doc_uid, fingerprint);
@@ -1065,7 +1111,7 @@ impl BackupCenterState {
                             if !hhmm.is_empty() {
                                 self.last_backup_hhmm = Some(hhmm.clone());
                             }
-                            if was_pre_slim {
+                            if matches_pending_pre_slim {
                                 let meta = out.meta();
                                 let display_name = if hhmm.is_empty() {
                                     format!("{}_瘦身前备份 ({})", meta.title, meta.snap_id)
@@ -1082,7 +1128,7 @@ impl BackupCenterState {
                                     }),
                                 );
                             }
-                            if manual && !was_pre_slim {
+                            if manual && !pre_slim {
                                 let added = types::format_bytes(out.meta().added_bytes);
                                 let msg = format!("已创建手动备份快照（新增存储 {added}）");
                                 self.set_feedback(msg.clone(), false);
@@ -1094,14 +1140,14 @@ impl BackupCenterState {
                         }
                         Err(err) => {
                             self.last_backup_error = Some(err.clone());
-                            if was_pre_slim {
+                            if matches_pending_pre_slim {
                                 self.pre_slim_outcomes.insert(doc_uid, Err(err.clone()));
                             }
-                            if manual && !was_pre_slim {
+                            if manual && !pre_slim {
                                 let msg = format!("手动备份失败：{err}");
                                 self.set_feedback(msg.clone(), true);
                                 effects.push(BackupHostEffect::StatusMessage(msg));
-                            } else if !was_pre_slim {
+                            } else if !pre_slim {
                                 self.stagger_wave_active = false;
                                 self.last_timed_tick = Instant::now();
                             }
@@ -1403,11 +1449,18 @@ impl BackupCenterState {
                 },
                 BackupWorkerResult::WorkerPanicked {
                     capture_doc_uid,
+                    capture_id,
                     post_save_doc_id,
                     message,
                 } => {
                     if let Some(uid) = capture_doc_uid {
-                        self.inflight_capture_uids.remove(&uid);
+                        self.finish_inflight_capture(capture_id, uid);
+                        if let Some(cid) = capture_id
+                            && self.pending_pre_slim.get(&uid) == Some(&cid)
+                        {
+                            self.pending_pre_slim.remove(&uid);
+                            self.pre_slim_outcomes.insert(uid, Err(message.clone()));
+                        }
                     }
                     if let Some(doc_id) = post_save_doc_id {
                         self.last_post_save_at.remove(&doc_id);
@@ -2338,5 +2391,139 @@ mod stagger_tests {
         );
         wait_idle(&mut state, &ctx, &prefs_no_bos);
         assert_eq!(vault.list_snapshots(&doc_id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn pre_slim_backup_pairs_by_capture_id_against_inflight_timed_and_cancelled_captures() {
+        let _env = crate::test_env::TestEnv::new("bc-pre-slim-capture-id-race");
+        let ctx = egui::Context::default();
+        let mut prefs = UiPrefs::default();
+        prefs.backup_enabled = true;
+        prefs.backup_interval_secs = 60;
+
+        let doc_uid = 901u64;
+        let doc_id = doc_id_for_untitled(&doc_uid.to_string());
+        let wb_v1 = make_book(3, "before-edit-v1");
+        let wb_v2 = make_book(3, "after-edit-v2");
+
+        let mut state = BackupCenterState::default();
+        state.set_worker_paused_for_test(Some(&ctx), true);
+
+        // 1. In-flight timed backup for doc_uid=901 captures V1.
+        state.rewind_timed_tick_for_test(Duration::from_secs(120));
+        let cands = vec![TimedBackupCandidate {
+            doc_uid,
+            title: "race.xlsx".into(),
+            wb: &wb_v1,
+            opening_or_saving: false,
+        }];
+        state.tick_timed_backups(&ctx, &prefs, true, false, false, &cands);
+        assert_eq!(state.pending_job_count_for_test(), 1);
+        assert!(state.inflight_capture_uids.contains(&doc_uid));
+
+        // 2. While timed V1 is still in flight, user edits to V2 and triggers pre-slim backup.
+        assert!(state.trigger_pre_slim_backup(
+            Some(&ctx),
+            doc_uid,
+            "race.xlsx".into(),
+            &wb_v2,
+            &prefs,
+        ));
+        assert_eq!(state.pending_job_count_for_test(), 2);
+        assert!(state.pending_pre_slim.contains_key(&doc_uid));
+
+        // 3. Unpause worker: V1 finishes first, V2 finishes second.
+        //    V1 MUST NOT steal `pending_pre_slim` and V2 MUST NOT emit a manual-backup toast.
+        state.set_worker_paused_for_test(Some(&ctx), false);
+        let mut effects = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while state.is_busy() {
+            effects.extend(state.poll_worker(Some(&ctx), None, None, &prefs));
+            assert!(Instant::now() < deadline, "worker did not finish in time");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let receipt = state
+            .take_pre_slim_backup_outcome(doc_uid)
+            .expect("pre-slim backup receipt must be recorded")
+            .expect("pre-slim backup must succeed");
+        let no_manual_toast = effects.iter().all(|ef| {
+            !matches!(ef, BackupHostEffect::StatusMessage(msg) if msg.contains("手动备份"))
+        });
+        assert!(
+            no_manual_toast,
+            "pre-slim backup must not emit spurious manual backup status toast"
+        );
+
+        let root = storage_root().expect("TestEnv backup root");
+        let vault = Vault::open(root).unwrap();
+        let snaps = vault.list_snapshots(&doc_id).unwrap();
+        assert_eq!(snaps.len(), 2, "expected timed V1 + pre-slim V2 snapshots");
+        let pre_snap = snaps
+            .iter()
+            .find(|s| s.snap_id == receipt.snap_id)
+            .expect("receipt snap_id must exist in vault");
+        assert_eq!(
+            pre_snap.trigger,
+            BackupTrigger::PreRestore,
+            "pre-slim outcome must pair with the PreRestore V2 snapshot, not the earlier timed V1 snapshot"
+        );
+        let mat_pre = vault
+            .materialize_to_temp(&doc_id, &receipt.snap_id)
+            .unwrap();
+        let loaded_pre = sheetcore::xlsx::load(mat_pre.path()).unwrap();
+        assert_eq!(
+            loaded_pre.sheets[0].value(0, 0),
+            sheetcore::Value::Text("after-edit-v2".into()),
+            "pre-slim receipt must point to post-edit V2 contents, not stale V1"
+        );
+
+        // 4. Cancel an in-flight pre-slim backup (V3) and immediately re-trigger (V4):
+        //    V3 must not satisfy V4's outcome and must not emit a bogus manual-backup toast.
+        let wb_v3 = make_book(3, "cancelled-v3");
+        let wb_v4 = make_book(3, "final-v4");
+        state.set_worker_paused_for_test(Some(&ctx), true);
+        assert!(state.trigger_pre_slim_backup(
+            Some(&ctx),
+            doc_uid,
+            "race.xlsx".into(),
+            &wb_v3,
+            &prefs,
+        ));
+        state.clear_pre_slim_backup(doc_uid);
+        assert!(state.trigger_pre_slim_backup(
+            Some(&ctx),
+            doc_uid,
+            "race.xlsx".into(),
+            &wb_v4,
+            &prefs,
+        ));
+        state.set_worker_paused_for_test(Some(&ctx), false);
+        let mut effects2 = Vec::new();
+        let deadline2 = Instant::now() + Duration::from_secs(15);
+        while state.is_busy() {
+            effects2.extend(state.poll_worker(Some(&ctx), None, None, &prefs));
+            assert!(Instant::now() < deadline2, "worker did not finish in time");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            effects2.iter().all(|ef| {
+                !matches!(ef, BackupHostEffect::StatusMessage(msg) if msg.contains("手动备份"))
+            }),
+            "cancelled pre-slim capture must not emit manual backup toast"
+        );
+        let receipt4 = state
+            .take_pre_slim_backup_outcome(doc_uid)
+            .expect("second pre-slim backup outcome must arrive")
+            .expect("second pre-slim backup must succeed");
+        let mat_v4 = vault
+            .materialize_to_temp(&doc_id, &receipt4.snap_id)
+            .unwrap();
+        let loaded_v4 = sheetcore::xlsx::load(mat_v4.path()).unwrap();
+        assert_eq!(
+            loaded_v4.sheets[0].value(0, 0),
+            sheetcore::Value::Text("final-v4".into()),
+            "re-triggered pre-slim backup must resolve to V4, not cancelled V3"
+        );
     }
 }
