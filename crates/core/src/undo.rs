@@ -493,6 +493,8 @@ pub struct UndoStack {
     last_filter_adv_explicit: bool,
     /// 最近一次撤销/重做因原子冲突被整体拒绝并保留在原栈上
     last_atomic_refused: bool,
+    /// Steps ever added to `done` of this stack. See [`Self::recorded_steps`].
+    recorded_steps: u64,
 }
 
 /// 撤销/重做实际改了哪些格子
@@ -11058,6 +11060,7 @@ impl Default for UndoStack {
             last_external_links_changed: false,
             last_filter_adv_explicit: false,
             last_atomic_refused: false,
+            recorded_steps: 0,
         }
     }
 }
@@ -11236,6 +11239,7 @@ impl UndoStack {
     fn push_done(&mut self, entry: Entry) {
         Self::compact_top_pivot_in(self.done.as_mut_vec());
         self.done.push(entry);
+        self.recorded_steps = self.recorded_steps.wrapping_add(1);
     }
 
     fn push_undone(&mut self, entry: Entry) {
@@ -12813,8 +12817,18 @@ impl UndoStack {
 
     /// Mark a synchronous edit so its undo records can be identified even if
     /// the history limit evicts old records or another workbook is activated.
+    ///
+    /// Entry ids are shared by every open workbook, so this value also moves when another
+    /// workbook records a step. Only pass it to `ids_since` and the like. To find out whether
+    /// this workbook changed, compare [`Self::recorded_steps`].
     pub fn checkpoint(&self) -> u64 {
         NEXT_ENTRY.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Advances whenever this stack records or redoes a step, and never because of another
+    /// workbook, history trimming or compaction.
+    pub fn recorded_steps(&self) -> u64 {
+        self.recorded_steps
     }
 
     /// `checkpoint` 之后新增动作的概况，供操作记录使用。没有新动作时只比较栈顶编号。
@@ -16411,6 +16425,31 @@ mod tests {
             assert_eq!(wb.sheets[0].style_of(r, 0), expected_after.sheets[0].style_of(r, 0));
         }
         assert_eq!(wb.sheets[1].get(0, 0), expected_after.sheets[1].get(0, 0));
+    }
+
+    #[test]
+    fn recorded_steps_follow_only_their_own_stack() {
+        let mut wb = wb();
+        let mut stack = UndoStack::new();
+        let mut other = UndoStack::new();
+        stack.limit = 1;
+
+        other.push(edit(&mut wb, 0, 0, 5.0));
+        assert_eq!((stack.recorded_steps(), other.recorded_steps()), (0, 1));
+
+        // A step that pushes an older one out of a full history still counts.
+        stack.push(edit(&mut wb, 0, 0, 6.0));
+        stack.push(edit(&mut wb, 0, 0, 7.0));
+        assert_eq!((stack.depth(), stack.recorded_steps()), ((1, 0), 2));
+
+        // Clearing the history does not bring back an earlier value.
+        stack.clear();
+        assert_eq!(stack.recorded_steps(), 2);
+
+        stack.push(edit(&mut wb, 0, 0, 8.0));
+        assert!(stack.undo(&mut wb.sheets, |_, _, _, _| true).is_some());
+        assert!(stack.redo(&mut wb.sheets, |_, _, _, _| true).is_some());
+        assert_eq!((stack.recorded_steps(), other.recorded_steps()), (4, 1));
     }
 
     #[test]
