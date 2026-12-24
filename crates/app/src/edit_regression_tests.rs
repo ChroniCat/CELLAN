@@ -4439,9 +4439,9 @@ fn ctx_menu_rows_match_excel_cell_menu() {
     assert!(rows_audit[rows_audit.len() - 2].is_sep());
     assert_eq!(rows_audit.last().unwrap().act, Some(CtxAct::CellAuditBlame));
 
-    // 五个子菜单（含 WPS 竖线分栏「清除内容 | >」）
+    // 六个子菜单（含 WPS 竖线分栏「清除内容 | >」）
     let parents: Vec<&str> = rows.iter().filter(|r| !r.children.is_empty()).map(|r| r.label.as_ref()).collect();
-    assert_eq!(parents, ["插入", "删除", "清除内容", "筛选", "排序"]);
+    assert_eq!(parents, ["插入", "删除", "清除内容", "筛选", "排序", "AI 助手"]);
     // 「删除 >」对齐 WPS 五项
     let del_row = rows.iter().find(|r| r.label == "删除").unwrap();
     let del_labels: Vec<&str> = del_row.children.iter().filter(|r| !r.is_sep()).map(|r| r.label.as_ref()).collect();
