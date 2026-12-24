@@ -39,16 +39,16 @@ fn dlbls_xml_lists_every_option_in_excel_order() {
     assert!(xml.contains(r#"<c:showLeaderLines val="1"/>"#), "缺 showLeaderLines");
     assert!(xml.contains(r#"<c:dLblPos val="outEnd"/>"#), "缺 dLblPos");
 
-    // schema 顺序：showVal → showCatName → showSerName → showPercent → showLegendKey
-    // → showLeaderLines → dLblPos
+    // ECMA-376 CT_DLbls / EG_DLblShared 顺序：
+    // dLblPos → showLegendKey → showVal → showCatName → showSerName → showPercent → showLeaderLines
     let order = [
+        "<c:dLblPos",
+        "<c:showLegendKey",
         "<c:showVal",
         "<c:showCatName",
         "<c:showSerName",
         "<c:showPercent",
-        "<c:showLegendKey",
         "<c:showLeaderLines",
-        "<c:dLblPos",
     ];
     let mut last = 0;
     for tag in order {

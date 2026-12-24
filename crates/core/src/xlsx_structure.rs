@@ -110,18 +110,21 @@ fn strip_calc_chain_rels(rels_xml: &[u8]) -> Result<(Vec<u8>, HashSet<String>, b
     Ok((writer.into_inner(), calc_chain_parts, removed_any))
 }
 
-fn strip_calc_chain_overrides(
+fn strip_removed_overrides(
     types_xml: &[u8],
     calc_chain_parts: &HashSet<String>,
+    removed_parts: &HashSet<String>,
 ) -> Result<(Vec<u8>, bool)> {
     let mut reader = Reader::from_reader(types_xml);
     let mut writer = Writer::new(Vec::new());
     let mut removed_any = false;
-    let is_calc_override = |e: &BytesStart<'_>| -> bool {
+    let is_removed_override = |e: &BytesStart<'_>| -> bool {
         if e.local_name().as_ref() != "Override" {
             return false;
         }
-        if attr(e, "ContentType").is_some_and(|ct| ct.ends_with(".calcChain+xml")) {
+        if !calc_chain_parts.is_empty()
+            && attr(e, "ContentType").is_some_and(|ct| ct.ends_with(".calcChain+xml"))
+        {
             return true;
         }
         attr(e, "PartName").is_some_and(|pn| {
@@ -129,15 +132,16 @@ fn strip_calc_chain_overrides(
             calc_chain_parts
                 .iter()
                 .any(|p| p.eq_ignore_ascii_case(norm))
+                || removed_parts.iter().any(|p| p.eq_ignore_ascii_case(norm))
         })
     };
     loop {
         let event = reader.read_event()?;
         match &event {
-            Event::Empty(e) if is_calc_override(e) => {
+            Event::Empty(e) if is_removed_override(e) => {
                 removed_any = true;
             }
-            Event::Start(e) if is_calc_override(e) => {
+            Event::Start(e) if is_removed_override(e) => {
                 removed_any = true;
                 reader.read_to_end(e.name())?;
             }
@@ -146,6 +150,188 @@ fn strip_calc_chain_overrides(
         }
     }
     Ok((writer.into_inner(), removed_any))
+}
+
+fn rels_path_for(part: &str) -> Option<String> {
+    part.rsplit_once('/')
+        .map(|(dir, file)| format!("{dir}/_rels/{file}.rels"))
+}
+
+fn parse_rels_targets<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    rels_part: &str,
+) -> Vec<(String, String)> {
+    let Ok(mut entry) = zip.by_name(rels_part) else {
+        return Vec::new();
+    };
+    let Ok(bytes) = crate::fixups::read_zip_entry_limited(&mut entry, crate::fixups::MAX_META_PART_BYTES)
+    else {
+        return Vec::new();
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    let Ok(doc) = roxmltree::Document::parse(&text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for rel in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
+    {
+        if rel
+            .attribute("TargetMode")
+            .is_some_and(|m| m.eq_ignore_ascii_case("external"))
+        {
+            continue;
+        }
+        let Some(target) = rel.attribute("Target") else {
+            continue;
+        };
+        let ty = rel.attribute("Type").unwrap_or("").to_ascii_lowercase();
+        let resolved = crate::fixups::resolve_target(rels_part, target);
+        out.push((ty, resolved));
+    }
+    out
+}
+
+/// When one or more worksheets/chartsheets are deleted, trace drawing & chart/chartEx
+/// parts (plus chart style/colors companions and `.rels`) that are no longer referenced
+/// by any surviving sheet/part in the base archive.
+fn collect_orphaned_sheet_drawings_and_charts(
+    base: &Path,
+    deleted_sheets: &[String],
+    surviving_sheets: &[String],
+    already_removed: &HashSet<String>,
+) -> HashSet<String> {
+    let mut orphans = HashSet::new();
+    if deleted_sheets.is_empty() {
+        return orphans;
+    }
+    let Ok(file) = std::fs::File::open(base) else {
+        return orphans;
+    };
+    let Ok(mut zip) = zip::ZipArchive::new(std::io::BufReader::with_capacity(64 * 1024, file)) else {
+        return orphans;
+    };
+
+    let mut candidate_drawings: HashSet<String> = HashSet::new();
+    for sheet in deleted_sheets {
+        if let Some(rp) = rels_path_for(sheet) {
+            for (ty, target) in parse_rels_targets(&mut zip, &rp) {
+                if ty.ends_with("/drawing") {
+                    candidate_drawings.insert(target);
+                }
+            }
+        }
+    }
+    if candidate_drawings.is_empty() {
+        return orphans;
+    }
+
+    let mut surviving_drawings: HashSet<String> = HashSet::new();
+    for sheet in surviving_sheets {
+        if let Some(rp) = rels_path_for(sheet) {
+            for (ty, target) in parse_rels_targets(&mut zip, &rp) {
+                if ty.ends_with("/drawing") {
+                    surviving_drawings.insert(target.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    let mut orphan_drawings: Vec<String> = Vec::new();
+    let mut candidate_charts: HashSet<String> = HashSet::new();
+    for drawing in candidate_drawings {
+        if surviving_drawings.contains(&drawing.to_ascii_lowercase()) {
+            continue;
+        }
+        orphan_drawings.push(drawing.clone());
+        orphans.insert(drawing.clone());
+        if let Some(drp) = rels_path_for(&drawing) {
+            for (ty, target) in parse_rels_targets(&mut zip, &drp) {
+                if ty.ends_with("/chart") || ty.ends_with("/chartex") {
+                    candidate_charts.insert(target);
+                }
+            }
+            orphans.insert(drp);
+        }
+    }
+    if candidate_charts.is_empty() {
+        return orphans;
+    }
+
+    // Collect all parts still referenced by any non-removed `.rels` in the archive.
+    let all_rels: Vec<String> = (0..zip.len())
+        .filter_map(|i| zip.name_for_index(i).map(str::to_owned))
+        .filter(|name| {
+            name.ends_with(".rels")
+                && !already_removed.iter().any(|r| r.eq_ignore_ascii_case(name))
+                && !orphans.iter().any(|r| r.eq_ignore_ascii_case(name))
+        })
+        .collect();
+    let mut referenced_by_other_rels: HashSet<String> = HashSet::new();
+    let mut chart_rels_entries: Vec<String> = Vec::new();
+    for rp in &all_rels {
+        let is_cand_chart_rels = candidate_charts.iter().any(|c| {
+            rels_path_for(c).is_some_and(|cr| cr.eq_ignore_ascii_case(rp))
+        });
+        if is_cand_chart_rels {
+            chart_rels_entries.push(rp.clone());
+            continue;
+        }
+        for (_, target) in parse_rels_targets(&mut zip, rp) {
+            referenced_by_other_rels.insert(target.to_ascii_lowercase());
+        }
+    }
+
+    let mut candidate_companions: HashSet<String> = HashSet::new();
+    for chart in candidate_charts {
+        if referenced_by_other_rels.contains(&chart.to_ascii_lowercase()) {
+            continue;
+        }
+        orphans.insert(chart.clone());
+        if let Some(crp) = rels_path_for(&chart) {
+            for (ty, target) in parse_rels_targets(&mut zip, &crp) {
+                let fname = target
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&target)
+                    .to_ascii_lowercase();
+                let is_companion = (fname.starts_with("style") && fname.ends_with(".xml"))
+                    || (fname.starts_with("colors") && fname.ends_with(".xml"))
+                    || ty.ends_with("/chartstyle")
+                    || ty.ends_with("/chartcolorstyle");
+                if is_companion {
+                    candidate_companions.insert(target);
+                }
+            }
+            orphans.insert(crp);
+        }
+    }
+    // Check surviving chart `.rels` before removing chart style/colors companions.
+    for crp in chart_rels_entries {
+        if orphans.iter().any(|r| r.eq_ignore_ascii_case(&crp)) {
+            continue;
+        }
+        for (_, target) in parse_rels_targets(&mut zip, &crp) {
+            referenced_by_other_rels.insert(target.to_ascii_lowercase());
+        }
+    }
+    for comp in candidate_companions {
+        if !referenced_by_other_rels.contains(&comp.to_ascii_lowercase()) {
+            orphans.insert(comp);
+        }
+    }
+    let _ = orphan_drawings;
+    orphans
+}
+
+fn strip_calc_chain_overrides(
+    types_xml: &[u8],
+    calc_chain_parts: &HashSet<String>,
+) -> Result<(Vec<u8>, bool)> {
+    strip_removed_overrides(types_xml, calc_chain_parts, &HashSet::new())
 }
 
 fn mark_workbook_recalc(wb_bytes: &[u8], manual: bool) -> Result<Option<Vec<u8>>> {
@@ -463,16 +649,37 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
         .collect();
     let mut removed_parts = owned.removed.clone();
     let mut any_sheet_deleted = false;
+    let mut deleted_sheet_parts: Vec<String> = Vec::new();
+    let mut surviving_sheet_parts: Vec<String> = Vec::new();
     for (i, name) in old_names.iter().enumerate() {
-        if !used.contains(&i) {
-            any_sheet_deleted = true;
-            if let Some(part) = targets.get(name) {
+        if let Some(part) = targets.get(name) {
+            if !used.contains(&i) {
+                any_sheet_deleted = true;
+                deleted_sheet_parts.push(part.clone());
                 removed_parts.insert(part.clone());
                 if let Some((dir, file)) = part.rsplit_once('/') {
                     removed_parts.insert(format!("{dir}/_rels/{file}.rels"));
                 }
+            } else {
+                surviving_sheet_parts.push(part.clone());
+            }
+        } else if !used.contains(&i) {
+            any_sheet_deleted = true;
+        }
+    }
+    if !deleted_sheet_parts.is_empty() {
+        let orphans = collect_orphaned_sheet_drawings_and_charts(
+            base,
+            &deleted_sheet_parts,
+            &surviving_sheet_parts,
+            &removed_parts,
+        );
+        for existing in &part_names_from_base {
+            if orphans.iter().any(|p| p.eq_ignore_ascii_case(existing)) {
+                removed_parts.insert(existing.clone());
             }
         }
+        removed_parts.extend(orphans);
     }
 
     // Include new sheets in the prepared manifest, not only in umya's output.
@@ -616,8 +823,11 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
             return false;
         }
         let ty = attr(e, "Type");
-        if ty.as_deref().is_some_and(|t| t.ends_with("/worksheet"))
-            && !attr(e, "Id").is_some_and(|id| kept_ids.contains(&id))
+        if ty.as_deref().is_some_and(|t| {
+            t.ends_with("/worksheet")
+                || t.ends_with("/chartsheet")
+                || t.ends_with("/dialogsheet")
+        }) && !attr(e, "Id").is_some_and(|id| kept_ids.contains(&id))
         {
             return true;
         }
@@ -642,8 +852,8 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
     let types = owned.replacements.get("[Content_Types].xml").cloned()
         .or_else(|| crate::fixups::read_part_file(base, "[Content_Types].xml"))
         .context("读取基准工作簿内容类型失败")?;
-    let types_stripped = if any_sheet_deleted {
-        strip_calc_chain_overrides(&types, &calc_chain_parts)?.0
+    let types_stripped = if any_sheet_deleted || !removed_parts.is_empty() {
+        strip_removed_overrides(&types, &calc_chain_parts, &removed_parts)?.0
     } else {
         types
     };

@@ -402,6 +402,33 @@ pub(crate) fn trendline_capable_kind(kind: ChartKind) -> bool {
     )
 }
 
+pub(crate) fn error_bars_capable_kind(kind: ChartKind) -> bool {
+    matches!(
+        kind,
+        ChartKind::Column
+            | ChartKind::ColumnStacked
+            | ChartKind::ColumnStacked100
+            | ChartKind::Bar
+            | ChartKind::BarStacked
+            | ChartKind::BarStacked100
+            | ChartKind::Line
+            | ChartKind::LineStacked
+            | ChartKind::Area
+            | ChartKind::AreaStacked
+            | ChartKind::AreaStacked100
+            | ChartKind::Scatter
+            | ChartKind::Bubble
+            | ChartKind::Combo
+    )
+}
+
+pub(crate) fn smooth_capable_kind(kind: ChartKind) -> bool {
+    matches!(
+        kind,
+        ChartKind::Line | ChartKind::LineStacked | ChartKind::Scatter
+    )
+}
+
 /// 绘制图表专属右键上下文菜单 + 顶部悬浮迷你工具条 + 二级飞出子菜单。
 pub(crate) fn draw_chart_context_menu(
     ctx: &egui::Context,
