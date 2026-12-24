@@ -12849,6 +12849,8 @@ mod grouped_undo_tests {
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
         app.ai.open = true;
+        app.ai.bound_doc_uid = Some(app.doc_uid);
+        app.ai.bound_session_key = Some(app.ai_session_binding_key());
         app.ai.confirmation_label = Some("调用外部 MCP 工具：erp.post_voucher".to_owned());
         app.ai.pending_approval = Some(crate::ai_runtime::protocol::ApprovalRequest {
             approval_id: 99,

@@ -2792,6 +2792,9 @@ impl SheetApp {
     }
 
     pub(crate) fn reset_ai_runtime_session(&mut self) {
+        if !self.ai.runtime_pending_host_ops.is_empty() {
+            self.fail_all_pending_host_ops("AI 会话已重置");
+        }
         self.ai.stop_runtime_resources();
         self.ai.runtime_streaming_assistant_item_id = None;
         self.ai.runtime_stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3549,6 +3552,9 @@ impl SheetApp {
     }
 
     pub(crate) fn new_ai_chat(&mut self) {
+        if !self.ai.runtime_pending_host_ops.is_empty() {
+            self.fail_all_pending_host_ops("已新建 AI 对话");
+        }
         self.ai.clear_conversation();
         self.ai.rollouts_scanned_doc = None;
         self.refresh_ai_rollouts();
@@ -3590,12 +3596,12 @@ impl SheetApp {
                     && m.tool_logs.is_empty()
                     && m.undo_ids.is_empty()
             });
+        self.fail_all_pending_host_ops("已停止生成");
         if abandoned_initial_turn {
             self.reset_ai_runtime_session();
         } else if let Some(handle) = self.ai.runtime_session.as_ref() {
             let _ = handle.submit(Op::Interrupt);
         }
-        self.fail_all_pending_host_ops("已停止生成");
         self.ai.runtime_pending_room_edits.clear();
         self.ai.pending_approval = None;
         self.ai.confirmation_label = None;
@@ -12857,6 +12863,171 @@ mod tests {
             matches!(guest.poll_conditional_paste_receipt(tx_id, "图片"), Some(Err(_))),
             "poll_conditional_paste_receipt must reject when !net.is_live()"
         );
+    }
+
+    #[test]
+    fn ai_ocr_cross_branch_integration_compound_rollback_and_session_counter_reset() {
+        let _env = crate::test_env::TestEnv::new("ai_ocr_cross_branch_integration");
+        let ctx = egui::Context::default();
+
+        // 1) stop_ai_runtime_turn cancels an in-flight compound op via fail_all_pending_host_ops ->
+        //    fail_compound_patch_state, cleanly rolling back op 0 (value, dirty, redo stack).
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            let _harness = RuntimeToolHarness::attach(&mut app, &ctx);
+            app.wb.dirty = false;
+            let orig_top = app.undo.top_undo_id();
+            let orig_sheet_id = app.wb.sheet(0).identity;
+            let cp = app.undo.checkpoint();
+            let _ = app.execute_cell_batch_edit(
+                sheetcore::tx::CellBatchIntent::new(
+                    0,
+                    vec![sheetcore::tx::CellWrite::cell(
+                        0,
+                        0,
+                        sheetcore::Cell {
+                            value: Value::Number(123.0),
+                            formula: None,
+                        },
+                    )],
+                ),
+                "compound op 0",
+                (0, 0, 0),
+            );
+            let ids = app.undo.ids_since(cp);
+            assert_eq!(ids.len(), 1);
+            assert!(app.wb.dirty);
+
+            let (_obj_tx, obj_rx) = mpsc::channel();
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            app.ai
+                .runtime_pending_host_ops
+                .push(PendingHostOp::CommitObject {
+                    job: ObjectPreviewJob {
+                        rx: obj_rx,
+                        revision: app.ai_calc_revision(),
+                    },
+                    has_trailing: false,
+                    state: Box::new(CompoundCommitState {
+                        patch: WorkbookPatch::new("复合补丁", vec![]),
+                        next_op_idx: 1,
+                        committed_undo_ids: ids,
+                        before_rev: app.ai_calc_revision(),
+                        stats: Default::default(),
+                        last_details: json!({}),
+                        pending_collab: None,
+                        single_op: false,
+                        needs_calc_flush: false,
+                        readback_written: None,
+                        was_dirty: false,
+                        orig_sheet_idx: 0,
+                        orig_sheet_id,
+                        orig_undo_top: orig_top,
+                        orig_turn_view: app.ai.runtime_turn_view,
+                    }),
+                    cancel: CancelToken::new(),
+                    reply: reply_tx,
+                });
+
+            app.stop_ai_runtime_turn();
+            let err = reply_rx
+                .try_recv()
+                .expect("stop must fail pending compound op")
+                .expect_err("stop must return Err");
+            assert!(err.contains("已自动回滚"), "expected automatic rollback note, got: {err}");
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+            assert!(!app.wb.dirty, "clean workbook must return clean after stop rollback");
+            assert!(!app.undo.can_undo());
+            assert!(!app.undo.can_redo(), "aborted rollback must not leak into Ctrl+Y redo stack");
+        }
+
+        // 2) on_doc_switch_clear_ai rolls back on matching active doc, NEVER mutates a switched doc,
+        //    and clears H-1 SessionApprovalStore cumulative overwrite counter back to 0.
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            let _harness = RuntimeToolHarness::attach(&mut app, &ctx);
+            let orch = app.ai.runtime_orchestrator.as_ref().unwrap().clone();
+            orch.approval_store().remember(
+                crate::ai_runtime::protocol::ApprovalRule::PatchCategory {
+                    category: "set_cells".into(),
+                },
+            );
+            orch.approval_store()
+                .unconfirmed_overwrites_counter()
+                .store(49, std::sync::atomic::Ordering::Release);
+            app.ai.session_approval_count = 1;
+
+            app.on_collab_session_boundary_changed("boundary reset");
+            assert_eq!(orch.approval_store().len(), 0);
+            assert_eq!(
+                orch.approval_store()
+                    .unconfirmed_overwrites_counter()
+                    .load(std::sync::atomic::Ordering::Acquire),
+                0,
+                "H-1 cumulative overwrite counter must reset on session boundary change"
+            );
+
+            // Mismatched doc_uid during on_doc_switch_clear_ai must NOT undo the new doc's edits.
+            let _harness2 = RuntimeToolHarness::attach(&mut app, &ctx);
+            let orig_sheet_id = app.wb.sheet(0).identity;
+            let cp = app.undo.checkpoint();
+            let _ = app.execute_cell_batch_edit(
+                sheetcore::tx::CellBatchIntent::new(
+                    0,
+                    vec![sheetcore::tx::CellWrite::cell(
+                        0,
+                        0,
+                        sheetcore::Cell {
+                            value: Value::Number(999.0),
+                            formula: None,
+                        },
+                    )],
+                ),
+                "other doc edit",
+                (0, 0, 0),
+            );
+            let ids = app.undo.ids_since(cp);
+            let (_obj_tx, obj_rx) = mpsc::channel();
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            app.ai
+                .runtime_pending_host_ops
+                .push(PendingHostOp::CommitObject {
+                    job: ObjectPreviewJob {
+                        rx: obj_rx,
+                        revision: app.ai_calc_revision(),
+                    },
+                    has_trailing: false,
+                    state: Box::new(CompoundCommitState {
+                        patch: WorkbookPatch::new("旧表补丁", vec![]),
+                        next_op_idx: 1,
+                        committed_undo_ids: ids,
+                        before_rev: app.ai_calc_revision(),
+                        stats: Default::default(),
+                        last_details: json!({}),
+                        pending_collab: None,
+                        single_op: false,
+                        needs_calc_flush: false,
+                        readback_written: None,
+                        was_dirty: false,
+                        orig_sheet_idx: 0,
+                        orig_sheet_id,
+                        orig_undo_top: None,
+                        orig_turn_view: app.ai.runtime_turn_view,
+                    }),
+                    cancel: CancelToken::new(),
+                    reply: reply_tx,
+                });
+            // Simulate doc_uid already replaced with a different workbook before on_doc_switch_clear_ai
+            app.doc_uid = app.doc_uid.wrapping_add(1);
+            app.on_doc_switch_clear_ai();
+            assert!(reply_rx.try_recv().unwrap().is_err());
+            assert_eq!(
+                app.wb.sheet(0).value(0, 0),
+                Value::Number(999.0),
+                "mismatched doc must NEVER be rolled back by stale compound state"
+            );
+            assert!(app.wb.dirty, "mismatched doc dirty flag must remain untouched");
+        }
     }
 }
 
