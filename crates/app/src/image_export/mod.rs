@@ -71,13 +71,17 @@ struct EstimateCacheKey {
     config: ImageExportConfig,
 }
 
+/// 每个文档允许同时在后台运行的图片导出任务上限，防止无限并发占用内存。
+pub(crate) const MAX_BG_JOBS_PER_DOC: usize = 4;
+
 /// 驻留在 `PrintStudioState`（仅占 1 个 `Option<Box<...>>` 指针，8 字节）的图片导出状态容器：
 /// - `panel` 为当前活动文档打开的弹窗；
-/// - `bg_jobs` 按 `doc_uid` 隔离各标签页的后台导出任务（切标签不中断、不跨页串扰，关标签 `Drop` 自动取消）。
+/// - `bg_jobs` 按 `doc_uid` 隔离各标签页的后台导出任务队列（同文档并发转入后台不覆盖/静默取消前序任务，
+///   切标签不中断、不跨页串扰，关标签 `Drop` 自动取消）。
 #[derive(Default)]
 pub(crate) struct ImageExportState {
     pub(crate) panel: Option<ImageExportPanel>,
-    pub(crate) bg_jobs: HashMap<u64, ImageExportJob>,
+    pub(crate) bg_jobs: HashMap<u64, Vec<ImageExportJob>>,
 }
 
 impl ImageExportState {
@@ -87,12 +91,22 @@ impl ImageExportState {
     }
 
     #[inline]
+    pub(crate) fn bg_job_count_for(&self, doc_uid: u64) -> usize {
+        self.bg_jobs.get(&doc_uid).map_or(0, Vec::len)
+    }
+
+    #[inline]
     pub(crate) fn has_active_job_for(&self, doc_uid: u64) -> bool {
-        self.bg_jobs.contains_key(&doc_uid)
+        self.bg_job_count_for(doc_uid) > 0
             || self
                 .panel
                 .as_ref()
                 .is_some_and(|p| p.doc_uid == doc_uid && p.job.is_some())
+    }
+
+    /// 追加托管一个后台导出任务，绝不覆盖或静默取消同一 `doc_uid` 已在运行的任务。
+    pub(crate) fn push_bg_job(&mut self, job: ImageExportJob) {
+        self.bg_jobs.entry(job.doc_uid).or_default().push(job);
     }
 
     /// 切换文档标签时关闭当前模态弹窗；若存在正在运行的导出任务，将其无缝托管至 `bg_jobs[doc_uid]`，
@@ -101,7 +115,7 @@ impl ImageExportState {
         if let Some(mut panel) = self.panel.take()
             && let Some(job) = panel.job.take()
         {
-            self.bg_jobs.insert(job.doc_uid, job);
+            self.push_bg_job(job);
         }
     }
 
@@ -122,16 +136,17 @@ impl ImageExportState {
             return Vec::new();
         }
         let mut finished = Vec::new();
-        let mut done_uids = Vec::new();
-        for (&uid, job) in &self.bg_jobs {
-            if let Some(res) = job.poll() {
-                finished.push((uid, res));
-                done_uids.push(uid);
-            }
+        for (&uid, jobs) in &mut self.bg_jobs {
+            jobs.retain(|job| {
+                if let Some(res) = job.poll() {
+                    finished.push((uid, res));
+                    false
+                } else {
+                    true
+                }
+            });
         }
-        for uid in done_uids {
-            self.bg_jobs.remove(&uid);
-        }
+        self.bg_jobs.retain(|_, jobs| !jobs.is_empty());
         if !self.bg_jobs.is_empty() {
             ctx.request_repaint_after(POLL_INTERVAL);
         }

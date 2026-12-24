@@ -649,3 +649,253 @@ fn batch_image_dialog_headless_ui_smoke_and_doc_switch_closes_cleanly() {
     app.dialogs.close_doc_bound_on_switch(false);
     assert!(app.dialogs.data.batch_image_tools.is_none());
 }
+
+#[test]
+fn batch_image_commit_stamp_detects_picture_chart_merge_axis_protection_and_appends_live() {
+    let env = TestEnv::new("img-batch-h13-stamp");
+    let img_dir = env.path("photos");
+    write_test_file(&img_dir, "P1.png", &make_png(12, 12, [10, 120, 200, 255]));
+
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let orig_png = make_png(10, 10, [200, 40, 40, 255]);
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, text_cell("Code"));
+        sh.set(1, 0, text_cell("P1"));
+        sh.pictures.push(Picture {
+            rect: (0, 3, 2, 4),
+            part: sheetcore::pic_write::memory_part(&orig_png, "png"),
+            data: Some(Arc::new(orig_png.clone())),
+            ext: "png".into(),
+            name: "原图".into(),
+            ..Default::default()
+        });
+    }
+
+    let opts = MatchInsertOptions {
+        folder: img_dir,
+        key_col: 0,
+        target_col: 1,
+        header_row: Some(0),
+        skip_header: true,
+        insert_mode: BatchInsertMode::Floating,
+        ..Default::default()
+    };
+    let plan = spawn_match_preview_job(&app.wb, false, 0, opts.clone())
+        .wait()
+        .unwrap();
+    let stamp = SheetCommitStamp::capture(app.doc_uid, app.workspace.wb_epoch, &app.wb, 0).unwrap();
+    let prepared = spawn_match_decode_job(&app.wb, stamp.clone(), &plan, opts, false)
+        .wait()
+        .unwrap();
+    // Additive floating commit keeps `pictures_after == None` in worker and appends at commit time.
+    assert!(prepared.intent.pictures_after.is_none());
+    assert_eq!(prepared.appended_pictures.len(), 1);
+
+    // 1) Picture rect/off/crop/rot_deg/name/media digest mutations MUST invalidate stamp even when pic_count == 1!
+    let mut wb_moved = app.wb.clone();
+    wb_moved.sheets[0].pictures[0].rect = (1, 3, 3, 4);
+    assert!(!stamp.matches(app.doc_uid, app.workspace.wb_epoch, &wb_moved));
+
+    let mut wb_cropped = app.wb.clone();
+    wb_cropped.sheets[0].pictures[0].crop = [0.1, 0.0, 0.0, 0.0];
+    assert!(!stamp.matches(app.doc_uid, app.workspace.wb_epoch, &wb_cropped));
+
+    let mut wb_rot = app.wb.clone();
+    wb_rot.sheets[0].pictures[0].rot_deg = 90.0;
+    assert!(!stamp.matches(app.doc_uid, app.workspace.wb_epoch, &wb_rot));
+
+    let mut wb_renamed = app.wb.clone();
+    wb_renamed.sheets[0].pictures[0].name = "新名称".into();
+    assert!(!stamp.matches(app.doc_uid, app.workspace.wb_epoch, &wb_renamed));
+
+    let mut wb_media = app.wb.clone();
+    wb_media.sheets[0].pictures[0].data = Some(Arc::new(make_png(10, 10, [1, 2, 3, 255])));
+    assert!(!stamp.matches(app.doc_uid, app.workspace.wb_epoch, &wb_media));
+
+    // 2) Chart addition / picture_depth change MUST invalidate stamp!
+    let mut wb_chart = app.wb.clone();
+    let mut ch = sheetcore::charts::Chart::default();
+    ch.picture_depth = 1;
+    wb_chart.sheets[0].charts.push(ch);
+    assert!(!stamp.matches(app.doc_uid, app.workspace.wb_epoch, &wb_chart));
+
+    // 3) Merge, row height, column width, and protection changes MUST invalidate stamp!
+    let mut wb_merge = app.wb.clone();
+    wb_merge.sheets[0].merges.push((5, 0, 5, 1));
+    assert!(!stamp.matches(app.doc_uid, app.workspace.wb_epoch, &wb_merge));
+
+    let mut wb_row = app.wb.clone();
+    wb_row.sheets[0].rows.set(1, 55.0);
+    assert!(!stamp.matches(app.doc_uid, app.workspace.wb_epoch, &wb_row));
+
+    let mut wb_col = app.wb.clone();
+    wb_col.sheets[0].cols.set(1, 140.0);
+    assert!(!stamp.matches(app.doc_uid, app.workspace.wb_epoch, &wb_col));
+
+    let mut wb_prot = app.wb.clone();
+    wb_prot.sheets[0].protection = Some(SheetProtection {
+        sheet: true,
+        ..Default::default()
+    });
+    assert!(!stamp.matches(app.doc_uid, app.workspace.wb_epoch, &wb_prot));
+
+    // Mutate existing picture on live app -> stale commit MUST be rejected without clobbering!
+    app.wb.sheets[0].pictures[0].rot_deg = 45.0;
+    assert!(app.commit_prepared_match_images(prepared.clone()).is_err());
+    assert_eq!(app.wb.sheets[0].pictures.len(), 1);
+    assert_eq!(app.wb.sheets[0].pictures[0].rot_deg, 45.0);
+
+    // Restore and commit -> succeeds by appending onto live `sh.pictures`!
+    app.wb.sheets[0].pictures[0].rot_deg = 0.0;
+    app.commit_prepared_match_images(prepared).unwrap();
+    assert_eq!(app.wb.sheets[0].pictures.len(), 2);
+    assert_eq!(app.wb.sheets[0].pictures[0].name, "原图");
+    assert_eq!(app.wb.sheets[0].pictures[1].name, "P1");
+}
+
+#[test]
+fn batch_export_avoid_overwrite_uses_noclobber_suffix_on_concurrent_collision() {
+    let env = TestEnv::new("img-batch-m6-noclobber");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+
+    let png_bytes = make_png(8, 8, [30, 160, 90, 255]);
+    let asset = CellImage {
+        data: Arc::new(png_bytes.clone()),
+        ext: "png".into(),
+        alt: "sku.png".into(),
+        width: 8,
+        height: 8,
+    };
+    let id = allocate_cell_image_id(&app.wb, &asset);
+    app.wb.cell_images.insert(id.clone(), asset);
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, text_cell("SKU01"));
+        sh.set(
+            0,
+            1,
+            Cell {
+                value: Value::text("sku.png"),
+                formula: Some(format!("_xlfn.DISPIMG(\"{id}\",1)").into()),
+            },
+        );
+    }
+
+    let out_dir = env.path("exports");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let opts = ExportOptions {
+        scope: ExportScope::CurrentSheet,
+        source_filter: ExportSourceFilter::EmbeddedOnly,
+        naming_cols: vec![0],
+        format: ExportFormat::Original,
+        output_dir: out_dir.clone(),
+        avoid_existing_overwrite: true,
+        ..Default::default()
+    };
+    // Preview while directory is empty -> plan assigns `SKU01.png`
+    let plan = plan_image_export(&app.wb, 0, &[], &HashSet::new(), &opts);
+    assert_eq!(plan.items.len(), 1);
+    assert_eq!(plan.items[0].file_name, "SKU01.png");
+
+    // Simulate TOCTOU race: external process creates BOTH `SKU01.png` AND `SKU01_1.png` before export runs!
+    let sentinel0 = b"EXISTING_SENTINEL_0";
+    let sentinel1 = b"EXISTING_SENTINEL_1";
+    std::fs::write(out_dir.join("SKU01.png"), sentinel0).unwrap();
+    std::fs::write(out_dir.join("SKU01_1.png"), sentinel1).unwrap();
+
+    let report = spawn_export_run_job(&app.wb, plan, opts).wait().unwrap();
+    assert_eq!(report.exported_count, 1);
+    assert!(report.failed_items.is_empty());
+    assert_eq!(
+        std::fs::read(out_dir.join("SKU01.png")).unwrap(),
+        sentinel0,
+        "M6: existing SKU01.png must NEVER be overwritten"
+    );
+    assert_eq!(
+        std::fs::read(out_dir.join("SKU01_1.png")).unwrap(),
+        sentinel1,
+        "M6: existing SKU01_1.png must NEVER be overwritten"
+    );
+    assert_eq!(
+        std::fs::read(out_dir.join("SKU01_2.png")).unwrap(),
+        png_bytes,
+        "M6: collided export must atomically land on SKU01_2.png"
+    );
+    let tmp_leftovers: Vec<_> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(tmp_leftovers.is_empty(), "must leave zero .tmp files");
+}
+
+#[test]
+fn offline_multi_file_insert_cell_images_is_single_undo_and_atomic_on_block() {
+    let env = TestEnv::new("img-batch-m12-atomic");
+    let dir = env.path("multi");
+    let p1 = dir.join("a.png");
+    let p2 = dir.join("b.png");
+    let p3 = dir.join("c.png");
+    write_test_file(&dir, "a.png", &make_png(8, 8, [255, 0, 0, 255]));
+    write_test_file(&dir, "b.png", &make_png(8, 8, [0, 255, 0, 255]));
+    write_test_file(&dir, "c.png", &make_png(8, 8, [0, 0, 255, 255]));
+
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+
+    // 1) Multi-file offline insert -> ONE single Undo step!
+    let depth_before = app.undo.depth().0;
+    let inserted = app.insert_cell_image_files_at(&[p1.clone(), p2.clone(), p3.clone()], (0, 0));
+    assert_eq!(inserted, 3);
+    assert_eq!(
+        app.undo.depth().0,
+        depth_before + 1,
+        "M12: offline multi-file insert must create exactly 1 undo step"
+    );
+    assert_eq!(app.wb.cell_images.len(), 3);
+    for r in 0..3u32 {
+        assert!(app.wb.sheet(0).formula_of(r, 0).unwrap().contains("DISPIMG"));
+    }
+
+    // 1-step Undo removes ALL 3 cells and ALL 3 image assets!
+    assert!(app.apply_undo(false), "{}", app.status);
+    assert_eq!(app.undo.depth().0, depth_before);
+    assert!(app.wb.cell_images.is_empty());
+    for r in 0..3u32 {
+        assert!(app.wb.sheet(0).get(r, 0).is_none());
+    }
+
+    // 1-step Redo restores ALL 3 cells and ALL 3 image assets!
+    assert!(app.apply_undo(true), "{}", app.status);
+    assert_eq!(app.wb.cell_images.len(), 3);
+    for r in 0..3u32 {
+        assert!(app.wb.sheet(0).formula_of(r, 0).unwrap().contains("DISPIMG"));
+    }
+
+    // 2) Atomic failure: lock cell (1, 2) on protected sheet with EditObjects=true while (0, 2) and (2, 2)
+    //    are unlocked -> inserting 3 files at (0, 2) must fail atomically with ZERO cells or assets written!
+    assert!(app.apply_undo(false));
+    let unlocked = app.wb.styles.intern(sheetcore::style::CellStyle {
+        locked: false,
+        ..Default::default()
+    });
+    app.wb.sheets[0].set_style(0, 2, unlocked);
+    app.wb.sheets[0].set_style(2, 2, unlocked);
+    let mut prot = SheetProtection::new_with_password("");
+    prot.sheet = true;
+    prot.perms.edit_objects = true;
+    app.wb.sheets[0].protection = Some(prot);
+    let before_fail = (app.undo.depth(), app.wb.cell_images.len());
+    let inserted_blocked = app.insert_cell_image_files_at(&[p1, p2, p3], (0, 2));
+    assert_eq!(inserted_blocked, 0);
+    assert_eq!((app.undo.depth(), app.wb.cell_images.len()), before_fail);
+    for r in 0..3u32 {
+        assert!(
+            app.wb.sheet(0).get(r, 2).is_none(),
+            "M12: failed batch must not leave partial cell at ({r}, 2)"
+        );
+    }
+}

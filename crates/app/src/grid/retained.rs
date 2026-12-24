@@ -1652,10 +1652,11 @@ impl SheetApp {
                     let matched = if sh.dv.len() <= 4 {
                         sheetcore::dv::find(&sh.dv, r, c)
                     } else {
+                        let (wb_epoch, doc_gen) = caches.dv_cache_epoch();
                         let key = crate::selection_index::DvIndexCacheKey::compute(
                             sh.identity,
-                            0,
-                            caches.grid.dv_pill_fp,
+                            wb_epoch,
+                            doc_gen,
                             &sh.dv,
                         );
                         let mut guard = caches.dv_index.borrow_mut();
@@ -3772,6 +3773,231 @@ mod tests {
         assert!(
             dump_empty.iter().any(|line| line.starts_with("border (3,1)") && line.contains("上1 下4")),
             "paint_cell dump must emit borders even on empty totals row cells, got: {dump_empty:?}"
+        );
+    }
+
+    #[test]
+    fn dv_index_shared_key_avoids_thrashing_and_invalidates_on_non_pill_precedence_change() {
+        let _env = crate::test_env::TestEnv::new("retained-dv-index-m18");
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.wb_epoch = 7;
+        app.doc_gen = 42;
+        {
+            let sh = app.wb.sheet_mut(0);
+            for r in 0..4u32 {
+                sh.set(
+                    r,
+                    0,
+                    sheetcore::Cell {
+                        value: sheetcore::Value::Text("通过".into()),
+                        formula: None,
+                    },
+                );
+            }
+            // > 4 DV rules so both `dv_find_cached` and `retained.rs` use `caches.dv_index`.
+            // Rule 0 (higher priority, non-pill) initially covers only (0, 0).
+            sh.dv.push(sheetcore::dv::DataValidation {
+                ranges: vec![(0, 0, 0, 0)],
+                kind: sheetcore::dv::DvKind::Whole,
+                ..Default::default()
+            });
+            for col in 10..14u32 {
+                sh.dv.push(sheetcore::dv::DataValidation {
+                    ranges: vec![(0, col, 0, col)],
+                    kind: sheetcore::dv::DvKind::Whole,
+                    ..Default::default()
+                });
+            }
+            // Rule 5 (lower priority, pill_style = true) covers (0, 0)..=(3, 0).
+            sh.dv.push(sheetcore::dv::DataValidation {
+                ranges: vec![(0, 0, 3, 0)],
+                kind: sheetcore::dv::DvKind::List,
+                f1: "\"通过,驳回\"".into(),
+                pill_style: true,
+                ..Default::default()
+            });
+        }
+
+        let sh_id = app.wb.sheet(0).identity;
+        let sh_ver = app.wb.sheet(0).cell_version().clone();
+        app.caches.cf_inputs.activate_sheet_for_doc(
+            sh_id,
+            app.workspace.wb_epoch,
+            app.doc_uid,
+            app.doc_gen,
+            app.wb.coord_epoch(),
+            &sh_ver,
+            app.wb.date_system,
+            &mut app.caches.cf_stats,
+            &mut app.caches.cf_cache,
+            &mut app.caches.cf_stats_gen,
+        );
+        let mut epoch = grid_render_cache::CellCacheEpoch {
+            sheet_id: sh_id,
+            doc_uid: app.doc_uid,
+            coord_epoch: app.wb.coord_epoch(),
+            doc_gen: app.doc_gen,
+            cells: sh_ver.clone(),
+            style_rev: app.wb.sheet(0).display_style_revision(),
+            styles_len: app.wb.styles.len(),
+            cf_gen: app.caches.cf_inputs.generation,
+            cols_rev: app.wb.sheet(0).cols.revision(),
+            rows_rev: app.wb.sheet(0).rows.revision(),
+            hidden_cols_rev: app.wb.sheet(0).hidden_cols.revision(),
+            font_zoom_bits: 1.0f32.to_bits(),
+            layout_zoom_bits: 1.0f32.to_bits(),
+            paint_scale_bits: 1.0f32.to_bits(),
+            show_formulas: false,
+            protected: false,
+            date_system: app.wb.date_system,
+            text_spill: true,
+            fonts_gen: 0,
+            font_atlas: grid_render_cache::FontAtlasId::current(&ctx),
+            tables_fp: 0,
+            pivots_fp: 0,
+            sparklines_len: 0,
+            theme: 0,
+            tabular_nums: false,
+            filter_fp: None,
+        };
+        app.caches
+            .cf_inputs
+            .grid
+            .ensure_epoch_with_sheet(&epoch, Some(app.wb.sheet(0)));
+
+        // Populate `caches.cf_inputs.dv_index` via `main.rs::dv_find_cached` first.
+        assert!(app.dv_find_cached(app.wb.sheet(0), 1, 0).is_some_and(|d| d.pill_style));
+        let key_after_main = app
+            .caches
+            .cf_inputs
+            .dv_index
+            .borrow()
+            .as_ref()
+            .expect("dv_index populated")
+            .key;
+
+        // Render via `retained.rs::build_prepared_cell` -> MUST hit the exact same DvIndexCacheKey!
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let cf_map = std::collections::HashMap::new();
+        let error_marks = std::collections::HashSet::new();
+        let locks = sheetcore::sync::LockTable::new(30_000);
+        let light = theme::palette_for(theme::AppTheme::Light);
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(100.0, 22.0));
+        {
+            let rc = CellRenderCtx {
+                wb: &app.wb,
+                sheet_idx: 0,
+                layout_zoom: 1.0,
+                font_zoom: 1.0,
+                paint_scale: 1.0,
+                show_formulas: false,
+                text_spill: true,
+                tabular_nums: false,
+                ec_bg: false,
+                ec_color: Color32::GREEN,
+                error_marks: &error_marks,
+                net_site: None,
+                locks: &locks,
+                has_notes: false,
+                has_spanned_links: false,
+                cf_map: &cf_map,
+                grid_pal: light,
+                painter: &painter,
+                live_preview: None,
+                preview_rects: &[],
+                preview_table_rect: None,
+            };
+            let cell_row0 =
+                SheetApp::build_prepared_cell(&rc, &mut app.caches.cf_inputs, rect, 0, 0, None);
+            assert!(
+                !matches!(cell_row0.text, grid_render_cache::PreparedText::Pills(_)),
+                "row 0 shadowed by higher-priority non-pill rule 0 must not render pills"
+            );
+            let cell_row1 =
+                SheetApp::build_prepared_cell(&rc, &mut app.caches.cf_inputs, rect, 1, 0, None);
+            assert!(
+                matches!(cell_row1.text, grid_render_cache::PreparedText::Pills(_)),
+                "row 1 covered by pill rule 5 must render pills"
+            );
+        }
+        let key_after_retained = app
+            .caches
+            .cf_inputs
+            .dv_index
+            .borrow()
+            .as_ref()
+            .expect("dv_index present")
+            .key;
+        assert_eq!(
+            key_after_retained, key_after_main,
+            "M18: retained.rs and main.rs must share identical DvIndexCacheKey without thrashing"
+        );
+
+        // Now expand higher-priority non-pill rule 0 to cover rows 0..=2 (shadowing row 1)!
+        let fp_before = crate::option_pills::dv_pill_fingerprint(&app.wb.sheet(0).dv);
+        app.wb.sheet_mut(0).dv[0].ranges = vec![(0, 0, 2, 0)];
+        app.doc_gen += 1;
+        let fp_after = crate::option_pills::dv_pill_fingerprint(&app.wb.sheet(0).dv);
+        assert_ne!(
+            fp_before, fp_after,
+            "M18: modifying higher-priority non-pill DV range must change dv_pill_fingerprint"
+        );
+
+        epoch.doc_gen = app.doc_gen;
+        app.caches.cf_inputs.activate_sheet_for_doc(
+            sh_id,
+            app.workspace.wb_epoch,
+            app.doc_uid,
+            app.doc_gen,
+            app.wb.coord_epoch(),
+            &sh_ver,
+            app.wb.date_system,
+            &mut app.caches.cf_stats,
+            &mut app.caches.cf_cache,
+            &mut app.caches.cf_stats_gen,
+        );
+        app.caches
+            .cf_inputs
+            .grid
+            .ensure_epoch_with_sheet(&epoch, Some(app.wb.sheet(0)));
+        assert!(
+            app.caches.cf_inputs.grid.cells.is_empty(),
+            "M18: RetainedGridCache must clear cached pill cells when non-pill DV precedence changes"
+        );
+
+        let rc2 = CellRenderCtx {
+            wb: &app.wb,
+            sheet_idx: 0,
+            layout_zoom: 1.0,
+            font_zoom: 1.0,
+            paint_scale: 1.0,
+            show_formulas: false,
+            text_spill: true,
+            tabular_nums: false,
+            ec_bg: false,
+            ec_color: Color32::GREEN,
+            error_marks: &error_marks,
+            net_site: None,
+            locks: &locks,
+            has_notes: false,
+            has_spanned_links: false,
+            cf_map: &cf_map,
+            grid_pal: light,
+            painter: &painter,
+            live_preview: None,
+            preview_rects: &[],
+            preview_table_rect: None,
+        };
+        let cell_row1_shadowed =
+            SheetApp::build_prepared_cell(&rc2, &mut app.caches.cf_inputs, rect, 1, 0, None);
+        assert!(
+            !matches!(
+                cell_row1_shadowed.text,
+                grid_render_cache::PreparedText::Pills(_)
+            ),
+            "M18: row 1 must stop rendering pills once higher-priority non-pill rule 0 shadows it"
         );
     }
 }

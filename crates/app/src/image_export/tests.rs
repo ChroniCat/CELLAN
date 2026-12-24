@@ -3,7 +3,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use eframe::egui::{self, Pos2, Rect, Vec2};
@@ -12,6 +12,7 @@ use sheetcore::style::CellStyle;
 use sheetcore::xlsx::SaveTarget;
 
 use crate::SheetApp;
+use crate::image_export::ImageExportState;
 use crate::image_export::engine::{
     BatchScope, ClarityTier, ExportDestination, ImageExportConfig, ImageExportMode,
     ImageExportOutcome, ImageExportRequest, ImageFormat, MAX_IMG_HEIGHT_PX, MAX_IMG_PIXELS,
@@ -760,4 +761,193 @@ fn image_export_dialog_headless_ui_smoke_and_ui_kit_controls() {
         !app.wb.dirty && app.undo.depth() == undo_before,
         "CopySelectionAsImage is read-only and must not dirty workbook or push undo history"
     );
+}
+
+#[test]
+fn narrow_export_has_no_black_or_opaque_stripe_and_bg_jobs_do_not_drop_prior_job() {
+    let env = TestEnv::new("img-export-m17");
+    let mut wb = Workbook::new_blank();
+    // Single very narrow column (6 px wide, PaddingPreset::None) -> width_pt < 12 -> raster_pixel_dims clamps px_w=16!
+    wb.sheets[0].cols.set(0, 6.0);
+    wb.sheets[0].set(
+        0,
+        0,
+        Cell {
+            value: Value::Text("I".into()),
+            formula: None,
+        },
+    );
+
+    // 1a) Direct narrow-canvas rasterization (`pw_pt = 4.0`, `dpi = 96.0`): `(pw_pt * sx).round() == 5`
+    //     while `raster_pixel_dims` clamps `px_w = 16`. Every pixel in columns `5..16` MUST be
+    //     transparent `[0, 0, 0, 0]` on transparent PNG and pure white `[255, 255, 255, 255]` on white PNG
+    //     (never an opaque black stripe!).
+    let empty_out = sheetcore::print::Out::default();
+    let (rw_t, rh_t, trans_bytes) = crate::native_print::render_out_to_image_bytes_banded(
+        4.0,
+        20.0,
+        crate::native_print::RasterOptions {
+            dpi: 96.0,
+            format: crate::native_print::RasterFormat::Png { transparent_bg: true },
+            monochrome: false,
+        },
+        &empty_out,
+        None,
+        |_, _| {},
+    )
+    .expect("direct narrow transparent raster");
+    assert_eq!(rw_t, 16, "4pt @ 96dpi must clamp to px_w = 16");
+    let direct_trans = image::load_from_memory(&trans_bytes).unwrap().to_rgba8();
+    assert_eq!((direct_trans.width(), direct_trans.height()), (rw_t, rh_t));
+    for y in 0..direct_trans.height() {
+        for x in 5..direct_trans.width() {
+            let px = direct_trans.get_pixel(x, y).0;
+            assert_eq!(
+                px,
+                [0, 0, 0, 0],
+                "M17: transparent narrow pixel ({x},{y}) must be transparent, not opaque black: {px:?}"
+            );
+        }
+    }
+
+    let (rw_w, rh_w, white_bytes) = crate::native_print::render_out_to_image_bytes_banded(
+        4.0,
+        20.0,
+        crate::native_print::RasterOptions {
+            dpi: 96.0,
+            format: crate::native_print::RasterFormat::Png { transparent_bg: false },
+            monochrome: false,
+        },
+        &empty_out,
+        None,
+        |_, _| {},
+    )
+    .expect("direct narrow white raster");
+    assert_eq!(rw_w, 16);
+    let direct_white = image::load_from_memory(&white_bytes).unwrap().to_rgba8();
+    assert_eq!((direct_white.width(), direct_white.height()), (rw_w, rh_w));
+    for y in 0..direct_white.height() {
+        for x in 5..direct_white.width() {
+            let px = direct_white.get_pixel(x, y).0;
+            assert_eq!(
+                px,
+                [255, 255, 255, 255],
+                "M17: white-bg narrow pixel ({x},{y}) must be pure white, not black stripe: {px:?}"
+            );
+        }
+    }
+
+    // 1b) End-to-end narrow selection PNG exports (transparent & white bg) also have clean right edges!
+    let mut cfg_trans = ImageExportConfig::from_sheet(&wb.sheets[0], ImageExportMode::SelectionImage);
+    cfg_trans.format = ImageFormat::Png;
+    cfg_trans.transparent_bg = true;
+    cfg_trans.clarity = ClarityTier::X1;
+    cfg_trans.padding = PaddingPreset::None;
+    cfg_trans.show_gridlines = false;
+    cfg_trans.show_headings = false;
+    let trans_path = env.path("narrow_trans.png");
+    spawn_image_export(ImageExportRequest {
+        doc_uid: 170,
+        book: wb.clone(),
+        sheet_idx: 0,
+        sel_rects: vec![(0, 0, 0, 0)],
+        needs_formula_refresh: false,
+        config: cfg_trans.clone(),
+        dest: ExportDestination::SingleFile(SaveTarget::capture(&trans_path).unwrap()),
+        test_on_step: None,
+    })
+    .wait()
+    .expect("narrow transparent export");
+    let img_trans = image::open(&trans_path).unwrap().to_rgba8();
+    assert!(img_trans.width() >= 16);
+    for y in 0..img_trans.height() {
+        let right_px = img_trans.get_pixel(img_trans.width() - 1, y).0;
+        assert_eq!(
+            right_px[3], 0,
+            "M17: right edge pixel at y={y} must be transparent, not opaque black stripe: {right_px:?}"
+        );
+    }
+
+    // 1c) White-background PNG narrow export: right-edge pixels must be pure white `[255, 255, 255, 255]`!
+    let mut cfg_white = cfg_trans;
+    cfg_white.transparent_bg = false;
+    let white_path = env.path("narrow_white.png");
+    spawn_image_export(ImageExportRequest {
+        doc_uid: 171,
+        book: wb.clone(),
+        sheet_idx: 0,
+        sel_rects: vec![(0, 0, 0, 0)],
+        needs_formula_refresh: false,
+        config: cfg_white.clone(),
+        dest: ExportDestination::SingleFile(SaveTarget::capture(&white_path).unwrap()),
+        test_on_step: None,
+    })
+    .wait()
+    .expect("narrow white export");
+    let img_white = image::open(&white_path).unwrap().to_rgba8();
+    for y in 0..img_white.height() {
+        let right_px = img_white.get_pixel(img_white.width() - 1, y).0;
+        assert_eq!(
+            right_px,
+            [255, 255, 255, 255],
+            "M17: right edge pixel at y={y} must be pure white, not black stripe: {right_px:?}"
+        );
+    }
+
+    // 2) Second background export on the SAME doc_uid must NOT silently drop/cancel the first running job!
+    let ctx = egui::Context::default();
+    let mut state = ImageExportState::default();
+    let p1 = env.path("concurrent_1.png");
+    let p2 = env.path("concurrent_2.png");
+    let gate = Arc::new(AtomicBool::new(false));
+    let gate_cb = Arc::clone(&gate);
+    let job1 = spawn_image_export(ImageExportRequest {
+        doc_uid: 777,
+        book: wb.clone(),
+        sheet_idx: 0,
+        sel_rects: vec![(0, 0, 0, 0)],
+        needs_formula_refresh: false,
+        config: cfg_white.clone(),
+        dest: ExportDestination::SingleFile(SaveTarget::capture(&p1).unwrap()),
+        test_on_step: Some(Arc::new(move |_done, ctl| {
+            let start = std::time::Instant::now();
+            while !gate_cb.load(Ordering::SeqCst)
+                && !ctl.is_cancelled()
+                && start.elapsed().as_secs() < 5
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        })),
+    });
+    let job2 = spawn_image_export(ImageExportRequest {
+        doc_uid: 777,
+        book: wb,
+        sheet_idx: 0,
+        sel_rects: vec![(0, 0, 0, 0)],
+        needs_formula_refresh: false,
+        config: cfg_white,
+        dest: ExportDestination::SingleFile(SaveTarget::capture(&p2).unwrap()),
+        test_on_step: None,
+    });
+    state.push_bg_job(job1);
+    state.push_bg_job(job2);
+    assert_eq!(state.bg_job_count_for(777), 2);
+    gate.store(true, Ordering::SeqCst);
+
+    let mut results = Vec::new();
+    let started = std::time::Instant::now();
+    while state.has_active_job_for(777) {
+        results.extend(state.poll_bg_jobs(&ctx));
+        assert!(started.elapsed().as_secs() < 15, "concurrent bg jobs timed out");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(results.len(), 2, "M17: both concurrent exports on same doc_uid must finish");
+    for (uid, res) in results {
+        assert_eq!(uid, 777);
+        assert!(
+            matches!(res, Ok(ImageExportOutcome::SingleFile { .. })),
+            "M17: neither job may be silently cancelled, got {res:?}"
+        );
+    }
+    assert!(p1.exists() && p2.exists(), "both output files must exist on disk");
 }

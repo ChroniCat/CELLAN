@@ -154,7 +154,8 @@ pub(crate) fn pill_tokens_for_cell(
     }
 }
 
-/// Fast O(rules) fingerprint for `CellCacheEpoch` invalidation whenever pill rules or colors change.
+/// Fast O(rules) fingerprint for `CellCacheEpoch` invalidation whenever pill rules, colors, or
+/// higher-priority non-pill DV rule ranges/ordering change on a sheet with any pill rule.
 /// Returns `0` immediately when the sheet has no `pill_style` list validations.
 pub(crate) fn dv_pill_fingerprint(dv_list: &[sheetcore::dv::DataValidation]) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -165,10 +166,13 @@ pub(crate) fn dv_pill_fingerprint(dv_list: &[sheetcore::dv::DataValidation]) -> 
         return 0;
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    dv_list.len().hash(&mut h);
     for (idx, dv) in dv_list.iter().enumerate() {
+        idx.hash(&mut h);
+        dv.kind.hash(&mut h);
+        dv.pill_style.hash(&mut h);
+        dv.ranges.hash(&mut h);
         if dv.kind == sheetcore::dv::DvKind::List && dv.pill_style {
-            idx.hash(&mut h);
-            dv.ranges.hash(&mut h);
             dv.multi_select.hash(&mut h);
             dv.option_colors.hash(&mut h);
         }
