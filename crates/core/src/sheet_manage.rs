@@ -1662,7 +1662,8 @@ pub fn preview_directory_rows(
     let can_replace = opts.replace_existing
         && existing_idx.is_some_and(|idx| {
             let target_id = wb.sheets[idx].identity;
-            !wb.pivots.iter().any(|p| p.target_sheet == idx)
+            !wb.sheets[idx].protection.as_ref().is_some_and(|p| p.sheet)
+                && !wb.pivots.iter().any(|p| p.target_sheet == idx)
                 && !wb.external_pivots.iter().any(|p| p.sheet_id == target_id)
                 && wb
                     .sheets
@@ -2523,5 +2524,14 @@ mod tests {
         let built = build_directory(&wb, &all_ids(&wb), &opts).unwrap();
         assert_eq!(built.replace_index, None);
         assert_eq!(built.sheet.name, "工作表目录 (2)");
+
+        // Worksheet-protected directory sheet is likewise skipped for in-place replacement.
+        wb.external_pivots.clear();
+        wb.sheets[0].protection = Some(crate::protection::SheetProtection::default());
+        let (_, prot_replace_idx) = preview_directory_rows(&wb, &all_ids(&wb), &opts);
+        assert_eq!(
+            prot_replace_idx, None,
+            "worksheet-protected sheet must not be selected for directory replacement"
+        );
     }
 }

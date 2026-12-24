@@ -675,6 +675,7 @@ impl SheetApp {
                         SheetTabIntent::AppendMany { sheets: vec![sheet] }
                     }
                 };
+                let prev_status = self.status.clone();
                 match self.execute_local_tx(TxIntent::from_sheet_tab(intent), Some(label), focus) {
                     Ok((entry_id, _)) => {
                         if entry_id == 0 {
@@ -688,7 +689,11 @@ impl SheetApp {
                         self.wb.styles = prev_styles;
                         Err(match e {
                             TxError::WriteBlocked | TxError::CollabRejected => {
-                                anyhow::anyhow!("{}", self.status)
+                                if self.status.trim().is_empty() || self.status == prev_status {
+                                    anyhow::anyhow!("{}", e.message())
+                                } else {
+                                    anyhow::anyhow!("{}", self.status)
+                                }
                             }
                             other => anyhow::anyhow!("{}", other.message()),
                         })
@@ -989,12 +994,17 @@ impl SheetApp {
         }
         // 后台核对期间可能有人加了样式或同名表，按当前状态换算。
         let sheets = if work.report {
-            sheetcore::sheet_split::settle_sheets(
+            let settled = sheetcore::sheet_split::settle_sheets(
                 plan.reports.clone(),
                 &plan.styles,
                 &self.wb.sheets,
                 &mut styles,
-            )
+            );
+            if self.net.is_some() && !settled.is_empty() {
+                sheetcore::room_tx::prepare_sheets_for_room(settled)?
+            } else {
+                settled
+            }
         } else {
             Vec::new()
         };
@@ -1012,13 +1022,13 @@ impl SheetApp {
             }
         };
         let done = reconcile::done_message(&work);
-        let append = |app: &mut Self| -> Result<()> {
+        let append = |app: &mut Self| -> Result<u64> {
             if sheets.is_empty() {
-                return Ok(());
+                return Ok(0);
             }
             let intent = TxIntent::from_sheet_tab(SheetTabIntent::AppendMany { sheets });
             app.execute_local_tx(intent, Some("两表核对结果".into()), focus)
-                .map(|_| ())
+                .map(|(entry_id, _)| entry_id)
                 .map_err(|e| explain(app, e))
         };
         if self.net.is_some() {
@@ -1030,12 +1040,19 @@ impl SheetApp {
                 }
                 self.status = done;
             }
-            if let Err(e) = append(self) {
-                if !work.mark {
-                    self.wb.styles = previous;
-                    return Err(e);
+            match append(self) {
+                Ok(entry_id) => {
+                    if !work.mark && entry_id == 0 {
+                        self.wb.styles = previous;
+                    }
                 }
-                self.status = format!("已在原表标色，结果表没有加上：{e}");
+                Err(e) => {
+                    if !work.mark {
+                        self.wb.styles = previous;
+                        return Err(e);
+                    }
+                    self.status = format!("已在原表标色，结果表没有加上：{e}");
+                }
             }
             return Ok(());
         }
@@ -2591,6 +2608,34 @@ mod tests {
         assert!(
             block_err.contains("单元格图片") || block_err.contains("embedded cell images"),
             "PayslipPanel blocker must catch image cap before commit, got: {block_err}"
+        );
+
+        // 4) Reconcile report-only commit in collab room runs prepare_sheets_for_room and rolls back
+        //    speculative local styles when AppendMany queues asynchronously (`entry_id == 0`).
+        let (mut rec_host, _rec_guest) = sort_apps_with_baseline(&env, |wb| {
+            wb.sheets[0].set(0, 0, wps_data::text_cell("姓名"));
+            wb.sheets[0].set(0, 1, wps_data::text_cell("实发"));
+            wb.sheets[0].set(1, 0, wps_data::text_cell("张三"));
+            wb.sheets[0].set(1, 1, sheetcore::Cell { value: Value::Number(8000.0), formula: None });
+            let mut s2 = Sheet::new("对照表");
+            s2.set(0, 0, wps_data::text_cell("姓名"));
+            s2.set(0, 1, wps_data::text_cell("实发"));
+            s2.set(1, 0, wps_data::text_cell("张三"));
+            s2.set(1, 1, sheetcore::Cell { value: Value::Number(8500.0), formula: None });
+            wb.sheets.push(s2);
+        });
+        let rec_styles_before = rec_host.wb.styles.len();
+        rec_host.ribbon_action("ReconcileTables", &ctx);
+        let mut rd = rec_host.dialogs.data.wps_data_dialog.take().unwrap();
+        let rp = rd.reconcile.as_mut().unwrap();
+        rp.mark = false;
+        rp.report = true;
+        rp.settle(&rec_host.split_view());
+        rec_host.commit_reconcile(rd.document, rp).unwrap();
+        assert_eq!(
+            rec_host.wb.styles.len(),
+            rec_styles_before,
+            "reconcile report-only queued collab commit must roll back speculative local styles"
         );
     }
 

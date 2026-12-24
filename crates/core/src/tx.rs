@@ -10070,10 +10070,28 @@ mod tests {
         assert_eq!(wb.sheets[0].biff8_origin, Some(([9u8; 32], 0)));
         assert_eq!(wb.sheets[0].value(0, 0), Value::text("新"));
 
+        // Protecting the replaced sheet afterwards MUST block Undo so Ctrl+Z cannot unprotect/overwrite it!
+        wb.sheets[0].protection = Some(crate::protection::SheetProtection::default());
+        assert!(
+            undo.undo_workbook(&mut wb, |_, _, _, _| true).is_none(),
+            "undo of SheetTabChange::Replace must reject worksheet-protected target sheet"
+        );
+        assert_eq!(wb.sheets[0].value(0, 0), Value::text("新"));
+        wb.sheets[0].protection = None;
+
         assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
         assert_eq!(wb.sheets[0].identity, orig_id);
         assert_eq!(wb.sheets[0].biff8_origin, Some(([9u8; 32], 0)));
         assert_eq!(wb.sheets[0].value(0, 0), Value::text("旧"));
+
+        // Protecting the restored sheet afterwards MUST likewise block Redo!
+        wb.sheets[0].protection = Some(crate::protection::SheetProtection::default());
+        assert!(
+            undo.redo_workbook(&mut wb, |_, _, _, _| true).is_none(),
+            "redo of SheetTabChange::Replace must reject worksheet-protected target sheet"
+        );
+        assert_eq!(wb.sheets[0].value(0, 0), Value::text("旧"));
+        wb.sheets[0].protection = None;
 
         assert!(undo.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
         assert_eq!(wb.sheets[0].identity, orig_id);

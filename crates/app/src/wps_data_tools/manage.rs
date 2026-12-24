@@ -164,7 +164,7 @@ impl ExportJob {
 
 #[derive(Clone, PartialEq, Eq)]
 struct WorkbookStamp {
-    sheets: Vec<(u64, String, SheetVisibility, Option<[u8; 3]>, u64)>,
+    sheets: Vec<(u64, String, SheetVisibility, Option<[u8; 3]>, u64, bool)>,
     pivot_count: usize,
     external_pivot_count: usize,
 }
@@ -182,6 +182,7 @@ impl WorkbookStamp {
                         s.visibility(),
                         s.tab_color,
                         s.cell_revision(),
+                        s.protection.as_ref().is_some_and(|p| p.sheet),
                     )
                 })
                 .collect(),

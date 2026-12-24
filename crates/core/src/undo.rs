@@ -13923,8 +13923,26 @@ impl UndoStack {
                         // `foreign`, `names` and `pivots` hold references that follow the edit.
                     }
                 }
-                TxDelta::SheetTab { .. } => {
+                TxDelta::SheetTab {
+                    index,
+                    identity,
+                    change,
+                    ..
+                } => {
                     check_wb_structure_unlocked(wb, "修改工作表结构")?;
+                    if let crate::tx::SheetTabChange::Replace { other_identity, .. } = change {
+                        let expected_id = if redo { *other_identity } else { *identity };
+                        let target = wb
+                            .sheets
+                            .iter()
+                            .find(|s| s.identity == expected_id)
+                            .or_else(|| wb.sheets.get(*index));
+                        if let Some(sh) = target
+                            && sh.protection.as_ref().is_some_and(|p| p.sheet)
+                        {
+                            return Err(format!("工作表「{}」受保护，不能替换内容", sh.name));
+                        }
+                    }
                 }
                 TxDelta::Chart(edit) => {
                     check_sheet_op(wb, edit.sheet, ProtOp::EditObjects, "编辑图表")?;
