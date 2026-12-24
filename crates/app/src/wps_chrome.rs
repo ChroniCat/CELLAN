@@ -4420,6 +4420,7 @@ impl SheetApp {
             Cancel,
             Commit { keep_open_on_error: bool },
         }
+        crate::doc_io::tabs::poll_remote_rename(self, ctx);
         let mut active_rename = self.workspace.doc_tab_rename.take();
         let mut rename_rendered = false;
         let mut rename_action: Option<DocTabRenameAction> = None;
@@ -5502,7 +5503,22 @@ impl SheetApp {
                         self.workspace.doc_tab_rename = None;
                     }
                     Some(DocTabRenameAction::Commit { keep_open_on_error }) => {
-                        match self.rename_doc_tab_by_uid(rename.doc_uid, &rename.draft) {
+                        let renamed = match crate::doc_io::tabs::start_remote_rename(
+                            self,
+                            ctx,
+                            rename.doc_uid,
+                            &rename.draft,
+                        ) {
+                            Ok(true) => {
+                                self.status = "正在检查共享文件是否可以重命名…".into();
+                                Ok(())
+                            }
+                            Ok(false) => self
+                                .rename_doc_tab_by_uid(rename.doc_uid, &rename.draft)
+                                .map(|_| ()),
+                            Err(err) => Err(err),
+                        };
+                        match renamed {
                             Ok(_) => {
                                 ctx.memory_mut(|m| m.surrender_focus(edit_id));
                                 self.workspace.doc_tab_rename = None;

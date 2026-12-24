@@ -759,6 +759,15 @@ pub(crate) struct PendingSave {
     /// Host session, collaboration clock, and optional room watermark cursor `(wm_seq, struct_rev)`
     /// represented by this original-file snapshot.
     pub host: Option<(String, u64, Option<(u64, usize)>)>,
+    /// The document path when the save started, if it names the same file as `target`.
+    /// Decided once: `poll_save` runs every frame and must not resolve paths on a share.
+    pub original: Option<PathBuf>,
+}
+
+impl PendingSave {
+    pub(crate) fn changes_path(&self, current: Option<&Path>) -> bool {
+        current != Some(self.target.as_path()) && (current.is_none() || current != self.original.as_deref())
+    }
 }
 
 #[derive(Debug)]
@@ -2235,6 +2244,7 @@ impl DocumentTasks {
             quiet: false,
             used_dirty_graph,
             host: None,
+            original: None,
         });
         self.save_start_generation = generation;
         self.autosave_paused_for_format = None;

@@ -44,6 +44,7 @@ fn doc_awaiting_collab_discovery(
 ) -> bool {
     wb_path.is_some()
         && net.is_none()
+        && collab.auto_share
         && (collab.awaiting_initial_discovery || collab.pending_host_start.is_some())
 }
 
@@ -659,8 +660,15 @@ pub(crate) fn save_committed<H: DocIoHost>(
     }
     if awaiting_discovery {
         if !force_dialog {
-            *host.io_mut().0.status =
-                "正在检测共享协作状态，请稍候再保存或使用「另存为」".into();
+            let (c, _) = host.io_mut();
+            // Autosave resumes a queued save once discovery ends. A signed file needs its
+            // certificate chosen again, so ask the user to retry instead.
+            if c.wb.dirty && c.wb.document_signature_source.is_none() {
+                c.tasks.manual_save_queued = true;
+                *c.status = "正在检测共享协作状态，完成后将自动保存".into();
+            } else {
+                *c.status = "正在检测共享协作状态，请稍候再保存或使用「另存为」".into();
+            }
             return;
         }
         let wb_path = host.io_ref().0.wb.path.clone();
@@ -718,20 +726,21 @@ pub(crate) fn save_committed<H: DocIoHost>(
         }
     };
     if let Some(target) = chosen.as_ref() {
-        let probe = single_instance::PathComparison::new(target.path());
-        if other_paths.iter().any(|p| probe.matches(p)) {
+        // The save worker repeats this check with resolved paths before writing.
+        let matches = |p: &Path| single_instance::same_path_text(target.path(), p);
+        if other_paths.iter().any(|p| matches(p)) {
             let (c, _) = host.io_mut();
             *c.status = if shared_requires_host
-                && (c.wb.path.as_deref().is_some_and(|p| probe.matches(p))
+                && (c.wb.path.as_deref().is_some_and(matches)
                     || c.doc
                         .collab
                         .shared_client_source
                         .as_ref()
-                        .is_some_and(|(_, p)| probe.matches(p)))
+                        .is_some_and(|(_, p)| matches(p)))
             {
                 "共享原文件须由协作主持人保存，请另选其他文件名保存副本".into()
             } else if awaiting_discovery
-                && c.wb.path.as_deref().is_some_and(|p| probe.matches(p))
+                && c.wb.path.as_deref().is_some_and(matches)
             {
                 "正在检测共享协作状态，另存副本不能覆盖当前原文件，请另选其他路径".into()
             } else {
@@ -799,7 +808,7 @@ pub(crate) fn save_committed<H: DocIoHost>(
                 .wb
                 .path
                 .as_deref()
-                .is_some_and(|p| sheetcore::xlsx::same_file(p, t.path())),
+                .is_some_and(|p| single_instance::same_path_text(p, t.path())),
         }
     };
     if same_as_current {
@@ -942,28 +951,36 @@ fn save_after_media<H: DocIoHost>(
     }
     if awaiting_discovery {
         if !force_dialog {
-            *host.io_mut().0.status =
-                "正在检测共享协作状态，请稍候再保存或使用「另存为」".into();
+            let (c, _) = host.io_mut();
+            // Autosave resumes a queued save once discovery ends. A signed file needs its
+            // certificate chosen again, so ask the user to retry instead.
+            if c.wb.dirty && c.wb.document_signature_source.is_none() {
+                c.tasks.manual_save_queued = true;
+                *c.status = "正在检测共享协作状态，完成后将自动保存".into();
+            } else {
+                *c.status = "正在检测共享协作状态，请稍候再保存或使用「另存为」".into();
+            }
             return;
         }
         let wb_path = host.io_ref().0.wb.path.clone();
         other_paths.extend(wb_path);
     }
     if let Some(target) = chosen.as_ref() {
-        let probe = single_instance::PathComparison::new(target.path());
-        if other_paths.iter().any(|p| probe.matches(p)) {
+        // The save worker repeats this check with resolved paths before writing.
+        let matches = |p: &Path| single_instance::same_path_text(target.path(), p);
+        if other_paths.iter().any(|p| matches(p)) {
             let (c, _) = host.io_mut();
             *c.status = if shared_requires_host
-                && (c.wb.path.as_deref().is_some_and(|p| probe.matches(p))
+                && (c.wb.path.as_deref().is_some_and(matches)
                     || c.doc
                         .collab
                         .shared_client_source
                         .as_ref()
-                        .is_some_and(|(_, p)| probe.matches(p)))
+                        .is_some_and(|(_, p)| matches(p)))
             {
                 "共享原文件须由协作主持人保存，请另选其他文件名保存副本".into()
             } else if awaiting_discovery
-                && c.wb.path.as_deref().is_some_and(|p| probe.matches(p))
+                && c.wb.path.as_deref().is_some_and(matches)
             {
                 "正在检测共享协作状态，另存副本不能覆盖当前原文件，请另选其他路径".into()
             } else {
@@ -983,7 +1000,7 @@ fn save_after_media<H: DocIoHost>(
                 .wb
                 .path
                 .as_deref()
-                .is_some_and(|p| sheetcore::xlsx::same_file(p, t.path())),
+                .is_some_and(|p| single_instance::same_path_text(p, t.path())),
         }
     };
     if same_as_current {
@@ -1402,7 +1419,7 @@ pub(crate) fn start_document_save_to(
     let export_path = tasks.csv_export.as_ref().map(|job| job.target.clone());
     if export_path
         .as_deref()
-        .is_some_and(|p| sheetcore::xlsx::same_file(p, &path))
+        .is_some_and(|p| single_instance::same_path_text(p, &path))
     {
         return Err("此路径正在导出 CSV，请选择其他目标".into());
     }
@@ -1426,7 +1443,7 @@ pub(crate) fn start_document_save_to(
     }
     if other_paths
         .iter()
-        .any(|p| sheetcore::xlsx::same_file(p, &path))
+        .any(|p| single_instance::same_path_text(p, &path))
     {
         return Err(format!(
             "{} 已由其他标签页打开或正在保存，请选择其他目标",
@@ -1436,7 +1453,12 @@ pub(crate) fn start_document_save_to(
     let same_as_current = wb
         .path
         .as_deref()
-        .is_some_and(|p| sheetcore::xlsx::same_file(p, &path));
+        .is_some_and(|p| single_instance::same_path_text(p, &path));
+    // A host overwriting its own file through another spelling would skip the save receipt.
+    let hosted_source = (host.is_some() && !same_as_current)
+        .then(|| wb.path.clone())
+        .flatten();
+    let source = wb.path.clone().filter(|_| same_as_current);
     let original = !force_dialog && same_as_current;
     // Saving over the original file keeps its container or fails; it never rebuilds the file.
     let preserving_biff = (same_as_current && wb.biff8_source.is_some())
@@ -1479,13 +1501,15 @@ pub(crate) fn start_document_save_to(
                     target.display()
                 ));
             }
+            if hosted_source.as_ref().is_some_and(|p| probe.matches(p)) {
+                return Some("所选位置就是当前共享的原文件，请直接按 Ctrl+S 保存".into());
+            }
             check_save_host(target, session.as_deref())
         },
     );
-    if same_as_current {
-        if let Some(pending) = &mut tasks.saving {
-            pending.host = host;
-        }
+    if same_as_current && let Some(pending) = &mut tasks.saving {
+        pending.host = host;
+        pending.original = source;
     }
     if resigning {
         Ok("正在保存，并使用所选证书重新签署工作簿…".into())
@@ -1736,11 +1760,8 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             .and_then(|s| s.host.as_ref())
             .filter(|(id, _, _)| c.net.as_ref().is_some_and(|n| n.hosting && n.session_id == *id))
             .map(|(_, clock, cursor)| (*clock, *cursor));
-        let new_path = c.tasks.saving.as_ref().is_some_and(|s| {
-            c.wb.path
-                .as_deref()
-                .is_none_or(|p| !sheetcore::xlsx::same_file(p, &s.target))
-        });
+        let new_path =
+            c.tasks.saving.as_ref().is_some_and(|s| s.changes_path(c.wb.path.as_deref()));
         let previous_host_path = if new_path && c.net.as_ref().is_some_and(|n| n.hosting) {
             c.wb.path.clone()
         } else {
@@ -1821,7 +1842,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                     if c.wb
                         .path
                         .as_deref()
-                        .is_some_and(|p| sheetcore::xlsx::same_file(p, &path))
+                        .is_some_and(|p| single_instance::same_path_text(p, &path))
                     {
                         if c.wb.xlsb_source.is_none() && c.wb.biff8_source.is_none() {
                             c.doc.load.load_diag = None;
@@ -1972,13 +1993,12 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         .is_some_and(|n| n.hosting && n.session_id == *id)
                 })
                 .map(|(_, clock, cursor)| (*clock, *cursor));
-            let new_path = doc.core.tasks.saving.as_ref().is_some_and(|s| {
-                doc.core
-                    .wb
-                    .path
-                    .as_deref()
-                    .is_none_or(|p| !sheetcore::xlsx::same_file(p, &s.target))
-            });
+            let new_path = doc
+                .core
+                .tasks
+                .saving
+                .as_ref()
+                .is_some_and(|s| s.changes_path(doc.core.wb.path.as_deref()));
             let previous_host_path = if new_path && doc.core.net.as_ref().is_some_and(|n| n.hosting)
             {
                 doc.core.wb.path.clone()
@@ -2065,7 +2085,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             .wb
                             .path
                             .as_deref()
-                            .is_some_and(|p| sheetcore::xlsx::same_file(p, &path))
+                            .is_some_and(|p| single_instance::same_path_text(p, &path))
                         {
                             if doc.core.wb.xlsb_source.is_none()
                                 && doc.core.wb.biff8_source.is_none()

@@ -547,6 +547,7 @@ fn delayed_save(app: &mut SheetApp, target: &str) -> Sender<Result<(sheetcore::x
         rx,
         quiet: false,
         host: None,
+        original: None,
     });
     app.wb.dirty = false;
     tx

@@ -2566,6 +2566,7 @@ impl SheetApp {
                     self.dialogs.collab_chart_app.members_join_error = None;
                     self.clear_notice_tag("collab_join_denied");
                     self.doc.collab.join_backoff = None;
+                    self.doc.collab.host_resume = None;
                     self.clear_notice_tag("collab_lease_lost");
                     let was_in_snapshot = self.doc.collab.in_snapshot;
                     let prev_coord = self.current_outbox_coord();
@@ -2689,6 +2690,7 @@ impl SheetApp {
                     self.clear_notice_tag("collab_join_blocked_dirty");
                     self.clear_notice_tag("collab_join_denied");
                     self.doc.collab.join_backoff = None;
+                    self.doc.collab.host_resume = None;
                     self.clear_notice_tag("collab_lease_lost");
                     self.doc.calc.deps_pending = false;
                     let pending_overlay = self.doc.collab.shift_intro.overlay.take();
@@ -3786,11 +3788,23 @@ impl SheetApp {
                             self.keep_guest_rejoin()
                         };
                         // 占用卡指向旧会话之类的拒绝会自行消除，保留自动加入并按退避重试。
-                        let may_clear = self.wb.path.is_some() && net::join_denial_may_clear(&reason);
+                        // 占用卡里的随机密钥被拒，通常是主持人刚重启而新卡尚未写好，同样会自行消除。
+                        let stale_secret = net::join_denied_by_password(&reason)
+                            && self.doc.collab.join_backoff.as_ref().is_some_and(|b| b.card_secret);
+                        let may_clear = self.wb.path.is_some()
+                            && (stale_secret || net::join_denial_may_clear(&reason));
                         let will_rejoin =
                             !retrying && may_clear && self.doc.collab.auto_share && !self.wb.dirty;
                         if may_clear {
                             self.defer_auto_join_after_denial();
+                        } else {
+                            // 只对这张占用卡停止自动加入，不改用户的自动协作开关：主持人离开后
+                            // 仍要能自动开房，手动加入后也仍要能顺延接任。
+                            if let Some(b) = self.doc.collab.join_backoff.as_mut() {
+                                b.blocked = true;
+                            }
+                            self.doc.collab.host_resume =
+                                self.wb.path.clone().map(crate::doc_session::HostResume::new);
                         }
                         // 重连被拒（例如宿主还挂着旧连接的同一站点号）后，自动发现会换新站点重新加入；
                         // 丢掉副本前先把自己的编辑暂存，新会话快照落定后补发
@@ -3825,10 +3839,10 @@ impl SheetApp {
                         } else {
                             format!("加入失败：{reason}")
                         };
-                        if !retrying && !will_rejoin {
-                            if !may_clear {
-                                self.doc.collab.auto_share = false;
-                            }
+                        // 反复被拒说明并非刚重启，须让用户知道自己仍处于离线状态。
+                        let keeps_failing =
+                            self.doc.collab.join_backoff.as_ref().is_some_and(|b| b.failures >= 3);
+                        if !retrying && (!will_rejoin || keeps_failing) {
                             if self.wb.path.is_some() {
                                 self.set_collab_join_denied_notice(&reason);
                             }

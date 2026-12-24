@@ -86,6 +86,13 @@ const DENIED_ROOM_REPLACED: &str =
 const DENIED_SITE_CONFLICT: &str = "站点标识冲突，请重新加入协作会话";
 const DENIED_SITE_BOUND: &str = "历史站点标识已被绑定，不能冒用其他成员身份";
 
+const DENIED_PASSWORD: &str = "口令不正确";
+const DENIED_PASSWORD_OR_PLAIN: &str = "口令不正确或客户端不支持加密协作";
+
+pub(crate) fn join_denied_by_password(reason: &str) -> bool {
+    [DENIED_PASSWORD, DENIED_PASSWORD_OR_PLAIN].contains(&reason)
+}
+
 /// 拒绝只是因为占用卡指向旧会话，或站点号暂时冲突。重新读卡并换新站点号后即可加入，
 /// 不同于口令错误、版本不兼容这类必须由用户处理的拒绝。
 pub(crate) fn join_denial_may_clear(reason: &str) -> bool {
@@ -14411,7 +14418,7 @@ fn host_initialized(
                                     None => {
                                         if hello_site.is_none() {
                                             let deny = serde_json::to_string(&Msg::Denied {
-                                                reason: "口令不正确或客户端不支持加密协作".into(),
+                                                reason: DENIED_PASSWORD_OR_PLAIN.into(),
                                             })
                                             .unwrap();
                                             let _ = tx.send(format!("{CTRL_RAW_LINE_PREFIX}{deny}"));
@@ -14540,7 +14547,7 @@ fn host_initialized(
                                 if !proof_matches(&got, &room_key.proof(nonce)) {
                                     let _ = tx.send(IntroFrame::Line(
                                         serde_json::to_string(&Msg::Denied {
-                                            reason: "口令不正确".into(),
+                                            reason: DENIED_PASSWORD.into(),
                                         })
                                         .unwrap(),
                                     ));

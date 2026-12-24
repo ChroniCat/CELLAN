@@ -1,6 +1,7 @@
 //! 多标签文档停放/激活/切换/重排/关闭、重启会话恢复、窗口标题与单实例状态同步（M2-4b）。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, atomic::AtomicBool};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -1833,6 +1834,126 @@ pub(crate) fn rename_tab_by_uid<H: DocIoHost>(
     uid: u64,
     raw_input: &str,
 ) -> Result<TabRenameOutcome, String> {
+    rename_tab(host, uid, raw_input, false)
+}
+
+/// 检查旧、新路径是否正被协作使用。会读取占用卡并探测主持人，共享盘上须在后台执行。
+pub(crate) fn check_rename_collab(old_path: &Path, new_path: &Path) -> Result<(), String> {
+    if let Some(msg) = super::save::check_save_host(old_path, None) {
+        return Err(msg);
+    }
+    if crate::session_lock::has_fresh_election(old_path) {
+        return Err(crate::i18n::pick(
+            "检测到其他同事正在启动此文件的实时协作，暂不支持重命名原文件",
+            "Another collaborator is starting a shared session for this file; cannot rename now",
+        )
+        .into());
+    }
+    if single_instance::same_path_text(old_path, new_path) {
+        return Ok(());
+    }
+    if let Some(msg) = super::save::check_save_host(new_path, None) {
+        return Err(msg);
+    }
+    if crate::session_lock::has_fresh_election(new_path) {
+        return Err(crate::i18n::pick(
+            "目标文件名正处于实时协作选主状态，请换一个名称",
+            "Target file name has an active collaboration election; choose another name",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// 等待后台核对的标签重命名。标签切换不影响它，提交前会重新核对标签状态与路径。
+#[derive(Clone)]
+struct RemoteRename {
+    uid: u64,
+    old_path: PathBuf,
+    draft: String,
+    checked: Arc<OnceLock<Result<(), String>>>,
+}
+
+fn remote_rename_id() -> egui::Id {
+    egui::Id::new("remote_tab_rename")
+}
+
+fn saved_tab_path(host: &impl DocIoHost, uid: u64) -> Option<PathBuf> {
+    let idx = find_tab_by_uid(host, uid)?;
+    let (c, _) = host.io_ref();
+    match &c.workspace.tabs[idx] {
+        TabSlot::Active => c.wb.path.clone(),
+        TabSlot::Parked(doc) => doc.core.wb.path.clone(),
+    }
+}
+
+/// 共享盘文件先在后台核对协作状态，返回 `true` 表示已转入后台；其他文件由调用方直接重命名。
+pub(crate) fn start_remote_rename(
+    host: &impl DocIoHost,
+    ctx: &egui::Context,
+    uid: u64,
+    raw_input: &str,
+) -> Result<bool, String> {
+    let Some(old_path) =
+        saved_tab_path(host, uid).filter(|p| crate::session_lock::is_remote_network_share(p))
+    else {
+        return Ok(false);
+    };
+    queue_remote_rename(host, ctx, uid, old_path, raw_input)
+}
+
+fn queue_remote_rename(
+    host: &impl DocIoHost,
+    ctx: &egui::Context,
+    uid: u64,
+    old_path: PathBuf,
+    raw_input: &str,
+) -> Result<bool, String> {
+    can_rename_tab(host, uid)?;
+    let name = resolve_saved_file_name(&old_path, raw_input).map_err(str::to_owned)?;
+    let new_path = old_path.with_file_name(name);
+    if new_path == old_path {
+        return Ok(false);
+    }
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    let checked = Arc::new(OnceLock::new());
+    let (slot, old, wake) = (checked.clone(), old_path.clone(), ctx.clone());
+    recent::spawn_file_action(&BUSY, move || {
+        let _ = slot.set(check_rename_collab(&old, &new_path));
+        wake.request_repaint();
+    })?;
+    let job = RemoteRename { uid, old_path, draft: raw_input.to_owned(), checked };
+    ctx.data_mut(|d| d.insert_temp(remote_rename_id(), job));
+    Ok(true)
+}
+
+/// 后台核对完成后提交重命名。每帧调用，没有任务时只查一次内存。
+pub(crate) fn poll_remote_rename(host: &mut impl DocIoHost, ctx: &egui::Context) {
+    let Some(job) = ctx.data(|d| d.get_temp::<RemoteRename>(remote_rename_id())) else { return };
+    let Some(checked) = job.checked.get() else { return };
+    ctx.data_mut(|d| d.remove::<RemoteRename>(remote_rename_id()));
+    let result = match checked {
+        Err(msg) => Err(msg.clone()),
+        Ok(()) if saved_tab_path(host, job.uid).as_ref() != Some(&job.old_path) => {
+            Err(crate::i18n::pick(
+                "标签页或文件位置已变化，未执行重命名",
+                "The tab or its file changed, so it was not renamed",
+            )
+            .into())
+        }
+        Ok(()) => rename_tab(host, job.uid, &job.draft, true).map(|_| ()),
+    };
+    if let Err(msg) = result {
+        *host.io_mut().0.status = msg;
+    }
+}
+
+fn rename_tab<H: DocIoHost>(
+    host: &mut H,
+    uid: u64,
+    raw_input: &str,
+    collab_checked: bool,
+) -> Result<TabRenameOutcome, String> {
     can_rename_tab(host, uid)?;
     let Some(idx) = find_tab_by_uid(host, uid) else {
         return Err(crate::i18n::pick("目标标签页已关闭", "Target tab is already closed").into());
@@ -1935,27 +2056,8 @@ pub(crate) fn rename_tab_by_uid<H: DocIoHost>(
 
     let same_file_case_only = sheetcore::path_norm::eq_nfc_case_insensitive(&old_name, &final_name)
         && sheetcore::xlsx::same_file(&old_path, &new_path);
-    if let Some(msg) = super::save::check_save_host(&old_path, None) {
-        return Err(msg);
-    }
-    if crate::session_lock::has_fresh_election(&old_path) {
-        return Err(crate::i18n::pick(
-            "检测到其他同事正在启动此文件的实时协作，暂不支持重命名原文件",
-            "Another collaborator is starting a shared session for this file; cannot rename now",
-        )
-        .into());
-    }
-    if !same_file_case_only {
-        if let Some(msg) = super::save::check_save_host(&new_path, None) {
-            return Err(msg);
-        }
-        if crate::session_lock::has_fresh_election(&new_path) {
-            return Err(crate::i18n::pick(
-                "目标文件名正处于实时协作选主状态，请换一个名称",
-                "Target file name has an active collaboration election; choose another name",
-            )
-            .into());
-        }
+    if !collab_checked {
+        check_rename_collab(&old_path, &new_path)?;
     }
     rename_file_no_overwrite(&old_path, &new_path, same_file_case_only)?;
 
@@ -2923,5 +3025,44 @@ mod short_dir_tests {
             !format_recent_short_dir(Path::new("D:/finance/dept/2026/Q1")).contains('/'),
             "Windows recent directory display must use native backslash separators"
         );
+    }
+}
+
+#[cfg(test)]
+mod remote_rename_tests {
+    use super::*;
+
+    #[test]
+    fn remote_rename_checks_in_background_and_commits_without_probing() {
+        let env = crate::test_env::TestEnv::new("n9-remote-rename");
+        let ctx = egui::Context::default();
+        let old = env.path("before.xlsx");
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        sheetcore::xlsx::save_atomic(&old, &app.wb).unwrap();
+        app.wb.path = Some(old.clone());
+        let uid = app.doc_uid;
+        let run = |app: &mut crate::SheetApp, name: &str| {
+            assert_eq!(queue_remote_rename(&*app, &ctx, uid, old.clone(), name), Ok(true));
+            let end = Instant::now() + Duration::from_secs(10);
+            while ctx.data(|d| d.get_temp::<RemoteRename>(remote_rename_id())).is_some() {
+                assert!(Instant::now() < end);
+                poll_remote_rename(app, &ctx);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+
+        assert!(crate::session_lock::claim_election_for(&old, "someone-else"));
+        run(&mut app, "blocked");
+        assert!(old.exists() && !env.path("blocked.xlsx").exists());
+        crate::session_lock::release_election_for(&old, "someone-else");
+
+        // A dead host's card costs a probe. That must happen in the worker only.
+        crate::session_lock::write_session(&old, "127.0.0.1:1", "gone", "dead-room", 1).unwrap();
+        crate::session_lock::reset_save_check_probe_calls_for_test();
+        run(&mut app, "after");
+        assert_eq!(crate::session_lock::save_check_probe_calls_for_test(), 0);
+        assert_eq!(app.wb.path.as_deref(), Some(env.path("after.xlsx").as_path()), "{}", app.status);
+        assert!(!old.exists());
     }
 }

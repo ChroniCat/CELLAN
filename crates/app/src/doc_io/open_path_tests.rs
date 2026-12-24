@@ -185,6 +185,7 @@ fn shared_path_pending_save_and_export_block_old_reads() {
     let (_save_tx, rx) = std::sync::mpsc::channel();
     app.tasks.saving = Some(document_tasks::PendingSave {
         target: target.clone(), used_dirty_graph: false, rx, quiet: false, host: None,
+        original: None,
     });
     open_any(&mut *app, alias(&env, "save", &target));
     wait_for_deferred_alias(&mut app);

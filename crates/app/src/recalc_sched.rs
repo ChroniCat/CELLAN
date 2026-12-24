@@ -3480,6 +3480,7 @@ mod tests {
             quiet: true,
             used_dirty_graph: false,
             host: None,
+            original: None,
         });
         host.tasks.save_recalculating = true;
         poll_silent_recalc(&mut host);
@@ -3507,6 +3508,7 @@ mod tests {
             quiet: true,
             used_dirty_graph: false,
             host: None,
+            original: None,
         });
         host.tasks.save_recalculating = false;
         host.wb.sheet_mut(0).set(
