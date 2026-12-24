@@ -166,6 +166,7 @@ impl ExportJob {
 struct WorkbookStamp {
     sheets: Vec<(u64, String, SheetVisibility, Option<[u8; 3]>, u64)>,
     pivot_count: usize,
+    external_pivot_count: usize,
 }
 
 impl WorkbookStamp {
@@ -185,6 +186,7 @@ impl WorkbookStamp {
                 })
                 .collect(),
             pivot_count: book.pivots.len(),
+            external_pivot_count: book.external_pivots.len(),
         }
     }
 }

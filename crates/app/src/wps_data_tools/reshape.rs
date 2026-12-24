@@ -57,6 +57,17 @@ struct SourceInfo {
     trailing_total_col: Option<u32>,
 }
 
+type SourceStamp = (
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    sheetcore::model::DateSystem,
+    Option<Option<u32>>,
+);
+
 #[derive(Clone, PartialEq)]
 struct PlanKey {
     sheet: u64,
@@ -64,6 +75,8 @@ struct PlanKey {
     style_rev: u64,
     hidden_rows_rev: u64,
     hidden_rows_user_rev: u64,
+    merges_rev: u64,
+    date_system: sheetcore::model::DateSystem,
     recalc: bool,
     request: ReshapeRequest,
 }
@@ -76,7 +89,7 @@ struct PreviewState {
 pub(super) struct ReshapePanel {
     pub source: u64,
     active: (u32, u32),
-    info: Option<((u64, u64, u64, u64, u64, Option<Option<u32>>), Option<SourceInfo>)>,
+    info: Option<(SourceStamp, Option<SourceInfo>)>,
     /// `None` 自动识别；`Some(None)` 没有表头；`Some(Some(r))` 手动指定 0 基表头行。
     pub header: Option<Option<u32>>,
     pub mode: ReshapeMode,
@@ -170,12 +183,14 @@ impl ReshapePanel {
             self.info = None;
             return;
         };
-        let stamp = (
+        let stamp: SourceStamp = (
             sh.identity,
             sh.cell_revision(),
             sh.display_style_revision(),
             sh.hidden_rows.revision(),
             sh.hidden_rows_user.revision(),
+            sh.merges.revision(),
+            view.book.date_system,
             self.header,
         );
         if self.info.as_ref().is_some_and(|(old, _)| *old == stamp) {
@@ -325,6 +340,8 @@ impl ReshapePanel {
             style_rev: sh.display_style_revision(),
             hidden_rows_rev: sh.hidden_rows.revision(),
             hidden_rows_user_rev: sh.hidden_rows_user.revision(),
+            merges_rev: sh.merges.revision(),
+            date_system: view.book.date_system,
             recalc: view.recalc,
             request,
         })

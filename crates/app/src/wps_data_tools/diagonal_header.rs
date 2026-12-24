@@ -86,15 +86,19 @@ impl DiagonalHeaderPanel {
         view: &'a SplitView<'_>,
         sheet_idx: usize,
     ) -> Result<(usize, &'a sheetcore::model::Sheet), String> {
-        if let Some((idx, sh)) = view.sheet(self.sheet_identity) {
-            return Ok((idx, sh));
+        if self.sheet_identity != 0 {
+            return view.sheet(self.sheet_identity).ok_or_else(|| {
+                pick("目标工作表已不存在或被隐藏", "Target sheet was deleted or hidden").to_owned()
+            });
         }
         view.book
             .sheets
             .get(sheet_idx)
-            .filter(|s| self.sheet_identity == 0 || s.identity == self.sheet_identity)
+            .filter(|s| !s.is_hidden())
             .map(|s| (sheet_idx, s))
-            .ok_or_else(|| pick("目标工作表已切换或被删除", "Target sheet is no longer available").to_owned())
+            .ok_or_else(|| {
+                pick("目标工作表已不存在或被隐藏", "Target sheet was deleted or hidden").to_owned()
+            })
     }
 
     /// 按最新工作表状态生成应用方案（绝不使用过时的行高/列宽或图形快照）。
@@ -135,7 +139,7 @@ impl DiagonalHeaderPanel {
         view: &SplitView<'_>,
         sheet_idx: usize,
     ) -> DiagonalHeaderEvent {
-        let live_info = self.resolve_live_sheet(view, sheet_idx).ok().map(|(_, sh)| {
+        let live_info = self.resolve_live_sheet(view, sheet_idx).ok().map(|(idx, sh)| {
             let rect = diagonal_header::resolve_target_rect(sh, self.anchor.0, self.anchor.1);
             let plan = diagonal_header::plan_diagonal_header(
                 sh,
@@ -152,9 +156,10 @@ impl DiagonalHeaderPanel {
                 rect.1,
             )
             .is_some();
-            (rect, plan.effective_size_px, has_existing)
+            let sheet_prefix = (idx != sheet_idx).then(|| sh.name.clone());
+            (rect, plan.effective_size_px, has_existing, sheet_prefix)
         });
-        if let Some((_, _, has_ex)) = live_info {
+        if let Some((_, _, has_ex, _)) = live_info {
             self.has_existing = has_ex;
         }
 
@@ -187,15 +192,17 @@ impl DiagonalHeaderPanel {
                     ui.spacing_mut().item_spacing.y = 8.0_f32;
 
                     // 1. 实时矢量预览卡片
-                    let (rect, eff_size) = live_info
-                        .map(|(r, sz, _)| (r, sz))
+                    let (rect, eff_size, sheet_prefix) = live_info
+                        .as_ref()
+                        .map(|(r, sz, _, sp)| (*r, *sz, sp.as_deref()))
                         .unwrap_or_else(|| {
                             (
                                 (self.anchor.0, self.anchor.1, self.anchor.0, self.anchor.1),
                                 self.spec.min_size_px(),
+                                None,
                             )
                         });
-                    self.paint_preview_card(ui, pal, rect, eff_size);
+                    self.paint_preview_card(ui, pal, rect, eff_size, sheet_prefix);
 
                     // 2. 斜线类型与标题文案卡片
                     ui_kit::dialog_card_frame(pal).show(ui, |ui| {
@@ -362,13 +369,14 @@ impl DiagonalHeaderPanel {
                 ui_kit::footer_split(
                     ui,
                     |ui| {
-                        if ui_kit::danger_button(
-                            ui,
-                            pick("清除斜线表头", "Clear Diagonal"),
-                            false,
-                        )
-                        .clicked()
-                        {
+                        let clear_btn = ui.add_enabled_ui(live_info.is_some(), |ui| {
+                            ui_kit::danger_button(
+                                ui,
+                                pick("清除斜线表头", "Clear Diagonal"),
+                                false,
+                            )
+                        });
+                        if clear_btn.inner.clicked() {
                             do_clear = true;
                         }
                     },
@@ -376,7 +384,10 @@ impl DiagonalHeaderPanel {
                         if ui_kit::secondary_button(ui, pick("取消", "Cancel")).clicked() {
                             do_cancel = true;
                         }
-                        if ui_kit::primary_button(ui, pick("应用", "Apply")).clicked() {
+                        let ok_btn = ui.add_enabled_ui(live_info.is_some(), |ui| {
+                            ui_kit::primary_button(ui, pick("应用", "Apply"))
+                        });
+                        if ok_btn.inner.clicked() {
                             do_commit = true;
                         }
                     },
@@ -416,6 +427,7 @@ impl DiagonalHeaderPanel {
         pal: theme::ThemePalette,
         rect: (u32, u32, u32, u32),
         eff_size: (f32, f32),
+        sheet_prefix: Option<&str>,
     ) {
         let en = is_en();
         ui_kit::dialog_card_frame(pal).show(ui, |ui| {
@@ -430,7 +442,10 @@ impl DiagonalHeaderPanel {
                             .size(ui_kit::T_SMALL)
                             .color(pal.text_weak),
                     );
-                    let cell_addr = format_rect_label(rect);
+                    let cell_addr = match sheet_prefix {
+                        Some(name) => format!("{name}!{}", format_rect_label(rect)),
+                        None => format_rect_label(rect),
+                    };
                     let addr_txt = if rect.0 != rect.2 || rect.1 != rect.3 {
                         if en {
                             format!("{cell_addr} (Merged)")

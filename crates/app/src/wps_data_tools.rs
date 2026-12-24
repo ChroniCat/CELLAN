@@ -406,7 +406,8 @@ impl SheetApp {
     }
 
     /// Atomically settle styles/names and commit generated tool sheets via `AppendMany`,
-    /// rolling back newly interned styles and cell-image assets if the transaction fails.
+    /// preparing sheets for collaboration if in a live room and rolling back newly interned
+    /// styles and cell-image assets on failure OR queued async room submission (`entry_id == 0`).
     fn commit_settled_tool_sheets(
         &mut self,
         sheets: Vec<Sheet>,
@@ -417,6 +418,11 @@ impl SheetApp {
         summary: String,
     ) -> Result<()> {
         ensure!(self.can_change_sheets(), "{}", self.status);
+        let sheets = if self.net.is_some() {
+            sheetcore::room_tx::prepare_sheets_for_room(sheets)?
+        } else {
+            sheets
+        };
         let prev_styles = self.wb.styles.clone();
         let sheets = sheetcore::sheet_split::settle_sheets(
             sheets,
@@ -431,27 +437,40 @@ impl SheetApp {
                 self.wb.cell_images.insert(id, image);
             }
         }
-        if let Err(e) = self.execute_local_tx(
+        let outcome = self.execute_local_tx(
             sheetcore::tx::TxIntent::from_sheet_tab(
                 sheetcore::tx::SheetTabIntent::AppendMany { sheets },
             ),
             Some(label.into()),
             (self.sheet_idx, self.sel.0, self.sel.1),
-        ) {
-            self.wb.styles = prev_styles;
-            for id in added_images {
-                self.wb.cell_images.remove(&id);
+        );
+        match outcome {
+            Ok((entry_id, _)) => {
+                // Async room submission (or no-op) returns `entry_id == 0`; rollback speculative
+                // local style/image pool additions because `PortableNewSheet` carries its own
+                // palette/assets by value and re-interns them upon host confirmation.
+                if entry_id == 0 {
+                    self.wb.styles = prev_styles;
+                    for id in added_images {
+                        self.wb.cell_images.remove(&id);
+                    }
+                } else if self.net.is_none() {
+                    self.status = summary;
+                }
+                Ok(())
             }
-            return Err(match e {
-                sheetcore::tx::TxError::WriteBlocked
-                | sheetcore::tx::TxError::CollabRejected => anyhow::anyhow!("{}", self.status),
-                other => anyhow::anyhow!("{fail_prefix}：{other:?}"),
-            });
+            Err(e) => {
+                self.wb.styles = prev_styles;
+                for id in added_images {
+                    self.wb.cell_images.remove(&id);
+                }
+                Err(match e {
+                    sheetcore::tx::TxError::WriteBlocked
+                    | sheetcore::tx::TxError::CollabRejected => anyhow::anyhow!("{}", self.status),
+                    other => anyhow::anyhow!("{fail_prefix}：{other:?}"),
+                })
+            }
         }
-        if self.net.is_none() {
-            self.status = summary;
-        }
-        Ok(())
     }
 
     fn commit_merge(&mut self, doc_uid: u64, output: MergeOutput) -> Result<()> {
@@ -626,6 +645,12 @@ impl SheetApp {
                 status_msg,
             } => {
                 ensure!(self.can_change_sheets(), "{}", self.status);
+                if replace_index.is_none() && self.net.is_some() {
+                    let mut validated = sheetcore::room_tx::prepare_sheets_for_room(vec![sheet])?;
+                    sheet = validated
+                        .pop()
+                        .ok_or_else(|| anyhow::anyhow!("未能生成目录工作表"))?;
+                }
                 let prev_styles = self.wb.styles.clone();
                 self.wb.remap_sheet_styles_from(&mut sheet, &styles);
                 let intent = if let Some(idx) = replace_index {
@@ -650,21 +675,25 @@ impl SheetApp {
                         SheetTabIntent::AppendMany { sheets: vec![sheet] }
                     }
                 };
-                if let Err(e) =
-                    self.execute_local_tx(TxIntent::from_sheet_tab(intent), Some(label), focus)
-                {
-                    self.wb.styles = prev_styles;
-                    return Err(match e {
-                        TxError::WriteBlocked | TxError::CollabRejected => {
-                            anyhow::anyhow!("{}", self.status)
+                match self.execute_local_tx(TxIntent::from_sheet_tab(intent), Some(label), focus) {
+                    Ok((entry_id, _)) => {
+                        if entry_id == 0 {
+                            self.wb.styles = prev_styles;
+                        } else if self.net.is_none() {
+                            self.status = status_msg;
                         }
-                        other => anyhow::anyhow!("{}", other.message()),
-                    });
+                        Ok(())
+                    }
+                    Err(e) => {
+                        self.wb.styles = prev_styles;
+                        Err(match e {
+                            TxError::WriteBlocked | TxError::CollabRejected => {
+                                anyhow::anyhow!("{}", self.status)
+                            }
+                            other => anyhow::anyhow!("{}", other.message()),
+                        })
+                    }
                 }
-                if self.net.is_none() {
-                    self.status = status_msg;
-                }
-                Ok(())
             }
         }
     }
@@ -734,32 +763,15 @@ impl SheetApp {
                 self.status = format!("已在新工作簿中拆成 {count} 张表，共 {rows} 行");
             }
             SplitOutput::Sheets { sheets, styles, images, rows } => {
-                ensure!(self.can_change_sheets(), "{}", self.status);
-                // 后台执行期间可能有人加了样式或同名表，按当前状态换算。
-                let sheets = sheetcore::sheet_split::settle_sheets(
+                let count = sheets.len();
+                return self.commit_settled_tool_sheets(
                     sheets,
                     &styles,
-                    &self.wb.sheets,
-                    &mut self.wb.styles,
+                    images,
+                    "拆分工作表",
+                    "未能加入结果表",
+                    format!("已拆成 {count} 张表，共 {rows} 行"),
                 );
-                for (id, image) in images {
-                    self.wb.cell_images.entry(id).or_insert(image);
-                }
-                let count = sheets.len();
-                self.execute_local_tx(
-                    sheetcore::tx::TxIntent::from_sheet_tab(
-                        sheetcore::tx::SheetTabIntent::AppendMany { sheets },
-                    ),
-                    Some("拆分工作表".into()),
-                    (self.sheet_idx, self.sel.0, self.sel.1),
-                )
-                .map_err(|e| match e {
-                    sheetcore::tx::TxError::CollabRejected => anyhow::anyhow!("{}", self.status),
-                    e => anyhow::anyhow!("未能加入结果表：{e:?}"),
-                })?;
-                if self.net.is_none() {
-                    self.status = format!("已拆成 {count} 张表，共 {rows} 行");
-                }
             }
         }
         Ok(())
@@ -1272,6 +1284,14 @@ impl SheetApp {
             }
             CleanPlan::InsertRows(p) => {
                 const LABEL: &str = "批量插入行";
+                if self.waiting_for_shared_snapshot() {
+                    anyhow::bail!("{}", self.status);
+                }
+                if self.net.as_ref().is_some_and(crate::net::Net::pending_structure) {
+                    let msg = "正在等待宿主确认插删操作".to_string();
+                    self.status = msg.clone();
+                    anyhow::bail!(msg);
+                }
                 if self.doc.calc.deps_pending {
                     let msg = "大型工作簿正在后台构建依赖图，请稍候再操作".to_string();
                     self.status = msg.clone();
@@ -1281,8 +1301,25 @@ impl SheetApp {
                     anyhow::bail!("{}", self.status);
                 }
                 if self.net.is_some() || self.doc.collab.room_lost {
+                    if self.doc.collab.room_lost {
+                        let msg = "协作连接已断开，请重连后再执行批量插入行".to_string();
+                        self.status = msg.clone();
+                        anyhow::bail!(msg);
+                    }
                     if let Some((at, n)) = p.single_spot() {
                         let op = Structural::InsertRows { at, n };
+                        if let Err(msg) =
+                            crate::doc_io::xls_bounds_guard::check_structural_bounds(&self.wb, si, &op)
+                        {
+                            self.doc.load.push_notice(
+                                crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(
+                                    self.doc_uid,
+                                    msg.clone(),
+                                ),
+                            );
+                            self.status = msg.clone();
+                            anyhow::bail!(msg);
+                        }
                         if let Some((holder, lr, lc)) =
                             StructuralOpsHost::structural_lease_conflict(self, si, &op)
                         {
@@ -1293,9 +1330,32 @@ impl SheetApp {
                             self.status = msg.clone();
                             anyhow::bail!(msg);
                         }
-                        self.try_request_room_axis_structural(si, &op)
-                            .map_err(|msg| anyhow::anyhow!(msg))?;
-                        return Ok(());
+                        if let Err(msg) = self.flush_before_ordered_change() {
+                            self.status = msg.clone();
+                            anyhow::bail!(msg);
+                        }
+                        match self.try_request_room_axis_structural(si, &op) {
+                            Ok(true) => return Ok(()),
+                            Err(msg) => {
+                                self.status = msg.clone();
+                                anyhow::bail!(msg);
+                            }
+                            Ok(false) => {
+                                let msg = if self
+                                    .net
+                                    .as_ref()
+                                    .is_some_and(|n| !n.supports_peer_eq_meta())
+                                {
+                                    "当前协作房间包含旧版本客户端，暂不支持在批量插行中插入行，请升级客户端或先在本地编辑"
+                                        .to_string()
+                                } else {
+                                    "本次批量插入行超出协作单次传输上限，请缩小插入行数或先在本地编辑"
+                                        .to_string()
+                                };
+                                self.status = msg.clone();
+                                anyhow::bail!(msg);
+                            }
+                        }
                     }
                     let msg = "当前协作会话暂不支持一次在多处同时插入行，请分次操作或先在本地编辑"
                         .to_string();
@@ -1492,27 +1552,52 @@ impl SheetApp {
         match ev {
             DiagonalHeaderEvent::None => {}
             DiagonalHeaderEvent::Close => return,
-            DiagonalHeaderEvent::Commit(plan) | DiagonalHeaderEvent::Clear(plan) => {
+            DiagonalHeaderEvent::Commit(_) | DiagonalHeaderEvent::Clear(_) => {
+                let is_clear = matches!(ev, DiagonalHeaderEvent::Clear(_));
                 if d.document != self.doc_uid {
                     return;
                 }
-                if !self.finish_pending_edit() {
-                    panel.error = self.status.clone();
-                } else {
-                    let msg = diagonal_header::done_message(&plan);
-                    match self.execute_diagonal_header_tx(self.sheet_idx, plan) {
-                        Ok(()) => {
-                            if self.net.is_none() {
-                                self.status = msg;
-                            }
-                            return;
-                        }
-                        Err(err) => panel.error = err,
-                    }
+                match self.commit_diagonal_panel(panel, is_clear) {
+                    Ok(()) => return,
+                    Err(err) => panel.error = err,
                 }
             }
         }
         self.dialogs.data.wps_data_dialog = Some(d);
+    }
+
+    /// Resolve the diagonal header panel's bound `sheet_identity` (rejecting missing or hidden
+    /// sheets), rebuild the plan against post-edit state, and commit strictly to that target sheet
+    /// so switching tabs/sheets while the dialog is open can never overwrite another sheet.
+    fn commit_diagonal_panel(
+        &mut self,
+        panel: &DiagonalHeaderPanel,
+        is_clear: bool,
+    ) -> Result<(), String> {
+        if !self.finish_pending_edit() {
+            return Err(self.status.clone());
+        }
+        let target_si = (panel.sheet_identity != 0)
+            .then(|| {
+                self.wb
+                    .sheets
+                    .iter()
+                    .position(|s| s.identity == panel.sheet_identity && !s.is_hidden())
+            })
+            .flatten()
+            .ok_or_else(|| "目标工作表已不存在或被隐藏".to_string())?;
+        let view = self.split_view();
+        let plan = if is_clear {
+            panel.build_clear_plan(&view, target_si)?
+        } else {
+            panel.build_apply_plan(&view, target_si)?
+        };
+        let msg = diagonal_header::done_message(&plan);
+        self.execute_diagonal_header_tx(target_si, plan)?;
+        if self.net.is_none() {
+            self.status = msg;
+        }
+        Ok(())
     }
 
     fn show_image_table_panel(&mut self, ctx: &egui::Context, mut d: ToolsDialog) {
@@ -2191,5 +2276,373 @@ mod tests {
         assert_eq!(app.wb.styles.len(), styles_before);
         assert_eq!(app.wb.cell_images.len(), images_before);
         assert!(!app.wb.cell_images.contains_key("TEMP_ROLLBACK_IMG"));
+    }
+
+    #[test]
+    fn h6_diagonal_header_sheet_switch_never_overwrites_other_sheet_or_shapes() {
+        let _env = crate::test_env::TestEnv::new("h6-diagonal-sheet-switch");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].name = "表A".into();
+        app.wb.sheets[0].set(0, 0, wps_data::text_cell("旧A"));
+        let s1 = sheetcore::textbox::TextBox {
+            id: 101,
+            name: "S1".into(),
+            from: (3, 0, 0, 0),
+            to: (4, 0, 2, 0),
+            text: "S1".into(),
+            ..Default::default()
+        };
+        app.wb.sheets[0].textboxes.push(s1);
+
+        let mut sh_b = Sheet::new("表B");
+        sh_b.set(0, 0, wps_data::text_cell("表B数据"));
+        let s2 = sheetcore::textbox::TextBox {
+            id: 202,
+            name: "S2".into(),
+            from: (3, 0, 0, 0),
+            to: (4, 0, 2, 0),
+            text: "S2".into(),
+            ..Default::default()
+        };
+        let s3 = sheetcore::textbox::TextBox {
+            id: 203,
+            name: "S3".into(),
+            from: (3, 0, 3, 0),
+            to: (4, 0, 5, 0),
+            text: "S3".into(),
+            ..Default::default()
+        };
+        sh_b.textboxes.push(s2);
+        sh_b.textboxes.push(s3);
+        app.wb.sheets.push(sh_b);
+
+        // Open Diagonal Header wizard on Sheet A (index 0, A1).
+        app.switch_sheet_view(0);
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.ribbon_action("DiagonalHeader", &ctx);
+        let mut d = app.dialogs.data.wps_data_dialog.take().unwrap();
+        let panel = d.diagonal.as_mut().unwrap();
+        panel.spec.kind = sheetcore::diagonal_header::DiagonalKind::Double;
+        panel.spec.top_right = "月份".into();
+        panel.spec.middle = "指标".into();
+        panel.spec.bottom_left = "项目".into();
+
+        // Switch active sheet to Sheet B while the non-modal wizard stays open!
+        app.switch_sheet_view(1);
+        assert_eq!(app.sheet_idx, 1);
+
+        // Committing the wizard MUST target Sheet A (bound sheet_identity) and NEVER touch Sheet B!
+        app.commit_diagonal_panel(panel, false)
+            .expect("commit diagonal header to bound Sheet A");
+        assert_eq!(app.wb.sheets[1].value(0, 0), Value::text("表B数据"));
+        assert_eq!(
+            app.wb.sheets[1]
+                .textboxes
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![202, 203],
+            "Sheet B shapes S2/S3 must remain completely untouched"
+        );
+        assert!(
+            app.wb.sheets[0].textboxes.iter().any(|t| t.id == 101)
+                && app.wb.sheets[0].textboxes.len() == 3,
+            "Sheet A must keep S1 plus the 2 double-diagonal vector lines"
+        );
+
+        // Hiding Sheet A before commit must reject cleanly without touching Sheet B.
+        app.wb.sheets[0].set_visibility(sheetcore::model::SheetVisibility::Hidden);
+        let err = app.commit_diagonal_panel(panel, true).unwrap_err();
+        assert!(err.contains("不存在") || err.contains("隐藏"), "{err}");
+        assert_eq!(app.wb.sheets[1].value(0, 0), Value::text("表B数据"));
+        assert_eq!(app.wb.sheets[1].textboxes.len(), 2);
+    }
+
+    #[test]
+    fn h7_clean_insert_rows_rejects_room_lost_and_snapshot_wait_and_syncs_single_spot() {
+        use crate::data_reorder::{sort_apps_with_baseline, until};
+
+        let env = crate::test_env::TestEnv::new("h7-clean-insert-room");
+        let ctx = egui::Context::default();
+
+        // 1) Disconnected collab room (`room_lost = true`, `net = None`) MUST return Err
+        //    instead of silently swallowing `Ok(false)` and closing the dialog.
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            for (r, txt) in ["标题", "甲", "乙"].into_iter().enumerate() {
+                app.wb.sheets[0].set(r as u32, 0, wps_data::text_cell(txt));
+            }
+            app.sel = (0, 0);
+            app.sel_end = (2, 0);
+            app.doc.collab.room_lost = true;
+            app.ribbon_action("RowColClean", &ctx);
+            let mut d = app.dialogs.data.wps_data_dialog.take().unwrap();
+            let p = d.clean.as_mut().unwrap();
+            p.mode = clean::CleanMode::InsertRows;
+            p.insert_mode = clean::InsertSubMode::EveryNRows;
+            p.every_n = 1.0;
+            p.insert_count_n = 1.0;
+            p.insert_skip_header = true;
+            p.settle(&app.split_view(), app.sheet_idx, app.sel, &app.sel_rects());
+            let err = app.commit_clean(d.document, p).unwrap_err().to_string();
+            assert!(err.contains("断开") || err.contains("协作"), "{err}");
+            assert_eq!(app.wb.sheets[0].value(2, 0), Value::text("乙"), "no row inserted");
+        }
+
+        // 2) Live collab room: guest waiting for shared snapshot rejects cleanly; when ready,
+        //    single-spot InsertRows converges across host & guest.
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+            for (r, txt) in ["标题", "甲", "乙"].into_iter().enumerate() {
+                wb.sheets[0].set(r as u32, 0, wps_data::text_cell(txt));
+            }
+        });
+        guest.sel = (0, 0);
+        guest.sel_end = (2, 0);
+        guest.doc.collab.joined_doc = false;
+        guest.ribbon_action("RowColClean", &ctx);
+        let mut gd = guest.dialogs.data.wps_data_dialog.take().unwrap();
+        let gp = gd.clean.as_mut().unwrap();
+        gp.settle(&guest.split_view(), guest.sheet_idx, guest.sel, &guest.sel_rects());
+        gp.mode = clean::CleanMode::InsertRows;
+        gp.insert_mode = clean::InsertSubMode::EveryNRows;
+        gp.every_n = 1.0;
+        gp.insert_count_n = 1.0;
+        gp.insert_skip_header = true;
+        gp.settle(&guest.split_view(), guest.sheet_idx, guest.sel, &guest.sel_rects());
+        assert!(
+            guest.commit_clean(gd.document, gp).is_err(),
+            "guest waiting_for_shared_snapshot must reject"
+        );
+        assert_eq!(guest.wb.sheets[0].value(2, 0), Value::text("乙"));
+        guest.doc.collab.joined_doc = true;
+
+        host.sel = (0, 0);
+        host.sel_end = (2, 0);
+        host.ribbon_action("RowColClean", &ctx);
+        let mut d = host.dialogs.data.wps_data_dialog.take().unwrap();
+        let p = d.clean.as_mut().unwrap();
+        p.settle(&host.split_view(), host.sheet_idx, host.sel, &host.sel_rects());
+        p.mode = clean::CleanMode::InsertRows;
+        p.insert_mode = clean::InsertSubMode::EveryNRows;
+        p.every_n = 1.0;
+        p.insert_count_n = 1.0;
+        p.insert_skip_header = true;
+        p.settle(&host.split_view(), host.sheet_idx, host.sel, &host.sel_rects());
+        host.commit_clean(d.document, p)
+            .expect("live room single-spot insert must succeed");
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheets[0].value(2, 0) == Value::Empty
+                && h.wb.sheets[0].value(3, 0) == Value::text("乙")
+                && g.wb.sheets[0].value(2, 0) == Value::Empty
+                && g.wb.sheets[0].value(3, 0) == Value::text("乙")
+        });
+    }
+
+    #[test]
+    fn h10_clean_panel_defaults_visible_only_and_protects_hidden_rows_on_invert_delete() {
+        let _env = crate::test_env::TestEnv::new("h10-clean-visible-only");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = &mut app.wb.sheets[0];
+            sh.set(0, 0, wps_data::text_cell("部门"));
+            sh.set(0, 1, wps_data::text_cell("金额"));
+            sh.set(1, 0, wps_data::text_cell("研发"));
+            sh.set(1, 1, sheetcore::Cell { value: Value::Number(100.0), formula: None });
+            sh.set(2, 0, wps_data::text_cell("研发"));
+            sh.set(2, 1, sheetcore::Cell { value: Value::Number(0.0), formula: None });
+            sh.set(3, 0, wps_data::text_cell("市场"));
+            sh.set(3, 1, sheetcore::Cell { value: Value::Number(500.0), formula: None });
+            sh.set(4, 0, wps_data::text_cell("财务"));
+            sh.set(4, 1, sheetcore::Cell { value: Value::Number(800.0), formula: None });
+            sh.hidden_rows.insert(3);
+            sh.hidden_rows_user.insert(4);
+        }
+        app.sel = (0, 0);
+        app.sel_end = (4, 1);
+
+        app.ribbon_action("RowColClean", &ctx);
+        let mut d = app.dialogs.data.wps_data_dialog.take().unwrap();
+        let p = d.clean.as_mut().unwrap();
+        p.settle(&app.split_view(), app.sheet_idx, app.sel, &app.sel_rects());
+        p.mode = clean::CleanMode::DeleteRows;
+        p.delete_cond = clean::DeleteCondKind::ColZero;
+        p.delete_col = 1;
+        p.invert_delete = true;
+        p.delete_skip_header = true;
+        p.settle(&app.split_view(), app.sheet_idx, app.sel, &app.sel_rects());
+        assert!(p.delete_visible_only, "filter-hidden rows must default delete_visible_only=true");
+        assert!(p.insert_visible_only, "filter-hidden rows must default insert_visible_only=true");
+        app.commit_clean(d.document, p).unwrap();
+
+        // Only visible non-zero row 1 ("研发", 100) was deleted; visible row 2 ("研发", 0) and
+        // BOTH hidden rows ("市场" 500, "财务" 800) must survive!
+        let remaining: Vec<String> = (1..=3)
+            .map(|r| app.wb.sheets[0].value(r, 0).display())
+            .collect();
+        assert_eq!(remaining, vec!["研发", "市场", "财务"]);
+    }
+
+    #[test]
+    fn h12_collab_payslip_preserves_page_setup_and_rolls_back_queued_styles_and_images() {
+        use crate::data_reorder::{sort_apps_with_baseline, until};
+
+        let env = crate::test_env::TestEnv::new("h12-collab-payslip-page-rollback");
+        let ctx = egui::Context::default();
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+            wb.sheets[0].set(0, 0, wps_data::text_cell("姓名"));
+            wb.sheets[0].set(0, 1, wps_data::text_cell("实发"));
+            for (i, (name, amt)) in [("张三", 8000.0), ("李四", 9000.0), ("王五", 10000.0)]
+                .into_iter()
+                .enumerate()
+            {
+                let r = i as u32 + 1;
+                wb.sheets[0].set(r, 0, wps_data::text_cell(name));
+                wb.sheets[0].set(
+                    r,
+                    1,
+                    sheetcore::Cell {
+                        value: Value::Number(amt),
+                        formula: None,
+                    },
+                );
+            }
+            wb.sheets[0].page.landscape = true;
+            wb.sheets[0].page.paper = 9;
+        });
+
+        // 1) Collab payslip preserves `row_breaks`, `landscape`, `fit_to_page` on both host and guest!
+        host.ribbon_action("Payslip", &ctx);
+        let mut d = host.dialogs.data.wps_data_dialog.take().unwrap();
+        let p = d.payslip.as_mut().unwrap();
+        p.records_per_page = 2;
+        p.fit_to_width = true;
+        p.spacer_rows = 1;
+        p.settle(&host.split_view());
+        host.start_payslip(p).unwrap();
+        let output = p.job.take().unwrap().wait().unwrap();
+
+        let styles_before = host.wb.styles.len();
+        host.commit_payslip(d.document, output).unwrap();
+        // Immediately after queueing (`entry_id == 0`), speculative styles MUST be rolled back!
+        assert_eq!(
+            host.wb.styles.len(),
+            styles_before,
+            "queued async room commit must roll back speculative local styles"
+        );
+
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.sheets.len() == 2 && g.wb.sheets.len() == 2
+        });
+        for (who, app) in [("host", &host), ("guest", &guest)] {
+            let ps = &app.wb.sheets[1].page;
+            assert!(ps.landscape, "{who}: landscape must survive collab sync");
+            assert!(ps.fit_to_page && ps.fit_width == 1 && ps.fit_height == 0, "{who}: fit_to_width");
+            assert_eq!(ps.row_breaks, vec![6], "{who}: row_breaks must survive collab sync");
+        }
+
+        // 2) Pre-interned styles AND cell_images roll back immediately when queued via commit_settled_tool_sheets
+        //    (and late-join `prepare_sheets_for_room` flattens axis styles + enforces merge cap).
+        let styles_before = host.wb.styles.len();
+        let imgs_before = host.wb.cell_images.len();
+        let mut too_many_merges = Sheet::new("MergeLimit");
+        for r in 0..=(sheetcore::room_tx::MAX_SHEET_TAB_MERGES as u32) {
+            too_many_merges.merges.push((r, 0, r, 1));
+        }
+        let err = host
+            .commit_settled_tool_sheets(
+                vec![too_many_merges],
+                &sheetcore::style::StyleTable::default(),
+                Default::default(),
+                "超合并表",
+                "失败",
+                "done".into(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("合并单元格"), "expected clear merge-cap error, got: {err}");
+        assert_eq!(host.wb.styles.len(), styles_before);
+        assert_eq!(host.wb.cell_images.len(), imgs_before);
+
+        // 3) PayslipPanel blocker itself flags >MAX_SHEET_TAB_IMAGES in collab rooms with clear UI error.
+        let mut many_imgs_app = SheetApp::new_with_context(&ctx, None);
+        many_imgs_app.wb.sheets[0].set(0, 0, wps_data::text_cell("姓名"));
+        many_imgs_app.wb.sheets[0].set(0, 1, wps_data::text_cell("签章"));
+        for r in 1..=(sheetcore::room_tx::MAX_SHEET_TAB_IMAGES as u32 + 1) {
+            many_imgs_app.wb.sheets[0].set(r, 0, wps_data::text_cell(&format!("员工{r}")));
+            many_imgs_app.wb.sheets[0].set(
+                r,
+                1,
+                sheetcore::Cell {
+                    value: Value::Empty,
+                    formula: Some(format!("_xlfn.DISPIMG(\"IMG_{r}\",1)").into()),
+                },
+            );
+        }
+        many_imgs_app.ribbon_action("Payslip", &ctx);
+        let mut d_many = many_imgs_app.dialogs.data.wps_data_dialog.take().unwrap();
+        let pm = d_many.payslip.as_mut().unwrap();
+        let mut view = many_imgs_app.split_view();
+        view.room = true;
+        pm.settle(&view);
+        let block_err = pm.start(&view).unwrap_err();
+        assert!(
+            block_err.contains("单元格图片") || block_err.contains("embedded cell images"),
+            "PayslipPanel blocker must catch image cap before commit, got: {block_err}"
+        );
+    }
+
+    #[test]
+    fn m11_payslip_and_reshape_refresh_on_merge_and_date_system_changes() {
+        let _env = crate::test_env::TestEnv::new("m11-merges-datesys-stamp");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        {
+            let sh = &mut app.wb.sheets[0];
+            sh.set(0, 0, wps_data::text_cell("姓名"));
+            sh.set(0, 1, wps_data::text_cell("部门"));
+            sh.set(0, 2, wps_data::text_cell("1月"));
+            sh.set(1, 0, wps_data::text_cell("张三"));
+            sh.set(1, 1, wps_data::text_cell("研发"));
+            sh.set(1, 2, sheetcore::Cell { value: Value::Number(100.0), formula: None });
+        }
+
+        // 1) PayslipPanel invalidates SourceStamp + PlanKey on merges & date_system changes.
+        app.ribbon_action("Payslip", &ctx);
+        let mut d = app.dialogs.data.wps_data_dialog.take().unwrap();
+        let pp = d.payslip.as_mut().unwrap();
+        pp.settle(&app.split_view());
+        let w0 = pp.work_counts();
+
+        app.wb.sheets[0].merges.merge_range(0, 0, 0, 1);
+        pp.settle(&app.split_view());
+        let w1 = pp.work_counts();
+        assert!(w1.0 > w0.0 && w1.1 > w0.1, "PayslipPanel must re-scan on merge change");
+
+        app.wb.date_system = sheetcore::model::DateSystem::D1904;
+        pp.settle(&app.split_view());
+        let w2 = pp.work_counts();
+        assert!(w2.0 > w1.0 && w2.1 > w1.1, "PayslipPanel must re-scan on date_system change");
+
+        // 2) ReshapePanel invalidates SourceStamp + PlanKey on merges & date_system changes.
+        app.wb.sheets[0].merges.clear();
+        app.wb.date_system = sheetcore::model::DateSystem::D1900;
+        app.ribbon_action("TableReshape", &ctx);
+        let mut d2 = app.dialogs.data.wps_data_dialog.take().unwrap();
+        let rp = d2.reshape.as_mut().unwrap();
+        rp.settle(&app.split_view());
+        let r0 = rp.work_counts();
+
+        app.wb.sheets[0].merges.merge_range(0, 0, 0, 1);
+        rp.settle(&app.split_view());
+        let r1 = rp.work_counts();
+        assert!(r1.0 > r0.0 && r1.1 > r0.1, "ReshapePanel must re-scan on merge change");
+
+        app.wb.date_system = sheetcore::model::DateSystem::D1904;
+        rp.settle(&app.split_view());
+        let r2 = rp.work_counts();
+        assert!(r2.0 > r1.0 && r2.1 > r1.1, "ReshapePanel must re-scan on date_system change");
     }
 }

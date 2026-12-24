@@ -11,7 +11,7 @@ use sheetcore::style::CellStyle;
 use sheetcore::transform::CoordTransform;
 use sheetcore::tx::{
     CellBatchIntent, InsertCopiedAxisIntent, PasteRichWrite, PasteStyleWrite, SheetPasteIntent,
-    SheetTabIntent, StyledCellWrite, TxIntent,
+    SheetTabIntent, SheetTabOp, StyledCellWrite, TxIntent,
 };
 
 use crate::{NoticeAction, NoticeBanner, NoticeLevel};
@@ -488,6 +488,111 @@ fn check_insert_copied_axis(wb: &Workbook, ax: &InsertCopiedAxisIntent, label: &
     Ok(())
 }
 
+fn check_sheet_xls_bounds(sh: &Sheet, label: &str) -> Result<(), String> {
+    if let Some((_, _, max_r, max_c)) = sh.used_bounds()
+        && (max_r > XLS_LAST_ROW || max_c > XLS_LAST_COL)
+    {
+        return Err(format_xls_bounds_err(max_r, max_c, label));
+    }
+    if let Some((max_r, max_c)) = sh.styles.max_coords()
+        && (max_r > XLS_LAST_ROW || max_c > XLS_LAST_COL)
+        && let Some((pos, _)) = sh
+            .styles
+            .iter()
+            .find(|(k, sid)| **sid != 0 && (k.row > XLS_LAST_ROW || k.col > XLS_LAST_COL))
+    {
+        return Err(format_xls_bounds_err(pos.row, pos.col, label));
+    }
+    if let Some(&(r1, c1, r2, c2)) = sh
+        .merges
+        .iter()
+        .find(|&&(r1, c1, r2, c2)| r1.max(r2) > XLS_LAST_ROW || c1.max(c2) > XLS_LAST_COL)
+    {
+        return Err(format_xls_bounds_err(r1.max(r2), c1.max(c2), label));
+    }
+    for k in sh.notes.keys().chain(sh.threads.keys()) {
+        if k.row > XLS_LAST_ROW || k.col > XLS_LAST_COL {
+            return Err(format_xls_bounds_err(k.row, k.col, label));
+        }
+    }
+    for &(r, c) in sh.hyperlinks.keys().chain(sh.rich.keys()) {
+        if r > XLS_LAST_ROW || c > XLS_LAST_COL {
+            return Err(format_xls_bounds_err(r, c, label));
+        }
+    }
+    for span in sh.cols.spans() {
+        if span.end > XLS_LAST_COL {
+            return Err(format_xls_bounds_err(0, span.end, label));
+        }
+    }
+    for span in sh.rows.spans() {
+        if span.end > XLS_LAST_ROW {
+            return Err(format_xls_bounds_err(span.end, 0, label));
+        }
+    }
+    for span in sh.col_styles.spans() {
+        if span.style_id != 0 && span.end > XLS_LAST_COL {
+            return Err(format_xls_bounds_err(0, span.end, label));
+        }
+    }
+    for span in sh.row_styles.spans() {
+        if span.style_id != 0 && span.end > XLS_LAST_ROW {
+            return Err(format_xls_bounds_err(span.end, 0, label));
+        }
+    }
+    for t in &sh.tables {
+        let mr = t.range.0.max(t.range.2);
+        let mc = t.range.1.max(t.range.3);
+        if mr > XLS_LAST_ROW || mc > XLS_LAST_COL {
+            return Err(format_xls_bounds_err(mr, mc, label));
+        }
+    }
+    for block in &sh.cf.blocks {
+        for &(r1, c1, _, _) in &block.ranges {
+            if r1 > XLS_LAST_ROW || c1 > XLS_LAST_COL {
+                return Err(format_xls_bounds_err(r1, c1, label));
+            }
+        }
+    }
+    for dv in &sh.dv {
+        for &(r1, c1, _, _) in &dv.ranges {
+            if r1 > XLS_LAST_ROW || c1 > XLS_LAST_COL {
+                return Err(format_xls_bounds_err(r1, c1, label));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_portable_sheet_xls_bounds(
+    sh: &sheetcore::room_tx::PortableNewSheet,
+    label: &str,
+) -> Result<(), String> {
+    for c in &sh.cells {
+        if c.row > XLS_LAST_ROW || c.col > XLS_LAST_COL {
+            return Err(format_xls_bounds_err(c.row, c.col, label));
+        }
+    }
+    for &(r1, c1, r2, c2) in &sh.merges {
+        let mr = r1.max(r2);
+        let mc = c1.max(c2);
+        if mr > XLS_LAST_ROW || mc > XLS_LAST_COL {
+            return Err(format_xls_bounds_err(mr, mc, label));
+        }
+    }
+    for &(col, _) in &sh.col_widths {
+        if col > XLS_LAST_COL {
+            return Err(format_xls_bounds_err(0, col, label));
+        }
+    }
+    for &(row, _) in &sh.row_heights {
+        if row > XLS_LAST_ROW {
+            return Err(format_xls_bounds_err(row, 0, label));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_tx_intent_bounds(
     wb: &Workbook,
     intent: &TxIntent,
@@ -513,6 +618,23 @@ pub(crate) fn check_tx_intent_bounds(
         }
         TxIntent::InsertCopiedAxis(ax) => check_insert_copied_axis(wb, ax, label),
         TxIntent::DataTable { out_rect, .. } => check_rect_target(wb, *out_rect, label),
+        TxIntent::SheetTab(tab) => match tab {
+            SheetTabIntent::Append { sheet }
+            | SheetTabIntent::Insert { sheet, .. }
+            | SheetTabIntent::Replace { sheet, .. } => check_sheet_xls_bounds(sheet, label),
+            SheetTabIntent::AppendMany { sheets } => {
+                sheets.iter().try_for_each(|sh| check_sheet_xls_bounds(sh, label))
+            }
+            _ => Ok(()),
+        },
+        TxIntent::SheetTabPatchLocal(patch) => {
+            for op in &patch.ops {
+                if let SheetTabOp::Insert { sheet, .. } = op {
+                    check_portable_sheet_xls_bounds(sheet, label)?;
+                }
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -560,6 +682,11 @@ pub(crate) fn biff8_unsupported_structural_reason(
             | SheetTabIntent::Rename { .. } => Some("含宏工作簿的工作表目录修改"),
             SheetTabIntent::Visibility { .. } | SheetTabIntent::ApplyRoomPatch { .. } => None,
         },
+        TxIntent::SheetTabPatchLocal(patch)
+            if wb.has_vba && patch.changes_sheet_topology() =>
+        {
+            Some("含宏工作簿的工作表目录修改")
+        }
         _ => None,
     }
 }
@@ -618,5 +745,154 @@ pub(crate) fn biff8_structural_ceiling_notice(
             target_doc_uid: Some(doc_uid),
         };
         (status_tail, banner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sheetcore::model::{Cell, Sheet, Value, Workbook};
+    use sheetcore::room_tx::SheetTabPatch;
+    use sheetcore::tx::{SheetTabIntent, SheetTabOp, TxIntent};
+
+    fn biff8_wb(has_vba: bool) -> Workbook {
+        let mut wb = Workbook::new_blank();
+        wb.biff8_source = Some([7u8; 32]);
+        wb.has_vba = has_vba;
+        wb.sheets.push(Sheet::new("Sheet2"));
+        wb
+    }
+
+    #[test]
+    fn h11_check_tx_intent_bounds_enforces_xls_limits_on_sheet_tab_add_insert_replace() {
+        let wb = biff8_wb(false);
+
+        let mut ok_sh = Sheet::new("InBounds");
+        ok_sh.set(
+            XLS_LAST_ROW,
+            XLS_LAST_COL,
+            Cell {
+                value: Value::Number(1.0),
+                formula: None,
+            },
+        );
+        assert!(
+            check_tx_intent_bounds(
+                &wb,
+                &TxIntent::from_sheet_tab(SheetTabIntent::Append {
+                    sheet: Box::new(ok_sh.clone()),
+                }),
+                "新增表"
+            )
+            .is_ok()
+        );
+
+        let mut bad_row = Sheet::new("TooTall");
+        bad_row.set(
+            XLS_MAX_ROWS,
+            0,
+            Cell {
+                value: Value::Number(1.0),
+                formula: None,
+            },
+        );
+        assert!(
+            check_tx_intent_bounds(
+                &wb,
+                &TxIntent::from_sheet_tab(SheetTabIntent::Append {
+                    sheet: Box::new(bad_row.clone()),
+                }),
+                "新增表"
+            )
+            .is_err()
+        );
+        assert!(
+            check_tx_intent_bounds(
+                &wb,
+                &TxIntent::from_sheet_tab(SheetTabIntent::AppendMany {
+                    sheets: vec![ok_sh.clone(), bad_row.clone()],
+                }),
+                "批量新增表"
+            )
+            .is_err()
+        );
+        assert!(
+            check_tx_intent_bounds(
+                &wb,
+                &TxIntent::from_sheet_tab(SheetTabIntent::Insert {
+                    index: 0,
+                    sheet: Box::new(bad_row.clone()),
+                }),
+                "插入表"
+            )
+            .is_err()
+        );
+
+        let mut bad_col = Sheet::new("Sheet2");
+        bad_col.cols.set(XLS_MAX_COLS, 120.0);
+        assert!(
+            check_tx_intent_bounds(
+                &wb,
+                &TxIntent::from_sheet_tab(SheetTabIntent::Replace {
+                    index: 1,
+                    sheet: Box::new(bad_col),
+                }),
+                "更新表"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn h11_biff8_unsupported_structural_reason_catches_vba_sheet_tab_patch_local() {
+        let wb = biff8_wb(true);
+
+        let rename_patch = SheetTabPatch::prepare_ops(
+            &wb,
+            vec![SheetTabOp::Rename {
+                index: 0,
+                old_name: "Sheet1".into(),
+                new_name: "一月".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            biff8_unsupported_structural_reason(
+                &wb,
+                &TxIntent::from_local_sheet_tab_patch(std::sync::Arc::new(rename_patch)),
+            ),
+            Some("含宏工作簿的工作表目录修改")
+        );
+
+        let move_patch =
+            SheetTabPatch::prepare_ops(&wb, vec![SheetTabOp::Move { from: 0, to: 1 }]).unwrap();
+        assert_eq!(
+            biff8_unsupported_structural_reason(
+                &wb,
+                &TxIntent::from_local_sheet_tab_patch(std::sync::Arc::new(move_patch)),
+            ),
+            Some("含宏工作簿的工作表目录修改")
+        );
+
+        // Visibility-only local patch remains allowed on VBA .xls (fixed-length BOUNDSHEET patch).
+        let vis_patch = SheetTabPatch::prepare_ops(
+            &wb,
+            vec![SheetTabOp::Visibility {
+                index: 1,
+                name: "Sheet2".into(),
+                before_hidden: false,
+                before_very_hidden: false,
+                after_hidden: true,
+                after_very_hidden: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            biff8_unsupported_structural_reason(
+                &wb,
+                &TxIntent::from_local_sheet_tab_patch(std::sync::Arc::new(vis_patch)),
+            ),
+            None
+        );
     }
 }

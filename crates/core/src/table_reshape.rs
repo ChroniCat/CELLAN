@@ -19,7 +19,7 @@ use crate::lookup_fill::{anchor, is_blank};
 use crate::model::{Cell, CellRef, DateSystem, Sheet, Value, Workbook, col_label};
 use crate::sheet_split::{
     SplitColumn, SplitControl, SplitLayout, columns, detached_workbook, detect_footer,
-    prepare_for_room, prepare_source,
+    prepare_source,
 };
 use crate::sort_filter::FxHashMap;
 use crate::store::{CellView, LoadedPagesBuilder, LoadedStylesBuilder};
@@ -1000,8 +1000,8 @@ fn compute_pivot_expand(
 
     let mut row_map: FxHashMap<Vec<String>, u32> = Default::default();
     let mut row_groups: Vec<RowGroup> = Vec::new();
-    let mut col_map_idx: FxHashMap<String, u32> = Default::default();
-    let mut col_headers: Vec<String> = Vec::new();
+    let mut col_map_idx: FxHashMap<Option<String>, u32> = Default::default();
+    let mut col_keys: Vec<Option<String>> = Vec::new();
     let mut raw_cells: FxHashMap<(u32, u32), AggAcc> = Default::default();
     let mut row_totals: Vec<AggAcc> = Vec::new();
     let mut col_totals: Vec<AggAcc> = Vec::new();
@@ -1036,22 +1036,18 @@ fn compute_pivot_expand(
         let c_label = format_cell_value_display(&c_val, c_sid, styles, sys)
             .trim()
             .to_owned();
-        let c_label = if c_label.is_empty() {
-            BLANK_KEY_LABEL.to_owned()
-        } else {
-            c_label
-        };
+        let c_key = (!c_label.is_empty()).then_some(c_label);
 
-        let col_idx = match col_map_idx.get(&c_label) {
+        let col_idx = match col_map_idx.get(&c_key) {
             Some(&i) => i,
             None => {
                 ensure!(
-                    col_headers.len() < MAX_PIVOT_COLUMNS,
+                    col_keys.len() < MAX_PIVOT_COLUMNS,
                     "列标题列的不同取值超过 {MAX_PIVOT_COLUMNS} 个，可能误选了编号或金额列作为列标题"
                 );
-                let i = col_headers.len() as u32;
-                col_map_idx.insert(c_label.clone(), i);
-                col_headers.push(c_label);
+                let i = col_keys.len() as u32;
+                col_map_idx.insert(c_key.clone(), i);
+                col_keys.push(c_key);
                 if req.add_col_total {
                     col_totals.push(AggAcc::default());
                 }
@@ -1139,9 +1135,37 @@ fn compute_pivot_expand(
     }
 
     ensure!(
-        !row_groups.is_empty() && !col_headers.is_empty(),
+        !row_groups.is_empty() && !col_keys.is_empty(),
         "没有可展开的数据"
     );
+
+    // 区分真正的空单元格 (`None`) 与字面文本 `"空白"` (`Some("空白")`)：
+    // 若两者同时存在，为真正的空单元格列生成不与任何已有分类名冲突的表头。
+    let non_blank_labels: HashSet<&str> = col_keys
+        .iter()
+        .filter_map(|k| k.as_deref())
+        .collect();
+    let blank_header = if !non_blank_labels.contains(BLANK_KEY_LABEL) {
+        BLANK_KEY_LABEL.to_owned()
+    } else if !non_blank_labels.contains("（空白）") {
+        "（空白）".to_owned()
+    } else {
+        let mut n = 2usize;
+        loop {
+            let cand = format!("（空白）({n})");
+            if !non_blank_labels.contains(cand.as_str()) {
+                break cand;
+            }
+            n += 1;
+        }
+    };
+    let col_headers: Vec<String> = col_keys
+        .iter()
+        .map(|k| match k {
+            Some(s) => s.clone(),
+            None => blank_header.clone(),
+        })
+        .collect();
 
     let total_cols =
         req.row_keys.len() + col_headers.len() + usize::from(req.add_row_total);
@@ -1733,7 +1757,7 @@ pub fn build_on_snapshot(
         }
     };
     let sheet = if room {
-        let mut sheets = prepare_for_room(vec![sheet])?;
+        let mut sheets = crate::room_tx::prepare_sheets_for_room(vec![sheet])?;
         sheets.pop().ok_or_else(|| anyhow::anyhow!("未能生成结果表"))?
     } else {
         sheet
@@ -2948,5 +2972,60 @@ mod tests {
         assert_eq!(out_wb3.sheets[0].name, "交叉表结果");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m16_pivot_expand_distinguishes_blank_cell_from_literal_blank_category() {
+        let mut wb = Workbook::new_blank();
+        let sh = &mut wb.sheets[0];
+        sh.set(0, 0, text_cell("样品"));
+        sh.set(0, 1, text_cell("分组"));
+        sh.set(0, 2, text_cell("数值"));
+        // Row 1: literal "空白" category -> 25
+        sh.set(1, 0, text_cell("S1"));
+        sh.set(1, 1, text_cell("空白"));
+        sh.set(1, 2, Cell { value: Value::Number(25.0), formula: None });
+        // Row 2: empty cell in col_field -> 10
+        sh.set(2, 0, text_cell("S1"));
+        sh.set(2, 2, Cell { value: Value::Number(10.0), formula: None });
+        // Row 3: another normal category -> 5
+        sh.set(3, 0, text_cell("S1"));
+        sh.set(3, 1, text_cell("对照"));
+        sh.set(3, 2, Cell { value: Value::Number(5.0), formula: None });
+
+        let layout = crate::sheet_split::detect_layout(sh, (0, 0)).unwrap();
+        let req = PivotExpandRequest {
+            layout,
+            row_keys: vec![0],
+            col_field: 1,
+            value_field: Some(2),
+            agg: AggFunc::Sum,
+            join_sep: "、".into(),
+            join_dedup: true,
+            col_order: ColumnOrder::FirstSeen,
+            blank_fill: BlankFill::Empty,
+            add_row_total: true,
+            add_col_total: false,
+            skip_totals: true,
+            visible_only: false,
+        };
+        let ctl = SplitControl::default();
+        let mut styles = wb.styles.clone();
+        let (out, preview) = build_pivot_expand_sheet(
+            &wb.sheets[0],
+            &mut styles,
+            wb.date_system,
+            &req,
+            "交叉表",
+            &ctl,
+        )
+        .unwrap();
+        assert_eq!(preview.col_groups, 3, "literal '空白' and empty cell must be separate columns");
+        assert_eq!(out.value(0, 1).display(), "空白");
+        assert_eq!(out.value(0, 2).display(), "（空白）");
+        assert_eq!(out.value(0, 3).display(), "对照");
+        assert_eq!(out.value(1, 1), Value::Number(25.0));
+        assert_eq!(out.value(1, 2), Value::Number(10.0));
+        assert_eq!(out.value(1, 3), Value::Number(5.0));
     }
 }
