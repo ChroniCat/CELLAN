@@ -397,6 +397,9 @@ impl<'a> GuardedSandboxHost<'a> {
                 match op.to_ascii_lowercase().as_str() {
                     "create" => {
                         self.sheet_names.push(name.to_owned());
+                        // The bridge activates the new sheet, so later calls without a
+                        // `sheet` argument target it.
+                        self.active_sheet_idx = self.sheet_names.len() - 1;
                     }
                     "switch" => {
                         if let Some(si) = self.resolve_sheet_idx_local(Some(name)) {
@@ -2965,6 +2968,21 @@ mod tests {
             kwargs: BTreeMap::new(),
         });
         assert!(matches!(r7, HostResponse::Ok { .. }));
+
+        // 6. Creating a sheet activates it: writing A1 there must not hide the earlier clear of A1.
+        for (name, args) in [
+            ("wb_manage_sheet", vec![json!("create"), json!("New")]),
+            ("wb_set_cell", vec![json!(1), json!(1), json!("x")]),
+            // Clearing a coordinate on the new blank sheet is not a clear of the old one (B1).
+            ("wb_set_cell", vec![json!(1), json!(2), JsonValue::Null]),
+        ] {
+            let resp = host.handle_call(HostRequest {
+                name: name.to_owned(),
+                args,
+                kwargs: BTreeMap::new(),
+            });
+            assert!(matches!(resp, HostResponse::Ok { .. }));
+        }
 
         // A1, D1, F1, G1, and H1 remain cleared non-blank cells (B1 style-only, C1 rewritten, E1/I1 originally blank).
         assert_eq!(host.cleared_non_blank_cells(&wb), 5);

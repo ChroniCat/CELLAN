@@ -95,6 +95,10 @@ type SearchWorkerOutput = Option<(String, JsonValue, SearchCacheState)>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CalcLiveToken {
     pub(super) revision: (u64, u64, u64),
+    /// `(doc.instance_epoch, doc.collab.collab_session_epoch)`.
+    pub(super) session_epochs: (u64, u64),
+    pub(super) wb_epoch: u64,
+    pub(super) recalc_epoch_bumps: u64,
     pub(super) silent_recalc_bumps: u64,
     pub(super) undo_checkpoint: u64,
     pub(super) coord_epoch: u64,
@@ -509,6 +513,9 @@ impl SheetApp {
     pub(super) fn capture_calc_live_token(&self) -> CalcLiveToken {
         CalcLiveToken {
             revision: self.ai_calc_revision(),
+            session_epochs: (self.doc.instance_epoch, self.doc.collab.collab_session_epoch),
+            wb_epoch: self.workspace.wb_epoch,
+            recalc_epoch_bumps: self.doc.calc.recalc_epoch_bumps,
             silent_recalc_bumps: self.doc.calc.silent_recalc_gen_bumps,
             undo_checkpoint: self.undo.checkpoint(),
             coord_epoch: self.wb.coord_epoch(),
@@ -516,21 +523,37 @@ impl SheetApp {
         }
     }
 
+    /// `Some(epoch_delta)` iff the same workbook instance and collaboration session is still
+    /// active. Adopting a full recalculation (first calculation after opening, F9) advances
+    /// `wb_epoch` too; only those advances are allowed.
+    fn calc_token_epoch_delta(&self, before: &CalcLiveToken) -> Option<u64> {
+        let epoch_delta = self.workspace.wb_epoch.wrapping_sub(before.wb_epoch);
+        let recalc_delta = self
+            .doc
+            .calc
+            .recalc_epoch_bumps
+            .wrapping_sub(before.recalc_epoch_bumps);
+        (self.doc_uid == before.revision.0
+            && (self.doc.instance_epoch, self.doc.collab.collab_session_epoch)
+                == before.session_epochs
+            && epoch_delta == recalc_delta)
+            .then_some(epoch_delta)
+    }
+
     /// Returns `Ok(settled_calc)` iff no non-recalc edit (including remote collab edits),
     /// structural change, restore, tab switch, or collaboration boundary transition occurred
     /// since `before`. `settled_calc` is `true` iff pure silent recalc completed in the interim.
     pub(super) fn verify_calc_live_token(&self, before: CalcLiveToken) -> Result<bool, String> {
-        let cur_rev = self.ai_calc_revision();
-        if cur_rev.0 != before.revision.0 || cur_rev.2 != before.revision.2 {
+        let Some(epoch_delta) = self.calc_token_epoch_delta(&before) else {
             return Err("计算核对期间工作簿已切换、恢复或协作会话已变更，请重新核对。".into());
-        }
+        };
         if self.undo.checkpoint() != before.undo_checkpoint
             || self.wb.coord_epoch() != before.coord_epoch
             || self.wb.sheets.len() != before.sheet_count
         {
             return Err("计算核对期间工作簿内容已发生变更，请重新核对。".into());
         }
-        let gen_delta = cur_rev.1.wrapping_sub(before.revision.1);
+        let gen_delta = self.doc_gen.wrapping_sub(before.revision.1);
         let recalc_delta = self
             .doc
             .calc
@@ -539,7 +562,7 @@ impl SheetApp {
         if gen_delta != recalc_delta {
             return Err("计算核对期间工作簿发生非重算编辑，请重新核对。".into());
         }
-        Ok(gen_delta > 0)
+        Ok(gen_delta > 0 || epoch_delta > 0)
     }
 
     pub(super) fn ai_values_calculated(&self) -> bool {
@@ -853,8 +876,7 @@ impl SheetApp {
                 }
                 let check_live = |app: &Self| -> Result<(), String> {
                     if *allow_same_session_edits {
-                        let cur_rev = app.ai_calc_revision();
-                        if cur_rev.0 != token.revision.0 || cur_rev.2 != token.revision.2 {
+                        if app.calc_token_epoch_delta(token).is_none() {
                             return Err("核对表格期间工作簿已切换、恢复或协作会话已变更".into());
                         }
                         Ok(())

@@ -3122,13 +3122,19 @@ impl SheetApp {
             }
         }
 
+        let mut unsent_cells: Vec<String> = Vec::new();
         if !note_diffs.is_empty() || !thread_diffs.is_empty() {
             let delegated_scope = self
                 .net
                 .is_some()
                 .then(crate::collab_session::scoped_delegated_pre_broadcast_meta);
-            let synced = self.send_comment_diffs_ordered(si, &note_diffs, &thread_diffs);
-            if !synced {
+            // Colleagues already have every cell sent before a failure: keep exactly those
+            // locally and drop the rest, so that all copies stay the same.
+            let unsent = self.send_comment_diffs_ordered(si, &note_diffs, &thread_diffs, true);
+            unsent_cells = unsent.iter().map(|&(r, c)| cell_name(r, c)).collect();
+            note_diffs.retain(|(pos, _, _)| !unsent.contains(pos));
+            thread_diffs.retain(|(pos, _, _)| !unsent.contains(pos));
+            if note_diffs.is_empty() && thread_diffs.is_empty() {
                 drop(delegated_scope);
                 let msg = "批注未能同步到协作成员，已撤回本地修改".to_owned();
                 self.status = msg.clone();
@@ -3138,7 +3144,7 @@ impl SheetApp {
                 );
             }
             self.wb.apply_comment_diffs(si, &note_diffs, &thread_diffs);
-            for key in removed {
+            for key in removed.into_iter().filter(|key| !unsent.contains(&(key.row, key.col))) {
                 self.doc.comments.pinned_comments.remove(&(sheet_id, key));
                 self.doc.comments.comment_card_offsets.remove(&(sheet_id, key));
                 self.doc.comments.hidden_in_show_all.remove(&(sheet_id, key));
@@ -3161,6 +3167,24 @@ impl SheetApp {
         }
 
         let sh_name = self.wb.sheet(si).name.clone();
+        if !unsent_cells.is_empty() {
+            let msg = format!(
+                "部分批注未能同步到协作成员，以下单元格未修改：{}",
+                unsent_cells.join("、")
+            );
+            self.status = msg.clone();
+            return (
+                format!("管理批注：{sh_name}（部分生效）"),
+                json!({
+                    "ok": true,
+                    "partial": true,
+                    "sheet": sh_name,
+                    "not_applied_cells": unsent_cells,
+                    "warning": msg,
+                    "errors": errors,
+                }),
+            );
+        }
         let log = format!("管理批注：{sh_name}（生效 {applied} 项，跳过 {skipped} 项）");
         (
             log,

@@ -2103,6 +2103,11 @@ fn has_dangerous_executable_extension(target: &str) -> Option<&'static str> {
         .split(['#', '?'])
         .next()
         .unwrap_or(decoded.as_str());
+    // `#` is a legal file name character, so `report.pdf#.exe` must be judged as a whole too.
+    executable_extension_of(no_frag).or_else(|| executable_extension_of(&decoded))
+}
+
+fn executable_extension_of(no_frag: &str) -> Option<&'static str> {
     // Strip a leading Windows drive prefix (`C:evil.exe`, `D:payload.bat`, `file:///C:evil.exe`)
     // before stripping NTFS alternate data streams (`evil.exe::$DATA` or `evil.exe:stream`).
     fn strip_drive(s: &str) -> &str {
@@ -5077,6 +5082,7 @@ mod tests {
         }
         for tricky in [
             r"\\evil\share\run.lnk",
+            r"C:\Temp\report.pdf#.exe",
             "file:///C:/Temp/evil.ps1",
             "file:///C:/Temp/evil%2eexe",
             r"C:\Temp\evil.bat::$DATA",

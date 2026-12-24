@@ -94,6 +94,21 @@ fn looks_like_unc_or_device_prefix(s: &str) -> bool {
     s.starts_with(r"\\") || s.starts_with("//")
 }
 
+/// `\\server\share...` at the start of `s` (not a lone `\\` or a `//` comment).
+fn looks_like_unc_share(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix(r"\\") else {
+        return false;
+    };
+    let mut parts = rest.split('\\');
+    let server_ok = parts
+        .next()
+        .is_some_and(|p| !p.is_empty() && !p.contains(char::is_whitespace));
+    server_ok && parts.next().is_some_and(|p| !p.trim().is_empty())
+}
+
+/// Told to the model when a message names a network share, so the user learns how to attach it.
+const UNC_NOT_ATTACHED_NOTE: &str = "（提示：出于安全考虑，消息中的网络共享路径不会自动附带。请告知用户点击输入框左下角的 + 按钮，手动添加该文件或文件夹。）";
+
 fn looks_like_host_path(s: &str) -> bool {
     // Explicitly allow only local Windows drive paths; UNC / device paths are NEVER auto-probed.
     !looks_like_unc_or_device_prefix(s) && looks_like_drive_prefix(s)
@@ -458,6 +473,7 @@ pub(crate) fn ingest_pasted_paths_in_prompt(
     let mut attached_inputs: Vec<(PathBuf, String)> = Vec::new();
     let mut custom_output_dir: Option<PathBuf> = None;
     let mut added_mounts = false;
+    let mut saw_unc = false;
 
     let mut pos = 0usize;
     while pos < prompt.len() {
@@ -521,6 +537,7 @@ pub(crate) fn ingest_pasted_paths_in_prompt(
             out.push_str(&replacement);
             pos += span_len;
         } else {
+            saw_unc |= can_start_unquoted_path(prompt, pos) && looks_like_unc_share(rest);
             let ch = rest.chars().next().unwrap();
             out.push(ch);
             pos += ch.len_utf8();
@@ -528,6 +545,10 @@ pub(crate) fn ingest_pasted_paths_in_prompt(
     }
     if added_mounts {
         ai.refresh_mount_hint_stats();
+    }
+    if saw_unc {
+        out.push_str("\n\n");
+        out.push_str(UNC_NOT_ATTACHED_NOTE);
     }
 
     PastedPathIngest {
@@ -568,6 +589,7 @@ mod tests {
         let res_unc = ingest_pasted_paths_in_prompt(&mut ai, 1, &unc_prompt);
         assert!(res_unc.attached_inputs.is_empty());
         assert!(res_unc.custom_output_dir.is_none());
+        assert_eq!(res_unc.wire_prompt.matches(UNC_NOT_ATTACHED_NOTE).count(), 1);
         assert!(ai.sandbox_mounts.is_empty());
         assert!(ai.sandbox_output_dir.is_none());
 
@@ -613,5 +635,6 @@ mod tests {
         assert_eq!(res_ok.attached_inputs.len(), 1);
         assert_eq!(res_ok.attached_inputs[0].0, safe_dir);
         assert!(res_ok.wire_prompt.contains("/input"));
+        assert!(!res_ok.wire_prompt.contains(UNC_NOT_ATTACHED_NOTE));
     }
 }

@@ -248,6 +248,11 @@ fn filter_description(f: Option<&Filter>) -> String {
 }
 
 impl RulePlan {
+    /// Conditional formats and validation are sent through the ordered room edit queue.
+    pub(super) fn uses_room_queue(&self) -> bool {
+        matches!(self, Self::Conditional(_) | Self::Validation(_))
+    }
+
     pub(super) fn summary(&self, sh: &Sheet, rect: Region) -> (String, String) {
         match self {
             Self::Filter(f) => (

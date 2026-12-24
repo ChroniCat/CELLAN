@@ -23,6 +23,8 @@ pub(crate) struct QueuedPaste {
     badge: Option<LastPasteState>,
     pub(crate) local_image_redo: Option<u64>,
     ai_undo: Option<(usize, u64)>,
+    /// The AI was already told this edit could not be confirmed: never resubmit it later.
+    abandoned: bool,
 }
 
 #[cfg(test)]
@@ -41,6 +43,7 @@ impl SheetApp {
     }
     pub(crate) fn reset_room_tracking(&mut self) {
         let mut queue = std::mem::take(&mut self.doc.collab.shift_intro.conditional_queue);
+        queue.retain(|q| !q.abandoned);
         for q in &mut queue {
             q.state =
                 State::Conflict("协作会话已切换，此笔编辑仍保留在原协作会话的坐标与内容上".into());
@@ -239,6 +242,7 @@ impl SheetApp {
             badge,
             local_image_redo: None,
             ai_undo: None,
+            abandoned: false,
         });
         true
     }
@@ -263,6 +267,7 @@ impl SheetApp {
             || self.doc.collab.in_snapshot
             || !self.net.as_ref().is_some_and(|n| n.is_live())
         {
+            self.abandon_queued_paste(id);
             return Some(Err(format!(
                 "协作会话已断开或正在同步，无法核实{label}，请先核对工作簿再重试"
             )));
@@ -279,6 +284,20 @@ impl SheetApp {
             return Some(Err(reason));
         }
         None
+    }
+
+    /// Withdraws an AI edit whose receipt was lost. The AI may retry it, so resubmitting the
+    /// original after reconnecting would apply the same change twice.
+    fn abandon_queued_paste(&mut self, id: u64) {
+        let doc = self.doc_uid;
+        self.doc.collab.shift_intro.conditional_queue.retain_mut(|q| {
+            if q.id != id || q.doc != doc || q.phase != CellShiftPhase::Forward {
+                return true;
+            }
+            q.abandoned = true;
+            // Already sent: keep it until the host's answer or the reconnect settles it.
+            matches!(q.state, State::Submitted)
+        });
     }
 
     /// Mark only the explicitly requested AI undo. Ordinary Ctrl+Z must never
@@ -337,6 +356,10 @@ impl SheetApp {
         if let Some(q) = self.doc.collab.shift_intro.conditional_queue.front_mut()
             && matches!(q.state, State::Submitted)
         {
+            if q.abandoned {
+                self.doc.collab.shift_intro.conditional_queue.pop_front();
+                return;
+            }
             q.state = if reason.contains("重连后宿主未确认")
                 || reason.contains("重连后主持人未确认")
             {

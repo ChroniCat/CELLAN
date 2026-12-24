@@ -2406,6 +2406,8 @@ impl SheetApp {
                 self.doc.collab.pending_ooxml = None;
             }
         }
+        // Must run before the shared baseline is taken from `self.wb`.
+        self.abort_pending_ai_writes_before_hosting();
         let mut peer = Peer::new(site);
         match net::host_auto_avoiding_ports(
             election.as_ref().map_or(&[], |e| e.legacy_ports.as_slice()),

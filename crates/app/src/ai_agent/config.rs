@@ -12,8 +12,62 @@ const AI_KEY_DPAPI_ENTROPY: &[u8] = b"CELLAN-AI-CONFIG-V1";
 const AI_MCP_DPAPI_ENTROPY: &[u8] = b"CELLAN-AI-MCP-V1";
 const AI_KEY_DPAPI_PREFIX: &str = "dpapi:";
 
-/// Restricts a sensitive config file's DACL to Owner (`OW`) and LocalSystem (`SY`) only,
-/// blocking inherited ACEs from parent directories so other local accounts cannot read `ai.ini`.
+/// String SID of the account running this process.
+#[cfg(windows)]
+fn current_user_sid() -> Result<String, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertSidToStringSidW(sid: *const std::ffi::c_void, out: *mut *mut u16) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    let fail = || format!("无法读取当前用户标识：{}", std::io::Error::last_os_error());
+    let mut token: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(fail());
+    }
+    // `u64` elements keep the buffer aligned for `TOKEN_USER`.
+    let mut buf = [0u64; 32];
+    let mut needed = 0u32;
+    let read = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buf) as u32,
+            &mut needed,
+        )
+    };
+    let read_err = (read == 0).then(fail);
+    unsafe { CloseHandle(token) };
+    if let Some(err) = read_err {
+        return Err(err);
+    }
+    let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+    let mut raw: *mut u16 = std::ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(user.User.Sid.cast(), &mut raw) } == 0 || raw.is_null() {
+        return Err(fail());
+    }
+    let mut len = 0usize;
+    while unsafe { *raw.add(len) } != 0 {
+        len += 1;
+    }
+    let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(raw, len) });
+    unsafe { LocalFree(raw.cast()) };
+    Ok(sid)
+}
+
+/// Restricts a sensitive config file's DACL to the current user, Owner (`OW`) and LocalSystem
+/// (`SY`), blocking inherited ACEs so other local accounts cannot read `ai.ini`.
+///
+/// The user is named explicitly because a file written while elevated is owned by the
+/// Administrators group: with `OW` alone, the same user could no longer read the settings
+/// after starting CELLAN normally.
 #[cfg(windows)]
 fn restrict_owner_only_file(path: &Path) -> Result<(), String> {
     use std::ffi::c_void;
@@ -34,7 +88,7 @@ fn restrict_owner_only_file(path: &Path) -> Result<(), String> {
     }
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
-    let acl: Vec<u16> = "D:P(A;;FA;;;OW)(A;;FA;;;SY)"
+    let acl: Vec<u16> = format!("D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;{})", current_user_sid()?)
         .encode_utf16()
         .chain([0])
         .collect();
@@ -924,7 +978,7 @@ mod tests {
         assert_eq!(loaded.api_key, "sk-key-777");
         assert_eq!(loaded.mcp_servers, vec![srv.clone()]);
 
-        // Verify owner-only protected DACL on ai.ini (`D:P(A;;FA;;;OW)(A;;FA;;;SY)`).
+        // Verify the protected DACL on ai.ini: current user, owner and SYSTEM only.
         {
             use std::ffi::c_void;
             use std::os::windows::ffi::OsStrExt;
@@ -980,6 +1034,12 @@ mod tests {
             assert!(
                 sddl.starts_with("D:P") && sddl.contains(";;;OW)") && !sddl.contains(";;;WD)") && !sddl.contains(";;;BU)"),
                 "ai.ini DACL must be owner-only protected, got: {sddl}"
+            );
+            // Well-known accounts print as an alias (`LA`), so compare by entry count and access.
+            assert_eq!(
+                sddl.matches("(A;;FA;;;").count(),
+                3,
+                "the current user needs an explicit entry even when a group owns the file: {sddl}"
             );
         }
 

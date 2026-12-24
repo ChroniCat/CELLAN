@@ -5713,38 +5713,49 @@ pub(crate) fn apply_undo_atomic(host: &mut impl StructuralOpsHost, redo: bool) -
     let Some(gid) = offline_group else {
         return apply_undo(host, redo);
     };
+    let start = undo_entries_left(host, redo);
     if !apply_undo(host, redo) {
         return false;
     }
-    let mut applied_count = 1usize;
     while host.ctx_mut().undo.next_group_id(redo) == Some(gid) {
         if !apply_undo(host, redo) {
             let failure_status = host.ctx_mut().status.clone();
-            for _ in 0..applied_count {
-                if !apply_undo(host, !redo) {
+            // A conflicting entry can be partly applied and already popped, so restore by
+            // stack depth rather than by the number of successful steps.
+            while undo_entries_left(host, redo) < start {
+                let left = undo_entries_left(host, redo);
+                if !apply_undo(host, !redo) || undo_entries_left(host, redo) <= left {
                     break;
                 }
             }
             *host.ctx_mut().status = failure_status;
             return false;
         }
-        applied_count += 1;
     }
     true
 }
 
-/// 连续撤销或重做指定步数（供 QAT 历史下拉菜单一键回退多步）
+fn undo_entries_left(host: &mut impl StructuralOpsHost, redo: bool) -> usize {
+    let (done, undone) = host.ctx_mut().undo.depth();
+    if redo { undone } else { done }
+}
+
+/// 连续撤销或重做指定步数（供 QAT 历史下拉菜单一键回退多步）。
+/// 下拉菜单逐条列出历史，因此按实际消耗的条目计数：一组 AI 编辑占多条但一次撤完，
+/// 不会再多撤用户没有选中的更早操作。
 pub(crate) fn apply_undo_steps(
     host: &mut impl StructuralOpsHost,
     redo: bool,
     count: usize,
 ) -> usize {
     let mut done = 0usize;
-    for _ in 0..count {
+    while done < count {
+        let before = undo_entries_left(host, redo);
         if !apply_undo_atomic(host, redo) {
             break;
         }
-        done += 1;
+        // A room request is only confirmed later and leaves the depth unchanged for now.
+        done += before.saturating_sub(undo_entries_left(host, redo)).max(1);
     }
     if done > 1 {
         *host.ctx_mut().status = if redo {

@@ -25,8 +25,9 @@
 //!   * `CREATE_NO_WINDOW`.
 //! - Installs a CPython PEP 578 `sys.addaudithook` in the bootstrap shim as
 //!   defense-in-depth, blocking `socket.*`, `subprocess.*`, `os.system`,
-//!   `os.popen`, `os.spawn*`, `ctypes.*`, `winreg.*`, `webbrowser.*`, and `open`
-//!   outside Python stdlib / `isolated_dir`.
+//!   `os.popen`, `os.spawn*`, `webbrowser.*`, and `open` outside Python stdlib /
+//!   `isolated_dir`. `ctypes.*` and `winreg.*` are blocked for user code only, since
+//!   numpy, pandas and openpyxl need them while importing.
 //! - Runs all CELLAN workbook/file/export host calls over framed JSON-lines stdio
 //!   into the parent's [`WorkbookBridge`] and create-only `fs_guard`, so every
 //!   workbook write still lands as an atomic [`StagedWorkbookPatch`].
@@ -315,6 +316,8 @@ def _install_audit_hook():
     _fspath = os.fspath
     _sep = os.sep
     _isdir = os.path.isdir
+    _dirname = os.path.dirname
+    _basename = os.path.basename
     _o_wronly = getattr(os, "O_WRONLY", 1)
     _o_rdwr = getattr(os, "O_RDWR", 2)
     _o_creat = getattr(os, "O_CREAT", 0x0100)
@@ -369,8 +372,6 @@ def _install_audit_hook():
         "socket.",
         "subprocess.",
         "os.spawn",
-        "ctypes.",
-        "winreg.",
         "webbrowser.",
         "http.client.",
         "ftplib.",
@@ -389,8 +390,6 @@ def _install_audit_hook():
         "os.exec",
         "os.kill",
         "os.startfile",
-        "os.putenv",
-        "os.unsetenv",
         "urllib.Request",
         "_winapi.CreateProcess",
         "msvcrt.open_osfhandle",
@@ -422,7 +421,41 @@ def _install_audit_hook():
         "pathlib.Path.rglob",
     ))
 
+    # Installed packages (numpy, pandas, openpyxl) load DLLs and read the registry while
+    # importing, so these events are refused only when user code triggers them. The
+    # zero-capability AppContainer stays the real boundary for what those calls can reach.
+    _LIBRARY_ONLY_PREFIXES = ("ctypes.", "winreg.")
+    _getframe = sys._getframe
+    _library_files = {}
+
+    def _is_library_file(filename):
+        known = _library_files.get(filename)
+        if known is None:
+            if filename.startswith("<frozen "):
+                known = True
+            else:
+                try:
+                    target = _canon(filename)
+                    known = any(_within(target, root) for root in _read_roots_tuple)
+                except Exception:
+                    known = False
+            _library_files[filename] = known
+        return known
+
+    def _called_from_library():
+        # Skip the ctypes package itself: `ctypes.WinDLL(...)` in user code raises the
+        # event from inside ctypes, one or more frames above the real caller.
+        frame = _getframe(2)
+        while frame is not None:
+            name = frame.f_code.co_filename
+            if _basename(_dirname(name)).lower() != "ctypes":
+                return _is_library_file(name)
+            frame = frame.f_back
+        return False
+
     def _cellan_audit_hook(event, args):
+        if event.startswith(_LIBRARY_ONLY_PREFIXES) and not _called_from_library():
+            raise PermissionError(f"CELLAN sandbox blocked '{event}'")
         if event in _DENY_EXACT:
             raise PermissionError(f"CELLAN sandbox blocked '{event}'")
         for _pfx in _DENY_PREFIXES:
@@ -1784,6 +1817,13 @@ unsafe extern "system" {
         security_descriptor: *mut *mut std::ffi::c_void,
         security_descriptor_size: *mut u32,
     ) -> i32;
+    fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        security_descriptor: *const std::ffi::c_void,
+        string_sd_revision: u32,
+        security_information: u32,
+        string_security_descriptor: *mut *mut u16,
+        string_security_descriptor_len: *mut u32,
+    ) -> i32;
     fn SetFileSecurityW(
         lp_file_name: *const u16,
         security_information: u32,
@@ -2039,13 +2079,54 @@ fn python_runtime_acl_dirs(exe: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Returns `true` when the directory already grants inheritable read+execute to our
+/// AppContainer SID or to `ALL APPLICATION PACKAGES` (`AC`), so its ACL can stay untouched.
+#[cfg(windows)]
+fn dacl_already_grants_app_container_rx(
+    security_descriptor: *const std::ffi::c_void,
+    sid_str: &str,
+) -> bool {
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    let mut raw_ptr: *mut u16 = std::ptr::null_mut();
+    let mut len = 0u32;
+    let ok = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            security_descriptor,
+            1,
+            DACL_SECURITY_INFORMATION,
+            &mut raw_ptr,
+            &mut len,
+        )
+    };
+    if ok == 0 || raw_ptr.is_null() {
+        return false;
+    }
+    let sddl =
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(raw_ptr, len as usize) });
+    unsafe { LocalFree(raw_ptr.cast()) };
+    sddl_grants_inheritable_rx(sddl.trim_end_matches('\0'), sid_str)
+}
+
+#[cfg(windows)]
+fn sddl_grants_inheritable_rx(sddl: &str, sid_str: &str) -> bool {
+    sddl.split('(').skip(1).any(|ace| {
+        let fields: Vec<&str> = ace.split(')').next().unwrap_or("").split(';').collect();
+        fields.len() >= 6
+            && fields[0] == "A"
+            && fields[1].contains("OI")
+            && fields[1].contains("CI")
+            && matches!(fields[2], "0x1200a9" | "GXGR" | "GRGX" | "FA" | "GA")
+            && (fields[5] == "AC" || fields[5] == sid_str)
+    })
+}
+
 /// Best-effort grants inheritable Read+Execute (`FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`)
 /// to our AppContainer SID on the Python runtime directory (cached once per process).
 /// System directories such as `C:\Program Files\Python3xx` already grant RX to
 /// `ALL APPLICATION PACKAGES`, so `ERROR_ACCESS_DENIED` on system-owned dirs is benign;
 /// if the directory truly blocks execution, `CreateProcessW` will fail closed right after.
 #[cfg(windows)]
-fn ensure_app_container_python_rx_acl(exe: &Path, sid: *mut std::ffi::c_void) {
+fn ensure_app_container_python_rx_acl(exe: &Path, sid: *mut std::ffi::c_void, sid_str: &str) {
     const SE_FILE_OBJECT: u32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const GRANT_ACCESS: u32 = 1;
@@ -2079,6 +2160,15 @@ fn ensure_app_container_python_rx_acl(exe: &Path, sid: *mut std::ffi::c_void) {
             )
         };
         if get_status != 0 {
+            continue;
+        }
+        // Rewriting the ACL walks the whole Python tree; skip it once access is in place.
+        if dacl_already_grants_app_container_rx(sd, sid_str) {
+            unsafe { LocalFree(sd) };
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key);
             continue;
         }
         let ea = ExplicitAccessW {
@@ -2159,7 +2249,7 @@ fn spawn_with_app_container_profile(
     //    and RX on the Python runtime directory only.
     apply_app_container_isolated_dir_acl(cwd, &sid_str)
         .map_err(|e| format!("{APP_CONTAINER_UNAVAILABLE_PREFIX}{e}"))?;
-    ensure_app_container_python_rx_acl(exe, sid_guard.as_ptr());
+    ensure_app_container_python_rx_acl(exe, sid_guard.as_ptr(), &sid_str);
 
     // 3. Create inheritable stdio pipes; mark parent ends non-inheritable.
     let sa = SECURITY_ATTRIBUTES {
@@ -3807,6 +3897,88 @@ print('ospy-ok', total)
                 is_app_container_unavailable_error(&err),
                 "expected AppContainer unavailable prefix, got: {err}"
             );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn os_python_acl_check_recognizes_existing_app_container_access() {
+        let sid = "S-1-15-2-1-2-3";
+        // `C:\Program Files` style ACL and a folder CELLAN already granted.
+        assert!(sddl_grants_inheritable_rx(
+            "D:AI(A;ID;0x1200a9;;;AC)(A;OICIIOID;GXGR;;;AC)",
+            sid
+        ));
+        assert!(sddl_grants_inheritable_rx(
+            &format!("D:(A;OICI;0x1200a9;;;{sid})(A;OICI;FA;;;SY)"),
+            sid
+        ));
+        // No inheritance, a deny entry, or another account must not count.
+        assert!(!sddl_grants_inheritable_rx("D:(A;;0x1200a9;;;AC)", sid));
+        assert!(!sddl_grants_inheritable_rx("D:(D;OICI;FA;;;AC)", sid));
+        assert!(!sddl_grants_inheritable_rx("D:(A;OICI;FA;;;SY)", sid));
+    }
+
+    #[test]
+    fn os_python_sandbox_imports_installed_data_libraries_but_blocks_direct_ctypes_and_registry() {
+        let _env = TestEnv::new("os-python-data-libs");
+        let backend = OsPythonBackend::new(OsPythonConfig::default());
+        if !backend.is_available() {
+            return;
+        }
+        let host = SimpleHost::new();
+        let code = r#"
+import importlib.util
+out = {}
+for name in ("numpy", "pandas", "openpyxl"):
+    if importlib.util.find_spec(name) is None:
+        continue
+    try:
+        __import__(name)
+        out[name] = "ok"
+    except BaseException as exc:
+        out[name] = f"{type(exc).__name__}: {exc}"
+
+import ctypes
+import winreg
+
+def blocked(fn):
+    try:
+        fn()
+        return "ALLOWED"
+    except PermissionError:
+        return "BLOCKED"
+
+{
+    "libs": out,
+    "dlopen": blocked(lambda: ctypes.WinDLL("user32.dll")),
+    "dlsym": blocked(lambda: ctypes.windll.kernel32.GetTickCount),
+    "registry": blocked(lambda: winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Software")),
+}
+"#;
+        let req = CodeExecRequest {
+            expected_revision: Some(host.current_revision().unwrap()),
+            code: code.to_owned(),
+            summary: "data library import check".to_owned(),
+            backend: SandboxBackendKind::OsPython,
+            mounts: Vec::new(),
+            output_dir: None,
+            slice: None,
+            warm_session: false,
+            allow_workbook_writes: false,
+            allow_disk_exports: false,
+            timeout_ms: Some(90_000),
+            max_memory_bytes: Some(1024 * 1024 * 1024),
+        };
+        let out = backend
+            .execute(req, &host, &CancelToken::new(), &mut |_| {})
+            .expect("sandboxed python execution");
+        assert!(out.ok, "script unexpectedly failed: {:?}", out.error);
+        for (name, status) in out.value["libs"].as_object().unwrap() {
+            assert_eq!(status, "ok", "installed library `{name}` must import in the sandbox");
+        }
+        for key in ["dlopen", "dlsym", "registry"] {
+            assert_eq!(out.value[key], json!("BLOCKED"), "{key}: {}", out.value);
         }
     }
 

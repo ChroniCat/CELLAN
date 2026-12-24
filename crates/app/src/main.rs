@@ -20285,14 +20285,12 @@ impl doc_io::DocIoHost for SheetApp {
         self.doc.bump_instance_epoch();
         self.on_ai_session_boundary_changed(
             "工作簿已从恢复副本替换，当前 AI 会话已重置。",
-            true,
         );
         self.ai.clear_sandbox_mounts();
     }
     fn abort_ai_for_reload(&mut self) {
         self.on_ai_session_boundary_changed(
             "正在从磁盘重新加载工作簿，当前 AI 会话已终止。",
-            true,
         );
     }
     fn ai_recalculated(&mut self, previous_gen: u64) { SheetApp::ai_recalculated(self, previous_gen); }

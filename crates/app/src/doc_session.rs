@@ -401,9 +401,11 @@ pub(crate) struct DocCalcState {
     pub(crate) bg_scenario_summary_rx: Option<Receiver<BgScenarioSummaryDone>>,
     /// 异步模拟运算表结果回传通道
     pub(crate) bg_data_table_rx: Option<Receiver<BgDataTableDone>>,
-    /// 单调递增的纯后台静默重算完成计数（仅在 `ApplyOutcome::FullySynced` 采纳并递增 `doc_gen` 时同步 +1，
-    /// 用于区分纯公式重算完成与本地/远端协作编辑）。
+    /// 仅因公式重算（后台静默重算、F9、保存时采纳重算结果）而递增 `doc_gen` 的次数，
+    /// 用于区分纯公式重算与本地/远端协作编辑。每处重算递增 `doc_gen` 时都必须同步 +1。
     pub(crate) silent_recalc_gen_bumps: u64,
+    /// 仅因公式重算（打开后首次重算、F9）而递增 `wb_epoch` 的次数，用于区分纯公式重算与换表、恢复。
+    pub(crate) recalc_epoch_bumps: u64,
 }
 
 impl DocCalcState {
@@ -432,7 +434,13 @@ impl DocCalcState {
             bg_scenario_summary_rx: None,
             bg_data_table_rx: None,
             silent_recalc_gen_bumps: 0,
+            recalc_epoch_bumps: 0,
         }
+    }
+
+    /// 记录一次由公式重算引起的 `doc_gen` 递增。
+    pub(crate) fn note_recalc_gen_bump(&mut self) {
+        self.silent_recalc_gen_bumps = self.silent_recalc_gen_bumps.wrapping_add(1);
     }
 
     /// 释放已绑定到当前文档会话的临时交互后台通道（切离/停泊标签时调用，防止大结果滞留内存或切回误报过期）。

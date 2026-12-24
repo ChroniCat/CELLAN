@@ -1330,6 +1330,8 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     }
                     c.doc.calc.manual_calc = c.wb.calc_manual;
                     c.workspace.wb_epoch += 1;
+                    c.doc.calc.recalc_epoch_bumps = c.doc.calc.recalc_epoch_bumps.wrapping_add(1);
+                    c.doc.calc.note_recalc_gen_bump();
                     c.doc.collab.history_last_epoch = c.workspace.wb_epoch;
                     replace_deps(&mut c.doc.calc.deps, deps.into());
                     c.doc.calc.pending_dep_updates.clear();
@@ -1492,6 +1494,8 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     } else {
                         let mut deps_slot = Some(deps);
                         c.workspace.wb_epoch += 1;
+                        c.doc.calc.recalc_epoch_bumps =
+                            c.doc.calc.recalc_epoch_bumps.wrapping_add(1);
                         let xlinks_auto_updated: Vec<String> = wb
                             .links
                             .iter()

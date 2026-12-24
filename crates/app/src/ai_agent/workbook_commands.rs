@@ -381,6 +381,14 @@ impl Plan {
                 }
             }
             Command::Rule(rule) => {
+                // Queued behind an earlier edit, the rule could wait forever: a rejected front
+                // item stays until the user resolves it.
+                if app.net.is_some()
+                    && rule.uses_room_queue()
+                    && !app.doc.collab.shift_intro.conditional_queue.is_empty()
+                {
+                    return Err("之前的协作编辑尚未确认，请先处理后再修改条件格式或数据验证".into());
+                }
                 let queued_before = app.last_forward_paste_tx();
                 rule.apply(app, self.range)?;
                 if let Some(tx_id) = app.last_forward_paste_tx()

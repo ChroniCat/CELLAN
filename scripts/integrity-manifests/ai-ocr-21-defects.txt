@@ -1,7 +1,9 @@
-# AI Agent OCR 21-defect remediation & cross-branch integration regression suite (C-1..C-7, H-1..H-8, M-1..M-6; 28 required regressions).
+# AI Agent OCR 21-defect remediation & cross-branch integration regression suite (C-1..C-7, H-1..H-8, M-1..M-6; required regressions).
 # --- Sandbox, Security & Prompt Hygiene (C-1, C-2, H-1, H-2, H-5, M-1, M-2, M-3) ---
 app-bin ai_runtime::os_python::tests::os_python_default_config_blocks_child_processes_and_fails_closed_without_fallback
 app-bin ai_runtime::os_python::tests::os_python_app_container_and_audit_hook_block_network_subprocess_ctypes_and_host_reads
+app-bin ai_runtime::os_python::tests::os_python_acl_check_recognizes_existing_app_container_access
+app-bin ai_runtime::os_python::tests::os_python_sandbox_imports_installed_data_libraries_but_blocks_direct_ctypes_and_registry
 app-bin small_dialogs::cell_sheet::tests::external_hyperlink_security_blocks_dangerous_schemes_and_executables_and_confirms_non_web
 app-bin ai_runtime::tools::tests::cumulative_overwrite_threshold_blocks_49_plus_49_chunking_and_clears
 app-bin ai_runtime::sandbox_backend::tests::guarded_sandbox_host_counts_cleared_non_blank_cells_without_style_only_false_positives
@@ -31,3 +33,11 @@ app-bin ai_agent::turn::tests::tx_perm_m6_overlapping_set_cells_style_merge_and_
 app-bin ai_agent::workbook_commands::tests::tx_perm_m5_workbook_commands_use_host_authoritative_locks_and_lease_ttl
 # --- Cross-branch integration (compound rollback + session boundary + H-1 counter reset) ---
 app-bin ai_agent::turn::tests::ai_ocr_cross_branch_integration_compound_rollback_and_session_counter_reset
+# --- Re-review fixes: idle conversation, recalculation tokens, dirty flag, grouped undo menu, comments, rule queue ---
+app-bin ai_agent::turn::tests::failed_waiting_patch_keeps_unsaved_changes_marked_and_leaves_the_user_sheet
+app-bin ai_agent::turn::tests::starting_to_host_rolls_back_a_half_applied_ai_patch_before_sharing
+app-bin ai_agent::turn::tests::idle_ai_conversation_survives_tab_switch_and_collaboration_boundary
+app-bin ai_agent::turn::tests::ai_read_survives_pure_recalculation_but_not_workbook_replacement
+app-bin ai_agent::turn::tests::undo_history_menu_never_undoes_older_steps_than_selected
+app-bin ai_agent::turn::tests::partly_sent_ai_comments_keep_every_copy_identical
+app-bin ai_agent::turn::tests::ai_rule_never_waits_behind_or_outlives_an_unconfirmed_room_edit
