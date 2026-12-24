@@ -1806,6 +1806,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
         let poll_res = c.tasks.poll_save(c.wb);
         c.tasks.save_poll_deps = None;
         if let Some(result) = poll_res {
+            let save_requesters = std::mem::take(&mut c.tasks.pending_save_requesters);
             match result {
                 Ok((path, applied)) => {
                     let receipt_check = c.tasks.take_last_save_receipt_check();
@@ -1979,6 +1980,13 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                 }
                 Err(error) => {
                     let detail = format_save_error_detail(c.wb, error);
+                    if !save_requesters.is_empty()
+                        && let Some(net) = c.net.as_ref().filter(|n| n.hosting)
+                    {
+                        for site in save_requesters {
+                            net.reject_save_request(site, format!("主持人保存失败：{detail}"));
+                        }
+                    }
                     if c.workspace.save_all_before_exit
                         || c.workspace.pending_tab_closes.contains(c.doc_uid)
                     {
@@ -2048,6 +2056,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                 .filter(|_| doc.core.wb.biff8_source.is_none())
                 .and_then(|_| doc.core.wb.shared_disk_digest_for_current_path());
             if let Some(result) = doc.core.tasks.poll_save(&mut doc.core.wb) {
+                let save_requesters = std::mem::take(&mut doc.core.tasks.pending_save_requesters);
                 match result {
                     Ok((path, applied)) => {
                         let receipt_check = doc.core.tasks.take_last_save_receipt_check();
@@ -2219,6 +2228,13 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                     }
                     Err(error) => {
                         let detail = format_save_error_detail(&doc.core.wb, error);
+                        if !save_requesters.is_empty()
+                            && let Some(net) = doc.core.net.as_ref().filter(|n| n.hosting)
+                        {
+                            for site in save_requesters {
+                                net.reject_save_request(site, format!("主持人保存失败：{detail}"));
+                            }
+                        }
                         if c.workspace.save_all_before_exit
                             || c.workspace.pending_tab_closes.contains(&doc.core.doc_uid)
                         {

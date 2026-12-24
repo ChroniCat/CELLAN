@@ -3915,6 +3915,9 @@ impl SheetApp {
                                 }
                             } else {
                                 self.tasks.manual_save_queued |= self.wb.dirty;
+                                if !self.tasks.pending_save_requesters.contains(&site) {
+                                    self.tasks.pending_save_requesters.push(site);
+                                }
                             }
                         } else if self.wb.dirty {
                             if self.wb.document_signature_source.is_some() {
@@ -3971,6 +3974,9 @@ impl SheetApp {
                                 Ok(_) => {
                                     if let Some(pending) = &mut self.tasks.saving {
                                         pending.quiet = true;
+                                    }
+                                    if !self.tasks.pending_save_requesters.contains(&site) {
+                                        self.tasks.pending_save_requesters.push(site);
                                     }
                                 }
                                 Err(msg) => {

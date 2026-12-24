@@ -392,7 +392,13 @@ impl SheetApp {
                         use_wps_results: dialog.use_wps_results,
                     }),
                 );
-                if self.tasks.saving.is_none() {
+                if self.tasks.saving.is_some() {
+                    for site in requesters {
+                        if !self.tasks.pending_save_requesters.contains(&site) {
+                            self.tasks.pending_save_requesters.push(site);
+                        }
+                    }
+                } else {
                     if !requesters.is_empty() {
                         let reason = if self.status.trim().is_empty() {
                             "主持人暂时未能启动签名保存，请稍后重试。".to_string()
@@ -664,8 +670,85 @@ mod tests {
             "signed save must NOT set manual_save_queued"
         );
         drop(_pending_write);
+
+        // 4. Async resign/host save failure (active tab) MUST reject pending save requesters
+        //    so waiting guests clear `delegated_save_pending` instead of hanging forever.
+        let guest_site = guest.net.as_ref().expect("guest net").site;
+        guest.doc.collab.delegated_save_pending = Some((guest.doc_uid, Instant::now()));
+        let (tx_active, rx_active) = std::sync::mpsc::channel();
+        host.tasks.saving = Some(crate::document_tasks::PendingSave {
+            target: path.clone(),
+            rx: rx_active,
+            quiet: false,
+            used_dirty_graph: false,
+            host: host.save_host(),
+            original: Some(path.clone()),
+        });
+        host.tasks.pending_save_requesters.push(guest_site);
+        tx_active.send(Err("模拟签名证书取消".into())).unwrap();
+        host.poll_save();
+        assert!(host.tasks.pending_save_requesters.is_empty());
+        let active_err_deadline = Instant::now() + Duration::from_secs(5);
+        while guest.doc.collab.delegated_save_pending.is_some()
+            && Instant::now() < active_err_deadline
+        {
+            guest.poll_net();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            guest.doc.collab.delegated_save_pending.is_none(),
+            "async active host save failure must send SaveRejected to waiting guests"
+        );
+
+        // 5. Async resign/host save failure on a PARKED host tab MUST ALSO reject pending save requesters.
+        let host_uid = host.doc_uid;
+        host.open_new_tab_right_of(host_uid);
+        assert!(host.workspace.tabs.len() >= 2);
+        guest.doc.collab.delegated_save_pending = Some((guest.doc_uid, Instant::now()));
+        let (tx_parked, rx_parked) = std::sync::mpsc::channel();
+        {
+            let parked_doc = host
+                .workspace
+                .tabs
+                .iter_mut()
+                .find_map(|slot| match slot {
+                    crate::TabSlot::Parked(doc) => Some(doc),
+                    crate::TabSlot::Active => None,
+                })
+                .expect("original signed host tab must be parked");
+            parked_doc.core.tasks.saving = Some(crate::document_tasks::PendingSave {
+                target: path.clone(),
+                rx: rx_parked,
+                quiet: false,
+                used_dirty_graph: false,
+                host: None,
+                original: Some(path.clone()),
+            });
+            parked_doc.core.tasks.pending_save_requesters.push(guest_site);
+        }
+        tx_parked.send(Err("模拟后台签名保存失败".into())).unwrap();
+        host.poll_save();
+        let parked_err_deadline = Instant::now() + Duration::from_secs(5);
+        while guest.doc.collab.delegated_save_pending.is_some()
+            && Instant::now() < parked_err_deadline
+        {
+            guest.poll_net();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            guest.doc.collab.delegated_save_pending.is_none(),
+            "async parked host save failure must send SaveRejected to waiting guests"
+        );
+
         if let Some(n) = guest.net.take() {
             n.shutdown();
+        }
+        for slot in &mut host.workspace.tabs {
+            if let crate::TabSlot::Parked(doc) = slot
+                && let Some(n) = doc.core.net.take()
+            {
+                n.shutdown();
+            }
         }
         if let Some(n) = host.net.take() {
             n.shutdown();

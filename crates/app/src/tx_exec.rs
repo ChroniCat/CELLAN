@@ -2315,6 +2315,10 @@ impl SheetApp {
                 self.audit_note_merge(None, si, rect);
             }
         }
+        if self.doc.audit.audit_state.tracking_active(&self.wb) {
+            let changed_cells = self.audit_note_local_cow_cells_only(sheet_idx, before_sheet);
+            self.tasks.last_cow_audit_undo = after_id.map(|id| (id, changed_cells));
+        }
         // Narrow `RecalcScope::Full` to exact incremental cell seeds from the CoW diff when
         // no spill/array/table/precision-as-displayed condition requires a full recalculation.
         let recalc = match recalc {

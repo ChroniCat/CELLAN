@@ -561,6 +561,12 @@ pub(crate) struct DocumentTasks {
     /// A former guest must not automatically overwrite a shared workbook.
     pub autosave_after_detach: Option<bool>,
     pub saving: Option<PendingSave>,
+    /// Guest `site` IDs waiting on the currently in-flight `saving` task so async failure
+    /// sends `Msg::SaveRejected` instead of leaving guests stuck in `delegated_save_pending`.
+    pub pending_save_requesters: Vec<u32>,
+    /// Most recent `(undo_id, changed_cells)` already attributed by `commit_cow_batch_tx`,
+    /// reused by an immediately following `record_cow_batch_revision_and_audit` to avoid rescanning.
+    pub(crate) last_cow_audit_undo: Option<(u64, usize)>,
     /// Ordered after the edits represented by the next user-document save.
     pub(crate) revision_barrier: crate::RevisionBarrier,
     /// Set only by a user-document save, never for temporary exports or recovery snapshots.
@@ -2239,6 +2245,7 @@ impl DocumentTasks {
             && !snapshot.calc_iterate
             && !path_changed_with_env;
         let used_dirty_graph = deps.is_some() && use_graph;
+        self.pending_save_requesters.clear();
         self.saving = Some(PendingSave {
             target: target.clone(),
             rx,

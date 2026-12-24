@@ -3369,6 +3369,39 @@ impl SheetApp {
         }
     }
 
+    /// 仅按 CoW 页级/列块级 `Arc::ptr_eq` 快路径全量归属值/公式发生变更的单元格，并置访客待联署标记。
+    /// 返回本次发生值/公式变更的单元格数量（纯样式批改返回 0）。
+    pub(crate) fn audit_note_local_cow_cells_only(
+        &mut self,
+        sheet_idx: usize,
+        before: &sheetcore::Sheet,
+    ) -> usize {
+        if !self.doc.audit.audit_state.tracking_active(&self.wb) {
+            return 0;
+        }
+        let Some(author) = self.local_audit_author_lightweight() else {
+            return 0;
+        };
+        let Some(sh) = self.wb.sheets.get(sheet_idx) else {
+            return 0;
+        };
+        let sheet_id = sh.identity;
+        let mut changed_cells = 0usize;
+        let mut author_idx: Option<u16> = None;
+        sheetcore::audit::for_each_changed_cell(before, sh, |r, c| {
+            let map = DirtyCellAuthors::fork_or_mut(&mut self.doc.audit.audit_state.dirty_cell_authors);
+            let idx = *author_idx.get_or_insert_with(|| map.intern_author(&author));
+            map.insert_idx((sheet_id, r, c), idx);
+            changed_cells += 1;
+        });
+        if changed_cells > 0 && self.net.as_ref().is_some_and(|n| !n.hosting) {
+            let now = std::time::Instant::now();
+            self.doc.audit.audit_state.guest_attest_first_dirty.get_or_insert(now);
+            self.doc.audit.audit_state.guest_attest_last_dirty = Some(now);
+        }
+        changed_cells
+    }
+
     /// 本地大批量 CoW 单表编辑（粘贴/排序/去重/填充/导入，可能超过 200 格采样上限）全量审计归属：
     /// 利用页级/列块级 `Arc::ptr_eq` 快路径精确登记所有发生值/公式变更的单元格（绝不按 200 格截断），
     /// 若纯样式改动则按当前 `undo.top_undo_id()` 登记单条批量格式摘要，并在访客侧标记待联署。
@@ -3383,29 +3416,24 @@ impl SheetApp {
         if !self.doc.audit.audit_state.tracking_active(&self.wb) {
             return;
         }
-        let Some(author) = self.local_audit_author_lightweight() else {
-            return;
+        let top_id = self.undo.top_undo_id();
+        let changed_cells = match self
+            .tasks
+            .last_cow_audit_undo
+            .take_if(|(id, _)| Some(*id) == top_id)
+        {
+            Some((_, n)) => n,
+            None => self.audit_note_local_cow_cells_only(sheet_idx, before),
         };
-        let Some(sh) = self.wb.sheets.get(sheet_idx) else {
-            return;
-        };
-        let sheet_id = sh.identity;
-        let sheet_name = sh.name.clone();
-        let mut changed_cells = 0usize;
-        let mut author_idx: Option<u16> = None;
-        sheetcore::audit::for_each_changed_cell(before, sh, |r, c| {
-            let map = DirtyCellAuthors::fork_or_mut(&mut self.doc.audit.audit_state.dirty_cell_authors);
-            let idx = *author_idx.get_or_insert_with(|| map.intern_author(&author));
-            map.insert_idx((sheet_id, r, c), idx);
-            changed_cells += 1;
-        });
-        if changed_cells > 0 {
-            if self.net.as_ref().is_some_and(|n| !n.hosting) {
-                let now = std::time::Instant::now();
-                self.doc.audit.audit_state.guest_attest_first_dirty.get_or_insert(now);
-                self.doc.audit.audit_state.guest_attest_last_dirty = Some(now);
-            }
-        } else if !sample.is_empty() || total > 0 {
+        if changed_cells == 0 && (!sample.is_empty() || total > 0) {
+            let Some(author) = self.local_audit_author_lightweight() else {
+                return;
+            };
+            let Some(sh) = self.wb.sheets.get(sheet_idx) else {
+                return;
+            };
+            let sheet_id = sh.identity;
+            let sheet_name = sh.name.clone();
             let range = if let Some(first) = sample.first() {
                 let (mut r1, mut c1, mut r2, mut c2) = (first.row, first.col, first.row, first.col);
                 for d in sample {
@@ -9832,6 +9860,49 @@ mod tests {
             app.app.audit_keypair.as_ref(),
         );
         assert!(app.doc.audit.audit_state.pending_steps.iter().any(|s| s.undo_id == Some(extra_id)));
+
+        // 4. Direct `commit_cow_batch_tx` (WITHOUT `record_cow_batch_revision_and_audit`, e.g.
+        //    `clear_rects(ClearContents)` / sparse paste / Excel paste / Paste Special) MUST
+        //    overwrite prior remote `dirty_cell_authors` across >200 cells and sync undo steps.
+        let guest_kp = sheetcore::audit::generate_keypair().unwrap();
+        let guest_author = AuditAuthor {
+            display_name: "GuestBatch".into(),
+            os_user: "guest".into(),
+            machine: "PC-G".into(),
+            pubkey_hex: guest_kp.pubkey_hex.clone(),
+        };
+        let host_author = app.my_audit_author().unwrap();
+        {
+            let map = DirtyCellAuthors::fork_or_mut(&mut app.doc.audit.audit_state.dirty_cell_authors);
+            for r in 0..300u32 {
+                map.insert((sid, r, 0), &guest_author);
+            }
+        }
+        let before_direct_clear = app.wb.sheets[0].clone();
+        for r in 0..300u32 {
+            app.wb.sheets[0].set(r, 0, Cell::default());
+        }
+        let direct_id = app
+            .commit_cow_batch_tx(
+                "清除内容",
+                0,
+                &before_direct_clear,
+                (0, 0, 0),
+                sheetcore::tx::RecalcScope::None,
+                false,
+            )
+            .expect("direct CoW clear must push undo entry");
+        for r in [0u32, 199, 200, 299] {
+            assert_eq!(
+                app.doc.audit.audit_state.dirty_cell_authors.get(&(sid, r, 0)),
+                Some(&host_author),
+                "H17: direct commit_cow_batch_tx must overwrite stale guest author at row {r}"
+            );
+        }
+        assert!(
+            app.doc.audit.audit_state.pending_steps.iter().any(|s| s.undo_id == Some(direct_id)),
+            "H17: direct commit_cow_batch_tx must sync undo step"
+        );
         drop(env);
     }
 
