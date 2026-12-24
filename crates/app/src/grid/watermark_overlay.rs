@@ -411,4 +411,51 @@ mod tests {
         assert_eq!(cfg.text, saved.text);
         assert!(cfg.is_active());
     }
+
+    #[test]
+    fn m10_toggle_grid_watermark_on_protected_sheet_preserves_warning_and_rolls_back_pref() {
+        let _env = crate::test_env::TestEnv::new("m10-watermark-protected");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.app.prefs.grid_watermark = false;
+        app.wb.sheets[0].page.watermark = WatermarkConfig::default();
+        app.wb.sheets[0].protection =
+            Some(sheetcore::protection::SheetProtection::new_with_password("pw"));
+
+        let undo_before = app.undo.depth();
+        app.toggle_grid_watermark();
+
+        assert!(
+            !app.app.prefs.grid_watermark,
+            "prefs.grid_watermark must roll back to false when seeding fails on protected sheet"
+        );
+        assert!(
+            !app.wb.sheets[0].page.watermark.is_active(),
+            "protected sheet watermark must remain inactive"
+        );
+        assert_eq!(app.undo.depth(), undo_before);
+        assert!(
+            !app.status.contains("已开启编辑区水印（）"),
+            "protection warning must not be overwritten with empty-parens enabled status: {}",
+            app.status
+        );
+        assert!(
+            app.status.contains("保护") || app.status.contains("受保护"),
+            "expected worksheet protection warning in status, got: {}",
+            app.status
+        );
+
+        // When a protected sheet ALREADY has an active watermark, toggling display on/off works locally.
+        app.wb.sheets[0].page.watermark = WatermarkConfig {
+            text: "机密审阅".into(),
+            opacity: 0.16,
+            ..Default::default()
+        };
+        app.toggle_grid_watermark();
+        assert!(app.app.prefs.grid_watermark);
+        assert!(app.status.contains("机密审阅"), "{}", app.status);
+        app.toggle_grid_watermark();
+        assert!(!app.app.prefs.grid_watermark);
+    }
 }

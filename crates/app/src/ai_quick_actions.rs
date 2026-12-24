@@ -50,6 +50,10 @@ fn anchor_of(sheet: &Sheet, pos: (u32, u32)) -> (u32, u32) {
         .map_or(pos, |(r1, c1, _, _)| (r1, c1))
 }
 
+fn is_formula_hidden(wb: &Workbook, sheet: &Sheet, r: u32, c: u32) -> bool {
+    sheet.protection.is_some() && wb.styles.get(sheet.style_of(r, c)).hidden
+}
+
 fn is_unsafe_control_char(ch: char) -> bool {
     ch.is_control()
         || matches!(
@@ -207,6 +211,9 @@ pub fn can_explain_formula(wb: &Workbook, sheet_idx: usize, sel: (u32, u32)) -> 
         return false;
     };
     let (r, c) = anchor_of(sheet, sel);
+    if is_formula_hidden(wb, sheet, r, c) {
+        return false;
+    }
     if sheet.authored_input(r, c).is_some_and(|i| i.formula.is_some()) {
         return true;
     }
@@ -220,6 +227,9 @@ pub fn active_cell_is_formula_error(wb: &Workbook, sheet_idx: usize, sel: (u32, 
         return false;
     };
     let (r, c) = anchor_of(sheet, sel);
+    if is_formula_hidden(wb, sheet, r, c) {
+        return false;
+    }
     matches!(sheet.value(r, c), Value::Error(_))
 }
 
@@ -316,10 +326,15 @@ fn build_explain_or_fix_formula(
     let a1 = cell_name(r, c);
     let sheet_name = sheet.name.clone();
     let safe_sheet = truncate_preview(&sheet_name, MAX_SHEET_NAME_PREVIEW_CHARS);
-    let formula = sheet
-        .authored_input(r, c)
-        .and_then(|i| i.formula.clone())
-        .map(|f| f.to_string());
+    let formula_hidden = is_formula_hidden(wb, sheet, r, c);
+    let formula = if formula_hidden {
+        None
+    } else {
+        sheet
+            .authored_input(r, c)
+            .and_then(|i| i.formula.clone())
+            .map(|f| f.to_string())
+    };
     let shown = wb.display_cell(sheet_idx, r, c);
     let safe_shown = truncate_preview(&shown, 80);
     let is_error = matches!(sheet.value(r, c), Value::Error(_));
@@ -343,6 +358,8 @@ fn build_explain_or_fix_formula(
         };
         let eq_formula = truncate_preview(&eq_formula_raw, MAX_FORMULA_PREVIEW_CHARS);
         context_lines.push(format!("当前公式：{eq_formula}"));
+    } else if formula_hidden {
+        context_lines.push("当前单元格公式已受工作表保护隐藏（不可读取源码或前置引用）".to_owned());
     } else {
         context_lines.push("当前单元格不含公式（为静态值或空白）".to_owned());
     }
@@ -408,7 +425,13 @@ fn build_explain_or_fix_formula(
         }
     }
 
-    let (title, display_text, instruction) = if is_error {
+    let (title, display_text, instruction) = if formula_hidden {
+        (
+            format!("检查单元格 · {safe_sheet}!{a1}"),
+            format!("查看 {safe_sheet}!{a1} 的可见显示结果与上下文"),
+            "当前工作表已开启保护且该单元格启用了公式隐藏，系统未提供公式源码与前置引用。请仅结合可见显示结果与所在行列标题说明含义，不要尝试读取、反推或修改受保护隐藏公式。",
+        )
+    } else if is_error {
         (
             format!("诊断公式错误 · {safe_sheet}!{a1}"),
             format!("诊断并修复 {safe_sheet}!{a1} 的公式错误（当前结果：{safe_shown}）"),
@@ -563,7 +586,11 @@ fn build_clean_selection(
                 }
                 if samples.len() < MAX_CLEAN_SAMPLES {
                     let preview = truncate_preview(&shown, MAX_CELL_PREVIEW_CHARS);
-                    let f_note = if has_formula { "，公式" } else { "" };
+                    let f_note = if has_formula && !is_formula_hidden(wb, sheet, r, c) {
+                        "，公式"
+                    } else {
+                        ""
+                    };
                     samples.push(format!("  - {} [{type_tag}{f_note}]: {:?}", cell_name(r, c), preview));
                 }
             }
@@ -1003,5 +1030,69 @@ mod tests {
             "AskWithSelection draft leaked path/cell content: {}",
             ask.wire_text
         );
+    }
+
+    #[test]
+    fn h15_protected_hidden_formula_is_not_exposed_by_quick_actions() {
+        let mut wb = sample_workbook();
+        let mut hidden_style = wb.styles.get(0).clone();
+        hidden_style.hidden = true;
+        let hidden_sid = wb.styles.intern(hidden_style);
+
+        // Put a secret precedent cell and secret formulas (both normal and error-producing).
+        wb.sheets[0].set(4, 2, Cell { value: Value::Number(888_777.0), formula: None });
+        wb.sheets[0].set(
+            1,
+            3,
+            Cell {
+                value: Value::Number(0.25),
+                formula: Some("=SECRET_RATE*C5/4802".into()),
+            },
+        );
+        wb.sheets[0].set_style(1, 3, hidden_sid);
+        wb.sheets[0].set(
+            2,
+            3,
+            Cell {
+                value: Value::Error(ErrKind::Div0),
+                formula: Some("=SECRET_BONUS/C5".into()),
+            },
+        );
+        wb.sheets[0].set_style(2, 3, hidden_sid);
+
+        // Before worksheet protection is enabled, hidden flag has no effect (matches Excel / formula bar).
+        assert!(can_explain_formula(&wb, 0, (1, 3)));
+        assert!(can_explain_formula(&wb, 0, (2, 3)));
+
+        // Enable worksheet protection: hidden formulas and their precedent refs must NOT leak.
+        wb.sheets[0].protection = Some(sheetcore::protection::SheetProtection::new_with_password("pw"));
+
+        assert!(!can_explain_formula(&wb, 0, (1, 3)));
+        assert!(!can_explain_formula(&wb, 0, (2, 3)));
+        assert!(!active_cell_is_formula_error(&wb, 0, (2, 3)));
+
+        let prompt_ok = build_quick_prompt(
+            AiQuickKind::ExplainOrFixFormula,
+            &wb,
+            0,
+            (1, 3),
+            &[(1, 3, 1, 3)],
+        );
+        assert!(!prompt_ok.wire_text.contains("SECRET_RATE"), "{}", prompt_ok.wire_text);
+        assert!(!prompt_ok.wire_text.contains("888777"), "{}", prompt_ok.wire_text);
+        assert!(!prompt_ok.wire_text.contains("C5"), "{}", prompt_ok.wire_text);
+        assert!(!prompt_ok.wire_text.contains("引用前置区域"), "{}", prompt_ok.wire_text);
+
+        let prompt_err = build_quick_prompt(
+            AiQuickKind::ExplainOrFixFormula,
+            &wb,
+            0,
+            (2, 3),
+            &[(2, 3, 2, 3)],
+        );
+        assert!(!prompt_err.wire_text.contains("SECRET_BONUS"), "{}", prompt_err.wire_text);
+        assert!(!prompt_err.wire_text.contains("888777"), "{}", prompt_err.wire_text);
+        assert!(!prompt_err.wire_text.contains("C5"), "{}", prompt_err.wire_text);
+        assert!(!prompt_err.wire_text.contains("引用前置区域"), "{}", prompt_err.wire_text);
     }
 }
