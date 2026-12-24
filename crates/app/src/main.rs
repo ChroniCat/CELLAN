@@ -1558,6 +1558,20 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         SheetApp::rect_sel_blocked(self, a, b)
     }
 
+    fn filter_selectable_rects(
+        &self,
+        rects: Vec<(u32, u32, u32, u32)>,
+    ) -> Vec<(u32, u32, u32, u32)> {
+        SheetApp::filter_selectable_rects(self, rects)
+    }
+
+    fn local_has_any_locked_on(&self, sheet: usize, rect: (u32, u32, u32, u32)) -> bool {
+        self.wb
+            .sheets
+            .get(sheet)
+            .is_some_and(|sh| self.local_has_any_locked(sh, rect))
+    }
+
     fn extend_selection_to(&mut self, target: (u32, u32)) -> bool {
         self.apply_selection_span(self.sel, target, false)
     }
@@ -2006,6 +2020,18 @@ impl recalc_sched::RecalcSchedHost for SheetApp {
 
     fn ensure_visible(&mut self) {
         SheetApp::ensure_visible(self);
+    }
+
+    fn filter_selectable_rects_on(
+        &self,
+        sheet: usize,
+        rects: Vec<(u32, u32, u32, u32)>,
+    ) -> Vec<(u32, u32, u32, u32)> {
+        SheetApp::filter_selectable_rects_on(self, sheet, rects)
+    }
+
+    fn block_selection(&mut self) {
+        SheetApp::block_selection(self);
     }
 }
 
@@ -4976,7 +5002,7 @@ impl SheetApp {
         if !pr.has_password() {
             return true;
         }
-        if self.net.as_ref().is_some_and(|n| n.site == site) {
+        if (self.net.is_none() && site == 0) || self.net.as_ref().is_some_and(|n| n.site == site) {
             return self.range_edit_allowed(identity, pr);
         }
         self.doc
@@ -5063,25 +5089,40 @@ impl SheetApp {
         })
     }
 
-    /// 受保护表的选择权限：Excel 的「选定锁定单元格 / 选定未锁定单元格」被关掉时点不进去。
-    fn sel_blocked_at(&self, r: u32, c: u32) -> bool {
-        let Some(p) = self.wb.sheet(self.sheet_idx).protection.as_ref() else {
+    /// 受保护表的选择权限（指定工作表）：Excel 的「选定锁定单元格 / 选定未锁定单元格」被关掉时点不进去。
+    pub(crate) fn sel_blocked_on(&self, sheet: usize, r: u32, c: u32) -> bool {
+        let Some(sh) = self.wb.sheets.get(sheet) else {
+            return true;
+        };
+        let Some(p) = sh.protection.as_ref() else {
             return false;
         };
         if !p.sheet {
             return false;
         }
-        if self.cell_locked_on(self.sheet_idx, r, c) {
+        if self.cell_locked_on(sheet, r, c) {
             !p.perms.select_locked
         } else {
             !p.perms.select_unlocked
         }
     }
 
-    /// 整块选区门禁：名称框、鼠标拖选、Shift+点击、Shift+方向键都走这里；
+    /// 受保护表的选择权限：Excel 的「选定锁定单元格 / 选定未锁定单元格」被关掉时点不进去。
+    pub(crate) fn sel_blocked_at(&self, r: u32, c: u32) -> bool {
+        self.sel_blocked_on(self.sheet_idx, r, c)
+    }
+
+    /// 整块选区门禁（指定工作表）：名称框、鼠标拖选、Shift+点击、Shift+方向键与跨表跳转都走这里；
     /// 走稀疏样式分层索引精确判定任意大小选区（消除 200k 逐格循环与超大选区误判）。
-    fn rect_sel_blocked(&self, a: (u32, u32), b: (u32, u32)) -> bool {
-        let sh = self.wb.sheet(self.sheet_idx);
+    pub(crate) fn rect_sel_blocked_on(
+        &self,
+        sheet: usize,
+        a: (u32, u32),
+        b: (u32, u32),
+    ) -> bool {
+        let Some(sh) = self.wb.sheets.get(sheet) else {
+            return true;
+        };
         let Some(p) = sh.protection.as_ref() else {
             return false;
         };
@@ -5099,7 +5140,211 @@ impl SheetApp {
         }
     }
 
-    fn block_selection(&mut self) {
+    /// 整块选区门禁：名称框、鼠标拖选、Shift+点击、Shift+方向键都走这里；
+    /// 走稀疏样式分层索引精确判定任意大小选区（消除 200k 逐格循环与超大选区误判）。
+    pub(crate) fn rect_sel_blocked(&self, a: (u32, u32), b: (u32, u32)) -> bool {
+        self.rect_sel_blocked_on(self.sheet_idx, a, b)
+    }
+
+    /// 按当前工作表选择权限过滤矩形集合，剔除禁止选择的锁定/未锁定单元格（支持超大区域 O(sparse) 分解）。
+    pub(crate) fn filter_selectable_rects(
+        &self,
+        rects: Vec<(u32, u32, u32, u32)>,
+    ) -> Vec<(u32, u32, u32, u32)> {
+        self.filter_selectable_rects_on(self.sheet_idx, rects)
+    }
+
+    /// 按指定工作表选择权限过滤矩形集合，剔除禁止选择的锁定/未锁定单元格（支持超大区域 O(sparse) 分解）。
+    pub(crate) fn filter_selectable_rects_on(
+        &self,
+        sheet: usize,
+        rects: Vec<(u32, u32, u32, u32)>,
+    ) -> Vec<(u32, u32, u32, u32)> {
+        const MAX_FILTERED_RECTS: usize = 2_000;
+        let Some(sh) = self.wb.sheets.get(sheet) else {
+            return Vec::new();
+        };
+        let Some(p) = sh.protection.as_ref().filter(|p| p.sheet) else {
+            return rects;
+        };
+        if p.perms.select_locked && p.perms.select_unlocked {
+            return rects;
+        }
+        if !p.perms.select_locked && !p.perms.select_unlocked {
+            return Vec::new();
+        }
+        let want_unlocked = !p.perms.select_locked && p.perms.select_unlocked;
+        let mut out: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for (ra, ca, rb, cb) in rects {
+            if out.len() >= MAX_FILTERED_RECTS {
+                break;
+            }
+            let rect = (ra.min(rb), ca.min(cb), ra.max(rb), ca.max(cb));
+            let (r1, c1, r2, c2) = rect;
+            if !self.rect_sel_blocked_on(sheet, (r1, c1), (r2, c2)) {
+                out.push(rect);
+                continue;
+            }
+            if want_unlocked {
+                if !self.local_has_any_unlocked(sh, rect) {
+                    continue;
+                }
+            } else if !self.local_has_any_locked(sh, rect) {
+                continue;
+            }
+            let area = u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
+            if area <= 65_536 {
+                let mut local: Vec<(u32, u32, u32, u32)> = Vec::new();
+                for r in r1..=r2 {
+                    let mut c = c1;
+                    while c <= c2 {
+                        if self.sel_blocked_on(sheet, r, c) {
+                            c += 1;
+                            continue;
+                        }
+                        let start = c;
+                        while c < c2 && !self.sel_blocked_on(sheet, r, c + 1) {
+                            c += 1;
+                        }
+                        local.push((r, start, r, c));
+                        c += 1;
+                    }
+                }
+                local.sort_unstable_by_key(|&(a, b, _, d)| (b, d, a));
+                for seg in local {
+                    if let Some(last) = out.last_mut()
+                        && last.1 == seg.1
+                        && last.3 == seg.3
+                        && last.2.checked_add(1) == Some(seg.0)
+                    {
+                        last.2 = seg.2;
+                    } else {
+                        if out.len() >= MAX_FILTERED_RECTS {
+                            break;
+                        }
+                        out.push(seg);
+                    }
+                }
+                continue;
+            }
+            // Large mixed rect (> 65,536 cells): compute exact unlocked sub-rectangles in O(sparse),
+            // strictly bounded to avoid O(N^2) fragmentation and ALWAYS validated fail-closed.
+            const MAX_WORK_RECTS: usize = 1_024;
+            const MAX_EXPLICIT_RUNS: usize = 4_096;
+            let mut unlocked: Vec<(u32, u32, u32, u32)> = Vec::new();
+            let mut truncated = false;
+            sh.col_styles.visit_range_segments(c1, c2, |lo, hi, opt| {
+                if !self.wb.styles.get(opt.unwrap_or(0)).locked {
+                    if unlocked.len() >= MAX_WORK_RECTS {
+                        truncated = true;
+                    } else {
+                        unlocked.push((r1, lo, r2, hi));
+                    }
+                }
+            });
+            for sp in sh.row_styles.spans_in_range(r1, r2) {
+                if unlocked.len() >= MAX_WORK_RECTS {
+                    truncated = true;
+                    break;
+                }
+                let rr = (sp.start.max(r1), c1, sp.end.min(r2), c2);
+                if rr.0 > rr.2 {
+                    continue;
+                }
+                if !unlocked.is_empty() {
+                    unlocked = sheetcore::cf::subtract_rect(&unlocked, rr);
+                }
+                if !self.wb.styles.get(sp.style_id).locked {
+                    if unlocked.len() >= MAX_WORK_RECTS {
+                        truncated = true;
+                        break;
+                    }
+                    unlocked.push(rr);
+                }
+            }
+            let base_had_unlocked = !unlocked.is_empty();
+            let mut explicit_budget = 0usize;
+            if !truncated {
+                sh.styles.visit_rect_style_runs(rect, |col, r_lo, r_hi, sid| {
+                    explicit_budget += 1;
+                    if explicit_budget > MAX_EXPLICIT_RUNS || unlocked.len() >= MAX_WORK_RECTS {
+                        truncated = true;
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    let er = (r_lo, col, r_hi, col);
+                    if base_had_unlocked && !unlocked.is_empty() {
+                        unlocked = sheetcore::cf::subtract_rect(&unlocked, er);
+                        if unlocked.len() >= MAX_WORK_RECTS {
+                            truncated = true;
+                            return std::ops::ControlFlow::Break(());
+                        }
+                    }
+                    if !self.wb.styles.get(sid).locked {
+                        unlocked.push(er);
+                    }
+                    std::ops::ControlFlow::Continue(())
+                });
+            }
+            if !truncated {
+                for pr in &sh.protected_ranges {
+                    if !self.range_edit_allowed(sh.identity, pr) {
+                        continue;
+                    }
+                    for &(pr1, pc1, pr2, pc2) in &pr.sqref {
+                        if unlocked.len() >= MAX_WORK_RECTS {
+                            truncated = true;
+                            break;
+                        }
+                        let a = pr1.min(pr2).max(r1);
+                        let b = pc1.min(pc2).max(c1);
+                        let d = pr1.max(pr2).min(r2);
+                        let e = pc1.max(pc2).min(c2);
+                        if a <= d && b <= e {
+                            let clipped = (a, b, d, e);
+                            if !unlocked.is_empty() {
+                                unlocked = sheetcore::cf::subtract_rect(&unlocked, clipped);
+                            }
+                            if unlocked.len() >= MAX_WORK_RECTS {
+                                truncated = true;
+                                break;
+                            }
+                            unlocked.push(clipped);
+                        }
+                    }
+                    if truncated {
+                        break;
+                    }
+                }
+            }
+            let mut pieces = if want_unlocked {
+                unlocked
+            } else {
+                let mut locked = vec![rect];
+                for u in unlocked {
+                    locked = sheetcore::cf::subtract_rect(&locked, u);
+                    if locked.is_empty() || locked.len() >= MAX_WORK_RECTS {
+                        break;
+                    }
+                }
+                locked
+            };
+            pieces.sort_unstable_by_key(|&(a, b, d, e)| (a, b, d, e));
+            for piece in pieces {
+                if out.len() >= MAX_FILTERED_RECTS {
+                    break;
+                }
+                // Fail-closed invariant: never emit any rectangle containing a blocked cell,
+                // even if sparse decomposition hit `MAX_WORK_RECTS` / `MAX_EXPLICIT_RUNS`.
+                if self.rect_sel_blocked_on(sheet, (piece.0, piece.1), (piece.2, piece.3)) {
+                    continue;
+                }
+                out.push(piece);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn block_selection(&mut self) {
         self.status = "工作表受保护：不允许选择该区域的单元格（审阅 → 撤销保护后可改）".into();
     }
 
@@ -5174,7 +5419,16 @@ impl SheetApp {
             self.status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
             return false;
         }
-        if let Some(p) = self.wb.sheet(sheet).protection.as_ref() {
+        if let Some(p) = self.wb.sheet(sheet).protection.as_ref()
+            && (p.sheet
+                || matches!(
+                    op,
+                    Some(
+                        sheetcore::protection::ProtOp::EditObjects
+                            | sheetcore::protection::ProtOp::EditScenarios
+                    )
+                ))
+        {
             let allowed = match op {
                 Some(op) => p.can(op),
                 None => !keys.iter().any(|(r, c)| self.cell_locked_on(sheet, *r, *c)),
@@ -6684,7 +6938,14 @@ impl SheetApp {
             );
             return false;
         }
-        if Self::rect_has_protected_locked_cell(&self.wb, self.wb.sheet(si), rect) {
+        if self
+            .wb
+            .sheet(si)
+            .protection
+            .as_ref()
+            .is_some_and(|p| p.sheet)
+            && self.local_has_any_locked(self.wb.sheet(si), rect)
+        {
             self.status = format!("工作表受保护：目标区域含锁定单元格，不能{op}");
             return false;
         }
@@ -7951,19 +8212,23 @@ impl SheetApp {
         let Some(&(first_a, first_b)) = ranges.first() else {
             return Err("引用位置为空".into());
         };
-        let prev = (self.sheet_idx, self.sel.0, self.sel.1);
-        if let Some(idx) = sheet_opt {
-            if idx != self.sheet_idx && !self.switch_sheet_view(idx) {
-                return Err("目标工作表已隐藏或不可访问".into());
-            }
+        let target_si = sheet_opt.unwrap_or(self.sheet_idx);
+        if target_si >= self.wb.sheets.len()
+            || (sheet_opt.is_some() && target_si != self.sheet_idx && self.wb.sheet(target_si).is_hidden())
+        {
+            return Err("目标工作表已隐藏或不可访问".into());
         }
-        self.commit_edit(None);
         for &(a, b) in ranges {
-            if self.rect_sel_blocked(a, b) {
+            if self.rect_sel_blocked_on(target_si, a, b) {
                 self.block_selection();
                 return Err(self.status.clone());
             }
         }
+        let prev = (self.sheet_idx, self.sel.0, self.sel.1);
+        if target_si != self.sheet_idx && !self.switch_sheet_view(target_si) {
+            return Err("目标工作表已隐藏或不可访问".into());
+        }
+        self.commit_edit(None);
         if prev != (self.sheet_idx, first_a.0, first_a.1) {
             self.push_goto_history(prev.0, prev.1, prev.2);
         }
@@ -11213,16 +11478,18 @@ impl SheetApp {
     }
 
     /// 关于窗口：版本、协作方式、常用快捷键、许可
-    /// 把一个符号插进当前编辑框；没在编辑就先进入编辑、接在原内容后面
+    /// 把一个符号插进当前编辑框；没在编辑就先通过 `begin_edit(None)` 进入编辑（继承锁定、透视表、隐藏行与隐藏公式守卫）
     fn insert_symbol(&mut self, ch: char) {
+        if self.editing.is_none() {
+            self.begin_edit(None);
+        }
         if let Some(e) = self.editing.as_mut() {
             e.buf.push(ch);
-            return;
+            let caret = e.buf.chars().count();
+            e.caret = caret;
+            e.caret_override = Some(caret);
+            e.focus_requested = true;
         }
-        let (r, c) = self.sel;
-        let mut buf = self.format_cell_edit_text(r, c);
-        buf.push(ch);
-        self.editing = Some(EditState::new(buf));
     }
 
     /// 单元格当前数值（数字才算，其它返回 None）

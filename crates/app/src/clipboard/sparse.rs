@@ -464,8 +464,13 @@ impl SheetApp {
                         dest, styles, range.book(), clip_rect, &plan, streaming_cow,
                     )
                 }));
-        let preserve_protection_flags =
-            policy.op == TransferOpKind::PasteFormats && self.wb.sheet(si).protection.is_some();
+        let preserve_protection_flags = policy.writes_styles()
+            && self
+                .wb
+                .sheet(si)
+                .protection
+                .as_ref()
+                .is_some_and(|p| p.sheet);
         // Stream into a local CoW batch or a draft for the room transaction:
         // stream directly from `range.book().sheet(0)` without building a multi-million-entry
         // `BTreeSet` + intermediate `Vec` in `sparse_entries_with_limit(None)`.
@@ -605,6 +610,10 @@ impl SheetApp {
                     }
                 } else if !preserve_protection_flags {
                     dest_rows.clear(dst_sh, c, target_rect.3, &policy);
+                } else if policy.writes_cells() {
+                    for run in dest_rows.as_mapped().runs() {
+                        dst_sh.clear_cells_rect(run.phys_start, c, run.phys_end, target_rect.3);
+                    }
                 }
                 for (k, view) in policy
                     .writes_cells()
@@ -1210,7 +1219,19 @@ impl SheetApp {
         let mut before_runs = super::PasteRunHistory::capture(&self.wb, before.iter().flat_map(|(_, cells)| cells));
 
         if let Some((src_si, ref src_keys)) = cut_keys {
+            let src_protected = self
+                .wb
+                .sheet(src_si)
+                .protection
+                .as_ref()
+                .is_some_and(|p| p.sheet);
+            let mut src_prot_cache: HashMap<(bool, bool, u16), u16> = HashMap::new();
             for &(rr, cc) in src_keys {
+                if src_protected {
+                    self.wb
+                        .clear_cell_preserving_protection(src_si, rr, cc, &mut src_prot_cache);
+                    continue;
+                }
                 self.wb.sheet_mut(src_si).set(rr, cc, Cell::default());
                 self.wb.sheet_mut(src_si).set_style(rr, cc, 0);
             }
@@ -1733,6 +1754,13 @@ impl SheetApp {
                 }
             }
         }
+        let dst_protected = self
+            .wb
+            .sheet(si)
+            .protection
+            .as_ref()
+            .is_some_and(|p| p.sheet);
+        let mut prot_cache: HashMap<(bool, bool, u16), u16> = HashMap::new();
         let full_col_styles =
             use_cow && block.full_columns && !dest_rows.filtered && policy.writes_styles();
         if full_col_styles {
@@ -1747,6 +1775,18 @@ impl SheetApp {
             );
         } else if use_cow {
             dest_rows.clear(self.wb.sheet_mut(si), c0, target_rect.3, &policy);
+            if dst_protected
+                && policy.writes_styles()
+                && let Some(ref before_sheet) = before_cow
+            {
+                self.wb.apply_protected_format_reset_rows(
+                    si,
+                    before_sheet,
+                    c0,
+                    target_rect.3,
+                    dest_rows.as_mapped(),
+                );
+            }
             if !resolved_col_styles_list.is_empty() {
                 let runs = dest_rows.as_mapped().intervals();
                 self.wb.apply_xmlss_col_styles(
@@ -1772,6 +1812,13 @@ impl SheetApp {
                         .or_else(|| self.wb.sheet(si).col_styles.get(&cc))
                         .copied()
                         .unwrap_or(0);
+                    let inherited = if dst_protected {
+                        let old_sid = self.wb.sheet(si).style_of(rr, cc);
+                        self.wb
+                            .protected_format_id(old_sid, inherited, &mut prot_cache)
+                    } else {
+                        inherited
+                    };
                     self.wb.sheet_mut(si).set_style(rr, cc, inherited);
                 }
             }
@@ -1867,6 +1914,13 @@ impl SheetApp {
                                             format: "yyyy-mm-dd".into(),
                                             ..Default::default()
                                         });
+                                        let sid = if dst_protected {
+                                            let old_sid = self.wb.sheet(si).style_of(r, c);
+                                            self.wb
+                                                .protected_format_id(old_sid, sid, &mut prot_cache)
+                                        } else {
+                                            sid
+                                        };
                                         self.wb.sheet_mut(si).set_style(r, c, sid);
                                         had_date_fallback = true;
                                     }
@@ -1916,6 +1970,13 @@ impl SheetApp {
                     None
                 };
                 if let Some(id) = resolved_id {
+                    let id = if dst_protected {
+                        let old_sid = self.wb.sheet(si).style_of(r, c);
+                        self.wb
+                            .protected_format_id(old_sid, id, &mut prot_cache)
+                    } else {
+                        id
+                    };
                     self.wb.sheet_mut(si).set_style(r, c, id);
                 }
             }

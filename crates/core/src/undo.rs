@@ -13384,18 +13384,22 @@ impl UndoStack {
             if let Some(sh) = wb.sheets.get(d.sheet)
                 && sh.protection.as_ref().is_some_and(|p| p.sheet)
             {
-                if d.before_style != d.after_style {
-                    // Unlocked cells may be formatted without `FormatCells`: typing a date does it.
-                    if prot_cell_locked(wb, sh, d.row, d.col, &range_allowed) {
-                        check_sheet_op(wb, d.sheet, ProtOp::FormatCells, "设置单元格格式")?;
-                    }
-                    if wb.styles.get(d.before_style).locked != wb.styles.get(d.after_style).locked {
-                        return Err(format!("工作表「{}」受保护，不能更改单元格锁定状态", sh.name));
-                    }
-                }
                 let changes_content = !d.before.same_input(&d.after)
                     || d.dynamic.is_some_and(|(a, b)| a != b)
                     || was_spill;
+                if d.before_style != d.after_style {
+                    // Content edits on unlocked cells (e.g. typing a date, %, 'text, Alt+Enter)
+                    // may auto-format without `FormatCells`; pure style edits and locked-cell
+                    // formatting must enforce `FormatCells`.
+                    if !changes_content || prot_cell_locked(wb, sh, d.row, d.col, &range_allowed) {
+                        check_sheet_op(wb, d.sheet, ProtOp::FormatCells, "设置单元格格式")?;
+                    }
+                    let before_st = wb.styles.get(d.before_style);
+                    let after_st = wb.styles.get(d.after_style);
+                    if before_st.locked != after_st.locked || before_st.hidden != after_st.hidden {
+                        return Err(format!("工作表「{}」受保护，不能更改单元格保护属性", sh.name));
+                    }
+                }
                 if changes_content && prot_cell_locked(wb, sh, d.row, d.col, &range_allowed) {
                     return Err(format!("工作表「{}」受保护，不能编辑锁定单元格", sh.name));
                 }
@@ -13538,8 +13542,10 @@ impl UndoStack {
                         check_sheet_op(wb, si, ProtOp::FormatCells, "设置单元格格式")?;
                         check_sheet_op(wb, si, ProtOp::FormatRows, "设置行格式")?;
                         for &(_, b, a) in &part.row_style_deltas {
-                            if wb.styles.get(b).locked != wb.styles.get(a).locked {
-                                return Err(format!("工作表「{}」受保护，不能更改行锁定状态", sh.name));
+                            let bs = wb.styles.get(b);
+                            let as_ = wb.styles.get(a);
+                            if bs.locked != as_.locked || bs.hidden != as_.hidden {
+                                return Err(format!("工作表「{}」受保护，不能更改行保护属性", sh.name));
                             }
                         }
                     }
@@ -13547,8 +13553,10 @@ impl UndoStack {
                         check_sheet_op(wb, si, ProtOp::FormatCells, "设置单元格格式")?;
                         check_sheet_op(wb, si, ProtOp::FormatColumns, "设置列格式")?;
                         for &(_, b, a) in &part.col_style_deltas {
-                            if wb.styles.get(b).locked != wb.styles.get(a).locked {
-                                return Err(format!("工作表「{}」受保护，不能更改列锁定状态", sh.name));
+                            let bs = wb.styles.get(b);
+                            let as_ = wb.styles.get(a);
+                            if bs.locked != as_.locked || bs.hidden != as_.hidden {
+                                return Err(format!("工作表「{}」受保护，不能更改列保护属性", sh.name));
                             }
                         }
                     }
@@ -13560,7 +13568,8 @@ impl UndoStack {
                                 continue;
                             }
                             if formats_allowed.is_err()
-                                && prot_cell_locked(wb, sh, k.row, k.col, &range_allowed)
+                                && (!part.cell_mask.contains(&k)
+                                    || prot_cell_locked(wb, sh, k.row, k.col, &range_allowed))
                             {
                                 return formats_allowed;
                             }
@@ -13578,8 +13587,10 @@ impl UndoStack {
                                 k.row,
                                 k.col,
                             );
-                            if wb.styles.get(bs).locked != wb.styles.get(as_).locked {
-                                return Err(format!("工作表「{}」受保护，不能更改单元格锁定状态", sh.name));
+                            let b_st = wb.styles.get(bs);
+                            let a_st = wb.styles.get(as_);
+                            if b_st.locked != a_st.locked || b_st.hidden != a_st.hidden {
+                                return Err(format!("工作表「{}」受保护，不能更改单元格保护属性", sh.name));
                             }
                         }
                     }
@@ -13861,14 +13872,30 @@ impl UndoStack {
                             && sh.protection.as_ref().is_some_and(|p| p.sheet)
                         {
                             if let Some(mv) = expected.movement {
+                                let lo = mv.from.min(mv.at);
+                                let hi = mv
+                                    .from
+                                    .saturating_add(mv.n)
+                                    .max(mv.at.saturating_add(mv.n))
+                                    .saturating_sub(1);
                                 match mv.axis {
                                     crate::refs::Axis::Row => {
                                         check_sheet_op(wb, si, ProtOp::InsertRows, "移动行")?;
                                         check_sheet_op(wb, si, ProtOp::DeleteRows, "移动行")?;
+                                        check_locked_rect(
+                                            si,
+                                            (lo, 0, hi, crate::sync::MAX_COLS - 1),
+                                            "移动包含锁定单元格的行",
+                                        )?;
                                     }
                                     crate::refs::Axis::Col => {
                                         check_sheet_op(wb, si, ProtOp::InsertColumns, "移动列")?;
                                         check_sheet_op(wb, si, ProtOp::DeleteColumns, "移动列")?;
+                                        check_locked_rect(
+                                            si,
+                                            (0, lo, crate::sync::MAX_ROWS - 1, hi),
+                                            "移动包含锁定单元格的列",
+                                        )?;
                                     }
                                 }
                             } else if expected.shift.row_filter.is_some()
@@ -14061,10 +14088,12 @@ impl UndoStack {
                                     .copied()
                                     .unwrap_or(0)
                             });
-                            if wb.styles.get(before_sid).locked
-                                != wb.styles.get(edit.style_after).locked
+                            let before_st = wb.styles.get(before_sid);
+                            let after_st = wb.styles.get(edit.style_after);
+                            if before_st.locked != after_st.locked
+                                || before_st.hidden != after_st.hidden
                             {
-                                return Err(format!("工作表「{}」受保护，不能更改单元格锁定状态", sh.name));
+                                return Err(format!("工作表「{}」受保护，不能更改单元格保护属性", sh.name));
                             }
                         }
                         if edit.col_width.is_some() {
@@ -15784,6 +15813,27 @@ fn prot_rect_has_locked_in(
         return true;
     }
     let default_locked = wb.styles.get(0).locked;
+    let all_cols_unlocked = (c1..=c2).all(|c| {
+        styled
+            .col_styles
+            .get(&c)
+            .is_some_and(|&sid| !wb.styles.get(sid).locked)
+    });
+    if all_cols_unlocked {
+        for sp in styled.row_styles.spans_in_range(r1, r2) {
+            if !wb.styles.get(sp.style_id).locked {
+                continue;
+            }
+            for r in sp.start.max(r1)..=sp.end.min(r2) {
+                for c in c1..=c2 {
+                    if prot_cell_locked_in(wb, sh, styled, r, c, range_allowed) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
     for r in r1..=r2 {
         let row_locked = styled
             .row_styles
@@ -21383,5 +21433,137 @@ mod array_edit_tests {
         assert!(history.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
         assert_eq!(wb.links.len(), 1);
         assert_eq!(wb.sheet(0).formula_of(2, 1), Some("=[1]Sheet1!A1"));
+    }
+
+    #[test]
+    fn c5_c8_undo_rejects_hidden_bit_flip_format_cells_denied_and_locked_axis_permute() {
+        use crate::protection::{ProtectedRange, SheetProtection};
+        use crate::style::CellStyle;
+
+        // 1) Style::hidden flip on an unlocked cell must be blocked on undo/redo when protected,
+        //    even when FormatCells == true (both Entry::Cells and Entry::CowBatch).
+        let mut wb = Workbook::new_blank();
+        let unlocked = wb.styles.intern(CellStyle { locked: false, hidden: false, ..Default::default() });
+        let unlocked_hidden = wb.styles.intern(CellStyle { locked: false, hidden: true, ..Default::default() });
+        wb.sheets[0].set_style(0, 0, unlocked);
+        let mut history = UndoStack::new();
+        let make_action = |label: &str, deltas: Vec<CellDelta>| Action {
+            label: label.into(),
+            deltas,
+            focus: (0, 0, 0),
+            snap_before: None,
+            snap_after: None,
+            by_site: 0,
+            shapes: None,
+            pictures: None,
+            merges: None,
+            refresh_sizes: None,
+        };
+        let before = capture(wb.sheet(0), 0, &[(0, 0)]);
+        wb.sheets[0].set_style(0, 0, unlocked_hidden);
+        history.push(make_action("toggle hidden", finish(before, wb.sheet(0))));
+        let mut prot = SheetProtection::default();
+        prot.perms.format_cells = true;
+        wb.sheets[0].protection = Some(prot.clone());
+        assert!(
+            history.check_next_protection(&wb, false, &|_: u64, _: &ProtectedRange| false).is_err(),
+            "undoing Style::hidden flip on protected sheet must fail even with FormatCells=true"
+        );
+        assert!(history.undo_workbook(&mut wb, |_, _, _, _| true).is_none());
+        assert!(wb.styles.get(wb.sheets[0].style_of(0, 0)).hidden);
+
+        // CowBatch hidden flip also rejected.
+        let mut wb_cow = Workbook::new_blank();
+        let u0 = wb_cow.styles.intern(CellStyle { locked: false, hidden: false, ..Default::default() });
+        let u1 = wb_cow.styles.intern(CellStyle { locked: false, hidden: true, ..Default::default() });
+        wb_cow.sheets[0].set_style(0, 0, u0);
+        let before_sh = wb_cow.sheets[0].clone();
+        wb_cow.sheets[0].set_style(0, 0, u1);
+        let mut h_cow = UndoStack::new();
+        h_cow.push_cow_batch("cow hidden", 0, &before_sh, wb_cow.sheet(0), (0, 0, 0));
+        wb_cow.sheets[0].protection = Some(prot.clone());
+        assert!(
+            h_cow.check_next_protection(&wb_cow, false, &|_: u64, _: &ProtectedRange| false).is_err(),
+            "CowBatch Style::hidden flip must be rejected on protected sheet"
+        );
+
+        // 2) Pure style-only edit on unlocked cell requires FormatCells on undo/redo,
+        //    whereas content+auto-format edit on unlocked cell remains allowed without FormatCells.
+        let mut wb_fmt = Workbook::new_blank();
+        let u = wb_fmt.styles.intern(CellStyle { locked: false, ..Default::default() });
+        let u_bold = wb_fmt.styles.intern(CellStyle { locked: false, bold: true, ..Default::default() });
+        wb_fmt.sheets[0].set_style(0, 0, u);
+        let mut h_fmt = UndoStack::new();
+        let cap = capture(wb_fmt.sheet(0), 0, &[(0, 0)]);
+        wb_fmt.sheets[0].set_style(0, 0, u_bold);
+        h_fmt.push(make_action("bold", finish(cap, wb_fmt.sheet(0))));
+        let mut prot_no_fmt = SheetProtection::default();
+        prot_no_fmt.perms.format_cells = false;
+        wb_fmt.sheets[0].protection = Some(prot_no_fmt.clone());
+        assert!(
+            h_fmt.check_next_protection(&wb_fmt, false, &|_: u64, _: &ProtectedRange| false).is_err(),
+            "pure style edit on unlocked cell must require FormatCells on undo"
+        );
+        wb_fmt.sheets[0].protection.as_mut().unwrap().perms.format_cells = true;
+        assert!(h_fmt.check_next_protection(&wb_fmt, false, &|_: u64, _: &ProtectedRange| false).is_ok());
+
+        // Content + auto-format edit on unlocked cell with format_cells=false must still undo.
+        let mut wb_val = Workbook::new_blank();
+        let uv = wb_val.styles.intern(CellStyle { locked: false, ..Default::default() });
+        let uv_pct = wb_val.styles.intern(CellStyle { locked: false, format: "0%".into(), ..Default::default() });
+        wb_val.sheets[0].set_style(0, 0, uv);
+        let mut h_val = UndoStack::new();
+        let cap_v = capture(wb_val.sheet(0), 0, &[(0, 0)]);
+        wb_val.sheets[0].set(0, 0, Cell { value: Value::Number(0.15), formula: None });
+        wb_val.sheets[0].set_style(0, 0, uv_pct);
+        h_val.push(make_action("input pct", finish(cap_v, wb_val.sheet(0))));
+        wb_val.sheets[0].protection = Some(prot_no_fmt);
+        assert!(
+            h_val.check_next_protection(&wb_val, false, &|_: u64, _: &ProtectedRange| false).is_ok(),
+            "content + auto-format edit on unlocked cell must remain undoable"
+        );
+
+        // 3) AxisPermute (MoveRows) undo/redo checks locked cells across the affected span [lo..=hi].
+        let mut wb_mv = Workbook::new_blank();
+        let u_mv = wb_mv.styles.intern(CellStyle { locked: false, ..Default::default() });
+        for r in 0..4u32 {
+            wb_mv.sheets[0].set(r, 0, Cell { value: Value::Number(f64::from(r + 1)), formula: None });
+            wb_mv.sheets[0].set_row_style(r, u_mv);
+        }
+        let mut h_mv = UndoStack::new();
+        let mv_commit = crate::tx::WorkbookTx::execute(
+            &mut wb_mv,
+            crate::tx::TxIntent::Transform(crate::transform::CoordTransform::AxisPermute {
+                sheet_idx: 0,
+                axis: crate::refs::Axis::Row,
+                from: 0,
+                n: 1,
+                at: 2,
+            }),
+            (0, 0, 0),
+        )
+        .expect("move rows");
+        h_mv.push_tx(mv_commit);
+
+        let mut prot_ins_del = SheetProtection::default();
+        prot_ins_del.perms.insert_rows = true;
+        prot_ins_del.perms.delete_rows = true;
+        wb_mv.sheets[0].protection = Some(prot_ins_del);
+        // Entire span rows 0..=2 is unlocked via row_styles -> undo allowed!
+        assert!(h_mv.check_next_protection(&wb_mv, false, &|_: u64, _: &ProtectedRange| false).is_ok());
+
+        // Lock a single cell (1, 5) inside the permutation span -> undo MUST be rejected!
+        wb_mv.sheets[0].set_style(1, 5, 0);
+        assert!(
+            h_mv.check_next_protection(&wb_mv, false, &|_: u64, _: &ProtectedRange| false).is_err(),
+            "AxisPermute undo must reject when a locked cell lies inside the span"
+        );
+        // Covering (1, 5) with an unlocked ProtectedRange restores undo eligibility!
+        let pr = ProtectedRange::new("Span", vec![(1, 5, 1, 5)], "");
+        wb_mv.sheets[0].protected_ranges.push(pr);
+        assert!(
+            h_mv.check_next_protection(&wb_mv, false, &|_: u64, _: &ProtectedRange| true).is_ok(),
+            "AxisPermute undo must honor unlocked ProtectedRange"
+        );
     }
 }

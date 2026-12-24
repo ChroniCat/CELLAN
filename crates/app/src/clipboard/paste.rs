@@ -33,10 +33,20 @@ fn row_in_intervals(r: u32, intervals: &[(u32, u32)]) -> bool {
 
 fn apply_col_style_intervals(
     sh: &mut sheetcore::Sheet,
+    styles: &mut sheetcore::style::StyleTable,
     cc: u32,
     vis_intervals: &[(u32, u32)],
     src_st: u16,
+    prot_cache: &mut std::collections::HashMap<(bool, bool, u16), u16>,
 ) {
+    if sh.protection.as_ref().is_some_and(|p| p.sheet) {
+        for &(vr1, vr2) in vis_intervals {
+            sh.remap_style_rect(vr1, cc, vr2, cc, |old_id| {
+                styles.protected_format_id(old_id, src_st, prot_cache)
+            });
+        }
+        return;
+    }
     let col_style = sh.col_styles.get(&cc).copied().unwrap_or(0);
     if src_st != col_style {
         for &(vr1, vr2) in vis_intervals {
@@ -857,6 +867,58 @@ impl SheetApp {
                 .flatten();
             let mut has_formula = false;
             let mut touched_cells: Vec<(usize, u32, u32)> = Vec::new();
+            let mut prot_cache: std::collections::HashMap<(bool, bool, u16), u16> =
+                std::collections::HashMap::new();
+            let dst_protected = self
+                .wb
+                .sheet(si)
+                .protection
+                .as_ref()
+                .is_some_and(|p| p.sheet);
+            let mut protected_axis_done = false;
+            if all_blank && !in_room && policy.writes_styles() && dst_protected {
+                let full_cols = vis_intervals.len() == 1
+                    && vis_intervals[0].0 == 0
+                    && vis_intervals[0].1 >= 1_000_000;
+                let full_rows = sel_c1 == 0 && sel_c2 >= 16_000;
+                let full_sheet = full_cols && full_rows;
+                let first_st = rows[0].first().map_or(0, |&(_, st)| st);
+                let all_same_st = rows[0].iter().all(|&(_, st)| st == first_st);
+                if (full_sheet && all_same_st) || full_cols || (full_rows && !full_cols && all_same_st) {
+                    if full_sheet && all_same_st {
+                        self.wb.apply_style_id_full_sheet_preserving_protection(
+                            si,
+                            first_st,
+                            &mut prot_cache,
+                        );
+                    } else if full_cols {
+                        self.wb.apply_style_id_full_cols_preserving_protection(
+                            si,
+                            sel_c1,
+                            sel_c2,
+                            |cc| {
+                                rows[0]
+                                    .get(((cc - sel_c1) % clip_base_w) as usize)
+                                    .map_or(0, |&(_, st)| st)
+                            },
+                            &mut prot_cache,
+                        );
+                    } else {
+                        for &(vr1, vr2) in &vis_intervals {
+                            self.wb.apply_style_id_full_rows_preserving_protection(
+                                si,
+                                vr1,
+                                vr2,
+                                first_st,
+                                &mut prot_cache,
+                            );
+                        }
+                    }
+                    protected_axis_done = true;
+                }
+            }
+            let mut styles =
+                std::mem::replace(&mut self.wb.styles, sheetcore::style::StyleTable::new());
             {
                 let sh = self.wb.sheet_mut(si);
                 if all_blank {
@@ -878,7 +940,14 @@ impl SheetApp {
                                 let src_st = rows[0]
                                     .get((j % clip_base_w) as usize)
                                     .map_or(0, |&(_, st)| st);
-                                apply_col_style_intervals(sh, cc, &vis_intervals, src_st);
+                                apply_col_style_intervals(
+                                    sh,
+                                    &mut styles,
+                                    cc,
+                                    &vis_intervals,
+                                    src_st,
+                                    &mut prot_cache,
+                                );
                             }
                         }
                     } else {
@@ -891,7 +960,7 @@ impl SheetApp {
                         if sh.rich.len() != rich_before {
                             sh.bump_display_style_revision();
                         }
-                        if policy.writes_styles() {
+                        if policy.writes_styles() && !protected_axis_done {
                             let max_r = sheetcore::sync::MAX_ROWS - 1;
                             let max_c = sheetcore::sync::MAX_COLS - 1;
                             let full_cols = vis_intervals.len() == 1
@@ -901,7 +970,7 @@ impl SheetApp {
                             let full_sheet = full_cols && full_rows;
                             let first_st = rows[0].first().map_or(0, |&(_, st)| st);
                             let all_same_st = rows[0].iter().all(|&(_, st)| st == first_st);
-                            if full_sheet {
+                            if !dst_protected && full_sheet {
                                 if !sh.row_styles.is_empty() {
                                     sh.row_styles.clear();
                                     sh.row_styles_dirty = true;
@@ -922,7 +991,7 @@ impl SheetApp {
                                         (max_c + 1) as usize,
                                     );
                                 }
-                            } else if full_cols && !full_rows {
+                            } else if !dst_protected && full_cols && !full_rows {
                                 sh.clear_explicit_styles_in_rect(0, sel_c1, max_r, sel_c2);
                                 if all_same_st {
                                     sh.set_col_style_range(sel_c1, sel_c2, first_st);
@@ -964,7 +1033,7 @@ impl SheetApp {
                                         }
                                     }
                                 }
-                            } else if full_rows && !full_cols && all_same_st {
+                            } else if !dst_protected && full_rows && !full_cols && all_same_st {
                                 if first_st == 0 {
                                     sh.clear_full_width_row_styles(&vis_intervals);
                                 } else {
@@ -979,7 +1048,14 @@ impl SheetApp {
                                     let src_st = rows[0]
                                         .get((j % clip_base_w) as usize)
                                         .map_or(0, |&(_, st)| st);
-                                    apply_col_style_intervals(sh, cc, &vis_intervals, src_st);
+                                    apply_col_style_intervals(
+                                        sh,
+                                        &mut styles,
+                                        cc,
+                                        &vis_intervals,
+                                        src_st,
+                                        &mut prot_cache,
+                                    );
                                 }
                             }
                         }
@@ -1076,7 +1152,14 @@ impl SheetApp {
                             }
                         }
                         if policy.writes_styles() {
-                            apply_col_style_intervals(sh, cc, &vis_intervals, src_st);
+                            apply_col_style_intervals(
+                                sh,
+                                &mut styles,
+                                cc,
+                                &vis_intervals,
+                                src_st,
+                                &mut prot_cache,
+                            );
                         }
                     }
                 }
@@ -1113,6 +1196,7 @@ impl SheetApp {
                     self.clipboard.clip_dv.paste_plan(sh, &oversized_plan);
                 }
             }
+            self.wb.styles = styles;
             if use_internal && self.clipboard.clip_metadata_captured {
                 oversized_plan.apply_copied_runs(&mut self.wb, &self.clipboard.clip_runs);
             }
@@ -1443,6 +1527,16 @@ impl SheetApp {
             let label = if policy.evaluates_formulas_to_values() { "粘贴数值" } else { "粘贴" };
             let mut sample = Vec::with_capacity(sheetcore::revision::MAX_CELLS);
             let mut changed = 0usize;
+            let dst_protected = self
+                .wb
+                .sheet(si)
+                .protection
+                .as_ref()
+                .is_some_and(|p| p.sheet);
+            let mut prot_cache: std::collections::HashMap<(bool, bool, u16), u16> =
+                std::collections::HashMap::new();
+            let mut styles =
+                std::mem::replace(&mut self.wb.styles, sheetcore::style::StyleTable::new());
             {
                 let sh = self.wb.sheet_mut(si);
                 for (i, row) in rows.iter().enumerate() {
@@ -1450,13 +1544,26 @@ impl SheetApp {
                     for (j, (cell, st)) in row.iter().enumerate() {
                         let cc = c + j as u32;
                         let need_sample = sample.len() < sheetcore::revision::MAX_CELLS;
-                        let (prev_cell, prev_st) = if need_sample {
-                            (sh.get(rr, cc).map(|c| c.into_owned()).unwrap_or_default(), sh.style_of(rr, cc))
+                        let (prev_cell, prev_st) = if need_sample || (policy.writes_styles() && dst_protected) {
+                            (
+                                if need_sample {
+                                    sh.get(rr, cc).map(|c| c.into_owned()).unwrap_or_default()
+                                } else {
+                                    Cell::default()
+                                },
+                                sh.style_of(rr, cc),
+                            )
                         } else {
                             (Cell::default(), 0)
                         };
                         let cell_changed = sh.get(rr, cc).as_deref()
                             .map_or(!cell.is_blank(), |old| old != cell || !old.same_input(cell));
+                        let eff_st = if policy.writes_styles() && dst_protected {
+                            styles.protected_format_id(prev_st, *st, &mut prot_cache)
+                        } else {
+                            *st
+                        };
+                        let st = &eff_st;
                         sh.set_with_dynamic_declaration(
                             rr,
                             cc,
@@ -1489,6 +1596,7 @@ impl SheetApp {
                     }
                 }
             }
+            self.wb.styles = styles;
             if use_internal && self.clipboard.clip_metadata_captured {
                 plan.apply_copied_runs(&mut self.wb, &self.clipboard.clip_runs);
             }
@@ -1723,16 +1831,42 @@ impl SheetApp {
             }).collect()
         };
         // Clear before writing: the clipboard already holds a source snapshot.
+        let mut prot_cache: std::collections::HashMap<(bool, bool, u16), u16> =
+            std::collections::HashMap::new();
         if let Some((source, keys)) = &cut_src {
+            let src_protected = self
+                .wb
+                .sheet(*source)
+                .protection
+                .as_ref()
+                .is_some_and(|p| p.sheet);
             for &(rr, cc) in keys {
+                if src_protected {
+                    self.wb
+                        .clear_cell_preserving_protection(*source, rr, cc, &mut prot_cache);
+                    continue;
+                }
                 self.wb.sheet_mut(*source).set(rr, cc, Cell::default());
                 self.wb.sheet_mut(*source).set_style(rr, cc, 0);
             }
         }
+        let dst_protected = self
+            .wb
+            .sheet(si)
+            .protection
+            .as_ref()
+            .is_some_and(|p| p.sheet);
         for (i, row) in rows.iter().enumerate() {
             let rr = dst_rows.as_ref().map_or(r + i as u32, |v| v[i]);
             for (j, (cell, st)) in row.iter().enumerate() {
                 let cc = c + j as u32;
+                let eff_st = if policy.writes_styles() && dst_protected {
+                    let old_sid = self.wb.sheet(si).style_of(rr, cc);
+                    self.wb.protected_format_id(old_sid, *st, &mut prot_cache)
+                } else {
+                    *st
+                };
+                let st = &eff_st;
                 self.wb.sheet_mut(si).set_with_dynamic_declaration(
                     rr,
                     cc,
