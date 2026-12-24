@@ -216,6 +216,24 @@ impl MergePanel {
         }
     }
 
+    pub(super) fn has_uncancelled_external_reader(&self) -> bool {
+        self.loading
+            .as_ref()
+            .is_some_and(|job| !job.is_cancelled())
+    }
+
+    #[cfg(test)]
+    pub(super) fn cancel_loading_for_test(&self) {
+        if let Some(job) = &self.loading {
+            job.cancel();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_loading_for_test(&self) -> bool {
+        self.loading.is_some()
+    }
+
     /// 后台加载选中的外部文件（支持已打开标签页的未保存快照复用）。
     pub(super) fn add_sources(
         &mut self,
@@ -726,7 +744,7 @@ impl MergePanel {
                         event = ev;
                     }
                     self.options_section(ui);
-                    self.output_section(ui);
+                    self.output_section(ui, view);
                 });
                 self.preview_section(ui);
             });
@@ -916,6 +934,7 @@ impl MergePanel {
                     && ui_kit::small_action(ui, pick("停止", "Stop")).clicked()
                 {
                     job.cancel();
+                    ui.ctx().request_repaint();
                 }
             });
         }
@@ -1423,7 +1442,7 @@ impl MergePanel {
         }
     }
 
-    fn output_section(&mut self, ui: &mut egui::Ui) {
+    fn output_section(&mut self, ui: &mut egui::Ui, view: &SplitView<'_>) {
         ui_kit::field(ui, pick("输出到", "Output"), |ui| {
             if let Some(t) = ui_kit::dialog_segmented_pills(
                 ui,
@@ -1440,6 +1459,83 @@ impl MergePanel {
                 self.error.clear();
             }
         });
+        let cur_selected = view
+            .book
+            .sheets
+            .iter()
+            .any(|s| !s.hidden && self.selected_current.contains(&s.identity));
+        let mut single_pw: Option<&str> = None;
+        let mut multi_or_host_pw = false;
+        let mut ext_has_pw = false;
+        if cur_selected {
+            if let Some(enc) = view.book.encryption.as_ref().filter(|e| !e.is_default()) {
+                single_pw = Some(enc.password.as_str());
+            } else if view.book.host_has_open_password {
+                multi_or_host_pw = true;
+            }
+        }
+        for ext in &self.external_files {
+            if !ext
+                .visible_sheets()
+                .any(|s| ext.selected_sheets.contains(&s.identity))
+            {
+                continue;
+            }
+            if let Some(enc) = ext.book.encryption.as_ref().filter(|e| !e.is_default()) {
+                ext_has_pw = true;
+                match single_pw {
+                    None => single_pw = Some(enc.password.as_str()),
+                    Some(prev) if prev != enc.password => multi_or_host_pw = true,
+                    Some(_) => {}
+                }
+            } else if ext.book.host_has_open_password {
+                ext_has_pw = true;
+                multi_or_host_pw = true;
+            }
+        }
+        if self.options.target == MergeTarget::NewWorkbook {
+            if multi_or_host_pw {
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Warn,
+                    pick(
+                        "新建工作簿保存前将提示设置打开密码",
+                        "You will be prompted to set an open password when saving",
+                    ),
+                    pick(
+                        "合并来源包含受打开密码保护的协作副本或多个不同密码，为避免静默明文落盘，保存新工作簿时会提醒您设置密码或明确选择不加密。",
+                        "Sources include a password-protected host workbook or multiple passwords; saving the new workbook will ask whether to encrypt it.",
+                    ),
+                );
+            } else if single_pw.is_some() {
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Info,
+                    pick(
+                        "新建工作簿将继承原打开密码",
+                        "New workbook will inherit the open password",
+                    ),
+                    pick(
+                        "合并来源设有打开密码，生成的新工作簿将自动沿用该打开密码，保存时继续加密。",
+                        "Because the merged source is password-protected, the new workbook will keep its open password.",
+                    ),
+                );
+            }
+        } else if ext_has_pw && !view.book.has_open_password() && !view.book.host_has_open_password
+        {
+            ui_kit::state_banner(
+                ui,
+                ui_kit::StateKind::Warn,
+                pick(
+                    "加密外部表将写入未加密的当前工作簿",
+                    "Encrypted external data will be added to an unencrypted workbook",
+                ),
+                pick(
+                    "当前工作簿未设置打开密码；如需保持加密，请改为输出到「新建工作簿」或为当前工作簿设置打开密码。",
+                    "The current workbook has no open password. Output to a New Workbook or set an open password to keep data encrypted.",
+                ),
+            );
+        }
         if self.options.mode != MergeMode::CombineAsSheets {
             let default_name = match self.options.mode {
                 MergeMode::AggregateByKey => pick("合并汇总", "Merged Summary"),
@@ -1557,7 +1653,12 @@ fn load_other_source(
             let book = merge_tables::load_external_workbook_with_password(
                 &path,
                 ctl,
-                &|p, wrong| asker.ask(p, wrong),
+                &|p, wrong| {
+                    if ctl.is_cancelled() {
+                        return None;
+                    }
+                    asker.ask(p, wrong)
+                },
             )
             .map_err(|e| format!("{}：{e:#}", merge_tables::path_file_name(&path)))?;
             (path, book, false)

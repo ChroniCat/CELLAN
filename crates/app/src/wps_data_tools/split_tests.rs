@@ -481,3 +481,79 @@ fn split_panel_invalidates_source_and_plan_key_on_hidden_row_revisions() {
     );
     assert_eq!(panel.group_keys().len(), 1, "manually hidden row '丙' must also be excluded");
 }
+
+#[test]
+fn split_guest_host_password_requires_plaintext_confirm_and_propagates_to_new_workbook() {
+    let env = TestEnv::new("split-m3-password-policy");
+    let ctx = egui::Context::default();
+
+    // 1. 协作受邀加密副本（host_has_open_password == true，无本地打开密码）
+    let mut app = new_app(&ctx);
+    fill(
+        &mut app.wb.sheets[0],
+        0,
+        &[&["部门", "金额"], &["市场", "10"], &["研发", "20"]],
+    );
+    app.wb.host_has_open_password = true;
+
+    // (a) 拆分为独立文件时，未显式确认明文导出风险前必须拦截
+    let mut d = open_split(&mut app, &ctx);
+    {
+        let p = d.split.as_mut().unwrap();
+        p.target = SplitTarget::Files;
+        p.folder = Some(env.root().to_owned());
+        p.settle(&app.split_view());
+        let err = app.start_split(p).unwrap_err();
+        assert!(
+            err.contains("明文") || err.contains("新工作簿"),
+            "未确认明文风险前不得直接明文导出：{err}"
+        );
+    }
+    // 弹窗界面展示明确的明文导出警告
+    app.dialogs.data.wps_data_dialog = Some(d);
+    let texts = draw(&mut app, &ctx);
+    assert!(
+        texts.iter().any(|t| t.contains("明文")),
+        "拆分为独立文件应显式提示明文导出风险：{texts:?}"
+    );
+    let mut d = app.dialogs.data.wps_data_dialog.take().unwrap();
+    {
+        let p = d.split.as_mut().unwrap();
+        p.confirm_plaintext_export = true;
+        app.start_split(p).unwrap();
+        let output = p.job.take().unwrap().wait().unwrap();
+        app.commit_split(d.document, output).unwrap();
+    }
+
+    // (b) 拆分到新工作簿时，新标签必须保留 host_has_open_password（确保保存触发 ask_guest_copy_password）
+    run_split(&mut app, &ctx, |p| {
+        p.target = SplitTarget::Workbook;
+    })
+    .unwrap();
+    assert!(
+        app.wb.host_has_open_password,
+        "拆分到新工作簿必须传播 host_has_open_password"
+    );
+
+    // 2. 本地加密工作簿：拆分为独立文件自动保持加密，无需明文确认
+    let mut enc_app = new_app(&ctx);
+    fill(
+        &mut enc_app.wb.sheets[0],
+        0,
+        &[&["部门", "金额"], &["华东", "30"], &["华南", "40"]],
+    );
+    enc_app.wb.encryption = Some(sheetcore::crypto::EncryptionSettings::new("split-enc"));
+    let enc_dir = env.path("enc_out");
+    std::fs::create_dir_all(&enc_dir).unwrap();
+    run_split(&mut enc_app, &ctx, |p| {
+        p.target = SplitTarget::Files;
+        p.folder = Some(enc_dir.clone());
+    })
+    .unwrap();
+    let exported = enc_dir.join("拆分结果").join("华东.xlsx");
+    assert!(
+        sheetcore::crypto::needs_password(&exported),
+        "加密工作簿拆分出的独立文件必须保留打开密码加密"
+    );
+    assert!(sheetcore::xlsx::load_with_password(&exported, "split-enc").is_ok());
+}

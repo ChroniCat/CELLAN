@@ -751,4 +751,110 @@ mod tests {
         }
         theme::set_current_theme(prev);
     }
+
+    #[test]
+    fn apply_workbook_file_sharing_undoes_clears_notice_and_restores_biff8_save() {
+        let env = TestEnv::new("file-sharing-h5-undo-biff8-banner");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+
+        // 准备一份真实原生 BIFF8 .xls 并装入应用工作簿
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures/xls-m0/wps_invoice_ledger.xls");
+        let xls_path = env.path("ledger.xls");
+        std::fs::copy(&fixture, &xls_path).unwrap();
+        app.wb = sheetcore::xlsx::load(&xls_path).unwrap();
+        assert!(app.wb.biff8_source.is_some());
+
+        // 模拟打开时挂上的 file_sharing 横幅
+        app.set_notice(crate::NoticeBanner {
+            level: crate::NoticeLevel::Warn,
+            title: "作者建议以只读方式打开".into(),
+            detail: "可将改动另存为副本，保留原文件。".into(),
+            actions: vec![],
+            tag: Some("file_sharing"),
+            target_doc_uid: Some(app.doc_uid),
+        });
+        assert!(
+            app.doc
+                .load
+                .notice
+                .as_ref()
+                .is_some_and(|n| n.tag == Some("file_sharing"))
+        );
+
+        let ro = FileSharing::new(true, "审计".into(), None);
+        app.apply_workbook_file_sharing(Some(ro.clone()), "已启用建议只读".into());
+        assert_eq!(app.undo.depth().0, 1);
+        assert!(app.wb.file_sharing_dirty);
+        assert!(!app.wb.protection_dirty);
+        assert!(sheetcore::xlsx::save_atomic(&xls_path, &app.wb).is_err());
+
+        // 取消设置回 None：清除 file_sharing 横幅、不污染 protection_dirty、允许 .xls 原地保存
+        app.apply_workbook_file_sharing(None, "已取消修改密码与建议只读".into());
+        assert_eq!(app.undo.depth().0, 2);
+        assert!(app.wb.file_sharing.is_none());
+        assert!(app.wb.file_sharing_dirty);
+        assert!(!app.wb.protection_dirty);
+        assert!(
+            app.doc.load.notice.is_none(),
+            "策略已清除时必须同步清理 file_sharing 提示横幅"
+        );
+        sheetcore::xlsx::save_atomic(&xls_path, &app.wb).unwrap();
+
+        // 撤销回到建议只读，再撤销回到无保护，再重做回到建议只读
+        assert!(app.apply_undo(false));
+        assert!(app.wb.file_sharing.as_ref().is_some_and(|f| f.same_policy(&ro)));
+        assert!(app.wb.file_sharing_dirty);
+        assert!(!app.wb.protection_dirty);
+
+        assert!(app.apply_undo(false));
+        assert!(app.wb.file_sharing.is_none());
+        assert!(app.wb.file_sharing_dirty);
+        assert!(!app.wb.protection_dirty);
+        sheetcore::xlsx::save_atomic(&xls_path, &app.wb).unwrap();
+
+        assert!(app.apply_undo(true));
+        assert!(app.wb.file_sharing.as_ref().is_some_and(|f| f.same_policy(&ro)));
+        assert!(app.wb.file_sharing_dirty);
+
+        // 协作断连状态下禁止撤销 FileSharing 历史
+        app.doc.collab.room_lost = true;
+        assert!(!app.apply_undo(false));
+        assert!(app.wb.file_sharing.as_ref().is_some_and(|f| f.same_policy(&ro)));
+    }
+
+    #[test]
+    fn file_sharing_dialog_closes_on_tab_switch_and_stale_doc_uid() {
+        let _env = TestEnv::new("file-sharing-m8-tab-switch");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+
+        // 1. 先创建第二张标签页，在标签 1 打开修改密码弹窗，再切回标签 0（经 switch_tab 触发 close_doc_bound_on_switch）
+        app.new_document();
+        assert_eq!(app.workspace.tabs.len(), 2);
+        app.open_file_sharing_dialog();
+        assert!(app.dialogs.security.file_sharing_dlg.is_some());
+        let doc_b = app.doc_uid;
+        app.switch_tab(0);
+        assert_ne!(app.doc_uid, doc_b);
+        assert!(
+            app.dialogs.security.file_sharing_dlg.is_none(),
+            "切换文档标签后必须立即关闭 FileSharingDialog，不得残留在其他标签上方"
+        );
+
+        // 2. 即便通过非切换路径残留了陈旧 doc_uid 的弹窗，draw_file_sharing_dialog 也必须当帧立即关闭
+        app.dialogs.security.file_sharing_dlg = Some(Box::new(FileSharingDialog::new(
+            app.doc_uid + 999,
+            None,
+            "测试",
+        )));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.draw_file_sharing_dialog(ctx);
+        });
+        assert!(
+            app.dialogs.security.file_sharing_dlg.is_none(),
+            "doc_uid 不匹配时 draw_file_sharing_dialog 必须立即关闭陈旧弹窗"
+        );
+    }
 }

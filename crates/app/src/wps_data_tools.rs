@@ -59,6 +59,22 @@ pub(super) struct ToolsDialog {
     translate: Option<Box<TranslatePanel>>,
 }
 
+impl ToolsDialog {
+    /// True only while a data tool panel has an active, uncancelled background reader that
+    /// may be waiting on a `file_password` prompt; clicking Stop immediately drops pending prompts.
+    pub(crate) fn has_uncancelled_external_reader(&self) -> bool {
+        self.convert
+            .as_ref()
+            .is_some_and(|p| p.has_uncancelled_external_reader())
+            || self
+                .merge
+                .as_ref()
+                .is_some_and(|p| p.has_uncancelled_external_reader())
+            || self.lookup.as_ref().is_some_and(|p| p.pair.loading())
+            || self.reconcile.as_ref().is_some_and(|p| p.pair.loading())
+    }
+}
+
 impl SheetApp {
     pub(super) fn open_data_tool(&mut self, action: &str) {
         if !self.finish_pending_edit() {

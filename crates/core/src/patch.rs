@@ -6795,14 +6795,22 @@ pub fn apply_workbook_protection(
     path: &std::path::Path,
     wb: &crate::model::Workbook,
 ) -> anyhow::Result<()> {
-    if !wb.protection_dirty {
+    if !wb.protection_dirty && !wb.file_sharing_dirty {
         return Ok(());
     }
     let part = "xl/workbook.xml";
     let bytes = stage_read_part(path, part).context("缺少工作簿部件")?;
     let xml = crate::xlsx::patch_xml_text(&bytes, part)?;
-    let next = set_workbook_protection(&xml, wb.protection.as_ref());
-    let next = set_file_sharing(&next, wb.file_sharing.as_ref());
+    let next = if wb.protection_dirty {
+        set_workbook_protection(&xml, wb.protection.as_ref())
+    } else {
+        xml.to_string()
+    };
+    let next = if wb.file_sharing_dirty || wb.protection_dirty {
+        set_file_sharing(&next, wb.file_sharing.as_ref())
+    } else {
+        next
+    };
     if next != xml {
         crate::patch::append_entry(path, part, next.as_bytes())?;
     }

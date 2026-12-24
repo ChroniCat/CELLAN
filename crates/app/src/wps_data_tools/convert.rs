@@ -173,7 +173,7 @@ fn run_worker(
     asker: Option<crate::file_password::Asker>,
 ) -> Result<BatchResult, String> {
     let ask_fn = |path: &Path, wrong: bool| -> Option<String> {
-        if !prompt_for_passwords {
+        if !prompt_for_passwords || ctl.is_cancelled() {
             return None;
         }
         asker.as_ref()?.ask(path, wrong)
@@ -405,6 +405,19 @@ impl ConvertPanel {
             return Err(pick("请选择输出目录", "Choose an output folder").into());
         }
         Ok(active.len())
+    }
+
+    pub(super) fn has_uncancelled_external_reader(&self) -> bool {
+        self.run_job
+            .as_ref()
+            .is_some_and(|job| !job.ctl.is_cancelled())
+    }
+
+    #[cfg(test)]
+    pub(super) fn cancel_run_for_test(&self) {
+        if let Some(job) = &self.run_job {
+            job.cancel();
+        }
     }
 
     /// 启动后台批量格式转换任务。
@@ -709,6 +722,7 @@ impl ConvertPanel {
                 });
                 if stop.inner.clicked() {
                     job.cancel();
+                    ui.ctx().request_repaint();
                 }
             });
             return event;

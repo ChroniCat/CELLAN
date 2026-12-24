@@ -483,6 +483,8 @@ impl SaveTarget {
 }
 
 /// Publish a complete export folder without replacing another user's directory.
+/// Retries transient Windows antivirus/search-indexer sharing violations (`5 | 32 | 33`)
+/// with bounded backoff before failing.
 pub fn export_folder(
     parent: &Path,
     base: &str,
@@ -496,11 +498,23 @@ pub fn export_folder(
         let name = suffix.map_or_else(|| base.to_owned(), |n| format!("{base} ({n})"));
         let path = parent.join(name);
         if !path.try_exists()? {
-            // Windows never replaces an existing directory with a directory rename.
-            match std::fs::rename(stage.path(), &path) {
-                Ok(()) => return Ok(path),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists || path.try_exists()? => {}
-                Err(e) => return Err(e.into()),
+            let mut waits = [15u64, 25, 40, 60, 90, 120, 150].into_iter();
+            loop {
+                // Windows never replaces an existing directory with a directory rename.
+                match std::fs::rename(stage.path(), &path) {
+                    Ok(()) => return Ok(path),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists || path.try_exists()? => {
+                        break;
+                    }
+                    Err(e) => {
+                        let busy =
+                            cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33));
+                        match waits.next().filter(|_| busy) {
+                            Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                            None => return Err(e.into()),
+                        }
+                    }
+                }
             }
         }
         suffix = Some(match suffix {
@@ -705,5 +719,35 @@ mod tests {
             assert_eq!(t.resolve().unwrap().expected_digest(), Some(opened_digest));
         }
         releaser.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn export_folder_retries_transient_directory_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let parent = tempfile::tempdir().unwrap();
+        let holder: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
+            std::sync::Mutex::new(None);
+        let out = export_folder(parent.path(), "拆分结果", 1, |stage| {
+            let file_path = stage.join("a.xlsx");
+            std::fs::write(&file_path, b"data")?;
+            // 持有目录内文件的共享读句柄（无 FILE_SHARE_DELETE），在 Windows 上会短暂阻止父目录 rename（OS 5/32）
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&file_path)?;
+            let handle = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                drop(held);
+            });
+            *holder.lock().unwrap() = Some(handle);
+            Ok(())
+        })
+        .unwrap();
+        if let Some(h) = holder.lock().unwrap().take() {
+            h.join().unwrap();
+        }
+        assert_eq!(out, parent.path().join("拆分结果"));
+        assert_eq!(std::fs::read(out.join("a.xlsx")).unwrap(), b"data");
     }
 }

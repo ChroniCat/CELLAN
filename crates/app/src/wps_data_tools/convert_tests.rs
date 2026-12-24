@@ -430,3 +430,72 @@ fn convert_small_screen_1092x614_and_853x480_keeps_footer_and_badges_visible() {
         }
     }
 }
+
+#[test]
+fn convert_stop_while_waiting_for_file_password_unblocks_immediately() {
+    let env = TestEnv::new("convert-m7-stop-password");
+    let ctx = egui::Context::default();
+    let mut app = new_app(&ctx);
+
+    let enc_path = env.path("locked.xlsx");
+    let out_dir = env.path("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, wps_data::text_cell("机密"));
+    wb.encryption = Some(sheetcore::crypto::EncryptionSettings::new("pw123"));
+    sheetcore::xlsx::save_atomic(&enc_path, &wb).unwrap();
+
+    app.ribbon_action("BatchConvert", &ctx);
+    let asker = app.data_tool_asker();
+    {
+        let p = convert_panel_mut(&mut app);
+        p.add_files(vec![enc_path]);
+        p.set_output_dir(out_dir);
+        p.format = ConvertFormat::Csv;
+        p.prompt_for_passwords = true;
+        p.start(Some(asker)).unwrap();
+    }
+
+    // 等待后台线程弹出密码询问
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.dialogs.security.file_passwords.asking(app.doc_uid) {
+        assert!(std::time::Instant::now() < deadline, "后台转换应当请求打开密码");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        app.dialogs
+            .data
+            .wps_data_dialog
+            .as_ref()
+            .unwrap()
+            .has_uncancelled_external_reader()
+    );
+
+    // 点击停止转换：has_uncancelled_external_reader 立即转 false，file_password_ui 裁剪待答请求，后台线程立刻解除阻塞
+    convert_panel(&app).cancel_run_for_test();
+    assert!(
+        !app.dialogs
+            .data
+            .wps_data_dialog
+            .as_ref()
+            .unwrap()
+            .has_uncancelled_external_reader()
+    );
+
+    let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while convert_panel(&app).is_running() {
+        assert!(
+            std::time::Instant::now() < stop_deadline,
+            "等待密码期间点击停止转换发生死挂"
+        );
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.file_password_ui(ctx);
+            app.show_wps_data_tools(ctx);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!app.dialogs.security.file_passwords.asking(app.doc_uid));
+    let res = convert_panel(&app).result().expect("停止后应结束并返回取消结果");
+    assert!(res.summary.cancelled);
+    assert_eq!(res.summary.succeeded, 0);
+}

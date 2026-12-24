@@ -5340,6 +5340,27 @@ impl TxAction {
                     cell_changed,
                 ))
             }
+            TxDelta::FileSharing(edit) => {
+                edit.replay(wb, redo);
+                Some((
+                    Applied {
+                        touched: Vec::new(),
+                        style_changes: Vec::new(),
+                        label: self.label.clone(),
+                        focus: self.focus,
+                        skipped: 0,
+                        structural: false,
+                        coord_changed: false,
+                        refresh_sizes: None,
+                        merge_changes: Vec::new(),
+                        merge_conflict: false,
+                        total_touched: 0,
+                        recalc_journal: None,
+                        style_only: false,
+                    },
+                    false,
+                ))
+            }
             TxDelta::SparseShift { .. }
             | TxDelta::RoomPatch { .. }
             | TxDelta::Meta(_)
@@ -11554,6 +11575,7 @@ impl UndoStack {
             TxDelta::CascadeValidation(edit) => edit.payload_bytes(),
             TxDelta::DiagonalHeader(edit) => edit.payload_bytes(),
             TxDelta::BreakLink(edit) => edit.payload_bytes(),
+            TxDelta::FileSharing(edit) => edit.payload_bytes(),
         }
     }
 
@@ -13234,7 +13256,7 @@ impl UndoStack {
         let next = if redo { self.undone.last() } else { self.done.last() };
         match next {
             Some(Entry::Tx(_, tx)) => match &tx.delta {
-                crate::tx::TxDelta::BreakLink(_) => true,
+                crate::tx::TxDelta::BreakLink(_) | crate::tx::TxDelta::FileSharing(_) => true,
                 crate::tx::TxDelta::Meta(edit) => {
                     !edit.kinds.is_empty()
                         || !edit.batch_tab_colors.is_empty()
@@ -14129,7 +14151,9 @@ impl UndoStack {
                         check_locked_cell(si, r, c, "编辑锁定单元格")?;
                     }
                 }
-                TxDelta::RoomPatch { .. } | TxDelta::CowBatch(_) => {}
+                TxDelta::RoomPatch { .. }
+                | TxDelta::CowBatch(_)
+                | TxDelta::FileSharing(_) => {}
             },
         }
         Ok(())
@@ -14509,6 +14533,7 @@ impl UndoStack {
                 | TxDelta::Canvas(_)
                 | TxDelta::DefinedNames { .. }
                 | TxDelta::WorkbookSlim(_)
+                | TxDelta::FileSharing(_)
                 | TxDelta::RoomPatch { .. }
                 | TxDelta::CowBatch(_) => None,
             },

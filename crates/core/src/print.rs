@@ -1302,6 +1302,7 @@ pub struct SheetRenderCache {
     comment_keys: Option<Vec<crate::model::CellRef>>,
     /// 复用打开的源包 ZIP 句柄与内存字节缓存，避免逐张图片重开 `File::open` + 解析整个中央目录。
     media_source: Option<std::path::PathBuf>,
+    media_archive_opened: bool,
     media_archive: Option<crate::pic::MediaZipSource>,
     media_cache: std::collections::HashMap<String, std::sync::Arc<Vec<u8>>>,
     media_cache_bytes: usize,
@@ -1337,6 +1338,7 @@ impl SheetRenderCache {
             hdr_ctx: HeaderContext::for_workbook(wb, sheet_idx),
             comment_keys: None,
             media_source: None,
+            media_archive_opened: false,
             media_archive: None,
             media_cache: std::collections::HashMap::new(),
             media_cache_bytes: 0,
@@ -1386,13 +1388,32 @@ impl SheetRenderCache {
         self.textboxes_by_row.sort_unstable_by_key(|&(r, i)| (r, i));
     }
 
-    fn load_media(&mut self, source: &Path, part: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+    fn load_media(
+        &mut self,
+        wb: &Workbook,
+        source: Option<&Path>,
+        part: &str,
+    ) -> Option<std::sync::Arc<Vec<u8>>> {
         if let Some(hit) = self.media_cache.get(part) {
             return Some(std::sync::Arc::clone(hit));
         }
-        if self.media_source.as_deref() != Some(source) {
-            self.media_source = Some(source.to_path_buf());
-            self.media_archive = crate::pic::MediaZipSource::open_file(source);
+        if !self.media_archive_opened || self.media_source.as_deref() != source {
+            self.media_source = source.map(Path::to_path_buf);
+            self.media_archive_opened = true;
+            // 若显式传入不同于 `wb.path` 的明文包路径（且无 office_source/decrypted），优先读取传入路径；
+            // 否则统一通过 `wb.open_media_zip_source()` 支持加密 `.xlsx`（解密缓存/OLE）与 `office_source` 归一化包。
+            let prefer_explicit_source = source.is_some()
+                && source != wb.path.as_deref()
+                && wb.office_source.is_none()
+                && wb.decrypted.is_none();
+            self.media_archive = if prefer_explicit_source {
+                source
+                    .and_then(crate::pic::MediaZipSource::open_file)
+                    .or_else(|| wb.open_media_zip_source())
+            } else {
+                wb.open_media_zip_source()
+                    .or_else(|| source.and_then(crate::pic::MediaZipSource::open_file))
+            };
             self.media_cache.clear();
             self.media_cache_bytes = 0;
             #[cfg(test)]
@@ -4578,6 +4599,7 @@ fn draw_chart_content(
 /// 图片/图表/文本框：按行区间桶二分裁剪 + 复用 `MediaArchive` 缓存，草稿模式跳过图片与图表以极速出稿
 #[allow(clippy::too_many_arguments)]
 fn draw_objects(
+    wb: &Workbook,
     sheet: &Sheet,
     setup: &PageSetup,
     state: &mut PageState<'_, '_>,
@@ -4632,8 +4654,9 @@ fn draw_objects(
             } else {
                 match &pic.data {
                     Some(d) => Some(SharedImageBytes::from_arc(std::sync::Arc::clone(d))),
-                    None => source
-                        .and_then(|p| state.cache.load_media(p, &pic.part))
+                    None => state
+                        .cache
+                        .load_media(wb, source, &pic.part)
                         .map(SharedImageBytes::from_arc),
                 }
             };
@@ -5733,7 +5756,7 @@ fn render_page<'a>(
     }
 
     // 7. 浮动对象（跨页精准锚点）与原位批注浮签
-    draw_objects(sheet, setup, state, span, body_x0, y, px, source, wb.date_system, &mut out);
+    draw_objects(wb, sheet, setup, state, span, body_x0, y, px, source, wb.date_system, &mut out);
     draw_page_comment_callouts(sheet, setup, state, span, body_x0, y, px, pw, ph, &mut out);
 
     // 8. 矢量水印层
@@ -6517,6 +6540,127 @@ mod wave5_print_tests {
             pdf_bytes.ends_with(b"%%EOF\n") || pdf_bytes.ends_with(b"%%EOF"),
             "PDF must terminate with %%EOF"
         );
+    }
+
+    #[test]
+    fn render_cache_and_pdf_export_hydrate_lazy_pictures_from_encrypted_xlsx_and_office_source() {
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+            0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+            0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+            0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+            0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let font_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts/subset/NotoSansSC-Regular.subset.ttf");
+
+        // 1. 加密 .xlsx（无 decrypted 缓存、pic.data == None）
+        let enc_path = dir.path().join("enc_print.xlsx");
+        let mut enc_wb = Workbook::new_blank();
+        enc_wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("Encrypted".into()),
+                formula: None,
+            },
+        );
+        enc_wb.sheet_mut(0).pictures.push(crate::pic::Picture {
+            rect: (1, 1, 4, 3),
+            off: [0; 4],
+            part: "xl/media/image1.png".into(),
+            data: Some(std::sync::Arc::new(PNG_1X1.to_vec())),
+            ext: "png".into(),
+            name: "EncPic".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        enc_wb.sheet_mut(0).pictures_dirty = true;
+        enc_wb.encryption = Some(crate::crypto::EncryptionSettings::new("printpass"));
+        crate::xlsx::save_atomic(&enc_path, &enc_wb).unwrap();
+
+        let mut loaded_enc =
+            crate::xlsx::load_with_password(&enc_path, "printpass").unwrap();
+        loaded_enc.decrypted = None;
+        loaded_enc.base_package = None;
+        loaded_enc.sheet_mut(0).pictures[0].data = None;
+
+        let layout_enc = paginate(loaded_enc.sheet(0), &loaded_enc.sheet(0).page);
+        let mut cache_enc = SheetRenderCache::new(&loaded_enc, 0);
+        let out_enc = cache_enc.page_ops(&loaded_enc, 0, &layout_enc, 0, Some(&enc_path));
+        assert_eq!(out_enc.images.len(), 1, "加密 .xlsx 延迟图片必须被渲染缓存加载");
+        assert_eq!(out_enc.images[0].5.as_slice(), PNG_1X1);
+        assert_eq!(cache_enc.media_archive_opens, 1);
+
+        let pdf_enc = dir.path().join("enc_print.pdf");
+        let pages = export_pdf_from(&loaded_enc, 0, &pdf_enc, &font_path, Some(&enc_path)).unwrap();
+        assert_eq!(pages, 1);
+        let pdf_enc_bytes = std::fs::read(&pdf_enc).unwrap();
+        assert!(String::from_utf8_lossy(&pdf_enc_bytes).contains("/Subtype /Image"));
+
+        // 2. office_source 归一化包：source 指向不含 xl/media/* 的普通 ZIP（模拟 .ods），
+        //    必须优先经 wb.open_media_zip_source() 从 office_source.normalized 读取图片。
+        let norm_path = dir.path().join("norm_print.xlsx");
+        let mut norm_wb = Workbook::new_blank();
+        norm_wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("OfficeSource".into()),
+                formula: None,
+            },
+        );
+        norm_wb.sheet_mut(0).pictures.push(crate::pic::Picture {
+            rect: (1, 1, 4, 3),
+            off: [0; 4],
+            part: "xl/media/image1.png".into(),
+            data: Some(std::sync::Arc::new(PNG_1X1.to_vec())),
+            ext: "png".into(),
+            name: "OfficePic".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+        norm_wb.sheet_mut(0).pictures_dirty = true;
+        crate::xlsx::save_atomic(&norm_path, &norm_wb).unwrap();
+
+        let fake_ods = dir.path().join("source.ods");
+        {
+            let f = std::fs::File::create(&fake_ods).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            z.start_file("mimetype", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut z, b"application/vnd.oasis.opendocument.spreadsheet")
+                .unwrap();
+            z.finish().unwrap();
+        }
+        let mut office_wb = crate::xlsx::load(&norm_path).unwrap();
+        office_wb.path = Some(fake_ods.clone());
+        office_wb.decrypted = None;
+        office_wb.base_package = None;
+        office_wb.office_source = Some(std::sync::Arc::new(crate::office_compat::Source {
+            original_digest: [0u8; 32],
+            normalized: norm_path.clone(),
+            has_normalized: true,
+            attachments: None,
+            native_properties: None,
+            simple_biff_source: false,
+            wps_origin: false,
+            password_mode: None,
+            delegated_full_rewrite: false,
+            _directory: None,
+        }));
+        office_wb.sheet_mut(0).pictures[0].data = None;
+
+        let layout_off = paginate(office_wb.sheet(0), &office_wb.sheet(0).page);
+        let mut cache_off = SheetRenderCache::new(&office_wb, 0);
+        let out_off = cache_off.page_ops(&office_wb, 0, &layout_off, 0, Some(&fake_ods));
+        assert_eq!(out_off.images.len(), 1, "office_source 延迟图片必须被渲染缓存加载");
+        assert_eq!(out_off.images[0].5.as_slice(), PNG_1X1);
     }
 
     #[test]

@@ -6260,6 +6260,8 @@ pub struct Workbook {
     pub file_sharing: Option<crate::file_sharing::FileSharing>,
     /// 工作簿保护被改过
     pub protection_dirty: bool,
+    /// 工作簿修改密码与只读建议（`<fileSharing>`）被改过
+    pub file_sharing_dirty: bool,
     pub dirty: bool,
     /// 用户在应用里改过图表的部件名（保存时不要按基准还原这些部件）
     pub chart_edits: Vec<String>,
@@ -6631,6 +6633,7 @@ impl Workbook {
         self.dirty = false;
         self.names_dirty = false;
         self.protection_dirty = false;
+        self.file_sharing_dirty = false;
         self.active_sheet_dirty = false;
         self.cell_images_dirty = false;
         for dst in &mut self.sheets {
@@ -6709,6 +6712,7 @@ impl Workbook {
             protection: None,
             protection_dirty: false,
             file_sharing: None,
+            file_sharing_dirty: false,
             date_system: DateSystem::D1900,
             compatibility_version: 2,
             calc_manual: false,
