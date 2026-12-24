@@ -902,6 +902,24 @@ pub struct AiState {
     pub(crate) last_compaction_notice: Option<String>,
     /// Multimodal image attachments staged in the AI sidebar composer for the next turn.
     pub(crate) pending_images: Vec<crate::ai_runtime::protocol::ImageAttachment>,
+    /// Document UID that owns `pending_images` to prevent cross-tab leakage.
+    pub(crate) pending_images_doc_uid: Option<u64>,
+    /// Active cancellable background worker preparing a vision image attachment off the UI thread.
+    pub(crate) pending_image_load: Option<Box<PendingVisionImageLoad>>,
+}
+
+pub(crate) struct PendingVisionImageLoad {
+    pub(crate) doc_uid: u64,
+    pub(crate) label: String,
+    pub(crate) is_clipboard: bool,
+    cancel: crate::ai_runtime::traits::CancelToken,
+    rx: mpsc::Receiver<Result<crate::wps_data_tools::image_table::PreparedImage, String>>,
+}
+
+impl Drop for PendingVisionImageLoad {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 fn ai_demo_enabled() -> bool {
@@ -1220,6 +1238,8 @@ impl Default for AiState {
             pending_rollout_resume: None,
             last_compaction_notice: None,
             pending_images: Vec::new(),
+            pending_images_doc_uid: None,
+            pending_image_load: None,
         }
     }
 }
@@ -1291,7 +1311,182 @@ impl AiState {
         self.mount_hint_stats = MountHintStats::default();
     }
 
+    pub(crate) fn clear_pending_images(&mut self) {
+        self.pending_images.clear();
+        self.pending_images_doc_uid = None;
+        self.pending_image_load = None;
+    }
+
+    pub(crate) fn push_pending_image(
+        &mut self,
+        doc_uid: u64,
+        attachment: crate::ai_runtime::protocol::ImageAttachment,
+    ) {
+        self.sync_pending_images_for_doc(doc_uid);
+        self.pending_images.push(attachment);
+        self.pending_images_doc_uid = Some(doc_uid);
+    }
+
+    pub(crate) fn sync_pending_images_for_doc(&mut self, doc_uid: u64) {
+        let mismatched_img_doc = self
+            .pending_images_doc_uid
+            .is_some_and(|uid| uid != doc_uid);
+        let mismatched_bound_doc = self.pending_images_doc_uid.is_none()
+            && !self.pending_images.is_empty()
+            && self.bound_doc_uid.is_some_and(|uid| uid != doc_uid);
+        let mismatched_load_doc = self
+            .pending_image_load
+            .as_ref()
+            .is_some_and(|load| load.doc_uid != doc_uid);
+        if mismatched_img_doc || mismatched_bound_doc {
+            self.clear_pending_images();
+        } else if mismatched_load_doc {
+            self.pending_image_load = None;
+        }
+    }
+
+    pub(crate) fn start_vision_image_file_load(
+        &mut self,
+        doc_uid: u64,
+        path: std::path::PathBuf,
+        wake_ctx: Option<egui::Context>,
+    ) {
+        self.sync_pending_images_for_doc(doc_uid);
+        if self.pending_images.len() >= crate::ai_runtime::protocol::MAX_IMAGES_PER_MESSAGE {
+            self.status_hint = crate::i18n::pick(
+                "单轮最多附加 8 张图片",
+                "At most 8 images can be attached per message",
+            )
+            .to_owned();
+            return;
+        }
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image")
+            .to_owned();
+        let cancel = crate::ai_runtime::traits::CancelToken::new();
+        let worker_cancel = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        self.pending_image_load = Some(Box::new(PendingVisionImageLoad {
+            doc_uid,
+            label: label.clone(),
+            is_clipboard: false,
+            cancel,
+            rx,
+        }));
+        self.status_hint = format!(
+            "{} ({label})…",
+            crate::i18n::pick("正在后台处理图片", "Preparing image in background")
+        );
+        crate::bg_gate::spawn_named("cellan-ai-vision-img-load", move || {
+            let res = crate::wps_data_tools::image_table::load_image_file_cancellable(
+                &path,
+                &worker_cancel,
+            );
+            let _ = tx.send(res);
+            if let Some(ctx) = wake_ctx {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub(crate) fn start_vision_clipboard_load(
+        &mut self,
+        doc_uid: u64,
+        wake_ctx: Option<egui::Context>,
+    ) {
+        self.sync_pending_images_for_doc(doc_uid);
+        if self.pending_images.len() >= crate::ai_runtime::protocol::MAX_IMAGES_PER_MESSAGE {
+            self.status_hint = crate::i18n::pick(
+                "单轮最多附加 8 张图片",
+                "At most 8 images can be attached per message",
+            )
+            .to_owned();
+            return;
+        }
+        let label = crate::i18n::pick("剪贴板截图", "Clipboard Screenshot").to_owned();
+        let cancel = crate::ai_runtime::traits::CancelToken::new();
+        let worker_cancel = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        self.pending_image_load = Some(Box::new(PendingVisionImageLoad {
+            doc_uid,
+            label,
+            is_clipboard: true,
+            cancel,
+            rx,
+        }));
+        self.status_hint = crate::i18n::pick(
+            "正在后台读取并处理剪贴板截图…",
+            "Preparing clipboard screenshot in background…",
+        )
+        .to_owned();
+        crate::bg_gate::spawn_named("cellan-ai-vision-clip-load", move || {
+            let res =
+                crate::wps_data_tools::image_table::load_clipboard_image_cancellable(&worker_cancel);
+            let _ = tx.send(res);
+            if let Some(ctx) = wake_ctx {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub(crate) fn poll_pending_vision_image_load(&mut self, doc_uid: u64, ctx: &egui::Context) {
+        let Some(load) = self.pending_image_load.as_ref() else {
+            return;
+        };
+        if load.doc_uid != doc_uid {
+            self.pending_image_load = None;
+            return;
+        }
+        let outcome = match load.rx.try_recv() {
+            Ok(res) => Some(res),
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                None
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(
+                crate::i18n::pick("图片处理后台任务意外中断", "Image loader worker disconnected")
+                    .to_owned(),
+            )),
+        };
+        let Some(outcome) = outcome else {
+            return;
+        };
+        let is_clipboard = load.is_clipboard;
+        let cancelled = load.cancel.is_cancelled();
+        self.pending_image_load = None;
+        if cancelled {
+            return;
+        }
+        match outcome {
+            Ok(prepared) => {
+                if self.pending_images.len()
+                    >= crate::ai_runtime::protocol::MAX_IMAGES_PER_MESSAGE
+                {
+                    self.status_hint = crate::i18n::pick(
+                        "单轮最多附加 8 张图片",
+                        "At most 8 images can be attached per message",
+                    )
+                    .to_owned();
+                } else {
+                    let prefix = if is_clipboard {
+                        crate::i18n::pick("已附加截图", "Attached screenshot")
+                    } else {
+                        crate::i18n::pick("已附加图片", "Attached image")
+                    };
+                    self.status_hint = format!("{prefix} ({})", prepared.label);
+                    self.push_pending_image(doc_uid, prepared.attachment);
+                }
+            }
+            Err(err) => {
+                self.status_hint = err;
+            }
+        }
+    }
+
     pub(crate) fn sync_sandbox_mounts_for_doc(&mut self, doc_uid: u64) {
+        self.sync_pending_images_for_doc(doc_uid);
         let mismatched_mount_doc = self
             .sandbox_mounts_doc_uid
             .is_some_and(|uid| uid != doc_uid);
@@ -1509,7 +1704,7 @@ impl AiState {
         self.confirm_new_chat = false;
         self.pending_turbo_confirm = None;
         self.last_quick_action_wire = None;
-        self.pending_images.clear();
+        self.clear_pending_images();
         self.bound_session_key = None;
         self.clear_render_caches();
         self.clear_sandbox_mounts();
@@ -3371,6 +3566,7 @@ impl SheetApp {
     pub(crate) fn draw_ai_panel(&mut self, ctx: &egui::Context) {
         self.ai.ui_ctx = Some(ctx.clone());
         self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
+        self.ai.poll_pending_vision_image_load(self.doc_uid, ctx);
         let mut close_panel = false;
         let mut send_prompt: Option<(String, Option<String>)> = None;
         let mut steer_prompt: Option<String> = None;
@@ -3391,6 +3587,7 @@ impl SheetApp {
         let mut pick_vision_image = false;
         let mut paste_vision_image = false;
         let mut remove_vision_image: Option<usize> = None;
+        let mut cancel_vision_image_load = false;
         let mut remove_ro_mount: Option<usize> = None;
         let mut pick_output_dir = false;
         let mut clear_output_dir = false;
@@ -5444,7 +5641,10 @@ impl SheetApp {
                                 ui.set_max_width(avail_w);
                                 ui.spacing_mut().item_spacing = Vec2::new(6.0, if compact_composer { 2.0 } else { 5.0 });
 
-                                if !self.ai.pending_images.is_empty() && !compact_composer {
+                                if (!self.ai.pending_images.is_empty()
+                                    || self.ai.pending_image_load.is_some())
+                                    && !compact_composer
+                                {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                                         for (img_idx, img) in self.ai.pending_images.iter().enumerate() {
@@ -5456,6 +5656,19 @@ impl SheetApp {
                                             let chip_txt = format!("🖼 {lbl} ×");
                                             if ui_kit::compact_button(ui, &chip_txt).clicked() && !self.ai.busy {
                                                 remove_vision_image = Some(img_idx);
+                                            }
+                                        }
+                                        if let Some(load) = &self.ai.pending_image_load {
+                                            let chip_txt = format!(
+                                                "⏳ {} ×",
+                                                if load.label.trim().is_empty() {
+                                                    crate::i18n::pick("正在处理图片…", "Preparing…")
+                                                } else {
+                                                    load.label.as_str()
+                                                }
+                                            );
+                                            if ui_kit::compact_button(ui, &chip_txt).clicked() {
+                                                cancel_vision_image_load = true;
                                             }
                                         }
                                     });
@@ -7743,34 +7956,21 @@ impl SheetApp {
                 self.ai.add_sandbox_mount(self.doc_uid, dir);
             }
         }
+        if cancel_vision_image_load {
+            self.ai.pending_image_load = None;
+            self.ai.status_hint = crate::i18n::pick("已取消图片处理", "Image preparation cancelled").to_owned();
+        }
         if let Some(idx) = remove_vision_image
             && !self.ai.busy
             && idx < self.ai.pending_images.len()
         {
             self.ai.pending_images.remove(idx);
+            if self.ai.pending_images.is_empty() {
+                self.ai.pending_images_doc_uid = None;
+            }
         }
         if paste_vision_image && !self.ai.busy {
-            if self.ai.pending_images.len() >= crate::ai_runtime::protocol::MAX_IMAGES_PER_MESSAGE {
-                self.ai.status_hint = crate::i18n::pick(
-                    "单轮最多附加 8 张图片",
-                    "At most 8 images can be attached per message",
-                )
-                .to_owned();
-            } else {
-                match crate::wps_data_tools::image_table::load_clipboard_image() {
-                    Ok(prepared) => {
-                        self.ai.status_hint = format!(
-                            "{} ({})",
-                            crate::i18n::pick("已附加截图", "Attached screenshot"),
-                            prepared.label
-                        );
-                        self.ai.pending_images.push(prepared.attachment);
-                    }
-                    Err(err) => {
-                        self.ai.status_hint = err;
-                    }
-                }
-            }
+            self.ai.start_vision_clipboard_load(self.doc_uid, Some(ctx.clone()));
         }
         if pick_vision_image && !self.ai.busy {
             if self.ai.pending_images.len() >= crate::ai_runtime::protocol::MAX_IMAGES_PER_MESSAGE {
@@ -7787,41 +7987,7 @@ impl SheetApp {
                 )
                 .pick_file()
             {
-                const MAX_VISION_IMAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
-                let res = std::fs::metadata(&path)
-                    .map_err(|e| format!("读取图片失败：{e}"))
-                    .and_then(|meta| {
-                        if meta.len() > MAX_VISION_IMAGE_FILE_BYTES {
-                            Err(crate::i18n::pick(
-                                "图片文件超过 32 MB 上限，请先裁剪或压缩后再附加",
-                                "Image file exceeds the 32 MB limit",
-                            )
-                            .to_owned())
-                        } else {
-                            std::fs::read(&path).map_err(|e| format!("读取图片失败：{e}"))
-                        }
-                    })
-                    .and_then(|bytes| {
-                        let label = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("image")
-                            .to_owned();
-                        crate::wps_data_tools::image_table::prepare_image_bytes(&bytes, label)
-                    });
-                match res {
-                    Ok(prepared) => {
-                        self.ai.status_hint = format!(
-                            "{} ({})",
-                            crate::i18n::pick("已附加图片", "Attached image"),
-                            prepared.label
-                        );
-                        self.ai.pending_images.push(prepared.attachment);
-                    }
-                    Err(err) => {
-                        self.ai.status_hint = err;
-                    }
-                }
+                self.ai.start_vision_image_file_load(self.doc_uid, path, Some(ctx.clone()));
             }
         }
         if let Some(idx) = remove_ro_mount
@@ -7894,8 +8060,20 @@ impl SheetApp {
         self.ai.open = true;
         self.ai.settings_open = false;
         self.ai.attach_menu_open = false;
-        if prompt.auto_submit && !self.ai.busy {
-            self.start_ai_prompt_with_wire(prompt.display_text, Some(prompt.wire_text));
+        if prompt.auto_submit {
+            if self.ai.busy {
+                self.ai.status_hint = crate::i18n::pick(
+                    "AI 正在处理当前任务，请等待完成或先点击停止后再使用快捷操作",
+                    "AI is busy with the current task; wait or stop it before running a quick action",
+                )
+                .to_owned();
+            } else {
+                self.start_ai_prompt_with_options(
+                    prompt.display_text,
+                    Some(prompt.wire_text),
+                    false,
+                );
+            }
         } else {
             self.ai.draft = prompt.wire_text;
             self.ai.request_input_focus = true;
@@ -12950,5 +13128,132 @@ mod grouped_undo_tests {
             "wire_override must NEVER hijack /output dir: {:?}",
             app.ai.sandbox_output_dir
         );
+    }
+
+    #[test]
+    fn h15_pending_images_bound_to_doc_cleared_on_tab_switch_and_never_stolen_by_quick_action() {
+        let _env = crate::test_env::TestEnv::new("h15-pending-images-isolation");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.ai.cfg.base_url = "http://127.0.0.1:9/v1".to_owned();
+        app.ai.cfg.model = "test-model".to_owned();
+        app.ai.cfg.api_key = "test-key".to_owned();
+
+        let sample_img = crate::ai_runtime::protocol::ImageAttachment {
+            mime_type: "image/png".to_owned(),
+            base64_data: "iVBORw0KGgo=".to_owned(),
+            label: "doc_a_secret.png".to_owned(),
+        };
+
+        // 1) Even with NO active session (`had_active == false`), switching tabs clears pending_images!
+        let doc_a = app.doc_uid;
+        app.ai.push_pending_image(doc_a, sample_img.clone());
+        assert_eq!(app.ai.pending_images.len(), 1);
+        assert_eq!(app.ai.pending_images_doc_uid, Some(doc_a));
+        app.on_doc_switch_clear_ai();
+        assert!(
+            app.ai.pending_images.is_empty(),
+            "on_doc_switch_clear_ai must clear pending_images even when had_active == false"
+        );
+        assert_eq!(app.ai.pending_images_doc_uid, None);
+
+        // 2) Even with an IDLE runtime session, switching tabs clears pending_images!
+        app.ensure_ai_runtime_session();
+        app.ai.busy = false;
+        app.ai.push_pending_image(doc_a, sample_img.clone());
+        app.on_doc_switch_clear_ai();
+        assert!(
+            app.ai.pending_images.is_empty(),
+            "on_doc_switch_clear_ai must clear pending_images even when ai_session_is_idle()"
+        );
+
+        // 3) Doc UID mismatch sync clears staged images even without explicit on_doc_switch_clear_ai.
+        app.ai.push_pending_image(doc_a, sample_img.clone());
+        app.ai.sync_sandbox_mounts_for_doc(doc_a + 999);
+        assert!(app.ai.pending_images.is_empty());
+
+        // 4) Right-click invoke_ai_quick_action must NEVER steal or upload composer pending_images!
+        app.reset_ai_runtime_session();
+        app.wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::model::Cell {
+                value: sheetcore::model::Value::Number(10.0),
+                formula: Some("=5+5".into()),
+            },
+        );
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.ai.push_pending_image(app.doc_uid, sample_img);
+        app.invoke_ai_quick_action(crate::ai_quick_actions::AiQuickKind::ExplainOrFixFormula);
+        assert_eq!(
+            app.ai.pending_images.len(),
+            1,
+            "invoke_ai_quick_action must leave unrelated composer pending_images untouched"
+        );
+        app.reset_ai_runtime_session();
+    }
+
+    #[test]
+    fn m19_busy_quick_action_preserves_draft_and_vision_image_loads_off_ui_thread() {
+        let env = crate::test_env::TestEnv::new("m19-busy-draft-and-async-vision-load");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::model::Cell {
+                value: sheetcore::model::Value::Number(42.0),
+                formula: Some("=21*2".into()),
+            },
+        );
+
+        // 1) Auto-submit quick action while busy MUST NOT overwrite user's draft with raw wire_text.
+        app.ai.busy = true;
+        app.ai.draft = "用户正在编写的草稿".to_owned();
+        app.invoke_ai_quick_action(crate::ai_quick_actions::AiQuickKind::ExplainOrFixFormula);
+        assert_eq!(
+            app.ai.draft, "用户正在编写的草稿",
+            "busy auto_submit quick action must not clobber self.ai.draft"
+        );
+        assert!(
+            app.ai.status_hint.contains("正在处理") || app.ai.status_hint.contains("busy"),
+            "busy quick action must notify via status_hint: {}",
+            app.ai.status_hint
+        );
+        app.ai.busy = false;
+
+        // 2) Vision image file loading runs off the UI thread and cancels cleanly on tab switch.
+        let img = image::RgbaImage::from_pixel(64, 48, image::Rgba([20, 80, 160, 255]));
+        let img_path = env.path("vision_attach.png");
+        image::DynamicImage::ImageRgba8(img)
+            .save_with_format(&img_path, image::ImageFormat::Png)
+            .unwrap();
+
+        let doc_a = app.doc_uid;
+        app.ai
+            .start_vision_image_file_load(doc_a, img_path.clone(), Some(ctx.clone()));
+        assert!(
+            app.ai.pending_image_load.is_some(),
+            "start_vision_image_file_load must spawn background load instead of blocking UI thread"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.ai.pending_image_load.is_some() {
+            assert!(std::time::Instant::now() < deadline, "async vision image load timed out");
+            app.ai.poll_pending_vision_image_load(doc_a, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.ai.pending_images.len(), 1);
+        assert_eq!(app.ai.pending_images_doc_uid, Some(doc_a));
+        assert_eq!(app.ai.pending_images[0].label, "vision_attach.png");
+
+        // Switching docs while a load is in flight drops/cancels it so it never lands on doc B.
+        app.ai.clear_pending_images();
+        app.ai
+            .start_vision_image_file_load(doc_a, img_path, Some(ctx.clone()));
+        assert!(app.ai.pending_image_load.is_some());
+        app.ai.poll_pending_vision_image_load(doc_a + 1, &ctx);
+        assert!(app.ai.pending_image_load.is_none());
+        assert!(app.ai.pending_images.is_empty());
     }
 }

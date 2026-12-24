@@ -28,8 +28,8 @@ use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 
 use super::protocol::{
-    AgentItem, CompactionMode, ExportedFileRecord, ItemId, ModelProviderConfig, TokenUsage,
-    TurnId, WorkbookRevision,
+    AgentItem, CompactionMode, ExportedFileRecord, ImageAttachment, ItemId, ModelProviderConfig,
+    TokenUsage, TurnId, WorkbookRevision,
 };
 use super::traits::{
     CancelToken, CompactionRequest, CompactionResponse, ModelProvider, ProviderEvent,
@@ -935,6 +935,20 @@ impl ContextManager {
         ascii_bytes.div_ceil(4).saturating_add(non_ascii_chars)
     }
 
+    /// Conservative token estimate for one multimodal image attachment, accounting
+    /// for vision tile cost plus encoded Base64 payload weight so multi-turn image
+    /// sessions trigger compaction before exceeding provider context or body limits.
+    #[must_use]
+    pub fn estimate_image_tokens(img: &ImageAttachment) -> usize {
+        const BASE_IMAGE_TOKENS: usize = 1_024;
+        let payload_weight = img.base64_data.trim().len().div_ceil(512);
+        let meta = Self::estimate_text_tokens(&img.label)
+            .saturating_add(Self::estimate_text_tokens(&img.mime_type));
+        BASE_IMAGE_TOKENS
+            .saturating_add(payload_weight)
+            .saturating_add(meta)
+    }
+
     /// Estimates token weight of a single [`AgentItem`] including structural overhead.
     #[must_use]
     pub fn estimate_item_tokens(item: &AgentItem) -> usize {
@@ -943,11 +957,17 @@ impl ContextManager {
         const ITEM_OVERHEAD: usize = 10;
         let body = match item {
             AgentItem::UserMessage {
-                text, attachments, ..
+                text,
+                attachments,
+                images,
+                ..
             } => {
                 let mut t = Self::estimate_text_tokens(text);
                 for a in attachments {
                     t = t.saturating_add(Self::estimate_text_tokens(a));
+                }
+                for img in images {
+                    t = t.saturating_add(Self::estimate_image_tokens(img));
                 }
                 t
             }
@@ -1287,11 +1307,14 @@ impl ContextManager {
 
         let mut selected: Option<CompactionResponse> = None;
         if !opts.deterministic_only {
+            // Strip heavy Base64 payloads before sending older turns to `/responses/compact`.
+            let mut older_for_compact = older.to_vec();
+            strip_all_turn_images(&mut older_for_compact);
             // Tier 1: Provider-native compaction (remote `/responses/compact` or provider-handled).
             let compact_req = CompactionRequest {
                 config: opts.config.clone(),
                 system_prompt: opts.system_prompt.to_owned(),
-                items: older.to_vec(),
+                items: older_for_compact,
                 previous_response_id: opts.previous_response_id.map(str::to_owned),
                 custom_instructions: Some(semantic_instructions.clone()),
             };
@@ -1413,6 +1436,9 @@ impl ContextManager {
         }
 
         new_items.extend_from_slice(recent);
+        // Strip historical turn Base64 payloads from any retained older UserMessages so
+        // compacted transcripts never keep re-uploading prior turns' screenshots.
+        strip_historical_turn_images(&mut new_items);
         // The stamped token counts are local metadata, excluded from estimates.
         let item_tokens = Self::estimate_items(&new_items);
         let tokens_after = Self::estimate_text_tokens(opts.system_prompt)
@@ -1588,9 +1614,9 @@ fn choose_safe_compaction_split(items: &[AgentItem], keep_recent_items: usize, f
     }
 
     if first_kept_group == 0 {
-        if force && groups.len() >= 2 {
-            // Forced compaction (e.g. context overflow): compact at least the oldest
-            // atomic group while keeping the latest atomic group intact.
+        if (force || has_historical_turn_images(items)) && groups.len() >= 2 {
+            // Forced compaction (e.g. context overflow) or historical-image pressure:
+            // compact at least the oldest atomic group while keeping the latest group intact.
             first_kept_group = groups.len().saturating_sub(1);
         } else {
             return 0;
@@ -1725,13 +1751,100 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// Formats a compact text placeholder for omitted historical image attachments
+/// (labels only — never raw Base64).
+pub(crate) fn format_omitted_images_note(images: &[ImageAttachment]) -> String {
+    let labels: Vec<&str> = images
+        .iter()
+        .map(|img| {
+            let trimmed = img.label.trim();
+            if trimmed.is_empty() { "image" } else { trimmed }
+        })
+        .take(4)
+        .collect();
+    if images.len() > 4 {
+        format!(
+            "[已省略 {} 张历史图片：{} 等]",
+            images.len(),
+            labels.join("、")
+        )
+    } else if images.len() == 1 {
+        format!("[已省略历史图片：{}]", labels[0])
+    } else {
+        format!("[已省略 {} 张历史图片：{}]", images.len(), labels.join("、"))
+    }
+}
+
+/// Returns the index of the latest primary (non-steered) `UserMessage`, falling
+/// back to the latest `UserMessage` if all are steered.
+pub(crate) fn last_primary_user_index(items: &[AgentItem]) -> Option<usize> {
+    items
+        .iter()
+        .rposition(|item| matches!(item, AgentItem::UserMessage { steered: false, .. }))
+        .or_else(|| {
+            items
+                .iter()
+                .rposition(|item| matches!(item, AgentItem::UserMessage { .. }))
+        })
+}
+
+/// Returns `true` when any `UserMessage` strictly before the latest primary user
+/// turn still carries raw multimodal `images` payloads.
+pub(crate) fn has_historical_turn_images(items: &[AgentItem]) -> bool {
+    let Some(last_idx) = last_primary_user_index(items) else {
+        return false;
+    };
+    items[..last_idx].iter().any(|item| {
+        matches!(item, AgentItem::UserMessage { images, .. } if !images.is_empty())
+    })
+}
+
+/// Strips raw Base64 `images` from every `UserMessage` strictly preceding the
+/// latest primary user turn, preserving a compact text placeholder with image labels.
+pub(crate) fn strip_historical_turn_images(items: &mut [AgentItem]) -> usize {
+    let Some(last_idx) = last_primary_user_index(items) else {
+        return 0;
+    };
+    strip_all_turn_images(&mut items[..last_idx])
+}
+
+fn strip_all_turn_images(items: &mut [AgentItem]) -> usize {
+    let mut stripped = 0usize;
+    for item in items {
+        if let AgentItem::UserMessage { text, images, .. } = item
+            && !images.is_empty()
+        {
+            let note = format_omitted_images_note(images);
+            stripped = stripped.saturating_add(images.len());
+            images.clear();
+            if !text.contains(&note) {
+                if !text.trim().is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&note);
+            }
+        }
+    }
+    stripped
+}
+
 fn render_items_for_summarization(items: &[AgentItem], max_chars: usize) -> String {
     let mut out = String::new();
     for item in items {
         let line = match item {
-            AgentItem::UserMessage { text, steered, .. } => {
+            AgentItem::UserMessage {
+                text,
+                images,
+                steered,
+                ..
+            } => {
                 let tag = if *steered { "用户中途纠偏" } else { "用户目标" };
-                format!("[{tag}] {}\n", truncate_chars(text.trim(), 600))
+                let img_note = if images.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", format_omitted_images_note(images))
+                };
+                format!("[{tag}] {}{img_note}\n", truncate_chars(text.trim(), 600))
             }
             AgentItem::EnvironmentContext { content, .. } => {
                 format!("[环境] {}\n", truncate_chars(content.trim(), 400))
@@ -1817,15 +1930,26 @@ pub fn build_deterministic_summary(older_items: &[AgentItem]) -> String {
                     prior_summaries.push(truncate_chars(trimmed, 600));
                 }
             }
-            AgentItem::UserMessage { text, steered, .. } => {
+            AgentItem::UserMessage {
+                text,
+                images,
+                steered,
+                ..
+            } => {
                 let trimmed = text.trim();
-                if trimmed.is_empty() {
+                let img_note = if images.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", format_omitted_images_note(images))
+                };
+                if trimmed.is_empty() && img_note.is_empty() {
                     continue;
                 }
+                let entry = format!("{}{img_note}", truncate_chars(trimmed, 300));
                 if *steered {
-                    steers.push(truncate_chars(trimmed, 240));
+                    steers.push(truncate_chars(&entry, 240));
                 } else {
-                    user_goals.push(truncate_chars(trimmed, 300));
+                    user_goals.push(entry);
                 }
             }
             AgentItem::EnvironmentContext { content, .. } => {
@@ -2689,5 +2813,121 @@ mod tests {
                 .is_some(),
             "semantic sheet metadata change must emit EnvironmentContext delta"
         );
+    }
+
+    #[test]
+    fn m19_estimate_item_tokens_counts_images_and_compaction_strips_historical_base64() {
+        let img = ImageAttachment {
+            mime_type: "image/png".to_owned(),
+            base64_data: "A".repeat(256 * 1024),
+            label: "ledger_shot.png".to_owned(),
+        };
+        let msg_no_img = AgentItem::UserMessage {
+            id: 1,
+            text: "分析图表".to_owned(),
+            attachments: Vec::new(),
+            images: Vec::new(),
+            steered: false,
+        };
+        let msg_with_img = AgentItem::UserMessage {
+            id: 1,
+            text: "分析图表".to_owned(),
+            attachments: Vec::new(),
+            images: vec![img.clone()],
+            steered: false,
+        };
+        let tok_plain = ContextManager::estimate_item_tokens(&msg_no_img);
+        let tok_img = ContextManager::estimate_item_tokens(&msg_with_img);
+        assert!(
+            tok_img >= tok_plain + 1_500,
+            "multimodal image must add significant token weight: plain={tok_plain}, img={tok_img}"
+        );
+
+        // Multi-turn transcript with historical Turn 1 image + Turn 2 image + Turn 3 follow-up:
+        // Compaction must fold older turns AND strip historical Base64 from retained items while
+        // preserving the latest turn's image if present.
+        let mut tr = SessionTranscript::new();
+        tr.append(AgentItem::UserMessage {
+            id: 1,
+            text: "第一轮看图".to_owned(),
+            attachments: Vec::new(),
+            images: vec![img.clone()],
+            steered: false,
+        });
+        tr.append(AgentItem::AssistantMessage {
+            id: 2,
+            text: "已查看第一张图".to_owned(),
+            phase: None,
+        });
+        tr.append(AgentItem::UserMessage {
+            id: 3,
+            text: "第二轮再看图".to_owned(),
+            attachments: Vec::new(),
+            images: vec![ImageAttachment {
+                label: "receipt2.png".to_owned(),
+                ..img.clone()
+            }],
+            steered: false,
+        });
+        tr.append(AgentItem::AssistantMessage {
+            id: 4,
+            text: "已查看第二张图".to_owned(),
+            phase: None,
+        });
+        tr.append(AgentItem::UserMessage {
+            id: 5,
+            text: "第三轮汇总金额".to_owned(),
+            attachments: Vec::new(),
+            images: vec![ImageAttachment {
+                label: "current_turn.png".to_owned(),
+                ..img
+            }],
+            steered: false,
+        });
+
+        let mgr = ContextManager {
+            max_context_tokens: 4_000,
+            compact_trigger_ratio_pct: 50,
+            keep_recent_items: 4,
+        };
+        let provider = MockCompactionProvider {
+            remote_response: None,
+            stream_summary: None,
+            compact_calls: AtomicUsize::new(0),
+            stream_calls: AtomicUsize::new(0),
+        };
+        let cfg = ModelProviderConfig::default();
+        let outcome = mgr
+            .maybe_compact(
+                &mut tr,
+                &provider,
+                CompactionOptions {
+                    config: &cfg,
+                    system_prompt: "SYS",
+                    tool_tokens: 0,
+                    previous_response_id: None,
+                    custom_instructions: None,
+                    force: false,
+                    keep_recent_override: None,
+                    deterministic_only: true,
+                },
+                &CancelToken::new(),
+            )
+            .unwrap()
+            .expect("image token budget must trigger compaction");
+        assert!(outcome.tokens_after < outcome.tokens_before);
+
+        // Retained Turn 2 (id=3) must have its historical Base64 stripped with a placeholder note,
+        // while current Turn 3 (id=5) keeps its image intact.
+        for item in tr.items() {
+            if let AgentItem::UserMessage { id, text, images, .. } = item {
+                if *id == 3 {
+                    assert!(images.is_empty(), "historical turn 2 image Base64 must be stripped");
+                    assert!(text.contains("receipt2.png"), "placeholder must mention label: {text}");
+                } else if *id == 5 {
+                    assert_eq!(images.len(), 1, "current turn 3 image must stay attached");
+                }
+            }
+        }
     }
 }

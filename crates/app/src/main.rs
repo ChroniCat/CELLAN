@@ -5448,9 +5448,8 @@ impl SheetApp {
     }
 
     pub(crate) fn toggle_grid_watermark(&mut self) {
-        let next = !self.app.prefs.grid_watermark;
-        self.app.prefs.grid_watermark = next;
-        self.app.prefs.save();
+        let prev = self.app.prefs.grid_watermark;
+        let next = !prev;
         let mut seeded = false;
         let si = self.sheet_idx;
         if next && !self.wb.sheet(si).page.watermark.is_active() {
@@ -5461,19 +5460,26 @@ impl SheetApp {
                 &mut after.watermark,
                 &user_name,
             ) {
-                seeded = matches!(
-                    self.commit_peer_eq_meta(
-                        si,
-                        "启用编辑区水印",
-                        sheetcore::sync::SheetMetaKind::PageSetup {
-                            before: Box::new(before),
-                            after: Box::new(after),
-                        },
-                    ),
-                    Ok(true)
-                );
+                match self.commit_peer_eq_meta(
+                    si,
+                    "启用编辑区水印",
+                    sheetcore::sync::SheetMetaKind::PageSetup {
+                        before: Box::new(before),
+                        after: Box::new(after),
+                    },
+                ) {
+                    Ok(changed) => seeded = changed,
+                    Err(_) => {
+                        if !self.wb.sheet(si).page.watermark.is_active() {
+                            self.app.prefs.grid_watermark = prev;
+                        }
+                        return;
+                    }
+                }
             }
         }
+        self.app.prefs.grid_watermark = next;
+        self.app.prefs.save();
         self.status = crate::grid::watermark_overlay::grid_watermark_status_hint(
             next,
             seeded,

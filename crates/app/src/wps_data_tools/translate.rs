@@ -101,6 +101,15 @@ struct TranslationSession {
     edits: Vec<String>,
     /// 对应条目是否已有有效译文（由模型返回或用户手填）。
     present: Vec<bool>,
+    /// 源工作表快照已用最右列（结合 `stamp` 保证未变更时 O(1) 复用）。
+    used_right: u32,
+    /// 收集计划涉及的不同源列总数与最大列号（用于 O(1) 校验右侧对照列边界）。
+    plan_col_count: u32,
+    plan_max_col: u32,
+    /// 增量维护计数，保证每帧 `check_can_apply` 为 O(1) 且不扫描/克隆工作表。
+    translated_count: usize,
+    changed_count: usize,
+    oversized_count: usize,
     /// 失败的批次记录：`(batch_index, error_message)`。
     batch_errors: Vec<(usize, String)>,
     /// 模型漏译的唯一条目总数（最新一次运行）。
@@ -109,15 +118,37 @@ struct TranslationSession {
     finished: bool,
 }
 
+fn text_exceeds_cell_limit(text: &str) -> bool {
+    text.len() > translate_cells::MAX_UTF16
+        && text.encode_utf16().count() > translate_cells::MAX_UTF16
+}
+
 impl TranslationSession {
-    fn new(stamp: SheetTranslateStamp, plan: Arc<TranslateCollectPlan>, lang: LanguageSpec) -> Self {
+    fn new(
+        stamp: SheetTranslateStamp,
+        plan: Arc<TranslateCollectPlan>,
+        lang: LanguageSpec,
+        used_right: u32,
+    ) -> Self {
         let n = plan.unique_texts.len();
+        let mut cols = std::collections::HashSet::new();
+        let mut max_col = 0u32;
+        for t in &plan.targets {
+            cols.insert(t.col);
+            max_col = max_col.max(t.col);
+        }
         Self {
             stamp,
             plan,
             lang,
             edits: vec![String::new(); n],
             present: vec![false; n],
+            used_right,
+            plan_col_count: cols.len() as u32,
+            plan_max_col: max_col,
+            translated_count: 0,
+            changed_count: 0,
+            oversized_count: 0,
             batch_errors: Vec::new(),
             missing_items: 0,
             cancelled: false,
@@ -125,8 +156,54 @@ impl TranslationSession {
         }
     }
 
+    fn entry_flags(&self, idx: usize) -> (bool, bool, bool) {
+        let present = self.present[idx];
+        if !present {
+            return (false, false, false);
+        }
+        let text = &self.edits[idx];
+        let changed = text != &self.plan.unique_texts[idx];
+        let oversized = text_exceeds_cell_limit(text);
+        (true, changed, oversized)
+    }
+
+    fn apply_flag_delta(&mut self, old: (bool, bool, bool), new: (bool, bool, bool)) {
+        if old.0 != new.0 {
+            if new.0 {
+                self.translated_count = self.translated_count.saturating_add(1);
+            } else {
+                self.translated_count = self.translated_count.saturating_sub(1);
+            }
+        }
+        if old.1 != new.1 {
+            if new.1 {
+                self.changed_count = self.changed_count.saturating_add(1);
+            } else {
+                self.changed_count = self.changed_count.saturating_sub(1);
+            }
+        }
+        if old.2 != new.2 {
+            if new.2 {
+                self.oversized_count = self.oversized_count.saturating_add(1);
+            } else {
+                self.oversized_count = self.oversized_count.saturating_sub(1);
+            }
+        }
+    }
+
+    fn set_entry(&mut self, idx: usize, present: bool, text: String) {
+        if idx >= self.edits.len() {
+            return;
+        }
+        let old = self.entry_flags(idx);
+        self.present[idx] = present;
+        self.edits[idx] = text;
+        let new = self.entry_flags(idx);
+        self.apply_flag_delta(old, new);
+    }
+
     fn translated_unique_count(&self) -> usize {
-        self.present.iter().filter(|&&ok| ok).count()
+        self.translated_count
     }
 
     fn missing_unique_indices(&self) -> Vec<usize> {
@@ -164,6 +241,8 @@ pub(super) struct TranslatePanel {
     session: Option<TranslationSession>,
     job: Option<TranslateJob>,
     pub error: String,
+    #[cfg(test)]
+    build_commit_calls: std::cell::Cell<usize>,
 }
 
 impl TranslatePanel {
@@ -186,6 +265,8 @@ impl TranslatePanel {
             session: None,
             job: None,
             error: String::new(),
+            #[cfg(test)]
+            build_commit_calls: std::cell::Cell::new(0),
         }
     }
 
@@ -288,8 +369,7 @@ impl TranslatePanel {
                                 if let Some(val) = tr
                                     && u_idx < session.edits.len()
                                 {
-                                    session.edits[u_idx] = val;
-                                    session.present[u_idx] = true;
+                                    session.set_entry(u_idx, true, val);
                                 }
                             }
                             session.missing_items =
@@ -375,10 +455,17 @@ impl TranslatePanel {
         if plan.is_empty() {
             return Err(pick("没有可翻译的文本单元格", "No translatable text cells").to_owned());
         }
+        let used_right = view
+            .book
+            .sheets
+            .get(sheet_idx)
+            .and_then(|sh| sh.used_bounds())
+            .map_or(0, |b| b.3);
 
         self.error.clear();
         let batches = plan.batches.clone();
-        let session = TranslationSession::new(key.stamp, Arc::clone(&plan), self.lang.clone());
+        let session =
+            TranslationSession::new(key.stamp, Arc::clone(&plan), self.lang.clone(), used_right);
         self.session = Some(session);
         self.spawn_batches(plan, batches, system_prompt);
         Ok(())
@@ -517,12 +604,87 @@ impl TranslatePanel {
         });
     }
 
+    /// 轻量 O(1) 应用前预检（供每帧 UI 渲染调用，严禁克隆工作表、样式表或分配写入计划）。
+    pub(super) fn check_can_apply(
+        &self,
+        view: &SplitView<'_>,
+        sheet_idx: usize,
+    ) -> Result<(), String> {
+        let session = self
+            .session
+            .as_ref()
+            .ok_or_else(|| pick("请先执行翻译", "Run translation first").to_owned())?;
+        let sh = view
+            .book
+            .sheets
+            .get(sheet_idx)
+            .ok_or_else(|| pick("工作表已被删除", "The sheet was deleted").to_owned())?;
+        translate_cells::check_not_stale(session.stamp, sh).map_err(|e| e.to_string())?;
+        if session.oversized_count > 0 {
+            return Err(format!(
+                "存在译文超过 {} 个字符，单元格放不下",
+                translate_cells::MAX_UTF16
+            ));
+        }
+
+        match self.output_mode {
+            TranslateOutputMode::InPlace => {
+                if session.changed_count == 0 {
+                    return Err(
+                        pick("没有需要写入的新译文", "No changed translations to apply").to_owned(),
+                    );
+                }
+            }
+            TranslateOutputMode::AdjacentRightColumn => {
+                if session.translated_count == 0 {
+                    return Err(
+                        pick("没有可写入的译文", "No translations to write").to_owned(),
+                    );
+                }
+                let upper_start = session
+                    .used_right
+                    .max(session.plan_max_col)
+                    .saturating_add(1);
+                if upper_start.saturating_add(session.plan_col_count) > sheetcore::sync::MAX_COLS {
+                    // Only compute exact active column count in the rare edge case near MAX_COLS.
+                    let mut active_cols = std::collections::HashSet::new();
+                    let mut max_src_col = 0u32;
+                    for t in &session.plan.targets {
+                        if session.present[t.unique_idx] {
+                            active_cols.insert(t.col);
+                            max_src_col = max_src_col.max(t.col);
+                        }
+                    }
+                    let needed = active_cols.len() as u32;
+                    let start_col = session.used_right.max(max_src_col).saturating_add(1);
+                    if start_col.saturating_add(needed) > sheetcore::sync::MAX_COLS {
+                        return Err(format!("工作表右侧没有足够的空列（需要 {needed} 列）"));
+                    }
+                }
+            }
+            TranslateOutputMode::NewBilingualSheet => {
+                if session.translated_count == 0 {
+                    return Err("没有可写入的已翻译单元格".to_owned());
+                }
+                if self.new_sheet_style == NewSheetStyle::BilingualTable
+                    && session.plan.targets.len() >= sheetcore::sync::MAX_ROWS as usize
+                {
+                    return Err("双语对照表行数超出单张工作表上限".to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 构造当前选定输出模式的原子提交载荷（附带工作表过期版本检查）。
     pub(super) fn build_commit(
         &self,
         view: &SplitView<'_>,
         sheet_idx: usize,
     ) -> Result<TranslateCommit, String> {
+        #[cfg(test)]
+        self.build_commit_calls
+            .set(self.build_commit_calls.get().saturating_add(1));
         let session = self
             .session
             .as_ref()
@@ -661,12 +823,16 @@ impl TranslatePanel {
 
         // 计算底部常驻区高度，外层 ScrollArea 自适应剩余高度，保证 1092x614 / 853x480 底部按钮始终完整可见。
         let has_error = !self.error.is_empty();
-        let stale_hint = self.session.as_ref().and_then(|_| {
-            if running {
-                return None;
-            }
-            self.build_commit(view, sheet_idx).err()
-        });
+        let initial_apply_check = if running {
+            None
+        } else {
+            self.session
+                .as_ref()
+                .map(|_| self.check_can_apply(view, sheet_idx))
+        };
+        let stale_hint = initial_apply_check
+            .as_ref()
+            .and_then(|res| res.as_ref().err().cloned());
         let has_hint = stale_hint.is_some()
             || (!running && self.session.is_none() && self.lang.target_prompt_name().is_none());
         let bottom_reserve = 56.0_f32
@@ -824,7 +990,7 @@ impl TranslatePanel {
             .is_some_and(|s| s.translated_unique_count() > 0);
 
         if has_preview {
-            let can_apply = self.build_commit(view, sheet_idx).is_ok();
+            let can_apply = self.check_can_apply(view, sheet_idx).is_ok();
             let mut retranslate = false;
             let mut apply = false;
             let mut close = false;
@@ -1183,6 +1349,7 @@ impl TranslatePanel {
             let half_w = ((avail_w - loc_w - arrow_w - gap) * 0.5_f32).max(90.0_f32);
             let row_h = 28.0_f32;
 
+            let plan = Arc::clone(&session.plan);
             ui_kit::style_list_scrollbar(ui);
             egui::ScrollArea::vertical()
                 .id_salt("translate_preview_rows")
@@ -1191,14 +1358,14 @@ impl TranslatePanel {
                 .show_rows(ui, row_h, total, |ui, range| {
                     ui.spacing_mut().item_spacing.y = 4.0_f32;
                     for i in range {
-                        let (r, c) = session.plan.unique_first_cell[i];
-                        let occ = session.plan.unique_counts[i];
+                        let (r, c) = plan.unique_first_cell[i];
+                        let occ = plan.unique_counts[i];
                         let loc = if occ > 1 {
                             format!("{} ×{occ}", cell_name(r, c))
                         } else {
                             cell_name(r, c)
                         };
-                        let orig = &session.plan.unique_texts[i];
+                        let orig = &plan.unique_texts[i];
                         let orig_single = orig.replace(['\r', '\n'], "↵");
                         ui.horizontal(|ui| {
                             ui.allocate_ui_with_layout(
@@ -1247,6 +1414,7 @@ impl TranslatePanel {
                                 pick("未译（可手填）", "Missing (editable)")
                             };
                             let edit_id = ui.make_persistent_id(("translate_edit_row", i));
+                            let old_flags = session.entry_flags(i);
                             let resp = ui_kit::text_input_sized(
                                 ui,
                                 Some(edit_id),
@@ -1256,6 +1424,8 @@ impl TranslatePanel {
                             );
                             if resp.changed() {
                                 session.present[i] = !session.edits[i].is_empty();
+                                let new_flags = session.entry_flags(i);
+                                session.apply_flag_delta(old_flags, new_flags);
                             }
                         });
                     }
@@ -1348,8 +1518,11 @@ impl TranslatePanel {
     pub(super) fn set_preview_edit(&mut self, unique_idx: usize, text: impl Into<String>) {
         let s = self.session.as_mut().expect("session must exist");
         let val = text.into();
-        s.present[unique_idx] = !val.is_empty();
-        s.edits[unique_idx] = val;
+        s.set_entry(unique_idx, !val.is_empty(), val);
+    }
+
+    pub(super) fn build_commit_calls(&self) -> usize {
+        self.build_commit_calls.get()
     }
 
     pub(super) fn translated_unique_count(&self) -> usize {

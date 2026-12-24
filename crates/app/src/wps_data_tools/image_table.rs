@@ -113,6 +113,18 @@ pub(crate) fn prepare_image_bytes(
     raw_bytes: &[u8],
     label: impl Into<String>,
 ) -> Result<PreparedImage, String> {
+    prepare_image_bytes_cancellable(raw_bytes, label, &CancelToken::new())
+}
+
+/// Cancellable variant of [`prepare_image_bytes`] for background worker threads.
+pub(crate) fn prepare_image_bytes_cancellable(
+    raw_bytes: &[u8],
+    label: impl Into<String>,
+    cancel: &CancelToken,
+) -> Result<PreparedImage, String> {
+    if cancel.is_cancelled() {
+        return Err(pick("已取消图片处理", "Image preparation cancelled").to_owned());
+    }
     if raw_bytes.is_empty() {
         return Err(pick("图片内容为空", "Image data is empty").to_owned());
     }
@@ -131,6 +143,9 @@ pub(crate) fn prepare_image_bytes(
         .into_dimensions()
         .map_err(|e| format!("{}{e}", pick("无法解析图片尺寸：", "Cannot inspect image dimensions: ")))?;
     validate_dimensions(w, h)?;
+    if cancel.is_cancelled() {
+        return Err(pick("已取消图片处理", "Image preparation cancelled").to_owned());
+    }
 
     let decoded = ImageReader::new(Cursor::new(raw_bytes))
         .with_guessed_format()
@@ -138,7 +153,54 @@ pub(crate) fn prepare_image_bytes(
         .decode()
         .map_err(|e| format!("{}{e}", pick("图片解码失败：", "Failed to decode image: ")))?;
 
-    prepare_dynamic_image(decoded, (w, h), format == Some(ImageFormat::Jpeg), label.into())
+    prepare_dynamic_image_cancellable(
+        decoded,
+        (w, h),
+        format == Some(ImageFormat::Jpeg),
+        label.into(),
+        cancel,
+    )
+}
+
+/// Reads and prepares an image file on a background thread with cancellation checks.
+pub(crate) fn load_image_file_cancellable(
+    path: &Path,
+    cancel: &CancelToken,
+) -> Result<PreparedImage, String> {
+    if cancel.is_cancelled() {
+        return Err(pick("已取消图片处理", "Image preparation cancelled").to_owned());
+    }
+    let label = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image")
+        .to_owned();
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() > MAX_SOURCE_IMAGE_BYTES as u64 => {
+            return Err(pick(
+                "图片文件超过 32 MB 上限，请先裁剪或压缩后再导入",
+                "Image file exceeds the 32 MB limit; please crop or compress it first",
+            )
+            .to_owned());
+        }
+        Err(e) => {
+            return Err(format!(
+                "{}{e}",
+                pick("无法读取图片文件：", "Cannot read image file: ")
+            ));
+        }
+        Ok(_) => {}
+    }
+    if cancel.is_cancelled() {
+        return Err(pick("已取消图片处理", "Image preparation cancelled").to_owned());
+    }
+    let bytes = std::fs::read(path).map_err(|e| {
+        format!(
+            "{}{e}",
+            pick("读取图片文件失败：", "Failed to read image file: ")
+        )
+    })?;
+    prepare_image_bytes_cancellable(&bytes, label, cancel)
 }
 
 /// Converts raw RGBA pixels (e.g. from `arboard::Clipboard::get_image()`) into a [`PreparedImage`].
@@ -148,6 +210,19 @@ pub(crate) fn prepare_rgba_image(
     rgba: &[u8],
     label: impl Into<String>,
 ) -> Result<PreparedImage, String> {
+    prepare_rgba_image_cancellable(width, height, rgba, label, &CancelToken::new())
+}
+
+fn prepare_rgba_image_cancellable(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    label: impl Into<String>,
+    cancel: &CancelToken,
+) -> Result<PreparedImage, String> {
+    if cancel.is_cancelled() {
+        return Err(pick("已取消图片处理", "Image preparation cancelled").to_owned());
+    }
     validate_dimensions(width, height)?;
     let expected = (width as usize)
         .checked_mul(height as usize)
@@ -158,11 +233,26 @@ pub(crate) fn prepare_rgba_image(
     }
     let img = RgbaImage::from_raw(width, height, rgba.to_vec())
         .ok_or_else(|| pick("无法构造图像缓冲区", "Cannot build image buffer").to_owned())?;
-    prepare_dynamic_image(DynamicImage::ImageRgba8(img), (width, height), false, label.into())
+    prepare_dynamic_image_cancellable(
+        DynamicImage::ImageRgba8(img),
+        (width, height),
+        false,
+        label.into(),
+        cancel,
+    )
 }
 
 /// Reads an image from the system clipboard (`arboard::Clipboard::get_image()`).
+#[allow(dead_code)]
 pub(crate) fn load_clipboard_image() -> Result<PreparedImage, String> {
+    load_clipboard_image_cancellable(&CancelToken::new())
+}
+
+/// Cancellable variant of [`load_clipboard_image`] for background worker threads.
+pub(crate) fn load_clipboard_image_cancellable(cancel: &CancelToken) -> Result<PreparedImage, String> {
+    if cancel.is_cancelled() {
+        return Err(pick("已取消图片处理", "Image preparation cancelled").to_owned());
+    }
     #[cfg(test)]
     {
         Err(pick(
@@ -190,11 +280,12 @@ pub(crate) fn load_clipboard_image() -> Result<PreparedImage, String> {
             .map_err(|_| pick("剪贴板图片宽度超出范围", "Clipboard image width overflow").to_owned())?;
         let h = u32::try_from(img.height)
             .map_err(|_| pick("剪贴板图片高度超出范围", "Clipboard image height overflow").to_owned())?;
-        prepare_rgba_image(
+        prepare_rgba_image_cancellable(
             w,
             h,
             img.bytes.as_ref(),
             pick("剪贴板截图", "Clipboard Screenshot"),
+            cancel,
         )
     }
 }
@@ -245,12 +336,16 @@ fn encode_jpeg(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn prepare_dynamic_image(
+fn prepare_dynamic_image_cancellable(
     decoded: DynamicImage,
     original_size: (u32, u32),
     prefer_jpeg: bool,
     label: String,
+    cancel: &CancelToken,
 ) -> Result<PreparedImage, String> {
+    if cancel.is_cancelled() {
+        return Err(pick("已取消图片处理", "Image preparation cancelled").to_owned());
+    }
     let (w, h) = decoded.dimensions();
     let long_edge = w.max(h);
     let resized = if long_edge > MAX_LONG_EDGE_PX {
@@ -261,6 +356,9 @@ fn prepare_dynamic_image(
     } else {
         decoded
     };
+    if cancel.is_cancelled() {
+        return Err(pick("已取消图片处理", "Image preparation cancelled").to_owned());
+    }
     let prepared_size = resized.dimensions();
 
     // Build compact thumbnail RGBA for UI preview.
@@ -269,6 +367,9 @@ fn prepare_dynamic_image(
     } else {
         resized.clone()
     };
+    if cancel.is_cancelled() {
+        return Err(pick("已取消图片处理", "Image preparation cancelled").to_owned());
+    }
     let thumb_rgba_img = thumb_img.to_rgba8();
     let thumb_size = [thumb_rgba_img.width() as usize, thumb_rgba_img.height() as usize];
     let thumb_rgba = thumb_rgba_img.into_raw();
@@ -276,6 +377,9 @@ fn prepare_dynamic_image(
     // Encode crisp PNG for screenshots/tables when compact; fall back to high-quality JPEG
     // for large photos or scans to keep multimodal upload payloads fast and well-bounded.
     let rgb = flatten_on_white(&resized);
+    if cancel.is_cancelled() {
+        return Err(pick("已取消图片处理", "Image preparation cancelled").to_owned());
+    }
     let (mime_type, encoded) = if prefer_jpeg {
         let mut jpg = encode_jpeg(&rgb, 88)?;
         if jpg.len() > MAX_ENCODED_IMAGE_BYTES {
@@ -459,12 +563,85 @@ impl VisionJob {
 }
 
 // ============================================================================
+// Background Image Preparation Job (File / Clipboard / Bytes off UI thread)
+// ============================================================================
+
+struct ImagePrepareJob {
+    cancel: CancelToken,
+    rx: mpsc::Receiver<Result<PreparedImage, String>>,
+    label: String,
+}
+
+impl Drop for ImagePrepareJob {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl ImagePrepareJob {
+    fn spawn_file(path: PathBuf, label: String) -> Self {
+        let cancel = CancelToken::new();
+        let worker_cancel = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        crate::bg_gate::spawn_named("cellan-vision-img-prep", move || {
+            let res = load_image_file_cancellable(&path, &worker_cancel);
+            let _ = tx.send(res);
+        });
+        Self { cancel, rx, label }
+    }
+
+    fn spawn_bytes(bytes: Vec<u8>, label: String) -> Self {
+        let cancel = CancelToken::new();
+        let worker_cancel = cancel.clone();
+        let worker_label = label.clone();
+        let (tx, rx) = mpsc::channel();
+        crate::bg_gate::spawn_named("cellan-vision-bytes-prep", move || {
+            let res = prepare_image_bytes_cancellable(&bytes, worker_label, &worker_cancel);
+            let _ = tx.send(res);
+        });
+        Self { cancel, rx, label }
+    }
+
+    fn spawn_clipboard() -> Self {
+        let cancel = CancelToken::new();
+        let worker_cancel = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        let label = pick("剪贴板截图", "Clipboard Screenshot").to_owned();
+        crate::bg_gate::spawn_named("cellan-vision-clip-prep", move || {
+            let res = load_clipboard_image_cancellable(&worker_cancel);
+            let _ = tx.send(res);
+        });
+        Self { cancel, rx, label }
+    }
+
+    fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    fn poll(&self) -> Option<Result<PreparedImage, String>> {
+        match self.rx.try_recv() {
+            Ok(res) => Some(res),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(
+                pick("图片处理后台任务意外中断", "Image preparation worker disconnected")
+                    .to_owned(),
+            )),
+        }
+    }
+}
+
+// ============================================================================
 // ImageTablePanel UI & State
 // ============================================================================
 
 pub(super) struct ImageTablePanel {
     pub folder: Option<PathBuf>,
     pub image: Option<PreparedImage>,
+    prepare_job: Option<ImagePrepareJob>,
     texture: Option<egui::TextureHandle>,
     texture_dirty: bool,
     pub model_override: String,
@@ -482,7 +659,8 @@ pub(super) struct ImageTablePanel {
 
 impl Drop for ImageTablePanel {
     fn drop(&mut self) {
-        // Ensure background stream aborts and GPU preview texture is freed immediately.
+        // Ensure background prepare/stream jobs abort and GPU preview texture is freed immediately.
+        self.prepare_job = None;
         self.job = None;
         self.texture = None;
     }
@@ -493,6 +671,7 @@ impl ImageTablePanel {
         Self {
             folder,
             image: None,
+            prepare_job: None,
             texture: None,
             texture_dirty: false,
             model_override: String::new(),
@@ -509,14 +688,16 @@ impl ImageTablePanel {
         }
     }
 
-    /// Creates a panel preloaded with image bytes (e.g. scanned-PDF page handoff from `PdfImport`).
+    /// Creates a panel preloaded with image bytes (e.g. scanned-PDF page handoff from `PdfImport`),
+    /// decoded and encoded off the UI thread.
     pub(super) fn with_image(bytes: Vec<u8>, label: String, folder: Option<PathBuf>) -> Self {
         let mut panel = Self::new(folder);
-        panel.set_image_bytes(&bytes, label);
+        panel.start_prepare_bytes(bytes, label);
         panel
     }
 
-    /// Loads an image from a local path picked by the host file dialog.
+    /// Loads an image from a local path picked by the host file dialog on a cancellable
+    /// background worker so large (up to 32 MiB / 80 MP) images never stall the UI thread.
     pub(super) fn load_image_file(&mut self, path: &Path) {
         if let Some(parent) = path.parent() {
             self.folder = Some(parent.to_path_buf());
@@ -526,54 +707,75 @@ impl ImageTablePanel {
             .and_then(|s| s.to_str())
             .unwrap_or("image")
             .to_owned();
-        match std::fs::metadata(path) {
-            Ok(meta) if meta.len() > MAX_SOURCE_IMAGE_BYTES as u64 => {
-                self.error = pick(
-                    "图片文件超过 32 MB 上限，请先裁剪或压缩后再导入",
-                    "Image file exceeds the 32 MB limit; please crop or compress it first",
-                )
-                .to_owned();
-                return;
-            }
-            Err(e) => {
-                self.error = format!(
-                    "{}{e}",
-                    pick("无法读取图片文件：", "Cannot read image file: ")
-                );
-                return;
-            }
-            Ok(_) => {}
-        }
-        match std::fs::read(path) {
-            Ok(bytes) => self.set_image_bytes(&bytes, label),
-            Err(e) => {
-                self.error = format!(
-                    "{}{e}",
-                    pick("读取图片文件失败：", "Failed to read image file: ")
-                );
-            }
-        }
+        self.begin_background_prepare(ImagePrepareJob::spawn_file(path.to_path_buf(), label));
     }
 
-    /// Replaces the current image from raw encoded bytes (PNG/JPEG/BMP/WebP/TIFF).
+    /// Replaces the current image from raw encoded bytes (PNG/JPEG/BMP/WebP/TIFF) off the UI thread.
     pub(super) fn set_image_bytes(&mut self, bytes: &[u8], label: impl Into<String>) {
-        match prepare_image_bytes(bytes, label) {
+        self.start_prepare_bytes(bytes.to_vec(), label.into());
+    }
+
+    fn start_prepare_bytes(&mut self, bytes: Vec<u8>, label: String) {
+        self.begin_background_prepare(ImagePrepareJob::spawn_bytes(bytes, label));
+    }
+
+    /// Captures and prepares a bitmap directly from the system clipboard on a background worker.
+    pub(super) fn paste_clipboard_image(&mut self) {
+        self.begin_background_prepare(ImagePrepareJob::spawn_clipboard());
+    }
+
+    fn begin_background_prepare(&mut self, job: ImagePrepareJob) {
+        self.job = None;
+        self.prepare_job = Some(job);
+        self.error.clear();
+        self.vision_unsupported_hint = false;
+    }
+
+    /// Cancels any active background image decode/resize/encode job.
+    pub(super) fn cancel_prepare(&mut self) {
+        if let Some(prep) = self.prepare_job.take() {
+            prep.cancel();
+        }
+    }
+
+    /// Polls an in-flight background image preparation job. Returns `true` while still running.
+    pub(super) fn poll_prepare_job(&mut self) -> bool {
+        let Some(prep) = &self.prepare_job else {
+            return false;
+        };
+        let Some(outcome) = prep.poll() else {
+            return true;
+        };
+        let cancelled = prep.is_cancelled();
+        self.prepare_job = None;
+        if cancelled {
+            return false;
+        }
+        match outcome {
             Ok(prepared) => self.install_prepared_image(prepared),
             Err(err) => {
                 self.error = err;
                 self.vision_unsupported_hint = false;
             }
         }
+        false
     }
 
-    /// Captures and prepares a bitmap directly from the system clipboard.
-    pub(super) fn paste_clipboard_image(&mut self) {
-        match load_clipboard_image() {
-            Ok(prepared) => self.install_prepared_image(prepared),
-            Err(err) => {
-                self.error = err;
-                self.vision_unsupported_hint = false;
+    #[cfg(test)]
+    pub(super) fn is_preparing_image(&self) -> bool {
+        self.prepare_job.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_image_prepare(&mut self) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        while self.prepare_job.is_some() {
+            if Instant::now() > deadline {
+                self.prepare_job = None;
+                panic!("等待后台图片处理超时");
             }
+            let _ = self.poll_prepare_job();
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 
@@ -605,6 +807,13 @@ impl ImageTablePanel {
 
     /// Starts background multimodal vision recognition against the configured AI provider.
     pub(super) fn start_recognition(&mut self, ai_config: &AiConfig) -> Result<(), String> {
+        if self.prepare_job.is_some() {
+            return Err(pick(
+                "图片仍在后台处理中，请稍候完成后再开始识别",
+                "Image is still being prepared in the background; please wait",
+            )
+            .to_owned());
+        }
         let Some(img) = self.image.as_ref() else {
             return Err(pick("请先粘贴截图或选择一张本地图片", "Paste a screenshot or select an image first").to_owned());
         };
@@ -803,7 +1012,9 @@ impl ImageTablePanel {
         anchor: (u32, u32),
         ai_config: &AiConfig,
     ) -> ImageTableEvent {
-        if self.poll_job() {
+        let preparing = self.poll_prepare_job();
+        let recognizing = self.poll_job();
+        if preparing || recognizing {
             ctx.request_repaint_after(POLL);
         }
         self.ensure_thumbnail_texture(ctx);
@@ -823,6 +1034,7 @@ impl ImageTablePanel {
             event = self.body(ui, view, active_sheet_idx, anchor, ai_config);
         });
         if !open {
+            self.prepare_job = None;
             self.job = None;
             return ImageTableEvent::Close;
         }
@@ -1057,9 +1269,10 @@ impl ImageTablePanel {
                 if ui_kit::compact_button(ui, pick("选择本地图片…", "Choose Image…")).clicked() {
                     ev = Some(ImageTableEvent::PickImageFile);
                 }
-                if self.image.is_some()
+                if (self.image.is_some() || self.prepare_job.is_some())
                     && ui_kit::small_action(ui, pick("清除图片", "Clear")).clicked()
                 {
+                    self.cancel_prepare();
                     self.image = None;
                     self.texture = None;
                     self.table = None;
@@ -1068,7 +1281,27 @@ impl ImageTablePanel {
                 }
             });
 
-            if let Some(img) = &self.image {
+            if let Some(prep) = &self.prepare_job {
+                let loading_lbl = if is_en() {
+                    format!("Preparing image in background ({})…", prep.label)
+                } else {
+                    format!("正在后台读取并缩放图片（{}）…", prep.label)
+                };
+                let mut cancel_clicked = false;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(loading_lbl)
+                            .size(ui_kit::T_SMALL)
+                            .color(pal.info_fg),
+                    );
+                    if ui_kit::small_action(ui, pick("取消加载", "Cancel")).clicked() {
+                        cancel_clicked = true;
+                    }
+                });
+                if cancel_clicked {
+                    self.cancel_prepare();
+                }
+            } else if let Some(img) = &self.image {
                 ui.horizontal(|ui| {
                     if let Some(tex) = &self.texture {
                         let [tw, th] = img.thumb_size;
@@ -1177,7 +1410,7 @@ impl ImageTablePanel {
             });
         });
 
-        let can_recognize = self.image.is_some() && endpoint_ok;
+        let can_recognize = self.image.is_some() && self.prepare_job.is_none() && endpoint_ok;
         ui.horizontal(|ui| {
             let label = if self.table.is_some() {
                 pick("重新识别图片", "Re-recognize Image")
@@ -1194,7 +1427,9 @@ impl ImageTablePanel {
                 }
             }
             if !can_recognize {
-                let reason = if self.image.is_none() {
+                let reason = if self.prepare_job.is_some() {
+                    pick("正在后台处理图片，请稍候…", "Preparing image in background…")
+                } else if self.image.is_none() {
                     pick("请先选择或粘贴图片", "Add an image first")
                 } else {
                     pick("请先完成 AI 接口配置", "Configure AI endpoint first")

@@ -344,9 +344,26 @@ pub(crate) fn validate_image_attachments(images: &[ImageAttachment]) -> Result<(
 }
 
 fn validate_request_images(items: &[AgentItem]) -> Result<(), ProviderError> {
+    let mut total_images = 0usize;
+    let mut total_b64 = 0usize;
     for item in items {
         if let AgentItem::UserMessage { images, .. } = item {
             validate_image_attachments(images)?;
+            total_images = total_images.saturating_add(images.len());
+            if total_images > MAX_IMAGES_PER_MESSAGE {
+                return Err(ProviderError::Protocol(format!(
+                    "单次请求累计最多携带 {MAX_IMAGES_PER_MESSAGE} 张图片（当前上下文共 {total_images} 张）"
+                )));
+            }
+            for img in images {
+                total_b64 = total_b64.saturating_add(img.base64_data.trim().len());
+                if total_b64 > MAX_TOTAL_IMAGES_BASE64_BYTES {
+                    return Err(ProviderError::Protocol(
+                        "请求上下文中累计图片总大小超过单次请求上限，请压缩会话或减少图片后重试"
+                            .to_owned(),
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -774,8 +791,9 @@ pub(super) fn message_phase(value: &str) -> bool {
 }
 
 fn serialize_responses_input(items: &[AgentItem]) -> Vec<JsonValue> {
+    let keep_images_from = super::context::last_primary_user_index(items);
     let mut input = Vec::with_capacity(items.len());
-    for item in items {
+    for (idx, item) in items.iter().enumerate() {
         match item {
             AgentItem::UserMessage {
                 text,
@@ -783,17 +801,30 @@ fn serialize_responses_input(items: &[AgentItem]) -> Vec<JsonValue> {
                 images,
                 ..
             } => {
-                let mut content = Vec::with_capacity(images.len() + 1);
+                let keep_images =
+                    !images.is_empty() && keep_images_from.is_none_or(|last| idx >= last);
+                let mut user_text = format_user_text(text, attachments);
+                if !images.is_empty() && !keep_images {
+                    let note = super::context::format_omitted_images_note(images);
+                    if !user_text.is_empty() {
+                        user_text.push('\n');
+                    }
+                    user_text.push_str(&note);
+                }
+                let mut content =
+                    Vec::with_capacity(if keep_images { images.len() + 1 } else { 1 });
                 content.push(json!({
                     "type": "input_text",
-                    "text": format_user_text(text, attachments),
+                    "text": user_text,
                 }));
-                for img in images {
-                    content.push(json!({
-                        "type": "input_image",
-                        "image_url": img.data_url(),
-                        "detail": "high",
-                    }));
+                if keep_images {
+                    for img in images {
+                        content.push(json!({
+                            "type": "input_image",
+                            "image_url": img.data_url(),
+                            "detail": "high",
+                        }));
+                    }
                 }
                 input.push(json!({
                     "type": "message",
@@ -1058,6 +1089,7 @@ fn serialize_chat_messages(
         }));
     }
 
+    let keep_images_from = super::context::last_primary_user_index(items);
     let mut idx = 0;
     while idx < items.len() {
         match &items[idx] {
@@ -1067,8 +1099,17 @@ fn serialize_chat_messages(
                 images,
                 ..
             } => {
-                let formatted = format_user_text(text, attachments);
-                if images.is_empty() {
+                let keep_images =
+                    !images.is_empty() && keep_images_from.is_none_or(|last| idx >= last);
+                let mut formatted = format_user_text(text, attachments);
+                if !images.is_empty() && !keep_images {
+                    let note = super::context::format_omitted_images_note(images);
+                    if !formatted.is_empty() {
+                        formatted.push('\n');
+                    }
+                    formatted.push_str(&note);
+                }
+                if !keep_images {
                     messages.push(json!({
                         "role": "user",
                         "content": formatted,
@@ -4181,7 +4222,16 @@ impl HttpModelProvider {
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
-        validate_request_images(&req.items)?;
+        let stripped_wire_items;
+        let active_items: &[AgentItem] = if super::context::has_historical_turn_images(&req.items) {
+            let mut cloned = req.items.as_ref().clone();
+            super::context::strip_historical_turn_images(&mut cloned);
+            stripped_wire_items = cloned;
+            &stripped_wire_items
+        } else {
+            &req.items
+        };
+        validate_request_images(active_items)?;
 
         let requested_wire = req.wire_api;
         let ep = validate_provider_endpoint(&req.config, requested_wire)?;
@@ -6882,6 +6932,137 @@ mod tests {
         assert!(is_vision_unsupported_error(&err_400_cn));
         let err_401 = classify_http_status(401, "invalid api key");
         assert!(!is_vision_unsupported_error(&err_401));
+    }
+
+    #[test]
+    fn m19_cumulative_request_image_budget_and_historical_wire_stripping() {
+        // 1) Cumulative byte budget across multiple UserMessage items must fail validation
+        //    even when each individual message stays under the per-message cap.
+        let half_plus = ImageAttachment {
+            mime_type: "image/png".to_owned(),
+            base64_data: "A".repeat((MAX_TOTAL_IMAGES_BASE64_BYTES / 2) + 1024),
+            label: "big_turn.png".to_owned(),
+        };
+        let multi_big = vec![
+            AgentItem::UserMessage {
+                id: 1,
+                text: "turn 1".to_owned(),
+                attachments: Vec::new(),
+                images: vec![half_plus.clone()],
+                steered: false,
+            },
+            AgentItem::UserMessage {
+                id: 2,
+                text: "turn 2".to_owned(),
+                attachments: Vec::new(),
+                images: vec![half_plus],
+                steered: false,
+            },
+        ];
+        assert!(
+            validate_request_images(&multi_big).is_err(),
+            "cumulative image bytes exceeding 24 MiB across turns must be rejected"
+        );
+
+        // Cumulative count across multiple UserMessage items must also respect cap.
+        let small = ImageAttachment {
+            mime_type: "image/png".to_owned(),
+            base64_data: "iVBORw0KGgo=".to_owned(),
+            label: "shot.png".to_owned(),
+        };
+        let multi_count = vec![
+            AgentItem::UserMessage {
+                id: 1,
+                text: "turn 1".to_owned(),
+                attachments: Vec::new(),
+                images: vec![small.clone(); 5],
+                steered: false,
+            },
+            AgentItem::UserMessage {
+                id: 2,
+                text: "turn 2".to_owned(),
+                attachments: Vec::new(),
+                images: vec![small.clone(); 4],
+                steered: false,
+            },
+        ];
+        assert!(
+            validate_request_images(&multi_count).is_err(),
+            "cumulative image count > MAX_IMAGES_PER_MESSAGE must be rejected"
+        );
+
+        // 2) Wire serialization omits historical turn Base64 payloads while keeping current turn's image
+        //    and keeping Turn 1's image during mid-turn steer.
+        let ep = parse_provider_endpoint("https://api.openai.com/v1", WireApi::ChatCompletions)
+            .unwrap();
+        let old_img = ImageAttachment {
+            mime_type: "image/png".to_owned(),
+            base64_data: "OLD_TURN_BASE64_DATA".to_owned(),
+            label: "old_shot.png".to_owned(),
+        };
+        let new_img = ImageAttachment {
+            mime_type: "image/png".to_owned(),
+            base64_data: "NEW_TURN_BASE64_DATA".to_owned(),
+            label: "new_shot.png".to_owned(),
+        };
+        let items = vec![
+            AgentItem::UserMessage {
+                id: 1,
+                text: "第一轮".to_owned(),
+                attachments: Vec::new(),
+                images: vec![old_img],
+                steered: false,
+            },
+            AgentItem::AssistantMessage {
+                id: 2,
+                text: "第一轮回复".to_owned(),
+                phase: None,
+            },
+            AgentItem::UserMessage {
+                id: 3,
+                text: "第二轮".to_owned(),
+                attachments: Vec::new(),
+                images: vec![new_img],
+                steered: false,
+            },
+            AgentItem::UserMessage {
+                id: 4,
+                text: "中途插话".to_owned(),
+                attachments: Vec::new(),
+                images: Vec::new(),
+                steered: true,
+            },
+        ];
+        let req_chat = ProviderRequest {
+            config: ModelProviderConfig {
+                base_url: "https://api.openai.com/v1".to_owned(),
+                api_key: "sk-test".to_owned(),
+                model: "gpt-4o".to_owned(),
+                wire_api: WireApi::ChatCompletions,
+                ..ModelProviderConfig::default()
+            },
+            wire_api: WireApi::ChatCompletions,
+            system_prompt: "SYS".to_owned(),
+            items: items.into(),
+            tools: Default::default(),
+            parallel_tool_calls: false,
+            previous_response_id: None,
+            prompt_cache_key: None,
+        };
+
+        let chat_json = build_chat_completions_request_body(&ep, &req_chat, true).to_string();
+        assert!(!chat_json.contains("OLD_TURN_BASE64_DATA"), "old Base64 leaked: {chat_json}");
+        assert!(chat_json.contains("old_shot.png"), "old image label note missing: {chat_json}");
+        assert!(chat_json.contains("NEW_TURN_BASE64_DATA"), "current turn Base64 missing: {chat_json}");
+
+        let req_resp = ProviderRequest {
+            wire_api: WireApi::Responses,
+            ..req_chat
+        };
+        let resp_json = build_responses_request_body(&req_resp).to_string();
+        assert!(!resp_json.contains("OLD_TURN_BASE64_DATA"), "old Base64 leaked in Responses: {resp_json}");
+        assert!(resp_json.contains("old_shot.png"), "old image label note missing in Responses: {resp_json}");
+        assert!(resp_json.contains("NEW_TURN_BASE64_DATA"), "current turn Base64 missing in Responses: {resp_json}");
     }
 
     #[test]

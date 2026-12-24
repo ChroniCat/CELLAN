@@ -674,3 +674,68 @@ fn ai_quick_actions_integration_covers_all_four_shortcuts() {
     assert!(!ask.auto_submit);
     assert!(ask.wire_text.contains("费用明细!A2:B5"));
 }
+
+#[test]
+fn h16_translate_panel_body_uses_lightweight_check_without_calling_build_commit_per_frame() {
+    let _env = TestEnv::new("h16-translate-no-per-frame-clone");
+    let ctx = egui::Context::default();
+    let mut app = new_app(&ctx);
+    seed_department_sheet(&mut app);
+
+    let (port, server) = spawn_mock_translate_server(1);
+    app.ai.cfg = loopback_ai_config(port);
+
+    let mut panel = TranslatePanel::new(app.wb.sheets[0].identity, app.ai.cfg.clone());
+    panel.output_mode = TranslateOutputMode::NewBilingualSheet;
+    panel.new_sheet_style = NewSheetStyle::TranslatedCopy;
+
+    let rects = [(0, 0, 5, 1)];
+    panel.settle_collect(&app.split_view(), 0, &rects);
+    panel.start_translation(&app.split_view(), 0, &rects).unwrap();
+    panel.wait_translation();
+    server.join().unwrap();
+    assert_eq!(panel.translated_unique_count(), 5);
+
+    // Render 10 preview frames in NewBilingualSheet/TranslatedCopy mode:
+    // build_commit() MUST NEVER be called during rendering!
+    assert_eq!(panel.build_commit_calls(), 0);
+    for _ in 0..10 {
+        let view = app.split_view();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let _ = panel.show(ctx, &view, 0, &rects);
+        });
+    }
+    assert_eq!(
+        panel.build_commit_calls(),
+        0,
+        "TranslatePanel::body must use O(1) check_can_apply instead of calling build_commit per frame"
+    );
+    assert!(panel.check_can_apply(&app.split_view(), 0).is_ok());
+
+    // InPlace mode rejects when all edits equal source text
+    panel.output_mode = TranslateOutputMode::InPlace;
+    assert!(panel.check_can_apply(&app.split_view(), 0).is_ok());
+    for (idx, orig) in ["部门", "金额", "财务部", "研发部", "市场部"].iter().enumerate() {
+        panel.set_preview_edit(idx, *orig);
+    }
+    assert!(
+        panel.check_can_apply(&app.split_view(), 0).is_err(),
+        "InPlace check_can_apply must reject when no translation differs from source"
+    );
+
+    // Restoring a changed translation re-enables apply; oversized UTF-16 is rejected in O(1)
+    panel.set_preview_edit(0, "Department");
+    assert!(panel.check_can_apply(&app.split_view(), 0).is_ok());
+    panel.set_preview_edit(0, "A".repeat(sheetcore::translate_cells::MAX_UTF16 + 1));
+    assert!(panel.check_can_apply(&app.split_view(), 0).is_err());
+    panel.set_preview_edit(0, "Department");
+    assert!(panel.check_can_apply(&app.split_view(), 0).is_ok());
+
+    // Mutating the sheet makes check_can_apply detect staleness immediately in O(1)
+    app.wb.sheets[0].set(0, 0, wps_data::text_cell("已修改"));
+    assert!(
+        panel.check_can_apply(&app.split_view(), 0).is_err(),
+        "stale sheet must be rejected by check_can_apply"
+    );
+    assert_eq!(panel.build_commit_calls(), 0);
+}

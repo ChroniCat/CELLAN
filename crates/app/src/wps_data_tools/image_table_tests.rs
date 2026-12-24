@@ -187,6 +187,7 @@ fn image_table_chat_completions_loopback_edit_preview_commit_paste_undo_and_xlsx
     app.ai.cfg = loopback_ai_config(port, WireApi::ChatCompletions);
     let png = make_png(120, 60, [245, 248, 255, 255]);
     let mut panel = ImageTablePanel::with_image(png, "pdf_page_1.png".into(), None);
+    panel.wait_image_prepare();
     panel.model_override = "qwen2.5vl".into();
     panel.user_hint = "只提取明细区".into();
     panel.start_recognition(&app.ai.cfg).unwrap();
@@ -281,6 +282,7 @@ fn image_table_responses_api_loopback_new_sheet_and_new_workbook_with_undo() {
     app.ai.cfg = loopback_ai_config(port, WireApi::Responses);
     let png = make_png(80, 40, [255, 255, 255, 255]);
     let mut panel = ImageTablePanel::with_image(png, "expenses.png".into(), None);
+    panel.wait_image_prepare();
     panel.start_recognition(&app.ai.cfg).unwrap();
     panel.wait_recognition().unwrap();
     server.join().unwrap();
@@ -342,6 +344,7 @@ fn image_table_vision_unsupported_400_and_protection_and_doc_switch_guards() {
     });
     app.ai.cfg = loopback_ai_config(port, WireApi::ChatCompletions);
     let mut panel = ImageTablePanel::with_image(make_png(32, 32, [200, 200, 200, 255]), "t.png".into(), None);
+    panel.wait_image_prepare();
     panel.start_recognition(&app.ai.cfg).unwrap();
     let err = panel.wait_recognition().unwrap_err();
     server.join().unwrap();
@@ -408,6 +411,7 @@ fn image_table_small_screen_1092x614_and_853x480_keeps_footer_visible() {
     {
         let p = d.image_table.as_mut().expect("ImageToTable must open image_table panel");
         p.set_image_bytes(&make_png(160, 90, [220, 232, 248, 255]), "demo_shot.png");
+        p.wait_image_prepare();
         p.table = Some(
             sheetcore::vision_table::parse_vision_table(
                 r#"{"headers":1,"rows":[["编号","品名","金额"],["001","钢笔","120.50"],["002","本子","35.00"]]}"#,
@@ -455,4 +459,42 @@ fn image_table_small_screen_1092x614_and_853x480_keeps_footer_visible() {
             );
         }
     }
+}
+
+#[test]
+fn m19_image_table_file_and_clipboard_prepare_runs_off_ui_thread_and_supports_cancel() {
+    let env = TestEnv::new("m19-image-table-async-prep");
+    let path = env.path("sample_table.png");
+    std::fs::write(&path, make_png(240, 120, [30, 90, 180, 255])).unwrap();
+
+    // 1) load_image_file returns immediately with a background job and populates `image` via polling.
+    let mut panel = ImageTablePanel::new(None);
+    panel.load_image_file(&path);
+    assert!(
+        panel.is_preparing_image(),
+        "load_image_file must spawn a background prepare worker instead of blocking the UI thread"
+    );
+    assert!(panel.image.is_none());
+    panel.wait_image_prepare();
+    assert!(!panel.is_preparing_image());
+    let prepared = panel.image.as_ref().expect("background prepare must install PreparedImage");
+    assert_eq!(prepared.label, "sample_table.png");
+    assert_eq!(prepared.original_size, (240, 120));
+    assert!(panel.error.is_empty());
+
+    // 2) Cancelling an in-flight background prepare drops the job cleanly without clobbering image/error.
+    let mut panel2 = ImageTablePanel::new(None);
+    panel2.load_image_file(&path);
+    assert!(panel2.is_preparing_image());
+    panel2.cancel_prepare();
+    assert!(!panel2.is_preparing_image());
+    assert!(panel2.image.is_none());
+    assert!(panel2.error.is_empty());
+
+    // 3) Clipboard paste also spawns asynchronously off the UI thread.
+    let mut panel3 = ImageTablePanel::new(None);
+    panel3.paste_clipboard_image();
+    assert!(panel3.is_preparing_image());
+    panel3.wait_image_prepare();
+    assert!(!panel3.error.is_empty(), "headless test clipboard should report friendly error");
 }
