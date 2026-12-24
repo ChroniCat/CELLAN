@@ -1,0 +1,76 @@
+# Tier 1/2/3 WPS & Financial Batch Tools OCR 43-defect remediation regression suite (C1-C6, H1-H18, M1-M19; 70 required regressions).
+# --- Slice 1: PDF import safety, AI quick actions/multimodal, translation perf & grid watermark (C4-C6, H15-H17, M10, M19) ---
+core-lib pdf_import::tests::c4_cyclic_length_and_objstm_filter_return_corrupt_structure_without_stack_overflow
+core-lib pdf_import::tests::c5_predictor_rejects_huge_columns_and_stride_overflow_without_oom
+core-lib pdf_import::tests::c6_matrix_overflow_and_extreme_coords_do_not_panic_or_oom_in_discover_column_bands
+core-lib pdf_import::tests::h17_ascii85_z_cap_cmap_cid_ttf_overflow_and_form_dag_budget
+app-bin ai_quick_actions::tests::h15_protected_hidden_formula_is_not_exposed_by_quick_actions
+app-bin ai_agent::grouped_undo_tests::h15_pending_images_bound_to_doc_cleared_on_tab_switch_and_never_stolen_by_quick_action
+app-bin wps_data_tools::translate_tests::h16_translate_panel_body_uses_lightweight_check_without_calling_build_commit_per_frame
+app-bin grid::watermark_overlay::tests::m10_toggle_grid_watermark_on_protected_sheet_preserves_warning_and_rolls_back_pref
+app-bin ai_agent::grouped_undo_tests::m19_busy_quick_action_preserves_draft_and_vision_image_loads_off_ui_thread
+app-bin ai_runtime::context::tests::m19_estimate_item_tokens_counts_images_and_compaction_strips_historical_base64
+app-bin ai_runtime::provider::tests::m19_cumulative_request_image_budget_and_historical_wire_stripping
+app-bin wps_data_tools::image_table_tests::m19_image_table_file_and_clipboard_prepare_runs_off_ui_thread_and_supports_cancel
+# --- Slice 2: Workbook slimmer, compaction, orphan media pruning & pre-slim backup (C1-C3, H1-H2, M1) ---
+core-lib xlsx::fresh::tests::c1_slim_style_compaction_preserves_pivot_and_external_pivot_num_fmts
+core-lib xlsx::fresh::tests::c2_slim_style_compaction_strips_default_mapped_col_styles_and_keeps_valid_xfs
+core-lib fixups::f04_tests::c3_prune_orphan_media_staged_handles_valid_xml_variants_and_aborts_on_malformed_rels
+core-lib workbook_slim::tests::h1_referenced_ref_error_names_protected_from_default_and_unref_deletion
+core-lib workbook_slim::tests::h2_chart_refs_workbook_names_slicers_breaks_levels_freeze_hyperlinks_and_template_gaps
+app-bin backup_center::stagger_tests::pre_slim_backup_pairs_by_capture_id_against_inflight_timed_and_cancelled_captures
+# --- Slice 3: Tier 2 UX, cascade DV, cell-image batch, HD export & retained grid (H13-H14, H18, M6, M9-focus, M12-M14, M17-M18) ---
+core-lib dv::wave5_dv_cache_tests::decode_option_colors_attr_rejects_malformed_non_ascii_without_panic
+core-lib cascade_dv::tests::cascade_wildcard_numeric_boolean_and_no_tilde_delimiter_work_in_index_match
+core-lib cascade_dv::tests::build_tree_from_grouped_empty_l3_below_used_bounds_returns_err_without_underflow
+core-lib cascade_dv::tests::plan_cascade_validation_rejects_empty_cached_formula_and_unrefreshed_pivot_rect
+core-lib cascade_dv::tests::cascade_validation_undo_after_sheet_reorder_enforces_protection_and_returns_new_focus
+app-bin cascade_dv_tests::cascade_dv_date_leading_zero_protected_autoformat_and_grouped_sheet_clear
+app-bin cell_images::batch_tests::batch_image_commit_stamp_detects_picture_chart_merge_axis_protection_and_appends_live
+app-bin cell_images::batch_tests::batch_export_avoid_overwrite_uses_noclobber_suffix_on_concurrent_collision
+app-bin cell_images::batch_tests::offline_multi_file_insert_cell_images_is_single_undo_and_atomic_on_block
+app-bin image_export::tests::narrow_export_has_no_black_or_opaque_stripe_and_bg_jobs_do_not_drop_prior_job
+app-bin grid::retained::tests::dv_index_shared_key_avoids_thrashing_and_invalidates_on_non_pill_precedence_change
+# --- Slice 4: Batch convert, merge/split IO, lazy media hydration & file sharing tx/dirty (H3-H5, M2-M5, M7-M8) ---
+core-lib batch_convert::tests::batch_convert_xlsx_preserves_relative_external_links_at_same_and_different_dirs
+core-lib batch_convert::tests::batch_convert_encrypted_xlsx_to_pdf_preserves_lazy_floating_pictures
+core-lib batch_convert::tests::batch_convert_csv_mid_publish_cancel_and_error_roll_back_all_published_sheets
+core-lib batch_convert::tests::path_dedup_key_normalizes_windows_unc_verbatim_and_non_ascii_safely
+core-lib batch_convert::tests::publish_staged_file_retries_transient_sharing_violation
+core-lib xlsx::save_target::tests::export_folder_retries_transient_directory_lock
+core-lib merge_tables::tests::combine_as_sheets_hydrates_lazy_pictures_from_encrypted_xlsx_and_office_source
+core-lib merge_tables::tests::merge_build_detached_workbook_propagates_encryption_and_host_password
+core-lib merge_tables::tests::scan_folder_files_handles_directory_junction_cycle_without_looping_or_duplicates
+core-lib print::wave5_print_tests::render_cache_and_pdf_export_hydrate_lazy_pictures_from_encrypted_xlsx_and_office_source
+core-lib file_sharing::tests::file_sharing_tx_undo_redo_and_biff8_revert_restores_in_place_save
+core-lib sheet_split::tests::detached_workbook_and_export_files_preserve_open_password_and_host_flag
+app-bin file_sharing_ui::tests::apply_workbook_file_sharing_undoes_clears_notice_and_restores_biff8_save
+app-bin file_sharing_ui::tests::file_sharing_dialog_closes_on_tab_switch_and_stale_doc_uid
+app-bin wps_data_tools::convert_tests::convert_stop_while_waiting_for_file_password_unblocks_immediately
+app-bin wps_data_tools::merge_tests::merge_new_workbook_preserves_host_has_open_password_and_encryption
+app-bin wps_data_tools::merge_tests::merge_stop_while_waiting_for_file_password_unblocks_immediately
+app-bin wps_data_tools::split_tests::split_guest_host_password_requires_plaintext_confirm_and_propagates_to_new_workbook
+# --- Slice 5: Tier 1 WPS tools, unified tx/undo, collab sheet replace/tab colors/payslip & XLS guards (H4-manage, H6-H12, M9, M11, M15-M16) ---
+core-lib sheet_manage::tests::h4_build_standalone_workbook_hydrates_lazy_pictures_from_encrypted_xlsx
+core-lib sheet_manage::tests::h8_preview_directory_rows_skips_external_pivot_host_sheet
+core-lib room_tx::sheet_tab_tests::h8_sheet_tab_patch_refuses_destructive_replace_lowering
+core-lib room_tx::sheet_tab_tests::h12_portable_new_sheet_preserves_page_setup_wire_compat_and_room_caps
+core-lib tx::tests::h8_offline_sheet_tab_replace_preserves_identity_and_biff8_origin_and_guards_protection
+core-lib tx::tests::m9_diagonal_header_preflight_honors_protected_ranges
+core-lib undo::array_edit_tests::h9_next_changes_peer_eq_meta_detects_batch_tab_colors
+core-lib undo::array_edit_tests::m9_diagonal_header_undo_uses_resolved_sheet_index_after_sheet_move
+core-lib row_col_clean::tests::h10_visible_only_skips_hidden_rows_in_delete_invert_insert_and_scope
+core-lib row_col_clean::tests::m15_fill_blanks_overlapping_multi_rects_do_not_blacklist_no_source_cells
+core-lib payslip::tests::h12_plan_payslip_counts_estimated_merges_and_images
+core-lib table_reshape::tests::m16_pivot_expand_distinguishes_blank_cell_from_literal_blank_category
+app-bin wps_data_tools::tests::h6_diagonal_header_sheet_switch_never_overwrites_other_sheet_or_shapes
+app-bin wps_data_tools::tests::h7_clean_insert_rows_rejects_room_lost_and_snapshot_wait_and_syncs_single_spot
+app-bin wps_data_tools::tests::h10_clean_panel_defaults_visible_only_and_protects_hidden_rows_on_invert_delete
+app-bin wps_data_tools::tests::h12_collab_payslip_preserves_page_setup_and_rolls_back_queued_styles_and_images
+app-bin wps_data_tools::tests::m11_payslip_and_reshape_refresh_on_merge_and_date_system_changes
+app-bin tx_exec::tests::h8_collab_replace_sheet_in_place_preserves_identity_cross_sheet_formulas_and_single_undo
+app-bin tx_exec::tests::h9_batch_tab_colors_undo_respects_collab_room_lost_and_gen6_meta_guard
+app-bin tx_exec::tests::h11_sheet_tab_patch_local_clears_selected_sheets_and_flags_vba_and_xls_bounds
+app-bin tx_exec::tests::m9_diagonal_header_apply_undo_checks_lock_on_moved_sheet_index
+app-bin doc_io::xls_bounds_guard::tests::h11_check_tx_intent_bounds_enforces_xls_limits_on_sheet_tab_add_insert_replace
+app-bin doc_io::xls_bounds_guard::tests::h11_biff8_unsupported_structural_reason_catches_vba_sheet_tab_patch_local
