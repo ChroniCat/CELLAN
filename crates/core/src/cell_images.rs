@@ -858,6 +858,39 @@ pub fn calls_image_function(raw: &str) -> bool {
     false
 }
 
+/// The text `DISPIMG` and `IMAGE` give a cell when the picture has no description.
+pub(crate) const DEFAULT_IMAGE_TEXT: &str = "图片";
+
+/// Cheap screen for a cell that may show a picture, either from its own image function or from the
+/// picture cell it refers to. `gallery` says whether the workbook has embedded pictures.
+pub fn may_show_image(formula: &str, value: &crate::Value, gallery: bool) -> bool {
+    use crate::Value;
+    let text = match value {
+        Value::Text(t) => t.as_ref(),
+        Value::Empty => "",
+        _ => return calls_image_function(formula),
+    };
+    gallery || text == DEFAULT_IMAGE_TEXT || is_plain_reference(formula) || calls_image_function(formula)
+}
+
+/// `B1`, `$B$1`, `Sheet2!B1` or `'My sheet'!B1`, optionally after `=`, `+` or `@`.
+fn is_plain_reference(formula: &str) -> bool {
+    let body = formula.trim().trim_start_matches(['=', '+', '@']);
+    let cell = body.rsplit('!').next().unwrap_or(body);
+    cell.len() <= 12
+        && cell.bytes().next_back().is_some_and(|b| b.is_ascii_digit())
+        && cell.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'$')
+        && !cell.starts_with(|c: char| c.is_ascii_digit())
+}
+
+pub(crate) fn parse_image_formula(book: &Workbook, si: usize, at: (u32, u32), formula: &str) -> Option<Arc<Node>> {
+    let src = formula.trim().trim_start_matches('=');
+    let expanded = (src.contains('[') && book.sheets.iter().any(|s| !s.tables.is_empty()))
+        .then(|| crate::table::expand_structured_at(book, si, Some(at.0), Some(at.1), src))
+        .flatten();
+    crate::formula::compile_at(expanded.as_deref().unwrap_or(src), at.0, at.1).ok()
+}
+
 /// Whether the image function is the whole formula, as WPS and Excel write an inserted picture.
 pub fn is_direct_image_formula(raw: &str) -> bool {
     let body = raw.trim().trim_start_matches('=').trim_start_matches('@');
@@ -884,22 +917,30 @@ pub(crate) fn view_is_blank(view: &crate::store::CellView<'_>) -> bool {
 /// Resolves the pictures of many cells with shared evaluators.
 pub struct ImageResolver<'a> {
     book: &'a Workbook,
+    gallery: &'a Assets,
     /// Whether the evaluator trusts cached cell results, and the evaluator. An evaluator restores
     /// the previous date system when dropped, so the newest must go first.
     calcs: Vec<(bool, Calc<'a>)>,
+    /// Descriptions of the embedded pictures, collected when the first reference needs them.
+    descriptions: Option<HashSet<&'a str>>,
 }
 
 impl<'a> ImageResolver<'a> {
     pub fn new(book: &'a Workbook) -> Self {
-        Self { book, calcs: Vec::new() }
+        Self::with_gallery(book, &book.cell_images)
+    }
+
+    /// For a calculation snapshot of `book` that left its pictures in `gallery`.
+    pub fn with_gallery(book: &'a Workbook, gallery: &'a Assets) -> Self {
+        Self { book, gallery, calcs: Vec::new(), descriptions: None }
     }
 
     pub fn resolve(&mut self, si: usize, r: u32, c: u32, formula: &str) -> Option<ImageSpec> {
         let direct = is_direct_image_formula(formula);
-        if !direct && !calls_image_function(formula) {
+        if !direct && !calls_image_function(formula) && !self.may_refer_to_image(si, r, c, formula) {
             return None;
         }
-        let node = crate::formula::compile_at(formula.trim().trim_start_matches('='), r, c).ok()?;
+        let node = parse_image_formula(self.book, si, (r, c), formula)?;
         // The condition around a wrapped picture can depend on a long chain of formulas. The
         // picture follows the results on screen instead of recalculating that chain.
         let cached = !direct;
@@ -913,6 +954,29 @@ impl<'a> ImageResolver<'a> {
         };
         self.calcs[i].1.image_spec_at(&node, si, (r, c))
     }
+
+    /// A cell that passes on a picture also passes on its text. Comparing the text first spares
+    /// ordinary lookups a second search.
+    fn may_refer_to_image(&mut self, si: usize, r: u32, c: u32, formula: &str) -> bool {
+        if is_plain_reference(formula) {
+            return true;
+        }
+        let value = self.book.sheets.get(si).map(|s| s.value(r, c));
+        let text = match &value {
+            Some(crate::Value::Text(t)) => t.trim(),
+            None | Some(crate::Value::Empty) => "",
+            _ => return false,
+        };
+        // WPS stores the picture's own formula as the text of the cell.
+        text == DEFAULT_IMAGE_TEXT
+            || is_direct_image_formula(text)
+            || (!self.gallery.is_empty()
+                && (text.is_empty()
+                    || self
+                        .descriptions
+                        .get_or_insert_with(|| self.gallery.values().map(|i| i.alt.trim()).collect())
+                        .contains(text)))
+    }
 }
 
 impl Drop for ImageResolver<'_> {
@@ -923,4 +987,36 @@ impl Drop for ImageResolver<'_> {
 
 pub fn resolve(book: &Workbook, si: usize, r: u32, c: u32, formula: &str) -> Option<ImageSpec> {
     ImageResolver::new(book).resolve(si, r, c, formula)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cell, Value};
+
+    /// 大表里多数查找返回普通文字，不能为了找图片再查一遍。
+    #[test]
+    fn ordinary_lookups_are_not_searched_for_pictures() {
+        let mut book = Workbook::new_blank();
+        let formula = "=VLOOKUP(A1,C:D,2,FALSE)";
+        let asset = CellImage { data: Arc::new(vec![1]), ext: "png".into(), alt: "头像".into(), width: 1, height: 1 };
+        book.cell_images.insert("A".into(), asset);
+        for (r, value) in [Value::text("张三"), Value::Number(3.0), Value::text("头像"), Value::text("图片")].into_iter().enumerate() {
+            book.sheets[0].set(r as u32, 0, Cell { value, formula: Some(formula.into()) });
+        }
+        let mut images = ImageResolver::new(&book);
+        for r in 0..2 {
+            assert!(images.resolve(0, r, 0, formula).is_none());
+            assert!(images.calcs.is_empty(), "第 {r} 行不该启动求值");
+        }
+        for r in 2..4 {
+            assert!(images.may_refer_to_image(0, r, 0, formula));
+        }
+        for f in ["=B1", "=$B$1", "=Sheet2!B12", "='我的 表'!B1", "+B1", "@B1"] {
+            assert!(is_plain_reference(f), "{f}");
+        }
+        for f in ["=B1+1", "=B:B", "=B1:B2", "=SUM(B1)", "=TaxRate", "=12", ""] {
+            assert!(!is_plain_reference(f), "{f}");
+        }
+    }
 }

@@ -92,6 +92,10 @@ pub fn resolve_local_dispimg_id(
     col: u32,
     formula: &str,
 ) -> std::result::Result<Option<String>, ()> {
+    // A reference such as `=B1` shows another cell's picture and has none of its own.
+    if !crate::cell_images::calls_image_function(formula) {
+        return Ok(None);
+    }
     if !crate::cell_images::is_direct_image_formula(formula) {
         return match crate::cell_images::resolve(wb, sheet, row, col, formula) {
             Some(spec) if !spec.remote => Ok(Some(spec.source)),

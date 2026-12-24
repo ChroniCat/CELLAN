@@ -19,3 +19,7 @@ core-test:core_features image_formula_forms::shared_nested_formulas_resolve_per_
 app-bin cell_images::tests::grid_draws_the_picture_a_nested_formula_selects
 app-bin ai_agent::verification::tests::verification_counts_pictures_selected_by_nested_formulas
 app-bin wps_data_tools::split_tests::split_preview_counts_photo_only_rows
+core-test:core_features image_formula_forms::references_and_lookups_show_the_picture_they_return
+core-test:core_features image_formula_forms::picture_references_follow_chains_and_stop_on_cycles
+core-test:core_features image_formula_forms::table_tools_carry_referenced_pictures
+core-lib cell_images::tests::ordinary_lookups_are_not_searched_for_pictures

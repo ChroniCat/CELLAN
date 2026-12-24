@@ -1154,6 +1154,9 @@ mod tests {
             r#"=IF(A1=1,DISPIMG("红",1),IF(A1=2,DISPIMG("蓝",1),"无"))"#,
             r#"=IFERROR(DISPIMG("丢失",1),DISPIMG("蓝",1))"#,
             r#"=LEN(DISPIMG("红",1))"#,
+            "=B1",
+            r#"=IFERROR(VLOOKUP(A1,A1:B1,2,FALSE),"")"#,
+            "=B3",
         ]
         .into_iter()
         .enumerate()
@@ -1175,8 +1178,8 @@ mod tests {
             let images = &app.caches.cf_inputs.grid.viewport.cell_images;
             images.iter().map(|(spec, ..)| spec.source.clone()).collect::<Vec<_>>()
         };
-        assert_eq!(drawn(&mut app, 1.0), ["红", "蓝"]);
-        assert_eq!(drawn(&mut app, 2.0), ["蓝", "蓝"]);
+        assert_eq!(drawn(&mut app, 1.0), ["红", "蓝", "红", "红"]);
+        assert_eq!(drawn(&mut app, 2.0), ["蓝", "蓝", "蓝", "蓝"]);
         assert_eq!(drawn(&mut app, 3.0), ["蓝"]);
     }
 }

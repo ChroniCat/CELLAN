@@ -6723,7 +6723,7 @@ impl<'a> Calc<'a> {
                 asset.alt.clone()
             };
             return FValue::Text(if alt.is_empty() {
-                crate::model::CellText::from_interned("图片")
+                crate::model::CellText::from_interned(crate::cell_images::DEFAULT_IMAGE_TEXT)
             } else {
                 crate::model::CellText::from_interned_owned(alt)
             });

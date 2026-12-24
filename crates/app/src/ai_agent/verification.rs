@@ -165,6 +165,7 @@ pub(super) fn compute(
     let mut amount_units = 0_i128;
     let mut amount_cells = 0_u32;
     let mut image_bytes = 0;
+    let mut images = sheetcore::cell_images::ImageResolver::with_gallery(wb, &live.cell_images);
     let mut image_calc = None;
     let in_image_col = |c| image_col.is_none_or(|col| col == c);
     for (key, cell) in sheet.iter_rect_views((first, c1, r2, c2)) {
@@ -212,22 +213,19 @@ pub(super) fn compute(
             }
             continue;
         }
-        // A picture chosen by IF, IFERROR or a similar function is drawn too. Any other result of
-        // such a formula is ordinary data.
+        // A picture that IF, a lookup or a plain reference returns is drawn too. Any other result
+        // of such a formula is ordinary data.
         if in_image_col(c)
             && matches!(value.as_ref(), Value::Text(t) if !t.trim().is_empty())
-            && let Some(src) = formula.filter(|f| sheetcore::cell_images::calls_image_function(f))
+            && let Some(src) = formula
         {
-            image_bytes += src.len();
-            if image_bytes > MAX_IMAGE_FORMULA_BYTES {
-                return Err("图片公式总长度超过 8 MiB，请拆分区域".into());
+            if sheetcore::cell_images::calls_image_function(src) {
+                image_bytes += src.len();
+                if image_bytes > MAX_IMAGE_FORMULA_BYTES {
+                    return Err("图片公式总长度超过 8 MiB，请拆分区域".into());
+                }
             }
-            let shown = formula::parse(src.trim().trim_start_matches('=')).ok().and_then(|node| {
-                image_calc
-                    .get_or_insert_with(|| formula::Calc::new_cached(wb))
-                    .image_spec_at(&node, si, (r, c))
-            });
-            if shown.is_some_and(|spec| {
+            if images.resolve(si, r, c, src).is_some_and(|spec| {
                 !spec.remote
                     && live.cell_images.get(&spec.source).is_some_and(|a| !a.data.is_empty())
             }) {
@@ -461,9 +459,14 @@ mod tests {
             let formula = format!(r#"=IF(A{}=1,DISPIMG("id1",1),"none")"#, r + 1);
             put(&mut wb, r, 1, Value::text(shown), Some(&formula));
         }
-        let result = compute(&wb, &wb, 0, &json!({"range":"A1:B2", "image_col":"B"})).unwrap();
-        assert_eq!(result["actual"]["embedded_rows"], 1, "{result}");
-        assert_eq!(result["actual"]["data_rows"], 2, "{result}");
+        put(&mut wb, 2, 1, Value::text("photo"), Some("=B1"));
+        put(&mut wb, 3, 1, Value::text("photo"), Some("=VLOOKUP(1,A1:B2,2,FALSE)"));
+        put(&mut wb, 4, 1, Value::text("none"), Some("=B2"));
+        let mut calculated = sheetcore::sync::calc_snapshot_workbook(&wb);
+        calculated.cell_images.clear();
+        let result = compute(&calculated, &wb, 0, &json!({"range":"A1:B5", "image_col":"B"})).unwrap();
+        assert_eq!(result["actual"]["embedded_rows"], 3, "{result}");
+        assert_eq!(result["actual"]["data_rows"], 3, "{result}");
     }
 
     #[test]

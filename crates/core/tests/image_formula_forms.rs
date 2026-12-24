@@ -289,7 +289,8 @@ fn nested_formula_shows_the_selected_picture() {
         ("=LET(p,DISPIMG(\"A\",1),IF(A1=\"是\",p,\"\"))", Some("A")),
         ("=IF(TRUE,IFERROR(+(DISPIMG(\"A\",1)),\"\"),\"\")", Some("A")),
         ("=-DISPIMG(\"A\",1)", None),
-        ("=DISPIMG(\"A\",1)&\"\"", None),
+        ("=DISPIMG(\"A\",1)&\"\"", Some("A")),
+        ("=DISPIMG(\"A\",1)&\"号\"", None),
         ("=LEN(DISPIMG(\"A\",1))", None),
         ("=\"DISPIMG(\"\"A\"\",1)\"", None),
         ("=IF(TRUE,IMAGE(\"https://example.invalid/a.png\"),\"\")", Some("https://example.invalid/a.png")),
@@ -428,4 +429,122 @@ fn shared_nested_formulas_resolve_per_row() {
         .map(|r| images.resolve(0, r, 1, wb.sheets[0].formula_of(r, 1).unwrap()).is_some())
         .collect();
     assert_eq!(drawn, [true, false, true]);
+}
+
+/// 第 1 张表：A 列编号，B 列照片，C 列说明；第 4 行的照片套在 IF 里，第 5 行没有照片。
+fn directory() -> Workbook {
+    let mut wb = Workbook::new_blank();
+    for (r, id) in ["A", "B", "C"].into_iter().enumerate() {
+        let r = r as u32 + 1;
+        wb.cell_images.insert(id.into(), CellImage { alt: format!("照片{id}"), ..photo(r as u8) });
+        put(&mut wb, r, 0, &format!("工号{r}"));
+        put(&mut wb, r, 2, &format!("说明{r}"));
+        let formula = if r == 3 { "=IF(TRUE,DISPIMG(\"C\",1),\"\")".to_owned() } else { format!("=DISPIMG(\"{id}\",1)") };
+        put_formula(&mut wb, r, 1, &format!("照片{id}"), &formula);
+    }
+    put(&mut wb, 0, 0, "工号");
+    put(&mut wb, 0, 1, "照片");
+    put(&mut wb, 4, 0, "工号4");
+    put(&mut wb, 4, 1, "暂无");
+    wb.sheets[0].name = "名册".into();
+    wb.sheets.push(Sheet::new("查询"));
+    wb
+}
+
+/// 在「查询」表里算出公式，返回画面上应显示的图片编号。
+fn referenced(wb: &mut Workbook, formula: &str) -> Option<String> {
+    wb.sheets[1].set(0, 1, Cell { value: Value::Empty, formula: Some(formula.into()) });
+    sheetcore::formula::recalc_all_force(wb);
+    cell_images::resolve(wb, 1, 0, 1, formula).map(|spec| spec.source)
+}
+
+/// 引用或查到图片格时，显示那一格的图片；查到文字、查不到或拼接后的文字不显示图片。
+#[test]
+fn references_and_lookups_show_the_picture_they_return() {
+    let mut wb = directory();
+    wb.names.push(("当前照片".into(), None, "INDEX(名册!$B:$B,MATCH(查询!$A$1,名册!$A:$A,0))".into()));
+    wb.sheets[1].set(0, 0, Cell { value: Value::text("工号2"), formula: None });
+    let cases: &[(&str, Option<&str>)] = &[
+        ("=名册!B2", Some("A")),
+        ("='名册'!$B$4", Some("C")),
+        ("=+名册!B3", Some("B")),
+        ("=名册!C2", None),
+        ("=名册!B5", None),
+        ("=名册!B99", None),
+        ("=INDEX(名册!B2:B4,2)", Some("B")),
+        ("=INDEX(名册!A:C,MATCH(A1,名册!A:A,0),2)", Some("B")),
+        ("=VLOOKUP(A1,名册!A:C,2,FALSE)", Some("B")),
+        ("=VLOOKUP(\"工号4\",名册!A:C,2,0)", None),
+        ("=VLOOKUP(A1,名册!A:C,3,FALSE)", None),
+        ("=VLOOKUP(\"没有\",名册!A:C,2,FALSE)", None),
+        ("=VLOOKUP(\"工号1*\",名册!A2:C5,2,)", Some("A")),
+        ("=VLOOKUP(\"工号3\",名册!A2:B5,2)", Some("C")),
+        ("=IFERROR(VLOOKUP(A1,名册!A:C,2,FALSE),\"\")", Some("B")),
+        ("=IFERROR(VLOOKUP(\"没有\",名册!A:C,2,FALSE),名册!B2)", Some("A")),
+        ("=VLOOKUP(\"说明3\",IF({1,0},名册!C2:C5,名册!B2:B5),2,0)", Some("C")),
+        ("=VLOOKUP(\"说明3\",CHOOSE({1,2},名册!C2:C5,名册!B2:B5),2,0)", Some("C")),
+        ("=HLOOKUP(\"照片\",名册!A1:C5,3,FALSE)", Some("B")),
+        ("=LOOKUP(A1,名册!A2:A5,名册!B2:B5)", Some("B")),
+        ("=LOOKUP(1,0/(名册!A2:A5=A1),名册!B2:B5)", Some("B")),
+        ("=XLOOKUP(A1,名册!A:A,名册!B:B)", Some("B")),
+        ("=OFFSET(名册!B1,1,0)", Some("A")),
+        ("=INDIRECT(\"名册!B\"&3)", Some("B")),
+        ("=当前照片", Some("B")),
+        ("=IF(A1=\"工号2\",名册!B2,\"\")", Some("A")),
+        ("=IF(A1=\"\",名册!B2,\"\")", None),
+        ("=LET(p,名册!B2,q,名册!B3,IF(A1=\"\",p,q))", Some("B")),
+        ("=名册!B2&\"号\"", None),
+        ("=VLOOKUP(A1,名册!A:C,2,FALSE)&\"\"", Some("B")),
+        ("=T(名册!B2)", Some("A")),
+        ("=LEN(名册!B2)", None),
+    ];
+    for (formula, want) in cases {
+        assert_eq!(referenced(&mut wb, formula).as_deref(), *want, "{formula}");
+    }
+    // WPS 保存的文件里，缓存文字是图片公式本身；打开后还没重算也要能显示。
+    let f = "=VLOOKUP(A1,名册!A:C,2,FALSE)";
+    wb.sheets[1].set(0, 1, Cell { value: Value::text("=DISPIMG(\"B\",1)"), formula: Some(f.into()) });
+    assert_eq!(cell_images::resolve(&wb, 1, 0, 1, f).map(|s| s.source).as_deref(), Some("B"));
+}
+
+/// 图片可以经过几格引用再显示；循环引用和很长的引用链要及时停下。
+#[test]
+fn picture_references_follow_chains_and_stop_on_cycles() {
+    let mut wb = directory();
+    for r in 1..2000u32 {
+        wb.sheets[1].set(r, 0, Cell { value: Value::text("照片A"), formula: Some(if r == 1 { "=名册!B2".into() } else { format!("=A{r}").into() }) });
+    }
+    assert_eq!(cell_images::resolve(&wb, 1, 9, 0, "=A9").map(|s| s.source).as_deref(), Some("A"));
+    assert!(cell_images::resolve(&wb, 1, 1999, 0, "=A1999").is_none());
+    for (r, f) in [(0, "=LET(a,D2,b,D2,a)"), (1, "=LET(a,D1,b,D1,b)")] {
+        wb.sheets[1].set(r, 3, Cell { value: Value::text("照片A"), formula: Some(f.into()) });
+    }
+    assert!(cell_images::resolve(&wb, 1, 0, 3, "=LET(a,D2,b,D2,a)").is_none());
+}
+
+/// 拆分、工资条等工具输出的是当前画面，引用来的图片也要带走；合为多表时本表内的引用仍是公式。
+#[test]
+fn table_tools_carry_referenced_pictures() {
+    let mut wb = directory();
+    put(&mut wb, 0, 3, "副本");
+    put_formula(&mut wb, 1, 3, "照片A", "=B2");
+    put_formula(&mut wb, 2, 3, "照片A", "=VLOOKUP(\"工号1\",A:B,2,0)");
+    let opts = |mode| MergeOptions { mode, ..Default::default() };
+    let ctl = SplitControl::default();
+    let out = execute_sources(&[source(&wb)], wb.date_system, &opts(MergeMode::ByHeaderName), &ctl).unwrap();
+    let col = (0..10).find(|&c| out.sheets[0].value(0, c) == Value::text("副本")).unwrap();
+    for r in [1, 2] {
+        assert_eq!(out.sheets[0].formula_of(r, col), Some("_xlfn.DISPIMG(\"A\",1)"));
+    }
+    let out = execute_sources(&[source(&wb)], wb.date_system, &opts(MergeMode::CombineAsSheets), &ctl).unwrap();
+    assert_eq!(out.sheets[0].formula_of(1, 3), Some("=B2"));
+    assert_eq!(out.images.len(), 3);
+
+    let mut query = directory();
+    query.sheets[1].set(0, 0, Cell { value: Value::text("照片B"), formula: Some("=名册!B3".into()) });
+    for mode in [ExportContentMode::PreserveFormulas, ExportContentMode::ValuesOnly] {
+        let out = build_standalone_workbook(&query, 1, mode).unwrap();
+        assert_eq!(out.sheets[0].formula_of(0, 0), Some("_xlfn.DISPIMG(\"B\",1)"));
+        assert_eq!(out.cell_images.keys().collect::<Vec<_>>(), ["B"]);
+    }
 }

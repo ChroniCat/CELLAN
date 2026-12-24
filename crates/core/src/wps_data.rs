@@ -144,10 +144,9 @@ fn image_sheet<'a>(
             continue;
         };
         let f_cow = fr.as_cow();
+        let own_image = crate::cell_images::calls_image_function(&f_cow);
         let live = keep.is_some_and(|keep| {
-            crate::cell_images::calls_image_function(&f_cow)
-                && !crate::cell_images::is_direct_image_formula(&f_cow)
-                && keep(&f_cow)
+            own_image && !crate::cell_images::is_direct_image_formula(&f_cow) && keep(&f_cow)
         });
         if live && carry_photos(book, &f_cow, loc, assets) {
             continue;
@@ -160,6 +159,10 @@ fn image_sheet<'a>(
             }
             continue;
         };
+        // `=B1` keeps showing the picture that B1 takes along.
+        if !own_image && keep.is_some_and(|keep| keep(&f_cow)) {
+            continue;
+        }
         let expr = if image.remote {
             let height = image.height.map(|n| n.to_string()).unwrap_or_default();
             let width = image.width.map(|n| n.to_string()).unwrap_or_default();

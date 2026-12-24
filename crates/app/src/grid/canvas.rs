@@ -633,7 +633,6 @@ impl SheetApp {
                     for &c in frozen_cols.iter().chain(body_cols.iter()) {
                         let sh = self.wb.sheet(self.sheet_idx);
                         let Some(source) = sh.formula_of(r, c) else { continue };
-                        if !sheetcore::cell_images::calls_image_function(source) { continue; }
                         let Some(spec) = sheetcore::cell_images::resolve(&self.wb, self.sheet_idx, r, c, source) else { continue };
                         let (r1, c1, r2, c2) = sh.merge_at(r, c).unwrap_or((r, c, r, c));
                         if (r1, c1) != (r, c) { continue; }
@@ -663,7 +662,6 @@ impl SheetApp {
                     let mut images = sheetcore::cell_images::ImageResolver::new(&self.wb);
                     for &(r, c) in &candidates {
                         let Some(source) = sh.formula_of(r, c) else { continue };
-                        if !sheetcore::cell_images::calls_image_function(source) { continue; }
                         let Some(spec) = images.resolve(self.sheet_idx, r, c, source) else { continue };
                         let (r1, c1, r2, c2) = sh.merge_at(r, c).unwrap_or((r, c, r, c));
                         if (r1, c1) != (r, c) { continue; }
