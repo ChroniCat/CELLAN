@@ -6070,7 +6070,37 @@ impl SheetApp {
                 return false;
             }
             (if text.is_empty() { Value::Empty } else { Value::Text(text.into()) }, None)
-        } else { self.parse_input_for_cell(self.sheet_idx, dr, dc, v) };
+        } else if let Some(rule) = rule.filter(|r| r.kind == sheetcore::dv::DvKind::List) {
+            let preserve_cascade_text = rule.cascade_clear
+                || sheetcore::cascade_dv::is_cascade_parent_cell(
+                    &self.wb,
+                    self.sheet_idx,
+                    dr,
+                    dc,
+                );
+            if preserve_cascade_text {
+                (
+                    if v.is_empty() {
+                        Value::Empty
+                    } else {
+                        Value::Text(v.into())
+                    },
+                    None,
+                )
+            } else {
+                let old_sid = sheet.style_of(dr, dc);
+                let old_fmt = self.wb.styles.get(old_sid).format.clone();
+                let probe =
+                    sheetcore::input_parse::parse_cell_input(v, &old_fmt, self.wb.date_system);
+                if !v.is_empty() && !probe.value.with_display_str(|s| s == v) {
+                    (Value::Text(v.into()), None)
+                } else {
+                    self.parse_input_for_cell(self.sheet_idx, dr, dc, v)
+                }
+            }
+        } else {
+            self.parse_input_for_cell(self.sheet_idx, dr, dc, v)
+        };
         let cell = Cell {
             value,
             formula: None,
@@ -10473,7 +10503,7 @@ impl SheetApp {
                     .saturating_mul(u64::from(c2.saturating_sub(c1)) + 1)
             })
             .sum();
-        if total_cells > 0 && total_cells <= 256 {
+        if self.interaction.selected_sheets.len() <= 1 && total_cells > 0 && total_cells <= 256 {
             let mut coords = Vec::with_capacity(total_cells as usize);
             let sh = self.wb.sheet(self.sheet_idx);
             for &(r1, c1, r2, c2) in &rects {

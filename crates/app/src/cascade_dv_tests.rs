@@ -568,3 +568,126 @@ fn cascade_wizard_headless_ui_smoke_and_option_pill_xlsx_roundtrip() {
         ]
     );
 }
+
+#[test]
+fn cascade_dv_date_leading_zero_protected_autoformat_and_grouped_sheet_clear() {
+    let _env = crate::test_env::TestEnv::new("cascade-dv-h14-regressions");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+
+    // 1) Date ("2026-01-01"), leading-zero ("001"), and numeric ("2026") cascade labels
+    let rows = [
+        ("期间/编码", "子项"),
+        ("2026-01-01", "元旦批次"),
+        ("2026-01-01", "跨年结算"),
+        ("001", "一部门"),
+        ("2026", "年度汇总"),
+        ("80%", "八折档"),
+    ];
+    for (r, (a, b)) in rows.iter().enumerate() {
+        put_text(&mut app, 0, r as u32, 0, a);
+        put_text(&mut app, 0, r as u32, 1, b);
+    }
+    let tree = build_tree_from_detail(
+        &app.wb,
+        &DetailSourceSpec {
+            sheet: 0,
+            rect: (0, 0, (rows.len() - 1) as u32, 1),
+            has_header: true,
+            col_l1: 0,
+            col_l2: 1,
+            col_l3: None,
+        },
+    )
+    .expect("detail tree");
+    let opts = CascadeApplyOptions {
+        target_sheet: 0,
+        range_l1: (1, 3, 10, 3), // D2:D11
+        range_l2: (1, 4, 10, 4), // E2:E11
+        range_l3: None,
+        helper: CascadeHelperPlacement::NewHiddenSheet {
+            name: "日期联动".into(),
+        },
+        cascade_clear: true,
+        pill_style: false,
+        allow_blank: true,
+        show_dropdown: true,
+    };
+    let (intent, _) = plan_cascade_validation(&app.wb, &tree, &opts).expect("plan");
+    app.execute_cascade_validation_tx(intent).expect("apply");
+
+    // Picking "2026-01-01", "001", "2026", "80%" via dv_apply_choice must preserve text semantics
+    // so downstream INDIRECT/MATCH resolves every child list accurately!
+    for (choice, expected_l2) in [
+        ("2026-01-01", vec!["元旦批次", "跨年结算"]),
+        ("001", vec!["一部门"]),
+        ("2026", vec!["年度汇总"]),
+        ("80%", vec!["八折档"]),
+    ] {
+        assert!(app.dv_apply_choice(1, 3, choice, false), "pick {choice} failed");
+        assert_eq!(
+            app.wb.sheet(0).value(1, 3),
+            Value::Text(choice.into()),
+            "cascade dv_apply_choice must keep exact text for {choice}"
+        );
+        assert_eq!(
+            app.dv_items(1, 4),
+            expected_l2,
+            "L2 items failed after picking {choice}"
+        );
+    }
+
+    // 2) Default-protected sheet (`format_cells = false`) with UNLOCKED D2 & E2:
+    //    typing `"80%"` (triggers auto-format style) via commit_edit on D2 when E2 is stale must SUCCEED
+    //    and clear stale E2 in 1 undo step (consistent with `commit_edit`)!
+    assert!(app.dv_apply_choice(1, 3, "001", false));
+    assert!(app.dv_apply_choice(1, 4, "一部门", false));
+    // Allow arbitrary typing on L1 for this edit test (show_error = false) while keeping cascade_clear on L2
+    app.wb.sheets[0].dv[0].show_error = false;
+    let unlocked = app.wb.styles.intern(sheetcore::style::CellStyle {
+        locked: false,
+        ..Default::default()
+    });
+    app.wb.sheets[0].set_style(1, 3, unlocked);
+    app.wb.sheets[0].set_style(1, 4, unlocked);
+    app.wb.sheets[0].protection = Some(sheetcore::protection::SheetProtection {
+        sheet: true,
+        ..Default::default() // format_cells == false by default!
+    });
+    app.sel = (1, 3);
+    app.sel_end = (1, 3);
+    let undo_before = app.undo.depth().0;
+    app.begin_edit(Some("80%".into()));
+    assert!(
+        app.commit_edit(None),
+        "unlocked parent auto-format edit on default-protected sheet must succeed: {}",
+        app.status
+    );
+    assert_eq!(app.undo.depth().0, undo_before + 1);
+    assert_eq!(app.wb.sheet(0).value(1, 3), Value::Number(0.8));
+    assert_eq!(
+        app.wb.display_cell(0, 1, 4),
+        "",
+        "stale unlocked child must auto-clear in the same transaction"
+    );
+
+    // 3) Multi-sheet group (`selected_sheets.len() > 1`): Delete (`clear_values`) must clear BOTH sheets!
+    app.wb.sheets[0].protection = None;
+    app.wb.sheets.push(sheetcore::model::Sheet::new("Sheet2"));
+    assert!(app.dv_apply_choice(1, 3, "001", false));
+    assert!(app.dv_apply_choice(1, 4, "一部门", false));
+    put_text(&mut app, 2, 1, 3, "组内表2内容");
+    app.sheet_idx = 0;
+    app.interaction.selected_sheets.clear();
+    app.interaction.selected_sheets.insert(0);
+    app.interaction.selected_sheets.insert(2);
+    app.sel = (1, 3);
+    app.sel_end = (1, 3);
+    app.clear_values();
+    assert_eq!(app.wb.display_cell(0, 1, 3), "", "active sheet D2 must be cleared");
+    assert_eq!(
+        app.wb.display_cell(2, 1, 3),
+        "",
+        "H14: grouped sheet D2 must NOT be skipped by single-sheet cascade shortcut"
+    );
+}

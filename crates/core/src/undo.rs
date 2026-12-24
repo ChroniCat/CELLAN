@@ -5303,7 +5303,7 @@ impl TxAction {
                         touched,
                         style_changes: Vec::new(),
                         label: self.label.clone(),
-                        focus: self.focus,
+                        focus: fx.new_focus.unwrap_or(self.focus),
                         skipped: 0,
                         structural: fx.structural,
                         coord_changed: fx.coord_changed,
@@ -14024,8 +14024,8 @@ impl UndoStack {
                 TxDelta::CascadeValidation(edit) => {
                     if let Some(sh) = wb
                         .sheets
-                        .get(edit.target_sheet)
-                        .filter(|s| s.identity == edit.target_sheet_id)
+                        .iter()
+                        .find(|s| s.identity == edit.target_sheet_id)
                         && sh.protection.as_ref().is_some_and(|p| p.sheet)
                     {
                         return Err(format!("工作表「{}」受保护，不能更改数据验证", sh.name));
@@ -14034,9 +14034,33 @@ impl UndoStack {
                         crate::cascade_dv::CascadeHelperUndo::AppendedSheet { .. } => {
                             check_wb_structure_unlocked(wb, "增删工作表")?;
                         }
-                        crate::cascade_dv::CascadeHelperUndo::AreaCells { deltas, .. } => {
+                        crate::cascade_dv::CascadeHelperUndo::AreaCells {
+                            sheet,
+                            sheet_id,
+                            deltas,
+                            ..
+                        } => {
+                            let live_si = wb
+                                .sheets
+                                .iter()
+                                .position(|s| s.identity == *sheet_id)
+                                .unwrap_or(*sheet);
+                            if let Some(hsh) = wb.sheets.get(live_si)
+                                && hsh.protection.as_ref().is_some_and(|p| p.sheet)
+                            {
+                                return Err(format!(
+                                    "工作表「{}」受保护，不能更改辅助区域",
+                                    hsh.name
+                                ));
+                            }
                             for d in deltas.iter() {
-                                check_delta(d, false)?;
+                                if d.sheet == live_si {
+                                    check_delta(d, false)?;
+                                } else {
+                                    let mut remapped = d.clone();
+                                    remapped.sheet = live_si;
+                                    check_delta(&remapped, false)?;
+                                }
                             }
                         }
                     }

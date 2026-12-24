@@ -1547,6 +1547,13 @@ impl SheetApp {
         label: &str,
     ) -> Result<(usize, usize), ()> {
         let si = self.sheet_idx;
+        let allow_format = self
+            .wb
+            .sheet(si)
+            .protection
+            .as_ref()
+            .is_none_or(|p| p.can(sheetcore::protection::ProtOp::FormatCells));
+        let style = style.filter(|_| allow_format);
         let stale = sheetcore::cascade_dv::preview_cell_value_for_cascade(&self.wb, si, r, c, &cell)
             .map(|v| sheetcore::cascade_dv::find_stale_cascade_children(&self.wb, si, &[(r, c, v)]))
             .unwrap_or_default();
