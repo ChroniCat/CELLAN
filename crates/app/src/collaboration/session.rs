@@ -1060,6 +1060,7 @@ impl SheetApp {
         doc.state.collab.snapshot_is_delta = false;
         doc.state.collab.media.clear();
         doc.state.collab.auto_share = false;
+        doc.state.collab.bump_collab_session_epoch();
         doc.state.collab.last_exit_report = Some(report.clone());
         report
     }
@@ -1116,6 +1117,7 @@ impl SheetApp {
         doc.state.collab.fw_blocked_peer = None;
         doc.state.collab.lock_beat = None;
         doc.state.collab.collab_ui_cache = None;
+        doc.state.collab.bump_collab_session_epoch();
         match demotion {
             HostDemotion::Conflict(winner) => {
                 if doc.core.wb.dirty {
@@ -1456,6 +1458,7 @@ impl SheetApp {
         self.doc.collab.media.clear();
         self.doc.collab.fw_blocked_peer = None;
         self.doc.collab.lock_beat = None;
+        self.on_collab_session_boundary_changed("协作主持状态已变更，当前 AI 会话已重置。");
         match demotion {
             HostDemotion::Conflict(winner) => {
                 self.dialogs.collab_chart_app.join_addr = winner.host.clone();
@@ -1604,6 +1607,7 @@ impl SheetApp {
             target_doc_uid: Some(self.doc_uid),
         });
         self.revert_pending_home_join(Some(err_msg));
+        self.on_collab_session_boundary_changed("协作协议版本不兼容，当前 AI 会话已重置。");
     }
 
     pub(crate) fn leave_session(&mut self) {

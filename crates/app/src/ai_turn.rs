@@ -804,6 +804,8 @@ impl SheetApp {
             || !self.ai.runtime_pending_room_edits.is_empty()
             || self.ai.runtime_session.is_some()
             || self.ai.runtime_rpc_rx.is_some()
+            || self.ai.runtime_orchestrator.is_some()
+            || self.ai.session_approval_count > 0
             || self.ai.calc_base.is_some()
             || self.ai.runtime_python_snapshot.is_some()
             || !self.ai.pending_objects.is_empty()
@@ -1081,42 +1083,48 @@ impl SheetApp {
         self.ai.record_live_python_exports();
         self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
         self.poll_pending_rollout_resume(ctx);
-        if self.ai.runtime_session.is_some()
+        let has_runtime = self.ai.runtime_session.is_some()
             || !self.ai.runtime_pending_host_ops.is_empty()
-            || self.ai.runtime_rpc_rx.is_some()
-        {
-            if !self.ai_session_matches_active_doc() {
-                let reason = "活动工作簿已切换，本轮已终止。";
-                let was_busy = self.ai.busy;
-                let had_pending_approval =
-                    self.ai.pending_approval.is_some() || self.ai.confirmation_label.is_some();
-                self.fail_all_pending_host_ops(reason);
-                self.reset_ai_runtime_session();
-                self.ai.busy = false;
-                self.ai.runtime_sandbox_running = false;
-                self.ai.pending_approval = None;
-                self.ai.confirmation_label = None;
-                self.ai.pending_python = None;
-                self.ai.pending_preview = None;
-                self.ai.pending_preview_index = 0;
-                self.ai.pending_command_revision = None;
-                self.ai.pending_objects.clear();
-                self.ai.structure_receipt = None;
-                self.ai.pending_canvas_room_tx = None;
-                self.ai.calc_base = None;
-                self.ai.runtime_python_snapshot = None;
-                if was_busy || had_pending_approval {
-                    finalize_aborted_timeline_in_ai(&mut self.ai);
-                    self.ai.status_hint = reason.to_owned();
-                    if let Some(last) = self.ai.messages.last_mut()
-                        && last.role == AiRole::Assistant
-                        && last.error.is_none()
-                    {
-                        last.error = Some(reason.to_owned());
-                    }
+            || self.ai.runtime_rpc_rx.is_some();
+        let has_stale_session_artifacts = self.ai.pending_preview.is_some()
+            || self.ai.confirmation_label.is_some()
+            || self.ai.pending_approval.is_some()
+            || self.ai.pending_python.is_some()
+            || self.ai.runtime_orchestrator.is_some()
+            || self.ai.session_approval_count > 0;
+        if (has_runtime || has_stale_session_artifacts) && !self.ai_session_matches_active_doc() {
+            let reason = "活动工作簿已切换，本轮已终止。";
+            let was_busy = self.ai.busy;
+            let had_pending_approval =
+                self.ai.pending_approval.is_some() || self.ai.confirmation_label.is_some();
+            self.fail_all_pending_host_ops(reason);
+            self.reset_ai_runtime_session();
+            self.ai.busy = false;
+            self.ai.runtime_sandbox_running = false;
+            self.ai.pending_approval = None;
+            self.ai.confirmation_label = None;
+            self.ai.pending_python = None;
+            self.ai.pending_preview = None;
+            self.ai.pending_preview_index = 0;
+            self.ai.pending_command_revision = None;
+            self.ai.pending_objects.clear();
+            self.ai.structure_receipt = None;
+            self.ai.pending_canvas_room_tx = None;
+            self.ai.calc_base = None;
+            self.ai.runtime_python_snapshot = None;
+            if was_busy || had_pending_approval {
+                finalize_aborted_timeline_in_ai(&mut self.ai);
+                self.ai.status_hint = reason.to_owned();
+                if let Some(last) = self.ai.messages.last_mut()
+                    && last.role == AiRole::Assistant
+                    && last.error.is_none()
+                {
+                    last.error = Some(reason.to_owned());
                 }
-                return;
             }
+            return;
+        }
+        if has_runtime {
             // One shared per-frame budget for both drains: requests left over
             // stay queued in FIFO order and are answered on the next frame.
             let deadline = std::time::Instant::now() + AI_HOST_RPC_FRAME_BUDGET;
@@ -10984,6 +10992,99 @@ mod tests {
             assert!(app.ai.busy, "parked collab event must not abort active tab AI");
             assert_eq!(app.ai.bound_doc_uid, Some(uid));
         }
+
+        // 4) Host lease demotion (`demote_lost_lease_host`), direct protocol mismatch
+        //    rejection, and reconnect `Welcome { delta_sync: true, .. }` while `room_lost`
+        //    must all bump `collab_session_epoch`, abort AI, and clear `SessionApprovalStore`.
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            let path = env.path("demote_host.xlsx");
+            sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+            app.wb.path = Some(path);
+            app.start_host();
+            assert!(app.net.as_ref().is_some_and(|n| n.hosting));
+
+            let _harness = RuntimeToolHarness::attach(&mut app, &ctx);
+            let orch = app.ai.runtime_orchestrator.as_ref().unwrap().clone();
+            orch.approval_store().remember(
+                crate::ai_runtime::protocol::ApprovalRule::PatchCategory {
+                    category: "set_cells".into(),
+                },
+            );
+            app.ai.session_approval_count = 1;
+            app.ai.confirmation_label = Some("待确认".into());
+            app.ai.pending_preview = Some(Arc::new(AiPendingPreview {
+                sheet_idx: 0,
+                rects: vec![(0, 0, 0, 0)],
+                cells: vec![(0, 0, "".into(), "1".into())],
+            }));
+            let epoch_before = app.doc.collab.collab_session_epoch;
+            app.demote_lost_lease_host("lease expired");
+            assert!(app.net.is_none());
+            assert!(
+                app.doc.collab.collab_session_epoch > epoch_before,
+                "demote_lost_lease_host must bump collab_session_epoch"
+            );
+            assert!(!app.ai.busy, "demote_lost_lease_host must abort AI turn");
+            assert!(app.ai.confirmation_label.is_none());
+            assert!(app.ai.pending_preview.is_none());
+            assert_eq!(app.ai.session_approval_count, 0);
+            assert_eq!(orch.approval_store().len(), 0);
+
+            // Direct `handle_protocol_mismatch_rejection` (outside NetEvent::Denied)
+            let _harness2 = RuntimeToolHarness::attach(&mut app, &ctx);
+            let orch2 = app.ai.runtime_orchestrator.as_ref().unwrap().clone();
+            orch2.approval_store().remember(
+                crate::ai_runtime::protocol::ApprovalRule::PatchCategory {
+                    category: "set_cells".into(),
+                },
+            );
+            app.ai.session_approval_count = 1;
+            let epoch_before_proto = app.doc.collab.collab_session_epoch;
+            app.handle_protocol_mismatch_rejection("protocol gen mismatch".into());
+            assert!(app.doc.collab.collab_session_epoch > epoch_before_proto);
+            assert!(!app.ai.busy);
+            assert_eq!(app.ai.session_approval_count, 0);
+            assert_eq!(orch2.approval_store().len(), 0);
+        }
+
+        {
+            // Reconnecting guest with AI turn started while `room_lost == true`:
+            // `NetEvent::Welcome { delta_sync: true, .. }` must STILL bump epoch & reset AI!
+            let (_host, mut guest) = crate::data_reorder::sort_apps_with_baseline(&env, |_| {});
+            guest.doc.collab.room_lost = true;
+            let _harness = RuntimeToolHarness::attach(&mut guest, &ctx);
+            let orch = guest.ai.runtime_orchestrator.as_ref().unwrap().clone();
+            orch.approval_store().remember(
+                crate::ai_runtime::protocol::ApprovalRule::PatchCategory {
+                    category: "set_cells".into(),
+                },
+            );
+            guest.ai.session_approval_count = 1;
+            guest.ai.confirmation_label = Some("离线期间待确认".into());
+            let epoch_before = guest.doc.collab.collab_session_epoch;
+            let room_id = guest.doc.collab.shift_intro.room_id.clone();
+            guest.net.as_ref().unwrap().inject_event_for_test(
+                crate::net::NetEvent::Welcome {
+                    room_id,
+                    peers: vec![],
+                    delta_sync: true,
+                    clock: 10,
+                },
+            );
+            guest.poll_net();
+            assert!(
+                guest.doc.collab.collab_session_epoch > epoch_before,
+                "Welcome with delta_sync=true must bump collab_session_epoch"
+            );
+            assert!(
+                !guest.ai.busy,
+                "Welcome with delta_sync=true must abort AI started while room_lost"
+            );
+            assert!(guest.ai.confirmation_label.is_none());
+            assert_eq!(guest.ai.session_approval_count, 0);
+            assert_eq!(orch.approval_store().len(), 0);
+        }
     }
 
     #[test]
@@ -11132,6 +11233,39 @@ mod tests {
             assert!(app.ai.confirmation_label.is_none());
             assert!(app.ai.runtime_session.is_none());
             app.cancel_edit();
+        }
+
+        // 3) `on_doc_switch_clear_ai` clears session approval rules even when `runtime_session`
+        //    is already `None`, and `poll_ai` clears mismatched stale preview/approval artifacts
+        //    even when `runtime_session`/`runtime_rpc_rx` are `None` (e.g. untouched-blank replace).
+        {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            let orch = Arc::new(ToolOrchestrator::new());
+            orch.approval_store().remember(
+                crate::ai_runtime::protocol::ApprovalRule::PatchCategory {
+                    category: "set_cells".into(),
+                },
+            );
+            app.ai.runtime_orchestrator = Some(Arc::clone(&orch));
+            app.ai.session_approval_count = 1;
+            assert!(app.ai.runtime_session.is_none());
+            app.on_doc_switch_clear_ai();
+            assert_eq!(app.ai.session_approval_count, 0);
+            assert_eq!(orch.approval_store().len(), 0);
+            assert!(app.ai.runtime_orchestrator.is_none());
+
+            // Mismatched `doc_uid` with no runtime_session, only stale preview + confirmation_label.
+            app.ai.bound_doc_uid = Some(app.doc_uid);
+            app.ai.confirmation_label = Some("空白页残留确认".into());
+            app.ai.pending_preview = Some(Arc::new(AiPendingPreview {
+                sheet_idx: 0,
+                rects: vec![(0, 0, 0, 0)],
+                cells: vec![(0, 0, "".into(), "X".into())],
+            }));
+            app.doc_uid = app.doc_uid.wrapping_add(77);
+            app.poll_ai(&ctx);
+            assert!(app.ai.pending_preview.is_none());
+            assert!(app.ai.confirmation_label.is_none());
         }
     }
 
