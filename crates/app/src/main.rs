@@ -3232,6 +3232,7 @@ impl SheetApp {
                     spark_dlg: None,
                     rich_dlg: None,
                     hyper_dlg: None,
+                    hyper_confirm_dlg: None,
                     symbol_dlg: false,
                     rename_sheet: None,
                     sheet_move_dlg: None,
@@ -6994,7 +6995,9 @@ impl SheetApp {
                     }
                 }
                 data_dialogs_ui::CfManagerAction::NewRule => self.open_cf_new_rule_dlg(),
-                data_dialogs_ui::CfManagerAction::ClearSelection => self.clear_cf(),
+                data_dialogs_ui::CfManagerAction::ClearSelection => {
+                    let _ = self.clear_cf();
+                }
                 data_dialogs_ui::CfManagerAction::ClearAll => self.apply_cf_preset("CfClearSheet"),
                 data_dialogs_ui::CfManagerAction::EditRule { members } => {
                     self.open_cf_edit_rule_group_dlg(&members);
@@ -7551,8 +7554,13 @@ impl SheetApp {
         applied
     }
 
-    /// True when the complete entry was applied without a conflict.
+    /// True when the complete entry (or offline atomic undo group) was applied without a conflict.
     fn apply_undo(&mut self, redo: bool) -> bool {
+        self.settle_pivot_refresh_before_undo();
+        structural_ops::apply_undo_atomic(self, redo)
+    }
+
+    pub(crate) fn apply_undo_single(&mut self, redo: bool) -> bool {
         self.settle_pivot_refresh_before_undo();
         structural_ops::apply_undo(self, redo)
     }
@@ -14019,7 +14027,7 @@ impl SheetApp {
     /// 给选区加一条条件格式规则（支持完整 Undo/Redo 与权限保护）
     fn add_cf(&mut self, kind: sheetcore::cf::CfKind) {
         let ranges = crate::data_dialogs_ui::coalesce_cf_ranges(&self.sel_rects());
-        self.add_cf_with_opts(ranges, kind, false);
+        let _ = self.add_cf_with_opts(ranges, kind, false);
     }
 
     pub(crate) fn add_cf_with_opts(
@@ -14027,11 +14035,11 @@ impl SheetApp {
         ranges: Vec<(u32, u32, u32, u32)>,
         kind: sheetcore::cf::CfKind,
         stop: bool,
-    ) {
+    ) -> bool {
         if ranges.is_empty() {
-            return;
+            return false;
         }
-        if self.mutate_cf("添加条件格式", |cf| {
+        let ok = self.mutate_cf("添加条件格式", |cf| {
             let next = cf
                 .blocks
                 .iter()
@@ -14045,14 +14053,16 @@ impl SheetApp {
                 pivot: false,
             });
             true
-        }) && self.net.is_none()
-        {
+        });
+        if ok && self.net.is_none() {
             self.status = "已添加条件格式".into();
         }
+        ok
     }
 
     /// 精确清除所选矩形（含多选区）内的条件格式：对部分相交的规则自动按上下左右拆保留未选区域！
-    fn clear_cf(&mut self) {
+    /// Returns `true` on success or harmless no-op (no CF rules in selection), `false` on rejection/submit failure.
+    pub(crate) fn clear_cf(&mut self) -> bool {
         let cuts = self.sel_rects();
         let mut ran = false;
         let mut any = false;
@@ -14080,8 +14090,12 @@ impl SheetApp {
             if self.net.is_none() {
                 self.status = "已清除所选范围的条件格式".into();
             }
+            true
         } else if ran && !any {
             self.status = "所选范围没有条件格式".into();
+            true
+        } else {
+            false
         }
     }
 
@@ -15816,6 +15830,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.find.clear_session_transient();
         self.chrome.on_doc_switch_reset();
         self.dialogs.close_doc_bound_on_switch(preserve_edit);
+        self.on_doc_switch_clear_ai();
     }
 
     /// 切换文档或重置工作簿时统一失效所有派生渲染、布局、条件格式与校验缓存。
@@ -17289,6 +17304,7 @@ impl SheetApp {
             || self.dialogs.note.note_edit.is_some()
             || self.dialogs.formula.link_dlg.is_some()
             || self.dialogs.cell_sheet.hyper_dlg.is_some()
+            || self.dialogs.cell_sheet.hyper_confirm_dlg.is_some()
             || self.dialogs.cell_sheet.goto_dlg.is_some()
             || self.dialogs.cell_sheet.shift_cells_dlg.is_some()
             || self.dialogs.formula.eval_formula_dlg.is_some()
@@ -17480,7 +17496,8 @@ impl SheetApp {
         let bits3: u64 = (self.print_studio.has_open_image_export_dialog() as u64)
             | ((self.dialogs.data.batch_image_tools.is_some() as u64) << 1)
             | ((self.dialogs.data.cascade_dv_wizard.is_some() as u64) << 2)
-            | ((self.dialogs.data.wb_slimmer_dlg.is_some() as u64) << 3);
+            | ((self.dialogs.data.wb_slimmer_dlg.is_some() as u64) << 3)
+            | ((self.dialogs.cell_sheet.hyper_confirm_dlg.is_some() as u64) << 4);
         mix(bits3);
         mix(self
             .app
@@ -18665,7 +18682,7 @@ impl small_dialogs::cell_sheet::CellSheetHost for SheetApp {
         SheetApp::open_cf_new_rule_dlg(self);
     }
     fn clear_cf(&mut self) {
-        SheetApp::clear_cf(self);
+        let _ = SheetApp::clear_cf(self);
     }
     fn show_invalid(&mut self, ctx: &egui::Context) {
         SheetApp::show_invalid(self, ctx);
@@ -20305,6 +20322,18 @@ impl doc_io::DocIoHost for SheetApp {
             || self.dialogs.security.modify_password_prompt.is_some()
     }
     fn ai_sync_sandbox_mounts(&mut self, doc_uid: u64) { self.ai.sync_sandbox_mounts_for_doc(doc_uid); }
+    fn on_workbook_replaced_in_place(&mut self) {
+        self.doc.bump_instance_epoch();
+        self.on_ai_session_boundary_changed(
+            "工作簿已从恢复副本替换，当前 AI 会话已重置。",
+        );
+        self.ai.clear_sandbox_mounts();
+    }
+    fn abort_ai_for_reload(&mut self) {
+        self.on_ai_session_boundary_changed(
+            "正在从磁盘重新加载工作簿，当前 AI 会话已终止。",
+        );
+    }
     fn ai_recalculated(&mut self, previous_gen: u64) { SheetApp::ai_recalculated(self, previous_gen); }
     fn try_drop_on_ai_panel(
         &mut self,
@@ -20491,6 +20520,7 @@ impl doc_io::DocIoHost for SheetApp {
         let _ = SheetApp::sync_external_links_meta(self, before, was_shared_only);
     }
     fn forget_closed_doc_caches(&mut self, doc_uid: u64) {
+        self.on_closed_doc_clear_ai(doc_uid);
         self.caches.image_links.forget(doc_uid);
         self.caches.img_cache.forget_document(doc_uid);
         self.caches.cf_inputs.forget_document(doc_uid);

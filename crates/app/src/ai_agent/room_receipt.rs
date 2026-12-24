@@ -3,6 +3,8 @@
 pub(in crate::ai_agent) enum RoomEdit {
     DataOperation { doc: u64, room: String },
     Image {
+        doc: u64,
+        room: String,
         switch_to: Option<u64>,
     },
     SheetTab {

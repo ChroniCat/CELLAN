@@ -248,6 +248,11 @@ fn filter_description(f: Option<&Filter>) -> String {
 }
 
 impl RulePlan {
+    /// Conditional formats and validation are sent through the ordered room edit queue.
+    pub(super) fn uses_room_queue(&self) -> bool {
+        matches!(self, Self::Conditional(_) | Self::Validation(_))
+    }
+
     pub(super) fn summary(&self, sh: &Sheet, rect: Region) -> (String, String) {
         match self {
             Self::Filter(f) => (
@@ -346,10 +351,29 @@ impl RulePlan {
                     return Err(app.status.clone());
                 }
             }
-            Self::Conditional(Some(kind)) => app.add_cf_with_opts(vec![rect], kind, false),
-            Self::Conditional(None) => app.clear_cf(),
+            Self::Conditional(Some(kind)) => {
+                if !app.add_cf_with_opts(vec![rect], kind, false) {
+                    return Err(if app.status.is_empty() {
+                        "添加条件格式被拒绝".into()
+                    } else {
+                        app.status.clone()
+                    });
+                }
+            }
+            Self::Conditional(None) => {
+                if !app.clear_cf() {
+                    return Err(if app.status.is_empty() {
+                        "清除条件格式被拒绝".into()
+                    } else {
+                        app.status.clone()
+                    });
+                }
+            }
             Self::Validation(rule) => {
-                app.replace_validation_rule(rect, rule);
+                if app.doc.collab.room_lost {
+                    return Err("协作连接已断开，请重连后再修改数据验证".into());
+                }
+                let _ = app.replace_validation_rule_checked(rect, rule)?;
             }
         }
         Ok(())

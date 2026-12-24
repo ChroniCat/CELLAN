@@ -1160,6 +1160,45 @@ impl SheetApp {
         self.replace_validation_rules_labeled(&[rect], rule, "设置数据验证")
     }
 
+    pub(crate) fn replace_validation_rule_checked(
+        &mut self,
+        rect: (u32, u32, u32, u32),
+        rule: Option<dv::DataValidation>,
+    ) -> Result<bool, String> {
+        if !self.can_paste_validations(true) {
+            return Err(if self.status.is_empty() {
+                "无法更改数据验证".into()
+            } else {
+                self.status.clone()
+            });
+        }
+        if rule.is_none() {
+            let norm = (
+                rect.0.min(rect.2),
+                rect.1.min(rect.3),
+                rect.0.max(rect.2),
+                rect.1.max(rect.3),
+            );
+            let has_intersecting = self.wb.sheet(self.sheet_idx).dv.iter().any(|d| {
+                d.ranges.iter().any(|&(r1, c1, r2, c2)| {
+                    r1 <= norm.2 && norm.0 <= r2 && c1 <= norm.3 && norm.1 <= c2
+                })
+            });
+            if !has_intersecting {
+                return Ok(false);
+            }
+        }
+        if self.replace_validation_rule(rect, rule) {
+            Ok(true)
+        } else {
+            Err(if self.status.is_empty() {
+                "无法更改数据验证".into()
+            } else {
+                self.status.clone()
+            })
+        }
+    }
+
     pub(crate) fn replace_validation_rule_labeled(
         &mut self,
         rect: (u32, u32, u32, u32),

@@ -1390,6 +1390,8 @@ pub(crate) struct CellSheetDialogsState {
     pub(crate) spark_dlg: Option<SparkDlg>,
     pub(crate) rich_dlg: Option<RichDlg>,
     pub(crate) hyper_dlg: Option<(String, String, String)>,
+    /// 非网页外部超链接（本地文件 / UNC / `file://` / 自定义协议）二次安全确认弹窗。
+    pub(crate) hyper_confirm_dlg: Option<String>,
     pub(crate) symbol_dlg: bool,
     pub(crate) rename_sheet: Option<(usize, String)>,
     pub(crate) sheet_move_dlg: Option<SheetMoveDlg>,
@@ -1553,6 +1555,7 @@ impl DialogsState {
         self.cell_sheet.spark_dlg = None;
         self.cell_sheet.rich_dlg = None;
         self.cell_sheet.hyper_dlg = None;
+        self.cell_sheet.hyper_confirm_dlg = None;
         self.cell_sheet.symbol_dlg = false;
         self.cell_sheet.rename_sheet = None;
         self.cell_sheet.sheet_move_dlg = None;

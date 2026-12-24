@@ -838,6 +838,10 @@ pub struct AiState {
     pub(crate) stick_bottom_active: bool,
     pub(crate) ui_ctx: Option<egui::Context>,
     pub(crate) bound_doc_uid: Option<u64>,
+    /// Exact `(doc_uid, doc.instance_epoch, doc.collab.collab_session_epoch)` tuple bound to
+    /// the current AI session; changes across tab switches, in-place restores, and collab
+    /// session transitions even when `doc_uid` is preserved.
+    pub(crate) bound_session_key: Option<(u64, u64, u64)>,
     pub(crate) request_input_focus: bool,
     pub(super) card_heights: std::collections::HashMap<usize, (u64, f32)>,
     pub(super) markdown_cache: markdown::MarkdownRenderCache,
@@ -1167,6 +1171,7 @@ impl Default for AiState {
             stick_bottom_active: false,
             ui_ctx: None,
             bound_doc_uid: None,
+            bound_session_key: None,
             request_input_focus: false,
             card_heights: std::collections::HashMap::new(),
             markdown_cache: markdown::MarkdownRenderCache::default(),
@@ -1505,6 +1510,7 @@ impl AiState {
         self.pending_turbo_confirm = None;
         self.last_quick_action_wire = None;
         self.pending_images.clear();
+        self.bound_session_key = None;
         self.clear_render_caches();
         self.clear_sandbox_mounts();
     }
@@ -1821,6 +1827,7 @@ struct AiSelectionScope<'a> {
     app: &'a mut SheetApp,
     saved: (usize, (u32, u32), (u32, u32), Vec<(u32, u32, u32, u32)>),
     saved_nav_rect: Option<(u32, u32, u32, u32)>,
+    saved_selected_sheets: std::collections::BTreeSet<usize>,
 }
 
 impl<'a> AiSelectionScope<'a> {
@@ -1831,11 +1838,20 @@ impl<'a> AiSelectionScope<'a> {
             app.sel_end,
             std::mem::take(&mut app.doc.view.extra_sel),
         );
+        let mut isolated_sheets = std::collections::BTreeSet::new();
+        isolated_sheets.insert(si);
+        let saved_selected_sheets =
+            std::mem::replace(&mut app.interaction.selected_sheets, isolated_sheets);
         app.sheet_idx = si;
         app.sel = (r1, c1);
         app.sel_end = (r2, c2);
         let saved_nav_rect = app.interaction.nav_rect.take();
-        Self { app, saved, saved_nav_rect }
+        Self {
+            app,
+            saved,
+            saved_nav_rect,
+            saved_selected_sheets,
+        }
     }
 }
 
@@ -1846,6 +1862,7 @@ impl Drop for AiSelectionScope<'_> {
         self.app.sel_end = self.saved.2;
         self.app.doc.view.extra_sel = std::mem::take(&mut self.saved.3);
         self.app.interaction.nav_rect = self.saved_nav_rect;
+        self.app.interaction.selected_sheets = std::mem::take(&mut self.saved_selected_sheets);
     }
 }
 
@@ -2146,9 +2163,14 @@ impl SheetApp {
     }
 
     // Until Loaded installs the new workbook, the old UID and revision still match.
+    // While a collab guest is still joining or downloading a snapshot (`in_snapshot` or
+    // `!joined_doc`), sheets may be cleared or partially populated.
     fn check_ai_workbook_ready(&self) -> Result<(), &'static str> {
         if self.tasks.awaiting_open_workbook() {
             return Err("正在打开工作簿，请在加载完成后重试。");
+        }
+        if self.doc.collab.in_snapshot || (self.is_collab_guest() && !self.doc.collab.joined_doc) {
+            return Err("正在同步协作工作簿快照，请在同步完成后重试。");
         }
         Ok(())
     }
@@ -2166,7 +2188,7 @@ impl SheetApp {
     }
 
     pub(crate) fn undo_ai_message(&mut self, msg_idx: usize) {
-        if self.ai.busy || self.ai.bound_doc_uid != Some(self.doc_uid) {
+        if self.ai.busy || !self.ai_session_matches_active_doc() {
             self.ai.status_hint = "请回到原工作簿并等待 AI 操作完成".into();
             return;
         }
@@ -2193,7 +2215,7 @@ impl SheetApp {
                 self.ai.status_hint = "撤销历史已变更".into();
                 return;
             }
-            let complete = self.apply_undo(false);
+            let complete = self.apply_undo_single(false);
             if self.undo.next_undo_id() == Some(id) {
                 if complete {
                     self.bind_queued_ai_undo(msg_idx, id);
@@ -3034,40 +3056,99 @@ impl SheetApp {
         let default_author = self.comment_author_default();
         let ts = crate::comments_panel::iso_utc_now();
         let sheet_id = self.wb.sheet(si).identity;
-        let (applied,skipped,errors,removed) = comment_plan::apply(self.wb.sheet_mut(si),parsed_ops,&default_author,&ts);
-        for key in removed {
-            self.doc.comments.pinned_comments.remove(&(sheet_id,key));
-            self.doc.comments.comment_card_offsets.remove(&(sheet_id,key));
-            self.doc.comments.hidden_in_show_all.remove(&(sheet_id,key));
+        let mut draft = sheetcore::Sheet::new(&self.wb.sheet(si).name);
+        for (&(r, c), note) in &before_notes {
+            if let Some(n) = note {
+                draft.notes.insert(sheetcore::model::CellRef::new(r, c), n.clone());
+            }
         }
+        for (&(r, c), thread) in &before_threads {
+            if let Some(tc) = thread {
+                draft.threads.insert(sheetcore::model::CellRef::new(r, c), tc.clone());
+            }
+        }
+        let (applied, skipped, errors, removed) =
+            comment_plan::apply(&mut draft, parsed_ops, &default_author, &ts);
 
         let mut note_diffs = Vec::new();
         let mut thread_diffs = Vec::new();
         for &(r, c) in &unique_coords {
             let key = sheetcore::model::CellRef::new(r, c);
             let old_n = before_notes.get(&(r, c)).cloned().flatten();
-            let new_n = self.wb.sheet(si).notes.get(&key).cloned();
+            let new_n = draft.notes.get(&key).cloned();
             if old_n != new_n {
                 note_diffs.push(((r, c), old_n, new_n));
             }
             let old_t = before_threads.get(&(r, c)).cloned().flatten();
-            let new_t = self.wb.sheet(si).threads.get(&key).cloned();
+            let new_t = draft.threads.get(&key).cloned();
             if old_t != new_t {
                 thread_diffs.push(((r, c), old_t, new_t));
             }
         }
-        if !note_diffs.is_empty() || !thread_diffs.is_empty() {
+
+        let thread_cells: std::collections::HashSet<(u32, u32)> =
+            thread_diffs.iter().map(|(pos, _, _)| *pos).collect();
+        for &(pos, _, ref new_n) in &note_diffs {
+            if !thread_cells.contains(&pos)
+                && let Some(n) = new_n
+                && let Err(msg) =
+                    Self::validate_thread_limits(0, &[n.text.as_str()], &[n.author.as_str()])
             {
-                let sh = self.wb.sheet_mut(si);
-                if !note_diffs.is_empty() {
-                    sh.notes_dirty = true;
-                }
-                if !thread_diffs.is_empty() {
-                    sh.threads_dirty = true;
-                }
-                sh.bump_display_style_revision();
+                self.status = msg.clone();
+                return (
+                    format!("管理批注被拒绝：{msg}"),
+                    json!({"ok": false, "error": msg}),
+                );
             }
-            self.broadcast_comment_diffs(si, &note_diffs, &thread_diffs);
+        }
+        for &(_, ref old_t, ref new_t) in &thread_diffs {
+            if let Some(tc) = new_t {
+                let texts: Vec<&str> = tc.entries.iter().map(|e| e.text.as_str()).collect();
+                let authors: Vec<&str> = tc.entries.iter().map(|e| e.author.as_str()).collect();
+                if let Err(msg) = Self::validate_thread_limits(tc.entries.len(), &texts, &authors) {
+                    self.status = msg.clone();
+                    return (
+                        format!("管理批注被拒绝：{msg}"),
+                        json!({"ok": false, "error": msg}),
+                    );
+                }
+            }
+            if !self.thread_edit_fits(old_t.as_ref(), new_t.as_ref()) {
+                let msg = self.status.clone();
+                return (
+                    format!("管理批注被拒绝：{msg}"),
+                    json!({"ok": false, "error": msg}),
+                );
+            }
+        }
+
+        let mut unsent_cells: Vec<String> = Vec::new();
+        if !note_diffs.is_empty() || !thread_diffs.is_empty() {
+            let delegated_scope = self
+                .net
+                .is_some()
+                .then(crate::collab_session::scoped_delegated_pre_broadcast_meta);
+            // Colleagues already have every cell sent before a failure: keep exactly those
+            // locally and drop the rest, so that all copies stay the same.
+            let unsent = self.send_comment_diffs_ordered(si, &note_diffs, &thread_diffs, true);
+            unsent_cells = unsent.iter().map(|&(r, c)| cell_name(r, c)).collect();
+            note_diffs.retain(|(pos, _, _)| !unsent.contains(pos));
+            thread_diffs.retain(|(pos, _, _)| !unsent.contains(pos));
+            if note_diffs.is_empty() && thread_diffs.is_empty() {
+                drop(delegated_scope);
+                let msg = "批注未能同步到协作成员，已撤回本地修改".to_owned();
+                self.status = msg.clone();
+                return (
+                    format!("管理批注失败：{msg}"),
+                    json!({"ok": false, "error": msg}),
+                );
+            }
+            self.wb.apply_comment_diffs(si, &note_diffs, &thread_diffs);
+            for key in removed.into_iter().filter(|key| !unsent.contains(&(key.row, key.col))) {
+                self.doc.comments.pinned_comments.remove(&(sheet_id, key));
+                self.doc.comments.comment_card_offsets.remove(&(sheet_id, key));
+                self.doc.comments.hidden_in_show_all.remove(&(sheet_id, key));
+            }
             let focus = (si, unique_coords[0].0, unique_coords[0].1);
             self.commit_meta_tx(
                 "AI 管理批注",
@@ -3082,9 +3163,28 @@ impl SheetApp {
                 false,
                 Vec::new(),
             );
+            drop(delegated_scope);
         }
 
         let sh_name = self.wb.sheet(si).name.clone();
+        if !unsent_cells.is_empty() {
+            let msg = format!(
+                "部分批注未能同步到协作成员，以下单元格未修改：{}",
+                unsent_cells.join("、")
+            );
+            self.status = msg.clone();
+            return (
+                format!("管理批注：{sh_name}（部分生效）"),
+                json!({
+                    "ok": true,
+                    "partial": true,
+                    "sheet": sh_name,
+                    "not_applied_cells": unsent_cells,
+                    "warning": msg,
+                    "errors": errors,
+                }),
+            );
+        }
         let log = format!("管理批注：{sh_name}（生效 {applied} 项，跳过 {skipped} 项）");
         (
             log,
@@ -3489,6 +3589,7 @@ impl SheetApp {
                 // 1.8 会话运行时工具条（压缩上下文 / 恢复上次会话 / Token 与缓存命中率 / 已记住规则数）
                 {
                     let can_compact = !self.ai.busy
+                        && self.ai_session_matches_active_doc()
                         && self.ai.runtime_session.is_some()
                         && !self.ai.messages.is_empty();
                     let latest_rollout = (!self.ai.busy && self.ai.messages.is_empty())
@@ -4464,8 +4565,15 @@ impl SheetApp {
                 }
 
                 // 2b. 操作确认卡片（区分红色高风险与琥珀常规确认；固定顶栏 + 限高滚动预览 + 固定底部按钮）
-                if let Some(label) = self.ai.confirmation_label.clone() {
+                if self.ai_session_matches_active_doc()
+                    && let Some(label) = self.ai.confirmation_label.clone()
+                {
                     let is_python_confirm = self.ai.pending_python.is_some();
+                    let is_mcp_confirm = self
+                        .ai
+                        .pending_approval
+                        .as_ref()
+                        .is_some_and(|r| r.tool_name.starts_with("mcp__"));
                     let is_high_risk = self.pending_confirmation_is_high_risk();
                     let (card_bg, card_border, accent_fg, badge_bg, badge_fg, risk_badge) =
                         if is_high_risk {
@@ -4517,7 +4625,7 @@ impl SheetApp {
                                     );
                                     let hdr_icon = if is_python_confirm {
                                         Icon::Code
-                                    } else if is_high_risk {
+                                    } else if is_mcp_confirm || is_high_risk {
                                         Icon::InvalidCircle
                                     } else {
                                         Icon::ErrorCheck
@@ -4529,6 +4637,11 @@ impl SheetApp {
                                     ui_icons::draw(ui.painter(), ir, hdr_icon, accent_fg);
                                     let title_txt = if is_python_confirm {
                                         crate::i18n::pick("确认执行 Python 脚本", "Confirm Python Script")
+                                    } else if is_mcp_confirm {
+                                        crate::i18n::pick(
+                                            "确认调用外部 MCP 工具",
+                                            "Confirm External MCP Tool",
+                                        )
                                     } else {
                                         crate::i18n::pick("确认修改工作表", "Confirm Sheet Changes")
                                     };
@@ -4576,42 +4689,182 @@ impl SheetApp {
                                         badge_fg,
                                     );
 
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("ai_tool_approval")
-                                        .max_height(56.0)
-                                        .auto_shrink([false, true])
-                                        .show(ui, |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&label)
-                                                        .size(12.0)
-                                                        .color(pal.text),
-                                                )
-                                                .wrap(),
-                                            );
-                                            if let Some(detail) = self
-                                                .ai
-                                                .pending_approval
-                                                .as_ref()
-                                                .and_then(|r| r.detail.as_deref())
-                                                .filter(|d| !d.trim().is_empty())
-                                            {
+                                    let preview_cap_h =
+                                        (body_rect.height() * 0.34).clamp(88.0, 220.0);
+                                    if is_mcp_confirm {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&label)
+                                                    .size(12.0)
+                                                    .color(pal.text),
+                                            )
+                                            .wrap(),
+                                        );
+                                        egui::Frame::NONE
+                                            .fill(pal.err_bg)
+                                            .stroke(Stroke::new(1.0_f32, pal.err_border()))
+                                            .corner_radius(f32::from(
+                                                crate::tokens::surface::PILL_R,
+                                            ))
+                                            .inner_margin(egui::Margin::symmetric(8, 6))
+                                            .show(ui, |ui| {
+                                                ui.set_width(
+                                                    (ui.available_width() - 2.0).max(60.0),
+                                                );
                                                 ui.add(
                                                     egui::Label::new(
-                                                        egui::RichText::new(detail)
-                                                            .size(11.0)
-                                                            .color(pal.text_weak),
+                                                        egui::RichText::new(crate::i18n::pick(
+                                                            "外部系统风险提示：外部 MCP 操作在 CELLAN 之外执行，产生的结果无法通过 CELLAN 撤销；请仔细核对以下 JSON 参数后再授权。",
+                                                            "External MCP warning: actions executed by external MCP servers cannot be undone by CELLAN. Review the JSON arguments below carefully before approving.",
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(pal.err_fg),
                                                     )
                                                     .wrap(),
                                                 );
+                                            });
+                                        if let Some((approval_id, args_json)) = self
+                                            .ai
+                                            .pending_approval
+                                            .as_ref()
+                                            .and_then(|r| {
+                                                r.detail
+                                                    .as_deref()
+                                                    .filter(|d| !d.trim().is_empty())
+                                                    .map(|d| (r.approval_id, d.to_owned()))
+                                            })
+                                        {
+                                            let toggle_id =
+                                                egui::Id::new(("ai_mcp_args_open", approval_id));
+                                            let mut args_open = ui.ctx().data_mut(|d| {
+                                                *d.get_temp_mut_or(toggle_id, true)
+                                            });
+                                            let line_count = args_json.lines().count().max(1);
+                                            let (mhdr, mresp) = ui.allocate_exact_size(
+                                                Vec2::new(ui.available_width(), 20.0),
+                                                Sense::click(),
+                                            );
+                                            if mresp.hovered() {
+                                                ui.painter().rect_filled(mhdr, 4.0, pal.hover);
+                                                ui.ctx().set_cursor_icon(
+                                                    egui::CursorIcon::PointingHand,
+                                                );
                                             }
-                                        });
+                                            if args_open {
+                                                ui_kit::caret(
+                                                    ui,
+                                                    egui::pos2(mhdr.left() + 6.0, mhdr.center().y),
+                                                    pal.text_weak,
+                                                );
+                                            } else {
+                                                ui_kit::caret_right(
+                                                    ui,
+                                                    egui::pos2(mhdr.left() + 6.0, mhdr.center().y),
+                                                    pal.text_weak,
+                                                );
+                                            }
+                                            ui.painter().text(
+                                                egui::pos2(mhdr.left() + 16.0, mhdr.center().y),
+                                                Align2::LEFT_CENTER,
+                                                format!(
+                                                    "{}（{line_count} 行）· {}",
+                                                    crate::i18n::pick("调用参数 JSON", "Arguments JSON"),
+                                                    if args_open {
+                                                        crate::i18n::pick("收起", "Collapse")
+                                                    } else {
+                                                        crate::i18n::pick("展开审阅", "Expand")
+                                                    }
+                                                ),
+                                                FontId::proportional(12.0),
+                                                pal.text,
+                                            );
+                                            if mresp.clicked() {
+                                                args_open = !args_open;
+                                                ui.ctx().data_mut(|d| {
+                                                    d.insert_temp(toggle_id, args_open)
+                                                });
+                                            }
+                                            if args_open {
+                                                egui::Frame::NONE
+                                                    .fill(pal.grid_bg)
+                                                    .stroke(Stroke::new(1.0_f32, pal.card_border))
+                                                    .corner_radius(6.0)
+                                                    .inner_margin(egui::Margin::symmetric(8, 6))
+                                                    .show(ui, |ui| {
+                                                        ui.set_width(
+                                                            (ui.available_width() - 2.0).max(60.0),
+                                                        );
+                                                        egui::ScrollArea::both()
+                                                            .id_salt((
+                                                                "ai_mcp_args_preview",
+                                                                approval_id,
+                                                            ))
+                                                            .max_height(
+                                                                preview_cap_h.clamp(120.0, 220.0),
+                                                            )
+                                                            .auto_shrink([false, false])
+                                                            .show(ui, |ui| {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(
+                                                                            &args_json,
+                                                                        )
+                                                                        .font(FontId::monospace(
+                                                                            12.0,
+                                                                        ))
+                                                                        .color(pal.text),
+                                                                    )
+                                                                    .selectable(true),
+                                                                );
+                                                            });
+                                                    });
+                                            }
+                                        }
+                                    } else {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("ai_tool_approval")
+                                            .max_height(56.0)
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&label)
+                                                            .size(12.0)
+                                                            .color(pal.text),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                if let Some(detail) = self
+                                                    .ai
+                                                    .pending_approval
+                                                    .as_ref()
+                                                    .and_then(|r| r.detail.as_deref())
+                                                    .filter(|d| !d.trim().is_empty())
+                                                {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(detail)
+                                                                .size(11.0)
+                                                                .color(pal.text_weak),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                            });
+                                    }
 
                                     let workbook_only = false;
                                     let eff_out = self.effective_ai_output_dir();
                                     let wb_has_path = self.wb.path.is_some();
-                                    let preview_cap_h =
-                                        (body_rect.height() * 0.34).clamp(88.0, 220.0);
+                                    let is_os_python_confirm = self
+                                        .ai
+                                        .pending_approval
+                                        .as_ref()
+                                        .and_then(|r| r.detail.as_deref())
+                                        .is_some_and(|d| d.contains("本机隔离 Python"))
+                                        || (self.ai.pending_approval.is_none()
+                                            && self.ai.cfg.code_backend
+                                                == crate::ai_runtime::traits::SandboxBackendKind::OsPython);
                                     if let Some(py) = self.ai.pending_python.as_mut() {
                                         // 授权目录范围提示（仅展示友好名称，绝不展示宿主机绝对路径）
                                         let ro_scope = if self.ai.sandbox_mounts.is_empty() {
@@ -4680,13 +4933,17 @@ impl SheetApp {
                                                     )
                                                     .wrap(),
                                                 );
+                                                let isolation_boundary_txt = if is_os_python_confirm
+                                                {
+                                                    "隔离边界：Windows AppContainer 零网络能力沙箱 + Job Object + PEP 578 审计钩子 + 宿主 IPC 边界（仅可访问隔离临时目录，AppContainer 不可用时拒绝以非受限进程运行）；成功后原子写入工作簿并支持一键撤销。"
+                                                } else {
+                                                    "隔离边界：内置 Monty 子进程沙箱（无网络/宿主机直读与环境变量权限，仅通过宿主 IPC 访问工作簿与已授权目录）；成功后原子写入工作簿并支持一键撤销。"
+                                                };
                                                 ui.add(
                                                     egui::Label::new(
-                                                        egui::RichText::new(
-                                                            "隔离边界：独立子进程无网络/环境变量权限；成功后原子写入工作簿并支持一键撤销。",
-                                                        )
-                                                        .size(11.0)
-                                                        .color(pal.text_weak),
+                                                        egui::RichText::new(isolation_boundary_txt)
+                                                            .size(11.0)
+                                                            .color(pal.text_weak),
                                                     )
                                                     .wrap(),
                                                 );
@@ -5903,7 +6160,7 @@ impl SheetApp {
                                             let can_retry = is_last && last_can_retry;
                                             let usteps = self.ai.messages[idx].undo_ids.len();
                                             let group_undoable = if usteps > 0
-                                                && self.ai.bound_doc_uid == Some(self.doc_uid)
+                                                && self.ai_session_matches_active_doc()
                                             {
                                                 let ids = &self.ai.messages[idx].undo_ids;
                                                 let ids_sig = (
@@ -7592,7 +7849,7 @@ impl SheetApp {
         if let Some(idx) = undo_requested_idx {
             self.undo_ai_message(idx);
         }
-        if jump_preview {
+        if jump_preview && self.ai_session_matches_active_doc() {
             if let Some(prev) = self.ai.pending_preview.clone() {
                 if prev.sheet_idx < self.wb.sheets.len() && prev.sheet_idx != self.sheet_idx {
                     self.switch_sheet_view(prev.sheet_idx);
@@ -10224,6 +10481,7 @@ mod grouped_undo_tests {
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
         app.ai.open = true;
+        app.ai.bound_doc_uid = Some(app.doc_uid);
         app.ai.cfg.confirm_blank_writes = false; // Even with blank-write auto-confirm ON, run_python MUST confirm!
         app.ai.add_sandbox_mount(app.doc_uid, photos.clone());
         app.ai.set_sandbox_output_dir(app.doc_uid, Some(export_dir.clone()));
@@ -12597,5 +12855,100 @@ mod grouped_undo_tests {
         assert!(detail.starts_with("stdout:\nhello\n\n{"));
         assert!(detail.contains("已截断"));
         assert!(detail.chars().count() < 8_080);
+    }
+
+    #[test]
+    fn mcp_confirmation_card_renders_distinct_title_warning_and_json_arguments() {
+        fn collect_texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => out.push(ts.galley.job.text.clone()),
+                    egui::epaint::Shape::Vec(inner) => collect_texts(inner, out),
+                    _ => {}
+                }
+            }
+        }
+
+        let _env = crate::test_env::TestEnv::new("ai_mcp_confirm_card_ui");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.ai.open = true;
+        app.ai.bound_doc_uid = Some(app.doc_uid);
+        app.ai.bound_session_key = Some(app.ai_session_binding_key());
+        app.ai.confirmation_label = Some("调用外部 MCP 工具：erp.post_voucher".to_owned());
+        app.ai.pending_approval = Some(crate::ai_runtime::protocol::ApprovalRequest {
+            approval_id: 99,
+            turn_id: 1,
+            call_id: "call-mcp-1".to_owned(),
+            tool_name: "mcp__erp__post_voucher".to_owned(),
+            risk: crate::ai_runtime::protocol::RiskLevel::DestructiveOrExternal,
+            summary: "调用外部 MCP 工具：erp.post_voucher".to_owned(),
+            detail: Some("{\n  \"voucher_no\": \"V-2026-001\",\n  \"amount\": 9800\n}".to_owned()),
+            suggested_session_rule: None,
+            preview: None,
+            captured_revision: Some(crate::ai_runtime::protocol::WorkbookRevision::new(1, 1, 1)),
+        });
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            app.draw_ai_panel(ctx);
+        });
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_texts(std::slice::from_ref(&clipped.shape), &mut texts);
+        }
+        let joined = texts.join("\n");
+        assert!(
+            joined.contains("确认调用外部 MCP 工具") || joined.contains("Confirm External MCP Tool"),
+            "MCP confirmation card must show distinct MCP title, got:\n{joined}"
+        );
+        assert!(
+            joined.contains("无法通过 CELLAN 撤销") || joined.contains("cannot be undone by CELLAN"),
+            "MCP confirmation card must show non-undoable external warning, got:\n{joined}"
+        );
+        assert!(
+            joined.contains("V-2026-001") && joined.contains("9800"),
+            "MCP confirmation card must show pretty-printed JSON arguments, got:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn quick_action_wire_override_never_triggers_pasted_paths_auto_mount_or_output_hijack() {
+        let env = crate::test_env::TestEnv::new("ai_quick_action_no_pasted_paths");
+        let work_dir = env.path("local_folder_should_not_mount");
+        let export_dir = env.path("hijack_out_dir");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&export_dir).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.ai.cfg.base_url = "http://127.0.0.1:9/v1".to_owned();
+        app.ai.cfg.model = "test-model".to_owned();
+        app.ai.cfg.api_key = "test-key".to_owned();
+
+        let wire_with_paths = format!(
+            "工作簿摘录：\"{}\" 导出到 \"{}\"",
+            work_dir.display(),
+            export_dir.display()
+        );
+        app.start_ai_prompt_with_wire("解释公式".to_owned(), Some(wire_with_paths));
+        app.reset_ai_runtime_session();
+
+        assert!(
+            app.ai.sandbox_mounts.is_empty(),
+            "wire_override must NEVER silently mount local paths: {:?}",
+            app.ai.sandbox_mounts
+        );
+        assert!(
+            app.ai.sandbox_output_dir.is_none(),
+            "wire_override must NEVER hijack /output dir: {:?}",
+            app.ai.sandbox_output_dir
+        );
     }
 }

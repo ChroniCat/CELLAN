@@ -1813,6 +1813,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         }
                         active_recalc_prev_gen = Some(*c.doc_gen);
                         *c.doc_gen = c.doc_gen.wrapping_add(1);
+                        c.doc.calc.note_recalc_gen_bump();
                     }
                     if new_path {
                         // A room hosts a particular file. Future saves of this
@@ -2065,6 +2066,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                                 crate::recalc_sched::cancel_document_recalc(&mut doc.state.calc);
                             }
                             doc.core.doc_gen = doc.core.doc_gen.wrapping_add(1);
+                            doc.state.calc.note_recalc_gen_bump();
                         }
                         doc.title = path
                             .file_name()

@@ -27,6 +27,8 @@ pub(crate) struct QueuedPaste {
     badge: Option<LastPasteState>,
     pub(crate) local_image_redo: Option<u64>,
     ai_undo: Option<(usize, u64)>,
+    /// The AI was already told this edit could not be confirmed: never resubmit it later.
+    abandoned: bool,
 }
 
 #[cfg(test)]
@@ -45,6 +47,7 @@ impl SheetApp {
     }
     pub(crate) fn reset_room_tracking(&mut self) {
         let mut queue = std::mem::take(&mut self.doc.collab.shift_intro.conditional_queue);
+        queue.retain(|q| !q.abandoned);
         for q in &mut queue {
             q.state =
                 State::Conflict("协作会话已切换，此笔编辑仍保留在原协作会话的坐标与内容上".into());
@@ -248,6 +251,7 @@ impl SheetApp {
             badge,
             local_image_redo: None,
             ai_undo: None,
+            abandoned: false,
         });
         true
     }
@@ -268,8 +272,19 @@ impl SheetApp {
         if let Some(undo_id) = self.undo.room_tx_undo_id(id) {
             return Some(Ok(undo_id));
         }
+        if self.doc.collab.room_lost
+            || self.doc.collab.in_snapshot
+            || !self.net.as_ref().is_some_and(|n| n.is_live())
+        {
+            self.abandon_queued_paste(id);
+            return Some(Err(format!(
+                "协作会话已断开或正在同步，无法核实{label}，请先核对工作簿再重试"
+            )));
+        }
         let queue = &mut self.doc.collab.shift_intro.conditional_queue;
-        let Some(index) = queue.iter().position(|item| item.id == id && item.phase == CellShiftPhase::Forward) else {
+        let Some(index) = queue.iter().position(|item| {
+            item.id == id && item.phase == CellShiftPhase::Forward && item.doc == self.doc_uid
+        }) else {
             return Some(Err(format!("未获得本次协作{label}的确认，请先核对工作簿再重试")));
         };
         if let State::Conflict(reason) = &queue[index].state {
@@ -280,13 +295,29 @@ impl SheetApp {
         None
     }
 
+    /// Withdraws an AI edit whose receipt was lost. The AI may retry it, so resubmitting the
+    /// original after reconnecting would apply the same change twice.
+    fn abandon_queued_paste(&mut self, id: u64) {
+        let doc = self.doc_uid;
+        self.doc.collab.shift_intro.conditional_queue.retain_mut(|q| {
+            if q.id != id || q.doc != doc || q.phase != CellShiftPhase::Forward {
+                return true;
+            }
+            q.abandoned = true;
+            // Already sent: keep it until the host's answer or the reconnect settles it.
+            matches!(q.state, State::Submitted)
+        });
+    }
+
     /// Mark only the explicitly requested AI undo. Ordinary Ctrl+Z must never
     /// start a chain of additional undo requests when its acknowledgement arrives.
     pub(crate) fn bind_queued_ai_undo(&mut self, message: usize, entry: u64) {
         let Some((tx, patch)) = self.undo.next_room_tx_patch(false) else { return };
         if matches!(
             &*patch,
-            sheetcore::tx::TxPatch::SheetTab(_) | sheetcore::tx::TxPatch::CanvasObjects(_)
+            sheetcore::tx::TxPatch::SheetTab(_)
+                | sheetcore::tx::TxPatch::CanvasObjects(_)
+                | sheetcore::tx::TxPatch::AxisStructural(_)
         ) {
             self.doc.collab.shift_intro.sheet_ai_undo = Some((tx, message, entry));
             return;
@@ -334,6 +365,10 @@ impl SheetApp {
         if let Some(q) = self.doc.collab.shift_intro.conditional_queue.front_mut()
             && matches!(q.state, State::Submitted)
         {
+            if q.abandoned {
+                self.doc.collab.shift_intro.conditional_queue.pop_front();
+                return;
+            }
             // The retry checks the whole patch again, so an edit to the same cells still stops it.
             let raced = reason == crate::net::ROOM_EDIT_RACED && q.race_retries < MAX_RACE_RETRIES;
             q.race_retries += u8::from(raced);

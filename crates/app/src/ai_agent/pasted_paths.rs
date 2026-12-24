@@ -1,15 +1,21 @@
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::ai_sandbox::{ALLOWED_OUTPUT_EXTS, virtual_path_for_mount};
 
 use super::AiState;
 
-/// Result of scanning a user prompt for locally existing Windows/UNC paths on the host side.
+/// Result of scanning a user prompt for locally existing Windows drive paths on the host side.
 ///
-/// Matched paths are automatically attached to the session's sandbox mounts (or custom output dir
-/// when preceded by an explicit export cue) and replaced with clean virtual paths in `wire_prompt`
-/// so raw host paths never leave the machine.
+/// Matched non-sensitive local paths are automatically attached to the session's sandbox mounts
+/// (or custom output dir when preceded by an explicit export cue) and replaced with clean virtual
+/// paths in `wire_prompt` so raw host paths never leave the machine.
+///
+/// Security invariants:
+/// - UNC / network / device paths (`\\server\share...`, `//server/share...`, `\\?\...`, `\\.\...`)
+///   are NEVER probed via `std::fs::metadata` (prevents zero-confirmation SMB/NTLM credential leaks).
+/// - Sensitive OS, profile, credential, and application-data roots (`C:\`, `D:\`, `C:\Users`,
+///   `%USERPROFILE%`, `C:\Windows`, `C:\Program Files*`, `%LOCALAPPDATA%`, `%LOCALAPPDATA%\CELLAN`,
+///   `%APPDATA%`, `.ssh`, `.aws`, `.gnupg`, `.kube`) are strictly denied for both auto-mount and `/output`.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PastedPathIngest {
     pub wire_prompt: String,
@@ -84,34 +90,28 @@ fn looks_like_drive_prefix(s: &str) -> bool {
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
 }
 
-fn looks_like_unc_prefix(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() >= 5
-        && b[0] == b'\\'
-        && b[1] == b'\\'
-        && !b[2].is_ascii_whitespace()
-        && b[2] != b'\\'
-        && b[2] != b'/'
+fn looks_like_unc_or_device_prefix(s: &str) -> bool {
+    s.starts_with(r"\\") || s.starts_with("//")
 }
 
+/// `\\server\share...` at the start of `s` (not a lone `\\` or a `//` comment).
+fn looks_like_unc_share(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix(r"\\") else {
+        return false;
+    };
+    let mut parts = rest.split('\\');
+    let server_ok = parts
+        .next()
+        .is_some_and(|p| !p.is_empty() && !p.contains(char::is_whitespace));
+    server_ok && parts.next().is_some_and(|p| !p.trim().is_empty())
+}
+
+/// Told to the model when a message names a network share, so the user learns how to attach it.
+const UNC_NOT_ATTACHED_NOTE: &str = "（提示：出于安全考虑，消息中的网络共享路径不会自动附带。请告知用户点击输入框左下角的 + 按钮，手动添加该文件或文件夹。）";
+
 fn looks_like_host_path(s: &str) -> bool {
-    if looks_like_drive_prefix(s) {
-        return true;
-    }
-    if let Some(rest) = s.strip_prefix(r"\\") {
-        let mut parts = rest.split('\\');
-        let Some(server) = parts.next() else {
-            return false;
-        };
-        let Some(share) = parts.next() else {
-            return false;
-        };
-        return !server.is_empty()
-            && !share.is_empty()
-            && !server.contains(|c: char| c.is_whitespace() || c == '/')
-            && !share.contains(|c: char| c == '/');
-    }
-    false
+    // Explicitly allow only local Windows drive paths; UNC / device paths are NEVER auto-probed.
+    !looks_like_unc_or_device_prefix(s) && looks_like_drive_prefix(s)
 }
 
 fn contains_illegal_windows_path_chars(s: &str) -> bool {
@@ -127,67 +127,168 @@ fn has_allowed_output_ext(path: &Path) -> bool {
         .is_some_and(|e| ALLOWED_OUTPUT_EXTS.iter().any(|ok| ok.eq_ignore_ascii_case(e)))
 }
 
-fn unc_share_root(raw: &str) -> Option<String> {
-    if !looks_like_unc_prefix(raw) {
+/// Lexically normalizes a Windows drive path into `(lowercase_drive, Vec<lowercase_components>)`,
+/// collapsing `.` and `..` without touching the filesystem. Returns `None` for UNC / non-drive paths.
+fn normalize_drive_components(path: &Path) -> Option<(char, Vec<String>)> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    let stripped = if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        // Reject verbatim UNC (`\\?\UNC\...`) and non-drive device paths.
+        if rest.len() >= 3
+            && rest.as_bytes()[0].is_ascii_alphabetic()
+            && rest.as_bytes()[1] == b':'
+            && matches!(rest.as_bytes()[2], b'\\' | b'/')
+        {
+            rest
+        } else {
+            return None;
+        }
+    } else if looks_like_unc_or_device_prefix(trimmed) {
+        return None;
+    } else {
+        trimmed
+    };
+    if !looks_like_drive_prefix(stripped) {
         return None;
     }
-    let after = &raw[2..];
-    let mut parts = after.split(['\\', '/']).filter(|s| !s.is_empty());
-    let server = parts.next()?;
-    let share = parts.next()?;
-    Some(format!(
-        "\\\\{}\\{}",
-        server.to_ascii_lowercase(),
-        share.to_ascii_lowercase()
-    ))
-}
-
-fn is_unc_root_itself(cleaned: &str, root: &str) -> bool {
-    let trimmed = cleaned.trim_end_matches(['\\', '/']);
-    let mut norm = String::with_capacity(trimmed.len());
-    for ch in trimmed.chars() {
-        norm.push(if ch == '/' { '\\' } else { ch.to_ascii_lowercase() });
+    let drive = stripped.as_bytes()[0].to_ascii_lowercase() as char;
+    let mut parts: Vec<String> = Vec::new();
+    for comp in Path::new(stripped).components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy().to_ascii_lowercase();
+                if !s.is_empty() {
+                    parts.push(s);
+                }
+            }
+        }
     }
-    norm == root
+    Some((drive, parts))
 }
 
-fn classify_candidate(
-    raw: &str,
-    export_cue: bool,
-    dead_unc_roots: &mut HashSet<String>,
-) -> Option<ResolvedCandidate> {
+fn normalized_is_same(a: &(char, Vec<String>), b: &(char, Vec<String>)) -> bool {
+    a.0 == b.0 && a.1 == b.1
+}
+
+fn normalized_is_same_or_descendant(
+    candidate: &(char, Vec<String>),
+    ancestor: &(char, Vec<String>),
+) -> bool {
+    candidate.0 == ancestor.0
+        && candidate.1.len() >= ancestor.1.len()
+        && candidate.1[..ancestor.1.len()] == ancestor.1[..]
+}
+
+fn is_sensitive_or_denied_path(path: &Path) -> bool {
+    let Some(cand) = normalize_drive_components(path) else {
+        // Any UNC / device / malformed path is unconditionally denied.
+        return true;
+    };
+    let (_, ref comps) = cand;
+
+    // 1. Bare drive roots (`C:\`, `D:\`, etc.).
+    if comps.is_empty() {
+        return true;
+    }
+    // 2. Top-level `Users` directory itself (`C:\Users`).
+    if comps.len() == 1 && comps[0] == "users" {
+        return true;
+    }
+    // 3. System / program roots and everything beneath them.
+    if matches!(
+        comps[0].as_str(),
+        "windows" | "program files" | "program files (x86)" | "programdata"
+    ) {
+        return true;
+    }
+    // 4. Sensitive credential / secret directories anywhere in the path.
+    if comps.iter().any(|c| {
+        matches!(
+            c.as_str(),
+            ".ssh" | ".aws" | ".gnupg" | ".kube"
+        )
+    }) {
+        return true;
+    }
+    // 5. Standard Windows AppData subtrees (`...\AppData\Local*`, `...\AppData\Roaming*`).
+    for win in comps.windows(2) {
+        if win[0] == "appdata" && matches!(win[1].as_str(), "local" | "roaming" | "locallow") {
+            return true;
+        }
+    }
+    // 6. Exact-root denial for `%USERPROFILE%` / `%HOME%`.
+    for env_key in ["USERPROFILE", "HOME"] {
+        if let Some(val) = std::env::var_os(env_key)
+            && let Some(env_norm) = normalize_drive_components(Path::new(&val))
+            && normalized_is_same(&cand, &env_norm)
+        {
+            return true;
+        }
+    }
+    // 7. Subtree denial for `%LOCALAPPDATA%` (including `%LOCALAPPDATA%\CELLAN`),
+    //    `%APPDATA%`, `%WINDIR%`, `%SYSTEMROOT%`, `%PROGRAMFILES%`, `%PROGRAMFILES(X86)%`.
+    for env_key in [
+        "LOCALAPPDATA",
+        "APPDATA",
+        "WINDIR",
+        "SYSTEMROOT",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+    ] {
+        if let Some(val) = std::env::var_os(env_key)
+            && let Some(env_norm) = normalize_drive_components(Path::new(&val))
+            && normalized_is_same_or_descendant(&cand, &env_norm)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_canonical_target_denied(path: &Path) -> bool {
+    if is_sensitive_or_denied_path(path) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path)
+        && is_sensitive_or_denied_path(&canon)
+    {
+        return true;
+    }
+    false
+}
+
+fn classify_candidate(raw: &str, export_cue: bool) -> Option<ResolvedCandidate> {
     let cleaned = strip_non_root_trailing_seps(raw);
     if !looks_like_host_path(cleaned) || contains_illegal_windows_path_chars(cleaned) {
         return None;
     }
-    let unc_root = unc_share_root(cleaned);
-    if let Some(ref root) = unc_root
-        && dead_unc_roots.contains(root)
-    {
-        return None;
-    }
 
     let path = PathBuf::from(cleaned);
-    let path_meta = std::fs::metadata(&path);
-    if path_meta.is_err()
-        && let Some(root) = unc_root
-    {
-        if is_unc_root_itself(cleaned, &root) || std::fs::metadata(&root).is_err() {
-            dead_unc_roots.insert(root);
-            return None;
-        }
+    // Enforce denylist BEFORE touching the filesystem (never probe UNC or sensitive roots).
+    if is_sensitive_or_denied_path(&path) {
+        return None;
     }
+    let path_meta = std::fs::metadata(&path);
 
     if export_cue {
         if let Ok(ref meta) = path_meta
             && meta.is_dir()
         {
+            if is_canonical_target_denied(&path) {
+                return None;
+            }
             return Some(ResolvedCandidate::OutputDir(path));
         }
         let parent_dir = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_dir()));
+            .filter(|p| !is_sensitive_or_denied_path(p))
+            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_dir()))
+            .filter(|p| !is_canonical_target_denied(p));
         if has_allowed_output_ext(&path)
             && let Some(parent) = parent_dir
             && let Some(file_name) = path.file_name().and_then(|s| s.to_str())
@@ -205,7 +306,7 @@ fn classify_candidate(
             return Some(ResolvedCandidate::OutputDir(path));
         }
     }
-    if path_meta.is_ok() {
+    if path_meta.is_ok() && !is_canonical_target_denied(&path) {
         return Some(ResolvedCandidate::ReadOnlyInput(path));
     }
     None
@@ -269,7 +370,7 @@ fn find_unquoted_hard_end(rest: &str, prefix_len: usize) -> usize {
         }
         // Stop before a subsequent Windows drive or UNC path on the same line.
         let tail = &rest[abs..];
-        if looks_like_drive_prefix(tail) || looks_like_unc_prefix(tail) {
+        if looks_like_drive_prefix(tail) || looks_like_unc_or_device_prefix(tail) {
             return abs;
         }
     }
@@ -279,12 +380,9 @@ fn find_unquoted_hard_end(rest: &str, prefix_len: usize) -> usize {
 fn resolve_unquoted_span(
     rest: &str,
     export_cue: bool,
-    dead_unc_roots: &mut HashSet<String>,
 ) -> Option<(usize, ResolvedCandidate)> {
     let prefix_len = if looks_like_drive_prefix(rest) {
         3
-    } else if looks_like_unc_prefix(rest) {
-        2
     } else {
         return None;
     };
@@ -296,13 +394,8 @@ fn resolve_unquoted_span(
     }
 
     // 1) Full trimmed span.
-    if let Some(res) = classify_candidate(&full[..end0], export_cue, dead_unc_roots) {
+    if let Some(res) = classify_candidate(&full[..end0], export_cue) {
         return Some((end0, res));
-    }
-    if let Some(root) = unc_share_root(&full[..end0])
-        && dead_unc_roots.contains(&root)
-    {
-        return None;
     }
 
     // 2) Right-to-left whitespace boundaries (never stripping a tail containing `\`, which would
@@ -319,7 +412,7 @@ fn resolve_unquoted_span(
         }
         let cand_end = trim_trailing_punct_end(&full[..sp]);
         if cand_end >= prefix_len
-            && let Some(res) = classify_candidate(&full[..cand_end], export_cue, dead_unc_roots)
+            && let Some(res) = classify_candidate(&full[..cand_end], export_cue)
         {
             return Some((cand_end, res));
         }
@@ -350,8 +443,7 @@ fn resolve_unquoted_span(
             }
             let cand_end = trim_trailing_punct_end(&full[..floor + cut]);
             if cand_end > floor
-                && let Some(res) =
-                    classify_candidate(&full[..cand_end], export_cue, dead_unc_roots)
+                && let Some(res) = classify_candidate(&full[..cand_end], export_cue)
             {
                 return Some((cand_end, res));
             }
@@ -368,10 +460,10 @@ fn can_start_unquoted_path(prompt: &str, pos: usize) -> bool {
     !(prev.is_ascii_alphanumeric() || matches!(prev, '_' | '/' | '\\' | ':'))
 }
 
-/// Scans `prompt` for pasted local Windows/UNC paths (quoted or unquoted), automatically attaches
-/// existing files/folders as read-only sandbox inputs (or updates the session output dir when an
-/// explicit export cue precedes the path), and returns the sanitized `wire_prompt` with raw host
-/// paths replaced by virtual paths (`/input`, `/files/<name>`, `/output`).
+/// Scans `prompt` for pasted local Windows drive paths (quoted or unquoted), automatically attaches
+/// existing non-sensitive files/folders as read-only sandbox inputs (or updates the session output
+/// dir when an explicit export cue precedes the path), and returns the sanitized `wire_prompt`
+/// with raw host paths replaced by virtual paths (`/input`, `/files/<name>`, `/output`).
 pub(crate) fn ingest_pasted_paths_in_prompt(
     ai: &mut AiState,
     doc_uid: u64,
@@ -380,8 +472,8 @@ pub(crate) fn ingest_pasted_paths_in_prompt(
     let mut out = String::with_capacity(prompt.len());
     let mut attached_inputs: Vec<(PathBuf, String)> = Vec::new();
     let mut custom_output_dir: Option<PathBuf> = None;
-    let mut dead_unc_roots: HashSet<String> = HashSet::new();
     let mut added_mounts = false;
+    let mut saw_unc = false;
 
     let mut pos = 0usize;
     while pos < prompt.len() {
@@ -404,19 +496,19 @@ pub(crate) fn ingest_pasted_paths_in_prompt(
             if let Some(rel_close) = after_open[..line_end].find(close_ch) {
                 let inner = &after_open[..rel_close];
                 let export_cue = is_preceded_by_export_cue(&prompt[..pos]);
-                if let Some(resolved) = classify_candidate(inner, export_cue, &mut dead_unc_roots) {
+                if let Some(resolved) = classify_candidate(inner, export_cue) {
                     matched = Some((open_len + rel_close + close_ch.len_utf8(), resolved));
                 }
             }
         }
 
-        // Case B: Unquoted Windows drive or UNC path.
+        // Case B: Unquoted Windows drive path (UNC paths are never auto-probed).
         if matched.is_none()
             && can_start_unquoted_path(prompt, pos)
-            && (looks_like_drive_prefix(rest) || looks_like_unc_prefix(rest))
+            && looks_like_drive_prefix(rest)
         {
             let export_cue = is_preceded_by_export_cue(&prompt[..pos]);
-            matched = resolve_unquoted_span(rest, export_cue, &mut dead_unc_roots);
+            matched = resolve_unquoted_span(rest, export_cue);
         }
 
         if let Some((span_len, resolved)) = matched {
@@ -445,6 +537,7 @@ pub(crate) fn ingest_pasted_paths_in_prompt(
             out.push_str(&replacement);
             pos += span_len;
         } else {
+            saw_unc |= can_start_unquoted_path(prompt, pos) && looks_like_unc_share(rest);
             let ch = rest.chars().next().unwrap();
             out.push(ch);
             pos += ch.len_utf8();
@@ -453,10 +546,95 @@ pub(crate) fn ingest_pasted_paths_in_prompt(
     if added_mounts {
         ai.refresh_mount_hint_stats();
     }
+    if saw_unc {
+        out.push_str("\n\n");
+        out.push_str(UNC_NOT_ATTACHED_NOTE);
+    }
 
     PastedPathIngest {
         wire_prompt: out,
         attached_inputs,
         custom_output_dir,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_env::TestEnv;
+
+    #[test]
+    fn pasted_paths_blocks_unc_and_sensitive_roots_while_allowing_normal_work_dirs() {
+        let env = TestEnv::new("pasted-paths-sec");
+        let safe_dir = env.path("work_docs");
+        let ssh_dir = safe_dir.join(".ssh");
+        let aws_dir = safe_dir.join(".aws");
+        let gnupg_dir = safe_dir.join(".gnupg");
+        let kube_dir = safe_dir.join(".kube");
+        let cellan_dir = env.profile().join("CELLAN");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::create_dir_all(&aws_dir).unwrap();
+        std::fs::create_dir_all(&gnupg_dir).unwrap();
+        std::fs::create_dir_all(&kube_dir).unwrap();
+        std::fs::create_dir_all(&cellan_dir).unwrap();
+        std::fs::write(ssh_dir.join("id_rsa"), "secret").unwrap();
+        std::fs::write(cellan_dir.join("ai.ini"), "api_key=x").unwrap();
+
+        let mut ai = AiState::default();
+
+        // 1. UNC paths (quoted and unquoted) must never be auto-mounted or probed.
+        let unc_prompt = format!(
+            "读取 \\\\192.0.2.1\\share\\x.xlsx 和 \"\\\\evil.example\\drop\" 并导出到 \\\\192.0.2.1\\out"
+        );
+        let res_unc = ingest_pasted_paths_in_prompt(&mut ai, 1, &unc_prompt);
+        assert!(res_unc.attached_inputs.is_empty());
+        assert!(res_unc.custom_output_dir.is_none());
+        assert_eq!(res_unc.wire_prompt.matches(UNC_NOT_ATTACHED_NOTE).count(), 1);
+        assert!(ai.sandbox_mounts.is_empty());
+        assert!(ai.sandbox_output_dir.is_none());
+
+        // 2. Sensitive OS/profile/credential/AppData roots & traversal tricks must be rejected.
+        let mut denied_cases = vec![
+            r"C:\".to_owned(),
+            r"D:\".to_owned(),
+            r"C:\Users".to_owned(),
+            r"C:\Windows".to_owned(),
+            r"C:\Windows\System32".to_owned(),
+            r"C:\Program Files".to_owned(),
+            r"C:\Program Files (x86)".to_owned(),
+            env.profile().to_string_lossy().into_owned(),
+            cellan_dir.to_string_lossy().into_owned(),
+            cellan_dir.join("ai.ini").to_string_lossy().into_owned(),
+            ssh_dir.to_string_lossy().into_owned(),
+            ssh_dir.join("id_rsa").to_string_lossy().into_owned(),
+            aws_dir.to_string_lossy().into_owned(),
+            gnupg_dir.to_string_lossy().into_owned(),
+            kube_dir.to_string_lossy().into_owned(),
+            format!(r"{}\..\.ssh", safe_dir.join("sub").display()),
+        ];
+        if let Some(up) = std::env::var_os("USERPROFILE") {
+            denied_cases.push(PathBuf::from(up).to_string_lossy().into_owned());
+        }
+        if let Some(ad) = std::env::var_os("APPDATA") {
+            denied_cases.push(PathBuf::from(ad).to_string_lossy().into_owned());
+        }
+        for denied in &denied_cases {
+            let prompt = format!("分析 \"{denied}\" 并导出到 \"{denied}\"");
+            let res = ingest_pasted_paths_in_prompt(&mut ai, 1, &prompt);
+            assert!(
+                res.attached_inputs.is_empty() && res.custom_output_dir.is_none(),
+                "sensitive path `{denied}` must NOT be auto-mounted or set as /output"
+            );
+        }
+        assert!(ai.sandbox_mounts.is_empty());
+        assert!(ai.sandbox_output_dir.is_none());
+
+        // 3. Normal user work directory still attaches cleanly.
+        let safe_prompt = format!("分析 \"{}\"", safe_dir.display());
+        let res_ok = ingest_pasted_paths_in_prompt(&mut ai, 1, &safe_prompt);
+        assert_eq!(res_ok.attached_inputs.len(), 1);
+        assert_eq!(res_ok.attached_inputs[0].0, safe_dir);
+        assert!(res_ok.wire_prompt.contains("/input"));
+        assert!(!res_ok.wire_prompt.contains(UNC_NOT_ATTACHED_NOTE));
     }
 }

@@ -170,7 +170,8 @@ fn b1_ai_guest_cf_dv_and_host_scope_equal_access() {
         "stale host-only warning should be removed: {preview_label}"
     );
 
-    // 2. Guest can execute AI `set_conditional_format` and it converges live on host!
+    // 2. Guest can execute AI `set_conditional_format`: queues a receipt-tracked conditional
+    //    room transaction (no premature `ok: true`) and converges live on host!
     let (_msg, res_cf) = guest.ai_workbook_command(
         "set_conditional_format",
         &json!({
@@ -179,7 +180,13 @@ fn b1_ai_guest_cf_dv_and_host_scope_equal_access() {
             "operation": "data_bar"
         }),
     );
-    assert_eq!(res_cf["ok"], true, "guest AI CF failed: {res_cf}");
+    assert_eq!(
+        res_cf["pending_conditional_paste"], true,
+        "guest AI CF should queue receipt-tracked conditional room tx: {res_cf}"
+    );
+    let cf_tx = res_cf["pending_room_tx"]
+        .as_u64()
+        .expect("guest AI CF must return pending_room_tx");
     poll_until(
         &mut [&mut host, &mut guest],
         8000,
@@ -189,8 +196,13 @@ fn b1_ai_guest_cf_dv_and_host_scope_equal_access() {
                 && p[0].wb.sheet(0).cf == p[1].wb.sheet(0).cf
         },
     );
+    assert!(
+        guest.undo.room_tx_undo_id(cf_tx).is_some(),
+        "guest AI CF receipt must bind confirmed undo_id"
+    );
 
-    // 3. Guest can execute AI `set_validation` and it converges live on host!
+    // 3. Guest can execute AI `set_validation`: queues a receipt-tracked conditional
+    //    room transaction (no premature `ok: true`) and converges live on host!
     let (_msg, res_dv) = guest.ai_workbook_command(
         "set_validation",
         &json!({
@@ -200,7 +212,13 @@ fn b1_ai_guest_cf_dv_and_host_scope_equal_access() {
             "items": ["高", "中", "低"]
         }),
     );
-    assert_eq!(res_dv["ok"], true, "guest AI DV failed: {res_dv}");
+    assert_eq!(
+        res_dv["pending_conditional_paste"], true,
+        "guest AI DV should queue receipt-tracked conditional room tx: {res_dv}"
+    );
+    let dv_tx = res_dv["pending_room_tx"]
+        .as_u64()
+        .expect("guest AI DV must return pending_room_tx");
     poll_until(
         &mut [&mut host, &mut guest],
         8000,
@@ -209,6 +227,10 @@ fn b1_ai_guest_cf_dv_and_host_scope_equal_access() {
             p[0].wb.sheet(0).dv.len() == 1
                 && p[0].wb.sheet(0).dv == p[1].wb.sheet(0).dv
         },
+    );
+    assert!(
+        guest.undo.room_tx_undo_id(dv_tx).is_some(),
+        "guest AI DV receipt must bind confirmed undo_id"
     );
 
     guest.leave_session();
