@@ -641,20 +641,12 @@ pub(crate) struct EditState {
     ime_composing: bool,
     /// 最近一次被数据验证「停止」样式拦截时的错误提示，在编辑格旁醒目展示，修改内容后自动清除。
     dv_error: Option<String>,
-    /// 缓存公式/文本排版 `Galley` `(buf, caret_if_formula, color_rgba, font_size_bits, wrap_w_bits, Arc<Galley>)`，
-    /// 避免光标闪烁帧重复解析着色，同时在公式光标移动时即时刷新匹配括号高亮。
+    /// 缓存公式/文本排版 `Galley`（按内容、公式光标、颜色、字号、换宽及 `(ppp, fonts_gen, FontAtlasId)` 门控），
+    /// 避免光标闪烁帧重复解析着色，同时在公式光标移动、DPI 或字体图集切换时即时刷新。
     /// 使用 `Rc<RefCell<...>>` 确保 `layouter` 闭包共享同一缓存单元，而非克隆出局部副本在帧末丢弃。
-    cached_galley: std::rc::Rc<
-        std::cell::RefCell<
-            Option<(String, Option<usize>, [u8; 4], u32, u32, std::sync::Arc<egui::Galley>)>,
-        >,
-    >,
-    /// 格内编辑时顶部编辑栏只读预览的 `Galley` 缓存 `(buf, caret_if_formula, color_rgba, font_size_bits, max_w_bits, fx_expanded, Arc<Galley>)`。
-    cached_fx_preview_galley: std::rc::Rc<
-        std::cell::RefCell<
-            Option<(String, Option<usize>, [u8; 4], u32, u32, bool, std::sync::Arc<egui::Galley>)>,
-        >,
-    >,
+    cached_galley: std::rc::Rc<std::cell::RefCell<Option<CachedEditGalley>>>,
+    /// 格内编辑时顶部编辑栏只读预览的 `Galley` 缓存（按内容、公式光标、颜色、字号、最大宽、展开态及 `(ppp, fonts_gen, FontAtlasId)` 门控）。
+    cached_fx_preview_galley: std::rc::Rc<std::cell::RefCell<Option<CachedFxPreviewGalley>>>,
     /// 缓存格内浮层宽度测量 `(buf, font_size_bits, max_line_w)`。
     cached_max_line_w: std::cell::RefCell<Option<(String, u32, f32)>>,
     /// 缓存当前工作簿+工作表公式多引用彩色高亮框 `(buf, doc_uid, sheet_idx, Arc<Vec<...>>)`。
@@ -667,6 +659,33 @@ pub(crate) struct EditState {
             std::sync::Arc<Vec<((u32, u32, u32, u32), usize, usize, usize)>>,
         )>,
     >,
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedEditGalley {
+    pub(crate) text: String,
+    pub(crate) caret: Option<usize>,
+    pub(crate) color: [u8; 4],
+    pub(crate) font_size_bits: u32,
+    pub(crate) wrap_w_bits: u32,
+    pub(crate) ppp_bits: u32,
+    pub(crate) fonts_gen: u64,
+    pub(crate) font_atlas: grid_render_cache::FontAtlasId,
+    pub(crate) galley: std::sync::Arc<egui::Galley>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedFxPreviewGalley {
+    pub(crate) text: String,
+    pub(crate) caret: Option<usize>,
+    pub(crate) color: [u8; 4],
+    pub(crate) font_size_bits: u32,
+    pub(crate) max_w_bits: u32,
+    pub(crate) fx_expanded: bool,
+    pub(crate) ppp_bits: u32,
+    pub(crate) fonts_gen: u64,
+    pub(crate) font_atlas: grid_render_cache::FontAtlasId,
+    pub(crate) galley: std::sync::Arc<egui::Galley>,
 }
 
 impl EditState {
@@ -769,17 +788,35 @@ impl EditState {
         let caret_key = text.starts_with('=').then_some(self.caret);
         let f_bits = font.size.to_bits();
         let w_bits = wrap_width.to_bits();
-        if let Some((ref c_txt, cc, ccol, cf, cw, ref g)) = *self.cached_galley.borrow() {
-            if cc == caret_key && ccol == color_key && cf == f_bits && cw == w_bits && c_txt == text
-            {
-                return g.clone();
-            }
+        let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+        let fonts_gen = system_fonts::generation();
+        let font_atlas = grid_render_cache::FontAtlasId::current(ui.ctx());
+        if let Some(hit) = self.cached_galley.borrow().as_ref()
+            && hit.caret == caret_key
+            && hit.color == color_key
+            && hit.font_size_bits == f_bits
+            && hit.wrap_w_bits == w_bits
+            && hit.ppp_bits == ppp_bits
+            && hit.fonts_gen == fonts_gen
+            && hit.font_atlas == font_atlas
+            && hit.text == text
+        {
+            return hit.galley.clone();
         }
         let mut job = formula_layout_job_with_caret(text, caret_key, font, color);
         job.wrap.max_width = wrap_width;
         let g = ui.fonts(|f| f.layout_job(job));
-        *self.cached_galley.borrow_mut() =
-            Some((text.to_owned(), caret_key, color_key, f_bits, w_bits, g.clone()));
+        *self.cached_galley.borrow_mut() = Some(CachedEditGalley {
+            text: text.to_owned(),
+            caret: caret_key,
+            color: color_key,
+            font_size_bits: f_bits,
+            wrap_w_bits: w_bits,
+            ppp_bits,
+            fonts_gen,
+            font_atlas,
+            galley: g.clone(),
+        });
         g
     }
 }

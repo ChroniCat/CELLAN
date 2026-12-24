@@ -564,20 +564,25 @@ impl SheetApp {
                 let ed_cache_galley = std::rc::Rc::clone(&ed.cached_galley);
                 let normal_color = editor_normal_color;
                 let color_key = normal_color.to_array();
+                let ppp_bits = ctx.pixels_per_point().to_bits();
+                let fonts_gen = system_fonts::generation();
+                let font_atlas = grid_render_cache::FontAtlasId::current(ctx);
                 let prev_caret = ed.caret;
                 let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
                     let f_bits = layouter_font.size.to_bits();
                     let w_bits = wrap_width.to_bits();
                     let caret_key = text.starts_with('=').then_some(layout_caret);
-                    if let Some((ref c_txt, cc, ccol, cf, cw, ref g)) = *ed_cache_galley.borrow() {
-                        if cc == caret_key
-                            && ccol == color_key
-                            && cf == f_bits
-                            && cw == w_bits
-                            && c_txt == text
-                        {
-                            return g.clone();
-                        }
+                    if let Some(hit) = ed_cache_galley.borrow().as_ref()
+                        && hit.caret == caret_key
+                        && hit.color == color_key
+                        && hit.font_size_bits == f_bits
+                        && hit.wrap_w_bits == w_bits
+                        && hit.ppp_bits == ppp_bits
+                        && hit.fonts_gen == fonts_gen
+                        && hit.font_atlas == font_atlas
+                        && hit.text == text
+                    {
+                        return hit.galley.clone();
                     }
                     let mut job = rich_edit::text_job_with_style(
                         &ed.rich,
@@ -595,8 +600,17 @@ impl SheetApp {
                         job.halign = edit_halign;
                     }
                     let g = ui.fonts(|f| f.layout_job(job));
-                    *ed_cache_galley.borrow_mut() =
-                        Some((text.to_owned(), caret_key, color_key, f_bits, w_bits, g.clone()));
+                    *ed_cache_galley.borrow_mut() = Some(crate::CachedEditGalley {
+                        text: text.to_owned(),
+                        caret: caret_key,
+                        color: color_key,
+                        font_size_bits: f_bits,
+                        wrap_w_bits: w_bits,
+                        ppp_bits,
+                        fonts_gen,
+                        font_atlas: font_atlas.clone(),
+                        galley: g.clone(),
+                    });
                     g
                 };
                 let mut buffer = rich_edit::RunBuffer::with_typing(
