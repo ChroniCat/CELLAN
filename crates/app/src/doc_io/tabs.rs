@@ -337,10 +337,16 @@ pub(crate) fn create_from_template(host: &mut impl DocIoHost, k: usize) {
             c.workspace.tabs.push(TabSlot::Active);
             c.workspace.active_tab = c.workspace.tabs.len() - 1;
         } else {
+            let old_uid = host.io_ref().0.doc_uid;
             host.detach_session_for_navigation();
+            host.invalidate_caches_on_doc_switch();
+            host.forget_closed_doc_caches(old_uid);
         }
     } else {
+        let old_uid = host.io_ref().0.doc_uid;
         host.detach_session_for_navigation();
+        host.invalidate_caches_on_doc_switch();
+        host.forget_closed_doc_caches(old_uid);
         let (c, _) = host.io_mut();
         c.workspace.tabs = vec![TabSlot::Active];
         c.workspace.active_tab = 0;
@@ -1014,10 +1020,16 @@ pub(crate) fn open_detached_workbook_in_new_tab(
             c.workspace.tabs.push(TabSlot::Active);
             c.workspace.active_tab = c.workspace.tabs.len() - 1;
         } else {
+            let old_uid = host.io_ref().0.doc_uid;
             host.detach_session_for_navigation();
+            host.invalidate_caches_on_doc_switch();
+            host.forget_closed_doc_caches(old_uid);
         }
     } else {
+        let old_uid = host.io_ref().0.doc_uid;
         host.detach_session_for_navigation();
+        host.invalidate_caches_on_doc_switch();
+        host.forget_closed_doc_caches(old_uid);
         let (c, _) = host.io_mut();
         c.workspace.tabs = vec![TabSlot::Active];
         c.workspace.active_tab = 0;
@@ -1073,14 +1085,19 @@ pub(crate) fn replace_active_workbook_with_restored(
     status_msg: String,
     notice: Option<NoticeBanner>,
 ) {
+    let old_uid = host.io_ref().0.doc_uid;
     host.release_lock();
     host.finish_pivot_refreshes_before_park();
+    host.on_workbook_replaced_in_place();
     host.clear_transient_on_doc_switch(false);
     host.invalidate_caches_on_doc_switch();
     host.drop_merge_confirmation();
     host.cancel_bg_recalc_on_switch();
     install_blank_doc_state(host, loaded);
     host.reset_editor_state();
+    // Evict derived caches bound to the outgoing workbook while keeping `doc_uid`
+    // unchanged for unnamed-document backup lineage.
+    host.forget_closed_doc_caches(old_uid);
     let reveal_sel = {
         let (c, a) = host.io_mut();
         let resolved =
@@ -2466,6 +2483,7 @@ pub(crate) fn reload_tab_from_disk(host: &mut impl DocIoHost, uid: u64) -> bool 
         return false;
     }
     save_tab_position(host, host.io_ref().0.workspace.active_tab);
+    host.abort_ai_for_reload();
     open::open_path(host, path);
     true
 }

@@ -1,0 +1,43 @@
+# AI Agent OCR 21-defect remediation & cross-branch integration regression suite (C-1..C-7, H-1..H-8, M-1..M-6; required regressions).
+# --- Sandbox, Security & Prompt Hygiene (C-1, C-2, H-1, H-2, H-5, M-1, M-2, M-3) ---
+app-bin ai_runtime::os_python::tests::os_python_default_config_blocks_child_processes_and_fails_closed_without_fallback
+app-bin ai_runtime::os_python::tests::os_python_app_container_and_audit_hook_block_network_subprocess_ctypes_and_host_reads
+app-bin ai_runtime::os_python::tests::os_python_acl_check_recognizes_existing_app_container_access
+app-bin ai_runtime::os_python::tests::os_python_sandbox_imports_installed_data_libraries_but_blocks_direct_ctypes_and_registry
+app-bin small_dialogs::cell_sheet::tests::external_hyperlink_security_blocks_dangerous_schemes_and_executables_and_confirms_non_web
+app-bin ai_runtime::tools::tests::cumulative_overwrite_threshold_blocks_49_plus_49_chunking_and_clears
+app-bin ai_runtime::sandbox_backend::tests::guarded_sandbox_host_counts_cleared_non_blank_cells_without_style_only_false_positives
+app-bin ai_agent::grouped_undo_tests::mcp_confirmation_card_renders_distinct_title_warning_and_json_arguments
+app-bin ai_runtime::mcp::tests::mcp_tool_captures_revision_and_aborts_when_workbook_drifts_during_approval
+app-bin ai_runtime::orchestrator::tests::prompted_mutation_without_captured_revision_fails_closed
+app-bin ai_agent::config::tests::mcp_servers_json_dpapi_encrypts_migrates_legacy_and_sets_owner_only_acl
+app-bin ai_agent::pasted_paths::tests::pasted_paths_blocks_unc_and_sensitive_roots_while_allowing_normal_work_dirs
+app-bin ai_agent::grouped_undo_tests::quick_action_wire_override_never_triggers_pasted_paths_auto_mount_or_output_hijack
+app-bin ai_quick_actions::tests::quick_actions_frame_untrusted_data_cap_formulas_and_strip_paths_from_ask_draft
+app-bin ai_agent::sheet_results::tests::eval_preview_scrubs_host_path_and_username_in_sync_and_async_paths
+# --- Session Binding, Collab Transitions & Lifecycle (C-3, C-4, H-3, H-4, M-4) ---
+app-bin ai_agent::turn::tests::c3_collab_transitions_invalidate_ai_session_approvals_and_block_in_snapshot_reads
+app-bin ai_agent::turn::tests::c4_cross_tab_unconditional_poll_ai_rpc_ui_and_overlay_isolation
+app-bin ai_agent::turn::tests::h3_in_place_backup_restore_aborts_and_resets_ai_while_preserving_doc_uid
+app-bin ai_agent::turn::tests::h4_calc_live_remote_edit_pending_ops_and_reload_tab_guards
+app-bin ai_agent::turn::tests::m4_room_edit_image_and_data_op_enforce_doc_room_and_live_connection
+# --- Transactions, Permissions, Collab Receipts & Atomic Undo (C-5, C-6, C-7, H-6, H-7, H-8, M-5, M-6) ---
+app-bin ai_agent::turn::tests::tx_perm_c5_gen6_room_edit_structure_completes_records_undo_and_reverts_cleanly
+app-bin ai_agent::turn::tests::tx_perm_c6_ai_selection_scope_isolates_grouped_sheets
+app-bin ai_agent::turn::tests::tx_perm_c7_compound_patch_preflight_collab_atomicity_and_clean_offline_rollback
+app-bin ai_agent::turn::tests::tx_perm_h6_collab_cf_and_validation_receipt_ai_undo_and_compound_reject
+app-bin ai_agent::workbook_commands::tests::tx_perm_h6_cf_and_dv_clear_noop_vs_room_lost_rejection
+app-bin ai_agent::turn::tests::tx_perm_h7_manage_comments_limits_broadcast_rollback_and_delegated_coverage
+app-bin ai_sandbox::host_ops::unit_tests::tx_perm_h8_and_m6_staged_patch_room_lost_xls_bounds_rollback_and_single_ctrl_z
+app-bin ai_agent::turn::tests::tx_perm_m6_overlapping_set_cells_style_merge_and_single_ctrl_z_compound_undo
+app-bin ai_agent::workbook_commands::tests::tx_perm_m5_workbook_commands_use_host_authoritative_locks_and_lease_ttl
+# --- Cross-branch integration (compound rollback + session boundary + H-1 counter reset) ---
+app-bin ai_agent::turn::tests::ai_ocr_cross_branch_integration_compound_rollback_and_session_counter_reset
+# --- Re-review fixes: idle conversation, recalculation tokens, dirty flag, grouped undo menu, comments, rule queue ---
+app-bin ai_agent::turn::tests::failed_waiting_patch_keeps_unsaved_changes_marked_and_leaves_the_user_sheet
+app-bin ai_agent::turn::tests::starting_to_host_rolls_back_a_half_applied_ai_patch_before_sharing
+app-bin ai_agent::turn::tests::idle_ai_conversation_survives_tab_switch_and_collaboration_boundary
+app-bin ai_agent::turn::tests::ai_read_survives_pure_recalculation_but_not_workbook_replacement
+app-bin ai_agent::turn::tests::undo_history_menu_never_undoes_older_steps_than_selected
+app-bin ai_agent::turn::tests::partly_sent_ai_comments_keep_every_copy_identical
+app-bin ai_agent::turn::tests::ai_rule_never_waits_behind_or_outlives_an_unconfirmed_room_edit

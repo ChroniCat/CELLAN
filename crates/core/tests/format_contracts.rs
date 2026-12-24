@@ -825,6 +825,15 @@ impl SemanticWorkbook {
                 };
                 pictures.sort_by(|a, b| (a.rect, &a.name).cmp(&(b.rect, &b.name)));
 
+                let mut dv = sh.dv.clone();
+                // MS-XLSX stores cross-sheet data validations in `<extLst><x14:dataValidations>`
+                // after standard `<dataValidations>`, so OOXML roundtrip partitions cross-sheet
+                // rules after same-sheet rules while preserving exact per-rule semantics.
+                // The first matching rule wins, so the order inside each group still counts.
+                if is_ooxml_or_mem {
+                    dv.sort_by_key(|d| d.f1.contains('!') || d.f2.contains('!'));
+                }
+
                 SemanticSheet {
                     name: sh.name.clone(),
                     visibility: sh.visibility(),
@@ -833,7 +842,7 @@ impl SemanticWorkbook {
                     col_styles,
                     explicit_styles,
                     rich,
-                    dv: sh.dv.clone(),
+                    dv,
                     merges,
                     hidden_cols: sh.hidden_cols.intervals().to_vec(),
                     hidden_rows: if is_ooxml_or_mem {

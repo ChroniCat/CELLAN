@@ -3277,12 +3277,87 @@ fn resolve_formula_bar_idle_text(
     }
 }
 
+const FX_IDLE_GALLEY_CACHE_ID: &str = "fx_idle_expanded_galley_cache";
+const FX_IDLE_SCROLL_KEY_ID: &str = "fx_idle_scroll_cell";
+const WHEEL_ZOOM_REMAINDER_ID: &str = "wheel_zoom_remainder";
+
 #[derive(Clone)]
 struct CachedFxIdleGalley {
     text: std::sync::Arc<str>,
     color: [u8; 4],
     wrap_w_bits: u32,
+    ppp_bits: u32,
+    fonts_gen: u64,
+    font_atlas: grid_render_cache::FontAtlasId,
     galley: std::sync::Arc<egui::Galley>,
+}
+
+fn clear_fx_idle_expanded_galley_cache(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.remove::<CachedFxIdleGalley>(egui::Id::new(FX_IDLE_GALLEY_CACHE_ID));
+    });
+}
+
+fn fx_idle_scroll_should_reset(
+    ctx: &egui::Context,
+    cell_key: (u64, usize, u64, u32, u32),
+) -> bool {
+    let key_id = egui::Id::new(FX_IDLE_SCROLL_KEY_ID);
+    ctx.data_mut(|d| {
+        let changed = d.get_temp::<(u64, usize, u64, u32, u32)>(key_id) != Some(cell_key);
+        if changed {
+            d.insert_temp(key_id, cell_key);
+        }
+        changed
+    })
+}
+
+fn clear_fx_idle_scroll_cell(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.remove_temp::<(u64, usize, u64, u32, u32)>(egui::Id::new(FX_IDLE_SCROLL_KEY_ID));
+    });
+}
+
+fn step_wheel_zoom(ctx: &egui::Context, doc_uid: u64, cur_zoom: f32, wheel: f32) -> f32 {
+    let wheel_zoom = egui::Id::new(WHEEL_ZOOM_REMAINDER_ID);
+    ctx.data_mut(|data| {
+        let remainder = data
+            .get_temp::<(u64, f32, f32)>(wheel_zoom)
+            .filter(|(last_doc, last_zoom, _)| *last_doc == doc_uid && *last_zoom == cur_zoom)
+            .map_or(0.0, |(_, _, fraction)| fraction);
+        let desired = ((cur_zoom + remainder) * (1.0 + wheel * 0.0015)).clamp(0.1, 4.0);
+        let display = (desired * 100.0).round() / 100.0;
+        data.insert_temp(wheel_zoom, (doc_uid, display, desired - display));
+        display
+    })
+}
+
+fn clear_wheel_zoom_remainder(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.remove_temp::<(u64, f32, f32)>(egui::Id::new(WHEEL_ZOOM_REMAINDER_ID));
+    });
+}
+
+fn sheet_comment_count(sh: &sheetcore::Sheet) -> usize {
+    if sh.threads.is_empty() {
+        sh.notes.len()
+    } else if sh.notes.is_empty() {
+        sh.threads.len()
+    } else if sh.threads.len() <= sh.notes.len() {
+        let overlap = sh
+            .threads
+            .keys()
+            .filter(|k| sh.notes.contains_key(k))
+            .count();
+        sh.notes.len().saturating_sub(overlap) + sh.threads.len()
+    } else {
+        let overlap = sh
+            .notes
+            .keys()
+            .filter(|k| sh.threads.contains_key(k))
+            .count();
+        sh.threads.len().saturating_sub(overlap) + sh.notes.len()
+    }
 }
 
 fn layout_fx_idle_expanded_galley(
@@ -3292,12 +3367,31 @@ fn layout_fx_idle_expanded_galley(
     wrap_width: f32,
 ) -> std::sync::Arc<egui::Galley> {
     let wrap_w = wrap_width.max(40.0);
+    let cache_id = egui::Id::new(FX_IDLE_GALLEY_CACHE_ID);
+    if text.is_empty() {
+        clear_fx_idle_expanded_galley_cache(ctx);
+        let mut job = egui::text::LayoutJob::simple(
+            String::new(),
+            FontId::proportional(FX_IDLE_FONT_SIZE),
+            color,
+            wrap_w,
+        );
+        job.wrap.max_rows = usize::MAX;
+        job.wrap.break_anywhere = false;
+        job.wrap.overflow_character = None;
+        return ctx.fonts(|f| f.layout_job(job));
+    }
     let color_key = color.to_array();
     let wrap_w_bits = wrap_w.to_bits();
-    let cache_id = egui::Id::new("fx_idle_expanded_galley_cache");
+    let ppp_bits = ctx.pixels_per_point().to_bits();
+    let fonts_gen = crate::system_fonts::generation();
+    let font_atlas = grid_render_cache::FontAtlasId::current(ctx);
     if let Some(hit) = ctx.data(|d| d.get_temp::<CachedFxIdleGalley>(cache_id))
         && hit.color == color_key
         && hit.wrap_w_bits == wrap_w_bits
+        && hit.ppp_bits == ppp_bits
+        && hit.fonts_gen == fonts_gen
+        && hit.font_atlas == font_atlas
         && (std::sync::Arc::ptr_eq(&hit.text, text) || hit.text.as_ref() == text.as_ref())
     {
         return hit.galley;
@@ -3319,9 +3413,72 @@ fn layout_fx_idle_expanded_galley(
                 text: text.clone(),
                 color: color_key,
                 wrap_w_bits,
+                ppp_bits,
+                fonts_gen,
+                font_atlas,
                 galley: galley.clone(),
             },
         );
+    });
+    galley
+}
+
+fn layout_fx_grid_preview_galley(
+    ctx: &egui::Context,
+    ed: &EditState,
+    text_color: Color32,
+    font: FontId,
+    max_width: f32,
+    fx_expanded: bool,
+) -> std::sync::Arc<egui::Galley> {
+    let max_w = if fx_expanded {
+        max_width.max(40.0)
+    } else {
+        max_width.max(1.0)
+    };
+    let caret_key = ed.buf.starts_with('=').then_some(ed.caret);
+    let color_key = text_color.to_array();
+    let f_bits = font.size.to_bits();
+    let w_bits = max_w.to_bits();
+    let ppp_bits = ctx.pixels_per_point().to_bits();
+    let fonts_gen = crate::system_fonts::generation();
+    let font_atlas = grid_render_cache::FontAtlasId::current(ctx);
+    if let Some(hit) = ed.cached_fx_preview_galley.borrow().as_ref()
+        && hit.caret == caret_key
+        && hit.color == color_key
+        && hit.font_size_bits == f_bits
+        && hit.max_w_bits == w_bits
+        && hit.fx_expanded == fx_expanded
+        && hit.ppp_bits == ppp_bits
+        && hit.fonts_gen == fonts_gen
+        && hit.font_atlas == font_atlas
+        && hit.text == ed.buf
+    {
+        return hit.galley.clone();
+    }
+    let mut job = formula_layout_job_with_caret(&ed.buf, caret_key, font, text_color);
+    job.wrap.max_width = max_w;
+    if fx_expanded {
+        job.wrap.max_rows = usize::MAX;
+        job.wrap.break_anywhere = false;
+        job.wrap.overflow_character = None;
+    } else {
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+    }
+    let galley = ctx.fonts(|f| f.layout_job(job));
+    *ed.cached_fx_preview_galley.borrow_mut() = Some(crate::CachedFxPreviewGalley {
+        text: ed.buf.clone(),
+        caret: caret_key,
+        color: color_key,
+        font_size_bits: f_bits,
+        max_w_bits: w_bits,
+        fx_expanded,
+        ppp_bits,
+        fonts_gen,
+        font_atlas,
+        galley: galley.clone(),
     });
     galley
 }
@@ -3334,14 +3491,27 @@ fn measure_fx_edit_wrapped_height(
 ) -> f32 {
     let wrap_w = wrap_width.max(40.0);
     let font = egui::TextStyle::Body.resolve(&ctx.style());
+    if ed.spot == EditSpot::Grid {
+        return layout_fx_grid_preview_galley(ctx, ed, text_color, font, wrap_w, true)
+            .size()
+            .y;
+    }
+    let color_key = text_color.to_array();
     let f_bits = font.size.to_bits();
     let w_bits = wrap_w.to_bits();
-    if let Some((ref c_txt, _, _, cf, cw, ref g)) = *ed.cached_galley.borrow()
-        && cf == f_bits
-        && cw == w_bits
-        && c_txt == &ed.buf
+    let ppp_bits = ctx.pixels_per_point().to_bits();
+    let fonts_gen = crate::system_fonts::generation();
+    let font_atlas = grid_render_cache::FontAtlasId::current(ctx);
+    if let Some(hit) = ed.cached_galley.borrow().as_ref()
+        && hit.color == color_key
+        && hit.font_size_bits == f_bits
+        && hit.wrap_w_bits == w_bits
+        && hit.ppp_bits == ppp_bits
+        && hit.fonts_gen == fonts_gen
+        && hit.font_atlas == font_atlas
+        && hit.text == ed.buf
     {
-        return g.size().y;
+        return hit.galley.size().y;
     }
     let mut job = rich_edit::text_job(&ed.rich, &ed.buf, None, font, text_color);
     job.wrap.max_width = wrap_w;
@@ -3372,17 +3542,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
             let r = host.ctx();
             (r.doc_uid, r.doc.view.zoom)
         };
-        let wheel_zoom = egui::Id::new(("wheel_zoom_remainder", doc_uid));
-        let zoom = ctx.data_mut(|data| {
-            let remainder = data
-                .get_temp::<(f32, f32)>(wheel_zoom)
-                .filter(|(last, _)| *last == cur_zoom)
-                .map_or(0.0, |(_, fraction)| fraction);
-            let desired = ((cur_zoom + remainder) * (1.0 + wheel * 0.0015)).clamp(0.1, 4.0);
-            let display = (desired * 100.0).round() / 100.0;
-            data.insert_temp(wheel_zoom, (display, desired - display));
-            display
-        });
+        let zoom = step_wheel_zoom(ctx, doc_uid, cur_zoom, wheel);
         host.ctx_mut().caches.normal_page_breaks.wheel_zoom_until =
             Some(Instant::now() + Duration::from_millis(90));
         ctx.request_repaint_after(Duration::from_millis(95));
@@ -3757,18 +3917,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             let r = host.ctx();
                             let open = r.app.is_non_ai_sidebar_open(RightSidebarSlot::Comments)
                                 && ui_kit::workspace_panels::visible(ctx, r.doc_uid, false);
-                            let cnt = r.wb.sheets.get(r.sheet_idx).map_or(0, |sh| {
-                                if sh.threads.is_empty() {
-                                    sh.notes.len()
-                                } else {
-                                    let overlap = sh
-                                        .threads
-                                        .keys()
-                                        .filter(|k| sh.notes.contains_key(k))
-                                        .count();
-                                    sh.notes.len().saturating_sub(overlap) + sh.threads.len()
-                                }
-                            });
+                            let cnt = r.wb.sheets.get(r.sheet_idx).map_or(0, sheet_comment_count);
                             (open, cnt)
                         };
                         if action(
@@ -4168,6 +4317,9 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
             None
         };
         let fx_expanded_now = host.ctx().editor.fx_expanded;
+        if !fx_expanded_now {
+            clear_fx_idle_expanded_galley_cache(ctx);
+        }
         let fx_base_expanded_h = host.ctx().editor.fx_bar_height.clamp(FX_EXPANDED_MIN_H, max_fx_h);
         let fx_card_h = if fx_expanded_now {
             if host.ctx().editor.fx_bar_height_manual {
@@ -4709,34 +4861,26 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             if let Some(ed) = host.ctx_mut().editing.as_mut() {
                                 let target_caret = click_pos
                                     .map(|p| {
-                                        let caret_key = ed.buf.starts_with('=').then_some(ed.caret);
-                                        let mut job = formula_layout_job_with_caret(
-                                            &ed.buf,
-                                            caret_key,
-                                            font.clone(),
+                                        let max_w = if fx_expanded {
+                                            fx_expanded_wrap_width(ed_rect.width(), scroll_alloc_w)
+                                        } else {
+                                            ed_rect.width().max(1.0)
+                                        };
+                                        let galley = layout_fx_grid_preview_galley(
+                                            ui.ctx(),
+                                            ed,
                                             fx_pal.text,
+                                            font.clone(),
+                                            max_w,
+                                            fx_expanded,
                                         );
                                         let origin = if fx_expanded {
-                                            job.wrap.max_width = fx_expanded_wrap_width(
-                                                ed_rect.width(),
-                                                scroll_alloc_w,
-                                            );
-                                            job.wrap.max_rows = usize::MAX;
-                                            job.wrap.break_anywhere = false;
-                                            job.wrap.overflow_character = None;
                                             egui::pos2(ed_rect.left() + 8.0, ed_rect.top() + 3.0)
                                         } else {
-                                            job.wrap.max_width = ed_rect.width().max(1.0);
-                                            job.wrap.max_rows = 1;
-                                            job.wrap.break_anywhere = true;
-                                            job.wrap.overflow_character = Some('…');
-                                            egui::pos2(ed_rect.left(), ed_rect.center().y)
-                                        };
-                                        let galley = ui.ctx().fonts(|f| f.layout_job(job));
-                                        let origin = if fx_expanded {
-                                            origin
-                                        } else {
-                                            egui::pos2(origin.x, origin.y - galley.size().y * 0.5)
+                                            egui::pos2(
+                                                ed_rect.left(),
+                                                ed_rect.center().y - galley.size().y * 0.5,
+                                            )
                                         };
                                         galley
                                             .cursor_from_pos(p - origin)
@@ -5011,6 +5155,9 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 let fx_pal = theme::palette();
                                 let normal_color = fx_pal.text;
                                 let color_key = normal_color.to_array();
+                                let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+                                let fonts_gen = crate::system_fonts::generation();
+                                let font_atlas = grid_render_cache::FontAtlasId::current(ui.ctx());
                                 let mut layouter =
                                     |ui: &egui::Ui, text: &str, wrap_width: f32| {
                                         let font = egui::TextStyle::Body.resolve(ui.style());
@@ -5020,17 +5167,17 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                         let w_bits = effective_wrap_w.to_bits();
                                         let caret_key =
                                             text.starts_with('=').then_some(layout_caret);
-                                        if let Some((ref c_txt, cc, ccol, cf, cw, ref g)) =
-                                            *ed_cache_galley.borrow()
+                                        if let Some(hit) = ed_cache_galley.borrow().as_ref()
+                                            && hit.caret == caret_key
+                                            && hit.color == color_key
+                                            && hit.font_size_bits == f_bits
+                                            && hit.wrap_w_bits == w_bits
+                                            && hit.ppp_bits == ppp_bits
+                                            && hit.fonts_gen == fonts_gen
+                                            && hit.font_atlas == font_atlas
+                                            && hit.text == text
                                         {
-                                            if cc == caret_key
-                                                && ccol == color_key
-                                                && cf == f_bits
-                                                && cw == w_bits
-                                                && c_txt == text
-                                            {
-                                                return g.clone();
-                                            }
+                                            return hit.galley.clone();
                                         }
                                         let mut job = rich_edit::text_job_with_style(
                                             &ed.rich,
@@ -5045,14 +5192,18 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                         );
                                         job.wrap.max_width = effective_wrap_w;
                                         let g = ui.fonts(|f| f.layout_job(job));
-                                        *ed_cache_galley.borrow_mut() = Some((
-                                            text.to_owned(),
-                                            caret_key,
-                                            color_key,
-                                            f_bits,
-                                            w_bits,
-                                            g.clone(),
-                                        ));
+                                        *ed_cache_galley.borrow_mut() =
+                                            Some(crate::CachedEditGalley {
+                                                text: text.to_owned(),
+                                                caret: caret_key,
+                                                color: color_key,
+                                                font_size_bits: f_bits,
+                                                wrap_w_bits: w_bits,
+                                                ppp_bits,
+                                                fonts_gen,
+                                                font_atlas: font_atlas.clone(),
+                                                galley: g.clone(),
+                                            });
                                         g
                                     };
                                 let mut buffer = rich_edit::RunBuffer::with_typing(
@@ -5397,16 +5548,24 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                     .max_rect(inner_rect)
                                     .layout(egui::Layout::top_down(egui::Align::Min)),
                             );
-                            let (doc_uid, sheet_idx) = {
+                            let (doc_uid, sheet_idx, sheet_id) = {
                                 let rd = host.ctx();
-                                (rd.doc_uid, rd.sheet_idx)
+                                (rd.doc_uid, rd.sheet_idx, rd.wb.sheet(rd.sheet_idx).identity)
                             };
                             let wrap_w = fx_expanded_wrap_width(ed_rect.width(), scroll_alloc_w);
-                            let (resp, text_pos, galley_for_click) = egui::ScrollArea::vertical()
-                                .id_salt(("fx_idle_scroll", doc_uid, sheet_idx, r, c))
+                            let reset_scroll = fx_idle_scroll_should_reset(
+                                ui.ctx(),
+                                (doc_uid, sheet_idx, sheet_id, r, c),
+                            );
+                            let mut sa = egui::ScrollArea::vertical()
+                                .id_salt("fx_idle_scroll")
                                 .max_height((ed_rect.height() - 2.0).max(20.0))
                                 .auto_shrink([false, false])
-                                .drag_to_scroll(false)
+                                .drag_to_scroll(false);
+                            if reset_scroll {
+                                sa = sa.vertical_scroll_offset(0.0);
+                            }
+                            let (resp, text_pos, galley_for_click) = sa
                                 .show(&mut child, |ui| {
                                     let avail_w = ui.available_width().max(40.0);
                                     let galley = layout_fx_idle_expanded_galley(
@@ -5563,6 +5722,8 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                 }
                 ui.allocate_rect(rect, Sense::hover());
             });
+    } else {
+        clear_fx_idle_expanded_galley_cache(ctx);
     }
     host.draw_notice_banner(ctx);
 
@@ -6742,6 +6903,10 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
         close_status_appearance_popover(ctx);
         close_status_zoom_popover(ctx);
         crate::spotlight::close_popover(ctx);
+        status_feedback::clear_on_start(ctx);
+        clear_fx_idle_expanded_galley_cache(ctx);
+        clear_fx_idle_scroll_cell(ctx);
+        clear_wheel_zoom_remainder(ctx);
     } else if let Some((mut stat_mask, mut stat_sep, stat_snapshot)) = stat_popup_payload {
         let popup_active = draw_status_stats_popup(
             ctx,
@@ -7005,55 +7170,12 @@ pub(crate) fn update_phase5_central_grid_and_chrome_sync(
     {
         let fx_expanded = host.ctx().editor.fx_expanded;
         let scroll_alloc_w = ctx.style().spacing.scroll.allocated_width();
-        let caret_key = ed.buf.starts_with('=').then_some(ed.caret);
-        let color_key = text_color.to_array();
-        let f_bits = font.size.to_bits();
         let max_w = if fx_expanded {
             fx_expanded_wrap_width(ed_rect.width(), scroll_alloc_w)
         } else {
             ed_rect.width().max(1.0)
         };
-        let w_bits = max_w.to_bits();
-        let galley = {
-            let hit = ed
-                .cached_fx_preview_galley
-                .borrow()
-                .as_ref()
-                .filter(|(t, cc, ccol, cf, cw, exp, _)| {
-                    *cc == caret_key
-                        && *ccol == color_key
-                        && *cf == f_bits
-                        && *cw == w_bits
-                        && *exp == fx_expanded
-                        && t == &ed.buf
-                })
-                .map(|(_, _, _, _, _, _, g)| g.clone());
-            hit.unwrap_or_else(|| {
-                let mut job =
-                    formula_layout_job_with_caret(&ed.buf, caret_key, font, text_color);
-                job.wrap.max_width = max_w;
-                if fx_expanded {
-                    job.wrap.max_rows = usize::MAX;
-                    job.wrap.break_anywhere = false;
-                    job.wrap.overflow_character = None;
-                } else {
-                    job.wrap.max_rows = 1;
-                    job.wrap.break_anywhere = true;
-                    job.wrap.overflow_character = Some('…');
-                }
-                let g = ctx.fonts(|f| f.layout_job(job));
-                *ed.cached_fx_preview_galley.borrow_mut() = Some((
-                    ed.buf.clone(),
-                    caret_key,
-                    color_key,
-                    f_bits,
-                    w_bits,
-                    fx_expanded,
-                    g.clone(),
-                ));
-                g
-            })
-        };
+        let galley = layout_fx_grid_preview_galley(ctx, ed, text_color, font, max_w, fx_expanded);
         let pos = if fx_expanded {
             egui::pos2(ed_rect.left() + 8.0, ed_rect.top() + 3.0)
         } else {
@@ -8477,5 +8599,625 @@ mod tests {
         assert_eq!(parse_zoom_percent("9.9"), Err(ZoomPercentParseError::OutOfRange));
         assert_eq!(parse_zoom_percent("400.1"), Err(ZoomPercentParseError::OutOfRange));
         assert_eq!(parse_zoom_percent("500"), Err(ZoomPercentParseError::OutOfRange));
+    }
+
+    #[test]
+    fn h4_fx_idle_scroll_and_wheel_zoom_keep_egui_memory_bounded() {
+        let _env = crate::test_env::TestEnv::new("h4-fx-idle-scroll-and-wheel-zoom");
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.editor.fx_expanded = true;
+        app.editor.fx_bar_height_manual = true;
+        app.editor.fx_bar_height = 64.0;
+
+        let make_lines = |tag: u32| -> String {
+            (0..20)
+                .map(|i| format!("cell{tag}_line{i:02}_payload_text"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for r in 0..55u32 {
+            app.wb.sheets[0].set(
+                r,
+                0,
+                Cell {
+                    value: Value::Text(make_lines(r).into()),
+                    formula: None,
+                },
+            );
+        }
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024.0, 720.0));
+        let run_phase3 = |app: &mut crate::SheetApp, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = update_phase3_top_chrome_and_formula_bar(app, ctx);
+                },
+            )
+        };
+        let find_fx_text_y = |out: &egui::FullOutput, needle: &str| -> (f32, egui::Pos2) {
+            out.shapes
+                .iter()
+                .find_map(|s| {
+                    let egui::Shape::Text(t) = &s.shape else {
+                        return None;
+                    };
+                    if t.galley.text().contains(needle) {
+                        Some((t.pos.y, s.clip_rect.center()))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| panic!("expected formula bar text containing {needle}"))
+        };
+
+        // Warm up on A1
+        let _ = run_phase3(&mut app, vec![]);
+        let out_top = run_phase3(&mut app, vec![]);
+        let (y_top, fx_center) = find_fx_text_y(&out_top, "cell0_line00");
+        let mem_baseline = ctx.memory(|m| m.data.len());
+
+        // Scroll down inside the expanded idle formula bar while staying on A1, then let
+        // smooth-scroll animation settle before checking steady-state preservation.
+        let _ = run_phase3(&mut app, vec![egui::Event::PointerMoved(fx_center)]);
+        let _ = run_phase3(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(fx_center),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -80.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        for _ in 0..12 {
+            let _ = run_phase3(&mut app, vec![]);
+        }
+        let out_scrolled = run_phase3(&mut app, vec![]);
+        let (y_scrolled, _) = find_fx_text_y(&out_scrolled, "cell0_line00");
+        assert!(
+            y_scrolled < y_top - 10.0,
+            "expanded idle formula bar should scroll down on wheel input (top={y_top}, scrolled={y_scrolled})"
+        );
+
+        // Staying on the same cell A1 must preserve manual scroll position
+        let out_same_cell = run_phase3(&mut app, vec![]);
+        let (y_same_cell, _) = find_fx_text_y(&out_same_cell, "cell0_line00");
+        assert!(
+            (y_same_cell - y_scrolled).abs() < 0.5,
+            "staying on the same cell must preserve manual scroll offset (scrolled={y_scrolled}, same={y_same_cell})"
+        );
+
+        // Moving to a different cell must reset scroll offset back to top
+        app.sel = (1, 0);
+        app.sel_end = (1, 0);
+        let _ = run_phase3(&mut app, vec![]);
+        let out_next_cell = run_phase3(&mut app, vec![]);
+        let (y_next_cell, _) = find_fx_text_y(&out_next_cell, "cell1_line00");
+        assert!(
+            (y_next_cell - y_top).abs() < 0.5,
+            "moving to a different cell must reset idle formula bar scroll to top (top={y_top}, next={y_next_cell})"
+        );
+
+        // Visiting 50+ distinct cells must keep egui::Memory::data O(1) bounded
+        for r in 2..55u32 {
+            app.sel = (r, 0);
+            app.sel_end = (r, 0);
+            let _ = run_phase3(&mut app, vec![]);
+        }
+        let mem_after_cells = ctx.memory(|m| m.data.len());
+        assert!(
+            mem_after_cells <= mem_baseline + 4,
+            "visiting 55 cells must not leak per-cell ScrollArea state into egui::Memory (baseline={mem_baseline}, after={mem_after_cells})"
+        );
+
+        // Wheel zoom remainder across 50 distinct doc_uids must use a single constant slot
+        let mut z = 1.0_f32;
+        z = step_wheel_zoom(&ctx, 10, z, 2.0);
+        let mem_after_zoom_1 = ctx.memory(|m| m.data.len());
+        let z_same_doc_step2 = step_wheel_zoom(&ctx, 10, z, 2.0);
+        // Switching doc_uid resets accumulated remainder
+        let z_fresh_doc = step_wheel_zoom(&ctx, 11, z, 2.0);
+        // With wheel=2.0 and z=1.0: desired=1.003 -> display=1.00, remainder=+0.003;
+        // step 2 on same doc: (1.00+0.003)*1.003=1.006009 -> display=1.01;
+        // step 2 on new doc: (1.00+0.0)*1.003=1.003 -> display=1.00.
+        assert_eq!(z, 1.0);
+        assert_eq!(z_same_doc_step2, 1.01);
+        assert_eq!(z_fresh_doc, 1.0);
+        for doc_uid in 12..62u64 {
+            let _ = step_wheel_zoom(&ctx, doc_uid, 1.0, 2.0);
+        }
+        let mem_after_zoom_50 = ctx.memory(|m| m.data.len());
+        assert_eq!(
+            mem_after_zoom_50, mem_after_zoom_1,
+            "wheel_zoom_remainder must use a single constant slot across all doc_uids"
+        );
+    }
+
+    #[test]
+    fn m3_measure_fx_edit_wrapped_height_reuses_cached_fx_preview_galley_in_grid_edit() {
+        let _env = crate::test_env::TestEnv::new("m3-fx-edit-wrapped-height-cache");
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024.0, 720.0));
+        // Warm up context fonts
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |_| {},
+        );
+
+        let mut ed = EditState::new(
+            "=SUM(A1:A10) + \"long wrapped formula bar preview text that wraps over multiple lines\""
+                .into(),
+        );
+        ed.spot = EditSpot::Grid;
+        let text_color = theme::palette().text;
+        let wrap_w = 240.0_f32;
+        let font = egui::TextStyle::Body.resolve(&ctx.style());
+
+        // Simulate grid/editor.rs caching a different zoomed cell-width galley in `ed.cached_galley`.
+        let fake_cell_galley = ctx.fonts(|f| {
+            f.layout_job(egui::text::LayoutJob::simple(
+                ed.buf.clone(),
+                FontId::proportional(20.0),
+                text_color,
+                95.0,
+            ))
+        });
+        *ed.cached_galley.borrow_mut() = Some(crate::CachedEditGalley {
+            text: ed.buf.clone(),
+            caret: Some(ed.caret),
+            color: text_color.to_array(),
+            font_size_bits: 20.0_f32.to_bits(),
+            wrap_w_bits: 95.0_f32.to_bits(),
+            ppp_bits: ctx.pixels_per_point().to_bits(),
+            fonts_gen: crate::system_fonts::generation(),
+            font_atlas: grid_render_cache::FontAtlasId::current(&ctx),
+            galley: fake_cell_galley,
+        });
+
+        // 1) First measurement populates `cached_fx_preview_galley`
+        let h1 = measure_fx_edit_wrapped_height(&ctx, &ed, text_color, wrap_w);
+        let g1 = ed
+            .cached_fx_preview_galley
+            .borrow()
+            .as_ref()
+            .expect("EditSpot::Grid measurement must populate cached_fx_preview_galley")
+            .galley
+            .clone();
+        assert!((h1 - g1.size().y).abs() < 0.01);
+
+        // 2) Repeated measurement (e.g. cursor-blink/hover frames) hits cached_fx_preview_galley in O(1)
+        let h2 = measure_fx_edit_wrapped_height(&ctx, &ed, text_color, wrap_w);
+        let g2 = ed
+            .cached_fx_preview_galley
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .galley
+            .clone();
+        assert_eq!(h1, h2);
+        assert!(
+            std::sync::Arc::ptr_eq(&g1, &g2),
+            "measure_fx_edit_wrapped_height must hit cached_fx_preview_galley without relayout"
+        );
+
+        // 3) Phase 5 preview reuses the exact same Arc<Galley> without a second relayout
+        let g3 = layout_fx_grid_preview_galley(&ctx, &ed, text_color, font, wrap_w, true);
+        assert!(
+            std::sync::Arc::ptr_eq(&g1, &g3),
+            "Phase 5 preview must hit the exact galley populated by Phase 3"
+        );
+
+        // 4) Full Phase 3 + Phase 5 steady frames during EditSpot::Grid with fx_expanded == true
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.editor.fx_expanded = true;
+        app.editor.fx_bar_height_manual = false;
+        app.editing = Some(ed);
+
+        let run_full = |app: &mut crate::SheetApp| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let preview = update_phase3_top_chrome_and_formula_bar(app, ctx);
+                    let _ = update_phase5_central_grid_and_chrome_sync(app, ctx, preview);
+                },
+            );
+        };
+        run_full(&mut app);
+        let steady_g1 = app
+            .editing
+            .as_ref()
+            .unwrap()
+            .cached_fx_preview_galley
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .galley
+            .clone();
+        run_full(&mut app);
+        let steady_g2 = app
+            .editing
+            .as_ref()
+            .unwrap()
+            .cached_fx_preview_galley
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .galley
+            .clone();
+        assert!(
+            std::sync::Arc::ptr_eq(&steady_g1, &steady_g2),
+            "steady frames in EditSpot::Grid + fx_expanded must not relayout cached_fx_preview_galley"
+        );
+    }
+
+    #[test]
+    fn m4_fx_and_edit_galley_caches_invalidate_on_dpi_atlas_fonts_gen_and_clear_on_start() {
+        let _env = crate::test_env::TestEnv::new("m4-galley-cache-epochs");
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 600.0));
+
+        let step_ppp = |ppp: f32| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(ppp);
+            let _ = ctx.run(input, |_| {});
+        };
+        step_ppp(1.0);
+
+        let text: std::sync::Arc<str> =
+            "Long multi-line cell value for DPI/atlas invalidation check".into();
+        let color = theme::palette().text;
+        let wrap_w = 240.0_f32;
+        let font = egui::TextStyle::Body.resolve(&ctx.style());
+
+        // --- A. CachedFxIdleGalley ---
+        let idle_1 = layout_fx_idle_expanded_galley(&ctx, &text, color, wrap_w);
+        let idle_hit = layout_fx_idle_expanded_galley(&ctx, &text, color, wrap_w);
+        assert!(std::sync::Arc::ptr_eq(&idle_1, &idle_hit));
+
+        // DPI change invalidates CachedFxIdleGalley
+        step_ppp(1.5);
+        let idle_dpi = layout_fx_idle_expanded_galley(&ctx, &text, color, wrap_w);
+        assert!(
+            !std::sync::Arc::ptr_eq(&idle_1, &idle_dpi),
+            "CachedFxIdleGalley must invalidate when pixels_per_point changes"
+        );
+        assert_eq!(idle_dpi.pixels_per_point, 1.5);
+
+        // FontAtlasId change at same DPI invalidates CachedFxIdleGalley
+        let atlas_before = grid_render_cache::FontAtlasId::current(&ctx);
+        let mut defs = ctx.fonts(|fonts| fonts.lock().fonts.definitions().clone());
+        let prop = defs.families[&egui::FontFamily::Proportional].clone();
+        defs.families
+            .insert(egui::FontFamily::Name("m4-test-alias-1".into()), prop);
+        ctx.set_fonts(defs);
+        step_ppp(1.5);
+        assert!(
+            grid_render_cache::FontAtlasId::current(&ctx) != atlas_before,
+            "set_fonts must allocate a new FontAtlasId"
+        );
+        let idle_atlas = layout_fx_idle_expanded_galley(&ctx, &text, color, wrap_w);
+        assert!(
+            !std::sync::Arc::ptr_eq(&idle_dpi, &idle_atlas),
+            "CachedFxIdleGalley must invalidate when FontAtlasId changes"
+        );
+
+        // Stale fonts_gen invalidates CachedFxIdleGalley (replace cached galley with a sentinel
+        // so epaint's internal LayoutJob cache cannot mask a cache hit).
+        let sentinel_idle = ctx.fonts(|f| {
+            f.layout_job(egui::text::LayoutJob::simple(
+                "__sentinel_idle__".into(),
+                FontId::proportional(FX_IDLE_FONT_SIZE),
+                color,
+                wrap_w,
+            ))
+        });
+        ctx.data_mut(|d| {
+            let id = egui::Id::new(FX_IDLE_GALLEY_CACHE_ID);
+            if let Some(mut entry) = d.get_temp::<CachedFxIdleGalley>(id) {
+                entry.fonts_gen = entry.fonts_gen.wrapping_sub(1);
+                entry.galley = sentinel_idle.clone();
+                d.insert_temp(id, entry);
+            }
+        });
+        let idle_gen = layout_fx_idle_expanded_galley(&ctx, &text, color, wrap_w);
+        assert!(
+            !std::sync::Arc::ptr_eq(&sentinel_idle, &idle_gen)
+                && idle_gen.text() == text.as_ref(),
+            "CachedFxIdleGalley must invalidate when fonts_gen changes"
+        );
+        assert_eq!(
+            ctx.data(|d| {
+                d.get_temp::<CachedFxIdleGalley>(egui::Id::new(FX_IDLE_GALLEY_CACHE_ID))
+                    .unwrap()
+                    .fonts_gen
+            }),
+            crate::system_fonts::generation()
+        );
+
+        // Switching to empty cell clears CachedFxIdleGalley so large Arc<str> is not retained
+        let empty: std::sync::Arc<str> = "".into();
+        let _ = layout_fx_idle_expanded_galley(&ctx, &empty, color, wrap_w);
+        assert!(
+            ctx.data(|d| {
+                d.get_temp::<CachedFxIdleGalley>(egui::Id::new(FX_IDLE_GALLEY_CACHE_ID))
+                    .is_none()
+            }),
+            "empty cell must clear fx_idle_expanded_galley_cache"
+        );
+
+        // show_start clears CachedFxIdleGalley via Phase 4
+        let _ = layout_fx_idle_expanded_galley(&ctx, &text, color, wrap_w);
+        assert!(ctx.data(|d| {
+            d.get_temp::<CachedFxIdleGalley>(egui::Id::new(FX_IDLE_GALLEY_CACHE_ID))
+                .is_some()
+        }));
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = true;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                update_phase4_status_bar_and_sidebars(&mut *app, ctx);
+            },
+        );
+        assert!(
+            ctx.data(|d| {
+                d.get_temp::<CachedFxIdleGalley>(egui::Id::new(FX_IDLE_GALLEY_CACHE_ID))
+                    .is_none()
+            }),
+            "show_start must clear fx_idle_expanded_galley_cache"
+        );
+
+        // --- B. EditState::cached_fx_preview_galley ---
+        step_ppp(1.0);
+        let ed = EditState::new("=SUM(A1:B2)".into());
+        let prev_1 = layout_fx_grid_preview_galley(&ctx, &ed, color, font.clone(), wrap_w, true);
+        let prev_hit = layout_fx_grid_preview_galley(&ctx, &ed, color, font.clone(), wrap_w, true);
+        assert!(std::sync::Arc::ptr_eq(&prev_1, &prev_hit));
+
+        step_ppp(2.0);
+        let prev_dpi = layout_fx_grid_preview_galley(&ctx, &ed, color, font.clone(), wrap_w, true);
+        assert!(!std::sync::Arc::ptr_eq(&prev_1, &prev_dpi));
+
+        let mut defs2 = ctx.fonts(|fonts| fonts.lock().fonts.definitions().clone());
+        let prop2 = defs2.families[&egui::FontFamily::Proportional].clone();
+        defs2
+            .families
+            .insert(egui::FontFamily::Name("m4-test-alias-2".into()), prop2);
+        ctx.set_fonts(defs2);
+        step_ppp(2.0);
+        let prev_atlas =
+            layout_fx_grid_preview_galley(&ctx, &ed, color, font.clone(), wrap_w, true);
+        assert!(!std::sync::Arc::ptr_eq(&prev_dpi, &prev_atlas));
+
+        let sentinel_prev = ctx.fonts(|f| {
+            f.layout_job(egui::text::LayoutJob::simple(
+                "__sentinel_prev__".into(),
+                font.clone(),
+                color,
+                wrap_w,
+            ))
+        });
+        {
+            let mut slot = ed.cached_fx_preview_galley.borrow_mut();
+            let entry = slot.as_mut().unwrap();
+            entry.fonts_gen = entry.fonts_gen.wrapping_sub(1);
+            entry.galley = sentinel_prev.clone();
+        }
+        let prev_gen = layout_fx_grid_preview_galley(&ctx, &ed, color, font.clone(), wrap_w, true);
+        assert!(
+            !std::sync::Arc::ptr_eq(&sentinel_prev, &prev_gen)
+                && prev_gen.text() == ed.buf.as_str(),
+            "cached_fx_preview_galley must invalidate when fonts_gen changes"
+        );
+        assert_eq!(
+            ed.cached_fx_preview_galley
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .fonts_gen,
+            crate::system_fonts::generation()
+        );
+
+        // --- C. EditState::cached_galley ---
+        let run_layout_formula = |ppp: f32| -> std::sync::Arc<egui::Galley> {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(ppp);
+            let mut out_galley = None;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    out_galley = Some(ed.layout_formula_cached(ui, &ed.buf, font.clone(), wrap_w));
+                });
+            });
+            out_galley.unwrap()
+        };
+        let cg_1 = run_layout_formula(1.0);
+        let cg_hit = run_layout_formula(1.0);
+        assert!(std::sync::Arc::ptr_eq(&cg_1, &cg_hit));
+
+        let cg_dpi = run_layout_formula(1.5);
+        assert!(!std::sync::Arc::ptr_eq(&cg_1, &cg_dpi));
+
+        let mut defs3 = ctx.fonts(|fonts| fonts.lock().fonts.definitions().clone());
+        let prop3 = defs3.families[&egui::FontFamily::Proportional].clone();
+        defs3
+            .families
+            .insert(egui::FontFamily::Name("m4-test-alias-3".into()), prop3);
+        ctx.set_fonts(defs3);
+        let cg_atlas = run_layout_formula(1.5);
+        assert!(!std::sync::Arc::ptr_eq(&cg_dpi, &cg_atlas));
+
+        let sentinel_cg = ctx.fonts(|f| {
+            f.layout_job(egui::text::LayoutJob::simple(
+                "__sentinel_cg__".into(),
+                font.clone(),
+                color,
+                wrap_w,
+            ))
+        });
+        {
+            let mut slot = ed.cached_galley.borrow_mut();
+            let entry = slot.as_mut().unwrap();
+            entry.fonts_gen = entry.fonts_gen.wrapping_sub(1);
+            entry.galley = sentinel_cg.clone();
+        }
+        let cg_gen = run_layout_formula(1.5);
+        assert!(
+            !std::sync::Arc::ptr_eq(&sentinel_cg, &cg_gen)
+                && cg_gen.text() == ed.buf.as_str(),
+            "cached_galley must invalidate when fonts_gen changes"
+        );
+        assert_eq!(
+            ed.cached_galley.borrow().as_ref().unwrap().fonts_gen,
+            crate::system_fonts::generation()
+        );
+    }
+
+    #[test]
+    fn l1_sheet_comment_count_handles_notes_threads_and_overlaps() {
+        let mk_note = |r: u32, c: u32| sheetcore::notes::Note {
+            r,
+            c,
+            text: format!("note-{r}-{c}"),
+            author: "tester".into(),
+        };
+        let mk_thread = |r: u32, c: u32| sheetcore::notes::ThreadedComment {
+            r,
+            c,
+            resolved: false,
+            entries: vec![sheetcore::notes::ThreadEntry {
+                id: format!("t-{r}-{c}"),
+                author: "tester".into(),
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                text: "hello".into(),
+            }],
+        };
+
+        let cell_ref = |r: u32, c: u32| sheetcore::CellRef { row: r, col: c };
+        // Empty
+        let mut sh = sheetcore::Sheet::new("L1");
+        assert_eq!(sheet_comment_count(&sh), 0);
+
+        // Notes only
+        for r in 0..3 {
+            sh.notes.insert(cell_ref(r, 0), mk_note(r, 0));
+        }
+        assert_eq!(sheet_comment_count(&sh), 3);
+
+        // Threads only
+        let mut sh_threads = sheetcore::Sheet::new("ThreadsOnly");
+        for r in 0..4 {
+            sh_threads.threads.insert(cell_ref(r, 0), mk_thread(r, 0));
+        }
+        assert_eq!(sheet_comment_count(&sh_threads), 4);
+
+        // Both non-empty: threads.len() < notes.len() with overlap
+        sh.notes.insert(cell_ref(3, 0), mk_note(3, 0));
+        sh.notes.insert(cell_ref(4, 0), mk_note(4, 0)); // 5 notes: rows 0..5
+        sh.threads.insert(cell_ref(1, 0), mk_thread(1, 0)); // overlaps note (1, 0)
+        sh.threads.insert(cell_ref(9, 0), mk_thread(9, 0)); // disjoint
+        assert_eq!(sheet_comment_count(&sh), 6);
+
+        // Both non-empty: threads.len() > notes.len() with overlap
+        let mut sh_more_threads = sheetcore::Sheet::new("MoreThreads");
+        sh_more_threads.notes.insert(cell_ref(0, 0), mk_note(0, 0));
+        sh_more_threads.notes.insert(cell_ref(1, 0), mk_note(1, 0));
+        for r in 1..6 {
+            sh_more_threads
+                .threads
+                .insert(cell_ref(r, 0), mk_thread(r, 0));
+        }
+        // notes={0,1}, threads={1,2,3,4,5} -> union={0,1,2,3,4,5} = 6
+        assert_eq!(sheet_comment_count(&sh_more_threads), 6);
+
+        // Full overlap
+        let mut sh_full = sheetcore::Sheet::new("FullOverlap");
+        for r in 0..2 {
+            sh_full.notes.insert(cell_ref(r, 0), mk_note(r, 0));
+            sh_full.threads.insert(cell_ref(r, 0), mk_thread(r, 0));
+        }
+        assert_eq!(sheet_comment_count(&sh_full), 2);
+    }
+
+    #[test]
+    fn m5_phase4_show_start_clears_filter_popup_and_scroll_caches() {
+        let _env = crate::test_env::TestEnv::new("m5-phase4-show-start");
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 600.0));
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+
+        let popup_id = egui::Id::new("status_filter_conditions");
+        ctx.memory_mut(|m| m.open_popup(popup_id));
+        let _ = fx_idle_scroll_should_reset(&ctx, (1, 0, 1, 0, 0));
+        let _ = step_wheel_zoom(&ctx, 1, 1.0, 2.0);
+        assert!(ctx.memory(|m| m.is_popup_open(popup_id)));
+        assert!(ctx.data(|d| {
+            d.get_temp::<(u64, usize, u64, u32, u32)>(egui::Id::new(FX_IDLE_SCROLL_KEY_ID))
+                .is_some()
+        }));
+        assert!(ctx.data(|d| {
+            d.get_temp::<(u64, f32, f32)>(egui::Id::new(WHEEL_ZOOM_REMAINDER_ID))
+                .is_some()
+        }));
+
+        app.workspace.show_start = true;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                update_phase4_status_bar_and_sidebars(&mut *app, ctx);
+            },
+        );
+        assert!(
+            !ctx.memory(|m| m.is_popup_open(popup_id)),
+            "Phase 4 show_start must close status_filter_conditions popup"
+        );
+        assert!(ctx.data(|d| {
+            d.get_temp::<(u64, usize, u64, u32, u32)>(egui::Id::new(FX_IDLE_SCROLL_KEY_ID))
+                .is_none()
+        }));
+        assert!(ctx.data(|d| {
+            d.get_temp::<(u64, f32, f32)>(egui::Id::new(WHEEL_ZOOM_REMAINDER_ID))
+                .is_none()
+        }));
     }
 }

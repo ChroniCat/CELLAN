@@ -1885,7 +1885,13 @@ impl SheetApp {
         let w = (w_px as f32 * 0.75).clamp(72., 1600.);
         let h = (h_px as f32 * 0.75).clamp(54., 1200.);
         let mut ops = sheetcore::print::Out::default();
-        sheetcore::print::draw_chart_in_bounds(ch, (0., 0., w, h), false, &mut ops);
+        sheetcore::print::draw_chart_in_bounds_in(
+            ch,
+            (0., 0., w, h),
+            false,
+            self.wb.date_system,
+            &mut ops,
+        );
         match crate::native_print::render_out_to_png_bytes(w, h, 144, &ops)
             .and_then(|png| Ok((image::load_from_memory(&png)?.to_rgba8(), png))) {
             Ok((img, png)) => self.set_picture_clipboard(
@@ -6793,7 +6799,9 @@ impl SheetApp {
             "CfIcon3Symbols" => self.add_cf_iconset("3Symbols", 3),
             "CfIcon4Rating" => self.add_cf_iconset("4Rating", 4),
             "CfIcon5Quarters" => self.add_cf_iconset("5Quarters", 5),
-            "CfClearSel" => self.clear_cf(),
+            "CfClearSel" => {
+                let _ = self.clear_cf();
+            }
             "CfClearSheet" => {
                 let mut ran = false;
                 if self.mutate_cf(

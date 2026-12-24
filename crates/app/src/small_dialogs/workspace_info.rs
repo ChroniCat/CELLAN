@@ -1655,7 +1655,9 @@ pub(crate) fn show_compare_window<H: CompareWindowHost>(host: &mut H, ctx: &egui
     if closed {
         let c = host.compare_ctx_mut();
         c.compare.compare_window = false;
-        c.compare.compare = None;
+        if let Some((old_wb, _, _)) = c.compare.compare.take() {
+            crate::recalc_sched::drop_large_workbook_and_collect(*old_wb);
+        }
         c.caches.normal_page_breaks.reset_compare_cache();
         *c.status = tr("已关闭比较窗口", "Compare window closed").into();
     }
@@ -1728,7 +1730,9 @@ pub(crate) fn poll_compare_load(
     match loaded {
         Ok(wb) => {
             let n = wb.sheets.len();
-            compare.compare = Some((wb, 0, Vec2::ZERO));
+            if let Some((old_wb, _, _)) = compare.compare.replace((wb, 0, Vec2::ZERO)) {
+                crate::recalc_sched::drop_large_workbook_and_collect(*old_wb);
+            }
             caches.normal_page_breaks.reset_compare_cache();
             *status = if en {
                 let unit = if n == 1 { "sheet" } else { "sheets" };

@@ -1691,9 +1691,11 @@ impl SheetApp {
         let deleted_before = self.wb.sheets[sh_idx].deleted_charts.clone();
         if self.net.is_some() && !self.doc.collab.room_lost {
             let mut after = charts_before.to_vec();
+            let titles = after[idx].titles();
             if !f(&mut after[idx]) {
                 return false;
             }
+            after[idx].unlink_edited_titles(&titles);
             after[idx].content_dirty = true;
             after[idx].sync_axis_compat();
             return match self.submit_charts_patch_in_room(sh_idx, label, after, deleted_before) {
@@ -1710,7 +1712,9 @@ impl SheetApp {
         let changed = {
             let sh = self.wb.sheet_mut(sh_idx);
             let ch = &mut sh.charts[idx];
+            let titles = ch.titles();
             if f(ch) {
+                ch.unlink_edited_titles(&titles);
                 ch.content_dirty = true;
                 ch.sync_axis_compat();
                 sh.charts_dirty = true;
@@ -2286,12 +2290,13 @@ impl SheetApp {
         sh: &sheetcore::Sheet,
         ch: &Chart,
         dpi: u32,
+        date_system: sheetcore::DateSystem,
     ) -> Result<Vec<u8>, String> {
         let (w_px, h_px) = ch.size_px_on_sheet(sh);
         let w = (w_px as f32 * 0.75).clamp(72.0, 1600.0);
         let h = (h_px as f32 * 0.75).clamp(54.0, 1200.0);
         let mut ops = sheetcore::print::Out::default();
-        sheetcore::print::draw_chart_in_bounds(ch, (0.0, 0.0, w, h), false, &mut ops);
+        sheetcore::print::draw_chart_in_bounds_in(ch, (0.0, 0.0, w, h), false, date_system, &mut ops);
         crate::native_print::render_out_to_png_bytes(w, h, dpi.clamp(72, 360), &ops)
             .map_err(|e| format!("{e}"))
     }
@@ -2303,7 +2308,10 @@ impl SheetApp {
             let Some(ch) = sh.charts.get(idx) else {
                 return;
             };
-            (ch.title.clone(), Self::render_chart_png_bytes(sh, ch, dpi))
+            (
+                ch.title.clone(),
+                Self::render_chart_png_bytes(sh, ch, dpi, self.wb.date_system),
+            )
         };
         let png = match png_res {
             Ok(bytes) => bytes,
@@ -4419,7 +4427,9 @@ impl SheetApp {
         if self.net.is_some() && !self.doc.collab.room_lost {
             let mut next = self.wb.sheets[self.sheet_idx].charts.to_vec();
             if let Some(ch) = next.get_mut(ci) {
+                let titles = ch.titles();
                 f(ch);
+                ch.unlink_edited_titles(&titles);
                 ch.content_dirty = true;
                 ch.sync_axis_compat();
                 crate::chart_view::invalidate_overlay_content_hash(ch.uid.raw());
@@ -4430,7 +4440,9 @@ impl SheetApp {
         }
         let sh = self.wb.sheet_mut(self.sheet_idx);
         if let Some(ch) = sh.charts.get_mut(ci) {
+            let titles = ch.titles();
             f(ch);
+            ch.unlink_edited_titles(&titles);
             ch.content_dirty = true;
             ch.sync_axis_compat();
             crate::chart_view::invalidate_overlay_content_hash(ch.uid.raw());
@@ -10451,7 +10463,12 @@ mod tests {
         assert!(app.chart_templates().is_empty());
 
         // 5) 高清 PNG 渲染（2× 与 3×）保持真实 16:9 自由尺寸比例
-        let png_2x = SheetApp::render_chart_png_bytes(app.wb.sheet(0), &app.wb.sheet(0).charts[ci], 192)
+        let png_2x = SheetApp::render_chart_png_bytes(
+            app.wb.sheet(0),
+            &app.wb.sheet(0).charts[ci],
+            192,
+            app.wb.date_system,
+        )
             .expect("render 2x PNG");
         let img_2x = image::load_from_memory(&png_2x).expect("decode 2x PNG");
         let ratio = img_2x.width() as f64 / img_2x.height() as f64;
@@ -10461,7 +10478,12 @@ mod tests {
             img_2x.width(),
             img_2x.height()
         );
-        let png_3x = SheetApp::render_chart_png_bytes(app.wb.sheet(0), &app.wb.sheet(0).charts[ci], 288)
+        let png_3x = SheetApp::render_chart_png_bytes(
+            app.wb.sheet(0),
+            &app.wb.sheet(0).charts[ci],
+            288,
+            app.wb.date_system,
+        )
             .expect("render 3x PNG");
         let img_3x = image::load_from_memory(&png_3x).expect("decode 3x PNG");
         assert!(img_3x.width() > img_2x.width());

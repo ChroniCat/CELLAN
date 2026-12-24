@@ -3486,6 +3486,7 @@ struct CfColorEval<'a> {
     formulas: crate::formula::RuleFormulas,
     calc: Option<crate::formula::Calc<'a>>,
     sheet_index: usize,
+    date_system: crate::model::DateSystem,
 }
 
 impl<'a> CfColorEval<'a> {
@@ -3494,6 +3495,7 @@ impl<'a> CfColorEval<'a> {
         needs_stats: bool,
         needs_formula: bool,
         workbook: Option<(&'a crate::Workbook, usize)>,
+        date_system: crate::model::DateSystem,
     ) -> Self {
         let mut stats = crate::cf::CfStats::default();
         if needs_stats {
@@ -3523,18 +3525,25 @@ impl<'a> CfColorEval<'a> {
             formulas,
             calc,
             sheet_index,
+            date_system,
         }
     }
 
     #[inline]
     fn overlay(&mut self, sheet: &Sheet, r: u32, c: u32) -> crate::cf::Overlay {
         let row_rules = self.rule_index.row(&sheet.cf, r);
-        row_rules.overlay_at_with_eval(&self.stats, sheet, c, |f, dr, dc| {
-            let calc = self.calc.as_mut()?;
-            self.formulas.shifted(f, dr, dc).ok().map(|node| {
-                crate::formula::from_fvalue(&calc.eval_node_at(&node, self.sheet_index, (r, c)))
-            })
-        })
+        row_rules.overlay_at_with_eval_in(
+            &self.stats,
+            sheet,
+            c,
+            |f, dr, dc| {
+                let calc = self.calc.as_mut()?;
+                self.formulas.shifted(f, dr, dc).ok().map(|node| {
+                    crate::formula::from_fvalue(&calc.eval_node_at(&node, self.sheet_index, (r, c)))
+                })
+            },
+            self.date_system,
+        )
     }
 }
 
@@ -3639,7 +3648,13 @@ pub fn effective_cell_colors_in_workbook(
         return (static_fill, static_font);
     }
     let (needs_stats, needs_formula) = cf_requirements_for_spans(&sheet.cf, &[(c, spans)]);
-    let mut eval = CfColorEval::new(sheet, needs_stats, needs_formula, Some((wb, sheet_idx)));
+    let mut eval = CfColorEval::new(
+        sheet,
+        needs_stats,
+        needs_formula,
+        Some((wb, sheet_idx)),
+        wb.date_system,
+    );
     let ov = eval.overlay(sheet, r, c);
     (ov.fill.or(static_fill), ov.color.unwrap_or(static_font))
 }
@@ -4436,12 +4451,7 @@ impl Filter {
             .iter()
             .any(|(&col, df)| col >= c1 && col <= c2 && df.is_date());
         let today = if need_today {
-            let t1900 = crate::cf::today_excel_serial();
-            if sys == crate::model::DateSystem::D1904 {
-                t1900 - 1462
-            } else {
-                t1900
-            }
+            crate::cf::today_excel_serial_in(sys)
         } else {
             0
         };
@@ -4607,7 +4617,7 @@ impl Filter {
         let mut cf_eval = need_cf_colors.then(|| {
             let wb_ref = workbook
                 .or_else(|| local_cf_book.as_ref().map(|b| (b, 0)));
-            CfColorEval::new(sheet, cf_needs_stats, cf_needs_formula, wb_ref)
+            CfColorEval::new(sheet, cf_needs_stats, cf_needs_formula, wb_ref, sys)
         });
 
         let or_allows: HashMap<u32, AllowsMatcher<'_>> = or_cols
@@ -7395,7 +7405,7 @@ fn collect_column_dates_and_colors_with_hidden_in(
     let mut cf_eval = need_cf.then(|| {
         let wb_ref = workbook
             .or_else(|| local_cf_book.as_ref().map(|b| (b, 0)));
-        CfColorEval::new(sheet, cf_needs_stats, cf_needs_formula, wb_ref)
+        CfColorEval::new(sheet, cf_needs_stats, cf_needs_formula, wb_ref, sys)
     });
 
     struct ColorMetaAcc<'a> {

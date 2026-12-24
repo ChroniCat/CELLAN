@@ -2510,6 +2510,7 @@ mod xlfn_table_tests {
             cf: Vec::new(),
             dv: Vec::new(),
             charts: Vec::new(),
+            pivot_sources: Vec::new(),
             table_name: "Table1".into(),
             affected_range: (0, 0, 2, 2),
             label: String::new(),

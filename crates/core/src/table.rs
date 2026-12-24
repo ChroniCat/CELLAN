@@ -559,6 +559,90 @@ pub(crate) fn attach_with_tables(
     res
 }
 
+fn collect_rels_ids_and_prefix(xml: &str) -> (std::collections::HashSet<String>, String) {
+    let mut ids = std::collections::HashSet::new();
+    let mut prefix = String::new();
+    if let Ok(doc) = roxmltree::Document::parse(xml) {
+        let root = doc.root_element();
+        let raw_root = &xml[root.range()];
+        if let Some(qname) = raw_root
+            .strip_prefix('<')
+            .and_then(|s| s.split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>').next())
+            && let Some((pfx, _)) = qname.split_once(':')
+        {
+            prefix = format!("{pfx}:");
+        }
+        for node in root.descendants() {
+            if node.is_element()
+                && node.tag_name().name() == "Relationship"
+                && let Some(id) = node.attribute("Id")
+            {
+                ids.insert(id.to_owned());
+            }
+        }
+    } else {
+        for chunk in xml.split("<Relationship").skip(1) {
+            let end = chunk.find('>').unwrap_or(chunk.len());
+            if let Some(id) = attr_of(&chunk[..end], "Id") {
+                ids.insert(id);
+            }
+        }
+    }
+    (ids, prefix)
+}
+
+fn insert_relationships_xml(xml: &str, rels_add: &str) -> String {
+    if let Ok(doc) = roxmltree::Document::parse(xml) {
+        let root = doc.root_element();
+        if root.tag_name().name() == "Relationships" {
+            let range = root.range();
+            let raw = &xml[range.clone()];
+            let qname = raw
+                .strip_prefix('<')
+                .and_then(|s| {
+                    s.split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+                        .next()
+                })
+                .unwrap_or("Relationships");
+            if raw.ends_with("/>") {
+                let mut out = String::with_capacity(xml.len() + rels_add.len() + qname.len() + 4);
+                out.push_str(&xml[..range.end - 2]);
+                out.push('>');
+                out.push_str(rels_add);
+                out.push_str("</");
+                out.push_str(qname);
+                out.push('>');
+                out.push_str(&xml[range.end..]);
+                return out;
+            }
+            if let Some(close_rel) = raw.rfind("</") {
+                let insert_at = range.start + close_rel;
+                let mut out = String::with_capacity(xml.len() + rels_add.len());
+                out.push_str(&xml[..insert_at]);
+                out.push_str(rels_add);
+                out.push_str(&xml[insert_at..]);
+                return out;
+            }
+        }
+    }
+    xml.replace("</Relationships>", &format!("{rels_add}</Relationships>"))
+}
+
+fn read_table_part_id(path: &Path, entry_name: &str) -> Option<u32> {
+    let bytes = crate::patch::stage_read_part(path, entry_name)?;
+    let xml = std::str::from_utf8(&bytes).ok()?;
+    if let Ok(doc) = roxmltree::Document::parse(xml)
+        && let Some(id) = doc
+            .root_element()
+            .attribute("id")
+            .and_then(|v| v.parse::<u32>().ok())
+        && id > 0
+    {
+        return Some(id);
+    }
+    extract_table_id(entry_name, xml)
+}
+
 fn attach_with_tables_inner(
     path: &Path,
     sheet_name: &str,
@@ -573,30 +657,58 @@ fn attach_with_tables_inner(
     let rels_path = part.replace("worksheets/", "worksheets/_rels/") + ".rels";
 
     // Single pass over existing entry names (also sees staged additions/deletions).
-    let mut next_id = 1u32;
+    // Keep filename numbering (`table{part_no}.xml`) separate from workbook-unique
+    // `table/@id`, which must exceed both existing part numbers and existing `@id`s.
+    let mut next_part_no = 1u32;
+    let mut max_existing_id = 0u32;
     let mut rels_exists = false;
     for entry_name in crate::patch::stage_entries(path) {
         if entry_name == rels_path {
             rels_exists = true;
-        } else if let Some(n) = entry_name.strip_prefix("xl/tables/table")
-            && let Some(num) = n.strip_suffix(".xml").and_then(|v| v.parse::<u32>().ok())
-        {
-            next_id = next_id.max(num + 1);
+        } else if entry_name.starts_with("xl/tables/") && entry_name.ends_with(".xml") {
+            if let Some(n) = entry_name.strip_prefix("xl/tables/table")
+                && let Some(num) = n.strip_suffix(".xml").and_then(|v| v.parse::<u32>().ok())
+            {
+                next_part_no = next_part_no.max(num.saturating_add(1));
+            }
+            if let Some(existing_id) = read_table_part_id(path, &entry_name) {
+                max_existing_id = max_existing_id.max(existing_id);
+            }
         }
     }
+    let next_table_id = max_existing_id.max(next_part_no.saturating_sub(1)).saturating_add(1);
+
+    let (mut taken_rids, rel_pfx) = if rels_exists {
+        crate::patch::stage_read_part(path, &rels_path)
+            .and_then(|b| String::from_utf8(b).ok())
+            .map(|xml| collect_rels_ids_and_prefix(&xml))
+            .unwrap_or_default()
+    } else {
+        (std::collections::HashSet::new(), String::new())
+    };
 
     let mut new_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(tables.len() + 1);
+    let mut assigned: Vec<(u32, String)> = Vec::with_capacity(tables.len());
     let mut refs = String::new();
     for (i, t) in tables.iter().enumerate() {
-        let id = next_id + i as u32;
-        let rid = format!("rIdTable{id}");
+        let part_no = next_part_no + i as u32;
+        let table_id = next_table_id + i as u32;
+        let mut rid_num = table_id;
+        let rid = loop {
+            let cand = format!("rIdTable{rid_num}");
+            if taken_rids.insert(cand.clone()) {
+                break cand;
+            }
+            rid_num = rid_num.saturating_add(1);
+        };
         new_entries.push((
-            format!("xl/tables/table{id}.xml"),
-            table_xml_with_tables(t, id, formula_names).into_bytes(),
+            format!("xl/tables/table{part_no}.xml"),
+            table_xml_with_tables(t, table_id, formula_names).into_bytes(),
         ));
         refs.push_str(&format!(
-            "<Relationship Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/table{id}.xml\"/>"
+            "<{rel_pfx}Relationship Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/table{part_no}.xml\"/>"
         ));
+        assigned.push((part_no, rid));
     }
     if !rels_exists {
         let body = format!(
@@ -631,10 +743,9 @@ fn attach_with_tables_inner(
                         " xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
                     };
                     let mut parts_xml = String::new();
-                    for (i, _) in tables.iter().enumerate() {
+                    for (_, rid) in &assigned {
                         parts_xml.push_str(&format!(
-                            "<{pfx}tablePart{r_ns_attr} r:id=\"rIdTable{}\"/>",
-                            next_id + i as u32
+                            "<{pfx}tablePart{r_ns_attr} r:id=\"{rid}\"/>"
                         ));
                     }
                     let table_parts = format!(
@@ -656,18 +767,15 @@ fn attach_with_tables_inner(
         if name == rels_path {
             if let Ok(xml) = String::from_utf8(buf.clone()) {
                 if !xml.contains("/table\"") {
-                    return xml
-                        .replace("</Relationships>", &format!("{rels_add}</Relationships>"))
-                        .into_bytes();
+                    return insert_relationships_xml(&xml, &rels_add).into_bytes();
                 }
             }
         }
         if name == "[Content_Types].xml" {
             if let Ok(xml) = String::from_utf8(buf.clone()) {
                 let mut add = String::new();
-                for i in 0..tables.len() {
-                    let id = next_id + i as u32;
-                    let p = format!("/xl/tables/table{id}.xml");
+                for (part_no, _) in &assigned {
+                    let p = format!("/xl/tables/table{part_no}.xml");
                     if !xml.contains(&p) {
                         add.push_str(&format!(
                             "<Override PartName=\"{p}\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml\"/>"
@@ -1467,13 +1575,13 @@ pub fn convert_table_to_range(wb: &mut crate::model::Workbook, table_name: &str)
     }) else {
         return false;
     };
-    let table_name = wb.sheets[si]
+    let (table_name, table_display) = wb.sheets[si]
         .tables
         .iter()
         .find(|t| {
             t.name.eq_ignore_ascii_case(table_name) || t.display.eq_ignore_ascii_case(table_name)
         })
-        .map(|t| t.name.clone())
+        .map(|t| (t.name.clone(), t.display.clone()))
         .unwrap_or_default();
     let mut edits: Vec<(usize, u32, u32, std::sync::Arc<str>)> = Vec::new();
     for (sidx, sh) in wb.sheets.iter().enumerate() {
@@ -1742,6 +1850,7 @@ pub fn convert_table_to_range(wb: &mut crate::model::Workbook, table_name: &str)
         wb.sheets[sidx].charts[ci] = next_ch;
         wb.sheets[sidx].charts_dirty = true;
     }
+    let table_source = crate::pivot_parse::named_pivot_source(wb, Some(si), &table_name);
     let sh = &mut wb.sheets[si];
     let before = sh.tables.len();
     let removed_range = sh.tables.iter().find(|t| t.name.eq_ignore_ascii_case(&table_name))
@@ -1759,6 +1868,21 @@ pub fn convert_table_to_range(wb: &mut crate::model::Workbook, table_name: &str)
     }
     sh.tables_dirty = true;
     sh.edited = true;
+    for p in &mut wb.pivots {
+        if p.source_name.as_deref().is_some_and(|sn| {
+            sn.eq_ignore_ascii_case(&table_name)
+                || (!table_display.is_empty() && sn.eq_ignore_ascii_case(&table_display))
+        }) {
+            p.source_name = None;
+            // The table can have grown since the last refresh.
+            if let Some((_, rect)) = table_source.filter(|(_, rect)| {
+                rect.2 > rect.0 && (rect.1, rect.3) == (p.spec.source.1, p.spec.source.3)
+            }) {
+                p.spec.source = rect;
+            }
+            p.modified = true;
+        }
+    }
     true
 }
 
@@ -3169,4 +3293,251 @@ fn ocr_h10_rename_and_convert_bare_refs_special_chars_and_all_metadata() {
     assert_eq!(wb.sheets[0].dv[1].f1, "\"Amount,Qty\"");
     assert_eq!(wb.sheets[0].charts[0].source_range, "'Sales'!B2:B3");
     assert_eq!(wb.sheets[0].charts[0].series[0].val_ref, "'Sales'!B2:B3");
+}
+
+#[test]
+fn m2a_attach_separates_part_number_from_existing_table_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m2a_table_ids.xlsx");
+    let mut wb = crate::model::Workbook::new_blank();
+    wb.sheets[0].name = "S1".into();
+    wb.sheets[0].set(0, 0, crate::model::Cell { value: crate::model::Value::text("ColA"), formula: None });
+    wb.sheets[0].set(1, 0, crate::model::Cell { value: crate::model::Value::Number(1.0), formula: None });
+    let mut s2 = crate::model::Sheet::new("S2");
+    s2.set(0, 0, crate::model::Cell { value: crate::model::Value::text("ColB"), formula: None });
+    s2.set(1, 0, crate::model::Cell { value: crate::model::Value::Number(2.0), formula: None });
+    wb.sheets.push(s2);
+    crate::xlsx::save_atomic(&path, &wb).unwrap();
+
+    let t1 = Table {
+        name: "TableA".into(),
+        display: "TableA".into(),
+        range: (0, 0, 1, 0),
+        columns: vec!["ColA".into()],
+        header_row: true,
+        ..Default::default()
+    };
+    attach(&path, "S1", std::slice::from_ref(&t1)).unwrap();
+
+    // Rewrite xl/tables/table1.xml so its part number is 1 while its workbook-unique `@id` is 7.
+    let raw_t1 = String::from_utf8(crate::xlsx::read_part(&path, "xl/tables/table1.xml").unwrap()).unwrap();
+    let bumped_t1 = raw_t1.replacen("id=\"1\"", "id=\"7\"", 1);
+    crate::fixups::write_parts(&path, &[("xl/tables/table1.xml".into(), bumped_t1.into_bytes())]).unwrap();
+
+    let t2 = Table {
+        name: "TableB".into(),
+        display: "TableB".into(),
+        range: (0, 0, 1, 0),
+        columns: vec!["ColB".into()],
+        header_row: true,
+        ..Default::default()
+    };
+    attach(&path, "S2", std::slice::from_ref(&t2)).unwrap();
+
+    // Part number must be table2.xml while `@id` must be 8 (max(7, 2 - 1) + 1 = 8).
+    let t2_xml = String::from_utf8(
+        crate::xlsx::read_part(&path, "xl/tables/table2.xml")
+            .expect("table2.xml must be allocated by part number"),
+    )
+    .unwrap();
+    assert!(
+        t2_xml.contains(r#" id="8" "#),
+        "new table/@id must exceed existing table1.xml @id=7: {t2_xml}"
+    );
+    let ct = String::from_utf8(crate::xlsx::read_part(&path, "[Content_Types].xml").unwrap()).unwrap();
+    assert!(ct.contains("/xl/tables/table2.xml"), "{ct}");
+    let (reopened, diag) = crate::xlsx::load_diag(&path).unwrap();
+    assert!(diag.is_complete(), "{:?}", diag.problems);
+    assert_eq!(reopened.sheets[0].tables.len(), 1);
+    assert_eq!(reopened.sheets[1].tables.len(), 1);
+    assert_eq!(reopened.sheets[1].tables[0].name, "TableB");
+}
+
+#[test]
+fn m2b_attach_expands_self_closing_rels_and_avoids_rid_collision() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m2b_rels.xlsx");
+    let mut wb = crate::model::Workbook::new_blank();
+    wb.sheets[0].name = "SelfClose".into();
+    wb.sheets[0].set(0, 0, crate::model::Cell { value: crate::model::Value::text("H1"), formula: None });
+    wb.sheets[0].set(1, 0, crate::model::Cell { value: crate::model::Value::Number(10.0), formula: None });
+    let mut s2 = crate::model::Sheet::new("RidCollide");
+    s2.set(0, 0, crate::model::Cell { value: crate::model::Value::text("H2"), formula: None });
+    s2.set(1, 0, crate::model::Cell { value: crate::model::Value::Number(20.0), formula: None });
+    wb.sheets.push(s2);
+    crate::xlsx::save_atomic(&path, &wb).unwrap();
+
+    let targets = crate::patch::sheet_targets(&path).unwrap();
+    let p1 = targets["SelfClose"].clone();
+    let p2 = targets["RidCollide"].clone();
+    let r1 = p1.replace("worksheets/", "worksheets/_rels/") + ".rels";
+    let r2 = p2.replace("worksheets/", "worksheets/_rels/") + ".rels";
+
+    // Sheet1: self-closing <Relationships .../>
+    // Sheet2: existing hyperlink relationships occupying Id="rIdTable2" and Id="rIdTable3"
+    crate::fixups::write_parts(
+        &path,
+        &[
+            (
+                r1.clone(),
+                br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.to_vec(),
+            ),
+            (
+                r2.clone(),
+                br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdTable2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/1" TargetMode="External"/><Relationship Id="rIdTable3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/2" TargetMode="External"/></Relationships>"#.to_vec(),
+            ),
+        ],
+    )
+    .unwrap();
+
+    let t1 = Table {
+        name: "TableOne".into(),
+        display: "TableOne".into(),
+        range: (0, 0, 1, 0),
+        columns: vec!["H1".into()],
+        header_row: true,
+        ..Default::default()
+    };
+    let t2 = Table {
+        name: "TableTwo".into(),
+        display: "TableTwo".into(),
+        range: (0, 0, 1, 0),
+        columns: vec!["H2".into()],
+        header_row: true,
+        ..Default::default()
+    };
+    attach(&path, "SelfClose", std::slice::from_ref(&t1)).unwrap();
+    attach(&path, "RidCollide", std::slice::from_ref(&t2)).unwrap();
+
+    let rels1 = String::from_utf8(crate::xlsx::read_part(&path, &r1).unwrap()).unwrap();
+    let doc1 = roxmltree::Document::parse(&rels1).unwrap();
+    assert!(
+        doc1.descendants().any(|n| n.has_tag_name("Relationship")
+            && n.attribute("Type").is_some_and(|t| t.ends_with("/table"))),
+        "self-closing rels must expand to hold table relationship: {rels1}"
+    );
+
+    let rels2 = String::from_utf8(crate::xlsx::read_part(&path, &r2).unwrap()).unwrap();
+    let doc2 = roxmltree::Document::parse(&rels2).unwrap();
+    let mut ids2 = std::collections::HashSet::new();
+    let mut table_rid = None;
+    for n in doc2.descendants().filter(|n| n.has_tag_name("Relationship")) {
+        let id = n.attribute("Id").unwrap().to_owned();
+        assert!(ids2.insert(id.clone()), "duplicate rId {id} in {rels2}");
+        if n.attribute("Type").is_some_and(|t| t.ends_with("/table")) {
+            table_rid = Some(id);
+        }
+    }
+    let table_rid = table_rid.expect("Sheet2 must have a table relationship");
+    assert_ne!(table_rid, "rIdTable2");
+    assert_ne!(table_rid, "rIdTable3");
+    let sheet2_xml = String::from_utf8(crate::xlsx::read_part(&path, &p2).unwrap()).unwrap();
+    assert!(
+        sheet2_xml.contains(&format!(r#"r:id="{table_rid}""#)),
+        "worksheet tablePart must match collision-free {table_rid}: {sheet2_xml}"
+    );
+
+    let (reopened, diag) = crate::xlsx::load_diag(&path).unwrap();
+    assert!(diag.is_complete(), "{:?}", diag.problems);
+    assert_eq!(reopened.sheets[0].tables.len(), 1);
+    assert_eq!(reopened.sheets[0].tables[0].name, "TableOne");
+    assert_eq!(reopened.sheets[1].tables.len(), 1);
+    assert_eq!(reopened.sheets[1].tables[0].name, "TableTwo");
+}
+
+#[test]
+fn h8_convert_table_to_range_clears_pivot_source_name_and_rebuilds_xml() {
+    use crate::pivot::Agg;
+    use crate::pivot_engine::PivotTableModel;
+    use crate::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
+
+    let dir = tempfile::tempdir().unwrap();
+    let p1 = dir.path().join("h8_with_table.xlsx");
+    let p2 = dir.path().join("h8_after_convert.xlsx");
+
+    let mut wb = crate::model::Workbook::new_blank();
+    wb.sheets[0].name = "Sales".into();
+    {
+        let sh = &mut wb.sheets[0];
+        sh.set(0, 0, crate::model::Cell { value: crate::model::Value::text("Dept"), formula: None });
+        sh.set(0, 1, crate::model::Cell { value: crate::model::Value::text("Amount"), formula: None });
+        sh.set(1, 0, crate::model::Cell { value: crate::model::Value::text("A"), formula: None });
+        sh.set(1, 1, crate::model::Cell { value: crate::model::Value::Number(10.0), formula: None });
+        sh.set(2, 0, crate::model::Cell { value: crate::model::Value::text("B"), formula: None });
+        sh.set(2, 1, crate::model::Cell { value: crate::model::Value::Number(20.0), formula: None });
+        sh.tables.push(Table {
+            name: "Table1".into(),
+            display: "Table1".into(),
+            range: (0, 0, 2, 1),
+            columns: vec!["Dept".into(), "Amount".into()],
+            header_row: true,
+            ..Default::default()
+        });
+        sh.tables_dirty = true;
+    }
+    let src_id = wb.sheets[0].identity;
+    wb.sheets.push(crate::model::Sheet::new("PivotSheet"));
+    let spec = PivotSpec2 {
+        source: (0, 0, 2, 1),
+        rows: vec![AxisField::plain(0)],
+        cols: Vec::new(),
+        values: vec![ValueField {
+            col: 1,
+            agg: Agg::Sum,
+            label: None,
+            show_as: ShowAs::Normal,
+            base: None,
+        }],
+        filters: Vec::new(),
+        layout: PivotLayout::default(),
+    };
+    let mut pv = PivotTableModel::new("Pivot1".into(), "Sales".into(), Some(src_id), 1, (0, 0), spec);
+    pv.source_name = Some("table1".into());
+    wb.pivots.push(pv);
+    crate::xlsx::save_atomic(&p1, &wb).unwrap();
+
+    // Verify initial saved cache uses name="table1" (or Table1).
+    let cache1 = String::from_utf8(
+        crate::xlsx::read_part(&p1, "xl/pivotCache/pivotCacheDefinition1.xml").unwrap(),
+    )
+    .unwrap();
+    assert!(cache1.contains(r#"name="table1""#) || cache1.contains(r#"name="Table1""#), "{cache1}");
+
+    // Reload, convert Table1 to range, and save again.
+    let mut loaded = crate::xlsx::load(&p1).unwrap();
+    assert_eq!(loaded.pivots.len(), 1);
+    assert!(loaded.pivots[0].source_name.is_some());
+    assert!(!loaded.pivots[0].modified);
+    assert!(convert_table_to_range(&mut loaded, "Table1"));
+    assert_eq!(loaded.pivots[0].source_name, None);
+    assert!(loaded.pivots[0].modified);
+
+    crate::xlsx::save_atomic(&p2, &loaded).unwrap();
+    let mut cache_xmls = Vec::new();
+    {
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&p2).unwrap()).unwrap();
+        for i in 0..z.len() {
+            let name = z.name_for_index(i).unwrap().to_owned();
+            if name.contains("pivotCacheDefinition") && name.ends_with(".xml") {
+                let mut s = String::new();
+                std::io::Read::read_to_string(&mut z.by_index(i).unwrap(), &mut s).unwrap();
+                cache_xmls.push(s);
+            }
+        }
+    }
+    assert_eq!(cache_xmls.len(), 1);
+    let cache2 = &cache_xmls[0];
+    assert!(
+        !cache2.contains(r#"name="Table1""#) && !cache2.contains(r#"name="table1""#),
+        "converted table name must not dangle in pivotCacheDefinition: {cache2}"
+    );
+    assert!(
+        cache2.contains(r#"ref="A1:B3""#) && cache2.contains(r#"sheet="Sales""#),
+        "pivotCacheDefinition must fall back to worksheetSource ref + sheet: {cache2}"
+    );
+    let (reopened, diag) = crate::xlsx::load_diag(&p2).unwrap();
+    assert!(diag.is_complete(), "{:?}", diag.problems);
+    assert!(reopened.sheets[0].tables.is_empty());
+    assert_eq!(reopened.pivots.len(), 1);
+    assert_eq!(reopened.pivots[0].source_name, None);
 }

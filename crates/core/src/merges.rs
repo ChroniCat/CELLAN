@@ -408,7 +408,9 @@ pub(crate) fn parse_layout_with_palettes(
                         tag.push('"');
                     }
                     tag.push_str("/>");
-                    out.protection = crate::protection::parse_tag(&tag);
+                    // A model with protection means locked cells. A tag which only covers objects or
+                    // scenarios stays in the package and is written back unchanged.
+                    out.protection = crate::protection::parse_tag(&tag).filter(|p| p.sheet);
                 } else if name == "protectedRange" || name.ends_with(":protectedRange") {
                     let mut tag = String::from("<protectedRange");
                     for a in e.attributes().flatten() {

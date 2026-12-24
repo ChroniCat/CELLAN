@@ -4368,7 +4368,11 @@ impl Sheet {
         }
         let mut page_changed = false;
         if let Some((r1, c1, r2, c2)) = self.page.print_area {
-            let next = del_map.map_range(r1, r2).map(|(a, b)| (a, c1, b, c2));
+            let next = if r1 == 0 && r2 == crate::sync::MAX_ROWS - 1 {
+                Some((r1, c1, r2, c2))
+            } else {
+                del_map.map_range(r1, r2).map(|(a, b)| (a, c1, b, c2))
+            };
             if next != self.page.print_area {
                 self.page.print_area = next;
                 page_changed = true;
@@ -4753,12 +4757,21 @@ pub fn delete_row_intervals_wb(
         }
         del_map.map_range(r1, r2).map(|(a, b)| (a, c1, b, c2))
     };
+    let map_source_rect = |(r1, c1, r2, c2): (u32, u32, u32, u32)| {
+        if r1 > r2 || c1 > c2 {
+            return None;
+        }
+        if r1 == 0 && r2 == crate::sync::MAX_ROWS - 1 {
+            return Some((r1, c1, r2, c2));
+        }
+        del_map.map_range(r1, r2).map(|(a, b)| (a, c1, b, c2))
+    };
     let target_sid = wb.sheets[sheet_idx].identity;
     wb.pivots.retain_mut(|p| {
         let is_src = p.source_sheet_id == Some(target_sid)
             || p.source_sheet.eq_ignore_ascii_case(&target_name);
         if is_src {
-            let Some(new_src) = map_rect(p.spec.source) else {
+            let Some(new_src) = map_source_rect(p.spec.source) else {
                 if let Some(part) = p.imported_part.take() {
                     wb.pivots_removed_parts.push(part);
                 }
@@ -5862,5 +5875,47 @@ mod wave5_structural_tests {
         assert!(decoded.apply(&mut via_del, false));
         assert_eq!(via_del.sheet(0).dv.len(), 1);
         assert_eq!(via_del.sheet(0).dv[0].ranges, vec![(1, 0, 2, 0)]);
+    }
+
+    #[test]
+    fn m7_delete_row_intervals_preserves_full_axis_print_area_and_pivot_source() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].page.print_area = Some((0, 1, crate::sync::MAX_ROWS - 1, 4));
+        let mut pivot = crate::pivot_engine::PivotTableModel::new(
+            "Pivot1".into(),
+            wb.sheets[0].name.clone(),
+            Some(wb.sheets[0].identity),
+            0,
+            (0, 6),
+            crate::pivot_multi::PivotSpec2 {
+                source: (0, 0, crate::sync::MAX_ROWS - 1, 3),
+                rows: vec![crate::pivot_multi::AxisField::plain(0)],
+                cols: Vec::new(),
+                values: vec![crate::pivot_multi::ValueField {
+                    col: 1,
+                    agg: crate::pivot::Agg::Sum,
+                    label: None,
+                    show_as: crate::pivot_multi::ShowAs::Normal,
+                    base: None,
+                }],
+                filters: Vec::new(),
+                layout: crate::pivot_multi::PivotLayout::default(),
+            },
+        );
+        pivot.options.source_whole_columns = true;
+        pivot.rect = (0, 6, 10, 8);
+        wb.pivots.push(pivot);
+
+        delete_row_intervals_wb(&mut wb, 0, &[(2, 5)]);
+        assert_eq!(
+            wb.sheets[0].page.print_area,
+            Some((0, 1, crate::sync::MAX_ROWS - 1, 4)),
+            "full-axis print_area must remain pinned to 0..=MAX_ROWS-1 after row interval delete"
+        );
+        assert_eq!(
+            wb.pivots[0].spec.source,
+            (0, 0, crate::sync::MAX_ROWS - 1, 3),
+            "full-axis pivot source must remain pinned to 0..=MAX_ROWS-1 after row interval delete"
+        );
     }
 }

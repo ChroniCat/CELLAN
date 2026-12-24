@@ -189,8 +189,11 @@ impl Default for SheetProtection {
 }
 
 impl SheetProtection {
-    /// 用密码生成一份新的保护（SHA-512，随机盐）
+    /// 用密码生成一份新的保护（SHA-512，随机盐）；空密码返回无口令默认保护。
     pub fn new_with_password(pw: &str) -> Self {
+        if pw.is_empty() {
+            return Self::default();
+        }
         let salt = random_salt();
         let spin = 100_000u32;
         let hash = hash_password(pw, &salt, spin);
@@ -320,16 +323,18 @@ pub fn parse_tag(tag: &str) -> Option<SheetProtection> {
     let salt = attr("saltValue").unwrap_or_default();
     let spin = attr("spinCount").and_then(|v| v.parse().ok()).unwrap_or(0);
     let legacy = attr("password").and_then(|v| u16::from_str_radix(v.trim(), 16).ok());
-    let sheet = attr("sheet").map(|v| v == "1" || v == "true").unwrap_or(true);
-    if !sheet && hash.is_empty() && legacy.is_none() {
+    // Per ECMA-376 Part 1 §18.3.1.85 (CT_SheetProtection), sheet / objects / scenarios
+    // all default to false (0 = NOT protected) when omitted.
+    let sheet = attr("sheet").map(|v| v == "1" || v == "true").unwrap_or(false);
+    let objects = attr("objects").map(|v| v == "1" || v == "true").unwrap_or(false);
+    let scenarios = attr("scenarios").map(|v| v == "1" || v == "true").unwrap_or(false);
+    if !sheet && !objects && !scenarios && hash.is_empty() && legacy.is_none() {
         return None;
     }
     // 这些属性是「保护开关」：0/false = 允许，1/true = 禁止（Excel 只写允许的那几条）。
     let allowed = |name: &str| -> bool {
         matches!(attr(name).as_deref(), Some("0") | Some("false"))
     };
-    let objects = attr("objects").map(|v| v == "1" || v == "true").unwrap_or(true);
-    let scenarios = attr("scenarios").map(|v| v == "1" || v == "true").unwrap_or(true);
     let perms = ProtPerms {
         // 选择默认允许：只有显式 1 才是禁止
         select_locked: !matches!(attr("selectLockedCells").as_deref(), Some("1") | Some("true")),
@@ -362,6 +367,14 @@ pub fn parse_tag(tag: &str) -> Option<SheetProtection> {
     })
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// 工作簿结构保护（`xl/workbook.xml` 的 `<workbookProtection .../>`）
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorkbookProtection {
@@ -372,6 +385,18 @@ pub struct WorkbookProtection {
     pub legacy: Option<u16>,
     pub lock_structure: bool,
     pub lock_windows: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lock_revision: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub revisions_algorithm: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub revisions_hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub revisions_salt: String,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub revisions_spin: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisions_legacy: Option<u16>,
 }
 
 impl Default for WorkbookProtection {
@@ -384,6 +409,12 @@ impl Default for WorkbookProtection {
             legacy: None,
             lock_structure: true,
             lock_windows: false,
+            lock_revision: false,
+            revisions_algorithm: String::new(),
+            revisions_hash: String::new(),
+            revisions_salt: String::new(),
+            revisions_spin: 0,
+            revisions_legacy: None,
         }
     }
 }
@@ -408,11 +439,44 @@ impl WorkbookProtection {
             legacy: None,
             lock_structure,
             lock_windows,
+            ..Default::default()
         }
     }
 
     pub fn has_password(&self) -> bool {
         !self.algorithm.is_empty() || !self.hash.is_empty() || !self.salt.is_empty() || self.legacy.is_some()
+    }
+
+    pub fn has_revision_protection(&self) -> bool {
+        self.lock_revision
+            || !self.revisions_algorithm.is_empty()
+            || !self.revisions_hash.is_empty()
+            || !self.revisions_salt.is_empty()
+            || self.revisions_legacy.is_some()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.lock_structure
+            || self.lock_windows
+            || self.has_password()
+            || self.has_revision_protection()
+    }
+
+    pub fn clear_workbook_password(&mut self) {
+        self.algorithm.clear();
+        self.hash.clear();
+        self.salt.clear();
+        self.spin = 0;
+        self.legacy = None;
+    }
+
+    pub fn copy_revision_protection_from(&mut self, other: &Self) {
+        self.lock_revision = other.lock_revision;
+        self.revisions_algorithm = other.revisions_algorithm.clone();
+        self.revisions_hash = other.revisions_hash.clone();
+        self.revisions_salt = other.revisions_salt.clone();
+        self.revisions_spin = other.revisions_spin;
+        self.revisions_legacy = other.revisions_legacy;
     }
 
     pub fn verify(&self, pw: &str) -> bool {
@@ -427,6 +491,9 @@ impl WorkbookProtection {
         if self.lock_windows {
             attrs.push_str(" lockWindows=\"1\"");
         }
+        if self.lock_revision {
+            attrs.push_str(" lockRevision=\"1\"");
+        }
         if !self.algorithm.is_empty() || !self.hash.is_empty() || !self.salt.is_empty() {
             attrs.push_str(&format!(
                 " workbookAlgorithmName=\"{}\" workbookHashValue=\"{}\" workbookSaltValue=\"{}\" workbookSpinCount=\"{}\"",
@@ -434,6 +501,20 @@ impl WorkbookProtection {
             ));
         } else if let Some(h) = self.legacy {
             attrs.push_str(&format!(" workbookPassword=\"{:04X}\"", h));
+        }
+        if !self.revisions_algorithm.is_empty()
+            || !self.revisions_hash.is_empty()
+            || !self.revisions_salt.is_empty()
+        {
+            attrs.push_str(&format!(
+                " revisionsAlgorithmName=\"{}\" revisionsHashValue=\"{}\" revisionsSaltValue=\"{}\" revisionsSpinCount=\"{}\"",
+                crate::model::xml_escape(&self.revisions_algorithm),
+                crate::model::xml_escape(&self.revisions_hash),
+                crate::model::xml_escape(&self.revisions_salt),
+                self.revisions_spin
+            ));
+        } else if let Some(h) = self.revisions_legacy {
+            attrs.push_str(&format!(" revisionsPassword=\"{:04X}\"", h));
         }
         format!("<workbookProtection{attrs}/>")
     }
@@ -451,12 +532,25 @@ pub fn parse_workbook_tag(xml: &str) -> Option<WorkbookProtection> {
     let attr = |name: &str| tag.attribute(name).map(str::to_owned);
     let lock_structure = matches!(attr("lockStructure").as_deref(), Some("1") | Some("true"));
     let lock_windows = matches!(attr("lockWindows").as_deref(), Some("1") | Some("true"));
+    let lock_revision = matches!(attr("lockRevision").as_deref(), Some("1") | Some("true"));
     let algorithm = attr("workbookAlgorithmName").unwrap_or_default();
     let hash = attr("workbookHashValue").unwrap_or_default();
     let salt = attr("workbookSaltValue").unwrap_or_default();
     let spin = attr("workbookSpinCount").and_then(|v| v.parse().ok()).unwrap_or(0);
     let legacy = attr("workbookPassword").and_then(|v| u16::from_str_radix(v.trim(), 16).ok());
-    if !lock_structure && !lock_windows && hash.is_empty() && legacy.is_none() {
+    let revisions_algorithm = attr("revisionsAlgorithmName").unwrap_or_default();
+    let revisions_hash = attr("revisionsHashValue").unwrap_or_default();
+    let revisions_salt = attr("revisionsSaltValue").unwrap_or_default();
+    let revisions_spin = attr("revisionsSpinCount").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let revisions_legacy = attr("revisionsPassword").and_then(|v| u16::from_str_radix(v.trim(), 16).ok());
+    let has_workbook_password =
+        !algorithm.is_empty() || !hash.is_empty() || !salt.is_empty() || legacy.is_some();
+    let has_revision = lock_revision
+        || !revisions_algorithm.is_empty()
+        || !revisions_hash.is_empty()
+        || !revisions_salt.is_empty()
+        || revisions_legacy.is_some();
+    if !lock_structure && !lock_windows && !has_workbook_password && !has_revision {
         return None;
     }
     Some(WorkbookProtection {
@@ -467,6 +561,12 @@ pub fn parse_workbook_tag(xml: &str) -> Option<WorkbookProtection> {
         legacy,
         lock_structure,
         lock_windows,
+        lock_revision,
+        revisions_algorithm,
+        revisions_hash,
+        revisions_salt,
+        revisions_spin,
+        revisions_legacy,
     })
 }
 
@@ -716,5 +816,171 @@ mod tests {
         assert!(!allowed.scenarios);
         assert!(allowed.perms.edit_objects);
         assert!(allowed.perms.edit_scenarios);
+    }
+
+    /// C3: empty password produces passwordless default SheetProtection (`has_password() == false`).
+    #[test]
+    fn c3_empty_password_produces_passwordless_sheet_protection() {
+        let p = SheetProtection::new_with_password("");
+        assert_eq!(p, SheetProtection::default());
+        assert!(!p.has_password());
+        assert!(p.algorithm.is_empty() && p.hash.is_empty() && p.salt.is_empty());
+        assert_eq!(p.spin, 0);
+        assert_eq!(p.legacy, None);
+        assert!(p.verify(""));
+        let xml = p.to_xml();
+        assert!(!xml.contains("algorithmName"));
+        assert!(!xml.contains("hashValue"));
+        assert!(!xml.contains("password="));
+
+        // Externally authored legacy empty-string hash (0xCE4B) still reports has_password()
+        // and verifies empty string while rejecting non-empty passwords.
+        let ext_legacy = parse_tag(r#"<sheetProtection sheet="1" password="CE4B"/>"#)
+            .expect("legacy empty-string hash should parse");
+        assert!(ext_legacy.has_password());
+        assert!(ext_legacy.verify(""));
+        assert!(!ext_legacy.verify("wrong"));
+    }
+
+    /// H9: ECMA-376 §18.3.1.85 defaults sheet/objects/scenarios to false (unprotected).
+    #[test]
+    fn h9_parse_tag_defaults_sheet_objects_scenarios_to_false() {
+        let sheet_only = parse_tag(r#"<sheetProtection sheet="1"/>"#)
+            .expect("sheet=1 must parse");
+        assert!(sheet_only.sheet);
+        assert!(!sheet_only.objects, "omitted objects defaults to false");
+        assert!(!sheet_only.scenarios, "omitted scenarios defaults to false");
+        assert!(sheet_only.perms.edit_objects, "objects=0 allows editing objects");
+        assert!(sheet_only.perms.edit_scenarios, "scenarios=0 allows editing scenarios");
+
+        let objects_only = parse_tag(r#"<sheetProtection sheet="0" objects="1"/>"#)
+            .expect("objects-only protection must not be dropped");
+        assert!(!objects_only.sheet);
+        assert!(objects_only.objects);
+        assert!(!objects_only.scenarios);
+        assert!(!objects_only.perms.edit_objects);
+        assert!(objects_only.perms.edit_scenarios);
+
+        let scenarios_only = parse_tag(r#"<sheetProtection scenarios="true"/>"#)
+            .expect("scenarios-only protection must not be dropped");
+        assert!(!scenarios_only.sheet);
+        assert!(!scenarios_only.objects);
+        assert!(scenarios_only.scenarios);
+        assert!(scenarios_only.perms.edit_objects);
+        assert!(!scenarios_only.perms.edit_scenarios);
+
+        // Protecting only the objects leaves the cells free to edit in the opened workbook.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("objects_only.xlsx");
+        crate::xlsx::save(&path, &crate::model::Workbook::new_blank()).unwrap();
+        let part = "xl/worksheets/sheet1.xml";
+        let xml = String::from_utf8(crate::fixups::read_part(&path, part).unwrap()).unwrap();
+        for (tag, locked) in [
+            (r#"<sheetProtection objects="1"/>"#, false),
+            (r#"<sheetProtection sheet="1" objects="1"/>"#, true),
+        ] {
+            let end = if xml.contains("<sheetData/>") { "<sheetData/>" } else { "</sheetData>" };
+            crate::patch::append_entry(&path, part, xml.replacen(end, &format!("{end}{tag}"), 1).as_bytes()).unwrap();
+            let wb = crate::xlsx::load(&path).unwrap();
+            assert_eq!(wb.sheets[0].protection.is_some(), locked, "{tag}");
+        }
+
+        assert!(parse_tag(r#"<sheetProtection/>"#).is_none());
+        assert!(parse_tag(r#"<sheetProtection sheet="0"/>"#).is_none());
+        assert!(parse_tag(r#"<sheetProtection sheet="0" objects="0" scenarios="0"/>"#).is_none());
+    }
+
+    /// M8: workbook revision protection round-trips through XML, JSON wire format,
+    /// `patch::set_workbook_protection`, fresh `.xlsx` save, and delta `.xlsx` save (`fileSharing` edit).
+    #[test]
+    fn m8_workbook_revision_protection_roundtrips_xml_wire_fresh_and_delta_save() {
+        // 1. Revision-only legacy protection
+        let rev_legacy_xml = r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><workbookProtection lockRevision="1" revisionsPassword="ABCD"/></workbook>"#;
+        let rev_legacy = parse_workbook_tag(rev_legacy_xml).expect("revision-only legacy must parse");
+        assert!(!rev_legacy.lock_structure && !rev_legacy.lock_windows);
+        assert!(rev_legacy.lock_revision);
+        assert_eq!(rev_legacy.revisions_legacy, Some(0xABCD));
+        assert!(rev_legacy.has_revision_protection());
+        assert!(rev_legacy.is_active());
+        assert!(!rev_legacy.has_password());
+        assert_eq!(parse_workbook_tag(&rev_legacy.to_xml()), Some(rev_legacy.clone()));
+
+        // 2. Revision-only modern SHA-512 protection
+        let rev_sha_xml = r#"<workbookProtection lockRevision="1" revisionsAlgorithmName="SHA-512" revisionsHashValue="aGFzaA==" revisionsSaltValue="c2FsdA==" revisionsSpinCount="100000"/>"#;
+        let rev_sha = parse_workbook_tag(rev_sha_xml).expect("revision-only SHA-512 must parse");
+        assert!(rev_sha.lock_revision);
+        assert_eq!(rev_sha.revisions_algorithm, "SHA-512");
+        assert_eq!(rev_sha.revisions_hash, "aGFzaA==");
+        assert_eq!(rev_sha.revisions_salt, "c2FsdA==");
+        assert_eq!(rev_sha.revisions_spin, 100_000);
+        assert_eq!(rev_sha.revisions_legacy, None);
+        assert_eq!(parse_workbook_tag(&rev_sha.to_xml()), Some(rev_sha.clone()));
+
+        // 3. Empty <workbookProtection/> still returns None
+        assert!(parse_workbook_tag(r#"<workbookProtection/>"#).is_none());
+        assert!(parse_workbook_tag(r#"<workbookProtection lockStructure="0" lockWindows="0" lockRevision="0"/>"#).is_none());
+
+        // 4. Serde JSON wire compatibility:
+        //    - Legacy payload without revision fields deserializes cleanly.
+        //    - Default WorkbookProtection omits all 6 revision fields on serialize.
+        //    - Revision-protected WorkbookProtection round-trips identically.
+        let legacy_wire = r#"{"algorithm":"","hash":"","salt":"","spin":0,"legacy":null,"lock_structure":true,"lock_windows":false}"#;
+        let decoded_legacy: WorkbookProtection = serde_json::from_str(legacy_wire).unwrap();
+        assert_eq!(decoded_legacy, WorkbookProtection::default());
+        let default_json = serde_json::to_string(&WorkbookProtection::default()).unwrap();
+        assert!(!default_json.contains("lock_revision"));
+        assert!(!default_json.contains("revisions_"));
+        let rev_json = serde_json::to_string(&rev_sha).unwrap();
+        assert_eq!(serde_json::from_str::<WorkbookProtection>(&rev_json).unwrap(), rev_sha);
+
+        // 5. patch::set_workbook_protection preserves revision attributes and omits inactive tags.
+        let patched = crate::patch::set_workbook_protection(
+            r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><workbookPr/><sheets/></workbook>"#,
+            Some(&rev_sha),
+        );
+        assert_eq!(parse_workbook_tag(&patched), Some(rev_sha.clone()));
+        let inactive = WorkbookProtection {
+            lock_structure: false,
+            lock_windows: false,
+            ..Default::default()
+        };
+        assert!(!inactive.is_active());
+        let stripped = crate::patch::set_workbook_protection(&patched, Some(&inactive));
+        assert!(!stripped.contains("workbookProtection"));
+
+        // 6. End-to-end .xlsx fresh save + delta save (fileSharing edit triggering apply_workbook_protection).
+        let dir = tempfile::tempdir().unwrap();
+        let fresh_path = dir.path().join("rev-fresh.xlsx");
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.protection = Some(rev_sha.clone());
+        wb.protection_dirty = true;
+        crate::xlsx::save_atomic(&fresh_path, &wb).unwrap();
+
+        let mut loaded = crate::xlsx::load(&fresh_path).unwrap();
+        assert_eq!(loaded.protection, Some(rev_sha.clone()), "fresh save must preserve revision protection");
+
+        // Trigger delta save modifying only fileSharing (`protection_dirty = true`, calls `apply_workbook_protection`)
+        loaded.file_sharing = Some(crate::file_sharing::FileSharing::with_sha512_password(
+            true,
+            "Reviewer".into(),
+            "mod-pw",
+        ));
+        loaded.protection_dirty = true;
+        loaded.dirty = true;
+        crate::xlsx::save_atomic(&fresh_path, &loaded).unwrap();
+
+        let after_delta = crate::xlsx::load(&fresh_path).unwrap();
+        assert_eq!(
+            after_delta.protection,
+            Some(rev_sha),
+            "delta save with fileSharing edit must preserve workbook revision protection"
+        );
+        assert!(
+            after_delta
+                .file_sharing
+                .as_ref()
+                .is_some_and(|f| f.read_only_recommended && f.verify_password("mod-pw")),
+            "fileSharing update must also persist alongside revision protection"
+        );
     }
 }

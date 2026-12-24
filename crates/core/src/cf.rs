@@ -289,7 +289,18 @@ impl TimePeriod {
     }
     /// 按 Excel 1900 日期序列号判断某天是否命中目标日期段
     pub fn matches_serial(self, serial: f64, today_serial: i64) -> bool {
-        if !serial.is_finite() || serial < 1.0 {
+        self.matches_serial_in(serial, today_serial, crate::model::DateSystem::D1900)
+    }
+
+    /// 按指定日期系统（1900 / 1904）的序列号判断某天是否命中目标日期段
+    pub fn matches_serial_in(
+        self,
+        serial: f64,
+        today_serial: i64,
+        sys: crate::model::DateSystem,
+    ) -> bool {
+        let min_serial = if sys.is_1904() { 0.0 } else { 1.0 };
+        if !serial.is_finite() || serial < min_serial {
             return false;
         }
         let d = serial.floor() as i64;
@@ -299,9 +310,13 @@ impl TimePeriod {
             TimePeriod::Tomorrow => d == today_serial + 1,
             TimePeriod::Last7Days => d >= today_serial - 6 && d <= today_serial,
             TimePeriod::ThisWeek | TimePeriod::LastWeek | TimePeriod::NextWeek => {
-                // Excel 1900 serial: 1900-01-01 = 1 (Mon? serial 1 is Sun-offset; serial 44927 = 2023-01-01 Sunday, 44927 % 7 == 1)
-                // Verify: 2023-01-01 is Sunday. serial(2023,1,1) = 44927. (44927 - 1) % 7 = 0 -> Sunday = 0, Monday = 1 ... Saturday = 6.
-                let dow = (today_serial - 1).rem_euclid(7);
+                // D1900: 2023-01-01 (Sunday) = 44927 => (44927 - 1) % 7 = 0 -> Sun=0..Sat=6.
+                // D1904: 1904-01-01 (Friday) = 0, 2023-01-01 (Sunday) = 43465 => (43465 + 5) % 7 = 0.
+                let dow = if sys.is_1904() {
+                    (today_serial + 5).rem_euclid(7)
+                } else {
+                    (today_serial - 1).rem_euclid(7)
+                };
                 let week_start = today_serial - dow;
                 let (lo, hi) = match self {
                     TimePeriod::ThisWeek => (week_start, week_start + 6),
@@ -312,8 +327,15 @@ impl TimePeriod {
                 d >= lo && d <= hi
             }
             TimePeriod::ThisMonth | TimePeriod::LastMonth | TimePeriod::NextMonth => {
-                let (ty, tm, _) = serial_to_ymd_1900(today_serial);
-                let (y, m, _) = serial_to_ymd_1900(d);
+                let Some((ty, tm, _)) =
+                    crate::formula::functions::serial_to_date_in(sys, today_serial as f64)
+                else {
+                    return false;
+                };
+                let Some((y, m, _)) = crate::formula::functions::serial_to_date_in(sys, d as f64)
+                else {
+                    return false;
+                };
                 let (want_y, want_m) = match self {
                     TimePeriod::ThisMonth => (ty, tm),
                     TimePeriod::LastMonth => {
@@ -330,39 +352,14 @@ impl TimePeriod {
     }
 }
 
-/// 纯整数 Excel 1900 序列号转 (年, 月, 日)（兼容 1900-02-29 历史闰年槽）
-fn serial_to_ymd_1900(serial: i64) -> (i32, u32, u32) {
-    if serial <= 60 {
-        if serial == 60 {
-            return (1900, 2, 29);
-        }
-        if serial <= 31 {
-            return (1900, 1, serial.max(1) as u32);
-        }
-        return (1900, 2, (serial - 31) as u32);
-    }
-    // 1899-12-30 + serial days -> Howard Hinnant civil_from_days (days since 1970-01-01 = serial - 25569)
-    let z = serial - 25569 + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = y + i64::from(m <= 2);
-    (y as i32, m as u32, d as u32)
+/// 当前日期在指定日期系统（1900 / 1904）下的序列号（本地天粒度，与 `TODAY()` 同源）
+pub fn today_excel_serial_in(sys: crate::model::DateSystem) -> i64 {
+    crate::formula::functions::now_serial_uncached_in(sys).floor() as i64
 }
 
 /// 当前日期的 Excel 1900 序列号（天粒度）
 pub fn today_excel_serial() -> i64 {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    // 1970-01-01 在 Excel 1900 序列中是 25569
-    25569 + secs.div_euclid(86_400)
+    today_excel_serial_in(crate::model::DateSystem::D1900)
 }
 
 /// 数据条双向渲染几何信息（支持正负双向、零轴线与隐藏数值）
@@ -1074,56 +1071,16 @@ impl CfStats {
 
     /// 块级预求值所有非易失、位置无关的 `CfvoKind::Formula` 阈值（每个规则块仅求值 1 次），
     /// 避免在渲染每个可见单元格时重复执行 `eval_val(f, 0, 0)`。
-    pub fn precompute_formula_cfvos<FV>(&mut self, cf: &CfSheet, sheet: &Sheet, mut eval_val: FV)
+    pub fn precompute_formula_cfvos<FV>(&mut self, cf: &CfSheet, sheet: &Sheet, eval_val: FV)
     where
         FV: FnMut(&str, u32, u32) -> Option<Value>,
     {
-        self.formula_cfvos.clear();
-        let mut any = false;
-        let mut eval_slot = |bi: usize, ri: usize, slot: u16, cfvo: &Cfvo| {
-            if cfvo.kind != CfvoKind::Formula {
-                return;
-            }
-            let f = cfvo.formula.trim().strip_prefix('=').unwrap_or(cfvo.formula.trim()).trim();
-            if f.is_empty() || f.parse::<f64>().is_ok() || parse_a1(f).is_some() {
-                return;
-            }
-            if !cfvo_formula_is_block_cacheable(f) {
-                return;
-            }
-            let Some(val) = eval_val(f, 0, 0) else {
-                return;
-            };
-            let resolved = match val {
-                Value::Number(n) if n.is_finite() => Some(n),
-                _ => None,
-            };
-            self.formula_cfvos.insert((bi, ri, slot), (f.into(), resolved));
-            any = true;
-        };
-        for (bi, block) in cf.blocks.iter().enumerate() {
-            for (ri, rule) in block.rules.iter().enumerate() {
-                match &rule.kind {
-                    CfKind::Scale { points } => {
-                        for (slot, (c, _)) in points.iter().enumerate() {
-                            eval_slot(bi, ri, slot as u16, c);
-                        }
-                    }
-                    CfKind::IconSet { thresholds, .. } => {
-                        for (slot, c) in thresholds.iter().enumerate().skip(1) {
-                            eval_slot(bi, ri, slot as u16, c);
-                        }
-                    }
-                    CfKind::Bar { min, max, .. } => {
-                        eval_slot(bi, ri, 0, min);
-                        eval_slot(bi, ri, 1, max);
-                    }
-                    _ => {}
-                }
-            }
+        if let Some((formula_cfvos, version)) =
+            compute_formula_cfvos_cancellable(cf, sheet, eval_val, None)
+        {
+            self.formula_cfvos = formula_cfvos;
+            self.formula_cfvos_version = version;
         }
-        self.formula_cfvos_version =
-            any.then(|| (sheet.identity, sheet.cell_version().clone()));
     }
 
     /// 清除块级预求值的 `CfvoKind::Formula` 缓存。
@@ -1382,9 +1339,140 @@ fn block_inputs_match_def(block: &CfBlock, prev: &BlockInputs) -> bool {
     }
 }
 
-/// Compare only the stored pages touched by statistical rules. Unchanged blocks and unchanged
-/// 256-row `PageSlice`s reuse their cached numeric/duplicate summaries in `O(1)`.
-pub fn refresh_stats(sheet: &Sheet, into: &mut CfStats) -> bool {
+#[inline]
+fn is_cancelled(cancel: Option<&std::sync::atomic::AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn compute_formula_cfvos_cancellable<FV>(
+    cf: &CfSheet,
+    sheet: &Sheet,
+    mut eval_val: FV,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<(
+    HashMap<(usize, usize, u16), (Box<str>, Option<f64>)>,
+    Option<(u64, crate::store::CellVersion)>,
+)>
+where
+    FV: FnMut(&str, u32, u32) -> Option<Value>,
+{
+    let mut out: HashMap<(usize, usize, u16), (Box<str>, Option<f64>)> = HashMap::new();
+    let mut any = false;
+    let mut eval_slot = |bi: usize, ri: usize, slot: u16, cfvo: &Cfvo| -> bool {
+        if is_cancelled(cancel) {
+            return false;
+        }
+        if cfvo.kind != CfvoKind::Formula {
+            return true;
+        }
+        let f = cfvo.formula.trim().strip_prefix('=').unwrap_or(cfvo.formula.trim()).trim();
+        if f.is_empty() || f.parse::<f64>().is_ok() || parse_a1(f).is_some() {
+            return true;
+        }
+        if !cfvo_formula_is_block_cacheable(f) {
+            return true;
+        }
+        let Some(val) = eval_val(f, 0, 0) else {
+            return !is_cancelled(cancel);
+        };
+        if is_cancelled(cancel) {
+            return false;
+        }
+        let resolved = match val {
+            Value::Number(n) if n.is_finite() => Some(n),
+            _ => None,
+        };
+        out.insert((bi, ri, slot), (f.into(), resolved));
+        any = true;
+        true
+    };
+    for (bi, block) in cf.blocks.iter().enumerate() {
+        if is_cancelled(cancel) {
+            return None;
+        }
+        for (ri, rule) in block.rules.iter().enumerate() {
+            match &rule.kind {
+                CfKind::Scale { points } => {
+                    for (slot, (c, _)) in points.iter().enumerate() {
+                        if !eval_slot(bi, ri, slot as u16, c) {
+                            return None;
+                        }
+                    }
+                }
+                CfKind::IconSet { thresholds, .. } => {
+                    for (slot, c) in thresholds.iter().enumerate().skip(1) {
+                        if !eval_slot(bi, ri, slot as u16, c) {
+                            return None;
+                        }
+                    }
+                }
+                CfKind::Bar { min, max, .. } => {
+                    if !eval_slot(bi, ri, 0, min) || !eval_slot(bi, ri, 1, max) {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let version = any.then(|| (sheet.identity, sheet.cell_version().clone()));
+    Some((out, version))
+}
+
+enum PlannedDup {
+    Clear,
+    Replace(
+        std::sync::Arc<HashMap<String, usize>>,
+        std::sync::Arc<crate::sort_filter::FxHashMap<u64, usize>>,
+    ),
+    Delta {
+        removed: Vec<(SliceCacheKey, usize)>,
+        added: Vec<(SliceCacheKey, std::sync::Arc<DupSliceCounts>)>,
+    },
+}
+
+enum PlannedBlockAction {
+    Reuse,
+    ClearOnly,
+    ClearEmpty {
+        needs_num: bool,
+        needs_dup: bool,
+    },
+    Replace {
+        range: Option<(f64, f64)>,
+        avg: Option<f64>,
+        count: Option<usize>,
+        sorted: Option<std::sync::Arc<Vec<f64>>>,
+        percentiles: Vec<(u64, f64)>,
+        top_thresholds: Vec<(usize, f64)>,
+        dup: PlannedDup,
+    },
+}
+
+struct PlannedStats {
+    reset_all: bool,
+    blocks: Vec<(usize, PlannedBlockAction)>,
+    next_slice_cache: HashMap<SliceCacheKey, SliceSummary>,
+    next_dup_slice_cache: HashMap<SliceCacheKey, std::sync::Arc<DupSliceCounts>>,
+}
+
+enum PreparedRefresh {
+    Unchanged,
+    InputsMatchedOnly,
+    Planned {
+        inputs: Vec<BlockInputs>,
+        plan: PlannedStats,
+    },
+}
+
+fn prepare_refresh_stats(
+    sheet: &Sheet,
+    into: &CfStats,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<PreparedRefresh> {
+    if is_cancelled(cancel) {
+        return None;
+    }
     if into.cached_sheet_id == sheet.identity
         && into.cached_cell_version.as_ref() == Some(sheet.cell_version())
         && let Some(prev) = into.inputs.as_ref()
@@ -1394,28 +1482,85 @@ pub fn refresh_stats(sheet: &Sheet, into: &mut CfStats) -> bool {
             .zip(sheet.cf.blocks.iter())
             .all(|(p, block)| block_inputs_match_def(block, p))
     {
-        return false;
+        return Some(PreparedRefresh::Unchanged);
     }
-    let inputs: Vec<_> = sheet.cf.blocks.iter().map(|block| {
+    let mut inputs = Vec::with_capacity(sheet.cf.blocks.len());
+    for block in &sheet.cf.blocks {
+        if is_cancelled(cancel) {
+            return None;
+        }
         let (numeric, percentile_bits, top_specs, duplicates) = requirements(block);
-        let ranges = if numeric || duplicates {
-            block.ranges.iter().map(|&rect| (rect, sheet.cf_pages(rect))).collect()
-        } else { Vec::new() };
-        BlockInputs { numeric, percentile_bits, top_specs, duplicates, ranges }
-    }).collect();
-    if into.inputs.as_ref() == Some(&inputs) {
-        into.cached_sheet_id = sheet.identity;
-        into.cached_cell_version = Some(sheet.cell_version().clone());
-        return false;
+        let mut ranges = Vec::new();
+        if numeric || duplicates {
+            ranges.reserve(block.ranges.len());
+            for &rect in &block.ranges {
+                if is_cancelled(cancel) {
+                    return None;
+                }
+                ranges.push((rect, sheet.cf_pages(rect)));
+            }
+        }
+        inputs.push(BlockInputs {
+            numeric,
+            percentile_bits,
+            top_specs,
+            duplicates,
+            ranges,
+        });
     }
-    // Keep `prev_inputs` alive until `next_cache` is built so `Arc::as_ptr` keys cannot be ABA-reused.
-    let prev_inputs = into.inputs.take();
-    compute_stats_with_slices(&sheet.cf, sheet, prev_inputs.as_deref(), Some(&inputs), into);
-    drop(prev_inputs);
-    into.inputs = Some(inputs);
-    into.cached_sheet_id = sheet.identity;
-    into.cached_cell_version = Some(sheet.cell_version().clone());
-    true
+    if into.inputs.as_ref() == Some(&inputs) {
+        return Some(PreparedRefresh::InputsMatchedOnly);
+    }
+    // `into.inputs` stays alive while `plan_stats_with_slices` builds `next_*_slice_cache`,
+    // preventing ABA reuse of `Arc::as_ptr` keys and keeping `into` completely untouched on cancel.
+    let plan = plan_stats_with_slices(
+        &sheet.cf,
+        sheet,
+        into.inputs.as_deref(),
+        Some(&inputs),
+        into,
+        cancel,
+    )?;
+    Some(PreparedRefresh::Planned { inputs, plan })
+}
+
+fn commit_prepared_refresh(sheet: &Sheet, into: &mut CfStats, prepared: PreparedRefresh) -> bool {
+    match prepared {
+        PreparedRefresh::Unchanged => false,
+        PreparedRefresh::InputsMatchedOnly => {
+            into.cached_sheet_id = sheet.identity;
+            into.cached_cell_version = Some(sheet.cell_version().clone());
+            false
+        }
+        PreparedRefresh::Planned { inputs, plan } => {
+            commit_planned_stats(into, plan);
+            into.inputs = Some(inputs);
+            into.cached_sheet_id = sheet.identity;
+            into.cached_cell_version = Some(sheet.cell_version().clone());
+            true
+        }
+    }
+}
+
+/// Compare only the stored pages touched by statistical rules. Unchanged blocks and unchanged
+/// 256-row `PageSlice`s reuse their cached numeric/duplicate summaries in `O(1)`.
+pub fn refresh_stats(sheet: &Sheet, into: &mut CfStats) -> bool {
+    let prepared = prepare_refresh_stats(sheet, into, None).expect("uncancelled refresh");
+    commit_prepared_refresh(sheet, into, prepared)
+}
+
+/// Cooperative-cancellation variant of [`refresh_stats`]. Returns `None` if `cancel` is set
+/// before completion, leaving `into` completely unmutated.
+pub fn refresh_stats_cancellable(
+    sheet: &Sheet,
+    into: &mut CfStats,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<bool> {
+    let prepared = prepare_refresh_stats(sheet, into, Some(cancel))?;
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    Some(commit_prepared_refresh(sheet, into, prepared))
 }
 
 pub fn compute_stats(cf: &CfSheet, sheet: &Sheet, into: &mut CfStats) {
@@ -1425,7 +1570,9 @@ pub fn compute_stats(cf: &CfSheet, sheet: &Sheet, into: &mut CfStats) {
     into.slice_cache.clear();
     into.dup_slice_cache.clear();
     into.clear_formula_cfvos();
-    compute_stats_with_slices(cf, sheet, None, None, into);
+    let plan =
+        plan_stats_with_slices(cf, sheet, None, None, into, None).expect("uncancelled compute");
+    commit_planned_stats(into, plan);
 }
 
 /// 刷新统计并同步按块预求值 `CfvoKind::Formula`（每个规则块仅求值 1 次）。
@@ -1447,28 +1594,75 @@ pub fn refresh_stats_with_eval_opts<FV>(
 where
     FV: FnMut(&str, u32, u32) -> Option<Value>,
 {
-    let stats_changed = refresh_stats(sheet, into);
+    refresh_stats_with_eval_opts_impl(sheet, into, eval_val, force_formula_cfvos, None)
+        .expect("uncancelled refresh")
+}
+
+/// Cooperative-cancellation variant of [`refresh_stats_with_eval_opts`]. Returns `None` if
+/// `cancel` is triggered at any point during range scanning or formula-threshold evaluation,
+/// leaving `into` (both statistical aggregates and `formula_cfvos`) completely unmutated.
+pub fn refresh_stats_with_eval_opts_cancellable<FV>(
+    sheet: &Sheet,
+    into: &mut CfStats,
+    eval_val: FV,
+    force_formula_cfvos: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<bool>
+where
+    FV: FnMut(&str, u32, u32) -> Option<Value>,
+{
+    refresh_stats_with_eval_opts_impl(sheet, into, eval_val, force_formula_cfvos, Some(cancel))
+}
+
+fn refresh_stats_with_eval_opts_impl<FV>(
+    sheet: &Sheet,
+    into: &mut CfStats,
+    eval_val: FV,
+    force_formula_cfvos: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<bool>
+where
+    FV: FnMut(&str, u32, u32) -> Option<Value>,
+{
+    let prepared = prepare_refresh_stats(sheet, into, cancel)?;
+    let stats_will_change = matches!(prepared, PreparedRefresh::Planned { .. });
     let has_formula_cfvo = sheet
         .cf
         .blocks
         .iter()
         .any(|b| b.rules.iter().any(|r| rule_has_formula_cfvo(&r.kind)));
     if !has_formula_cfvo {
+        if is_cancelled(cancel) {
+            return None;
+        }
+        let stats_changed = commit_prepared_refresh(sheet, into, prepared);
         let had = !into.formula_cfvos.is_empty();
         into.clear_formula_cfvos();
-        return stats_changed || had;
+        return Some(stats_changed || had);
     }
     let version_matches = !force_formula_cfvos
         && into
             .formula_cfvos_version
             .as_ref()
             .is_some_and(|(id, ver)| *id == sheet.identity && ver == sheet.cell_version());
-    if stats_changed || !version_matches {
-        let prev = into.formula_cfvos.clone();
-        into.precompute_formula_cfvos(&sheet.cf, sheet, eval_val);
-        return stats_changed || prev != into.formula_cfvos;
+    let next_cfvos = if stats_will_change || !version_matches {
+        Some(compute_formula_cfvos_cancellable(
+            &sheet.cf, sheet, eval_val, cancel,
+        )?)
+    } else {
+        None
+    };
+    if is_cancelled(cancel) {
+        return None;
     }
-    false
+    let stats_changed = commit_prepared_refresh(sheet, into, prepared);
+    if let Some((formula_cfvos, version)) = next_cfvos {
+        let cfvos_changed = into.formula_cfvos != formula_cfvos;
+        into.formula_cfvos = formula_cfvos;
+        into.formula_cfvos_version = version;
+        return Some(stats_changed || cfvos_changed);
+    }
+    Some(false)
 }
 
 /// 全量计算统计并按块预求值 `CfvoKind::Formula`。
@@ -1492,86 +1686,78 @@ fn clear_block_stats(into: &mut CfStats, bi: usize) {
     into.formula_cfvos.retain(|&(b, _, _), _| b != bi);
 }
 
-fn compute_stats_with_slices(
+fn plan_stats_with_slices(
     cf: &CfSheet,
     sheet: &Sheet,
     prev_inputs: Option<&[BlockInputs]>,
     precomputed: Option<&[BlockInputs]>,
-    into: &mut CfStats,
-) {
+    existing: &CfStats,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<PlannedStats> {
+    if is_cancelled(cancel) {
+        return None;
+    }
     let can_reuse_blocks = prev_inputs.is_some_and(|prev| prev.len() == cf.blocks.len())
         && precomputed.is_some_and(|cur| cur.len() == cf.blocks.len());
-    if !can_reuse_blocks {
-        into.ranges.clear();
-        into.averages.clear();
-        into.counts.clear();
-        into.sorted.clear();
-        into.percentiles.clear();
-        into.top_thresholds.clear();
-        into.dup_counts.clear();
-        into.dup_num_counts.clear();
-        into.clear_formula_cfvos();
-    }
     if cf.blocks.is_empty() {
-        into.slice_cache.clear();
-        into.dup_slice_cache.clear();
-        return;
+        return Some(PlannedStats {
+            reset_all: !can_reuse_blocks,
+            blocks: Vec::new(),
+            next_slice_cache: HashMap::new(),
+            next_dup_slice_cache: HashMap::new(),
+        });
     }
     let bounds = sheet.used_bounds();
     let mut next_slice_cache: HashMap<SliceCacheKey, SliceSummary> = HashMap::new();
     let mut next_dup_slice_cache: HashMap<SliceCacheKey, std::sync::Arc<DupSliceCounts>> =
         HashMap::new();
+    let mut planned_blocks = Vec::with_capacity(cf.blocks.len());
 
     for (i, block) in cf.blocks.iter().enumerate() {
+        if is_cancelled(cancel) {
+            return None;
+        }
         // Fast per-block reuse when block `i`'s rules and intersecting `PageSlice`s did not change!
         if can_reuse_blocks
             && let (Some(prev_bi), Some(cur_bi)) =
                 (prev_inputs.and_then(|p| p.get(i)), precomputed.and_then(|c| c.get(i)))
             && prev_bi == cur_bi
         {
+            let mut copied = 0usize;
             for (_, slices) in &cur_bi.ranges {
                 for slice in slices {
+                    copied += 1;
+                    if (copied & 63) == 0 && is_cancelled(cancel) {
+                        return None;
+                    }
                     let key = slice_cache_key(slice);
-                    if let Some(&sum) = into.slice_cache.get(&key) {
+                    if let Some(&sum) = existing.slice_cache.get(&key) {
                         next_slice_cache.insert(key, sum);
                     }
-                    if let Some(dup_arc) = into.dup_slice_cache.get(&key) {
+                    if let Some(dup_arc) = existing.dup_slice_cache.get(&key) {
                         next_dup_slice_cache.insert(key, dup_arc.clone());
                     }
                 }
             }
+            planned_blocks.push((i, PlannedBlockAction::Reuse));
             continue;
-        }
-        if can_reuse_blocks {
-            // Keep existing `dup_counts[&i]` temporarily for incremental diff update if applicable.
-            into.ranges.remove(&i);
-            into.averages.remove(&i);
-            into.counts.remove(&i);
-            into.sorted.remove(&i);
-            into.percentiles.retain(|&(b, _), _| b != i);
-            into.top_thresholds.retain(|&(b, _), _| b != i);
-            if !block.rules.iter().any(|r| matches!(r.kind, CfKind::Dup { .. })) {
-                into.dup_counts.remove(&i);
-                into.dup_num_counts.remove(&i);
-            }
         }
 
         let (needs_num, percentile_bits, top_specs, needs_dup) = requirements(block);
         let needs_sort = !percentile_bits.is_empty();
         let needs_top = !top_specs.is_empty();
         if !needs_num && !needs_dup {
-            clear_block_stats(into, i);
+            planned_blocks.push((i, PlannedBlockAction::ClearOnly));
             continue;
         }
         let Some((ur1, uc1, ur2, uc2)) = bounds else {
-            clear_block_stats(into, i);
-            if needs_num {
-                into.counts.insert(i, 0);
-            }
-            if needs_dup {
-                into.dup_counts.insert(i, std::sync::Arc::new(HashMap::new()));
-                into.dup_num_counts.insert(i, std::sync::Arc::new(Default::default()));
-            }
+            planned_blocks.push((
+                i,
+                PlannedBlockAction::ClearEmpty {
+                    needs_num,
+                    needs_dup,
+                },
+            ));
             continue;
         };
         let mut clamped: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(block.ranges.len());
@@ -1585,14 +1771,13 @@ fn compute_stats_with_slices(
             }
         }
         if clamped.is_empty() {
-            clear_block_stats(into, i);
-            if needs_num {
-                into.counts.insert(i, 0);
-            }
-            if needs_dup {
-                into.dup_counts.insert(i, std::sync::Arc::new(HashMap::new()));
-                into.dup_num_counts.insert(i, std::sync::Arc::new(Default::default()));
-            }
+            planned_blocks.push((
+                i,
+                PlannedBlockAction::ClearEmpty {
+                    needs_num,
+                    needs_dup,
+                },
+            ));
             continue;
         }
 
@@ -1602,6 +1787,7 @@ fn compute_stats_with_slices(
         let mut sum = 0.0;
         let mut n = 0usize;
         let mut vals: Vec<f64> = Vec::new();
+        let mut planned_dup = PlannedDup::Clear;
 
         // 1. Disjoint `PageSlice` fast path for `CfKind::Dup` (incremental O(changed_256_rows) delta update!)
         let mut handled_dup_via_slices = false;
@@ -1615,32 +1801,43 @@ fn compute_stats_with_slices(
                 local_slices.iter().collect()
             };
 
-            let mut updated_in_place = false;
+            let mut updated_via_delta = false;
             if can_reuse_blocks
                 && let Some(prev_bi) = prev_inputs.and_then(|p| p.get(i))
                 && prev_bi.duplicates
                 && ranges_pairwise_disjoint(
                     &prev_bi.ranges.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
                 )
-                && into.dup_counts.contains_key(&i)
-                && into.dup_num_counts.contains_key(&i)
+                && existing.dup_counts.contains_key(&i)
+                && existing.dup_num_counts.contains_key(&i)
             {
                 let mut old_keys: crate::sort_filter::FxHashMap<SliceCacheKey, usize> =
                     Default::default();
+                let mut steps = 0usize;
                 for (_, s_list) in &prev_bi.ranges {
                     for s in s_list {
+                        steps += 1;
+                        if (steps & 63) == 0 && is_cancelled(cancel) {
+                            return None;
+                        }
                         *old_keys.entry(slice_cache_key(s)).or_insert(0) += 1;
                     }
                 }
                 let mut added: Vec<&PageSlice> = Vec::new();
+                let mut kept_entries: Vec<(SliceCacheKey, std::sync::Arc<DupSliceCounts>)> =
+                    Vec::new();
                 for &s in &cur_slices_iter {
+                    steps += 1;
+                    if (steps & 63) == 0 && is_cancelled(cancel) {
+                        return None;
+                    }
                     let key = slice_cache_key(s);
                     if let Some(cnt) = old_keys.get_mut(&key)
                         && *cnt > 0
                     {
                         *cnt -= 1;
-                        if let Some(cached) = into.dup_slice_cache.get(&key) {
-                            next_dup_slice_cache.insert(key, cached.clone());
+                        if let Some(cached) = existing.dup_slice_cache.get(&key) {
+                            kept_entries.push((key, cached.clone()));
                         } else {
                             added.push(s);
                             *cnt += 1;
@@ -1653,65 +1850,47 @@ fn compute_stats_with_slices(
                     old_keys.into_iter().filter(|&(_, c)| c > 0).collect();
                 let all_removed_cached = removed_keys
                     .iter()
-                    .all(|(k, _)| into.dup_slice_cache.contains_key(k));
+                    .all(|(k, _)| existing.dup_slice_cache.contains_key(k));
+                let delta_slices = removed_keys.len() + added.len();
+                let delta_cancellable_ok = cancel.is_none() || delta_slices <= 64;
                 if all_removed_cached
-                    && removed_keys.len() + added.len() <= cur_slices_iter.len() / 2 + 2
+                    && delta_slices <= cur_slices_iter.len() / 2 + 2
+                    && delta_cancellable_ok
                 {
-                    let dups = std::sync::Arc::make_mut(into.dup_counts.get_mut(&i).unwrap());
-                    let dup_nums = std::sync::Arc::make_mut(into.dup_num_counts.get_mut(&i).unwrap());
-                    for (old_k, mult) in removed_keys {
-                        if let Some(entries) = into.dup_slice_cache.get(&old_k) {
-                            for &(bits, cnt) in &entries.nums {
-                                let sub = cnt * mult;
-                                if let Some(cur_cnt) = dup_nums.get_mut(&bits) {
-                                    if *cur_cnt <= sub {
-                                        dup_nums.remove(&bits);
-                                    } else {
-                                        *cur_cnt -= sub;
-                                    }
-                                }
-                            }
-                            for (text, cnt) in &entries.texts {
-                                let sub = cnt * mult;
-                                if let Some(cur_cnt) = dups.get_mut(text.as_ref()) {
-                                    if *cur_cnt <= sub {
-                                        dups.remove(text.as_ref());
-                                    } else {
-                                        *cur_cnt -= sub;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let mut added_entries = Vec::with_capacity(added.len());
                     for s in added {
+                        if is_cancelled(cancel) {
+                            return None;
+                        }
                         let key = slice_cache_key(s);
-                        let entries = into
+                        let entries = existing
                             .dup_slice_cache
                             .get(&key)
                             .cloned()
                             .unwrap_or_else(|| dup_slice_counts(s));
-                        for &(bits, cnt) in &entries.nums {
-                            *dup_nums.entry(bits).or_insert(0) += cnt;
-                        }
-                        for (text, cnt) in &entries.texts {
-                            if let Some(cur_cnt) = dups.get_mut(text.as_ref()) {
-                                *cur_cnt += *cnt;
-                            } else {
-                                dups.insert(text.to_string(), *cnt);
-                            }
-                        }
-                        next_dup_slice_cache.insert(key, entries);
+                        next_dup_slice_cache.insert(key, entries.clone());
+                        added_entries.push((key, entries));
                     }
-                    updated_in_place = true;
+                    for (key, cached) in kept_entries {
+                        next_dup_slice_cache.insert(key, cached);
+                    }
+                    planned_dup = PlannedDup::Delta {
+                        removed: removed_keys,
+                        added: added_entries,
+                    };
+                    updated_via_delta = true;
                 }
             }
 
-            if !updated_in_place {
+            if !updated_via_delta {
                 let mut dups: HashMap<String, usize> = HashMap::new();
                 let mut dup_nums: crate::sort_filter::FxHashMap<u64, usize> = Default::default();
                 for s in cur_slices_iter {
+                    if is_cancelled(cancel) {
+                        return None;
+                    }
                     let key = slice_cache_key(s);
-                    let entries = into
+                    let entries = existing
                         .dup_slice_cache
                         .get(&key)
                         .cloned()
@@ -1728,16 +1907,19 @@ fn compute_stats_with_slices(
                     }
                     next_dup_slice_cache.insert(key, entries);
                 }
-                into.dup_counts.insert(i, std::sync::Arc::new(dups));
-                into.dup_num_counts.insert(i, std::sync::Arc::new(dup_nums));
+                planned_dup =
+                    PlannedDup::Replace(std::sync::Arc::new(dups), std::sync::Arc::new(dup_nums));
             }
         }
 
         // 2. Numeric & fallback multi-range evaluation
         if disjoint && needs_num && !needs_sort && !needs_top {
-            let mut consume_slice = |slice: &PageSlice| {
+            let mut consume_slice = |slice: &PageSlice| -> bool {
+                if is_cancelled(cancel) {
+                    return false;
+                }
                 let key = slice_cache_key(slice);
-                let summary = into
+                let summary = existing
                     .slice_cache
                     .get(&key)
                     .copied()
@@ -1749,17 +1931,25 @@ fn compute_stats_with_slices(
                     sum += summary.sum;
                     n += summary.count;
                 }
+                true
             };
             if let Some(bi) = precomputed.and_then(|v| v.get(i)) {
                 for (_, slices) in &bi.ranges {
                     for slice in slices {
-                        consume_slice(slice);
+                        if !consume_slice(slice) {
+                            return None;
+                        }
                     }
                 }
             } else {
                 for &rect in &clamped {
+                    if is_cancelled(cancel) {
+                        return None;
+                    }
                     for slice in sheet.cf_pages(rect) {
-                        consume_slice(&slice);
+                        if !consume_slice(&slice) {
+                            return None;
+                        }
                     }
                 }
             }
@@ -1802,15 +1992,30 @@ fn compute_stats_with_slices(
                     }
                 }
             };
+            let mut visited = 0usize;
             if ranges_pairwise_disjoint(&clamped) {
                 for &rect in &clamped {
+                    if is_cancelled(cancel) {
+                        return None;
+                    }
                     for (_, cell) in sheet.iter_rect_views(rect) {
+                        visited += 1;
+                        if (visited & 255) == 0 && is_cancelled(cancel) {
+                            return None;
+                        }
                         visit(cell);
                     }
                 }
             } else {
                 for (ri, &rect) in clamped.iter().enumerate() {
+                    if is_cancelled(cancel) {
+                        return None;
+                    }
                     for (cref, cell) in sheet.iter_rect_views(rect) {
+                        visited += 1;
+                        if (visited & 255) == 0 && is_cancelled(cancel) {
+                            return None;
+                        }
                         let already = clamped[..ri].iter().any(|&(r1, c1, r2, c2)| {
                             cref.row >= r1 && cref.row <= r2 && cref.col >= c1 && cref.col <= c2
                         });
@@ -1821,47 +2026,207 @@ fn compute_stats_with_slices(
                 }
             }
             if want_dup {
-                into.dup_counts.insert(i, std::sync::Arc::new(dups));
-                into.dup_num_counts.insert(i, std::sync::Arc::new(dup_nums));
+                planned_dup =
+                    PlannedDup::Replace(std::sync::Arc::new(dups), std::sync::Arc::new(dup_nums));
             }
         }
 
+        let mut range = None;
+        let mut avg = None;
+        let mut count = None;
+        let mut sorted = None;
+        let mut percentiles = Vec::new();
+        let mut top_thresholds = Vec::new();
         if needs_num {
             if n > 0 {
-                into.ranges.insert(i, (min, max));
-                into.averages.insert(i, sum / n as f64);
+                range = Some((min, max));
+                avg = Some(sum / n as f64);
             }
-            into.counts.insert(i, n);
+            count = Some(n);
             if !vals.is_empty() {
+                if is_cancelled(cancel) {
+                    return None;
+                }
                 if needs_sort && vals.len() <= 4_096 {
                     vals.sort_unstable_by(|a, b| a.total_cmp(b));
                     for &(ri, top, rank, percent) in &top_specs {
                         let k = top_rank_k(vals.len(), rank, percent);
                         let threshold = if top { vals[vals.len() - k] } else { vals[k - 1] };
-                        into.top_thresholds.insert((i, ri), threshold);
+                        top_thresholds.push((ri, threshold));
                     }
                     for &p_bits in &percentile_bits {
                         let pv = percentile_inc(&vals, f64::from_bits(p_bits) / 100.0);
-                        into.percentiles.insert((i, p_bits), pv);
+                        percentiles.push((p_bits, pv));
                     }
-                    into.sorted.insert(i, std::sync::Arc::new(vals));
+                    sorted = Some(std::sync::Arc::new(vals));
                 } else {
                     for &p_bits in &percentile_bits {
-                        let pv = percentile_inc_quickselect(&mut vals, f64::from_bits(p_bits) / 100.0);
-                        into.percentiles.insert((i, p_bits), pv);
+                        if is_cancelled(cancel) {
+                            return None;
+                        }
+                        let pv =
+                            percentile_inc_quickselect(&mut vals, f64::from_bits(p_bits) / 100.0);
+                        percentiles.push((p_bits, pv));
                     }
                     for &(ri, top, rank, percent) in &top_specs {
+                        if is_cancelled(cancel) {
+                            return None;
+                        }
                         let k = top_rank_k(vals.len(), rank, percent);
                         let idx = if top { vals.len() - k } else { k - 1 };
-                        let (_, pivot, _) = vals.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
-                        into.top_thresholds.insert((i, ri), *pivot);
+                        let (_, pivot, _) =
+                            vals.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
+                        top_thresholds.push((ri, *pivot));
                     }
                 }
             }
         }
+        planned_blocks.push((
+            i,
+            PlannedBlockAction::Replace {
+                range,
+                avg,
+                count,
+                sorted,
+                percentiles,
+                top_thresholds,
+                dup: planned_dup,
+            },
+        ));
     }
-    into.slice_cache = next_slice_cache;
-    into.dup_slice_cache = next_dup_slice_cache;
+
+    Some(PlannedStats {
+        reset_all: !can_reuse_blocks,
+        blocks: planned_blocks,
+        next_slice_cache,
+        next_dup_slice_cache,
+    })
+}
+
+fn commit_planned_stats(into: &mut CfStats, plan: PlannedStats) {
+    let old_dup_slice_cache = std::mem::replace(&mut into.dup_slice_cache, plan.next_dup_slice_cache);
+    into.slice_cache = plan.next_slice_cache;
+    if plan.reset_all {
+        into.ranges.clear();
+        into.averages.clear();
+        into.counts.clear();
+        into.sorted.clear();
+        into.percentiles.clear();
+        into.top_thresholds.clear();
+        into.dup_counts.clear();
+        into.dup_num_counts.clear();
+        into.clear_formula_cfvos();
+    }
+    for (i, action) in plan.blocks {
+        match action {
+            PlannedBlockAction::Reuse => {}
+            PlannedBlockAction::ClearOnly => clear_block_stats(into, i),
+            PlannedBlockAction::ClearEmpty {
+                needs_num,
+                needs_dup,
+            } => {
+                clear_block_stats(into, i);
+                if needs_num {
+                    into.counts.insert(i, 0);
+                }
+                if needs_dup {
+                    into.dup_counts.insert(i, std::sync::Arc::new(HashMap::new()));
+                    into.dup_num_counts
+                        .insert(i, std::sync::Arc::new(Default::default()));
+                }
+            }
+            PlannedBlockAction::Replace {
+                range,
+                avg,
+                count,
+                sorted,
+                percentiles,
+                top_thresholds,
+                dup,
+            } => {
+                if !plan.reset_all {
+                    into.ranges.remove(&i);
+                    into.averages.remove(&i);
+                    into.counts.remove(&i);
+                    into.sorted.remove(&i);
+                    into.percentiles.retain(|&(b, _), _| b != i);
+                    into.top_thresholds.retain(|&(b, _), _| b != i);
+                }
+                match dup {
+                    PlannedDup::Clear => {
+                        if !plan.reset_all {
+                            into.dup_counts.remove(&i);
+                            into.dup_num_counts.remove(&i);
+                        }
+                    }
+                    PlannedDup::Replace(dups, dup_nums) => {
+                        into.dup_counts.insert(i, dups);
+                        into.dup_num_counts.insert(i, dup_nums);
+                    }
+                    PlannedDup::Delta { removed, added } => {
+                        let dups = std::sync::Arc::make_mut(into.dup_counts.get_mut(&i).unwrap());
+                        let dup_nums =
+                            std::sync::Arc::make_mut(into.dup_num_counts.get_mut(&i).unwrap());
+                        for (old_k, mult) in removed {
+                            if let Some(entries) = old_dup_slice_cache.get(&old_k) {
+                                for &(bits, cnt) in &entries.nums {
+                                    let sub = cnt * mult;
+                                    if let Some(cur_cnt) = dup_nums.get_mut(&bits) {
+                                        if *cur_cnt <= sub {
+                                            dup_nums.remove(&bits);
+                                        } else {
+                                            *cur_cnt -= sub;
+                                        }
+                                    }
+                                }
+                                for (text, cnt) in &entries.texts {
+                                    let sub = cnt * mult;
+                                    if let Some(cur_cnt) = dups.get_mut(text.as_ref()) {
+                                        if *cur_cnt <= sub {
+                                            dups.remove(text.as_ref());
+                                        } else {
+                                            *cur_cnt -= sub;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for (_, entries) in added {
+                            for &(bits, cnt) in &entries.nums {
+                                *dup_nums.entry(bits).or_insert(0) += cnt;
+                            }
+                            for (text, cnt) in &entries.texts {
+                                if let Some(cur_cnt) = dups.get_mut(text.as_ref()) {
+                                    *cur_cnt += *cnt;
+                                } else {
+                                    dups.insert(text.to_string(), *cnt);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(r) = range {
+                    into.ranges.insert(i, r);
+                }
+                if let Some(a) = avg {
+                    into.averages.insert(i, a);
+                }
+                if let Some(c) = count {
+                    into.counts.insert(i, c);
+                }
+                if let Some(s) = sorted {
+                    into.sorted.insert(i, s);
+                }
+                for (p_bits, pv) in percentiles {
+                    into.percentiles.insert((i, p_bits), pv);
+                }
+                for (ri, threshold) in top_thresholds {
+                    into.top_thresholds.insert((i, ri), threshold);
+                }
+            }
+        }
+    }
+    drop(old_dup_slice_cache);
 }
 
 /// 判断某格是否落在块范围内
@@ -2302,7 +2667,23 @@ pub fn overlay_at_with_eval<FV>(
 where
     FV: FnMut(&str, u32, u32) -> Option<Value>,
 {
-    RowRules::new(cf, r).overlay_at_with_eval_on_day(stats, sheet, c, eval_val, None)
+    overlay_at_with_eval_in(cf, stats, sheet, r, c, eval_val, crate::model::DateSystem::D1900)
+}
+
+/// 同 `overlay_at_with_eval`，显式指定工作簿日期系统（1900 / 1904）以正确求值 `TimePeriod` 规则。
+pub fn overlay_at_with_eval_in<FV>(
+    cf: &CfSheet,
+    stats: &CfStats,
+    sheet: &Sheet,
+    r: u32,
+    c: u32,
+    eval_val: FV,
+    date_system: crate::model::DateSystem,
+) -> Overlay
+where
+    FV: FnMut(&str, u32, u32) -> Option<Value>,
+{
+    RowRules::new(cf, r).overlay_at_with_eval_on_day_in(stats, sheet, c, eval_val, None, date_system)
 }
 
 /// 同 `overlay_at_with_eval`，额外允许注入 `today_serial` 以便日期规则单元测试可完全确定性复现。
@@ -2318,7 +2699,40 @@ pub fn overlay_at_with_eval_on_day<FV>(
 where
     FV: FnMut(&str, u32, u32) -> Option<Value>,
 {
-    RowRules::new(cf, r).overlay_at_with_eval_on_day(stats, sheet, c, eval_val, Some(today_serial))
+    overlay_at_with_eval_on_day_in(
+        cf,
+        stats,
+        sheet,
+        r,
+        c,
+        eval_val,
+        today_serial,
+        crate::model::DateSystem::D1900,
+    )
+}
+
+/// 同 `overlay_at_with_eval_on_day`，显式指定工作簿日期系统（1900 / 1904）。
+pub fn overlay_at_with_eval_on_day_in<FV>(
+    cf: &CfSheet,
+    stats: &CfStats,
+    sheet: &Sheet,
+    r: u32,
+    c: u32,
+    eval_val: FV,
+    today_serial: i64,
+    date_system: crate::model::DateSystem,
+) -> Overlay
+where
+    FV: FnMut(&str, u32, u32) -> Option<Value>,
+{
+    RowRules::new(cf, r).overlay_at_with_eval_on_day_in(
+        stats,
+        sheet,
+        c,
+        eval_val,
+        Some(today_serial),
+        date_system,
+    )
 }
 
 type RowRuleEntry = (u32, usize, usize, u32, u32); // (priority, bi, ri, c_min, c_max)
@@ -2542,7 +2956,21 @@ impl<'a> RowRules<'a> {
     where
         FV: FnMut(&str, u32, u32) -> Option<Value>,
     {
-        self.overlay_at_with_eval_on_day_opts(stats, sheet, c, eval_val, None, true)
+        self.overlay_at_with_eval_in(stats, sheet, c, eval_val, crate::model::DateSystem::D1900)
+    }
+
+    pub fn overlay_at_with_eval_in<FV>(
+        &self,
+        stats: &CfStats,
+        sheet: &Sheet,
+        c: u32,
+        eval_val: FV,
+        date_system: crate::model::DateSystem,
+    ) -> Overlay
+    where
+        FV: FnMut(&str, u32, u32) -> Option<Value>,
+    {
+        self.overlay_at_with_eval_on_day_opts(stats, sheet, c, eval_val, None, true, date_system)
     }
 
     /// 同 `overlay_at_with_eval`，但允许关闭缺失统计时的 `CfKind::Dup` 同步全表暴力扫描回退
@@ -2558,7 +2986,38 @@ impl<'a> RowRules<'a> {
     where
         FV: FnMut(&str, u32, u32) -> Option<Value>,
     {
-        self.overlay_at_with_eval_on_day_opts(stats, sheet, c, eval_val, None, allow_dup_fallback)
+        self.overlay_at_with_eval_gated_in(
+            stats,
+            sheet,
+            c,
+            eval_val,
+            allow_dup_fallback,
+            crate::model::DateSystem::D1900,
+        )
+    }
+
+    /// 同 `overlay_at_with_eval_gated`，显式指定工作簿日期系统（1900 / 1904）。
+    pub fn overlay_at_with_eval_gated_in<FV>(
+        &self,
+        stats: &CfStats,
+        sheet: &Sheet,
+        c: u32,
+        eval_val: FV,
+        allow_dup_fallback: bool,
+        date_system: crate::model::DateSystem,
+    ) -> Overlay
+    where
+        FV: FnMut(&str, u32, u32) -> Option<Value>,
+    {
+        self.overlay_at_with_eval_on_day_opts(
+            stats,
+            sheet,
+            c,
+            eval_val,
+            None,
+            allow_dup_fallback,
+            date_system,
+        )
     }
 
     pub fn overlay_at_with_eval_on_day<FV>(
@@ -2572,7 +3031,37 @@ impl<'a> RowRules<'a> {
     where
         FV: FnMut(&str, u32, u32) -> Option<Value>,
     {
-        self.overlay_at_with_eval_on_day_opts(stats, sheet, c, eval_val, today_override, true)
+        self.overlay_at_with_eval_on_day_in(
+            stats,
+            sheet,
+            c,
+            eval_val,
+            today_override,
+            crate::model::DateSystem::D1900,
+        )
+    }
+
+    pub fn overlay_at_with_eval_on_day_in<FV>(
+        &self,
+        stats: &CfStats,
+        sheet: &Sheet,
+        c: u32,
+        eval_val: FV,
+        today_override: Option<i64>,
+        date_system: crate::model::DateSystem,
+    ) -> Overlay
+    where
+        FV: FnMut(&str, u32, u32) -> Option<Value>,
+    {
+        self.overlay_at_with_eval_on_day_opts(
+            stats,
+            sheet,
+            c,
+            eval_val,
+            today_override,
+            true,
+            date_system,
+        )
     }
 
     fn overlay_at_with_eval_on_day_opts<FV>(
@@ -2583,6 +3072,7 @@ impl<'a> RowRules<'a> {
         mut eval_val: FV,
         today_override: Option<i64>,
         allow_dup_fallback: bool,
+        date_system: crate::model::DateSystem,
     ) -> Overlay
     where
         FV: FnMut(&str, u32, u32) -> Option<Value>,
@@ -2680,8 +3170,9 @@ impl<'a> RowRules<'a> {
                 }
                 CfKind::TimePeriod { period, dxf } => {
                     if let Value::Number(v) = raw {
-                        let today = *cached_today.get_or_insert_with(today_excel_serial);
-                        if period.matches_serial(*v, today) {
+                        let today = *cached_today
+                            .get_or_insert_with(|| today_excel_serial_in(date_system));
+                        if period.matches_serial_in(*v, today, date_system) {
                             apply_dxf(cf, *dxf, &mut out);
                             hit = true;
                         }
@@ -5168,5 +5659,213 @@ mod wave5_cf_incremental_tests {
             |f, _, _| eval_cfvo(&wb, f),
         );
         assert!((ov.bar.unwrap().0 - 0.4).abs() < 1e-5, "40 / 100 = 0.40, got {:?}", ov.bar);
+    }
+
+    #[test]
+    fn m9_time_period_supports_date1904_including_serial_zero_and_week_month_boundaries() {
+        use crate::model::DateSystem;
+
+        // 1904-01-01 is serial 0 (Friday) in D1904; 1904-01-02 is serial 1 (Saturday); 1904-01-03 is serial 2 (Sunday).
+        assert!(TimePeriod::Today.matches_serial_in(0.0, 0, DateSystem::D1904));
+        assert!(!TimePeriod::Today.matches_serial_in(0.0, 0, DateSystem::D1900));
+        assert!(TimePeriod::Yesterday.matches_serial_in(0.0, 1, DateSystem::D1904));
+        assert!(TimePeriod::ThisWeek.matches_serial_in(0.0, 1, DateSystem::D1904));
+        assert!(
+            !TimePeriod::ThisWeek.matches_serial_in(0.0, 2, DateSystem::D1904),
+            "1904-01-03 is Sunday (next week), so Friday serial 0 must be LastWeek, not ThisWeek"
+        );
+        assert!(TimePeriod::LastWeek.matches_serial_in(0.0, 2, DateSystem::D1904));
+
+        // 2023-01-01 (Sunday) is 44927 in D1900 and 43465 (44927 - 1462) in D1904.
+        let sun_2023_01_01 = 43465i64;
+        assert!(TimePeriod::ThisWeek.matches_serial_in(43465.0, sun_2023_01_01, DateSystem::D1904));
+        assert!(TimePeriod::ThisWeek.matches_serial_in(43471.0, sun_2023_01_01, DateSystem::D1904));
+        assert!(!TimePeriod::ThisWeek.matches_serial_in(43464.0, sun_2023_01_01, DateSystem::D1904));
+        assert!(TimePeriod::LastWeek.matches_serial_in(43464.0, sun_2023_01_01, DateSystem::D1904));
+        assert!(TimePeriod::NextWeek.matches_serial_in(43472.0, sun_2023_01_01, DateSystem::D1904));
+        // Month boundaries: 2023-01-01 (43465), 2022-12-31 (43464), 2023-02-01 (43496).
+        assert!(TimePeriod::ThisMonth.matches_serial_in(43495.0, sun_2023_01_01, DateSystem::D1904));
+        assert!(!TimePeriod::ThisMonth.matches_serial_in(43496.0, sun_2023_01_01, DateSystem::D1904));
+        assert!(TimePeriod::LastMonth.matches_serial_in(43464.0, sun_2023_01_01, DateSystem::D1904));
+        assert!(TimePeriod::NextMonth.matches_serial_in(43496.0, sun_2023_01_01, DateSystem::D1904));
+
+        // End-to-end overlay_at_with_eval_on_day_in with TimePeriod::Today on serial 0.0 (1904-01-01).
+        let mut sh = Sheet::new("D1904Cf");
+        sh.set(0, 0, crate::model::Cell { value: Value::Number(0.0), formula: None });
+        sh.cf.dxfs.push(Dxf { fill: Some([10, 20, 30]), ..Default::default() });
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 0, 0)],
+            rules: vec![CfRule {
+                priority: 1,
+                stop: false,
+                kind: CfKind::TimePeriod {
+                    period: TimePeriod::Today,
+                    dxf: 0,
+                },
+            }],
+            pivot: false,
+        });
+        let st = CfStats::default();
+        let ov_1904 = overlay_at_with_eval_on_day_in(
+            &sh.cf,
+            &st,
+            &sh,
+            0,
+            0,
+            |_, _, _| None,
+            0,
+            DateSystem::D1904,
+        );
+        assert_eq!(ov_1904.fill, Some([10, 20, 30]));
+        let ov_1900 = overlay_at_with_eval_on_day_in(
+            &sh.cf,
+            &st,
+            &sh,
+            0,
+            0,
+            |_, _, _| None,
+            0,
+            DateSystem::D1900,
+        );
+        assert!(ov_1900.fill.is_none());
+    }
+
+    #[test]
+    fn refresh_stats_cancellable_preserves_prior_stats_on_cancel_and_completes_when_uncancelled() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut sheet = Sheet::new("CancelCf");
+        for r in 0..600u32 {
+            sheet.set(
+                r,
+                0,
+                crate::model::Cell {
+                    value: Value::Number((r + 1) as f64),
+                    formula: None,
+                },
+            );
+            sheet.set(
+                r,
+                1,
+                crate::model::Cell {
+                    value: Value::Text(format!("tag-{}", r % 10).into()),
+                    formula: None,
+                },
+            );
+        }
+        sheet.cf.dxfs.push(Dxf {
+            fill: Some([255, 200, 200]),
+            ..Default::default()
+        });
+        sheet.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 599, 0)],
+            rules: vec![CfRule {
+                priority: 1,
+                stop: false,
+                kind: CfKind::Bar {
+                    color: [99, 142, 198],
+                    neg_color: None,
+                    min: Cfvo {
+                        kind: CfvoKind::Formula,
+                        val: 0.0,
+                        formula: "=SUM(A1:A2)".into(),
+                    },
+                    max: Cfvo::max(),
+                    show_value: true,
+                },
+            }],
+            pivot: false,
+        });
+        sheet.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 1, 599, 1)],
+            rules: vec![CfRule {
+                priority: 2,
+                stop: false,
+                kind: CfKind::Dup {
+                    unique: false,
+                    dxf: 0,
+                },
+            }],
+            pivot: false,
+        });
+
+        let cancel = AtomicBool::new(false);
+        let mut stats = CfStats::default();
+        let initial = refresh_stats_with_eval_opts_cancellable(
+            &sheet,
+            &mut stats,
+            |_, _, _| Some(Value::Number(3.0)),
+            false,
+            &cancel,
+        );
+        assert_eq!(initial, Some(true));
+        let baseline = stats.clone_for_render();
+        assert_eq!(baseline.ranges.get(&0), Some(&(1.0, 600.0)));
+        assert_eq!(baseline.dup_text_count(1, "tag-0"), 60);
+        assert_eq!(
+            baseline.formula_cfvos.get(&(0, 0, 0)).map(|(_, v)| *v),
+            Some(Some(3.0))
+        );
+
+        // Mutate both blocks and cancel before scanning: stats must stay bit-for-bit intact.
+        sheet.set(
+            599,
+            0,
+            crate::model::Cell {
+                value: Value::Number(999.0),
+                formula: None,
+            },
+        );
+        sheet.set(
+            599,
+            1,
+            crate::model::Cell {
+                value: Value::Text("unique-tail".into()),
+                formula: None,
+            },
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(refresh_stats_cancellable(&sheet, &mut stats, &cancel), None);
+        assert!(
+            stats.visual_eq(&baseline),
+            "pre-cancelled refresh must not mutate prior CfStats"
+        );
+
+        // Cancel halfway through formula CFVO evaluation after numeric/dup scans planned:
+        // neither numeric ranges, dup counts, nor formula_cfvos may be partially overwritten.
+        cancel.store(false, Ordering::Relaxed);
+        let mid_cancel = refresh_stats_with_eval_opts_cancellable(
+            &sheet,
+            &mut stats,
+            |_, _, _| {
+                cancel.store(true, Ordering::Relaxed);
+                Some(Value::Number(999.0))
+            },
+            true,
+            &cancel,
+        );
+        assert_eq!(mid_cancel, None);
+        assert!(
+            stats.visual_eq(&baseline),
+            "mid-eval cancelled refresh must leave prior ranges, dups, and formula_cfvos intact"
+        );
+
+        // Subsequent uncancelled refresh must observe the mutated version and produce exact results.
+        cancel.store(false, Ordering::Relaxed);
+        let resumed = refresh_stats_with_eval_opts_cancellable(
+            &sheet,
+            &mut stats,
+            |_, _, _| Some(Value::Number(5.0)),
+            false,
+            &cancel,
+        );
+        assert_eq!(resumed, Some(true));
+        assert_eq!(stats.ranges.get(&0), Some(&(1.0, 999.0)));
+        assert_eq!(stats.dup_text_count(1, "unique-tail"), 1);
+        assert_eq!(stats.dup_text_count(1, "tag-9"), 59);
+        assert_eq!(
+            stats.formula_cfvos.get(&(0, 0, 0)).map(|(_, v)| *v),
+            Some(Some(5.0))
+        );
     }
 }

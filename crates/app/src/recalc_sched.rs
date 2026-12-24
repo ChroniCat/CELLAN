@@ -1176,6 +1176,7 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                 // already detects (`Rules::refresh_responsive`); cross-sheet CF formulas follow
                 // the `doc_gen` bump below.
                 *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+                ctx.calc.note_recalc_gen_bump();
                 RecalcFollowup::None
             }
             ApplyOutcome::PartialUntaintedAdopted
@@ -1292,6 +1293,7 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                     }
                 }
                 *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+                ctx.calc.note_recalc_gen_bump();
                 follow
             }
             ApplyOutcome::NeedsIncrementalRetry
@@ -1335,6 +1337,7 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                 };
                 *ctx.cf_stats_gen = u64::MAX;
                 *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+                ctx.calc.note_recalc_gen_bump();
                 follow
             }
         };

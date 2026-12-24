@@ -1028,7 +1028,7 @@ impl SheetApp {
         true
     }
 
-    fn thread_edit_fits(&mut self, before: Option<&ThreadedComment>, after: Option<&ThreadedComment>) -> bool {
+    pub(super) fn thread_edit_fits(&mut self, before: Option<&ThreadedComment>, after: Option<&ThreadedComment>) -> bool {
         if self.net.is_some() && !sheetcore::sync::thread_snapshots_fit(before.into_iter().chain(after)) {
             self.status = "批注会话过长，本次更改超出协作同步上限".into();
             return false;
@@ -1059,21 +1059,80 @@ impl SheetApp {
         })
     }
 
-    pub(super) fn broadcast_comment_diffs(
-        &mut self, sheet: usize, notes: &[((u32, u32), Option<Note>, Option<Note>)],
+    /// Sends comment changes in order and returns the cells that were not sent. With
+    /// `stop_on_failure`, nothing after the first failure is sent, so the caller can apply
+    /// exactly the cells the room received.
+    pub(super) fn send_comment_diffs_ordered(
+        &mut self,
+        sheet: usize,
+        notes: &[((u32, u32), Option<Note>, Option<Note>)],
         threads: &[((u32, u32), Option<ThreadedComment>, Option<ThreadedComment>)],
-    ) {
-        if self.net.is_none() { return; }
-        let note_targets: std::collections::HashMap<_, _> = notes.iter().map(|(pos, b, a)| (*pos, (b.as_ref(), a.as_ref()))).collect();
-        let thread_cells: std::collections::HashSet<_> = threads.iter().map(|(pos, _, _)| *pos).collect();
+        stop_on_failure: bool,
+    ) -> std::collections::BTreeSet<(u32, u32)> {
+        let mut unsent = std::collections::BTreeSet::new();
+        if self.net.is_none() {
+            return unsent;
+        }
+        let note_targets: std::collections::HashMap<_, _> = notes
+            .iter()
+            .map(|(pos, b, a)| (*pos, (b.as_ref(), a.as_ref())))
+            .collect();
+        let thread_cells: std::collections::HashSet<_> =
+            threads.iter().map(|(pos, _, _)| *pos).collect();
         for &(pos, _, ref note) in notes {
-            if !thread_cells.contains(&pos) { self.broadcast_note_meta(sheet, pos.0, pos.1, note.as_ref()); }
+            if !thread_cells.contains(&pos) {
+                if stop_on_failure && !unsent.is_empty() {
+                    unsent.insert(pos);
+                    continue;
+                }
+                let kind = match note {
+                    Some(n) => sheetcore::sync::SheetMetaKind::Note {
+                        row: pos.0,
+                        col: pos.1,
+                        author: n.author.clone(),
+                        text: Some(n.text.clone()),
+                    },
+                    None => sheetcore::sync::SheetMetaKind::Note {
+                        row: pos.0,
+                        col: pos.1,
+                        author: String::new(),
+                        text: None,
+                    },
+                };
+                if !self.send_ordered_sheet_meta(sheet, kind) {
+                    unsent.insert(pos);
+                }
+            }
         }
         for &(pos, ref before, ref after) in threads {
+            if stop_on_failure && !unsent.is_empty() {
+                unsent.insert(pos);
+                continue;
+            }
             let (old, new) = note_targets.get(&pos).copied().unwrap_or_default();
             let legacy = if after.is_none() { new } else { None };
-            self.broadcast_thread_change(sheet, pos.0, pos.1, before.as_ref(), after.as_ref(), old, legacy);
+            let kind = sheetcore::sync::SheetMetaKind::ThreadChange {
+                row: pos.0,
+                col: pos.1,
+                before: before.clone().map(Box::new),
+                after: after.clone().map(Box::new),
+                before_note: before.is_none().then(|| old.cloned().map(Box::new)).flatten(),
+                legacy_note: legacy.cloned().map(Box::new),
+            };
+            if !self.send_ordered_sheet_meta(sheet, kind) {
+                unsent.insert(pos);
+            }
         }
+        unsent
+    }
+
+    pub(super) fn broadcast_comment_diffs(
+        &mut self,
+        sheet: usize,
+        notes: &[((u32, u32), Option<Note>, Option<Note>)],
+        threads: &[((u32, u32), Option<ThreadedComment>, Option<ThreadedComment>)],
+    ) -> bool {
+        self.send_comment_diffs_ordered(sheet, notes, threads, false).is_empty()
     }
 
     /// 写入/更新单元格批注（统一撤销 + 协作广播；供侧边栏、查找替换与 AI 工具复用）

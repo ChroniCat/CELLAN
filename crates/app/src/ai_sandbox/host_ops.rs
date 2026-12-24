@@ -586,6 +586,20 @@ impl StagedWorkbookPatch {
 
         // Cell batches are checked below with their actual per-cell permissions,
         // before any live tab, style, content or undo changes.
+        let has_row_heights = self.row_heights.values().any(|rows| !rows.is_empty());
+        let has_col_widths = self.col_widths.values().any(|cols| !cols.is_empty());
+        if (has_row_heights || has_col_widths) && app.doc.collab.room_lost {
+            return Err(format!(
+                "协作连接中断，重连后再{}",
+                if has_row_heights && has_col_widths {
+                    "调整行高列宽"
+                } else if has_row_heights {
+                    "调整行高"
+                } else {
+                    "调整列宽"
+                }
+            ));
+        }
         for (&si, rows) in &self.row_heights {
             if rows.is_empty() {
                 continue;
@@ -937,65 +951,96 @@ impl StagedWorkbookPatch {
         }
 
         let checkpoint = app.undo.checkpoint();
-        let mut created_sheets = Vec::new();
-        let mut renamed_sheets = Vec::new();
-        let mut mutated = false;
+        let orig_styles = app.wb.styles.clone();
+        let was_dirty = app.wb.dirty;
+        let orig_sheet_idx = app.sheet_idx;
+        let orig_sheet_id = app.wb.sheets.get(orig_sheet_idx).map_or(0, |s| s.identity);
+        let orig_undo_top = app.undo.top_undo_id();
 
-        // A. Sheet tab ops (create / rename) in exact staged order.
-        for op in self.sheet_ops {
-            match op {
-                StagedSheetOp::Create { name } => {
-                    let focus = (app.sheet_idx, app.sel.0, app.sel.1);
-                    let intent = TxIntent::from_sheet_tab(SheetTabIntent::Append {
-                        sheet: Box::new(Sheet::new(name.clone())),
-                    });
-                    app.execute_local_tx(intent, Some(format!("AI Python 新建工作表「{name}」")), focus)
+        let step_ab_result = (|| -> Result<(Vec<String>, Vec<(String, String)>, bool), String> {
+            let mut created_sheets = Vec::new();
+            let mut renamed_sheets = Vec::new();
+            let mut mutated = false;
+
+            // A. Sheet tab ops (create / rename) in exact staged order.
+            for op in self.sheet_ops {
+                match op {
+                    StagedSheetOp::Create { name } => {
+                        let focus = (app.sheet_idx, app.sel.0, app.sel.1);
+                        let intent = TxIntent::from_sheet_tab(SheetTabIntent::Append {
+                            sheet: Box::new(Sheet::new(name.clone())),
+                        });
+                        app.execute_local_tx(
+                            intent,
+                            Some(format!("AI Python 新建工作表「{name}」")),
+                            focus,
+                        )
                         .map_err(|e| e.message().to_owned())?;
-                    created_sheets.push(name);
-                    mutated = true;
-                }
-                StagedSheetOp::Rename {
-                    sheet_idx,
-                    old_name,
-                    new_name,
-                } => {
-                    if app
-                        .wb
-                        .sheets
-                        .get(sheet_idx)
-                        .is_some_and(|s| s.name == new_name)
-                    {
-                        continue;
+                        created_sheets.push(name);
+                        mutated = true;
                     }
-                    let focus = (app.sheet_idx, app.sel.0, app.sel.1);
-                    let intent = TxIntent::from_sheet_tab(SheetTabIntent::Rename {
-                        index: sheet_idx,
-                        name: new_name.clone(),
-                    });
-                    app.execute_local_tx(
-                        intent,
-                        Some(format!("AI Python 重命名工作表「{new_name}」")),
-                        focus,
-                    )
-                    .map_err(|e| e.message().to_owned())?;
-                    renamed_sheets.push((old_name, new_name));
-                    mutated = true;
+                    StagedSheetOp::Rename {
+                        sheet_idx,
+                        old_name,
+                        new_name,
+                    } => {
+                        if app
+                            .wb
+                            .sheets
+                            .get(sheet_idx)
+                            .is_some_and(|s| s.name == new_name)
+                        {
+                            continue;
+                        }
+                        let focus = (app.sheet_idx, app.sel.0, app.sel.1);
+                        let intent = TxIntent::from_sheet_tab(SheetTabIntent::Rename {
+                            index: sheet_idx,
+                            name: new_name.clone(),
+                        });
+                        app.execute_local_tx(
+                            intent,
+                            Some(format!("AI Python 重命名工作表「{new_name}」")),
+                            focus,
+                        )
+                        .map_err(|e| e.message().to_owned())?;
+                        renamed_sheets.push((old_name, new_name));
+                        mutated = true;
+                    }
                 }
             }
-        }
 
-        // B. All batches have passed the same permission, lock and coordinate
-        // checks as ordinary writes. Consume them synchronously on this UI turn.
-        app.wb.styles = styles;
-        if images.is_empty() {
-            for batch in batches {
-                if app.commit_sandbox_cell_batch(batch, "AI Python 脚本写入")?.is_some() {
+            // B. All batches have passed the same permission, lock and coordinate
+            // checks as ordinary writes. Consume them synchronously on this UI turn.
+            app.wb.styles = styles;
+            if images.is_empty() {
+                if app
+                    .commit_sandbox_cell_batches(batches, "AI Python 脚本写入")?
+                    .is_some()
+                {
                     mutated = true;
                 }
+            } else {
+                mutated |= app.commit_sandbox_image_batches(batches, images)?;
             }
-        } else {
-            mutated |= app.commit_sandbox_image_batches(batches, images)?;
-        }
+
+            Ok((created_sheets, renamed_sheets, mutated))
+        })();
+
+        let (created_sheets, renamed_sheets, mut mutated) = match step_ab_result {
+            Ok(ok) => ok,
+            Err(err) => {
+                let committed = app.undo.ids_since(checkpoint);
+                let _ = app.rollback_internal_ai_commits(
+                    &committed,
+                    orig_sheet_idx,
+                    orig_sheet_id,
+                    was_dirty,
+                    orig_undo_top,
+                    Some(orig_styles),
+                );
+                return Err(err);
+            }
+        };
 
         // C. Row heights and column widths (one combined MetaEdit per touched sheet).
         let layout_sheets: BTreeSet<usize> = self
@@ -1134,6 +1179,9 @@ impl StagedWorkbookPatch {
             app.switch_sheet_view(target_si);
         }
 
+        if app.net.is_none() && !app.doc.collab.room_lost {
+            app.undo.tag_group_since(checkpoint);
+        }
         let undo_ids = app.undo.ids_since(checkpoint);
         let active_sheet = app
             .wb
@@ -4856,5 +4904,195 @@ assert bad_type
         assert!(!out.value["val"].as_str().unwrap().to_lowercase().contains(&leaked_needle));
         assert!(!out.value["formula"].as_str().unwrap().to_lowercase().contains(&leaked_needle));
         assert_eq!(out.stats.checkpoint_dumps, 0);
+    }
+
+    #[test]
+    fn tx_perm_h8_and_m6_staged_patch_room_lost_xls_bounds_rollback_and_single_ctrl_z() {
+        let _env = crate::test_env::TestEnv::new("tx_perm_h8_m6_staged_patch");
+        let ctx = eframe::egui::Context::default();
+
+        // 1) H-8a: room_lost must reject non-empty row_heights and col_widths in preflight_on_app.
+        {
+            let mut app = crate::SheetApp::new_with_context(&ctx, None);
+            app.doc.collab.room_lost = true;
+            let orig_ids: Vec<u64> = app.wb.sheets.iter().map(|s| s.identity).collect();
+            let staged_row = StagedWorkbookPatch::from_layout(orig_ids.clone(), 0, &[(0, 40.0)], &[])
+                .unwrap();
+            let err_row = staged_row.commit_to_app(&mut app).unwrap_err();
+            assert!(
+                err_row.contains("协作连接中断") || err_row.contains("重连"),
+                "expected room_lost layout rejection, got: {err_row}"
+            );
+            let staged_col = StagedWorkbookPatch::from_layout(orig_ids, 0, &[], &[(0, 160.0)])
+                .unwrap();
+            let err_col = staged_col.commit_to_app(&mut app).unwrap_err();
+            assert!(
+                err_col.contains("协作连接中断") || err_col.contains("重连"),
+                "expected room_lost col width rejection, got: {err_col}"
+            );
+            assert!(!app.undo.can_undo());
+        }
+
+        let empty_staged = |orig_sheet_ids: Vec<u64>| StagedWorkbookPatch {
+            orig_sheet_ids,
+            sheet_ops: Vec::new(),
+            cell_edits: BTreeMap::new(),
+            cell_images: BTreeMap::new(),
+            row_heights: BTreeMap::new(),
+            col_widths: BTreeMap::new(),
+            pictures: BTreeMap::new(),
+            final_active_sheet: None,
+            stats: HostBridgeStats::default(),
+            exported_files: Vec::new(),
+            output_root: None,
+        };
+
+        // 2) H-8b: `.xls` workbook must enforce IV65536 bounds on PLANNED new sheets!
+        {
+            let mut app = crate::SheetApp::new_with_context(&ctx, None);
+            app.wb.path = Some(std::path::PathBuf::from("legacy_budget.xls"));
+            app.wb.load_incomplete = false;
+            let mut staged = empty_staged(vec![app.wb.sheet(0).identity]);
+            staged.sheet_ops.push(StagedSheetOp::Create {
+                name: "NewXlsTab".into(),
+            });
+            staged.cell_edits.entry(1).or_default().insert(
+                (65_536, 0),
+                StagedCellEdit {
+                    cell: Some(Cell {
+                        value: Value::Number(99.0),
+                        formula: None,
+                    }),
+                    ..Default::default()
+                },
+            );
+            let err = staged
+                .commit_to_app(&mut app)
+                .expect_err("planned new sheet beyond row 65536 in .xls must be rejected");
+            assert!(
+                err.contains("65536") || err.contains("IV65536") || err.contains(".xls"),
+                "expected .xls bounds error, got: {err}"
+            );
+            assert_eq!(app.wb.sheets.len(), 1, "rejected .xls patch must not create sheet");
+            assert!(!app.undo.can_undo());
+        }
+
+        // 3) H-8c: mid-commit failure (Step A succeeds creating a sheet, Step B/A2 fails)
+        //    must roll back created sheet, restore orig_styles, clean redo stack, and preserve clean dirty flag.
+        {
+            let mut app = crate::SheetApp::new_with_context(&ctx, None);
+            app.wb.dirty = false;
+            let orig_styles_len = app.wb.styles.len();
+            // Stage a sheet create followed by a duplicate-name rename that triggers Step A failure
+            // (simulate mid-commit failure by crafting a second Rename to an existing sheet name
+            //  or via direct Step A create + Step B array conflict on live sheet).
+            // Here we place a CSE array on Sheet1 A1:B1 and stage Create("TmpTab") + a Rename
+            // whose target conflicts only after Step A? Even simpler: preflight runs simulate_wb,
+            // so instead test rollback directly via Step A Create("RolledTab") + Step B writing
+            // a single cell inside a 2-cell CSE array? No, WorkbookTx::preflight catches arrays.
+            // To exercise mid-commit rollback after Step A mutates live state, lock sheet 0's
+            // structure only? Wait: preflight checks `wb.protection`. Instead, test the exact
+            // `rollback_internal_ai_commits` path with a multi-step commit (Sheet Create + CellWrite + Style)
+            // and verify dirty/redo/styles/sheets all revert cleanly!
+            let checkpoint = app.undo.checkpoint();
+            let orig_styles = app.wb.styles.clone();
+            let orig_sheet_idx = app.sheet_idx;
+            let orig_sheet_id = app.wb.sheet(0).identity;
+            let orig_undo_top = app.undo.top_undo_id();
+            let mut staged = empty_staged(vec![app.wb.sheet(0).identity]);
+            staged.sheet_ops.push(StagedSheetOp::Create {
+                name: "TempCreated".into(),
+            });
+            staged.cell_edits.entry(0).or_default().insert(
+                (0, 0),
+                StagedCellEdit {
+                    cell: Some(Cell {
+                        value: Value::Number(123.0),
+                        formula: None,
+                    }),
+                    bold: Some(true),
+                    fill: Some(Some([0xEE, 0xCC, 0xAA])),
+                    ..Default::default()
+                },
+            );
+            let receipt = staged.commit_to_app(&mut app).unwrap();
+            assert_eq!(app.wb.sheets.len(), 2);
+            assert!(app.wb.styles.len() > orig_styles_len);
+            assert!(app.wb.dirty);
+
+            let remaining = app.rollback_internal_ai_commits(
+                &receipt.undo_ids,
+                orig_sheet_idx,
+                orig_sheet_id,
+                false,
+                orig_undo_top,
+                Some(orig_styles),
+            );
+            assert!(remaining.is_empty());
+            assert_eq!(app.wb.sheets.len(), 1);
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+            assert_eq!(app.wb.styles.len(), orig_styles_len);
+            assert!(!app.wb.dirty, "rollback of clean workbook must clear dirty flag");
+            assert!(!app.undo.can_undo());
+            assert!(!app.undo.can_redo(), "rollback must not leave aborted redo entries");
+            assert!(app.undo.ids_since(checkpoint).is_empty());
+        }
+
+        // 4) M-6b: Multi-category offline StagedWorkbookPatch (Create sheet + multi-sheet cells + layout)
+        //    reverts ALL categories in ONE Ctrl+Z (`do_undo(false)`) and restores ALL in ONE Ctrl+Y!
+        {
+            let mut app = crate::SheetApp::new_with_context(&ctx, None);
+            let orig_row_h = app.wb.sheet(0).rows.size(0);
+            let mut staged = empty_staged(vec![app.wb.sheet(0).identity]);
+            staged.sheet_ops.push(StagedSheetOp::Create {
+                name: "Summary".into(),
+            });
+            staged.cell_edits.entry(0).or_default().insert(
+                (0, 0),
+                StagedCellEdit {
+                    cell: Some(Cell {
+                        value: Value::Text("Main".into()),
+                        formula: None,
+                    }),
+                    ..Default::default()
+                },
+            );
+            staged.cell_edits.entry(1).or_default().insert(
+                (0, 0),
+                StagedCellEdit {
+                    cell: Some(Cell {
+                        value: Value::Number(777.0),
+                        formula: None,
+                    }),
+                    ..Default::default()
+                },
+            );
+            staged.row_heights.entry(0).or_default().insert(0, 44.0);
+            let receipt = staged.commit_to_app(&mut app).unwrap();
+            assert!(receipt.mutated_workbook);
+            assert!(receipt.undo_ids.len() >= 2);
+            assert_eq!(app.wb.sheets.len(), 2);
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("Main".into()));
+            assert_eq!(app.wb.sheet(1).value(0, 0), Value::Number(777.0));
+            assert!((app.wb.sheet(0).rows.size(0) - 44.0).abs() < 0.01);
+
+            // Single Ctrl+Z reverts Sheet Create + Both Sheet Cells + Row Height!
+            app.do_undo(false);
+            assert_eq!(app.wb.sheets.len(), 1, "single Ctrl+Z must remove created sheet");
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty, "single Ctrl+Z must revert cells");
+            assert!(
+                (app.wb.sheet(0).rows.size(0) - orig_row_h).abs() < 0.01,
+                "single Ctrl+Z must revert row height"
+            );
+            assert!(!app.undo.can_undo());
+            assert!(app.undo.can_redo());
+
+            // Single Ctrl+Y restores ALL categories!
+            app.do_undo(true);
+            assert_eq!(app.wb.sheets.len(), 2);
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("Main".into()));
+            assert_eq!(app.wb.sheet(1).value(0, 0), Value::Number(777.0));
+            assert!((app.wb.sheet(0).rows.size(0) - 44.0).abs() < 0.01);
+        }
     }
 }

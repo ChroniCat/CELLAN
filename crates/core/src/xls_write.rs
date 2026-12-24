@@ -784,6 +784,8 @@ impl<'a> XlsSst<'a> {
 }
 
 const MAX_BIFF_BODY: usize = 8224;
+/// MS-XLS §2.4.353 hard XF count ceiling (ROW.ixfe wraps at 4096; Excel caps at 4050).
+const MAX_BIFF8_XFS: usize = 4050;
 
 /// Some spreadsheet readers decode each CONTINUE separately. Keep both UTF-16
 /// units of each supplementary character together in records that we emit.
@@ -857,7 +859,17 @@ fn push_formula_rec(
     cached: &[u8; 8],
     rgce: &[u8],
     rgcb: &[u8],
-) {
+) -> Result<()> {
+    let head_len = 22usize
+        .checked_add(rgce.len())
+        .context("公式记号流长度溢出")?;
+    anyhow::ensure!(
+        head_len <= MAX_BIFF_BODY,
+        "公式记号流长度（{} 字节）超出旧版 .xls 单条 FORMULA 记录上限 {} 字节，请简化公式或另存为 .xlsx",
+        head_len,
+        MAX_BIFF_BODY
+    );
+    let first_rgcb = rgcb.len().min(MAX_BIFF_BODY - head_len);
     let s = begin_rec(out, FORMULA);
     push_u16(out, row);
     push_u16(out, col);
@@ -867,8 +879,12 @@ fn push_formula_rec(
     push_u32(out, 0); // chn
     push_u16(out, rgce.len() as u16);
     out.extend_from_slice(rgce);
-    out.extend_from_slice(rgcb);
+    out.extend_from_slice(&rgcb[..first_rgcb]);
     end_rec(out, s);
+    for chunk in rgcb[first_rgcb..].chunks(MAX_BIFF_BODY) {
+        rec(out, CONTINUE, chunk);
+    }
+    Ok(())
 }
 
 /// FORMULA 记录里的 8 字节缓存值（MS-XLS Xnum）；文本还要跟一条 STRING 记录。
@@ -1161,7 +1177,8 @@ impl Tables {
         if let Some(id) = self.xf_ids.get(&key) {
             return *id;
         }
-        let id = self.base_xfs + self.xfs.len() as u16;
+        let next = usize::from(self.base_xfs) + self.xfs.len();
+        let id = u16::try_from(next).unwrap_or(u16::MAX);
         self.xfs.push(key.clone());
         self.xf_ids.insert(key, id);
         id
@@ -1210,7 +1227,19 @@ fn xf_record(x: &XfKey) -> Vec<u8> {
     b[7] = x.rotation;
     b[8] = x.indent | (u8::from(x.shrink_to_fit) << 4);
     let (fls, fore, back) = x.fill;
-    b[9] = 0x20 | (u8::from(x.valign != 0) << 4) | (u8::from(fls != 0) << 6);
+    let has_align = x.halign != 0
+        || x.valign != 0
+        || x.wrap
+        || x.rotation != 0
+        || x.indent != 0
+        || x.shrink_to_fit;
+    let has_border = x.borders.iter().any(|&s| s != 0) || (x.diagonal.0 != 0 && x.diagonal.1 != 0);
+    b[9] = 0x04
+        | 0x08
+        | (u8::from(has_align) << 4)
+        | (u8::from(has_border) << 5)
+        | (u8::from(fls != 0) << 6)
+        | (u8::from(!x.locked || x.hidden) << 7);
     let [left, right, top, bottom] = x.borders.map(u32::from);
     let [lc, rc, tc, bc] = x.border_colors.map(u32::from);
     let (flags, diag, dc) = x.diagonal;
@@ -2108,7 +2137,7 @@ fn sheet_stream_with_xf(
             flush_mulrk(&mut out, &mut mulrk_run, mulrk_row, mulrk_start_col);
             let (cached, follow) = cached_value(cell.value().as_ref());
             let token = crate::xls_array::exp_token(anchor_row as u16, anchor_col as u16);
-            push_formula_rec(&mut out, (r as u16, c as u16, xf), &cached, &token, &[]);
+            push_formula_rec(&mut out, (r as u16, c as u16, xf), &cached, &token, &[])?;
             if let Some(sr) = follow {
                 write_biff_string_rec(&mut out, &sr);
             }
@@ -2184,13 +2213,13 @@ fn sheet_stream_with_xf(
             let at = (r as u16, c as u16, xf);
             if let Some((r1, c1, r2, c2)) = array_rect {
                 let token = crate::xls_array::exp_token(r as u16, c as u16);
-                push_formula_rec(&mut out, at, &cached, &token, &[]);
+                push_formula_rec(&mut out, at, &cached, &token, &[])?;
                 let rect = (r1 as u16, c1 as u8, r2 as u16, c2 as u8);
                 let body = crate::xls_array::array_record(rect, &tokens_buf, &extra_buf)?;
                 rec(&mut out, ARRAY_REC, &body);
             } else {
                 // 数组常量的值跟在记号流后面（rgcb）
-                push_formula_rec(&mut out, at, &cached, &tokens_buf, &extra_buf);
+                push_formula_rec(&mut out, at, &cached, &tokens_buf, &extra_buf)?;
             }
             if let Some(sr) = follow {
                 write_biff_string_rec(&mut out, &sr);
@@ -2417,6 +2446,88 @@ fn degraded_defined_names(wb: &Workbook) -> Vec<String> {
     bad
 }
 
+fn feed_style_palette(pal: &mut Palette, styles: &crate::style::StyleTable, sid: u16) {
+    let st = styles.get(sid);
+    pal.index(st.color);
+    for edge in st.border {
+        if edge.style != 0 {
+            pal.index(edge.color);
+        }
+    }
+    if let Some(d) = &st.diagonal {
+        pal.index(d.color);
+    }
+    if styles.pattern_of(sid).is_some()
+        && let Some(pattern) = styles.display_pattern_of(sid)
+        && crate::style_ext::SimpleFillPattern::from_ooxml_name(&pattern.kind) != 0
+    {
+        pal.index(pattern.fg.unwrap_or([0, 0, 0]));
+        if let Some(rgb) = pattern.bg {
+            pal.index(rgb);
+        }
+    } else if let Some(fp) = st.fill_pattern.filter(|p| p.biff_fls() != 0) {
+        pal.index(fp.fg);
+        if let Some(rgb) = st.fill {
+            pal.index(rgb);
+        }
+    } else if let Some(rgb) = st.fill {
+        pal.index(rgb);
+    }
+}
+
+/// Detect whether the workbook's actually used styles exceed the BIFF8 XF ceiling (4050)
+/// or overflow the 56-slot custom BIFF8 `PALETTE`. Fast O(|styles|) upper-bound skips cell
+/// scanning for normal workbooks; only scans used style IDs when the upper bound triggers.
+fn check_style_and_palette_limits(wb: &Workbook) -> (bool, bool) {
+    let (_, base_xfs) = tpl_counts();
+    let maybe_over_xfs = usize::from(base_xfs) + wb.styles.len() > MAX_BIFF8_XFS;
+    let mut quick_pal = Palette::new();
+    for sid in 0..wb.styles.len() {
+        feed_style_palette(&mut quick_pal, &wb.styles, sid as u16);
+    }
+    for sh in &wb.sheets {
+        for runs in sh.rich.values() {
+            for run in runs {
+                if let Some(rgb) = run.color {
+                    quick_pal.index(rgb);
+                }
+            }
+        }
+    }
+    let maybe_over_palette = quick_pal.approximated;
+    if !maybe_over_xfs && !maybe_over_palette {
+        return (false, false);
+    }
+    let mut used_sids: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
+    used_sids.insert(0);
+    for sh in &wb.sheets {
+        for sid in sh.col_styles.span_style_ids() {
+            used_sids.insert(sid);
+        }
+        for sid in sh.row_styles.span_style_ids() {
+            used_sids.insert(sid);
+        }
+        sh.styles.visit_column_style_runs(|_, _, _, sid| {
+            used_sids.insert(sid);
+        });
+    }
+    let mut tables = Tables::new();
+    for sid in used_sids {
+        tables.xf_for_id(&wb.styles, sid);
+    }
+    for sh in &wb.sheets {
+        for runs in sh.rich.values() {
+            for run in runs {
+                if let Some(rgb) = run.color {
+                    tables.palette.index(rgb);
+                }
+            }
+        }
+    }
+    let over_xfs = usize::from(tables.base_xfs) + tables.xfs.len() > MAX_BIFF8_XFS;
+    (over_xfs, tables.palette.approximated)
+}
+
 /// 检查工作簿另存为旧版 `.xls`（BIFF8）时的兼容性降级风险，返回面向用户的中文提醒列表。
 pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
     compatibility_issues(wb, true)
@@ -2426,6 +2537,10 @@ pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
 pub(crate) fn unsupported_grid_features(wb: &Workbook) -> Vec<String> {
     compatibility_issues(wb, false)
 }
+
+/// Colours are approximated on save. This is worth a warning but must not block Ctrl+S.
+pub(crate) const PALETTE_WARNING: &str =
+    "自定义颜色数量超出旧版 .xls 调色板上限（56 色），部分颜色会近似映射，如需精确保留请另存为 .xlsx";
 
 fn compatibility_issues(wb: &Workbook, include_reports: bool) -> Vec<String> {
     let mut warns = Vec::new();
@@ -2566,6 +2681,15 @@ fn compatibility_issues(wb: &Workbook, include_reports: bool) -> Vec<String> {
     }
     if wb.audit.log.is_some() {
         warns.push("不可篡改审计记录无法写入旧版 .xls，另存后将丢失审计链（如需保留请另存为 .xlsx）".into());
+    }
+    let (over_xfs, over_palette) = check_style_and_palette_limits(wb);
+    if over_xfs {
+        warns.push(format!(
+            "单元格样式组合超出旧版 .xls 上限（{MAX_BIFF8_XFS} 种），无法保存为 .xls，请合并样式或另存为 .xlsx"
+        ));
+    }
+    if over_palette {
+        warns.push(PALETTE_WARNING.into());
     }
     warns
 }
@@ -3059,6 +3183,13 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
     g.extend_from_slice(TPL_FONTS_XFS);
 
     let base_xfs = tables.base_xfs;
+    let total_xfs = usize::from(base_xfs) + tables.xfs.len();
+    anyhow::ensure!(
+        total_xfs <= MAX_BIFF8_XFS,
+        "工作簿单元格样式组合达到 {} 种，超出 .xls 的上限 {} 种，请合并样式或另存为 .xlsx",
+        total_xfs,
+        MAX_BIFF8_XFS
+    );
     anyhow::ensure!(
         tables.formats.len() <= crate::xls_style::MAX_CUSTOM_FORMATS,
         "工作簿用了 {} 种自定义数字格式，.xls 最多保存 {} 种，超出后 Excel 会丢失格式或打不开文件。请合并相近的格式，或另存为 .xlsx",
@@ -4423,5 +4554,234 @@ mod tests {
             loaded.sheet(0).spill_shapes.get(&crate::CellRef::new(0, 0)),
             Some(&(3, 1))
         );
+    }
+
+    #[test]
+    fn h20_enforces_xf_4050_limit_and_reports_in_lossy_features() {
+        let mut wb = Workbook::new_blank();
+        // Generate > 4050 distinct XF combinations using indent(16) x rotation(90) x halign(3) = 4320
+        // without hitting font(1022) or custom-format(206) limits.
+        let mut row = 0u32;
+        let mut col = 0u32;
+        for halign in 0..3u8 {
+            for indent in 0..16u8 {
+                for rot in 0..85i16 {
+                    let sid = wb.styles.intern(CellStyle {
+                        halign,
+                        indent,
+                        rotation: rot,
+                        ..Default::default()
+                    });
+                    wb.sheets[0].set_style(row, col, sid);
+                    col += 1;
+                    if col >= 200 {
+                        col = 0;
+                        row += 1;
+                    }
+                }
+            }
+        }
+        assert!(wb.styles.len() > MAX_BIFF8_XFS);
+        let warns = lossy_features(&wb);
+        assert!(
+            warns.iter().any(|w| w.contains("4050") && w.contains(".xlsx")),
+            "lossy_features must report >4050 XF ceiling: {warns:?}"
+        );
+        let err = workbook_stream(&wb)
+            .expect_err("workbook_stream must reject > 4050 XFs before ROW.ixfe wraps at 4096");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("4050") && msg.contains(".xlsx"),
+            "error must cite 4050 limit and direct to .xlsx: {msg}"
+        );
+    }
+
+    #[test]
+    fn h20_push_formula_rec_splits_large_rgcb_into_continue_and_rejects_oversized_rgce() {
+        let cached = 42.0f64.to_le_bytes();
+        // 1) Oversized rgce (22 + 8203 = 8225 > 8224) must return Err cleanly.
+        let mut out = Vec::new();
+        let huge_rgce = vec![0x1Eu8; MAX_BIFF_BODY - 22 + 1];
+        let err = push_formula_rec(&mut out, (0, 0, 15), &cached, &huge_rgce, &[])
+            .expect_err("rgce > 8202 bytes must fail cleanly");
+        assert!(format!("{err:#}").contains("8224"));
+
+        // 2) Valid rgce + > 8224-byte rgcb (PtgArray of 1x1000 numbers = 9003 bytes) must split
+        //    rgcb into CONTINUE records with every record body <= 8224 bytes and roundtrip via xls_read!
+        let mut rgce = Vec::new();
+        rgce.push(0x40); // PtgArray (V)
+        rgce.extend_from_slice(&[0u8; 7]);
+        rgce.extend_from_slice(&[0x42, 1, 4, 0]); // PtgFuncVar(argc=1, SUM=4)
+
+        let n_rows: u16 = 1000;
+        let mut rgcb = Vec::with_capacity(3 + usize::from(n_rows) * 9);
+        rgcb.push(0); // cols_m1 = 0 (1 col)
+        rgcb.extend_from_slice(&(n_rows - 1).to_le_bytes()); // rows_m1 = 999 (1000 rows)
+        for k in 1..=usize::from(n_rows) {
+            rgcb.push(0x01); // f64
+            rgcb.extend_from_slice(&(k as f64).to_le_bytes());
+        }
+        assert!(22 + rgce.len() + rgcb.len() > MAX_BIFF_BODY);
+
+        let mut formula_recs = Vec::new();
+        push_formula_rec(&mut formula_recs, (0, 0, 15), &cached, &rgce, &rgcb)
+            .expect("push_formula_rec must split rgcb into CONTINUE");
+
+        let mut p = 0usize;
+        let mut tags = Vec::new();
+        while p + 4 <= formula_recs.len() {
+            let tag = u16::from_le_bytes([formula_recs[p], formula_recs[p + 1]]);
+            let len = usize::from(u16::from_le_bytes([formula_recs[p + 2], formula_recs[p + 3]]));
+            assert!(len <= MAX_BIFF_BODY, "record 0x{tag:04X} exceeded 8224: {len}");
+            tags.push(tag);
+            p += 4 + len;
+        }
+        assert_eq!(p, formula_recs.len());
+        assert_eq!(tags, vec![FORMULA, CONTINUE]);
+
+        // Wrap in a minimal BIFF8 workbook stream and verify xls_read decodes the continued FORMULA!
+        let mut bof_g = [0u8; 16];
+        bof_g[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_g[2..4].copy_from_slice(&0x0005u16.to_le_bytes());
+        let mut bof_s = [0u8; 16];
+        bof_s[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_s[2..4].copy_from_slice(&0x0010u16.to_le_bytes());
+        let mut stream = Vec::new();
+        rec(&mut stream, 0x0809, &bof_g);
+        let bs_patch = stream.len() + 4;
+        let mut bs = vec![0u8; 8];
+        bs[6] = 6;
+        bs.extend_from_slice(b"Sheet1");
+        rec(&mut stream, BOUNDSHEET, &bs);
+        rec(&mut stream, 0x000A, &[]);
+        let off = stream.len() as u32;
+        stream[bs_patch..bs_patch + 4].copy_from_slice(&off.to_le_bytes());
+        rec(&mut stream, 0x0809, &bof_s);
+        stream.extend_from_slice(&formula_recs);
+        rec(&mut stream, 0x000A, &[]);
+
+        let loaded = crate::xls_read::try_load_biff8(
+            Path::new("continued_formula.xls"),
+            &stream,
+            false,
+            None,
+        )
+        .expect("try_load_biff8")
+        .expect("valid BIFF8");
+        assert!(loaded.formulas_complete, "continued FORMULA must decode completely");
+        let f = loaded.workbook.sheets[0].formula_of(0, 0).expect("decoded formula");
+        assert!(f.starts_with("=SUM({1;2;3;") && f.ends_with(";999;1000})"));
+    }
+
+    #[test]
+    fn m13_xf_record_sets_spec_fatr_flags_and_roundtrips() {
+        let base_key = XfKey {
+            font: 0,
+            format: 0,
+            halign: 0,
+            valign: 0,
+            rotation: 0,
+            indent: 0,
+            shrink_to_fit: false,
+            wrap: false,
+            borders: [0; 4],
+            border_colors: [0x40; 4],
+            diagonal: (0, 0, 0),
+            fill: (0, 0x40, 0x41),
+            locked: true,
+            hidden: false,
+        };
+        // Byte 9 in XF body is offset 4 + 9 = 13 in the framed record.
+        assert_eq!(xf_record(&base_key)[13], 0x04 | 0x08);
+        assert_ne!(xf_record(&XfKey { halign: 2, ..base_key.clone() })[13] & 0x10, 0);
+        assert_ne!(xf_record(&XfKey { wrap: true, ..base_key.clone() })[13] & 0x10, 0);
+        assert_ne!(xf_record(&XfKey { rotation: 45, ..base_key.clone() })[13] & 0x10, 0);
+        assert_ne!(xf_record(&XfKey { indent: 2, ..base_key.clone() })[13] & 0x10, 0);
+        assert_ne!(xf_record(&XfKey { shrink_to_fit: true, ..base_key.clone() })[13] & 0x10, 0);
+        assert_ne!(xf_record(&XfKey { borders: [1, 0, 0, 0], ..base_key.clone() })[13] & 0x20, 0);
+        assert_ne!(xf_record(&XfKey { diagonal: (1, 1, 0x40), ..base_key.clone() })[13] & 0x20, 0);
+        assert_ne!(xf_record(&XfKey { fill: (1, 10, 0x41), ..base_key.clone() })[13] & 0x40, 0);
+        assert_ne!(xf_record(&XfKey { locked: false, ..base_key.clone() })[13] & 0x80, 0);
+        assert_ne!(xf_record(&XfKey { hidden: true, ..base_key.clone() })[13] & 0x80, 0);
+
+        // Full write -> reload roundtrip verifies all attributes survive via xls_style.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m13_fatr.xls");
+        let mut wb = Workbook::new_blank();
+        let mut rich = CellStyle {
+            bold: true,
+            format: "#,##0.00".into(),
+            halign: 2,
+            valign: 2,
+            wrap: true,
+            rotation: 45,
+            indent: 2,
+            shrink_to_fit: true,
+            fill: Some([255, 255, 0]),
+            locked: false,
+            hidden: true,
+            ..Default::default()
+        };
+        rich.set_all_borders(1, [0, 0, 255]);
+        let sid = wb.styles.intern(rich);
+        wb.sheets[0].set(0, 0, crate::Cell { value: Value::Number(12.34), formula: None });
+        wb.sheets[0].set_style(0, 0, sid);
+        write(&path, &wb).unwrap();
+
+        let re = crate::xlsx::load(&path).unwrap();
+        let st = re.styles.get(re.sheets[0].style_of(0, 0));
+        assert!(st.bold);
+        assert_eq!(st.format, "#,##0.00");
+        assert_eq!(st.halign, 2);
+        assert_eq!(st.valign, 2);
+        assert!(st.wrap);
+        assert_eq!(st.rotation, 45);
+        assert_eq!(st.indent, 2);
+        assert!(st.shrink_to_fit);
+        assert_eq!(st.fill, Some([255, 255, 0]));
+        assert!(!st.locked && st.hidden);
+        assert!(st.border.iter().all(|b| b.style == 1 && b.color == [0, 0, 255]));
+    }
+
+    #[test]
+    fn m13_lossy_features_warns_when_custom_rgb_colors_exceed_biff8_palette() {
+        let mut ok_wb = Workbook::new_blank();
+        for i in 0..10u8 {
+            let sid = ok_wb.styles.intern(CellStyle {
+                fill: Some([i * 19 + 3, 17, 113]),
+                ..Default::default()
+            });
+            ok_wb.sheets[0].set_style(u32::from(i), 0, sid);
+        }
+        assert!(
+            !lossy_features(&ok_wb).iter().any(|w| w.contains("调色板")),
+            "<= 56 distinct colors must not warn about palette overflow"
+        );
+
+        let mut over_wb = Workbook::new_blank();
+        for i in 0..60u8 {
+            let sid = over_wb.styles.intern(CellStyle {
+                fill: Some([i * 4 + 1, 17, 113]),
+                ..Default::default()
+            });
+            over_wb.sheets[0].set_style(u32::from(i), 0, sid);
+        }
+        let warns = lossy_features(&over_wb);
+        assert!(
+            warns.iter().any(|w| w.contains("调色板") && w.contains("56")),
+            "lossy_features must warn when custom RGB colors exceed 56 palette slots: {warns:?}"
+        );
+        let compat = compatibility_warnings(&over_wb);
+        assert!(
+            compat.iter().any(|w| w.contains("调色板")),
+            "compatibility_warnings must surface palette overflow warning: {compat:?}"
+        );
+
+        // Saving in place still works: the colours are approximated, nothing else is lost.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many-colours.xls");
+        crate::xlsx::save(&path, &ok_wb).unwrap();
+        over_wb.path = Some(path.clone());
+        crate::xlsx::save(&path, &over_wb).expect("many colours must not block Ctrl+S");
     }
 }

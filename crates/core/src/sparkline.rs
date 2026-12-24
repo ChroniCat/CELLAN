@@ -339,67 +339,22 @@ pub fn groups_xml(list: &[Sparkline], own_sheet: &str) -> String {
     out
 }
 
-/// 把迷你图写回工作表 XML：先摘掉旧的 sparkline 扩展，再按需插回去。
+/// 把迷你图写回工作表 XML：仅操作根 `<worksheet>` 直接子 `<extLst>`，支持 `<x:worksheet>` 等命名空间前缀，
+/// 绝不误匹配 `<cfRule><extLst>` 等嵌套扩展块。
 pub fn set_sparklines(xml: &str, list: &[Sparkline], own_sheet: &str) -> String {
-    let mut x = strip_ext(xml);
     let block = groups_xml(list, own_sheet);
-    if block.is_empty() {
-        return x;
-    }
-    let ext = format!("<extLst>{block}</extLst>");
-    match x.rfind("</extLst>") {
-        // 已经有别的扩展（条件格式 x14、数据验证 x14…）：并进去
-        Some(i) if has_real_extlst(&x) => {
-            x.insert_str(i, &block);
-            x
-        }
-        _ => {
-            match x.rfind("</worksheet>") {
-                Some(i) => x.insert_str(i, &ext),
-                None => x.push_str(&ext),
-            }
-            x
-        }
-    }
+    crate::patch::upsert_root_ext(
+        xml,
+        is_sparkline_ext,
+        (!block.is_empty()).then_some(block.as_str()),
+    )
 }
 
-/// 摘掉我们认的那条 `<ext uri="{05C60535…}">…</ext>`；extLst 空了就整块删掉。
-fn strip_ext(xml: &str) -> String {
-    let marker = "{05C60535-1F16-4fd2-B633-F4F36F0B64E0}";
-    let mut x = xml.to_string();
-    loop {
-        let Some(mi) = x.find(marker) else { break };
-        // 往回找 <ext
-        let Some(start) = x[..mi].rfind("<ext ") else {
-            break;
-        };
-        // 往前找该 <ext> 的结束：先看是不是自闭合，否则找 </ext>
-        let Some(gt) = x[mi..].find('>').map(|e| mi + e) else {
-            break;
-        };
-        // sparkline 扩展一定不是自闭合
-        let Some(close) = x[gt..].find("</ext>").map(|e| gt + e + "</ext>".len()) else {
-            break;
-        };
-        x.replace_range(start..close, "");
-    }
-    // extLst 空了就删掉（不留 <extLst></extLst>）
-    for empty in ["<extLst></extLst>", "<extLst/>"] {
-        while let Some(i) = x.find(empty) {
-            x.replace_range(i..i + empty.len(), "");
-        }
-    }
-    x
-}
-
-/// extLst 里除了空白还有别的扩展吗
-fn has_real_extlst(xml: &str) -> bool {
-    let Some(i) = xml.rfind("<extLst") else {
-        return false;
-    };
-    // rfind 给的是最后一个 extLst；用它判断是否有 <ext 子元素
-    let tail = &xml[i..];
-    tail.contains("<ext ")
+fn is_sparkline_ext(ext: &crate::patch::RootExtItem<'_>) -> bool {
+    ext.uri
+        .as_deref()
+        .is_some_and(|u| u.eq_ignore_ascii_case("{05C60535-1F16-4fd2-B633-F4F36F0B64E0}"))
+        || ext.child_locals.iter().any(|l| l == "sparklineGroups")
 }
 
 // ---------------------------------------------------------------- 小工具
@@ -472,9 +427,9 @@ pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
     }
     crate::patch::rewrite_zip_borrowed(path, |name| map.contains_key(name), |name, bytes| {
         let (list, sheet_name) = &map[name];
-        let xml = crate::xlsx::patch_xml_text(bytes, name)?;
-        let updated = set_sparklines(&xml, list, sheet_name);
-        Ok((updated != xml).then(|| updated.into_bytes()))
+        crate::patch::transform_worksheet(name, bytes, true, |shell| {
+            Ok(set_sparklines(shell, list, sheet_name))
+        })
     })
 }
 
@@ -570,5 +525,54 @@ mod tests {
         assert_eq!(sp.data_ref("S1"), "'一季度 数据'!$A$1:$E$1");
         sp.source_sheet = None;
         assert_eq!(sp.data_ref("S 1"), "'S 1'!$A$1:$E$1");
+    }
+
+    #[test]
+    fn h7_set_sparklines_handles_prefixed_worksheet_and_never_touches_cfrule_extlst() {
+        let sp = Sparkline {
+            r: 0,
+            c: 5,
+            rect: (0, 0, 0, 3),
+            ..Default::default()
+        };
+        // 1) Worksheet with NO root <extLst>, only a nested <cfRule><extLst>.
+        let ws_cf = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><sheetData/><conditionalFormatting sqref="A1:A5"><cfRule type="dataBar" priority="1"><dataBar><cfvo type="min"/><cfvo type="max"/><color rgb="FF638EC6"/></dataBar><extLst><ext uri="{B025F937-C7B1-47D3-B67F-A62EFF666E3E}"><x14:id>{11111111-2222-3333-4444-555555555555}</x14:id></ext></extLst></cfRule></conditionalFormatting></worksheet>"#;
+        let with_sp = set_sparklines(ws_cf, &[sp.clone()], "Sheet1");
+        let doc = roxmltree::Document::parse(&with_sp).expect("well-formed worksheet XML");
+        let root_children: Vec<&str> = doc
+            .root_element()
+            .children()
+            .filter(|n| n.is_element())
+            .map(|n| n.tag_name().name())
+            .collect();
+        assert_eq!(root_children, vec!["sheetData", "conditionalFormatting", "extLst"]);
+        // Nested <cfRule><extLst> must NOT contain sparklineGroups.
+        let cf_node = doc
+            .root_element()
+            .children()
+            .find(|n| n.has_tag_name("conditionalFormatting"))
+            .unwrap();
+        assert!(!cf_node.descendants().any(|n| n.tag_name().name() == "sparklineGroups"));
+        assert!(cf_node.descendants().any(|n| n.tag_name().name() == "id"));
+        // Clearing sparklines must leave <cfRule><extLst> untouched and drop only root <extLst>.
+        let cleared = set_sparklines(&with_sp, &[], "Sheet1");
+        assert!(cleared.contains("{11111111-2222-3333-4444-555555555555}"));
+        let doc_cleared = roxmltree::Document::parse(&cleared).unwrap();
+        let cleared_children: Vec<&str> = doc_cleared
+            .root_element()
+            .children()
+            .filter(|n| n.is_element())
+            .map(|n| n.tag_name().name())
+            .collect();
+        assert_eq!(cleared_children, vec!["sheetData", "conditionalFormatting"]);
+
+        // 2) Prefixed <x:worksheet> with existing <x:extLst>.
+        let ws_pfx = r#"<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData/><x:extLst><x:ext uri="{OTHER-EXT}"/></x:extLst></x:worksheet>"#;
+        let pfx_out = set_sparklines(ws_pfx, &[sp], "Sheet1");
+        let pfx_doc = roxmltree::Document::parse(&pfx_out).expect("prefixed worksheet sparklines must parse");
+        assert!(pfx_out.contains("<x:ext uri=\"{05C60535-1F16-4fd2-B633-F4F36F0B64E0}\""));
+        assert!(pfx_doc.descendants().any(|n| n.tag_name().name() == "sparklineGroups"));
+        let pfx_cleared = set_sparklines(&pfx_out, &[], "Sheet1");
+        assert!(pfx_cleared.contains("{OTHER-EXT}") && !pfx_cleared.contains("sparklineGroups"));
     }
 }

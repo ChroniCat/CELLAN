@@ -9,7 +9,132 @@ const DEFAULT_BASE_URL: &str = "https://deepseek.hollantex.net/v1";
 const DEFAULT_MODEL: &str = "deepseek-v4.1-flash";
 
 const AI_KEY_DPAPI_ENTROPY: &[u8] = b"CELLAN-AI-CONFIG-V1";
+const AI_MCP_DPAPI_ENTROPY: &[u8] = b"CELLAN-AI-MCP-V1";
 const AI_KEY_DPAPI_PREFIX: &str = "dpapi:";
+
+/// String SID of the account running this process.
+#[cfg(windows)]
+fn current_user_sid() -> Result<String, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertSidToStringSidW(sid: *const std::ffi::c_void, out: *mut *mut u16) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    let fail = || format!("无法读取当前用户标识：{}", std::io::Error::last_os_error());
+    let mut token: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(fail());
+    }
+    // `u64` elements keep the buffer aligned for `TOKEN_USER`.
+    let mut buf = [0u64; 32];
+    let mut needed = 0u32;
+    let read = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buf) as u32,
+            &mut needed,
+        )
+    };
+    let read_err = (read == 0).then(fail);
+    unsafe { CloseHandle(token) };
+    if let Some(err) = read_err {
+        return Err(err);
+    }
+    let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+    let mut raw: *mut u16 = std::ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(user.User.Sid.cast(), &mut raw) } == 0 || raw.is_null() {
+        return Err(fail());
+    }
+    let mut len = 0usize;
+    while unsafe { *raw.add(len) } != 0 {
+        len += 1;
+    }
+    let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(raw, len) });
+    unsafe { LocalFree(raw.cast()) };
+    Ok(sid)
+}
+
+/// Restricts a sensitive config file's DACL to the current user, Owner (`OW`) and LocalSystem
+/// (`SY`), blocking inherited ACEs so other local accounts cannot read `ai.ini`.
+///
+/// The user is named explicitly because a file written while elevated is owned by the
+/// Administrators group: with `OW` alone, the same user could no longer read the settings
+/// after starting CELLAN normally.
+#[cfg(windows)]
+fn restrict_owner_only_file(path: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            input: *const u16,
+            revision: u32,
+            descriptor: *mut *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn SetFileSecurityW(path: *const u16, information: u32, descriptor: *mut c_void) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    let acl: Vec<u16> = format!("D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;{})", current_user_sid()?)
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut descriptor = std::ptr::null_mut();
+    let created = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            acl.as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    if created == 0 || descriptor.is_null() {
+        return Err(format!(
+            "无法创建配置文件安全描述符：{}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let path_w: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let assigned = unsafe {
+        SetFileSecurityW(
+            path_w.as_ptr(),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            descriptor,
+        )
+    };
+    let error = (assigned == 0).then(std::io::Error::last_os_error);
+    unsafe { LocalFree(descriptor) };
+    if let Some(error) = error {
+        return Err(format!("设置配置文件仅所有者可读权限失败：{error}"));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn restrict_owner_only_file(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("设置配置文件权限失败：{e}"))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
 
 /// AI 工具与 Python 沙箱执行确认模式。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -336,8 +461,20 @@ impl AiConfig {
                 "fallback_to_monty" => cfg.fallback_to_monty = v != "0",
                 "enable_rollout" => cfg.enable_rollout = v != "0",
                 "mcp_servers_json" if !v.is_empty() => {
-                    if let Ok(parsed) = serde_json::from_str::<Vec<McpServerConfig>>(v) {
+                    if let Some(hex_blob) = v.strip_prefix(AI_KEY_DPAPI_PREFIX) {
+                        if let Some(parsed) = hex::decode(hex_blob)
+                            .ok()
+                            .and_then(|blob| {
+                                sheetcore::audit::dpapi_unprotect(&blob, AI_MCP_DPAPI_ENTROPY).ok()
+                            })
+                            .and_then(|plain| String::from_utf8(plain).ok())
+                            .and_then(|raw| serde_json::from_str::<Vec<McpServerConfig>>(&raw).ok())
+                        {
+                            cfg.mcp_servers = parsed;
+                        }
+                    } else if let Ok(parsed) = serde_json::from_str::<Vec<McpServerConfig>>(v) {
                         cfg.mcp_servers = parsed;
+                        legacy_key = true;
                     }
                 }
                 _ => {}
@@ -417,29 +554,34 @@ impl AiConfig {
                 .map_err(|e| format!("加密保存 API Key 失败：{e}"))?;
             format!("{AI_KEY_DPAPI_PREFIX}{}", hex::encode(enc))
         };
+        let stored_mcp_json = if self.mcp_servers.is_empty() {
+            String::new()
+        } else {
+            let raw_mcp = serde_json::to_string(&self.mcp_servers)
+                .map_err(|e| format!("序列化 MCP 服务器配置失败：{e}"))?;
+            let clean_mcp = clean_line(&raw_mcp);
+            let enc = sheetcore::audit::dpapi_protect(clean_mcp.as_bytes(), AI_MCP_DPAPI_ENTROPY)
+                .map_err(|e| format!("加密保存 MCP 服务器配置失败：{e}"))?;
+            format!("{AI_KEY_DPAPI_PREFIX}{}", hex::encode(enc))
+        };
         let body = if let Some(original) = legacy {
-            // Retain comments and settings from other client versions while migrating just the key.
+            // Retain comments and settings from other client versions while migrating
+            // plaintext `api_key` and `mcp_servers_json` to DPAPI-encrypted storage.
             original
                 .lines()
                 .map(|line| {
-                    if line
-                        .split_once('=')
-                        .is_some_and(|(k, _)| k.trim() == "api_key")
-                    {
-                        format!("api_key={stored_key}\n")
+                    if let Some((k, _)) = line.split_once('=') {
+                        match k.trim() {
+                            "api_key" => format!("api_key={stored_key}\n"),
+                            "mcp_servers_json" => format!("mcp_servers_json={stored_mcp_json}\n"),
+                            _ => format!("{line}\n"),
+                        }
                     } else {
                         format!("{line}\n")
                     }
                 })
                 .collect::<String>()
         } else {
-            let mcp_json = if self.mcp_servers.is_empty() {
-                String::new()
-            } else {
-                serde_json::to_string(&self.mcp_servers)
-                    .map(|s| clean_line(&s))
-                    .unwrap_or_default()
-            };
             let reasoning_effort_str = self
                 .reasoning_effort
                 .map_or("default", ReasoningEffort::as_wire_str);
@@ -461,7 +603,7 @@ impl AiConfig {
                 clean_line(&self.python_exe_path),
                 u8::from(self.fallback_to_monty),
                 u8::from(self.enable_rollout),
-                mcp_json,
+                stored_mcp_json,
             )
         };
         let file_name = path
@@ -478,14 +620,22 @@ impl AiConfig {
                 .write(true)
                 .open(&tmp)
                 .map_err(|e| format!("创建临时配置文件失败：{e}"))?;
-            f.write_all(body.as_bytes())
-                .and_then(|_| f.sync_all())
-                .map_err(|e| format!("写入配置文件失败：{e}"))?;
+            if let Err(err) = restrict_owner_only_file(&tmp) {
+                drop(f);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
+            if let Err(e) = f.write_all(body.as_bytes()).and_then(|_| f.sync_all()) {
+                drop(f);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("写入配置文件失败：{e}"));
+            }
         }
         if let Err(e) = std::fs::rename(&tmp, path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("替换配置文件失败：{e}"));
         }
+        restrict_owner_only_file(path)?;
         Ok(())
     }
 
@@ -783,5 +933,129 @@ mod tests {
             AiConfig::load_from(&path).reasoning_effort,
             Some(ReasoningEffort::XHigh)
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn mcp_servers_json_dpapi_encrypts_migrates_legacy_and_sets_owner_only_acl() {
+        use std::collections::BTreeMap;
+
+        let env = crate::test_env::TestEnv::new("ai-cfg-mcp-dpapi-acl");
+        let path = env.path("ai.ini");
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert("ERP_SECRET_TOKEN".to_owned(), "tok-super-secret-999".to_owned());
+        let srv = McpServerConfig {
+            name: "erp".to_owned(),
+            command: "erp-mcp.exe".to_owned(),
+            args: vec!["--token=tok-arg-888".to_owned()],
+            env: env_map,
+            cwd: None,
+            startup_timeout_ms: 15_000,
+            request_timeout_ms: 60_000,
+            default_read_only: false,
+        };
+        let cfg = AiConfig {
+            api_key: "sk-key-777".to_owned(),
+            mcp_servers: vec![srv.clone()],
+            ..AiConfig::default()
+        };
+        cfg.try_save_to(&path).unwrap();
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("api_key=dpapi:"), "api_key must be DPAPI encrypted");
+        assert!(
+            raw.contains("mcp_servers_json=dpapi:"),
+            "mcp_servers_json must be DPAPI encrypted:\n{raw}"
+        );
+        for secret in ["sk-key-777", "tok-super-secret-999", "tok-arg-888", "erp-mcp.exe"] {
+            assert!(
+                !raw.contains(secret),
+                "plaintext secret `{secret}` leaked in ai.ini:\n{raw}"
+            );
+        }
+        let loaded = AiConfig::load_from(&path);
+        assert_eq!(loaded.api_key, "sk-key-777");
+        assert_eq!(loaded.mcp_servers, vec![srv.clone()]);
+
+        // Verify the protected DACL on ai.ini: current user, owner and SYSTEM only.
+        {
+            use std::ffi::c_void;
+            use std::os::windows::ffi::OsStrExt;
+            #[link(name = "advapi32")]
+            unsafe extern "system" {
+                fn GetFileSecurityW(
+                    lp_file_name: *const u16,
+                    requested_information: u32,
+                    p_security_descriptor: *mut c_void,
+                    n_length: u32,
+                    lpn_length_needed: *mut u32,
+                ) -> i32;
+                fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    security_descriptor: *const c_void,
+                    requested_string_sd_revision: u32,
+                    security_information: u32,
+                    string_security_descriptor: *mut *mut u16,
+                    string_security_descriptor_len: *mut u32,
+                ) -> i32;
+            }
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn LocalFree(memory: *mut c_void) -> *mut c_void;
+            }
+            let path_w: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            let mut needed = 0u32;
+            unsafe {
+                GetFileSecurityW(path_w.as_ptr(), 4, std::ptr::null_mut(), 0, &mut needed);
+            }
+            assert!(needed > 0);
+            let mut buf = vec![0u8; needed as usize];
+            let ok = unsafe {
+                GetFileSecurityW(path_w.as_ptr(), 4, buf.as_mut_ptr().cast(), needed, &mut needed)
+            };
+            assert_ne!(ok, 0);
+            let mut sddl_ptr: *mut u16 = std::ptr::null_mut();
+            let ok_s = unsafe {
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    buf.as_ptr().cast(),
+                    1,
+                    4,
+                    &mut sddl_ptr,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(ok_s, 0);
+            let mut len = 0usize;
+            while unsafe { *sddl_ptr.add(len) } != 0 {
+                len += 1;
+            }
+            let sddl = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sddl_ptr, len) });
+            unsafe { LocalFree(sddl_ptr.cast()) };
+            assert!(
+                sddl.starts_with("D:P") && sddl.contains(";;;OW)") && !sddl.contains(";;;WD)") && !sddl.contains(";;;BU)"),
+                "ai.ini DACL must be owner-only protected, got: {sddl}"
+            );
+            // Well-known accounts print as an alias (`LA`), so compare by entry count and access.
+            assert_eq!(
+                sddl.matches("(A;;FA;;;").count(),
+                3,
+                "the current user needs an explicit entry even when a group owns the file: {sddl}"
+            );
+        }
+
+        // Legacy plaintext `mcp_servers_json` migrates transparently to `dpapi:` on load.
+        let legacy_json = serde_json::to_string(&vec![srv.clone()]).unwrap();
+        let legacy_path = env.path("legacy_ai.ini");
+        std::fs::write(
+            &legacy_path,
+            format!("# keep comment\nprovider_id=legacy\nmcp_servers_json={legacy_json}\n"),
+        )
+        .unwrap();
+        let migrated = AiConfig::load_from(&legacy_path);
+        assert_eq!(migrated.mcp_servers, vec![srv]);
+        let after_raw = std::fs::read_to_string(&legacy_path).unwrap();
+        assert!(after_raw.contains("# keep comment"));
+        assert!(after_raw.contains("mcp_servers_json=dpapi:"));
+        assert!(!after_raw.contains("tok-super-secret-999"));
     }
 }

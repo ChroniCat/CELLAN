@@ -217,6 +217,10 @@ pub(crate) fn valid_workbook_protection(p: &crate::protection::WorkbookProtectio
         && p.hash.len() <= max_short
         && p.salt.len() <= max_short
         && p.spin <= 10_000_000
+        && p.revisions_algorithm.len() <= max_short
+        && p.revisions_hash.len() <= max_short
+        && p.revisions_salt.len() <= max_short
+        && p.revisions_spin <= 10_000_000
 }
 
 pub(crate) fn valid_protected_range(pr: &ProtectedRange) -> bool {
@@ -1347,6 +1351,10 @@ pub struct CellShiftOverlay {
     pivot_calc_fields: Vec<(usize, String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
+    /// The part of `pivot_shifts` which the file named by `ooxml_source` already contains.
+    /// Older hosts omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved_shifts: Option<Vec<(String, u8, u32, u32, bool)>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     date_system_1904: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2228,6 +2236,7 @@ impl CellShiftOverlay {
             .saturating_add(self.pivots_removed_parts.len())
             .saturating_add(self.pivot_calc_fields.len())
             .saturating_add(self.pivot_shifts.len())
+            .saturating_add(self.saved_shifts.as_ref().map_or(0, Vec::len))
             .saturating_add(self.biff8_row_ops.len())
             .saturating_add(self.biff8_col_ops.len())
             .saturating_add(self.external_links.as_ref().map_or(0, Vec::len))
@@ -2349,7 +2358,7 @@ impl CellShiftOverlay {
                     && n.len() <= crate::sync::MAX_SHORT_TEXT
                     && f.len() <= crate::sync::MAX_THREAD_ENTRY_TEXT_BYTES
             })
-            && self.pivot_shifts.iter().all(|(name, axis, at, n, _)| {
+            && self.pivot_shifts.iter().chain(self.saved_shifts.iter().flatten()).all(|(name, axis, at, n, _)| {
                 name.len() <= crate::sync::MAX_SHORT_TEXT
                     && *axis <= 1
                     && {
@@ -2852,6 +2861,7 @@ impl CellShiftOverlay {
             pivots_removed_parts: Vec::new(),
             pivot_calc_fields: Vec::new(),
             pivot_shifts: Vec::new(),
+            saved_shifts: None,
             date_system_1904: (wb.date_system == crate::model::DateSystem::D1904).then_some(true),
             compatibility_version: Some(wb.compatibility_version),
             // 始终显式携带布尔/数值（Some(false)/Some(true)），以便与省略这些字段的旧版 1.90 宿主（None）严格区分
@@ -3175,6 +3185,10 @@ impl CellShiftOverlay {
                     })
                     .cloned()
                     .collect();
+                self.saved_shifts = self
+                    .ooxml_source
+                    .filter(|digest| !self.pivot_shifts.is_empty() && wb.template_is(*digest))
+                    .map(|_| wb.committed_shifts.under_live_names(wb));
             }
         }
     }
@@ -4171,6 +4185,15 @@ impl CellShiftOverlay {
                     changed |= pivot_changed;
                 }
                 if (full || !self.pivot_shifts.is_empty()) && wb.pivot_shifts != self.pivot_shifts {
+                    // The room's history can start before the file this peer opened. When the
+                    // host cannot say which moves that file holds, replay none of them.
+                    let at_host_file = self.ooxml_source.is_some_and(|digest| wb.template_is(digest));
+                    let saved = self.saved_shifts.as_ref().filter(|_| at_host_file);
+                    let known = wb.committed_shifts.under_live_names(wb);
+                    if saved.is_some() || known.is_empty() || !self.pivot_shifts.starts_with(&known) {
+                        let journal = saved.unwrap_or(&self.pivot_shifts).clone();
+                        wb.committed_shifts = crate::model::CommittedShifts::new(wb, journal);
+                    }
                     wb.pivot_shifts.clone_from(&self.pivot_shifts);
                     changed = true;
                 }

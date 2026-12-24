@@ -2137,7 +2137,7 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/data_reorder.rs", 1),
     ("crates/app/src/document_tasks.rs", 1),
     ("crates/app/src/headless_probes.rs", 3),
-    ("crates/app/src/main.rs", 2),
+    ("crates/app/src/main.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui/slicer_ui.rs", 1),
     ("crates/app/src/recovery/panel.rs", 1), // RestoreWorker::load 恢复快照标记 dirty
@@ -2153,7 +2153,6 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
 /// 已自动豁免独立命名的临时/快照工作簿如 `working_wb`/`preview_wb`/`draft`/`snapshot`/`copy` 与纯导出模块
 /// `ai_sandbox/io_helpers.rs`）。
 const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
-    ("crates/app/src/ai_agent.rs", 2),
     ("crates/app/src/ai_sandbox/host_ops.rs", 2), // 仅计在线 app.wb；working_wb 沙箱工作副本已豁免
     ("crates/app/src/canvas_objects.rs", 12),
     ("crates/app/src/cell_edit.rs", 11), // 仅计在线 self.wb；preview_wb/cloned 预演副本已豁免

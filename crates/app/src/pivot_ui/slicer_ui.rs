@@ -365,22 +365,19 @@ impl SheetApp {
             return;
         };
         let cache = sl.cache_name.clone();
-        let src_sheet = host.source_sheet.clone();
-        let src_rect = host.spec.source;
         let sl_title = sl.title.clone();
         let mut candidates = Vec::new();
         for p in &self.wb.pivots {
-            let same_source = p.source_sheet.eq_ignore_ascii_case(&src_sheet)
-                && p.spec.source == src_rect;
-            if !same_source {
-                continue;
-            }
             let connected = p.id == host_pid
                 || (!cache.is_empty()
                     && p.options
                         .slicers
                         .iter()
                         .any(|s| s.cache_name == cache));
+            // An existing connection is always listed: confirming the dialog must not drop it unseen.
+            if !connected && !host.can_share_slicer_cache(p, &self.wb) {
+                continue;
+            }
             let sh_name = self
                 .wb
                 .sheets
@@ -417,6 +414,15 @@ impl SheetApp {
         else {
             return;
         };
+        let compatible_pids: std::collections::HashSet<u64> = self
+            .wb
+            .pivots
+            .iter()
+            .filter(|p| {
+                p.id == host_pid || self.wb.pivots[hidx].can_share_slicer_cache(p, &self.wb)
+            })
+            .map(|p| p.id)
+            .collect();
         let pivots_before = self.wb.pivots.clone();
         let removed_before = self.wb.pivots_removed_parts.clone();
 
@@ -447,14 +453,16 @@ impl SheetApp {
             if p.id == host_pid {
                 continue;
             }
-            let want = connected_pids.contains(&p.id);
             let existing = p
                 .options
                 .slicers
                 .iter()
                 .position(|s| s.cache_name == shared_cache_name);
-            if want {
-                p.imported_cache = Some(shared_cache_key.clone());
+            let compatible = compatible_pids.contains(&p.id);
+            if connected_pids.contains(&p.id) && (compatible || existing.is_some()) {
+                if compatible {
+                    p.imported_cache = Some(shared_cache_key.clone());
+                }
                 if existing.is_none() {
                     let mut linked = host_sl.clone();
                     linked.id = next_pivot_id();
@@ -2667,5 +2675,189 @@ mod tests {
                 .any(|t| t.contains("正在更新") || t.contains("Updating")),
             "刷新完成后不应残留更新态提示，实际文本={final_texts:?}"
         );
+    }
+
+    #[test]
+    fn pivot_h23_report_connections_blocks_incompatible_pivot_caches() {
+        use sheetcore::model::Workbook;
+        use sheetcore::pivot::Agg;
+        use sheetcore::pivot_multi::{AxisField, PivotLayout, ShowAs, ValueField};
+
+        let _env = crate::test_env::TestEnv::new("pivot-h23-report-connections");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb = Workbook::new_blank();
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.name = "Data".into();
+            sh.set(0, 0, Cell { value: Value::Text("Region".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Date".into()), formula: None });
+            sh.set(0, 2, Cell { value: Value::Text("Sales".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("East".into()), formula: None });
+            sh.set(1, 1, Cell { value: Value::Number(45658.0), formula: None });
+            sh.set(1, 2, Cell { value: Value::Number(100.0), formula: None });
+            sh.set(2, 0, Cell { value: Value::Text("West".into()), formula: None });
+            sh.set(2, 1, Cell { value: Value::Number(45689.0), formula: None });
+            sh.set(2, 2, Cell { value: Value::Number(200.0), formula: None });
+        }
+        app.wb.sheets.push(sheetcore::model::Sheet::new("Report"));
+
+        let make = |wb: &Workbook, name: &str, anchor: (u32, u32)| {
+            let mut m = PivotTableModel::new(
+                name.into(),
+                "Data".into(),
+                Some(wb.sheets[0].identity),
+                1,
+                anchor,
+                PivotSpec2 {
+                    source: (0, 0, 2, 2),
+                    rows: vec![AxisField { col: 0, group: GroupBy::None }],
+                    cols: vec![],
+                    filters: vec![],
+                    values: vec![ValueField {
+                        col: 2,
+                        agg: Agg::Sum,
+                        label: None,
+                        show_as: ShowAs::Normal,
+                        base: None,
+                    }],
+                    layout: PivotLayout::default(),
+                },
+            );
+            m.ensure_ext_synced();
+            m
+        };
+
+        let mut host = make(&app.wb, "Host", (0, 0));
+        host.options.calc_fields.push(("Bonus".into(), "=Sales*0.1".into()));
+        let slicer_id = next_pivot_id();
+        host.options.slicers.push(PivotSlicerSpec {
+            id: slicer_id,
+            col: 0,
+            title: "Region".into(),
+            native_name: "Slicer_Host".into(),
+            cache_name: "Slicer_Host_Cache".into(),
+            ..Default::default()
+        });
+        let host_id = host.id;
+
+        let compat = make(&app.wb, "Compat", (0, 4));
+        let compat_id = compat.id;
+
+        let mut grouped = make(&app.wb, "Grouped", (0, 8));
+        grouped.spec.rows.push(AxisField { col: 1, group: GroupBy::Year });
+        grouped.ensure_ext_synced();
+        let grouped_id = grouped.id;
+
+        let mut incompat_calc = make(&app.wb, "IncompatCalc", (0, 12));
+        incompat_calc.options.calc_fields.push(("Bonus".into(), "=Sales*0.2".into()));
+        let incompat_calc_id = incompat_calc.id;
+
+        app.wb.pivots = vec![host, compat, grouped, incompat_calc];
+
+        app.open_pivot_report_connections_dialog(host_id, slicer_id);
+        let dlg = app.pivot_ui.report_connections_dialog.as_ref().expect("dialog should open");
+        let cand_ids: Vec<u64> = dlg.candidates.iter().map(|c| c.0).collect();
+        assert!(cand_ids.contains(&host_id));
+        assert!(cand_ids.contains(&compat_id));
+        assert!(cand_ids.contains(&grouped_id), "a pivot which groups dates can use the same cache");
+        assert!(!cand_ids.contains(&incompat_calc_id), "conflicting calc_field pivot must be excluded");
+
+        // Attempt to force-connect all pivots (including incompatible ones)
+        app.apply_pivot_report_connections(
+            host_id,
+            slicer_id,
+            &[host_id, compat_id, grouped_id, incompat_calc_id],
+        );
+        let by_id = |pid: u64| app.wb.pivots.iter().find(|p| p.id == pid).unwrap();
+        assert_eq!(by_id(compat_id).options.slicers.len(), 1, "compatible peer must be linked");
+        assert_eq!(by_id(grouped_id).options.slicers.len(), 1, "grouped peer must be linked");
+        assert!(by_id(incompat_calc_id).options.slicers.is_empty(), "incompatible calc peer must NOT be linked");
+
+        // A linked pivot which became incompatible stays listed, and OK keeps its slicer.
+        let pos = app.wb.pivots.iter().position(|p| p.id == compat_id).unwrap();
+        app.wb.pivots[pos].options.calc_fields.push(("Bonus".into(), "=Sales*0.3".into()));
+        app.open_pivot_report_connections_dialog(host_id, slicer_id);
+        let dlg = app.pivot_ui.report_connections_dialog.as_ref().unwrap();
+        let shown: Vec<u64> = dlg.candidates.iter().filter(|c| c.3).map(|c| c.0).collect();
+        assert!(shown.contains(&compat_id), "{shown:?}");
+        app.apply_pivot_report_connections(host_id, slicer_id, &shown);
+        let kept = app.wb.pivots.iter().find(|p| p.id == compat_id).unwrap();
+        assert_eq!(kept.options.slicers.len(), 1, "confirming the dialog must not drop a connection");
+    }
+
+    #[test]
+    fn pivot_h27_insert_slicer_seeds_filter_from_ungrouped_axis_hidden_items() {
+        use sheetcore::model::Workbook;
+        use sheetcore::pivot::Agg;
+        use sheetcore::pivot_multi::{AxisField, PivotLayout, ShowAs, ValueField};
+
+        let _env = crate::test_env::TestEnv::new("pivot-h27-insert-slicer-seed");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb = Workbook::new_blank();
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.name = "Data".into();
+            sh.set(0, 0, Cell { value: Value::Text("Region".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Sales".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("East".into()), formula: None });
+            sh.set(1, 1, Cell { value: Value::Number(100.0), formula: None });
+            sh.set(2, 0, Cell { value: Value::Text("West".into()), formula: None });
+            sh.set(2, 1, Cell { value: Value::Number(200.0), formula: None });
+            sh.set(3, 0, Cell { value: Value::Text("North".into()), formula: None });
+            sh.set(3, 1, Cell { value: Value::Number(300.0), formula: None });
+        }
+        app.wb.sheets.push(sheetcore::model::Sheet::new("Report"));
+        let mut model = PivotTableModel::new(
+            "PivotSeed".into(),
+            "Data".into(),
+            Some(app.wb.sheets[0].identity),
+            1,
+            (0, 0),
+            PivotSpec2 {
+                source: (0, 0, 3, 1),
+                rows: vec![AxisField { col: 0, group: GroupBy::None }],
+                cols: vec![],
+                filters: vec![],
+                values: vec![ValueField {
+                    col: 1,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                }],
+                layout: PivotLayout::default(),
+            },
+        );
+        model.ensure_ext_synced();
+        model.options.row_ext[0].hidden_items = vec!["West".into()];
+        app.wb.pivots.push(model);
+        let p0 = app.wb.pivots[0].clone_for_compute();
+        let profiles = app.profiles_for_pivot(&p0);
+        app.apply_pivot_slicer_picker_selection(0, false, vec![0], &profiles);
+        let seeded = app.wb.pivots[0]
+            .options
+            .slicer_filters
+            .get(&0)
+            .expect("inserting slicer on filtered row field must seed slicer_filters");
+        assert!(seeded.iter().any(|k| k == "East"), "{seeded:?}");
+        assert!(seeded.iter().any(|k| k == "North"), "{seeded:?}");
+        assert!(!seeded.iter().any(|k| k == "West"), "hidden item West must be excluded: {seeded:?}");
+
+        // Verify saved .xlsx slicerCache matches pivotTable <items>
+        let file = _env.path("h27-seeded.xlsx");
+        sheetcore::xlsx::save(&file, &app.wb).unwrap();
+        let sc = String::from_utf8(
+            sheetcore::xlsx::read_part(&file, "xl/slicerCaches/slicerCache1.xml").unwrap(),
+        )
+        .unwrap();
+        let pt = String::from_utf8(
+            sheetcore::xlsx::read_part(&file, "xl/pivotTables/pivotTable1.xml").unwrap(),
+        )
+        .unwrap();
+        // Cache sharedItems order is East(0), West(1), North(2)
+        assert!(sc.contains(r#"<i x="0" s="1"/><i x="1" s="0"/><i x="2" s="1"/>"#), "{sc}");
+        assert!(pt.contains(r#"<item h="1" x="1"/>"#), "{pt}");
     }
 }

@@ -73,20 +73,7 @@ fn contains(rect: Region, r: u32, c: u32) -> bool {
 }
 
 fn check_object_area(app: &SheetApp, sheet: usize, rect: Region) -> Result<(), String> {
-    let site = app.net.as_ref().map_or(0, |net| net.site);
-    if let Some(((_, r, c), holder)) = app
-        .doc.collab.locks
-        .iter()
-        .find(|((s, r, c), holder)| *s == sheet && holder.site != site && contains(rect, *r, *c))
-    {
-        return Err(format!(
-            "{} 正在编辑 {}!{}",
-            holder.name,
-            app.wb.sheet(sheet).name,
-            cell_name(r, c)
-        ));
-    }
-    Ok(())
+    super::rect_lock_conflict_error(app, sheet, rect, true)
 }
 
 impl ObjectPlan {

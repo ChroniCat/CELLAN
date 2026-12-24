@@ -1983,8 +1983,9 @@ impl DecodeContext {
                 if xti.first_sheet < 0 || xti.last_sheet < 0 {
                     return Ok(false);
                 }
-                let f = xti.first_sheet as usize;
-                let l = xti.last_sheet as usize;
+                // Earlier versions wrote reversed spans after reordering tabs. A span has no direction.
+                let (first, last) = (xti.first_sheet as usize, xti.last_sheet as usize);
+                let (f, l) = (first.min(last), first.max(last));
                 let Some(s1) = self.sheets.get(f) else {
                     return Ok(false);
                 };
@@ -2020,8 +2021,8 @@ impl DecodeContext {
                 if xti.first_sheet < 0 || xti.last_sheet < 0 {
                     return Ok(false);
                 }
-                let f = xti.first_sheet as usize;
-                let l = xti.last_sheet as usize;
+                let (first, last) = (xti.first_sheet as usize, xti.last_sheet as usize);
+                let (f, l) = (first.min(last), first.max(last));
                 let Some(s1) = sheets.get(f) else {
                     return Ok(false);
                 };
@@ -2690,22 +2691,8 @@ impl DecodeContext {
                     let _ = self.push_extern_sheet_prefix(ixti, buf, &mut scratch.uses_external_operand)?;
                     buf.push_str("#REF!");
                 }
-                0x26 | 0x46 | 0x66 | 0x2E | 0x4E | 0x6E | 0x2F | 0x4F | 0x6F => {
-                    // PtgMemFunc / PtgMemAreaN / PtgMemNoMemN: 2-byte cce hint; subexpression follows inline.
-                    if i + 2 > rgce.len() {
-                        bail!("BIFF8 PtgMemFunc 截断");
-                    }
-                    i += 2;
-                }
-                0x27 | 0x47 | 0x67 | 0x28 | 0x48 | 0x68 => {
-                    // PtgMemErr / PtgMemNoMem: 6 bytes; subexpression follows inline.
-                    if i + 6 > rgce.len() {
-                        bail!("BIFF8 PtgMemErr 截断");
-                    }
-                    i += 6;
-                }
-                0x29 | 0x49 | 0x69 => {
-                    // PtgMemArea: 6 bytes in rgce + PtgExtraMem in rgcb (cref: u16 + cref * 8 bytes).
+                0x26 | 0x46 | 0x66 => {
+                    // PtgMemArea (MS-XLS §2.5.198.71): 6 bytes in rgce + PtgExtraMem in rgcb (cref: u16 + cref * 8 bytes).
                     if i + 6 > rgce.len() {
                         bail!("BIFF8 PtgMemArea 截断");
                     }
@@ -2716,6 +2703,20 @@ impl DecodeContext {
                             rgcb_pos += extra;
                         }
                     }
+                }
+                0x27 | 0x47 | 0x67 | 0x28 | 0x48 | 0x68 => {
+                    // PtgMemErr / PtgMemNoMem: 6 bytes; subexpression follows inline.
+                    if i + 6 > rgce.len() {
+                        bail!("BIFF8 PtgMemErr 截断");
+                    }
+                    i += 6;
+                }
+                0x29 | 0x49 | 0x69 | 0x2E | 0x4E | 0x6E | 0x2F | 0x4F | 0x6F => {
+                    // PtgMemFunc (MS-XLS §2.5.198.74) / PtgMemAreaN / PtgMemNoMemN: 2-byte cce hint; subexpression follows inline.
+                    if i + 2 > rgce.len() {
+                        bail!("BIFF8 PtgMemFunc 截断");
+                    }
+                    i += 2;
                 }
                 other => {
                     bail!("不支持 BIFF8 公式记号 0x{other:02X}");
@@ -3590,5 +3591,88 @@ mod tests {
                 "hazardous pair MUST be rejected: {base} -> {cur}"
             );
         }
+    }
+
+    #[test]
+    fn h15_decode_ptg_mem_area_and_ptg_mem_func_use_spec_token_lengths_and_rgcb() {
+        let ctx = DecodeContext {
+            sheets: vec!["Sheet1".into()],
+            ..Default::default()
+        };
+        let mut scratch = DecodeScratch::new();
+
+        // PtgExtraArray for `{10, 20}` (1x2 numeric array): cols_m1=1, rows_m1=0, two 0x01 f64 items
+        let mut extra_array = vec![1u8, 0, 0];
+        for n in [10.0f64, 20.0] {
+            extra_array.push(0x01);
+            extra_array.extend_from_slice(&n.to_le_bytes());
+        }
+
+        // 1) PtgMemArea (0x26 / 0x46 / 0x66): 6-byte rgce payload + PtgExtraMem in rgcb
+        //    (cref = 2 -> 2 + 2*8 = 18 bytes), followed by PtgArray whose PtgExtraArray follows PtgExtraMem.
+        let mut rgcb_mem_area = Vec::new();
+        rgcb_mem_area.extend_from_slice(&2u16.to_le_bytes()); // cref = 2
+        rgcb_mem_area.extend_from_slice(&[0u8; 16]); // two 8-byte Ref8U entries
+        rgcb_mem_area.extend_from_slice(&extra_array);
+
+        for op in [0x26u8, 0x46, 0x66] {
+            let mut rgce = Vec::new();
+            rgce.push(op); // PtgMemArea
+            rgce.extend_from_slice(&[0u8; 4]); // unused (4)
+            rgce.extend_from_slice(&5u16.to_le_bytes()); // cce = 5 (PtgRef A1)
+            rgce.extend_from_slice(&[0x24, 0, 0, 0, 0xC0]); // PtgRef A1 (relative)
+            rgce.push(0x40); // PtgArray (V)
+            rgce.extend_from_slice(&[0u8; 7]);
+            rgce.extend_from_slice(&[0x42, 2, 4, 0]); // PtgFuncVar(argc=2, SUM=4)
+            let got = ctx
+                .decode_rgce(&rgce, &rgcb_mem_area, (0, 0), None, &mut scratch)
+                .unwrap_or_else(|e| panic!("PtgMemArea 0x{op:02X} decode failed: {e:#}"));
+            assert_eq!(got, "=SUM(A1,{10,20})");
+        }
+
+        // 2) PtgMemFunc (0x29 / 0x49 / 0x69): 2-byte rgce payload and ZERO rgcb consumed,
+        //    even when rgcb starts with bytes that would look like a valid PtgExtraMem cref=1.
+        for op in [0x29u8, 0x49, 0x69] {
+            let mut rgce = Vec::new();
+            rgce.push(op); // PtgMemFunc
+            rgce.extend_from_slice(&5u16.to_le_bytes()); // cce = 5 (PtgRef A1)
+            rgce.extend_from_slice(&[0x24, 0, 0, 0, 0xC0]); // PtgRef A1
+            rgce.push(0x40); // PtgArray (V)
+            rgce.extend_from_slice(&[0u8; 7]);
+            rgce.extend_from_slice(&[0x42, 2, 4, 0]); // PtgFuncVar(argc=2, SUM=4)
+            let got = ctx
+                .decode_rgce(&rgce, &extra_array, (0, 0), None, &mut scratch)
+                .unwrap_or_else(|e| panic!("PtgMemFunc 0x{op:02X} decode failed: {e:#}"));
+            assert_eq!(got, "=SUM(A1,{10,20})");
+        }
+    }
+
+    #[test]
+    fn h19_decode_reads_reversed_externsheet_3d_span_in_tab_order() {
+        let ctx = DecodeContext {
+            sheets: vec!["S1".into(), "S2".into(), "S3".into()],
+            supbooks: vec![
+                DecodedSupBook::SelfBook,
+                DecodedSupBook::External {
+                    file: "ext.xls".into(),
+                    sheets: vec!["E1".into(), "E2".into(), "E3".into()],
+                },
+            ],
+            extern_sheets: vec![
+                DecodedExternSheet { supbook: 0, first_sheet: 2, last_sheet: 0 },
+                DecodedExternSheet { supbook: 1, first_sheet: 2, last_sheet: 0 },
+            ],
+            ..Default::default()
+        };
+        let mut scratch = DecodeScratch::new();
+        // PtgRef3d(ixti=0, A1)
+        let rgce_self = [0x3Au8, 0, 0, 0, 0, 0, 0];
+        let own = ctx.decode_rgce(&rgce_self, &[], (0, 0), None, &mut scratch).unwrap();
+        assert!(format!("{own:?}").contains("'S1:S3'!"), "{own:?}");
+
+        // PtgRef3d(ixti=1, A1)
+        let rgce_ext = [0x3Au8, 1, 0, 0, 0, 0, 0];
+        let linked = ctx.decode_rgce(&rgce_ext, &[], (0, 0), None, &mut scratch).unwrap();
+        assert!(format!("{linked:?}").contains("E1:E3"), "{linked:?}");
     }
 }

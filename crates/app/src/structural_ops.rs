@@ -3405,8 +3405,25 @@ pub(crate) fn transfer_sheet_to_workbook(
             && target_doc < ctx.tabs.len()
             && target_doc != ctx.active_tab
             && matches!(&ctx.tabs[target_doc], TabSlot::Parked(doc) if doc.core.net.is_some());
+        let mut cloned = ctx.wb.sheets[from].clone();
+        if cloned
+            .pictures
+            .iter()
+            .any(|p| p.data.is_none() && !p.part.is_empty())
+            && let Some(mut zip_src) = ctx.wb.open_media_zip_source()
+        {
+            const HYDRATE_CAP: usize = 64 * 1024 * 1024;
+            for pic in &mut cloned.pictures {
+                if pic.data.is_none()
+                    && !pic.part.is_empty()
+                    && let Some(bytes) = zip_src.read_part(&pic.part, HYDRATE_CAP)
+                {
+                    pic.data = Some(std::sync::Arc::new(bytes));
+                }
+            }
+        }
         (
-            ctx.wb.sheets[from].clone(),
+            cloned,
             ctx.wb.styles.clone(),
             ctx.doc_uid,
             target_is_collab.then(|| ctx.wb.clone()),
@@ -5698,21 +5715,64 @@ pub(crate) fn do_undo(host: &mut impl StructuralOpsHost, redo: bool) {
             ctx.calc.open_edited_keys_overflow = true;
         }
     }
-    apply_undo(host, redo);
+    apply_undo_atomic(host, redo);
 }
 
-/// 连续撤销或重做指定步数（供 QAT 历史下拉菜单一键回退多步）
+/// Apply one undo/redo step, or an entire offline atomic undo group sharing a non-zero
+/// `group_id` (rolling back partial progress on conflict).
+pub(crate) fn apply_undo_atomic(host: &mut impl StructuralOpsHost, redo: bool) -> bool {
+    let offline_group = {
+        let ctx = host.ctx_mut();
+        (ctx.net.is_none() && !ctx.collab.room_lost)
+            .then(|| ctx.undo.next_group_id(redo))
+            .flatten()
+    };
+    let Some(gid) = offline_group else {
+        return apply_undo(host, redo);
+    };
+    let start = undo_entries_left(host, redo);
+    if !apply_undo(host, redo) {
+        return false;
+    }
+    while host.ctx_mut().undo.next_group_id(redo) == Some(gid) {
+        if !apply_undo(host, redo) {
+            let failure_status = host.ctx_mut().status.clone();
+            // A conflicting entry can be partly applied and already popped, so restore by
+            // stack depth rather than by the number of successful steps.
+            while undo_entries_left(host, redo) < start {
+                let left = undo_entries_left(host, redo);
+                if !apply_undo(host, !redo) || undo_entries_left(host, redo) <= left {
+                    break;
+                }
+            }
+            *host.ctx_mut().status = failure_status;
+            return false;
+        }
+    }
+    true
+}
+
+fn undo_entries_left(host: &mut impl StructuralOpsHost, redo: bool) -> usize {
+    let (done, undone) = host.ctx_mut().undo.depth();
+    if redo { undone } else { done }
+}
+
+/// 连续撤销或重做指定步数（供 QAT 历史下拉菜单一键回退多步）。
+/// 下拉菜单逐条列出历史，因此按实际消耗的条目计数：一组 AI 编辑占多条但一次撤完，
+/// 不会再多撤用户没有选中的更早操作。
 pub(crate) fn apply_undo_steps(
     host: &mut impl StructuralOpsHost,
     redo: bool,
     count: usize,
 ) -> usize {
     let mut done = 0usize;
-    for _ in 0..count {
-        if !apply_undo(host, redo) {
+    while done < count {
+        let before = undo_entries_left(host, redo);
+        if !apply_undo_atomic(host, redo) {
             break;
         }
-        done += 1;
+        // A room request is only confirmed later and leaves the depth unchanged for now.
+        done += before.saturating_sub(undo_entries_left(host, redo)).max(1);
     }
     if done > 1 {
         *host.ctx_mut().status = if redo {

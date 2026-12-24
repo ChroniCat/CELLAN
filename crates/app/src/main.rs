@@ -641,20 +641,12 @@ pub(crate) struct EditState {
     ime_composing: bool,
     /// 最近一次被数据验证「停止」样式拦截时的错误提示，在编辑格旁醒目展示，修改内容后自动清除。
     dv_error: Option<String>,
-    /// 缓存公式/文本排版 `Galley` `(buf, caret_if_formula, color_rgba, font_size_bits, wrap_w_bits, Arc<Galley>)`，
-    /// 避免光标闪烁帧重复解析着色，同时在公式光标移动时即时刷新匹配括号高亮。
+    /// 缓存公式/文本排版 `Galley`（按内容、公式光标、颜色、字号、换宽及 `(ppp, fonts_gen, FontAtlasId)` 门控），
+    /// 避免光标闪烁帧重复解析着色，同时在公式光标移动、DPI 或字体图集切换时即时刷新。
     /// 使用 `Rc<RefCell<...>>` 确保 `layouter` 闭包共享同一缓存单元，而非克隆出局部副本在帧末丢弃。
-    cached_galley: std::rc::Rc<
-        std::cell::RefCell<
-            Option<(String, Option<usize>, [u8; 4], u32, u32, std::sync::Arc<egui::Galley>)>,
-        >,
-    >,
-    /// 格内编辑时顶部编辑栏只读预览的 `Galley` 缓存 `(buf, caret_if_formula, color_rgba, font_size_bits, max_w_bits, fx_expanded, Arc<Galley>)`。
-    cached_fx_preview_galley: std::rc::Rc<
-        std::cell::RefCell<
-            Option<(String, Option<usize>, [u8; 4], u32, u32, bool, std::sync::Arc<egui::Galley>)>,
-        >,
-    >,
+    cached_galley: std::rc::Rc<std::cell::RefCell<Option<CachedEditGalley>>>,
+    /// 格内编辑时顶部编辑栏只读预览的 `Galley` 缓存（按内容、公式光标、颜色、字号、最大宽、展开态及 `(ppp, fonts_gen, FontAtlasId)` 门控）。
+    cached_fx_preview_galley: std::rc::Rc<std::cell::RefCell<Option<CachedFxPreviewGalley>>>,
     /// 缓存格内浮层宽度测量 `(buf, font_size_bits, max_line_w)`。
     cached_max_line_w: std::cell::RefCell<Option<(String, u32, f32)>>,
     /// 缓存当前工作簿+工作表公式多引用彩色高亮框 `(buf, doc_uid, sheet_idx, Arc<Vec<...>>)`。
@@ -667,6 +659,33 @@ pub(crate) struct EditState {
             std::sync::Arc<Vec<((u32, u32, u32, u32), usize, usize, usize)>>,
         )>,
     >,
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedEditGalley {
+    pub(crate) text: String,
+    pub(crate) caret: Option<usize>,
+    pub(crate) color: [u8; 4],
+    pub(crate) font_size_bits: u32,
+    pub(crate) wrap_w_bits: u32,
+    pub(crate) ppp_bits: u32,
+    pub(crate) fonts_gen: u64,
+    pub(crate) font_atlas: grid_render_cache::FontAtlasId,
+    pub(crate) galley: std::sync::Arc<egui::Galley>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedFxPreviewGalley {
+    pub(crate) text: String,
+    pub(crate) caret: Option<usize>,
+    pub(crate) color: [u8; 4],
+    pub(crate) font_size_bits: u32,
+    pub(crate) max_w_bits: u32,
+    pub(crate) fx_expanded: bool,
+    pub(crate) ppp_bits: u32,
+    pub(crate) fonts_gen: u64,
+    pub(crate) font_atlas: grid_render_cache::FontAtlasId,
+    pub(crate) galley: std::sync::Arc<egui::Galley>,
 }
 
 impl EditState {
@@ -769,17 +788,35 @@ impl EditState {
         let caret_key = text.starts_with('=').then_some(self.caret);
         let f_bits = font.size.to_bits();
         let w_bits = wrap_width.to_bits();
-        if let Some((ref c_txt, cc, ccol, cf, cw, ref g)) = *self.cached_galley.borrow() {
-            if cc == caret_key && ccol == color_key && cf == f_bits && cw == w_bits && c_txt == text
-            {
-                return g.clone();
-            }
+        let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+        let fonts_gen = system_fonts::generation();
+        let font_atlas = grid_render_cache::FontAtlasId::current(ui.ctx());
+        if let Some(hit) = self.cached_galley.borrow().as_ref()
+            && hit.caret == caret_key
+            && hit.color == color_key
+            && hit.font_size_bits == f_bits
+            && hit.wrap_w_bits == w_bits
+            && hit.ppp_bits == ppp_bits
+            && hit.fonts_gen == fonts_gen
+            && hit.font_atlas == font_atlas
+            && hit.text == text
+        {
+            return hit.galley.clone();
         }
         let mut job = formula_layout_job_with_caret(text, caret_key, font, color);
         job.wrap.max_width = wrap_width;
         let g = ui.fonts(|f| f.layout_job(job));
-        *self.cached_galley.borrow_mut() =
-            Some((text.to_owned(), caret_key, color_key, f_bits, w_bits, g.clone()));
+        *self.cached_galley.borrow_mut() = Some(CachedEditGalley {
+            text: text.to_owned(),
+            caret: caret_key,
+            color: color_key,
+            font_size_bits: f_bits,
+            wrap_w_bits: w_bits,
+            ppp_bits,
+            fonts_gen,
+            font_atlas,
+            galley: g.clone(),
+        });
         g
     }
 }
@@ -3180,6 +3217,7 @@ impl SheetApp {
                     spark_dlg: None,
                     rich_dlg: None,
                     hyper_dlg: None,
+                    hyper_confirm_dlg: None,
                     symbol_dlg: false,
                     rename_sheet: None,
                     sheet_move_dlg: None,
@@ -4127,6 +4165,38 @@ impl SheetApp {
                     {
                         self.app.backup_center.set_feedback(
                             "当前文档处于共享协作状态（或正在检测协作状态），禁止直接覆盖恢复；请改用「在新标签打开」",
+                            true,
+                        );
+                        continue;
+                    }
+                    if self.wb.document_signature_source.is_some() {
+                        self.app.backup_center.set_feedback(
+                            "当前文档包含数字签名，禁止通过历史快照直接覆盖原文件（防止静默破坏数字签名）；请改用「在新标签打开」，核对后再另存或重新签名",
+                            true,
+                        );
+                        continue;
+                    }
+                    if self
+                        .wb
+                        .file_sharing
+                        .as_ref()
+                        .is_some_and(|f| f.requires_password())
+                    {
+                        self.app.backup_center.set_feedback(
+                            "当前文档受修改密码保护且尚未通过修改密码验证，禁止直接覆盖恢复；请先验证修改密码，或改用「在新标签打开」",
+                            true,
+                        );
+                        continue;
+                    }
+                    if (self.wb.encryption.is_some() || self.wb.source_encryption.is_some())
+                        && self.wb.path.as_deref().is_some_and(|dest| {
+                            self.app
+                                .backup_center
+                                .snapshot_is_known_unencrypted_same_ext(&doc_id, &snap_id, dest)
+                        })
+                    {
+                        self.app.backup_center.set_feedback(
+                            "当前文档已加密，而所选历史快照为未加密明文，禁止直接覆盖原文件（防止静默降级加密保护）；请改用「在新标签打开」，或重新设置打开密码后另存",
                             true,
                         );
                         continue;
@@ -5303,7 +5373,26 @@ impl SheetApp {
             self.leave_session();
         }
         self.wb.encryption = Some(sheetcore::crypto::EncryptionSettings::new(password));
-        self.wb.dirty = true;
+        self.finish_post_mutation_effects(&sheetcore::tx::RecalcScope::None, false, false, false, None);
+        self.tasks.autosave_paused_for_format = None;
+        let had_recovery = self.app.recovery_saved_gen.remove(&self.doc_uid).is_some()
+            || self.app.recovery_inflight_gen.contains_key(&self.doc_uid);
+        if had_recovery {
+            let base_interval = std::time::Duration::from_secs(u64::from(
+                self.app.prefs.autorecover_secs.clamp(10, 3600),
+            ));
+            let cells: usize = self.wb.sheets.iter().map(|s| s.len()).sum();
+            let interval = if cells >= 100_000 {
+                base_interval.max(std::time::Duration::from_secs(180))
+            } else {
+                base_interval
+            };
+            let rewind = interval.saturating_add(std::time::Duration::from_secs(61));
+            let now = std::time::Instant::now();
+            if let Some(ts) = now.checked_sub(rewind).or_else(|| now.checked_sub(interval)) {
+                self.app.recovery_last_tick = ts;
+            }
+        }
         self.status = if shared {
             "已断开协作并设置打开密码，保存后生效"
         } else {
@@ -6942,7 +7031,9 @@ impl SheetApp {
                     }
                 }
                 data_dialogs_ui::CfManagerAction::NewRule => self.open_cf_new_rule_dlg(),
-                data_dialogs_ui::CfManagerAction::ClearSelection => self.clear_cf(),
+                data_dialogs_ui::CfManagerAction::ClearSelection => {
+                    let _ = self.clear_cf();
+                }
                 data_dialogs_ui::CfManagerAction::ClearAll => self.apply_cf_preset("CfClearSheet"),
                 data_dialogs_ui::CfManagerAction::EditRule { members } => {
                     self.open_cf_edit_rule_group_dlg(&members);
@@ -7499,8 +7590,13 @@ impl SheetApp {
         applied
     }
 
-    /// True when the complete entry was applied without a conflict.
+    /// True when the complete entry (or offline atomic undo group) was applied without a conflict.
     fn apply_undo(&mut self, redo: bool) -> bool {
+        self.settle_pivot_refresh_before_undo();
+        structural_ops::apply_undo_atomic(self, redo)
+    }
+
+    pub(crate) fn apply_undo_single(&mut self, redo: bool) -> bool {
         self.settle_pivot_refresh_before_undo();
         structural_ops::apply_undo(self, redo)
     }
@@ -13967,7 +14063,7 @@ impl SheetApp {
     /// 给选区加一条条件格式规则（支持完整 Undo/Redo 与权限保护）
     fn add_cf(&mut self, kind: sheetcore::cf::CfKind) {
         let ranges = crate::data_dialogs_ui::coalesce_cf_ranges(&self.sel_rects());
-        self.add_cf_with_opts(ranges, kind, false);
+        let _ = self.add_cf_with_opts(ranges, kind, false);
     }
 
     pub(crate) fn add_cf_with_opts(
@@ -13975,11 +14071,11 @@ impl SheetApp {
         ranges: Vec<(u32, u32, u32, u32)>,
         kind: sheetcore::cf::CfKind,
         stop: bool,
-    ) {
+    ) -> bool {
         if ranges.is_empty() {
-            return;
+            return false;
         }
-        if self.mutate_cf("添加条件格式", |cf| {
+        let ok = self.mutate_cf("添加条件格式", |cf| {
             let next = cf
                 .blocks
                 .iter()
@@ -13993,14 +14089,16 @@ impl SheetApp {
                 pivot: false,
             });
             true
-        }) && self.net.is_none()
-        {
+        });
+        if ok && self.net.is_none() {
             self.status = "已添加条件格式".into();
         }
+        ok
     }
 
     /// 精确清除所选矩形（含多选区）内的条件格式：对部分相交的规则自动按上下左右拆保留未选区域！
-    fn clear_cf(&mut self) {
+    /// Returns `true` on success or harmless no-op (no CF rules in selection), `false` on rejection/submit failure.
+    pub(crate) fn clear_cf(&mut self) -> bool {
         let cuts = self.sel_rects();
         let mut ran = false;
         let mut any = false;
@@ -14028,8 +14126,12 @@ impl SheetApp {
             if self.net.is_none() {
                 self.status = "已清除所选范围的条件格式".into();
             }
+            true
         } else if ran && !any {
             self.status = "所选范围没有条件格式".into();
+            true
+        } else {
+            false
         }
     }
 
@@ -15764,6 +15866,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.find.clear_session_transient();
         self.chrome.on_doc_switch_reset();
         self.dialogs.close_doc_bound_on_switch(preserve_edit);
+        self.on_doc_switch_clear_ai();
     }
 
     /// 切换文档或重置工作簿时统一失效所有派生渲染、布局、条件格式与校验缓存。
@@ -17237,6 +17340,7 @@ impl SheetApp {
             || self.dialogs.note.note_edit.is_some()
             || self.dialogs.formula.link_dlg.is_some()
             || self.dialogs.cell_sheet.hyper_dlg.is_some()
+            || self.dialogs.cell_sheet.hyper_confirm_dlg.is_some()
             || self.dialogs.cell_sheet.goto_dlg.is_some()
             || self.dialogs.cell_sheet.shift_cells_dlg.is_some()
             || self.dialogs.formula.eval_formula_dlg.is_some()
@@ -17428,7 +17532,8 @@ impl SheetApp {
         let bits3: u64 = (self.print_studio.has_open_image_export_dialog() as u64)
             | ((self.dialogs.data.batch_image_tools.is_some() as u64) << 1)
             | ((self.dialogs.data.cascade_dv_wizard.is_some() as u64) << 2)
-            | ((self.dialogs.data.wb_slimmer_dlg.is_some() as u64) << 3);
+            | ((self.dialogs.data.wb_slimmer_dlg.is_some() as u64) << 3)
+            | ((self.dialogs.cell_sheet.hyper_confirm_dlg.is_some() as u64) << 4);
         mix(bits3);
         mix(self
             .app
@@ -18613,7 +18718,7 @@ impl small_dialogs::cell_sheet::CellSheetHost for SheetApp {
         SheetApp::open_cf_new_rule_dlg(self);
     }
     fn clear_cf(&mut self) {
-        SheetApp::clear_cf(self);
+        let _ = SheetApp::clear_cf(self);
     }
     fn show_invalid(&mut self, ctx: &egui::Context) {
         SheetApp::show_invalid(self, ctx);
@@ -20253,6 +20358,18 @@ impl doc_io::DocIoHost for SheetApp {
             || self.dialogs.security.modify_password_prompt.is_some()
     }
     fn ai_sync_sandbox_mounts(&mut self, doc_uid: u64) { self.ai.sync_sandbox_mounts_for_doc(doc_uid); }
+    fn on_workbook_replaced_in_place(&mut self) {
+        self.doc.bump_instance_epoch();
+        self.on_ai_session_boundary_changed(
+            "工作簿已从恢复副本替换，当前 AI 会话已重置。",
+        );
+        self.ai.clear_sandbox_mounts();
+    }
+    fn abort_ai_for_reload(&mut self) {
+        self.on_ai_session_boundary_changed(
+            "正在从磁盘重新加载工作簿，当前 AI 会话已终止。",
+        );
+    }
     fn ai_recalculated(&mut self, previous_gen: u64) { SheetApp::ai_recalculated(self, previous_gen); }
     fn try_drop_on_ai_panel(
         &mut self,
@@ -20439,6 +20556,7 @@ impl doc_io::DocIoHost for SheetApp {
         let _ = SheetApp::sync_external_links_meta(self, before, was_shared_only);
     }
     fn forget_closed_doc_caches(&mut self, doc_uid: u64) {
+        self.on_closed_doc_clear_ai(doc_uid);
         self.caches.image_links.forget(doc_uid);
         self.caches.img_cache.forget_document(doc_uid);
         self.caches.cf_inputs.forget_document(doc_uid);
@@ -21837,6 +21955,185 @@ mod lock_host_ocr_tests {
         }
         assert!(!notice_tag_preserved_across_save_as(Some("save_failed")));
         assert!(!notice_tag_preserved_across_save_as(None));
+    }
+
+    #[test]
+    fn h10_request_restore_current_blocks_signed_file_sharing_and_plaintext_downgrade() {
+        let env = test_env::TestEnv::new("h10-request-restore-ui-guards");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        let path = env.path("guarded.xlsx");
+        app.wb.path = Some(path.clone());
+
+        let fire = |app: &mut SheetApp| {
+            app.apply_backup_host_effects(
+                &ctx,
+                vec![backup_center::BackupHostEffect::RequestRestoreCurrent {
+                    doc_id: "doc-guard".into(),
+                    snap_id: "snap-plain".into(),
+                    password: None,
+                }],
+            );
+        };
+
+        // (a) Digitally signed workbook is rejected before dispatching worker job.
+        app.wb.document_signature_source = Some([0x22; 32]);
+        fire(&mut app);
+        assert_eq!(app.app.backup_center.pending_job_count_for_test(), 0);
+        let (msg_a, err_a) = app.app.backup_center.last_feedback_for_test().unwrap();
+        assert!(err_a && msg_a.contains("数字签名") && msg_a.contains("在新标签打开"), "{msg_a}");
+        app.wb.document_signature_source = None;
+
+        // (b) Unauthorized write-reservation (`file_sharing.requires_password()`) is rejected.
+        let mut sharing = sheetcore::file_sharing::FileSharing::new(
+            false,
+            "Owner".into(),
+            Some(sheetcore::protection::legacy_hash("modpw")),
+        );
+        assert!(sharing.requires_password());
+        app.wb.file_sharing = Some(sharing.clone());
+        fire(&mut app);
+        assert_eq!(app.app.backup_center.pending_job_count_for_test(), 0);
+        let (msg_b, err_b) = app.app.backup_center.last_feedback_for_test().unwrap();
+        assert!(err_b && msg_b.contains("修改密码") && msg_b.contains("在新标签打开"), "{msg_b}");
+        assert!(sharing.authorize("modpw"));
+        app.wb.file_sharing = None;
+
+        // (c) Encrypted workbook refuses known same-extension plaintext snapshot in catalog.
+        app.wb.encryption = Some(sheetcore::crypto::EncryptionSettings {
+            password: "open-pw".into(),
+            spin: 1000,
+        });
+        app.app
+            .backup_center
+            .seed_current_doc_snapshots_for_test(vec![
+                backup_center::types::BackupSnapshotItem {
+                    doc_id: "doc-guard".into(),
+                    snap_id: "snap-plain".into(),
+                    ext: "xlsx".into(),
+                    is_encrypted: false,
+                    ..Default::default()
+                },
+            ]);
+        fire(&mut app);
+        assert_eq!(app.app.backup_center.pending_job_count_for_test(), 0);
+        let (msg_c, err_c) = app.app.backup_center.last_feedback_for_test().unwrap();
+        assert!(err_c && msg_c.contains("明文") && msg_c.contains("在新标签打开"), "{msg_c}");
+    }
+
+    #[test]
+    fn h13_set_workbook_open_password_invalidates_recovery_and_overwrites_plaintext_draft() {
+        let env = test_env::TestEnv::new("h13-open-pw-recovery-encrypt");
+        let saved_path = env.path("payroll.xlsx");
+        let seed = sheetcore::Workbook::new_blank();
+        sheetcore::xlsx::save_atomic(&saved_path, &seed).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.wb = sheetcore::xlsx::load(&saved_path).unwrap();
+        app.app.autosave = false;
+        app.app.prefs.autorecover = true;
+        app.app.prefs.autorecover_secs = 60;
+        let uid = app.doc_uid;
+        let entry = recovery::build_entry(uid, "payroll.xlsx", Some(&saved_path), false);
+
+        // 1. Edit workbook and let AutoRecover write a plaintext draft on disk.
+        app.wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::text("机密工资单"),
+                formula: None,
+            },
+        );
+        app.wb.dirty = true;
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        app.app.recovery_last_tick =
+            std::time::Instant::now() - std::time::Duration::from_secs(130);
+
+        let wait_saved = |app: &mut SheetApp, expected_gen: u64| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while app.app.recovery_saved_gen.get(&uid) != Some(&expected_gen) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "recovery snapshot for gen {expected_gen} timed out (saved={:?}, inflight={:?})",
+                    app.app.recovery_saved_gen.get(&uid),
+                    app.app.recovery_inflight_gen.get(&uid)
+                );
+                app.tick_recovery(&ctx);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        let gen1 = app.doc_gen;
+        wait_saved(&mut app, gen1);
+        assert!(entry.snapshot_path().is_file());
+        assert!(
+            !sheetcore::crypto::needs_password(&entry.snapshot_path()),
+            "initial draft before encryption should be plaintext"
+        );
+
+        // Arm autosave_paused_for_format to verify set_workbook_open_password clears it.
+        app.tasks.arm_format_pause(&app.wb, app.doc_gen);
+        assert!(app.tasks.autosave_paused_for_format.is_some());
+
+        // 2. Set open password: must bump doc_gen, evict recovery_saved_gen, clear format pause,
+        //    and cause tick_recovery to immediately overwrite the plaintext draft with encrypted bytes.
+        app.set_workbook_open_password("FirstPass#1".into());
+        assert!(app.doc_gen > gen1, "set_workbook_open_password must increment doc_gen");
+        assert!(
+            !app.app.recovery_saved_gen.contains_key(&uid),
+            "set_workbook_open_password must invalidate recovery_saved_gen"
+        );
+        assert!(
+            app.tasks.autosave_paused_for_format.is_none(),
+            "set_workbook_open_password must clear autosave_paused_for_format"
+        );
+        // Use fast spin for test speed while keeping the newly set password.
+        app.wb.encryption.as_mut().unwrap().spin = 1000;
+
+        let gen2 = app.doc_gen;
+        wait_saved(&mut app, gen2);
+        assert!(
+            sheetcore::crypto::needs_password(&entry.snapshot_path()),
+            "recovery draft on disk must now be encrypted"
+        );
+        assert!(
+            sheetcore::xlsx::load(&entry.snapshot_path()).is_err(),
+            "plaintext load must fail after open password is set"
+        );
+        assert_eq!(
+            sheetcore::xlsx::load_with_password(&entry.snapshot_path(), "FirstPass#1")
+                .unwrap()
+                .sheets[0]
+                .value(0, 0),
+            sheetcore::Value::text("机密工资单")
+        );
+        assert!(
+            !entry.wal_path().exists(),
+            "no plaintext WAL sidecar may remain after encrypted compaction"
+        );
+
+        // 3. Changing the open password again must also overwrite the old-password recovery draft.
+        app.set_workbook_open_password("SecondPass#2".into());
+        app.wb.encryption.as_mut().unwrap().spin = 1000;
+        let gen3 = app.doc_gen;
+        assert!(gen3 > gen2);
+        wait_saved(&mut app, gen3);
+        assert!(
+            sheetcore::xlsx::load_with_password(&entry.snapshot_path(), "FirstPass#1").is_err(),
+            "old password must no longer unlock updated recovery draft"
+        );
+        assert_eq!(
+            sheetcore::xlsx::load_with_password(&entry.snapshot_path(), "SecondPass#2")
+                .unwrap()
+                .sheets[0]
+                .value(0, 0),
+            sheetcore::Value::text("机密工资单")
+        );
     }
 }
 

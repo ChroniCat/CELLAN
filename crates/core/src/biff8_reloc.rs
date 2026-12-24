@@ -55,6 +55,7 @@ pub(crate) const DEF_COL_WIDTH: u16 = 0x0055;
 pub(crate) const DBCELL: u16 = 0x00D7;
 pub(crate) const MSODRAWINGGROUP: u16 = 0x00EB;
 pub(crate) const XFCRC: u16 = 0x087C;
+pub(crate) const XFEXT: u16 = 0x087D;
 pub(crate) const MAX_BIFF_BODY: usize = 8224;
 pub(crate) const MAX_BIFF8_XFS: usize = 4050;
 pub(crate) const MAX_BIFF8_FONT_INDEX: usize = 1022;
@@ -294,6 +295,10 @@ pub(crate) struct WorkbookLayout {
     pub(crate) last_xf_end: Option<usize>,
     /// Byte offset of the `XFCRC` (`0x087C`) record header, if present and well-formed.
     pub(crate) xfcrc_pos: Option<usize>,
+    /// True if Globals contained any `XFCRC` (`0x087C`) record (even if malformed).
+    pub(crate) has_any_xfcrc: bool,
+    /// Byte offset immediately after the last `XFExt` (`0x087D`) following `XFCRC`, if any.
+    pub(crate) last_xfext_end: Option<usize>,
     /// Byte offset immediately after the last `BOUNDSHEET` (`0x0085`) record.
     pub(crate) last_boundsheet_end: Option<usize>,
     /// Byte offset immediately after `COUNTRY` (`0x008C`), if present.
@@ -346,6 +351,8 @@ impl WorkbookLayout {
         let mut last_format_end: Option<usize> = None;
         let mut last_xf_end: Option<usize> = None;
         let mut xfcrc_pos: Option<usize> = None;
+        let mut has_any_xfcrc = false;
+        let mut last_xfext_end: Option<usize> = None;
         let mut last_boundsheet_end: Option<usize> = None;
         let mut country_end: Option<usize> = None;
         let mut last_supbook_group_end: Option<usize> = None;
@@ -407,8 +414,14 @@ impl WorkbookLayout {
                     last_xf_end = Some(p);
                 }
                 XFCRC => {
+                    has_any_xfcrc = true;
                     if b.len() == 20 && word(b, 0)? == XFCRC && xfcrc_pos.is_none() {
                         xfcrc_pos = Some(rec_start);
+                    }
+                }
+                XFEXT => {
+                    if xfcrc_pos.is_some() {
+                        last_xfext_end = Some(p);
                     }
                 }
                 COUNTRY => {
@@ -583,6 +596,8 @@ impl WorkbookLayout {
             last_format_end,
             last_xf_end,
             xfcrc_pos,
+            has_any_xfcrc,
+            last_xfext_end,
             last_boundsheet_end,
             country_end,
             last_supbook_group_end,
@@ -1770,6 +1785,8 @@ pub(crate) struct GlobalsAppend {
     pub(crate) new_formats: Vec<Vec<u8>>,
     /// New 20-byte `XF (0x00E0)` record bodies appended after the last existing `XF`.
     pub(crate) new_xfs: Vec<Vec<u8>>,
+    /// New `XFExt (0x087D)` record bodies carrying exact 24-bit RGB overrides for newly appended XFs.
+    pub(crate) new_xfexts: Vec<Vec<u8>>,
     /// New `SUPBOOK (0x01AE)` record bodies appended after the last existing `SUPBOOK` group.
     pub(crate) new_supbooks: Vec<Vec<u8>>,
     /// Full `EXTERNSHEET (0x0017)` XTI list (existing + appended) when any new XTI was added.
@@ -1787,6 +1804,7 @@ impl GlobalsAppend {
         self.new_fonts.is_empty()
             && self.new_formats.is_empty()
             && self.new_xfs.is_empty()
+            && self.new_xfexts.is_empty()
             && self.new_supbooks.is_empty()
             && self.updated_extern_sheets.is_none()
             && self.patched_names.is_empty()
@@ -2277,6 +2295,7 @@ impl WorkbookLayout {
         // 2. Assemble ordered, non-overlapping Globals splices at spec-correct MS-XLS anchors.
         enum SpliceKind {
             Bytes(Vec<u8>),
+            SynthXfcrcAndXfexts(Vec<u8>),
             SstBlock,
         }
         struct GlobalsSplice {
@@ -2336,6 +2355,40 @@ impl WorkbookLayout {
                 priority: 30,
                 kind: SpliceKind::Bytes(buf),
             });
+        }
+
+        if !globals_append.new_xfexts.is_empty() {
+            if let Some(orig_xfcrc_pos) = self.xfcrc_pos {
+                let pos = self.last_xfext_end.unwrap_or(orig_xfcrc_pos + 24);
+                let mut buf = Vec::new();
+                for body in &globals_append.new_xfexts {
+                    append_record(&mut buf, XFEXT, body)?;
+                }
+                splices.push(GlobalsSplice {
+                    old_range: pos..pos,
+                    priority: 35,
+                    kind: SpliceKind::Bytes(buf),
+                });
+            } else {
+                ensure!(
+                    !self.has_any_xfcrc,
+                    "原工作簿 XFCRC 记录异常，无法安全追加 XFExt 颜色扩展"
+                );
+                let mut buf = Vec::new();
+                let mut xfcrc_body = [0u8; 20];
+                xfcrc_body[0..2].copy_from_slice(&XFCRC.to_le_bytes());
+                append_record(&mut buf, XFCRC, &xfcrc_body)?;
+                for body in &globals_append.new_xfexts {
+                    append_record(&mut buf, XFEXT, body)?;
+                }
+                // Excel writes these records directly after the last XF.
+                let pos = self.last_xf_end.unwrap_or(self.globals_eof_pos);
+                splices.push(GlobalsSplice {
+                    old_range: pos..pos,
+                    priority: if self.last_xf_end.is_some() { 35 } else { 80 },
+                    kind: SpliceKind::SynthXfcrcAndXfexts(buf),
+                });
+            }
         }
 
         let supbook_anchor = self
@@ -2429,6 +2482,7 @@ impl WorkbookLayout {
         let mut out = Vec::with_capacity(data.len() + 8192);
         let mut applied_splices: Vec<(Range<usize>, Range<usize>)> =
             Vec::with_capacity(splices.len());
+        let mut synth_xfcrc_pos: Option<usize> = None;
         let mut cursor = 0usize;
         for splice in splices {
             ensure!(
@@ -2441,6 +2495,10 @@ impl WorkbookLayout {
             let new_start = out.len();
             match splice.kind {
                 SpliceKind::Bytes(bytes) => out.extend_from_slice(&bytes),
+                SpliceKind::SynthXfcrcAndXfexts(bytes) => {
+                    synth_xfcrc_pos = Some(new_start);
+                    out.extend_from_slice(&bytes);
+                }
                 SpliceKind::SstBlock => {
                     let (sst_bytes, starts, emit_extsst) =
                         sst_payload.as_ref().expect("SstBlock splice requires sst_payload");
@@ -2474,11 +2532,17 @@ impl WorkbookLayout {
             usize::try_from(old_pos as isize + shift).context("全局偏移重定位下溢")
         };
 
-        // Update XFCRC (0x087C) whenever new XF records were appended so Excel/WPS keep XFExt valid.
-        if !globals_append.new_xfs.is_empty()
+        // Update XFCRC (0x087C) whenever new XF or XFExt records were appended so Excel/WPS load XFExt.
+        let target_xfcrc_pos = if let Some(pos) = synth_xfcrc_pos {
+            Some(pos)
+        } else if (!globals_append.new_xfs.is_empty() || !globals_append.new_xfexts.is_empty())
             && let Some(orig_xfcrc_pos) = self.xfcrc_pos
         {
-            let new_xfcrc_pos = map_global_offset(orig_xfcrc_pos)?;
+            Some(map_global_offset(orig_xfcrc_pos)?)
+        } else {
+            None
+        };
+        if let Some(new_xfcrc_pos) = target_xfcrc_pos {
             let (cxfs, crc) = compute_globals_xfcrc(&out[..new_globals_end])?;
             ensure!(
                 usize::from(cxfs) == new_xf_count,
@@ -2858,6 +2922,31 @@ pub(crate) struct StyleAppender {
     new_fonts: Vec<Vec<u8>>,
     new_formats: Vec<Vec<u8>>,
     new_xfs: Vec<Vec<u8>>,
+    new_xfexts: Vec<Vec<u8>>,
+    /// True when Globals has no malformed `XFCRC`, so `XFExt` + valid `XFCRC` can be emitted.
+    can_emit_xfext: bool,
+}
+
+fn encode_xfext_body(ixfe: u16, props: &[(u16, [u8; 3])]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(20 + props.len() * 20);
+    // MS-XLS §2.4.355: FrtHeader (rt=0x087D, grbitFrt=0, reserved=0)
+    b.extend_from_slice(&XFEXT.to_le_bytes());
+    b.extend_from_slice(&[0u8; 10]);
+    // reserved1(2), ixfe(2), reserved2(2), cexts(2)
+    b.extend_from_slice(&0u16.to_le_bytes());
+    b.extend_from_slice(&ixfe.to_le_bytes());
+    b.extend_from_slice(&0u16.to_le_bytes());
+    b.extend_from_slice(&(props.len() as u16).to_le_bytes());
+    for &(ext_type, rgb) in props {
+        // MS-XLS §2.5.108 ExtProp + §2.5.155 FullColorExt (20 bytes total)
+        b.extend_from_slice(&ext_type.to_le_bytes());
+        b.extend_from_slice(&20u16.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes()); // xclrType = XCLRTYPERGB
+        b.extend_from_slice(&0i16.to_le_bytes()); // nTintShade = 0
+        b.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 0xFF]);
+        b.extend_from_slice(&[0u8; 8]);
+    }
+    b
 }
 
 #[allow(dead_code)]
@@ -2873,7 +2962,16 @@ impl StyleAppender {
         let mut p = 0usize;
         while p < layout.globals_eof_pos {
             let (_, id, body_range) = next_record(data, &mut p)?;
-            let body = &data[body_range];
+            let body = &data[body_range.clone()];
+            if id == crate::xls_layout::THEME
+                && let Some(pal) = crate::xls_layout::parse_biff_theme_palette(
+                    data,
+                    body_range.start,
+                    body_range.len(),
+                )
+            {
+                builder.set_theme_palette(pal);
+            }
             builder.feed_record(id, body);
             match id {
                 PALETTE if body.len() >= 2 => {
@@ -3055,6 +3153,8 @@ impl StyleAppender {
             new_fonts: Vec::new(),
             new_formats: Vec::new(),
             new_xfs: Vec::new(),
+            new_xfexts: Vec::new(),
+            can_emit_xfext: !layout.has_any_xfcrc || layout.xfcrc_pos.is_some(),
         })
     }
 
@@ -3375,16 +3475,53 @@ impl StyleAppender {
             (0, 0, 0)
         };
 
-        if self.matches_implicit_default(&quant)
-            && let Some(idx) = self.first_none_cell_xf
+        let mut ext_props: Vec<(u16, [u8; 3])> = Vec::new();
+        if let Some(fp) = &norm.fill_pattern {
+            if let Some(q_fp) = &quant.fill_pattern
+                && fp.fg != q_fp.fg
+            {
+                ext_props.push((4, fp.fg));
+            }
+            if let (Some(bg), Some(q_bg)) = (norm.fill, quant.fill)
+                && bg != q_bg
+            {
+                ext_props.push((5, bg));
+            }
+        } else if let (Some(bg), Some(q_bg)) = (norm.fill, quant.fill)
+            && bg != q_bg
         {
-            return Ok(idx);
+            ext_props.push((4, bg));
         }
-        if let Some(ixfe) = self.find_matching_cell_xf(&quant) {
-            return Ok(ixfe);
+        const BORDER_EXT_TYPES: [u16; 4] = [9, 10, 7, 8];
+        for k in 0..4 {
+            if border_codes[k] != 0 && norm.border[k].color != quant.border[k].color {
+                ext_props.push((BORDER_EXT_TYPES[k], norm.border[k].color));
+            }
+        }
+        if diag_encoded.0 != 0
+            && diag_encoded.1 != 0
+            && let (Some(nd), Some(qd)) = (&norm.diagonal, &quant.diagonal)
+            && nd.color != qd.color
+        {
+            ext_props.push((11, nd.color));
+        }
+        if norm.color != quant.color {
+            ext_props.push((13, norm.color));
         }
 
-        // Append minimal new FORMAT / FONT / XF records.
+        let emit_xfext = self.can_emit_xfext && !ext_props.is_empty();
+        if !emit_xfext {
+            if self.matches_implicit_default(&quant)
+                && let Some(idx) = self.first_none_cell_xf
+            {
+                return Ok(idx);
+            }
+            if let Some(ixfe) = self.find_matching_cell_xf(&quant) {
+                return Ok(ixfe);
+            }
+        }
+
+        // Append minimal new FORMAT / FONT / XF (and optional XFExt) records.
         ensure!(
             self.decoded_xfs.len() < MAX_BIFF8_XFS,
             "工作簿样式数量已达 .xls 上限 {MAX_BIFF8_XFS}，无法追加新样式"
@@ -3447,6 +3584,8 @@ impl StyleAppender {
             | (bc << 7)
             | (u32::from(diag_icv) << 14)
             | (u32::from(diag_kind) << 21)
+            // fHasXFExt: Excel ignores the exact colours of a cell XF without it.
+            | (u32::from(emit_xfext) << 25)
             | (u32::from(biff_fls & 0x3F) << 26);
         b[10..14].copy_from_slice(&edges.to_le_bytes());
         b[14..18].copy_from_slice(&border_fill.to_le_bytes());
@@ -3455,19 +3594,23 @@ impl StyleAppender {
 
         let new_ixfe = u16::try_from(self.decoded_xfs.len()).context("XF 索引超出 u16")?;
         self.new_xfs.push(b.to_vec());
+        if emit_xfext {
+            self.new_xfexts.push(encode_xfext_body(new_ixfe, &ext_props));
+        }
+        let effective = if emit_xfext { norm } else { quant };
         self.xf_is_cell.push(true);
-        self.xf_locked.push(quant.locked);
-        let decoded = if self.matches_implicit_default(&quant) {
+        self.xf_locked.push(effective.locked);
+        let decoded = if self.matches_implicit_default(&effective) {
             if self.first_none_cell_xf.is_none() {
                 self.first_none_cell_xf = Some(new_ixfe);
             }
             None
         } else {
             self.xf_hash_index
-                .entry(hash_cell_style(&quant))
+                .entry(hash_cell_style(&effective))
                 .or_default()
                 .push(new_ixfe);
-            Some(quant)
+            Some(effective)
         };
         self.decoded_xfs.push(decoded);
         Ok(new_ixfe)
@@ -3477,6 +3620,7 @@ impl StyleAppender {
         append.new_fonts.extend(self.new_fonts.iter().cloned());
         append.new_formats.extend(self.new_formats.iter().cloned());
         append.new_xfs.extend(self.new_xfs.iter().cloned());
+        append.new_xfexts.extend(self.new_xfexts.iter().cloned());
     }
 }
 
@@ -4981,5 +5125,165 @@ mod tests {
         let reclaimed = sst1.intern("RECLAIMED_ZERO").unwrap();
         assert_eq!(reclaimed, 0, "must reclaim scrubbed slot 0 once accounting runs");
         assert_eq!(sst_appender_counters_for_test(), (1, 1));
+    }
+
+    #[test]
+    fn h16_style_appender_emits_xfext_and_synthesizes_xfcrc_when_missing() {
+        // Synthesize a minimal relocatable BIFF8 stream WITHOUT XFCRC (as emitted by xls_write/Excel 2003).
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].set(
+            0,
+            0,
+            crate::model::Cell {
+                value: crate::model::Value::Number(1.0),
+                formula: None,
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no_xfcrc.xls");
+        crate::xls_write::write_atomic_payload(&path, &wb).unwrap();
+        let stream0 = crate::cfb::read_workbook_stream_file(&path).unwrap();
+        let layout0 = WorkbookLayout::parse(&stream0).unwrap();
+        assert!(layout0.xfcrc_pos.is_none(), "fresh xls_write stream has no XFCRC");
+
+        let mut sa = StyleAppender::from_stream(&stream0, &layout0).unwrap();
+        let mut custom = crate::style::CellStyle {
+            color: [0x12, 0x34, 0x56],
+            fill: Some([0xAB, 0xCD, 0xEF]),
+            diagonal: Some(crate::style_ext::DiagBorder {
+                up: true,
+                down: false,
+                style: "thin".into(),
+                color: [0x21, 0x43, 0x65],
+                color_theme: None,
+            }),
+            ..Default::default()
+        };
+        custom.set_all_borders(1, [0x77, 0x88, 0x99]);
+        let ixfe = sa.resolve_or_append(&custom).unwrap();
+        assert_eq!(sa.projected_style(ixfe).color, [0x12, 0x34, 0x56]);
+        assert_eq!(sa.projected_style(ixfe).fill, Some([0xAB, 0xCD, 0xEF]));
+        assert_eq!(
+            sa.projected_style(ixfe).diagonal.as_ref().map(|d| d.color),
+            Some([0x21, 0x43, 0x65])
+        );
+        assert!(sa.projected_style(ixfe).border.iter().all(|b| b.color == [0x77, 0x88, 0x99]));
+
+        let mut ga = GlobalsAppend::default();
+        sa.apply_to_globals_append(&mut ga);
+        assert_eq!(ga.new_xfexts.len(), 1);
+        let sst0 = SstAppender::from_stream(&stream0, &layout0).unwrap();
+        let rewrites = vec![SheetRewrite::Unchanged; layout0.substreams.len()];
+        let reloc = layout0
+            .relocate_with_globals(&stream0, &sst0, &ga, &rewrites, RelocOptions::default())
+            .unwrap();
+
+        let layout1 = WorkbookLayout::parse(&reloc.bytes).unwrap();
+        let xfcrc_pos = layout1.xfcrc_pos.expect("relocate must synthesize XFCRC for new XFExt");
+        // Excel reads the extension only when the XF announces it, and expects it after the XFs.
+        assert_ne!(ga.new_xfs.last().unwrap()[17] & 0x02, 0, "fHasXFExt");
+        assert_eq!(Some(xfcrc_pos), layout1.last_xf_end);
+        let stored_cxfs = word(&reloc.bytes, xfcrc_pos + 4 + 14).unwrap();
+        let stored_crc = dword(&reloc.bytes, xfcrc_pos + 4 + 16).unwrap();
+        let (calc_cxfs, calc_crc) = compute_globals_xfcrc(&reloc.bytes).unwrap();
+        assert_eq!((stored_cxfs, stored_crc), (calc_cxfs, calc_crc));
+
+        let sa1 = StyleAppender::from_stream(&reloc.bytes, &layout1).unwrap();
+        let reloaded = sa1.projected_style(ixfe);
+        assert_eq!(reloaded.color, [0x12, 0x34, 0x56]);
+        assert_eq!(reloaded.fill, Some([0xAB, 0xCD, 0xEF]));
+        assert_eq!(reloaded.diagonal.as_ref().map(|d| d.color), Some([0x21, 0x43, 0x65]));
+        assert!(reloaded.border.iter().all(|b| b.color == [0x77, 0x88, 0x99]));
+    }
+
+    #[test]
+    fn h17_style_appender_loads_custom_biff_theme_palette() {
+        let mut bof_g = [0u8; 16];
+        bof_g[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_g[2..4].copy_from_slice(&0x0005u16.to_le_bytes());
+        let mut bof_s = [0u8; 16];
+        bof_s[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_s[2..4].copy_from_slice(&0x0010u16.to_le_bytes());
+
+        // Custom THEME (0x0896) with accent1 = #112233 (distinct from Office default #4F81BD).
+        let theme_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:clrScheme name="Custom">
+  <a:dk1><a:srgbClr val="000000"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>
+  <a:dk2><a:srgbClr val="1F2937"/></a:dk2><a:lt2><a:srgbClr val="F3F4F6"/></a:lt2>
+  <a:accent1><a:srgbClr val="112233"/></a:accent1><a:accent2><a:srgbClr val="AABBCC"/></a:accent2>
+  <a:accent3><a:srgbClr val="334455"/></a:accent3><a:accent4><a:srgbClr val="445566"/></a:accent4>
+  <a:accent5><a:srgbClr val="556677"/></a:accent5><a:accent6><a:srgbClr val="667788"/></a:accent6>
+  <a:hlink><a:srgbClr val="0000FF"/></a:hlink><a:folHlink><a:srgbClr val="800080"/></a:folHlink>
+</a:clrScheme></a:themeElements></a:theme>"#;
+        let mut zip_buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_buf));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("theme/theme/theme1.xml", opts).unwrap();
+            std::io::Write::write_all(&mut zw, theme_xml.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        let mut theme_body = vec![0u8; 16];
+        theme_body[0..2].copy_from_slice(&crate::xls_layout::THEME.to_le_bytes());
+        theme_body[12..16].copy_from_slice(&166925u32.to_le_bytes());
+        theme_body.extend_from_slice(&zip_buf);
+
+        let mut stream = Vec::new();
+        append_record(&mut stream, BOF, &bof_g).unwrap();
+        for _ in 0..4 {
+            let f = encode_font_body("宋体", 220, false, false, false, 0, 0, 0x7FFF).unwrap();
+            append_record(&mut stream, FONT, &f).unwrap();
+        }
+        // XF 0..=15 (cell XF 15 default), XF 16 = solid fill whose XFExt uses Theme(4, 0) = accent1
+        let mut cell_xf_def = [0u8; 20];
+        cell_xf_def[4] = 1; // locked
+        for _ in 0..16 {
+            append_record(&mut stream, XF, &cell_xf_def).unwrap();
+        }
+        let mut xf_themed = cell_xf_def;
+        xf_themed[9] = 0x40;
+        xf_themed[17] = 1 << 2; // solid fill
+        xf_themed[18] = 64;
+        append_record(&mut stream, XF, &xf_themed).unwrap(); // ixfe = 16
+
+        // XFExt for ixfe=16: kind=4 (fill fg), xclrType=3 (theme), tint=0, theme_idx=4 (accent1)
+        let mut xfext = vec![0u8; 40];
+        xfext[0..2].copy_from_slice(&XFEXT.to_le_bytes());
+        xfext[14..16].copy_from_slice(&16u16.to_le_bytes());
+        xfext[18..20].copy_from_slice(&1u16.to_le_bytes());
+        xfext[20..22].copy_from_slice(&4u16.to_le_bytes()); // extType = 4 (interiorFgColor)
+        xfext[22..24].copy_from_slice(&20u16.to_le_bytes()); // cb = 20
+        xfext[24..26].copy_from_slice(&3u16.to_le_bytes()); // xclrType = theme
+        xfext[28..32].copy_from_slice(&4u32.to_le_bytes()); // accent1
+        append_record(&mut stream, XFEXT, &xfext).unwrap();
+        append_record(&mut stream, crate::xls_layout::THEME, &theme_body).unwrap();
+
+        let bs_patch = stream.len() + 4;
+        let mut bs = vec![0u8; 8];
+        bs[6] = 6;
+        bs.extend_from_slice(b"Sheet1");
+        append_record(&mut stream, BOUNDSHEET, &bs).unwrap();
+        append_record(&mut stream, EOF, &[]).unwrap();
+        let sheet_off = stream.len() as u32;
+        stream[bs_patch..bs_patch + 4].copy_from_slice(&sheet_off.to_le_bytes());
+        append_record(&mut stream, BOF, &bof_s).unwrap();
+        append_record(&mut stream, EOF, &[]).unwrap();
+
+        let layout = WorkbookLayout::parse(&stream).unwrap();
+        let mut sa = StyleAppender::from_stream(&stream, &layout).unwrap();
+        assert_eq!(
+            sa.projected_style(16).fill,
+            Some([0x11, 0x22, 0x33]),
+            "StyleAppender must resolve XFExt theme color using workbook THEME palette"
+        );
+        let reused = sa
+            .resolve_or_append(&crate::style::CellStyle {
+                fill: Some([0x11, 0x22, 0x33]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(reused, 16, "matching custom theme RGB must reuse existing themed XF 16");
+        assert_eq!(sa.xf_count(), 17, "must not append duplicate XF");
     }
 }

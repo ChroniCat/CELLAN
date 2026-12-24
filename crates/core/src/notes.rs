@@ -399,15 +399,8 @@ pub fn write_sheet_threaded_comments(
         None => ("xl/worksheets", part.as_str()),
     };
     let rels_part = format!("{dir}/_rels/{base}.rels");
-    let all_entries: std::collections::HashSet<String> = {
-        let mut set = std::collections::HashSet::new();
-        if let Ok(f) = std::fs::File::open(path) {
-            if let Ok(z) = zip::ZipArchive::new(f) {
-                set.extend(z.file_names().map(str::to_owned));
-            }
-        }
-        set
-    };
+    let all_entries: std::collections::HashSet<String> =
+        crate::patch::stage_entries(path).into_iter().collect();
 
     let mut kept_rels: Vec<String> = Vec::new();
     let mut taken_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1571,6 +1564,82 @@ mod tests {
             resolve_comment_part("xl/worksheets", "/xl/comments1.xml"),
             "xl/comments1.xml"
         );
+    }
+
+    #[test]
+    fn h1_multi_sheet_threaded_comments_in_same_stage_allocate_distinct_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h1_staged_threads.xlsx");
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].name = "S1".into();
+        wb.sheets.push(crate::model::Sheet::new("S2"));
+        wb.sheets.push(crate::model::Sheet::new("S3"));
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+
+        let make_thread = |author: &str, text: &str| {
+            let mut m = HashMap::new();
+            m.insert(
+                crate::model::CellRef::new(0, 0),
+                ThreadedComment {
+                    r: 0,
+                    c: 0,
+                    resolved: false,
+                    entries: vec![ThreadEntry {
+                        id: new_ooxml_guid(),
+                        author: author.into(),
+                        timestamp: "2026-01-01T00:00:00Z".into(),
+                        text: text.into(),
+                    }],
+                },
+            );
+            m
+        };
+
+        // 1) Direct stage test: write 3 sheets' threaded comments in ONE PATCH_STAGE without flushing.
+        let t1 = make_thread("Alice", "Sheet1 thread");
+        let t2 = make_thread("Bob", "Sheet2 thread");
+        let t3 = make_thread("Carol", "Sheet3 thread");
+        crate::patch::begin_stage_for(&path);
+        write_sheet_threaded_comments(&path, "S1", &t1).unwrap();
+        write_sheet_threaded_comments(&path, "S2", &t2).unwrap();
+        write_sheet_threaded_comments(&path, "S3", &t3).unwrap();
+        crate::patch::commit_stage(&path).unwrap();
+
+        assert!(crate::xlsx::read_part(&path, "xl/threadedComments/threadedComment1.xml").is_some());
+        assert!(crate::xlsx::read_part(&path, "xl/threadedComments/threadedComment2.xml").is_some());
+        assert!(crate::xlsx::read_part(&path, "xl/threadedComments/threadedComment3.xml").is_some());
+        let loaded = load_threaded_comments(&path).unwrap();
+        assert_eq!(loaded["S1"][0].entries[0].text, "Sheet1 thread");
+        assert_eq!(loaded["S2"][0].entries[0].text, "Sheet2 thread");
+        assert_eq!(loaded["S3"][0].entries[0].text, "Sheet3 thread");
+
+        // 2) Full xlsx::save_atomic roundtrip across 3 sheets with dirty threads simultaneously.
+        let path2 = dir.path().join("h1_save_atomic_threads.xlsx");
+        wb.sheets[0].threads = make_thread("Alice", "Save S1").into();
+        wb.sheets[0].threads_dirty = true;
+        wb.sheets[1].threads = make_thread("Bob", "Save S2").into();
+        wb.sheets[1].threads_dirty = true;
+        wb.sheets[2].threads = make_thread("Carol", "Save S3").into();
+        wb.sheets[2].threads_dirty = true;
+        crate::xlsx::save_atomic(&path2, &wb).unwrap();
+
+        let (reopened, diag) = crate::xlsx::load_diag(&path2).unwrap();
+        assert!(diag.is_complete(), "{:?}", diag.problems);
+        assert_eq!(
+            reopened.sheets[0].threads[&crate::model::CellRef::new(0, 0)].entries[0].text,
+            "Save S1"
+        );
+        assert_eq!(
+            reopened.sheets[1].threads[&crate::model::CellRef::new(0, 0)].entries[0].text,
+            "Save S2"
+        );
+        assert_eq!(
+            reopened.sheets[2].threads[&crate::model::CellRef::new(0, 0)].entries[0].text,
+            "Save S3"
+        );
+        assert!(crate::xlsx::read_part(&path2, "xl/threadedComments/threadedComment1.xml").is_some());
+        assert!(crate::xlsx::read_part(&path2, "xl/threadedComments/threadedComment2.xml").is_some());
+        assert!(crate::xlsx::read_part(&path2, "xl/threadedComments/threadedComment3.xml").is_some());
     }
 }
 

@@ -431,6 +431,21 @@ pub struct TableSheetState {
     pub after_tables: Vec<Table>,
 }
 
+/// Reversible pivot table `source_name` delta recorded when converting a table
+/// referenced by a pivot cache (`<worksheetSource name="Table1"/>`) into a range.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TablePivotSourceChange {
+    pub index: usize,
+    pub pivot_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Source range before and after, when the table had grown past the last refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranges: Option<[(u32, u32, u32, u32); 2]>,
+}
+
 /// Portable, wire-valid, CAS-checked collaborative transaction patch covering all
 /// Excel Table (`ListObject`) lifecycle & design operations.
 ///
@@ -467,6 +482,8 @@ pub struct TablePatch {
     pub dv: Vec<RuleChange<crate::dv::DataValidation>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub charts: Vec<ChartRefChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pivot_sources: Vec<TablePivotSourceChange>,
     pub table_name: String,
     pub affected_range: (u32, u32, u32, u32),
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -499,6 +516,8 @@ struct TablePatchWire {
     dv: Vec<RuleChange<crate::dv::DataValidation>>,
     #[serde(default)]
     charts: Vec<ChartRefChange>,
+    #[serde(default)]
+    pivot_sources: Vec<TablePivotSourceChange>,
     table_name: String,
     affected_range: (u32, u32, u32, u32),
     #[serde(default)]
@@ -524,6 +543,7 @@ impl From<TablePatchWire> for TablePatch {
             cf: w.cf,
             dv: w.dv,
             charts: w.charts,
+            pivot_sources: w.pivot_sources,
             table_name: w.table_name,
             affected_range: w.affected_range,
             label: w.label,
@@ -1149,6 +1169,19 @@ impl TablePatch {
         let mut cf: Vec<RuleChange<crate::cf::CfBlock>> = Vec::new();
         let mut dv: Vec<RuleChange<crate::dv::DataValidation>> = Vec::new();
         let mut charts: Vec<ChartRefChange> = Vec::new();
+        let mut pivot_sources: Vec<TablePivotSourceChange> = Vec::new();
+        for (index, (old, new)) in before.pivots.iter().zip(&after.pivots).enumerate() {
+            if old.source_name != new.source_name {
+                pivot_sources.push(TablePivotSourceChange {
+                    index,
+                    pivot_name: old.name.clone(),
+                    before: old.source_name.clone(),
+                    after: new.source_name.clone(),
+                    ranges: (old.spec.source != new.spec.source)
+                        .then_some([old.spec.source, new.spec.source]),
+                });
+            }
+        }
 
         {
             let mut name_counts: std::collections::HashMap<(Option<usize>, &str), usize> =
@@ -1346,6 +1379,7 @@ impl TablePatch {
             cf,
             dv,
             charts,
+            pivot_sources,
             table_name,
             affected_range,
             label,
@@ -1414,6 +1448,7 @@ impl TablePatch {
             && self.cf.is_empty()
             && self.dv.is_empty()
             && self.charts.is_empty()
+            && self.pivot_sources.is_empty()
             && !self.filter_changed
             && self
                 .sheet_tables
@@ -1530,6 +1565,7 @@ impl TablePatch {
             || self.cf.len() > 4_096
             || self.dv.len() > 4_096
             || self.charts.len() > 4_096
+            || self.pivot_sources.len() > 4_096
         {
             return false;
         }
@@ -1588,6 +1624,22 @@ impl TablePatch {
                 return false;
             }
         }
+        let mut seen_pivots = HashSet::with_capacity(self.pivot_sources.len());
+        for p in &self.pivot_sources {
+            if p.pivot_name.is_empty()
+                || p.pivot_name.len() > MAX_SHORT_TEXT
+                || p.before == p.after
+                || p.before
+                    .as_deref()
+                    .is_some_and(|s| s.is_empty() || s.len() > MAX_SHORT_TEXT)
+                || p.after
+                    .as_deref()
+                    .is_some_and(|s| s.is_empty() || s.len() > MAX_SHORT_TEXT)
+                || !seen_pivots.insert(p.index)
+            {
+                return false;
+            }
+        }
         true
     }
 
@@ -1615,6 +1667,15 @@ impl TablePatch {
                     .and_then(|s| s.charts.get(c.index))
                     .is_some_and(|ch| {
                         ch.part == c.before.part && ch.series.len() == c.before.series.len()
+                    })
+            })
+            && self.pivot_sources.iter().all(|p| {
+                wb.pivots
+                    .get(p.index)
+                    .is_some_and(|pv| pv.name == p.pivot_name)
+                    && p.ranges.iter().flatten().all(|r| {
+                        r.0 <= r.2 && r.1 <= r.3
+                            && r.2 < crate::sync::MAX_ROWS && r.3 < crate::sync::MAX_COLS
                     })
             })
     }
@@ -1867,6 +1928,12 @@ impl TablePatch {
                 return false;
             }
         }
+        for p in &self.pivot_sources {
+            let expected = if forward { &p.before } else { &p.after };
+            if wb.pivots.get(p.index).map(|pv| &pv.source_name) != Some(expected) {
+                return false;
+            }
+        }
         true
     }
 
@@ -1952,6 +2019,7 @@ impl TablePatch {
             cf: self.cf.clone(),
             dv: self.dv.clone(),
             charts: self.charts.clone(),
+            pivot_sources: self.pivot_sources.clone(),
             table_name: chosen_name,
             affected_range: self.affected_range,
             label: self.label.clone(),
@@ -2174,6 +2242,22 @@ impl TablePatch {
                 let target = if forward { &c.after } else { &c.before };
                 if target.apply_to_chart(ch) {
                     sh.charts_dirty = true;
+                }
+            }
+        }
+        for p in &self.pivot_sources {
+            if let Some(pv) = wb.pivots.get_mut(p.index) {
+                let target = if forward { &p.after } else { &p.before };
+                if pv.source_name != *target {
+                    pv.source_name.clone_from(target);
+                    if let Some([before, after]) = p.ranges {
+                        let (from, to) = if forward { (before, after) } else { (after, before) };
+                        // A refresh in between has already moved the range on.
+                        if pv.spec.source == from {
+                            pv.spec.source = to;
+                        }
+                    }
+                    pv.modified = true;
                 }
             }
         }
@@ -2704,5 +2788,97 @@ mod tests {
         assert!(decoded.apply(&mut wb, false));
         assert_eq!(wb.names[0].2, "=SUM(Table1[Price])");
         assert_eq!(wb.sheets[1].charts[0].series[0].val_ref, "Table1[Price]");
+    }
+
+    #[test]
+    fn h8_table_patch_convert_to_range_clears_and_restores_pivot_source_name() {
+        use crate::pivot::Agg;
+        use crate::pivot_engine::PivotTableModel;
+        use crate::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
+
+        let mut host = sample_wb();
+        let make = TablePatch::prepare(
+            &host,
+            &TableIntent::MakeTable {
+                sheet: 0,
+                range: (0, 0, 2, 2),
+                style_name: None,
+                paint_cells: false,
+            },
+        )
+        .unwrap();
+        assert!(make.apply(&mut host, true));
+        let spec = PivotSpec2 {
+            source: (0, 0, 2, 2),
+            rows: vec![AxisField::plain(0)],
+            cols: Vec::new(),
+            values: vec![ValueField {
+                col: 1,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: Vec::new(),
+            layout: PivotLayout::default(),
+        };
+        let mut pv = PivotTableModel::new(
+            "PivotTable1".into(),
+            "Sales".into(),
+            Some(host.sheets[0].identity),
+            1,
+            (2, 0),
+            spec,
+        );
+        pv.source_name = Some("Table1".into());
+        pv.modified = false;
+        // The table grew by a row since the pivot was refreshed.
+        pv.spec.source = (0, 0, 1, 2);
+        host.pivots.push(pv);
+
+        let mut peer = host.clone();
+        let mut undo = UndoStack::new();
+        let intent = TableIntent::ConvertToRange {
+            sheet: 0,
+            table_name: "Table1".into(),
+        };
+        let patch = TablePatch::prepare(&host, &intent).unwrap();
+        let commit = WorkbookTx::execute(&mut host, TxIntent::from_table(intent), (0, 0, 0)).unwrap();
+        assert_eq!(patch.pivot_sources.len(), 1);
+        assert_eq!(patch.pivot_sources[0].before.as_deref(), Some("Table1"));
+        assert_eq!(patch.pivot_sources[0].after, None);
+        assert_eq!(host.pivots[0].source_name, None);
+        assert!(host.pivots[0].modified);
+        undo.push_tx(commit);
+
+        // Wire roundtrip & collaborative replica parity.
+        let wire = serde_json::to_string(&RoomTxPatch::Table(patch.clone())).unwrap();
+        let RoomTxPatch::Table(decoded) = serde_json::from_str(&wire).unwrap() else {
+            panic!("expected Table patch");
+        };
+        assert_eq!(decoded, patch);
+        assert!(decoded.matches(&peer, true));
+        assert!(decoded.apply(&mut peer, true));
+        assert_eq!(peer.pivots[0].source_name, None);
+        assert!(peer.pivots[0].modified);
+        assert_eq!(host.pivots[0].spec.source, (0, 0, 2, 2), "the new rows stay in the pivot");
+        assert_eq!(peer.pivots[0].spec.source, (0, 0, 2, 2));
+
+        // CAS rejects if live pivot source_name diverged.
+        let mut drifted = peer.clone();
+        drifted.pivots[0].source_name = Some("OtherTable".into());
+        assert!(!decoded.matches(&drifted, false));
+
+        // Undo restores pivot source_name and marks modified; redo clears it again.
+        host.pivots[0].modified = false;
+        assert!(undo.undo_workbook(&mut host, |_, _, _, _| true).is_some());
+        assert_eq!(host.pivots[0].spec.source, (0, 0, 1, 2));
+        assert_eq!(host.pivots[0].source_name.as_deref(), Some("Table1"));
+        assert!(host.pivots[0].modified);
+
+        host.pivots[0].modified = false;
+        assert!(undo.redo_workbook(&mut host, |_, _, _, _| true).is_some());
+        assert_eq!(host.pivots[0].source_name, None);
+        assert!(host.pivots[0].modified);
     }
 }

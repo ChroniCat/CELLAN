@@ -20,7 +20,7 @@ struct StagedSheet {
     spill_shapes_before: CellMetadata<CellRef, (u32, u32)>,
     rich_dirty_before: bool,
     spill_tail_overwritten_before: bool,
-    removed_spill_requires_recalc_before: bool,
+    removed_spill_requires_recalc_before: crate::model::RetiredSpills,
     grid: Sheet,
     touched: bool,
 }

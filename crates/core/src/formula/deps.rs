@@ -4443,7 +4443,7 @@ impl Deps {
         }
         let mut any_array_or_spill = false;
         for sh in &wb.sheets {
-            if sh.removed_spill_requires_recalc
+            if sh.removed_spill_requires_recalc.any()
                 || (sh.spill_shapes.is_empty() && !sh.spilled.is_empty())
             {
                 return true;

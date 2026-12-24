@@ -24672,7 +24672,7 @@ fn spill_aware_closure(
 pub fn mark_pending(wb: &mut Workbook, deps: &deps::Deps, seeds: &[deps::CellKey]) {
     let mut sheets: std::collections::BTreeSet<usize> =
         seeds.iter().map(|(si, _, _)| *si).collect();
-    if wb.sheets.iter().any(|sh| sh.removed_spill_requires_recalc) {
+    if wb.sheets.iter().any(|sh| sh.removed_spill_requires_recalc.any()) {
         sheets.extend(wb.sheets.iter().enumerate().filter(|(_, sh)| sh.has_formulas()).map(|(i, _)| i));
     } else if !deps.is_empty() {
         sheets.extend(spill_aware_closure(wb, deps, seeds).into_iter().map(|key| key.0));
@@ -24711,12 +24711,39 @@ fn spill_edit_seeds<'a>(
     }
     let mut augmented = std::borrow::Cow::Borrowed(seeds);
     let bounds = std::cell::OnceCell::new();
+    let any_blocked_spill = wb
+        .sheets
+        .iter()
+        .any(|sh| sh.spill_shapes.values().any(|&(h, w)| h == 0 || w == 0));
+    let mut retired_cells_added = 0usize;
     for (si, sheet) in wb.sheets.iter().enumerate() {
-        if sheet.removed_spill_requires_recalc
-            || (sheet.spill_shapes.is_empty() && !sheet.spilled.is_empty())
+        if (sheet.spill_shapes.is_empty() && !sheet.spilled.is_empty())
             || (!sheet.spill_shapes.is_empty() && wb.calc_iterate)
         {
             return None;
+        }
+        if sheet.removed_spill_requires_recalc.any() {
+            if sheet.removed_spill_requires_recalc.is_unbounded()
+                || wb.calc_iterate
+                || any_blocked_spill
+            {
+                return None;
+            }
+            let out = augmented.to_mut();
+            for &(r1, c1, r2, c2) in sheet.removed_spill_requires_recalc.rects() {
+                for r in r1..=r2 {
+                    for c in c1..=c2 {
+                        retired_cells_added += 1;
+                        if retired_cells_added > 1_024 {
+                            return None;
+                        }
+                        let k = (si, r, c);
+                        if !out.contains(&k) {
+                            out.push(k);
+                        }
+                    }
+                }
+            }
         }
         for &(anchor, (r1, c1, r2, c2)) in &sheet.arrays {
             if sheet.formula_of(anchor.row, anchor.col).is_some_and(is_table_formula) {
@@ -25209,8 +25236,14 @@ fn recalc_dirty_impl(
         FxHashSet::default()
     };
     let mut all_touched: FxHashSet<deps::CellKey> = seeds.iter().copied().collect();
+    let clear_retired_spills = |wb: &mut Workbook| {
+        for sheet in &mut wb.sheets {
+            sheet.removed_spill_requires_recalc.clear();
+        }
+    };
     if order.is_empty() && touched_tables.is_empty() {
         update_wb_runtime_cycles_incremental(wb, all_touched, &HashSet::new());
+        clear_retired_spills(wb);
         wb.mark_recalc_synced();
         return Some(0);
     }
@@ -25242,6 +25275,7 @@ fn recalc_dirty_impl(
         all_touched.extend(changed.iter().copied());
         update_wb_runtime_cycles_incremental(wb, all_touched, &snapshot_cycle_cells());
         functions::set_now_snapshot(prev_now);
+        clear_retired_spills(wb);
         wb.mark_recalc_synced();
         return Some(changed.len());
     }
@@ -25275,6 +25309,7 @@ fn recalc_dirty_impl(
         if changed_tails.is_empty() {
             update_wb_runtime_cycles_incremental(wb, all_touched, &snapshot_cycle_cells());
             functions::set_now_snapshot(prev_now);
+            clear_retired_spills(wb);
             wb.mark_recalc_synced();
             return Some(total_evaluated);
         }
@@ -25283,6 +25318,7 @@ fn recalc_dirty_impl(
         if dirty.is_empty() {
             update_wb_runtime_cycles_incremental(wb, all_touched, &snapshot_cycle_cells());
             functions::set_now_snapshot(prev_now);
+            clear_retired_spills(wb);
             wb.mark_recalc_synced();
             return Some(total_evaluated);
         }
@@ -25388,6 +25424,7 @@ fn recalc_dirty_impl(
         }
         update_wb_runtime_cycles_incremental(wb, all_touched, &snapshot_cycle_cells());
         functions::set_now_snapshot(prev_now);
+        clear_retired_spills(wb);
         wb.mark_recalc_synced();
         return Some(last_count);
     }
@@ -25556,6 +25593,7 @@ fn recalc_dirty_impl(
     }
     update_wb_runtime_cycles_incremental(wb, all_touched, &snapshot_cycle_cells());
     functions::set_now_snapshot(prev_now);
+    clear_retired_spills(wb);
     wb.mark_recalc_synced();
     Some(total_evaluated)
 }
@@ -27369,7 +27407,7 @@ fn recalc_selected(
     if selected.is_none() {
         for sheet in &mut wb.sheets {
             sheet.spill_tail_overwritten = false;
-            sheet.removed_spill_requires_recalc = false;
+            sheet.removed_spill_requires_recalc.clear();
         }
         wb.mark_recalc_synced();
         wb.mark_displayed_precision_synced();

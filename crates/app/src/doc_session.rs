@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::Instant;
@@ -401,6 +401,11 @@ pub(crate) struct DocCalcState {
     pub(crate) bg_scenario_summary_rx: Option<Receiver<BgScenarioSummaryDone>>,
     /// 异步模拟运算表结果回传通道
     pub(crate) bg_data_table_rx: Option<Receiver<BgDataTableDone>>,
+    /// 仅因公式重算（后台静默重算、F9、保存时采纳重算结果）而递增 `doc_gen` 的次数，
+    /// 用于区分纯公式重算与本地/远端协作编辑。每处重算递增 `doc_gen` 时都必须同步 +1。
+    pub(crate) silent_recalc_gen_bumps: u64,
+    /// 仅因公式重算（打开后首次重算、F9）而递增 `wb_epoch` 的次数，用于区分纯公式重算与换表、恢复。
+    pub(crate) recalc_epoch_bumps: u64,
 }
 
 impl DocCalcState {
@@ -428,7 +433,14 @@ impl DocCalcState {
             bg_consolidate_rx: None,
             bg_scenario_summary_rx: None,
             bg_data_table_rx: None,
+            silent_recalc_gen_bumps: 0,
+            recalc_epoch_bumps: 0,
         }
+    }
+
+    /// 记录一次由公式重算引起的 `doc_gen` 递增。
+    pub(crate) fn note_recalc_gen_bump(&mut self) {
+        self.silent_recalc_gen_bumps = self.silent_recalc_gen_bumps.wrapping_add(1);
     }
 
     /// 释放已绑定到当前文档会话的临时交互后台通道（切离/停泊标签时调用，防止大结果滞留内存或切回误报过期）。
@@ -758,6 +770,8 @@ pub(crate) struct DocCollabState {
     pub(crate) pending_dispatch: Option<(egui::Context, Instant)>,
     /// 协作二进制媒体通道（浮动图片与单元格图片）按需优先拉取、去重缓存与另存完整性守卫状态。
     pub(crate) media: crate::collab_media::GuestMediaState,
+    /// 单文档局域网协作会话边界单调代次（开房/升主/加入/全量快照/断线/拒绝/离房时严格递增）。
+    pub(crate) collab_session_epoch: u64,
 }
 
 /// 对同一张占用卡重复自动加入的退避状态。
@@ -885,7 +899,14 @@ impl DocCollabState {
             pending_bg_net_events: Vec::new(),
             pending_dispatch: None,
             media: crate::collab_media::GuestMediaState::default(),
+            collab_session_epoch: 0,
         }
+    }
+
+    #[inline]
+    pub(crate) fn bump_collab_session_epoch(&mut self) -> u64 {
+        self.collab_session_epoch = self.collab_session_epoch.wrapping_add(1);
+        self.collab_session_epoch
     }
 
     /// 停放或切离文档时清理仅限前台短暂有效的探针、光标与未授权等锁状态，保留后台协同会话、进行中的选主预检与离线补发队列。
@@ -1108,7 +1129,12 @@ impl DocCompareState {
     }
 }
 
-/// 单文档完整非核心状态集合（8 个生命周期子域，合计 95 字段）。
+fn next_doc_instance_epoch() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// 单文档完整非核心状态集合（8 个生命周期子域 + 实例代次）。
 pub(crate) struct DocState {
     pub(crate) view: DocViewState,
     pub(crate) calc: DocCalcState,
@@ -1118,6 +1144,8 @@ pub(crate) struct DocState {
     pub(crate) comments: DocCommentState,
     pub(crate) analysis: DocAnalysisState,
     pub(crate) compare: DocCompareState,
+    /// 工作簿实例全局单调代次（新建/加载/原地恢复副本替换时严格递增，保留 `doc_uid` 仍可区分不同工作簿实例）。
+    pub(crate) instance_epoch: u64,
 }
 
 impl DocState {
@@ -1131,7 +1159,14 @@ impl DocState {
             comments: DocCommentState::default(),
             analysis: DocAnalysisState::default(),
             compare: DocCompareState::new_blank(),
+            instance_epoch: next_doc_instance_epoch(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn bump_instance_epoch(&mut self) -> u64 {
+        self.instance_epoch = next_doc_instance_epoch();
+        self.instance_epoch
     }
 
     /// 停放文档时无损回收已清空的瞬态缓冲容量（保留 `deps`、撤销栈、协同发件箱与视图状态）。
