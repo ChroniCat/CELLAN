@@ -1249,10 +1249,10 @@ fn axis_lock_and_preflight(
 /// (`StyleRemapCache` + batched `row_styles`/`col_styles` + slab-level `CellStyles` remap,
 /// skipping collab wire construction) and commits via `commit_cow_batch_tx` so axis styles
 /// are fully undoable and redoable.
-fn apply_axis_style_uniform_offline<F: Fn(&mut sheetcore::style::CellStyle)>(
+fn apply_axis_style_uniform_offline(
     host: &mut impl CellStyleHost,
     rects: &[(u32, u32, u32, u32)],
-    f: F,
+    f: &dyn Fn(&mut sheetcore::style::CellStyle),
 ) -> bool {
     if host.should_queue_rejoin_outbox() {
         *host.ctx_mut().status = "与宿主的连接已中断，整行或整列格式需要在重连后设置".into();
@@ -1326,7 +1326,7 @@ fn apply_axis_style_uniform_offline<F: Fn(&mut sheetcore::style::CellStyle)>(
                 preserve_bits,
                 protect_rows,
                 false,
-                &f,
+                f,
             );
 
             let mut intersections = protected_axis::ProtectedRowIntersections::default();
@@ -1635,7 +1635,16 @@ fn normalize_disjoint_rects(rects: &[(u32, u32, u32, u32)]) -> Vec<(u32, u32, u3
 
 fn apply_style_cached<F: Fn(&mut sheetcore::style::CellStyle)>(
     host: &mut impl CellStyleHost,
-    mut f: F,
+    f: F,
+) -> bool {
+    apply_style_cached_dyn(host, &f)
+}
+
+/// `apply_style_cached` 的内核。闭包类型在这里截断，否则每个格式按钮都会让整条样式重映射链
+/// （含 `sheetcore` 的页级循环）各编译一份。大选区只在样式缓存未命中时调用闭包，动态调用不进逐格循环。
+fn apply_style_cached_dyn(
+    host: &mut impl CellStyleHost,
+    mut f: &dyn Fn(&mut sheetcore::style::CellStyle),
 ) -> bool {
     {
         let ctx = host.ctx_mut();
@@ -1713,7 +1722,7 @@ fn apply_style_cached<F: Fn(&mut sheetcore::style::CellStyle)>(
         host.audit_note_style_rects("设置格式", si, &disjoint_rects, undo_id);
         return true;
     }
-    apply_style_xy(host, move |st, _r, _c| f(st))
+    apply_style_xy_dyn(host, &|st, _r, _c| f(st))
 }
 
 /// Decompose a visible rect `(vr1, vc1, vr2, vc2)` against its owning selection rect
@@ -1822,6 +1831,13 @@ fn has_visible_grouped_extra_sheets(ctx: &CellStyleCtx<'_>) -> bool {
 pub(crate) fn apply_style_rect_edges<F: Fn(&mut sheetcore::style::CellStyle, [bool; 4])>(
     host: &mut impl CellStyleHost,
     f: F,
+) -> bool {
+    apply_style_rect_edges_dyn(host, &f)
+}
+
+fn apply_style_rect_edges_dyn(
+    host: &mut impl CellStyleHost,
+    f: &dyn Fn(&mut sheetcore::style::CellStyle, [bool; 4]),
 ) -> bool {
     let sel_rects = host.sel_rects();
     if !sel_rects.is_empty() && !host.has_net() {
@@ -1943,7 +1959,7 @@ pub(crate) fn apply_style_rect_edges<F: Fn(&mut sheetcore::style::CellStyle, [bo
         let ctx = host.ctx_mut();
         visible_edge_outers_for_sheet(ctx.wb.sheet(ctx.sheet_idx), &sel_rects)
     };
-    apply_style_xy(host, move |st, r, c| {
+    apply_style_xy_dyn(host, &|st, r, c| {
         if let Some(&(t, l, b, right)) = eff_outers
             .iter()
             .find(|&&(t, l, b, right)| r >= t && r <= b && c >= l && c <= right)
@@ -1953,10 +1969,10 @@ pub(crate) fn apply_style_rect_edges<F: Fn(&mut sheetcore::style::CellStyle, [bo
     })
 }
 
-fn apply_style_rect_edges_grouped<F: Fn(&mut sheetcore::style::CellStyle, [bool; 4])>(
+fn apply_style_rect_edges_grouped(
     host: &mut impl CellStyleHost,
     sel_rects: &[(u32, u32, u32, u32)],
-    f: F,
+    f: &dyn Fn(&mut sheetcore::style::CellStyle, [bool; 4]),
 ) -> bool {
     {
         let ctx = host.ctx_mut();
@@ -2082,6 +2098,14 @@ fn apply_style_rect_edges_grouped<F: Fn(&mut sheetcore::style::CellStyle, [bool;
 pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
     host: &mut impl CellStyleHost,
     f: F,
+) -> bool {
+    apply_style_xy_dyn(host, &f)
+}
+
+/// `apply_style_xy` 的内核，闭包类型同样在这里截断。
+fn apply_style_xy_dyn(
+    host: &mut impl CellStyleHost,
+    f: &dyn Fn(&mut sheetcore::style::CellStyle, u32, u32),
 ) -> bool {
     {
         let ctx = host.ctx_mut();
@@ -2224,7 +2248,7 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
                     preserve_bits,
                     protect_rows,
                     has_net,
-                    &f,
+                    f,
                 );
                 let mut intersections = protected_axis::ProtectedRowIntersections::default();
                 if protect_rows && !applied.pending_intersections.is_empty() {
@@ -2343,7 +2367,7 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
                 }
                 let _ = ctx
                     .wb
-                    .apply_style_coords_xy(si, &rect_keys, false, &f);
+                    .apply_style_coords_xy(si, &rect_keys, false, f);
             }
             let focus = (si, ctx.sel.0, ctx.sel.1);
             let recalc = if ctx.wb.precision_as_displayed {
@@ -2412,7 +2436,7 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
             .collect();
         let wire = ctx
             .wb
-            .apply_style_coords_xy(si, &keys, true, &f);
+            .apply_style_coords_xy(si, &keys, true, f);
         (before_main, before_extras, wire)
     };
     if !wire.is_empty() {
@@ -2423,7 +2447,7 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
         let ewire = {
             let ctx = host.ctx_mut();
             ctx.wb
-                .apply_style_coords_xy(*osi, ekeys, collect_extra_wire, &f)
+                .apply_style_coords_xy(*osi, ekeys, collect_extra_wire, f)
         };
         if !ewire.is_empty() {
             host.sync_style_edits_with_before(*osi, ewire);
