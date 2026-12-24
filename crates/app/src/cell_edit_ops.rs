@@ -1722,7 +1722,8 @@ fn apply_style_cached_dyn(
         host.audit_note_style_rects("设置格式", si, &disjoint_rects, undo_id);
         return true;
     }
-    apply_style_xy_dyn(host, &|st, _r, _c| f(st))
+    let per_cell: &dyn Fn(&mut sheetcore::style::CellStyle, u32, u32) = &|st, _r, _c| f(st);
+    apply_style_xy(host, per_cell)
 }
 
 /// Decompose a visible rect `(vr1, vc1, vr2, vc2)` against its owning selection rect
@@ -1959,14 +1960,15 @@ fn apply_style_rect_edges_dyn(
         let ctx = host.ctx_mut();
         visible_edge_outers_for_sheet(ctx.wb.sheet(ctx.sheet_idx), &sel_rects)
     };
-    apply_style_xy_dyn(host, &|st, r, c| {
+    let per_cell: &dyn Fn(&mut sheetcore::style::CellStyle, u32, u32) = &|st, r, c| {
         if let Some(&(t, l, b, right)) = eff_outers
             .iter()
             .find(|&&(t, l, b, right)| r >= t && r <= b && c >= l && c <= right)
         {
             f(st, [c == l, c == right, r == t, r == b]);
         }
-    })
+    };
+    apply_style_xy(host, per_cell)
 }
 
 fn apply_style_rect_edges_grouped(
@@ -2098,14 +2100,6 @@ fn apply_style_rect_edges_grouped(
 pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
     host: &mut impl CellStyleHost,
     f: F,
-) -> bool {
-    apply_style_xy_dyn(host, &f)
-}
-
-/// `apply_style_xy` 的内核，闭包类型同样在这里截断。
-fn apply_style_xy_dyn(
-    host: &mut impl CellStyleHost,
-    f: &dyn Fn(&mut sheetcore::style::CellStyle, u32, u32),
 ) -> bool {
     {
         let ctx = host.ctx_mut();
@@ -2248,7 +2242,7 @@ fn apply_style_xy_dyn(
                     preserve_bits,
                     protect_rows,
                     has_net,
-                    f,
+                    &f,
                 );
                 let mut intersections = protected_axis::ProtectedRowIntersections::default();
                 if protect_rows && !applied.pending_intersections.is_empty() {
@@ -2367,7 +2361,7 @@ fn apply_style_xy_dyn(
                 }
                 let _ = ctx
                     .wb
-                    .apply_style_coords_xy(si, &rect_keys, false, f);
+                    .apply_style_coords_xy(si, &rect_keys, false, &f);
             }
             let focus = (si, ctx.sel.0, ctx.sel.1);
             let recalc = if ctx.wb.precision_as_displayed {
@@ -2436,7 +2430,7 @@ fn apply_style_xy_dyn(
             .collect();
         let wire = ctx
             .wb
-            .apply_style_coords_xy(si, &keys, true, f);
+            .apply_style_coords_xy(si, &keys, true, &f);
         (before_main, before_extras, wire)
     };
     if !wire.is_empty() {
@@ -2447,7 +2441,7 @@ fn apply_style_xy_dyn(
         let ewire = {
             let ctx = host.ctx_mut();
             ctx.wb
-                .apply_style_coords_xy(*osi, ekeys, collect_extra_wire, f)
+                .apply_style_coords_xy(*osi, ekeys, collect_extra_wire, &f)
         };
         if !ewire.is_empty() {
             host.sync_style_edits_with_before(*osi, ewire);
