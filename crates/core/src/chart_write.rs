@@ -1703,7 +1703,7 @@ pub fn replace_refs(path: &Path, chart_part: &str, pairs: &[(String, String)]) -
             })
         }).map(|(_, to)| to.as_str())
     };
-    if let Some(updated) = series_refs_xml_inner(&xml, target, None, true, false, &[])? {
+    if let Some(updated) = series_refs_xml_inner(&xml, target, None, true, false, &[], false)? {
         crate::patch::append_entry(path, chart_part, updated.as_bytes())?;
     }
     Ok(())
@@ -1765,6 +1765,7 @@ pub(crate) fn patch_existing_chart_in_place(
     let xml = read_part_utf8(path, &chart.part)?;
     let mut cur = xml;
     let mut changed = false;
+    let unknown_chartex = chart.is_chartex && matches!(chart.kind, ChartKind::Unknown);
     if update_refs || refresh_linked_caches {
         let updated = if update_refs {
             let target = chart_field_target(chart);
@@ -1775,6 +1776,7 @@ pub(crate) fn patch_existing_chart_in_place(
                 true,
                 refresh_linked_caches,
                 edited_sheets,
+                unknown_chartex,
             )?
         } else {
             series_refs_xml_inner(
@@ -1784,6 +1786,7 @@ pub(crate) fn patch_existing_chart_in_place(
                 false,
                 true,
                 edited_sheets,
+                unknown_chartex,
             )?
         };
         if let Some(next) = updated {
@@ -2176,9 +2179,10 @@ fn series_refs_xml<'a>(
     xml: &str,
     target: impl Fn(usize, &str, &str) -> Option<&'a str>,
 ) -> Result<Option<String>> {
-    series_refs_xml_inner(xml, target, None, false, false, &[])
+    series_refs_xml_inner(xml, target, None, false, false, &[], false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn series_refs_xml_inner<'a>(
     xml: &str,
     target: impl Fn(usize, &str, &str) -> Option<&'a str>,
@@ -2186,6 +2190,7 @@ fn series_refs_xml_inner<'a>(
     strip_or_refresh_patched_caches: bool,
     refresh_linked_caches: bool,
     edited_sheets: &[&str],
+    unknown_chartex: bool,
 ) -> Result<Option<String>> {
     let doc = roxmltree::Document::parse(xml)?;
     let root = doc.root_element();
@@ -2479,112 +2484,241 @@ fn series_refs_xml_inner<'a>(
         .descendants()
         .filter(|n| tag(*n, "series"))
         .collect();
-    if !cx_data_nodes.is_empty() || !cx_series_nodes.is_empty() {
+    let is_cx_xml = !cx_data_nodes.is_empty()
+        || !cx_series_nodes.is_empty()
+        || ns.is_some_and(|u| u.contains("chartex"));
+    if is_cx_xml && unknown_chartex {
+        // Mirror `charts::extract_chartex_public_refs`: walk public `<f>` under
+        // `strDim | numDim | txData` in exact XML document order so `extra_refs[i]`
+        // maps 1:1 to every formula (including Sunburst / RegionMap / unknown layouts).
         let mut extra_idx = 0usize;
-        // Map each `<cx:data>` position to its owning series index (if any), matching `parse_chartex`.
-        let mut data_to_series: Vec<Option<usize>> = vec![None; cx_data_nodes.len()];
-        if cx_series_nodes.is_empty() {
-            for (di, slot) in data_to_series.iter_mut().enumerate() {
-                *slot = Some(di);
+        for f_node in doc
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "f")
+        {
+            let Some(parent) = f_node.parent_element() else {
+                continue;
+            };
+            if !matches!(parent.tag_name().name(), "strDim" | "numDim" | "txData") {
+                continue;
             }
-        } else {
-            for (si, ser) in cx_series_nodes.iter().enumerate() {
-                let data_id = ser
-                    .children()
-                    .find(|n| tag(*n, "dataId"))
-                    .and_then(|n| n.attribute("val"));
-                let pos = data_id
-                    .and_then(|id| {
-                        cx_data_nodes
-                            .iter()
-                            .position(|d| d.attribute("id") == Some(id))
-                    })
-                    .or_else(|| (si < cx_data_nodes.len()).then_some(si));
-                if let Some(p) = pos
-                    && data_to_series[p].is_none()
-                {
-                    data_to_series[p] = Some(si);
-                }
+            let text: String = f_node
+                .children()
+                .filter(|c| c.is_text())
+                .filter_map(|c| c.text())
+                .collect();
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed.starts_with("_xlchart.") {
+                continue;
             }
+            let cur_extra = extra_idx;
+            extra_idx += 1;
+            patch_cx_f(cur_extra, "extra", parent, f_node)?;
         }
-        // Axis titles first so `extra_idx` order mirrors `parse_chartex`.
-        if let Some(cn) = root.children().find(|n| tag(*n, "chart")) {
-            if let Some(title_node) = cn.children().find(|n| tag(*n, "title")) {
-                for tx in title_node.children().filter(|n| tag(*n, "tx")) {
-                    for tx_data in tx.children().filter(|n| tag(*n, "txData")) {
-                        if let Some(f) = tx_data.children().find(|n| tag(*n, "f")) {
-                            patch_cx_f(usize::MAX, "chartTitle", tx_data, f)?;
-                        }
+    } else if !cx_data_nodes.is_empty() || !cx_series_nodes.is_empty() {
+        fn cx_public_f_node<'d, 'i>(
+            parent: roxmltree::Node<'d, 'i>,
+            ns: Option<&str>,
+        ) -> Option<roxmltree::Node<'d, 'i>> {
+            parent.children().find(|n| {
+                if !(n.is_element() && n.tag_name().name() == "f" && n.tag_name().namespace() == ns)
+                {
+                    return false;
+                }
+                let text: String = n
+                    .children()
+                    .filter(|c| c.is_text())
+                    .filter_map(|c| c.text())
+                    .collect();
+                let trimmed = text.trim();
+                !trimmed.is_empty() && !trimmed.starts_with("_xlchart.")
+            })
+        }
+        fn cx_has_cached_pts(dim: roxmltree::Node<'_, '_>, ns: Option<&str>) -> bool {
+            dim.children()
+                .filter(|n| {
+                    n.is_element() && n.tag_name().name() == "lvl" && n.tag_name().namespace() == ns
+                })
+                .any(|lvl| {
+                    lvl.children().any(|pt| {
+                        pt.is_element()
+                            && pt.tag_name().name() == "pt"
+                            && pt.tag_name().namespace() == ns
+                    })
+                })
+        }
+        fn cx_tx_public_f<'d, 'i>(
+            tx_parent: roxmltree::Node<'d, 'i>,
+            ns: Option<&str>,
+        ) -> Option<(roxmltree::Node<'d, 'i>, roxmltree::Node<'d, 'i>)> {
+            for tx in tx_parent.children().filter(|n| {
+                n.is_element() && n.tag_name().name() == "tx" && n.tag_name().namespace() == ns
+            }) {
+                for tx_data in tx.children().filter(|n| {
+                    n.is_element()
+                        && n.tag_name().name() == "txData"
+                        && n.tag_name().namespace() == ns
+                }) {
+                    if let Some(f) = cx_public_f_node(tx_data, ns) {
+                        return Some((tx_data, f));
                     }
                 }
             }
+            None
+        }
+        #[allow(clippy::type_complexity)]
+        fn cx_data_dim_slots<'d, 'i>(
+            data_node: roxmltree::Node<'d, 'i>,
+            ns: Option<&str>,
+        ) -> (
+            Vec<(roxmltree::Node<'d, 'i>, Option<roxmltree::Node<'d, 'i>>)>,
+            Vec<(roxmltree::Node<'d, 'i>, Option<roxmltree::Node<'d, 'i>>)>,
+        ) {
+            let mut str_slots = Vec::new();
+            let mut num_slots = Vec::new();
+            for child in data_node
+                .children()
+                .filter(|n| n.is_element() && n.tag_name().namespace() == ns)
+            {
+                match child.tag_name().name() {
+                    "strDim" => {
+                        let f_opt = cx_public_f_node(child, ns);
+                        if f_opt.is_some() || cx_has_cached_pts(child, ns) {
+                            str_slots.push((child, f_opt));
+                        }
+                    }
+                    "numDim" => {
+                        let f_opt = cx_public_f_node(child, ns);
+                        if f_opt.is_some() || cx_has_cached_pts(child, ns) {
+                            num_slots.push((child, f_opt));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (str_slots, num_slots)
+        }
+
+        let mut extra_idx = 0usize;
+        // 1) Chart title & axis titles first — mirrors `parse_chartex` exact order.
+        if let Some(cn) = doc.descendants().find(|n| tag(*n, "chart")) {
+            if let Some(title_node) = cn.children().find(|n| tag(*n, "title"))
+                && let Some((tx_data, f)) = cx_tx_public_f(title_node, ns)
+            {
+                patch_cx_f(usize::MAX, "chartTitle", tx_data, f)?;
+            }
             let mut axis_idx = 0usize;
             for ax in cn.descendants().filter(|n| tag(*n, "axis")) {
-                if let Some(ax_title) = ax.children().find(|n| tag(*n, "title")) {
-                    for tx in ax_title.children().filter(|n| tag(*n, "tx")) {
-                        for tx_data in tx.children().filter(|n| tag(*n, "txData")) {
-                            if let Some(f) = tx_data.children().find(|n| tag(*n, "f")) {
-                                match axis_idx {
-                                    0 => patch_cx_f(usize::MAX, "xAxisTitle", tx_data, f)?,
-                                    1 => patch_cx_f(usize::MAX, "yAxisTitle", tx_data, f)?,
-                                    2 => patch_cx_f(usize::MAX, "y2AxisTitle", tx_data, f)?,
-                                    _ => {
-                                        let cur_extra = extra_idx;
-                                        extra_idx += 1;
-                                        patch_cx_f(cur_extra, "extra", tx_data, f)?;
-                                    }
-                                }
-                            }
+                if let Some(ax_title) = ax.children().find(|n| tag(*n, "title"))
+                    && let Some((tx_data, f)) = cx_tx_public_f(ax_title, ns)
+                {
+                    match axis_idx {
+                        0 => patch_cx_f(usize::MAX, "xAxisTitle", tx_data, f)?,
+                        1 => patch_cx_f(usize::MAX, "yAxisTitle", tx_data, f)?,
+                        2 => patch_cx_f(usize::MAX, "y2AxisTitle", tx_data, f)?,
+                        _ => {
+                            let cur_extra = extra_idx;
+                            extra_idx += 1;
+                            patch_cx_f(cur_extra, "extra", tx_data, f)?;
                         }
                     }
                 }
                 axis_idx += 1;
             }
         }
-        // Series `<cx:tx><cx:txData><cx:f>` and each series's `<cx:data>` dims.
-        for (si, ser) in cx_series_nodes.iter().enumerate() {
-            for tx in ser.children().filter(|n| tag(*n, "tx")) {
-                for tx_data in tx.children().filter(|n| tag(*n, "txData")) {
-                    if let Some(f) = tx_data.children().find(|n| tag(*n, "f")) {
-                        patch_cx_f(si, "tx", tx_data, f)?;
+
+        // 2) Series in `cx_series_nodes` order (matching `parse_chartex`), visiting each `<cx:data>`
+        //    at most once on first reference: all `strDim`s (with cached-only slot-0 accounting)
+        //    BEFORE all `numDim`s.
+        let mut used_data = vec![false; cx_data_nodes.len()];
+        if cx_series_nodes.is_empty() {
+            for (di, &data_node) in cx_data_nodes.iter().enumerate() {
+                used_data[di] = true;
+                let (str_slots, num_slots) = cx_data_dim_slots(data_node, ns);
+                for (slot_idx, (dim, f_opt)) in str_slots.into_iter().enumerate() {
+                    let Some(f) = f_opt else { continue };
+                    if slot_idx == 0 {
+                        patch_cx_f(di, "strDim", dim, f)?;
+                    } else {
+                        let cur_extra = extra_idx;
+                        extra_idx += 1;
+                        patch_cx_f(cur_extra, "extra", dim, f)?;
+                    }
+                }
+                for (slot_idx, (dim, f_opt)) in num_slots.into_iter().enumerate() {
+                    let Some(f) = f_opt else { continue };
+                    if slot_idx == 0 {
+                        patch_cx_f(di, "numDim", dim, f)?;
+                    } else {
+                        let cur_extra = extra_idx;
+                        extra_idx += 1;
+                        patch_cx_f(cur_extra, "extra", dim, f)?;
+                    }
+                }
+            }
+        } else {
+            for (si, ser) in cx_series_nodes.iter().enumerate() {
+                if let Some((tx_data, f)) = cx_tx_public_f(*ser, ns) {
+                    patch_cx_f(si, "tx", tx_data, f)?;
+                }
+                let data_id = ser
+                    .children()
+                    .find(|n| tag(*n, "dataId"))
+                    .and_then(|n| n.attribute("val"));
+                let data_pos = data_id
+                    .and_then(|id| {
+                        cx_data_nodes
+                            .iter()
+                            .position(|d| d.attribute("id") == Some(id))
+                    })
+                    .or_else(|| (si < cx_data_nodes.len()).then_some(si));
+                if let Some(dp) = data_pos
+                    && !used_data[dp]
+                {
+                    used_data[dp] = true;
+                    let (str_slots, num_slots) = cx_data_dim_slots(cx_data_nodes[dp], ns);
+                    for (slot_idx, (dim, f_opt)) in str_slots.into_iter().enumerate() {
+                        let Some(f) = f_opt else { continue };
+                        if slot_idx == 0 {
+                            patch_cx_f(si, "strDim", dim, f)?;
+                        } else {
+                            let cur_extra = extra_idx;
+                            extra_idx += 1;
+                            patch_cx_f(cur_extra, "extra", dim, f)?;
+                        }
+                    }
+                    for (slot_idx, (dim, f_opt)) in num_slots.into_iter().enumerate() {
+                        let Some(f) = f_opt else { continue };
+                        if slot_idx == 0 {
+                            patch_cx_f(si, "numDim", dim, f)?;
+                        } else {
+                            let cur_extra = extra_idx;
+                            extra_idx += 1;
+                            patch_cx_f(cur_extra, "extra", dim, f)?;
+                        }
                     }
                 }
             }
         }
-        for (di, data_node) in cx_data_nodes.iter().enumerate() {
-            let owner_series = data_to_series[di];
-            let mut saw_str = false;
-            let mut saw_num = false;
-            for child in data_node.children().filter(|n| n.is_element()) {
-                let kind = child.tag_name().name();
-                if kind != "strDim" && kind != "numDim" {
-                    continue;
+
+        // 3) Unused `<cx:data>` blocks LAST — `strDim`s before `numDim`s, matching `parse_chartex`.
+        for (di, &data_node) in cx_data_nodes.iter().enumerate() {
+            if used_data[di] {
+                continue;
+            }
+            for child in data_node.children().filter(|n| tag(*n, "strDim")) {
+                if let Some(f) = cx_public_f_node(child, ns) {
+                    let cur_extra = extra_idx;
+                    extra_idx += 1;
+                    patch_cx_f(cur_extra, "extra", child, f)?;
                 }
-                if child.tag_name().namespace() != ns {
-                    continue;
+            }
+            for child in data_node.children().filter(|n| tag(*n, "numDim")) {
+                if let Some(f) = cx_public_f_node(child, ns) {
+                    let cur_extra = extra_idx;
+                    extra_idx += 1;
+                    patch_cx_f(cur_extra, "extra", child, f)?;
                 }
-                let Some(f) = child.children().find(|n| {
-                    tag(*n, "f")
-                        && n.text()
-                            .is_some_and(|t| !t.trim().is_empty() && !t.trim().starts_with("_xlchart."))
-                }) else {
-                    continue;
-                };
-                if let Some(si) = owner_series {
-                    if kind == "strDim" && !saw_str {
-                        saw_str = true;
-                        patch_cx_f(si, "strDim", child, f)?;
-                        continue;
-                    }
-                    if kind == "numDim" && !saw_num {
-                        saw_num = true;
-                        patch_cx_f(si, "numDim", child, f)?;
-                        continue;
-                    }
-                }
-                let cur_extra = extra_idx;
-                extra_idx += 1;
-                patch_cx_f(cur_extra, "extra", child, f)?;
             }
         }
     }
@@ -3481,6 +3615,7 @@ mod series_reference_tests {
             true,
             false,
             &[],
+            false,
         )
         .unwrap()
         .unwrap();
@@ -3536,6 +3671,7 @@ mod series_reference_tests {
             true,
             false,
             &[],
+            false,
         )
         .unwrap()
         .unwrap();
@@ -3582,5 +3718,181 @@ mod series_reference_tests {
         wb.sheets[0].set(1, 1, crate::model::Cell { value: crate::model::Value::Number(20.0), formula: None });
         refresh_series_from_refs(&wb, "Sheet1", &mut ch).unwrap();
         assert_eq!(ch.series[0].cats, vec!["1904-01-01", "1905-01-01"]);
+    }
+
+    #[test]
+    fn m6_chartex_interleaved_dims_out_of_order_data_id_cached_only_first_dim_and_shared_data_id() {
+        // Exercises all 4 parsed-ChartEx alignment edge cases:
+        // (1) out-of-order <cx:data id="10">, unused <cx:data id="20">, <cx:data id="0"> shared by 2 series;
+        // (2) interleaved extra <cx:numDim> preceding extra <cx:strDim>;
+        // (3) cached-only first <cx:strDim> (has <cx:lvl><cx:pt> without public <cx:f>);
+        // (4) axis_idx == 3 has private `_xlchart.v1.*` formula before axis_idx == 4's public formula.
+        let cx_xml = r#"<cx:chartSpace xmlns:cx="http://schemas.microsoft.com/office/drawing/2014/chartex">
+<cx:chartData>
+  <cx:data id="10">
+    <cx:numDim type="val"><cx:f>Data!$D$2:$D$4</cx:f></cx:numDim>
+    <cx:numDim type="size"><cx:f>Data!$E$2:$E$4</cx:f></cx:numDim>
+    <cx:strDim type="cat"><cx:lvl ptCount="1"><cx:pt idx="0">CachedOnly</cx:pt></cx:lvl></cx:strDim>
+    <cx:strDim type="colorStr"><cx:f>Data!$F$2:$F$4</cx:f></cx:strDim>
+  </cx:data>
+  <cx:data id="20">
+    <cx:numDim type="val"><cx:f>Data!$G$2:$G$4</cx:f></cx:numDim>
+    <cx:strDim type="cat"><cx:f>Data!$H$2:$H$4</cx:f></cx:strDim>
+  </cx:data>
+  <cx:data id="0">
+    <cx:strDim type="cat"><cx:f>Data!$A$2:$A$4</cx:f></cx:strDim>
+    <cx:numDim type="val"><cx:f>Data!$B$2:$B$4</cx:f></cx:numDim>
+    <cx:strDim type="extraStr"><cx:f>Data!$C$2:$C$4</cx:f></cx:strDim>
+  </cx:data>
+</cx:chartData>
+<cx:chart>
+  <cx:plotArea>
+    <cx:plotAreaRegion>
+      <cx:series layoutId="waterfall"><cx:dataId val="0"/></cx:series>
+      <cx:series layoutId="waterfall"><cx:dataId val="10"/></cx:series>
+      <cx:series layoutId="waterfall"><cx:dataId val="0"/></cx:series>
+    </cx:plotAreaRegion>
+    <cx:axis id="0"><cx:title><cx:tx><cx:txData><cx:f>Data!$A$1</cx:f></cx:txData></cx:tx></cx:title></cx:axis>
+    <cx:axis id="1"><cx:title><cx:tx><cx:txData><cx:f>Data!$B$1</cx:f></cx:txData></cx:tx></cx:title></cx:axis>
+    <cx:axis id="2"><cx:title><cx:tx><cx:txData><cx:f>Data!$C$1</cx:f></cx:txData></cx:tx></cx:title></cx:axis>
+    <cx:axis id="3"><cx:title><cx:tx><cx:txData><cx:f>_xlchart.v1.priv</cx:f><cx:v>Priv</cx:v></cx:txData></cx:tx></cx:title></cx:axis>
+    <cx:axis id="4"><cx:title><cx:tx><cx:txData><cx:f>Data!$I$1</cx:f></cx:txData></cx:tx></cx:title></cx:axis>
+  </cx:plotArea>
+</cx:chart>
+</cx:chartSpace>"#;
+
+        let ch = crate::charts::parse_chartex(cx_xml).unwrap();
+        assert_eq!(ch.series.len(), 3);
+        assert_eq!(ch.series[0].cat_ref, "Data!$A$2:$A$4");
+        assert_eq!(ch.series[0].val_ref, "Data!$B$2:$B$4");
+        assert_eq!(ch.series[1].cat_ref, "");
+        assert_eq!(ch.series[1].val_ref, "Data!$D$2:$D$4");
+        assert_eq!(
+            ch.extra_refs,
+            vec![
+                "Data!$I$1",
+                "Data!$C$2:$C$4",
+                "Data!$F$2:$F$4",
+                "Data!$E$2:$E$4",
+                "Data!$H$2:$H$4",
+                "Data!$G$2:$G$4",
+            ]
+        );
+
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].name = "Data".into();
+        wb.sheets[0].charts.push(ch);
+        // Shift rows +2 at row 0 AND rename Data -> Metrics so every slot has a unique expected coordinate.
+        crate::structural::apply_structural_wb(
+            &mut wb,
+            0,
+            &crate::structural::Structural::InsertRows { at: 0, n: 2 },
+        );
+        let _ = crate::sheet_ops::rename_with_history(&mut wb, 0, "Metrics").unwrap();
+        let updated = &wb.sheets[0].charts[0];
+        let patched = series_refs_xml_inner(
+            cx_xml,
+            chart_field_target(updated),
+            None,
+            true,
+            false,
+            &[],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+
+        // Every single formula must map to its OWN exact shifted column (zero swapping/drift!).
+        assert!(!patched.contains("Data!"), "stale Data! ref survived: {patched}");
+        assert!(patched.contains(r#"<cx:numDim type="val"><cx:f>'Metrics'!$D$4:$D$6</cx:f></cx:numDim>"#), "{patched}");
+        assert!(patched.contains(r#"<cx:numDim type="size"><cx:f>'Metrics'!$E$4:$E$6</cx:f></cx:numDim>"#), "{patched}");
+        assert!(patched.contains(r#"<cx:strDim type="colorStr"><cx:f>'Metrics'!$F$4:$F$6</cx:f></cx:strDim>"#), "{patched}");
+        assert!(patched.contains(r#"<cx:numDim type="val"><cx:f>'Metrics'!$G$4:$G$6</cx:f></cx:numDim>"#), "{patched}");
+        assert!(patched.contains(r#"<cx:strDim type="cat"><cx:f>'Metrics'!$H$4:$H$6</cx:f></cx:strDim>"#), "{patched}");
+        assert!(patched.contains(r#"<cx:strDim type="cat"><cx:f>'Metrics'!$A$4:$A$6</cx:f></cx:strDim>"#), "{patched}");
+        assert!(patched.contains(r#"<cx:numDim type="val"><cx:f>'Metrics'!$B$4:$B$6</cx:f></cx:numDim>"#), "{patched}");
+        assert!(patched.contains(r#"<cx:strDim type="extraStr"><cx:f>'Metrics'!$C$4:$C$6</cx:f></cx:strDim>"#), "{patched}");
+        assert!(patched.contains(r#"<cx:axis id="0"><cx:title><cx:tx><cx:txData><cx:f>'Metrics'!$A$3</cx:f></cx:txData></cx:tx></cx:title></cx:axis>"#), "{patched}");
+        assert!(patched.contains(r#"<cx:axis id="1"><cx:title><cx:tx><cx:txData><cx:f>'Metrics'!$B$3</cx:f></cx:txData></cx:tx></cx:title></cx:axis>"#), "{patched}");
+        assert!(patched.contains(r#"<cx:axis id="2"><cx:title><cx:tx><cx:txData><cx:f>'Metrics'!$C$3</cx:f></cx:txData></cx:tx></cx:title></cx:axis>"#), "{patched}");
+        assert!(patched.contains(r#"<cx:axis id="3"><cx:title><cx:tx><cx:txData><cx:f>_xlchart.v1.priv</cx:f><cx:v>Priv</cx:v></cx:txData></cx:tx></cx:title></cx:axis>"#), "{patched}");
+        assert!(patched.contains(r#"<cx:axis id="4"><cx:title><cx:tx><cx:txData><cx:f>'Metrics'!$I$3</cx:f></cx:txData></cx:tx></cx:title></cx:axis>"#), "{patched}");
+    }
+
+    #[test]
+    fn m6_chartex_unknown_sunburst_survives_sheet_rename_shift_and_live_cache_sync() {
+        let sunburst_xml = r#"<cx:chartSpace xmlns:cx="http://schemas.microsoft.com/office/drawing/2014/chartex">
+<cx:chartData>
+  <cx:data id="0">
+    <cx:strDim type="cat"><cx:f>Data!$A$2:$A$3</cx:f><cx:lvl ptCount="2"><cx:pt idx="0">OldA</cx:pt><cx:pt idx="1">OldB</cx:pt></cx:lvl></cx:strDim>
+    <cx:strDim type="cat"><cx:f>Data!$B$2:$B$3</cx:f><cx:lvl ptCount="2"><cx:pt idx="0">OldSub1</cx:pt><cx:pt idx="1">OldSub2</cx:pt></cx:lvl></cx:strDim>
+    <cx:numDim type="val"><cx:f>Data!$C$2:$C$3</cx:f><cx:lvl ptCount="2"><cx:pt idx="0">1</cx:pt><cx:pt idx="1">2</cx:pt></cx:lvl></cx:numDim>
+  </cx:data>
+</cx:chartData>
+<cx:chart>
+  <cx:title><cx:tx><cx:txData><cx:f>Data!$A$1</cx:f><cx:v>OldTitle</cx:v></cx:txData></cx:tx></cx:title>
+  <cx:plotArea><cx:plotAreaRegion><cx:series layoutId="sunburst"><cx:dataId val="0"/></cx:series></cx:plotAreaRegion></cx:plotArea>
+</cx:chart>
+</cx:chartSpace>"#;
+
+        // `parse_chartex` returns None for sunburst, so loader constructs `ChartKind::Unknown`
+        // with `is_chartex = true` and `extra_refs = extract_chartex_public_refs`.
+        assert!(crate::charts::parse_chartex(sunburst_xml).is_none());
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].name = "Data".into();
+        wb.sheets[0].set(0, 0, crate::model::Cell { value: crate::model::Value::Text("SunTitle".into()), formula: None });
+        wb.sheets[0].set(1, 0, crate::model::Cell { value: crate::model::Value::Text("North".into()), formula: None });
+        wb.sheets[0].set(2, 0, crate::model::Cell { value: crate::model::Value::Text("South".into()), formula: None });
+        wb.sheets[0].set(1, 1, crate::model::Cell { value: crate::model::Value::Text("Q1".into()), formula: None });
+        wb.sheets[0].set(2, 1, crate::model::Cell { value: crate::model::Value::Text("Q2".into()), formula: None });
+        wb.sheets[0].set(1, 2, crate::model::Cell { value: crate::model::Value::Number(100.0), formula: None });
+        wb.sheets[0].set(2, 2, crate::model::Cell { value: crate::model::Value::Number(250.0), formula: None });
+        let extracted = crate::charts::extract_chartex_public_refs(sunburst_xml);
+        assert_eq!(
+            extracted,
+            vec![
+                "Data!$A$2:$A$3",
+                "Data!$B$2:$B$3",
+                "Data!$C$2:$C$3",
+                "Data!$A$1",
+            ]
+        );
+        wb.sheets[0].charts.push(Chart {
+            kind: ChartKind::Unknown,
+            is_chartex: true,
+            extra_refs: extracted,
+            ..Default::default()
+        });
+
+        crate::structural::apply_structural_wb(
+            &mut wb,
+            0,
+            &crate::structural::Structural::InsertRows { at: 0, n: 1 },
+        );
+        let _ = crate::sheet_ops::rename_with_history(&mut wb, 0, "SunData").unwrap();
+        let ch = &wb.sheets[0].charts[0];
+        let patched = series_refs_xml_inner(
+            sunburst_xml,
+            chart_field_target(ch),
+            Some((&wb, "SunData")),
+            true,
+            false,
+            &[],
+            true,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert!(!patched.contains("Data!"), "stale Data! ref survived: {patched}");
+        assert!(patched.contains("<cx:f>'SunData'!$A$3:$A$4</cx:f>"), "{patched}");
+        assert!(patched.contains("<cx:f>'SunData'!$B$3:$B$4</cx:f>"), "{patched}");
+        assert!(patched.contains("<cx:f>'SunData'!$C$3:$C$4</cx:f>"), "{patched}");
+        assert!(patched.contains("<cx:f>'SunData'!$A$2</cx:f>"), "{patched}");
+        // Live caches refreshed from wb (no stale OldA / OldSub1 / 1 / OldTitle)!
+        assert!(patched.contains("<cx:pt idx=\"0\">North</cx:pt>"), "{patched}");
+        assert!(patched.contains("<cx:pt idx=\"0\">Q1</cx:pt>"), "{patched}");
+        assert!(patched.contains("<cx:pt idx=\"0\">100</cx:pt>"), "{patched}");
+        assert!(patched.contains("<cx:v>SunTitle</cx:v>"), "{patched}");
+        assert!(!patched.contains("OldA") && !patched.contains("OldSub1") && !patched.contains("OldTitle"), "{patched}");
     }
 }

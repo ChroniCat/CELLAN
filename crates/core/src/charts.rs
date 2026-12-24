@@ -4729,7 +4729,7 @@ fn resolve_plot_kind(base: ChartKind, bar_dir: &str, grouping: &str) -> ChartKin
 }
 
 /// 收集 `chartEx` XML 中所有非内部私有（非 `_xlchart.*`）的 `<cx:strDim>` / `<cx:numDim>` / `<cx:txData>` 公式。
-fn extract_chartex_public_refs(xml: &str) -> Vec<String> {
+pub(crate) fn extract_chartex_public_refs(xml: &str) -> Vec<String> {
     let Ok(doc) = roxmltree::Document::parse(xml) else {
         return Vec::new();
     };
@@ -4951,24 +4951,29 @@ pub(crate) fn parse_chartex(xml: &str) -> Option<Chart> {
         let (mut cat_ref, mut cats, mut val_ref, mut vals) =
             (String::new(), Vec::new(), String::new(), Vec::new());
         if let Some(dp) = data_pos {
+            let first_visit = !used_data[dp];
             used_data[dp] = true;
             let db = &data_blocks[dp];
             if let Some((f, c)) = db.str_dims.first() {
                 cat_ref = f.clone();
                 cats = c.clone();
             }
-            for (f, _) in db.str_dims.iter().skip(1) {
-                if !f.is_empty() {
-                    extra_refs.push(f.clone());
+            if first_visit {
+                for (f, _) in db.str_dims.iter().skip(1) {
+                    if !f.is_empty() {
+                        extra_refs.push(f.clone());
+                    }
                 }
             }
             if let Some((f, v)) = db.num_dims.first() {
                 val_ref = f.clone();
                 vals = v.clone();
             }
-            for (f, _) in db.num_dims.iter().skip(1) {
-                if !f.is_empty() {
-                    extra_refs.push(f.clone());
+            if first_visit {
+                for (f, _) in db.num_dims.iter().skip(1) {
+                    if !f.is_empty() {
+                        extra_refs.push(f.clone());
+                    }
                 }
             }
         }
