@@ -1064,6 +1064,75 @@ impl ToolRuntime for PatchTool {
     }
 }
 
+/// Detects whether any `PatchOp::SetCells` edit clears an existing non-blank cell.
+///
+/// Matches `DataOperation::ClearContents` safety guarantees so clearing non-blank
+/// cells via `set_cells(value: null)` cannot silently bypass confirmation in `Auto`
+/// mode or under `ApprovalRule::SheetOperation`.
+fn patch_clears_existing_non_blank_cells(
+    patch: &WorkbookPatch,
+    preview: &PatchPreview,
+) -> bool {
+    if preview.overwritten_non_blank_cells == 0 {
+        return false;
+    }
+    let mut clear_coords: Vec<(Option<String>, Option<(u32, u32)>)> = Vec::new();
+    for op in &patch.ops {
+        if let PatchOp::SetCells { sheet, edits } = op {
+            for edit in edits {
+                if matches!(edit.value, Some(CellInputValue::Empty))
+                    && edit.formula.is_none()
+                    && edit.embed_image_id.is_none()
+                {
+                    let coord = edit
+                        .coord
+                        .or_else(|| crate::parse_a1_ref(&edit.cell.trim().replace('$', "")));
+                    clear_coords.push((sheet.clone(), coord));
+                }
+            }
+        }
+    }
+    if clear_coords.is_empty() {
+        return false;
+    }
+    // If the host preview did not populate cell-level diff samples (e.g. unit-test
+    // mock host) or truncated samples at the 512-entry preview cap, fail closed
+    // whenever `overwritten_non_blank_cells > 0` and clearing edits exist.
+    let all_empty_samples = preview
+        .sheet_previews
+        .iter()
+        .all(|sp| sp.cells.is_empty());
+    let any_truncated = preview
+        .sheet_previews
+        .iter()
+        .any(|sp| sp.cells.len() >= 512);
+    if all_empty_samples || any_truncated {
+        return true;
+    }
+    for (sheet_opt, coord_opt) in &clear_coords {
+        let Some((r, c)) = *coord_opt else {
+            return true;
+        };
+        for sp in &preview.sheet_previews {
+            if let Some(target_sheet) = sheet_opt
+                && !sp.sheet_name.is_empty()
+                && !sp.sheet_name.eq_ignore_ascii_case(target_sheet)
+            {
+                continue;
+            }
+            if sp.cells.iter().any(|entry| {
+                entry.row == r
+                    && entry.col == c
+                    && !entry.before.is_empty()
+                    && !entry.before.starts_with(" [")
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Shared approval assessment for `apply_workbook_patch` and all 12 compat adapters.
 fn assess_workbook_patch(
     patch: &mut WorkbookPatch,
@@ -1087,11 +1156,21 @@ fn assess_workbook_patch(
             return Err("工作簿在准备预览时已更改，请重新读取后再提交".to_owned());
         }
     }
+    let prior_overwrites = ctx.cancel.prior_unconfirmed_overwrites();
+    let current_overwrites = preview.overwritten_non_blank_cells;
+    let cumulative_overwrites = prior_overwrites.saturating_add(current_overwrites);
+    ctx.cancel.note_pending_overwrites(current_overwrites);
+
+    let clears_non_blank = patch_clears_existing_non_blank_cells(patch, &preview);
+    let bulk_overwrite =
+        current_overwrites > 0 && cumulative_overwrites >= BULK_OVERWRITE_CONFIRM_THRESHOLD;
+
     let mut risk = patch.max_risk_hint().max(preview.risk);
-    if preview.overwritten_non_blank_cells >= BULK_OVERWRITE_CONFIRM_THRESHOLD
-        && risk < RiskLevel::BulkOrStructural
-    {
+    if bulk_overwrite && risk < RiskLevel::BulkOrStructural {
         risk = RiskLevel::BulkOrStructural;
+    }
+    if clears_non_blank && risk < RiskLevel::DestructiveOrExternal {
+        risk = RiskLevel::DestructiveOrExternal;
     }
 
     preview.risk = risk;
@@ -1104,14 +1183,16 @@ fn assess_workbook_patch(
         ApprovalPolicy::Never => false,
         ApprovalPolicy::OnRequest => {
             risk >= RiskLevel::BulkOrStructural
-                || preview.overwritten_non_blank_cells >= BULK_OVERWRITE_CONFIRM_THRESHOLD
+                || bulk_overwrite
+                || clears_non_blank
                 || preview.requires_private_parts_consent
         }
         ApprovalPolicy::AskEveryMutation => {
             if !ctx.confirm_blank_writes
                 && is_pure_cell_or_formula_write
                 && risk == RiskLevel::ReversibleWrite
-                && preview.overwritten_non_blank_cells == 0
+                && current_overwrites == 0
+                && !clears_non_blank
                 && !preview.requires_private_parts_consent
             {
                 false
@@ -1126,11 +1207,17 @@ fn assess_workbook_patch(
     }
 
     let mut detail_parts = Vec::new();
-    if preview.overwritten_non_blank_cells > 0 {
-        detail_parts.push(format!(
-            "将覆盖 {} 个非空单元格",
-            preview.overwritten_non_blank_cells
-        ));
+    if current_overwrites > 0 {
+        if prior_overwrites > 0 && bulk_overwrite {
+            detail_parts.push(format!(
+                "将覆盖 {current_overwrites} 个非空单元格（本轮累计未确认覆盖将达 {cumulative_overwrites} 格）"
+            ));
+        } else {
+            detail_parts.push(format!("将覆盖 {current_overwrites} 个非空单元格"));
+        }
+    }
+    if clears_non_blank {
+        detail_parts.push("包含清空已有非空单元格内容的操作".to_owned());
     }
     if preview.requires_private_parts_consent {
         detail_parts.push("涉及工作簿原生 Office 扩展部件修改".to_owned());
@@ -1143,6 +1230,8 @@ fn assess_workbook_patch(
     let detail = (!detail_parts.is_empty()).then(|| detail_parts.join("；"));
 
     let suggested_rule = if risk == RiskLevel::ReversibleWrite
+        && !bulk_overwrite
+        && !clears_non_blank
         && !preview.requires_private_parts_consent
     {
         patch_session_rule(patch, &env, risk)
@@ -1730,7 +1819,9 @@ impl RunPythonTool {
             "引擎：{}",
             match req.backend {
                 SandboxBackendKind::Monty => "内置 Monty 沙箱",
-                SandboxBackendKind::OsPython => "本机隔离 Python（OS 沙箱）",
+                SandboxBackendKind::OsPython => {
+                    "本机隔离 Python（Windows AppContainer 零能力沙箱 + Job Object + IPC 边界）"
+                }
             }
         )];
         if req.allow_disk_exports {
@@ -1739,7 +1830,13 @@ impl RunPythonTool {
         if req.allow_workbook_writes {
             detail_parts.push("允许表内暂存写入（支持一键撤销）".to_owned());
         } else if !req.allow_disk_exports {
-            detail_parts.push("只读分析（不修改工作簿，不写外盘）".to_owned());
+            detail_parts.push(match req.backend {
+                SandboxBackendKind::Monty => "只读分析（不修改工作簿，不写外盘）".to_owned(),
+                SandboxBackendKind::OsPython => {
+                    "只读分析（AppContainer 零网络能力 + 临时目录隔离，不修改工作簿，不写外盘）"
+                        .to_owned()
+                }
+            });
         }
         if let Some(ref slice) = req.slice {
             detail_parts.push(format!(
@@ -1813,19 +1910,50 @@ impl RunPythonTool {
                     return Err(ToolRunError::Failed("只读 Python 脚本不能提交工作簿补丁".to_owned()));
                 }
                 let count = staged_patch.overwritten_non_blank_cells;
-                if inspect_staged_writes && count >= BULK_OVERWRITE_CONFIRM_THRESHOLD {
+                let cleared = staged_patch.cleared_non_blank_cells;
+                let prior = ctx.cancel.prior_unconfirmed_overwrites();
+                let cumulative = prior.saturating_add(count);
+                ctx.cancel.note_pending_overwrites(count);
+                let needs_bulk_confirm =
+                    count > 0 && cumulative >= BULK_OVERWRITE_CONFIRM_THRESHOLD;
+                let needs_clear_confirm = cleared > 0;
+                if inspect_staged_writes && (needs_bulk_confirm || needs_clear_confirm) {
                     let confirm = || -> Result<(), ToolRunError> {
                         ctx.cancel.check()?;
                         if ctx.host.current_revision()? != expected_rev {
                             return Err(ToolRunError::Failed("Python 暂存修改已过期，请重新读取".to_owned()));
                         }
+                        let (risk, summary) = if needs_clear_confirm {
+                            (
+                                RiskLevel::DestructiveOrExternal,
+                                if needs_bulk_confirm {
+                                    format!(
+                                        "Python 脚本将清空 {cleared} 个非空单元格，并累计覆盖 {cumulative} 个非空单元格"
+                                    )
+                                } else {
+                                    format!("Python 脚本将清空 {cleared} 个已有非空单元格")
+                                },
+                            )
+                        } else if prior > 0 {
+                            (
+                                RiskLevel::BulkOrStructural,
+                                format!(
+                                    "Python 脚本将覆盖 {count} 个非空单元格（本轮累计未确认覆盖将达 {cumulative} 格）"
+                                ),
+                            )
+                        } else {
+                            (
+                                RiskLevel::BulkOrStructural,
+                                format!("Python 脚本将覆盖 {count} 个非空单元格"),
+                            )
+                        };
                         let decision = prompter.request_approval(ApprovalRequest {
                             approval_id: prompter.next_approval_id(),
                             turn_id: invocation.turn_id,
                             call_id: invocation.call_id.clone(),
                             tool_name: invocation.name.clone(),
-                            risk: RiskLevel::BulkOrStructural,
-                            summary: format!("Python 脚本将覆盖 {count} 个非空单元格"),
+                            risk,
+                            summary,
                             detail: Some(staged_patch.summary_lines.join("；")),
                             suggested_session_rule: None,
                             preview: None,
@@ -1835,6 +1963,7 @@ impl RunPythonTool {
                         if let ApprovalDecision::Deny { reason } = decision {
                             return Err(ToolRunError::Denied(reason));
                         }
+                        ctx.cancel.mark_tool_explicitly_approved();
                         Ok(())
                     };
                     if let Err(err) = confirm() {
@@ -4388,6 +4517,332 @@ mod tests {
             prompter.count.load(Ordering::SeqCst),
             2,
             "remembered session rules must never auto-approve requires_private_parts_consent"
+        );
+    }
+
+    #[test]
+    fn cumulative_overwrite_threshold_blocks_49_plus_49_chunking_and_clears() {
+        use crate::ai_runtime::orchestrator::ApprovalPrompter;
+        use std::sync::Mutex;
+
+        struct RecordingPrompter {
+            decisions: Mutex<std::collections::VecDeque<ApprovalDecision>>,
+            requests: Mutex<Vec<ApprovalRequest>>,
+            next_id: std::sync::atomic::AtomicU64,
+        }
+        impl RecordingPrompter {
+            fn new(decisions: Vec<ApprovalDecision>) -> Self {
+                Self {
+                    decisions: Mutex::new(decisions.into()),
+                    requests: Mutex::new(Vec::new()),
+                    next_id: std::sync::atomic::AtomicU64::new(1),
+                }
+            }
+            fn prompt_count(&self) -> usize {
+                self.requests.lock().unwrap().len()
+            }
+        }
+        impl ApprovalPrompter for RecordingPrompter {
+            fn request_approval(&self, req: ApprovalRequest) -> Result<ApprovalDecision, String> {
+                self.requests.lock().unwrap().push(req);
+                Ok(self
+                    .decisions
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(ApprovalDecision::Approve))
+            }
+            fn next_approval_id(&self) -> u64 {
+                self.next_id.fetch_add(1, Ordering::SeqCst)
+            }
+        }
+
+        let router = ToolRouter::new();
+        register_builtin_tools(&router, Arc::new(SkillRegistry::with_builtins()));
+
+        // 1. OnRequest (Auto mode): chunking 49 + 49 must prompt on the 2nd call!
+        let mut host = MockHost::new();
+        host.overwritten_cells = 49;
+        let cancel = CancelToken::new();
+        let orch = ToolOrchestrator::new();
+        let prompter = RecordingPrompter::new(vec![
+            ApprovalDecision::Deny {
+                reason: "too many overwrites".to_owned(),
+            },
+            ApprovalDecision::Approve,
+            ApprovalDecision::Approve,
+        ]);
+        let ctx_auto = ToolExecutionContext {
+            host: &host,
+            code_backend: None,
+            approval_policy: ApprovalPolicy::OnRequest,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: None,
+            cancel: &cancel,
+            progress_sink: None,
+        };
+        let call_write = |id: &str| ToolInvocation {
+            turn_id: 1,
+            call_id: id.to_owned(),
+            name: "set_cells".to_owned(),
+            arguments: json!({ "edits": [{ "cell": "A1", "value": 123 }] }),
+        };
+
+        // Call 1 (49 cells): auto-approved (0 prompts), cumulative = 49.
+        let r1 = orch.execute_single(&call_write("c1"), &router, &ctx_auto, &prompter);
+        assert!(r1.result.ok);
+        assert_eq!(prompter.prompt_count(), 0);
+
+        // Call 2 (49 cells): 49 + 49 = 98 >= 50 -> escalates to BulkOrStructural and prompts!
+        // Denied here: counter must NOT reset, so even a subsequent 1-cell overwrite still prompts.
+        let r2 = orch.execute_single(&call_write("c2"), &router, &ctx_auto, &prompter);
+        assert!(r2.is_denied);
+        assert_eq!(prompter.prompt_count(), 1);
+        assert_eq!(
+            prompter.requests.lock().unwrap()[0].risk,
+            RiskLevel::BulkOrStructural
+        );
+        assert!(
+            prompter.requests.lock().unwrap()[0]
+                .suggested_session_rule
+                .is_none()
+        );
+
+        // Call 3 (1 cell): 49 + 1 = 50 >= 50 -> STILL prompts; user approves -> counter resets!
+        let mut host_one = MockHost::new();
+        host_one.overwritten_cells = 1;
+        let ctx_one = ToolExecutionContext {
+            host: &host_one,
+            ..ctx_auto
+        };
+        let r3 = orch.execute_single(&call_write("c3"), &router, &ctx_one, &prompter);
+        assert!(r3.result.ok);
+        assert_eq!(prompter.prompt_count(), 2);
+
+        // Call 4 (49 cells after reset): auto-approved (still 2 prompts), Call 5 (49 cells): prompts (3)!
+        let r4 = orch.execute_single(&call_write("c4"), &router, &ctx_auto, &prompter);
+        assert!(r4.result.ok);
+        assert_eq!(prompter.prompt_count(), 2);
+        let r5 = orch.execute_single(&call_write("c5"), &router, &ctx_auto, &prompter);
+        assert!(r5.result.ok);
+        assert_eq!(prompter.prompt_count(), 3);
+
+        // 2. AskEveryMutation + ApprovalRule::SheetOperation across turns:
+        //    49 + 49 must escalate to BulkOrStructural and bypass the SheetOperation session grant!
+        let orch_sess = ToolOrchestrator::new();
+        let sheet_rule = ApprovalRule::SheetOperation {
+            doc_uid: host.current_revision().unwrap().doc_uid,
+            sheet_identity: host.active_identity,
+            category: "set_cells".to_owned(),
+            risk: RiskLevel::ReversibleWrite,
+        };
+        let prompter_sess = RecordingPrompter::new(vec![
+            ApprovalDecision::ApproveForSession { rule: sheet_rule },
+            ApprovalDecision::Approve,
+        ]);
+        let turn1_cancel = CancelToken::new();
+        let ctx_t1 = ToolExecutionContext {
+            host: &host_one,
+            code_backend: None,
+            approval_policy: ApprovalPolicy::AskEveryMutation,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: None,
+            cancel: &turn1_cancel,
+            progress_sink: None,
+        };
+        assert!(
+            orch_sess
+                .execute_single(&call_write("s1"), &router, &ctx_t1, &prompter_sess)
+                .result
+                .ok
+        );
+        assert_eq!(prompter_sess.prompt_count(), 1);
+
+        // New turn (fresh CancelToken) with remembered SheetOperation rule:
+        // Call s2 (49 cells) auto-approved via SheetOperation; Call s3 (49 cells on turn 3) MUST prompt!
+        let turn2_cancel = CancelToken::new();
+        let ctx_t2 = ToolExecutionContext {
+            host: &host,
+            cancel: &turn2_cancel,
+            ..ctx_t1
+        };
+        assert!(
+            orch_sess
+                .execute_single(&call_write("s2"), &router, &ctx_t2, &prompter_sess)
+                .result
+                .ok
+        );
+        assert_eq!(prompter_sess.prompt_count(), 1);
+
+        let turn3_cancel = CancelToken::new();
+        let ctx_t3 = ToolExecutionContext {
+            host: &host,
+            cancel: &turn3_cancel,
+            ..ctx_t1
+        };
+        assert!(
+            orch_sess
+                .execute_single(&call_write("s3"), &router, &ctx_t3, &prompter_sess)
+                .result
+                .ok
+        );
+        assert_eq!(
+            prompter_sess.prompt_count(),
+            2,
+            "49+49 across turns under SheetOperation must escalate and prompt"
+        );
+        assert_eq!(
+            prompter_sess.requests.lock().unwrap()[1].risk,
+            RiskLevel::BulkOrStructural
+        );
+
+        // 3. Clearing existing non-blank cells via set_cells(value: null) escalates to DestructiveOrExternal!
+        let prompter_clear = RecordingPrompter::new(vec![ApprovalDecision::Approve]);
+        let clear_inv = ToolInvocation {
+            turn_id: 1,
+            call_id: "clr1".to_owned(),
+            name: "set_cells".to_owned(),
+            arguments: json!({ "edits": [{ "cell": "A1", "value": null }] }),
+        };
+        let fresh_cancel = CancelToken::new();
+        let orch_clear = ToolOrchestrator::new();
+        let ctx_clear_non_blank = ToolExecutionContext {
+            host: &host_one,
+            code_backend: None,
+            approval_policy: ApprovalPolicy::OnRequest,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: None,
+            cancel: &fresh_cancel,
+            progress_sink: None,
+        };
+        let clr_res =
+            orch_clear.execute_single(&clear_inv, &router, &ctx_clear_non_blank, &prompter_clear);
+        assert!(clr_res.result.ok);
+        assert_eq!(prompter_clear.prompt_count(), 1);
+        assert_eq!(
+            prompter_clear.requests.lock().unwrap()[0].risk,
+            RiskLevel::DestructiveOrExternal
+        );
+
+        // Clearing an ALREADY blank cell (overwritten_non_blank_cells == 0) does NOT spuriously prompt.
+        let blank_host = MockHost::new();
+        let ctx_clear_blank = ToolExecutionContext {
+            host: &blank_host,
+            ..ctx_clear_non_blank
+        };
+        let clr_blank_res =
+            orch_clear.execute_single(&clear_inv, &router, &ctx_clear_blank, &prompter_clear);
+        assert!(clr_blank_res.result.ok);
+        assert_eq!(prompter_clear.prompt_count(), 1);
+
+        // 4. RunPythonTool cumulative 49 + 49 overwrite AND clearing non-blank cell prompt under OnRequest!
+        struct ClearAndOverwriteBackend {
+            overwritten: usize,
+            cleared: usize,
+        }
+        impl CodeExecutionBackend for ClearAndOverwriteBackend {
+            fn kind(&self) -> SandboxBackendKind {
+                SandboxBackendKind::Monty
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn capabilities_summary(&self) -> String {
+                "mock".to_owned()
+            }
+            fn preflight(&self, _code: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn reset_session(&self) {}
+            fn execute(
+                &self,
+                _req: CodeExecRequest,
+                _host: &dyn WorkbookHostPort,
+                _cancel: &CancelToken,
+                _on_progress: &mut dyn FnMut(SandboxProgressEvent),
+            ) -> Result<CodeExecOutcome, String> {
+                Ok(CodeExecOutcome {
+                    ok: true,
+                    value: json!(null),
+                    stdout: String::new(),
+                    error: None,
+                    error_code: None,
+                    steering_hint: None,
+                    elapsed_ms: 1,
+                    host_elapsed_ms: 0,
+                    session_reset: false,
+                    staged_patch: Some(
+                        StagedSandboxPatchBox::new(
+                            vec!["py write".to_owned()],
+                            false,
+                            self.overwritten,
+                            (),
+                        )
+                        .with_cleared_non_blank_cells(self.cleared),
+                    ),
+                    exported_files: Vec::new(),
+                    slice_report: None,
+                    extra_metadata: json!({}),
+                })
+            }
+        }
+
+        let py_backend_49 = ClearAndOverwriteBackend {
+            overwritten: 49,
+            cleared: 0,
+        };
+        let py_cancel = CancelToken::new();
+        let orch_py = ToolOrchestrator::new();
+        let prompter_py = RecordingPrompter::new(vec![
+            ApprovalDecision::Approve,
+            ApprovalDecision::Approve,
+        ]);
+        let ctx_py = ToolExecutionContext {
+            host: &blank_host,
+            code_backend: Some(&py_backend_49),
+            approval_policy: ApprovalPolicy::OnRequest,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: None,
+            cancel: &py_cancel,
+            progress_sink: None,
+        };
+        let py_inv = |id: &str| ToolInvocation {
+            turn_id: 1,
+            call_id: id.to_owned(),
+            name: "run_python".to_owned(),
+            arguments: json!({ "code": "wb_set_cell(1, 1, 1)", "summary": "chunk write" }),
+        };
+        assert!(orch_py.execute_single(&py_inv("py1"), &router, &ctx_py, &prompter_py).result.ok);
+        assert_eq!(prompter_py.prompt_count(), 0);
+        assert!(orch_py.execute_single(&py_inv("py2"), &router, &ctx_py, &prompter_py).result.ok);
+        assert_eq!(prompter_py.prompt_count(), 1);
+        assert_eq!(
+            prompter_py.requests.lock().unwrap()[0].risk,
+            RiskLevel::BulkOrStructural
+        );
+
+        let py_backend_clear = ClearAndOverwriteBackend {
+            overwritten: 1,
+            cleared: 1,
+        };
+        let ctx_py_clear = ToolExecutionContext {
+            code_backend: Some(&py_backend_clear),
+            ..ctx_py
+        };
+        assert!(
+            orch_py
+                .execute_single(&py_inv("py3"), &router, &ctx_py_clear, &prompter_py)
+                .result
+                .ok
+        );
+        assert_eq!(prompter_py.prompt_count(), 2);
+        assert_eq!(
+            prompter_py.requests.lock().unwrap()[1].risk,
+            RiskLevel::DestructiveOrExternal
         );
     }
 }

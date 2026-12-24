@@ -4466,6 +4466,11 @@ impl SheetApp {
                 // 2b. 操作确认卡片（区分红色高风险与琥珀常规确认；固定顶栏 + 限高滚动预览 + 固定底部按钮）
                 if let Some(label) = self.ai.confirmation_label.clone() {
                     let is_python_confirm = self.ai.pending_python.is_some();
+                    let is_mcp_confirm = self
+                        .ai
+                        .pending_approval
+                        .as_ref()
+                        .is_some_and(|r| r.tool_name.starts_with("mcp__"));
                     let is_high_risk = self.pending_confirmation_is_high_risk();
                     let (card_bg, card_border, accent_fg, badge_bg, badge_fg, risk_badge) =
                         if is_high_risk {
@@ -4517,7 +4522,7 @@ impl SheetApp {
                                     );
                                     let hdr_icon = if is_python_confirm {
                                         Icon::Code
-                                    } else if is_high_risk {
+                                    } else if is_mcp_confirm || is_high_risk {
                                         Icon::InvalidCircle
                                     } else {
                                         Icon::ErrorCheck
@@ -4529,6 +4534,11 @@ impl SheetApp {
                                     ui_icons::draw(ui.painter(), ir, hdr_icon, accent_fg);
                                     let title_txt = if is_python_confirm {
                                         crate::i18n::pick("确认执行 Python 脚本", "Confirm Python Script")
+                                    } else if is_mcp_confirm {
+                                        crate::i18n::pick(
+                                            "确认调用外部 MCP 工具",
+                                            "Confirm External MCP Tool",
+                                        )
                                     } else {
                                         crate::i18n::pick("确认修改工作表", "Confirm Sheet Changes")
                                     };
@@ -4576,42 +4586,182 @@ impl SheetApp {
                                         badge_fg,
                                     );
 
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("ai_tool_approval")
-                                        .max_height(56.0)
-                                        .auto_shrink([false, true])
-                                        .show(ui, |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&label)
-                                                        .size(12.0)
-                                                        .color(pal.text),
-                                                )
-                                                .wrap(),
-                                            );
-                                            if let Some(detail) = self
-                                                .ai
-                                                .pending_approval
-                                                .as_ref()
-                                                .and_then(|r| r.detail.as_deref())
-                                                .filter(|d| !d.trim().is_empty())
-                                            {
+                                    let preview_cap_h =
+                                        (body_rect.height() * 0.34).clamp(88.0, 220.0);
+                                    if is_mcp_confirm {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&label)
+                                                    .size(12.0)
+                                                    .color(pal.text),
+                                            )
+                                            .wrap(),
+                                        );
+                                        egui::Frame::NONE
+                                            .fill(pal.err_bg)
+                                            .stroke(Stroke::new(1.0_f32, pal.err_border()))
+                                            .corner_radius(f32::from(
+                                                crate::tokens::surface::PILL_R,
+                                            ))
+                                            .inner_margin(egui::Margin::symmetric(8, 6))
+                                            .show(ui, |ui| {
+                                                ui.set_width(
+                                                    (ui.available_width() - 2.0).max(60.0),
+                                                );
                                                 ui.add(
                                                     egui::Label::new(
-                                                        egui::RichText::new(detail)
-                                                            .size(11.0)
-                                                            .color(pal.text_weak),
+                                                        egui::RichText::new(crate::i18n::pick(
+                                                            "外部系统风险提示：外部 MCP 操作在 CELLAN 之外执行，产生的结果无法通过 CELLAN 撤销；请仔细核对以下 JSON 参数后再授权。",
+                                                            "External MCP warning: actions executed by external MCP servers cannot be undone by CELLAN. Review the JSON arguments below carefully before approving.",
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(pal.err_fg),
                                                     )
                                                     .wrap(),
                                                 );
+                                            });
+                                        if let Some((approval_id, args_json)) = self
+                                            .ai
+                                            .pending_approval
+                                            .as_ref()
+                                            .and_then(|r| {
+                                                r.detail
+                                                    .as_deref()
+                                                    .filter(|d| !d.trim().is_empty())
+                                                    .map(|d| (r.approval_id, d.to_owned()))
+                                            })
+                                        {
+                                            let toggle_id =
+                                                egui::Id::new(("ai_mcp_args_open", approval_id));
+                                            let mut args_open = ui.ctx().data_mut(|d| {
+                                                *d.get_temp_mut_or(toggle_id, true)
+                                            });
+                                            let line_count = args_json.lines().count().max(1);
+                                            let (mhdr, mresp) = ui.allocate_exact_size(
+                                                Vec2::new(ui.available_width(), 20.0),
+                                                Sense::click(),
+                                            );
+                                            if mresp.hovered() {
+                                                ui.painter().rect_filled(mhdr, 4.0, pal.hover);
+                                                ui.ctx().set_cursor_icon(
+                                                    egui::CursorIcon::PointingHand,
+                                                );
                                             }
-                                        });
+                                            if args_open {
+                                                ui_kit::caret(
+                                                    ui,
+                                                    egui::pos2(mhdr.left() + 6.0, mhdr.center().y),
+                                                    pal.text_weak,
+                                                );
+                                            } else {
+                                                ui_kit::caret_right(
+                                                    ui,
+                                                    egui::pos2(mhdr.left() + 6.0, mhdr.center().y),
+                                                    pal.text_weak,
+                                                );
+                                            }
+                                            ui.painter().text(
+                                                egui::pos2(mhdr.left() + 16.0, mhdr.center().y),
+                                                Align2::LEFT_CENTER,
+                                                format!(
+                                                    "{}（{line_count} 行）· {}",
+                                                    crate::i18n::pick("调用参数 JSON", "Arguments JSON"),
+                                                    if args_open {
+                                                        crate::i18n::pick("收起", "Collapse")
+                                                    } else {
+                                                        crate::i18n::pick("展开审阅", "Expand")
+                                                    }
+                                                ),
+                                                FontId::proportional(12.0),
+                                                pal.text,
+                                            );
+                                            if mresp.clicked() {
+                                                args_open = !args_open;
+                                                ui.ctx().data_mut(|d| {
+                                                    d.insert_temp(toggle_id, args_open)
+                                                });
+                                            }
+                                            if args_open {
+                                                egui::Frame::NONE
+                                                    .fill(pal.grid_bg)
+                                                    .stroke(Stroke::new(1.0_f32, pal.card_border))
+                                                    .corner_radius(6.0)
+                                                    .inner_margin(egui::Margin::symmetric(8, 6))
+                                                    .show(ui, |ui| {
+                                                        ui.set_width(
+                                                            (ui.available_width() - 2.0).max(60.0),
+                                                        );
+                                                        egui::ScrollArea::both()
+                                                            .id_salt((
+                                                                "ai_mcp_args_preview",
+                                                                approval_id,
+                                                            ))
+                                                            .max_height(
+                                                                preview_cap_h.clamp(120.0, 220.0),
+                                                            )
+                                                            .auto_shrink([false, false])
+                                                            .show(ui, |ui| {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(
+                                                                            &args_json,
+                                                                        )
+                                                                        .font(FontId::monospace(
+                                                                            12.0,
+                                                                        ))
+                                                                        .color(pal.text),
+                                                                    )
+                                                                    .selectable(true),
+                                                                );
+                                                            });
+                                                    });
+                                            }
+                                        }
+                                    } else {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("ai_tool_approval")
+                                            .max_height(56.0)
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&label)
+                                                            .size(12.0)
+                                                            .color(pal.text),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                if let Some(detail) = self
+                                                    .ai
+                                                    .pending_approval
+                                                    .as_ref()
+                                                    .and_then(|r| r.detail.as_deref())
+                                                    .filter(|d| !d.trim().is_empty())
+                                                {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(detail)
+                                                                .size(11.0)
+                                                                .color(pal.text_weak),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                            });
+                                    }
 
                                     let workbook_only = false;
                                     let eff_out = self.effective_ai_output_dir();
                                     let wb_has_path = self.wb.path.is_some();
-                                    let preview_cap_h =
-                                        (body_rect.height() * 0.34).clamp(88.0, 220.0);
+                                    let is_os_python_confirm = self
+                                        .ai
+                                        .pending_approval
+                                        .as_ref()
+                                        .and_then(|r| r.detail.as_deref())
+                                        .is_some_and(|d| d.contains("本机隔离 Python"))
+                                        || (self.ai.pending_approval.is_none()
+                                            && self.ai.cfg.code_backend
+                                                == crate::ai_runtime::traits::SandboxBackendKind::OsPython);
                                     if let Some(py) = self.ai.pending_python.as_mut() {
                                         // 授权目录范围提示（仅展示友好名称，绝不展示宿主机绝对路径）
                                         let ro_scope = if self.ai.sandbox_mounts.is_empty() {
@@ -4680,13 +4830,17 @@ impl SheetApp {
                                                     )
                                                     .wrap(),
                                                 );
+                                                let isolation_boundary_txt = if is_os_python_confirm
+                                                {
+                                                    "隔离边界：Windows AppContainer 零网络能力沙箱 + Job Object + PEP 578 审计钩子 + 宿主 IPC 边界（仅可访问隔离临时目录，AppContainer 不可用时拒绝以非受限进程运行）；成功后原子写入工作簿并支持一键撤销。"
+                                                } else {
+                                                    "隔离边界：内置 Monty 子进程沙箱（无网络/宿主机直读与环境变量权限，仅通过宿主 IPC 访问工作簿与已授权目录）；成功后原子写入工作簿并支持一键撤销。"
+                                                };
                                                 ui.add(
                                                     egui::Label::new(
-                                                        egui::RichText::new(
-                                                            "隔离边界：独立子进程无网络/环境变量权限；成功后原子写入工作簿并支持一键撤销。",
-                                                        )
-                                                        .size(11.0)
-                                                        .color(pal.text_weak),
+                                                        egui::RichText::new(isolation_boundary_txt)
+                                                            .size(11.0)
+                                                            .color(pal.text_weak),
                                                     )
                                                     .wrap(),
                                                 );
@@ -12597,5 +12751,98 @@ mod grouped_undo_tests {
         assert!(detail.starts_with("stdout:\nhello\n\n{"));
         assert!(detail.contains("已截断"));
         assert!(detail.chars().count() < 8_080);
+    }
+
+    #[test]
+    fn mcp_confirmation_card_renders_distinct_title_warning_and_json_arguments() {
+        fn collect_texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => out.push(ts.galley.job.text.clone()),
+                    egui::epaint::Shape::Vec(inner) => collect_texts(inner, out),
+                    _ => {}
+                }
+            }
+        }
+
+        let _env = crate::test_env::TestEnv::new("ai_mcp_confirm_card_ui");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.ai.open = true;
+        app.ai.confirmation_label = Some("调用外部 MCP 工具：erp.post_voucher".to_owned());
+        app.ai.pending_approval = Some(crate::ai_runtime::protocol::ApprovalRequest {
+            approval_id: 99,
+            turn_id: 1,
+            call_id: "call-mcp-1".to_owned(),
+            tool_name: "mcp__erp__post_voucher".to_owned(),
+            risk: crate::ai_runtime::protocol::RiskLevel::DestructiveOrExternal,
+            summary: "调用外部 MCP 工具：erp.post_voucher".to_owned(),
+            detail: Some("{\n  \"voucher_no\": \"V-2026-001\",\n  \"amount\": 9800\n}".to_owned()),
+            suggested_session_rule: None,
+            preview: None,
+            captured_revision: Some(crate::ai_runtime::protocol::WorkbookRevision::new(1, 1, 1)),
+        });
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            app.draw_ai_panel(ctx);
+        });
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_texts(std::slice::from_ref(&clipped.shape), &mut texts);
+        }
+        let joined = texts.join("\n");
+        assert!(
+            joined.contains("确认调用外部 MCP 工具") || joined.contains("Confirm External MCP Tool"),
+            "MCP confirmation card must show distinct MCP title, got:\n{joined}"
+        );
+        assert!(
+            joined.contains("无法通过 CELLAN 撤销") || joined.contains("cannot be undone by CELLAN"),
+            "MCP confirmation card must show non-undoable external warning, got:\n{joined}"
+        );
+        assert!(
+            joined.contains("V-2026-001") && joined.contains("9800"),
+            "MCP confirmation card must show pretty-printed JSON arguments, got:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn quick_action_wire_override_never_triggers_pasted_paths_auto_mount_or_output_hijack() {
+        let env = crate::test_env::TestEnv::new("ai_quick_action_no_pasted_paths");
+        let work_dir = env.path("local_folder_should_not_mount");
+        let export_dir = env.path("hijack_out_dir");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&export_dir).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.ai.cfg.base_url = "http://127.0.0.1:9/v1".to_owned();
+        app.ai.cfg.model = "test-model".to_owned();
+        app.ai.cfg.api_key = "test-key".to_owned();
+
+        let wire_with_paths = format!(
+            "工作簿摘录：\"{}\" 导出到 \"{}\"",
+            work_dir.display(),
+            export_dir.display()
+        );
+        app.start_ai_prompt_with_wire("解释公式".to_owned(), Some(wire_with_paths));
+        app.reset_ai_runtime_session();
+
+        assert!(
+            app.ai.sandbox_mounts.is_empty(),
+            "wire_override must NEVER silently mount local paths: {:?}",
+            app.ai.sandbox_mounts
+        );
+        assert!(
+            app.ai.sandbox_output_dir.is_none(),
+            "wire_override must NEVER hijack /output dir: {:?}",
+            app.ai.sandbox_output_dir
+        );
     }
 }

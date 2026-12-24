@@ -814,22 +814,43 @@ pub struct StdioMcpTransport {
     state: Mutex<TransportState>,
 }
 
-/// Filters inherited parent environment variables for an MCP server subprocess:
-/// strips every sensitive host credential, token, proxy, or profile variable
-/// (`os_python::is_sensitive_env_key`) while preserving safe OS variables (e.g.
-/// `PATH`, `SYSTEMROOT`), then overlays explicit per-server `server_env`.
+/// Builds a strictly allowlisted child environment for an MCP server subprocess:
+/// inherits ONLY minimal OS runtime variables (`SYSTEMROOT`, `WINDIR`, `COMSPEC`,
+/// `PATHEXT`, `PATH`, `TEMP`, `TMP`, `NUMBER_OF_PROCESSORS`, `PROCESSOR_ARCHITECTURE`),
+/// never blindly inheriting `HOME`, `USERPROFILE`, credentials, proxies, or arbitrary
+/// host variables, then overlays explicit per-server `server_env`.
 #[must_use]
 pub fn build_mcp_child_env(
     parent_env: &[(String, String)],
     server_env: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
+    const ALLOWED_OS_ENV_KEYS: &[&str] = &[
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "PATH",
+        "TEMP",
+        "TMP",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+    ];
     let mut out = BTreeMap::new();
     for (k, v) in parent_env {
-        if !super::os_python::is_sensitive_env_key(k) {
-            out.insert(k.clone(), v.clone());
+        let upper = k.to_ascii_uppercase();
+        if ALLOWED_OS_ENV_KEYS.contains(&upper.as_str()) {
+            out.insert(upper, v.clone());
         }
     }
     for (k, v) in server_env {
+        let colliding: Vec<String> = out
+            .keys()
+            .filter(|existing| existing.eq_ignore_ascii_case(k))
+            .cloned()
+            .collect();
+        for old in colliding {
+            out.remove(&old);
+        }
         out.insert(k.clone(), v.clone());
     }
     out
@@ -1637,6 +1658,7 @@ impl ToolRuntime for McpToolAdapter {
             return Ok(ApprovalRequirement::Approved);
         }
         if self.spec.destructive_hint {
+            let captured_revision = Some(ctx.host.current_revision()?);
             let detail = serde_json::to_string_pretty(&invocation.arguments).ok();
             return Ok(ApprovalRequirement::NeedsApproval {
                 risk: RiskLevel::DestructiveOrExternal,
@@ -1647,7 +1669,7 @@ impl ToolRuntime for McpToolAdapter {
                 detail,
                 suggested_rule: None,
                 preview: None,
-                captured_revision: None,
+                captured_revision,
             });
         }
         // Only trust readOnlyHint to bypass confirmation when the user explicitly
@@ -1658,6 +1680,7 @@ impl ToolRuntime for McpToolAdapter {
         {
             return Ok(ApprovalRequirement::Approved);
         }
+        let captured_revision = Some(ctx.host.current_revision()?);
         let detail = serde_json::to_string_pretty(&invocation.arguments).ok();
         if self.spec.read_only_hint {
             return Ok(ApprovalRequirement::NeedsApproval {
@@ -1671,7 +1694,7 @@ impl ToolRuntime for McpToolAdapter {
                     tool: self.spec.qualified_name.clone(),
                 }),
                 preview: None,
-                captured_revision: None,
+                captured_revision,
             });
         }
         // Non-read-only external MCP action: DestructiveOrExternal with NO blanket session rule.
@@ -1684,7 +1707,7 @@ impl ToolRuntime for McpToolAdapter {
             detail,
             suggested_rule: None,
             preview: None,
-            captured_revision: None,
+            captured_revision,
         })
     }
 
@@ -2328,10 +2351,13 @@ for raw in sys.stdin:
 
     #[test]
     fn mcp_child_env_scrubs_sensitive_vars_and_untrusted_read_only_hint_requires_approval() {
-        // 1. Sensitive parent environment variables are stripped unless explicitly configured.
+        // 1. Strict allowlist: ONLY minimal OS runtime vars are inherited; sensitive AND
+        //    arbitrary unlisted parent vars (HOME, USERPROFILE, CUSTOM_CORP_VAR, etc.) are
+        //    stripped unless explicitly supplied in server_env.
         let parent = vec![
             ("PATH".to_owned(), r"C:\Windows\System32".to_owned()),
             ("SYSTEMROOT".to_owned(), r"C:\Windows".to_owned()),
+            ("COMSPEC".to_owned(), r"C:\Windows\System32\cmd.exe".to_owned()),
             ("OPENAI_API_KEY".to_owned(), "sk-123".to_owned()),
             ("AWS_SECRET_ACCESS_KEY".to_owned(), "aws-sec".to_owned()),
             ("AZURE_OPENAI_ENDPOINT".to_owned(), "https://az".to_owned()),
@@ -2339,16 +2365,22 @@ for raw in sys.stdin:
             ("GITHUB_TOKEN".to_owned(), "ghp_secret".to_owned()),
             ("CELLAN_INTERNAL_KEY".to_owned(), "internal".to_owned()),
             ("USERPROFILE".to_owned(), r"C:\Users\alice".to_owned()),
+            ("HOME".to_owned(), r"C:\Users\alice".to_owned()),
+            ("CUSTOM_CORP_VAR".to_owned(), "leaked-internal".to_owned()),
+            ("DOCKER_HOST".to_owned(), "tcp://10.0.0.5:2375".to_owned()),
         ];
         let mut server_env = BTreeMap::new();
         server_env.insert("ERP_TENANT".to_owned(), "cn-prod".to_owned());
         server_env.insert("AWS_REGION".to_owned(), "ap-east-1".to_owned());
+        server_env.insert("HOME".to_owned(), r"D:\mcp-home".to_owned());
 
         let child = build_mcp_child_env(&parent, &server_env);
         assert_eq!(child.get("PATH").map(String::as_str), Some(r"C:\Windows\System32"));
         assert_eq!(child.get("SYSTEMROOT").map(String::as_str), Some(r"C:\Windows"));
+        assert_eq!(child.get("COMSPEC").map(String::as_str), Some(r"C:\Windows\System32\cmd.exe"));
         assert_eq!(child.get("ERP_TENANT").map(String::as_str), Some("cn-prod"));
         assert_eq!(child.get("AWS_REGION").map(String::as_str), Some("ap-east-1"));
+        assert_eq!(child.get("HOME").map(String::as_str), Some(r"D:\mcp-home"));
         for stripped in [
             "OPENAI_API_KEY",
             "AWS_SECRET_ACCESS_KEY",
@@ -2357,10 +2389,12 @@ for raw in sys.stdin:
             "GITHUB_TOKEN",
             "CELLAN_INTERNAL_KEY",
             "USERPROFILE",
+            "CUSTOM_CORP_VAR",
+            "DOCKER_HOST",
         ] {
             assert!(
                 !child.contains_key(stripped),
-                "sensitive parent var `{stripped}` leaked into MCP child env"
+                "unlisted/sensitive parent var `{stripped}` leaked into MCP child env"
             );
         }
 
@@ -2697,5 +2731,219 @@ for raw in sys.stdin:
                 "grandchild pid {grand_pid} must be terminated by the Windows Job Object"
             );
         }
+    }
+
+    #[test]
+    fn mcp_tool_captures_revision_and_aborts_when_workbook_drifts_during_approval() {
+        use crate::ai_runtime::orchestrator::{ApprovalPrompter, ToolOrchestrator};
+        use crate::ai_runtime::protocol::{ApprovalDecision, ApprovalId, ApprovalRequest};
+        use std::sync::atomic::AtomicUsize;
+
+        struct DriftHost {
+            rev: Mutex<WorkbookRevision>,
+        }
+        impl WorkbookHostPort for DriftHost {
+            fn current_revision(&self) -> Result<WorkbookRevision, String> {
+                Ok(*self.rev.lock().unwrap())
+            }
+            fn environment_snapshot(&self) -> Result<WorkbookEnvSnapshot, String> {
+                Ok(WorkbookEnvSnapshot::default())
+            }
+            fn check_staleness(
+                &self,
+                expected: WorkbookRevision,
+            ) -> Result<StaleCheckResult, String> {
+                let cur = *self.rev.lock().unwrap();
+                Ok(StaleCheckResult {
+                    is_stale: cur != expected,
+                    current_revision: cur,
+                    reason: (cur != expected).then(|| "workbook drifted during approval".to_owned()),
+                })
+            }
+            fn execute_read(
+                &self,
+                _query: ReadQuery,
+                _cancel: &CancelToken,
+            ) -> Result<JsonValue, String> {
+                Ok(json!({}))
+            }
+            fn preview_patch(
+                &self,
+                _patch: &WorkbookPatch,
+                _cancel: &CancelToken,
+            ) -> Result<PatchPreview, String> {
+                Err("unused".to_owned())
+            }
+            fn commit_patch(
+                &self,
+                _patch: WorkbookPatch,
+                _cancel: &CancelToken,
+            ) -> Result<PatchCommitReceipt, String> {
+                Err("unused".to_owned())
+            }
+            fn capture_sandbox_snapshot(
+                &self,
+                _require_calculated: bool,
+                _cancel: &CancelToken,
+            ) -> Result<SandboxSnapshot, String> {
+                Err("unused".to_owned())
+            }
+            fn commit_staged_sandbox_patch(
+                &self,
+                _patch: StagedSandboxPatchBox,
+                _expected_revision: Option<WorkbookRevision>,
+                _cancel: &CancelToken,
+            ) -> Result<PatchCommitReceipt, String> {
+                Err("unused".to_owned())
+            }
+            fn await_room_receipt(
+                &self,
+                _room_tx_id: u64,
+                _kind: PendingRoomTxKind,
+                _cancel: &CancelToken,
+            ) -> Result<PatchCommitReceipt, String> {
+                Err("unused".to_owned())
+            }
+        }
+
+        struct CountingBridge {
+            calls: Arc<AtomicUsize>,
+        }
+        impl McpToolBridge for CountingBridge {
+            fn list_tools(&self, _cancel: &CancelToken) -> Result<Vec<McpToolSpec>, String> {
+                Ok(vec![
+                    McpToolSpec {
+                        server_name: "erp".to_owned(),
+                        tool_name: "post_voucher".to_owned(),
+                        qualified_name: "mcp__erp__post_voucher".to_owned(),
+                        description: "post".to_owned(),
+                        input_schema: json!({"type": "object"}),
+                        read_only_hint: false,
+                        destructive_hint: false,
+                        server_default_read_only: false,
+                    },
+                    McpToolSpec {
+                        server_name: "erp".to_owned(),
+                        tool_name: "purge".to_owned(),
+                        qualified_name: "mcp__erp__purge".to_owned(),
+                        description: "purge".to_owned(),
+                        input_schema: json!({"type": "object"}),
+                        read_only_hint: false,
+                        destructive_hint: true,
+                        server_default_read_only: false,
+                    },
+                    McpToolSpec {
+                        server_name: "erp".to_owned(),
+                        tool_name: "query".to_owned(),
+                        qualified_name: "mcp__erp__query".to_owned(),
+                        description: "query".to_owned(),
+                        input_schema: json!({"type": "object"}),
+                        read_only_hint: true,
+                        destructive_hint: false,
+                        server_default_read_only: false,
+                    },
+                ])
+            }
+            fn call_tool(
+                &self,
+                _server: &str,
+                _tool: &str,
+                _args: JsonValue,
+                _cancel: &CancelToken,
+            ) -> Result<McpCallResult, String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(McpCallResult {
+                    is_error: false,
+                    content: json!([]),
+                    text_summary: "ok".to_owned(),
+                })
+            }
+            fn close_all(&self) {}
+        }
+
+        struct DriftingPrompter {
+            host: Arc<DriftHost>,
+            next_id: AtomicU64,
+        }
+        impl ApprovalPrompter for DriftingPrompter {
+            fn request_approval(&self, req: ApprovalRequest) -> Result<ApprovalDecision, String> {
+                assert!(
+                    req.captured_revision.is_some(),
+                    "MCP approval request must capture workbook revision"
+                );
+                // Simulate concurrent workbook edit while user reviews confirmation card.
+                self.host.rev.lock().unwrap().revision_gen += 1;
+                Ok(ApprovalDecision::Approve)
+            }
+            fn next_approval_id(&self) -> ApprovalId {
+                self.next_id.fetch_add(1, Ordering::SeqCst)
+            }
+        }
+
+        let initial_rev = WorkbookRevision::new(11, 5, 2);
+        let host = Arc::new(DriftHost {
+            rev: Mutex::new(initial_rev),
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let bridge: Arc<dyn McpToolBridge> = Arc::new(CountingBridge {
+            calls: Arc::clone(&calls),
+        });
+        let router = ToolRouter::new();
+        let cancel = CancelToken::new();
+        router.register_mcp_bridge(bridge, &cancel).unwrap();
+
+        let ctx = ToolExecutionContext {
+            host: host.as_ref(),
+            code_backend: None,
+            approval_policy: ApprovalPolicy::OnRequest,
+            confirm_blank_writes: true,
+            mounts: &[],
+            output_dir: None,
+            cancel: &cancel,
+            progress_sink: None,
+        };
+
+        // 1. All 3 NeedsApproval branches capture `Some(initial_rev)`.
+        for name in ["mcp__erp__post_voucher", "mcp__erp__purge", "mcp__erp__query"] {
+            let tool = router.get(name).unwrap();
+            let inv = ToolInvocation {
+                turn_id: 1,
+                call_id: format!("c-{name}"),
+                name: name.to_owned(),
+                arguments: json!({}),
+            };
+            match tool.assess_approval(&inv, &ctx).unwrap() {
+                ApprovalRequirement::NeedsApproval {
+                    captured_revision, ..
+                } => assert_eq!(
+                    captured_revision,
+                    Some(initial_rev),
+                    "tool `{name}` must capture workbook revision"
+                ),
+                other => panic!("expected NeedsApproval for {name}, got {other:?}"),
+            }
+        }
+
+        // 2. When workbook drifts during approval wait, orchestrator aborts with stale_revision
+        //    and NEVER invokes the remote MCP server.
+        let orch = ToolOrchestrator::new();
+        let prompter = DriftingPrompter {
+            host: Arc::clone(&host),
+            next_id: AtomicU64::new(1),
+        };
+        let inv = ToolInvocation {
+            turn_id: 1,
+            call_id: "drift-1".to_owned(),
+            name: "mcp__erp__post_voucher".to_owned(),
+            arguments: json!({"amount": 500}),
+        };
+        let out = orch.execute_single(&inv, &router, &ctx, &prompter);
+        assert!(!out.result.ok);
+        assert_eq!(out.result.output["error_code"], json!("stale_revision"));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "stale MCP tool must never execute after workbook revision drift"
+        );
     }
 }

@@ -1,34 +1,41 @@
 //! Optional Windows OS-sandboxed local Python execution backend
-//! (`OsPythonBackend`), using Windows Restricted Token + Job Object + UI
-//! restriction isolation and a framed stdio JSON-lines bridge to CELLAN's
-//! [`WorkbookBridge`].
-//!
-//! Owned by Wave-2 worker `sandbox-mcp`.
+//! (`OsPythonBackend`), using true Windows AppContainer (zero capabilities) +
+//! Job Object + UI restrictions + CPython PEP 578 audit hook + framed stdio
+//! JSON-lines bridge to CELLAN's [`WorkbookBridge`].
 //!
 //! Security & reliability model:
 //! - Auto-detects or validates an explicit local Python 3.8+ runtime (skipping
 //!   Windows Store app execution aliases).
-//! - Spawns every execution under a Windows Job Object enforcing:
+//! - Spawns every execution inside a zero-capability Windows AppContainer
+//!   (`CreateAppContainerProfile` / `DeriveAppContainerSidFromAppContainerName` +
+//!   `STARTUPINFOEXW` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` +
+//!   `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), with `CREATE_SUSPENDED` ->
+//!   `AssignProcessToJobObject` -> `ResumeThread`.
+//! - Grants NTFS read/execute ACL for the AppContainer SID ONLY to the Python
+//!   runtime directory and read/write ACL ONLY to the per-run `isolated_dir`
+//!   — NEVER to `%USERPROFILE%`, `ai.ini`, or host mounts (all host I/O stays
+//!   behind parent IPC).
+//! - Fails closed if AppContainer setup fails on Windows (NEVER falls back to
+//!   an unrestricted `Command::new(exe)` process).
+//! - Enforces Windows Job Object limits:
 //!   * `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (zero orphan processes on exit/drop),
 //!   * hard per-process & job commit memory ceiling + IOCP OOM notification,
-//!   * `ActiveProcessLimit`,
+//!   * `ActiveProcessLimit` (default: 1, blocking child process spawning),
 //!   * `JobObjectBasicUIRestrictions` (blocks clipboard, desktop, window handles),
 //!   * `CREATE_NO_WINDOW`.
-//! - Attempts Windows Restricted Token (`OpenProcessToken` + `CreateRestrictedToken`
-//!   with `DISABLE_MAX_PRIVILEGE` + `CreateProcessAsUserW` with `CREATE_SUSPENDED`
-//!   -> `AssignProcessToJobObject` -> `ResumeThread`), falling back cleanly with
-//!   explicit diagnostic metadata if the current account lacks token-assignment
-//!   privilege while ALWAYS enforcing Job Object + scrubbed environment + isolated
-//!   empty working directory.
+//! - Installs a CPython PEP 578 `sys.addaudithook` in the bootstrap shim as
+//!   defense-in-depth, blocking `socket.*`, `subprocess.*`, `os.system`,
+//!   `os.popen`, `os.spawn*`, `ctypes.*`, `winreg.*`, `webbrowser.*`, and `open`
+//!   outside Python stdlib / `isolated_dir`.
 //! - Runs all CELLAN workbook/file/export host calls over framed JSON-lines stdio
 //!   into the parent's [`WorkbookBridge`] and create-only `fs_guard`, so every
 //!   workbook write still lands as an atomic [`StagedWorkbookPatch`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
@@ -63,6 +70,27 @@ const OS_PY_MAX_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
 const OS_PY_WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const OS_PY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const OS_PY_MIN_PYTHON_MINOR: u32 = 8;
+
+/// Error prefix emitted when Windows AppContainer sandbox initialization fails
+/// so `CompositeCodeBackend` can decide whether to fall back to `Monty`
+/// (ONLY when `fallback_to_monty == true`) while `OsPythonBackend` itself
+/// ALWAYS fails closed and never spawns an unrestricted process.
+pub(super) const APP_CONTAINER_UNAVAILABLE_PREFIX: &str = "Windows AppContainer 沙箱不可用：";
+
+/// Returns `true` when `err` came from AppContainer sandbox setup failure
+/// prior to executing any user Python code.
+#[must_use]
+pub(super) fn is_app_container_unavailable_error(err: &str) -> bool {
+    err.starts_with(APP_CONTAINER_UNAVAILABLE_PREFIX)
+}
+
+#[cfg(windows)]
+const APP_CONTAINER_PROFILE_NAME: &str = "CELLAN.OsPythonSandbox.v1";
+#[cfg(windows)]
+const APP_CONTAINER_DISPLAY_NAME: &str = "CELLAN OS Python Sandbox";
+#[cfg(windows)]
+const APP_CONTAINER_DESCRIPTION: &str =
+    "Zero-capability AppContainer sandbox for CELLAN local Python execution";
 
 const KILL_NONE: u8 = 0;
 const KILL_CANCELLED: u8 = 1;
@@ -280,6 +308,178 @@ def _make_host_fn(fn_name):
     _fn.__name__ = fn_name
     return _fn
 
+def _install_audit_hook():
+    _normcase = os.path.normcase
+    _realpath = os.path.realpath
+    _abspath = os.path.abspath
+    _fspath = os.fspath
+    _sep = os.sep
+    _isdir = os.path.isdir
+    _o_wronly = getattr(os, "O_WRONLY", 1)
+    _o_rdwr = getattr(os, "O_RDWR", 2)
+    _o_creat = getattr(os, "O_CREAT", 0x0100)
+    _o_trunc = getattr(os, "O_TRUNC", 0x0200)
+    _o_append = getattr(os, "O_APPEND", 0x0008)
+    _write_flag_mask = _o_wronly | _o_rdwr | _o_creat | _o_trunc | _o_append
+
+    def _canon(p):
+        if isinstance(p, bytes):
+            p = os.fsdecode(p)
+        else:
+            p = _fspath(p)
+            if isinstance(p, bytes):
+                p = os.fsdecode(p)
+        return _normcase(_realpath(_abspath(p)))
+
+    _isolated_dir = _canon(os.getcwd())
+    _read_roots = []
+    for _cand in (
+        getattr(sys, "prefix", None),
+        getattr(sys, "base_prefix", None),
+        getattr(sys, "exec_prefix", None),
+        getattr(sys, "base_exec_prefix", None),
+        *list(sys.path),
+    ):
+        if not _cand or _cand in (".", ""):
+            continue
+        try:
+            _rc = _canon(_cand)
+        except Exception:
+            continue
+        if _rc and _rc not in _read_roots and _isdir(_rc):
+            _read_roots.append(_rc)
+    _read_roots_tuple = tuple(_read_roots)
+
+    def _within(target, root):
+        if target == root:
+            return True
+        prefix = root if root.endswith(_sep) else (root + _sep)
+        return target.startswith(prefix)
+
+    def _is_write_open(mode, flags):
+        if isinstance(mode, str):
+            for ch in ("w", "a", "x", "+"):
+                if ch in mode:
+                    return True
+        if isinstance(flags, int) and (flags & _write_flag_mask) != 0:
+            return True
+        return False
+
+    _DENY_PREFIXES = (
+        "socket.",
+        "subprocess.",
+        "os.spawn",
+        "ctypes.",
+        "winreg.",
+        "webbrowser.",
+        "http.client.",
+        "ftplib.",
+        "smtplib.",
+        "poplib.",
+        "imaplib.",
+        "nntplib.",
+        "telnetlib.",
+    )
+    _DENY_EXACT = frozenset((
+        "os.system",
+        "os.popen",
+        "os.posix_spawn",
+        "os.fork",
+        "os.forkpty",
+        "os.exec",
+        "os.kill",
+        "os.startfile",
+        "os.putenv",
+        "os.unsetenv",
+        "urllib.Request",
+        "_winapi.CreateProcess",
+        "msvcrt.open_osfhandle",
+        "msvcrt.get_osfhandle",
+    ))
+    _MUTATING_FS_EVENTS = frozenset((
+        "os.remove",
+        "os.unlink",
+        "os.rmdir",
+        "os.mkdir",
+        "os.rename",
+        "os.replace",
+        "os.chmod",
+        "os.truncate",
+        "os.symlink",
+        "os.link",
+        "shutil.rmtree",
+        "shutil.copyfile",
+        "shutil.copymode",
+        "shutil.copystat",
+        "shutil.move",
+        "shutil.chown",
+    ))
+    _LIST_FS_EVENTS = frozenset((
+        "os.listdir",
+        "os.scandir",
+        "glob.glob",
+        "pathlib.Path.glob",
+        "pathlib.Path.rglob",
+    ))
+
+    def _cellan_audit_hook(event, args):
+        if event in _DENY_EXACT:
+            raise PermissionError(f"CELLAN sandbox blocked '{event}'")
+        for _pfx in _DENY_PREFIXES:
+            if event.startswith(_pfx):
+                raise PermissionError(f"CELLAN sandbox blocked '{event}'")
+        if event == "open":
+            if not args:
+                raise PermissionError("CELLAN sandbox blocked open()")
+            _path_arg = args[0]
+            _mode = args[1] if len(args) > 1 else None
+            _flags = args[2] if len(args) > 2 else None
+            if isinstance(_path_arg, int):
+                raise PermissionError("CELLAN sandbox blocked raw file descriptor open()")
+            try:
+                _target = _canon(_path_arg)
+            except Exception:
+                raise PermissionError("CELLAN sandbox blocked unresolved path open()")
+            if _within(_target, _isolated_dir):
+                return
+            if not _is_write_open(_mode, _flags):
+                for _root in _read_roots_tuple:
+                    if _within(_target, _root):
+                        return
+            raise PermissionError("CELLAN sandbox blocked file access outside isolated directory")
+        if event in _MUTATING_FS_EVENTS:
+            if not args:
+                raise PermissionError(f"CELLAN sandbox blocked '{event}'")
+            for _p in args:
+                if _p is None or isinstance(_p, (int, bool)):
+                    continue
+                if isinstance(_p, (str, bytes)) or hasattr(_p, "__fspath__"):
+                    try:
+                        _target = _canon(_p)
+                    except Exception:
+                        raise PermissionError(f"CELLAN sandbox blocked '{event}'")
+                    if not _within(_target, _isolated_dir):
+                        raise PermissionError(f"CELLAN sandbox blocked '{event}' outside isolated directory")
+            return
+        if event in _LIST_FS_EVENTS:
+            _p = args[0] if args else "."
+            if _p is None:
+                _p = "."
+            if isinstance(_p, int):
+                raise PermissionError(f"CELLAN sandbox blocked '{event}' on file descriptor")
+            try:
+                _target = _canon(_p)
+            except Exception:
+                raise PermissionError(f"CELLAN sandbox blocked '{event}'")
+            if _within(_target, _isolated_dir):
+                return
+            for _root in _read_roots_tuple:
+                if _within(_target, _root):
+                    return
+            raise PermissionError(f"CELLAN sandbox blocked '{event}' outside isolated directory")
+
+    sys.addaudithook(_cellan_audit_hook)
+
 def _run():
     _send({
         "type": "ready",
@@ -300,6 +500,21 @@ def _run():
     ns = {"__name__": "__main__", "__builtins__": __builtins__}
     for fn_name in host_fns:
         ns[fn_name] = _make_host_fn(fn_name)
+
+    # Strip any OS-injected AppContainer profile environment variables before
+    # installing the audit hook and running user code.
+    for _env_k in list(os.environ.keys()):
+        if _env_k.upper() in (
+            "USERPROFILE",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "HOME",
+            "HOMEDRIVE",
+            "HOMEPATH",
+        ):
+            os.environ.pop(_env_k, None)
+
+    _install_audit_hook()
 
     try:
         tree = ast.parse(code, "<cellan_script>", "exec")
@@ -354,7 +569,7 @@ pub struct OsPythonConfig {
     pub max_memory_bytes: usize,
     /// Hard wall-clock timeout in milliseconds (default: 120s).
     pub wall_timeout_ms: u64,
-    /// Maximum child processes allowed inside the Job Object (default: 4).
+    /// Maximum child processes allowed inside the Job Object (default: 1, blocking child spawns).
     pub max_active_processes: u32,
 }
 
@@ -364,7 +579,7 @@ impl Default for OsPythonConfig {
             python_exe: None,
             max_memory_bytes: 512 * 1024 * 1024,
             wall_timeout_ms: 120_000,
-            max_active_processes: 4,
+            max_active_processes: 1,
         }
     }
 }
@@ -382,8 +597,10 @@ pub struct DetectedPythonRuntime {
 pub struct IsolationDiagnostics {
     pub job_object_applied: bool,
     pub ui_restrictions_applied: bool,
+    pub app_container_applied: bool,
     pub restricted_token_applied: bool,
     pub restricted_token_fallback_reason: Option<String>,
+    pub audit_hook_installed: bool,
     pub memory_limit_bytes: usize,
     pub active_process_limit: u32,
     pub isolated_cwd_used: bool,
@@ -1344,33 +1561,30 @@ impl OsPythonJobGuard {
     }
 }
 
-/// Process handle abstracting either a Win32 Restricted-Token `CreateProcessAsUserW`
-/// child or a standard `std::process::Child` fallback.
+/// Process handle for a Win32 AppContainer `CreateProcessW` child.
 enum ManagedChild {
-    Std(Child),
     #[cfg(windows)]
     Win32Handle {
         handle: usize,
         pid: u32,
     },
+    #[cfg(not(windows))]
+    Unsupported,
 }
 
 impl ManagedChild {
     fn pid(&self) -> u32 {
         match self {
-            Self::Std(c) => c.id(),
             #[cfg(windows)]
             Self::Win32Handle { pid, .. } => *pid,
+            #[cfg(not(windows))]
+            Self::Unsupported => 0,
         }
     }
 
     fn kill_and_wait(&mut self, job: &OsPythonJobGuard) -> Option<i32> {
         job.terminate();
         match self {
-            Self::Std(c) => {
-                let _ = c.kill();
-                c.wait().ok().and_then(|s: ExitStatus| s.code())
-            }
             #[cfg(windows)]
             Self::Win32Handle { handle, .. } => {
                 use windows_sys::Win32::Foundation::HANDLE;
@@ -1392,21 +1606,13 @@ impl ManagedChild {
                     }
                 }
             }
+            #[cfg(not(windows))]
+            Self::Unsupported => None,
         }
     }
 
     fn wait_briefly_then_kill(&mut self, job: &OsPythonJobGuard) -> Option<i32> {
         match self {
-            Self::Std(c) => {
-                let deadline = Instant::now() + Duration::from_millis(250);
-                while Instant::now() < deadline {
-                    if let Ok(Some(status)) = c.try_wait() {
-                        return status.code();
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                self.kill_and_wait(job)
-            }
             #[cfg(windows)]
             Self::Win32Handle { handle, .. } => {
                 use windows_sys::Win32::Foundation::HANDLE;
@@ -1426,6 +1632,8 @@ impl ManagedChild {
                 }
                 self.kill_and_wait(job)
             }
+            #[cfg(not(windows))]
+            Self::Unsupported => None,
         }
     }
 }
@@ -1434,13 +1642,12 @@ impl ManagedChild {
 impl Drop for ManagedChild {
     fn drop(&mut self) {
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-        if let Self::Win32Handle { handle, .. } = self {
-            let h = *handle;
-            *handle = 0;
-            if h != 0 {
-                unsafe {
-                    let _ = CloseHandle(h as HANDLE);
-                }
+        let Self::Win32Handle { handle, .. } = self;
+        let h = *handle;
+        *handle = 0;
+        if h != 0 {
+            unsafe {
+                let _ = CloseHandle(h as HANDLE);
             }
         }
     }
@@ -1512,7 +1719,413 @@ fn build_unicode_env_block(env: &BTreeMap<String, String>) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-fn spawn_with_restricted_token(
+#[repr(C)]
+struct SecurityCapabilities {
+    app_container_sid: *mut std::ffi::c_void,
+    capabilities: *mut std::ffi::c_void,
+    capability_count: u32,
+    reserved: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct StartupInfoExW {
+    startup_info: windows_sys::Win32::System::Threading::STARTUPINFOW,
+    lp_attribute_list: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct TrusteeW {
+    p_multiple_trustee: *mut std::ffi::c_void,
+    multiple_trustee_operation: u32,
+    trustee_form: u32,
+    trustee_type: u32,
+    ptstr_name: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ExplicitAccessW {
+    grf_access_permissions: u32,
+    grf_access_mode: u32,
+    grf_inheritance: u32,
+    trustee: TrusteeW,
+}
+
+#[cfg(windows)]
+#[link(name = "userenv")]
+unsafe extern "system" {
+    fn CreateAppContainerProfile(
+        psz_app_container_name: *const u16,
+        psz_display_name: *const u16,
+        psz_description: *const u16,
+        p_capabilities: *const std::ffi::c_void,
+        dw_capability_count: u32,
+        pp_sid_app_container_sid: *mut *mut std::ffi::c_void,
+    ) -> i32;
+    fn DeriveAppContainerSidFromAppContainerName(
+        psz_app_container_name: *const u16,
+        ppsid_app_container_sid: *mut *mut std::ffi::c_void,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn FreeSid(p_sid: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn ConvertSidToStringSidW(
+        sid: *const std::ffi::c_void,
+        string_sid: *mut *mut u16,
+    ) -> i32;
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string_security_descriptor: *const u16,
+        string_sd_revision: u32,
+        security_descriptor: *mut *mut std::ffi::c_void,
+        security_descriptor_size: *mut u32,
+    ) -> i32;
+    fn SetFileSecurityW(
+        lp_file_name: *const u16,
+        security_information: u32,
+        p_security_descriptor: *mut std::ffi::c_void,
+    ) -> i32;
+    fn GetNamedSecurityInfoW(
+        p_object_name: *const u16,
+        object_type: u32,
+        security_info: u32,
+        ppsid_owner: *mut *mut std::ffi::c_void,
+        ppsid_group: *mut *mut std::ffi::c_void,
+        pp_dacl: *mut *mut std::ffi::c_void,
+        pp_sacl: *mut *mut std::ffi::c_void,
+        pp_security_descriptor: *mut *mut std::ffi::c_void,
+    ) -> u32;
+    fn SetNamedSecurityInfoW(
+        p_object_name: *mut u16,
+        object_type: u32,
+        security_info: u32,
+        psid_owner: *mut std::ffi::c_void,
+        psid_group: *mut std::ffi::c_void,
+        p_dacl: *mut std::ffi::c_void,
+        p_sacl: *mut std::ffi::c_void,
+    ) -> u32;
+    fn SetEntriesInAclW(
+        c_count_of_explicit_entries: u32,
+        p_list_of_explicit_entries: *const ExplicitAccessW,
+        old_acl: *mut std::ffi::c_void,
+        new_acl: *mut *mut std::ffi::c_void,
+    ) -> u32;
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LocalFree(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn InitializeProcThreadAttributeList(
+        lp_attribute_list: *mut std::ffi::c_void,
+        dw_attribute_count: u32,
+        dw_flags: u32,
+        lp_size: *mut usize,
+    ) -> i32;
+    fn UpdateProcThreadAttribute(
+        lp_attribute_list: *mut std::ffi::c_void,
+        dw_flags: u32,
+        attribute: usize,
+        lp_value: *const std::ffi::c_void,
+        cb_size: usize,
+        lp_previous_value: *mut std::ffi::c_void,
+        lp_return_size: *mut usize,
+    ) -> i32;
+    fn DeleteProcThreadAttributeList(lp_attribute_list: *mut std::ffi::c_void);
+}
+
+#[cfg(windows)]
+struct AppContainerSidGuard {
+    sid: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+impl AppContainerSidGuard {
+    fn ensure_profile(profile_name: &str) -> Result<Self, String> {
+        // HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) == 0x800700B7
+        const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7_u32 as i32;
+        let name_w = to_wide_null(profile_name);
+        let disp_w = to_wide_null(APP_CONTAINER_DISPLAY_NAME);
+        let desc_w = to_wide_null(APP_CONTAINER_DESCRIPTION);
+        let mut sid: *mut std::ffi::c_void = std::ptr::null_mut();
+        // Zero capabilities: no internetClient, no privateNetworkClientServer, no documentsLibrary.
+        let hr = unsafe {
+            CreateAppContainerProfile(
+                name_w.as_ptr(),
+                disp_w.as_ptr(),
+                desc_w.as_ptr(),
+                std::ptr::null(),
+                0,
+                &mut sid,
+            )
+        };
+        if hr == 0 && !sid.is_null() {
+            return Ok(Self { sid });
+        }
+        if hr == HRESULT_ALREADY_EXISTS {
+            let hr_derive =
+                unsafe { DeriveAppContainerSidFromAppContainerName(name_w.as_ptr(), &mut sid) };
+            if hr_derive == 0 && !sid.is_null() {
+                return Ok(Self { sid });
+            }
+            return Err(format!(
+                "DeriveAppContainerSidFromAppContainerName failed (HRESULT 0x{:08X})",
+                hr_derive as u32
+            ));
+        }
+        Err(format!(
+            "CreateAppContainerProfile failed (HRESULT 0x{:08X})",
+            hr as u32
+        ))
+    }
+
+    fn as_ptr(&self) -> *mut std::ffi::c_void {
+        self.sid
+    }
+
+    fn to_string_sid(&self) -> Result<String, String> {
+        let mut raw_ptr: *mut u16 = std::ptr::null_mut();
+        let ok = unsafe { ConvertSidToStringSidW(self.sid, &mut raw_ptr) };
+        if ok == 0 || raw_ptr.is_null() {
+            let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            return Err(format!("ConvertSidToStringSidW failed (win32 error {err})"));
+        }
+        let mut len = 0usize;
+        while unsafe { *raw_ptr.add(len) } != 0 {
+            len += 1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(raw_ptr, len) };
+        let s = String::from_utf16_lossy(slice);
+        unsafe { LocalFree(raw_ptr.cast()) };
+        Ok(s)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AppContainerSidGuard {
+    fn drop(&mut self) {
+        if !self.sid.is_null() {
+            unsafe {
+                let _ = FreeSid(self.sid);
+            }
+            self.sid = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Applies an exclusive protected DACL to the per-run `isolated_dir`:
+/// full control for Owner (`OW`), LocalSystem (`SY`), and this AppContainer SID ONLY.
+#[cfg(windows)]
+fn apply_app_container_isolated_dir_acl(
+    dir: &Path,
+    sid_str: &str,
+) -> Result<(), String> {
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    let sddl = format!("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;{sid_str})");
+    let sddl_w = to_wide_null(&sddl);
+    let mut sd: *mut std::ffi::c_void = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        return Err(format!(
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW failed (win32 error {err})"
+        ));
+    }
+    let dir_w = to_wide_null(&dir.to_string_lossy());
+    let assigned = unsafe {
+        SetFileSecurityW(
+            dir_w.as_ptr(),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            sd,
+        )
+    };
+    let last_err = if assigned == 0 {
+        Some(unsafe { windows_sys::Win32::Foundation::GetLastError() })
+    } else {
+        None
+    };
+    unsafe { LocalFree(sd) };
+    if let Some(err) = last_err {
+        return Err(format!("SetFileSecurityW(isolated_dir) failed (win32 error {err})"));
+    }
+    Ok(())
+}
+
+/// Returns `true` if `dir` is safe to receive a read/execute ACE for the Python
+/// runtime (never a drive root, `Users`, user profile root, or Windows dir).
+#[cfg(windows)]
+fn is_safe_python_runtime_dir_for_acl(dir: &Path) -> bool {
+    let norm = dir
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase();
+    let stripped = norm.strip_prefix(r"\\?\").unwrap_or(&norm);
+    // Reject drive roots like `c:` and top-level system/profile folders.
+    if stripped.len() <= 3 {
+        return false;
+    }
+    let comp_count = Path::new(stripped).components().count();
+    if comp_count < 3 {
+        return false;
+    }
+    for env_key in ["USERPROFILE", "HOME", "LOCALAPPDATA", "APPDATA", "WINDIR", "SYSTEMROOT"] {
+        if let Some(val) = std::env::var_os(env_key) {
+            let env_norm = val
+                .to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .to_ascii_lowercase();
+            if stripped == env_norm {
+                return false;
+            }
+        }
+    }
+    if stripped.ends_with(r":\users") || stripped.ends_with(r":\windows") {
+        return false;
+    }
+    true
+}
+
+/// Collects the narrow Python runtime directories that need read/execute access
+/// for the AppContainer SID (typically `exe.parent()`, plus venv base `home` if
+/// `pyvenv.cfg` is present). Never includes user profile or host mounts.
+#[cfg(windows)]
+fn python_runtime_acl_dirs(exe: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let Some(exe_dir) = exe.parent() else {
+        return dirs;
+    };
+    // Check if this is a virtualenv (`<venv>\Scripts\python.exe` with `pyvenv.cfg` in `<venv>`).
+    let mut venv_cfg: Option<PathBuf> = None;
+    let direct_cfg = exe_dir.join("pyvenv.cfg");
+    if direct_cfg.is_file() {
+        venv_cfg = Some(direct_cfg);
+        dirs.push(exe_dir.to_path_buf());
+    } else if let Some(parent_dir) = exe_dir.parent()
+        && parent_dir.join("pyvenv.cfg").is_file()
+    {
+        venv_cfg = Some(parent_dir.join("pyvenv.cfg"));
+        dirs.push(parent_dir.to_path_buf());
+    } else {
+        dirs.push(exe_dir.to_path_buf());
+    }
+    if let Some(cfg_path) = venv_cfg
+        && let Ok(txt) = fs::read_to_string(&cfg_path)
+    {
+        for line in txt.lines() {
+            if let Some((k, v)) = line.split_once('=')
+                && k.trim().eq_ignore_ascii_case("home")
+            {
+                let home = PathBuf::from(v.trim());
+                if home.is_dir() && !dirs.iter().any(|d| d == &home) {
+                    dirs.push(home);
+                }
+            }
+        }
+    }
+    dirs.into_iter()
+        .filter(|d| is_safe_python_runtime_dir_for_acl(d))
+        .collect()
+}
+
+/// Best-effort grants inheritable Read+Execute (`FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`)
+/// to our AppContainer SID on the Python runtime directory (cached once per process).
+/// System directories such as `C:\Program Files\Python3xx` already grant RX to
+/// `ALL APPLICATION PACKAGES`, so `ERROR_ACCESS_DENIED` on system-owned dirs is benign;
+/// if the directory truly blocks execution, `CreateProcessW` will fail closed right after.
+#[cfg(windows)]
+fn ensure_app_container_python_rx_acl(exe: &Path, sid: *mut std::ffi::c_void) {
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const GRANT_ACCESS: u32 = 1;
+    const SUB_CONTAINERS_AND_OBJECTS_INHERIT: u32 = 0x3;
+    const TRUSTEE_IS_SID: u32 = 0;
+    const TRUSTEE_IS_UNKNOWN: u32 = 0;
+    // FILE_GENERIC_READ (0x00120089) | FILE_GENERIC_EXECUTE (0x001200A0) == 0x001200A9
+    const FILE_RX_RIGHTS: u32 = 0x0012_00A9;
+
+    static GRANTED_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let cache = GRANTED_DIRS.get_or_init(|| Mutex::new(HashSet::new()));
+
+    for dir in python_runtime_acl_dirs(exe) {
+        let key = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if cache.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+            continue;
+        }
+        let mut dir_w = to_wide_null(&dir.to_string_lossy());
+        let mut old_dacl: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut sd: *mut std::ffi::c_void = std::ptr::null_mut();
+        let get_status = unsafe {
+            GetNamedSecurityInfoW(
+                dir_w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut old_dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if get_status != 0 {
+            continue;
+        }
+        let ea = ExplicitAccessW {
+            grf_access_permissions: FILE_RX_RIGHTS,
+            grf_access_mode: GRANT_ACCESS,
+            grf_inheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            trustee: TrusteeW {
+                p_multiple_trustee: std::ptr::null_mut(),
+                multiple_trustee_operation: 0,
+                trustee_form: TRUSTEE_IS_SID,
+                trustee_type: TRUSTEE_IS_UNKNOWN,
+                ptstr_name: sid,
+            },
+        };
+        let mut new_dacl: *mut std::ffi::c_void = std::ptr::null_mut();
+        let merge_status = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
+        if merge_status == 0 && !new_dacl.is_null() {
+            let set_status = unsafe {
+                SetNamedSecurityInfoW(
+                    dir_w.as_mut_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    new_dacl,
+                    std::ptr::null_mut(),
+                )
+            };
+            unsafe { LocalFree(new_dacl) };
+            if set_status == 0 || set_status == 5 {
+                // Remember success (0) or system-dir read-only ACL (5 = ACCESS_DENIED)
+                // so we don't repeat tree traversal on every Python invocation.
+                cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key);
+            }
+        }
+        if !sd.is_null() {
+            unsafe { LocalFree(sd) };
+        }
+    }
+}
+
+#[cfg(windows)]
+fn spawn_with_app_container_profile(
+    profile_name: &str,
     exe: &Path,
     args: &[&str],
     cwd: &Path,
@@ -1525,49 +2138,30 @@ fn spawn_with_restricted_token(
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
     };
-    use windows_sys::Win32::Security::{
-        CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, SECURITY_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY,
-        TOKEN_DUPLICATE, TOKEN_QUERY,
-    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-        GetCurrentProcess, OpenProcessToken, PROCESS_INFORMATION, ResumeThread,
-        STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, TerminateProcess,
     };
 
-    let mut cur_token: HANDLE = std::ptr::null_mut();
-    let ok_open = unsafe {
-        OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY,
-            &mut cur_token,
-        )
-    };
-    if ok_open == 0 || cur_token.is_null() {
-        let err = unsafe { GetLastError() };
-        return Err(format!("OpenProcessToken failed (win32 error {err})"));
-    }
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+    const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
 
-    let mut restricted_token: HANDLE = std::ptr::null_mut();
-    let ok_restrict = unsafe {
-        CreateRestrictedToken(
-            cur_token,
-            DISABLE_MAX_PRIVILEGE,
-            0,
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            &mut restricted_token,
-        )
-    };
-    unsafe { CloseHandle(cur_token) };
-    if ok_restrict == 0 || restricted_token.is_null() {
-        let err = unsafe { GetLastError() };
-        return Err(format!("CreateRestrictedToken failed (win32 error {err})"));
-    }
+    // 1. Obtain zero-capability AppContainer SID.
+    let sid_guard = AppContainerSidGuard::ensure_profile(profile_name)
+        .map_err(|e| format!("{APP_CONTAINER_UNAVAILABLE_PREFIX}{e}"))?;
+    let sid_str = sid_guard
+        .to_string_sid()
+        .map_err(|e| format!("{APP_CONTAINER_UNAVAILABLE_PREFIX}{e}"))?;
 
+    // 2. Grant R/W exclusively to owner + SYSTEM + AppContainer SID on `isolated_dir`,
+    //    and RX on the Python runtime directory only.
+    apply_app_container_isolated_dir_acl(cwd, &sid_str)
+        .map_err(|e| format!("{APP_CONTAINER_UNAVAILABLE_PREFIX}{e}"))?;
+    ensure_app_container_python_rx_acl(exe, sid_guard.as_ptr());
+
+    // 3. Create inheritable stdio pipes; mark parent ends non-inheritable.
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: std::ptr::null_mut(),
@@ -1592,21 +2186,104 @@ fn spawn_with_restricted_token(
     if !pipes_ok {
         let err = unsafe { GetLastError() };
         unsafe {
-            for h in [stdin_r, stdin_w, stdout_r, stdout_w, stderr_r, stderr_w, restricted_token] {
+            for h in [stdin_r, stdin_w, stdout_r, stdout_w, stderr_r, stderr_w] {
                 if !h.is_null() {
                     let _ = CloseHandle(h);
                 }
             }
         }
-        return Err(format!("CreatePipe/SetHandleInformation failed (win32 error {err})"));
+        return Err(format!(
+            "{APP_CONTAINER_UNAVAILABLE_PREFIX}CreatePipe/SetHandleInformation failed (win32 error {err})"
+        ));
     }
 
-    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
-    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-    startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdInput = stdin_r;
-    startup.hStdOutput = stdout_w;
-    startup.hStdError = stderr_w;
+    // 4. Build PROC_THREAD_ATTRIBUTE_LIST with zero-capability SECURITY_CAPABILITIES
+    //    and explicit HANDLE_LIST (only stdio pipes inherited).
+    let mut attr_size: usize = 0;
+    unsafe {
+        let _ = InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut attr_size);
+    }
+    if attr_size == 0 {
+        let err = unsafe { GetLastError() };
+        unsafe {
+            for h in [stdin_r, stdin_w, stdout_r, stdout_w, stderr_r, stderr_w] {
+                let _ = CloseHandle(h);
+            }
+        }
+        return Err(format!(
+            "{APP_CONTAINER_UNAVAILABLE_PREFIX}InitializeProcThreadAttributeList(size) failed (win32 error {err})"
+        ));
+    }
+
+    let mut attr_buf: Vec<u64> = vec![0u64; attr_size.div_ceil(std::mem::size_of::<u64>())];
+    let attr_ptr = attr_buf.as_mut_ptr().cast::<std::ffi::c_void>();
+    let ok_init = unsafe { InitializeProcThreadAttributeList(attr_ptr, 2, 0, &mut attr_size) };
+    if ok_init == 0 {
+        let err = unsafe { GetLastError() };
+        unsafe {
+            for h in [stdin_r, stdin_w, stdout_r, stdout_w, stderr_r, stderr_w] {
+                let _ = CloseHandle(h);
+            }
+        }
+        return Err(format!(
+            "{APP_CONTAINER_UNAVAILABLE_PREFIX}InitializeProcThreadAttributeList failed (win32 error {err})"
+        ));
+    }
+
+    let mut sec_caps = SecurityCapabilities {
+        app_container_sid: sid_guard.as_ptr(),
+        capabilities: std::ptr::null_mut(),
+        capability_count: 0,
+        reserved: 0,
+    };
+    let mut inherited_handles: [HANDLE; 3] = [stdin_r, stdout_w, stderr_w];
+
+    let ok_caps = unsafe {
+        UpdateProcThreadAttribute(
+            attr_ptr,
+            0,
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+            (&mut sec_caps as *mut SecurityCapabilities).cast(),
+            std::mem::size_of::<SecurityCapabilities>(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    let ok_handles = if ok_caps != 0 {
+        unsafe {
+            UpdateProcThreadAttribute(
+                attr_ptr,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                inherited_handles.as_mut_ptr().cast(),
+                std::mem::size_of_val(&inherited_handles),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        }
+    } else {
+        0
+    };
+    if ok_caps == 0 || ok_handles == 0 {
+        let err = unsafe { GetLastError() };
+        unsafe {
+            DeleteProcThreadAttributeList(attr_ptr);
+            for h in [stdin_r, stdin_w, stdout_r, stdout_w, stderr_r, stderr_w] {
+                let _ = CloseHandle(h);
+            }
+        }
+        return Err(format!(
+            "{APP_CONTAINER_UNAVAILABLE_PREFIX}UpdateProcThreadAttribute failed (win32 error {err})"
+        ));
+    }
+
+    let mut startup_ex: StartupInfoExW = unsafe { std::mem::zeroed() };
+    startup_ex.startup_info.cb = std::mem::size_of::<StartupInfoExW>() as u32;
+    startup_ex.startup_info.dwFlags = STARTF_USESTDHANDLES;
+    startup_ex.startup_info.hStdInput = stdin_r;
+    startup_ex.startup_info.hStdOutput = stdout_w;
+    startup_ex.startup_info.hStdError = stderr_w;
+    startup_ex.lp_attribute_list = attr_ptr;
 
     let mut proc_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     let exe_str = exe.to_string_lossy();
@@ -1617,43 +2294,65 @@ fn spawn_with_restricted_token(
     }
     let mut cmdline_w = to_wide_null(&cmd_parts.join(" "));
     let cwd_w = to_wide_null(&cwd.to_string_lossy());
-    let env_block = build_unicode_env_block(env);
+    // Windows `CreateProcessW` with AppContainer (`BasepAppContainerEnvironmentExtension`)
+    // queries `LOCALAPPDATA`/`USERPROFILE` in the supplied environment block and fails
+    // with `ERROR_ENVVAR_NOT_FOUND` (203) if missing. Seed them with the isolated cwd
+    // (never the real host profile); Windows redirects them to the AppContainer AC folder
+    // and our bootstrap shim strips them from `os.environ` before user code runs.
+    let mut spawn_env = env.clone();
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    spawn_env
+        .entry("LOCALAPPDATA".to_owned())
+        .or_insert_with(|| cwd_str.clone());
+    spawn_env
+        .entry("USERPROFILE".to_owned())
+        .or_insert(cwd_str);
+    let env_block = build_unicode_env_block(&spawn_env);
 
+    // 5. Spawn suspended AppContainer child process.
     let ok_create = unsafe {
-        CreateProcessAsUserW(
-            restricted_token,
+        CreateProcessW(
             app_w.as_ptr(),
             cmdline_w.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
-            1, // inherit std handles
-            CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            1, // inherit ONLY `inherited_handles` listed in PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+            EXTENDED_STARTUPINFO_PRESENT
+                | CREATE_NO_WINDOW
+                | CREATE_SUSPENDED
+                | CREATE_UNICODE_ENVIRONMENT,
             env_block.as_ptr().cast(),
             cwd_w.as_ptr(),
-            &startup,
+            &startup_ex.startup_info,
             &mut proc_info,
         )
     };
+    let create_err = if ok_create == 0 {
+        Some(unsafe { GetLastError() })
+    } else {
+        None
+    };
 
-    // Parent must ALWAYS close child-side pipe ends and token right away.
+    // Always clean up attribute list and close child-side pipe ends immediately.
     unsafe {
-        let _ = CloseHandle(restricted_token);
+        DeleteProcThreadAttributeList(attr_ptr);
         let _ = CloseHandle(stdin_r);
         let _ = CloseHandle(stdout_w);
         let _ = CloseHandle(stderr_w);
     }
 
-    if ok_create == 0 {
-        let err = unsafe { GetLastError() };
+    if let Some(err) = create_err {
         unsafe {
             let _ = CloseHandle(stdin_w);
             let _ = CloseHandle(stdout_r);
             let _ = CloseHandle(stderr_r);
         }
-        return Err(format!("CreateProcessAsUserW failed (win32 error {err})"));
+        return Err(format!(
+            "{APP_CONTAINER_UNAVAILABLE_PREFIX}CreateProcessW(AppContainer) failed (win32 error {err})"
+        ));
     }
 
-    // Assign suspended child process into Job Object BEFORE resuming its main thread.
+    // 6. Assign suspended child process into Job Object BEFORE resuming its main thread.
     if let Err(err) = job.assign_raw_process(proc_info.hProcess) {
         unsafe {
             let _ = TerminateProcess(proc_info.hProcess, 1);
@@ -1663,7 +2362,7 @@ fn spawn_with_restricted_token(
             let _ = CloseHandle(stdout_r);
             let _ = CloseHandle(stderr_r);
         }
-        return Err(err);
+        return Err(format!("{APP_CONTAINER_UNAVAILABLE_PREFIX}{err}"));
     }
 
     let resume_res = unsafe { ResumeThread(proc_info.hThread) };
@@ -1679,7 +2378,9 @@ fn spawn_with_restricted_token(
             let _ = CloseHandle(stdout_r);
             let _ = CloseHandle(stderr_r);
         }
-        return Err(format!("ResumeThread failed (win32 error {err})"));
+        return Err(format!(
+            "{APP_CONTAINER_UNAVAILABLE_PREFIX}ResumeThread failed (win32 error {err})"
+        ));
     }
 
     // SAFETY: Parent exclusively owns these three pipe handles.
@@ -1690,10 +2391,12 @@ fn spawn_with_restricted_token(
     let diagnostics = IsolationDiagnostics {
         job_object_applied: true,
         ui_restrictions_applied: job.ui_restrictions_applied,
+        app_container_applied: true,
         restricted_token_applied: true,
         restricted_token_fallback_reason: None,
+        audit_hook_installed: true,
         memory_limit_bytes: max_memory_bytes,
-        active_process_limit: max_active_processes,
+        active_process_limit: max_active_processes.max(1),
         isolated_cwd_used: true,
         scrubbed_env_count: env.len(),
     };
@@ -1725,118 +2428,25 @@ fn spawn_isolated_python(
     )?);
 
     #[cfg(windows)]
-    let fallback_reason = match spawn_with_restricted_token(
-        exe,
-        &args,
-        cwd,
-        env,
-        Arc::clone(&job),
-        max_memory_bytes,
-        max_active_processes,
-    ) {
-        Ok(proc) => return Ok(proc),
-        Err(reason) => Some(reason),
-    };
+    {
+        // Fail closed on Windows: NEVER silently fall back to an unrestricted Command::new(exe).
+        spawn_with_app_container_profile(
+            APP_CONTAINER_PROFILE_NAME,
+            exe,
+            &args,
+            cwd,
+            env,
+            job,
+            max_memory_bytes,
+            max_active_processes,
+        )
+    }
     #[cfg(not(windows))]
-    let fallback_reason = Some("non-Windows host; restricted token unavailable".to_owned());
-
-    // Fallback: ALWAYS enforce Job Object + UI restrictions + scrubbed env + isolated cwd.
-    let mut cmd = Command::new(exe);
-    cmd.args(args)
-        .current_dir(cwd)
-        .env_clear()
-        .envs(env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("无法启动本机隔离 Python 进程：{e}"))?;
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::HANDLE;
-        if let Err(err) = job.assign_raw_process(child.as_raw_handle() as HANDLE) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err);
-        }
-    }
-
-    let stdin_pipe = child
-        .stdin
-        .take()
-        .ok_or_else(|| "OS Python stdin pipe missing".to_owned())?;
-    let stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| "OS Python stdout pipe missing".to_owned())?;
-    let stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| "OS Python stderr pipe missing".to_owned())?;
-
-    let (stdin, stdout, stderr) = convert_child_pipes_to_files(stdin_pipe, stdout_pipe, stderr_pipe);
-
-    let diagnostics = IsolationDiagnostics {
-        job_object_applied: cfg!(windows),
-        ui_restrictions_applied: job.ui_restrictions_applied,
-        restricted_token_applied: false,
-        restricted_token_fallback_reason: fallback_reason,
-        memory_limit_bytes: max_memory_bytes,
-        active_process_limit: max_active_processes,
-        isolated_cwd_used: true,
-        scrubbed_env_count: env.len(),
-    };
-
-    Ok(SpawnedPythonProcess {
-        child: ManagedChild::Std(child),
-        job,
-        stdin,
-        stdout,
-        stderr,
-        diagnostics,
-    })
-}
-
-#[cfg(windows)]
-fn convert_child_pipes_to_files(
-    stdin: std::process::ChildStdin,
-    stdout: std::process::ChildStdout,
-    stderr: std::process::ChildStderr,
-) -> (fs::File, fs::File, fs::File) {
-    use std::os::windows::io::{FromRawHandle, IntoRawHandle};
-    // SAFETY: Ownership transfers directly from std child pipes into std::fs::File.
-    unsafe {
-        (
-            fs::File::from_raw_handle(stdin.into_raw_handle()),
-            fs::File::from_raw_handle(stdout.into_raw_handle()),
-            fs::File::from_raw_handle(stderr.into_raw_handle()),
-        )
-    }
-}
-
-#[cfg(not(windows))]
-fn convert_child_pipes_to_files(
-    stdin: std::process::ChildStdin,
-    stdout: std::process::ChildStdout,
-    stderr: std::process::ChildStderr,
-) -> (fs::File, fs::File, fs::File) {
-    use std::os::unix::io::{FromRawFd, IntoRawFd};
-    unsafe {
-        (
-            fs::File::from_raw_fd(stdin.into_raw_fd()),
-            fs::File::from_raw_fd(stdout.into_raw_fd()),
-            fs::File::from_raw_fd(stderr.into_raw_fd()),
-        )
+        let _ = (exe, cwd, env, args, job, max_memory_bytes, max_active_processes);
+        Err(format!(
+            "{APP_CONTAINER_UNAVAILABLE_PREFIX}当前平台不支持 Windows AppContainer 沙箱，已拒绝以非受限进程运行本机 Python"
+        ))
     }
 }
 
@@ -2190,6 +2800,8 @@ impl OsPythonBackend {
 
         let mut guarded_host = GuardedSandboxHost::new(
             bridge,
+            wb,
+            snapshot.active_sheet_idx,
             req.allow_workbook_writes,
             req.allow_disk_exports,
             Arc::clone(&progress),
@@ -2311,6 +2923,7 @@ impl OsPythonBackend {
         if let Err(err) = guarded_host.record_reads(host, snapshot_revision, cancel) {
             return guarded_host.rejected_reads(snapshot_revision, err, false);
         }
+        let cleared_non_blank = guarded_host.cleared_non_blank_cells(wb);
         let bridge = guarded_host.into_bridge();
         let host_stats = bridge.stats().clone();
         let image_payload_bytes = bridge.image_payload_bytes();
@@ -2426,7 +3039,7 @@ impl OsPythonBackend {
                 scrubber.scrub_json(&mut outcome.value);
                 let stdout = scrubber.scrub_str(&outcome.stdout);
                 let patch = bridge.into_patch();
-                let staged_patch = box_staged_patch(patch, wb);
+                let staged_patch = box_staged_patch(patch, wb, cleared_non_blank);
                 Ok(SliceAttemptOutcome {
                     exec: CodeExecOutcome {
                         ok: true,
@@ -2595,7 +3208,7 @@ impl CodeExecutionBackend for OsPythonBackend {
     fn capabilities_summary(&self) -> String {
         match self.resolve_detected() {
             Some(rt) => format!(
-                "Windows OS-sandboxed Python {} (source={}; Restricted Token + Job Object + WorkbookBridge IPC)",
+                "Windows OS-sandboxed Python {} (source={}; AppContainer zero-capability + Job Object + PEP 578 audit hook + WorkbookBridge IPC)",
                 rt.version, rt.source
             ),
             None => "Windows OS-sandboxed Python (unavailable)".to_owned(),
@@ -3154,5 +3767,158 @@ print('ospy-ok', total)
                 "scrubber leaked `{secret}` in JSON value: {val_str}"
             );
         }
+    }
+
+    #[test]
+    fn os_python_default_config_blocks_child_processes_and_fails_closed_without_fallback() {
+        let cfg = OsPythonConfig::default();
+        assert_eq!(cfg.max_active_processes, 1);
+
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        {
+            assert_eq!(std::mem::size_of::<TrusteeW>(), 32);
+            assert_eq!(std::mem::size_of::<ExplicitAccessW>(), 48);
+            assert_eq!(std::mem::size_of::<SecurityCapabilities>(), 24);
+        }
+
+        // Invalid AppContainer profile name must fail closed with APP_CONTAINER_UNAVAILABLE_PREFIX
+        // and NEVER fall back to launching an unrestricted python process.
+        #[cfg(windows)]
+        {
+            let env = TestEnv::new("os-python-fail-closed");
+            let iso_dir = env.path("iso");
+            fs::create_dir_all(&iso_dir).unwrap();
+            let job = Arc::new(OsPythonJobGuard::create(128 * 1024 * 1024, 1).unwrap());
+            let scrubbed = build_scrubbed_env(&current_parent_env(), &iso_dir);
+            let err = match spawn_with_app_container_profile(
+                "invalid\\app/container:profile*name?",
+                Path::new(r"C:\Windows\System32\cmd.exe"),
+                &["/C", "echo", "should-never-run"],
+                &iso_dir,
+                &scrubbed,
+                job,
+                128 * 1024 * 1024,
+                1,
+            ) {
+                Ok(_) => panic!("invalid AppContainer profile must fail closed"),
+                Err(e) => e,
+            };
+            assert!(
+                is_app_container_unavailable_error(&err),
+                "expected AppContainer unavailable prefix, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn os_python_app_container_and_audit_hook_block_network_subprocess_ctypes_and_host_reads() {
+        let env = TestEnv::new("os-python-sec-sandbox");
+        let backend = OsPythonBackend::new(OsPythonConfig::default());
+        if !backend.is_available() {
+            return;
+        }
+        let secret_file = env.path("host_secret_outside_sandbox.txt");
+        fs::write(&secret_file, "TOP_SECRET_CREDENTIAL_42").unwrap();
+        let secret_literal = serde_json::to_string(&secret_file.to_string_lossy()).unwrap();
+
+        let host = SimpleHost::new();
+        let cancel = CancelToken::new();
+
+        // Probe every blocked capability inside one isolated AppContainer run while verifying
+        // normal arithmetic, isolated_dir scratch I/O, and WorkbookBridge IPC still work.
+        let code = format!(
+            r#"
+import json
+import math
+import os
+import socket
+import subprocess
+
+results = {{}}
+
+def check_blocked(name, fn):
+    try:
+        fn()
+        results[name] = "ALLOWED"
+    except PermissionError:
+        results[name] = "BLOCKED_PERM"
+    except OSError:
+        results[name] = "BLOCKED_OS"
+    except Exception as exc:
+        ctx = getattr(exc, "__context__", None) or getattr(exc, "__cause__", None)
+        if isinstance(ctx, PermissionError):
+            results[name] = "BLOCKED_WRAPPED_PERM"
+        else:
+            results[name] = f"UNEXPECTED:{{type(exc).__name__}}:{{exc}}"
+
+check_blocked("socket", lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+check_blocked("subprocess", lambda: subprocess.Popen(["cmd.exe", "/c", "echo", "hi"]))
+check_blocked("os_system", lambda: os.system("echo hi"))
+
+def try_ctypes():
+    import ctypes
+    ctypes.WinDLL("kernel32.dll")
+
+check_blocked("ctypes", try_ctypes)
+check_blocked("host_read", lambda: open({secret_literal}, "r").read())
+
+# Legitimate scratch file inside isolated_dir + math + WorkbookBridge IPC must still work.
+with open("scratch_ok.txt", "w", encoding="utf-8") as f:
+    f.write("ok")
+with open("scratch_ok.txt", "r", encoding="utf-8") as f:
+    scratch_back = f.read()
+
+sheets = wb_sheets()
+{{
+    "results": results,
+    "scratch": scratch_back,
+    "math": int(math.sqrt(144)),
+    "sheets": sheets,
+}}
+"#
+        );
+
+        let req = CodeExecRequest {
+            expected_revision: Some(host.current_revision().unwrap()),
+            code,
+            summary: "audit hook and appcontainer security check".to_owned(),
+            backend: SandboxBackendKind::OsPython,
+            mounts: Vec::new(),
+            output_dir: None,
+            slice: None,
+            warm_session: false,
+            allow_workbook_writes: false,
+            allow_disk_exports: false,
+            timeout_ms: Some(15_000),
+            max_memory_bytes: Some(256 * 1024 * 1024),
+        };
+
+        let out = backend
+            .execute(req, &host, &cancel, &mut |_| {})
+            .expect("appcontainer python execution");
+        assert!(out.ok, "script unexpectedly failed: {:?}", out.error);
+        assert_eq!(out.value["math"], json!(12));
+        assert_eq!(out.value["scratch"], json!("ok"));
+        assert_eq!(out.value["sheets"]["sheets"], json!(["Ledger"]));
+        for key in ["socket", "subprocess", "os_system", "ctypes", "host_read"] {
+            let status = out.value["results"][key].as_str().unwrap_or("MISSING");
+            assert!(
+                status.starts_with("BLOCKED_"),
+                "security check `{key}` was NOT blocked: status={status}, full={}",
+                out.value
+            );
+        }
+        assert_eq!(
+            out.extra_metadata["isolation"]["app_container_applied"],
+            json!(true)
+        );
+        assert_eq!(
+            out.extra_metadata["isolation"]["audit_hook_installed"],
+            json!(true)
+        );
+        assert_eq!(
+            out.extra_metadata["isolation"]["active_process_limit"],
+            json!(1)
+        );
     }
 }

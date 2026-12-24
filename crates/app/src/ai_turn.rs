@@ -696,10 +696,15 @@ impl SheetApp {
         self.ai.bound_doc_uid = Some(self.doc_uid);
         self.ai.calc_base = None;
         self.ai.runtime_python_snapshot = None;
-        let ingested =
-            pasted_paths::ingest_pasted_paths_in_prompt(&mut self.ai, self.doc_uid, &raw_wire);
-        let wire_prompt = ingested.wire_prompt;
-        let has_override = wire_override.is_some_and(|w| !w.trim().is_empty());
+        let has_override = wire_override
+            .as_deref()
+            .is_some_and(|w| !w.trim().is_empty());
+        let wire_prompt = if wire_override.is_none() {
+            pasted_paths::ingest_pasted_paths_in_prompt(&mut self.ai, self.doc_uid, &raw_wire)
+                .wire_prompt
+        } else {
+            raw_wire
+        };
         self.ai.last_quick_action_wire =
             has_override.then(|| (display_prompt.clone(), wire_prompt.clone()));
         self.start_ai_runtime_prompt(display_prompt, wire_prompt, has_override);

@@ -3191,6 +3191,7 @@ impl SheetApp {
                     spark_dlg: None,
                     rich_dlg: None,
                     hyper_dlg: None,
+                    hyper_confirm_dlg: None,
                     symbol_dlg: false,
                     rename_sheet: None,
                     sheet_move_dlg: None,
