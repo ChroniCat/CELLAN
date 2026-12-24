@@ -1271,6 +1271,8 @@ fn render_snapshot_detail_pane(
                         Some("当前文档包含数字签名，禁止通过历史快照直接覆盖原文件；请改用「新标签打开副本」")
                     } else if view.active_doc_requires_modify_password {
                         Some("当前文档受修改密码保护且尚未通过修改密码验证，禁止直接覆盖恢复；请先验证修改密码或改用「新标签打开副本」")
+                    } else if view.active_doc_lacks_local_open_password {
+                        Some("原协作工作簿设有打开密码且本机不持有原密码，禁止直接覆盖当前文档；请改用「新标签打开副本」")
                     } else if view.active_doc_is_encrypted
                         && !snap.is_encrypted
                         && view.active_doc_path_ext.as_deref().is_some_and(|ext| {

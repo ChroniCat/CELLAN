@@ -254,6 +254,7 @@ pub struct BackupCenterView {
     pub active_doc_is_signed: bool,
     pub active_doc_requires_modify_password: bool,
     pub active_doc_is_encrypted: bool,
+    pub active_doc_lacks_local_open_password: bool,
     pub backup_in_progress: bool,
     pub status_message: Option<(String, bool)>,
     pub docs: Vec<BackupDocItem>,

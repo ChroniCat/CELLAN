@@ -3873,7 +3873,10 @@ impl SheetApp {
                 .file_sharing
                 .as_ref()
                 .is_some_and(|f| f.requires_password()),
-            is_encrypted: self.wb.encryption.is_some() || self.wb.source_encryption.is_some(),
+            is_encrypted: self.wb.password_protected()
+                || self.wb.encryption.is_some()
+                || self.wb.source_encryption.is_some(),
+            lacks_local_open_password: self.wb.lacks_local_open_password(),
             crash_orphans: &self.app.recovery_orphans,
             prefs: &self.app.prefs,
         };
@@ -4220,7 +4223,16 @@ impl SheetApp {
                         );
                         continue;
                     }
-                    if (self.wb.encryption.is_some() || self.wb.source_encryption.is_some())
+                    if self.wb.lacks_local_open_password() {
+                        self.app.backup_center.set_feedback(
+                            "原协作工作簿设有打开密码且本机不持有原密码，禁止直接覆盖当前文档；请改用「在新标签打开」",
+                            true,
+                        );
+                        continue;
+                    }
+                    if (self.wb.password_protected()
+                        || self.wb.encryption.is_some()
+                        || self.wb.source_encryption.is_some())
                         && self.wb.path.as_deref().is_some_and(|dest| {
                             self.app
                                 .backup_center

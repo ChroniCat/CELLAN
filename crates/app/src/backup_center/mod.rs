@@ -118,6 +118,7 @@ pub(crate) struct ActiveDocContext<'a> {
     pub(crate) is_signed: bool,
     pub(crate) requires_modify_password: bool,
     pub(crate) is_encrypted: bool,
+    pub(crate) lacks_local_open_password: bool,
     pub(crate) crash_orphans: &'a [RecoveryEntry],
     pub(crate) prefs: &'a UiPrefs,
 }
@@ -1523,6 +1524,7 @@ impl BackupCenterState {
             active_doc_is_signed: active.is_signed,
             active_doc_requires_modify_password: active.requires_modify_password,
             active_doc_is_encrypted: active.is_encrypted,
+            active_doc_lacks_local_open_password: active.lacks_local_open_password,
             backup_in_progress: self.is_busy(),
             status_message: self.status_message.clone(),
             docs: self.docs.clone(),
