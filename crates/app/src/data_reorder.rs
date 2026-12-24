@@ -1663,11 +1663,6 @@ impl SheetApp {
             self.status = "排序区域已变更，请重新执行数据操作".into();
             return self.settle_reorder(&pending, ReorderResult::Rejected, None);
         }
-        // Re-verify live protection, range grants, and collab locks before committing async work.
-        if !self.preflight_reorder(pending.sheet, pending.rect, &pending.operation) {
-            crate::recalc_sched::dispose_large_value((source, prepared));
-            return self.settle_reorder(&pending, ReorderResult::Rejected, None);
-        }
         let focus = (pending.sheet, pending.target.at.0, pending.target.at.1);
         let outcome = if self.preflight_reorder(pending.sheet, pending.rect, &pending.operation) {
             // Preflight may flush waiting changes. Recheck the approved revision.

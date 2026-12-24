@@ -25316,6 +25316,94 @@ fn c4_protected_sheet_preserves_locked_and_hidden_bits_across_all_style_clear_pa
     let st_dst = app.wb.styles.get(app.wb.sheet(0).style_of(6, 0));
     assert_eq!((st_src.locked, st_src.hidden), (false, false), "move_selection cut-source bits");
     assert_eq!((st_dst.locked, st_dst.hidden), (false, true), "move_selection dest bits");
+
+    // 11) External Office HTML/XMLSS (`paste_office_block`) and Sparse XMLSS (`paste_sparse_xmlss`)
+    //     date fallback + bold + col_styles onto `(locked=false, hidden=true)` cells preserve both bits!
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set_style(8, 0, unlocked_hid);
+        sh.set_style(8, 1, unlocked_hid);
+        sh.set_style(9, 0, unlocked_hid);
+        sh.set_style(9, 1, unlocked_hid);
+    }
+    let office_block = crate::office_clipboard::OfficeBlock {
+        rows: vec![vec![
+            crate::office_clipboard::OfficeCell {
+                text: "2026-05-01T00:00:00.000".into(),
+                kind: 3,
+                ..Default::default()
+            },
+            crate::office_clipboard::OfficeCell {
+                text: "OfficeStyled".into(),
+                kind: 1,
+                bold: true,
+                fill: Some([12, 34, 56]),
+                ..Default::default()
+            },
+        ]],
+    };
+    app.sel = (8, 0);
+    app.sel_end = (8, 0);
+    assert!(app.paste_office_block(&office_block), "paste_office_block: {}", app.status);
+    let st_off_date = app.wb.styles.get(app.wb.sheet(0).style_of(8, 0));
+    assert_eq!(st_off_date.format, "yyyy-mm-dd");
+    assert_eq!((st_off_date.locked, st_off_date.hidden), (false, true), "office date fallback bits");
+    let st_off_bold = app.wb.styles.get(app.wb.sheet(0).style_of(8, 1));
+    assert!(st_off_bold.bold);
+    assert_eq!((st_off_bold.locked, st_off_bold.hidden), (false, true), "office styled cell bits");
+
+    let xmlss_sparse = sheetcore::clipboard_xmlss::SparseBlock {
+        rows: 1,
+        cols: 2,
+        full_columns: false,
+        date1904: false,
+        styles: vec![
+            sheetcore::clipboard_xmlss::Style::default(),
+            sheetcore::clipboard_xmlss::Style {
+                bold: true,
+                fill: Some([90, 80, 70]),
+                ..Default::default()
+            },
+            sheetcore::clipboard_xmlss::Style {
+                italic: true,
+                ..Default::default()
+            },
+        ],
+        col_styles: vec![(0, 2), (1, 2)],
+        cells: vec![
+            sheetcore::clipboard_xmlss::SparseCell {
+                row: 0,
+                col: 0,
+                text: "2026-06-15T00:00:00.000".into(),
+                kind: sheetcore::clipboard_xmlss::Kind::DateTime,
+                r1c1_formula: None,
+                style_idx: 0,
+                has_explicit_style: true,
+                colspan: 1,
+                rowspan: 1,
+            },
+            sheetcore::clipboard_xmlss::SparseCell {
+                row: 0,
+                col: 1,
+                text: "XmlssStyled".into(),
+                kind: sheetcore::clipboard_xmlss::Kind::Text,
+                r1c1_formula: None,
+                style_idx: 1,
+                has_explicit_style: true,
+                colspan: 1,
+                rowspan: 1,
+            },
+        ],
+    };
+    app.sel = (9, 0);
+    app.sel_end = (9, 0);
+    assert!(app.paste_sparse_xmlss(&xmlss_sparse), "paste_sparse_xmlss: {}", app.status);
+    let st_xs_date = app.wb.styles.get(app.wb.sheet(0).style_of(9, 0));
+    assert_eq!(st_xs_date.format, "yyyy-mm-dd");
+    assert_eq!((st_xs_date.locked, st_xs_date.hidden), (false, true), "xmlss sparse date fallback bits");
+    let st_xs_bold = app.wb.styles.get(app.wb.sheet(0).style_of(9, 1));
+    assert!(st_xs_bold.bold);
+    assert_eq!((st_xs_bold.locked, st_xs_bold.hidden), (false, true), "xmlss sparse styled cell bits");
 }
 
 #[test]
@@ -25684,4 +25772,48 @@ fn m3_programmatic_selection_shortcuts_and_jumps_honor_select_locked_and_unlocke
     let goto_res = app.apply_goto_ranges(Some(1), &[((0, 0), (0, 0))]);
     assert!(goto_res.is_err(), "cross-sheet goto to blocked Sheet2!A1 must fail");
     assert_eq!(app.sheet_idx, 0, "blocked cross-sheet goto must not switch active sheet");
+
+    // 9) >8,192 alternating locked/unlocked explicit runs on a >65k-cell rect must fail closed
+    //    (NEVER emit any rect containing a blocked cell) for BOTH select_locked=false and select_unlocked=false!
+    let mut app_big = self::app();
+    let u_big = app_big.wb.styles.intern(CellStyle { locked: false, ..Default::default() });
+    {
+        let sh = app_big.wb.sheet_mut(0);
+        // Col 0: unlocked column with 9,000 alternating explicit locked rows (0, 2, 4, ..., 17_998).
+        sh.set_col_style(0, u_big);
+        // Col 1: default locked column with 9,000 alternating explicit unlocked rows (0, 2, 4, ..., 17_998).
+        for i in 0..9_000u32 {
+            sh.set_style(i * 2, 0, 0);
+            sh.set_style(i * 2, 1, u_big);
+        }
+        sh.protection = Some(SheetProtection {
+            sheet: true,
+            perms: ProtPerms {
+                select_locked: false,
+                select_unlocked: true,
+                ..ProtPerms::default()
+            },
+            ..SheetProtection::default()
+        });
+    }
+    let filtered_unlocked = app_big.filter_selectable_rects_on(0, vec![(0, 0, 100_000, 0)]);
+    assert!(!filtered_unlocked.is_empty(), "must still select bounded unlocked pieces");
+    for &(r1, c1, r2, c2) in &filtered_unlocked {
+        assert!(
+            !app_big.rect_sel_blocked_on(0, (r1, c1), (r2, c2)),
+            "select_locked=false emitted blocked rect ({r1},{c1})..=({r2},{c2})"
+        );
+    }
+
+    // Symmetric case: select_locked=true, select_unlocked=false over col 1 (9,000 explicit unlocked runs).
+    app_big.wb.sheet_mut(0).protection.as_mut().unwrap().perms.select_locked = true;
+    app_big.wb.sheet_mut(0).protection.as_mut().unwrap().perms.select_unlocked = false;
+    let filtered_locked = app_big.filter_selectable_rects_on(0, vec![(0, 1, 100_000, 1)]);
+    assert!(!filtered_locked.is_empty(), "must still select bounded locked pieces");
+    for &(r1, c1, r2, c2) in &filtered_locked {
+        assert!(
+            !app_big.rect_sel_blocked_on(0, (r1, c1), (r2, c2)),
+            "select_unlocked=false emitted blocked rect ({r1},{c1})..=({r2},{c2})"
+        );
+    }
 }

@@ -8631,6 +8631,48 @@ impl Workbook {
             return;
         }
         let end_c = c0 + cols - 1;
+        let dst_protected = self.sheets[sheet_idx]
+            .protection
+            .as_ref()
+            .is_some_and(|p| p.sheet);
+        if dst_protected {
+            let mut prot_cache: std::collections::HashMap<(bool, bool, u16), u16> =
+                std::collections::HashMap::new();
+            if full_columns {
+                if let Some((r1, cr1, r2, cr2)) = clear_cells_rect {
+                    self.sheets[sheet_idx].clear_cells_rect(r1, cr1, r2, cr2);
+                }
+                let mut defaults = vec![0u16; cols as usize];
+                for &(rel_c, sid) in col_styles {
+                    if let Some(slot) = defaults.get_mut(rel_c as usize) {
+                        *slot = sid;
+                    }
+                }
+                self.apply_style_id_full_cols_preserving_protection(
+                    sheet_idx,
+                    c0,
+                    end_c,
+                    |cc| defaults[(cc - c0) as usize],
+                    &mut prot_cache,
+                );
+                return;
+            }
+            for &(rel_c, col_sid) in col_styles {
+                if rel_c >= cols || col_sid == 0 {
+                    continue;
+                }
+                let cc = c0 + rel_c;
+                for &(r1, r2) in runs {
+                    self.apply_style_id_rect_preserving_protection(
+                        sheet_idx,
+                        (r1, cc, r2, cc),
+                        col_sid,
+                        &mut prot_cache,
+                    );
+                }
+            }
+            return;
+        }
         let target = &mut self.sheets[sheet_idx];
         if full_columns {
             if let Some((r1, cr1, r2, cr2)) = clear_cells_rect {

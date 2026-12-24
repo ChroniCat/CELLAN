@@ -3235,9 +3235,21 @@ impl SheetApp {
                     }
                     let b = c.resolve_style(false, &p.style_palette).0;
                     let a = c.resolve_style(true, &p.style_palette).0;
-                    let default_st = self.wb.styles.get(0);
-                    let b_bits = b.map_or((default_st.locked, default_st.hidden), |st| (st.locked, st.hidden));
-                    let a_bits = a.map_or((default_st.locked, default_st.hidden), |st| (st.locked, st.hidden));
+                    let inherited_sid = sheet_ref
+                        .row_styles
+                        .get(&c.row)
+                        .or_else(|| sheet_ref.col_styles.get(&c.col))
+                        .copied()
+                        .unwrap_or(0);
+                    let inherited_st = self.wb.styles.get(inherited_sid);
+                    let b_bits = b.map_or(
+                        (inherited_st.locked, inherited_st.hidden),
+                        |st| (st.locked, st.hidden),
+                    );
+                    let a_bits = a.map_or(
+                        (inherited_st.locked, inherited_st.hidden),
+                        |st| (st.locked, st.hidden),
+                    );
                     b_bits != a_bits
                 }) {
                     return Err("工作表受保护，不能更改单元格保护属性".into());
@@ -3481,26 +3493,33 @@ impl SheetApp {
                         {
                             return Err("工作表受保护，不能更改粘贴格式".into());
                         }
-                        if protection.sheet
-                            && p.cells.iter().filter(|c| c.sheet == s.sheet).any(|c| {
+                        if protection.sheet {
+                            let sheet_ref = self.wb.sheet(s.sheet);
+                            if p.cells.iter().filter(|c| c.sheet == s.sheet).any(|c| {
                                 if !c.changes_style() {
                                     return false;
                                 }
                                 let b = c.resolve_style(false, &p.style_palette).0;
                                 let a = c.resolve_style(true, &p.style_palette).0;
-                                let default_st = self.wb.styles.get(0);
+                                let inherited_sid = sheet_ref
+                                    .row_styles
+                                    .get(&c.row)
+                                    .or_else(|| sheet_ref.col_styles.get(&c.col))
+                                    .copied()
+                                    .unwrap_or(0);
+                                let inherited_st = self.wb.styles.get(inherited_sid);
                                 let b_bits = b.map_or(
-                                    (default_st.locked, default_st.hidden),
+                                    (inherited_st.locked, inherited_st.hidden),
                                     |st| (st.locked, st.hidden),
                                 );
                                 let a_bits = a.map_or(
-                                    (default_st.locked, default_st.hidden),
+                                    (inherited_st.locked, inherited_st.hidden),
                                     |st| (st.locked, st.hidden),
                                 );
                                 b_bits != a_bits
-                            })
-                        {
-                            return Err("工作表受保护，不能更改单元格保护属性".into());
+                            }) {
+                                return Err("工作表受保护，不能更改单元格保护属性".into());
+                            }
                         }
                         if s.changed_format_ranges().into_iter().any(|area| {
                             crate::column_clip::rect_has_any_locked(
@@ -6827,6 +6846,71 @@ mod track_d_tests {
             app.check_room_tx_protection(0, CellShiftPhase::Forward, &hidden_room_patch)
                 .is_err(),
             "ConditionalPaste must reject Style::hidden flip on protected sheet"
+        );
+
+        // 2b) Inherited col_style/row_style resolution in ConditionalPaste protection check:
+        //     (i) False-rejection guard: col 2 inherits unlocked (locked=false, hidden=false);
+        //         writing explicit unlocked+bold (b=None -> a=Some(unlocked+bold)) MUST be accepted
+        //         by BOTH check_room_tx_protection and check_room_tx_inner!
+        //     (ii) Security-bypass guard: col 3 inherits (locked=false, hidden=true);
+        //         writing explicit default (locked=true, hidden=false) (b=None -> a=Some(default))
+        //         MUST be rejected by BOTH check_room_tx_protection and check_room_tx_inner!
+        let unlocked_bold = app.wb.styles.intern(CellStyle {
+            locked: false,
+            hidden: false,
+            bold: true,
+            ..Default::default()
+        });
+        let locked_default_bold = app.wb.styles.intern(CellStyle {
+            locked: true,
+            hidden: false,
+            bold: true,
+            ..Default::default()
+        });
+        app.wb.sheets[0].set_col_style(2, unlocked);
+        app.wb.sheets[0].set_col_style(3, unlocked_hidden);
+        let mut after_ok = app.wb.clone();
+        after_ok.sheets[0].set_style(0, 2, unlocked_bold);
+        let ok_cp = sheetcore::cell_shift_patch::ConditionalPastePatch::between_reorder(
+            &app.wb,
+            &after_ok,
+            0,
+            (0, 2, 0, 2),
+            false,
+        )
+        .expect("patch from inherited unlocked col_style to explicit unlocked bold");
+        let ok_room_patch = RoomTxPatch::ConditionalPaste(ok_cp);
+        assert!(
+            app.check_room_tx_protection(0, CellShiftPhase::Forward, &ok_room_patch)
+                .is_ok(),
+            "inherited unlocked col_style -> explicit unlocked bold must not be falsely rejected"
+        );
+        assert!(
+            app.check_room_tx_inner(1, CellShiftPhase::Forward, &ok_room_patch, false)
+                .is_ok(),
+            "check_room_tx_inner must accept inherited unlocked -> explicit unlocked bold"
+        );
+
+        let mut after_bypass = app.wb.clone();
+        after_bypass.sheets[0].set_style(0, 3, locked_default_bold);
+        let bypass_cp = sheetcore::cell_shift_patch::ConditionalPastePatch::between_reorder(
+            &app.wb,
+            &after_bypass,
+            0,
+            (0, 3, 0, 3),
+            false,
+        )
+        .expect("patch attempting to flip inherited (locked=false, hidden=true) to (locked=true, hidden=false)");
+        let bypass_room_patch = RoomTxPatch::ConditionalPaste(bypass_cp);
+        assert!(
+            app.check_room_tx_protection(0, CellShiftPhase::Forward, &bypass_room_patch)
+                .is_err(),
+            "must reject flipping inherited (locked=false, hidden=true) to (locked=true, hidden=false)"
+        );
+        assert!(
+            app.check_room_tx_inner(1, CellShiftPhase::Forward, &bypass_room_patch, false)
+                .is_err(),
+            "check_room_tx_inner must reject flipping inherited (locked=false, hidden=true)"
         );
 
         // 3) C8: RoomTxPatch::AxisPermute (MoveRows) requires BOTH InsertRows + DeleteRows AND

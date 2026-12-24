@@ -3901,9 +3901,13 @@ impl SheetApp {
             .protection
             .as_ref()
             .is_some_and(|p| p.sheet);
-        let styles_change = target_sid != 0 && {
+        let need_fmt_check = self.wb.sheet(si).protection.as_ref().is_some_and(|p| {
+            p.sheet && !p.can(sheetcore::protection::ProtOp::FormatCells)
+        });
+        let styles_change = need_fmt_check && target_sid != 0 && {
             let sh = self.wb.sheet(si);
             let target_st = self.wb.styles.get(target_sid);
+            let mut cmp = target_st.clone();
             vis_rows.iter().any(|&(vr1, vr2)| {
                 (vr1..=vr2).any(|r| {
                     (c1..=c2).any(|c| {
@@ -3911,11 +3915,7 @@ impl SheetApp {
                         if old_sid == target_sid {
                             return false;
                         }
-                        if !protected {
-                            return true;
-                        }
                         let old_st = self.wb.styles.get(old_sid);
-                        let mut cmp = target_st.clone();
                         (cmp.locked, cmp.hidden) = (old_st.locked, old_st.hidden);
                         &cmp != old_st
                     })

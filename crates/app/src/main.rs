@@ -5183,49 +5183,92 @@ impl SheetApp {
                 }
                 continue;
             }
-            // Large mixed rect (> 65,536 cells): compute exact unlocked sub-rectangles in O(sparse).
+            // Large mixed rect (> 65,536 cells): compute exact unlocked sub-rectangles in O(sparse),
+            // strictly bounded to avoid O(N^2) fragmentation and ALWAYS validated fail-closed.
+            const MAX_WORK_RECTS: usize = 1_024;
+            const MAX_EXPLICIT_RUNS: usize = 4_096;
             let mut unlocked: Vec<(u32, u32, u32, u32)> = Vec::new();
+            let mut truncated = false;
             sh.col_styles.visit_range_segments(c1, c2, |lo, hi, opt| {
                 if !self.wb.styles.get(opt.unwrap_or(0)).locked {
-                    unlocked.push((r1, lo, r2, hi));
+                    if unlocked.len() >= MAX_WORK_RECTS {
+                        truncated = true;
+                    } else {
+                        unlocked.push((r1, lo, r2, hi));
+                    }
                 }
             });
             for sp in sh.row_styles.spans_in_range(r1, r2) {
+                if unlocked.len() >= MAX_WORK_RECTS {
+                    truncated = true;
+                    break;
+                }
                 let rr = (sp.start.max(r1), c1, sp.end.min(r2), c2);
                 if rr.0 > rr.2 {
                     continue;
                 }
-                unlocked = sheetcore::cf::subtract_rect(&unlocked, rr);
+                if !unlocked.is_empty() {
+                    unlocked = sheetcore::cf::subtract_rect(&unlocked, rr);
+                }
                 if !self.wb.styles.get(sp.style_id).locked {
+                    if unlocked.len() >= MAX_WORK_RECTS {
+                        truncated = true;
+                        break;
+                    }
                     unlocked.push(rr);
                 }
             }
+            let base_had_unlocked = !unlocked.is_empty();
             let mut explicit_budget = 0usize;
-            sh.styles.visit_rect_style_runs(rect, |col, r_lo, r_hi, sid| {
-                explicit_budget += 1;
-                if explicit_budget > 8_192 {
-                    return std::ops::ControlFlow::Break(());
-                }
-                let er = (r_lo, col, r_hi, col);
-                unlocked = sheetcore::cf::subtract_rect(&unlocked, er);
-                if !self.wb.styles.get(sid).locked {
-                    unlocked.push(er);
-                }
-                std::ops::ControlFlow::Continue(())
-            });
-            for pr in &sh.protected_ranges {
-                if !self.range_edit_allowed(sh.identity, pr) {
-                    continue;
-                }
-                for &(pr1, pc1, pr2, pc2) in &pr.sqref {
-                    let a = pr1.min(pr2).max(r1);
-                    let b = pc1.min(pc2).max(c1);
-                    let d = pr1.max(pr2).min(r2);
-                    let e = pc1.max(pc2).min(c2);
-                    if a <= d && b <= e {
-                        let clipped = (a, b, d, e);
-                        unlocked = sheetcore::cf::subtract_rect(&unlocked, clipped);
-                        unlocked.push(clipped);
+            if !truncated {
+                sh.styles.visit_rect_style_runs(rect, |col, r_lo, r_hi, sid| {
+                    explicit_budget += 1;
+                    if explicit_budget > MAX_EXPLICIT_RUNS || unlocked.len() >= MAX_WORK_RECTS {
+                        truncated = true;
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    let er = (r_lo, col, r_hi, col);
+                    if base_had_unlocked && !unlocked.is_empty() {
+                        unlocked = sheetcore::cf::subtract_rect(&unlocked, er);
+                        if unlocked.len() >= MAX_WORK_RECTS {
+                            truncated = true;
+                            return std::ops::ControlFlow::Break(());
+                        }
+                    }
+                    if !self.wb.styles.get(sid).locked {
+                        unlocked.push(er);
+                    }
+                    std::ops::ControlFlow::Continue(())
+                });
+            }
+            if !truncated {
+                for pr in &sh.protected_ranges {
+                    if !self.range_edit_allowed(sh.identity, pr) {
+                        continue;
+                    }
+                    for &(pr1, pc1, pr2, pc2) in &pr.sqref {
+                        if unlocked.len() >= MAX_WORK_RECTS {
+                            truncated = true;
+                            break;
+                        }
+                        let a = pr1.min(pr2).max(r1);
+                        let b = pc1.min(pc2).max(c1);
+                        let d = pr1.max(pr2).min(r2);
+                        let e = pc1.max(pc2).min(c2);
+                        if a <= d && b <= e {
+                            let clipped = (a, b, d, e);
+                            if !unlocked.is_empty() {
+                                unlocked = sheetcore::cf::subtract_rect(&unlocked, clipped);
+                            }
+                            if unlocked.len() >= MAX_WORK_RECTS {
+                                truncated = true;
+                                break;
+                            }
+                            unlocked.push(clipped);
+                        }
+                    }
+                    if truncated {
+                        break;
                     }
                 }
             }
@@ -5235,7 +5278,7 @@ impl SheetApp {
                 let mut locked = vec![rect];
                 for u in unlocked {
                     locked = sheetcore::cf::subtract_rect(&locked, u);
-                    if locked.is_empty() {
+                    if locked.is_empty() || locked.len() >= MAX_WORK_RECTS {
                         break;
                     }
                 }
@@ -5245,6 +5288,11 @@ impl SheetApp {
             for piece in pieces {
                 if out.len() >= MAX_FILTERED_RECTS {
                     break;
+                }
+                // Fail-closed invariant: never emit any rectangle containing a blocked cell,
+                // even if sparse decomposition hit `MAX_WORK_RECTS` / `MAX_EXPLICIT_RUNS`.
+                if self.rect_sel_blocked_on(sheet, (piece.0, piece.1), (piece.2, piece.3)) {
+                    continue;
                 }
                 out.push(piece);
             }

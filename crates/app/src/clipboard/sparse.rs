@@ -1754,6 +1754,13 @@ impl SheetApp {
                 }
             }
         }
+        let dst_protected = self
+            .wb
+            .sheet(si)
+            .protection
+            .as_ref()
+            .is_some_and(|p| p.sheet);
+        let mut prot_cache: HashMap<(bool, bool, u16), u16> = HashMap::new();
         let full_col_styles =
             use_cow && block.full_columns && !dest_rows.filtered && policy.writes_styles();
         if full_col_styles {
@@ -1768,6 +1775,18 @@ impl SheetApp {
             );
         } else if use_cow {
             dest_rows.clear(self.wb.sheet_mut(si), c0, target_rect.3, &policy);
+            if dst_protected
+                && policy.writes_styles()
+                && let Some(ref before_sheet) = before_cow
+            {
+                self.wb.apply_protected_format_reset_rows(
+                    si,
+                    before_sheet,
+                    c0,
+                    target_rect.3,
+                    dest_rows.as_mapped(),
+                );
+            }
             if !resolved_col_styles_list.is_empty() {
                 let runs = dest_rows.as_mapped().intervals();
                 self.wb.apply_xmlss_col_styles(
@@ -1793,6 +1812,13 @@ impl SheetApp {
                         .or_else(|| self.wb.sheet(si).col_styles.get(&cc))
                         .copied()
                         .unwrap_or(0);
+                    let inherited = if dst_protected {
+                        let old_sid = self.wb.sheet(si).style_of(rr, cc);
+                        self.wb
+                            .protected_format_id(old_sid, inherited, &mut prot_cache)
+                    } else {
+                        inherited
+                    };
                     self.wb.sheet_mut(si).set_style(rr, cc, inherited);
                 }
             }
@@ -1888,6 +1914,13 @@ impl SheetApp {
                                             format: "yyyy-mm-dd".into(),
                                             ..Default::default()
                                         });
+                                        let sid = if dst_protected {
+                                            let old_sid = self.wb.sheet(si).style_of(r, c);
+                                            self.wb
+                                                .protected_format_id(old_sid, sid, &mut prot_cache)
+                                        } else {
+                                            sid
+                                        };
                                         self.wb.sheet_mut(si).set_style(r, c, sid);
                                         had_date_fallback = true;
                                     }
@@ -1937,6 +1970,13 @@ impl SheetApp {
                     None
                 };
                 if let Some(id) = resolved_id {
+                    let id = if dst_protected {
+                        let old_sid = self.wb.sheet(si).style_of(r, c);
+                        self.wb
+                            .protected_format_id(old_sid, id, &mut prot_cache)
+                    } else {
+                        id
+                    };
                     self.wb.sheet_mut(si).set_style(r, c, id);
                 }
             }
