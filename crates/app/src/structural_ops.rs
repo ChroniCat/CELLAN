@@ -3431,6 +3431,18 @@ pub(crate) fn transfer_sheet_to_workbook(
             })
             .collect();
         let mut cloned = ctx.wb.sheets[from].clone();
+        let unsupported = cloned
+            .charts
+            .iter()
+            .filter(|ch| matches!(ch.kind, sheetcore::charts::ChartKind::Unknown))
+            .count();
+        if !copy && unsupported > 0 {
+            // Such charts cannot be rebuilt in another package; a move would delete them.
+            *ctx.status = format!(
+                "工作表含 {unsupported} 个暂不支持跨工作簿移动的图表，移动会丢失这些图表。请勾选「建立副本」"
+            );
+            return false;
+        }
         if cloned
             .pictures
             .iter()
@@ -9227,6 +9239,23 @@ mod tests {
             !host.wb.sheet(0).in_place_advanced_filter,
             "undoing reapply_filter on stale table filter must keep in_place_advanced_filter = false"
         );
+    }
+
+    #[test]
+    fn moving_a_sheet_refuses_to_drop_charts_it_cannot_rebuild() {
+        use sheetcore::charts::{Chart, ChartKind};
+        let _env = crate::test_env::TestEnv::new("transfer-unknown-chart");
+        let ctx = eframe::egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.wb.sheets.push(Sheet::new("Charts"));
+        app.wb.sheet_mut(1).charts.push(Chart { kind: ChartKind::Unknown, ..Chart::default() });
+        assert!(!transfer_sheet_to_workbook(&mut *app, 1, usize::MAX, false));
+        assert_eq!(app.wb.sheets.len(), 2);
+        assert_eq!(app.wb.sheet(1).charts.len(), 1);
+        assert!(app.status.contains("建立副本"), "{}", app.status);
+        assert!(transfer_sheet_to_workbook(&mut *app, 1, usize::MAX, true));
     }
 
     #[test]

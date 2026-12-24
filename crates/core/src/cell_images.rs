@@ -588,12 +588,25 @@ fn collect_sheet_image_ids<'a>(
     calc: &mut Option<Calc<'a>>,
     ids: &mut HashSet<String>,
 ) {
+    let mut computed = false;
     for (loc, cell) in book.sheets[si].formula_cells() {
         if let Some(fr) = cell.formula_ref()
             && !referenced_ids(&fr.as_cow(), loc.row, loc.col, ids)
         {
+            computed = true;
             calc.get_or_insert_with(|| Calc::new(book))
                 .collect_image_ids(si, loc.row, loc.col, ids);
+        }
+    }
+    // A computed number shows one picture now and another once its input changes. Keep every
+    // picture whose number is listed on this sheet.
+    if computed && !book.cell_images.is_empty() {
+        for (_, cell) in book.sheets[si].iter() {
+            if let Some(id) = cell.value.as_str()
+                && book.cell_images.contains_key(id)
+            {
+                ids.insert(id.to_string());
+            }
         }
     }
 }

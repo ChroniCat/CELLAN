@@ -452,7 +452,23 @@ impl PortableTextBox {
     }
 
     pub fn matches_live(&self, live: &TextBox) -> bool {
-        *self == Self::from_textbox(live)
+        let live = Self::from_textbox(live);
+        *self == live || {
+            let mut known = self.clone();
+            known.keep_unsent(self, &live);
+            known == live
+        }
+    }
+
+    /// Clients of protocol generation 12 leave these fields out. When both sides of their edit
+    /// lack one, it was not cleared: keep what the live shape has.
+    fn keep_unsent(&mut self, before: &Self, live: &Self) {
+        if self.textlink.is_empty() && before.textlink.is_empty() {
+            self.textlink.clone_from(&live.textlink);
+        }
+        if self.macro_name.is_empty() && before.macro_name.is_empty() {
+            self.macro_name.clone_from(&live.macro_name);
+        }
     }
 }
 
@@ -504,8 +520,23 @@ impl CanvasTextBoxDiff {
     }
 
     pub fn apply_committed(&self, sh: &mut Sheet, forward: bool) {
-        let desired = if forward { &self.after } else { &self.before };
-        sh.textboxes = desired.iter().map(PortableTextBox::to_textbox).collect();
+        let (from, desired) = if forward { (&self.before, &self.after) } else { (&self.after, &self.before) };
+        sh.textboxes = desired
+            .iter()
+            .enumerate()
+            .map(|(i, target)| {
+                let source = if forward {
+                    self.survivor_map.get(i).copied().flatten()
+                } else {
+                    self.survivor_map.iter().position(|&bi| bi == Some(i))
+                };
+                let mut target = target.clone();
+                if let Some((before, live)) = source.and_then(|k| from.get(k).zip(sh.textboxes.get(k))) {
+                    target.keep_unsent(before, &PortableTextBox::from_textbox(live));
+                }
+                target.to_textbox()
+            })
+            .collect();
         sh.textboxes_dirty = true;
     }
 
@@ -712,7 +743,7 @@ fn valid_portable_series(s: &PortableChartSeries) -> bool {
             .iter()
             .all(|x| x.len() <= MAX_THREAD_ENTRY_TEXT_BYTES)
         && s.raw_dlbls_ext.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
-        && s.raw_ser_ext.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
+        && s.raw_ser_ext.len() <= crate::cell_shift_patch::MAX_CHART_FRAGMENT_BYTES
 }
 
 fn valid_label_opts(l: &LabelOpts) -> bool {
@@ -905,6 +936,23 @@ impl PortableChart {
         }
     }
 
+    /// Clients of protocol generation 12 leave the raw series XML out. When both sides of their
+    /// edit lack it, it was not cleared: keep what the live chart has.
+    fn keep_unsent_series_xml(ch: &mut Chart, before: Option<&Self>, live: &Chart) {
+        let Some(before) = before else { return };
+        if ch.series.len() != live.series.len() || before.series.len() != live.series.len() {
+            return;
+        }
+        for ((dst, old), now) in ch.series.iter_mut().zip(&before.series).zip(&live.series) {
+            if dst.raw_custom_err_bars.is_empty() && old.raw_custom_err_bars.is_empty() {
+                dst.raw_custom_err_bars.clone_from(&now.raw_custom_err_bars);
+            }
+            if dst.raw_ser_ext.is_empty() && old.raw_ser_ext.is_empty() {
+                dst.raw_ser_ext.clone_from(&now.raw_ser_ext);
+            }
+        }
+    }
+
     pub fn to_chart(&self, uid: Option<ChartUid>, content_dirty: bool) -> Chart {
         Chart {
             uid: uid.unwrap_or_else(ChartUid::next),
@@ -1056,6 +1104,17 @@ impl PortableChart {
     /// - Ignores cached series arrays whenever the corresponding `*_ref` is non-empty.
     pub fn matches_live(&self, live: &Chart) -> bool {
         let live_p = Self::from_chart(live);
+        let mut known = std::borrow::Cow::Borrowed(self);
+        if !self.same_chart_content(&live_p) && self.series.len() == live_p.series.len() {
+            for ((dst, src), now) in known.to_mut().series.iter_mut().zip(&self.series).zip(&live_p.series) {
+                if src.raw_custom_err_bars.is_empty() {
+                    dst.raw_custom_err_bars.clone_from(&now.raw_custom_err_bars);
+                }
+                if src.raw_ser_ext.is_empty() {
+                    dst.raw_ser_ext.clone_from(&now.raw_ser_ext);
+                }
+            }
+        }
         let part_ok = self.part.is_empty()
             || live_p.part.is_empty()
             || (self.part == live_p.part
@@ -1068,7 +1127,7 @@ impl PortableChart {
             && self.anchor == live_p.anchor
             && self.placement == live_p.placement
             && self.lock_aspect == live_p.lock_aspect
-            && self.same_chart_content(&live_p)
+            && known.same_chart_content(&live_p)
     }
 }
 
@@ -1221,6 +1280,7 @@ impl CanvasChartDiff {
                             Some(live.uid),
                             if content_same { live.content_dirty } else { true },
                         );
+                        PortableChart::keep_unsent_series_xml(&mut ch, self.before.get(bi), live);
                         if ch.part.is_empty() && !live.part.is_empty() {
                             ch.part = live.part.clone();
                             ch.drawing = live.drawing.clone();
@@ -1306,6 +1366,7 @@ impl CanvasChartDiff {
                             Some(live.uid),
                             if content_same { live.content_dirty } else { true },
                         );
+                        PortableChart::keep_unsent_series_xml(&mut ch, self.after.get(ai), live);
                         if ch.part.is_empty() && !live.part.is_empty() {
                             ch.part = live.part.clone();
                             ch.drawing = live.drawing.clone();

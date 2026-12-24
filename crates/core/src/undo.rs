@@ -1228,6 +1228,8 @@ impl Action {
 #[derive(Clone, Debug, Default)]
 pub struct NoteUndoEdit {
     pub rich: Vec<(usize, (u32,u32), Option<Vec<crate::richtext::RichRun>>, Option<Vec<crate::richtext::RichRun>>)>,
+    /// Pictures placed in cells (`Sheet::rich_vm`) that a sort or bulk edit moved.
+    pub vm: Vec<(usize, (u32, u32), Option<u32>, Option<u32>)>,
     pub links: Vec<crate::hyperlinks::LinkChange>,
     pub notes: Vec<(usize, (u32, u32), Option<crate::notes::Note>, Option<crate::notes::Note>)>,
     pub threads: Vec<(
@@ -1241,9 +1243,11 @@ pub struct NoteUndoEdit {
 impl NoteUndoEdit {
     pub fn is_empty(&self) -> bool {
         self.notes.is_empty() && self.threads.is_empty() && self.links.is_empty() && self.rich.is_empty()
+            && self.vm.is_empty()
     }
 
     pub(crate) fn all_on_sheet(&self, sheet: usize) -> bool {
+        self.vm.iter().all(|&(si, ..)| si == sheet) &&
         self.rich.iter().all(|&(si, ..)| si == sheet)
             && self.links.iter().all(|&(si, ..)| si == sheet)
             && self.notes.iter().all(|&(si, ..)| si == sheet)
@@ -1286,6 +1290,7 @@ impl NoteUndoEdit {
                 + run.font.as_ref().map_or(0,String::len)).sum::<usize>()
         }).sum::<usize>();
         note_b + thread_b + links_b + std::mem::size_of_val(self.rich.as_slice()) + rich_b
+            + std::mem::size_of_val(self.vm.as_slice())
     }
 
     pub fn extend(&mut self, other: NoteUndoEdit) {
@@ -1293,13 +1298,24 @@ impl NoteUndoEdit {
         self.threads.extend(other.threads);
         self.links.extend(other.links);
         self.rich.extend(other.rich);
+        self.vm.extend(other.vm);
     }
 
     pub fn between_sheet(sheet_idx: usize, before: &Sheet, after: &Sheet) -> Option<Self> {
-        if before.notes == after.notes && before.threads == after.threads && before.hyperlinks == after.hyperlinks && before.rich == after.rich {
+        if before.notes == after.notes && before.threads == after.threads && before.hyperlinks == after.hyperlinks && before.rich == after.rich
+            && before.rich_vm == after.rich_vm {
             return None;
         }
         let mut out = Self::default();
+        if before.rich_vm != after.rich_vm {
+            let keys: std::collections::BTreeSet<_> = before.rich_vm.keys().chain(after.rich_vm.keys())
+                .map(|k| (k.row, k.col)).collect();
+            for pos in keys {
+                let key = CellRef::new(pos.0, pos.1);
+                let (b, a) = (before.rich_vm.get(&key).copied(), after.rich_vm.get(&key).copied());
+                if b != a { out.vm.push((sheet_idx, pos, b, a)); }
+            }
+        }
         if before.rich != after.rich {
             let keys: std::collections::BTreeSet<_> = before.rich.keys().chain(after.rich.keys()).copied().collect();
             for pos in keys {
@@ -1369,7 +1385,24 @@ impl NoteUndoEdit {
         sheet.rich_dirty = true;
     }
 
+    /// Bind or release the in-cell pictures. A cell that holds something else by now (its replay
+    /// was refused) must not get one: such a picture cell always stores an error value.
+    fn apply_vm(sheet: &mut Sheet, pos: (u32, u32), target: Option<u32>) {
+        let key = CellRef::new(pos.0, pos.1);
+        match target {
+            Some(vm) if matches!(sheet.value_ref(pos.0, pos.1).as_ref(), crate::Value::Error(_)) => {
+                sheet.rich_vm.insert(key, vm);
+            }
+            _ => {
+                sheet.rich_vm.remove(&key);
+            }
+        }
+    }
+
     pub fn apply_on_sheet(&self, sheet: &mut Sheet, redo: bool) {
+        for &(_, pos, before, after) in &self.vm {
+            Self::apply_vm(sheet, pos, if redo { after } else { before });
+        }
         for (_, pos, before, after) in &self.rich {
             Self::set_reordered_runs(sheet, *pos, if redo { after } else { before });
         }
@@ -1511,6 +1544,11 @@ impl NoteUndoEdit {
         &mut self, sheets: &mut [Sheet], redo: bool, skipped: &mut usize,
         checked: Option<&HashSet<(usize, (u32, u32))>>,
     ) {
+        for &(si, pos, before, after) in &self.vm {
+            if let Some(sheet) = sheets.get_mut(si) {
+                Self::apply_vm(sheet, pos, if redo { after } else { before });
+            }
+        }
         self.rich.retain(|(si,pos,before,after)| {
             let Some(sheet) = sheets.get_mut(*si) else { *skipped += 1; return false };
             let (expected, target) = if redo { (before,after) } else { (after,before) };
@@ -7735,6 +7773,7 @@ impl CowBatchAction {
                 let before_threads = note_edit.threads.len();
                 note_edit.threads.retain(|(si, ..)| !dead_sheets.contains(si));
                 combined.skipped += before_threads - note_edit.threads.len();
+                note_edit.vm.retain(|(si, ..)| !dead_sheets.contains(si));
                 let before_links = note_edit.links.len();
                 note_edit.links.retain(|(si, ..)| !dead_sheets.contains(si));
                 combined.skipped += before_links - note_edit.links.len();
@@ -7756,12 +7795,14 @@ impl CowBatchAction {
                     false
                 });
             }
-            note_edit.rich.retain(|(si, pos, ..)| {
+            let kept = |si: usize, pos: (u32, u32)| {
                 let k = CellRef::new(pos.0, pos.1);
                 !std::iter::once(&*self)
                     .chain(&self.extra_sheets)
-                    .any(|part| part.sheet == *si && part.excluded.contains(&k))
-            });
+                    .any(|part| part.sheet == si && part.excluded.contains(&k))
+            };
+            note_edit.rich.retain(|(si, pos, ..)| kept(*si, *pos));
+            note_edit.vm.retain(|(si, pos, ..)| kept(*si, *pos));
             let all_empty = std::iter::once(&*self)
                 .chain(&self.extra_sheets)
                 .all(|part| part.all_mask.is_empty());
@@ -10520,7 +10561,7 @@ fn target_matches(a: &Sheet, b: &Sheet) -> bool {
         && a.outline_symbols == b.outline_symbols && a.row_levels == b.row_levels && a.col_levels == b.col_levels
         && a.page == b.page && chart_refs_match(&a.charts, &b.charts, true) && a.tab_color == b.tab_color
         && a.protection == b.protection && a.protected_ranges == b.protected_ranges
-        && a.rich == b.rich && a.rich_vm == b.rich_vm && a.hyperlinks == b.hyperlinks
+        && a.rich == b.rich && a.hyperlinks == b.hyperlinks
         && a.sparklines == b.sparklines && a.textboxes == b.textboxes
         && a.display_shapes == b.display_shapes && a.foreign_anchors == b.foreign_anchors
         && a.hidden == b.hidden && a.very_hidden == b.very_hidden

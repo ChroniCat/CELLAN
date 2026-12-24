@@ -988,6 +988,7 @@ fn m4_pivot_source_duplicate_rename_delete_quoting_and_calc_pending_sheets() {
         wb.sheets.push(Sheet::new("Other"));
         wb.pivots.push(make_pivot_model(&wb, "Pivot1", 0));
         wb.pivots.push(make_pivot_model(&wb, "Pivot1", 1));
+        wb.links.push(sheetcore::xlinks::ExternalBook { index: 1, target: "External.xlsx".into(), ..Default::default() });
 
         // Chart 0: local sheet matches Orig -> MUST rebind & quote properly.
         wb.sheets[0].charts.push(Chart {
@@ -1040,6 +1041,7 @@ fn m4_pivot_source_duplicate_rename_delete_quoting_and_calc_pending_sheets() {
         let mut wb = Workbook::new_blank();
         wb.sheets[0].name = "PivotSheet".into();
         wb.sheets.push(Sheet::new("Dash"));
+        wb.links.push(sheetcore::xlinks::ExternalBook { index: 1, target: "OtherBook.xlsx".into(), ..Default::default() });
         wb.pivots.push(make_pivot_model(&wb, "PivotDel", 0));
         wb.pivots.push(make_pivot_model(&wb, "PivotKeep", 1));
 

@@ -499,6 +499,7 @@ fn patch_cells(
 ) -> Result<Option<String>> {
     let doc = Document::parse(xml)?;
     let mut edits = Vec::new();
+    let bound: std::collections::HashSet<u32> = sheet.rich_vm.values().copied().collect();
     for cell in worksheet_cells(&doc) {
         let Some((r, c)) = cell.attribute("r").and_then(crate::sparse::parse_ref) else {
             continue;
@@ -521,18 +522,16 @@ fn patch_cells(
         let attr = cell.attribute_node("vm");
         let present = attr.and_then(|a| a.value().parse::<u32>().ok());
         // Tracked per-cell `vm` follows row/col inserts, deletes, shifts, moves, and sorts.
-        // Fall back to `previous` only if a legacy/synthetic caller never populated `rich_vm`.
+        // A room undo restores cells without their binding, so an unchanged source cell gets its
+        // own back, unless that picture is known to have moved to another cell.
         let tracked = sheet.rich_vm.get(&key).copied().or_else(|| {
-            if sheet.rich_vm.is_empty()
-                && sheet
-                    .source_cells
-                    .as_ref()
-                    .is_some_and(|s| s.rich_vm.is_empty() && s.same_cell(sheet, key))
-            {
-                previous.get(&key).copied()
-            } else {
-                None
-            }
+            sheet
+                .source_cells
+                .as_ref()
+                .is_some_and(|s| s.same_cell(sheet, key))
+                .then(|| previous.get(&key).copied())
+                .flatten()
+                .filter(|vm| !bound.contains(vm))
         });
         let vm = match desired {
             Some(kind) => {

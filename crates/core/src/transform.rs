@@ -145,6 +145,7 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
         protected_ranges,
         rich,
         rich_vm,
+        overwritten_vm: _, // dropped by `coordinates_shifted`
         hyperlinks,
         sparklines,
         textboxes,

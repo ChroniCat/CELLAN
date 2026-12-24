@@ -972,6 +972,9 @@ pub struct TableCalcColChange {
     pub after: String,
 }
 
+/// Raw series XML carries its cached label texts, one per data point.
+pub(crate) const MAX_CHART_FRAGMENT_BYTES: usize = 1 << 20;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChartSeriesRefs {
     pub name_ref: String,
@@ -992,8 +995,8 @@ impl ChartSeriesRefs {
             && self.val_ref.len() <= max
             && self.size_ref.len() <= max
             && self.raw_custom_err_bars.len() <= 8
-            && self.raw_custom_err_bars.iter().all(|s| s.len() <= max)
-            && self.raw_ser_ext.len() <= max
+            && self.raw_custom_err_bars.iter().all(|s| s.len() <= MAX_CHART_FRAGMENT_BYTES)
+            && self.raw_ser_ext.len() <= MAX_CHART_FRAGMENT_BYTES
     }
 }
 
@@ -1084,8 +1087,9 @@ impl ChartRefsSnapshot {
                     && a.cat_ref == b.cat_ref
                     && a.val_ref == b.val_ref
                     && a.size_ref == b.size_ref
-                    && a.raw_custom_err_bars == b.raw_custom_err_bars
-                    && a.raw_ser_ext == b.raw_ser_ext
+                    // Generation 12 peers do not send these two.
+                    && (a.raw_custom_err_bars.is_empty() || a.raw_custom_err_bars == b.raw_custom_err_bars)
+                    && (a.raw_ser_ext.is_empty() || a.raw_ser_ext == b.raw_ser_ext)
             })
     }
 
@@ -1138,7 +1142,10 @@ impl ChartRefsSnapshot {
                     changed = true;
                 }
             }
-            if series.raw_custom_err_bars != dest.raw_custom_err_bars {
+            // Moving cells never removes these, so "none" means that the peer does not know them.
+            if !dest.raw_custom_err_bars.is_empty()
+                && series.raw_custom_err_bars != dest.raw_custom_err_bars
+            {
                 for (old_eb, new_eb) in series
                     .raw_custom_err_bars
                     .iter()
@@ -1156,7 +1163,7 @@ impl ChartRefsSnapshot {
                     .clone_from(&dest.raw_custom_err_bars);
                 changed = true;
             }
-            if series.raw_ser_ext != dest.raw_ser_ext {
+            if !dest.raw_ser_ext.is_empty() && series.raw_ser_ext != dest.raw_ser_ext {
                 if series.raw_ser_ext.contains("datalabelsRange")
                     || dest.raw_ser_ext.contains("datalabelsRange")
                 {
@@ -1206,6 +1213,29 @@ pub struct ChartRefChange {
     pub index: usize,
     pub before: ChartRefsSnapshot,
     pub after: ChartRefsSnapshot,
+}
+
+impl ChartRefChange {
+    /// Equal to `host`, apart from raw series XML that generation 12 peers do not send.
+    fn is_known_part_of(&self, host: &Self) -> bool {
+        let without_unsent = |mine: &ChartRefsSnapshot, full: &ChartRefsSnapshot| {
+            let mut full = full.clone();
+            for (series, sent) in full.series.iter_mut().zip(&mine.series) {
+                if sent.raw_custom_err_bars.is_empty() {
+                    series.raw_custom_err_bars.clear();
+                }
+                if sent.raw_ser_ext.is_empty() {
+                    series.raw_ser_ext.clear();
+                }
+            }
+            *mine == full
+        };
+        self == host
+            || (self.sheet == host.sheet
+                && self.index == host.index
+                && without_unsent(&self.before, &host.before)
+                && without_unsent(&self.after, &host.after))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2129,7 +2159,9 @@ impl CellShiftPatch {
             || self
                 .charts
                 .iter()
-                .any(|c| host_charts.get(&(c.sheet, c.index)) != Some(&c))
+                .any(|c| {
+                    host_charts.get(&(c.sheet, c.index)).is_none_or(|host| !c.is_known_part_of(host))
+                })
         {
             return None;
         }

@@ -271,7 +271,11 @@ fn h13_textbox_textlink_and_macro_full_lifecycle_structural_sheet_undo_collab_an
     raw_val.as_object_mut().unwrap().remove("macro_name");
     let legacy_ptb: PortableTextBox = serde_json::from_value(raw_val).unwrap();
     assert!(legacy_ptb.textlink.is_empty() && legacy_ptb.macro_name.is_empty());
-    assert!(!legacy_ptb.matches_live(&wb.sheets[0].textboxes[0]));
+    // A peer that never learnt these fields still describes the same shape; other differences count.
+    assert!(legacy_ptb.matches_live(&wb.sheets[0].textboxes[0]));
+    let mut moved = wb.sheets[0].textboxes[0].clone();
+    moved.text.push('!');
+    assert!(!legacy_ptb.matches_live(&moved));
 
     let mut guest = wb.clone();
     let mut edited_tbs = wb.sheets[0].textboxes.clone();
@@ -506,13 +510,14 @@ fn h14_rich_vm_structural_undo_redo_and_same_book_duplicate() {
     let mut stack = UndoStack::new();
     stack.push_structure("插入行", before, after, (0, 0, 0));
 
-    // Drift in rich_vm must be detected by structural undo CAS (`target_matches`).
+    // Losing a picture since (deleting the cell, a save) must not refuse undoing the insertion.
     let mut drifted = wb.clone();
-    drifted.sheets[0].rich_vm.insert(CellRef::new(4, 1), 99);
+    drifted.sheets[0].rich_vm.remove(&CellRef::new(4, 1));
     assert!(
-        stack.undo_workbook(&mut drifted, |_, _, _, _| true).is_none(),
-        "drifted rich_vm must block structural undo"
+        stack.undo_workbook(&mut drifted, |_, _, _, _| true).is_some(),
+        "a changed picture binding must not block structural undo"
     );
+    assert!(stack.redo_workbook(&mut drifted, |_, _, _, _| true).is_some());
 
     assert!(stack.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
     assert_eq!(wb.sheets[0].rich_vm.get(&CellRef::new(2, 1)), Some(&7));

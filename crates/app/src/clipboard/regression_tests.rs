@@ -7602,3 +7602,76 @@ fn c9_cross_workbook_paste_dispimg_multi_area_paste_special_and_collab_room() {
     guest.leave_session();
     host.leave_session();
 }
+
+#[test]
+fn paste_menu_variants_bring_cell_images_into_another_workbook() {
+    use crate::wps_menus::PasteMode;
+    let _env = TestEnv::new("paste-variants-cell-images");
+    let ctx = egui::Context::default();
+    crate::clear_test_clipboard();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    let image = |alt: &str, seed: u8| sheetcore::cell_images::CellImage {
+        data: std::sync::Arc::new(vec![0x89, b'P', b'N', b'G', seed, seed, seed, seed]),
+        ext: "png".into(),
+        alt: alt.into(),
+        width: 8,
+        height: 8,
+    };
+    app.wb.cell_images.insert("ID_V".into(), image("source", 1));
+    app.wb.cell_image_catalog.insert("ID_V".into());
+    app.wb.sheet_mut(0).set(0, 0, formula(r#"=DISPIMG("ID_V",1)"#));
+    (app.sel, app.sel_end) = ((0, 0), (0, 0));
+    app.clip_copy(false, &ctx);
+
+    for mode in [PasteMode::Formulas, PasteMode::FormulasNumFmt, PasteMode::NoBorders, PasteMode::Transpose] {
+        app.new_document();
+        app.wb.cell_images.insert("ID_V".into(), image("other", 2));
+        app.wb.cell_image_catalog.insert("ID_V".into());
+        (app.sel, app.sel_end) = ((1, 1), (1, 1));
+        app.paste_mode_exec(mode, &ctx);
+        assert_eq!(app.wb.sheet(0).formula_of(1, 1), Some(r#"=DISPIMG("ID_V_2",1)"#), "{mode:?}: {}", app.status);
+        assert_eq!(app.wb.cell_images.get("ID_V_2").map(|i| i.alt.as_str()), Some("source"), "{mode:?}");
+        assert_eq!(app.wb.cell_images["ID_V"].alt, "other", "{mode:?}");
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).formula_of(1, 1), None, "{mode:?}");
+        assert!(!app.wb.cell_images.contains_key("ID_V_2"), "{mode:?}");
+    }
+}
+
+#[test]
+fn several_areas_pasted_as_a_picture_show_the_copied_columns() {
+    let _env = TestEnv::new("multi-area-as-picture");
+    let ctx = egui::Context::default();
+    crate::clear_test_clipboard();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.wb.cell_images.insert(
+        "ID_P".into(),
+        sheetcore::cell_images::CellImage {
+            data: std::sync::Arc::new(vec![0x89, b'P', b'N', b'G']),
+            ext: "png".into(),
+            alt: "p".into(),
+            width: 8,
+            height: 8,
+        },
+    );
+    app.wb.cell_image_catalog.insert("ID_P".into());
+    app.wb.sheet_mut(0).set(0, 0, formula(r#"=DISPIMG("ID_P",1)"#));
+    // Column B is not copied; column D is and is much wider.
+    app.wb.sheet_mut(0).set(0, 3, Cell { value: Value::text("D"), formula: None });
+    let plain = app.render_range_to_rgba(0, (0, 0, 0, 1));
+    app.wb.sheet_mut(0).cols.set(3, 300.0);
+    (app.sel, app.sel_end) = ((0, 0), (0, 0));
+    app.doc.view.extra_sel = vec![(0, 3, 0, 3)];
+    app.clip_copy(false, &ctx);
+    app.doc.view.extra_sel.clear();
+    assert!(app.clipboard.clip.as_ref().unwrap().deferred.is_some());
+    (app.sel, app.sel_end) = ((5, 5), (5, 5));
+    app.paste_as_picture(&ctx);
+    let picture = app.wb.sheet(0).pictures.last().unwrap_or_else(|| panic!("{}", app.status));
+    let shown = image::load_from_memory(picture.data.as_ref().unwrap()).unwrap();
+    assert!(shown.width() > plain.0 + 100, "{} vs {}", shown.width(), plain.0);
+}

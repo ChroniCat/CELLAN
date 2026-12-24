@@ -763,9 +763,11 @@ fn digest_sheet_charts(sh: &Sheet) -> u64 {
                 p.title.clear();
             }
             if !p.x_axis.title_ref.is_empty() {
+                p.axis_x.clear();
                 p.x_axis.title.clear();
             }
             if !p.y_axis.title_ref.is_empty() {
+                p.axis_y.clear();
                 p.y_axis.title.clear();
             }
             if !p.y2_axis.title_ref.is_empty() {
@@ -2476,6 +2478,8 @@ fn build_metadata_shell_workbook(wb: &Workbook, sheet: usize) -> Workbook {
         dst.sparklines = src.sparklines.clone();
         dst.charts = src.charts.clone();
         dst.tables = src.tables.clone();
+        // A shape on any sheet may link to a cell that this operation moves or deletes.
+        dst.textboxes = src.textboxes.clone();
         if si == sheet {
             dst.notes = src.notes.clone();
             dst.threads = src.threads.clone();
@@ -2506,7 +2510,6 @@ fn build_metadata_shell_workbook(wb: &Workbook, sheet: usize) -> Workbook {
             dst.scenario_settings = src.scenario_settings.clone();
             dst.protected_ranges = src.protected_ranges.clone();
             dst.pictures = src.pictures.clone();
-            dst.textboxes = src.textboxes.clone();
             dst.foreign_anchors = src.foreign_anchors.clone();
             dst.display_shapes = src.display_shapes.clone();
         }

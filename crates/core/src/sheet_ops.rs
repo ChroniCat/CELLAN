@@ -483,6 +483,7 @@ pub(crate) fn restore_deleted_sheet(
             ReferenceField::TableCalcCol(si, ti, col) => ReferenceField::TableCalcCol(if *si >= idx { *si + 1 } else { *si }, *ti, col.clone()),
             &ReferenceField::Hyperlink(si, r, c) => ReferenceField::Hyperlink(if si >= idx { si + 1 } else { si }, r, c),
             &ReferenceField::Chart(si, ci, s, fi) => ReferenceField::Chart(if si >= idx { si + 1 } else { si }, ci, s, fi),
+            &ReferenceField::ChartFragment(si, ci, series, slot) => ReferenceField::ChartFragment(if si >= idx { si + 1 } else { si }, ci, series, slot),
             &ReferenceField::TextBoxLink(si, ti) => ReferenceField::TextBoxLink(if si >= idx { si + 1 } else { si }, ti),
             &ReferenceField::Name(i) => ReferenceField::Name(i),
             &ReferenceField::SourceInput(i) => ReferenceField::SourceInput(i),
@@ -751,6 +752,7 @@ pub fn prepare_cloned_sheet_objects(wb: &Workbook, sheet: &mut Sheet, orig_name:
         sheet.filter_dirty = true;
     }
     sheet.deleted_charts.clear();
+    sheet.overwritten_vm.clear();
     // 图表对象：过滤掉无法重建模型的 Unknown 图表，其余清空源部件路径与 is_chartex，
     // 保存时按新图表写入独立 chartN.xml + drawingN.xml，并改写指向原表的引用
     if !sheet.charts.is_empty() {
@@ -848,10 +850,11 @@ fn cloned_reports(wb: &Workbook, from: usize, copy: &mut Sheet) -> Vec<crate::pi
                 slicer.cache_name = cache.clone();
             }
         }
+        let external_names = external_book_names(wb);
         let orig_name = wb.sheets[from].name.as_str();
         for chart in &mut copy.charts {
             let linked = parse_pivot_source(&chart.pivot_source).is_some_and(|parsed| {
-                parsed.is_local_book()
+                parsed.is_local_book(&external_names)
                     && parsed.pivot_name.eq_ignore_ascii_case(&original.name)
                     && (parsed.sheet.is_empty() || parsed.sheet.eq_ignore_ascii_case(orig_name))
             });
@@ -901,6 +904,8 @@ enum ReferenceField {
     TableCalcCol(usize, usize, String),
     Hyperlink(usize, u32, u32),
     Chart(usize, usize, usize, usize),
+    /// Raw XML kept for one series: 0 = extLst with label ranges, n = custom error bar n-1.
+    ChartFragment(usize, usize, usize, usize),
     TextBoxLink(usize, usize),
     Name(usize),
     SourceInput(usize),
@@ -1044,6 +1049,13 @@ fn read_reference_field<'a>(wb: &'a Workbook, field: &ReferenceField) -> Option<
                 2 => Some(series.val_ref.as_str()),
                 3 => Some(series.size_ref.as_str()),
                 _ => None,
+            }
+        }
+        &ReferenceField::ChartFragment(si, ci, series, slot) => {
+            let series = wb.sheets.get(si)?.charts.get(ci)?.series.get(series)?;
+            match slot {
+                0 => Some(series.raw_ser_ext.as_str()),
+                n => series.raw_custom_err_bars.get(n - 1).map(String::as_str),
             }
         }
         &ReferenceField::TextBoxLink(si, ti) => wb
@@ -1205,6 +1217,19 @@ fn write_reference_field(wb: &mut Workbook, field: &ReferenceField, next: &str) 
                 }
             }
         }
+        &ReferenceField::ChartFragment(si, ci, series, slot) => {
+            if let Some(sheet) = wb.sheets.get_mut(si)
+                && let Some(series) =
+                    sheet.charts.get_mut(ci).and_then(|ch| ch.series.get_mut(series))
+                && let Some(raw) = match slot {
+                    0 => Some(&mut series.raw_ser_ext),
+                    n => series.raw_custom_err_bars.get_mut(n - 1),
+                }
+            {
+                *raw = next.to_owned();
+                sheet.charts_dirty = true;
+            }
+        }
         &ReferenceField::TextBoxLink(si, ti) => {
             if let Some(sheet) = wb.sheets.get_mut(si)
                 && let Some(tb) = sheet.textboxes.get_mut(ti)
@@ -1241,6 +1266,11 @@ fn write_reference_field(wb: &mut Workbook, field: &ReferenceField, next: &str) 
     }
 }
 
+/// File names of linked workbooks, as a pivot chart would spell them.
+fn external_book_names(wb: &Workbook) -> Vec<String> {
+    wb.links.iter().map(|link| link.file_name()).collect()
+}
+
 struct ParsedPivotSource<'a> {
     book: String,
     sheet: String,
@@ -1249,8 +1279,16 @@ struct ParsedPivotSource<'a> {
 }
 
 impl ParsedPivotSource<'_> {
-    fn is_local_book(&self) -> bool {
-        self.book.is_empty() || self.book == "[]" || self.book == "[0]"
+    /// Excel writes the file's own name (`[Book1.xlsx]`), which goes stale when the file is
+    /// renamed. Only an index, a path or a registered link names another workbook.
+    fn is_local_book(&self, external_names: &[String]) -> bool {
+        let Some(name) = self.book.strip_prefix('[').and_then(|b| b.strip_suffix(']')) else {
+            return self.book.is_empty();
+        };
+        matches!(name, "" | "0")
+            || !(name.parse::<usize>().is_ok()
+                || name.contains(['/', '\\', ':'])
+                || external_names.iter().any(|n| n.eq_ignore_ascii_case(name)))
     }
 }
 
@@ -1320,8 +1358,22 @@ fn rewrite_qualifiers(
             }
         }
     }
+    let external_names = external_book_names(wb);
+    let rewrite_ref = |text: &str| match three_d_order {
+        Some(order) => rewrite_sheet(&crate::refs::retarget_3d_endpoint(text, old, order), old, new),
+        None => rewrite_sheet(text, old, new),
+    };
     visit_metadata_references(wb, |field, text| {
         let rewritten = match field {
+            ReferenceField::ChartFragment(_, _, _, slot) => {
+                let parent = if slot == 0 { "datalabelsRange" } else { "numRef" };
+                if !text.contains(parent) || !text.contains('!') {
+                    return None;
+                }
+                let mut next = text.to_owned();
+                crate::charts::rewrite_xml_fragment_formulas(&mut next, parent, true, rewrite_ref);
+                next
+            }
             ReferenceField::Pivot(_) if new.is_none() => return None, // delete_sheet removes these
             ReferenceField::SparkSource(..) if text.eq_ignore_ascii_case(old) => new.unwrap_or_default().to_owned(),
             ReferenceField::SourceInput(_) | ReferenceField::SourceTarget(_) | ReferenceField::Pivot(_) if text.eq_ignore_ascii_case(old) =>
@@ -1329,7 +1381,7 @@ fn rewrite_qualifiers(
             ReferenceField::SourceInput(_) | ReferenceField::SourceTarget(_) | ReferenceField::SparkSource(..) | ReferenceField::Pivot(_) => return None,
             ReferenceField::Chart(_, _, usize::MAX, 1) => {
                 let parsed = parse_pivot_source(text)?;
-                if !parsed.is_local_book() {
+                if !parsed.is_local_book(&external_names) {
                     return None;
                 }
                 match new {
@@ -1383,10 +1435,7 @@ fn rewrite_qualifiers(
                 if !text.contains('!') {
                     return None;
                 }
-                match three_d_order {
-                    Some(order) => rewrite_sheet(&crate::refs::retarget_3d_endpoint(text, old, order), old, new),
-                    None => rewrite_sheet(text, old, new),
-                }
+                rewrite_ref(text)
             }
         };
         if text == rewritten { return None; }
@@ -1498,6 +1547,19 @@ fn visit_metadata_references(wb: &mut Workbook, mut update: impl FnMut(Reference
                 {
                     if let Some(new) = update(ReferenceField::Chart(si, ci, series_idx, fi), text) {
                         chart.ref_fixes.push((std::mem::replace(text, new.clone()), new));
+                        sheet.charts_dirty = true;
+                    }
+                }
+                // `extra_refs` below records the fixes; the raw XML itself must follow as well.
+                for (slot, raw) in std::iter::once(&mut series.raw_ser_ext)
+                    .chain(series.raw_custom_err_bars.iter_mut())
+                    .enumerate()
+                {
+                    if !raw.is_empty()
+                        && let Some(new) =
+                            update(ReferenceField::ChartFragment(si, ci, series_idx, slot), raw)
+                    {
+                        *raw = new;
                         sheet.charts_dirty = true;
                     }
                 }

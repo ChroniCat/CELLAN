@@ -1919,6 +1919,9 @@ pub struct Sheet {
     pub rich_dirty: bool,
     /// 单元格富值元数据索引（OOXML `<c vm="N">`，覆盖 Place-in-Cell 图片、联动数据类型与现代错误子类型）
     pub rich_vm: CellMetadata<CellRef, u32>,
+    /// Bindings of `rich_vm` cells that were overwritten or cleared, with the cell they belonged
+    /// to. Undo writes that same cell back and gets its picture again. Dropped when cells move.
+    pub(crate) overwritten_vm: HashMap<CellRef, (u32, Cell)>,
     /// 原 .xls 里的富文本（读入或保存后更新）。改写格子只会去掉其中的条目，仍可原包写回。
     pub(crate) biff8_source_rich: CellMetadata<(u32, u32), Vec<crate::richtext::RichRun>>,
     /// 单元格超链接
@@ -2134,6 +2137,7 @@ impl Sheet {
             rich: Default::default(),
             rich_dirty: false,
             rich_vm: Default::default(),
+            overwritten_vm: Default::default(),
             biff8_source_rich: Default::default(),
             hyperlinks: Default::default(),
             hyperlinks_dirty: false,
@@ -3158,6 +3162,24 @@ impl Sheet {
         }
     }
 
+    /// Keep `rich_vm` in step with a write of `next` (blank for a removal) to `key`.
+    fn rebind_rich_vm(&mut self, key: CellRef, next: &Cell) {
+        if self.loading || (self.rich_vm.is_empty() && self.overwritten_vm.is_empty()) {
+            return;
+        }
+        if let Some(&vm) = self.rich_vm.get(&key) {
+            let current = self.get(key.row, key.col).map(Cow::into_owned).unwrap_or_default();
+            if current != *next {
+                self.rich_vm.remove(&key);
+                self.overwritten_vm.insert(key, (vm, current));
+            }
+        } else if self.overwritten_vm.get(&key).is_some_and(|(_, old)| old == next)
+            && let Some((vm, _)) = self.overwritten_vm.remove(&key)
+        {
+            self.rich_vm.insert(key, vm);
+        }
+    }
+
     pub fn set(&mut self, r: u32, c: u32, cell: Cell) {
         if r >= crate::sync::MAX_ROWS || c >= crate::sync::MAX_COLS {
             return;
@@ -3183,12 +3205,10 @@ impl Sheet {
         if !self.loading && self.spilled.remove_if_present(&key) {
             self.spill_tail_overwritten = true;
         }
+        self.rebind_rich_vm(key, &cell);
         if cell.is_blank() {
             if !self.loading && !self.rich.is_empty() && self.rich.remove(&(r, c)).is_some() {
                 self.rich_dirty = true;
-            }
-            if !self.loading && !self.rich_vm.is_empty() {
-                self.rich_vm.remove(&key);
             }
             if let Some(removed) = self.cells.remove(r, c) {
                 if removed.formula.is_some() {
@@ -3197,9 +3217,6 @@ impl Sheet {
                 self.cleared.insert(key);
             }
             return;
-        }
-        if !self.loading && !self.rich_vm.is_empty() {
-            self.rich_vm.remove(&key);
         }
         let pos = (r, c);
         if !self.loading && (cell.biff_text().is_some() || self.rich.contains_key(&pos)) {
@@ -3234,9 +3251,7 @@ impl Sheet {
             if !self.rich.is_empty() && self.rich.remove(&(r, c)).is_some() {
                 self.rich_dirty = true;
             }
-            if !self.rich_vm.is_empty() {
-                self.rich_vm.remove(&key);
-            }
+            self.rebind_rich_vm(key, &Cell::default());
             // A clear followed by a write can happen before the next recalculation.
             // Keep checking the cached rectangle even though the tail marker is gone.
             self.spill_tail_overwritten |= self.spilled.remove_if_present(&key);
@@ -3278,8 +3293,15 @@ impl Sheet {
                     .keys()
                     .any(|k| k.row >= r1 && k.row <= r2 && k.col >= c1 && k.col <= c2)
             {
-                self.rich_vm
-                    .retain(|k, _| !(k.row >= r1 && k.row <= r2 && k.col >= c1 && k.col <= c2));
+                let gone: Vec<CellRef> = self
+                    .rich_vm
+                    .keys()
+                    .copied()
+                    .filter(|k| k.row >= r1 && k.row <= r2 && k.col >= c1 && k.col <= c2)
+                    .collect();
+                for key in gone {
+                    self.rebind_rich_vm(key, &Cell::default());
+                }
             }
             if !self.spilled.is_empty()
                 && self
@@ -3414,6 +3436,7 @@ impl Sheet {
             self.bump_formula_revision();
         }
         self.rich_vm.clear();
+        self.overwritten_vm.clear();
         self.cells.clear();
     }
 
@@ -3505,6 +3528,7 @@ impl Sheet {
             }
         }
         self.rich_vm.retain(|k, _| !in_rect(k));
+        self.overwritten_vm.retain(|k, _| !in_rect(k));
         for (&k, &vm) in source.iter() {
             if !in_rect(&k) {
                 continue;
@@ -3778,6 +3802,7 @@ impl Sheet {
     pub(crate) fn coordinates_shifted(&mut self) {
         self.coordinate_revision = next_sheet_identity();
         self.display_style_revision = self.coordinate_revision;
+        self.overwritten_vm.clear();
     }
 
     pub(crate) fn stored_cells(&self) -> impl Iterator<Item = (CellRef, CellView<'_>)> {
@@ -3915,6 +3940,7 @@ impl Sheet {
             && self.row_styles == source.row_styles && self.col_styles == source.col_styles
             && self.merges == source.merges && self.arrays == source.arrays && self.spilled == source.spilled
             && self.notes == source.notes && self.threads == source.threads && self.hyperlinks == source.hyperlinks && self.rich == source.rich
+            && self.rich_vm == source.rich_vm
             && self.hidden_rows == source.hidden_rows && self.hidden_rows_user == source.hidden_rows_user
     }
 
@@ -4072,6 +4098,12 @@ impl Sheet {
     ) {
         let inside = |k: CellRef| (r1..=r2).contains(&k.row) && (c1..=c2).contains(&k.col);
         self.rebase_row_changes(before, prepared, inside);
+        if self.rich_vm != before.rich_vm {
+            prepared.rich_vm.retain(|k, _| inside(*k));
+            for (&k, &vm) in self.rich_vm.iter().filter(|(k, _)| !inside(**k)) {
+                prepared.rich_vm.insert(k, vm);
+            }
+        }
         let old = &before.declared_dynamic_formulas;
         let live = &self.declared_dynamic_formulas;
         if old != live {
@@ -4093,6 +4125,10 @@ impl Sheet {
     /// own declaration policies and continue to install only the underlying pages.
     pub fn take_reorder_changes(&mut self, result: &mut Self) {
         self.take_row_changes(result);
+        if self.rich_vm != result.rich_vm {
+            std::mem::swap(&mut self.rich_vm, &mut result.rich_vm);
+        }
+        self.overwritten_vm.clear();
         let old = self.declared_dynamic_formulas.clone();
         let new = &result.declared_dynamic_formulas;
         if &old != new {
@@ -4155,6 +4191,18 @@ impl Sheet {
     pub fn take_row_changes(&mut self, result: &mut Self) {
         self.spill_tail_overwritten |= result.spill_tail_overwritten;
         std::mem::swap(&mut self.cells, &mut result.cells);
+        if !self.rich_vm.is_empty() {
+            // `result` now holds the old pages: a rewritten cell no longer shows its picture.
+            let changed: Vec<CellRef> = self
+                .rich_vm
+                .keys()
+                .copied()
+                .filter(|k| self.get(k.row, k.col) != result.get(k.row, k.col))
+                .collect();
+            for key in changed {
+                self.rich_vm.remove(&key);
+            }
+        }
         self.removed_spill_requires_recalc
             .merge(result.removed_spill_requires_recalc);
         std::mem::swap(&mut self.spilled, &mut result.spilled);
@@ -7542,6 +7590,8 @@ impl Workbook {
 
     /// Return deduplicated floating picture part names that currently lack both in-memory bytes
     /// and a local backing entry in the workbook's on-disk OOXML package.
+    /// Pictures the opened package itself names without containing them (Excel leaves such links
+    /// behind) are not missing: nobody can send them, and saving keeps the link as it is.
     pub fn unhydrated_picture_parts(&self) -> Vec<String> {
         let mut need_check = std::collections::BTreeSet::new();
         for sh in &self.sheets {
@@ -7554,9 +7604,28 @@ impl Workbook {
         if need_check.is_empty() {
             return Vec::new();
         }
-        if let Some(src) = self.open_media_zip_source() {
+        if let Some(mut src) = self.open_media_zip_source() {
             let local_parts = src.part_names();
             need_check.retain(|p| !local_parts.contains(p));
+            for rels in &local_parts {
+                if need_check.is_empty() {
+                    break;
+                }
+                let Some(drawing) = rels
+                    .strip_prefix("xl/drawings/_rels/")
+                    .and_then(|name| name.strip_suffix(".rels"))
+                else {
+                    continue;
+                };
+                let xml = src.read_part(rels, 16 << 20).and_then(|b| String::from_utf8(b).ok());
+                for part in xml
+                    .map(|xml| crate::pic_write::image_parts(&xml, &format!("xl/drawings/{drawing}")))
+                    .into_iter()
+                    .flat_map(|parts| parts.into_values())
+                {
+                    need_check.remove(&part);
+                }
+            }
         }
         need_check.into_iter().collect()
     }

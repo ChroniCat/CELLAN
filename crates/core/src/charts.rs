@@ -5835,19 +5835,26 @@ pub fn refresh_chart_from_sheets(
             joined.join(" ")
         })
     };
-    if !chart.title_ref.is_empty() {
-        chart.title = resolve_title_ref(&chart.title_ref).unwrap_or_default();
+    let broken = |r: &str| chart_ref_is_broken(r, sheets);
+    let refresh_title = |r: &str, title: &mut String| {
+        if r.is_empty() {
+            return;
+        }
+        match resolve_title_ref(r) {
+            Some(text) => *title = text,
+            None if broken(r) => title.clear(),
+            None => {}
+        }
+    };
+    refresh_title(&chart.title_ref, &mut chart.title);
+    for ax in [&mut chart.x_axis, &mut chart.y_axis, &mut chart.y2_axis] {
+        refresh_title(&ax.title_ref, &mut ax.title);
     }
     if !chart.x_axis.title_ref.is_empty() {
-        chart.x_axis.title = resolve_title_ref(&chart.x_axis.title_ref).unwrap_or_default();
         chart.axis_x = chart.x_axis.title.clone();
     }
     if !chart.y_axis.title_ref.is_empty() {
-        chart.y_axis.title = resolve_title_ref(&chart.y_axis.title_ref).unwrap_or_default();
         chart.axis_y = chart.y_axis.title.clone();
-    }
-    if !chart.y2_axis.title_ref.is_empty() {
-        chart.y2_axis.title = resolve_title_ref(&chart.y2_axis.title_ref).unwrap_or_default();
     }
 
     let is_pivot_chart = !chart.pivot_source.is_empty();
@@ -5865,7 +5872,7 @@ pub fn refresh_chart_from_sheets(
         return;
     }
     let vis_only = chart.style.plot_vis_only;
-    let mut cat_str_cache: std::collections::HashMap<String, Option<Vec<String>>> =
+    let mut cat_str_cache: std::collections::HashMap<(String, bool), Option<Vec<String>>> =
         std::collections::HashMap::new();
     let mut cat_num_cache: std::collections::HashMap<String, Option<Vec<f64>>> =
         std::collections::HashMap::new();
@@ -5875,21 +5882,24 @@ pub fn refresh_chart_from_sheets(
                 .and_then(|cells| resolve_series_name(&cells, is_pivot_chart))
             {
                 Some(resolved) => s.name = resolved,
-                None => s.name.clear(),
+                None if broken(&s.name_ref) => s.name.clear(),
+                None => {}
             }
         }
         if !s.cat_ref.is_empty() {
-            let cached_cats = if let Some(hit) = cat_str_cache.get(&s.cat_ref) {
-                hit.as_ref()
-            } else {
-                let parsed = read_chart_areas(&s.cat_ref, sheets, default_sheet_idx, |sh, area| {
-                    read_ref_cats_in_vis(sh, area, styles, sys, vis_only)
-                });
-                cat_str_cache.entry(s.cat_ref.clone()).or_insert(parsed).as_ref()
-            };
+            let by_col = ref_is_horizontal(&s.val_ref);
+            let cached_cats = cat_str_cache
+                .entry((s.cat_ref.clone(), by_col))
+                .or_insert_with(|| {
+                    read_chart_areas(&s.cat_ref, sheets, default_sheet_idx, |sh, area| {
+                        read_ref_cats_in_vis(sh, area, styles, sys, vis_only, by_col)
+                    })
+                })
+                .as_ref();
             match cached_cats {
                 Some(cats) => s.cats.clone_from(cats),
-                None => s.cats.clear(),
+                None if broken(&s.cat_ref) => s.cats.clear(),
+                None => {}
             }
             if matches!(
                 s.kind.unwrap_or(chart.kind),
@@ -5903,20 +5913,23 @@ pub fn refresh_chart_from_sheets(
                 };
                 match cached_xv {
                     Some(nums) => s.xv.clone_from(nums),
-                    None => s.xv.clear(),
+                    None if broken(&s.cat_ref) => s.xv.clear(),
+                    None => {}
                 }
             }
         }
         if !s.val_ref.is_empty() {
             match numbers(&s.val_ref, vis_only) {
                 Some(nums) => s.vals = nums,
-                None => s.vals.clear(),
+                None if broken(&s.val_ref) => s.vals.clear(),
+                None => {}
             }
         }
         if !s.size_ref.is_empty() {
             match numbers(&s.size_ref, vis_only) {
                 Some(nums) => s.sizes = nums,
-                None => s.sizes.clear(),
+                None if broken(&s.size_ref) => s.sizes.clear(),
+                None => {}
             }
         }
     }
@@ -5925,6 +5938,19 @@ pub fn refresh_chart_from_sheets(
         chart.normalize_filters();
         chart.hidden_categories.retain(|&i| i < cat_count);
     }
+}
+
+/// Whether the source is really gone (`#REF!` or a deleted sheet). Defined names and external
+/// workbooks cannot be read here either, but then the cached values are all there is: keep them.
+pub(crate) fn chart_ref_is_broken(reference: &str, sheets: &[Sheet]) -> bool {
+    reference.contains("#REF!")
+        || parse_chart_ref_areas(reference, "").is_some_and(|areas| {
+            areas.iter().any(|(name, _)| {
+                !name.is_empty()
+                    && !name.contains('[')
+                    && !sheets.iter().any(|sh| sh.name.eq_ignore_ascii_case(name))
+            })
+        })
 }
 
 fn parse_chart_ref_areas(
@@ -6167,7 +6193,7 @@ pub fn resolve_series_in_sheets(
     if chart.axis_y.is_empty() && !chart.y_axis.title.is_empty() {
         chart.axis_y = chart.y_axis.title.clone();
     }
-    let mut cat_cache: std::collections::HashMap<String, Option<Vec<String>>> =
+    let mut cat_cache: std::collections::HashMap<(String, bool), Option<Vec<String>>> =
         std::collections::HashMap::new();
     let mut xv_cache: std::collections::HashMap<String, Option<Vec<f64>>> =
         std::collections::HashMap::new();
@@ -6180,14 +6206,15 @@ pub fn resolve_series_in_sheets(
             }
         }
         if !s.cat_ref.is_empty() && s.cats.is_empty() {
-            let cached = if let Some(hit) = cat_cache.get(&s.cat_ref) {
-                hit.as_ref()
-            } else {
-                let parsed = read_chart_areas(&s.cat_ref, sheets, default_sheet_idx, |sh, area| {
-                    read_ref_cats_in_vis(sh, area, styles, sys, vis_only)
-                });
-                cat_cache.entry(s.cat_ref.clone()).or_insert(parsed).as_ref()
-            };
+            let by_col = ref_is_horizontal(&s.val_ref);
+            let cached = cat_cache
+                .entry((s.cat_ref.clone(), by_col))
+                .or_insert_with(|| {
+                    read_chart_areas(&s.cat_ref, sheets, default_sheet_idx, |sh, area| {
+                        read_ref_cats_in_vis(sh, area, styles, sys, vis_only, by_col)
+                    })
+                })
+                .as_ref();
             if let Some(cats) = cached {
                 s.cats.clone_from(cats);
             }
@@ -6228,13 +6255,20 @@ pub fn resolve_series_in_sheets(
     }
 }
 
-/// 读取分类标签：单行或单列逐格返回；多行多列（如多级分类 `$A$5:$B$10`）按行拼接非空层级。
+/// Whether a series reads its values across one row, so its categories run across too.
+fn ref_is_horizontal(r: &str) -> bool {
+    ref_bounds(r).is_some_and(|(r1, c1, r2, c2, _)| r1 == r2 && c2 > c1)
+}
+
+/// 读取分类标签：单行或单列逐格返回；多级分类（多行多列）每个数据点拼接其非空层级：
+/// 系列按列排时每行一个点（`$A$5:$B$10`），按行排（`by_col`）时每列一个点（`$B$1:$F$2`）。
 fn read_ref_cats_in_vis(
     sheet: &Sheet,
     r: &str,
     styles: Option<&crate::style::StyleTable>,
     sys: crate::model::DateSystem,
     vis_only: bool,
+    by_col: bool,
 ) -> Option<Vec<String>> {
     let (r1, c1, r2, c2, _) = ref_bounds(r)?;
     if r2 > r1 && c2 > c1 {
@@ -6242,13 +6276,18 @@ fn read_ref_cats_in_vis(
             vis_only && (!sheet.hidden_rows.is_empty() || !sheet.hidden_rows_user.is_empty());
         let check_cols = vis_only && !sheet.hidden_cols.is_empty();
         let mut out = Vec::new();
-        for rr in r1..=r2 {
-            if check_rows && row_is_hidden(sheet, rr) {
+        let (points, levels) = if by_col { (c1..=c2, r1..=r2) } else { (r1..=r2, c1..=c2) };
+        let row_hidden = |rr: u32| check_rows && row_is_hidden(sheet, rr);
+        let col_hidden = |cc: u32| check_cols && sheet.hidden_cols.contains(&cc);
+        for point in points {
+            let skip = if by_col { col_hidden(point) } else { row_hidden(point) };
+            if skip {
                 continue;
             }
             let mut parts = Vec::new();
-            for cc in c1..=c2 {
-                if check_cols && sheet.hidden_cols.contains(&cc) {
+            for level in levels.clone() {
+                let (rr, cc) = if by_col { (level, point) } else { (point, level) };
+                if row_hidden(rr) || col_hidden(cc) {
                     continue;
                 }
                 let txt = sheet

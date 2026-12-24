@@ -1,4 +1,4 @@
-# Canvas, Charts, Shapes/Pictures, Media & Collab OCR remediation suite (C-1..C-9, H-1..H-19, M-1..M-11; 65 required regressions).
+# Canvas, Charts, Shapes/Pictures, Media & Collab OCR remediation suite (C-1..C-9, H-1..H-19, M-1..M-11; 84 required regressions).
 # --- Track 1: refs-fixer (#18, 10 tests) ---
 core-test:core_tx_sync ocr_canvas_refs_fixes::c1_structural_undo_restores_chart_title_axis_and_extra_refs_same_and_foreign_sheet
 core-test:core_tx_sync ocr_canvas_refs_fixes::h1_delete_row_intervals_coalesces_chart_title_axis_and_extra_refs
@@ -69,3 +69,23 @@ app-bin collaboration::events::ocr_media_collab_tests::h19_deleted_picture_prune
 core-test:core_tx_sync ocr_canvas_cross_track_glue::h13_textbox_textlink_and_macro_full_lifecycle_structural_sheet_undo_collab_and_xlsx
 core-test:core_tx_sync ocr_canvas_cross_track_glue::m1_custom_error_bars_and_c15_datalabels_range_structural_undo_redo_collab_and_save
 core-test:core_tx_sync ocr_canvas_cross_track_glue::h14_rich_vm_structural_undo_redo_and_same_book_duplicate
+# --- Re-review of the fixes ---
+core-test:core_io ocr_canvas_rereview::undoing_the_deletion_of_a_picture_cell_brings_the_picture_back
+core-test:core_io ocr_canvas_rereview::undoing_a_sort_or_dedupe_puts_picture_cells_back
+core-test:core_io ocr_canvas_rereview::a_large_prepared_sort_moves_picture_cells_with_their_rows
+core-test:core_io ocr_canvas_rereview::shape_text_keeps_escaped_characters_and_line_breaks
+core-test:core_io ocr_canvas_rereview::undoing_a_picture_deletion_keeps_its_border
+core-test:core_io ocr_canvas_rereview::moving_a_waterfall_chart_from_excel_keeps_its_choice_and_fallback
+core-test:core_io ocr_canvas_rereview::error_bar_ranges_side_by_side_do_not_run_into_each_other
+core-test:core_io ocr_canvas_rereview::renaming_a_sheet_follows_error_bar_ranges_and_undo_restores_them
+core-test:core_io ocr_canvas_rereview::removing_or_reordering_series_keeps_each_ones_error_bars
+core-test:core_io ocr_canvas_rereview::choosing_a_simple_error_bar_replaces_the_custom_one
+core-test:core_io ocr_canvas_rereview::label_positions_a_chart_type_does_not_know_are_not_written
+core-test:core_io ocr_canvas_rereview::refreshing_keeps_cached_points_of_names_and_other_workbooks
+core-test:core_io ocr_canvas_rereview::a_book_that_already_lost_a_picture_can_still_be_saved
+core-test:core_io ocr_canvas_rereview::a_pivot_chart_naming_its_own_file_follows_a_sheet_rename
+core-test:core_io ocr_canvas_rereview::edits_from_older_clients_do_not_erase_fields_they_do_not_know
+core-test:core_io ocr_canvas_rereview::two_level_categories_of_a_chart_by_rows_are_read_column_by_column
+app-bin clipboard::regression_tests::paste_menu_variants_bring_cell_images_into_another_workbook
+app-bin clipboard::regression_tests::several_areas_pasted_as_a_picture_show_the_copied_columns
+app-bin structural_ops::tests::moving_a_sheet_refuses_to_drop_charts_it_cannot_rebuild

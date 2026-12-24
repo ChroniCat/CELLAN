@@ -14,7 +14,7 @@ const PNG_1X1: &[u8] = &[
 
 const DRAW_NS: &str = r#"xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
 
-fn read_part_str(path: &Path, part: &str) -> String {
+pub(crate) fn read_part_str(path: &Path, part: &str) -> String {
     String::from_utf8(sheetcore::fixups::read_part_file(path, part).expect(part)).unwrap()
 }
 
@@ -360,7 +360,7 @@ fn h13_cjk_kumimoji_multiline_color_blipfill_textlink_macro_roundtrip() {
 }
 
 /// Build an Excel 365 Place-in-Cell image workbook with `xl/richData/` + `vm="1/2/3"`.
-fn write_place_in_cell_xlsx(path: &Path) {
+pub(crate) fn write_place_in_cell_xlsx(path: &Path) {
     let mut wb = Workbook::new_blank();
     wb.sheets[0].set(0, 0, Cell { value: Value::Error(sheetcore::formula::ErrKind::Value), formula: None });
     wb.sheets[0].set(0, 1, Cell { value: Value::Number(20.0), formula: None });
@@ -438,7 +438,7 @@ fn write_place_in_cell_xlsx(path: &Path) {
     .unwrap();
 }
 
-fn sheet_vm_map(path: &Path) -> std::collections::BTreeMap<String, u32> {
+pub(crate) fn sheet_vm_map(path: &Path) -> std::collections::BTreeMap<String, u32> {
     let xml = read_part_str(path, "xl/worksheets/sheet1.xml");
     let doc = roxmltree::Document::parse(&xml).unwrap();
     doc.descendants()

@@ -1676,7 +1676,8 @@ fn parse_textbox_anchor(chunk: &str, palette: &[[u8; 3]]) -> Option<TextBox> {
             .unwrap_or_default();
         // ECMA-376 星形 `adj` 定义为内半径相对包围盒边长（直径=2R）的比例，内部几何使用内半径/外半径（= 2 * adj）。
         let a1 = if is_star_kind(tb.kind) {
-            raw_a1.map(|v| v * 2.0)
+            // ECMA 的上限是 50000；更大的值来自旧版 CELLAN，当时直接写内外半径比。
+            raw_a1.map(|v| if v > 0.5 { v } else { v * 2.0 })
         } else {
             raw_a1
         };
@@ -1992,6 +1993,10 @@ fn extract_paragraphs_text(chunk: &str) -> String {
                 } else {
                     cur.push_str(&crate::model::xml_unescape(e.as_ref()));
                 }
+            }
+            // quick-xml reports `&amp;` and friends as events of their own.
+            Ok(Event::GeneralRef(e)) if in_p && in_t => {
+                cur.push_str(&crate::model::resolve_entity(e.as_ref()));
             }
             Ok(Event::CData(e)) if in_p && in_t => {
                 cur.push_str(e.as_ref());
@@ -3048,7 +3053,8 @@ fn alloc_unique_cnvpr_id(
 ) -> u32 {
     let mut candidate = (*max_id).saturating_add(1).max(2);
     while occupied.contains(&candidate) {
-        candidate = candidate.saturating_add(1);
+        // A kept object may already hold the largest id.
+        candidate = candidate.checked_add(1).unwrap_or(2);
     }
     occupied.insert(candidate);
     *max_id = (*max_id).max(candidate);
@@ -3175,7 +3181,8 @@ pub fn rewrite_drawing_with_theme(xml: &str, list: &[TextBox], palette: &[[u8; 3
         if own_shape {
             let block_id = anchor_cnvpr_id(block);
             let name = anchor_name(block);
-            // 先按 (id, name) 精确配对，再按 id 配对，最后回退按 name 配对，且始终受 `!used[k]` 保护防止重名复制。
+            // 先按 (id, name) 精确配对，再按 name，且始终受 `!used[k]` 保护防止重名复制。
+            // 只有 id 相同不算同一形状：删除后新建的形状会复用 id，内容也相同才是改名。
             let matched = list
                 .iter()
                 .enumerate()
@@ -3185,17 +3192,21 @@ pub fn rewrite_drawing_with_theme(xml: &str, list: &[TextBox], palette: &[[u8; 3
                         && name.as_deref() == Some(tb.name.as_str())
                 })
                 .or_else(|| {
-                    block_id.and_then(|id| {
-                        list.iter()
-                            .enumerate()
-                            .position(|(k, tb)| !used[k] && tb.id == id)
-                    })
-                })
-                .or_else(|| {
                     name.as_deref().and_then(|n| {
                         list.iter()
                             .enumerate()
                             .position(|(k, tb)| !used[k] && tb.name == n)
+                    })
+                })
+                .or_else(|| {
+                    let id = block_id?;
+                    let old = parse_drawing_with_theme(block, palette).into_iter().next()?;
+                    list.iter().enumerate().position(|(k, tb)| {
+                        !used[k]
+                            && tb.id == id
+                            && tb.kind == old.kind
+                            && (tb.from, tb.to) == (old.from, old.to)
+                            && tb.text == old.text
                     })
                 });
             if let Some(k) = matched {
@@ -3447,15 +3458,14 @@ fn edit_block_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> Opti
         if parsed.macro_name != tb.macro_name {
             work = patch_sp_attr(&work, "macro", &esc(&tb.macro_name));
         }
-        if parsed.fill != tb.fill
-            || parsed.fill_alpha != tb.fill_alpha
-            || parsed.line != tb.line
+        let fill_changed = parsed.fill != tb.fill || parsed.fill_alpha != tb.fill_alpha;
+        let line_changed = parsed.line != tb.line
             || (parsed.line_width_pt - tb.line_width_pt).abs() >= 0.02
             || parsed.line_dash != tb.line_dash
             || parsed.head_arrow != tb.head_arrow
-            || parsed.tail_arrow != tb.tail_arrow
-        {
-            work = patch_sp_pr_style(&work, tb)?;
+            || parsed.tail_arrow != tb.tail_arrow;
+        if fill_changed || line_changed {
+            work = patch_sp_pr_style(&work, tb, fill_changed, line_changed)?;
         }
         if parsed.align != tb.align {
             work = patch_ppr_align(&work, tb.align);
@@ -3483,7 +3493,7 @@ fn edit_block_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> Opti
         return None;
     }
     if !text_changed {
-        if has_tag(&work, "a:r") {
+        if ["a:r", "a:fld", "a:rPr"].iter().any(|tag| has_tag(&work, tag)) {
             return Some(tune_runs_with_color(&work, tb, color_changed));
         }
         return Some(work);
@@ -3637,13 +3647,19 @@ fn rebuild_tx_body_paragraphs(block: &str, tb: &TextBox, color_changed: bool) ->
         2 => "r",
         _ => "l",
     };
-    let ppr_xml = if let Some(ppr) = find_tag(inner, "a:pPr")
-        && ppr.ends_with("/>")
-    {
-        set_attr(&ppr, "algn", algn)
-    } else {
-        format!("<a:pPr algn=\"{algn}\"/>")
-    };
+    // Bullets and spacing are children of the first paragraph's properties: keep them all.
+    let ppr_xml = find_tag_pos(inner, "a:pPr")
+        .and_then(|at| {
+            let open_end = at + inner[at..].find('>')? + 1;
+            let open = set_attr(&inner[at..open_end], "algn", algn);
+            if open.ends_with("/>") {
+                return Some(open);
+            }
+            let close = "</a:pPr>";
+            let end = open_end + inner[open_end..].find(close)? + close.len();
+            Some(open + &inner[open_end..end])
+        })
+        .unwrap_or_else(|| format!("<a:pPr algn=\"{algn}\"/>"));
     let rpr_xml = extract_rpr_template(inner, tb, color_changed);
     let paras: Vec<&str> = if tb.text.is_empty() {
         vec![""]
@@ -3671,7 +3687,12 @@ fn rebuild_tx_body_paragraphs(block: &str, tb: &TextBox, color_changed: bool) ->
     Some(out)
 }
 
-fn patch_sp_pr_style(block: &str, tb: &TextBox) -> Option<String> {
+fn patch_sp_pr_style(
+    block: &str,
+    tb: &TextBox,
+    fill_changed: bool,
+    line_changed: bool,
+) -> Option<String> {
     let (open_pat, close_pat) = if block.contains("<xdr:spPr") {
         ("<xdr:spPr", "</xdr:spPr>")
     } else if block.contains("<spPr") {
@@ -3686,12 +3707,23 @@ fn patch_sp_pr_style(block: &str, tb: &TextBox) -> Option<String> {
     }
     let e = gt + block[gt..].find(close_pat)?;
     let inner = &block[gt + 1..e];
-    // 去掉旧填充（含 blipFill/grpFill 及无前缀变体）与旧边框，保留 xfrm / prstGeom / effectLst 等其它子元素
-    let mut cleaned = strip_block(inner, "a:ln");
-    cleaned = strip_block(&cleaned, "ln");
-    cleaned = strip_fill_blocks(&cleaned);
-    let fill_xml = fill_xml_for(tb);
-    let line_xml = line_xml_for(tb);
+    // 只替换真正改过的部分：仅改边框时保留图片、渐变等原填充，仅改填充时保留原边框细节。
+    let old_line = ["a:ln", "ln"].into_iter().find_map(|tag| tag_block(inner, tag));
+    let mut cleaned = match old_line {
+        Some(line) => inner.replacen(line, "", 1),
+        None => inner.to_string(),
+    };
+    let fill_xml = if fill_changed {
+        cleaned = strip_fill_blocks(&cleaned);
+        fill_xml_for(tb)
+    } else {
+        String::new()
+    };
+    let line_xml = if line_changed {
+        line_xml_for(tb)
+    } else {
+        old_line.unwrap_or_default().to_string()
+    };
     // OOXML CT_ShapeProperties 顺序：xfrm → prstGeom/custGeom → fill → ln → effectLst/effectDag → scene3d → sp3d → extLst
     let insert_at = find_first_tag_pos_any(
         &cleaned,
@@ -3715,6 +3747,18 @@ fn patch_sp_pr_style(block: &str, tb: &TextBox) -> Option<String> {
     out.push_str(&cleaned);
     out.push_str(&block[e..]);
     Some(out)
+}
+
+/// The whole first `<tag …>…</tag>` (or `<tag …/>`) as it stands in `xml`.
+fn tag_block<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let start = find_tag_pos(xml, tag)?;
+    let open_end = start + xml[start..].find('>')? + 1;
+    if xml[start..open_end].ends_with("/>") {
+        return Some(&xml[start..open_end]);
+    }
+    let close = format!("</{tag}>");
+    let end = open_end + xml[open_end..].find(&close)? + close.len();
+    Some(&xml[start..end])
 }
 
 fn patch_ppr_align(xml: &str, align: u8) -> String {
@@ -3760,7 +3804,9 @@ fn tune_runs_with_color(xml: &str, tb: &TextBox, update_color: bool) -> String {
     // 第一步：为缺少 `<a:rPr>` 的 `<a:r>` 补上标准 `<a:rPr>`。
     let mut with_rpr = String::with_capacity(xml.len() + 64);
     let mut scan = xml;
-    while let Some(i) = find_tag_pos(scan, "a:r") {
+    // 链接单元格的文字在 `<a:fld>` 里，与 `<a:r>` 同样处理。
+    while let Some(i) = find_first_tag_pos_any(scan, &["a:r", "a:fld"]) {
+        let close = if find_tag_pos(&scan[i..], "a:r") == Some(0) { "</a:r>" } else { "</a:fld>" };
         with_rpr.push_str(&scan[..i]);
         let seg = &scan[i..];
         let Some(gt) = seg.find('>') else {
@@ -3771,7 +3817,7 @@ fn tune_runs_with_color(xml: &str, tb: &TextBox, update_color: bool) -> String {
         with_rpr.push_str(&seg[..=gt]);
         scan = &seg[gt + 1..];
         if !seg[..=gt].ends_with("/>")
-            && let Some(r_end) = scan.find("</a:r>")
+            && let Some(r_end) = scan.find(close)
             && !has_tag(&scan[..r_end], "a:rPr")
         {
             with_rpr.push_str(&default_rpr_xml(tb));

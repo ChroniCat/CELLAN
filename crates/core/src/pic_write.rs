@@ -354,7 +354,7 @@ fn existing_rel_ids_in_xml(xml: &str) -> std::collections::HashSet<String> {
 
 /// 提取既有 drawing 中的所有图片锚点块（供未改动图片原样保留，保住裁剪/旋转/oneCellAnchor 等细节）。
 /// Image relationships of a drawing: id to the part it names.
-fn image_parts(old_rels: &str, draw_part: &str) -> std::collections::HashMap<String, String> {
+pub(crate) fn image_parts(old_rels: &str, draw_part: &str) -> std::collections::HashMap<String, String> {
     let mut rid_to_part: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let dir = draw_part.rsplit_once('/').map(|(d, _)| d).unwrap_or("xl/drawings");
     if let Ok(doc) = roxmltree::Document::parse(old_rels) {
@@ -578,7 +578,13 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
                 }
             };
             let mut target = None;
-            let media = if let Some(data) = pic.data.as_ref() {
+            // Undoing a deletion brings the bytes back in memory. If they are still the ones the
+            // package holds, its anchor (border, effects, name, link) is still there to reuse.
+            let packaged = pic.data.as_ref().is_some_and(|data| {
+                existing_parts.contains(&pic.part)
+                    && crate::patch::stage_read_part(path, &pic.part).as_ref() == Some(data.as_ref())
+            });
+            let media = if let Some(data) = pic.data.as_ref().filter(|_| !packaged) {
                 let part = memory_part(data, &pic.ext);
                 if !existing_parts.contains(&part) && added_parts.insert(part.clone()) {
                     additions.push((part.clone(), data.as_ref().clone()));

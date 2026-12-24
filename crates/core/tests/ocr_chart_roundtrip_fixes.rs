@@ -426,7 +426,8 @@ fn h5_cross_sheet_uncached_external_ref_error_union_blank_cat_vis_and_dynamic_ti
     assert_eq!(refreshed.y_axis.title, "UpdatedY");
     assert_eq!(refreshed.axis_y, "UpdatedY");
 
-    // 3) External workbook & #REF! must NOT fall back to local sheet and MUST clear stale caches.
+    // 3) External workbook refs must not fall back to a local sheet, but their cached points are
+    //    the only data there is and must stay. Refs that are really broken clear their caches.
     let mut ext_ch = refreshed.clone();
     ext_ch.source_range = "'[1]Source'!$A$2:$B$3".into();
     assert!(
@@ -437,7 +438,7 @@ fn h5_cross_sheet_uncached_external_ref_error_union_blank_cat_vis_and_dynamic_ti
     ext_ch.series[0].cat_ref = "DeletedSheet!$A$2:$A$3".into();
     ext_ch.title_ref = "#REF!".into();
     refresh_chart_from_sheets(&mut ext_ch, &loaded.sheets, 0, Some(&loaded.styles), loaded.date_system);
-    assert!(ext_ch.series[0].vals.is_empty(), "external ref must clear stale vals");
+    assert_eq!(ext_ch.series[0].vals, refreshed.series[0].vals, "external ref must keep its cached vals");
     assert!(ext_ch.series[0].cats.is_empty(), "deleted sheet ref must clear stale cats");
     assert!(ext_ch.title.is_empty(), "#REF! title_ref must clear stale title");
 
@@ -656,7 +657,7 @@ fn h8_combo_and_horizontal_bar_axis_topology() {
     assert!(!sxml.contains(r#"<c:axId val="2"/>"#), "no primary axes when all series secondary:\n{sxml}");
     assert!(sxml.contains(r#"<c:axId val="3"/>"#) && sxml.contains(r#"<c:axId val="4"/>"#));
 
-    // 3) Primary + Secondary combo: <c:crosses val="max"/> is on catAx(3), NOT valAx(4).
+    // 3) Primary + Secondary combo: <c:crosses val="max"/> is on valAx(4), NOT catAx(3), as Excel writes it.
     let dual = Chart {
         kind: ChartKind::Combo,
         series: vec![
@@ -675,8 +676,8 @@ fn h8_combo_and_horizontal_bar_axis_topology() {
         n.tag_name().name() == "valAx"
             && n.children().any(|c| c.tag_name().name() == "axId" && c.attribute("val") == Some("4"))
     }).expect("valAx 4");
-    assert!(ax3.children().any(|c| c.tag_name().name() == "crosses" && c.attribute("val") == Some("max")), "crosses=max must be on catAx(3):\n{dxml}");
-    assert!(!ax4.children().any(|c| c.tag_name().name() == "crosses"), "crosses=max must NOT be on valAx(4):\n{dxml}");
+    assert!(ax4.children().any(|c| c.tag_name().name() == "crosses" && c.attribute("val") == Some("max")), "crosses=max must be on valAx(4):\n{dxml}");
+    assert!(!ax3.children().any(|c| c.tag_name().name() == "crosses" && c.attribute("val") == Some("max")), "crosses=max must NOT be on catAx(3):\n{dxml}");
 
     // 4) Mixed Category + XY combo: <= 4 axes, strictly symmetric crossAx pairs, no false secondary on reload.
     let mixed = Chart {

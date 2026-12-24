@@ -6585,11 +6585,14 @@ impl SheetApp {
             if supports_error_bars {
             studio_section_card(ui, |ui| {
                 ui_kit::dialog_section_title(ui, pick("误差线（当前系列）", "Error Bars (Current Series)"));
-                let has_eb = snap.series[si].error_bars.is_some();
+                let has_eb = snap.series[si].error_bars.is_some()
+                    || !snap.series[si].raw_custom_err_bars.is_empty();
                 let mut eb_on = has_eb;
                 if ui_kit::checkbox(ui, &mut eb_on, pick("启用误差线", "Enable Error Bars")).changed() {
                     self.mutate_chart_at(ci, "切换误差线", |ch| {
                         if let Some(s) = ch.series.get_mut(si) {
+                            // Bars with custom ranges are kept as raw XML; switching off drops them too.
+                            s.raw_custom_err_bars.clear();
                             s.error_bars = if eb_on {
                                 Some(ErrorBar {
                                     kind: ErrorBarKind::Percent(10.0),

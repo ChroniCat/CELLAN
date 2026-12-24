@@ -507,7 +507,9 @@ pub fn plan_reorder_notes(
     horizontal: bool,
 ) -> crate::undo::NoteUndoEdit {
     let mut out = crate::undo::NoteUndoEdit::default();
-    if sheet.notes.is_empty() && sheet.threads.is_empty() && sheet.hyperlinks.is_empty() && sheet.rich.is_empty() {
+    if sheet.notes.is_empty() && sheet.threads.is_empty() && sheet.hyperlinks.is_empty() && sheet.rich.is_empty()
+        && sheet.rich_vm.is_empty()
+    {
         return out;
     }
     let (r1, c1, r2, c2) = rect;
@@ -520,7 +522,9 @@ pub fn plan_reorder_notes(
     };
     let has_note_in_rect = sheet.notes.keys().any(in_rect);
     let has_thread_in_rect = sheet.threads.keys().any(in_rect);
-    if !has_note_in_rect && !has_thread_in_rect && sheet.hyperlinks.is_empty() && sheet.rich.is_empty() {
+    if !has_note_in_rect && !has_thread_in_rect && sheet.hyperlinks.is_empty() && sheet.rich.is_empty()
+        && sheet.rich_vm.is_empty()
+    {
         return out;
     }
     let mut inverse: HashMap<u32, u32> = HashMap::with_capacity(order.len());
@@ -545,6 +549,18 @@ pub fn plan_reorder_notes(
         coords.dedup();
         coords
     };
+    if !sheet.rich_vm.is_empty() {
+        let coords = sheet.rich_vm.keys().copied().filter(in_rect).collect();
+        for (r, c) in collect_coords(coords) {
+            let line = if horizontal { c } else { r };
+            let before = sheet.rich_vm.get(&crate::CellRef::new(r, c)).copied();
+            let after = order.get((line - first) as usize).and_then(|&src| {
+                let from = if horizontal { (r, src) } else { (src, c) };
+                sheet.rich_vm.get(&crate::CellRef::new(from.0, from.1)).copied()
+            });
+            if before != after { out.vm.push((sheet_idx, (r, c), before, after)); }
+        }
+    }
     if !sheet.rich.is_empty() {
         let coords = sheet.rich.keys().map(|&(r,c)| crate::CellRef::new(r,c)).filter(in_rect).collect();
         for (r,c) in collect_coords(coords) {
@@ -3669,6 +3685,7 @@ fn plan_reorder_notes_visible_dedup(
         && sheet.threads.is_empty()
         && sheet.hyperlinks.is_empty()
         && sheet.rich.is_empty()
+        && sheet.rich_vm.is_empty()
     {
         return out;
     }
@@ -3698,6 +3715,22 @@ fn plan_reorder_notes_visible_dedup(
         coords.dedup();
         coords
     };
+    if !sheet.rich_vm.is_empty() {
+        let keys = sheet
+            .rich_vm
+            .keys()
+            .map(|k| (k.row, k.col))
+            .filter(|&(r, c)| in_rect_vis(r, c))
+            .collect();
+        let vm_at = |r: u32, c: u32| sheet.rich_vm.get(&crate::CellRef::new(r, c)).copied();
+        for (r, c) in collect_coords(keys) {
+            let before = vm_at(r, c);
+            let after = dst_to_src.get(&r).copied().flatten().and_then(|src| vm_at(src, c));
+            if before != after {
+                out.vm.push((sheet_idx, (r, c), before, after));
+            }
+        }
+    }
     if !sheet.rich.is_empty() {
         let keys: Vec<(u32, u32)> = sheet
             .rich

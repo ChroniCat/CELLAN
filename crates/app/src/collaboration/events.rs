@@ -1531,7 +1531,11 @@ impl SheetApp {
                                 let after_parts: std::collections::HashSet<&str> =
                                     pd.after.iter().map(|m| m.part.as_str()).collect();
                                 for (bi, meta) in pd.before.iter().enumerate() {
-                                    if after_parts.contains(meta.part.as_str()) {
+                                    // Small pictures travel inside the patch; only the ones it
+                                    // names by digest have to be kept for undo.
+                                    if meta.sha256.is_none()
+                                        || after_parts.contains(meta.part.as_str())
+                                    {
                                         continue;
                                     }
                                     if let Some(live_pic) = sh.pictures.get(bi) {

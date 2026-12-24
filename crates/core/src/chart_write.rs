@@ -32,6 +32,18 @@ fn any_labels_for_series(ch: &Chart, s: &Series) -> bool {
         || !ch.label_opts.raw_dlbls_ext.is_empty()
 }
 
+/// Excel reports the whole workbook as damaged when a chart type gets a label position that it
+/// does not know, e.g. `bestFit` kept while a pie is turned into columns.
+fn label_position_for_file(kind: ChartKind, position: &str) -> Option<&'static str> {
+    use ChartKind::*;
+    match kind {
+        _ if position.is_empty() => None,
+        Area | AreaStacked | AreaStacked100 | Doughnut | Radar => None,
+        Pie if position == "bestFit" => Some("bestFit"),
+        _ => Some(crate::chart_engine::effective_label_position(kind, position)),
+    }
+}
+
 fn dlbls_xml_for_series(ch: &Chart, ser: &Series) -> String {
     let o = &ch.label_opts;
     let b = |v: bool| if v { "1" } else { "0" };
@@ -52,8 +64,8 @@ fn dlbls_xml_for_series(ch: &Chart, ser: &Series) -> String {
     }
     // 严格按 ECMA-376 CT_DLbls / EG_DLblShared 顺序输出：
     // dLbl* -> numFmt -> dLblPos -> showLegendKey -> showVal -> showCatName -> showSerName -> showPercent -> showLeaderLines -> extLst
-    if !o.position.is_empty() {
-        s.push_str(&format!("<c:dLblPos val=\"{}\"/>", esc(&o.position)));
+    if let Some(position) = label_position_for_file(ser.effective_kind(ch.kind), &o.position) {
+        s.push_str(&format!("<c:dLblPos val=\"{position}\"/>"));
     }
     s.push_str(&format!(
         "<c:showLegendKey val=\"{}\"/>",
@@ -287,8 +299,9 @@ fn trendlines_xml(s: &Series) -> String {
     out
 }
 
-fn error_bars_xml(s: &Series, horizontal: bool, ref_fixes: &[(String, String)]) -> String {
+fn error_bars_xml(s: &Series, horizontal: bool, xy: bool) -> String {
     let mut out = String::new();
+    let mut custom = String::new();
     if let Some(eb) = &s.error_bars {
         let dir = match eb.dir {
             ErrorBarDir::Both => "both",
@@ -313,19 +326,13 @@ fn error_bars_xml(s: &Series, horizontal: bool, ref_fixes: &[(String, String)]) 
         }
     }
     for raw in &s.raw_custom_err_bars {
-        if ref_fixes.is_empty() {
-            out.push_str(raw);
-        } else {
-            let mut patched = raw.clone();
-            let _ = crate::charts::rewrite_xml_fragment_formulas(
-                &mut patched,
-                "numRef",
-                true,
-                |f| find_ref_fix(ref_fixes, f).map(str::to_owned).unwrap_or_else(|| f.to_owned()),
-            );
-            out.push_str(&patched);
+        // One `errBars` per direction (only XY series have two): the modelled ones win.
+        let replaced = !out.is_empty() && (!xy || !raw.contains("errDir val=\"x\""));
+        if !replaced {
+            custom.push_str(raw);
         }
     }
+    out.push_str(&custom);
     out
 }
 
@@ -428,7 +435,7 @@ fn series_body_at(ch: &Chart, indices: &[usize]) -> String {
         }
         if !is_pie && !is_radar {
             out.push_str(&trendlines_xml(s));
-            out.push_str(&error_bars_xml(s, is_horiz, &ch.ref_fixes));
+            out.push_str(&error_bars_xml(s, is_horiz, false));
         }
         if !s.cat_ref.is_empty() || !s.cats.is_empty() {
             out.push_str("<c:cat>");
@@ -493,18 +500,7 @@ fn series_body_at(ch: &Chart, indices: &[usize]) -> String {
             out.push_str("<c:smooth val=\"1\"/>");
         }
         if !s.raw_ser_ext.is_empty() {
-            if ch.ref_fixes.is_empty() || !s.raw_ser_ext.contains("datalabelsRange") {
-                out.push_str(&s.raw_ser_ext);
-            } else {
-                let mut patched = s.raw_ser_ext.clone();
-                let _ = crate::charts::rewrite_xml_fragment_formulas(
-                    &mut patched,
-                    "datalabelsRange",
-                    true,
-                    |f| find_ref_fix(&ch.ref_fixes, f).map(str::to_owned).unwrap_or_else(|| f.to_owned()),
-                );
-                out.push_str(&patched);
-            }
+            out.push_str(&s.raw_ser_ext);
         }
         out.push_str("</c:ser>");
     }
@@ -548,7 +544,7 @@ fn scatter_or_bubble_body(ch: &Chart, is_bubble: bool, indices: &[usize]) -> Str
             out.push_str(&dlbls_xml_for_series(ch, s));
         }
         out.push_str(&trendlines_xml(s));
-        out.push_str(&error_bars_xml(s, false, &ch.ref_fixes));
+        out.push_str(&error_bars_xml(s, false, true));
         let xs: Vec<f64> = if !s.xv.is_empty() && s.xv.len() == s.vals.len() {
             s.xv.clone()
         } else {
@@ -646,18 +642,7 @@ fn scatter_or_bubble_body(ch: &Chart, is_bubble: bool, indices: &[usize]) -> Str
             out.push_str("<c:smooth val=\"1\"/>");
         }
         if !s.raw_ser_ext.is_empty() {
-            if ch.ref_fixes.is_empty() || !s.raw_ser_ext.contains("datalabelsRange") {
-                out.push_str(&s.raw_ser_ext);
-            } else {
-                let mut patched = s.raw_ser_ext.clone();
-                let _ = crate::charts::rewrite_xml_fragment_formulas(
-                    &mut patched,
-                    "datalabelsRange",
-                    true,
-                    |f| find_ref_fix(&ch.ref_fixes, f).map(str::to_owned).unwrap_or_else(|| f.to_owned()),
-                );
-                out.push_str(&patched);
-            }
+            out.push_str(&s.raw_ser_ext);
         }
         out.push_str("</c:ser>");
     }
@@ -1344,9 +1329,9 @@ fn chart_xml_with_preserved(
                     let xy_secondary = groups.iter().any(|&(k, s, _)| numeric_x(k) && s);
                     let mut xy_x = x_ax.clone();
                     xy_x.hidden = true;
-                    out.push_str(&val_ax_xml(3, 4, "b", &xy_x, xy_secondary));
+                    out.push_str(&val_ax_xml(3, 4, "b", &xy_x, false));
                     if xy_secondary {
-                        out.push_str(&val_ax_xml(4, 3, "r", y2_ax, false));
+                        out.push_str(&val_ax_xml(4, 3, "r", y2_ax, true));
                     } else {
                         let mut xy_y = y_ax.clone();
                         xy_y.hidden = true;
@@ -1369,7 +1354,6 @@ fn chart_xml_with_preserved(
                             .filter(|&&(_, s, _)| s == sub)
                             .all(|&(k, _, _)| k.is_horizontal());
                     let hide_x = sub && has_primary;
-                    let crosses_max_on_x = sub;
                     let (xpos, ypos) = if side_horiz {
                         if sub { ("r", "t") } else { ("l", "b") }
                     } else if sub {
@@ -1380,12 +1364,14 @@ fn chart_xml_with_preserved(
                     if side_is_xy {
                         let mut xy = x_ax.clone();
                         xy.hidden |= hide_x;
-                        out.push_str(&val_ax_xml(xid, yid, xpos, &xy, crosses_max_on_x));
+                        out.push_str(&val_ax_xml(xid, yid, xpos, &xy, false));
                     } else {
-                        out.push_str(&cat_ax_xml(xid, yid, xpos, &x_ax, hide_x, crosses_max_on_x));
+                        out.push_str(&cat_ax_xml(xid, yid, xpos, &x_ax, hide_x, false));
                     }
                     let cfg = if sub { y2_ax } else { &y_ax };
-                    out.push_str(&val_ax_xml(yid, xid, ypos, cfg, false));
+                    // `crosses` says where this axis meets its crossAx: the secondary value axis
+                    // sits at the far end of its category axis.
+                    out.push_str(&val_ax_xml(yid, xid, ypos, cfg, sub));
                 }
             }
         }
@@ -2269,19 +2255,26 @@ pub fn refresh_series_from_refs(
         }
         Some(parts.join(" "))
     };
-    if !ch.title_ref.is_empty() {
-        ch.title = read_title_ref(&ch.title_ref).unwrap_or_default();
+    let broken = |r: &str| crate::charts::chart_ref_is_broken(r, &wb.sheets);
+    let refresh_title = |r: &str, title: &mut String| {
+        if r.is_empty() {
+            return;
+        }
+        match read_title_ref(r) {
+            Some(text) => *title = text,
+            None if broken(r) => title.clear(),
+            None => {}
+        }
+    };
+    refresh_title(&ch.title_ref, &mut ch.title);
+    for ax in [&mut ch.x_axis, &mut ch.y_axis, &mut ch.y2_axis] {
+        refresh_title(&ax.title_ref, &mut ax.title);
     }
     if !ch.x_axis.title_ref.is_empty() {
-        ch.x_axis.title = read_title_ref(&ch.x_axis.title_ref).unwrap_or_default();
         ch.axis_x = ch.x_axis.title.clone();
     }
     if !ch.y_axis.title_ref.is_empty() {
-        ch.y_axis.title = read_title_ref(&ch.y_axis.title_ref).unwrap_or_default();
         ch.axis_y = ch.y_axis.title.clone();
-    }
-    if !ch.y2_axis.title_ref.is_empty() {
-        ch.y2_axis.title = read_title_ref(&ch.y2_axis.title_ref).unwrap_or_default();
     }
 
     // 透视图在已有缓存数据时保留透视表权威数据（含稀疏 NaN 槽位、多级/日期格式化分类），
@@ -2332,15 +2325,17 @@ pub fn refresh_series_from_refs(
                 if !txt.is_empty() {
                     se.name = txt;
                 }
-            } else {
+            } else if broken(&se.name_ref) {
                 se.name.clear();
             }
         }
         let Some(val_areas) = resolve_live_areas(wb, sheet_name, &se.val_ref) else {
-            se.vals.clear();
-            se.cats.clear();
-            se.xv.clear();
-            se.sizes.clear();
+            if broken(&se.val_ref) {
+                se.vals.clear();
+                se.cats.clear();
+                se.xv.clear();
+                se.sizes.clear();
+            }
             record_err(anyhow::anyhow!("系列{} 数值引用无效：{}", i + 1, se.val_ref));
             continue;
         };
@@ -2350,8 +2345,10 @@ pub fn refresh_series_from_refs(
         } else if let Some(areas) = resolve_live_areas(wb, sheet_name, &se.cat_ref) {
             Some(expand_areas(areas, vis_only))
         } else {
-            se.cats.clear();
-            se.xv.clear();
+            if broken(&se.cat_ref) {
+                se.cats.clear();
+                se.xv.clear();
+            }
             record_err(anyhow::anyhow!("系列{} 分类引用无效：{}", i + 1, se.cat_ref));
             continue;
         };
@@ -2360,7 +2357,9 @@ pub fn refresh_series_from_refs(
         } else if let Some(areas) = resolve_live_areas(wb, sheet_name, &se.size_ref) {
             Some(expand_areas(areas, vis_only))
         } else {
-            se.sizes.clear();
+            if broken(&se.size_ref) {
+                se.sizes.clear();
+            }
             record_err(anyhow::anyhow!("系列{} 气泡大小引用无效：{}", i + 1, se.size_ref));
             continue;
         };
@@ -2437,7 +2436,7 @@ pub fn refresh_series_from_refs(
 pub fn replace_refs(path: &Path, chart_part: &str, pairs: &[(String, String)]) -> Result<()> {
     if pairs.is_empty() { return Ok(()); }
     let xml = read_part_utf8(path, chart_part)?;
-    let target = |_: usize, _: &str, old: &str| {
+    let target = |_: usize, _: &str, _: usize, old: &str| {
         pairs.iter().find(|(from, _)| {
             if from == old { return true; }
             // Some spreadsheet writers omit the optional quotes around a sheet name.
@@ -2447,7 +2446,7 @@ pub fn replace_refs(path: &Path, chart_part: &str, pairs: &[(String, String)]) -
             old.rsplit_once('!').is_some_and(|(sheet, address)| {
                 cell == address && quoted.replace("''", "'") == sheet
             })
-        }).map(|(_, to)| to.as_str())
+        }).map(|(_, to)| std::borrow::Cow::Borrowed(to.as_str()))
     };
     if let Some(updated) = series_refs_xml_inner(&xml, target, None, true, false, &[], false)? {
         crate::patch::append_entry(path, chart_part, updated.as_bytes())?;
@@ -2591,7 +2590,7 @@ pub(crate) fn patch_existing_chart_in_place(
         } else {
             series_refs_xml_inner(
                 &cur,
-                |_, _, _| None,
+                |_, _, _, _| None,
                 Some((wb, sheet_name)),
                 false,
                 true,
@@ -2652,30 +2651,50 @@ fn find_ref_fix<'a>(ref_fixes: &'a [(String, String)], old: &str) -> Option<&'a 
     cur
 }
 
-fn chart_field_target<'a>(chart: &'a Chart) -> impl Fn(usize, &str, &str) -> Option<&'a str> + 'a {
-    move |index: usize, field: &str, old: &str| -> Option<&'a str> {
+/// New formula for one reference on disk. `nth` counts the custom error-bar or label ranges
+/// inside a series: those are looked up by position, because mapping the old text through
+/// `ref_fixes` chains neighbours (D -> E, E -> F) that moved in the same edit.
+fn chart_field_target<'a>(
+    chart: &'a Chart,
+) -> impl Fn(usize, &str, usize, &str) -> Option<std::borrow::Cow<'a, str>> + 'a {
+    use std::borrow::Cow;
+    let fragments: Vec<[Vec<String>; 2]> = chart
+        .series
+        .iter()
+        .map(|s| {
+            [
+                s.raw_custom_err_bars
+                    .iter()
+                    .flat_map(|raw| crate::charts::extract_xml_fragment_formulas(raw, "numRef"))
+                    .collect(),
+                crate::charts::extract_xml_fragment_formulas(&s.raw_ser_ext, "datalabelsRange"),
+            ]
+        })
+        .collect();
+    let slot = |text: &'a str| (!text.is_empty()).then_some(Cow::Borrowed(text));
+    move |index: usize, field: &str, nth: usize, old: &str| {
+        let fixed = || find_ref_fix(&chart.ref_fixes, old).map(Cow::Borrowed);
         match field {
-            "chartTitle" => (!chart.title_ref.is_empty()).then_some(chart.title_ref.as_str()),
-            "xAxisTitle" => (!chart.x_axis.title_ref.is_empty()).then_some(chart.x_axis.title_ref.as_str()),
-            "yAxisTitle" => (!chart.y_axis.title_ref.is_empty()).then_some(chart.y_axis.title_ref.as_str()),
-            "y2AxisTitle" => (!chart.y2_axis.title_ref.is_empty()).then_some(chart.y2_axis.title_ref.as_str()),
-            "axisFallback" | "errBarRef" | "datalabelsRange" => find_ref_fix(&chart.ref_fixes, old),
-            "extra" => chart
-                .extra_refs
+            "chartTitle" => slot(&chart.title_ref),
+            "xAxisTitle" => slot(&chart.x_axis.title_ref),
+            "yAxisTitle" => slot(&chart.y_axis.title_ref),
+            "y2AxisTitle" => slot(&chart.y2_axis.title_ref),
+            "axisFallback" => fixed(),
+            "errBarRef" | "datalabelsRange" => fragments
                 .get(index)
-                .filter(|v| !v.is_empty())
-                .map(String::as_str)
-                .or_else(|| find_ref_fix(&chart.ref_fixes, old)),
+                .and_then(|lists| lists[usize::from(field == "datalabelsRange")].get(nth))
+                .map(|new| Cow::Owned(new.clone()))
+                .or_else(fixed),
+            "extra" => chart.extra_refs.get(index).and_then(|r| slot(r)).or_else(fixed),
             _ => {
                 let series = chart.series.get(index)?;
-                let value = match field {
-                    "tx" => &series.name_ref,
-                    "cat" | "xVal" | "strDim" => &series.cat_ref,
-                    "val" | "yVal" | "numDim" => &series.val_ref,
-                    "bubbleSize" => &series.size_ref,
-                    _ => return None,
-                };
-                (!value.is_empty()).then_some(value.as_str())
+                match field {
+                    "tx" => slot(&series.name_ref),
+                    "cat" | "xVal" | "strDim" => slot(&series.cat_ref),
+                    "val" | "yVal" | "numDim" => slot(&series.val_ref),
+                    "bubbleSize" => slot(&series.size_ref),
+                    _ => None,
+                }
             }
         }
     }
@@ -3025,13 +3044,16 @@ fn series_refs_xml<'a>(
     xml: &str,
     target: impl Fn(usize, &str, &str) -> Option<&'a str>,
 ) -> Result<Option<String>> {
+    let target = |i: usize, field: &str, _: usize, old: &str| {
+        target(i, field, old).map(std::borrow::Cow::Borrowed)
+    };
     series_refs_xml_inner(xml, target, None, false, false, &[], false)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn series_refs_xml_inner<'a>(
     xml: &str,
-    target: impl Fn(usize, &str, &str) -> Option<&'a str>,
+    target: impl Fn(usize, &str, usize, &str) -> Option<std::borrow::Cow<'a, str>>,
     live_wb: Option<(&crate::model::Workbook, &str)>,
     strip_or_refresh_patched_caches: bool,
     refresh_linked_caches: bool,
@@ -3057,6 +3079,7 @@ fn series_refs_xml_inner<'a>(
     let patch_classic_ref = |edits: &mut Vec<(std::ops::Range<usize>, String)>,
                              index: usize,
                              field: &str,
+                             nth: usize,
                              ref_node: roxmltree::Node,
                              f_node: roxmltree::Node|
      -> Result<()> {
@@ -3066,10 +3089,10 @@ fn series_refs_xml_inner<'a>(
             .filter_map(|c| c.text())
             .collect();
         let old = text.trim();
-        let new_opt = target(index, field, old).filter(|new| *new != old);
+        let new_opt = target(index, field, nth, old).filter(|new| *new != old);
         let formula_changed = new_opt.is_some();
-        let effective_formula = new_opt.unwrap_or(old);
-        if let Some(new) = new_opt {
+        let effective_formula = new_opt.as_deref().unwrap_or(old);
+        if let Some(new) = new_opt.as_deref() {
             collect_text_token_edits(xml, f_node, new, edits)?;
         }
         let want_cache_sync = (formula_changed && strip_or_refresh_patched_caches)
@@ -3164,6 +3187,7 @@ fn series_refs_xml_inner<'a>(
     }
     for (logical_idx, &(_, doc_idx)) in order_pairs.iter().enumerate() {
         let series = ser_nodes[doc_idx];
+        let (mut custom_seen, mut labels_seen) = (0usize, 0usize);
         for field in series
             .children()
             .filter(|n| n.is_element() && n.tag_name().namespace() == ns)
@@ -3176,7 +3200,7 @@ fn series_refs_xml_inner<'a>(
                         && matches!(n.tag_name().name(), "strRef" | "numRef" | "multiLvlStrRef")
                 }) && let Some(f) = ref_node.children().find(|n| tag(*n, "f"))
                 {
-                    patch_classic_ref(&mut edits, logical_idx, label, ref_node, f)?;
+                    patch_classic_ref(&mut edits, logical_idx, label, 0, ref_node, f)?;
                 }
             } else if label == "errBars" {
                 for side in field
@@ -3186,7 +3210,15 @@ fn series_refs_xml_inner<'a>(
                     if let Some(ref_node) = side.children().find(|n| tag(*n, "numRef"))
                         && let Some(f) = ref_node.children().find(|n| tag(*n, "f"))
                     {
-                        patch_classic_ref(&mut edits, logical_idx, "errBarRef", ref_node, f)?;
+                        patch_classic_ref(
+                            &mut edits,
+                            logical_idx,
+                            "errBarRef",
+                            custom_seen,
+                            ref_node,
+                            f,
+                        )?;
+                        custom_seen += 1;
                     }
                 }
             } else if label == "extLst" {
@@ -3209,10 +3241,12 @@ fn series_refs_xml_inner<'a>(
                     if old.is_empty() {
                         continue;
                     }
-                    let new_opt = target(logical_idx, "datalabelsRange", old).filter(|new| *new != old);
+                    let new_opt = target(logical_idx, "datalabelsRange", labels_seen, old)
+                        .filter(|new| *new != old);
+                    labels_seen += 1;
                     let formula_changed = new_opt.is_some();
-                    let effective_formula = new_opt.unwrap_or(old);
-                    if let Some(new) = new_opt {
+                    let effective_formula = new_opt.as_deref().unwrap_or(old);
+                    if let Some(new) = new_opt.as_deref() {
                         collect_text_token_edits(xml, f_node, new, &mut edits)?;
                     }
                     let want_cache_sync = (formula_changed && strip_or_refresh_patched_caches)
@@ -3262,7 +3296,7 @@ fn series_refs_xml_inner<'a>(
                 .find(|n| tag(*n, "strRef"))
             && let Some(f) = ref_node.children().find(|n| tag(*n, "f"))
         {
-            patch_classic_ref(&mut edits, usize::MAX, "chartTitle", ref_node, f)?;
+            patch_classic_ref(&mut edits, usize::MAX, "chartTitle", 0, ref_node, f)?;
         }
         if let Some(plot_area) = chart_node.children().find(|n| tag(*n, "plotArea")) {
             let axes: Vec<roxmltree::Node> = plot_area
@@ -3387,7 +3421,7 @@ fn series_refs_xml_inner<'a>(
                         .find(|n| tag(*n, "strRef"))
                     && let Some(f) = ref_node.children().find(|n| tag(*n, "f"))
                 {
-                    patch_classic_ref(&mut edits, usize::MAX, field_name, ref_node, f)?;
+                    patch_classic_ref(&mut edits, usize::MAX, field_name, 0, ref_node, f)?;
                 }
             }
         }
@@ -3408,10 +3442,10 @@ fn series_refs_xml_inner<'a>(
         if old.is_empty() || old.starts_with("_xlchart.") {
             return Ok(());
         }
-        let new_opt = target(index, field, old).filter(|new| *new != old);
+        let new_opt = target(index, field, 0, old).filter(|new| *new != old);
         let formula_changed = new_opt.is_some();
-        let effective_formula = new_opt.unwrap_or(old);
-        if let Some(new) = new_opt {
+        let effective_formula = new_opt.as_deref().unwrap_or(old);
+        if let Some(new) = new_opt.as_deref() {
             collect_text_token_edits(xml, f_node, new, &mut edits)?;
         }
         let want_cache_sync = (formula_changed && strip_or_refresh_patched_caches)
@@ -3741,115 +3775,6 @@ pub fn replace_chart(path: &Path, chart_part: &str, ch: &Chart) -> Result<()> {
     replace_chart_in(path, chart_part, ch, crate::model::DateSystem::D1900)
 }
 
-/// Sync disk-persisted custom `<c:errBars>` and `<c15:datalabelsRange>` XML fragments into a
-/// temporary view of `ch` before full rewrite (`replace_chart_in`), so same-session
-/// `rename_sheet -> save + adopt_document (ref_fixes drained) -> content_dirty edit -> save`
-/// never reverts custom error bar or datalabelsRange formulas to pre-rename sheet names.
-fn sync_series_raw_fragments_from_existing<'a>(
-    ch: &'a Chart,
-    existing_xml: &str,
-) -> std::borrow::Cow<'a, Chart> {
-    let needs_sync = ch.series.iter().any(|s| {
-        !s.raw_custom_err_bars.is_empty()
-            || (!s.raw_ser_ext.is_empty() && s.raw_ser_ext.contains("datalabelsRange"))
-    });
-    if !needs_sync {
-        return std::borrow::Cow::Borrowed(ch);
-    }
-    let Ok(doc) = roxmltree::Document::parse(existing_xml) else {
-        return std::borrow::Cow::Borrowed(ch);
-    };
-    let root = doc.root_element();
-    if root.tag_name().name() != "chartSpace" {
-        return std::borrow::Cow::Borrowed(ch);
-    }
-    let Some(plot_area) = root
-        .children()
-        .find(|n| n.is_element() && n.tag_name().name() == "chart")
-        .and_then(|c| {
-            c.children()
-                .find(|n| n.is_element() && n.tag_name().name() == "plotArea")
-        })
-    else {
-        return std::borrow::Cow::Borrowed(ch);
-    };
-    let mut disk_series: Vec<(Vec<String>, String)> = Vec::new();
-    for plot_el in plot_area
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().name().ends_with("Chart"))
-    {
-        for ser in plot_el
-            .children()
-            .filter(|n| n.is_element() && n.tag_name().name() == "ser")
-        {
-            let mut cust_ebs = Vec::new();
-            let mut ser_ext = String::new();
-            for child in ser.children().filter(|n| n.is_element()) {
-                match child.tag_name().name() {
-                    "errBars" => {
-                        let is_cust = child
-                            .children()
-                            .find(|n| n.is_element() && n.tag_name().name() == "errValType")
-                            .and_then(|n| n.attribute("val"))
-                            == Some("cust");
-                        if is_cust
-                            && let Some(raw) =
-                                crate::charts::capture_chart_fragment(child, existing_xml)
-                        {
-                            cust_ebs.push(raw);
-                        }
-                    }
-                    "extLst" if ser_ext.is_empty() => {
-                        if let Some(raw) =
-                            crate::charts::capture_chart_fragment(child, existing_xml)
-                        {
-                            ser_ext = raw;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            disk_series.push((cust_ebs, ser_ext));
-        }
-    }
-    if disk_series.is_empty() {
-        return std::borrow::Cow::Borrowed(ch);
-    }
-    let matches_live_extra = |disk_raw: &str, parent_local: &str| -> bool {
-        let disk_refs = crate::charts::extract_xml_fragment_formulas(disk_raw, parent_local);
-        !disk_refs.is_empty()
-            && disk_refs.iter().all(|f| {
-                let effective = find_ref_fix(&ch.ref_fixes, f).unwrap_or(f.as_str());
-                ch.extra_refs.iter().any(|er| ref_fix_matches(er, effective))
-            })
-    };
-    let mut cloned: Option<Chart> = None;
-    for (si, s) in ch.series.iter().enumerate() {
-        let Some((disk_ebs, disk_ext)) = disk_series.get(si) else {
-            continue;
-        };
-        if !s.raw_custom_err_bars.is_empty()
-            && disk_ebs.len() == s.raw_custom_err_bars.len()
-            && disk_ebs.iter().all(|raw| matches_live_extra(raw, "numRef"))
-        {
-            let target = cloned.get_or_insert_with(|| ch.clone());
-            target.series[si].raw_custom_err_bars = disk_ebs.clone();
-        }
-        if !s.raw_ser_ext.is_empty()
-            && s.raw_ser_ext.contains("datalabelsRange")
-            && disk_ext.contains("datalabelsRange")
-            && matches_live_extra(disk_ext, "datalabelsRange")
-        {
-            let target = cloned.get_or_insert_with(|| ch.clone());
-            target.series[si].raw_ser_ext = disk_ext.clone();
-        }
-    }
-    match cloned {
-        Some(c) => std::borrow::Cow::Owned(c),
-        None => std::borrow::Cow::Borrowed(ch),
-    }
-}
-
 /// 换掉已有图表的内容（按指定日期体系写出 `<c:date1904/>`），保留锚点、部件路径与原生透视图/样式元数据
 pub(crate) fn replace_chart_in(
     path: &Path,
@@ -3865,11 +3790,7 @@ pub(crate) fn replace_chart_in(
     let preserved = existing
         .as_deref()
         .map(|xml| PreservedChartMeta::from_existing_xml(xml, !ch.pivot_source.is_empty()));
-    let synced_ch = match existing.as_deref() {
-        Some(xml) => sync_series_raw_fragments_from_existing(ch, xml),
-        None => std::borrow::Cow::Borrowed(ch),
-    };
-    let body = chart_xml_with_preserved(synced_ch.as_ref(), date_system, preserved.as_ref());
+    let body = chart_xml_with_preserved(ch, date_system, preserved.as_ref());
     crate::patch::append_entry(path, chart_part, body.as_bytes())?;
     Ok(())
 }
@@ -4289,7 +4210,7 @@ fn rewrite_single_anchor_fragment(
             .filter(|part| part.starts_with("xmlns"))
             .map(|part| format!(" {part}"))
             .collect();
-        let Some(payload_start) = find_anchor_payload_start(old, pre) else {
+        let Some(payload_start) = find_anchor_payload_start(old) else {
             return old.to_owned();
         };
         let Some(frame_end) = old.rfind("</") else {
@@ -4353,7 +4274,7 @@ fn rewrite_single_anchor_fragment(
         .filter(|part| part.starts_with("xmlns"))
         .map(|part| format!(" {part}"))
         .collect();
-    let Some(payload_start) = find_anchor_payload_start(old, pre) else {
+    let Some(payload_start) = find_anchor_payload_start(old) else {
         return old.to_owned();
     };
     let Some(frame_end) = old.rfind("</") else {
@@ -4381,14 +4302,29 @@ fn rewrite_single_anchor_fragment(
     }
 }
 
-fn find_anchor_payload_start(old: &str, pre: &str) -> Option<usize> {
-    let tags = ["graphicFrame", "sp", "grpSp", "cxnSp", "pic"];
-    tags.iter()
-        .filter_map(|tag| {
-            let pat = format!("<{pre}{tag}");
-            old.find(&pat).or_else(|| old.find(&format!("<{tag}")))
-        })
-        .min()
+/// Start of the anchored object: the first child after the position elements. Excel wraps
+/// ChartEx frames in `<mc:AlternateContent>` inside the anchor, which must stay whole.
+fn find_anchor_payload_start(old: &str) -> Option<usize> {
+    use quick_xml::{events::Event, Reader};
+    let mut reader = Reader::from_str(old);
+    let mut depth = 0usize;
+    loop {
+        let pos = reader.buffer_position() as usize;
+        let (name, nested) = match reader.read_event().ok()? {
+            Event::Start(e) => (e.local_name().as_ref().to_owned(), 1),
+            Event::Empty(e) => (e.local_name().as_ref().to_owned(), 0),
+            Event::End(_) => {
+                depth = depth.checked_sub(1)?;
+                continue;
+            }
+            Event::Eof => return None,
+            _ => continue,
+        };
+        if depth == 1 && !matches!(name.as_str(), "from" | "to" | "ext" | "pos") {
+            return (name != "clientData").then_some(pos);
+        }
+        depth += nested;
+    }
 }
 
 /// Find every anchor element (`oneCellAnchor` | `twoCellAnchor` | `absoluteAnchor`) inside an
@@ -4827,7 +4763,7 @@ mod series_reference_tests {
     fn h4_series_hidden_by_the_chart_filter_keep_their_place() {
         let xml = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:c15="http://schemas.microsoft.com/office/drawing/2012/chart"><c:chart><c:plotArea><c:barChart><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:f>D!$A$1</c:f></c:numRef></c:val></c:ser><c:ser><c:idx val="2"/><c:order val="2"/><c:val><c:numRef><c:f>D!$C$1</c:f></c:numRef></c:val></c:ser><c:extLst><c:ext uri="{02D57815-91ED-43cb-92C2-25804820EDAC}"><c15:filteredBarSeries><c15:ser><c:idx val="1"/><c:order val="1"/><c:val><c:numRef><c:f>D!$B$1</c:f></c:numRef></c:val></c15:ser></c15:filteredBarSeries></c:ext></c:extLst></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
         let refs = ["D!$A$9", "D!$B$9", "D!$C$9"];
-        let out = series_refs_xml_inner(xml, |i, _, _| refs.get(i).copied(), None, true, false, &[], false)
+        let out = series_refs_xml_inner(xml, |i, _, _, _| refs.get(i).copied().map(std::borrow::Cow::Borrowed), None, true, false, &[], false)
             .unwrap()
             .unwrap();
         assert_eq!(out, xml.replace("$1<", "$9<"));
@@ -4843,7 +4779,7 @@ mod series_reference_tests {
         wb.sheets[0].hidden_rows.insert(1);
         for (flag, want) in [("1", "<c:ptCount val=\"2\"/>"), ("0", "<c:ptCount val=\"3\"/>")] {
             let xml = format!(r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart><c:ser><c:val><c:numRef><c:f>D!$A$1:$A$3</c:f><c:numCache><c:ptCount val="1"/></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea><c:plotVisOnly val="{flag}"/></c:chart></c:chartSpace>"#);
-            let out = series_refs_xml_inner(&xml, |_, _, _| None, Some((&wb, "D")), false, true, &["D"], false)
+            let out = series_refs_xml_inner(&xml, |_, _, _, _| None, Some((&wb, "D")), false, true, &["D"], false)
                 .unwrap()
                 .unwrap();
             assert!(out.contains(want), "{flag}: {out}");
@@ -5098,7 +5034,7 @@ mod series_reference_tests {
         // Invalid ref (#REF!) must cleanly strip stale <c:numCache> / <c:strCache>.
         let stripped = series_refs_xml_inner(
             &saved_xml,
-            |_, field, _| (field == "val").then_some("#REF!"),
+            |_, field, _, _| (field == "val").then_some("#REF!".into()),
             Some((&loaded, "Sheet1")),
             true,
             false,
