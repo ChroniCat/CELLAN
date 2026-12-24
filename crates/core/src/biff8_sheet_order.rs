@@ -294,11 +294,31 @@ impl SheetOrder {
                     for xti in b[2..].chunks_exact_mut(6) {
                         let sup = usize::from(word(xti, 0)?);
                         if *books.get(sup).context("跨表引用的工作簿不存在")? {
-                            for off in [2, 4] {
-                                let old = word(xti, off)?;
-                                if old < 0xfffe {
-                                    xti[off..off + 2].copy_from_slice(&map(old)?.to_le_bytes());
-                                }
+                            let old_first = word(xti, 2)?;
+                            let old_last = word(xti, 4)?;
+                            let mut new_first = if old_first < 0xfffe {
+                                Some(map(old_first)?)
+                            } else {
+                                None
+                            };
+                            let mut new_last = if old_last < 0xfffe {
+                                Some(map(old_last)?)
+                            } else {
+                                None
+                            };
+                            // MS-XLS §2.5.273 requires iTabFirst <= iTabLast for valid 3-D spans,
+                            // matching in-memory `three_d_indices` and `xls_formula::ixti_span`.
+                            if let (Some(f), Some(l)) = (new_first, new_last)
+                                && f > l
+                            {
+                                new_first = Some(l);
+                                new_last = Some(f);
+                            }
+                            if let Some(f) = new_first {
+                                xti[2..4].copy_from_slice(&f.to_le_bytes());
+                            }
+                            if let Some(l) = new_last {
+                                xti[4..6].copy_from_slice(&l.to_le_bytes());
                             }
                         }
                     }

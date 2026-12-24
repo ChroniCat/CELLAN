@@ -259,16 +259,45 @@ pub(crate) fn check_source(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn reject_raw_cfb_encryption<F: Read + Seek>(cf: &mut cfb::CompoundFile<F>) -> Result<()> {
+    let part = if cf.is_stream("/Workbook") {
+        "/Workbook"
+    } else if cf.is_stream("/Book") {
+        "/Book"
+    } else {
+        return Ok(());
+    };
+    let mut stream = cf.open_stream(part)?;
+    let mut hdr = [0u8; 4];
+    let mut seen_bof = false;
+    while stream.read_exact(&mut hdr).is_ok() {
+        let id = u16::from_le_bytes([hdr[0], hdr[1]]);
+        let len = usize::from(u16::from_le_bytes([hdr[2], hdr[3]]));
+        match id {
+            0x0809 => {
+                ensure!(!seen_bof, "全局子流含嵌套 BOF");
+                seen_bof = true;
+            }
+            0x002f | 0x0086 => bail!("文件含加密或写入保留设置"),
+            0x000a => break,
+            _ => {}
+        }
+        stream.seek(SeekFrom::Current(len as i64))?;
+    }
+    Ok(())
+}
+
 /// Fast-path source check reusing already-preflighted container/stream bytes
 /// (avoids re-opening the `.xls` container from disk with unbuffered 512B syscalls).
 pub(crate) fn check_source_bytes(raw: Option<&[u8]>, stream: &[u8], path: &Path) -> Result<()> {
     if let Some(raw_bytes) = raw {
-        if let Ok(cf) = cfb::CompoundFile::open(Cursor::new(raw_bytes)) {
+        if let Ok(mut cf) = cfb::CompoundFile::open(Cursor::new(raw_bytes)) {
             ensure_unsigned(&cf)?;
             ensure!(
                 !cf.exists("/\u{6}DataSpaces") && !cf.exists("/EncryptedPackage"),
                 "文件含访问控制或加密"
             );
+            reject_raw_cfb_encryption(&mut cf)?;
             ensure!(
                 word(stream, 0)? == 0x0809
                     && word(stream, 4)? == 0x0600
@@ -595,12 +624,34 @@ fn normalize_node_for_biff8_equiv(node: &crate::formula::Node) -> crate::formula
             ra.sheet2 = ra.sheet2.map(|s| s.to_ascii_lowercase());
             rb.sheet = rb.sheet.map(|s| s.to_ascii_lowercase());
             rb.sheet2 = rb.sheet2.map(|s| s.to_ascii_lowercase());
+            if let (Some(s1), Some(s2)) = (ra.sheet.as_mut(), ra.sheet2.as_mut())
+                && *s1 > *s2
+            {
+                std::mem::swap(s1, s2);
+            }
+            if let (Some(s1), Some(s2)) = (rb.sheet.as_mut(), rb.sheet2.as_mut())
+                && *s1 > *s2
+            {
+                std::mem::swap(s1, s2);
+            }
+            if ra.sheet2.is_none()
+                && rb.sheet.is_none()
+                && let (Some(s1), Some(s2)) = (ra.sheet.as_mut(), rb.sheet2.as_mut())
+                && *s1 > *s2
+            {
+                std::mem::swap(s1, s2);
+            }
             Node::Range(ra, rb)
         }
         Node::Ref(r) => {
             let mut rr = r.clone();
             rr.sheet = rr.sheet.map(|s| s.to_ascii_lowercase());
             rr.sheet2 = rr.sheet2.map(|s| s.to_ascii_lowercase());
+            if let (Some(s1), Some(s2)) = (rr.sheet.as_mut(), rr.sheet2.as_mut())
+                && *s1 > *s2
+            {
+                std::mem::swap(s1, s2);
+            }
             Node::Ref(rr)
         }
         Node::Name(n) => Node::Name(n.to_ascii_lowercase()),
@@ -3243,6 +3294,34 @@ fn verify_incremental_roundtrip(
     in_mem_staged: Option<(&[u8], [u8; 32])>,
     can_filter_unchanged: bool,
 ) -> Result<([u8; 32], u64)> {
+    let (final_digest, staged_len, _) = verify_incremental_roundtrip_with_baseline(
+        staged,
+        expected_stream,
+        wb,
+        diffs,
+        projected_styles,
+        used_fast_loader,
+        in_memory_limit,
+        verify_structural_meta,
+        in_mem_staged,
+        can_filter_unchanged,
+    )?;
+    Ok((final_digest, staged_len))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_incremental_roundtrip_with_baseline(
+    staged: &Path,
+    expected_stream: &[u8],
+    wb: &Workbook,
+    diffs: &[SheetIncrementalDiff],
+    projected_styles: &[HashMap<Pos, CellStyle>],
+    used_fast_loader: bool,
+    in_memory_limit: u64,
+    verify_structural_meta: bool,
+    in_mem_staged: Option<(&[u8], [u8; 32])>,
+    can_filter_unchanged: bool,
+) -> Result<([u8; 32], u64, Option<(Workbook, LoadDiag, bool)>)> {
     let (actual, actual_vba, final_digest, staged_len) =
         if let Some((staged_bytes, out_digest)) = in_mem_staged {
             let (_, actual, actual_vba) = workbook_stream_from_bytes(staged_bytes)?;
@@ -3348,7 +3427,10 @@ fn verify_incremental_roundtrip(
     if verify_structural_meta {
         verify_structural_roundtrip_metadata(wb, &roundtrip)?;
     }
-    Ok((final_digest, staged_len))
+    let full_baseline = verify_mask
+        .is_none()
+        .then_some((roundtrip, diag, rt_complete));
+    Ok((final_digest, staged_len, full_baseline))
 }
 
 type ProjectedStyles = Vec<HashMap<Pos, CellStyle>>;
@@ -3564,6 +3646,40 @@ fn apply_phase2_incremental(
     in_mem_cfb: &mut Option<Vec<u8>>,
     staged_on_disk: &mut bool,
 ) -> Result<([u8; 32], u64)> {
+    let (final_digest, staged_len, _) = apply_phase2_incremental_with_baseline(
+        staged,
+        part,
+        data,
+        layout,
+        base_wb,
+        wb,
+        diffs,
+        used_fast_loader,
+        in_memory_limit,
+        verify_structural_meta,
+        force_reset_recalc,
+        in_mem_cfb,
+        staged_on_disk,
+    )?;
+    Ok((final_digest, staged_len))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_phase2_incremental_with_baseline(
+    staged: &Path,
+    part: &'static str,
+    data: &[u8],
+    layout: &WorkbookLayout,
+    base_wb: &Workbook,
+    wb: &Workbook,
+    diffs: &[SheetIncrementalDiff],
+    used_fast_loader: bool,
+    in_memory_limit: u64,
+    verify_structural_meta: bool,
+    force_reset_recalc: bool,
+    in_mem_cfb: &mut Option<Vec<u8>>,
+    staged_on_disk: &mut bool,
+) -> Result<([u8; 32], u64, Option<(Workbook, LoadDiag, bool)>)> {
     layout.ensure_relocatable().map_err(|e| {
         anyhow::anyhow!("原包写回只接受常量单元格的原位更改（工作簿流不可重定位：{e:#}）")
     })?;
@@ -3575,6 +3691,17 @@ fn apply_phase2_incremental(
     let (mut reloc, projected_styles, names_mutated) = build_phase2(
         data, layout, base_wb, wb, diffs, force_reset_recalc,
     )?;
+    let has_style_projection_drift = diffs
+        .iter()
+        .zip(projected_styles.iter())
+        .enumerate()
+        .any(|(si, (diff, proj_map))| {
+            !diff.axis_styles.rows.is_empty()
+                || !diff.axis_styles.cols.is_empty()
+                || proj_map.iter().any(|(&(r, c), expected_st)| {
+                    wb.styles.get(wb.sheets[si].style_of(r, c)) != expected_st
+                })
+        });
     meta::apply_fixed_view_visibility_to_stream(&mut reloc.bytes, &reloc.layout, Some(base_wb), wb)?;
     reloc.bytes = crate::biff8_results::refresh(reloc.bytes, &reloc.layout, wb)?;
 
@@ -3587,7 +3714,7 @@ fn apply_phase2_incremental(
         staged_on_disk,
     )?;
 
-    verify_incremental_roundtrip(
+    let (final_digest, staged_len, full_baseline) = verify_incremental_roundtrip_with_baseline(
         staged,
         &reloc.bytes,
         wb,
@@ -3597,8 +3724,13 @@ fn apply_phase2_incremental(
         in_memory_limit,
         verify_structural_meta,
         committed.as_ref().map(|(b, d)| (b.as_slice(), *d)),
-        !reloc.sst_slots_mutated && !names_mutated,
-    )
+        !reloc.sst_slots_mutated && !names_mutated && !has_style_projection_drift,
+    )?;
+    Ok((
+        final_digest,
+        staged_len,
+        has_style_projection_drift.then_some(full_baseline).flatten(),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4053,6 +4185,12 @@ pub(crate) fn cache_baseline(digest: [u8; 32], wb: &Workbook, diag: &LoadDiag, c
     });
 }
 
+fn evict_baseline(digest: [u8; 32]) {
+    with_baseline_cache(|entries| {
+        entries.retain(|e| e.digest != digest);
+    });
+}
+
 fn lookup_baseline(digest: [u8; 32]) -> Option<(Workbook, LoadDiag, bool)> {
     with_baseline_cache(|entries| {
         let pos = entries.iter().position(|e| e.digest == digest)?;
@@ -4279,6 +4417,7 @@ fn stage_with_columns(
                 ) {
                     Ok(out) => return Ok(out),
                     Err(err) if cached_hit => {
+                        evict_baseline(src_digest);
                         // The failed attempt may already have committed its stream and grown
                         // the WPS XF table. Retry from the untouched source.
                         restore_pristine_stage(
@@ -4433,23 +4572,83 @@ fn stage_with_columns(
     // freeze, zoom, note text), run the full Phase 2 incremental patcher directly.
     let all_pure_constant = diffs.iter().all(SheetIncrementalDiff::is_pure_constant);
     if !all_pure_constant || moved_columns {
-        let out = apply_phase2_incremental(
-            staged,
-            part,
-            &data,
-            &layout,
-            &base,
-            wb,
-            &diffs,
-            used_fast_loader,
-            IN_MEMORY_LIMIT,
-            moved_columns,
-            false,
-            &mut in_mem_cfb,
-            &mut staged_on_disk,
-        )?;
-        cache_baseline(out.0, wb, &base_diag, base_complete);
-        return Ok(out);
+        let (final_digest, staged_len, reloaded_baseline) =
+            match apply_phase2_incremental_with_baseline(
+                staged,
+                part,
+                &data,
+                &layout,
+                &base,
+                wb,
+                &diffs,
+                used_fast_loader,
+                IN_MEMORY_LIMIT,
+                moved_columns,
+                false,
+                &mut in_mem_cfb,
+                &mut staged_on_disk,
+            ) {
+                Ok(res) => res,
+                Err(_) if cached_hit => {
+                    // Stale or unprojected cached baseline may have hidden style/value drift;
+                    // evict it, restore the pristine source, and retry once with a fresh parse.
+                    evict_baseline(src_digest);
+                    restore_pristine_stage(
+                        source,
+                        staged,
+                        src_digest,
+                        src_len <= IN_MEMORY_LIMIT,
+                        &mut in_mem_cfb,
+                        &mut staged_on_disk,
+                    )?;
+                    let (re_base, re_diag, re_complete, re_fast) = if let Some((fb, fd, fc)) =
+                        load_biff_fast_for_stage(staged, &data, has_vba)?
+                    {
+                        if check_wb_invariants(&fb, &fd).is_ok() {
+                            (fb, fd, fc, true)
+                        } else {
+                            ensure_staged_on_disk(staged, in_mem_cfb.as_deref(), &mut staged_on_disk)?;
+                            let (rb, rd) = super::load_rust(staged, None)?;
+                            check_wb_invariants(&rb, &rd)?;
+                            (rb, rd, false, false)
+                        }
+                    } else {
+                        ensure_staged_on_disk(staged, in_mem_cfb.as_deref(), &mut staged_on_disk)?;
+                        let (rb, rd) = super::load_rust(staged, None)?;
+                        check_wb_invariants(&rb, &rd)?;
+                        (rb, rd, false, false)
+                    };
+                    let re_diffs = collect_incremental_diffs(&re_base)?;
+                    let (d, len, rt_opt) = apply_phase2_incremental_with_baseline(
+                        staged,
+                        part,
+                        &data,
+                        &layout,
+                        &re_base,
+                        wb,
+                        &re_diffs,
+                        re_fast,
+                        IN_MEMORY_LIMIT,
+                        moved_columns,
+                        false,
+                        &mut in_mem_cfb,
+                        &mut staged_on_disk,
+                    )?;
+                    if let Some((rt_wb, rt_diag, rt_comp)) = rt_opt {
+                        cache_baseline(d, &rt_wb, &rt_diag, rt_comp);
+                    } else {
+                        cache_baseline(d, wb, &re_diag, re_complete);
+                    }
+                    return Ok((d, len));
+                }
+                Err(err) => return Err(err),
+            };
+        if let Some((rt_wb, rt_diag, rt_comp)) = reloaded_baseline {
+            cache_baseline(final_digest, &rt_wb, &rt_diag, rt_comp);
+        } else {
+            cache_baseline(final_digest, wb, &base_diag, base_complete);
+        }
+        return Ok((final_digest, staged_len));
     }
 
     // Pure constant-cell edits: preserve the fast M0/M1a fixed-length in-place path (works even
@@ -4807,7 +5006,7 @@ fn stage_with_columns(
     };
 
     let empty_proj = vec![HashMap::new(); wb.sheets.len()];
-    let out = verify_incremental_roundtrip(
+    let out = match verify_incremental_roundtrip(
         staged,
         &expected,
         wb,
@@ -4818,7 +5017,15 @@ fn stage_with_columns(
         false,
         committed.as_ref().map(|(b, d)| (b.as_slice(), *d)),
         can_filter_unchanged,
-    )?;
+    ) {
+        Ok(out) => out,
+        Err(err) => {
+            if cached_hit {
+                evict_baseline(src_digest);
+            }
+            return Err(err);
+        }
+    };
     cache_baseline(out.0, wb, &base_diag, base_complete);
     Ok(out)
 }
@@ -5430,5 +5637,249 @@ mod structural_metadata_parity_tests {
             "expected explicit external-link Save As message on structural path, got: {msg3}"
         );
         assert_eq!(std::fs::read(&path).unwrap(), baseline_bytes);
+    }
+
+    #[test]
+    fn h16_save1_custom_rgb_and_save2_bold_preserve_true_rgb_and_avoid_style_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/office-compat/metadata.xls");
+        let path = dir.path().join("h16_rgb_consecutive.xls");
+        std::fs::copy(&fixture, &path).unwrap();
+
+        let (mut wb, diag) = crate::xlsx::load_diag(&path).unwrap();
+        assert!(known_diagnostics(&diag), "unexpected fatal diag: {:?}", diag.problems);
+        assert!(wb.biff8_source.is_some());
+
+        // Save #1: apply non-palette RGB fill, font color, and diagonal border color to (20, 0).
+        let rgb_style = CellStyle {
+            color: [0x12, 0x34, 0x56],
+            fill: Some([0xAB, 0xCD, 0xEF]),
+            diagonal: Some(crate::style_ext::DiagBorder {
+                up: true,
+                down: false,
+                style: "thin".into(),
+                color: [0x21, 0x43, 0x65],
+                color_theme: None,
+            }),
+            ..Default::default()
+        };
+        let sid_rgb = wb.styles.intern(rgb_style);
+        wb.sheets[0].set(
+            20,
+            0,
+            crate::model::Cell {
+                value: Value::Number(100.0),
+                formula: None,
+            },
+        );
+        wb.sheets[0].set_style(20, 0, sid_rgb);
+        let r1 = crate::xlsx::save_atomic_with_receipt(&path, &wb)
+            .expect("Save #1 with non-palette RGB style must succeed");
+        r1.adopt_document(&mut wb, &path, true);
+
+        // Save #2 (warm baseline cache hit!): apply bold to a DIFFERENT cell (21, 0).
+        let sid_bold = wb.styles.intern(CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        wb.sheets[0].set(
+            21,
+            0,
+            crate::model::Cell {
+                value: Value::Number(200.0),
+                formula: None,
+            },
+        );
+        wb.sheets[0].set_style(21, 0, sid_bold);
+        let r2 = crate::xlsx::save_atomic_with_receipt(&path, &wb)
+            .expect("Save #2 bold edit must succeed without unedited cell style drift");
+        r2.adopt_document(&mut wb, &path, true);
+
+        // Reload and verify true 24-bit RGB survived both saves verbatim!
+        let (re, _) = crate::xlsx::load_diag(&path).unwrap();
+        let st1 = re.styles.get(re.sheets[0].style_of(20, 0));
+        assert_eq!(st1.color, [0x12, 0x34, 0x56], "font RGB must be preserved via XFExt");
+        assert_eq!(st1.fill, Some([0xAB, 0xCD, 0xEF]), "fill RGB must be preserved via XFExt");
+        assert_eq!(
+            st1.diagonal.as_ref().map(|d| d.color),
+            Some([0x21, 0x43, 0x65]),
+            "diagonal RGB must be preserved via XFExt kind 11"
+        );
+        assert!(re.styles.get(re.sheets[0].style_of(21, 0)).bold);
+
+        // Save #3 -> Save #4: test genuine projection drift (font size 11.03pt -> 11.0pt twip rounding)
+        // so Save #3 caches reloaded roundtrip baseline instead of unprojected wb, keeping Save #4 green.
+        let sid_proj = wb.styles.intern(CellStyle {
+            size: 11.03,
+            ..Default::default()
+        });
+        wb.sheets[0].set(
+            22,
+            0,
+            crate::model::Cell {
+                value: Value::Number(300.0),
+                formula: None,
+            },
+        );
+        wb.sheets[0].set_style(22, 0, sid_proj);
+        let r3 = crate::xlsx::save_atomic_with_receipt(&path, &wb)
+            .expect("Save #3 with projected font size must succeed");
+        r3.adopt_document(&mut wb, &path, true);
+
+        let sid_italic = wb.styles.intern(CellStyle {
+            italic: true,
+            ..Default::default()
+        });
+        wb.sheets[0].set(
+            23,
+            0,
+            crate::model::Cell {
+                value: Value::Number(400.0),
+                formula: None,
+            },
+        );
+        wb.sheets[0].set_style(23, 0, sid_italic);
+        let r4 = crate::xlsx::save_atomic_with_receipt(&path, &wb)
+            .expect("Save #4 after projected Save #3 must succeed without style drift");
+        r4.adopt_document(&mut wb, &path, true);
+
+        // Save #5: inject a deliberately poisoned/unprojected baseline into the cache under the
+        // current digest and verify that apply_phase2_incremental evicts it and retries cleanly!
+        let cur_digest = wb.biff8_source.unwrap();
+        let mut poisoned = wb.clone();
+        poisoned.sheets[0].set_style(22, 0, sid_proj); // claims disk has unprojected 11.03pt
+        cache_baseline(cur_digest, &poisoned, &diag, true);
+
+        let sid_underline = wb.styles.intern(CellStyle {
+            underline: true,
+            ..Default::default()
+        });
+        wb.sheets[0].set(
+            24,
+            0,
+            crate::model::Cell {
+                value: Value::Number(500.0),
+                formula: None,
+            },
+        );
+        wb.sheets[0].set_style(24, 0, sid_underline);
+        let r5 = crate::xlsx::save_atomic_with_receipt(&path, &wb)
+            .expect("Save #5 with poisoned cache must evict stale baseline and retry once cleanly");
+        r5.adopt_document(&mut wb, &path, true);
+        let (re_final, _) = crate::xlsx::load_diag(&path).unwrap();
+        assert!(re_final.styles.get(re_final.sheets[0].style_of(24, 0)).underline);
+    }
+
+    #[test]
+    fn h14_velvet_sweatshop_biff8_never_binds_biff8_source_and_forbids_rebuild_on_encryption_err() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("velvet_sweatshop_extra.xls");
+        let mut src = Workbook::new_blank();
+        src.sheets[0].set(
+            0,
+            0,
+            crate::model::Cell {
+                value: Value::Text("默认密码测试".into()),
+                formula: None,
+            },
+        );
+        src.encryption = Some(crate::crypto::EncryptionSettings::new(
+            crate::crypto::biff::DEFAULT_PASSWORD,
+        ));
+        crate::xlsx::save_atomic(&path, &src).unwrap();
+        // Add an extra CFB stream so `pf.has_extra_streams` is true (which triggers `needs_biff8_source`).
+        {
+            let mut cf = cfb::open_rw(&path).unwrap();
+            cf.create_stream("/\u{5}SummaryInformation")
+                .unwrap()
+                .write_all(&[0u8; 64])
+                .unwrap();
+            cf.flush().unwrap();
+        }
+        assert!(crate::crypto::biff::uses_default_password(&path));
+
+        let (loaded, _diag) = crate::xlsx::load_diag(&path).unwrap();
+        assert!(
+            loaded.biff8_source.is_none(),
+            "VelvetSweatshop-encrypted .xls must never bind biff8_source"
+        );
+
+        // Even if caller passes decrypted Workbook stream alongside raw CFB bytes,
+        // `check_source_bytes` must inspect raw CFB `/Workbook` and reject FILEPASS (0x002F).
+        let raw_cfb = std::fs::read(&path).unwrap();
+        let plain_bytes =
+            crate::crypto::decrypt(&path, crate::crypto::biff::DEFAULT_PASSWORD).unwrap();
+        let plain_stream = crate::cfb::parse_biff_container_bytes(&plain_bytes)
+            .expect("decrypted BIFF8 container")
+            .stream;
+        let err = check_source_bytes(Some(&raw_cfb), &plain_stream, &path)
+            .expect_err("check_source_bytes must reject FILEPASS in raw CFB");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("文件含加密或写入保留设置"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            crate::xlsx::biff8_stage_err_forbids_rebuild(&err),
+            "biff8_stage_err_forbids_rebuild must block fallback on FILEPASS/WRITEPROT error"
+        );
+    }
+
+    #[test]
+    fn m14_save_as_xls_refuses_silent_lossy_rebuild_when_unmodeled_preservation_predicted() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/xls-m0/wps_invoice_ledger.xls");
+        let orig = dir.path().join("orig_with_charts.xls");
+        let copy = dir.path().join("copy_with_charts.xls");
+        std::fs::copy(&fixture, &orig).unwrap();
+
+        let (mut wb, _diag) = crate::xlsx::load_diag(&orig).unwrap();
+        assert!(wb.biff8_source.is_some());
+        assert!(
+            wb.has_biff8_unmodeled_objects(),
+            "wps_invoice_ledger.xls fixture must carry unmodeled objects"
+        );
+        assert!(
+            crate::xlsx::will_preserve_biff8_container(&wb, &copy),
+            "clean workbook Save As .xls must predict BIFF8 container preservation"
+        );
+
+        // Introduce an edit that `will_preserve_biff8_container` does NOT exclude statically,
+        // but `biff8::stage` rejects at runtime (`=LAMBDA(...)`).
+        wb.sheets[0].set(
+            200,
+            0,
+            crate::model::Cell {
+                value: Value::Number(6.0),
+                formula: Some("=LAMBDA(x,x+1)(5)".into()),
+            },
+        );
+        assert!(crate::xlsx::will_preserve_biff8_container(&wb, &copy));
+        let err = crate::xlsx::save_atomic_with_receipt(&copy, &wb)
+            .expect_err("must NOT silently fall back to lossy xls_write when preservation was predicted");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("未建模对象"),
+            "error must warn about refused lossy fallback dropping unmodeled objects: {msg}"
+        );
+        assert!(!copy.exists(), "aborted Save As must not leave a stripped .xls behind");
+
+        // Once the edit IS outside preservation scope (`will_preserve_biff8_container == false`,
+        // so the UI confirmation prompt fires), Save As .xls rebuild succeeds cleanly.
+        wb.sheets[0].set(
+            200,
+            0,
+            crate::model::Cell {
+                value: Value::Number(6.0),
+                formula: None,
+            },
+        );
+        wb.sheets[0].dv_dirty = true;
+        assert!(!crate::xlsx::will_preserve_biff8_container(&wb, &copy));
+        crate::xlsx::save_atomic_with_receipt(&copy, &wb)
+            .expect("confirmed lossy Save As .xls must succeed");
+        assert!(copy.exists());
     }
 }

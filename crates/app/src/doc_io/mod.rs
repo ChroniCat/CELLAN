@@ -1470,4 +1470,45 @@ mod tests {
         assert!(fail_host.update_ui.required() && !fail_host.update_ui.downloading);
         assert!(fail_host.update_ui.progress.is_none() && fail_host.update_ui.error.is_some());
     }
+
+    #[test]
+    fn m14_biff8_unmodeled_save_as_xls_prompt_and_fail_closed_guard() {
+        let env = TestEnv::new("m14_biff8_unmodeled_save_as_xls");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures/xls-m0/wps_invoice_ledger.xls");
+        let orig = env.root().join("orig.xls");
+        let copy = env.root().join("copy.xls");
+        std::fs::copy(&fixture, &orig).unwrap();
+
+        let (mut wb, _diag) = sheetcore::xlsx::load_diag(&orig).unwrap();
+        assert!(wb.biff8_source.is_some());
+        assert!(wb.has_biff8_unmodeled_objects());
+        assert!(sheetcore::xlsx::will_preserve_biff8_container(&wb, &copy));
+        assert!(
+            save::biff8_unmodeled_loss_prompt(&wb, &copy).is_none(),
+            "no pre-save loss dialog when preservation is predicted"
+        );
+
+        // Runtime-rejected BIFF8 edit (`=LAMBDA(...)`) must NOT silently strip charts/drawings via xls_write.
+        wb.sheets[0].set(
+            200,
+            0,
+            sheetcore::model::Cell {
+                value: sheetcore::model::Value::Number(6.0),
+                formula: Some("=LAMBDA(x,x+1)(5)".into()),
+            },
+        );
+        assert!(save::biff8_unmodeled_loss_prompt(&wb, &copy).is_none());
+        let err = sheetcore::xlsx::save_atomic_with_receipt(&copy, &wb)
+            .expect_err("Save As .xls must fail closed rather than silently stripping unmodeled objects");
+        assert!(format!("{err:#}").contains("未建模对象"));
+        assert!(!copy.exists());
+
+        // Protection change moves out of preservation scope -> pre-save dialog MUST warn user.
+        wb.protection_dirty = true;
+        assert!(!sheetcore::xlsx::will_preserve_biff8_container(&wb, &copy));
+        let prompt = save::biff8_unmodeled_loss_prompt(&wb, &copy)
+            .expect("must warn before lossy Save As .xls when protection changed");
+        assert!(prompt.contains("未建模对象"));
+    }
 }
