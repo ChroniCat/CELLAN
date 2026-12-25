@@ -1737,7 +1737,9 @@ fn parse_bound_in_uncached(trimmed: &str, sys: crate::model::DateSystem) -> Opti
     }
     // DATE(2026,1,1)（大小写不敏感）
     if s.len() > 6
-        && s[..5].eq_ignore_ascii_case("DATE(")
+        && s.as_bytes()
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"DATE("))
         && s.ends_with(')')
     {
         let inner = &s[5..s.len() - 1];
@@ -1751,7 +1753,9 @@ fn parse_bound_in_uncached(trimmed: &str, sys: crate::model::DateSystem) -> Opti
     }
     // TIME(h,m,s)
     if s.len() > 6
-        && s[..5].eq_ignore_ascii_case("TIME(")
+        && s.as_bytes()
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"TIME("))
         && s.ends_with(')')
     {
         let inner = &s[5..s.len() - 1];
@@ -3065,5 +3069,48 @@ mod wave5_dv_cache_tests {
                 ("%正常".to_string(), [0x00, 0xFF, 0x00]),
             ]
         );
+    }
+
+    #[test]
+    fn c1_parse_bound_handles_multibyte_chinese_formulas_without_panic() {
+        let sys = crate::model::DateSystem::D1900;
+        // Byte offset 5 falls inside the 2nd CJK character (bytes 3..6) for all three strings.
+        for expr in ["=参数表!A1", "=单价上限", "=日期下限", "参数表!A1", "单价上限", "日期下限"] {
+            assert_eq!(parse_bound_in(expr, sys), None, "expr={expr}");
+        }
+        // Valid ASCII DATE(...) and TIME(...) literals must continue to parse case-insensitively.
+        assert_eq!(
+            parse_bound_in("=DATE(2026,1,1)", sys),
+            crate::formula::functions::date_to_serial_in(sys, 2026, 1, 1)
+        );
+        assert_eq!(
+            parse_bound_in("=date(2026, 1, 1)", sys),
+            crate::formula::functions::date_to_serial_in(sys, 2026, 1, 1)
+        );
+        let t = parse_bound_in("=time(12,0,0)", sys).expect("TIME literal must parse");
+        assert!((t - 0.5).abs() < 1e-9);
+
+        // End-to-end validation against a Chinese sheet & defined name must not panic.
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].name = "主表".into();
+        let mut param = Sheet::new("参数表");
+        param.set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        param.set(0, 1, Cell { value: Value::Number(100.0), formula: None });
+        wb.sheets.push(param);
+        wb.names.push(("单价上限".into(), None, "参数表!$B$1".into()));
+        let dv = DataValidation {
+            ranges: vec![(0, 0, 5, 0)],
+            kind: DvKind::Decimal,
+            op: DvOp::Between,
+            f1: "=参数表!A1".into(),
+            f2: "=单价上限".into(),
+            ..Default::default()
+        };
+        let eval = |expr: &str, _r: u32, _c: u32| -> crate::formula::FValue {
+            crate::formula::eval_formula(&wb, 0, expr)
+        };
+        assert!(validate_wb(&wb, 0, &dv, &Value::Number(50.0), 0, 0, eval));
+        assert!(!validate_wb(&wb, 0, &dv, &Value::Number(150.0), 0, 0, eval));
+        assert!(!validate_wb(&wb, 0, &dv, &Value::Number(5.0), 0, 0, eval));
     }
 }

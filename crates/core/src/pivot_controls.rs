@@ -1418,10 +1418,17 @@ pub(crate) fn prune(
                 pkg.put(&cache, cleaned);
                 modified_caches = true;
             }
-        } else if names
-            .iter()
-            .all(|(_, pivot)| changed_lower.contains(pivot))
-        {
+        } else if names.iter().all(|(tab, pivot)| {
+            if let Some(sheet) = tabs.get(tab)
+                && let Some(p) = wb.pivots.iter().find(|p| {
+                    p.name.eq_ignore_ascii_case(pivot) && wb.sheet(p.target_sheet).name == *sheet
+                })
+            {
+                p.modified || p.needs_rebuild(wb)
+            } else {
+                changed_lower.contains(pivot)
+            }
+        }) {
             affected.insert(cache_name.clone());
             if !kept.iter().any(|(_, c)| *c == cache_name) {
                 gone_caches.insert(cache_name);
@@ -1582,8 +1589,19 @@ pub(crate) fn share(path: &Path, wb: &Workbook) -> Result<Vec<(String, String)>>
         zip: &mut zip,
         writes: BTreeMap::new(),
     };
-    let mut tables = HashMap::new();
-    for part in crate::patch::sheet_targets(path)?.values() {
+    let sheet_targets = crate::patch::sheet_targets(path)?;
+    // Pivot names are scoped to their worksheet, so key tables by `(sheet_part, pivot_name)`
+    // and match slicer/timeline pivot listings by sheet tabId as well as name.
+    let tabs: HashMap<String, String> = {
+        let x = pkg.read(WB).context("缺少工作簿")?;
+        let d = roxmltree::Document::parse(&x)?;
+        d.descendants()
+            .filter(|n| n.has_tag_name("sheet"))
+            .map(|n| (attr(n, "sheetId").to_owned(), attr(n, "name").to_owned()))
+            .collect()
+    };
+    let mut tables: HashMap<(String, String), (String, String, String)> = HashMap::new();
+    for part in sheet_targets.values() {
         for (_, kind, table) in pkg.rels(part) {
             if !kind.ends_with("/pivotTable") {
                 continue;
@@ -1595,14 +1613,27 @@ pub(crate) fn share(path: &Path, wb: &Workbook) -> Result<Vec<(String, String)>>
                     .into_iter()
                     .find(|(_, k, _)| k.ends_with("/pivotCacheDefinition"))
                 {
+                    let pivot_name =
+                        crate::xlsx::decode_xstring(attr(d.root_element(), "name")).into_owned();
                     tables.insert(
-                        attr(d.root_element(), "name").to_owned(),
+                        (part.clone(), pivot_name),
                         (table, attr(d.root_element(), "cacheId").to_owned(), cache.2),
                     );
                 }
             }
         }
     }
+    let key_for = |p: &PivotTableModel| -> Result<(String, String)> {
+        let sheet_name = wb
+            .sheets
+            .get(p.target_sheet)
+            .map(|s| s.name.as_str())
+            .context("共享透视表目标工作表不存在")?;
+        let sheet_part = sheet_targets
+            .get(sheet_name)
+            .context("共享透视表工作表部件不存在")?;
+        Ok((sheet_part.clone(), p.name.clone()))
+    };
     let mut remapped: Vec<(String, String)> = Vec::new();
     let mut redirected_caches: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (_, _, group) in &groups {
@@ -1610,10 +1641,12 @@ pub(crate) fn share(path: &Path, wb: &Workbook) -> Result<Vec<(String, String)>>
             .iter()
             .max_by_key(|m| (m.options.calc_fields.len(), m.options.slicers.len()))
             .unwrap();
-        let (_, id, canonical) = tables.get(&first.name).context("共享缓存宿主不存在")?;
+        let first_key = key_for(first)?;
+        let (_, id, canonical) = tables.get(&first_key).context("共享缓存宿主不存在")?;
         let ext_id = format!("{}", 1_000_000_000u32 + id.parse::<u32>()?);
         for p in group {
-            let (part, _, cache) = tables.get(&p.name).context("共享报表不存在")?;
+            let p_key = key_for(p)?;
+            let (part, _, cache) = tables.get(&p_key).context("共享报表不存在")?;
             if cache != canonical {
                 redirected_caches.insert(cache.clone());
                 remapped.push((part.clone(), canonical.clone()));
@@ -1649,7 +1682,18 @@ pub(crate) fn share(path: &Path, wb: &Workbook) -> Result<Vec<(String, String)>>
             };
             let d = roxmltree::Document::parse(&x)?;
             if !d.descendants().any(|n| {
-                n.has_tag_name("pivotTable") && group.iter().any(|p| p.name == attr(n, "name"))
+                if !n.has_tag_name("pivotTable") {
+                    return false;
+                }
+                let listed_name = crate::xlsx::decode_xstring(attr(n, "name"));
+                let tab_id = attr(n, "tabId");
+                group.iter().any(|p| {
+                    p.name == listed_name.as_ref()
+                        && (tab_id.is_empty()
+                            || tabs
+                                .get(tab_id)
+                                .is_some_and(|s| wb.sheets.get(p.target_sheet).is_some_and(|sh| sh.name == *s)))
+                })
             }) {
                 continue;
             }
@@ -2312,5 +2356,191 @@ mod rt_controls_tests {
         assert!(cache_def.contains(r#"<s v="1"/>"#), "text '1' must be preserved verbatim: {cache_def}");
         assert!(!cache_def.contains("1900-01-01"), "must NEVER coerce <b v=1> or <s v=1> to 1900-01-01: {cache_def}");
         assert!(tl_cache.contains(r#"startDate="2025-01-01T00:00:00" endDate="2025-02-01T00:00:00""#), "{tl_cache}");
+    }
+
+    #[test]
+    fn h10_share_keys_pivots_by_sheet_part_and_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = dir.path().join("h10_initial.xlsx");
+        let p2 = dir.path().join("h10_shared.xlsx");
+
+        let mut wb = Workbook::new_blank();
+        // Sheet 0: DataA
+        {
+            let sh = &mut wb.sheets[0];
+            sh.name = "DataA".into();
+            sh.set(0, 0, Cell { value: Value::Text("City".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("Rev".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("BJ".into()), formula: None });
+            sh.set(1, 1, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(2, 0, Cell { value: Value::Text("SH".into()), formula: None });
+            sh.set(2, 1, Cell { value: Value::Number(20.0), formula: None });
+        }
+        // Sheet 1: DataB
+        let mut data_b = Sheet::new("DataB");
+        data_b.set(0, 0, Cell { value: Value::Text("Dept".into()), formula: None });
+        data_b.set(0, 1, Cell { value: Value::Text("Cost".into()), formula: None });
+        data_b.set(1, 0, Cell { value: Value::Text("RD".into()), formula: None });
+        data_b.set(1, 1, Cell { value: Value::Number(50.0), formula: None });
+        data_b.set(2, 0, Cell { value: Value::Text("HR".into()), formula: None });
+        data_b.set(2, 1, Cell { value: Value::Number(30.0), formula: None });
+        let data_a_id = wb.sheets[0].identity;
+        let data_b_id = data_b.identity;
+        wb.sheets.push(data_b);
+        wb.sheets.push(Sheet::new("Sheet1")); // idx 2
+        wb.sheets.push(Sheet::new("Sheet2")); // idx 3
+        wb.sheets.push(Sheet::new("Sheet3")); // idx 4
+
+        let make_spec = || PivotSpec2 {
+            source: (0, 0, 2, 1),
+            rows: vec![AxisField { col: 0, group: GroupBy::None }],
+            cols: vec![],
+            filters: vec![],
+            values: vec![ValueField {
+                col: 1,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            layout: PivotLayout::default(),
+        };
+
+        // Sheet1 has "数据透视表1" on DataA (with its own slicer).
+        let mut pv_a = PivotTableModel::new(
+            "数据透视表1".into(),
+            "DataA".into(),
+            Some(data_a_id),
+            2,
+            (0, 0),
+            make_spec(),
+        );
+        pv_a.options.slicers.push(PivotSlicerSpec {
+            id: next_pivot_id(),
+            col: 0,
+            title: "City".into(),
+            native_name: "Slicer_City".into(),
+            cache_name: "Slicer_City_Cache".into(),
+            ..Default::default()
+        });
+        pv_a.ensure_ext_synced();
+        pv_a.modified = true;
+
+        // Sheet2 ALSO has "数据透视表1" (same name, different sheet!) on DataB.
+        let mut pv_b1 = PivotTableModel::new(
+            "数据透视表1".into(),
+            "DataB".into(),
+            Some(data_b_id),
+            3,
+            (0, 0),
+            make_spec(),
+        );
+        pv_b1.options.slicers.push(PivotSlicerSpec {
+            id: next_pivot_id(),
+            col: 0,
+            title: "Dept".into(),
+            native_name: "Slicer_Dept".into(),
+            cache_name: "Slicer_Dept_Cache".into(),
+            ..Default::default()
+        });
+        pv_b1.ensure_ext_synced();
+        pv_b1.modified = true;
+
+        // Sheet3 has "数据透视表2" on DataB.
+        let mut pv_b2 = PivotTableModel::new(
+            "数据透视表2".into(),
+            "DataB".into(),
+            Some(data_b_id),
+            4,
+            (0, 0),
+            make_spec(),
+        );
+        pv_b2.ensure_ext_synced();
+        pv_b2.modified = true;
+
+        wb.pivots = vec![pv_a, pv_b1, pv_b2];
+        crate::xlsx::save_atomic(&p1, &wb).unwrap();
+
+        // Reload, leave Sheet1's "数据透视表1" untouched, and mark Sheet2's "数据透视表1" +
+        // Sheet3's "数据透视表2" as sharing a DataB cache and needing rebuild so `share()` runs.
+        let mut loaded = crate::xlsx::load(&p1).unwrap();
+        assert_eq!(loaded.pivots.len(), 3);
+        let idx_s1 = loaded.pivots.iter().position(|p| p.target_sheet == 2).unwrap();
+        let idx_s2 = loaded.pivots.iter().position(|p| p.target_sheet == 3).unwrap();
+        let idx_s3 = loaded.pivots.iter().position(|p| p.target_sheet == 4).unwrap();
+        assert_eq!(loaded.pivots[idx_s1].name, "数据透视表1");
+        assert_eq!(loaded.pivots[idx_s2].name, "数据透视表1");
+        assert!(!loaded.pivots[idx_s1].modified);
+
+        let shared_b = loaded.pivots[idx_s2]
+            .imported_cache
+            .clone()
+            .expect("Sheet2 pivot must have imported_cache");
+        loaded.pivots[idx_s2].modified = true;
+        loaded.pivots[idx_s3].imported_cache = Some(shared_b);
+        loaded.pivots[idx_s3].modified = true;
+
+        crate::xlsx::save_atomic(&p2, &loaded).unwrap();
+        crate::xlsx::verify_saved_package(&p2).unwrap();
+
+        // Inspect Sheet1, Sheet2, Sheet3 pivot tables and their cache definitions directly in ZIP.
+        let targets = crate::patch::sheet_targets(&p2).unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&p2).unwrap()).unwrap();
+        let mut pkg = Parts {
+            zip: &mut zip,
+            writes: BTreeMap::new(),
+        };
+        let sheet_pivot_cache = |pkg: &mut Parts<'_, _>, sheet: &str| -> (String, String, String) {
+            let sp = &targets[sheet];
+            let pt = pkg
+                .rels(sp)
+                .into_iter()
+                .find(|(_, k, _)| k.ends_with("/pivotTable"))
+                .expect("sheet must have pivotTable rel")
+                .2;
+            let pt_xml = pkg.read(&pt).expect("pivotTable part must exist");
+            let pt_doc = roxmltree::Document::parse(&pt_xml).unwrap();
+            let cid = attr(pt_doc.root_element(), "cacheId").to_owned();
+            let cache = pkg
+                .rels(&pt)
+                .into_iter()
+                .find(|(_, k, _)| k.ends_with("/pivotCacheDefinition"))
+                .expect("pivotTable must have cache rel")
+                .2;
+            let cache_xml = pkg.read(&cache).expect("cache definition part must still exist");
+            (cid, cache, cache_xml)
+        };
+        let (cid_s1, cache_s1, xml_s1) = sheet_pivot_cache(&mut pkg, "Sheet1");
+        let (cid_s2, cache_s2, xml_s2) = sheet_pivot_cache(&mut pkg, "Sheet2");
+        let (cid_s3, cache_s3, _xml_s3) = sheet_pivot_cache(&mut pkg, "Sheet3");
+
+        assert!(xml_s1.contains(r#"sheet="DataA""#), "Sheet1 pivot must keep DataA cache: {xml_s1}");
+        assert!(xml_s2.contains(r#"sheet="DataB""#), "Sheet2 pivot must use DataB cache: {xml_s2}");
+        assert_ne!(cache_s1, cache_s2, "Sheet1 and Sheet2 same-named pivots must NOT cross-wire caches");
+        assert_eq!(cache_s2, cache_s3, "Sheet2 and Sheet3 DataB pivots must share one canonical cache");
+        assert_eq!(cid_s2, cid_s3);
+
+        // Verify Sheet1's slicerCache still points to Sheet1's cacheId (not DataB's).
+        let want_s1_ext = format!("{}", 1_000_000_000u32 + cid_s1.parse::<u32>().unwrap());
+        let mut saw_city_slicer = false;
+        for (_, kind, part) in pkg.rels(WB) {
+            if kind.ends_with("/slicerCache") {
+                let xml = pkg.read(&part).unwrap();
+                if xml.contains("Slicer_City_Cache") {
+                    saw_city_slicer = true;
+                    assert!(
+                        xml.contains(&format!(r#"pivotCacheId="{want_s1_ext}""#))
+                            || xml.contains(&format!(r#"pivotCacheId="{cid_s1}""#)),
+                        "Sheet1 slicerCache was clobbered by Sheet2 same-named pivot: {xml}"
+                    );
+                }
+            }
+        }
+        assert!(saw_city_slicer, "Sheet1 Slicer_City_Cache must survive");
+        drop(zip);
+
+        let (reopened, diag) = crate::xlsx::load_diag(&p2).unwrap();
+        assert!(diag.is_complete(), "{:?}", diag.problems);
+        assert_eq!(reopened.pivots.len(), 3);
     }
 }

@@ -568,10 +568,12 @@ fn read_settings(node: roxmltree::Node) -> ScenarioSettings {
 }
 
 fn read_scenario(index: usize, node: roxmltree::Node) -> Option<Scenario> {
-    let mut sc = Scenario::new(node.attribute("name")?);
+    let mut sc = Scenario::new(crate::xlsx::decode_xstring(node.attribute("name")?).as_ref());
     sc.source_record = Some(index);
-    sc.comment = node.attribute("comment").unwrap_or_default().into();
-    sc.user = node.attribute("user").map(str::to_owned);
+    sc.comment = crate::xlsx::decode_xstring(node.attribute("comment").unwrap_or_default()).into_owned();
+    sc.user = node
+        .attribute("user")
+        .map(|v| crate::xlsx::decode_xstring(v).into_owned());
     sc.explicit_count = node.has_attribute("count");
     sc.locked = matches!(node.attribute("locked"), Some("1" | "true"));
     sc.hidden = matches!(node.attribute("hidden"), Some("1" | "true"));
@@ -587,18 +589,61 @@ fn read_scenario(index: usize, node: roxmltree::Node) -> Option<Scenario> {
             sc.input_properties.insert(k, props);
         }
         sc.source_inputs.entry(k).or_default().push(pos);
-        sc.cells
-            .push((k, input.attribute("val").unwrap_or_default().into()));
+        sc.cells.push((
+            k,
+            crate::xlsx::decode_xstring(input.attribute("val").unwrap_or_default()).into_owned(),
+        ));
     }
     Some(sc)
 }
 
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    for (i, ch) in s.char_indices() {
+        if ch == '_'
+            && i + 7 <= bytes.len()
+            && bytes[i + 1] == b'x'
+            && bytes[i + 6] == b'_'
+            && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
+        {
+            out.push_str("_x005F_");
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' | '\n' => out.push(ch),
+            '\r' => out.push_str("_x000D_"),
+            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "_x{:04X}_", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn esc_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' | '\n' => out.push(ch),
+            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// 写出 `<scenarios>`（空列表表示删掉整段）
@@ -750,7 +795,7 @@ fn rebind_namespace(xml: &str, previous: &str, next: &str) -> anyhow::Result<Str
                             })
                             .ok_or_else(|| anyhow::anyhow!("无法定位方案的 XML 命名空间"))?;
                         updated.push_str(&xml[copied..start]);
-                        updated.push_str(&esc(next));
+                        updated.push_str(&esc_attr(next));
                         copied = start + raw.len();
                     }
                 }
@@ -787,7 +832,7 @@ fn new_input(prefix: &str, k: (u32, u32), value: &str, sc: &Scenario) -> String 
         esc(value)
     );
     for (key, val) in sc.input_properties.get(&k).into_iter().flatten() {
-        xml.push_str(&format!(" {key}=\"{}\"", esc(val)));
+        xml.push_str(&format!(" {key}=\"{}\"", esc_attr(val)));
     }
     xml.push_str("/>");
     xml
@@ -830,7 +875,7 @@ fn render_new(prefix: &str, list: &[Scenario], s: &ScenarioSettings) -> anyhow::
         }
     }
     if let Some(refs) = &s.sqref {
-        xml.push_str(&format!(" sqref=\"{}\"", esc(refs)));
+        xml.push_str(&format!(" sqref=\"{}\"", esc_attr(refs)));
     }
     xml.push('>');
     for sc in list {
@@ -857,17 +902,27 @@ fn patch_element(
         .unwrap();
     let mut extra = String::new();
     for (name, value) in attrs {
+        let is_xstring = matches!(name.as_str(), "name" | "comment" | "user" | "val");
+        let encode = |v: &str| if is_xstring { esc(v) } else { esc_attr(v) };
         if let Some(attr) = node
             .attributes()
             .find(|a| a.namespace().is_none() && a.name() == name)
         {
             match value {
-                Some(v) if v != attr.value() => edits.push((attr.range_value(), esc(&v))),
+                Some(v) => {
+                    let unchanged = if is_xstring {
+                        crate::xlsx::decode_xstring(attr.value()).as_ref() == v.as_str()
+                    } else {
+                        attr.value() == v.as_str()
+                    };
+                    if !unchanged {
+                        edits.push((attr.range_value(), encode(&v)));
+                    }
+                }
                 None => edits.push((attr.range(), String::new())),
-                _ => {}
             }
         } else if let Some(v) = value {
-            extra.push_str(&format!(" {name}=\"{}\"", esc(&v)));
+            extra.push_str(&format!(" {name}=\"{}\"", encode(&v)));
         }
     }
     if !extra.is_empty() {
@@ -940,9 +995,11 @@ fn existing_record(
         && sc.cells.iter().all(|(k, v)| {
             sc.source_inputs.get(k).is_some_and(|indices| {
                 indices.len() == 1
-                    && inputs
-                        .get(indices[0])
-                        .is_some_and(|input| input.attribute("val").unwrap_or_default() == v)
+                    && inputs.get(indices[0]).is_some_and(|input| {
+                        crate::xlsx::decode_xstring(input.attribute("val").unwrap_or_default())
+                            .as_ref()
+                            == v.as_str()
+                    })
             })
         })
         && sc
@@ -993,7 +1050,9 @@ fn existing_record(
             if input.attribute("r").and_then(parse_cell) != Some(*key) {
                 updates.push(("r".into(), Some(crate::model::cell_name(key.0, key.1))));
             }
-            if input.attribute("val").unwrap_or_default() != val {
+            if crate::xlsx::decode_xstring(input.attribute("val").unwrap_or_default()).as_ref()
+                != val.as_str()
+            {
                 updates.push(("val".into(), Some(val.clone())));
             }
             values.push(patch_element(source, input, updates, Vec::new(), ""));
@@ -1343,5 +1402,38 @@ mod tests {
         // 清空
         let empty = set_scenarios(&out, &[]);
         assert!(!empty.contains("<scenarios>"));
+    }
+
+    #[test]
+    fn h3_scenarios_encode_xstring_control_chars_and_roundtrip() {
+        let mut sc = Scenario::new("方案\x0B\x0C_x000B_1");
+        sc.comment = "备注\x00\x0B\r\u{FFFE}尾".into();
+        sc.user = Some("审计\x0C员".into());
+        sc.cells.push(((0, 0), "值\x0B\x1F\u{FFFF}_x000D_".into()));
+        let xml = "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData/></worksheet>";
+        let out = set_scenarios(xml, std::slice::from_ref(&sc));
+        roxmltree::Document::parse(&out).expect("scenarios XML must be valid XML 1.0");
+        assert!(out.contains("_x000B_"), "{out}");
+        assert!(out.contains("_x000C_"), "{out}");
+        assert!(out.contains("_x000D_"), "{out}");
+        assert!(out.contains("_x005F_x000B_"), "{out}");
+        assert!(!out.contains('\x00') && !out.contains('\x0B') && !out.contains('\x0C'));
+
+        let (settings, back) = parse_with_settings(&out);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].name, sc.name);
+        assert_eq!(back[0].comment, sc.comment);
+        assert_eq!(back[0].user, sc.user);
+        assert_eq!(back[0].cells, sc.cells);
+
+        // Editing another field must keep decoded ST_Xstring values stable without double-escaping.
+        let mut edited = back;
+        edited[0].comment = "更新\x0B备注".into();
+        let out2 = edit_scenarios(&out, &edited, &settings).unwrap();
+        roxmltree::Document::parse(&out2).expect("patched scenarios XML must be valid XML 1.0");
+        let back2 = parse(&out2);
+        assert_eq!(back2[0].name, sc.name);
+        assert_eq!(back2[0].comment, "更新\x0B备注");
+        assert_eq!(back2[0].cells, sc.cells);
     }
 }

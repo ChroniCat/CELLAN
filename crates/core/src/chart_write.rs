@@ -127,10 +127,20 @@ fn extra_chart_namespaces(ch: &Chart, extra_fragments: &[&str]) -> String {
 }
 
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' | '\n' => out.push(ch),
+            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn hex_rgb(c: [u8; 3]) -> String {
@@ -5279,5 +5289,17 @@ mod series_reference_tests {
         assert!(patched.contains("<cx:pt idx=\"0\">100</cx:pt>"), "{patched}");
         assert!(patched.contains("<cx:v>SunTitle</cx:v>"), "{patched}");
         assert!(!patched.contains("OldA") && !patched.contains("OldSub1") && !patched.contains("OldTitle"), "{patched}");
+    }
+
+    #[test]
+    fn h3_chart_esc_strips_xml_illegal_control_chars() {
+        let raw = "标题\x00\x08\x0B\x0C\x1F\r\n\t\u{FFFE}\u{FFFF}&<>\"";
+        let escaped = esc(raw);
+        let xml = format!(r#"<c:tx xmlns:c="urn:c" xmlns:a="urn:a" val="{escaped}"><a:t>{escaped}</a:t></c:tx>"#);
+        let doc = roxmltree::Document::parse(&xml).expect("escaped chart XML must be valid XML 1.0");
+        assert!(escaped.contains("&#13;"), "{escaped}");
+        assert!(!escaped.contains('\x00') && !escaped.contains('\x0B') && !escaped.contains('\x0C'));
+        assert!(!escaped.contains('\u{FFFE}') && !escaped.contains('\u{FFFF}'));
+        assert_eq!(doc.descendants().find(|n| n.tag_name().name() == "t").and_then(|n| n.text()), Some("标题\r\n\t&<>\""));
     }
 }

@@ -400,10 +400,20 @@ fn tag_text(xml: &str, tag: &str) -> Option<String> {
 }
 
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' | '\n' => out.push(ch),
+            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// 保存收尾：把迷你图写回各表（只处理 dirty 的表）
@@ -574,5 +584,21 @@ mod tests {
         assert!(pfx_doc.descendants().any(|n| n.tag_name().name() == "sparklineGroups"));
         let pfx_cleared = set_sparklines(&pfx_out, &[], "Sheet1");
         assert!(pfx_cleared.contains("{OTHER-EXT}") && !pfx_cleared.contains("sparklineGroups"));
+    }
+
+    #[test]
+    fn h3_sparkline_esc_strips_xml_illegal_control_chars() {
+        let sp = Sparkline {
+            r: 0,
+            c: 5,
+            rect: (0, 0, 0, 3),
+            ..Default::default()
+        };
+        let ws = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#;
+        let out = set_sparklines(ws, &[sp], "表\x00\x0B\x0C\u{FFFE}1");
+        roxmltree::Document::parse(&out).expect("sparklines XML must be valid XML 1.0");
+        assert!(!out.contains('\x00') && !out.contains('\x0B') && !out.contains('\x0C'));
+        assert!(!out.contains('\u{FFFE}'));
+        assert!(out.contains("表1"));
     }
 }

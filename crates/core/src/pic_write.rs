@@ -266,10 +266,20 @@ fn patch_content_types(xml: &str, new_drawings: &[String], exts: &[String]) -> S
 }
 
 fn xml_esc_attr(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' | '\n' => out.push(ch),
+            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn pic_anchor_xml(pic: &crate::pic::Picture, rid: &str, id: u32) -> String {
@@ -458,6 +468,37 @@ fn strip_pic_anchors(xml: &str, rid_to_part: &std::collections::HashMap<String, 
 fn rewrite_drawing(mut kept: String, anchors: &str) -> String {
     if anchors.is_empty() {
         return kept;
+    }
+    if let Ok(doc) = roxmltree::Document::parse(&kept) {
+        let root = doc.root_element();
+        if root.tag_name().name() == "wsDr" {
+            let range = root.range();
+            let raw = &kept[range.clone()];
+            if raw.ends_with("/>") {
+                let qname = raw
+                    .strip_prefix('<')
+                    .and_then(|s| {
+                        s.split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+                            .next()
+                    })
+                    .unwrap_or("wsDr");
+                let cut = range.end - 2;
+                let mut out =
+                    String::with_capacity(kept.len() + anchors.len() + qname.len() + 4);
+                out.push_str(&kept[..cut]);
+                out.push('>');
+                out.push_str(anchors);
+                out.push_str("</");
+                out.push_str(qname);
+                out.push('>');
+                out.push_str(&kept[range.end..]);
+                return out;
+            }
+            if let Some(close_rel) = raw.rfind("</") {
+                kept.insert_str(range.start + close_rel, anchors);
+                return kept;
+            }
+        }
     }
     if let Some(i) = kept.rfind("</xdr:wsDr>") {
         kept.insert_str(i, anchors);
@@ -778,4 +819,52 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
         buf
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m5_rewrite_drawing_handles_custom_prefix_and_self_closing_wsdr() {
+        let anchor = pic_anchor_xml(
+            &crate::pic::Picture {
+                name: "图\x0B片\x0C1".into(),
+                rect: (0, 0, 2, 2),
+                off: [0, 0, 0, 0],
+                ..Default::default()
+            },
+            "rId9",
+            9,
+        );
+        // 1) Custom namespace prefix `<d:wsDr>` with existing chart anchor must preserve chart and append picture.
+        let prefixed = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<d:wsDr xmlns:d="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" "#,
+            r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" "#,
+            r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+            r#"<d:twoCellAnchor><d:graphicFrame><d:nvGraphicFramePr><d:cNvPr id="2" name="Chart 1"/></d:nvGraphicFramePr></d:graphicFrame><d:clientData/></d:twoCellAnchor>"#,
+            r#"</d:wsDr>"#
+        );
+        let merged = rewrite_drawing(prefixed.to_string(), &anchor);
+        let doc = roxmltree::Document::parse(&merged).expect("custom-prefixed wsDr must remain valid XML");
+        assert_eq!(doc.root_element().tag_name().name(), "wsDr");
+        assert!(merged.contains(r#"name="Chart 1""#), "existing chart wiped: {merged}");
+        assert!(merged.contains(r#"r:embed="rId9""#), "new picture missing: {merged}");
+        assert!(!merged.contains('\x0B') && !merged.contains('\x0C'));
+
+        // 2) Self-closing `<xdr:wsDr .../>` and `<d:wsDr .../>` must expand cleanly.
+        for self_closing in [
+            r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/>"#,
+            r#"<d:wsDr xmlns:d="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/>"#,
+        ] {
+            let expanded = rewrite_drawing(self_closing.to_string(), &anchor);
+            let doc = roxmltree::Document::parse(&expanded).expect("expanded self-closing wsDr must be valid XML");
+            assert_eq!(doc.root_element().tag_name().name(), "wsDr");
+            assert!(
+                doc.descendants().any(|n| n.is_element() && n.tag_name().name() == "pic"),
+                "picture missing in expanded drawing: {expanded}"
+            );
+        }
+    }
 }

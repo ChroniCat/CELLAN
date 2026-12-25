@@ -1077,26 +1077,24 @@ pub fn set_pivot_layout(path: &std::path::Path, compact: bool) -> anyhow::Result
 
 /// 解析 `sheet` 上透视表对应的 (缓存定义部件, 透视表部件) 清单。
 fn sheet_cache_targets(entries: &[(String, Vec<u8>)], sheet: &str) -> (Vec<String>, Vec<String>) {
-    fn text_of<'a>(entries: &'a [(String, Vec<u8>)], name: &str) -> Option<&'a str> {
+    fn text_of<'a>(
+        entries: &'a [(String, Vec<u8>)],
+        name: &str,
+    ) -> Option<std::borrow::Cow<'a, str>> {
         entries
             .iter()
             .find(|(n, _)| n == name)
-            .and_then(|(_, b)| std::str::from_utf8(b).ok())
-    }
-    fn attr(tag: &str, key: &str) -> Option<String> {
-        let pat = format!("{key}=\"");
-        let i = tag.find(&pat)? + pat.len();
-        let j = tag[i..].find('"')?;
-        Some(tag[i..i + j].to_string())
+            .and_then(|(_, b)| crate::xlsx::patch_xml_text(b, name).ok())
     }
     /// 把 `../pivotTables/x.xml` 之类的相对 target 归一化成 zip 内的绝对名。
     fn join(base_dir: &str, target: &str) -> String {
-        let mut parts: Vec<&str> = if target.starts_with('/') {
+        let normalized = target.replace('\\', "/");
+        let mut parts: Vec<&str> = if normalized.starts_with('/') {
             Vec::new()
         } else {
             base_dir.split('/').filter(|p| !p.is_empty()).collect()
         };
-        for seg in target.trim_start_matches('/').split('/') {
+        for seg in normalized.trim_start_matches('/').split('/') {
             match seg {
                 "" | "." => {}
                 ".." => {
@@ -1107,6 +1105,16 @@ fn sheet_cache_targets(entries: &[(String, Vec<u8>)], sheet: &str) -> (Vec<Strin
         }
         parts.join("/")
     }
+    fn rel_id_attr<'a>(node: roxmltree::Node<'a, '_>) -> Option<&'a str> {
+        node.attributes()
+            .find(|a| {
+                a.name() == "id"
+                    && a.namespace()
+                        .is_some_and(|ns| ns.ends_with("/relationships"))
+            })
+            .or_else(|| node.attributes().find(|a| a.name() == "id"))
+            .map(|a| a.value())
+    }
 
     let mut caches = Vec::new();
     let mut tables = Vec::new();
@@ -1116,24 +1124,40 @@ fn sheet_cache_targets(entries: &[(String, Vec<u8>)], sheet: &str) -> (Vec<Strin
     let Some(wbrels) = text_of(entries, "xl/_rels/workbook.xml.rels") else {
         return (caches, tables);
     };
-    let mut sheet_part = None;
-    for tag in wb.split('<').filter(|t| t.starts_with("sheet ")) {
-        if attr(tag, "name").as_deref() != Some(sheet) {
-            continue;
-        }
-        let Some(rid) = attr(tag, "r:id") else { continue };
-        for rel in wbrels.split('<').filter(|t| t.starts_with("Relationship ")) {
-            if attr(rel, "Id").as_deref() != Some(rid.as_str()) {
-                continue;
-            }
-            if let Some(t) = attr(rel, "Target") {
-                sheet_part = Some(join("xl", &t));
-            }
-        }
-    }
+    let Ok(wb_doc) = roxmltree::Document::parse(&wb) else {
+        return (caches, tables);
+    };
+    let Ok(wbrels_doc) = roxmltree::Document::parse(&wbrels) else {
+        return (caches, tables);
+    };
+    let wb_rel_targets: HashMap<&str, &str> = wbrels_doc
+        .descendants()
+        .filter(|n| {
+            n.is_element()
+                && n.tag_name().name() == "Relationship"
+                && n.attribute("TargetMode") != Some("External")
+        })
+        .filter_map(|n| Some((n.attribute("Id")?, n.attribute("Target")?)))
+        .collect();
+
+    let sheet_part = wb_doc
+        .root_element()
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "sheets")
+        .into_iter()
+        .flat_map(|sheets| {
+            sheets
+                .children()
+                .filter(|n| n.is_element() && n.tag_name().name() == "sheet")
+        })
+        .find(|n| n.attribute("name") == Some(sheet))
+        .and_then(rel_id_attr)
+        .and_then(|rid| wb_rel_targets.get(rid).copied())
+        .map(|target| join("xl", target));
     let Some(sheet_part) = sheet_part else {
         return (caches, tables);
     };
+
     // 工作表 rels：找到它挂的 pivotTable 部件
     let (dir, file) = match sheet_part.rsplit_once('/') {
         Some((d, f)) => (d, f),
@@ -1143,35 +1167,52 @@ fn sheet_cache_targets(entries: &[(String, Vec<u8>)], sheet: &str) -> (Vec<Strin
     let Some(srels) = text_of(entries, &rels_name) else {
         return (caches, tables);
     };
+    let Ok(srels_doc) = roxmltree::Document::parse(&srels) else {
+        return (caches, tables);
+    };
     let mut table_caches: Vec<String> = Vec::new();
-    for rel in srels.split('<').filter(|t| t.starts_with("Relationship ")) {
-        let Some(t) = attr(rel, "Target") else { continue };
-        let part = join(dir, &t);
-        if !part.starts_with("xl/pivotTables/") {
+    for rel in srels_doc.descendants().filter(|n| {
+        n.is_element()
+            && n.tag_name().name() == "Relationship"
+            && n.attribute("TargetMode") != Some("External")
+    }) {
+        let Some(t) = rel.attribute("Target") else { continue };
+        let part = join(dir, t);
+        let is_pivot_rel = part.starts_with("xl/pivotTables/")
+            || rel
+                .attribute("Type")
+                .is_some_and(|ty| ty.trim_end_matches('/').ends_with("/pivotTable"));
+        if !is_pivot_rel {
             continue;
         }
-        if let Some(xml) = text_of(entries, &part) {
-            for tag in xml.split('<').filter(|s| s.starts_with("pivotTableDefinition ")) {
-                if let Some(cid) = attr(tag, "cacheId") {
-                    table_caches.push(cid);
+        if let Some(xml) = text_of(entries, &part)
+            && let Ok(pt_doc) = roxmltree::Document::parse(&xml)
+        {
+            for n in pt_doc
+                .descendants()
+                .filter(|n| n.is_element() && n.tag_name().name() == "pivotTableDefinition")
+            {
+                if let Some(cid) = n.attribute("cacheId") {
+                    table_caches.push(cid.to_string());
                 }
             }
         }
         tables.push(part);
     }
     // cacheId → 缓存定义部件（workbook.xml 的 pivotCaches + rels）
-    for tag in wb.split('<').filter(|t| t.starts_with("pivotCache ")) {
-        let Some(cid) = attr(tag, "cacheId") else { continue };
-        if !table_caches.iter().any(|c| c == &cid) {
+    for node in wb_doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "pivotCache")
+    {
+        let Some(cid) = node.attribute("cacheId") else { continue };
+        if !table_caches.iter().any(|c| c == cid) {
             continue;
         }
-        let Some(rid) = attr(tag, "r:id") else { continue };
-        for rel in wbrels.split('<').filter(|t| t.starts_with("Relationship ")) {
-            if attr(rel, "Id").as_deref() != Some(rid.as_str()) {
-                continue;
-            }
-            if let Some(t) = attr(rel, "Target") {
-                caches.push(join("xl", &t));
+        let Some(rid) = rel_id_attr(node) else { continue };
+        if let Some(target) = wb_rel_targets.get(rid).copied() {
+            let resolved = join("xl", target);
+            if !caches.iter().any(|c| c == &resolved) {
+                caches.push(resolved);
             }
         }
     }
@@ -1335,31 +1376,83 @@ pub fn add_calculated_item(
             continue;
         }
         let Ok(text) = std::str::from_utf8(buf) else { continue };
-        // 注意：文本字段实际是 <cacheField name="X" numFmtId="0">，不能带 ">" 收尾
-        let Some(fpos) = text.find(&format!("<cacheField name=\"{}\"", esc(field))) else {
+        let Ok(doc) = roxmltree::Document::parse(text) else { continue };
+        let Some(cache_field) = doc.descendants().find(|n| {
+            n.is_element()
+                && n.tag_name().name() == "cacheField"
+                && n.attribute("name")
+                    .is_some_and(|v| crate::xlsx::decode_xstring(v) == field)
+        }) else {
             continue;
         };
-        let Some(rel_end) = text[fpos..].find("</cacheField>") else { continue };
-        let field_end = fpos + rel_end;
-        let Some(rel_si) = text[fpos..field_end].find("<sharedItems") else { continue };
-        let si_start = fpos + rel_si;
-        // count 加一
-        let mut out = String::with_capacity(text.len() + 128);
-        out.push_str(&text[..field_end]);
-        out.push_str(&format!("<s v=\"{}\" f=\"1\"/>", esc(item)));
-        out.push_str(&text[field_end..]);
-        let count_pat = "<sharedItems count=\"";
-        if let Some(ci) = out[si_start..].find(count_pat) {
-            let cs = si_start + ci + count_pat.len();
-            if let Some(cl) = out[cs..].find('"') {
-                let old: usize = out[cs..cs + cl].parse().unwrap_or(0);
-                out.replace_range(cs..cs + cl, &(old + 1).to_string());
+        let Some(shared_items) = cache_field
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "sharedItems")
+        else {
+            continue;
+        };
+        let si_range = shared_items.range();
+        let si_raw = &text[si_range.clone()];
+        let si_qname = si_raw
+            .strip_prefix('<')
+            .and_then(|s| {
+                s.split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+                    .next()
+            })
+            .unwrap_or("sharedItems");
+        let pfx = si_qname.strip_suffix("sharedItems").unwrap_or("");
+        let old_count = shared_items
+            .attribute("count")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| shared_items.children().filter(|c| c.is_element()).count());
+        let new_count = (old_count + 1).to_string();
+        let new_item = format!("<{pfx}s v=\"{}\" f=\"1\"/>", esc(item));
+        let count_val_rel = shared_items.attribute_node("count").map(|a| {
+            let r = a.range_value();
+            (r.start - si_range.start)..(r.end - si_range.start)
+        });
+        let updated_si = if si_raw.ends_with("/>") {
+            let mut open = si_raw[..si_raw.len() - 2].to_string();
+            if let Some(r) = count_val_rel {
+                open.replace_range(r, &new_count);
+            } else {
+                open.push_str(&format!(" count=\"{new_count}\""));
             }
-        }
-        // calculatedItems 必须排在 extLst 之前
-        let anchor = out.find("<extLst").unwrap_or_else(|| out.rfind("</pivotCacheDefinition>").unwrap_or(out.len()));
+            format!("{open}>{new_item}</{si_qname}>")
+        } else if let Some(close_rel) = si_raw.rfind("</") {
+            let mut updated = si_raw.to_string();
+            updated.insert_str(close_rel, &new_item);
+            if let Some(r) = count_val_rel {
+                updated.replace_range(r, &new_count);
+            } else {
+                updated.insert_str(1 + si_qname.len(), &format!(" count=\"{new_count}\""));
+            }
+            updated
+        } else {
+            continue;
+        };
+        let mut out = String::with_capacity(text.len() + updated_si.len() + 256);
+        out.push_str(&text[..si_range.start]);
+        out.push_str(&updated_si);
+        out.push_str(&text[si_range.end..]);
+        // calculatedItems 必须排在根 <extLst> 之前
+        let anchor = roxmltree::Document::parse(&out)
+            .ok()
+            .and_then(|d| {
+                let root = d.root_element();
+                root.children()
+                    .find(|n| n.is_element() && n.tag_name().name() == "extLst")
+                    .map(|n| n.range().start)
+                    .or_else(|| {
+                        let rr = root.range();
+                        out[rr.clone()].rfind("</").map(|rel| rr.start + rel)
+                    })
+            })
+            .unwrap_or_else(|| {
+                out.rfind("</pivotCacheDefinition>").unwrap_or(out.len())
+            });
         let block = format!(
-            "<calculatedItems count=\"1\"><calculatedItem formula=\"{}\"><pivotArea cacheIndex=\"{}\" outline=\"0\" fieldPosition=\"0\"><references count=\"1\"><reference field=\"{}\" count=\"1\"><x v=\"{}\"/></reference></references></pivotArea></calculatedItem></calculatedItems>",
+            "<{pfx}calculatedItems count=\"1\"><{pfx}calculatedItem formula=\"{}\"><{pfx}pivotArea cacheIndex=\"{}\" outline=\"0\" fieldPosition=\"0\"><{pfx}references count=\"1\"><{pfx}reference field=\"{}\" count=\"1\"><{pfx}x v=\"{}\"/></{pfx}reference></{pfx}references></{pfx}pivotArea></{pfx}calculatedItem></{pfx}calculatedItems>",
             esc(formula), field_idx, field_idx, item_idx
         );
         out.insert_str(anchor, &block);
@@ -1837,5 +1930,144 @@ mod f10_tests {
         let reopened = crate::xlsx::load(&path).unwrap();
         assert_eq!(reopened.pivots.len(), 1);
         assert_eq!(reopened.pivots[0].spec.values[0].agg, Agg::Avg);
+    }
+
+    #[test]
+    fn m6_sheet_cache_targets_and_add_calculated_item_xml() {
+        // 1) sheet_cache_targets handles XML entities (`&`, `'`) and `<x:sheet>` / `<r:Relationship>` prefixes.
+        let entries: Vec<(String, Vec<u8>)> = vec![
+            (
+                "xl/workbook.xml".into(),
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                    r#"<x:workbook xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                    r#"<x:sheets>"#,
+                    r#"<x:sheet name="销售&amp;利润" sheetId="1" r:id="rId1"/>"#,
+                    r#"<x:sheet name="Bob&apos;s" sheetId="2" r:id="rId2"/>"#,
+                    r#"</x:sheets>"#,
+                    r#"<x:pivotCaches>"#,
+                    r#"<x:pivotCache cacheId="11" r:id="rId10"/>"#,
+                    r#"<x:pivotCache cacheId="22" r:id="rId20"/>"#,
+                    r#"</x:pivotCaches>"#,
+                    r#"</x:workbook>"#,
+                )
+                .as_bytes()
+                .to_vec(),
+            ),
+            (
+                "xl/_rels/workbook.xml.rels".into(),
+                concat!(
+                    r#"<r:Relationships xmlns:r="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                    r#"<r:Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="./worksheets/sheet1.xml"/>"#,
+                    r#"<r:Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>"#,
+                    r#"<r:Relationship Id="rId10" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="pivotCache/pivotCacheDefinition1.xml"/>"#,
+                    r#"<r:Relationship Id="rId20" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="pivotCache/pivotCacheDefinition2.xml"/>"#,
+                    r#"</r:Relationships>"#,
+                )
+                .as_bytes()
+                .to_vec(),
+            ),
+            (
+                "xl/worksheets/_rels/sheet1.xml.rels".into(),
+                r#"<r:Relationships xmlns:r="http://schemas.openxmlformats.org/package/2006/relationships"><r:Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable" Target="../pivotTables/pivotTable1.xml"/></r:Relationships>"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                "xl/worksheets/_rels/sheet2.xml.rels".into(),
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable" Target="../pivotTables/pivotTable2.xml"/></Relationships>"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                "xl/pivotTables/pivotTable1.xml".into(),
+                r#"<x:pivotTableDefinition xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="P1" cacheId="11"/>"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                "xl/pivotTables/pivotTable2.xml".into(),
+                r#"<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="P2" cacheId="22"/>"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+        ];
+        assert_eq!(
+            sheet_cache_targets(&entries, "销售&利润"),
+            (
+                vec!["xl/pivotCache/pivotCacheDefinition1.xml".to_string()],
+                vec!["xl/pivotTables/pivotTable1.xml".to_string()],
+            )
+        );
+        assert_eq!(
+            sheet_cache_targets(&entries, "Bob's"),
+            (
+                vec!["xl/pivotCache/pivotCacheDefinition2.xml".to_string()],
+                vec!["xl/pivotTables/pivotTable2.xml".to_string()],
+            )
+        );
+
+        // 2) add_calculated_item inserts `<s v="..." f="1"/>` INSIDE `<sharedItems>` (both normal and self-closing).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m6_calc_item.xlsx");
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("xl/pivotCache/pivotCacheDefinition1.xml", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zw,
+                br#"<?xml version="1.0" encoding="UTF-8"?><pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cacheFields count="1"><cacheField name="Region" numFmtId="0"><sharedItems containsString="1" count="2"><s v="East"/><s v="West"/></sharedItems></cacheField></cacheFields><extLst><ext uri="{TEST}"/></extLst></pivotCacheDefinition>"#,
+            )
+            .unwrap();
+            zw.start_file("xl/pivotCache/pivotCacheDefinition2.xml", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zw,
+                br#"<?xml version="1.0" encoding="UTF-8"?><pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cacheFields count="1"><cacheField name="Region" numFmtId="0"><sharedItems/></cacheField></cacheFields></pivotCacheDefinition>"#,
+            )
+            .unwrap();
+            zw.start_file("xl/pivotTables/pivotTable1.xml", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zw,
+                br#"<?xml version="1.0" encoding="UTF-8"?><pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="P1" cacheId="1"><pivotFields count="1"><pivotField axis="axisRow"><items count="3"><item x="0"/><item x="1"/><item t="default"/></items></pivotField></pivotFields></pivotTableDefinition>"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+
+        let updated = add_calculated_item(&path, "Region", "TotalEW", "East+West", 0, 2, 0).unwrap();
+        assert_eq!(updated, 3);
+
+        // Cache 1: existing `<sharedItems containsString="1" count="2">...</sharedItems>`
+        let c1 = String::from_utf8(zip_read_bytes(&path, "xl/pivotCache/pivotCacheDefinition1.xml")).unwrap();
+        let d1 = roxmltree::Document::parse(&c1).expect("cache1 XML must be valid");
+        let cf1 = d1.descendants().find(|n| n.has_tag_name("cacheField")).unwrap();
+        let si1 = cf1.children().find(|n| n.has_tag_name("sharedItems")).unwrap();
+        assert_eq!(si1.attribute("count"), Some("3"), "sharedItems count must increment: {c1}");
+        assert!(
+            si1.children().any(|n| n.has_tag_name("s") && n.attribute("v") == Some("TotalEW") && n.attribute("f") == Some("1")),
+            "<s v=\"TotalEW\" f=\"1\"/> must be INSIDE <sharedItems>: {c1}"
+        );
+        assert!(
+            !cf1.children().any(|n| n.has_tag_name("s")),
+            "<s/> must NOT be a direct child of <cacheField> outside <sharedItems>: {c1}"
+        );
+        let root_children: Vec<&str> = d1
+            .root_element()
+            .children()
+            .filter(|n| n.is_element())
+            .map(|n| n.tag_name().name())
+            .collect();
+        assert_eq!(root_children, vec!["cacheFields", "calculatedItems", "extLst"]);
+
+        // Cache 2: self-closing `<sharedItems/>` expanded properly.
+        let c2 = String::from_utf8(zip_read_bytes(&path, "xl/pivotCache/pivotCacheDefinition2.xml")).unwrap();
+        let d2 = roxmltree::Document::parse(&c2).expect("cache2 XML must be valid");
+        let si2 = d2.descendants().find(|n| n.has_tag_name("sharedItems")).unwrap();
+        assert_eq!(si2.attribute("count"), Some("1"), "self-closing sharedItems count must become 1: {c2}");
+        assert!(
+            si2.children().any(|n| n.has_tag_name("s") && n.attribute("v") == Some("TotalEW") && n.attribute("f") == Some("1")),
+            "self-closing <sharedItems/> must expand to contain <s/>: {c2}"
+        );
     }
 }

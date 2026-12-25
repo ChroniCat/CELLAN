@@ -763,10 +763,20 @@ fn find_insert(xml: &str, pfx: &str) -> usize {
 }
 
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' | '\n' => out.push(ch),
+            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -856,5 +866,15 @@ mod tests {
         assert!(!replaced.contains("rId1") && replaced.contains("<x:hyperlink ref=\"B2\""));
         let cleared = splice_links(&replaced, None);
         assert!(!cleared.contains("hyperlinks") && cleared.contains("<x:pageMargins"));
+    }
+
+    #[test]
+    fn h3_hyperlinks_esc_strips_xml_illegal_control_chars() {
+        let escaped = esc("提示\x00\x08\x0B\x0C\x1F\r\n\t\u{FFFE}\u{FFFF}&<>\"");
+        let xml = format!(r#"<hyperlink ref="A1" tooltip="{escaped}"/>"#);
+        roxmltree::Document::parse(&xml).expect("escaped hyperlink attribute must be valid XML 1.0");
+        assert!(escaped.contains("&#13;"));
+        assert!(!escaped.contains('\x00') && !escaped.contains('\x0B') && !escaped.contains('\x0C'));
+        assert!(!escaped.contains('\u{FFFE}') && !escaped.contains('\u{FFFF}'));
     }
 }

@@ -818,11 +818,36 @@ pub fn write_sources_from(
 }
 
 fn xml_escape_text(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' | '\n' => out.push(ch),
+            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn xml_escape_attr(s: &str) -> String {
-    xml_escape_text(s).replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' | '\n' => out.push(ch),
+            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// 清掉本应用写的自定义属性部件，以及只为它存在的关系/内容类型
@@ -1749,8 +1774,8 @@ pub fn visit_source_sheet<E>(
     let c2 = c2.min(c1.saturating_add(max_dc));
     let mut rows = 0;
     let mut cols = 0;
-    // 表名带空格或特殊字符时要加单引号，跟 Excel 一致
-    let quoted = if src.name.chars().any(|c| !c.is_alphanumeric() && c != '_') {
+    // 表名含空格、特殊字符、数字开头、类单元格名或布尔关键字时按 Excel 规则加单引号
+    let quoted = if crate::charts::needs_sheet_quotes(&src.name) {
         format!("'{}'", src.name.replace('\'', "''"))
     } else {
         src.name.clone()
@@ -1952,5 +1977,32 @@ mod tests {
         assert!(imp_ref.keys.is_none());
         assert_eq!(sh_ref.value(0, 0), Value::Number(7.0));
         assert_eq!(sh_ref.value(5, 0), Value::Empty);
+    }
+
+    #[test]
+    fn m7_visit_source_sheet_quotes_digit_and_cell_like_sheet_names() {
+        let cases = [
+            ("2025年报", "='2025年报'!A1"),
+            ("1月明细", "='1月明细'!A1"),
+            ("A1", "='A1'!A1"),
+            ("RC", "='RC'!A1"),
+            ("TRUE", "='TRUE'!A1"),
+            ("Bob's Sheet", "='Bob''s Sheet'!A1"),
+            ("Sheet1", "=Sheet1!A1"),
+            ("明细", "=明细!A1"),
+        ];
+        for (name, expected_formula) in cases {
+            let mut src = Sheet::new(name);
+            src.set(0, 0, Cell { value: Value::Number(42.0), formula: None });
+            let mut dst = Sheet::new("目标");
+            copy_from_sheet(&src, (0, 0, 0, 0), &mut dst, (0, 0));
+            let cell = dst.get(0, 0).expect("copied cell");
+            assert_eq!(
+                cell.formula.as_deref(),
+                Some(expected_formula),
+                "sheet_name={name}"
+            );
+            assert_eq!(cell.value, Value::Number(42.0));
+        }
     }
 }

@@ -554,13 +554,18 @@ fn parse_link_part(xml: &str) -> ParsedPart {
                     }
                 }
             }
+            Ok(Event::GeneralRef(e)) => {
+                if in_v {
+                    text.push_str(&crate::model::resolve_entity(e.as_ref()));
+                }
+            }
             Ok(Event::End(e)) => {
                 let qn = e.name();
                 let n = qn.as_ref().rsplit(':').next().unwrap_or("");
                 if n == "v" {
                     if let Some((row, col)) = cur {
                         let v = match cur_t {
-                            ExtCellType::Str => Value::Text(text.as_str().into()),
+                            ExtCellType::Str => Value::Text(crate::xlsx::decode_xstring(&text).as_ref().into()),
                             ExtCellType::Bool => Value::Bool(text.trim() == "1"),
                             ExtCellType::Err => match crate::formula::ErrKind::from_text(&text) {
                                 Some(k) => Value::Error(k),
@@ -2199,16 +2204,36 @@ fn push_col_letters(out: &mut String, c: u32) {
 }
 
 fn push_xml_escaped(out: &mut String, s: &str) {
-    if !s.bytes().any(|b| matches!(b, b'&' | b'<' | b'>' | b'"')) {
+    if s.bytes()
+        .all(|b| b >= 0x20 && !matches!(b, b'&' | b'<' | b'>' | b'"' | b'_'))
+        && !s.contains('\u{fffe}')
+        && !s.contains('\u{ffff}')
+    {
         out.push_str(s);
         return;
     }
-    for ch in s.chars() {
+    let bytes = s.as_bytes();
+    for (i, ch) in s.char_indices() {
+        if ch == '_'
+            && i + 7 <= bytes.len()
+            && bytes[i + 1] == b'x'
+            && bytes[i + 6] == b'_'
+            && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
+        {
+            out.push_str("_x005F_");
+            continue;
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
+            '\t' | '\n' => out.push(ch),
+            '\r' => out.push_str("_x000D_"),
+            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "_x{:04X}_", c as u32);
+            }
             _ => out.push(ch),
         }
     }
@@ -2244,11 +2269,21 @@ fn push_cell_xml(out: &mut String, r: u32, c: u32, v: &Value) {
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' | '\n' => out.push(ch),
+            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- 补部件
@@ -8653,5 +8688,31 @@ mod tests {
         assert_eq!(loaded.sheet(0).value(5, 1), Value::Number(777.0));
         assert_eq!(loaded.sheet(0).value(5, 2), Value::Number(60.0));
         assert_eq!(loaded.sheet(0).value(5, 3), Value::Number(1227.0));
+    }
+
+    #[test]
+    fn h3_xlinks_escapes_xml_illegal_control_chars_and_roundtrips_xstring() {
+        let nasty = "头\x00\x08\x0B\x0C\x1F\r\n\t\u{FFFE}\u{FFFF}_x000B_尾&<>\"";
+        let mut cell_xml = String::new();
+        push_cell_xml(&mut cell_xml, 0, 0, &Value::Text(nasty.into()));
+        assert!(cell_xml.contains("_x0000_"), "{cell_xml}");
+        assert!(cell_xml.contains("_x000B_"), "{cell_xml}");
+        assert!(cell_xml.contains("_x000C_"), "{cell_xml}");
+        assert!(cell_xml.contains("_x000D_"), "{cell_xml}");
+        assert!(cell_xml.contains("_xFFFE_"), "{cell_xml}");
+        assert!(cell_xml.contains("_xFFFF_"), "{cell_xml}");
+        assert!(cell_xml.contains("_x005F_x000B_"), "{cell_xml}");
+        let doc_xml = format!(
+            r#"<externalLink><externalBook><sheetNames><sheetName val="{}"/></sheetNames><sheetDataSet><sheetData sheetId="0"><row r="1">{}</row></sheetData></sheetDataSet></externalBook></externalLink>"#,
+            xml_escape("表\x0B名\x0C\u{FFFE}&\"'"),
+            cell_xml
+        );
+        roxmltree::Document::parse(&doc_xml).expect("sanitized externalLink XML must be valid XML 1.0");
+        let parsed = parse_link_part(&doc_xml);
+        assert_eq!(parsed.sheets, vec!["表名&\"'"]);
+        assert_eq!(
+            parsed.cache.get(&(0, 0, 0)),
+            Some(&Value::Text(nasty.into()))
+        );
     }
 }

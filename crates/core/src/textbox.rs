@@ -3046,10 +3046,20 @@ fn anchor_xml_with_id_in_scope(tb: &TextBox, id: u32, local_ns: &str) -> String 
 }
 
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' | '\n' => out.push(ch),
+            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 const NS: &str = "xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" \
@@ -3252,6 +3262,8 @@ pub fn rewrite_drawing_with_theme(xml: &str, list: &[TextBox], palette: &[[u8; 3
         rest = &rest[start + len..];
     }
     out.push_str(rest);
+    // Catch cNvPr ids inside custom-prefixed preserved anchors (e.g. `<d:twoCellAnchor>`).
+    collect_cnvpr_ids_into(&out, &mut occupied_ids, &mut max_id);
     let mut add = String::new();
     for (k, tb) in list.iter().enumerate() {
         if !used[k] {
@@ -3266,13 +3278,52 @@ pub fn rewrite_drawing_with_theme(xml: &str, list: &[TextBox], palette: &[[u8; 3
         }
     }
     if !add.is_empty() {
-        if let Some(i) = out.rfind("</xdr:wsDr>") {
-            out.insert_str(i, &add);
-        } else if let Some(i) = out.rfind("</wsDr>") {
-            out.insert_str(i, &add);
-        }
+        out = append_anchors_to_wsdr(out, &add);
     }
     out
+}
+
+fn append_anchors_to_wsdr(mut xml: String, anchors: &str) -> String {
+    if anchors.is_empty() {
+        return xml;
+    }
+    if let Ok(doc) = roxmltree::Document::parse(&xml) {
+        let root = doc.root_element();
+        if root.tag_name().name() == "wsDr" {
+            let range = root.range();
+            let raw = &xml[range.clone()];
+            if raw.ends_with("/>") {
+                let qname = raw
+                    .strip_prefix('<')
+                    .and_then(|s| {
+                        s.split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+                            .next()
+                    })
+                    .unwrap_or("wsDr");
+                let cut = range.end - 2;
+                let mut out =
+                    String::with_capacity(xml.len() + anchors.len() + qname.len() + 4);
+                out.push_str(&xml[..cut]);
+                out.push('>');
+                out.push_str(anchors);
+                out.push_str("</");
+                out.push_str(qname);
+                out.push('>');
+                out.push_str(&xml[range.end..]);
+                return out;
+            }
+            if let Some(close_rel) = raw.rfind("</") {
+                xml.insert_str(range.start + close_rel, anchors);
+                return xml;
+            }
+        }
+    }
+    if let Some(i) = xml.rfind("</xdr:wsDr>") {
+        xml.insert_str(i, anchors);
+    } else if let Some(i) = xml.rfind("</wsDr>") {
+        xml.insert_str(i, anchors);
+    }
+    xml
 }
 
 /// 找下一个顶层块（含顶层 `<mc:AlternateContent>` 与各类锚点）。
@@ -5036,5 +5087,64 @@ mod tests {
         assert_eq!(adj1_count, 30, "expected 30 shapes with adj1 (flowChartInputOutput has no OOXML adj)");
         assert_eq!(adj2_count, 10, "expected 10 shapes with adj2 (6 block arrows + 4 callouts)");
         assert_eq!((handles_0, handles_1, handles_2), (22, 24, 6));
+    }
+
+    #[test]
+    fn h3_textbox_esc_strips_xml_illegal_control_chars() {
+        let tb = TextBox {
+            name: "框\x00\x0B\x0C\u{FFFE}1".into(),
+            text: "第一行\x0B\x0C\x1F\u{FFFF}内容".into(),
+            from: (0, 0, 0, 0),
+            to: (2, 0, 2, 0),
+            ..Default::default()
+        };
+        let xml = new_drawing_xml(&[tb]);
+        roxmltree::Document::parse(&xml).expect("textbox drawing XML must be valid XML 1.0");
+        assert!(!xml.contains('\x00') && !xml.contains('\x0B') && !xml.contains('\x0C'));
+        assert!(!xml.contains('\u{FFFE}') && !xml.contains('\u{FFFF}'));
+        let parsed = parse_drawing(&xml);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "框1");
+        assert_eq!(parsed[0].text, "第一行内容");
+    }
+
+    #[test]
+    fn m5_rewrite_drawing_handles_custom_prefix_and_self_closing_wsdr() {
+        let tb = TextBox {
+            name: "新文本框".into(),
+            text: "新增内容".into(),
+            from: (1, 0, 1, 0),
+            to: (3, 0, 4, 0),
+            ..Default::default()
+        };
+        // 1) Custom namespace prefix `<d:wsDr>` with existing `<d:twoCellAnchor>` (id="2")
+        let prefixed = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<d:wsDr xmlns:d="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" "#,
+            r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" "#,
+            r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+            r#"<d:twoCellAnchor><d:graphicFrame><d:nvGraphicFramePr><d:cNvPr id="2" name="Chart 1"/></d:nvGraphicFramePr></d:graphicFrame><d:clientData/></d:twoCellAnchor>"#,
+            r#"</d:wsDr>"#
+        );
+        let merged = rewrite_drawing(prefixed, std::slice::from_ref(&tb));
+        let doc = roxmltree::Document::parse(&merged).expect("custom-prefixed wsDr must parse");
+        assert_eq!(doc.root_element().tag_name().name(), "wsDr");
+        assert!(merged.contains(r#"name="Chart 1""#), "existing chart lost: {merged}");
+        let parsed = parse_drawing(&merged);
+        assert_eq!(parsed.len(), 1, "new textbox dropped: {merged}");
+        assert_eq!(parsed[0].text, "新增内容");
+        assert_ne!(parsed[0].id, 2, "new textbox id must not collide with preserved <d:cNvPr id=2>");
+
+        // 2) Self-closing `<xdr:wsDr .../>` and `<d:wsDr .../>`
+        for self_closing in [
+            r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/>"#,
+            r#"<d:wsDr xmlns:d="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/>"#,
+        ] {
+            let expanded = rewrite_drawing(self_closing, std::slice::from_ref(&tb));
+            roxmltree::Document::parse(&expanded).expect("expanded self-closing wsDr must parse");
+            let parsed = parse_drawing(&expanded);
+            assert_eq!(parsed.len(), 1, "textbox missing after expanding {self_closing}: {expanded}");
+            assert_eq!(parsed[0].text, "新增内容");
+        }
     }
 }
