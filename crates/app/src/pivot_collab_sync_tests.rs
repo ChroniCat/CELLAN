@@ -876,6 +876,7 @@ fn pivot_collab_legacy_host_without_pivot_sync_degrades_gracefully_and_tab_hygie
             room_salt: sheetcore::wire::b64_encode(&room_salt_bytes),
             protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
             min_protocol_gen: 1,
+            room_tag: String::new(),
         })
         .unwrap();
         let _ = writeln!(stream, "{challenge}");

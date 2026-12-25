@@ -1146,6 +1146,7 @@ fn m4_e2e_collab_five_roles_convergence_and_m3c_protocol_generation_rejection() 
             room_salt,
             protocol_gen,
             min_protocol_gen,
+            ..
         } = serde_json::from_str(ch_line.trim()).unwrap()
         else {
             panic!("host must send ChallengeSalt");

@@ -6021,12 +6021,14 @@ fn wait_or_stopped_lease(
 /// 杜绝 `shutdown()` 返回后内核 listen backlog 仍短时接收探活连接导致的假 `Reachable`。
 struct AcceptExitGuard {
     listener: Option<TcpListener>,
+    own_port: Option<crate::session_lock::OwnRoomPort>,
     closed: StopSignal,
 }
 
 impl Drop for AcceptExitGuard {
     fn drop(&mut self) {
         self.listener.take();
+        self.own_port.take();
         signal_stop(&self.closed);
     }
 }
@@ -13553,6 +13555,7 @@ fn host_initialized(
         other => other,
     };
     listener.set_nonblocking(false)?;
+    let own_port = crate::session_lock::OwnRoomPort::register(port, &session_id);
     // 后台非阻塞预热本机签名包缓存，避免成员入房时在 UI 线程同步读自身 60 MB 算 SHA-256
     let _ = crate::update::try_cached_local_signed_bundle();
     // 协议 v2：开房时仅生成 16B 随机 salt（微秒级），20 万轮 PBKDF2 放入后台 accept 线程执行以绝不阻塞 UI 主线程
@@ -13911,6 +13914,7 @@ fn host_initialized(
         spawn_collecting_thread(move || {
             let listener_guard = AcceptExitGuard {
                 listener: Some(listener),
+                own_port: Some(own_port),
                 closed: listener_closed_outer,
             };
             if !alive.load(Ordering::SeqCst) {
@@ -14030,6 +14034,7 @@ fn host_initialized(
                         room_salt: room_salt_b64,
                         protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
                         min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+                        room_tag: crate::session_lock::room_tag(&room_session_id),
                     };
                     if write_line(&mut write_half, &serde_json::to_string(&challenge).unwrap()).is_err() {
                         return;
@@ -18462,6 +18467,7 @@ fn join_session(
                             room_salt,
                             protocol_gen,
                             min_protocol_gen,
+                            ..
                         } if recv_sess.is_none() => {
                             guest_conn_nonce.store(nonce, Ordering::Release);
                             let Some(raw) = sheetcore::wire::b64_decode(&salt).filter(|s| s.len() == 16) else { break };
@@ -21992,6 +21998,7 @@ mod integrity_tests {
                     0
                 },
                 min_protocol_gen: if record_moves { 1 } else { 0 },
+                room_tag: String::new(),
             };
             write_line(&mut w, &serde_json::to_string(&challenge).unwrap()).unwrap();
 
@@ -23626,6 +23633,7 @@ mod integrity_tests {
                 room_salt: sheetcore::wire::b64_encode(&room_salt),
                 protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
                 min_protocol_gen: 1,
+                room_tag: String::new(),
             };
             write_line(&mut w, &serde_json::to_string(&challenge).unwrap()).unwrap();
             let mut sess = sheetcore::wire::Session::host_side(&room_key, &salt);
@@ -23717,6 +23725,7 @@ mod integrity_tests {
                 room_salt,
                 protocol_gen,
                 min_protocol_gen,
+                ..
             } = serde_json::from_str(&ch_line).unwrap()
             else {
                 panic!("expected ChallengeSalt");
@@ -23761,6 +23770,7 @@ mod integrity_tests {
                     room_salt: sheetcore::wire::b64_encode(&[2u8; 16]),
                     protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT + 2,
                     min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT + 1,
+                    room_tag: String::new(),
                 })
                 .unwrap(),
                 "升级客户端",
@@ -23814,6 +23824,7 @@ mod integrity_tests {
                     room_salt: sheetcore::wire::b64_encode(&room_salt),
                     protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
                     min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+                    room_tag: String::new(),
                 };
                 write_line(&mut w, &serde_json::to_string(&ch).unwrap()).unwrap();
                 let mut sess = sheetcore::wire::Session::host_side(&rk, &salt);
@@ -23867,6 +23878,7 @@ mod integrity_tests {
                     room_salt: sheetcore::wire::b64_encode(&[9u8; 16]),
                     protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT + 2,
                     min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT + 1,
+                    room_tag: String::new(),
                 };
                 let _ = write_line(&mut stream, &serde_json::to_string(&ch).unwrap());
                 std::thread::sleep(Duration::from_millis(150));
@@ -24018,6 +24030,7 @@ mod integrity_tests {
                     room_salt: sheetcore::wire::b64_encode(&room_salt),
                     protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
                     min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+                    room_tag: String::new(),
                 };
                 write_line(&mut w, &serde_json::to_string(&ch).unwrap()).unwrap();
                 let mut hs = sheetcore::wire::Session::host_side(&rk, &salt);
@@ -25687,6 +25700,7 @@ mod integrity_tests {
                 room_salt: sheetcore::wire::b64_encode(&room_salt),
                 protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
                 min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED - 1,
+                room_tag: String::new(),
             };
             write_line(&mut w, &serde_json::to_string(&challenge).unwrap()).unwrap();
             let mut session = sheetcore::wire::Session::host_side(&rk, &salt);
@@ -26771,6 +26785,7 @@ mod integrity_tests {
                 room_salt: sheetcore::wire::b64_encode(&room_salt),
                 protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
                 min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+                room_tag: String::new(),
             };
             write_line(&mut w, &serde_json::to_string(&challenge).unwrap()).unwrap();
             let mut sess = sheetcore::wire::Session::host_side(&rk, &salt);

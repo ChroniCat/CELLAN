@@ -7,7 +7,9 @@
 //! 目录内卡片名 `.~sheetflow-<文件名>.lock`，内容是 key=value 行，每 5 秒刷新一次
 //! 心跳。超时后结合服务器文件时间和 TCP 探活判断能否接任。
 
+mod room_identity;
 mod sidecars;
+pub(crate) use room_identity::{OwnRoomPort, room_tag};
 use sidecars::*;
 pub(crate) use sidecars::ensure_sidecar_dir;
 
@@ -1106,7 +1108,11 @@ pub fn is_owned_by_session(info: &LockInfo, my_session: Option<&str>) -> bool {
     }
 }
 
-fn probe_single_sock(sock: &std::net::SocketAddr) -> Result<(), std::io::ErrorKind> {
+/// `card` 非空时还要核对应答者的房间身份。确认是另一间房则按“此地址找不到主持人”处理。
+fn probe_single_sock(
+    sock: &std::net::SocketAddr,
+    card: Option<&room_identity::CardIdentity>,
+) -> Result<(), std::io::ErrorKind> {
     let timeout = if sock.ip().is_loopback() {
         std::time::Duration::from_millis(200)
     } else {
@@ -1120,7 +1126,10 @@ fn probe_single_sock(sock: &std::net::SocketAddr) -> Result<(), std::io::ErrorKi
         return Err(std::io::ErrorKind::TimedOut);
     }
     match std::net::TcpStream::connect_timeout(sock, timeout) {
-        Ok(_) => Ok(()),
+        Ok(stream) => match card {
+            Some(card) if !card.may_answer(&stream) => Err(std::io::ErrorKind::NotFound),
+            _ => Ok(()),
+        },
         Err(e) => {
             if sock.ip().is_loopback() {
                 // 本机回环接口不存在路由器丢包；200ms 未应答即代表无监听进程（规避 Windows 回环 2s SYN 重试停顿）
@@ -1164,7 +1173,10 @@ enum ParallelProbeOutcome {
 /// - 全部地址均不可达且至少一个非 TUN 候选地址明确返回 `ConnectionRefused`（TCP RST）时判 `Refused`，
 ///   避免宿主同时携带真实局域网 IP（立即 RST）与不可达虚拟网卡 IP（1.2s 超时）时被误判为防火墙而白等 20 秒；
 /// - 全部地址仅超时/无 RST 时判 `TimedOutOrOther`，保留对防火墙拦截的保护。
-fn probe_socks_parallel(socks: Vec<std::net::SocketAddr>) -> ParallelProbeOutcome {
+fn probe_socks_parallel(
+    socks: Vec<std::net::SocketAddr>,
+    card: Option<room_identity::CardIdentity>,
+) -> ParallelProbeOutcome {
     let mut uniq = Vec::with_capacity(socks.len().min(8));
     for s in socks {
         if !uniq.contains(&s) {
@@ -1178,7 +1190,7 @@ fn probe_socks_parallel(socks: Vec<std::net::SocketAddr>) -> ParallelProbeOutcom
         return ParallelProbeOutcome::NoAddrs;
     }
     if uniq.len() == 1 {
-        return match probe_single_sock(&uniq[0]) {
+        return match probe_single_sock(&uniq[0], card.as_ref()) {
             Ok(()) => ParallelProbeOutcome::Reachable,
             Err(std::io::ErrorKind::ConnectionRefused) => ParallelProbeOutcome::Refused,
             Err(_) => ParallelProbeOutcome::TimedOutOrOther,
@@ -1188,9 +1200,10 @@ fn probe_socks_parallel(socks: Vec<std::net::SocketAddr>) -> ParallelProbeOutcom
     let (tx, rx) = std::sync::mpsc::channel();
     for sock in uniq {
         let tx = tx.clone();
+        let card = card.clone();
         crate::bg_gate::spawn_named("cellan-session-lock", move || {
             let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
-            let _ = tx.send(probe_single_sock(&sock));
+            let _ = tx.send(probe_single_sock(&sock, card.as_ref()));
         });
     }
     drop(tx);
@@ -1261,7 +1274,26 @@ fn collect_probe_socks_for_lock(info: &LockInfo) -> Vec<std::net::SocketAddr> {
 
 pub fn probe_addr(addr: &str) -> bool {
     let socks = collect_probe_socks(addr.split(','));
-    matches!(probe_socks_parallel(socks), ParallelProbeOutcome::Reachable)
+    matches!(probe_socks_parallel(socks, None), ParallelProbeOutcome::Reachable)
+}
+
+/// 探测卡上的主持人。端口可能已被后来的房间重用，所以排除本进程自己的其他房间；
+/// 心跳过期的卡还要核对应答者的房间身份。心跳新鲜的卡说明主持人仍在续期，不必多等一次应答。
+fn probe_card_host(info: &LockInfo) -> ParallelProbeOutcome {
+    let all = collect_probe_socks_for_lock(info);
+    let had_addrs = !all.is_empty();
+    let socks: Vec<_> =
+        all.into_iter().filter(|s| !room_identity::held_by_another_own_room(s, info)).collect();
+    if had_addrs && socks.is_empty() {
+        // 本机的旧进程不可能再占着这些端口。其他机器的卡仍由心跳新鲜度决定。
+        return if info.machine.eq_ignore_ascii_case(&machine_name()) {
+            ParallelProbeOutcome::Refused
+        } else {
+            ParallelProbeOutcome::NoAddrs
+        };
+    }
+    let card = (!is_fresh(info)).then(|| room_identity::CardIdentity::of(info));
+    probe_socks_parallel(socks, card)
 }
 
 /// 综合多网卡并行 TCP 探活与心跳判断占用卡对应宿主是否仍在线：
@@ -1269,8 +1301,7 @@ pub fn probe_addr(addr: &str) -> bool {
 /// - 全部地址不可达且至少一个非 TUN 地址明确拒绝连接（RST）→ 立即判 `Dead`；
 /// - 全部端口超时无 RST（可能跨网段/防火墙）→ 心跳仍新鲜则判 `UnreachableButFresh`，否则 `Dead`。
 pub fn probe_host(info: &LockInfo) -> HostLiveness {
-    let socks = collect_probe_socks_for_lock(info);
-    match probe_socks_parallel(socks) {
+    match probe_card_host(info) {
         ParallelProbeOutcome::Reachable => HostLiveness::Reachable,
         ParallelProbeOutcome::Refused => HostLiveness::Dead,
         ParallelProbeOutcome::TimedOutOrOther | ParallelProbeOutcome::NoAddrs => {
@@ -1286,8 +1317,7 @@ pub fn probe_host(info: &LockInfo) -> HostLiveness {
 /// 结合目标文件路径的宿主探活：在 TCP 超时分支优先使用同文件系统时钟判断 `.lock` 真实新鲜度，
 /// 避免防火墙拦截 + 跨机墙钟偏差导致误判活跃宿主为死亡。
 pub fn probe_host_for_file(file: &Path, info: &LockInfo) -> HostLiveness {
-    let socks = collect_probe_socks_for_lock(info);
-    match probe_socks_parallel(socks) {
+    match probe_card_host(info) {
         ParallelProbeOutcome::Reachable => HostLiveness::Reachable,
         ParallelProbeOutcome::Refused => HostLiveness::Dead,
         ParallelProbeOutcome::TimedOutOrOther | ParallelProbeOutcome::NoAddrs => {

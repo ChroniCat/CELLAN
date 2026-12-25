@@ -1447,6 +1447,7 @@ fn collab_media_gen9_gen8_interop_and_gen7_reject() {
             room_salt: sheetcore::wire::b64_encode(&[23u8; 16]),
             protocol_gen: 8,
             min_protocol_gen: 8,
+            room_tag: String::new(),
         };
         writeln!(w, "{}", serde_json::to_string(&ch).unwrap()).unwrap();
         w.flush().unwrap();

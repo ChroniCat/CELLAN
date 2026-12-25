@@ -1,0 +1,5 @@
+# v2.17.1: cards left by a crashed or replaced host must not be mistaken for a live room on the same port.
+app-bin stale_room_card_tests::new_room_on_a_leftover_cards_port_keeps_hosting_from_a_share
+app-bin stale_room_card_tests::leftover_card_is_dead_when_another_room_answers_its_port
+app-bin stale_room_card_tests::real_room_identifies_itself_to_peers_with_skewed_clocks
+app-bin stale_room_card_tests::sharing_and_saving_continue_beside_a_leftover_card

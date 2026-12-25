@@ -209,6 +209,8 @@ mod audit_history_tests;
 #[cfg(test)]
 mod hang_guard_tests;
 #[cfg(test)]
+mod stale_room_card_tests;
+#[cfg(test)]
 mod password_files_tests;
 #[cfg(test)]
 mod sec_rereview_tests;

@@ -3481,6 +3481,7 @@ fn phase7_f2_new_guest_against_legacy_host_gates_axis_permute_and_handles_v0_sna
             room_salt: sheetcore::wire::b64_encode(&room_salt),
             protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
             min_protocol_gen: 1,
+            room_tag: String::new(),
         };
         let mut line = serde_json::to_string(&challenge).unwrap();
         line.push('\n');
@@ -4923,6 +4924,7 @@ fn m3c_protocol_rejection_preserves_unsaved_edits_outbox_failover_autoupdate_and
             room_salt,
             protocol_gen,
             min_protocol_gen,
+            ..
         } = serde_json::from_str(ch_line.trim()).unwrap()
         else {
             panic!("promoted host must send ChallengeSalt");

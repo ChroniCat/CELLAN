@@ -2749,6 +2749,9 @@ pub enum Msg {
         protocol_gen: u16,
         #[serde(default)]
         min_protocol_gen: u16,
+        /// 房间身份标记（v2.17.1 起）。访客据此识别被其他房间重用的端口。旧宿主不携带，旧访客忽略。
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        room_tag: String,
     },
     Denied { reason: String },
     Hello {
@@ -10847,6 +10850,7 @@ mod tests {
             room_salt: "BBBBBBBBBBBBBBBBBBBBBB==".into(),
             protocol_gen: PROTOCOL_GEN_CURRENT + 2,
             min_protocol_gen: PROTOCOL_GEN_CURRENT + 1,
+            room_tag: String::new(),
         };
         assert!(future_salt.negotiate_protocol().unwrap().is_rejected());
 

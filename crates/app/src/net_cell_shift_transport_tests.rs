@@ -536,6 +536,7 @@ fn phase7_f2_rejects_unknown_future_overlay_format_version() {
             room_salt: sheetcore::wire::b64_encode(&room_salt),
             protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
             min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            room_tag: String::new(),
         };
         let mut line = serde_json::to_string(&challenge).unwrap();
         line.push('\n');
@@ -677,6 +678,7 @@ fn phase7_f2_direction_b_rejects_post_axis_permute_v0_overlay_from_legacy_host()
             room_salt: sheetcore::wire::b64_encode(&room_salt),
             protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
             min_protocol_gen: 1,
+            room_tag: String::new(),
         };
         let mut line = serde_json::to_string(&challenge).unwrap();
         line.push('\n');
