@@ -135,7 +135,7 @@ pub fn insert_picture(
 <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
 <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"{}\"/>\
 </Relationships>",
-        xml_esc_attr(&media_rel)
+        crate::xml_text::attr(&media_rel)
     );
 
     let mut additions = vec![
@@ -150,7 +150,7 @@ pub fn insert_picture(
 <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
 <Relationship Id=\"rId{next_rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"{}\"/>\
 </Relationships>",
-            xml_esc_attr(&drawing_rel_from_sheet)
+            crate::xml_text::attr(&drawing_rel_from_sheet)
         );
         additions.push((sheet_rels_part.clone(), body.into_bytes()));
     }
@@ -237,7 +237,7 @@ fn patch_content_types(xml: &str, new_drawings: &[String], exts: &[String]) -> S
         if existing_parts.insert(part_name.to_ascii_lowercase()) {
             additions.push_str(&format!(
                 "<Override PartName=\"{}\" ContentType=\"application/vnd.openxmlformats-officedocument.drawing+xml\"/>",
-                xml_esc_attr(&part_name)
+                crate::xml_text::attr(&part_name)
             ));
         }
     }
@@ -246,7 +246,7 @@ fn patch_content_types(xml: &str, new_drawings: &[String], exts: &[String]) -> S
         if !ext.is_empty() && existing_exts.insert(ext.clone()) {
             additions.push_str(&format!(
                 "<Default Extension=\"{}\" ContentType=\"{}\"/>",
-                xml_esc_attr(&ext),
+                crate::xml_text::attr(&ext),
                 mime_of(&ext)
             ));
         }
@@ -265,28 +265,11 @@ fn patch_content_types(xml: &str, new_drawings: &[String], exts: &[String]) -> S
     }
 }
 
-fn xml_esc_attr(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\r' => out.push_str("&#13;"),
-            '\t' | '\n' => out.push(ch),
-            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 fn pic_anchor_xml(pic: &crate::pic::Picture, rid: &str, id: u32) -> String {
     let (r1, c1, r2, c2) = pic.rect;
     let [dx1, dy1, dx2, dy2] = pic.off;
     let name = if pic.name.is_empty() { "图片" } else { pic.name.as_str() };
-    let name_esc = xml_esc_attr(name);
+    let name_esc = crate::xml_text::attr(name);
     let rot_attr = if pic.rot_deg.abs() > 0.01 {
         let r60 = ((pic.rot_deg.rem_euclid(360.0)) as f64 * 60_000.0).round() as i64;
         format!(" rot=\"{r60}\"")
@@ -707,7 +690,7 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
             let fname = media.rsplit('/').next().unwrap_or("image1.png");
             let rel_target = target.unwrap_or_else(|| {
                 let rel_path = crate::fixups::relative_to(&draw_rels, &media);
-                format!("Target=\"{}\"", xml_esc_attr(&rel_path))
+                format!("Target=\"{}\"", crate::xml_text::attr(&rel_path))
             });
             let rel = format!(
                 "<Relationship xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\" Id=\"{rid_i}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" {rel_target}/>"

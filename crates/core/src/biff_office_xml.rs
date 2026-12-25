@@ -12,39 +12,8 @@ fn word(bytes: &[u8], offset: usize) -> Result<u16> {
     Ok(u16::from_le_bytes([value[0], value[1]]))
 }
 
-// ST_Xstring escapes must be protected before XML escaping. A CR written
-// literally would be normalized by XML, including inside xml:space="preserve".
-fn xstring(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for (i, ch) in value.char_indices() {
-        let tail = &value.as_bytes()[i..];
-        if ch == '_'
-            && tail.len() >= 7
-            && tail[1] == b'x'
-            && tail[6] == b'_'
-            && tail[2..6].iter().all(u8::is_ascii_hexdigit)
-        {
-            out.push_str("_x005F_");
-        } else {
-            match ch {
-                '&' => out.push_str("&amp;"),
-                '<' => out.push_str("&lt;"),
-                '>' => out.push_str("&gt;"),
-                '"' => out.push_str("&quot;"),
-                '\t' => out.push_str("&#9;"),
-                '\n' => out.push_str("&#10;"),
-                '\0'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => {
-                    write!(out, "_x{:04X}_", ch as u32).unwrap()
-                }
-                _ => out.push(ch),
-            }
-        }
-    }
-    out
-}
-
 fn text_element(out: &mut String, value: &str) {
-    write!(out, "<t xml:space=\"preserve\">{}</t>", xstring(value)).unwrap();
+    write!(out, "<t xml:space=\"preserve\">{}</t>", crate::xml_text::xstring_text(value)).unwrap();
 }
 
 fn vert_align(out: &mut String, align: u16) -> Result<()> {
@@ -81,7 +50,7 @@ fn source_font(font: &BiffFont, is_run: bool) -> Result<String> {
     };
     let tag = if is_run { "rPr" } else { "font" };
     let name_tag = if is_run { "rFont" } else { "name" };
-    let mut out = format!("<{tag}><{name_tag} val=\"{}\"/>", xstring(&name));
+    let mut out = format!("<{tag}><{name_tag} val=\"{}\"/>", crate::xml_text::xstring_attr(&name));
     // Excel omits these defaults in its style table. Match that form so an
     // existing phonetic font can keep its index across repeated conversions.
     if body[12] != 0 {
@@ -150,7 +119,7 @@ fn authored_props(out: &mut String, run: &RichRun) -> Result<()> {
     }
     out.push_str("<rPr>");
     if let Some(name) = &run.font {
-        write!(out, "<rFont val=\"{}\"/>", xstring(name))?;
+        write!(out, "<rFont val=\"{}\"/>", crate::xml_text::xstring_attr(name))?;
     }
     for (set, prop) in [
         (run.bold, "b"),
@@ -450,8 +419,8 @@ mod tests {
     #[test]
     fn protects_spreadsheet_escapes_and_projects_weight_for_the_office_intermediate() {
         assert_eq!(
-            xstring("_x000D_\r\x01\t&"),
-            "_x005F_x000D__x000D__x0001_&#9;&amp;"
+            crate::xml_text::xstring_text("_x000D_\r\x01\t&"),
+            "_x005F_x000D__x000D__x0001_\t&amp;"
         );
         for (weight, bold) in [(650u16, false), (800, true)] {
             let mut body = font_body(2);

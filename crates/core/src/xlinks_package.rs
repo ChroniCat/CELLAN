@@ -1,4 +1,4 @@
-use super::{ExternalBook, ResolvedFilter, defined_names_xml, sheet_data_xml_filtered, xml_escape};
+use super::{ExternalBook, ResolvedFilter, defined_names_xml, sheet_data_xml_filtered};
 use crate::patch::append_to_node;
 use anyhow::Result;
 use roxmltree::{Document, Node};
@@ -15,7 +15,7 @@ fn tag_namespace(parent: Node<'_, '_>, tag: &str, markup: &str) -> String {
         && let Some(ns) = parent.tag_name().namespace()
         && parent.default_namespace() != Some(ns)
     {
-        result.insert_str(tag.len() + 1, &format!(r#" xmlns="{}""#, xml_escape(ns)));
+        result.insert_str(tag.len() + 1, &format!(r#" xmlns="{}""#, crate::xml_text::attr_any_quote(ns)));
     }
     result
 }
@@ -41,7 +41,7 @@ pub(super) fn replace_external_refs(xml: &str, ids: &[String]) -> Result<String>
     } else {
         let items: String = ids
             .iter()
-            .map(|id| format!(r#"<externalReference r:id="{}"/>"#, xml_escape(id)))
+            .map(|id| format!(r#"<externalReference r:id="{}"/>"#, crate::xml_text::attr_any_quote(id)))
             .collect();
         let binding = if root.lookup_namespace_uri(Some("r")) == Some(ns) {
             String::new()
@@ -104,7 +104,7 @@ pub(super) fn update_cache(
     let sheet_names = link
         .sheets
         .iter()
-        .map(|s| format!(r#"<sheetName val="{}"/>"#, xml_escape(s)))
+        .map(|s| format!(r#"<sheetName val="{}"/>"#, crate::xml_text::attr_any_quote(s)))
         .collect::<String>();
     let blocks = [
         (
@@ -220,7 +220,7 @@ pub(super) fn inject_absolute_url(xml: &str, rid: &str) -> Result<String> {
             } else {
                 format!("{} {xxl21_prefix}", cur.trim())
             };
-            edits.push((ignorable.range_value(), xml_escape(&merged)));
+            edits.push((ignorable.range_value(), crate::xml_text::attr_any_quote(&merged)));
         }
     } else {
         root_extra_attrs.push_str(&format!(r#" {mc_prefix}:Ignorable="{xxl21_prefix}""#));
@@ -242,7 +242,7 @@ pub(super) fn inject_absolute_url(xml: &str, rid: &str) -> Result<String> {
     };
     let alt_markup = format!(
         r#"<{xxl21_prefix}:alternateUrls><{xxl21_prefix}:absoluteUrl{r_binding} r:id="{}"/></{xxl21_prefix}:alternateUrls>"#,
-        xml_escape(rid)
+        crate::xml_text::attr_any_quote(rid)
     );
 
     let book_start = book.range().start;

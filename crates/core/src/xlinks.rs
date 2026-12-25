@@ -2059,7 +2059,7 @@ fn replace_sheet_data_filtered(
         let names: String = link
             .sheets
             .iter()
-            .map(|s| format!("<sheetName val=\"{}\"/>", xml_escape(s)))
+            .map(|s| format!("<sheetName val=\"{}\"/>", crate::xml_text::attr_any_quote(s)))
             .collect();
         out_xml = replace_or_insert_block(
             &out_xml,
@@ -2121,11 +2121,11 @@ fn defined_names_xml(link: &ExternalBook) -> String {
     let mut out = String::from("<definedNames>");
     for (nm, sid, refers) in &link.defined_names {
         out.push_str("<definedName name=\"");
-        out.push_str(&xml_escape(nm));
+        out.push_str(&crate::xml_text::attr_any_quote(nm));
         out.push('"');
         if !refers.is_empty() {
             out.push_str(" refersTo=\"");
-            out.push_str(&xml_escape(refers));
+            out.push_str(&crate::xml_text::attr_any_quote(refers));
             out.push('"');
         }
         if let Some(id) = sid {
@@ -2203,42 +2203,6 @@ fn push_col_letters(out: &mut String, c: u32) {
     }
 }
 
-fn push_xml_escaped(out: &mut String, s: &str) {
-    if s.bytes()
-        .all(|b| b >= 0x20 && !matches!(b, b'&' | b'<' | b'>' | b'"' | b'_'))
-        && !s.contains('\u{fffe}')
-        && !s.contains('\u{ffff}')
-    {
-        out.push_str(s);
-        return;
-    }
-    let bytes = s.as_bytes();
-    for (i, ch) in s.char_indices() {
-        if ch == '_'
-            && i + 7 <= bytes.len()
-            && bytes[i + 1] == b'x'
-            && bytes[i + 6] == b'_'
-            && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
-        {
-            out.push_str("_x005F_");
-            continue;
-        }
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\t' | '\n' => out.push(ch),
-            '\r' => out.push_str("_x000D_"),
-            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "_x{:04X}_", c as u32);
-            }
-            _ => out.push(ch),
-        }
-    }
-}
-
 fn push_cell_xml(out: &mut String, r: u32, c: u32, v: &Value) {
     use std::fmt::Write as _;
     match v {
@@ -2251,7 +2215,7 @@ fn push_cell_xml(out: &mut String, r: u32, c: u32, v: &Value) {
             out.push_str("<cell r=\"");
             push_col_letters(out, c);
             let _ = write!(out, "{}\" t=\"str\"><v>", r + 1);
-            push_xml_escaped(out, t);
+            crate::xml_text::push_xstring_text(out, t);
             out.push_str("</v></cell>");
         }
         Value::Bool(b) => {
@@ -2266,24 +2230,6 @@ fn push_cell_xml(out: &mut String, r: u32, c: u32, v: &Value) {
         }
         Value::Empty => {}
     }
-}
-
-fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            '\r' => out.push_str("&#13;"),
-            '\t' | '\n' => out.push(ch),
-            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 // ---------------------------------------------------------------- 补部件
@@ -2402,7 +2348,7 @@ fn ensure_parts_inner(
                     } else { None };
                     if let (Some(target), Some(old)) = (target, node.attribute_node("Target")) {
                         if old.value() != target.as_ref() {
-                            result.replace_range(old.range_value(), &xml_escape(target.as_ref()));
+                            result.replace_range(old.range_value(), &crate::xml_text::attr_any_quote(target.as_ref()));
                         }
                     }
                 }
@@ -2423,8 +2369,8 @@ fn ensure_parts_inner(
                     let abs_target = sanitize_new_ooxml_file_target(abs_raw);
                     let add = format!(
                         "<Relationship Id=\"{new_rid}\" Type=\"{}\" Target=\"{}\" TargetMode=\"External\"/>",
-                        xml_escape(rel_type),
-                        xml_escape(&abs_target)
+                        crate::xml_text::attr_any_quote(rel_type),
+                        crate::xml_text::attr_any_quote(&abs_target)
                     );
                     package::append_package_child(&mut result, "Relationship", &add)?;
                     let updated_part = package::inject_absolute_url(&part_xml, &new_rid)?;
@@ -2443,7 +2389,7 @@ fn ensure_parts_inner(
             Some(id) => id,
             None => {
                 let id=(1usize..).map(|number|format!("rId{number}")).find(|id|!rel_map.contains_key(id)).unwrap();
-                let escaped_target=xml_escape(&rel_target);
+                let escaped_target=crate::xml_text::attr_any_quote(&rel_target);
                 let add = format!(
                     "<Relationship Id=\"{id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink\" Target=\"{escaped_target}\"/>"
                 );
@@ -2456,7 +2402,7 @@ fn ensure_parts_inner(
         // Content_Types
         let pn = format!("/{part}");
         if existing_ct_overrides.insert(pn.clone()) {
-            let pn=xml_escape(&pn);
+            let pn=crate::xml_text::attr_any_quote(&pn);
             let add = format!(
                 "<Override PartName=\"{pn}\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml\"/>"
             );
@@ -2503,7 +2449,7 @@ fn link_xml(link: &ExternalBook, filter: Option<&ResolvedFilter>) -> String {
     let names: String = link
         .sheets
         .iter()
-        .map(|s| format!("<sheetName val=\"{}\"/>", xml_escape(s)))
+        .map(|s| format!("<sheetName val=\"{}\"/>", crate::xml_text::attr_any_quote(s)))
         .collect();
     // `sheetNames` needs at least one child. A placeholder for a missing part has none.
     let sheet_names = if names.is_empty() {
@@ -2538,14 +2484,14 @@ fn link_rels_xml(link: &ExternalBook) -> String {
         let abs_target = sanitize_new_ooxml_file_target(abs);
         format!(
             "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath\" Target=\"{}\" TargetMode=\"External\"/>",
-            xml_escape(&abs_target)
+            crate::xml_text::attr_any_quote(&abs_target)
         )
     } else {
         String::new()
     };
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath\" Target=\"{}\" TargetMode=\"External\"/>{abs_rel}</Relationships>",
-        xml_escape(&target)
+        crate::xml_text::attr_any_quote(&target)
     )
 }
 
@@ -8704,7 +8650,7 @@ mod tests {
         assert!(cell_xml.contains("_x005F_x000B_"), "{cell_xml}");
         let doc_xml = format!(
             r#"<externalLink><externalBook><sheetNames><sheetName val="{}"/></sheetNames><sheetDataSet><sheetData sheetId="0"><row r="1">{}</row></sheetData></sheetDataSet></externalBook></externalLink>"#,
-            xml_escape("表\x0B名\x0C\u{FFFE}&\"'"),
+            crate::xml_text::attr_any_quote("表\x0B名\x0C\u{FFFE}&\"'"),
             cell_xml
         );
         roxmltree::Document::parse(&doc_xml).expect("sanitized externalLink XML must be valid XML 1.0");

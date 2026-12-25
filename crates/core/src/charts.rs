@@ -3774,13 +3774,6 @@ fn wrap_chart_fragment_probe(fragment: &str) -> (String, usize) {
     (probe, prefix_len)
 }
 
-fn xml_escape_text(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
 /// Rewrite `<*:f>` elements inside a preserved XML fragment (e.g. `<c:errBars>` under `numRef`
 /// or `<c:extLst>` under `datalabelsRange`), optionally stripping stale sibling caches.
 /// Returns all `(old, new)` pairs that actually changed.
@@ -3837,7 +3830,7 @@ pub(crate) fn rewrite_xml_fragment_formulas(
         {
             edits.push((
                 (frag_start + gt + 1)..(frag_start + lt_close),
-                xml_escape_text(&next),
+                crate::xml_text::text(&next),
             ));
         }
         if strip_cache_on_change {

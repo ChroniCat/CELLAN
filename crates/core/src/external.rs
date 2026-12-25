@@ -773,8 +773,8 @@ pub fn write_sources_from(
             p = prop_prefix,
             v = vt_prefix,
             pid = pid,
-            name = xml_escape_attr(&name),
-            text = xml_escape_text(&text)
+            name = crate::xml_text::attr(&name),
+            text = crate::xml_text::text_keep_quotes(&text)
         ));
     }
     let xml = format!("{decl}{root_raw}{body}{root_close}");
@@ -815,39 +815,6 @@ pub fn write_sources_from(
     }
     crate::fixups::write_parts(path, &parts)?;
     Ok(())
-}
-
-fn xml_escape_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '\r' => out.push_str("&#13;"),
-            '\t' | '\n' => out.push(ch),
-            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn xml_escape_attr(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\r' => out.push_str("&#13;"),
-            '\t' | '\n' => out.push(ch),
-            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// 清掉本应用写的自定义属性部件，以及只为它存在的关系/内容类型

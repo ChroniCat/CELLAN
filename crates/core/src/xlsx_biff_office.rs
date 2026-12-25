@@ -270,7 +270,7 @@ fn check_text(string: Node<'_, '_>, expected: &str) -> Result<()> {
     }
     ensure!(
         display == expected
-            || display == crate::model::xml_unescape(&super::fresh::encode_xstring_xml(expected)),
+            || display == crate::model::xml_unescape(&crate::xml_text::xstring_text(expected)),
         "暂存单元格文字与待保存的来源文字不符"
     );
     Ok(())

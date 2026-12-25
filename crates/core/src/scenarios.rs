@@ -597,55 +597,6 @@ fn read_scenario(index: usize, node: roxmltree::Node) -> Option<Scenario> {
     Some(sc)
 }
 
-fn esc(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    for (i, ch) in s.char_indices() {
-        if ch == '_'
-            && i + 7 <= bytes.len()
-            && bytes[i + 1] == b'x'
-            && bytes[i + 6] == b'_'
-            && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
-        {
-            out.push_str("_x005F_");
-            continue;
-        }
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            '\t' | '\n' => out.push(ch),
-            '\r' => out.push_str("_x000D_"),
-            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "_x{:04X}_", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn esc_attr(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            '\r' => out.push_str("&#13;"),
-            '\t' | '\n' => out.push(ch),
-            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// 写出 `<scenarios>`（空列表表示删掉整段）
 pub fn set_scenarios(xml: &str, list: &[Scenario]) -> String {
     edit_scenarios(xml, list, &parse_with_settings(xml).0).unwrap_or_else(|_| xml.to_owned())
@@ -795,7 +746,7 @@ fn rebind_namespace(xml: &str, previous: &str, next: &str) -> anyhow::Result<Str
                             })
                             .ok_or_else(|| anyhow::anyhow!("无法定位方案的 XML 命名空间"))?;
                         updated.push_str(&xml[copied..start]);
-                        updated.push_str(&esc_attr(next));
+                        updated.push_str(&crate::xml_text::attr_any_quote(next));
                         copied = start + raw.len();
                     }
                 }
@@ -829,10 +780,10 @@ fn new_input(prefix: &str, k: (u32, u32), value: &str, sc: &Scenario) -> String 
     let mut xml = format!(
         "<{prefix}inputCells r=\"{}\" val=\"{}\"",
         crate::model::cell_name(k.0, k.1),
-        esc(value)
+        crate::xml_text::xstring_attr_any_quote(value)
     );
     for (key, val) in sc.input_properties.get(&k).into_iter().flatten() {
-        xml.push_str(&format!(" {key}=\"{}\"", esc_attr(val)));
+        xml.push_str(&format!(" {key}=\"{}\"", crate::xml_text::attr_any_quote(val)));
     }
     xml.push_str("/>");
     xml
@@ -842,18 +793,18 @@ fn new_record(prefix: &str, sc: &Scenario) -> anyhow::Result<String> {
     validate(sc)?;
     let mut xml = format!(
         "<{prefix}scenario name=\"{}\" locked=\"{}\" hidden=\"{}\"",
-        esc(&sc.name),
+        crate::xml_text::xstring_attr_any_quote(&sc.name),
         u8::from(sc.locked),
         u8::from(sc.hidden)
     );
     if let Some(v) = &sc.user {
-        xml.push_str(&format!(" user=\"{}\"", esc(v)));
+        xml.push_str(&format!(" user=\"{}\"", crate::xml_text::xstring_attr_any_quote(v)));
     }
     if sc.explicit_count {
         xml.push_str(&format!(" count=\"{}\"", sc.cells.len()));
     }
     if !sc.comment.is_empty() {
-        xml.push_str(&format!(" comment=\"{}\"", esc(&sc.comment)));
+        xml.push_str(&format!(" comment=\"{}\"", crate::xml_text::xstring_attr_any_quote(&sc.comment)));
     }
     xml.push('>');
     for (key, val) in &sc.cells {
@@ -875,7 +826,7 @@ fn render_new(prefix: &str, list: &[Scenario], s: &ScenarioSettings) -> anyhow::
         }
     }
     if let Some(refs) = &s.sqref {
-        xml.push_str(&format!(" sqref=\"{}\"", esc_attr(refs)));
+        xml.push_str(&format!(" sqref=\"{}\"", crate::xml_text::attr_any_quote(refs)));
     }
     xml.push('>');
     for sc in list {
@@ -903,7 +854,7 @@ fn patch_element(
     let mut extra = String::new();
     for (name, value) in attrs {
         let is_xstring = matches!(name.as_str(), "name" | "comment" | "user" | "val");
-        let encode = |v: &str| if is_xstring { esc(v) } else { esc_attr(v) };
+        let encode = if is_xstring { crate::xml_text::xstring_attr_any_quote } else { crate::xml_text::attr_any_quote };
         if let Some(attr) = node
             .attributes()
             .find(|a| a.namespace().is_none() && a.name() == name)

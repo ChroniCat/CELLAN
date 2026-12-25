@@ -2794,7 +2794,7 @@ fn parse_av_lst(av_xml: &str) -> (Option<f32>, Option<f32>, String) {
             continue;
         };
         // 所有合法公式按原顺序保存，只有已知的数字常量参与本地手柄编辑。
-        guides.push_str(&format!(r#"<a:gd name="{}" fmla="{}"/>"#, esc(&name), esc(&fmla)));
+        guides.push_str(&format!(r#"<a:gd name="{}" fmla="{}"/>"#, crate::xml_text::attr(&name), crate::xml_text::attr(&fmla)));
         let val = fmla
             .trim()
             .strip_prefix("val")
@@ -2967,7 +2967,7 @@ fn anchor_xml_with_id_in_scope(tb: &TextBox, id: u32, local_ns: &str) -> String 
         tb.color[0], tb.color[1], tb.color[2]
     );
     let mut sp_pr = if let Some(src) = tb.original_guides() {
-        format!(r#"<a:prstGeom prst="{}">{}</a:prstGeom>"#, esc(&src.preset), src.av_lst)
+        format!(r#"<a:prstGeom prst="{}">{}</a:prstGeom>"#, crate::xml_text::attr(&src.preset), src.av_lst)
     } else {
         let prst = tb.kind.prst_geom();
         let av_lst = av_lst_xml(tb.kind, tb.adj1, tb.adj2);
@@ -3015,7 +3015,7 @@ fn anchor_xml_with_id_in_scope(tb: &TextBox, id: u32, local_ns: &str) -> String 
                 if tb.bold { " b=\"1\"" } else { "" },
                 if tb.italic { " i=\"1\"" } else { "" },
                 if tb.underline { " u=\"sng\"" } else { "" },
-                esc(p)
+                crate::xml_text::text(p)
             ));
         }
         body.push_str("</a:p>");
@@ -3037,29 +3037,12 @@ fn anchor_xml_with_id_in_scope(tb: &TextBox, id: u32, local_ns: &str) -> String 
         tb.to.1,
         tb.to.2,
         tb.to.3,
-        esc(&tb.macro_name),
-        esc(&tb.textlink),
+        crate::xml_text::attr(&tb.macro_name),
+        crate::xml_text::attr(&tb.textlink),
         id,
-        esc(&tb.name),
+        crate::xml_text::attr(&tb.name),
         if tb.wrap { "square" } else { "none" }
     )
-}
-
-fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\r' => out.push_str("&#13;"),
-            '\t' | '\n' => out.push(ch),
-            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 const NS: &str = "xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" \
@@ -3514,13 +3497,13 @@ fn edit_block_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> Opti
             return None;
         }
         if parsed.name != tb.name {
-            work = patch_cnvpr_attr(&work, "name", &esc(&tb.name));
+            work = patch_cnvpr_attr(&work, "name", &crate::xml_text::attr(&tb.name));
         }
         if parsed.textlink != tb.textlink {
-            work = patch_sp_attr(&work, "textlink", &esc(&tb.textlink));
+            work = patch_sp_attr(&work, "textlink", &crate::xml_text::attr(&tb.textlink));
         }
         if parsed.macro_name != tb.macro_name {
-            work = patch_sp_attr(&work, "macro", &esc(&tb.macro_name));
+            work = patch_sp_attr(&work, "macro", &crate::xml_text::attr(&tb.macro_name));
         }
         let fill_changed = parsed.fill != tb.fill || parsed.fill_alpha != tb.fill_alpha;
         let line_changed = parsed.line != tb.line
@@ -3738,7 +3721,7 @@ fn rebuild_tx_body_paragraphs(block: &str, tb: &TextBox, color_changed: bool) ->
             rebuilt.push_str("<a:r>");
             rebuilt.push_str(&rpr_xml);
             rebuilt.push_str("<a:t>");
-            rebuilt.push_str(&esc(line));
+            rebuilt.push_str(&crate::xml_text::text(line));
             rebuilt.push_str("</a:t></a:r>");
         }
         rebuilt.push_str("</a:p>");

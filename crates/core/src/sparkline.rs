@@ -329,7 +329,7 @@ pub fn groups_xml(list: &[Sparkline], own_sheet: &str) -> String {
         for sp in &g {
             out.push_str(&format!(
                 "<x14:sparkline><xm:f>{}</xm:f><xm:sqref>{}</xm:sqref></x14:sparkline>",
-                esc(&sp.data_ref(own_sheet)),
+                crate::xml_text::text(&sp.data_ref(own_sheet)),
                 crate::model::cell_name(sp.r, sp.c)
             ));
         }
@@ -397,23 +397,6 @@ fn tag_text(xml: &str, tag: &str) -> Option<String> {
     let rest = &xml[i..];
     let j = rest.find(&close)?;
     Some(crate::model::xml_unescape(&rest[..j]))
-}
-
-fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\r' => out.push_str("&#13;"),
-            '\t' | '\n' => out.push(ch),
-            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// 保存收尾：把迷你图写回各表（只处理 dirty 的表）

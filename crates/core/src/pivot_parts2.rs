@@ -29,39 +29,8 @@ fn col_name(mut c: u32) -> String {
     s
 }
 
-/// Escapes text for an `ST_Xstring` attribute. Characters XML cannot carry in an attribute, and
-/// literal `_xHHHH_` runs, use Excel's `_xHHHH_` notation; [`crate::xlsx::decode_xstring`] reverses it.
-pub(crate) fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    push_esc(&mut out, s);
-    out
-}
-
-fn push_esc(out: &mut String, s: &str) {
-    if !s.bytes().any(|b| b < b' ' || matches!(b, b'&' | b'<' | b'>' | b'"' | b'_' | 0xef)) {
-        out.push_str(s);
-        return;
-    }
-    let bytes = s.as_bytes();
-    for (i, ch) in s.char_indices() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '_' if bytes.get(i + 1) == Some(&b'x')
-                && bytes.get(i + 6) == Some(&b'_')
-                && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit) =>
-            {
-                out.push_str("_x005F_");
-            }
-            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {
-                let _ = write!(out, "_x{:04X}_", c as u32);
-            }
-            _ => out.push(ch),
-        }
-    }
-}
+pub(crate) use crate::xml_text::xstring_attr as esc;
+use crate::xml_text::push_xstring_attr as push_esc;
 
 /// Shortest round-trip form; large and tiny magnitudes use an exponent, which Excel requires.
 fn push_number(out: &mut String, n: f64) {

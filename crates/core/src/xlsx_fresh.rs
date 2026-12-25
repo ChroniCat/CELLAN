@@ -60,118 +60,10 @@ pub(super) fn supported(sheet: &Sheet) -> bool {
     true
 }
 
-/// Zero-allocation streaming encoder matching `encode_xstring_xml` byte-for-byte.
-fn push_xstring_xml_bytes(buf: &mut Vec<u8>, text: &str) {
-    let bytes = text.as_bytes();
-    let mut needs_slow = false;
-    let mut has_non_ascii = false;
-    for &b in bytes {
-        if b < 0x20 || matches!(b, b'&' | b'<' | b'>' | b'_') {
-            needs_slow = true;
-            break;
-        }
-        if b >= 0x80 {
-            has_non_ascii = true;
-        }
-    }
-    if !needs_slow
-        && (!has_non_ascii || (!text.contains('\u{fffe}') && !text.contains('\u{ffff}')))
-    {
-        buf.extend_from_slice(bytes);
-        return;
-    }
-    let mut chunk_start = 0usize;
-    for (i, ch) in text.char_indices() {
-        let repl: Option<&[u8]> = if ch == '_'
-            && i + 7 <= bytes.len()
-            && bytes[i + 1] == b'x'
-            && bytes[i + 6] == b'_'
-            && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
-        {
-            Some(b"_x005F_")
-        } else {
-            match ch {
-                '&' => Some(b"&amp;"),
-                '<' => Some(b"&lt;"),
-                '>' => Some(b"&gt;"),
-                '\r' => Some(b"_x000D_"),
-                '\t' | '\n' => None,
-                c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {
-                    if i > chunk_start {
-                        buf.extend_from_slice(&bytes[chunk_start..i]);
-                    }
-                    let mut hex = [b'_', b'x', b'0', b'0', b'0', b'0', b'_'];
-                    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-                    let code = c as u32;
-                    hex[2] = HEX[((code >> 12) & 0xF) as usize];
-                    hex[3] = HEX[((code >> 8) & 0xF) as usize];
-                    hex[4] = HEX[((code >> 4) & 0xF) as usize];
-                    hex[5] = HEX[(code & 0xF) as usize];
-                    buf.extend_from_slice(&hex);
-                    chunk_start = i + ch.len_utf8();
-                    continue;
-                }
-                _ => None,
-            }
-        };
-        if let Some(esc) = repl {
-            if i > chunk_start {
-                buf.extend_from_slice(&bytes[chunk_start..i]);
-            }
-            buf.extend_from_slice(esc);
-            chunk_start = i + ch.len_utf8();
-        }
-    }
-    if chunk_start < bytes.len() {
-        buf.extend_from_slice(&bytes[chunk_start..]);
-    }
-}
-
-/// Encode a Rust string into valid OOXML `ST_Xstring` XML element text:
-/// - Literal `_xHHHH_` sequences are escaped as `_x005F_xHHHH_` so Excel/CELLAN
-///   do not decode them into character code units.
-/// - XML-illegal control characters (`< 0x20` other than `\t`, `\n`), `\r`,
-///   `\u{FFFE}`, and `\u{FFFF}` are encoded as `_xHHHH_`.
-/// - `&`, `<`, `>` are XML-escaped.
-pub(super) fn encode_xstring_xml(text: &str) -> Cow<'_, str> {
-    if text.bytes().all(|b| b >= 0x20 && !matches!(b, b'&' | b'<' | b'>' | b'_'))
-        && !text.contains('\u{fffe}')
-        && !text.contains('\u{ffff}')
-    {
-        return Cow::Borrowed(text);
-    }
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len() + 16);
-    for (i, ch) in text.char_indices() {
-        if ch == '_'
-            && i + 7 <= bytes.len()
-            && bytes[i + 1] == b'x'
-            && bytes[i + 6] == b'_'
-            && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
-        {
-            out.push_str("_x005F_");
-            continue;
-        }
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '\t' | '\n' => out.push(ch),
-            '\r' => out.push_str("_x000D_"),
-            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "_x{:04X}_", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    Cow::Owned(out)
-}
-
 /// Preserve unpaired surrogates as native ST_Xstring escapes. Normal text,
 /// including literal strings such as "_xD83D_", is escaped separately.
 pub(super) fn encode_cell_text_xml(text: &crate::model::CellText) -> Cow<'_, str> {
-    let Some(units) = text.unpaired_units() else { return encode_xstring_xml(text); };
+    let Some(units) = text.unpaired_units() else { return crate::xml_text::xstring_text(text); };
     use std::fmt::Write as _;
     let mut xml = String::new();
     let mut valid = String::new();
@@ -179,13 +71,13 @@ pub(super) fn encode_cell_text_xml(text: &crate::model::CellText) -> Cow<'_, str
         match unit {
             Ok(c) => valid.push(c),
             Err(err) => {
-                xml.push_str(&encode_xstring_xml(&valid));
+                xml.push_str(&crate::xml_text::xstring_text(&valid));
                 valid.clear();
                 write!(xml, "_x{:04X}_", err.unpaired_surrogate()).unwrap();
             }
         }
     }
-    xml.push_str(&encode_xstring_xml(&valid));
+    xml.push_str(&crate::xml_text::xstring_text(&valid));
     Cow::Owned(xml)
 }
 
@@ -235,36 +127,7 @@ fn encode_formula_xml(raw: &str, formula_names: &crate::FormulaNames, source_for
             && crate::qualify_formula(source, formula_names, false) == source => Cow::Borrowed(source),
         _ => crate::add_fn_prefixes_with_names_cow(raw, formula_names),
     };
-    let mut out = String::with_capacity(formula.len() + 8);
-    for ch in formula.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '\r' => out.push_str("&#13;"),
-            '\t' | '\n' => out.push(ch),
-            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn encode_xml_attr(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\r' => out.push_str("&#13;"),
-            '\t' | '\n' => out.push(ch),
-            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
-            c => out.push(c),
-        }
-    }
-    out
+    crate::xml_text::text_keep_quotes(&formula)
 }
 
 fn encode_rich_inline(runs: &[crate::richtext::RichRun], prefix: &str) -> String {
@@ -310,14 +173,14 @@ fn encode_rich_inline(runs: &[crate::richtext::RichRun], prefix: &str) -> String
                 let _ = write!(out, "<{prefix}sz val=\"{sz}\"/>");
             }
             if let Some(f) = run.font.as_deref().filter(|f| !f.is_empty()) {
-                let _ = write!(out, "<{prefix}rFont val=\"{}\"/>", encode_xml_attr(f));
+                let _ = write!(out, "<{prefix}rFont val=\"{}\"/>", crate::xml_text::attr(f));
             }
             let _ = write!(out, "</{prefix}rPr>");
         }
         let _ = write!(
             out,
             "<{prefix}t xml:space=\"preserve\">{}</{prefix}t></{prefix}r>",
-            encode_xstring_xml(&run.text)
+            crate::xml_text::xstring_text(&run.text)
         );
     }
     let _ = write!(out, "</{prefix}is>");
@@ -747,7 +610,7 @@ fn build_fresh_package_xmls(
         let _ = write!(
             wb_xml,
             "<sheet name=\"{}\" sheetId=\"{n}\"{state_attr} r:id=\"rId{n}\"/>",
-            encode_xml_attr(name)
+            crate::xml_text::attr(name)
         );
     }
     let mut next_rid = sheet_names.len() + 1;
@@ -811,16 +674,16 @@ fn build_fresh_package_xmls(
                     let _ = write!(
                         defs,
                         "<definedName name=\"{}\" localSheetId=\"{i}\"{hidden_attr}>{}</definedName>",
-                        encode_xml_attr(name),
-                        encode_xml_attr(&body)
+                        crate::xml_text::attr(name),
+                        crate::xml_text::text(&body)
                     );
                 }
                 None => {
                     let _ = write!(
                         defs,
                         "<definedName name=\"{}\"{hidden_attr}>{}</definedName>",
-                        encode_xml_attr(name),
-                        encode_xml_attr(&body)
+                        crate::xml_text::attr(name),
+                        crate::xml_text::text(&body)
                     );
                 }
             }
@@ -3296,7 +3159,7 @@ impl<'a> FreshSst<'a> {
             } else {
                 xml.push_str("t>");
             }
-            xml.push_str(&encode_xstring_xml(s));
+            xml.push_str(&crate::xml_text::xstring_text(s));
             xml.push_str("</");
             xml.push_str(&sst_prefix);
             xml.push_str("t></");
@@ -3517,7 +3380,7 @@ fn format_font_xml(
     } else {
         st.font.as_str()
     };
-    let escaped_font = encode_xml_attr(fname);
+    let escaped_font = crate::xml_text::attr(fname);
     let _ = write!(out, "<{prefix}name val=\"{escaped_font}\"/></{prefix}font>");
 }
 
@@ -3534,7 +3397,7 @@ fn format_fill_xml(
             return false;
         }
         out.clear();
-        let ek = encode_xml_attr(&p.kind);
+        let ek = crate::xml_text::attr(&p.kind);
         let has_fg = p.fg.is_some() || p.fg_theme.is_some() || p.fg_indexed.is_some();
         let has_bg = p.bg.is_some() || p.bg_theme.is_some() || p.bg_indexed.is_some();
         if has_fg || has_bg {
@@ -3600,7 +3463,7 @@ fn format_border_xml(
         }
     }
     if let Some(d) = diag {
-        let dstyle = encode_xml_attr(&d.style);
+        let dstyle = crate::xml_text::attr(&d.style);
         let _ = write!(out, "<{prefix}diagonal style=\"{dstyle}\">");
         push_color_tag(out, prefix, "color", Some(d.color), d.color_theme, None);
         let _ = write!(out, "</{prefix}diagonal>");
@@ -4053,7 +3916,7 @@ impl FreshStyles {
                     collect_preserved_num_fmt_ids(zip.as_deref_mut(), wb, dxfs_xml);
                 for (id, code) in base_num_fmts {
                     if preserve_all || referenced_ids.contains(&id) {
-                        let escaped = encode_xml_attr(&code);
+                        let escaped = crate::xml_text::attr(&code);
                         let _ = write!(
                             num_fmts_xml,
                             "<numFmt numFmtId=\"{id}\" formatCode=\"{escaped}\"/>"
@@ -4117,7 +3980,7 @@ impl FreshStyles {
             } else {
                 let id = alloc_custom_num_fmt_id(&mut next_num_fmt_id, &mut used_num_fmt_ids)?;
                 num_fmt_map.insert(st.format.as_str(), id);
-                let escaped = encode_xml_attr(&st.format);
+                let escaped = crate::xml_text::attr(&st.format);
                 let _ = write!(
                     num_fmts_xml,
                     "<numFmt numFmtId=\"{id}\" formatCode=\"{escaped}\"/>"
@@ -4558,7 +4421,7 @@ impl StyleAppender {
             ensure!(id < u16::MAX, "数字格式数量超限");
             self.next_num_fmt_id = id + 1;
             self.num_fmt_map.insert(st.format.clone(), id);
-            let escaped = encode_xml_attr(&st.format);
+            let escaped = crate::xml_text::attr(&st.format);
             self.num_fmts.added.push(format!(
                 "<{}numFmt numFmtId=\"{id}\" formatCode=\"{escaped}\"/>",
                 self.prefix
@@ -4899,32 +4762,7 @@ fn push_scalar_formula_tag_resolved(
 fn push_formula_xml_bytes(buf: &mut Vec<u8>, raw: &str, formula_names: &crate::FormulaNames) {
     let formula =
         crate::add_fn_prefixes_with_names_cow(raw.strip_prefix('=').unwrap_or(raw), formula_names);
-    if formula
-        .bytes()
-        .all(|b| b >= 0x20 && !matches!(b, b'&' | b'<' | b'>'))
-        && !formula.contains('\u{fffe}')
-        && !formula.contains('\u{ffff}')
-    {
-        buf.extend_from_slice(formula.as_bytes());
-        return;
-    }
-    for ch in formula.chars() {
-        match ch {
-            '&' => buf.extend_from_slice(b"&amp;"),
-            '<' => buf.extend_from_slice(b"&lt;"),
-            '>' => buf.extend_from_slice(b"&gt;"),
-            '\r' => buf.extend_from_slice(b"&#13;"),
-            '\t' | '\n' => {
-                let mut tmp = [0u8; 4];
-                buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
-            }
-            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
-            c => {
-                let mut tmp = [0u8; 4];
-                buf.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
-            }
-        }
-    }
+    crate::xml_text::push_text_keep_quotes(buf, &formula);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5053,7 +4891,7 @@ fn write_value_buf(
                             buf.extend_from_slice(b"</v></c>");
                         } else {
                             buf.extend_from_slice(b"\" t=\"inlineStr\"><is><t xml:space=\"preserve\">");
-                            push_xstring_xml_bytes(buf, s.as_ref());
+                            crate::xml_text::push_xstring_text(buf, s.as_ref());
                             buf.extend_from_slice(b"</t></is></c>");
                         }
                         return Ok(());
@@ -5131,7 +4969,7 @@ fn write_value_buf(
                     push_scalar_formula_tag_ref(buf, key, formula_ref, shared_cell, formula_names);
                     buf.extend_from_slice(b"<v>");
                     if s.unpaired_units().is_none() {
-                        push_xstring_xml_bytes(buf, s.as_ref());
+                        crate::xml_text::push_xstring_text(buf, s.as_ref());
                     } else {
                         buf.extend_from_slice(encode_cell_text_xml(s).as_bytes());
                     }
@@ -5219,7 +5057,7 @@ fn write_value_buf(
                     write!(
                         buf,
                         " t=\"inlineStr\"><{prefix}is><{prefix}t xml:space=\"preserve\">{}</{prefix}t></{prefix}is></{prefix}c>",
-                        encode_xstring_xml(text)
+                        crate::xml_text::xstring_text(text)
                     )?;
                 }
             }
@@ -10316,8 +10154,8 @@ mod tests {
         ];
         for s in samples {
             let mut fast = Vec::new();
-            push_xstring_xml_bytes(&mut fast, s);
-            let ref_xml = encode_xstring_xml(s);
+            crate::xml_text::push_xstring_text(&mut fast, s);
+            let ref_xml = crate::xml_text::xstring_text(s);
             assert_eq!(
                 std::str::from_utf8(&fast).unwrap(),
                 ref_xml.as_ref(),

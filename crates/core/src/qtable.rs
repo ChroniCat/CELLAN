@@ -15,23 +15,6 @@ use std::path::Path;
 
 use crate::fixups;
 
-fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\r' => out.push_str("&#13;"),
-            '\t' | '\n' => out.push(ch),
-            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 fn insert_defined_name_xml(wb_xml: &str, pfx: &str, dn: &str) -> String {
     if let Ok(doc) = roxmltree::Document::parse(wb_xml) {
         let root = doc.root_element();
@@ -151,7 +134,7 @@ pub fn attach_csv(
 
     // 已经挂过同一条连接就不再重复挂（每次保存都会走这里）
     if let Some(old) = fixups::read_part(path, "xl/connections.xml").and_then(|b| String::from_utf8(b).ok()) {
-        let needle = format!("sourceFile=\"{}\"", esc(&csv.to_string_lossy().replace('/', "\\")));
+        let needle = format!("sourceFile=\"{}\"", crate::xml_text::attr(&csv.to_string_lossy().replace('/', "\\")));
         if old.contains(&needle) {
             return Ok(());
         }
@@ -184,7 +167,7 @@ pub fn attach_csv(
     let conn_xml = format!(
         "<connection id=\"{conn_id}\" name=\"Query{conn_id}\" type=\"6\" refreshedVersion=\"8\" background=\"1\" saveData=\"1\">\
 <textPr prompt=\"0\" codePage=\"65001\" sourceFile=\"{file}\" {delim_attr}>{tf}</textPr></connection>",
-        file = esc(&sources),
+        file = crate::xml_text::attr(&sources),
         // 制表符分隔要写 tab="1"，逗号写 comma="1"；别的分隔符用自定义
         delim_attr = if delim as u32 == 9 {
             "tab=\"1\"".to_string()
@@ -197,7 +180,7 @@ pub fn attach_csv(
         } else {
             let mut buf = [0u8; 4];
             let delim_str = delim.encode_utf8(&mut buf);
-            format!("comma=\"1\" customDelimiter=\"{}\"", esc(delim_str))
+            format!("comma=\"1\" customDelimiter=\"{}\"", crate::xml_text::attr(delim_str))
         },
         tf = text_fields
     );
@@ -342,8 +325,8 @@ applyAlignmentFormats=\"0\" applyWidthHeightFormats=\"0\"/>"
     );
     let dn = format!(
         "<{wb_pfx}definedName name=\"{}\" localSheetId=\"{local_idx}\">{}</{wb_pfx}definedName>",
-        esc(&format!("ExternalData_{qt_no}")),
-        esc(&area)
+        crate::xml_text::attr(&format!("ExternalData_{qt_no}")),
+        crate::xml_text::text(&area)
     );
     let wb_out = insert_defined_name_xml(&wb_xml, &wb_pfx, &dn);
     fixups::write_parts(path, &[("xl/workbook.xml".to_string(), wb_out.into_bytes())])?;

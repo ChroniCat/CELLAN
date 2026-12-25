@@ -126,6 +126,7 @@ pub mod audit;
 pub mod audit_ops;
 pub mod xlinks;
 pub(crate) mod implicit_cells;
+mod xml_text;
 pub(crate) mod xls_array;
 pub mod xls_layout;
 mod xls_hyperlink;

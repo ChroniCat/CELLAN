@@ -436,7 +436,7 @@ pub fn write_sheet_threaded_comments(
             }
             let mut tag = String::from("<Relationship");
             for a in node.attributes() {
-                tag.push_str(&format!(" {}=\"{}\"", a.name(), xml_escape(a.value())));
+                tag.push_str(&format!(" {}=\"{}\"", a.name(), crate::xml_text::attr(a.value())));
             }
             tag.push_str("/>");
             kept_rels.push(tag);
@@ -533,17 +533,17 @@ pub fn write_sheet_threaded_comments(
                 entry.timestamp.as_str()
             };
             let parent_attr = if i > 0 && !root_id.is_empty() {
-                format!(" parentId=\"{}\"", xml_escape(&root_id))
+                format!(" parentId=\"{}\"", crate::xml_text::attr(&root_id))
             } else {
                 String::new()
             };
             let done_attr = if i == 0 && tc.resolved { " done=\"1\"" } else { "" };
             tc_xml.push_str(&format!(
                 "<threadedComment ref=\"{coord}\" dT=\"{}\" personId=\"{}\" id=\"{}\"{parent_attr}{done_attr}><text>{}</text></threadedComment>",
-                xml_escape(dt),
-                xml_escape(&pid),
-                xml_escape(&eid),
-                escape_note_xml(&entry.text)
+                crate::xml_text::attr(dt),
+                crate::xml_text::attr(&pid),
+                crate::xml_text::attr(&eid),
+                crate::xml_text::text(&entry.text)
             ));
         }
     }
@@ -555,9 +555,9 @@ pub fn write_sheet_threaded_comments(
     for (id, disp) in &person_list {
         persons_xml.push_str(&format!(
             "<person displayName=\"{}\" id=\"{}\" userId=\"{}\" providerId=\"None\"/>",
-            xml_escape(disp),
-            xml_escape(id),
-            xml_escape(disp)
+            crate::xml_text::attr(disp),
+            crate::xml_text::attr(id),
+            crate::xml_text::attr(disp)
         ));
     }
     persons_xml.push_str("</personList>");
@@ -571,7 +571,7 @@ pub fn write_sheet_threaded_comments(
     }
     rels_out.push_str(&format!(
         "<Relationship Id=\"{tc_rid}\" Type=\"http://schemas.microsoft.com/office/2017/10/relationships/threadedComment\" Target=\"{}\"/>",
-        xml_escape(&tc_rel_target)
+        crate::xml_text::attr(&tc_rel_target)
     ));
     rels_out.push_str("</Relationships>");
 
@@ -1843,12 +1843,12 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
         out.push_str("<Relationships");
         for ns in root.namespaces() {
             match ns.name() {
-                Some(prefix) => out.push_str(&format!(" xmlns:{}=\"{}\"", prefix, xml_escape(ns.uri()))),
-                None => out.push_str(&format!(" xmlns=\"{}\"", xml_escape(ns.uri()))),
+                Some(prefix) => out.push_str(&format!(" xmlns:{}=\"{}\"", prefix, crate::xml_text::attr(ns.uri()))),
+                None => out.push_str(&format!(" xmlns=\"{}\"", crate::xml_text::attr(ns.uri()))),
             }
         }
         for a in root.attributes() {
-            out.push_str(&format!(" {}=\"{}\"", a.name(), xml_escape(a.value())));
+            out.push_str(&format!(" {}=\"{}\"", a.name(), crate::xml_text::attr(a.value())));
         }
         out.push('>');
         for node in doc.descendants().filter(|n| n.has_tag_name("Relationship")) {
@@ -1858,7 +1858,7 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
             }
             out.push_str("<Relationship");
             for a in node.attributes() {
-                out.push_str(&format!(" {}=\"{}\"", a.name(), xml_escape(a.value())));
+                out.push_str(&format!(" {}=\"{}\"", a.name(), crate::xml_text::attr(a.value())));
             }
             out.push_str("/>");
         }
@@ -1922,10 +1922,10 @@ pub fn write_sheet_notes(
         let mut has_default_ns = false;
         for ns in root.namespaces() {
             match ns.name() {
-                Some(p) => hdr.push_str(&format!(" xmlns:{}=\"{}\"", p, xml_escape(ns.uri()))),
+                Some(p) => hdr.push_str(&format!(" xmlns:{}=\"{}\"", p, crate::xml_text::attr(ns.uri()))),
                 None => {
                     has_default_ns = true;
-                    hdr.push_str(&format!(" xmlns=\"{}\"", xml_escape(ns.uri())));
+                    hdr.push_str(&format!(" xmlns=\"{}\"", crate::xml_text::attr(ns.uri())));
                 }
             }
         }
@@ -1933,7 +1933,7 @@ pub fn write_sheet_notes(
             hdr.push_str(" xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"");
         }
         for a in root.attributes() {
-            hdr.push_str(&format!(" {}=\"{}\"", a.name(), xml_escape(a.value())));
+            hdr.push_str(&format!(" {}=\"{}\"", a.name(), crate::xml_text::attr(a.value())));
         }
         hdr.push('>');
         rels_ns_header = hdr;
@@ -1970,7 +1970,7 @@ pub fn write_sheet_notes(
             }
             let mut tag = String::from("<Relationship");
             for a in node.attributes() {
-                tag.push_str(&format!(" {}=\"{}\"", a.name(), xml_escape(a.value())));
+                tag.push_str(&format!(" {}=\"{}\"", a.name(), crate::xml_text::attr(a.value())));
             }
             tag.push_str("/>");
             kept_rels.push(tag);
@@ -2038,7 +2038,7 @@ pub fn write_sheet_notes(
             id
         };
         let coord = crate::model::cell_name(r, c);
-        let text_xml = escape_note_xml(&note.text);
+        let text_xml = crate::xml_text::text(&note.text);
         comment_list.push_str(&format!(
             "<comment ref=\"{coord}\" authorId=\"{aid}\"><text><r><rPr><sz val=\"9\"/><color indexed=\"81\"/><rFont val=\"Calibri\"/></rPr><t xml:space=\"preserve\">{text_xml}</t></r></text></comment>"
         ));
@@ -2048,7 +2048,7 @@ pub fn write_sheet_notes(
     );
     for a in &authors {
         comments_xml.push_str("<author>");
-        comments_xml.push_str(&escape_note_xml(a));
+        comments_xml.push_str(&crate::xml_text::text(a));
         comments_xml.push_str("</author>");
     }
     comments_xml.push_str("</authors><commentList>");
@@ -2069,11 +2069,11 @@ pub fn write_sheet_notes(
     }
     rels_out.push_str(&format!(
         "<Relationship Id=\"{vml_rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing\" Target=\"{}\"/>",
-        xml_escape(&vml_rel_target)
+        crate::xml_text::attr(&vml_rel_target)
     ));
     rels_out.push_str(&format!(
         "<Relationship Id=\"{comments_rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments\" Target=\"{}\"/>",
-        xml_escape(&comments_rel_target)
+        crate::xml_text::attr(&comments_rel_target)
     ));
     rels_out.push_str("</Relationships>");
 
@@ -2159,23 +2159,6 @@ fn relative_path(from_dir: &str, to_part: &str) -> String {
     out.join("/")
 }
 
-fn escape_note_xml(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\r' => out.push_str("&#13;"),
-            '\t' | '\n' => out.push(ch),
-            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 fn strip_legacy_drawing(xml: &str, only_rids: Option<&[String]>) -> String {
     let Ok(doc) = roxmltree::Document::parse(xml) else {
         return xml.to_string();
@@ -2255,10 +2238,6 @@ fn set_legacy_drawing(xml: &str, rid: &str) -> String {
         }
     }
     out
-}
-
-fn xml_escape(s: &str) -> String {
-    escape_note_xml(s)
 }
 
 const NOTE_VML_SHAPETYPE: &str = "<v:shapetype id=\"_x0000_t202\" coordsize=\"21600,21600\" o:spt=\"202\" path=\"m,l,21600r21600,l21600,xe\">\
@@ -2660,12 +2639,12 @@ pub fn restore_external_rels(path: &std::path::Path, captured: &[(String, Vec<St
         out.push_str("<Relationships");
         for ns in root.namespaces() {
             match ns.name() {
-                Some(p) => out.push_str(&format!(" xmlns:{}=\"{}\"", p, xml_escape(ns.uri()))),
-                None => out.push_str(&format!(" xmlns=\"{}\"", xml_escape(ns.uri()))),
+                Some(p) => out.push_str(&format!(" xmlns:{}=\"{}\"", p, crate::xml_text::attr(ns.uri()))),
+                None => out.push_str(&format!(" xmlns=\"{}\"", crate::xml_text::attr(ns.uri()))),
             }
         }
         for a in root.attributes() {
-            out.push_str(&format!(" {}=\"{}\"", a.name(), xml_escape(a.value())));
+            out.push_str(&format!(" {}=\"{}\"", a.name(), crate::xml_text::attr(a.value())));
         }
         out.push('>');
         for node in doc.descendants().filter(|n| n.has_tag_name("Relationship")) {
@@ -2689,7 +2668,7 @@ pub fn restore_external_rels(path: &std::path::Path, captured: &[(String, Vec<St
                     if cur_target == cap_target {
                         let mut s = String::from("<Relationship");
                         for a in node.attributes() {
-                            s.push_str(&format!(" {}=\"{}\"", a.name(), xml_escape(a.value())));
+                            s.push_str(&format!(" {}=\"{}\"", a.name(), crate::xml_text::attr(a.value())));
                         }
                         if cap_mode.is_some() && !cur_external {
                             s.push_str(" TargetMode=\"External\"");
@@ -2705,7 +2684,7 @@ pub fn restore_external_rels(path: &std::path::Path, captured: &[(String, Vec<St
                     } else {
                         let mut s = String::from("<Relationship");
                         for a in node.attributes() {
-                            s.push_str(&format!(" {}=\"{}\"", a.name(), xml_escape(a.value())));
+                            s.push_str(&format!(" {}=\"{}\"", a.name(), crate::xml_text::attr(a.value())));
                         }
                         if cap_mode.is_some() && !cur_external {
                             s.push_str(" TargetMode=\"External\"");
@@ -2722,7 +2701,7 @@ pub fn restore_external_rels(path: &std::path::Path, captured: &[(String, Vec<St
                 None => {
                     out.push_str("<Relationship");
                     for a in node.attributes() {
-                        out.push_str(&format!(" {}=\"{}\"", a.name(), xml_escape(a.value())));
+                        out.push_str(&format!(" {}=\"{}\"", a.name(), crate::xml_text::attr(a.value())));
                     }
                     out.push_str("/>");
                 }

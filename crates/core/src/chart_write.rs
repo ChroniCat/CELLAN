@@ -59,7 +59,7 @@ fn dlbls_xml_for_series(ch: &Chart, ser: &Series) -> String {
     if !o.num_fmt.is_empty() {
         s.push_str(&format!(
             "<c:numFmt formatCode=\"{}\" sourceLinked=\"0\"/>",
-            esc(&o.num_fmt)
+            crate::xml_text::attr(&o.num_fmt)
         ));
     }
     // 严格按 ECMA-376 CT_DLbls / EG_DLblShared 顺序输出：
@@ -124,23 +124,6 @@ fn extra_chart_namespaces(ch: &Chart, extra_fragments: &[&str]) -> String {
         ns.push_str(" mc:Ignorable=\"xr\"");
     }
     ns
-}
-
-fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\r' => out.push_str("&#13;"),
-            '\t' | '\n' => out.push(ch),
-            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 fn hex_rgb(c: [u8; 3]) -> String {
@@ -252,7 +235,7 @@ fn trendlines_xml(s: &Series) -> String {
     for tl in &s.trendlines {
         out.push_str("<c:trendline>");
         if !tl.name.is_empty() {
-            out.push_str(&format!("<c:name>{}</c:name>", esc(&tl.name)));
+            out.push_str(&format!("<c:name>{}</c:name>", crate::xml_text::text(&tl.name)));
         }
         if tl.color.is_some() || tl.dash != LineDash::Solid {
             out.push_str("<c:spPr><a:ln w=\"19050\">");
@@ -417,11 +400,11 @@ fn series_body_at(ch: &Chart, indices: &[usize]) -> String {
         if !s.name_ref.is_empty() {
             out.push_str(&format!(
                 "<c:tx><c:strRef><c:f>{}</c:f><c:strCache><c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>{}</c:v></c:pt></c:strCache></c:strRef></c:tx>",
-                esc(&s.name_ref),
-                esc(&s.name)
+                crate::xml_text::text(&s.name_ref),
+                crate::xml_text::text(&s.name)
             ));
         } else if !s.name.is_empty() {
-            out.push_str(&format!("<c:tx><c:v>{}</c:v></c:tx>", esc(&s.name)));
+            out.push_str(&format!("<c:tx><c:v>{}</c:v></c:tx>", crate::xml_text::text(&s.name)));
         }
         if !is_pie {
             out.push_str(&series_sp_pr(&color, is_line_like, s));
@@ -453,28 +436,28 @@ fn series_body_at(ch: &Chart, indices: &[usize]) -> String {
                 if cat_ref_is_multi_col(ch, s) {
                     out.push_str(&format!(
                         "<c:multiLvlStrRef><c:f>{}</c:f><c:multiLvlStrCache><c:ptCount val=\"{}\"/><c:lvl>",
-                        esc(&s.cat_ref),
+                        crate::xml_text::text(&s.cat_ref),
                         s.cats.len()
                     ));
                     for (k, c) in s.cats.iter().enumerate() {
-                        out.push_str(&format!("<c:pt idx=\"{k}\"><c:v>{}</c:v></c:pt>", esc(c)));
+                        out.push_str(&format!("<c:pt idx=\"{k}\"><c:v>{}</c:v></c:pt>", crate::xml_text::text(c)));
                     }
                     out.push_str("</c:lvl></c:multiLvlStrCache></c:multiLvlStrRef>");
                 } else {
                     out.push_str(&format!(
                         "<c:strRef><c:f>{}</c:f><c:strCache><c:ptCount val=\"{}\"/>",
-                        esc(&s.cat_ref),
+                        crate::xml_text::text(&s.cat_ref),
                         s.cats.len()
                     ));
                     for (k, c) in s.cats.iter().enumerate() {
-                        out.push_str(&format!("<c:pt idx=\"{k}\"><c:v>{}</c:v></c:pt>", esc(c)));
+                        out.push_str(&format!("<c:pt idx=\"{k}\"><c:v>{}</c:v></c:pt>", crate::xml_text::text(c)));
                     }
                     out.push_str("</c:strCache></c:strRef>");
                 }
             } else {
                 out.push_str(&format!("<c:strLit><c:ptCount val=\"{}\"/>", s.cats.len()));
                 for (k, c) in s.cats.iter().enumerate() {
-                    out.push_str(&format!("<c:pt idx=\"{k}\"><c:v>{}</c:v></c:pt>", esc(c)));
+                    out.push_str(&format!("<c:pt idx=\"{k}\"><c:v>{}</c:v></c:pt>", crate::xml_text::text(c)));
                 }
                 out.push_str("</c:strLit>");
             }
@@ -484,7 +467,7 @@ fn series_body_at(ch: &Chart, indices: &[usize]) -> String {
         if !s.val_ref.is_empty() {
             out.push_str(&format!(
                 "<c:numRef><c:f>{}</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val=\"{}\"/>",
-                esc(&s.val_ref),
+                crate::xml_text::text(&s.val_ref),
                 s.vals.len()
             ));
             for (k, &v) in s.vals.iter().enumerate() {
@@ -530,11 +513,11 @@ fn scatter_or_bubble_body(ch: &Chart, is_bubble: bool, indices: &[usize]) -> Str
         if !s.name_ref.is_empty() {
             out.push_str(&format!(
                 "<c:tx><c:strRef><c:f>{}</c:f><c:strCache><c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>{}</c:v></c:pt></c:strCache></c:strRef></c:tx>",
-                esc(&s.name_ref),
-                esc(&s.name)
+                crate::xml_text::text(&s.name_ref),
+                crate::xml_text::text(&s.name)
             ));
         } else if !s.name.is_empty() {
-            out.push_str(&format!("<c:tx><c:v>{}</c:v></c:tx>", esc(&s.name)));
+            out.push_str(&format!("<c:tx><c:v>{}</c:v></c:tx>", crate::xml_text::text(&s.name)));
         }
         if is_bubble {
             out.push_str(&series_sp_pr(&color, false, s));
@@ -568,7 +551,7 @@ fn scatter_or_bubble_body(ch: &Chart, is_bubble: bool, indices: &[usize]) -> Str
         if !s.cat_ref.is_empty() {
             out.push_str(&format!(
                 "<c:numRef><c:f>{}</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val=\"{}\"/>",
-                esc(&s.cat_ref),
+                crate::xml_text::text(&s.cat_ref),
                 xs.len()
             ));
             for (k, &x) in xs.iter().enumerate() {
@@ -594,7 +577,7 @@ fn scatter_or_bubble_body(ch: &Chart, is_bubble: bool, indices: &[usize]) -> Str
         if !s.val_ref.is_empty() {
             out.push_str(&format!(
                 "<c:numRef><c:f>{}</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val=\"{}\"/>",
-                esc(&s.val_ref),
+                crate::xml_text::text(&s.val_ref),
                 s.vals.len()
             ));
             for (k, &v) in s.vals.iter().enumerate() {
@@ -626,7 +609,7 @@ fn scatter_or_bubble_body(ch: &Chart, is_bubble: bool, indices: &[usize]) -> Str
             if !s.size_ref.is_empty() {
                 out.push_str(&format!(
                     "<c:numRef><c:f>{}</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val=\"{}\"/>",
-                    esc(&s.size_ref),
+                    crate::xml_text::text(&s.size_ref),
                     sz.len()
                 ));
                 for (k, &v) in sz.iter().enumerate() {
@@ -666,17 +649,17 @@ fn title_xml(title: &str, title_ref: &str) -> String {
         } else {
             format!(
                 "<c:strCache><c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>{}</c:v></c:pt></c:strCache>",
-                esc(title)
+                crate::xml_text::text(title)
             )
         };
         format!(
             "<c:title><c:tx><c:strRef><c:f>{}</c:f>{cache}</c:strRef></c:tx><c:overlay val=\"0\"/></c:title>",
-            esc(title_ref)
+            crate::xml_text::text(title_ref)
         )
     } else if !title.is_empty() {
         format!(
             "<c:title><c:tx><c:rich><a:bodyPr/><a:p><a:r><a:t>{}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val=\"0\"/></c:title>",
-            esc(title)
+            crate::xml_text::text(title)
         )
     } else {
         String::new()
@@ -729,7 +712,7 @@ fn cat_ax_xml(
     if !ax.num_fmt.is_empty() {
         s.push_str(&format!(
             "<c:numFmt formatCode=\"{}\" sourceLinked=\"0\"/>",
-            esc(&ax.num_fmt)
+            crate::xml_text::attr(&ax.num_fmt)
         ));
     }
     s.push_str(&format!("<c:crossAx val=\"{cross_ax}\"/>"));
@@ -778,7 +761,7 @@ fn val_ax_xml(
     if !ax.num_fmt.is_empty() {
         s.push_str(&format!(
             "<c:numFmt formatCode=\"{}\" sourceLinked=\"0\"/>",
-            esc(&ax.num_fmt)
+            crate::xml_text::attr(&ax.num_fmt)
         ));
     }
     s.push_str(&format!("<c:crossAx val=\"{cross_ax}\"/>"));
@@ -844,10 +827,10 @@ fn cellan_ext_xml(ch: &Chart) -> String {
         b(ch.analytics.show_center_kpi),
     );
     if !ch.subtitle.is_empty() {
-        meta.push_str(&format!(" subtitle=\"{}\"", esc(&ch.subtitle)));
+        meta.push_str(&format!(" subtitle=\"{}\"", crate::xml_text::attr(&ch.subtitle)));
     }
     if !ch.source_range.is_empty() {
-        meta.push_str(&format!(" sourceRange=\"{}\"", esc(&ch.source_range)));
+        meta.push_str(&format!(" sourceRange=\"{}\"", crate::xml_text::attr(&ch.source_range)));
     }
     if let Some(bg) = ch.style.bg_color
         && !ch.style.transparent_bg
@@ -873,7 +856,7 @@ fn cellan_ext_xml(ch: &Chart) -> String {
     if !ch.analytics.center_kpi_title.is_empty() {
         meta.push_str(&format!(
             " centerKpiTitle=\"{}\"",
-            esc(&ch.analytics.center_kpi_title)
+            crate::xml_text::attr(&ch.analytics.center_kpi_title)
         ));
     }
     if !ch.analytics.waterfall_totals.is_empty() {
@@ -927,7 +910,7 @@ fn cellan_ext_xml(ch: &Chart) -> String {
         }
         meta.push_str(&format!(
             "<cellan:refLine label=\"{}\" axis=\"{ax}\" mode=\"{mode}\" color=\"{}\" dash=\"{}\"",
-            esc(&rl.label),
+            crate::xml_text::attr(&rl.label),
             hex_rgb(rl.color),
             rl.dash.code()
         ));
@@ -1178,8 +1161,8 @@ fn chart_xml_with_preserved(
         let ps_ext = preserved.map_or("", |p| p.pivot_source_ext.as_str());
         out.push_str(&format!(
             "<c:pivotSource><c:name>{}</c:name><c:fmtId val=\"{}\"/>{ps_ext}</c:pivotSource>",
-            esc(&source),
-            esc(fmt_id)
+            crate::xml_text::text(&source),
+            crate::xml_text::attr(fmt_id)
         ));
     }
     if let Some(p) = preserved {
@@ -2547,7 +2530,7 @@ fn sync_cellan_source_range_xml(xml: &str, source_range: &str) -> Result<Option<
             };
             out.replace_range(remove_start..full_attr.end, "");
         } else {
-            out.replace_range(full_attr, &format!("sourceRange=\"{}\"", esc(source_range)));
+            out.replace_range(full_attr, &format!("sourceRange=\"{}\"", crate::xml_text::attr(source_range)));
         }
         return Ok(Some(out));
     }
@@ -2560,7 +2543,7 @@ fn sync_cellan_source_range_xml(xml: &str, source_range: &str) -> Result<Option<
         meta_range.start + open_end
     };
     let mut out = xml.to_owned();
-    out.insert_str(insert_at, &format!(" sourceRange=\"{}\"", esc(source_range)));
+    out.insert_str(insert_at, &format!(" sourceRange=\"{}\"", crate::xml_text::attr(source_range)));
     Ok(Some(out))
 }
 
@@ -2753,7 +2736,7 @@ pub(crate) fn sync_pivot_source_xml(xml: &str, pivot_source: &str) -> Result<Opt
                 let mut out = xml.to_owned();
                 out.replace_range(
                     name_node.range(),
-                    &format!("<{pfx}name>{}</{pfx}name>", esc(&normalized)),
+                    &format!("<{pfx}name>{}</{pfx}name>", crate::xml_text::text(&normalized)),
                 );
                 return Ok(Some(out));
             }
@@ -2772,7 +2755,7 @@ pub(crate) fn sync_pivot_source_xml(xml: &str, pivot_source: &str) -> Result<Opt
     let pfx = node_prefix(xml, root);
     let insert = format!(
         "<{pfx}pivotSource><{pfx}name>{}</{pfx}name><{pfx}fmtId val=\"0\"/></{pfx}pivotSource>",
-        esc(&normalized)
+        crate::xml_text::text(&normalized)
     );
     let mut out = String::with_capacity(xml.len() + insert.len());
     out.push_str(&xml[..anchor_node.range().start]);
@@ -2806,7 +2789,7 @@ fn collect_text_token_edits(
     // so character entities, split CDATA and intervening comments stay valid.
     let range = node.range();
     let mut reader = quick_xml::Reader::from_str(&xml[range.clone()]);
-    let mut replacement = Some(esc(new_text));
+    let mut replacement = Some(crate::xml_text::text(new_text));
     loop {
         let start = range.start + reader.buffer_position() as usize;
         match reader.read_event()? {
@@ -2990,7 +2973,7 @@ fn build_str_cache_xml(pfx: &str, total: usize, pts: &[(usize, String)]) -> Stri
     for (idx, val) in pts {
         s.push_str(&format!(
             "<{pfx}pt idx=\"{idx}\"><{pfx}v>{}</{pfx}v></{pfx}pt>",
-            esc(val)
+            crate::xml_text::text(val)
         ));
     }
     s.push_str(&format!("</{pfx}strCache>"));
@@ -3005,7 +2988,7 @@ fn build_num_cache_xml(
 ) -> String {
     let mut s = format!(
         "<{pfx}numCache><{pfx}formatCode>{}</{pfx}formatCode><{pfx}ptCount val=\"{total}\"/>",
-        esc(fmt_code)
+        crate::xml_text::text(fmt_code)
     );
     for (idx, val) in pts {
         s.push_str(&format!(
@@ -3019,7 +3002,7 @@ fn build_num_cache_xml(
 fn build_cx_lvl_str_xml(pfx: &str, total: usize, pts: &[(usize, String)]) -> String {
     let mut s = format!("<{pfx}lvl ptCount=\"{total}\">");
     for (idx, val) in pts {
-        s.push_str(&format!("<{pfx}pt idx=\"{idx}\">{}</{pfx}pt>", esc(val)));
+        s.push_str(&format!("<{pfx}pt idx=\"{idx}\">{}</{pfx}pt>", crate::xml_text::text(val)));
     }
     s.push_str(&format!("</{pfx}lvl>"));
     s
@@ -3280,7 +3263,7 @@ fn series_refs_xml_inner<'a>(
                             for (idx, val) in &pts {
                                 rebuilt.push_str(&format!(
                                     "<{c_pfx}pt idx=\"{idx}\"><{c_pfx}v>{}</{c_pfx}v></{c_pfx}pt>",
-                                    esc(val)
+                                    crate::xml_text::text(val)
                                 ));
                             }
                             rebuilt.push_str(&format!("</{dl_pfx}dlblRangeCache>"));
@@ -3513,7 +3496,7 @@ fn series_refs_xml_inner<'a>(
                         && let Some((_, pts)) = live_str_cache_points(wb, own, effective_formula, visible_only)
                         && let Some((_, first)) = pts.first()
                     {
-                        let rebuilt = format!("<{pfx}v>{}</{pfx}v>", esc(first));
+                        let rebuilt = format!("<{pfx}v>{}</{pfx}v>", crate::xml_text::text(first));
                         if xml[v_node.range()] != rebuilt {
                             edits.push((v_node.range(), rebuilt));
                         }
@@ -5294,7 +5277,7 @@ mod series_reference_tests {
     #[test]
     fn h3_chart_esc_strips_xml_illegal_control_chars() {
         let raw = "标题\x00\x08\x0B\x0C\x1F\r\n\t\u{FFFE}\u{FFFF}&<>\"";
-        let escaped = esc(raw);
+        let escaped = crate::xml_text::attr(raw);
         let xml = format!(r#"<c:tx xmlns:c="urn:c" xmlns:a="urn:a" val="{escaped}"><a:t>{escaped}</a:t></c:tx>"#);
         let doc = roxmltree::Document::parse(&xml).expect("escaped chart XML must be valid XML 1.0");
         assert!(escaped.contains("&#13;"), "{escaped}");
