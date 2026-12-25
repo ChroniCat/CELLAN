@@ -1,0 +1,2 @@
+# Opening, saving and background recording apply one set of audit watermark rules.
+app-bin audit_store::tests::opening_saving_and_recording_follow_the_same_watermark_rules

@@ -885,80 +885,80 @@ pub fn flush_background_watermarks() {
     }
 }
 
+impl WatermarkStore {
+    /// 记下本机见证到的最新版本：序号不倒退，同序号分叉不改写，属于另一条审计链的路径按 `rebind` 决定。
+    /// `known_strict` 为真时，即使本文件和旧记录都未标严格模式也按严格记录。
+    fn advance(&mut self, path_hash: Option<&str>, log: &AuditLog, known_strict: bool, rebind: PathRebind) {
+        let seq = log.head_seq();
+        let head_hash = log.head_hash();
+        let now_ms = sheetcore::revision::now_ms();
+        let is_newer = |max_seq: u64, prev_hash: &str| seq > max_seq || (seq == max_seq && head_hash == prev_hash);
+
+        let prev_doc = self.by_doc_id.get(&log.doc_id);
+        let strict = known_strict || log.is_strict_tamper_alert() || prev_doc.is_some_and(|prev| prev.strict);
+        if prev_doc.is_none_or(|prev| is_newer(prev.max_seq, &prev.head_hash)) {
+            let last_author = log
+                .head()
+                .and_then(|c| log.author_of(c.committer_idx))
+                .map(|a| a.short_label())
+                .unwrap_or_default();
+            self.by_doc_id.insert(
+                log.doc_id.clone(),
+                WatermarkEntry {
+                    doc_id: log.doc_id.clone(),
+                    max_seq: seq,
+                    head_hash: head_hash.to_string(),
+                    last_seen_ms: now_ms,
+                    last_author,
+                    last_path_hash: path_hash.unwrap_or_default().to_string(),
+                    strict,
+                },
+            );
+        }
+
+        let Some(path_hash) = path_hash.filter(|hash| !hash.is_empty()) else {
+            return;
+        };
+        let prev_path = self.by_path_hash.get(path_hash);
+        // Never overwrite an existing path watermark belonging to a different `doc_id`
+        // (especially strict-mode path watermarks) and never overwrite on a same-`seq` fork.
+        // Only a path the user confirmed, or a previously non-strict one opted in again, may rebind.
+        let path_ok = prev_path.is_none_or(|prev| {
+            if prev.doc_id == log.doc_id {
+                is_newer(prev.max_seq, &prev.head_hash)
+            } else {
+                rebind.allows(prev.strict)
+            }
+        });
+        if path_ok {
+            let strict = strict || prev_path.is_some_and(|prev| prev.doc_id == log.doc_id && prev.strict);
+            self.by_path_hash.insert(
+                path_hash.to_string(),
+                PathWatermark {
+                    doc_id: log.doc_id.clone(),
+                    max_seq: seq,
+                    head_hash: head_hash.to_string(),
+                    last_seen_ms: now_ms,
+                    strict,
+                },
+            );
+        }
+    }
+}
+
 fn record_verified_watermark_at_inner(
     store_path: &Path,
     path: Option<&Path>,
     log: &AuditLog,
     rebind: PathRebind,
 ) {
-    let path_hash = path.map(normalized_path_hash).unwrap_or_default();
+    let path_hash = path.map(normalized_path_hash);
     let _guard = AuditStoreLockGuard::lock_for_file(store_path);
     let mut store = WatermarkStore::load_at(store_path);
     if store.unwritable {
         return;
     }
-    let seq = log.head_seq();
-    let head_hash = log.head_hash().to_string();
-    let now_ms = sheetcore::revision::now_ms();
-    let last_author = log
-        .head()
-        .and_then(|c| log.author_of(c.committer_idx))
-        .map(|a| a.short_label())
-        .unwrap_or_default();
-
-    let prev_doc_strict = store
-        .by_doc_id
-        .get(&log.doc_id)
-        .is_some_and(|prev| prev.strict);
-    let effective_strict = log.is_strict_tamper_alert() || prev_doc_strict;
-
-    let should_update = store
-        .by_doc_id
-        .get(&log.doc_id)
-        .is_none_or(|prev| seq > prev.max_seq || (seq == prev.max_seq && head_hash == prev.head_hash));
-    if should_update {
-        store.by_doc_id.insert(
-            log.doc_id.clone(),
-            WatermarkEntry {
-                doc_id: log.doc_id.clone(),
-                max_seq: seq,
-                head_hash: head_hash.clone(),
-                last_seen_ms: now_ms,
-                last_author,
-                last_path_hash: path_hash.clone(),
-                strict: effective_strict,
-            },
-        );
-    }
-    if !path_hash.is_empty() {
-        // Never overwrite an existing path watermark belonging to a different `doc_id`
-        // (especially strict-mode path watermarks) and never overwrite on a same-`seq` fork.
-        // Only explicit in-place re-opt-in on a previously non-strict path may rebind.
-        let path_ok = store.by_path_hash.get(&path_hash).is_none_or(|prev| {
-            if prev.doc_id == log.doc_id {
-                seq > prev.max_seq || (seq == prev.max_seq && head_hash == prev.head_hash)
-            } else {
-                rebind.allows(prev.strict)
-            }
-        });
-        if path_ok {
-            let path_strict = effective_strict
-                || store
-                    .by_path_hash
-                    .get(&path_hash)
-                    .is_some_and(|prev| prev.doc_id == log.doc_id && prev.strict);
-            store.by_path_hash.insert(
-                path_hash,
-                PathWatermark {
-                    doc_id: log.doc_id.clone(),
-                    max_seq: seq,
-                    head_hash,
-                    last_seen_ms: now_ms,
-                    strict: path_strict,
-                },
-            );
-        }
-    }
+    store.advance(path_hash.as_deref(), log, false, rebind);
     store.save_at(store_path);
 }
 
@@ -1323,6 +1323,21 @@ pub fn verify_workbook_full(
         return Some(verification);
     };
 
+    check_local_stores(&mut verification, path_hash.as_deref(), log, my_pubkey, None);
+    Some(verification)
+}
+
+/// 用本机水印与身份簿核对 `log`，把问题写入 `verification`；没有篡改迹象时随即推进两者。
+/// 刚由本程序保存的文件以 `saved` 传入改绑规则，措辞也不再提示文件被外部改动。
+fn check_local_stores(
+    verification: &mut AuditVerification,
+    path_hash: Option<&str>,
+    log: &AuditLog,
+    my_pubkey: Option<&str>,
+    saved: Option<PathRebind>,
+) {
+    let just_saved = saved.is_some();
+    let rebind = saved.unwrap_or(PathRebind::Never);
     let _guard = AuditStoreLockGuard::lock_default();
     let mut wm_store = WatermarkStore::load_for_check();
 
@@ -1330,10 +1345,6 @@ pub fn verify_workbook_full(
     let seq = log.head_seq();
     let head_hash = log.head_hash();
     let log_strict = log.is_strict_tamper_alert();
-    let prev_doc_strict = wm_store
-        .by_doc_id
-        .get(&log.doc_id)
-        .is_some_and(|p| p.strict);
     let mut saw_rollback = false;
     let mut saw_fork = false;
     let mut saw_downgrade = false;
@@ -1374,32 +1385,39 @@ pub fn verify_workbook_full(
             });
         }
     }
-    let mut allow_path_watermark_update = true;
     let mut prev_path_same_doc_strict = false;
-    if let Some(prev_path) = path_hash
-        .as_deref()
-        .and_then(|ph| wm_store.by_path_hash.get(ph))
-    {
+    if let Some(prev_path) = path_hash.and_then(|ph| wm_store.by_path_hash.get(ph)) {
         if prev_path.doc_id != log.doc_id {
-            allow_path_watermark_update = false;
-            if prev_path.strict {
+            if rebind.allows(prev_path.strict) {
+                // The user chose this file name in the save dialog, so the old entry is retired.
+            } else if prev_path.strict {
                 verification.strict_tamper_alert = true;
+                let detail = if just_saved {
+                    "当前保存的文档属于另一条审计链，未覆盖原有严格路径水印。"
+                } else {
+                    "当前文件却换成了全新的审计链！疑似被剥离后重建审计链或被其他文件覆盖。"
+                };
                 verification.push_issue(AuditIssue {
                     severity: AuditSeverity::Tampered,
                     kind: AuditIssueKind::PathReplaced,
                     seq: Some(seq),
                     message: format!(
-                        "高危告警：此路径文件曾启用严格防篡改审计（原文档已见证至第 #{} 版），当前文件却换成了全新的审计链！疑似被剥离后重建审计链或被其他文件覆盖。",
+                        "高危告警：此路径文件曾启用严格防篡改审计（原文档已见证至第 #{} 版），{detail}",
                         prev_path.max_seq
                     ),
                 });
             } else {
+                let cause = if just_saved {
+                    ""
+                } else {
+                    "（可能被其他副本覆盖，或经外部软件清除后重新开启了审计）"
+                };
                 verification.push_issue(AuditIssue {
                     severity: AuditSeverity::Warning,
                     kind: AuditIssueKind::PathReplaced,
                     seq: Some(seq),
                     message: format!(
-                        "审计链身份变更：此路径文件此前见证的审计文档（第 #{} 版）与当前文件的审计链标识不一致（可能被其他副本覆盖，或经外部软件清除后重新开启了审计）",
+                        "审计链身份变更：此路径文件此前见证的审计文档（第 #{} 版）与当前文件的审计链标识不一致{cause}",
                         prev_path.max_seq
                     ),
                 });
@@ -1407,12 +1425,13 @@ pub fn verify_workbook_full(
         } else {
             prev_path_same_doc_strict = prev_path.strict;
             if !saw_rollback && seq < prev_path.max_seq {
+                let cause = if just_saved { "" } else { "（疑似被旧备份覆盖）" };
                 verification.push_issue(AuditIssue {
                     severity: AuditSeverity::Tampered,
                     kind: AuditIssueKind::RollbackDetected,
                     seq: Some(seq),
                     message: format!(
-                        "检测到版本回退！本机曾见证此路径文档达到第 #{} 版，当前文件仅为第 #{} 版（疑似被旧备份覆盖）",
+                        "检测到版本回退！本机曾见证此路径文档达到第 #{} 版，当前文件仅为第 #{} 版{cause}",
                         prev_path.max_seq, seq
                     ),
                 });
@@ -1440,7 +1459,6 @@ pub fn verify_workbook_full(
             }
         }
     }
-    let effective_strict = log_strict || prev_doc_strict || prev_path_same_doc_strict;
 
     // 2. TOFU 作者身份公钥指纹核验
     let mut trust_store = TrustStore::load();
@@ -1479,55 +1497,7 @@ pub fn verify_workbook_full(
 
     // 3. 仅在非 Tampered 状态下推进本机水印与 TOFU 信任库（防止恶意文件污染本机信任基准）
     if verification.severity != AuditSeverity::Tampered {
-        let last_author = log
-            .head()
-            .and_then(|c| log.author_of(c.committer_idx))
-            .map(|a| a.short_label())
-            .unwrap_or_default();
-        let ph_str = path_hash.clone().unwrap_or_default();
-        let doc_ok = wm_store
-            .by_doc_id
-            .get(&log.doc_id)
-            .is_none_or(|p| seq > p.max_seq || (seq == p.max_seq && head_hash == p.head_hash));
-        if doc_ok {
-            wm_store.by_doc_id.insert(
-                log.doc_id.clone(),
-                WatermarkEntry {
-                    doc_id: log.doc_id.clone(),
-                    max_seq: seq,
-                    head_hash: head_hash.to_string(),
-                    last_seen_ms: now_ms,
-                    last_author,
-                    last_path_hash: ph_str.clone(),
-                    strict: effective_strict,
-                },
-            );
-        }
-        if allow_path_watermark_update
-            && let Some(ph) = path_hash
-        {
-            let path_ok = wm_store.by_path_hash.get(&ph).is_none_or(|p| {
-                p.doc_id == log.doc_id
-                    && (seq > p.max_seq || (seq == p.max_seq && head_hash == p.head_hash))
-            });
-            if path_ok {
-                let path_strict = effective_strict
-                    || wm_store
-                        .by_path_hash
-                        .get(&ph)
-                        .is_some_and(|p| p.doc_id == log.doc_id && p.strict);
-                wm_store.by_path_hash.insert(
-                    ph,
-                    PathWatermark {
-                        doc_id: log.doc_id.clone(),
-                        max_seq: seq,
-                        head_hash: head_hash.to_string(),
-                        last_seen_ms: now_ms,
-                        strict: path_strict,
-                    },
-                );
-            }
-        }
+        wm_store.advance(path_hash, log, prev_path_same_doc_strict, rebind);
         wm_store.save();
 
         let mut trust_dirty = false;
@@ -1560,8 +1530,6 @@ pub fn verify_workbook_full(
             trust_store.save();
         }
     }
-
-    Some(verification)
 }
 
 /// 针对“保存前已知干净且本次由本机密钥新签/续签提交”的保存快速核验路径：
@@ -1600,247 +1568,7 @@ pub fn verify_after_clean_save_with_rebind(
         issues: Vec::new(),
     };
 
-    let _guard = AuditStoreLockGuard::lock_default();
-    let mut wm_store = WatermarkStore::load_for_check();
-
-    let seq = log.head_seq();
-    let head_hash = log.head_hash();
-    let log_strict = log.is_strict_tamper_alert();
-    let prev_doc_strict = wm_store
-        .by_doc_id
-        .get(&log.doc_id)
-        .is_some_and(|p| p.strict);
-    let mut saw_rollback = false;
-    let mut saw_fork = false;
-    let mut saw_downgrade = false;
-    if let Some(prev) = wm_store.by_doc_id.get(&log.doc_id) {
-        if seq < prev.max_seq {
-            saw_rollback = true;
-            verification.push_issue(AuditIssue {
-                severity: AuditSeverity::Tampered,
-                kind: AuditIssueKind::RollbackDetected,
-                seq: Some(seq),
-                message: format!(
-                    "检测到版本回退！本机曾见证此文档达到第 #{} 版（上次由 {} 提交），当前文件仅为第 #{} 版（疑似被旧备份覆盖）",
-                    prev.max_seq, prev.last_author, seq
-                ),
-            });
-        } else if seq == prev.max_seq && head_hash != prev.head_hash {
-            saw_fork = true;
-            verification.push_issue(AuditIssue {
-                severity: AuditSeverity::Tampered,
-                kind: AuditIssueKind::ForkDetected,
-                seq: Some(seq),
-                message: format!(
-                    "检测到审计链分叉！同为第 #{} 版，当前提交哈希（{}…）与本机此前见证（{}…）不一致",
-                    seq,
-                    safe_prefix(&head_hash, 10),
-                    safe_prefix(&prev.head_hash, 10),
-                ),
-            });
-        }
-        if prev.strict && !log_strict {
-            saw_downgrade = true;
-            verification.strict_tamper_alert = true;
-            verification.push_issue(AuditIssue {
-                severity: AuditSeverity::Tampered,
-                kind: AuditIssueKind::RollbackDetected,
-                seq: Some(seq),
-                message: "检测到严格防篡改策略被降级！本机曾见证此文档开启严格防篡改模式，但当前文件显示为普通审计模式".to_string(),
-            });
-        }
-    }
-    let mut allow_path_watermark_update = true;
-    let mut prev_path_same_doc_strict = false;
-    if let Some(prev_path) = path_hash
-        .as_deref()
-        .and_then(|ph| wm_store.by_path_hash.get(ph))
-    {
-        if prev_path.doc_id != log.doc_id {
-            if rebind.allows(prev_path.strict) {
-                // The user chose this file name in the save dialog, so the old entry is retired.
-            } else if prev_path.strict {
-                allow_path_watermark_update = false;
-                verification.strict_tamper_alert = true;
-                verification.push_issue(AuditIssue {
-                    severity: AuditSeverity::Tampered,
-                    kind: AuditIssueKind::PathReplaced,
-                    seq: Some(seq),
-                    message: format!(
-                        "高危告警：此路径文件曾启用严格防篡改审计（原文档已见证至第 #{} 版），当前保存的文档属于另一条审计链，未覆盖原有严格路径水印。",
-                        prev_path.max_seq
-                    ),
-                });
-            } else {
-                allow_path_watermark_update = false;
-                verification.push_issue(AuditIssue {
-                    severity: AuditSeverity::Warning,
-                    kind: AuditIssueKind::PathReplaced,
-                    seq: Some(seq),
-                    message: format!(
-                        "审计链身份变更：此路径文件此前见证的审计文档（第 #{} 版）与当前文件的审计链标识不一致",
-                        prev_path.max_seq
-                    ),
-                });
-            }
-        } else {
-            prev_path_same_doc_strict = prev_path.strict;
-            if !saw_rollback && seq < prev_path.max_seq {
-                verification.push_issue(AuditIssue {
-                    severity: AuditSeverity::Tampered,
-                    kind: AuditIssueKind::RollbackDetected,
-                    seq: Some(seq),
-                    message: format!(
-                        "检测到版本回退！本机曾见证此路径文档达到第 #{} 版，当前文件仅为第 #{} 版",
-                        prev_path.max_seq, seq
-                    ),
-                });
-            } else if !saw_fork && seq == prev_path.max_seq && head_hash != prev_path.head_hash {
-                verification.push_issue(AuditIssue {
-                    severity: AuditSeverity::Tampered,
-                    kind: AuditIssueKind::ForkDetected,
-                    seq: Some(seq),
-                    message: format!(
-                        "检测到审计链分叉！同为第 #{} 版，当前提交哈希（{}…）与本机路径水印此前见证（{}…）不一致",
-                        seq,
-                        safe_prefix(&head_hash, 10),
-                        safe_prefix(&prev_path.head_hash, 10),
-                    ),
-                });
-            }
-            if !saw_downgrade && prev_path.strict && !log_strict {
-                verification.strict_tamper_alert = true;
-                verification.push_issue(AuditIssue {
-                    severity: AuditSeverity::Tampered,
-                    kind: AuditIssueKind::RollbackDetected,
-                    seq: Some(seq),
-                    message: "检测到严格防篡改策略被降级！本机路径水印曾见证此文档开启严格防篡改模式，但当前文件显示为普通审计模式".to_string(),
-                });
-            }
-        }
-    }
-    let effective_strict = log_strict || prev_doc_strict || prev_path_same_doc_strict;
-
-    let mut trust_store = TrustStore::load();
-    let now_ms = sheetcore::revision::now_ms();
-    let mut warned_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for author in &log.author_dict {
-        if author.pubkey_hex.is_empty() {
-            continue;
-        }
-        if my_pubkey.is_some_and(|pk| pk.eq_ignore_ascii_case(&author.pubkey_hex)) {
-            continue;
-        }
-        let fp = author.fingerprint();
-        for key in TrustStore::identity_keys(author) {
-            if let Some(records) = trust_store.by_identity.get(&key) {
-                if let Some(first) = records.first() {
-                    if !first.pubkey_hex.eq_ignore_ascii_case(&author.pubkey_hex)
-                        && warned_keys.insert(format!("{key}|{}", author.pubkey_hex))
-                    {
-                        verification.push_issue(AuditIssue {
-                            severity: AuditSeverity::Warning,
-                            kind: AuditIssueKind::IdentityKeyChanged,
-                            seq: None,
-                            message: format!(
-                                "作者身份指纹变化：{} 本次签名指纹为 {}，与本机首次信任记录（{}）不同（请核实是否更换设备或同名冒充）",
-                                author.short_label(),
-                                fp,
-                                first.fingerprint
-                            ),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    if verification.severity != AuditSeverity::Tampered {
-        let last_author = log
-            .head()
-            .and_then(|c| log.author_of(c.committer_idx))
-            .map(|a| a.short_label())
-            .unwrap_or_default();
-        let ph_str = path_hash.clone().unwrap_or_default();
-        let doc_ok = wm_store
-            .by_doc_id
-            .get(&log.doc_id)
-            .is_none_or(|p| seq > p.max_seq || (seq == p.max_seq && head_hash == p.head_hash));
-        if doc_ok {
-            wm_store.by_doc_id.insert(
-                log.doc_id.clone(),
-                WatermarkEntry {
-                    doc_id: log.doc_id.clone(),
-                    max_seq: seq,
-                    head_hash: head_hash.to_string(),
-                    last_seen_ms: now_ms,
-                    last_author,
-                    last_path_hash: ph_str,
-                    strict: effective_strict,
-                },
-            );
-        }
-        if allow_path_watermark_update
-            && let Some(ph) = path_hash
-        {
-            let path_ok = wm_store.by_path_hash.get(&ph).is_none_or(|p| {
-                if p.doc_id == log.doc_id {
-                    seq > p.max_seq || (seq == p.max_seq && head_hash == p.head_hash)
-                } else {
-                    rebind.allows(p.strict)
-                }
-            });
-            if path_ok {
-                let path_strict = effective_strict
-                    || wm_store
-                        .by_path_hash
-                        .get(&ph)
-                        .is_some_and(|p| p.doc_id == log.doc_id && p.strict);
-                wm_store.by_path_hash.insert(
-                    ph,
-                    PathWatermark {
-                        doc_id: log.doc_id.clone(),
-                        max_seq: seq,
-                        head_hash: head_hash.to_string(),
-                        last_seen_ms: now_ms,
-                        strict: path_strict,
-                    },
-                );
-            }
-        }
-        wm_store.save();
-
-        let mut trust_dirty = false;
-        for author in &log.author_dict {
-            if author.pubkey_hex.is_empty() {
-                continue;
-            }
-            for key in TrustStore::identity_keys(author) {
-                let list = trust_store.by_identity.entry(key).or_default();
-                if let Some(existing) = list
-                    .iter_mut()
-                    .find(|r| r.pubkey_hex.eq_ignore_ascii_case(&author.pubkey_hex))
-                {
-                    existing.last_seen_ms = now_ms;
-                } else {
-                    list.push(TrustRecord {
-                        pubkey_hex: author.pubkey_hex.clone(),
-                        fingerprint: author.fingerprint(),
-                        first_seen_ms: now_ms,
-                        last_seen_ms: now_ms,
-                        display_name: author.display_name.clone(),
-                        os_user: author.os_user.clone(),
-                        machine: author.machine.clone(),
-                    });
-                }
-                trust_dirty = true;
-            }
-        }
-        if trust_dirty {
-            trust_store.save();
-        }
-    }
-
+    check_local_stores(&mut verification, path_hash.as_deref(), log, my_pubkey, Some(rebind));
     verification
 }
 
@@ -2450,6 +2178,117 @@ mod tests {
             None,
         );
         assert!(v_path_clean.issues.iter().any(|i| i.kind == AuditIssueKind::ForkDetected));
+        drop(env);
+    }
+
+    /// Opening, saving and background recording share one set of rules, for every relation between
+    /// the file and what this machine last saw. Only the choice to rebind a path tells them apart.
+    #[test]
+    fn opening_saving_and_recording_follow_the_same_watermark_rules() {
+        let env = crate::test_env::TestEnv::new("audit-shared-rules");
+        let kp = sheetcore::audit::generate_keypair().unwrap();
+        let author = AuditAuthor {
+            display_name: "周复核".into(),
+            os_user: "zhou".into(),
+            machine: "FIN-11".into(),
+            pubkey_hex: kp.pubkey_hex.clone(),
+        };
+        let enable = |strict: bool| {
+            let mut wb = Workbook::new_blank();
+            let log = AuditLog::enable_with_policy(&wb, author.clone(), &kp, 1_700_000_000_000, strict).unwrap();
+            wb.audit.log = Some(Arc::new(log));
+            wb
+        };
+        // Saves `count` more versions. `last` tells two versions with the same number apart.
+        let extend = |wb: &Workbook, count: u32, last: f64| {
+            let mut wb = wb.clone();
+            let mut log = AuditLog::clone(wb.audit.log.as_ref().unwrap());
+            for n in 0..count {
+                let before = wb.clone();
+                let value = if n + 1 == count { last } else { f64::from(n) };
+                wb.sheets[0].set(n, 0, Cell { value: Value::Number(value), formula: None });
+                let diff = compute_net_diff(&before, &wb, &author, &HashMap::new(), &[]);
+                log.append_commit(&wb, author.clone(), &kp, "保存", &diff, &[], None, 1_700_000_060_000 + u64::from(n)).unwrap();
+            }
+            wb.audit.log = Some(Arc::new(log));
+            wb
+        };
+        const REBINDS: [PathRebind; 3] = [PathRebind::Never, PathRebind::NonStrict, PathRebind::Confirmed];
+        for relation in ["same", "newer", "older", "fork", "other"] {
+            let same_doc = relation != "other";
+            for (was_strict, is_strict) in [(false, false), (false, true), (true, false), (true, true)] {
+                for by_path_only in [false, true] {
+                    let case = format!("{relation} {was_strict}->{is_strict} path_only={by_path_only}");
+                    let path = env.root().join(format!("{case}.xlsx").replace("->", "-"));
+                    let base = enable(was_strict);
+                    let seen = extend(&base, 2, 1.0);
+                    // A document whose policy changed under the same id cannot be signed honestly.
+                    let honest = !same_doc || was_strict == is_strict;
+                    let start = if same_doc && honest { base } else { enable(is_strict) };
+                    let mut now = match relation {
+                        "same" if honest => seen.clone(),
+                        "newer" if honest => extend(&seen, 1, 5.0),
+                        "newer" => extend(&start, 3, 5.0),
+                        "older" => extend(&start, 1, 1.0),
+                        _ => extend(&start, 2, 9.0),
+                    };
+                    if !honest {
+                        let mut log = AuditLog::clone(now.audit.log.as_ref().unwrap());
+                        log.doc_id = seen.audit.log.as_ref().unwrap().doc_id.clone();
+                        now.audit.log = Some(Arc::new(log));
+                    }
+                    let (seen_log, log) = (seen.audit.log.clone().unwrap(), now.audit.log.clone().unwrap());
+                    let ph = normalized_path_hash(&path);
+                    let run = |act: &dyn Fn() -> Option<AuditVerification>| {
+                        {
+                            let _g = AuditStoreLockGuard::lock_default();
+                            WatermarkStore::default().save();
+                        }
+                        record_verified_watermark(Some(&path), &seen_log);
+                        if by_path_only {
+                            let _g = AuditStoreLockGuard::lock_default();
+                            let mut store = WatermarkStore::load();
+                            store.by_doc_id.clear();
+                            store.save();
+                        }
+                        let found = act();
+                        let _g = AuditStoreLockGuard::lock_default();
+                        let store = WatermarkStore::load();
+                        let name = |id: &str| if id == seen_log.doc_id { "doc-seen" } else { "doc-other" };
+                        let who = |hash: &str| if hash == log.head_hash() { "now" } else { "seen" };
+                        let mut docs: Vec<_> = store.by_doc_id.values()
+                            .map(|d| (name(&d.doc_id), d.max_seq, d.strict, who(&d.head_hash), d.last_author.clone(), d.last_path_hash == ph))
+                            .collect();
+                        docs.sort();
+                        let at = store.by_path_hash.get(&ph).map(|p| (name(&p.doc_id), p.max_seq, p.strict, who(&p.head_hash)));
+                        let marks = format!("{docs:?} {at:?}");
+                        (found.map(|v| v.severity), marks)
+                    };
+                    let opened = run(&|| verify_workbook_full(Some(&path), &now, None));
+                    let hash = sheetcore::audit::workbook_state_hash(&now);
+                    for rebind in REBINDS {
+                        let saved = run(&|| {
+                            Some(verify_after_clean_save_with_rebind(Some(&path), &log, hash.clone(), None, rebind))
+                        });
+                        let recorded = run(&|| {
+                            record_rebound_watermark(Some(&path), &log, rebind);
+                            None
+                        });
+                        if rebind == PathRebind::Never && honest {
+                            assert_eq!(saved, opened, "{case}");
+                        }
+                        // Recording has no way to report tampering, so only accepted files compare.
+                        // A path entry alone does not make its document strict for the recorder.
+                        if saved.0 != Some(AuditSeverity::Tampered) && !(by_path_only && was_strict) {
+                            assert_eq!(saved.1, recorded.1, "{case} {rebind:?}");
+                        }
+                        let rebound = saved.1.contains(r#"Some(("doc-other""#);
+                        let may = rebind == PathRebind::Confirmed || (rebind == PathRebind::NonStrict && !was_strict);
+                        assert_eq!(rebound, !same_doc && may, "{case} {rebind:?}");
+                    }
+                }
+            }
+        }
         drop(env);
     }
 }
