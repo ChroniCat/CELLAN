@@ -203,69 +203,18 @@ applyAlignmentFormats=\"0\" applyWidthHeightFormats=\"0\"/>"
     );
 
     // ---- 工作表 rels：加一条 queryTable 关系（工作表 XML 里不用写东西）
-    let rels_part = format!(
-        "{}/_rels/{}.rels",
-        sheet_part.rsplit_once('/').map(|(d, _)| d).unwrap_or("xl"),
-        sheet_part.rsplit_once('/').map(|(_, f)| f).unwrap_or("sheet1.xml")
-    );
-    let (rels_xml, rel_id) = match fixups::read_part(path, &rels_part).and_then(|b| String::from_utf8(b).ok()) {
-        Some(old) => {
-            let max_id = old
-                .match_indices("Id=\"rId")
-                .filter_map(|(i, _)| {
-                    let after = &old[i + 7..];
-                    after.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().ok()
-                })
-                .max()
-                .unwrap_or(0);
-            let id = format!("rId{}", max_id + 1);
-            let rel = format!(
-                "<Relationship Id=\"{id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/queryTable\" Target=\"../queryTables/queryTable{qt_no}.xml\"/>"
-            );
-            let out = match old.rfind("</Relationships>") {
-                Some(i) => format!("{}{}{}", &old[..i], rel, &old[i..]),
-                None => old,
-            };
-            (out, id)
-        }
-        None => {
-            let id = "rId1".to_string();
-            (
-                format!(
-                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
-<Relationship Id=\"{id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/queryTable\" Target=\"../queryTables/queryTable{qt_no}.xml\"/></Relationships>"
-                ),
-                id,
-            )
-        }
-    };
-    let _ = (at, rel_id);
+    use crate::package_rels as rels;
+    let rels_part = rels::part_for(&sheet_part);
+    let rels_xml = rels::read(path, &rels_part)?.unwrap_or_else(|| rels::document(&[]));
+    let target = format!("../queryTables/queryTable{qt_no}.xml");
+    let rels_xml = rels::append(&rels_xml, &[rels::Rel::office(rels::next_id_in(&rels_xml), "queryTable", target)])?;
 
     // ---- 工作簿 rels：必须有一条 connections 关系，否则 Excel 打不开
-    let wrels_part = "xl/_rels/workbook.xml.rels";
-    let wrels = fixups::read_part(path, wrels_part)
-        .and_then(|b| String::from_utf8(b).ok())
-        .context("没有 workbook.xml.rels")?;
-    let wrels_out = if wrels.contains("/relationships/connections") {
-        wrels
-    } else {
-        let max_id = wrels
-            .match_indices("Id=\"rId")
-            .filter_map(|(i, _)| {
-                let after = &wrels[i + 7..];
-                after.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().ok()
-            })
-            .max()
-            .unwrap_or(0);
-        let rel = format!(
-            "<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/connections\" Target=\"connections.xml\"/>",
-            max_id + 1
-        );
-        match wrels.rfind("</Relationships>") {
-            Some(i) => format!("{}{}{}", &wrels[..i], rel, &wrels[i..]),
-            None => wrels.clone(),
-        }
-    };
+    let wrels = rels::require(path, rels::WORKBOOK)?;
+    let wrels_out = rels::ensure_type(&wrels, "connections", |id| {
+        rels::Rel::office(id, "connections", "connections.xml")
+    })?
+    .unwrap_or(wrels);
 
     // ---- 目标区域要有一条定义名称，Excel 靠它知道刷新写哪儿
     let wb_bytes = fixups::read_part(path, "xl/workbook.xml").context("没有 workbook.xml")?;
@@ -338,7 +287,7 @@ applyAlignmentFormats=\"0\" applyWidthHeightFormats=\"0\"/>"
             ("xl/connections.xml".to_string(), merged.into_bytes()),
             (qt_part.clone(), qt_xml.into_bytes()),
             (rels_part, rels_xml.into_bytes()),
-            (wrels_part.to_string(), wrels_out.into_bytes()),
+            (rels::WORKBOOK.to_string(), wrels_out.into_bytes()),
         ],
     )?;
 

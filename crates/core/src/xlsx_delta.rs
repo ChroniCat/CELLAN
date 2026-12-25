@@ -328,8 +328,7 @@ impl NoteSource {
         part: &str,
         prior: Option<&Self>,
     ) -> Result<Self> {
-        let (dir, name) = part.rsplit_once('/').context("工作表部件路径无效")?;
-        let relname = format!("{dir}/_rels/{name}.rels");
+        let relname = crate::package_rels::part_for(part);
         let rels = signature(zip, &relname);
         // A save receipt normally only needs central-directory lookups. An
         // actual relationship change is the only reason to parse the XML again.

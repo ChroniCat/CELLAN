@@ -212,15 +212,14 @@ pub(crate) fn edited_parts(
     part: &str,
     sheet: &Sheet,
 ) -> Result<Option<HashMap<String, Vec<u8>>>> {
-    let Some((dir, file)) = part.rsplit_once('/') else {
+    let Some((dir, _)) = part.rsplit_once('/') else {
         return Ok(None);
     };
-    let rels = format!("{dir}/_rels/{file}.rels");
+    let rels = crate::package_rels::part_for(part);
     if zip.index_for_name(&rels).is_none() {
         return Ok(None);
     }
-    let mut rel_xml = String::new();
-    zip.by_name(&rels)?.read_to_string(&mut rel_xml)?;
+    let rel_xml = crate::xlsx::read_zip_text(zip, &rels)?;
     let (legacy, threaded) = find_comment_targets(&rel_xml);
     let [target] = &legacy[..] else {
         return Ok(None);

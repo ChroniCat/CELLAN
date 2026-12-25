@@ -15,6 +15,7 @@
 
 #[path = "xlinks_package.rs"]
 mod package;
+use crate::package_rels::part_for as part_rels;
 use crate::model::{Value, Workbook};
 use anyhow::{Context, Result};
 use quick_xml::events::Event;
@@ -376,7 +377,7 @@ pub(crate) fn read_from_zip<R: std::io::Read + std::io::Seek>(
         return Vec::new();
     }
     let rels = read_zip_part(zip, "xl/_rels/workbook.xml.rels")
-        .map(|b| parse_rels(&String::from_utf8_lossy(&b)))
+        .and_then(|b| Some(parse_rels(&crate::xlsx::patch_xml_text(&b, "rels").ok()?)))
         .unwrap_or_default();
 
     let mut out = Vec::with_capacity(ids.len());
@@ -401,7 +402,7 @@ pub(crate) fn read_from_zip<R: std::io::Read + std::io::Seek>(
         let pxml = String::from_utf8_lossy(&pb);
         let parsed = parse_link_part(&pxml);
         let prels = read_zip_part(zip, &part_rels(&part))
-            .map(|b| parse_rels(&String::from_utf8_lossy(&b)))
+            .and_then(|b| Some(parse_rels(&crate::xlsx::patch_xml_text(&b, "rels").ok()?)))
             .unwrap_or_default();
         let target = parsed
             .book_rid
@@ -638,30 +639,7 @@ fn parse_external_ids(xml: &str) -> Vec<String> {
 
 /// rels 的 id → (Target, Type)
 fn parse_rels(xml: &str) -> HashMap<String, (String, String)> {
-    if let Ok(doc)=roxmltree::Document::parse(xml) {
-        let root=doc.root_element();
-        return root.children().filter(|n|package::main_child(*n,root,"Relationship")).filter_map(|n|
-            Some((n.attribute("Id")?.to_owned(),(n.attribute("Target")?.to_owned(),n.attribute("Type")?.to_owned())))).collect();
-    }
-    let mut r = Reader::from_str(xml);
-    let mut out = HashMap::new();
-    loop {
-        match r.read_event() {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                if e.name().as_ref().rsplit(':').next() == Some("Relationship") {
-                    let id = attr(&e, "Id").unwrap_or_default();
-                    let target = attr(&e, "Target").unwrap_or_default();
-                    let ty = attr(&e, "Type").unwrap_or_default();
-                    if !id.is_empty() {
-                        out.insert(id, (target, ty));
-                    }
-                }
-            }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-    }
-    out
+    crate::package_rels::list(xml).into_iter().map(|rel| (rel.id, (rel.target, rel.kind))).collect()
 }
 
 fn attr(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
@@ -672,28 +650,9 @@ fn attr(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
 }
 
 fn join_part(base: &str, target: &str) -> String {
-    if target.starts_with('/') {
-        return target.trim_start_matches('/').to_string();
-    }
-    let mut parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
-    for seg in target.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
-        }
-    }
-    parts.join("/")
+    crate::fixups::resolve_target(&format!("{base}/_rels/"), target)
 }
 
-fn part_rels(part: &str) -> String {
-    match part.rsplit_once('/') {
-        Some((dir, name)) => format!("{dir}/_rels/{name}.rels"),
-        None => format!("_rels/{part}.rels"),
-    }
-}
 
 // ---------------------------------------------------------------- 引用区域过滤（防止整本外部表落盘膨胀与内存暴涨）
 
@@ -2257,8 +2216,8 @@ fn ensure_parts_inner(
     };
     let wbxml = String::from_utf8_lossy(&wb_bytes).to_string();
     let mut ids = Vec::with_capacity(links.len());
-    let rels_bytes = crate::patch::stage_read_part(path, "xl/_rels/workbook.xml.rels").unwrap_or_default();
-    let mut rels = String::from_utf8_lossy(&rels_bytes).to_string();
+    let old_rels = crate::package_rels::read(path, crate::package_rels::WORKBOOK)?.unwrap_or_default();
+    let mut rels = old_rels.clone();
     let mut rel_map = parse_rels(&rels);
     let ct_bytes = crate::patch::stage_read_part(path, "[Content_Types].xml").unwrap_or_default();
     let mut ct = String::from_utf8_lossy(&ct_bytes).to_string();
@@ -2388,12 +2347,8 @@ fn ensure_parts_inner(
         let rid = match existing {
             Some(id) => id,
             None => {
-                let id=(1usize..).map(|number|format!("rId{number}")).find(|id|!rel_map.contains_key(id)).unwrap();
-                let escaped_target=crate::xml_text::attr_any_quote(&rel_target);
-                let add = format!(
-                    "<Relationship Id=\"{id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink\" Target=\"{escaped_target}\"/>"
-                );
-                package::append_package_child(&mut rels,"Relationship",&add)?;
+                let id = crate::package_rels::next_id(rel_map.keys().map(String::as_str));
+                rels = crate::package_rels::append(&rels, &[crate::package_rels::Rel::office(id.as_str(), "externalLink", rel_target.as_str())])?;
                 rel_map.insert(id.clone(), (rel_target.clone(), "externalLink".into()));
                 id
             }
@@ -2431,8 +2386,7 @@ fn ensure_parts_inner(
         crate::patch::append_entry(path, "xl/workbook.xml", new_wb.as_bytes())?;
     }
     if !rels.is_empty() {
-        let orig = String::from_utf8_lossy(&rels_bytes).to_string();
-        if rels != orig {
+        if rels != old_rels {
             crate::patch::append_entry(path, "xl/_rels/workbook.xml.rels", rels.as_bytes())?;
         }
     }
@@ -2480,19 +2434,16 @@ fn link_rels_xml(link: &ExternalBook) -> String {
     } else {
         sanitize_new_ooxml_file_target(&link.target)
     };
-    let abs_rel = if let Some(abs) = link.abs.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let abs_target = sanitize_new_ooxml_file_target(abs);
-        format!(
-            "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath\" Target=\"{}\" TargetMode=\"External\"/>",
-            crate::xml_text::attr_any_quote(&abs_target)
-        )
-    } else {
-        String::new()
+    use crate::package_rels::{document, Rel};
+    let outside = |id, target: std::borrow::Cow<'_, str>| Rel {
+        external: true,
+        ..Rel::office(id, "externalLinkPath", target)
     };
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath\" Target=\"{}\" TargetMode=\"External\"/>{abs_rel}</Relationships>",
-        crate::xml_text::attr_any_quote(&target)
-    )
+    let mut links = vec![outside("rId1", target)];
+    if let Some(abs) = link.abs.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        links.push(outside("rId2", sanitize_new_ooxml_file_target(abs)));
+    }
+    document(&links)
 }
 
 fn strip_package_entries(xml: &mut String, tag: &str, matches: impl Fn(roxmltree::Node<'_, '_>) -> bool) -> Result<()> {

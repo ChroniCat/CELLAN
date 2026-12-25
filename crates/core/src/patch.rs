@@ -293,44 +293,11 @@ pub(crate) fn sheet_targets_xml(wb_xml_opt: Option<&str>, rels_xml_opt: Option<&
             }
         }
     }
-    let mut targets: HashMap<String, String> = HashMap::new();
-    if let Some(xml) = rels_xml_opt {
-        let mut r = Reader::from_str(xml);
-        loop {
-            match r.read_event() {
-                Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.local_name().as_ref() == "Relationship" => {
-                    let mut id = String::new();
-                    let mut t = String::new();
-                    let mut external = false;
-                    for a in e.attributes().flatten() {
-                        let k = a.key.as_ref();
-                        let v = crate::model::xml_unescape(&a.value.to_string());
-                        if k == "Id" {
-                            id = v;
-                        } else if k == "Target" {
-                            t = v;
-                        } else if k == "TargetMode" && v.eq_ignore_ascii_case("external") {
-                            external = true;
-                        }
-                    }
-                    if !external && !id.is_empty() && !t.is_empty() {
-                        let normalized = t.split('#').next().unwrap_or(&t).replace('\\', "/");
-                        let p = if normalized.starts_with('/') {
-                            crate::fixups::resolve_target("", normalized.trim_start_matches('/'))
-                        } else {
-                            crate::fixups::resolve_target("xl/_rels/workbook.xml.rels", &normalized)
-                        };
-                        if !p.is_empty() {
-                            targets.insert(id, p);
-                        }
-                    }
-                }
-                Ok(Event::Eof) => break,
-                Err(_) => break,
-                _ => {}
-            }
-        }
-    }
+    use crate::package_rels as rels;
+    let targets: HashMap<String, String> = rels::list(rels_xml_opt.unwrap_or_default())
+        .into_iter()
+        .filter_map(|rel| rel.part(rels::WORKBOOK).map(|part| (rel.id, part)))
+        .collect();
     let mut out = HashMap::new();
     for (i, (name, rid)) in order.iter().enumerate() {
         let p = targets

@@ -1,0 +1,12 @@
+# One shared .rels reader and writer: macros, shared strings, comments, query tables and the audit log stay linked whatever spelling the file uses.
+core-lib package_rels::tests::append_accepts_every_legal_root
+core-lib package_rels::tests::ids_are_never_reused
+core-lib package_rels::tests::types_and_parts_are_matched_exactly
+core-lib package_rels::tests::no_other_module_edits_relationship_text
+core-test:core_io package_relationships::restored_macros_are_always_linked
+core-test:core_io package_relationships::shared_strings_are_always_linked
+core-test:core_io package_relationships::data_sources_are_always_linked
+core-test:core_io package_relationships::audit_parts_are_always_linked_and_removed
+core-test:core_io package_relationships::comment_authors_are_always_linked
+core-test:core_io package_relationships::query_tables_are_always_linked
+core-test:core_io package_relationships::workbooks_with_unusual_relationship_parts_survive_an_edited_save

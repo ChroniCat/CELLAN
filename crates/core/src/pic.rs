@@ -457,21 +457,6 @@ pub fn parse_drawing(xml: &str) -> Vec<(u32, u32, u32, u32, [i64; 4], String)> {
         .collect()
 }
 
-/// 读 drawing 的关系表：rId → 部件名（相对 xl/）
-fn rels_map(xml: &str) -> HashMap<String, String> {
-    let mut m = HashMap::new();
-    if let Ok(doc) = roxmltree::Document::parse(xml) {
-        for n in doc
-            .descendants()
-            .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
-        {
-            if let (Some(id), Some(target)) = (n.attribute("Id"), n.attribute("Target")) {
-                m.insert(id.to_string(), target.to_string());
-            }
-        }
-    }
-    m
-}
 
 /// 读整本文件：表名 → 图片列表
 pub fn load(path: &Path) -> HashMap<String, Vec<Picture>> {
@@ -495,25 +480,14 @@ pub(crate) fn load_from_zip<R: std::io::Read + std::io::Seek>(
     let mut out: HashMap<String, Vec<Picture>> = HashMap::new();
 
     for (sheet_name, part) in targets.iter() {
-        let rels_path = crate::textbox::rels_part(part);
+        let rels_path = crate::package_rels::part_for(part);
         let Ok(rels_xml) = crate::xlsx::read_zip_text(zip, &rels_path) else { continue };
-        // 找 drawing 关系（兼容自闭合与 </Relationship> 写法）
-        let mut drawing_part = None;
-        if let Ok(doc) = roxmltree::Document::parse(&rels_xml) {
-            for n in doc
-                .descendants()
-                .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
-            {
-                if n.attribute("Type")
-                    .is_some_and(|t| t.ends_with("/drawing"))
-                    && n.attribute("TargetMode") != Some("External")
-                    && let Some(target) = n.attribute("Target")
-                {
-                    // 相对路径要按 rels 所在目录解析（表可能不在 xl/worksheets/）
-                    drawing_part = Some(crate::fixups::resolve_target(&rels_path, target));
-                }
-            }
-        }
+        // 找 drawing 关系
+        // 相对路径要按 rels 所在目录解析（表可能不在 xl/worksheets/）
+        let drawing_part = crate::package_rels::list(&rels_xml)
+            .iter()
+            .rfind(|rel| rel.is("drawing"))
+            .and_then(|rel| rel.part(&rels_path));
         let Some(drawing) = drawing_part else { continue };
         let drawing_xml: std::sync::Arc<str> = match drawing_cache {
             Some(cache) => {
@@ -529,11 +503,11 @@ pub(crate) fn load_from_zip<R: std::io::Read + std::io::Seek>(
         if parsed.is_empty() {
             continue;
         }
-        let drawing_rels_path = crate::textbox::rels_part(&drawing);
+        let drawing_rels_path = crate::package_rels::part_for(&drawing);
         let mut draw_rels = HashMap::new();
         if let Ok(xml) = crate::xlsx::read_zip_text(zip, &drawing_rels_path) {
-            for (key, target) in rels_map(&xml) {
-                draw_rels.insert(key, crate::fixups::resolve_target(&drawing_rels_path, &target));
+            for rel in crate::package_rels::list(&xml) {
+                draw_rels.insert(rel.id, crate::fixups::resolve_target(&drawing_rels_path, &rel.target));
             }
         }
         let list: Vec<Picture> = parsed

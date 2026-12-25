@@ -1717,23 +1717,6 @@ pub fn insert_chart(path: &Path, sheet_name: &str, ch: &Chart) -> Result<()> {
     insert_chart_returning(path, sheet_name, ch, crate::model::DateSystem::D1900).map(|_| ())
 }
 
-fn max_rel_id_in_xml(rels_xml: &str) -> u32 {
-    if let Ok(doc) = roxmltree::Document::parse(rels_xml) {
-        return doc
-            .descendants()
-            .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
-            .filter_map(|n| n.attribute("Id"))
-            .filter_map(|id| id.strip_prefix("rId")?.parse::<u32>().ok())
-            .max()
-            .unwrap_or(0);
-    }
-    rels_xml
-        .split("Id=\"rId")
-        .skip(1)
-        .filter_map(|c| c.split('"').next().and_then(|n| n.parse::<u32>().ok()))
-        .max()
-        .unwrap_or(0)
-}
 
 fn max_cnvpr_id_in_drawing(dxml: &str) -> u32 {
     if let Ok(doc) = roxmltree::Document::parse(dxml) {
@@ -1766,38 +1749,6 @@ fn max_cnvpr_id_in_drawing(dxml: &str) -> u32 {
     max_id
 }
 
-fn append_relationship_xml(rels_xml: &str, rel_element: &str) -> Option<String> {
-    if let Ok(doc) = roxmltree::Document::parse(rels_xml) {
-        let root = doc.root_element();
-        if root.tag_name().name() == "Relationships" {
-            let range = root.range();
-            let raw = &rels_xml[range.clone()];
-            if let Some(close_pos) = raw.rfind("</") {
-                let insert_at = range.start + close_pos;
-                let mut out = String::with_capacity(rels_xml.len() + rel_element.len());
-                out.push_str(&rels_xml[..insert_at]);
-                out.push_str(rel_element);
-                out.push_str(&rels_xml[insert_at..]);
-                return Some(out);
-            }
-            if raw.ends_with("/>") {
-                let pfx = node_prefix(rels_xml, root);
-                let cut = range.end - 2;
-                let mut out = String::with_capacity(rels_xml.len() + rel_element.len() + 24);
-                out.push_str(&rels_xml[..cut]);
-                out.push('>');
-                out.push_str(rel_element);
-                out.push_str(&format!("</{pfx}Relationships>"));
-                out.push_str(&rels_xml[range.end..]);
-                return Some(out);
-            }
-        }
-    }
-    if rels_xml.contains("</Relationships>") {
-        return Some(rels_xml.replace("</Relationships>", &format!("{rel_element}</Relationships>")));
-    }
-    None
-}
 
 fn append_anchor_to_wsdr(dxml: &str, anchor: &str) -> Option<String> {
     if let Ok(doc) = roxmltree::Document::parse(dxml) {
@@ -1889,25 +1840,6 @@ fn append_content_type_override(xml: &str, part_name: &str, content_type: &str) 
     xml.replace("</Types>", &format!("{tag}</Types>"))
 }
 
-fn relative_target_from_rels(rels_part: &str, target_part: &str) -> String {
-    let from_dir = rels_part
-        .rsplit_once("/_rels/")
-        .map(|(d, _)| d)
-        .unwrap_or("");
-    let from_segs: Vec<&str> = from_dir.split('/').filter(|s| !s.is_empty()).collect();
-    let to_segs: Vec<&str> = target_part.split('/').filter(|s| !s.is_empty()).collect();
-    let common = from_segs
-        .iter()
-        .zip(to_segs.iter())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let mut parts = Vec::new();
-    for _ in common..from_segs.len() {
-        parts.push("..");
-    }
-    parts.extend_from_slice(&to_segs[common..]);
-    parts.join("/")
-}
 
 /// 阶段感知版 `insert_chart`：直接返回新写入的 `(chart_part, drawing_part)`，
 /// 让批量保存无需为每张新图重开 ZIP 调用 `charts::load_charts`。
@@ -1921,43 +1853,30 @@ pub(crate) fn insert_chart_returning(
         !matches!(ch.kind, ChartKind::Unknown),
         "未知/不支持的图表类型不能作为新图表写入"
     );
+    use crate::package_rels as rels;
     let targets = crate::patch::sheet_targets(path)?;
     let Some(sheet_path) = targets.get(sheet_name).cloned() else {
         return Err(anyhow::anyhow!("找不到工作表 {sheet_name}"));
     };
-    let sheet_rels_part = match sheet_path.rsplit_once('/') {
-        Some((d, b)) => format!("{d}/_rels/{b}.rels"),
-        None => return Err(anyhow::anyhow!("工作表路径异常")),
-    };
+    let sheet_rels_part = rels::part_for(&sheet_path);
 
     let entries = crate::patch::stage_entries(path);
     let chart_no = next_index_from_names(entries.iter().map(String::as_str), "xl/charts/chart");
     let drawing_no =
         next_index_from_names(entries.iter().map(String::as_str), "xl/drawings/drawing");
-    let sheet_rels_xml = crate::patch::stage_read_part(path, &sheet_rels_part)
-        .and_then(|b| String::from_utf8(b).ok());
+    let sheet_rels_xml = rels::read(path, &sheet_rels_part)?.filter(|xml| !xml.is_empty());
     let has_sheet_rels = sheet_rels_xml.is_some();
-    let max_rid = sheet_rels_xml
-        .as_deref()
-        .map(max_rel_id_in_xml)
-        .unwrap_or(0);
-    let next_rid = max_rid + 1;
+    let drawing_rid = rels::next_id_in(sheet_rels_xml.as_deref().unwrap_or_default());
 
     let chart_part = format!("xl/charts/chart{chart_no}.xml");
     let drawing_part = format!("xl/drawings/drawing{drawing_no}.xml");
     let drawing_rels_part = format!("xl/drawings/_rels/drawing{drawing_no}.xml.rels");
 
-    let existing_drawing = if let Some(rels) = sheet_rels_xml.as_deref().filter(|s| !s.is_empty()) {
-        let doc = roxmltree::Document::parse(rels)?;
-        let rel_targets: std::collections::HashMap<_, _> = doc
-            .root_element()
-            .children()
-            .filter(|n| {
-                n.attribute("Type")
-                    .is_some_and(|t| t.ends_with("/drawing"))
-                    && n.attribute("TargetMode") != Some("External")
-            })
-            .filter_map(|n| Some((n.attribute("Id")?, n.attribute("Target")?)))
+    let existing_drawing = if let Some(xml) = sheet_rels_xml.as_deref() {
+        let rel_targets: std::collections::HashMap<_, _> = rels::parse(xml)?
+            .into_iter()
+            .filter(|rel| rel.is("drawing"))
+            .filter_map(|rel| Some((rel.id.clone(), rel.part(&sheet_rels_part)?)))
             .collect();
         if rel_targets.is_empty() {
             None
@@ -1996,7 +1915,7 @@ pub(crate) fn insert_chart_returning(
                             let target = rel_targets
                                 .get(id.as_str())
                                 .ok_or_else(|| anyhow::anyhow!("找不到工作表绘图关系"))?;
-                            return Ok(Some(crate::fixups::resolve_target(&sheet_rels_part, target)));
+                            return Ok(Some(target.clone()));
                         }
                         quick_xml::events::Event::Start(e) if root => {
                             skip.clear();
@@ -2022,21 +1941,11 @@ pub(crate) fn insert_chart_returning(
 
     if let Some(dpart) = existing_drawing {
         let dxml = read_part_utf8(path, &dpart)?;
-        let drels_part = match dpart.rsplit_once('/') {
-            Some((d, b)) => format!("{d}/_rels/{b}.rels"),
-            None => String::new(),
-        };
-        let (drels, has_rels) = match crate::patch::stage_read_part(path, &drels_part)
-            .and_then(|b| String::from_utf8(b).ok())
-        {
-            Some(s) => (s, true),
-            None => (
-                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"></Relationships>".into(),
-                false,
-            ),
-        };
-        let max_rel = max_rel_id_in_xml(&drels);
-        let rid = format!("rId{}", max_rel + 1);
+        let drels_part = rels::part_for(&dpart);
+        let old_rels = rels::read(path, &drels_part)?;
+        let has_rels = old_rels.is_some();
+        let drels = old_rels.unwrap_or_else(|| rels::document(&[]));
+        let rid = rels::next_id_in(&drels);
         let docpr = max_cnvpr_id_in_drawing(&dxml) + 1;
         let mut anchor = anchor_xml(ch, &rid, docpr);
         // openpyxl 等程序写的绘图根节点没有声明 `a` 前缀，新锚点要自带，否则 Excel 打不开。
@@ -2051,13 +1960,8 @@ pub(crate) fn insert_chart_returning(
         let Some(new_drawing) = append_anchor_to_wsdr(&dxml, &anchor) else {
             anyhow::bail!("drawing 结构不认识，无法追加图表锚点");
         };
-        let chart_rel_target = relative_target_from_rels(&drels_part, &chart_part);
-        let rel_elem = format!(
-            "<Relationship Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"{chart_rel_target}\"/>"
-        );
-        let Some(new_rels) = append_relationship_xml(&drels, &rel_elem) else {
-            anyhow::bail!("无法向绘图关系清单追加图表");
-        };
+        let chart_rel_target = crate::fixups::relative_to(&drels_part, &chart_part);
+        let new_rels = rels::append(&drels, &[rels::Rel::office(rid, "chart", chart_rel_target)])?;
         let chart_part_override = format!("/{chart_part}");
         let mut additions = vec![(
             chart_part.clone(),
@@ -2100,25 +2004,22 @@ pub(crate) fn insert_chart_returning(
 
     let chart_body = chart_xml(ch, date_system);
     let drawing_body = drawing_xml(ch, "rId1");
-    let drawing_rels = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"../charts/chart{chart_no}.xml\"/></Relationships>"
-    );
+    let chart_link = rels::Rel::office("rId1", "chart", crate::fixups::relative_to(&drawing_rels_part, &chart_part));
+    let drawing_rels = rels::document(&[chart_link]);
 
     let mut additions = vec![
         (chart_part.clone(), chart_body.into_bytes()),
         (drawing_part.clone(), drawing_body.into_bytes()),
         (drawing_rels_part, drawing_rels.into_bytes()),
     ];
+    let drawing_link =
+        rels::Rel::office(drawing_rid.as_str(), "drawing", crate::fixups::relative_to(&sheet_rels_part, &drawing_part));
     if !has_sheet_rels {
-        let body = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId{next_rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing{drawing_no}.xml\"/></Relationships>"
-        );
-        additions.push((sheet_rels_part.clone(), body.into_bytes()));
+        additions.push((sheet_rels_part.clone(), rels::document(std::slice::from_ref(&drawing_link)).into_bytes()));
     }
 
     let sheet_path2 = sheet_path.clone();
     let sheet_rels2 = sheet_rels_part.clone();
-    let drawing_name = format!("drawing{drawing_no}.xml");
     let chart_part_override = format!("/{chart_part}");
     let drawing_part_override = format!("/{drawing_part}");
     rewrite_with_additions_checked(
@@ -2128,17 +2029,12 @@ pub(crate) fn insert_chart_returning(
         move |name, buf| {
             if name == sheet_rels2 {
                 let xml = crate::xlsx::patch_xml_text(&buf, name)?;
-                return Ok(crate::textbox::add_drawing_relationship(
-                    &xml,
-                    &format!("rId{next_rid}"),
-                    &format!("../drawings/{drawing_name}"),
-                )?
-                .into_bytes());
+                return Ok(rels::append(&xml, std::slice::from_ref(&drawing_link))?.into_bytes());
             }
             if name == sheet_path2 {
                 let xml = crate::xlsx::patch_xml_text(&buf, name)?;
                 return Ok(
-                    crate::textbox::insert_drawing_tag(&xml, &format!("rId{next_rid}"))?
+                    crate::textbox::insert_drawing_tag(&xml, &drawing_rid)?
                         .into_bytes(),
                 );
             }
@@ -3889,40 +3785,17 @@ fn delete_chart_inner(path: &Path, drawing_part: &str, chart_part: &str) -> Resu
     let drawing = crate::patch::stage_read_part(path, drawing_part)
         .context("drawing 部件不存在")
         .and_then(|b| String::from_utf8(b).context("drawing 部件编码无效"))?;
-    let rels_part = match drawing_part.rsplit_once('/') {
-        Some((d, b)) => format!("{d}/_rels/{b}.rels"),
-        None => return Err(anyhow::anyhow!("drawing 路径异常")),
-    };
-    let rels = crate::patch::stage_read_part(path, &rels_part)
-        .and_then(|b| String::from_utf8(b).ok())
+    use crate::package_rels as rels;
+    let rels_part = rels::part_for(drawing_part);
+    let drawing_rels = rels::read(path, &rels_part)?.unwrap_or_default();
+    let rid = rels::list(&drawing_rels)
+        .into_iter()
+        .find(|rel| {
+            (rel.is("chart") || rel.is("chartEx"))
+                && rel.part(&rels_part).is_some_and(|part| part.eq_ignore_ascii_case(chart_part))
+        })
+        .map(|rel| rel.id)
         .unwrap_or_default();
-    let mut rid = String::new();
-    if let Ok(doc) = roxmltree::Document::parse(&rels) {
-        for rel in doc
-            .descendants()
-            .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
-        {
-            if rel
-                .attribute("TargetMode")
-                .is_some_and(|m| m.eq_ignore_ascii_case("external"))
-            {
-                continue;
-            }
-            let ty = rel.attribute("Type").unwrap_or("").to_ascii_lowercase();
-            if !(ty.ends_with("/chart") || ty.ends_with("/chartex")) {
-                continue;
-            }
-            let Some(target) = rel.attribute("Target") else {
-                continue;
-            };
-            if crate::fixups::resolve_target(&rels_part, target).eq_ignore_ascii_case(chart_part)
-                && let Some(id) = rel.attribute("Id")
-            {
-                rid = id.to_owned();
-                break;
-            }
-        }
-    }
 
     let mut drop_edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     if !rid.is_empty() {
@@ -3939,62 +3812,29 @@ fn delete_chart_inner(path: &Path, drawing_part: &str, chart_part: &str) -> Resu
     };
 
     crate::patch::append_entry(path, drawing_part, out.as_bytes())?;
-    if !rid.is_empty() && !rels.is_empty() {
-        let new_rels = if let Ok(doc) = roxmltree::Document::parse(&rels) {
-            let rel_edits: Vec<(std::ops::Range<usize>, String)> = doc
-                .descendants()
-                .filter(|n| {
-                    n.is_element()
-                        && n.tag_name().name() == "Relationship"
-                        && n.attribute("Id") == Some(rid.as_str())
-                })
-                .map(|n| (n.range(), String::new()))
-                .collect();
-            if rel_edits.is_empty() {
-                rels.clone()
-            } else {
-                apply_byte_edits(&rels, rel_edits)
-            }
-        } else {
-            rels.clone()
-        };
-        crate::patch::append_entry(path, &rels_part, new_rels.as_bytes())?;
+    if !rid.is_empty()
+        && let Some(kept) = rels::remove(&drawing_rels, |rel| rel.id == rid)?
+    {
+        crate::patch::append_entry(path, &rels_part, kept.as_bytes())?;
     }
-    let chart_rels = match chart_part.rsplit_once('/') {
-        Some((d, b)) => format!("{d}/_rels/{b}.rels"),
-        None => format!("_rels/{chart_part}.rels"),
-    };
+    let chart_rels = rels::part_for(chart_part);
     let mut removed_override_parts: Vec<String> = vec![format!("/{chart_part}")];
     let mut orphan_companions: Vec<String> = Vec::new();
-    let has_chart_rels = if let Some(rels_bytes) = crate::patch::stage_read_part(path, &chart_rels) {
-        if let Ok(rels_text) = String::from_utf8(rels_bytes)
-            && let Ok(doc) = roxmltree::Document::parse(&rels_text)
+    let chart_rels_xml = rels::read(path, &chart_rels)?;
+    let has_chart_rels = if let Some(xml) = &chart_rels_xml {
         {
             let mut candidates: Vec<String> = Vec::new();
-            for rel in doc
-                .descendants()
-                .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
-            {
-                if rel
-                    .attribute("TargetMode")
-                    .is_some_and(|m| m.eq_ignore_ascii_case("external"))
-                {
-                    continue;
-                }
-                let Some(target) = rel.attribute("Target") else {
-                    continue;
-                };
-                let resolved = crate::fixups::resolve_target(&chart_rels, target);
+            for rel in rels::list(xml) {
+                let Some(resolved) = rel.part(&chart_rels) else { continue };
                 let fname = resolved
                     .rsplit('/')
                     .next()
                     .unwrap_or(&resolved)
                     .to_ascii_lowercase();
-                let ty = rel.attribute("Type").unwrap_or("").to_ascii_lowercase();
                 let is_companion = (fname.starts_with("style") && fname.ends_with(".xml"))
                     || (fname.starts_with("colors") && fname.ends_with(".xml"))
-                    || ty.ends_with("/chartstyle")
-                    || ty.ends_with("/chartcolorstyle");
+                    || rel.is("chartStyle")
+                    || rel.is("chartColorStyle");
                 if is_companion && !candidates.contains(&resolved) {
                     candidates.push(resolved);
                 }
@@ -4006,18 +3846,8 @@ fn delete_chart_inner(path: &Path, drawing_part: &str, chart_part: &str) -> Resu
                     if !entry.ends_with(".rels") || entry == chart_rels {
                         continue;
                     }
-                    if let Some(other_bytes) = crate::patch::stage_read_part(path, &entry)
-                        && let Ok(other_text) = String::from_utf8(other_bytes)
-                        && let Ok(other_doc) = roxmltree::Document::parse(&other_text)
-                    {
-                        for rel in other_doc
-                            .descendants()
-                            .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
-                        {
-                            if let Some(t) = rel.attribute("Target") {
-                                still_referenced.insert(crate::fixups::resolve_target(&entry, t));
-                            }
-                        }
+                    if let Some(other) = rels::read(path, &entry)? {
+                        still_referenced.extend(rels::list(&other).iter().filter_map(|rel| rel.part(&entry)));
                     }
                 }
                 for cand in candidates {

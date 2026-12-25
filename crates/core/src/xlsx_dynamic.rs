@@ -17,13 +17,7 @@ pub(super) const METADATA: &str = r#"<?xml version="1.0" encoding="UTF-8" standa
 
 /// Resolve the package path of `xl/metadata.xml` (or custom target) from `workbook.xml.rels`.
 pub(super) fn part_path_from_rels(rels: &str) -> Option<String> {
-    let relationships = Document::parse(rels).ok()?;
-    relationships
-        .root_element()
-        .children()
-        .find(|r| r.attribute("Type") == Some(REL) && r.attribute("TargetMode") != Some("External"))
-        .and_then(|r| r.attribute("Target"))
-        .map(|target| crate::fixups::resolve_target(RELS, target))
+    crate::package_rels::list(rels).iter().find(|rel| rel.kind == REL && !rel.external)?.part(RELS)
 }
 
 /// Reuse an existing cell metadata record only when it carries dynamic-array
@@ -224,10 +218,17 @@ pub(super) fn reference(rect: (u32, u32, u32, u32)) -> String {
 }
 
 pub(super) fn declare(xml: &mut String, part: &str) -> Result<()> {
+    if part == RELS {
+        use crate::package_rels as rels;
+        let known = rels::parse(xml)?;
+        ensure!(!known.iter().any(|rel| rel.kind == REL), "工作簿已引用元数据");
+        let id = rels::next_id(known.iter().map(|rel| rel.id.as_str()));
+        *xml = rels::append(xml, &[rels::Rel::new(id, REL, "metadata.xml")])?;
+        return Ok(());
+    }
     let doc = Document::parse(xml)?;
     let root = doc.root_element();
-    let expected_root = if part == RELS { "Relationships" } else { "Types" };
-    ensure!(root.tag_name().name() == expected_root, "元数据清单无效");
+    ensure!(root.tag_name().name() == "Types", "元数据清单无效");
     let bounds = root.range();
     let root_slice = &xml[bounds.clone()];
     let root_qname = root_slice
@@ -239,32 +240,11 @@ pub(super) fn declare(xml: &mut String, part: &str) -> Result<()> {
         .split_once(':')
         .map(|(p, _)| format!("{p}:"))
         .unwrap_or_default();
-    let record = if part == RELS {
-        ensure!(
-            !root.children().any(|r| r.attribute("Type") == Some(REL)),
-            "工作簿已引用元数据"
-        );
-        let mut n = 1;
-        let id = loop {
-            let candidate = format!("rId{n}");
-            if !root
-                .children()
-                .any(|r| r.attribute("Id") == Some(&candidate))
-            {
-                break candidate;
-            }
-            n += 1;
-        };
-        format!("<{pfx}Relationship Id=\"{id}\" Type=\"{REL}\" Target=\"metadata.xml\"/>")
-    } else {
-        ensure!(
-            !root
-                .children()
-                .any(|r| r.attribute("PartName") == Some("/xl/metadata.xml")),
-            "元数据类型已占用"
-        );
-        format!("<{pfx}Override PartName=\"/xl/metadata.xml\" ContentType=\"{TYPE}\"/>")
-    };
+    ensure!(
+        !root.children().any(|r| r.attribute("PartName") == Some("/xl/metadata.xml")),
+        "元数据类型已占用"
+    );
+    let record = format!("<{pfx}Override PartName=\"/xl/metadata.xml\" ContentType=\"{TYPE}\"/>");
     if root_slice.ends_with("/>") {
         let replacement = format!(">{record}</{root_qname}>");
         xml.replace_range(bounds.end - 2..bounds.end, &replacement);
@@ -348,16 +328,10 @@ fn read_indices_from_xml(body: &str, standalone: bool) -> Result<HashSet<u32>> {
 }
 
 fn read_indices<R: std::io::Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>, rels: &[u8], standalone: bool) -> Result<HashSet<u32>> {
-    let relationships = Document::parse(std::str::from_utf8(rels)?)?;
-    let Some(target) = relationships
-        .root_element()
-        .children()
-        .find(|r| r.attribute("Type") == Some(REL) && r.attribute("TargetMode") != Some("External"))
-        .and_then(|r| r.attribute("Target"))
-    else {
+    let Some(part) = part_path_from_rels(&super::patch_xml_text(rels, RELS)?) else {
         return Ok(HashSet::new());
     };
-    let body = super::read_zip_text(zip, &crate::fixups::resolve_target(RELS, target))?;
+    let body = super::read_zip_text(zip, &part)?;
     read_indices_from_xml(&body, standalone)
 }
 

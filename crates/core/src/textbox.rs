@@ -5,6 +5,7 @@
 //! 这里按 `twoCellAnchor` 原样保存（EMU 偏移），渲染时再用列宽行高换算成像素，
 //! 因此「保存 → Excel 打开 → 再改」不会因为我们只记整格而漂移。
 
+use crate::package_rels as rels;
 use crate::layout::Axis;
 use std::path::Path;
 
@@ -4016,10 +4017,7 @@ fn point_after(block: &str, tag: &str) -> Option<(u32, i64, u32, i64)> {
 // ---------------------------------------------------------------- 存
 
 pub(crate) fn rels_part(sheet_part: &str) -> String {
-    match sheet_part.rsplit_once('/') {
-        Some((d, b)) => format!("{d}/_rels/{b}.rels"),
-        None => format!("_rels/{sheet_part}.rels"),
-    }
+    rels::part_for(sheet_part)
 }
 
 pub(crate) fn has_part(path: &Path, name: &str) -> bool {
@@ -4041,23 +4039,6 @@ pub(crate) fn next_drawing_no(path: &Path) -> anyhow::Result<u32> {
     max.checked_add(1).ok_or_else(|| anyhow::anyhow!("绘图编号已用尽"))
 }
 
-fn existing_rel_ids(path: &Path, sheet_part: &str) -> std::collections::HashSet<String> {
-    let rels_name = rels_part(sheet_part);
-    let Some(bytes) = crate::patch::stage_read_part(path, &rels_name) else {
-        return std::collections::HashSet::new();
-    };
-    let Ok(xml) = crate::xlsx::patch_xml_text(&bytes, &rels_name) else {
-        return std::collections::HashSet::new();
-    };
-    let Ok(doc) = roxmltree::Document::parse(&xml) else {
-        return std::collections::HashSet::new();
-    };
-    doc.root_element()
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
-        .filter_map(|n| n.attribute("Id").map(str::to_owned))
-        .collect()
-}
 
 /// 找到（没有就建）工作表对应的 drawing 部件；返回部件名与是否需要补关系
 pub(crate) fn ensure_drawing(
@@ -4079,8 +4060,8 @@ pub(crate) fn ensure_drawing(
     *next = no.checked_add(1).ok_or_else(|| anyhow::anyhow!("绘图编号已用尽"))?;
     let part = format!("xl/drawings/drawing{no}.xml");
     let rels_p = rels_part(&part);
-    let rels = existing_rel_ids(path, sheet_part);
-    let rid = (no..).map(|i| format!("rIdDrawTb{i}")).find(|id| !rels.contains(id))
+    let taken = rels::list(&rels::read(path, &rels_part(sheet_part))?.unwrap_or_default());
+    let rid = (no..).map(|i| format!("rIdDrawTb{i}")).find(|id| !taken.iter().any(|rel| rel.id == *id))
         .ok_or_else(|| anyhow::anyhow!("工作表的关系标识不足"))?;
     Ok((part, rels_p, Some(rid)))
 }
@@ -4173,10 +4154,7 @@ pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
             // 新 drawing 部件的关系表（空表也得有，Excel 才不会报缺部件）
             additions.push((
                 draw_rels.clone(),
-                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"></Relationships>"
-                    .as_bytes()
-                    .to_vec(),
+                rels::document(&[]).into_bytes(),
             ));
         }
         ct_parts.push(draw_part.clone());
@@ -4184,7 +4162,8 @@ pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
         if let Some(rid) = rid {
             let rels_name = rels_part(sheet_part);
             let target = format!("../{}", draw_part.strip_prefix("xl/").unwrap_or(&draw_part));
-            let rels_xml = add_drawing_relationship(&drawing_relationships(path,&rels_name)?, &rid, &target)?;
+            let rels_xml = add_drawing_relationship(
+                &rels::read(path, &rels_name)?.unwrap_or_else(|| rels::document(&[])), &rid, &target)?;
             if has_part(path, &rels_name) {
                 patch_rels.push((rels_name, rels_xml));
             } else {
@@ -4241,38 +4220,9 @@ pub(crate) fn patch_sheet_drawing(queue: &mut Vec<(String, String)>, part: &str,
 }
 
 pub(crate) fn add_drawing_relationship(xml: &str, rid: &str, target: &str) -> anyhow::Result<String> {
-    let doc = roxmltree::Document::parse(xml)?;
-    let root = doc.root_element();
-    anyhow::ensure!(root.tag_name().name() == "Relationships", "无效的工作表关系清单");
-    let kind = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing";
-    if let Some(old) = root.children().find(|n| n.attribute("Id") == Some(rid)) {
-        anyhow::ensure!(old.attribute("Type") == Some(kind) && old.attribute("Target") == Some(target),
-            "工作表关系标识 {rid} 已被使用");
-        return Ok(xml.to_owned());
-    }
-    let root_xml = &xml[root.range()];
-    let root_name = root_xml[1..].split([' ', '\t','\n','\r','/','>']).next().unwrap();
-    let prefix = root_name.strip_suffix("Relationships").unwrap_or("");
-    // Both inputs are generated internally from part numbers.
-    let child = format!("<{prefix}Relationship Id=\"{rid}\" Type=\"{kind}\" Target=\"{target}\"/>");
-    let mut result = xml.to_owned();
-    if root_xml.ends_with("/>") {
-        result.replace_range(root.range().end-2..root.range().end,&format!(">{child}</{root_name}>"));
-    } else {
-        let end = root_xml.rfind("</").ok_or_else(|| anyhow::anyhow!("工作表关系清单不完整"))?;
-        result.insert_str(root.range().start+end,&child);
-    }
-    Ok(result)
+    rels::append(xml, &[rels::Rel::office(rid, "drawing", target)])
 }
 
-pub(crate) fn drawing_relationships(path: &Path, part: &str) -> anyhow::Result<String> {
-    if has_part(path,part) {
-        let bytes = crate::patch::stage_read_part(path,part).ok_or_else(|| anyhow::anyhow!("无法读取绘图关系 {part}"))?;
-        Ok(crate::xlsx::patch_xml_text(&bytes,part)?.into_owned())
-    } else {
-        Ok("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>".into())
-    }
-}
 
 /// 在 worksheet 里插入 `<drawing r:id>`（schema 顺序：legacyDrawing/tableParts/extLst 之前）
 struct DrawingSlot {

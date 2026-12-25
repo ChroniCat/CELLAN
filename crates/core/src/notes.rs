@@ -234,24 +234,9 @@ pub(crate) fn load_threaded_comments_from_zip<R: std::io::Read + std::io::Seek>(
     }
     let mut out = HashMap::new();
     for (name, sheet_path) in targets.iter() {
-        let (dir, base) = match sheet_path.rsplit_once('/') {
-            Some(v) => v,
-            None => ("xl/worksheets", sheet_path.as_str()),
-        };
-        let rels = format!("{dir}/_rels/{base}.rels");
-        let Some(rels_idx) = zip.index_for_name(&rels) else {
-            continue;
-        };
-        let mut xml = String::new();
-        {
-            let Ok(mut f) = zip.by_index(rels_idx) else { continue };
-            if let Ok(text) = crate::fixups::read_zip_entry_string_limited(
-                &mut f,
-                crate::fixups::MAX_META_PART_BYTES,
-            ) {
-                xml = text;
-            }
-        }
+        let dir = sheet_path.rsplit_once('/').map_or("xl/worksheets", |(dir, _)| dir);
+        let rels = crate::package_rels::part_for(sheet_path);
+        let Ok(xml) = crate::xlsx::read_zip_text(zip, &rels) else { continue };
         let (_, threaded_targets) = find_comment_targets(&xml);
         if threaded_targets.is_empty() {
             continue;
@@ -394,63 +379,19 @@ pub fn write_sheet_threaded_comments(
     let Some(part) = targets.get(sheet_name).cloned() else {
         return Ok(());
     };
-    let (dir, base) = match part.rsplit_once('/') {
-        Some(v) => v,
-        None => ("xl/worksheets", part.as_str()),
-    };
-    let rels_part = format!("{dir}/_rels/{base}.rels");
+    use crate::package_rels::{self as rels, Rel};
+    let rels_part = rels::part_for(&part);
     let all_entries: std::collections::HashSet<String> =
         crate::patch::stage_entries(path).into_iter().collect();
 
-    let mut kept_rels: Vec<String> = Vec::new();
-    let mut taken_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut existing_tc_part: Option<String> = None;
-    let mut rels_ns_header = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
-    );
-    if let Some(raw) = crate::fixups::read_part(path, &rels_part) {
-        let xml = crate::xlsx::patch_xml_text(&raw, &rels_part)?;
-        let doc = roxmltree::Document::parse(&xml)?;
-        if let Some(ns) = doc.root_element().tag_name().namespace() {
-            rels_ns_header = format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{ns}\">"
-            );
-        }
-        for node in doc
-            .root_element()
-            .children()
-            .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
-        {
-            let ty = node.attribute("Type").unwrap_or("");
-            let external = node
-                .attribute("TargetMode")
-                .is_some_and(|m| m.eq_ignore_ascii_case("External"));
-            if !external && ty.ends_with("/threadedComment") {
-                if let Some(t) = node.attribute("Target") {
-                    existing_tc_part = Some(resolve(dir, t));
-                }
-                continue;
-            }
-            if let Some(id) = node.attribute("Id") {
-                taken_ids.insert(id.to_string());
-            }
-            let mut tag = String::from("<Relationship");
-            for a in node.attributes() {
-                tag.push_str(&format!(" {}=\"{}\"", a.name(), crate::xml_text::attr(a.value())));
-            }
-            tag.push_str("/>");
-            kept_rels.push(tag);
-        }
-    }
+    let old_rels = rels::read(path, &rels_part)?.unwrap_or_else(|| rels::document(&[]));
+    let is_thread = |rel: &Rel| rel.is("threadedComment");
+    let existing_tc_part = rels::parse(&old_rels)?.iter().filter(|rel| is_thread(rel)).filter_map(|rel| rel.part(&rels_part)).last();
+    let kept_rels = rels::remove(&old_rels, is_thread)?.unwrap_or(old_rels);
 
     if threads.is_empty() {
         if let Some(old_tc) = existing_tc_part {
-            let mut rels_out = rels_ns_header;
-            for t in kept_rels {
-                rels_out.push_str(&t);
-            }
-            rels_out.push_str("</Relationships>");
-            crate::patch::append_entries(path, &[(rels_part, rels_out.into_bytes())])?;
+            crate::patch::append_entries(path, &[(rels_part, kept_rels.into_bytes())])?;
             let _ = crate::patch::remove_entry(path, &old_tc);
         }
         return Ok(());
@@ -563,17 +504,12 @@ pub fn write_sheet_threaded_comments(
     persons_xml.push_str("</personList>");
 
     // sheet rels
-    let tc_rid = next_rid(&taken_ids);
-    let tc_rel_target = relative_path(dir, &tc_part);
-    let mut rels_out = rels_ns_header;
-    for tag in kept_rels {
-        rels_out.push_str(&tag);
-    }
-    rels_out.push_str(&format!(
-        "<Relationship Id=\"{tc_rid}\" Type=\"http://schemas.microsoft.com/office/2017/10/relationships/threadedComment\" Target=\"{}\"/>",
-        crate::xml_text::attr(&tc_rel_target)
-    ));
-    rels_out.push_str("</Relationships>");
+    let link = Rel::new(
+        rels::next_id_in(&kept_rels),
+        "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment",
+        crate::fixups::relative_to(&rels_part, &tc_part),
+    );
+    let rels_out = rels::append(&kept_rels, &[link])?;
 
     let mut pending: Vec<(String, Vec<u8>)> = vec![
         (tc_part.clone(), tc_xml.into_bytes()),
@@ -582,29 +518,13 @@ pub fn write_sheet_threaded_comments(
     ];
 
     // workbook rels: ensure person relationship
-    let wb_rels_part = "xl/_rels/workbook.xml.rels".to_string();
-    if let Some(raw_wr) = crate::fixups::read_part(path, &wb_rels_part) {
-        let wr_xml = crate::xlsx::patch_xml_text(&raw_wr, &wb_rels_part)?;
-        if !wr_xml.contains("/person\"") && !wr_xml.contains("persons/person.xml") {
-            let mut wb_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-            if let Ok(doc) = roxmltree::Document::parse(&wr_xml) {
-                for n in doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "Relationship") {
-                    if let Some(id) = n.attribute("Id") {
-                        wb_ids.insert(id.to_string());
-                    }
-                }
-            }
-            let pid_rel = next_rid(&wb_ids);
-            let mut wr_out = wr_xml.into_owned();
-            if let Some(pos) = wr_out.rfind("</Relationships>") {
-                wr_out.insert_str(
-                    pos,
-                    &format!(
-                        "<Relationship Id=\"{pid_rel}\" Type=\"http://schemas.microsoft.com/office/2017/10/relationships/person\" Target=\"persons/person.xml\"/>"
-                    ),
-                );
-                pending.push((wb_rels_part, wr_out.into_bytes()));
-            }
+    if let Some(book) = rels::read(path, rels::WORKBOOK)? {
+        let person = |id| {
+            let kind = "http://schemas.microsoft.com/office/2017/10/relationships/person";
+            Rel::new(id, kind, "persons/person.xml")
+        };
+        if let Some(book) = rels::ensure_type(&book, "person", person)? {
+            pending.push((rels::WORKBOOK.into(), book.into_bytes()));
         }
     }
 
@@ -687,24 +607,9 @@ pub(crate) fn load_notes_from_zip<R: std::io::Read + std::io::Seek>(
 
     let mut out = HashMap::new();
     for (name, sheet_path) in targets.iter() {
-        let (dir, base) = match sheet_path.rsplit_once('/') {
-            Some(v) => v,
-            None => ("xl/worksheets", sheet_path.as_str()),
-        };
-        let rels = format!("{dir}/_rels/{base}.rels");
-        let Some(rels_idx) = zip.index_for_name(&rels) else {
-            continue;
-        };
-        let mut xml = String::new();
-        {
-            let Ok(mut f) = zip.by_index(rels_idx) else { continue };
-            if let Ok(text) = crate::fixups::read_zip_entry_string_limited(
-                &mut f,
-                crate::fixups::MAX_META_PART_BYTES,
-            ) {
-                xml = text;
-            }
-        }
+        let dir = sheet_path.rsplit_once('/').map_or("xl/worksheets", |(dir, _)| dir);
+        let rels = crate::package_rels::part_for(sheet_path);
+        let Ok(xml) = crate::xlsx::read_zip_text(zip, &rels) else { continue };
         let (legacy_targets, threaded_targets) = find_comment_targets(&xml);
         if legacy_targets.is_empty() && threaded_targets.is_empty() {
             continue;
@@ -768,7 +673,7 @@ fn resolve_comment_part(sheet_dir: &str, target: &str) -> String {
     if target.starts_with("xl/") {
         return target.to_string();
     }
-    resolve(sheet_dir, target)
+    crate::fixups::resolve_target(&format!("{sheet_dir}/_rels/"), target)
 }
 
 #[cfg(test)]
@@ -783,38 +688,11 @@ fn find_comments_target(rels_xml: &str) -> Option<String> {
 fn find_comment_targets(rels_xml: &str) -> (Vec<String>, Vec<String>) {
     let mut legacy = Vec::new();
     let mut threaded = Vec::new();
-    let mut r = Reader::from_str(rels_xml);
-    loop {
-        match r.read_event() {
-            Ok(Event::Empty(e)) | Ok(Event::Start(e))
-                if local(e.name().as_ref()) == "Relationship" =>
-            {
-                let mut ty = String::new();
-                let mut target = String::new();
-                let mut external = false;
-                for a in e.attributes().flatten() {
-                    let k = local(a.key.as_ref());
-                    let v = crate::model::xml_unescape(&a.value.to_string());
-                    if k == "Type" {
-                        ty = v;
-                    } else if k == "Target" {
-                        target = v;
-                    } else if k == "TargetMode" && v.eq_ignore_ascii_case("External") {
-                        external = true;
-                    }
-                }
-                if external || target.is_empty() {
-                    continue;
-                }
-                let ty_trimmed = ty.trim_end_matches('/');
-                if ty_trimmed.ends_with("/comments") {
-                    legacy.push(target);
-                } else if ty_trimmed.ends_with("/threadedComment") {
-                    threaded.push(target);
-                }
-            }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
+    for rel in crate::package_rels::list(rels_xml).into_iter().filter(|rel| !rel.target.is_empty()) {
+        if rel.is("comments") {
+            legacy.push(rel.target);
+        } else if rel.is("threadedComment") {
+            threaded.push(rel.target);
         }
     }
     (legacy, threaded)
@@ -1763,11 +1641,7 @@ mod tests {
 pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Result<()> {
     let targets = crate::patch::sheet_targets(path)?;
     let Some(part) = targets.get(sheet_name) else { return Ok(()) };
-    let (dir, file) = match part.rsplit_once('/') {
-        Some(v) => v,
-        None => return Ok(()),
-    };
-    let rels_part = format!("{dir}/_rels/{file}.rels");
+    let rels_part = crate::package_rels::part_for(part);
     let Some(raw_rels) = crate::fixups::read_part(path, &rels_part) else {
         return Ok(());
     };
@@ -1793,12 +1667,12 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
             rels_changed = true;
             if !external {
                 if let Some(t) = node.attribute("Target") {
-                    removed.push(resolve(dir, t));
+                    removed.push(crate::fixups::resolve_target(&rels_part, t));
                 }
             }
         } else if ty.ends_with("/vmlDrawing") {
             let vml_part = (!external)
-                .then(|| node.attribute("Target").map(|t| resolve(dir, t)))
+                .then(|| node.attribute("Target").map(|t| crate::fixups::resolve_target(&rels_part, t)))
                 .flatten();
             let preserved = vml_part.as_deref().and_then(|vp| {
                 let raw = crate::fixups::read_part(path, vp)?;
@@ -1838,32 +1712,7 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
     }
     let mut pending = rewritten_vmls;
     if rels_changed {
-        let root = doc.root_element();
-        let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
-        out.push_str("<Relationships");
-        for ns in root.namespaces() {
-            match ns.name() {
-                Some(prefix) => out.push_str(&format!(" xmlns:{}=\"{}\"", prefix, crate::xml_text::attr(ns.uri()))),
-                None => out.push_str(&format!(" xmlns=\"{}\"", crate::xml_text::attr(ns.uri()))),
-            }
-        }
-        for a in root.attributes() {
-            out.push_str(&format!(" {}=\"{}\"", a.name(), crate::xml_text::attr(a.value())));
-        }
-        out.push('>');
-        for node in doc.descendants().filter(|n| n.has_tag_name("Relationship")) {
-            let Some(id) = node.attribute("Id") else { continue };
-            if !keep_ids.iter().any(|k| k == id) {
-                continue;
-            }
-            out.push_str("<Relationship");
-            for a in node.attributes() {
-                out.push_str(&format!(" {}=\"{}\"", a.name(), crate::xml_text::attr(a.value())));
-            }
-            out.push_str("/>");
-        }
-        out.push_str("</Relationships>");
-        roxmltree::Document::parse(&out).map_err(|e| anyhow::anyhow!("重建的关系 XML 非法：{e}"))?;
+        let out = crate::package_rels::remove(rels, |rel| !keep_ids.contains(&rel.id))?.unwrap_or_else(|| rels.to_owned());
         pending.push((rels_part, out.into_bytes()));
     }
     if !removed_vml_ids.is_empty() {
@@ -1898,84 +1747,25 @@ pub fn write_sheet_notes(
     let Some(part) = targets.get(sheet_name).cloned() else {
         return Ok(());
     };
-    let Some((dir, file)) = part.rsplit_once('/') else {
-        return Ok(());
-    };
-    let rels_part = format!("{dir}/_rels/{file}.rels");
+    use crate::package_rels::{self as rels, Rel};
+    let rels_part = rels::part_for(&part);
     let all_entries: std::collections::HashSet<String> = crate::fixups::entries_of(path).into_iter().collect();
 
     let mut existing_comments: Option<String> = None;
     let mut existing_vml: Option<(String, String)> = None; // (rid, part)
     let mut extra_removed: Vec<String> = Vec::new();
-    let mut kept_rels: Vec<String> = Vec::new();
-    let mut taken_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut rels_ns_header = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
-    );
-
-    if let Some(raw_rels) = crate::fixups::read_part(path, &rels_part) {
-        let rels_text = crate::xlsx::patch_xml_text(&raw_rels, &rels_part)?;
-        let doc = roxmltree::Document::parse(&rels_text)
-            .map_err(|e| anyhow::anyhow!("关系部件 {rels_part} 不是合法 XML：{e}"))?;
-        let root = doc.root_element();
-        let mut hdr = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships");
-        let mut has_default_ns = false;
-        for ns in root.namespaces() {
-            match ns.name() {
-                Some(p) => hdr.push_str(&format!(" xmlns:{}=\"{}\"", p, crate::xml_text::attr(ns.uri()))),
-                None => {
-                    has_default_ns = true;
-                    hdr.push_str(&format!(" xmlns=\"{}\"", crate::xml_text::attr(ns.uri())));
-                }
-            }
-        }
-        if !has_default_ns {
-            hdr.push_str(" xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"");
-        }
-        for a in root.attributes() {
-            hdr.push_str(&format!(" {}=\"{}\"", a.name(), crate::xml_text::attr(a.value())));
-        }
-        hdr.push('>');
-        rels_ns_header = hdr;
-
-        for node in doc.descendants().filter(|n| n.has_tag_name("Relationship")) {
-            let ty = node.attribute("Type").unwrap_or("").trim_end_matches('/');
-            let external = node
-                .attribute("TargetMode")
-                .is_some_and(|m| m.eq_ignore_ascii_case("External"));
-            if !external && ty.ends_with("/comments") {
-                if let Some(t) = node.attribute("Target") {
-                    let resolved = resolve(dir, t);
-                    if existing_comments.is_none() {
-                        existing_comments = Some(resolved);
-                    } else {
-                        extra_removed.push(resolved);
-                    }
-                }
-                continue;
-            }
-            if !external && ty.ends_with("/vmlDrawing") {
-                if let (Some(id), Some(t)) = (node.attribute("Id"), node.attribute("Target")) {
-                    let resolved = resolve(dir, t);
-                    if existing_vml.is_none() {
-                        existing_vml = Some((id.to_string(), resolved));
-                    } else {
-                        extra_removed.push(resolved);
-                    }
-                }
-                continue;
-            }
-            if let Some(id) = node.attribute("Id") {
-                taken_ids.insert(id.to_string());
-            }
-            let mut tag = String::from("<Relationship");
-            for a in node.attributes() {
-                tag.push_str(&format!(" {}=\"{}\"", a.name(), crate::xml_text::attr(a.value())));
-            }
-            tag.push_str("/>");
-            kept_rels.push(tag);
+    let old_rels = rels::read(path, &rels_part)?.unwrap_or_else(|| rels::document(&[]));
+    for rel in rels::parse(&old_rels).map_err(|e| anyhow::anyhow!("关系部件 {rels_part} 不是合法 XML：{e}"))? {
+        let Some(part) = rel.part(&rels_part) else { continue };
+        if rel.is("comments") {
+            if existing_comments.is_none() { existing_comments = Some(part) } else { extra_removed.push(part) }
+        } else if rel.is("vmlDrawing") {
+            if existing_vml.is_none() { existing_vml = Some((rel.id, part)) } else { extra_removed.push(part) }
         }
     }
+    let kept_rels = rels::remove(&old_rels, |rel| rel.is("comments") || rel.is("vmlDrawing"))?.unwrap_or(old_rels);
+    let mut taken_ids: std::collections::HashSet<String> =
+        rels::list(&kept_rels).into_iter().map(|rel| rel.id).collect();
 
     let comments_part = existing_comments.unwrap_or_else(|| {
         let mut n = 1usize;
@@ -1993,12 +1783,12 @@ pub fn write_sheet_notes(
             (rid, p)
         }
         Some((_, p)) => {
-            let rid = next_rid(&taken_ids);
+            let rid = rels::next_id(taken_ids.iter().map(String::as_str));
             taken_ids.insert(rid.clone());
             (rid, p)
         }
         None => {
-            let rid = next_rid(&taken_ids);
+            let rid = rels::next_id(taken_ids.iter().map(String::as_str));
             taken_ids.insert(rid.clone());
             let mut n = 1usize;
             let p = loop {
@@ -2011,7 +1801,7 @@ pub fn write_sheet_notes(
             (rid, p)
         }
     };
-    let comments_rid = next_rid(&taken_ids);
+    let comments_rid = rels::next_id(taken_ids.iter().map(String::as_str));
 
     // 1) comments XML
     let mut items: Vec<(u32, u32, &Note)> = notes
@@ -2061,21 +1851,10 @@ pub fn write_sheet_notes(
     let vml_xml = build_vml_with_notes(existing_vml_text.as_deref(), &items);
 
     // 3) sheet rels XML
-    let comments_rel_target = relative_path(dir, &comments_part);
-    let vml_rel_target = relative_path(dir, &vml_part);
-    let mut rels_out = rels_ns_header;
-    for tag in kept_rels {
-        rels_out.push_str(&tag);
-    }
-    rels_out.push_str(&format!(
-        "<Relationship Id=\"{vml_rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing\" Target=\"{}\"/>",
-        crate::xml_text::attr(&vml_rel_target)
-    ));
-    rels_out.push_str(&format!(
-        "<Relationship Id=\"{comments_rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments\" Target=\"{}\"/>",
-        crate::xml_text::attr(&comments_rel_target)
-    ));
-    rels_out.push_str("</Relationships>");
+    let rels_out = rels::append(&kept_rels, &[
+        Rel::office(vml_rid.as_str(), "vmlDrawing", crate::fixups::relative_to(&rels_part, &vml_part)),
+        Rel::office(comments_rid, "comments", crate::fixups::relative_to(&rels_part, &comments_part)),
+    ])?;
 
     // 4) worksheet XML: ensure <legacyDrawing r:id="..."/> and xmlns:r
     let mut pending: Vec<(String, Vec<u8>)> = vec![
@@ -2131,33 +1910,6 @@ pub fn write_sheet_notes(
     Ok(())
 }
 
-fn next_rid(taken: &std::collections::HashSet<String>) -> String {
-    let mut n = 1usize;
-    loop {
-        let cand = format!("rId{n}");
-        if !taken.contains(&cand) {
-            return cand;
-        }
-        n += 1;
-    }
-}
-
-fn relative_path(from_dir: &str, to_part: &str) -> String {
-    let from_segs: Vec<&str> = from_dir.split('/').filter(|s| !s.is_empty()).collect();
-    let to_segs: Vec<&str> = to_part.split('/').filter(|s| !s.is_empty()).collect();
-    let mut common = 0usize;
-    while common < from_segs.len() && common < to_segs.len() && from_segs[common] == to_segs[common] {
-        common += 1;
-    }
-    let mut out = Vec::new();
-    for _ in common..from_segs.len() {
-        out.push("..");
-    }
-    for &seg in &to_segs[common..] {
-        out.push(seg);
-    }
-    out.join("/")
-}
 
 fn strip_legacy_drawing(xml: &str, only_rids: Option<&[String]>) -> String {
     let Ok(doc) = roxmltree::Document::parse(xml) else {
@@ -2555,63 +2307,23 @@ fn build_vml_with_notes(existing_vml: Option<&str>, items: &[(u32, u32, &Note)])
     )
 }
 
-fn resolve(base: &str, target: &str) -> String {
-    if let Some(t) = target.strip_prefix('/') {
-        return t.to_string();
-    }
-    let mut parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
-    for seg in target.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
-        }
-    }
-    parts.join("/")
-}
 
-pub fn capture_external_rels(path: &std::path::Path) -> Vec<(String, Vec<String>)> {
-    let mut out = Vec::new();
+/// Links that leave the package, by relationship part.
+pub(crate) fn capture_external_rels(path: &std::path::Path) -> Vec<(String, Vec<crate::package_rels::Rel>)> {
     let Ok(file) = std::fs::File::open(path) else {
-        return out;
+        return Vec::new();
     };
     let Ok(mut zip) = zip::ZipArchive::new(file) else {
-        return out;
+        return Vec::new();
     };
-    let rels_indices: Vec<(usize, String)> = (0..zip.len())
-        .filter_map(|i| {
-            let name = zip.name_for_index(i)?;
-            name.ends_with(".rels").then(|| (i, name.to_owned()))
-        })
-        .collect();
-    for (idx, name) in rels_indices {
-        let Ok(mut entry) = zip.by_index(idx) else {
-            continue;
-        };
-        let Ok(bytes) = crate::fixups::read_zip_entry_limited(
-            &mut entry,
-            crate::fixups::MAX_META_PART_BYTES,
-        ) else {
-            continue;
-        };
-        let Ok(raw) = String::from_utf8(bytes) else {
-            continue;
-        };
-        if !raw.contains("External") {
+    let names: Vec<String> = zip.file_names().filter(|name| name.ends_with(".rels")).map(str::to_owned).collect();
+    let mut out = Vec::new();
+    for name in names {
+        let Ok(xml) = crate::xlsx::read_zip_text(&mut zip, &name) else { continue };
+        if !xml.contains("External") {
             continue;
         }
-        let mut kept = Vec::new();
-        let mut rest = raw.as_str();
-        while let Some(i) = rest.find("<Relationship ") {
-            let Some(gt) = rest[i..].find('>').map(|e| i + e + 1) else { break };
-            let tag = &rest[i..gt];
-            if tag.contains("TargetMode=\"External\"") || tag.contains("TargetMode='External'") {
-                kept.push(tag.to_string());
-            }
-            rest = &rest[gt..];
-        }
+        let kept: Vec<_> = crate::package_rels::list(&xml).into_iter().filter(|rel| rel.external).collect();
         if !kept.is_empty() {
             out.push((name, kept));
         }
@@ -2619,97 +2331,26 @@ pub fn capture_external_rels(path: &std::path::Path) -> Vec<(String, Vec<String>
     out
 }
 
-pub fn restore_external_rels(path: &std::path::Path, captured: &[(String, Vec<String>)]) -> anyhow::Result<()> {
-    if captured.is_empty() {
-        return Ok(());
-    }
+pub(crate) fn restore_external_rels(
+    path: &std::path::Path,
+    captured: &[(String, Vec<crate::package_rels::Rel>)],
+) -> anyhow::Result<()> {
+    use crate::package_rels as rels;
     let mut updates: Vec<(String, Vec<u8>)> = Vec::new();
-    for (rels_part, tags) in captured {
-        let Some(raw) = crate::fixups::read_part(path, rels_part).and_then(|b| String::from_utf8(b).ok())
-        else {
-            continue;
-        };
-        let doc = match roxmltree::Document::parse(&raw) {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
-        let mut changed = false;
-        let root = doc.root_element();
-        let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
-        out.push_str("<Relationships");
-        for ns in root.namespaces() {
-            match ns.name() {
-                Some(p) => out.push_str(&format!(" xmlns:{}=\"{}\"", p, crate::xml_text::attr(ns.uri()))),
-                None => out.push_str(&format!(" xmlns=\"{}\"", crate::xml_text::attr(ns.uri()))),
-            }
-        }
-        for a in root.attributes() {
-            out.push_str(&format!(" {}=\"{}\"", a.name(), crate::xml_text::attr(a.value())));
-        }
-        out.push('>');
-        for node in doc.descendants().filter(|n| n.has_tag_name("Relationship")) {
-            let id = node.attribute("Id").unwrap_or("");
-            let cur_target = node.attribute("Target").unwrap_or("");
-            let cur_external = node.attribute("TargetMode") == Some("External");
+    for (part, links) in captured {
+        let Ok(Some(xml)) = rels::read(path, part) else { continue };
+        let mut fixed = Vec::new();
+        for now in rels::list(&xml).into_iter().filter(|rel| !rel.external) {
             // Saving edited sheet objects may reuse the previous hyperlink's rId
             // for an internal comment or drawing. The id alone is not an edge identity.
-            let kind = node.attribute("Type").unwrap_or("");
-            let cap = tags.iter().find(|tag| {
-                id_of(tag) == id && attr_of(tag, "Type").as_deref() == Some(kind)
-            });
-            let rebuilt = match cap {
-                Some(tag) if !cur_external && cur_target.is_empty() => {
-                    changed = true;
-                    Some(tag.to_string())
-                }
-                Some(tag) => {
-                    let cap_target = attr_of(tag, "Target").unwrap_or_default();
-                    let cap_mode = attr_of(tag, "TargetMode");
-                    if cur_target == cap_target {
-                        let mut s = String::from("<Relationship");
-                        for a in node.attributes() {
-                            s.push_str(&format!(" {}=\"{}\"", a.name(), crate::xml_text::attr(a.value())));
-                        }
-                        if cap_mode.is_some() && !cur_external {
-                            s.push_str(" TargetMode=\"External\"");
-                            changed = true;
-                        }
-                        s.push_str("/>");
-                        Some(s)
-                    } else if engine_mangled(&cap_target).trim_end_matches('/')
-                        == cur_target.trim_end_matches('/')
-                    {
-                        changed = true;
-                        Some(tag.clone())
-                    } else {
-                        let mut s = String::from("<Relationship");
-                        for a in node.attributes() {
-                            s.push_str(&format!(" {}=\"{}\"", a.name(), crate::xml_text::attr(a.value())));
-                        }
-                        if cap_mode.is_some() && !cur_external {
-                            s.push_str(" TargetMode=\"External\"");
-                            changed = true;
-                        }
-                        s.push_str("/>");
-                        Some(s)
-                    }
-                }
-                None => None,
-            };
-            match rebuilt {
-                Some(tag) => out.push_str(&tag),
-                None => {
-                    out.push_str("<Relationship");
-                    for a in node.attributes() {
-                        out.push_str(&format!(" {}=\"{}\"", a.name(), crate::xml_text::attr(a.value())));
-                    }
-                    out.push_str("/>");
-                }
-            }
+            let Some(link) = links.iter().find(|link| link.id == now.id && link.kind == now.kind) else { continue };
+            let same = now.target.is_empty()
+                || engine_mangled(&link.target).trim_end_matches('/') == now.target.trim_end_matches('/');
+            fixed.push(if same { link.clone() } else { rels::Rel { external: true, ..now } });
         }
-        out.push_str("</Relationships>");
-        if changed && out != raw && roxmltree::Document::parse(&out).is_ok() {
-            updates.push((rels_part.clone(), out.into_bytes()));
+        if !fixed.is_empty() {
+            let rest = rels::remove(&xml, |rel| fixed.iter().any(|new| new.id == rel.id))?.unwrap_or(xml);
+            updates.push((part.clone(), rels::append(&rest, &fixed)?.into_bytes()));
         }
     }
     if !updates.is_empty() {
@@ -2735,19 +2376,4 @@ fn engine_mangled(target: &str) -> String {
     out
 }
 
-fn attr_of(tag: &str, name: &str) -> Option<String> {
-    let pat = format!("{name}=");
-    let i = tag.find(&pat)?;
-    let rest = &tag[i + pat.len()..];
-    let quote = rest.chars().next()?;
-    let body = rest.trim_start_matches(quote);
-    Some(body.split(quote).next()?.to_string())
-}
 
-fn id_of(tag: &str) -> String {
-    let Some(i) = tag.find("Id=") else { return String::new() };
-    let rest = &tag[i + 3..];
-    let quote = rest.chars().next().unwrap_or('"');
-    let body = rest.trim_start_matches(quote);
-    body.split(quote).next().unwrap_or("").to_string()
-}

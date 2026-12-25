@@ -156,46 +156,20 @@ fn strip_removed_overrides(
 }
 
 fn rels_path_for(part: &str) -> Option<String> {
-    part.rsplit_once('/')
-        .map(|(dir, file)| format!("{dir}/_rels/{file}.rels"))
+    part.contains('/').then(|| crate::package_rels::part_for(part))
 }
 
 fn parse_rels_targets<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     rels_part: &str,
 ) -> Vec<(String, String)> {
-    let Ok(mut entry) = zip.by_name(rels_part) else {
+    let Ok(text) = crate::xlsx::read_zip_text(zip, rels_part) else {
         return Vec::new();
     };
-    let Ok(bytes) = crate::fixups::read_zip_entry_limited(&mut entry, crate::fixups::MAX_META_PART_BYTES)
-    else {
-        return Vec::new();
-    };
-    let Ok(text) = crate::xlsx::patch_xml_text(&bytes, rels_part) else {
-        return Vec::new();
-    };
-    let Ok(doc) = roxmltree::Document::parse(&text) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for rel in doc
-        .descendants()
-        .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
-    {
-        if rel
-            .attribute("TargetMode")
-            .is_some_and(|m| m.eq_ignore_ascii_case("external"))
-        {
-            continue;
-        }
-        let Some(target) = rel.attribute("Target") else {
-            continue;
-        };
-        let ty = rel.attribute("Type").unwrap_or("").to_ascii_lowercase();
-        let resolved = crate::fixups::resolve_target(rels_part, target);
-        out.push((ty, resolved));
-    }
-    out
+    crate::package_rels::list(&text)
+        .into_iter()
+        .filter_map(|rel| Some((rel.kind.to_ascii_lowercase(), rel.part(rels_part)?)))
+        .collect()
 }
 
 /// When one or more worksheets/chartsheets are deleted, trace drawing & chart/chartEx
@@ -663,9 +637,7 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
                 any_sheet_deleted = true;
                 deleted_sheet_parts.push(part.clone());
                 removed_parts.insert(part.clone());
-                if let Some((dir, file)) = part.rsplit_once('/') {
-                    removed_parts.insert(format!("{dir}/_rels/{file}.rels"));
-                }
+                removed_parts.insert(crate::package_rels::part_for(part));
             } else {
                 surviving_sheet_parts.push(part.clone());
             }

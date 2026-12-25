@@ -4,6 +4,7 @@
 //! 工作表 XML 里用 `<tableParts><tablePart r:id="rIdN"/></tableParts>` 引它。
 //! 结构化引用（`Table1[金额]`）在求值前展开成 A1 区域。
 
+use crate::package_rels as rels;
 use std::collections::{HashMap, BTreeMap};
 use std::path::Path;
 
@@ -242,15 +243,8 @@ fn parse_table_with_filter(xml: &str) -> Option<(Table, Option<&str>)> {
 
 /// Use the worksheet's relationships for both import and post-save patches.
 /// A copied table can still have the same name as one on another worksheet.
-pub(crate) fn related_parts(rels: &str, xml: &str) -> Result<Vec<String>, roxmltree::Error> {
-    let doc = roxmltree::Document::parse(xml)?;
-    Ok(doc.root_element().children().filter(|rel| {
-        rel.has_tag_name("Relationship")
-            && rel.attribute("Type").is_some_and(|ty| ty.ends_with("/table"))
-            && rel.attribute("TargetMode") != Some("External")
-    }).filter_map(|rel| rel.attribute("Target"))
-        .map(|target| crate::fixups::resolve_target(rels, target))
-        .collect())
+pub(crate) fn related_parts(rels_part: &str, xml: &str) -> anyhow::Result<Vec<String>> {
+    Ok(rels::parse(xml)?.iter().filter(|rel| rel.is("table")).filter_map(|rel| rel.part(rels_part)).collect())
 }
 
 /// 读整本文件：表名 → 该表上的表格对象
@@ -290,14 +284,7 @@ pub(crate) fn load_with_filter_xml_from_zip<R: std::io::Read + std::io::Seek>(
     // 工作表 rels：找 table 类型的关系指向哪个部件
     for (sheet_name, part) in targets.iter() {
         let rels = crate::hyperlinks::rels_part(part);
-        let Some(rels_idx) = zip.index_for_name(&rels) else { continue };
-        let xml = {
-            let Ok(mut f) = zip.by_index(rels_idx) else { continue };
-            match crate::fixups::read_zip_entry_string_limited(&mut f, crate::fixups::MAX_META_PART_BYTES) {
-                Ok(text) => text,
-                Err(_) => continue,
-            }
-        };
+        let Ok(xml) = crate::xlsx::read_zip_text(zip, &rels) else { continue };
         let Ok(parts) = related_parts(&rels, &xml) else { continue };
         for target in parts {
             let Some(definition) = crate::fixups::read_zip_part_string_limited(
@@ -557,127 +544,6 @@ pub(crate) fn attach_with_tables(
     res
 }
 
-fn collect_rels_ids_and_prefix(xml: &str) -> (std::collections::HashSet<String>, String) {
-    let mut ids = std::collections::HashSet::new();
-    let mut prefix = String::new();
-    if let Ok(doc) = roxmltree::Document::parse(xml) {
-        let root = doc.root_element();
-        let raw_root = &xml[root.range()];
-        if let Some(qname) = raw_root
-            .strip_prefix('<')
-            .and_then(|s| s.split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>').next())
-            && let Some((pfx, _)) = qname.split_once(':')
-        {
-            prefix = format!("{pfx}:");
-        }
-        for node in root.descendants() {
-            if node.is_element()
-                && node.tag_name().name() == "Relationship"
-                && let Some(id) = node.attribute("Id")
-            {
-                ids.insert(id.to_owned());
-            }
-        }
-    } else {
-        for chunk in xml.split("<Relationship").skip(1) {
-            let end = chunk.find('>').unwrap_or(chunk.len());
-            if let Some(id) = attr_of(&chunk[..end], "Id") {
-                ids.insert(id);
-            }
-        }
-    }
-    (ids, prefix)
-}
-
-fn rels_has_table_relationship(xml: &str) -> bool {
-    if let Ok(doc) = roxmltree::Document::parse(xml) {
-        return doc.descendants().any(|n| {
-            n.is_element()
-                && n.tag_name().name() == "Relationship"
-                && n.attribute("TargetMode") != Some("External")
-                && n.attribute("Type")
-                    .is_some_and(|ty| ty.trim_end_matches('/').ends_with("/table"))
-        });
-    }
-    xml.contains("/table\"") || xml.contains("/table'")
-}
-
-fn strip_table_relationships_xml(xml: &str) -> String {
-    if let Ok(doc) = roxmltree::Document::parse(xml) {
-        let mut ranges: Vec<std::ops::Range<usize>> = doc
-            .root_element()
-            .children()
-            .filter(|n| {
-                n.is_element()
-                    && n.tag_name().name() == "Relationship"
-                    && n.attribute("TargetMode") != Some("External")
-                    && n.attribute("Type")
-                        .is_some_and(|ty| ty.trim_end_matches('/').ends_with("/table"))
-            })
-            .map(|n| n.range())
-            .collect();
-        if ranges.is_empty() {
-            return xml.to_string();
-        }
-        ranges.sort_by_key(|r| r.start);
-        let mut out = xml.to_string();
-        for range in ranges.into_iter().rev() {
-            out.replace_range(range, "");
-        }
-        return out;
-    }
-    let mut out = String::with_capacity(xml.len());
-    let mut rest = xml;
-    while let Some(i) = crate::patch::find_exact_open_tag(rest, "<Relationship") {
-        out.push_str(&rest[..i]);
-        let tail = &rest[i..];
-        let end = crate::patch::xml_element_end(tail, 0, "</Relationship>").unwrap_or(tail.len());
-        let tag = &tail[..end];
-        if !tag.contains("relationships/table") {
-            out.push_str(tag);
-        }
-        rest = &tail[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
-fn insert_relationships_xml(xml: &str, rels_add: &str) -> String {
-    if let Ok(doc) = roxmltree::Document::parse(xml) {
-        let root = doc.root_element();
-        if root.tag_name().name() == "Relationships" {
-            let range = root.range();
-            let raw = &xml[range.clone()];
-            let qname = raw
-                .strip_prefix('<')
-                .and_then(|s| {
-                    s.split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
-                        .next()
-                })
-                .unwrap_or("Relationships");
-            if raw.ends_with("/>") {
-                let mut out = String::with_capacity(xml.len() + rels_add.len() + qname.len() + 4);
-                out.push_str(&xml[..range.end - 2]);
-                out.push('>');
-                out.push_str(rels_add);
-                out.push_str("</");
-                out.push_str(qname);
-                out.push('>');
-                out.push_str(&xml[range.end..]);
-                return out;
-            }
-            if let Some(close_rel) = raw.rfind("</") {
-                let insert_at = range.start + close_rel;
-                let mut out = String::with_capacity(xml.len() + rels_add.len());
-                out.push_str(&xml[..insert_at]);
-                out.push_str(rels_add);
-                out.push_str(&xml[insert_at..]);
-                return out;
-            }
-        }
-    }
-    xml.replace("</Relationships>", &format!("{rels_add}</Relationships>"))
-}
 
 fn read_table_part_id(path: &Path, entry_name: &str) -> Option<u32> {
     let bytes = crate::patch::stage_read_part(path, entry_name)?;
@@ -705,18 +571,15 @@ fn attach_with_tables_inner(
         return Ok(());
     };
     let part = part.clone();
-    let rels_path = part.replace("worksheets/", "worksheets/_rels/") + ".rels";
+    let rels_path = rels::part_for(&part);
 
     // Single pass over existing entry names (also sees staged additions/deletions).
     // Keep filename numbering (`table{part_no}.xml`) separate from workbook-unique
     // `table/@id`, which must exceed both existing part numbers and existing `@id`s.
     let mut next_part_no = 1u32;
     let mut max_existing_id = 0u32;
-    let mut rels_exists = false;
     for entry_name in crate::patch::stage_entries(path) {
-        if entry_name == rels_path {
-            rels_exists = true;
-        } else if entry_name.starts_with("xl/tables/") && entry_name.ends_with(".xml") {
+        if entry_name.starts_with("xl/tables/") && entry_name.ends_with(".xml") {
             if let Some(n) = entry_name.strip_prefix("xl/tables/table")
                 && let Some(num) = n.strip_suffix(".xml").and_then(|v| v.parse::<u32>().ok())
             {
@@ -729,18 +592,13 @@ fn attach_with_tables_inner(
     }
     let next_table_id = max_existing_id.max(next_part_no.saturating_sub(1)).saturating_add(1);
 
-    let (mut taken_rids, rel_pfx) = if rels_exists {
-        crate::patch::stage_read_part(path, &rels_path)
-            .and_then(|b| String::from_utf8(b).ok())
-            .map(|xml| collect_rels_ids_and_prefix(&xml))
-            .unwrap_or_default()
-    } else {
-        (std::collections::HashSet::new(), String::new())
-    };
+    let old_rels = rels::read(path, &rels_path)?.unwrap_or_else(|| rels::document(&[]));
+    let known = rels::parse(&old_rels)?;
+    let mut taken_rids: std::collections::HashSet<String> = known.iter().map(|rel| rel.id.clone()).collect();
 
     let mut new_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(tables.len() + 1);
     let mut assigned: Vec<(u32, String)> = Vec::with_capacity(tables.len());
-    let mut refs = String::new();
+    let mut links = Vec::with_capacity(tables.len());
     for (i, t) in tables.iter().enumerate() {
         let part_no = next_part_no + i as u32;
         let table_id = next_table_id + i as u32;
@@ -756,25 +614,18 @@ fn attach_with_tables_inner(
             format!("xl/tables/table{part_no}.xml"),
             table_xml_with_tables(t, table_id, formula_names).into_bytes(),
         ));
-        refs.push_str(&format!(
-            "<{rel_pfx}Relationship Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/table{part_no}.xml\"/>"
-        ));
+        links.push(rels::Rel::office(rid.as_str(), "table", format!("../tables/table{part_no}.xml")));
         assigned.push((part_no, rid));
     }
-    if !rels_exists {
-        let body = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>
-<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{refs}</Relationships>"
-        );
-        new_entries.push((rels_path.clone(), body.into_bytes()));
+    if !known.iter().any(|rel| rel.is("table")) {
+        new_entries.push((rels_path.clone(), rels::append(&old_rels, &links)?.into_bytes()));
     }
     crate::patch::append_entries(path, &new_entries)?;
 
     // 工作表：<tableParts>（支持带命名空间前缀的 <x:worksheet>）
     let count = tables.len();
-    let rels_add = refs;
     let part_c = part.clone();
-    crate::patch::rewrite_zip_where(path, |n| n == part || (rels_exists && n == rels_path) || n == "[Content_Types].xml", |name, buf| {
+    crate::patch::rewrite_zip_where(path, |n| n == part || n == "[Content_Types].xml", |name, buf| {
         if name == part_c {
             if let Ok(mut xml) = String::from_utf8(buf.clone()) {
                 let pfx = sheet_root_prefix(&xml);
@@ -809,13 +660,6 @@ fn attach_with_tables_inner(
                         xml.insert_str(insert_at, &table_parts);
                         return xml.into_bytes();
                     }
-                }
-            }
-        }
-        if name == rels_path {
-            if let Ok(xml) = String::from_utf8(buf.clone()) {
-                if !rels_has_table_relationship(&xml) {
-                    return insert_relationships_xml(&xml, &rels_add).into_bytes();
                 }
             }
         }
@@ -2850,31 +2694,12 @@ fn sync_inner(
     let Some(part) = targets.get(sheet_name).cloned() else {
         return Ok(());
     };
-    let rels_path = part.replace("worksheets/", "worksheets/_rels/") + ".rels";
+    let rels_path = rels::part_for(&part);
 
-    let rels_xml = crate::patch::stage_read_part(path, &rels_path)
-        .and_then(|b| String::from_utf8(b).ok())
-        .unwrap_or_default();
-    let mut old_parts: Vec<String> = Vec::new();
-    for chunk in rels_xml.split("<Relationship").skip(1) {
-        let end = chunk.find("/>").map(|i| i + 2).unwrap_or(chunk.len());
-        let tag = &chunk[..end];
-        if tag.contains("relationships/table") {
-            if let Some(t) = attr_of(tag, "Target") {
-                let p = if let Some(rest) = t.strip_prefix("../") {
-                    // 相对 xl/worksheets/ 的上级是 xl/
-                    let dir = part.rsplit_once('/').map(|x| x.0).unwrap_or("");
-                    let parent = dir.rsplit_once('/').map(|x| x.0).unwrap_or("");
-                    format!("{parent}/{rest}")
-                } else if let Some(rest) = t.strip_prefix('/') {
-                    rest.to_string()
-                } else {
-                    t
-                };
-                old_parts.push(p);
-            }
-        }
-    }
+    let old_parts = match rels::read(path, &rels_path)? {
+        Some(xml) => related_parts(&rels_path, &xml)?,
+        None => Vec::new(),
+    };
     if old_parts.is_empty() && tables.is_empty() {
         return Ok(());
     }
@@ -2913,12 +2738,11 @@ fn sync_inner(
         }
     }
     let skip: std::collections::HashSet<String> = old_parts.iter().cloned().collect();
+    let kept_rels = rels::remove(&rels::read(path, &rels_path)?.unwrap_or_else(|| rels::document(&[])), |rel| rel.is("table"))?;
     let originals = old_parts;
     crate::patch::rewrite_zip_skip_where(path, &skip, |n| n == part || n == rels_path || n == "[Content_Types].xml", |name, buf| {
         if name == rels_path {
-            if let Ok(xml) = String::from_utf8(buf.clone()) {
-                return strip_table_relationships_xml(&xml).into_bytes();
-            }
+            return kept_rels.clone().map_or(buf, String::into_bytes);
         }
         if name == "[Content_Types].xml" {
             if let Ok(xml) = String::from_utf8(buf.clone()) {

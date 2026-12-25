@@ -136,29 +136,10 @@ fn entries(path: &Path) -> Vec<String> {
     list
 }
 
-/// rId → (Type, Target)，从 rels XML 里解析（兼容自闭合与 `</Relationship>` 写法）
-fn parse_rels(xml: &str) -> HashMap<String, (String, String)> {
-    let mut out = HashMap::new();
-    if let Ok(doc) = roxmltree::Document::parse(xml) {
-        for n in doc
-            .descendants()
-            .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
-        {
-            if let (Some(id), Some(t), Some(target)) =
-                (n.attribute("Id"), n.attribute("Type"), n.attribute("Target"))
-            {
-                out.insert(id.to_string(), (t.to_string(), target.to_string()));
-            }
-        }
-    }
-    out
-}
 
-/// 把 drawing rels 里被 umya 改坏的关系按基准文件改回来。
-///
-/// 只在「rId 相同但 Type/Target 不同」时覆盖：umya 会把 chart 关系删掉、
-/// 把 image 关系的 Target 换成相对路径并把 id 挪位，绘图 XML 里的 rId 却不动。
+/// 把 drawing rels 里被改坏或丢掉的关系按基准文件改回来，新文件多出的关系保留。
 pub fn fix_drawing_rels(path: &Path, base: &Path) -> Result<Vec<String>> {
+    use crate::package_rels as rels;
     let mut fixed = Vec::new();
     if !base.exists() {
         return Ok(fixed);
@@ -167,73 +148,23 @@ pub fn fix_drawing_rels(path: &Path, base: &Path) -> Result<Vec<String>> {
         if !name.starts_with("xl/drawings/_rels/") || !name.ends_with(".rels") {
             continue;
         }
-        let Some(old_xml) = read_part_file(base, &name).and_then(|b| String::from_utf8(b).ok()) else {
-            continue;
-        };
-        let Some(new_xml) = read_part(path, &name).and_then(|b| String::from_utf8(b).ok()) else {
-            // 新文件里整个 rels 都没了：直接把基准的搬过来
-            if let Some(raw) = read_part_file(base, &name) {
-                crate::patch::append_entry(path, &name, &raw)?;
-                fixed.push(format!("{name}（整体恢复）"));
-            }
-            continue;
-        };
-        let old = parse_rels(&old_xml);
-        let new = parse_rels(&new_xml);
-
-        let mut add = String::new();
-        let mut drop_ids: Vec<String> = Vec::new();
-        for (id, (t, target)) in old.iter() {
-            match new.get(id) {
-                Some((nt, ntarget)) if nt == t && ntarget == target => {}
-                _ => {
-                    // 这个 id 在新文件里要么没了，要么被改成了别的东西
-                    drop_ids.push(id.clone());
-                    add.push_str(&format!(
-                        "<Relationship Id=\"{id}\" Type=\"{t}\" Target=\"{target}\"/>"
-                    ));
-                }
-            }
-        }
-        if add.is_empty() {
+        let Some(old) = read_part_file(base, &name) else { continue };
+        let old = rels::list(&crate::xlsx::patch_xml_text(&old, &name)?);
+        let new = rels::require(path, &name)?;
+        let current = rels::parse(&new)?;
+        let lost: Vec<_> = old.into_iter().filter(|rel| !current.contains(rel)).collect();
+        if lost.is_empty() {
             continue;
         }
-        // 先把冲突的 id 从新 rels 里删掉，再追加正确的关系（兼容 </Relationship> 非自闭合写法）
-        let mut rebuilt = String::new();
-        if let Ok(doc) = roxmltree::Document::parse(&new_xml) {
-            for rel in doc
-                .descendants()
-                .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
-            {
-                let keep = !rel
-                    .attribute("Id")
-                    .is_some_and(|id| drop_ids.iter().any(|d| d == id));
-                if keep {
-                    rebuilt.push_str(&new_xml[rel.range()]);
-                }
-            }
-        }
-        let merged = if rebuilt.trim().is_empty() {
-            format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{add}</Relationships>"
-            )
-        } else {
-            format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{rebuilt}{add}</Relationships>"
-            )
-        };
-        crate::patch::append_entry(path, &name, merged.as_bytes())?;
-        fixed.push(format!("{name}（补回 {} 条关系）", drop_ids.len()));
+        let rest = rels::remove(&new, |rel| lost.iter().any(|old| old.id == rel.id))?.unwrap_or(new);
+        crate::patch::append_entry(path, &name, rels::append(&rest, &lost)?.as_bytes())?;
+        fixed.push(format!("{name}（补回 {} 条关系）", lost.len()));
     }
     Ok(fixed)
 }
 
 
-
-
-
-
-
+#[cfg(test)]
 pub(crate) const RAW_SHEET_MIN_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(crate) fn can_restore_sheet_xml(sheet: &crate::model::Sheet) -> bool {
@@ -254,216 +185,6 @@ pub(crate) fn can_restore_sheet_xml(sheet: &crate::model::Sheet) -> bool {
             .source_cells
             .as_ref()
             .is_some_and(|s| s.rich_vm != sheet.rich_vm))
-}
-
-/// 没被编辑过的表：整段沿用原文件的 XML 和它引用的部件。
-///
-/// umya 重写工作表时会丢三落四（表对象、批注、绘图、图形属性…），
-/// 凡是我们没动过的表，直接按基准文件覆盖回去最稳，也最保真。
-pub fn restore_unedited_sheets(
-    path: &Path,
-    base: &Path,
-    wb: &crate::model::Workbook,
-) -> Result<Vec<String>> {
-    if !base.exists() {
-        return Ok(Vec::new());
-    }
-    let base_targets = crate::patch::sheet_targets(base)?;
-    let new_targets = crate::patch::sheet_targets(path)?;
-    let mut pending: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut log = Vec::new();
-
-    for sheet in wb.sheets.iter() {
-        if !can_restore_sheet_xml(sheet) {
-            continue;
-        }
-        let Some(base_part) = base_targets.get(&sheet.name) else { continue };
-        let Some(new_part) = new_targets.get(&sheet.name) else { continue };
-
-        if base_part == new_part && crate::patch::entry_size(base, base_part) > RAW_SHEET_MIN_BYTES {
-            // 大表直接搬压缩后的字节，省掉解压 + 重压缩（215 MB 的表很值）
-            crate::patch::stage_raw_copy(base_part, new_part);
-            log.push(sheet.name.clone());
-            continue;
-        }
-        let Some(xml) = read_part_file(base, base_part) else { continue };
-        pending.push((new_part.clone(), xml));
-
-        // 关系表：路径可能变了，Target 要按新目录重算
-        let base_rels = base_part.replace("worksheets/", "worksheets/_rels/") + ".rels";
-        let new_rels = new_part.replace("worksheets/", "worksheets/_rels/") + ".rels";
-        if base_part == new_part {
-            // 路径没变：rels 原样照抄，一个字节都不改
-            if let Some(raw) = read_part_file(base, &base_rels) {
-                if let Ok(text) = String::from_utf8(raw.clone()) {
-                    for (_, (_, target)) in parse_rels(&text) {
-                        let abs = resolve_target(&base_rels, &target);
-                        if let Some(body) = read_part_file(base, &abs) {
-                            pending.push((abs.clone(), body));
-                        }
-                    }
-                }
-                pending.push((base_rels.clone(), raw));
-                log.push(sheet.name.clone());
-                continue;
-            }
-        }
-        if let Some(rels) = read_part_file(base, &base_rels).and_then(|b| String::from_utf8(b).ok()) {
-            let mut out = String::from(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
-            );
-            for (id, (ty, target)) in parse_rels(&rels) {
-                let abs = resolve_target(&base_rels, &target);
-                // 被引用的部件也按基准恢复（表格定义、绘图、VML、批注…）
-                if base_part != new_part {
-                    if let Some(body) = read_part_file(base, &abs) {
-                        pending.push((abs.clone(), body));
-                    }
-                } else if crate::patch::entry_size(base, &abs) > 4 * 1024 * 1024 {
-                    crate::patch::stage_raw_copy(&abs, &abs);
-                }
-                let rel = relative_to(&new_rels, &abs);
-                out.push_str(&format!(
-                    "<Relationship Id=\"{id}\" Type=\"{ty}\" Target=\"{rel}\"/>"
-                ));
-            }
-            out.push_str("</Relationships>");
-            pending.push((new_rels, out.into_bytes()));
-        }
-        log.push(sheet.name.clone());
-    }
-
-    if !pending.is_empty() {
-        crate::patch::append_entries(path, &pending)?;
-    }
-    Ok(log)
-}
-
-
-/// rels 路径：xl/worksheets/sheet1.xml -> xl/worksheets/_rels/sheet1.xml.rels
-fn rels_of(part: &str) -> String {
-    match part.rfind('/') {
-        Some(i) => format!("{}/_rels/{}.rels", &part[..i], &part[i + 1..]),
-        None => format!("_rels/{part}.rels"),
-    }
-}
-
-/// 把 umya 搬家后的工作表放回原位。
-///
-/// umya 一律把工作表写到 xl/worksheets/，而真实工作簿可能把它们放在
-/// xl/任意子目录/worksheets/ 下。搬家会让所有相对引用（绘图、图表、透视表）
-/// 全部对不上，Excel 直接拒收。这里把部件挪回基准路径，并把
-/// workbook.xml.rels 与各表 rels 的目标改回去。
-pub fn rehome_sheets(path: &Path, base: &Path) -> Result<Vec<String>> {
-    if !base.exists() {
-        return Ok(Vec::new());
-    }
-    let base_targets = crate::patch::sheet_targets(base)?;
-    let new_targets = crate::patch::sheet_targets(path)?;
-
-    let mut moves: Vec<(String, String)> = Vec::new(); // (新路径, 基准路径)
-    let mut reserved: HashSet<String> = base_targets.values().cloned().collect();
-    reserved.extend(new_targets.values().cloned());
-    for (name, npart) in &new_targets {
-        let destination = if let Some(bpart) = base_targets.get(name) {
-            bpart.clone()
-        } else if base_targets.values().any(|part| part == npart) {
-            // A newly added sheet may occupy a retained sheet's original path
-            // after umya renumbers everything. Give it its own stable part.
-            let mut n = 1;
-            loop {
-                let candidate = format!("xl/worksheets/native-sheet-{n}.xml");
-                if reserved.insert(candidate.clone()) { break candidate; }
-                n += 1;
-            }
-        } else {
-            npart.clone()
-        };
-        if npart != &destination {
-            moves.push((npart.clone(), destination));
-        }
-    }
-    if moves.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut pending: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut removes: Vec<String> = Vec::new();
-
-    // 先把内容全部读出来再写：两个基准目录下的同名文件会撞车，
-    // 边读边写会让后一个把前一个覆盖掉。
-    let snapshot: Vec<(String, String, Option<Vec<u8>>, Option<Vec<u8>>)> = moves
-        .iter()
-        .map(|(npart, bpart)| {
-            let body = read_part(path, npart);
-            let rels = read_part(path, &rels_of(npart));
-            (npart.clone(), bpart.clone(), body, rels)
-        })
-        .collect();
-    for (npart, bpart, body, rels_raw) in snapshot.iter() {
-        if let Some(body) = body {
-            pending.push((bpart.clone(), body.clone()));
-        }
-        removes.push(npart.clone());
-
-        let nrels = rels_of(npart);
-        let brels = rels_of(bpart);
-        // 搬过来的部件本身没 rels，但基准有（打印机设置之类）：把基准的补回去
-        if rels_raw.is_none() {
-            if let Some(raw) = read_part_file(base, &brels) {
-                pending.push((brels.clone(), raw));
-            }
-        }
-        if let Some(raw) = rels_raw.clone().and_then(|b| String::from_utf8(b).ok()) {
-            let mut out = String::from(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
-            );
-            for (id, (ty, target)) in parse_rels(&raw) {
-                let abs = resolve_target(&nrels, &target);
-                let rel = relative_to(&brels, &abs);
-                out.push_str(&format!(
-                    "<Relationship Id=\"{id}\" Type=\"{ty}\" Target=\"{rel}\"/>"
-                ));
-            }
-            out.push_str("</Relationships>");
-            pending.push((brels, out.into_bytes()));
-            removes.push(nrels);
-        }
-    }
-
-    // workbook.xml.rels 指向新的工作表路径
-    let wrels = "xl/_rels/workbook.xml.rels";
-    if let Some(raw) = read_part(path, wrels).and_then(|b| String::from_utf8(b).ok()) {
-        let mut out = String::from(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
-        );
-        for (id, (ty, target)) in parse_rels(&raw) {
-            let abs = resolve_target(wrels, &target);
-            let fixed = moves
-                .iter()
-                .find(|(n, _)| *n == abs)
-                .map(|(_, b)| b.clone())
-                .unwrap_or(abs);
-            let rel = relative_to(wrels, &fixed);
-            out.push_str(&format!(
-                "<Relationship Id=\"{id}\" Type=\"{ty}\" Target=\"{rel}\"/>"
-            ));
-        }
-        out.push_str("</Relationships>");
-        pending.push((wrels.to_string(), out.into_bytes()));
-    }
-
-    crate::patch::append_entries(path, &pending)?;
-    // 别删掉刚好是别人目的地的路径
-    let dests: std::collections::HashSet<String> = moves.iter()
-        .flat_map(|(_, b)| [b.clone(), rels_of(b)]).collect();
-    for r in removes {
-        if dests.contains(&r) {
-            continue;
-        }
-        let _ = crate::patch::remove_entry(path, &r);
-    }
-    Ok(moves.into_iter().map(|(_, b)| b).collect())
 }
 
 
@@ -651,55 +372,6 @@ pub fn normalize_styles_counts(path: &Path) -> Result<bool> {
 }
 
 
-/// 所有工作表 rels 一律用基准的（部件已经归位，路径对得上）。
-///
-/// 归位过程中两个目录下的同名表会抢同一个 rels 路径，谁后写谁赢；
-/// 统一以基准为准最稳，也顺带修好"表里有 r:id 但 rels 丢了"。
-pub fn restore_base_sheet_rels(
-    path: &Path,
-    base: &Path,
-    wb: &crate::model::Workbook,
-) -> Result<usize> {
-    if !base.exists() {
-        return Ok(0);
-    }
-    // 动过批注/绘图/图表的表不能覆盖 rels，否则新加的关系会被抹掉
-    let dirty: std::collections::HashSet<String> = wb
-        .sheets
-        .iter()
-        .filter(|s| s.notes_dirty || s.charts_dirty || s.merges_dirty)
-        .map(|s| s.name.clone())
-        .collect();
-    // 直接按基准里的 rels 清单恢复：这时候输出里的表路径可能还在暂存里，
-    // 用 sheet_targets 反查会漏（同名不同目录的表尤其容易漏）
-    let part_to_name: std::collections::HashMap<String, String> = crate::patch::sheet_targets(base)?
-        .into_iter()
-        .map(|(n, p)| (p, n))
-        .collect();
-    let mut pending: Vec<(String, Vec<u8>)> = Vec::new();
-    for entry in entries(base) {
-        if !entry.contains("/worksheets/_rels/") || !entry.ends_with(".rels") {
-            continue;
-        }
-        let sheet_part = entry.replace("/_rels/", "/").trim_end_matches(".rels").to_string();
-        if !entry.starts_with("xl/") || !sheet_part.ends_with(".xml") {
-            continue;
-        }
-        if part_to_name.get(&sheet_part).is_some_and(|n| dirty.contains(n)) {
-            continue;
-        }
-        if let Some(raw) = read_part_file(base, &entry) {
-            pending.push((entry, raw));
-        }
-    }
-    let n = pending.len();
-    if n > 0 {
-        crate::patch::append_entries(path, &pending)?;
-    }
-    Ok(n)
-}
-
-
 /// 只把单元格数据换进去，工作表其余骨架沿用基准。
 ///
 /// umya 重写整张表时会丢 <sheetPr>、绘图引用、扩展区等；这里保留基准的
@@ -865,31 +537,11 @@ pub fn ensure_shared_strings_rel(path: &Path) -> Result<bool> {
     if !names.contains("xl/sharedStrings.xml") {
         return Ok(false);
     }
-    let wrels = "xl/_rels/workbook.xml.rels";
-    let Some(raw) = read_part(path, wrels).and_then(|b| String::from_utf8(b).ok()) else {
-        return Ok(false);
-    };
-    if raw.contains("/sharedStrings") {
-        return Ok(false);
-    }
-    let mut max_id = 0u32;
-    let mut rest = raw.as_str();
-    while let Some(i) = rest.find("Id=\"rId") {
-        rest = &rest[i + 7..];
-        let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(v) = num.parse::<u32>() {
-            max_id = max_id.max(v);
-        }
-    }
-    let id = format!("rId{}", max_id + 1);
-    let rel = format!(
-        "<Relationship Id=\"{id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/>"
-    );
-    let out = match raw.rfind("</Relationships>") {
-        Some(i) => format!("{}{}{}", &raw[..i], rel, &raw[i..]),
-        None => return Ok(false),
-    };
-    crate::patch::append_entry(path, wrels, out.as_bytes())?;
+    use crate::package_rels as rels;
+    let Some(xml) = rels::read(path, rels::WORKBOOK)? else { return Ok(false) };
+    let link = |id| rels::Rel::office(id, "sharedStrings", "sharedStrings.xml");
+    let Some(out) = rels::ensure_type(&xml, "sharedStrings", link)? else { return Ok(false) };
+    crate::patch::append_entry(path, rels::WORKBOOK, out.as_bytes())?;
     Ok(true)
 }
 
@@ -1033,73 +685,6 @@ pub fn restore_sheet_refs(path: &Path, base: &Path) -> Result<Vec<String>> {
     Ok(log)
 }
 
-/// workbook 级关系与 <pivotCaches>：umya 会把透视缓存的登记整段删掉，
-/// 但工作表里还指着 pivotTable 部件 —— Excel 认为包损坏（WPS 不校验）。
-pub fn migrate_workbook_rels(path: &Path, base: &Path) -> Result<Vec<String>> {
-    if !base.exists() {
-        return Ok(Vec::new());
-    }
-    let Some(base_rels) = read_part_file(base, "xl/_rels/workbook.xml.rels").and_then(|b| String::from_utf8(b).ok()) else {
-        return Ok(Vec::new());
-    };
-    let Some(new_rels) = read_part(path, "xl/_rels/workbook.xml.rels").and_then(|b| String::from_utf8(b).ok()) else {
-        return Ok(Vec::new());
-    };
-    let Some(base_wb) = read_part_file(base, "xl/workbook.xml").and_then(|b| String::from_utf8(b).ok()) else {
-        return Ok(Vec::new());
-    };
-    let Some(new_wb) = read_part(path, "xl/workbook.xml").and_then(|b| String::from_utf8(b).ok()) else {
-        return Ok(Vec::new());
-    };
-    let parts = entries(path);
-    let have = parse_rels(&new_rels);
-    let mut add = String::new();
-    let mut added = 0usize;
-
-    for (id, (ty, target)) in parse_rels(&base_rels) {
-        if have.contains_key(&id) {
-            continue;
-        }
-        // 工作表/样式/共享字符串由 umya 管，别的（透视缓存、切片器…）缺了就补
-        if ty.ends_with("/worksheet") || ty.ends_with("/styles") || ty.ends_with("/sharedStrings")
-            || ty.ends_with("/theme") || ty.ends_with("/calcChain")
-        {
-            continue;
-        }
-        let abs = resolve_target("xl/_rels/workbook.xml.rels", &target);
-        if !parts.iter().any(|p| p == &abs) {
-            continue;
-        }
-        let rel = relative_to("xl/_rels/workbook.xml.rels", &abs);
-        add.push_str(&format!("<Relationship Id=\"{id}\" Type=\"{ty}\" Target=\"{rel}\"/>"));
-        added += 1;
-    }
-
-    let mut log = Vec::new();
-    if added > 0 {
-        let merged = new_rels.replacen("</Relationships>", &format!("{add}</Relationships>"), 1);
-        crate::patch::append_entry(path, "xl/_rels/workbook.xml.rels", merged.as_bytes())?;
-        log.push(format!("workbook rels 补 {added} 条"));
-    }
-
-    // <pivotCaches> 整段照抄（r:id 与上面补的关系一致）
-    if !new_wb.contains("<pivotCaches") {
-        if let Some(start) = base_wb.find("<pivotCaches") {
-            if let Some(endrel) = base_wb[start..].find("</pivotCaches>") {
-                let block = &base_wb[start..start + endrel + "</pivotCaches>".len()];
-                let mut wb2 = new_wb.clone();
-                let pos = wb2
-                    .find("<calcPr")
-                    .or_else(|| wb2.find("</workbook>"))
-                    .unwrap_or(wb2.len());
-                wb2.insert_str(pos, block);
-                crate::patch::append_entry(path, "xl/workbook.xml", wb2.as_bytes())?;
-                log.push("workbook.xml 补回 pivotCaches".to_string());
-            }
-        }
-    }
-    Ok(log)
-}
 
 /// 补齐内容类型：从基准文件把缺的 Default（按扩展名）和 Override（按部件）抄过来。
 /// 少一条 Excel 就判整个包损坏（WPS 不校验，所以能开）。
@@ -1163,153 +748,16 @@ pub fn ensure_content_types(path: &Path, base: &Path) -> Result<Vec<String>> {
     Ok(vec![format!("[Content_Types] 补 {added} 条声明")])
 }
 
-/// 一张表只能有一条 comments / vmlDrawing 关系：迁移时可能和 umya 写的重复，
-/// 这里保留第一条（umya 写的），把多余的删掉，随后 prune 会清掉孤儿部件。
-pub fn dedupe_singleton_rels(path: &Path) -> Result<Vec<String>> {
-    let mut log = Vec::new();
-    for name in entries(path) {
-        if !name.ends_with(".rels") {
-            continue;
-        }
-        let Some(xml) = read_part(path, &name).and_then(|b| String::from_utf8(b).ok()) else {
-            continue;
-        };
-        let Ok(doc) = roxmltree::Document::parse(&xml) else {
-            continue;
-        };
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut drop_ranges = Vec::new();
-        for rel in doc
-            .descendants()
-            .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
-        {
-            let ty = rel.attribute("Type").unwrap_or("");
-            let singleton = ty.contains("/comments") || ty.contains("/vmlDrawing");
-            if singleton && !seen.insert(ty.to_string()) {
-                drop_ranges.push(rel.range());
-            }
-        }
-        if drop_ranges.is_empty() {
-            continue;
-        }
-        let dropped = drop_ranges.len();
-        let mut out = xml.clone();
-        for range in drop_ranges.into_iter().rev() {
-            out.replace_range(range, "");
-        }
-        crate::patch::append_entry(path, &name, out.as_bytes())?;
-        log.push(format!("{name}: 去掉 {dropped} 条重复关系"));
-    }
-    Ok(log)
-}
 
-/// 删掉没有任何关系指向的部件（umya 每次保存都会留下旧的表格/批注部件）
-pub fn prune_orphans(path: &Path) -> Result<Vec<String>> {
-    let all = entries(path);
-    // 收集所有 rels 里出现过的 Target（相对路径统一成 xl/ 开头）
-    let mut referenced: HashSet<String> = HashSet::new();
-    for n in all.iter() {
-        if !n.ends_with(".rels") {
-            continue;
-        }
-        let Some(xml) = read_part(path, n).and_then(|b| String::from_utf8(b).ok()) else {
-            continue;
-        };
-        let dir = n.rsplit_once("_rels/").map(|(d, _)| d).unwrap_or("xl/");
-        for (_id, (_t, target)) in parse_rels(&xml) {
-            let t = target.trim_start_matches('/').to_string();
-            if target.starts_with('/') {
-                referenced.insert(t);
-            } else {
-                // 相对路径：按 rels 所在目录解析
-                let mut parts: Vec<&str> = dir.trim_end_matches('/').split('/').collect();
-                for seg in t.split('/') {
-                    match seg {
-                        ".." => {
-                            parts.pop();
-                        }
-                        "." => {}
-                        other => parts.push(other),
-                    }
-                }
-                referenced.insert(parts.join("/"));
-            }
-        }
-    }
-
-    // 只清理这几类：表格、批注、图表、media
-    let prunable = |n: &str| -> bool {
-        (n.starts_with("xl/tables/") || n.starts_with("xl/comments") || n.starts_with("xl/charts/"))
-            && n.ends_with(".xml")
-    };
-    let mut removed = Vec::new();
-    for n in all.iter() {
-        if !prunable(n) || referenced.contains(n) {
-            continue;
-        }
-        removed.push(n.clone());
-    }
-    crate::patch::remove_entries(path, &removed)?;
-    // Content_Types 里的 Override 也要清掉，否则校验会报“声明了不存在的部件”
-    if !removed.is_empty() {
-        if let Some(xml) = read_part(path, "[Content_Types].xml").and_then(|b| String::from_utf8(b).ok()) {
-            let mut out = String::new();
-            let mut rest = xml.as_str();
-            while let Some(pos) = rest.find("<Override") {
-                let end = rest[pos..].find("/>").map(|e| pos + e + 2).unwrap_or(rest.len());
-                let tag = &rest[pos..end];
-                let drop = removed.iter().any(|r| tag.contains(&format!("PartName=\"/{r}\"")));
-                if !drop {
-                    out.push_str(tag);
-                }
-                rest = &rest[end.min(rest.len())..];
-            }
-            let head_end = xml.find("<Override").unwrap_or(xml.len());
-            let mut merged = String::from(&xml[..head_end]);
-            merged.push_str(&out);
-            if let Some(close) = xml.rfind("</Types>") {
-                merged.push_str(&xml[close..]);
-            }
-            crate::patch::append_entry(path, "[Content_Types].xml", merged.as_bytes())?;
-        }
-    }
-    Ok(removed)
-}
-
-struct StrictRel {
-    target: String,
-    external: bool,
-}
-
-/// 严格 XML 解析 `.rels` 关系表：完整支持非自闭合 `<Relationship></Relationship>`、
-/// 单双引号属性、命名空间前缀（如 `<r:Relationship>`）、XML 注释与实体解码（`&amp;` 等）。
-/// 解析失败或缺少必需属性时返回 `Err`，供孤立媒体裁剪保守中止。
-fn parse_rels_strict(xml: &str) -> Result<Vec<StrictRel>> {
-    let trimmed = xml.trim_start_matches('\u{feff}');
-    let doc = roxmltree::Document::parse(trimmed)?;
-    let root = doc.root_element();
-    anyhow::ensure!(
-        root.tag_name().name() == "Relationships",
-        "unexpected rels root element: {}",
-        root.tag_name().name()
-    );
-    let mut out = Vec::new();
-    for node in root
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
-    {
-        let target = node
-            .attribute("Target")
-            .ok_or_else(|| anyhow::anyhow!("Relationship element missing Target attribute"))?;
-        let external = node
-            .attribute("TargetMode")
-            .is_some_and(|m| m.trim().eq_ignore_ascii_case("external"));
-        out.push(StrictRel {
-            target: target.to_owned(),
-            external,
-        });
-    }
-    Ok(out)
+/// 严格解析 `.rels`；解析失败或关系缺少目标时返回 `Err`，供孤立媒体裁剪保守中止。
+fn parse_rels_strict(xml: &str) -> Result<Vec<crate::package_rels::Rel>> {
+    let doc = roxmltree::Document::parse(xml)?;
+    crate::package_rels::elements(&doc)?
+        .map(|node| {
+            anyhow::ensure!(node.has_attribute("Target"), "Relationship element missing Target attribute");
+            Ok(crate::package_rels::Rel::read(node))
+        })
+        .collect()
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -1411,7 +859,7 @@ pub(crate) fn prune_orphan_media_staged(path: &Path) -> Result<Vec<String>> {
         let Some(bytes) = crate::patch::stage_read_part(path, rels_part) else {
             return Ok(Vec::new());
         };
-        let Ok(xml) = String::from_utf8(bytes) else {
+        let Ok(xml) = crate::xlsx::patch_xml_text(&bytes, rels_part) else {
             return Ok(Vec::new());
         };
         let Ok(rels) = parse_rels_strict(&xml) else {
@@ -1442,11 +890,8 @@ fn split_path(p: &str) -> Vec<String> {
 
 /// 把 rels 里的相对 Target 解析成包内绝对路径
 pub fn resolve_target(rels_name: &str, target: &str) -> String {
-    if target.starts_with('/') {
-        return target.trim_start_matches('/').to_string();
-    }
     let dir = rels_name.rsplit_once("_rels/").map(|(d, _)| d).unwrap_or("");
-    let mut parts = split_path(dir);
+    let mut parts = if target.starts_with('/') { Vec::new() } else { split_path(dir) };
     for seg in split_path(target) {
         match seg.as_str() {
             ".." => {
@@ -1477,109 +922,6 @@ pub(crate) fn relative_to(from_rels: &str, abs: &str) -> String {
     }
 }
 
-/// umya 把工作表从原目录挪到 xl/worksheets/ 时不会搬 rels，
-/// 结果图表/图片/表格的关系全丢。这里按基准文件把关系补到新位置，
-/// 相对路径按新目录重算，并顺带把 Content_Types 里缺的 Override 补上。
-pub fn migrate_sheet_rels(path: &Path, base: &Path) -> Result<Vec<String>> {
-    if !base.exists() {
-        return Ok(Vec::new());
-    }
-    let base_targets = crate::patch::sheet_targets(base)?;
-    let new_targets = crate::patch::sheet_targets(path)?;
-    let mut log = Vec::new();
-    let mut need_override: Vec<String> = Vec::new();
-    let mut pending: Vec<(String, Vec<u8>)> = Vec::new();
-
-    for (sheet, base_part) in base_targets.iter() {
-        let Some(new_part) = new_targets.get(sheet) else { continue };
-        // 路径没变也要检查：umya 偶尔会把表的 rels 整个漏掉（S4 的 30 张图就这样丢的）
-        let base_rels = base_part.replace("worksheets/", "worksheets/_rels/") + ".rels";
-        let Some(old_xml) = read_part_file(base, &base_rels).and_then(|b| String::from_utf8(b).ok()) else {
-            continue;
-        };
-        let new_rels = new_part.replace("worksheets/", "worksheets/_rels/") + ".rels";
-        let existing = read_part(path, &new_rels)
-            .and_then(|b| String::from_utf8(b).ok())
-            .unwrap_or_default();
-        // 已经存在的按「类型 + 目标（解析成绝对路径）」判重，避免换了个 rId 就重复加
-        let have: HashSet<String> = parse_rels(&existing)
-            .values()
-            .map(|(t, target)| format!("{t}|{}", resolve_target(&new_rels, target)))
-            .collect();
-
-        let mut add = String::new();
-        let mut added = 0usize;
-        // 这些类型一张表只能有一条：umya 已经写了自己的版本，就别再塞基准的旧版本
-        let singleton = |ty: &str| ty.contains("/comments\"") || ty.contains("/vmlDrawing\"");
-        let have_singleton: HashSet<String> = parse_rels(&existing)
-            .values()
-            .filter(|(t, _)| singleton(t))
-            .map(|(t, _)| t.clone())
-            .collect();
-
-        for (id, (ty, target)) in parse_rels(&old_xml) {
-            let abs = resolve_target(&base_rels, &target);
-            if have.contains(&format!("{ty}|{abs}")) {
-                continue;
-            }
-            if singleton(&ty) && have_singleton.contains(&ty) {
-                continue;
-            }
-            let rel = relative_to(&new_rels, &abs);
-            add.push_str(&format!(
-                "<Relationship Id=\"{id}\" Type=\"{ty}\" Target=\"{rel}\"/>"
-            ));
-            need_override.push(abs);
-            added += 1;
-        }
-        if add.is_empty() {
-            continue;
-        }
-        let merged = if existing.trim().is_empty() {
-            format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{add}</Relationships>"
-            )
-        } else {
-            existing.replacen(
-                "</Relationships>",
-                &format!("{add}</Relationships>"),
-                1,
-            )
-        };
-        pending.push((new_rels.clone(), merged.into_bytes()));
-        log.push(format!("{sheet}: {base_part} → {new_part}，补 {added} 条关系"));
-    }
-
-    // Content_Types：引用了原来目录下的部件，就要有对应的 Override
-    if !need_override.is_empty() {
-        let base_ct = read_part_file(base, "[Content_Types].xml").and_then(|b| String::from_utf8(b).ok());
-        let new_ct = read_part(path, "[Content_Types].xml").and_then(|b| String::from_utf8(b).ok());
-        if let (Some(base_ct), Some(new_ct)) = (base_ct, new_ct) {
-            let mut add = String::new();
-            for abs in need_override.iter() {
-                let pat = format!("PartName=\"/{abs}\"");
-                if new_ct.contains(&pat) || add.contains(&pat) {
-                    continue;
-                }
-                // 从基准里把这条 Override 原样捞出来
-                if let Some(pos) = base_ct.find(&pat) {
-                    let start = base_ct[..pos].rfind("<Override").unwrap_or(pos);
-                    if let Some(endrel) = base_ct[start..].find("/>") {
-                        add.push_str(&base_ct[start..start + endrel + 2]);
-                    }
-                }
-            }
-            if !add.is_empty() {
-                let merged = new_ct.replacen("</Types>", &format!("{add}</Types>"), 1);
-                pending.push(("[Content_Types].xml".to_string(), merged.into_bytes()));
-                log.push(format!("[Content_Types] 补 {} 条", add.matches("<Override").count()));
-            }
-        }
-    }
-    // 一次重写把所有关系写进去（逐条写会把 100MB 的包重写十几遍）
-    crate::patch::append_entries(path, &pending)?;
-    Ok(log)
-}
 
 /// quotePrefix 是 xf 上的未建模属性，umya 不认它：一旦保存时重建样式表就会丢。
 /// 保存后按「哪些格需要它」补一条带 quotePrefix="1" 的 xf，并把格的 s= 指过去。
@@ -1999,16 +1341,6 @@ fn split_xf(block: &str) -> Vec<String> {
     out
 }
 
-fn cell_name(r: u32, c: u32) -> String {
-    let mut n = c + 1;
-    let mut s = String::new();
-    while n > 0 {
-        let rem = ((n - 1) % 26) as u8;
-        s.insert(0, (b'A' + rem) as char);
-        n = (n - 1) / 26;
-    }
-    format!("{s}{}", r + 1)
-}
 
 fn attr_num(tag: &str, key: &str) -> Option<usize> {
     let pat = format!("{key}=\"");

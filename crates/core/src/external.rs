@@ -781,25 +781,10 @@ pub fn write_sources_from(
 
     let mut parts: Vec<(String, Vec<u8>)> = vec![("docProps/custom.xml".into(), xml.into_bytes())];
     // 关系与内容类型（已有就不重复加）
-    let rels = crate::fixups::read_part(path, "_rels/.rels")
-        .and_then(|b| String::from_utf8(b).ok())
-        .unwrap_or_default();
-    if !rels.contains("custom-properties") && !rels.is_empty() {
-        let max_id = rels
-            .match_indices("Id=\"rId")
-            .filter_map(|(i, _)| {
-                let after = &rels[i + 7..];
-                after.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().ok()
-            })
-            .max()
-            .unwrap_or(0);
-        let rel = format!(
-            "<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties\" Target=\"docProps/custom.xml\"/>",
-            max_id + 1
-        );
-        if let Some(i) = rels.rfind("</Relationships>") {
-            parts.push(("_rels/.rels".into(), format!("{}{}{}", &rels[..i], rel, &rels[i..]).into_bytes()));
-        }
+    if let Some(rels) = crate::package_rels::read(path, crate::package_rels::ROOT)?
+        && let Some(linked) = crate::package_rels::link_custom_props(&rels)?
+    {
+        parts.push((crate::package_rels::ROOT.into(), linked.into_bytes()));
     }
     if let Some(ct) = crate::fixups::read_part(path, "[Content_Types].xml").and_then(|b| String::from_utf8(b).ok()) {
         if !ct.contains("/docProps/custom.xml") {
@@ -824,22 +809,11 @@ fn remove_custom_part(path: &std::path::Path) -> anyhow::Result<()> {
         return Ok(());
     }
     crate::patch::remove_entry(path, PART)?;
-    if let Some(rels) = crate::fixups::read_part(path, "_rels/.rels").and_then(|b| String::from_utf8(b).ok()) {
-        let mut out = String::with_capacity(rels.len());
-        let mut rest = rels.as_str();
-        while let Some(i) = crate::patch::find_exact_open_tag(rest, "<Relationship") {
-            out.push_str(&rest[..i]);
-            let Some(end) = crate::patch::xml_element_end(rest, i, "</Relationship>") else { break };
-            let rel = &rest[i..end];
-            if !(rel.contains("custom-properties") && rel.contains(PART)) {
-                out.push_str(rel);
-            }
-            rest = &rest[end..];
-        }
-        out.push_str(rest);
-        if out != rels {
-            crate::fixups::write_parts(path, &[("_rels/.rels".into(), out.into_bytes())])?;
-        }
+    use crate::package_rels as rels;
+    if let Some(root) = rels::read(path, rels::ROOT)?
+        && let Some(kept) = rels::remove(&root, |rel| rel.is("custom-properties"))?
+    {
+        crate::fixups::write_parts(path, &[(rels::ROOT.into(), kept.into_bytes())])?;
     }
     if let Some(ct) = crate::fixups::read_part(path, "[Content_Types].xml").and_then(|b| String::from_utf8(b).ok()) {
         let needle = "<Override PartName=\"/docProps/custom.xml\"";

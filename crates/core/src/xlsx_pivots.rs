@@ -2,6 +2,7 @@
 //! baseline. Imported pivots and parts shared with retained relationships stay
 //! intact; the current pending model is attached again after serialization.
 
+use crate::package_rels::part_for as rels_of;
 use anyhow::{Context, Result};
 use quick_xml::{Reader, Writer, events::{BytesStart, Event}};
 use std::{collections::{HashMap, HashSet}, path::Path};
@@ -35,41 +36,17 @@ fn owner(rels: &str) -> Option<String> {
     Some(format!("{dir}/{}", file.strip_suffix(".rels")?))
 }
 
-fn rels_of(part: &str) -> String {
-    let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
-    if dir.is_empty() { format!("_rels/{file}.rels") } else { format!("{dir}/_rels/{file}.rels") }
-}
-
-fn resolve(part: &str, target: &str) -> String {
-    let path = if target.starts_with('/') { target.to_owned() } else {
-        let dir = part.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
-        format!("{dir}/{target}")
-    };
-    let mut components = Vec::new();
-    for component in path.split('/') {
-        match component { "" | "." => {}, ".." => { components.pop(); }, _ => components.push(component) }
-    }
-    components.join("/")
-}
 
 fn relationships(xml: &[u8], part: &str) -> Result<Vec<Relationship>> {
-    let mut reader = Reader::from_reader(xml);
-    let mut found = Vec::new();
-    loop {
-        match reader.read_event()? {
-            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "Relationship" => {
-                found.push(Relationship {
-                    id: attr(&e, "Id").context("关系缺少 Id")?,
-                    kind: attr(&e, "Type").unwrap_or_default(),
-                    target: if attr(&e, "TargetMode").as_deref() == Some("External") { None }
-                        else { attr(&e, "Target").map(|target| resolve(part, &target)) },
-                });
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-    Ok(found)
+    let rels_part = rels_of(part);
+    let xml = crate::xlsx::patch_xml_text(xml, &rels_part)?;
+    crate::package_rels::parse(&xml)?
+        .into_iter()
+        .map(|rel| {
+            anyhow::ensure!(!rel.id.is_empty(), "关系缺少 Id");
+            Ok(Relationship { target: rel.part(&rels_part), id: rel.id, kind: rel.kind })
+        })
+        .collect()
 }
 
 fn tag_attr(xml: &[u8], tag: &str, attribute: &str) -> Result<Option<String>> {

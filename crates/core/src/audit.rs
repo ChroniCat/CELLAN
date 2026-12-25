@@ -5112,10 +5112,8 @@ fn build_audit_xml_parts(log: &AuditLog) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, S
          <ds:datastoreItem ds:itemID=\"{guid}\" xmlns:ds=\"http://schemas.openxmlformats.org/officeDocument/2006/customXml\">\
          <ds:schemaRefs><ds:schemaRef ds:uri=\"{AUDIT_XML_NS}\"/></ds:schemaRefs></ds:datastoreItem>"
     );
-    let item_rels_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n\
-        <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
-        <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps\" Target=\"cellanAuditProps.xml\"/>\
-        </Relationships>";
+    use crate::package_rels::{document, Rel};
+    let item_rels_xml = document(&[Rel::office("rId1", "customXmlProps", "cellanAuditProps.xml")]);
     let marker = if log.is_strict_tamper_alert() {
         format!("v1|{}|{}|strict", log.doc_id, log.head_seq())
     } else {
@@ -5124,7 +5122,7 @@ fn build_audit_xml_parts(log: &AuditLog) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, S
     Ok((
         audit_xml.into_bytes(),
         props_xml.into_bytes(),
-        item_rels_xml.as_bytes().to_vec(),
+        item_rels_xml.into_bytes(),
         marker,
     ))
 }
@@ -5175,7 +5173,7 @@ pub(crate) fn plan_zip_audit_patch<R: Read + Seek>(
             return None;
         }
         if let Some(b) = replace_parts.get(name).or_else(|| new_parts.get(name)) {
-            return String::from_utf8(b.clone()).ok();
+            return crate::xlsx::patch_xml_text(b, name).ok().map(|text| text.into_owned());
         }
         let mut entry = zip.by_name(name).ok()?;
         let bytes = crate::fixups::read_zip_entry_limited(
@@ -5183,7 +5181,7 @@ pub(crate) fn plan_zip_audit_patch<R: Read + Seek>(
             crate::fixups::MAX_META_PART_BYTES,
         )
         .ok()?;
-        String::from_utf8(bytes).ok()
+        crate::xlsx::patch_xml_text(&bytes, name).ok().map(|text| text.into_owned())
     };
 
     let put_part = |zip: &zip::ZipArchive<R>,
@@ -5235,35 +5233,33 @@ pub(crate) fn plan_zip_audit_patch<R: Read + Seek>(
 
     for part in &old_parts {
         del_part(replace_parts, new_parts, deleted, part);
-        if let Some(rels_part) = customxml_rels_path(part) {
-            if let Some(rels_xml) =
-                read_part_text(zip, replace_parts, new_parts, deleted, &rels_part)
-            {
-                for prop_target in extract_rel_targets(&rels_xml) {
-                    let resolved = resolve_customxml_target(&prop_target);
-                    del_part(replace_parts, new_parts, deleted, &resolved);
-                    if let Some(ct_xml) = read_part_text(
+        let rels_part = crate::package_rels::part_for(part);
+        if let Some(rels_xml) =
+            read_part_text(zip, replace_parts, new_parts, deleted, &rels_part)
+        {
+            for resolved in customxml_companions(&rels_part, &rels_xml) {
+                del_part(replace_parts, new_parts, deleted, &resolved);
+                if let Some(ct_xml) = read_part_text(
+                    zip,
+                    replace_parts,
+                    new_parts,
+                    deleted,
+                    "[Content_Types].xml",
+                ) && let Some(next_ct) =
+                    remove_content_type_override_xml(&ct_xml, &format!("/{resolved}"))
+                {
+                    put_part(
                         zip,
                         replace_parts,
                         new_parts,
                         deleted,
-                        "[Content_Types].xml",
-                    ) && let Some(next_ct) =
-                        remove_content_type_override_xml(&ct_xml, &format!("/{resolved}"))
-                    {
-                        put_part(
-                            zip,
-                            replace_parts,
-                            new_parts,
-                            deleted,
-                            "[Content_Types].xml".to_owned(),
-                            next_ct.into_bytes(),
-                        );
-                    }
+                        "[Content_Types].xml".to_owned(),
+                        next_ct.into_bytes(),
+                    );
                 }
             }
-            del_part(replace_parts, new_parts, deleted, &rels_part);
         }
+        del_part(replace_parts, new_parts, deleted, &rels_part);
         if let Some(wb_rels) = read_part_text(
             zip,
             replace_parts,
@@ -5395,7 +5391,7 @@ pub(crate) fn plan_zip_audit_patch<R: Read + Seek>(
         deleted,
         "xl/_rels/workbook.xml.rels",
     ) && let Some(next_rels) =
-        add_workbook_customxml_rel_xml(&wb_rels, "../customXml/cellanAudit.xml")
+        add_workbook_customxml_rel_xml(&wb_rels, "../customXml/cellanAudit.xml")?
     {
         put_part(
             zip,
@@ -5458,7 +5454,7 @@ pub(crate) fn plan_zip_audit_patch<R: Read + Seek>(
             );
             if let Some(root_rels) =
                 read_part_text(zip, replace_parts, new_parts, deleted, "_rels/.rels")
-                && let Some(next_rels) = ensure_root_custom_props_rel_xml(&root_rels)
+                && let Some(next_rels) = crate::package_rels::link_custom_props(&root_rels)?
             {
                 put_part(
                     zip,
@@ -5512,23 +5508,24 @@ pub(crate) fn stage_package_audit(path: &Path, wb: &Workbook) -> Result<()> {
         return Ok(());
     }
 
+    use crate::package_rels as rels;
     // 1. 清理包里所有旧的 cellanAudit 部件（包括 Excel 改名后的 customXml/itemN.xml）
     let old_parts = find_existing_audit_customxml_parts(path);
     for part in &old_parts {
         let _ = crate::patch::remove_entry(path, part);
-        if let Some(rels_part) = customxml_rels_path(part) {
-            if let Some(rels_bytes) = crate::fixups::read_part(path, &rels_part) {
-                if let Ok(rels_xml) = String::from_utf8(rels_bytes) {
-                    for prop_target in extract_rel_targets(&rels_xml) {
-                        let resolved = resolve_customxml_target(&prop_target);
-                        let _ = crate::patch::remove_entry(path, &resolved);
-                        remove_content_type_override(path, &format!("/{resolved}"))?;
-                    }
-                }
+        let rels_part = rels::part_for(part);
+        if let Some(rels_xml) = rels::read(path, &rels_part)? {
+            for companion in customxml_companions(&rels_part, &rels_xml) {
+                let _ = crate::patch::remove_entry(path, &companion);
+                remove_content_type_override(path, &format!("/{companion}"))?;
             }
-            let _ = crate::patch::remove_entry(path, &rels_part);
         }
-        remove_workbook_rel_by_target(path, part)?;
+        let _ = crate::patch::remove_entry(path, &rels_part);
+        if let Some(book) = rels::read(path, rels::WORKBOOK)?
+            && let Some(updated) = remove_workbook_rel_by_target_xml(&book, part)
+        {
+            crate::patch::append_entry(path, rels::WORKBOOK, updated.as_bytes())?;
+        }
         remove_content_type_override(path, &format!("/{part}"))?;
     }
 
@@ -5552,7 +5549,11 @@ pub(crate) fn stage_package_audit(path: &Path, wb: &Workbook) -> Result<()> {
     )?;
 
     // 3. 在 xl/_rels/workbook.xml.rels 注册 customXml 关系
-    add_workbook_customxml_rel(path, "../customXml/cellanAudit.xml")?;
+    if let Some(book) = rels::read(path, rels::WORKBOOK)?
+        && let Some(updated) = add_workbook_customxml_rel_xml(&book, "../customXml/cellanAudit.xml")?
+    {
+        crate::patch::append_entry(path, rels::WORKBOOK, updated.as_bytes())?;
+    }
 
     // 4. 在 [Content_Types].xml 注册 Override
     ensure_content_type_override(path, "/customXml/cellanAudit.xml", "application/xml")?;
@@ -6214,119 +6215,36 @@ fn find_existing_audit_customxml_parts(path: &Path) -> Vec<String> {
     found
 }
 
-fn customxml_rels_path(part: &str) -> Option<String> {
-    let file = part.strip_prefix("customXml/").or_else(|| part.strip_prefix("customxml/"))?;
-    Some(format!("customXml/_rels/{file}.rels"))
+/// `itemProps` 等由某个自定义 XML 部件引用的附属部件。
+fn customxml_companions(rels_part: &str, rels_xml: &str) -> Vec<String> {
+    crate::package_rels::list(rels_xml)
+        .iter()
+        .filter_map(|rel| rel.part(rels_part))
+        .filter(|part| part.to_ascii_lowercase().starts_with("customxml/"))
+        .collect()
 }
 
-fn resolve_customxml_target(target: &str) -> String {
-    let t = target.trim_start_matches('/');
-    if t.starts_with("customXml/") || t.starts_with("customxml/") {
-        t.to_string()
-    } else {
-        format!("customXml/{}", t.trim_start_matches("./"))
-    }
-}
-
-fn extract_rel_targets(rels_xml: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut reader = quick_xml::Reader::from_str(rels_xml);
-    loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Empty(e)) | Ok(quick_xml::events::Event::Start(e))
-                if e.local_name().as_ref() == "Relationship" =>
-            {
-                for a in e.attributes().flatten() {
-                    if a.key.as_ref() == "Target" {
-                        out.push(a.value.to_string());
-                    }
-                }
-            }
-            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-    }
-    out
-}
 
 fn remove_workbook_rel_by_target_xml(xml: &str, part_name: &str) -> Option<String> {
-    let want_rel = format!("../{part_name}");
-    let want_abs = format!("/{part_name}");
-    let mut out = String::with_capacity(xml.len());
-    let mut rest = xml;
-    let mut changed = false;
-    while let Some(pos) = crate::patch::find_exact_open_tag(rest, "<Relationship") {
-        out.push_str(&rest[..pos]);
-        let end = crate::patch::xml_element_end(rest, pos, "</Relationship>")
-            .unwrap_or(rest.len());
-        let tag = &rest[pos..end];
-        if tag.contains(&format!("Target=\"{want_rel}\""))
-            || tag.contains(&format!("Target=\"{want_abs}\""))
-            || tag.contains(&format!("Target=\"{part_name}\""))
-        {
-            changed = true;
-        } else {
-            out.push_str(tag);
-        }
-        rest = &rest[end..];
-    }
-    out.push_str(rest);
-    changed.then_some(out)
+    use crate::package_rels as rels;
+    rels::remove(xml, |rel| {
+        rel.target == part_name || rel.part(rels::WORKBOOK).is_some_and(|part| part.eq_ignore_ascii_case(part_name))
+    })
+    .ok()
+    .flatten()
 }
 
-fn remove_workbook_rel_by_target(path: &Path, part_name: &str) -> Result<()> {
-    let Some(bytes) = crate::fixups::read_part(path, "xl/_rels/workbook.xml.rels") else {
-        return Ok(());
-    };
-    let Ok(xml) = String::from_utf8(bytes) else {
-        return Ok(());
-    };
-    if let Some(updated) = remove_workbook_rel_by_target_xml(&xml, part_name) {
-        crate::patch::append_entry(path, "xl/_rels/workbook.xml.rels", updated.as_bytes())?;
+
+fn add_workbook_customxml_rel_xml(xml: &str, target: &str) -> Result<Option<String>> {
+    use crate::package_rels as rels;
+    let known = rels::parse(xml)?;
+    if known.iter().any(|rel| rel.target == target) {
+        return Ok(None);
     }
-    Ok(())
+    let id = rels::next_id(known.iter().map(|rel| rel.id.as_str()));
+    rels::append(xml, &[rels::Rel::office(id, "customXml", target)]).map(Some)
 }
 
-fn add_workbook_customxml_rel_xml(xml: &str, target: &str) -> Option<String> {
-    if xml.contains(&format!("Target=\"{target}\"")) {
-        return None;
-    }
-    let max_id = xml
-        .match_indices("Id=\"rId")
-        .filter_map(|(i, _)| {
-            xml[i + 7..]
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .parse::<u32>()
-                .ok()
-        })
-        .max()
-        .unwrap_or(0);
-    let rel = format!(
-        "<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\" Target=\"{target}\"/>",
-        max_id + 1
-    );
-    let pos = xml.rfind("</Relationships>")?;
-    let mut updated = String::with_capacity(xml.len() + rel.len());
-    updated.push_str(&xml[..pos]);
-    updated.push_str(&rel);
-    updated.push_str(&xml[pos..]);
-    Some(updated)
-}
-
-fn add_workbook_customxml_rel(path: &Path, target: &str) -> Result<()> {
-    let Some(bytes) = crate::fixups::read_part(path, "xl/_rels/workbook.xml.rels") else {
-        return Ok(());
-    };
-    let Ok(xml) = String::from_utf8(bytes) else {
-        return Ok(());
-    };
-    if let Some(updated) = add_workbook_customxml_rel_xml(&xml, target) {
-        crate::patch::append_entry(path, "xl/_rels/workbook.xml.rels", updated.as_bytes())?;
-    }
-    Ok(())
-}
 
 fn remove_content_type_override_xml(xml: &str, part_name_with_slash: &str) -> Option<String> {
     let pat = format!("PartName=\"{part_name_with_slash}\"");
@@ -6400,47 +6318,10 @@ fn ensure_content_type_override(
     Ok(())
 }
 
-fn ensure_root_custom_props_rel_xml(rels: &str) -> Option<String> {
-    if rels.contains("custom-properties") {
-        return None;
-    }
-    let max_id = rels
-        .match_indices("Id=\"rId")
-        .filter_map(|(i, _)| {
-            rels[i + 7..]
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .parse::<u32>()
-                .ok()
-        })
-        .max()
-        .unwrap_or(0);
-    let rel = format!(
-        "<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties\" Target=\"docProps/custom.xml\"/>",
-        max_id + 1
-    );
-    let pos = rels.rfind("</Relationships>")?;
-    Some(format!("{}{}{}", &rels[..pos], rel, &rels[pos..]))
-}
 
-fn remove_root_custom_props_rel_xml(rels: &str) -> Option<String> {
-    if !rels.contains("docProps/custom.xml") {
-        return None;
-    }
-    let mut out = String::with_capacity(rels.len());
-    let mut r = rels;
-    while let Some(pos) = crate::patch::find_exact_open_tag(r, "<Relationship") {
-        out.push_str(&r[..pos]);
-        let end = crate::patch::xml_element_end(r, pos, "</Relationship>").unwrap_or(r.len());
-        let tag = &r[pos..end];
-        if !tag.contains("docProps/custom.xml") {
-            out.push_str(tag);
-        }
-        r = &r[end..];
-    }
-    out.push_str(r);
-    Some(out)
+fn remove_root_custom_props_rel_xml(xml: &str) -> Option<String> {
+    use crate::package_rels as rels;
+    rels::remove(xml, |rel| rel.part(rels::ROOT).is_some_and(|part| part == "docProps/custom.xml")).ok().flatten()
 }
 
 enum CustomPropUpdate {
@@ -6667,9 +6548,8 @@ fn upsert_custom_prop(path: &Path, prop_name: &str, value: Option<&str>) -> Resu
         CustomPropUpdate::Unchanged => {}
         CustomPropUpdate::CreateNew(xml) => {
             crate::patch::append_entry(path, PART, xml.as_bytes())?;
-            if let Some(rels) = crate::fixups::read_part(path, "_rels/.rels")
-                .and_then(|b| String::from_utf8(b).ok())
-                && let Some(updated) = ensure_root_custom_props_rel_xml(&rels)
+            if let Some(rels) = crate::package_rels::read(path, crate::package_rels::ROOT)?
+                && let Some(updated) = crate::package_rels::link_custom_props(&rels)?
             {
                 crate::patch::append_entry(path, "_rels/.rels", updated.as_bytes())?;
             }
@@ -6685,8 +6565,7 @@ fn upsert_custom_prop(path: &Path, prop_name: &str, value: Option<&str>) -> Resu
         CustomPropUpdate::RemovePart => {
             let _ = crate::patch::remove_entry(path, PART);
             remove_content_type_override(path, "/docProps/custom.xml")?;
-            if let Some(rels) = crate::fixups::read_part(path, "_rels/.rels")
-                .and_then(|b| String::from_utf8(b).ok())
+            if let Some(rels) = crate::package_rels::read(path, crate::package_rels::ROOT)?
                 && let Some(updated) = remove_root_custom_props_rel_xml(&rels)
             {
                 crate::patch::append_entry(path, "_rels/.rels", updated.as_bytes())?;

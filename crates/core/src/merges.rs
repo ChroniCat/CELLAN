@@ -114,34 +114,11 @@ pub fn load_layout(path: &Path) -> Result<HashMap<String, SheetLayout>> {
     // 2) rels：r:id → 目标文件
     let mut targets: HashMap<String, String> = HashMap::new();
     let mut rels_xml = String::new();
-    if let Some(xml) = crate::fixups::read_zip_part_string_limited(
-        &mut zip,
-        "xl/_rels/workbook.xml.rels",
-        crate::fixups::MAX_META_PART_BYTES,
-    ) {
+    if let Ok(xml) = crate::xlsx::read_zip_text(&mut zip, crate::package_rels::WORKBOOK) {
         rels_xml = xml;
-        let mut r = Reader::from_str(&rels_xml);
-        loop {
-            match r.read_event() {
-                Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.name().as_ref().ends_with("Relationship") => {
-                    let mut id = String::new();
-                    let mut target = String::new();
-                    for a in e.attributes().flatten() {
-                        let key = a.key.as_ref();
-                        let val = crate::model::xml_unescape(&a.value.to_string());
-                        if key == "Id" {
-                            id = val;
-                        } else if key == "Target" {
-                            target = val;
-                        }
-                    }
-                    if !id.is_empty() && !target.is_empty() {
-                        targets.insert(id, target);
-                    }
-                }
-                Ok(Event::Eof) => break,
-                Err(_) => break,
-                _ => {}
+        for rel in crate::package_rels::list(&rels_xml) {
+            if !rel.id.is_empty() && !rel.target.is_empty() {
+                targets.insert(rel.id, rel.target);
             }
         }
     }

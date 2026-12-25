@@ -2862,25 +2862,19 @@ fn load_charts_for_part<R: std::io::Read + std::io::Seek>(
     theme: Option<&crate::style_theme::ThemeBook>,
 ) -> Result<Vec<Chart>> {
     let dbg = std::env::var("SC_CHART_DBG").is_ok();
-    let rels_path = match sheet_path.rsplit_once('/') {
-        Some((dir, base)) => format!("{dir}/_rels/{base}.rels"),
-        None => return Ok(Vec::new()),
-    };
+    let rels_path = crate::package_rels::part_for(sheet_path);
     if zip.index_for_name(&rels_path).is_none() {
         return Ok(Vec::new());
     }
     let rels_xml = crate::xlsx::read_zip_text(zip, &rels_path)?;
-    let Some(drawing_target) = find_rel_target(&rels_xml, "/drawing") else {
+    let Some(drawing_path) =
+        crate::package_rels::list(&rels_xml).iter().find(|rel| rel.is("drawing")).and_then(|rel| rel.part(&rels_path))
+    else {
         if dbg {
             eprintln!("[chart] sheet rels 里没有 drawing 关系");
         }
         return Ok(Vec::new());
     };
-    let sheet_dir = match sheet_path.rsplit_once('/') {
-        Some((d, _)) => format!("{d}/"),
-        None => "xl/".into(),
-    };
-    let drawing_path = normalize(&sheet_dir, &drawing_target);
     let drawing_xml: std::sync::Arc<str> = match drawing_cache {
         Some(cache) => cache.get_or_read_result(zip, &drawing_path)?,
         None => crate::xlsx::read_zip_text(zip, &drawing_path)?.into(),
@@ -2891,52 +2885,17 @@ fn load_charts_for_part<R: std::io::Read + std::io::Seek>(
         return Ok(Vec::new());
     }
 
-    let d_rels = match drawing_path.rsplit_once('/') {
-        Some((dir, base)) => format!("{dir}/_rels/{base}.rels"),
-        None => return Ok(Vec::new()),
-    };
+    let d_rels = crate::package_rels::part_for(&drawing_path);
     let d_rels_ok = zip.index_for_name(&d_rels).is_some();
     if !d_rels_ok {
         anyhow::bail!("drawing 部件 {drawing_path} 有图表引用，但缺少关系部件 {d_rels}");
     }
     let d_rels_xml = crate::xlsx::read_zip_text(zip, &d_rels)?;
-    let mut chart_targets: HashMap<String, (String, bool)> = HashMap::new();
-    {
-        let mut r = Reader::from_str(&d_rels_xml);
-        loop {
-            match r.read_event() {
-                Ok(Event::Empty(e)) | Ok(Event::Start(e))
-                    if e.name().as_ref().ends_with("Relationship") =>
-                {
-                    let mut id = String::new();
-                    let mut target = String::new();
-                    let mut ty = String::new();
-                    for a in e.attributes().flatten() {
-                        let k = a.key.as_ref();
-                        let v = crate::model::xml_unescape(&a.value.to_string());
-                        if k == "Id" {
-                            id = v;
-                        } else if k == "Target" {
-                            target = v;
-                        } else if k == "Type" {
-                            ty = v;
-                        }
-                    }
-                    let tl = ty.to_ascii_lowercase();
-                    if (tl.ends_with("/chart") || tl.ends_with("/chartex")) && !id.is_empty() {
-                        let ddir = match drawing_path.rsplit_once('/') {
-                            Some((d, _)) => format!("{d}/"),
-                            None => "xl/drawings/".into(),
-                        };
-                        let is_ex = tl.ends_with("/chartex");
-                        chart_targets.insert(id, (normalize(&ddir, &target), is_ex));
-                    }
-                }
-                Ok(Event::Eof) | Err(_) => break,
-                _ => {}
-            }
-        }
-    }
+    let chart_targets: HashMap<String, (String, bool)> = crate::package_rels::list(&d_rels_xml)
+        .into_iter()
+        .filter(|rel| !rel.id.is_empty() && (rel.is("chart") || rel.is("chartEx")))
+        .filter_map(|rel| Some((rel.id.clone(), (rel.part(&d_rels)?, rel.is("chartEx")))))
+        .collect();
 
     if dbg {
         eprintln!("[chart] drawing={drawing_path} 关系={:?}", chart_targets);
@@ -3063,52 +3022,6 @@ pub(crate) fn load_charts_all_from_zip<R: std::io::Read + std::io::Seek>(
     Ok(out)
 }
 
-fn normalize(base: &str, target: &str) -> String {
-    if target.starts_with('/') {
-        return target.trim_start_matches('/').to_string();
-    }
-    let joined = format!("{base}{target}");
-    let mut parts: Vec<&str> = Vec::new();
-    for p in joined.split('/') {
-        match p {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
-        }
-    }
-    parts.join("/")
-}
-
-fn find_rel_target(xml: &str, type_suffix: &str) -> Option<String> {
-    let mut r = Reader::from_str(xml);
-    loop {
-        match r.read_event() {
-            Ok(Event::Empty(e)) | Ok(Event::Start(e))
-                if e.name().as_ref().ends_with("Relationship") =>
-            {
-                let mut ty = String::new();
-                let mut target = String::new();
-                for a in e.attributes().flatten() {
-                    let k = a.key.as_ref();
-                    let v = crate::model::xml_unescape(&a.value.to_string());
-                    if k == "Type" {
-                        ty = v;
-                    } else if k == "Target" {
-                        target = v;
-                    }
-                }
-                if ty.ends_with(type_suffix) && !target.is_empty() {
-                    return Some(target);
-                }
-            }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-    }
-    None
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ParsedChartAnchor {

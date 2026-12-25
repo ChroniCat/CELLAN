@@ -11,13 +11,13 @@
 #[path = "pivot_number_formats.rs"]
 pub(crate) mod number_formats;
 
+use crate::package_rels::{self as rels, part_for as rels_path};
 use anyhow::{Context, Result, ensure};
 use quick_xml::{Reader, Writer, XmlVersion, events::{BytesStart, Event}};
 use std::{collections::{HashMap, HashSet}, path::Path};
 
 const MAIN_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-const PACKAGE_REL_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 
 use crate::pivot_parts2::esc;
 
@@ -151,12 +151,8 @@ fn append_at(xml: &[u8], parent: &str, parent_depth: usize, children: &[BytesSta
 }
 
 fn add_relationship(xml: &[u8], id: &str, kind: &str, target: &str) -> Result<Vec<u8>> {
-    let mut rel = BytesStart::new("Relationship");
-    rel.push_attribute(("xmlns", PACKAGE_REL_NS));
-    rel.push_attribute(("Id", id));
-    rel.push_attribute(("Type", format!("{REL_NS}/{kind}").as_str()));
-    rel.push_attribute(("Target", target));
-    append_element(xml, "Relationships", &[rel])
+    let xml = crate::xlsx::patch_xml_text(xml, "关系部件")?;
+    Ok(rels::append(&xml, &[rels::Rel::office(id, kind, target)])?.into_bytes())
 }
 
 fn add_cache_registration(xml: &[u8], id: u32, rid: &str) -> Result<Vec<u8>> {
@@ -202,10 +198,6 @@ fn add_cache_registration(xml: &[u8], id: u32, rid: &str) -> Result<Vec<u8>> {
     Ok(writer.into_inner())
 }
 
-fn rels_path(part: &str) -> String {
-    let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
-    if dir.is_empty() { format!("_rels/{file}.rels") } else { format!("{dir}/_rels/{file}.rels") }
-}
 
 fn resolve_target(owner: &str, target: &str) -> Result<String> {
     let mut pieces: Vec<_> = if target.starts_with('/') { Vec::new() }
@@ -222,12 +214,7 @@ fn resolve_target(owner: &str, target: &str) -> Result<String> {
 }
 
 fn relative_target(owner: &str, target: &str) -> String {
-    let from: Vec<_> = owner.rsplit_once('/').map(|(dir, _)| dir.split('/').collect()).unwrap_or_default();
-    let to: Vec<_> = target.split('/').collect();
-    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
-    let mut pieces = vec![".."; from.len() - common];
-    pieces.extend(&to[common..]);
-    pieces.join("/")
+    crate::fixups::relative_to(&rels_path(owner), target)
 }
 
 fn available_id(mut free: impl FnMut(u32) -> bool) -> Result<u32> {
@@ -340,7 +327,7 @@ impl AttachmentPlan {
         let sheet_rels = if parts.contains(&sheet_rels_part) {
             read_part(path, staged, &mut disk_zip, &sheet_rels_part)?
         } else {
-            format!("<Relationships xmlns=\"{PACKAGE_REL_NS}\"/>").into_bytes()
+            rels::document(&[]).into_bytes()
         };
         let sheet_ids = relationship_ids(&sheet_rels)?;
         let mut reserved = parts.clone();
@@ -415,9 +402,11 @@ fn write_parts(
 
     // A PivotTable is an implicit worksheet relationship, not a worksheet XML
     // child. Its own relationship to the cache is also required by OPC.
-    let table_conn = format!(
-        "<Relationships xmlns=\"{PACKAGE_REL_NS}\"><Relationship Id=\"rId1\" Type=\"{REL_NS}/pivotCacheDefinition\" Target=\"../pivotCache/pivotCacheDefinition{cache_id}.xml\"/></Relationships>"
-    );
+    let table_conn = rels::document(&[rels::Rel::office(
+        "rId1",
+        "pivotCacheDefinition",
+        format!("../pivotCache/pivotCacheDefinition{cache_id}.xml"),
+    )]);
     let workbook = add_cache_registration(&plan.workbook, cache_id, &plan.cache_rid)?;
     let workbook_rels = add_relationship(&plan.workbook_rels, &plan.cache_rid,
         "pivotCacheDefinition", &format!("pivotCache/pivotCacheDefinition{cache_id}.xml"))?;
@@ -448,12 +437,8 @@ fn write_parts(
     ];
     if let Some(records_xml) = records {
         let cache_rels = format!("xl/pivotCache/_rels/pivotCacheDefinition{cache_id}.xml.rels");
-        let cache_conn = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
-<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheRecords\" Target=\"pivotCacheRecords{cache_id}.xml\"/>\
-</Relationships>"
-        );
+        let cache_conn =
+            rels::document(&[rels::Rel::office("rId1", "pivotCacheRecords", format!("pivotCacheRecords{cache_id}.xml"))]);
         entries.push((records_part, records_xml.into_bytes()));
         entries.push((cache_rels, cache_conn.into_bytes()));
     }
@@ -745,7 +730,7 @@ pub(crate) fn attach_shared_group_for_session_wb(
             let srels = if parts.contains(&srels_part) {
                 read_part(path, staged, &mut disk_zip, &srels_part)?
             } else {
-                format!("<Relationships xmlns=\"{PACKAGE_REL_NS}\"/>").into_bytes()
+                rels::document(&[]).into_bytes()
             };
             let sids = relationship_ids(&srels)?;
             sheet_state.insert(sp.clone(), (srels, sids));
@@ -804,9 +789,11 @@ pub(crate) fn attach_shared_group_for_session_wb(
     let mut def = prepared.build_cache_def_xml(wb, &refreshed_by);
     apply_named_source_override(wb, host, &mut def)?;
 
-    let table_conn = format!(
-        "<Relationships xmlns=\"{PACKAGE_REL_NS}\"><Relationship Id=\"rId1\" Type=\"{REL_NS}/pivotCacheDefinition\" Target=\"../pivotCache/pivotCacheDefinition{cache_id}.xml\"/></Relationships>"
-    );
+    let table_conn = rels::document(&[rels::Rel::office(
+        "rId1",
+        "pivotCacheDefinition",
+        format!("../pivotCache/pivotCacheDefinition{cache_id}.xml"),
+    )]);
     let workbook = add_cache_registration(&workbook, cache_id, &cache_rid)?;
     let workbook_rels = add_relationship(
         &workbook_rels,
@@ -825,12 +812,8 @@ pub(crate) fn attach_shared_group_for_session_wb(
     entries.push((cache_part.clone(), def.into_bytes()));
     if let Some(records_xml) = &prepared.records_xml {
         let cache_rels = format!("xl/pivotCache/_rels/pivotCacheDefinition{cache_id}.xml.rels");
-        let cache_conn = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
-<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheRecords\" Target=\"pivotCacheRecords{cache_id}.xml\"/>\
-</Relationships>"
-        );
+        let cache_conn =
+            rels::document(&[rels::Rel::office("rId1", "pivotCacheRecords", format!("pivotCacheRecords{cache_id}.xml"))]);
         entries.push((records_part, records_xml.as_bytes().to_vec()));
         entries.push((cache_rels, cache_conn.into_bytes()));
     }
@@ -1159,11 +1142,8 @@ fn sheet_cache_targets(entries: &[(String, Vec<u8>)], sheet: &str) -> (Vec<Strin
     };
 
     // 工作表 rels：找到它挂的 pivotTable 部件
-    let (dir, file) = match sheet_part.rsplit_once('/') {
-        Some((d, f)) => (d, f),
-        None => ("xl", sheet_part.as_str()),
-    };
-    let rels_name = format!("{dir}/_rels/{file}.rels");
+    let dir = sheet_part.rsplit_once('/').map_or("xl", |(dir, _)| dir);
+    let rels_name = rels_path(&sheet_part);
     let Some(srels) = text_of(entries, &rels_name) else {
         return (caches, tables);
     };
