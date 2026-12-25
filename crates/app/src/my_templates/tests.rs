@@ -547,7 +547,8 @@ fn damaged_index_and_missing_file_do_not_block_templates() {
     p.click("甲");
     p.settle();
     assert_eq!(p.app.doc_uid, uid);
-    assert!(!p.app.app.my_templates.items().iter().any(|i| i.name == "甲"), "列表应随之更新");
+    // The failure is reported before the list is read again.
+    p.until("列表更新", |app| !app.app.my_templates.items().iter().any(|i| i.name == "甲"));
     p.click("模板库");
     p.click("乙");
     p.settle();
