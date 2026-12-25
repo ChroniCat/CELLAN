@@ -1,0 +1,10 @@
+# v2.17.3 Save OCR Audit (exports, PDF/font-subset, audit, and backup vault): H6, H18, H19-core, H21-core, M12, M13, M14, M15, L5.
+core-lib batch_convert::tests::h6_batch_convert_signed_workbook_to_xlsx_succeeds_without_clobber
+core-lib backup::vault::perf_w3_tests::h18_verify_all_dedup_rebuilds_catalog_with_newest_snapshot_not_oldest
+core-lib audit::tests::h19_verify_cold_archive_handles_multibyte_doc_id_without_panic
+core-lib audit::tests::m15_upsert_custom_prop_xml_expands_self_closing_properties_roots
+core-lib excel_multiselect_file::tests::h21_export_blocks_guest_without_open_password_and_allows_encrypted_copy
+core-lib font_subset::tests::m12_subset_dropped_glyphs_have_zero_loca_span_and_rejects_short_tables
+core-lib print::wave5_print_tests::m13_pdf_picture_xobject_names_avoid_cjk_and_stem_collisions_and_deduplicate
+core-lib sheet_split::ocr_filter_tests::m14_finish_view_skips_disjoint_autofilter_and_clips_overlapping
+core-lib pdf::tests::l5_font_parse_rejects_oob_table_directory_and_truncated_required_tables

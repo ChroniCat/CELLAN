@@ -4596,6 +4596,49 @@ fn draw_chart_content(
     }
 }
 
+/// 为浮动图片生成防碰撞的 PDF XObject 资源名：
+/// 基于完整 `pic.part` 与小写扩展名（若 `pic.part` 为空则基于内存字节与扩展名）做 SHA-256 摘要，
+/// 再附带裁剪参数后缀，既彻底避免纯中文文件名/同名不同扩展名/标点差异发生碰撞，
+/// 又保证跨页引用同一媒体部件时仍命中同一 XObject 去重。
+fn pdf_picture_xobject_name(pic: &crate::pic::Picture) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let mut hasher = Sha256::new();
+    let ext_lower = pic.ext.to_ascii_lowercase();
+    if !pic.part.is_empty() {
+        hasher.update(b"part\0");
+        hasher.update(pic.part.as_bytes());
+        hasher.update([0]);
+        hasher.update(ext_lower.as_bytes());
+    } else if let Some(data) = &pic.data {
+        hasher.update(b"mem\0");
+        hasher.update(ext_lower.as_bytes());
+        hasher.update([0]);
+        hasher.update(data.as_slice());
+    } else {
+        hasher.update(b"empty\0");
+        hasher.update(ext_lower.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut name = String::with_capacity(2 + 24 + 20);
+    name.push_str("Im");
+    for b in &digest[..12] {
+        let _ = write!(&mut name, "{b:02x}");
+    }
+    if pic.crop.iter().any(|&v| v > 1e-4) {
+        let _ = write!(
+            &mut name,
+            "c{}x{}x{}x{}",
+            (pic.crop[0].clamp(0.0, 0.9) * 1000.0).round() as u32,
+            (pic.crop[1].clamp(0.0, 0.9) * 1000.0).round() as u32,
+            (pic.crop[2].clamp(0.0, 0.9) * 1000.0).round() as u32,
+            (pic.crop[3].clamp(0.0, 0.9) * 1000.0).round() as u32,
+        );
+    }
+    name
+}
+
 /// 图片/图表/文本框：按行区间桶二分裁剪 + 复用 `MediaArchive` 缓存，草稿模式跳过图片与图表以极速出稿
 #[allow(clippy::too_many_arguments)]
 fn draw_objects(
@@ -4629,26 +4672,7 @@ fn draw_objects(
         for idx in page_pics {
             let pic = &sheet.pictures[idx];
             let (r1, c1, r2, c2) = pic.rect;
-            let stem = Path::new(&pic.part)
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "pic".into());
-            let clean_stem: String = stem
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric())
-                .collect();
-            let has_crop = pic.crop.iter().any(|&v| v > 1e-4);
-            let name = if has_crop {
-                format!(
-                    "Im{clean_stem}c{}x{}x{}x{}",
-                    (pic.crop[0].clamp(0.0, 0.9) * 1000.0).round() as u32,
-                    (pic.crop[1].clamp(0.0, 0.9) * 1000.0).round() as u32,
-                    (pic.crop[2].clamp(0.0, 0.9) * 1000.0).round() as u32,
-                    (pic.crop[3].clamp(0.0, 0.9) * 1000.0).round() as u32,
-                )
-            } else {
-                format!("Im{clean_stem}")
-            };
+            let name = pdf_picture_xobject_name(pic);
             let bytes = if state.skip_image_bytes.is_some_and(|f| f(&name)) {
                 Some(empty_image_bytes())
             } else {
@@ -6756,5 +6780,105 @@ mod wave5_print_tests {
             !texts_1900.iter().any(|t| *t == "1904-01-01" || *t == "1905-01-01"),
             "D1900 chart must not use 1904 epoch dates, got {texts_1900:?}"
         );
+    }
+
+    #[test]
+    fn m13_pdf_picture_xobject_names_avoid_cjk_and_stem_collisions_and_deduplicate() {
+        fn png_1x1_rgb(r: u8, g: u8, b: u8) -> Vec<u8> {
+            use std::io::Write as _;
+            fn crc32(bytes: &[u8]) -> u32 {
+                let mut c = 0xFFFF_FFFFu32;
+                for &byte in bytes {
+                    c ^= u32::from(byte);
+                    for _ in 0..8 {
+                        c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+                    }
+                }
+                !c
+            }
+            fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                let start = out.len();
+                out.extend_from_slice(kind);
+                out.extend_from_slice(data);
+                let crc = crc32(&out[start..]);
+                out.extend_from_slice(&crc.to_be_bytes());
+            }
+            let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+            push_chunk(&mut png, b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]);
+            let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(&[0, r, g, b]).unwrap();
+            let idat = enc.finish().unwrap();
+            push_chunk(&mut png, b"IDAT", &idat);
+            push_chunk(&mut png, b"IEND", &[]);
+            png
+        }
+
+        let png_red = png_1x1_rgb(240, 32, 32);
+        let png_blue = png_1x1_rgb(24, 64, 240);
+
+        let mk_pic = |part: &str, ext: &str, data: Option<&[u8]>, crop: [f32; 4], row: u32| {
+            crate::pic::Picture {
+                rect: (row, 0, row + 2, 2),
+                off: [0; 4],
+                part: part.into(),
+                data: data.map(|b| std::sync::Arc::new(b.to_vec())),
+                ext: ext.into(),
+                name: String::new(),
+                rot_deg: 0.0,
+                crop,
+            }
+        };
+
+        // 1. Naming uniqueness across CJK stems, same-stem extensions, punctuation variants,
+        // crop variants, and empty-part in-memory payloads.
+        let n_cover = pdf_picture_xobject_name(&mk_pic("xl/media/封面.png", "png", Some(&png_red), [0.0; 4], 0));
+        let n_seal = pdf_picture_xobject_name(&mk_pic("xl/media/公章.png", "png", Some(&png_blue), [0.0; 4], 0));
+        let n_seal_dup = pdf_picture_xobject_name(&mk_pic("xl/media/公章.png", "png", None, [0.0; 4], 50));
+        let n_seal_crop = pdf_picture_xobject_name(&mk_pic("xl/media/公章.png", "png", Some(&png_blue), [0.1, 0.0, 0.0, 0.0], 0));
+        let n_ext_png = pdf_picture_xobject_name(&mk_pic("xl/media/logo.png", "png", None, [0.0; 4], 0));
+        let n_ext_jpg = pdf_picture_xobject_name(&mk_pic("xl/media/logo.jpg", "jpg", None, [0.0; 4], 0));
+        let n_punc_u = pdf_picture_xobject_name(&mk_pic("xl/media/pic_1.png", "png", None, [0.0; 4], 0));
+        let n_punc_d = pdf_picture_xobject_name(&mk_pic("xl/media/pic-1.png", "png", None, [0.0; 4], 0));
+        let n_mem_red = pdf_picture_xobject_name(&mk_pic("", "png", Some(&png_red), [0.0; 4], 0));
+        let n_mem_blue = pdf_picture_xobject_name(&mk_pic("", "png", Some(&png_blue), [0.0; 4], 0));
+        let n_mem_red_dup = pdf_picture_xobject_name(&mk_pic("", "PNG", Some(&png_red), [0.0; 4], 50));
+
+        assert_ne!(n_cover, n_seal, "CJK filenames must not collide");
+        assert_eq!(n_seal, n_seal_dup, "identical shared media part must deduplicate across pages");
+        assert_ne!(n_seal, n_seal_crop, "cropped image must get distinct XObject name");
+        assert_ne!(n_ext_png, n_ext_jpg, "same stem with different ext must not collide");
+        assert_ne!(n_punc_u, n_punc_d, "punctuation variants must not collide");
+        assert_ne!(n_mem_red, n_mem_blue, "empty-part pictures with distinct bytes must not collide");
+        assert_eq!(n_mem_red, n_mem_red_dup, "empty-part pictures with identical bytes must deduplicate");
+        for name in [&n_cover, &n_seal, &n_seal_crop, &n_ext_png, &n_mem_red] {
+            assert!(name.starts_with("Im") && name.chars().all(|c| c.is_ascii_alphanumeric()));
+        }
+
+        // 2. End-to-end multi-page PDF export: 封面.png + 公章.png on page 1, shared 公章.png again
+        // on page 2 -> must embed exactly 2 distinct /Subtype /Image XObjects (not 1 colliding, not 3 duplicated).
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, crate::model::Cell { value: crate::model::Value::Text("第一页".into()), formula: None });
+        wb.sheets[0].set(60, 0, crate::model::Cell { value: crate::model::Value::Text("第二页".into()), formula: None });
+        wb.sheets[0].page.row_breaks.push(55);
+        wb.sheets[0].pictures.push(mk_pic("xl/media/封面.png", "png", Some(&png_red), [0.0; 4], 1));
+        wb.sheets[0].pictures.push(mk_pic("xl/media/公章.png", "png", Some(&png_blue), [0.0; 4], 5));
+        wb.sheets[0].pictures.push(mk_pic("xl/media/公章.png", "png", Some(&png_blue), [0.0; 4], 61));
+
+        let dir = tempfile::tempdir().unwrap();
+        let pdf_path = dir.path().join("cjk_pics.pdf");
+        let font_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts/subset/NotoSansSC-Regular.subset.ttf");
+        let pages = export_pdf(&wb, 0, &pdf_path, &font_path).unwrap();
+        assert!(pages >= 2, "expected multi-page PDF, got {pages}");
+        let pdf_bytes = std::fs::read(&pdf_path).unwrap();
+        let pdf_text = String::from_utf8_lossy(&pdf_bytes);
+        let xobj_count = pdf_text.matches("/Subtype /Image").count();
+        assert_eq!(
+            xobj_count, 2,
+            "封面.png and 公章.png must embed as 2 distinct XObjects while shared 公章.png deduplicates across pages"
+        );
+        assert!(pdf_text.contains(&format!("/{n_cover}")));
+        assert!(pdf_text.contains(&format!("/{n_seal}")));
     }
 }

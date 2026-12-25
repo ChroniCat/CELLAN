@@ -127,6 +127,10 @@ pub fn export(wb: &Workbook, target: &Path) -> Result<usize> {
         !wb.load_incomplete && wb.biff8_source.is_none() && wb.xlsb_source.is_none(),
         "当前只读到了部分原格式内容，无法完整导出多选副本"
     );
+    ensure!(
+        !wb.lacks_local_open_password(),
+        "原工作簿受打开密码保护，当前会话未持有该密码，禁止直接导出明文多选副本"
+    );
     let (mut copy, count) = dv::excel_multiselect_copy(wb)?;
     let scratch = xlsx::private_workbook_dir()?;
     let mut project = BTreeMap::new();
@@ -191,4 +195,54 @@ pub fn export(wb: &Workbook, target: &Path) -> Result<usize> {
     }
     destination.commit_export(&pending).context("无法写入新副本，目标文件可能已被创建")?;
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dv::{DataValidation, DvKind};
+
+    fn workbook_with_multiselect() -> Workbook {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].dv.push(DataValidation {
+            ranges: vec![(0, 0, 5, 0)],
+            kind: DvKind::List,
+            f1: "\"甲,乙,丙\"".into(),
+            multi_select: true,
+            ..Default::default()
+        });
+        wb
+    }
+
+    #[test]
+    fn h21_export_blocks_guest_without_open_password_and_allows_encrypted_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked_target = dir.path().join("guest_plaintext.xlsx");
+
+        let mut guest_wb = workbook_with_multiselect();
+        guest_wb.host_has_open_password = true;
+        guest_wb.encryption = None;
+        assert!(guest_wb.lacks_local_open_password());
+
+        let err = export(&guest_wb, &blocked_target)
+            .expect_err("guest without open password must not silently export plaintext copy");
+        assert!(err.to_string().contains("打开密码"), "{err:#}");
+        assert!(
+            !blocked_target.exists(),
+            "blocked export must not create target file"
+        );
+
+        // Once the guest sets a local open password for the copy, export succeeds and stays encrypted.
+        let encrypted_target = dir.path().join("guest_encrypted.xlsx");
+        guest_wb.encryption = Some(crypto::EncryptionSettings {
+            password: "copy-secret-2026".into(),
+            spin: 1000,
+        });
+        assert!(!guest_wb.lacks_local_open_password());
+        let count = export(&guest_wb, &encrypted_target)
+            .expect("export with local open password must succeed");
+        assert!(count > 0);
+        assert!(crypto::is_encrypted(&encrypted_target));
+        assert!(crypto::verify_password(&encrypted_target, "copy-secret-2026").is_ok());
+    }
 }

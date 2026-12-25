@@ -3814,6 +3814,11 @@ impl Vault {
                         }
                     }
                 }
+                metas.sort_by(|a, b| {
+                    b.created_unix_ms
+                        .cmp(&a.created_unix_ms)
+                        .then_with(|| b.snap_id.cmp(&a.snap_id))
+                });
                 if let Some(summary) = summarize_doc(&metas) {
                     docs.insert(doc_id, summary);
                 }
@@ -5807,5 +5812,69 @@ mod perf_w3_tests {
         ));
         let fp_prot2 = workbook_fingerprint(&wb);
         assert_ne!(fp_prot1, fp_prot2);
+    }
+
+    #[test]
+    fn h18_verify_all_dedup_rebuilds_catalog_with_newest_snapshot_not_oldest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = Vault::open(tmp.path().join("vault")).unwrap();
+        let src = tmp.path().join("ledger.xlsx");
+
+        // Capture 3 distinct snapshots with strictly increasing timestamps and payload sizes.
+        let doc_key = DocKey::Path(normalize_doc_path(&src));
+        let mut captured = Vec::new();
+        for i in 1..=3usize {
+            let payload = vec![b'A' + (i as u8); i * 4096];
+            fs::write(&src, &payload).unwrap();
+            let orig = PathBuf::from(format!("D:\\财务\\季度报表-v{i}.xlsx"));
+            let meta = vault
+                .capture_file(CaptureFileRequest {
+                    source_path: src.clone(),
+                    doc_key: doc_key.clone(),
+                    title: format!("季度报表-v{i}"),
+                    original_path: Some(orig),
+                    ext: Some("xlsx".into()),
+                    trigger: BackupTrigger::Manual,
+                    note: format!("v{i}"),
+                    is_unsigned_draft: false,
+                    load_incomplete: false,
+                    sheet_names: Vec::new(),
+                })
+                .unwrap()
+                .meta()
+                .clone();
+            captured.push(meta);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        let oldest = &captured[0];
+        let newest = &captured[2];
+        assert_ne!(oldest.snap_id, newest.snap_id);
+        assert!(newest.created_unix_ms >= oldest.created_unix_ms);
+        assert_ne!(oldest.logical_bytes, newest.logical_bytes);
+
+        let before = vault.list_docs().unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].latest_snap_id, newest.snap_id);
+
+        let report = vault.verify_all_dedup().unwrap();
+        assert_eq!(report.checked_snapshots, 3);
+        assert_eq!(report.corrupted_snapshots, 0);
+
+        let after = vault.list_docs().unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(
+            after[0].latest_snap_id, newest.snap_id,
+            "verify_all_dedup must record newest snapshot in rebuilt catalog, not oldest ({})",
+            oldest.snap_id
+        );
+        assert_eq!(after[0].latest_created_unix_ms, newest.created_unix_ms);
+        assert_eq!(after[0].latest_logical_bytes, newest.logical_bytes);
+        assert_eq!(after[0].title, "季度报表-v3");
+        assert_eq!(
+            after[0].original_path.as_deref(),
+            Some("D:\\财务\\季度报表-v3.xlsx")
+        );
+        assert_eq!(after[0].snapshot_count, 3);
     }
 }
