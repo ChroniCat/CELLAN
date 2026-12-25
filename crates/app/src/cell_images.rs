@@ -1,7 +1,10 @@
 pub(crate) mod batch_ui;
+pub(crate) mod viewer;
 pub(crate) mod worker;
 #[cfg(test)]
 mod batch_tests;
+#[cfg(test)]
+mod viewer_tests;
 
 use crate::{ImgCache, ImgTexState, SheetApp};
 use anyhow::{Result, ensure};
@@ -13,6 +16,166 @@ use std::{
 };
 
 const LIMIT: usize = 32 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub(crate) enum RemoteImagePeek {
+    Blocked,
+    Pending,
+    Ready(CellImage),
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ResolvedCellImageKind {
+    DirectLocalDispimg {
+        id: String,
+        asset: Option<CellImage>,
+    },
+    FormulaLocalDispimg {
+        id: String,
+        asset: Option<CellImage>,
+    },
+    RemoteImage {
+        url: String,
+        alt: String,
+        peek: RemoteImagePeek,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedCellImage {
+    pub(crate) anchor: (u32, u32),
+    pub(crate) kind: ResolvedCellImageKind,
+}
+
+impl ResolvedCellImage {
+    pub(crate) fn asset(&self) -> Option<&CellImage> {
+        match &self.kind {
+            ResolvedCellImageKind::DirectLocalDispimg { asset, .. }
+            | ResolvedCellImageKind::FormulaLocalDispimg { asset, .. } => asset.as_ref(),
+            ResolvedCellImageKind::RemoteImage {
+                peek: RemoteImagePeek::Ready(asset),
+                ..
+            } => Some(asset),
+            ResolvedCellImageKind::RemoteImage { .. } => None,
+        }
+    }
+}
+
+/// Atomically save a single image buffer to `dest`, preserving original bytes when the
+/// destination extension matches `orig_ext` or transcoding cleanly to PNG / JPEG otherwise.
+pub(crate) fn save_single_image_to_path(
+    bytes: &[u8],
+    orig_ext: &str,
+    dest: &std::path::Path,
+) -> Result<()> {
+    ensure!(!bytes.is_empty(), "图片数据为空，无法保存");
+    let dir = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("无效的目标文件名"))?;
+    std::fs::create_dir_all(dir)?;
+
+    let dst_ext = dest
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let src_ext = orig_ext.trim().to_ascii_lowercase();
+    let same_fmt = dst_ext.is_empty()
+        || dst_ext == src_ext
+        || matches!(
+            (src_ext.as_str(), dst_ext.as_str()),
+            ("jpeg", "jpg") | ("jpg", "jpeg") | ("tiff", "tif") | ("tif", "tiff")
+        );
+
+    let out_bytes: std::borrow::Cow<'_, [u8]> = if same_fmt {
+        std::borrow::Cow::Borrowed(bytes)
+    } else if dst_ext == "png" {
+        let img = decode_image_for_transcode(bytes, None)?;
+        let (encoded, _) = worker::encode_dynamic_image(&img, false, 92)?;
+        std::borrow::Cow::Owned(encoded)
+    } else if matches!(dst_ext.as_str(), "jpg" | "jpeg") {
+        let img = decode_image_for_transcode(bytes, None)?;
+        let (encoded, _) = worker::encode_dynamic_image(&img, true, 92)?;
+        std::borrow::Cow::Owned(encoded)
+    } else {
+        std::borrow::Cow::Borrowed(bytes)
+    };
+
+    let ctl = worker::WorkerControl::default();
+    let _ = worker::atomic_write_bytes(dir, file_name, &out_bytes, false, &ctl)?;
+    Ok(())
+}
+
+fn sanitize_single_export_stem(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
+    let stem = if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.chars().take(80).collect()
+    };
+    let upper = stem.to_ascii_uppercase();
+    let base = upper.split('.').next().unwrap_or("");
+    if matches!(
+        base,
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        format!("_{stem}")
+    } else {
+        stem
+    }
+}
+
+fn gallery_pics_fingerprint(pics: &[sheetcore::pic::Picture]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    pics.len().hash(&mut h);
+    for p in pics {
+        p.rect.hash(&mut h);
+        p.part.hash(&mut h);
+        p.name.hash(&mut h);
+    }
+    h.finish()
+}
 
 #[derive(Default)]
 pub(super) struct ImageLinks {
@@ -34,6 +197,20 @@ impl ImageLinks {
             .filter_map(|v| v.as_ref().ok())
             .map(|v| v.data.len())
             .sum();
+    }
+
+    pub(super) fn peek(&self, uid: u64, source: &str) -> RemoteImagePeek {
+        if !self.allowed.contains(&uid) {
+            return RemoteImagePeek::Blocked;
+        }
+        let key = (uid, source.to_owned());
+        if let Some(asset) = self.ready.get(&key) {
+            return match asset {
+                Ok(img) => RemoteImagePeek::Ready(img.clone()),
+                Err(err) => RemoteImagePeek::Failed(err.clone()),
+            };
+        }
+        RemoteImagePeek::Pending
     }
 
     fn request(
@@ -937,6 +1114,1300 @@ impl SheetApp {
         };
         self.status = msg.clone();
         Ok(msg)
+    }
+
+    // ========================================================================
+    // Unified Image Lightbox Viewer, Direct Embedded -> Floating, Copy & Save
+    // ========================================================================
+
+    /// Resolve whether `(sheet, row, col)` displays an embedded or formula cell image.
+    /// Zero-allocation O(1) rejection for ordinary non-image cells.
+    pub(crate) fn resolve_cell_image_at(
+        &self,
+        sheet: usize,
+        row: u32,
+        col: u32,
+    ) -> Option<ResolvedCellImage> {
+        let sh = self.wb.sheets.get(sheet)?;
+        let anchor = sh
+            .merges
+            .at(row, col)
+            .map_or((row, col), |(r1, c1, _, _)| (r1, c1));
+        let formula = sh.formula_of(anchor.0, anchor.1)?;
+        let val = sh.value(anchor.0, anchor.1);
+        if !sheetcore::cell_images::may_show_image(formula, &val, !self.wb.cell_images.is_empty()) {
+            return None;
+        }
+        let spec = sheetcore::cell_images::resolve(&self.wb, sheet, anchor.0, anchor.1, formula)?;
+        let kind = if spec.remote {
+            let peek = self.caches.image_links.peek(self.doc_uid, &spec.source);
+            ResolvedCellImageKind::RemoteImage {
+                url: spec.source,
+                alt: spec.alt,
+                peek,
+            }
+        } else {
+            let asset = self.wb.cell_images.get(&spec.source).cloned();
+            if sheetcore::cell_images::is_direct_image_formula(formula) {
+                ResolvedCellImageKind::DirectLocalDispimg {
+                    id: spec.source,
+                    asset,
+                }
+            } else {
+                ResolvedCellImageKind::FormulaLocalDispimg {
+                    id: spec.source,
+                    asset,
+                }
+            }
+        };
+        Some(ResolvedCellImage { anchor, kind })
+    }
+
+    /// True when `(sheet, row, col)` currently renders a cell image (and not showing formulas).
+    pub(crate) fn cell_has_viewable_image(&self, sheet: usize, row: u32, col: u32) -> bool {
+        !self.doc.view.show_formulas && self.resolve_cell_image_at(sheet, row, col).is_some()
+    }
+
+    /// Context-menu classification for the active cell's embedded image state (`O(1)`).
+    pub(crate) fn cell_image_ctx_kind_at_sel(&self) -> crate::ctx_menu_ops::CellImageCtxKind {
+        if self.doc.view.show_formulas {
+            return crate::ctx_menu_ops::CellImageCtxKind::None;
+        }
+        match self.resolve_cell_image_at(self.sheet_idx, self.sel.0, self.sel.1) {
+            None => crate::ctx_menu_ops::CellImageCtxKind::None,
+            Some(res) => match res.kind {
+                ResolvedCellImageKind::DirectLocalDispimg { asset: Some(_), .. } => {
+                    crate::ctx_menu_ops::CellImageCtxKind::LocalDirect
+                }
+                ResolvedCellImageKind::FormulaLocalDispimg { asset: Some(_), .. }
+                | ResolvedCellImageKind::RemoteImage {
+                    peek: RemoteImagePeek::Ready(_),
+                    ..
+                } => crate::ctx_menu_ops::CellImageCtxKind::FormulaOrRemoteReady,
+                ResolvedCellImageKind::DirectLocalDispimg { asset: None, .. }
+                | ResolvedCellImageKind::FormulaLocalDispimg { asset: None, .. }
+                | ResolvedCellImageKind::RemoteImage { .. } => {
+                    crate::ctx_menu_ops::CellImageCtxKind::RemoteOrPending
+                }
+            },
+        }
+    }
+
+    /// Open the unified Image Lightbox Viewer for an embedded/formula cell image.
+    pub(crate) fn open_image_viewer_for_cell(
+        &mut self,
+        sheet: usize,
+        row: u32,
+        col: u32,
+        opened_pass: u64,
+    ) {
+        let Some(sh) = self.wb.sheets.get(sheet) else {
+            return;
+        };
+        let anchor = sh
+            .merges
+            .at(row, col)
+            .map_or((row, col), |(r1, c1, _, _)| (r1, c1));
+        self.interaction.ctx_menu = None;
+        self.interaction.pic_ctx_menu = None;
+        self.interaction.tb_ctx_menu = None;
+        self.interaction.chart_ctx_menu = None;
+        self.dialogs.data.image_viewer = Some(Box::new(viewer::ImageViewerModal::new(
+            self.doc_uid,
+            viewer::ImageViewerTarget::Embedded {
+                sheet,
+                row: anchor.0,
+                col: anchor.1,
+            },
+            opened_pass,
+        )));
+    }
+
+    /// Open the unified Image Lightbox Viewer for a floating picture.
+    pub(crate) fn open_image_viewer_for_floating(
+        &mut self,
+        sheet: usize,
+        pic_idx: usize,
+        opened_pass: u64,
+    ) {
+        let Some(pic) = self
+            .wb
+            .sheets
+            .get(sheet)
+            .and_then(|s| s.pictures.get(pic_idx))
+        else {
+            return;
+        };
+        let target = viewer::ImageViewerTarget::Floating {
+            sheet,
+            index: pic_idx,
+            part: pic.part.clone(),
+            name: pic.name.clone(),
+        };
+        self.interaction.ctx_menu = None;
+        self.interaction.pic_ctx_menu = None;
+        self.interaction.tb_ctx_menu = None;
+        self.interaction.chart_ctx_menu = None;
+        self.interaction.pic_drag = None;
+        self.dialogs.data.image_viewer = Some(Box::new(viewer::ImageViewerModal::new(
+            self.doc_uid,
+            target,
+            opened_pass,
+        )));
+    }
+
+    /// Convert one or more embedded cell images on `sheet` into floating worksheet pictures.
+    ///
+    /// - Offline (`clear_source = true`): atomic single-step `TxIntent::ImageBatch` via
+    ///   `execute_image_batch_tx` (clears source `DISPIMG` cell, retires unreferenced assets,
+    ///   adds floating picture, full single-step Undo/Redo).
+    /// - Offline (`clear_source = false`): adds floating picture copy while keeping source cell/formula.
+    /// - Live collaboration (`clear_source = false`): atomic Gen 5 `CanvasObjectsPatch::prepare_pictures`.
+    /// - Live collaboration (`clear_source = true`): explicitly rejected with zero mutation (M10).
+    pub(crate) fn cell_image_to_floating(
+        &mut self,
+        sheet: usize,
+        coords: &[(u32, u32)],
+        clear_source: bool,
+    ) -> std::result::Result<usize, String> {
+        let label = if clear_source {
+            "单元格图片转为浮动图片"
+        } else {
+            "提取为浮动图片"
+        };
+        if sheet >= self.wb.sheets.len() {
+            let msg = "目标工作表不存在".to_owned();
+            self.status = msg.clone();
+            return Err(msg);
+        }
+        if self.doc.collab.room_lost {
+            let msg = format!("协作连接已断开，请重连后再{label}");
+            self.status = msg.clone();
+            return Err(msg);
+        }
+        if self.net.is_some() && clear_source {
+            let msg = "协作模式下清除原单元格的「转为浮动图片」需先退出协作，或改用「提取为浮动图片（保留原格）」".to_owned();
+            self.status = msg.clone();
+            return Err(msg);
+        }
+
+        // Deduplicate merged anchors in stable coordinate order.
+        let mut anchors: Vec<(u32, u32)> = Vec::with_capacity(coords.len());
+        let mut seen = HashSet::with_capacity(coords.len());
+        {
+            let sh = self.wb.sheet(sheet);
+            for &(r, c) in coords {
+                let a = sh.merges.at(r, c).map_or((r, c), |(r1, c1, _, _)| (r1, c1));
+                if seen.insert(a) {
+                    anchors.push(a);
+                }
+            }
+        }
+        if anchors.is_empty() {
+            let msg = "当前位置没有可转换的单元格图片".to_owned();
+            self.status = msg.clone();
+            return Err(msg);
+        }
+
+        // Resolve image payload for each anchor before preflight & mutation.
+        struct ResolvedFloatItem {
+            coord: (u32, u32),
+            retire_id: Option<String>,
+            asset: CellImage,
+        }
+        let mut items: Vec<ResolvedFloatItem> = Vec::new();
+        let mut first_skip_reason: Option<String> = None;
+        for coord in anchors {
+            let Some(resolved) = self.resolve_cell_image_at(sheet, coord.0, coord.1) else {
+                continue;
+            };
+            match resolved.kind {
+                ResolvedCellImageKind::DirectLocalDispimg { id, asset: Some(asset) } => {
+                    items.push(ResolvedFloatItem {
+                        coord,
+                        retire_id: clear_source.then_some(id),
+                        asset,
+                    });
+                }
+                ResolvedCellImageKind::FormulaLocalDispimg { asset: Some(asset), .. }
+                | ResolvedCellImageKind::RemoteImage {
+                    peek: RemoteImagePeek::Ready(asset),
+                    ..
+                } => {
+                    if clear_source {
+                        if first_skip_reason.is_none() {
+                            first_skip_reason = Some(
+                                "该单元格为公式引用或远程 IMAGE 链接，请使用「提取为浮动图片（保留原格）」"
+                                    .into(),
+                            );
+                        }
+                    } else {
+                        items.push(ResolvedFloatItem {
+                            coord,
+                            retire_id: None,
+                            asset,
+                        });
+                    }
+                }
+                _ => {
+                    if first_skip_reason.is_none() {
+                        first_skip_reason = Some("单元格图片数据尚未就绪或缺失，无法转为浮动图片".into());
+                    }
+                }
+            }
+        }
+        if items.is_empty() {
+            let msg = first_skip_reason
+                .unwrap_or_else(|| "所选单元格中没有可转为浮动图片的内嵌图片".into());
+            self.status = msg.clone();
+            return Err(msg);
+        }
+
+        let preflight_coords: Vec<(u32, u32)> = if clear_source {
+            items.iter().map(|it| it.coord).collect()
+        } else {
+            Vec::new()
+        };
+        if !self.write_preflight_on_op(
+            sheet,
+            &preflight_coords,
+            label,
+            Some(sheetcore::protection::ProtOp::EditObjects),
+        ) {
+            return Err(self.status.clone());
+        }
+
+        // Prepare floating pictures (zero-copy Arc share for PNG/JPEG/GIF/BMP; transcode others).
+        let mut new_pics: Vec<sheetcore::pic::Picture> = Vec::with_capacity(items.len());
+        let mut cell_writes: Vec<sheetcore::tx::CellWrite> = Vec::new();
+        let mut retire_ids: Vec<String> = Vec::new();
+        {
+            let sh = self.wb.sheet(sheet);
+            for item in &items {
+                let low_ext = item.asset.ext.to_ascii_lowercase();
+                let (arc_bytes, out_ext, w, h) =
+                    if matches!(low_ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp") {
+                        let ext_norm = if low_ext == "jpg" {
+                            "jpeg".to_owned()
+                        } else {
+                            low_ext
+                        };
+                        (
+                            item.asset.data.clone(),
+                            ext_norm,
+                            item.asset.width.max(1),
+                            item.asset.height.max(1),
+                        )
+                    } else {
+                        let (bytes, ext, w, h) =
+                            worker::prepare_image_bytes(item.asset.data.as_ref().clone(), None, true)
+                                .map_err(|e| format!("转换图片格式失败：{e}"))?;
+                        (Arc::new(bytes), ext, w, h)
+                    };
+                let (rect, off) = sheetcore::image_batch::fit_picture_to_cell_anchor(
+                    sh,
+                    item.coord.0,
+                    item.coord.1,
+                    w,
+                    h,
+                    false,
+                );
+                let part = sheetcore::pic_write::memory_part(&arc_bytes, &out_ext);
+                let name = if item.asset.alt.trim().is_empty() {
+                    format!("图片_{}", crate::cell_name(item.coord.0, item.coord.1))
+                } else {
+                    item.asset.alt.clone()
+                };
+                new_pics.push(sheetcore::pic::Picture {
+                    rect,
+                    off,
+                    part,
+                    data: Some(arc_bytes),
+                    ext: out_ext,
+                    name,
+                    ..Default::default()
+                });
+                if clear_source {
+                    cell_writes.push(sheetcore::tx::CellWrite::cell(
+                        item.coord.0,
+                        item.coord.1,
+                        sheetcore::model::Cell::default(),
+                    ));
+                    if let Some(id) = &item.retire_id {
+                        retire_ids.push(id.clone());
+                    }
+                }
+            }
+        }
+
+        let count = new_pics.len();
+        let mut after_pics = self.wb.sheet(sheet).pictures.clone();
+        let first_new_pic_idx = after_pics.len();
+        after_pics.extend(new_pics);
+
+        let tx_label = if count == 1 {
+            label.to_owned()
+        } else if clear_source {
+            format!("将 {count} 张单元格图片转为浮动图片")
+        } else {
+            format!("提取 {count} 张浮动图片")
+        };
+
+        if self.net.is_some() {
+            let patch = sheetcore::canvas_sync::CanvasObjectsPatch::prepare_pictures(
+                &self.wb,
+                sheet,
+                &after_pics,
+                Vec::new(),
+                &tx_label,
+            )
+            .map_err(|e| {
+                let m = e.message();
+                self.status = m.clone();
+                m
+            })?;
+            self.submit_canvas_objects_in_room(patch).map_err(|e| {
+                self.status = e.clone();
+                e
+            })?;
+            self.status = if count == 1 {
+                format!(
+                    "已提交协作提取 {} 的浮动图片，等待主持人确认…",
+                    crate::cell_name(items[0].coord.0, items[0].coord.1)
+                )
+            } else {
+                format!("已提交协作提取 {count} 张浮动图片，等待主持人确认…")
+            };
+            return Ok(count);
+        }
+
+        let focus = (sheet, items[0].coord.0, items[0].coord.1);
+        let intent = sheetcore::image_batch::ImageBatchIntent {
+            sheet,
+            label: tx_label,
+            cell_writes,
+            added_cell_images: std::collections::BTreeMap::new(),
+            retire_cell_image_ids: retire_ids,
+            pictures_after: Some((after_pics, Vec::new())),
+            hydrated_before_pictures: None,
+            row_heights: Vec::new(),
+        };
+        let outcome = self.execute_image_batch_tx(intent, focus).map_err(|e| {
+            let m = e.message().to_owned();
+            self.status = m.clone();
+            m
+        })?;
+        if outcome.entry_id == 0 {
+            let msg = "操作未产生任何变更".to_owned();
+            self.status = msg.clone();
+            return Err(msg);
+        }
+
+        self.dialogs.collab_chart_app.pic_crop_dlg = None;
+        if sheet == self.sheet_idx && count == 1 && first_new_pic_idx < self.wb.sheet(sheet).pictures.len() {
+            self.set_canvas_focus(crate::app_state::CanvasFocus::Picture(first_new_pic_idx));
+        } else {
+            self.clear_canvas_focus();
+        }
+
+        let first_lbl = crate::cell_name(items[0].coord.0, items[0].coord.1);
+        self.status = match (count, clear_source) {
+            (1, true) => format!("已将 {first_lbl} 的图片转为浮动图片（可拖动缩放，可撤销）"),
+            (1, false) => format!("已从 {first_lbl} 提取浮动图片（保留原格，可撤销）"),
+            (n, true) => format!("已将 {n} 张单元格图片转为浮动图片（单步可撤销）"),
+            (n, false) => format!("已提取 {n} 张浮动图片（保留原格，单步可撤销）"),
+        };
+        Ok(count)
+    }
+
+    /// Convert selected cell image(s) in `sel_rects()` to floating picture(s) sparsely (M8 safe).
+    pub(crate) fn float_selected_cell_images(&mut self, clear_source: bool) {
+        if !self.finish_pending_edit() {
+            return;
+        }
+        let rects = self.sel_rects();
+        let single_cell = rects.len() == 1 && rects[0].0 == rects[0].2 && rects[0].1 == rects[0].3;
+        let coords: Vec<(u32, u32)> = if single_cell {
+            vec![self.merge_anchor_at(self.sel.0, self.sel.1)]
+        } else {
+            let sh = self.wb.sheet(self.sheet_idx);
+            let mut found = Vec::new();
+            let mut seen = HashSet::new();
+            if rects.len() > 32 {
+                let sel_idx = self.selection_index();
+                for (loc, cell) in sh.formula_cells() {
+                    if sh.hidden_rows.contains(&loc.row) {
+                        continue;
+                    }
+                    if sel_idx.expanded_contains_cell(loc.row, loc.col)
+                        && cell.formula_ref().is_some()
+                        && seen.insert((loc.row, loc.col))
+                    {
+                        found.push((loc.row, loc.col));
+                    }
+                }
+            } else {
+                for &rect in &rects {
+                    let norm = (
+                        rect.0.min(rect.2).min(1_048_575),
+                        rect.1.min(rect.3).min(16_383),
+                        rect.0.max(rect.2).min(1_048_575),
+                        rect.1.max(rect.3).min(16_383),
+                    );
+                    for (pos, cell) in sh.iter_rect(norm) {
+                        if sh.hidden_rows.contains(&pos.row) {
+                            continue;
+                        }
+                        if cell.formula.is_some() && seen.insert((pos.row, pos.col)) {
+                            found.push((pos.row, pos.col));
+                        }
+                    }
+                }
+            }
+            found.sort_unstable();
+            if found.is_empty() {
+                vec![self.merge_anchor_at(self.sel.0, self.sel.1)]
+            } else {
+                found
+            }
+        };
+        let _ = self.cell_image_to_floating(self.sheet_idx, &coords, clear_source);
+    }
+
+    /// Copy image bytes to internal image clipboard & Windows clipboard (`arboard`).
+    pub(crate) fn copy_image_bytes_to_clipboard(&mut self, bytes: &[u8], label: &str) -> bool {
+        let Ok(decoded) = decode_image_for_transcode(bytes, None) else {
+            self.status = "无法解码图片，复制失败".into();
+            return false;
+        };
+        let rgba_img = decoded.to_rgba8();
+        let (w, h) = rgba_img.dimensions();
+        let rgba = rgba_img.into_raw();
+        let mut png_cur = std::io::Cursor::new(Vec::new());
+        if decoded.write_to(&mut png_cur, image::ImageFormat::Png).is_err() {
+            self.status = "图片编码失败，无法复制到剪贴板".into();
+            return false;
+        }
+        let png = png_cur.into_inner();
+        self.retire_previous_clipboard();
+        self.clipboard.clip_pic = Some((w, h, png));
+        self.clipboard.clip = None;
+        self.clipboard.clip_stamp = None;
+        self.clipboard.clip_seq = None;
+        self.clipboard.clip_seq_pending_sync = false;
+        self.clipboard.clip_copied_at = None;
+        self.clipboard.pic_clip_obj = None;
+        self.clipboard.tb_clip_objs.clear();
+        self.clipboard.chart_clip_obj = None;
+        #[cfg(not(test))]
+        {
+            let img = arboard::ImageData {
+                width: w as usize,
+                height: h as usize,
+                bytes: std::borrow::Cow::Borrowed(&rgba),
+            };
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                let _ = cb.set_image(img);
+            }
+        }
+        #[cfg(test)]
+        let _ = rgba;
+        self.status = format!("已复制「{label}」到剪贴板（{w}×{h} px）");
+        true
+    }
+
+    /// Open native Save File dialog and atomically save one image to disk.
+    pub(crate) fn save_single_image_dialog(
+        &mut self,
+        bytes: &[u8],
+        orig_ext: &str,
+        suggested_stem: &str,
+    ) {
+        let ext_clean = match orig_ext.trim().to_ascii_lowercase().as_str() {
+            "jpg" | "jpeg" => "jpg",
+            "gif" => "gif",
+            "bmp" => "bmp",
+            _ => "png",
+        };
+        let stem = sanitize_single_export_stem(suggested_stem, "图片");
+        let default_name = format!("{stem}.{ext_clean}");
+        let mut dlg = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("PNG 图片", &["png"])
+            .add_filter("JPEG 图片", &["jpg", "jpeg"])
+            .add_filter("所有支持格式", &["png", "jpg", "jpeg", "gif", "bmp"]);
+        if let Some(dir) = self.wb.path.as_deref().and_then(|p| p.parent()) {
+            dlg = dlg.set_directory(dir);
+        }
+        if let Some(dest) = dlg.save_file() {
+            match save_single_image_to_path(bytes, orig_ext, &dest) {
+                Ok(()) => {
+                    self.status = format!("已另存为图片：{}", dest.display());
+                }
+                Err(e) => {
+                    self.status = format!("另存为图片失败：{e}");
+                }
+            }
+        }
+    }
+
+    /// Save the active cell's embedded/loaded image to a local file via Save dialog.
+    pub(crate) fn save_cell_image_at_sel(&mut self) {
+        let Some(resolved) = self.resolve_cell_image_at(self.sheet_idx, self.sel.0, self.sel.1)
+        else {
+            self.status = "当前单元格没有可保存的图片".into();
+            return;
+        };
+        let Some(asset) = resolved.asset().cloned() else {
+            self.status = "图片数据尚未加载完成，无法另存为".into();
+            return;
+        };
+        let fallback = format!(
+            "{}_{}",
+            self.wb.sheet(self.sheet_idx).name,
+            crate::cell_name(resolved.anchor.0, resolved.anchor.1)
+        );
+        let stem = if asset.alt.trim().is_empty() {
+            fallback
+        } else {
+            asset.alt.clone()
+        };
+        self.save_single_image_dialog(&asset.data, &asset.ext, &stem);
+    }
+
+    /// Save floating picture `pi` on the current sheet to a local file via Save dialog.
+    pub(crate) fn save_floating_picture_at(&mut self, pi: usize) {
+        let Some(pic) = self.wb.sheet(self.sheet_idx).pictures.get(pi).cloned() else {
+            return;
+        };
+        let Some(bytes) = self.wb.read_picture_bytes(&pic) else {
+            self.status = "无法读取该图片的原始字节数据".into();
+            return;
+        };
+        let fallback = format!(
+            "{}_{}",
+            self.wb.sheet(self.sheet_idx).name,
+            crate::cell_name(pic.rect.0, pic.rect.1)
+        );
+        let stem = if pic.name.trim().is_empty() {
+            fallback
+        } else {
+            pic.name.clone()
+        };
+        self.save_single_image_dialog(&bytes, &pic.ext, &stem);
+    }
+
+    /// Build or refresh the cached reading-order image gallery for `sheet` (sparse, bounded).
+    fn refresh_viewer_gallery(&self, modal: &mut viewer::ImageViewerModal) {
+        let sheet = modal.target.sheet();
+        let Some(sh) = self.wb.sheets.get(sheet) else {
+            modal.gallery.clear();
+            return;
+        };
+        let stamp = viewer::GalleryCacheStamp {
+            doc_uid: self.doc_uid,
+            wb_epoch: self.workspace.wb_epoch,
+            sheet_idx: sheet,
+            sheet_id: sh.identity,
+            cell_rev: sh.cell_revision(),
+            pics_fp: gallery_pics_fingerprint(&sh.pictures),
+        };
+        if modal.gallery_stamp == stamp && !modal.gallery.is_empty() {
+            return;
+        }
+        const MAX_GALLERY_ITEMS: usize = 2_000;
+        let mut entries: Vec<viewer::ImageViewerEntry> = Vec::new();
+        if sh.has_formulas() {
+            let has_local_gallery = !self.wb.cell_images.is_empty();
+            let mut resolver = sheetcore::cell_images::ImageResolver::new(&self.wb);
+            for (loc, cell) in sh.formula_cells() {
+                if entries.len() >= MAX_GALLERY_ITEMS {
+                    break;
+                }
+                let Some(fr) = cell.formula_ref() else {
+                    continue;
+                };
+                let formula = fr.as_cow();
+                let val = cell.to_cell().value;
+                if !sheetcore::cell_images::may_show_image(&formula, &val, has_local_gallery) {
+                    continue;
+                }
+                if resolver.resolve(sheet, loc.row, loc.col, &formula).is_some() {
+                    entries.push(viewer::ImageViewerEntry {
+                        target: viewer::ImageViewerTarget::Embedded {
+                            sheet,
+                            row: loc.row,
+                            col: loc.col,
+                        },
+                        sort_coord: (loc.row, loc.col),
+                    });
+                }
+            }
+        }
+        for (i, pic) in sh.pictures.iter().enumerate() {
+            if entries.len() >= MAX_GALLERY_ITEMS {
+                break;
+            }
+            entries.push(viewer::ImageViewerEntry {
+                target: viewer::ImageViewerTarget::Floating {
+                    sheet,
+                    index: i,
+                    part: pic.part.clone(),
+                    name: pic.name.clone(),
+                },
+                sort_coord: (pic.rect.0, pic.rect.1),
+            });
+        }
+        entries.sort_by(|a, b| {
+            a.sort_coord.cmp(&b.sort_coord).then_with(|| match (&a.target, &b.target) {
+                (viewer::ImageViewerTarget::Embedded { .. }, viewer::ImageViewerTarget::Floating { .. }) => {
+                    std::cmp::Ordering::Less
+                }
+                (viewer::ImageViewerTarget::Floating { .. }, viewer::ImageViewerTarget::Embedded { .. }) => {
+                    std::cmp::Ordering::Greater
+                }
+                (
+                    viewer::ImageViewerTarget::Floating { index: ia, .. },
+                    viewer::ImageViewerTarget::Floating { index: ib, .. },
+                ) => ia.cmp(ib),
+                _ => std::cmp::Ordering::Equal,
+            })
+        });
+        if !entries.iter().any(|e| e.target == modal.target) {
+            let coord = match &modal.target {
+                viewer::ImageViewerTarget::Embedded { row, col, .. } => (*row, *col),
+                viewer::ImageViewerTarget::Floating { index, .. } => sh
+                    .pictures
+                    .get(*index)
+                    .map_or((0, 0), |p| (p.rect.0, p.rect.1)),
+            };
+            entries.insert(
+                0,
+                viewer::ImageViewerEntry {
+                    target: modal.target.clone(),
+                    sort_coord: coord,
+                },
+            );
+        }
+        modal.gallery = entries;
+        modal.gallery_stamp = stamp;
+    }
+
+    /// Render and drive the unified Image Lightbox Viewer each frame.
+    pub(crate) fn draw_image_viewer_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.dialogs.data.image_viewer.take() else {
+            return;
+        };
+        if modal.doc_uid != self.doc_uid || modal.target.sheet() >= self.wb.sheets.len() {
+            return;
+        }
+        self.caches.img_cache.poll(ctx);
+        self.refresh_viewer_gallery(&mut modal);
+
+        let dim = ImgCache::bucket_dim(modal.desired_texture_px(ctx));
+        let gallery_pos = modal
+            .gallery_index()
+            .map(|i| (i + 1, modal.gallery.len()));
+        let sheet = modal.target.sheet();
+        let en = crate::i18n::is_en();
+        let obj_allowed = self
+            .wb
+            .sheet(sheet)
+            .protection
+            .as_ref()
+            .is_none_or(|p| !p.sheet || p.can(sheetcore::protection::ProtOp::EditObjects));
+        let in_collab = self.net.is_some();
+        let room_lost = self.doc.collab.room_lost;
+
+        let mut copy_save_payload: Option<(Vec<u8>, String, String)> = None;
+        let view = match modal.target.clone() {
+            viewer::ImageViewerTarget::Embedded { sheet, row, col } => {
+                let coord_lbl = crate::cell_name(row, col);
+                let badge = if en {
+                    format!("Cell {coord_lbl} · In-Cell")
+                } else {
+                    format!("单元格 {coord_lbl} · 嵌入图片")
+                };
+                match self.resolve_cell_image_at(sheet, row, col) {
+                    Some(resolved) => match resolved.kind {
+                        ResolvedCellImageKind::DirectLocalDispimg { id, asset: Some(asset) } => {
+                            let key = format!(
+                                "cellimage_view/{}/{}/{}@{dim}",
+                                self.doc_uid,
+                                id,
+                                Arc::as_ptr(&asset.data) as usize
+                            );
+                            let media = match self.mem_texture_state(&key, &asset.data, dim, false, ctx) {
+                                ImgTexState::Ready(tex) => viewer::ImageViewerMedia::Ready {
+                                    texture_id: tex.id(),
+                                    natural_size: (asset.width.max(1), asset.height.max(1)),
+                                },
+                                ImgTexState::Loading => {
+                                    ctx.request_repaint_after(std::time::Duration::from_millis(30));
+                                    viewer::ImageViewerMedia::Loading {
+                                        message: crate::i18n::pick("正在解码高清图片…", "Decoding image…").into(),
+                                    }
+                                }
+                                ImgTexState::Failed => viewer::ImageViewerMedia::Error {
+                                    title: crate::i18n::pick("无法解码此图片", "Failed to Decode Image").into(),
+                                    detail: crate::i18n::pick("图片数据可能已损坏或格式不受支持。", "Image bytes may be corrupted or unsupported.").into(),
+                                },
+                            };
+                            let title = if asset.alt.trim().is_empty() {
+                                format!("{} {}", crate::i18n::pick("单元格图片", "Cell Image"), coord_lbl)
+                            } else {
+                                asset.alt.clone()
+                            };
+                            let stem = if asset.alt.trim().is_empty() {
+                                format!("{}_{coord_lbl}", self.wb.sheet(sheet).name)
+                            } else {
+                                asset.alt.clone()
+                            };
+                            copy_save_payload = Some((asset.data.as_ref().clone(), asset.ext.clone(), stem));
+                            let cell_blocked = sheetcore::image_batch::cell_write_blocked_reason(&self.wb, sheet, row, col);
+                            let can_move = !in_collab;
+                            let float_disabled_reason = if room_lost {
+                                Some(crate::i18n::pick("协作连接已断开，请重连后再操作", "Disconnected from room").into())
+                            } else if !obj_allowed {
+                                Some(crate::i18n::pick("工作表已受保护，不允许编辑对象", "Sheet protection blocks editing objects").into())
+                            } else if can_move && let Some(r) = cell_blocked {
+                                Some(r.to_owned())
+                            } else {
+                                None
+                            };
+                            viewer::ImageViewerView {
+                                title,
+                                badge_label: badge,
+                                ext: asset.ext.clone(),
+                                byte_len: Some(asset.data.len()),
+                                natural_size: Some((asset.width.max(1), asset.height.max(1))),
+                                crop: [0.0; 4],
+                                base_rot_deg: 0.0,
+                                media,
+                                can_move_to_floating: can_move,
+                                can_extract_to_floating: !can_move,
+                                float_disabled_reason,
+                                can_embed_to_cell: false,
+                                embed_disabled_reason: None,
+                                is_cell_image: true,
+                                has_exportable_bytes: true,
+                                gallery_pos,
+                            }
+                        }
+                        ResolvedCellImageKind::FormulaLocalDispimg { id, asset: Some(asset) } => {
+                            let key = format!(
+                                "cellimage_view/{}/{}/{}@{dim}",
+                                self.doc_uid,
+                                id,
+                                Arc::as_ptr(&asset.data) as usize
+                            );
+                            let media = match self.mem_texture_state(&key, &asset.data, dim, false, ctx) {
+                                ImgTexState::Ready(tex) => viewer::ImageViewerMedia::Ready {
+                                    texture_id: tex.id(),
+                                    natural_size: (asset.width.max(1), asset.height.max(1)),
+                                },
+                                ImgTexState::Loading => {
+                                    ctx.request_repaint_after(std::time::Duration::from_millis(30));
+                                    viewer::ImageViewerMedia::Loading {
+                                        message: crate::i18n::pick("正在解码高清图片…", "Decoding image…").into(),
+                                    }
+                                }
+                                ImgTexState::Failed => viewer::ImageViewerMedia::Error {
+                                    title: crate::i18n::pick("无法解码此图片", "Failed to Decode Image").into(),
+                                    detail: crate::i18n::pick("图片数据可能已损坏或格式不受支持。", "Image bytes may be corrupted.").into(),
+                                },
+                            };
+                            let title = if asset.alt.trim().is_empty() {
+                                format!("{} {}", crate::i18n::pick("公式图片", "Formula Image"), coord_lbl)
+                            } else {
+                                asset.alt.clone()
+                            };
+                            let stem = if asset.alt.trim().is_empty() {
+                                format!("{}_{coord_lbl}", self.wb.sheet(sheet).name)
+                            } else {
+                                asset.alt.clone()
+                            };
+                            copy_save_payload = Some((asset.data.as_ref().clone(), asset.ext.clone(), stem));
+                            let float_disabled_reason = if room_lost {
+                                Some(crate::i18n::pick("协作连接已断开，请重连后再操作", "Disconnected from room").into())
+                            } else if !obj_allowed {
+                                Some(crate::i18n::pick("工作表已受保护，不允许编辑对象", "Sheet protection blocks editing objects").into())
+                            } else {
+                                None
+                            };
+                            viewer::ImageViewerView {
+                                title,
+                                badge_label: if en {
+                                    format!("Cell {coord_lbl} · Formula")
+                                } else {
+                                    format!("单元格 {coord_lbl} · 公式图片")
+                                },
+                                ext: asset.ext.clone(),
+                                byte_len: Some(asset.data.len()),
+                                natural_size: Some((asset.width.max(1), asset.height.max(1))),
+                                crop: [0.0; 4],
+                                base_rot_deg: 0.0,
+                                media,
+                                can_move_to_floating: false,
+                                can_extract_to_floating: true,
+                                float_disabled_reason,
+                                can_embed_to_cell: false,
+                                embed_disabled_reason: None,
+                                is_cell_image: true,
+                                has_exportable_bytes: true,
+                                gallery_pos,
+                            }
+                        }
+                        ResolvedCellImageKind::RemoteImage { url, alt, .. } => {
+                            let req = self.caches.image_links.request(self.doc_uid, &url, ctx);
+                            let title = if alt.trim().is_empty() {
+                                format!("{} {}", crate::i18n::pick("远程图片", "Remote Image"), coord_lbl)
+                            } else {
+                                alt.clone()
+                            };
+                            let badge = if en {
+                                format!("Cell {coord_lbl} · IMAGE()")
+                            } else {
+                                format!("单元格 {coord_lbl} · 远程 IMAGE")
+                            };
+                            match req {
+                                Ok(Some(asset)) => {
+                                    let key = format!(
+                                        "cellimage_view/{}/{}/{}@{dim}",
+                                        self.doc_uid,
+                                        url,
+                                        Arc::as_ptr(&asset.data) as usize
+                                    );
+                                    let media = match self.mem_texture_state(&key, &asset.data, dim, false, ctx) {
+                                        ImgTexState::Ready(tex) => viewer::ImageViewerMedia::Ready {
+                                            texture_id: tex.id(),
+                                            natural_size: (asset.width.max(1), asset.height.max(1)),
+                                        },
+                                        ImgTexState::Loading => {
+                                            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+                                            viewer::ImageViewerMedia::Loading {
+                                                message: crate::i18n::pick("正在解码图片…", "Decoding image…").into(),
+                                            }
+                                        }
+                                        ImgTexState::Failed => viewer::ImageViewerMedia::Error {
+                                            title: crate::i18n::pick("远程图片解码失败", "Decode Failed").into(),
+                                            detail: url.clone(),
+                                        },
+                                    };
+                                    let stem = if alt.trim().is_empty() {
+                                        format!("{}_{coord_lbl}", self.wb.sheet(sheet).name)
+                                    } else {
+                                        alt
+                                    };
+                                    copy_save_payload = Some((asset.data.as_ref().clone(), asset.ext.clone(), stem));
+                                    let float_disabled_reason = if room_lost {
+                                        Some(crate::i18n::pick("协作连接已断开", "Disconnected").into())
+                                    } else if !obj_allowed {
+                                        Some(crate::i18n::pick("工作表已受保护，不允许编辑对象", "Sheet protection blocks objects").into())
+                                    } else {
+                                        None
+                                    };
+                                    viewer::ImageViewerView {
+                                        title,
+                                        badge_label: badge,
+                                        ext: asset.ext.clone(),
+                                        byte_len: Some(asset.data.len()),
+                                        natural_size: Some((asset.width.max(1), asset.height.max(1))),
+                                        crop: [0.0; 4],
+                                        base_rot_deg: 0.0,
+                                        media,
+                                        can_move_to_floating: false,
+                                        can_extract_to_floating: true,
+                                        float_disabled_reason,
+                                        can_embed_to_cell: false,
+                                        embed_disabled_reason: None,
+                                        is_cell_image: true,
+                                        has_exportable_bytes: true,
+                                        gallery_pos,
+                                    }
+                                }
+                                Ok(None) => {
+                                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                                    viewer::ImageViewerView {
+                                        title,
+                                        badge_label: badge,
+                                        ext: String::new(),
+                                        byte_len: None,
+                                        natural_size: None,
+                                        crop: [0.0; 4],
+                                        base_rot_deg: 0.0,
+                                        media: viewer::ImageViewerMedia::Loading {
+                                            message: crate::i18n::pick("正在从 HTTPS 加载图片…", "Downloading HTTPS image…").into(),
+                                        },
+                                        can_move_to_floating: false,
+                                        can_extract_to_floating: false,
+                                        float_disabled_reason: None,
+                                        can_embed_to_cell: false,
+                                        embed_disabled_reason: None,
+                                        is_cell_image: true,
+                                        has_exportable_bytes: false,
+                                        gallery_pos,
+                                    }
+                                }
+                                Err("#BLOCKED!") => viewer::ImageViewerView {
+                                    title,
+                                    badge_label: badge,
+                                    ext: String::new(),
+                                    byte_len: None,
+                                    natural_size: None,
+                                    crop: [0.0; 4],
+                                    base_rot_deg: 0.0,
+                                    media: viewer::ImageViewerMedia::RemoteBlocked { url },
+                                    can_move_to_floating: false,
+                                    can_extract_to_floating: false,
+                                    float_disabled_reason: None,
+                                    can_embed_to_cell: false,
+                                    embed_disabled_reason: None,
+                                    is_cell_image: true,
+                                    has_exportable_bytes: false,
+                                    gallery_pos,
+                                },
+                                Err(code) => viewer::ImageViewerView {
+                                    title,
+                                    badge_label: badge,
+                                    ext: String::new(),
+                                    byte_len: None,
+                                    natural_size: None,
+                                    crop: [0.0; 4],
+                                    base_rot_deg: 0.0,
+                                    media: viewer::ImageViewerMedia::Error {
+                                        title: format!("{} ({code})", crate::i18n::pick("远程图片加载失败", "Remote Image Failed")),
+                                        detail: url,
+                                    },
+                                    can_move_to_floating: false,
+                                    can_extract_to_floating: false,
+                                    float_disabled_reason: None,
+                                    can_embed_to_cell: false,
+                                    embed_disabled_reason: None,
+                                    is_cell_image: true,
+                                    has_exportable_bytes: false,
+                                    gallery_pos,
+                                },
+                            }
+                        }
+                        ResolvedCellImageKind::DirectLocalDispimg { id, asset: None }
+                        | ResolvedCellImageKind::FormulaLocalDispimg { id, asset: None } => {
+                            let syncing = self.doc.collab.media.has_unhydrated_remote_dispimg(&self.wb);
+                            viewer::ImageViewerView {
+                                title: format!("{} {coord_lbl}", crate::i18n::pick("单元格图片", "Cell Image")),
+                                badge_label: badge,
+                                ext: String::new(),
+                                byte_len: None,
+                                natural_size: None,
+                                crop: [0.0; 4],
+                                base_rot_deg: 0.0,
+                                media: if syncing {
+                                    ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                                    viewer::ImageViewerMedia::Loading {
+                                        message: crate::i18n::pick("图片正在从协作主持人同步中…", "Syncing image from host…").into(),
+                                    }
+                                } else {
+                                    viewer::ImageViewerMedia::Error {
+                                        title: crate::i18n::pick("找不到内嵌图片资源", "Embedded Image Missing").into(),
+                                        detail: format!("ID: {id}"),
+                                    }
+                                },
+                                can_move_to_floating: false,
+                                can_extract_to_floating: false,
+                                float_disabled_reason: None,
+                                can_embed_to_cell: false,
+                                embed_disabled_reason: None,
+                                is_cell_image: true,
+                                has_exportable_bytes: false,
+                                gallery_pos,
+                            }
+                        }
+                    },
+                    None => viewer::ImageViewerView {
+                        title: format!("{} {coord_lbl}", crate::i18n::pick("单元格", "Cell")),
+                        badge_label: badge,
+                        ext: String::new(),
+                        byte_len: None,
+                        natural_size: None,
+                        crop: [0.0; 4],
+                        base_rot_deg: 0.0,
+                        media: viewer::ImageViewerMedia::Error {
+                            title: crate::i18n::pick("该单元格已不含图片", "Cell No Longer Contains an Image").into(),
+                            detail: crate::i18n::pick("单元格内容可能已被修改或删除。", "The cell content may have changed.").into(),
+                        },
+                        can_move_to_floating: false,
+                        can_extract_to_floating: false,
+                        float_disabled_reason: None,
+                        can_embed_to_cell: false,
+                        embed_disabled_reason: None,
+                        is_cell_image: true,
+                        has_exportable_bytes: false,
+                        gallery_pos,
+                    },
+                }
+            }
+            viewer::ImageViewerTarget::Floating {
+                sheet,
+                index,
+                part,
+                name,
+            } => {
+                let Some(pic) = self
+                    .wb
+                    .sheets
+                    .get(sheet)
+                    .and_then(|s| s.pictures.get(index))
+                    .cloned()
+                else {
+                    return;
+                };
+                let anchor_lbl = crate::cell_name(pic.rect.0, pic.rect.1);
+                let title = if pic.name.trim().is_empty() {
+                    if !name.trim().is_empty() {
+                        name
+                    } else {
+                        format!("{} {}", crate::i18n::pick("图片", "Picture"), index + 1)
+                    }
+                } else {
+                    pic.name.clone()
+                };
+                let badge = if en {
+                    format!("Floating · {anchor_lbl}")
+                } else {
+                    format!("浮动图片 · {anchor_lbl}")
+                };
+
+                let mut byte_len = pic.data.as_ref().map(|d| d.len());
+                let mut header_dims = pic.data.as_ref().and_then(|d| {
+                    image::ImageReader::new(std::io::Cursor::new(d.as_slice()))
+                        .with_guessed_format()
+                        .ok()
+                        .and_then(|r| r.into_dimensions().ok())
+                        .filter(|&(w, h)| w > 0 && h > 0)
+                });
+                let media = if pic.data.is_none() {
+                    match self.doc.collab.media.part_state(&pic.part) {
+                        crate::collab_media::RemotePartState::Loading(sha) => {
+                            self.doc.collab.media.mark_viewport_digest(sha);
+                            self.pump_guest_media_scheduler(Some(ctx));
+                            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                            viewer::ImageViewerMedia::Loading {
+                                message: crate::i18n::pick("正在从协作主持人下载图片…", "Downloading image from host…").into(),
+                            }
+                        }
+                        crate::collab_media::RemotePartState::Failed(_) => {
+                            viewer::ImageViewerMedia::Error {
+                                title: crate::i18n::pick("远端图片加载失败", "Remote Picture Failed").into(),
+                                detail: crate::i18n::pick(
+                                    "从协作主持人同步该图片失败，请检查网络连接或稍后重试。",
+                                    "Failed to sync this picture from the collaboration host.",
+                                )
+                                .into(),
+                            }
+                        }
+                        crate::collab_media::RemotePartState::NotTracked => {
+                            let wb_tag = self
+                                .wb
+                                .path
+                                .as_ref()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let key = format!("{wb_tag}#{}@{dim}", pic.part);
+                            match self.img_texture_state(&key, &pic.part, dim, false, ctx) {
+                                ImgTexState::Ready(tex) => {
+                                    let sz = tex.size();
+                                    let nat = (sz[0].max(1) as u32, sz[1].max(1) as u32);
+                                    if header_dims.is_none() {
+                                        header_dims = Some(nat);
+                                    }
+                                    viewer::ImageViewerMedia::Ready {
+                                        texture_id: tex.id(),
+                                        natural_size: nat,
+                                    }
+                                }
+                                ImgTexState::Loading => {
+                                    ctx.request_repaint_after(std::time::Duration::from_millis(30));
+                                    viewer::ImageViewerMedia::Loading {
+                                        message: crate::i18n::pick("正在从工作簿读取高清图片…", "Loading high-res image…").into(),
+                                    }
+                                }
+                                ImgTexState::Failed => viewer::ImageViewerMedia::Error {
+                                    title: crate::i18n::pick("无法读取图片数据", "Failed to Load Picture").into(),
+                                    detail: if pic.part.is_empty() { part } else { pic.part.clone() },
+                                },
+                            }
+                        }
+                    }
+                } else {
+                    let data = pic.data.as_ref().unwrap();
+                    byte_len = Some(data.len());
+                    let key = match self.doc.collab.media.digest_for_part(&pic.part) {
+                        Some(sha) => format!("media#{}@{dim}", crate::collab_media::digest_hex(&sha)),
+                        None => format!("mem#{}#{}@{dim}", pic.part, data.len()),
+                    };
+                    match self.mem_texture_state(&key, data, dim, false, ctx) {
+                        ImgTexState::Ready(tex) => {
+                            let sz = tex.size();
+                            let nat = header_dims
+                                .unwrap_or((sz[0].max(1) as u32, sz[1].max(1) as u32));
+                            header_dims = Some(nat);
+                            viewer::ImageViewerMedia::Ready {
+                                texture_id: tex.id(),
+                                natural_size: nat,
+                            }
+                        }
+                        ImgTexState::Loading => {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+                            viewer::ImageViewerMedia::Loading {
+                                message: crate::i18n::pick("正在解码高清图片…", "Decoding image…").into(),
+                            }
+                        }
+                        ImgTexState::Failed => viewer::ImageViewerMedia::Error {
+                            title: crate::i18n::pick("无法解码此图片", "Failed to Decode Picture").into(),
+                            detail: pic.part.clone(),
+                        },
+                    }
+                };
+                let can_export = pic.data.is_some()
+                    || (self.wb.path.is_some()
+                        && matches!(
+                            self.doc.collab.media.part_state(&pic.part),
+                            crate::collab_media::RemotePartState::NotTracked
+                        ));
+                let anchor_cell = self.merge_anchor_at(pic.rect.0, pic.rect.1);
+                let cell_blocked =
+                    sheetcore::image_batch::cell_write_blocked_reason(&self.wb, sheet, anchor_cell.0, anchor_cell.1);
+                let embed_disabled_reason = if room_lost {
+                    Some(crate::i18n::pick("协作连接已断开，请重连后再操作", "Disconnected from room").into())
+                } else if !obj_allowed {
+                    Some(crate::i18n::pick("工作表已受保护，不允许编辑对象", "Sheet protection blocks objects").into())
+                } else if let Some(r) = cell_blocked {
+                    Some(r.to_owned())
+                } else if !can_export {
+                    Some(crate::i18n::pick("图片资源尚未同步完成", "Picture bytes not ready yet").into())
+                } else {
+                    None
+                };
+                viewer::ImageViewerView {
+                    title,
+                    badge_label: badge,
+                    ext: pic.ext.clone(),
+                    byte_len,
+                    natural_size: header_dims,
+                    crop: pic.crop,
+                    base_rot_deg: pic.rot_deg,
+                    media,
+                    can_move_to_floating: false,
+                    can_extract_to_floating: false,
+                    float_disabled_reason: None,
+                    can_embed_to_cell: true,
+                    embed_disabled_reason,
+                    is_cell_image: false,
+                    has_exportable_bytes: can_export,
+                    gallery_pos,
+                }
+            }
+        };
+
+        let event = modal.show(ctx, &view);
+        match event {
+            viewer::ImageViewerEvent::None => {
+                self.dialogs.data.image_viewer = Some(modal);
+            }
+            viewer::ImageViewerEvent::Close => {}
+            viewer::ImageViewerEvent::StepGallery(delta) => {
+                modal.step_gallery(delta);
+                self.dialogs.data.image_viewer = Some(modal);
+                ctx.request_repaint();
+            }
+            viewer::ImageViewerEvent::EnableRemoteLinks => {
+                self.enable_image_links();
+                self.dialogs.data.image_viewer = Some(modal);
+                ctx.request_repaint();
+            }
+            viewer::ImageViewerEvent::ConvertEmbeddedToFloating { clear_source } => {
+                if let viewer::ImageViewerTarget::Embedded { sheet, row, col } = modal.target {
+                    if self.cell_image_to_floating(sheet, &[(row, col)], clear_source).is_err() {
+                        self.dialogs.data.image_viewer = Some(modal);
+                    }
+                }
+            }
+            viewer::ImageViewerEvent::EmbedFloatingToCell => {
+                if let viewer::ImageViewerTarget::Floating { sheet, index, .. } = modal.target
+                    && sheet == self.sheet_idx
+                {
+                    let before_gen = self.doc_gen;
+                    let before_pics = self.wb.sheet(sheet).pictures.len();
+                    self.pic_embed_in_cell(index);
+                    let changed = self.doc_gen != before_gen
+                        || self.wb.sheet(sheet).pictures.len() != before_pics
+                        || self.net.is_some();
+                    if !changed {
+                        self.dialogs.data.image_viewer = Some(modal);
+                    }
+                }
+            }
+            viewer::ImageViewerEvent::CopyImage => {
+                let payload = copy_save_payload.or_else(|| {
+                    if let viewer::ImageViewerTarget::Floating { sheet, index, .. } = &modal.target
+                        && let Some(pic) = self.wb.sheets.get(*sheet).and_then(|s| s.pictures.get(*index))
+                        && let Some(bytes) = self.wb.read_picture_bytes(pic)
+                    {
+                        let lbl = if pic.name.trim().is_empty() {
+                            format!("图片 {}", index + 1)
+                        } else {
+                            pic.name.clone()
+                        };
+                        return Some((bytes, pic.ext.clone(), lbl));
+                    }
+                    None
+                });
+                if let Some((bytes, _, lbl)) = payload {
+                    self.copy_image_bytes_to_clipboard(&bytes, &lbl);
+                } else {
+                    self.status = "无法读取图片数据进行复制".into();
+                }
+                self.dialogs.data.image_viewer = Some(modal);
+            }
+            viewer::ImageViewerEvent::SaveImageAs => {
+                let payload = copy_save_payload.or_else(|| {
+                    if let viewer::ImageViewerTarget::Floating { sheet, index, .. } = &modal.target
+                        && let Some(pic) = self.wb.sheets.get(*sheet).and_then(|s| s.pictures.get(*index))
+                        && let Some(bytes) = self.wb.read_picture_bytes(pic)
+                    {
+                        let fallback = format!(
+                            "{}_{}",
+                            self.wb.sheet(*sheet).name,
+                            crate::cell_name(pic.rect.0, pic.rect.1)
+                        );
+                        let stem = if pic.name.trim().is_empty() {
+                            fallback
+                        } else {
+                            pic.name.clone()
+                        };
+                        return Some((bytes, pic.ext.clone(), stem));
+                    }
+                    None
+                });
+                if let Some((bytes, ext, stem)) = payload {
+                    self.save_single_image_dialog(&bytes, &ext, &stem);
+                } else {
+                    self.status = "无法读取图片数据进行保存".into();
+                }
+                self.dialogs.data.image_viewer = Some(modal);
+            }
+            viewer::ImageViewerEvent::EditCellFormula => {
+                if let viewer::ImageViewerTarget::Embedded { sheet, row, col } = modal.target {
+                    if sheet == self.sheet_idx {
+                        self.clear_canvas_focus();
+                        self.sel = (row, col);
+                        self.sel_end = (row, col);
+                        self.doc.view.extra_sel.clear();
+                        self.begin_edit(None);
+                    }
+                }
+            }
+        }
     }
 }
 

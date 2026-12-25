@@ -287,6 +287,7 @@ pub(crate) fn compute_base_dialog_modal(
         || dialogs.collab_chart_app.options_dlg_open
         || dialogs.data.csv_export_dlg.is_some()
         || dialogs.collab_chart_app.pic_crop_dlg.is_some()
+        || dialogs.data.image_viewer.is_some()
         || (dialogs.formula.fn_wizard.is_some() && editor.wiz_pick.is_none())
         || dialogs.cell_sheet.goto_dlg.is_some()
         || dialogs.data.ff_dlg.is_some()

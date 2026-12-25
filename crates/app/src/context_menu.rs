@@ -1531,6 +1531,8 @@ impl SheetApp {
         sh.hyperlinks.len().hash(&mut h);
         sh.pictures.len().hash(&mut h);
         sh.textboxes.len().hash(&mut h);
+        self.wb.cell_images.len().hash(&mut h);
+        self.doc.view.show_formulas.hash(&mut h);
         sh.freeze.hash(&mut h);
         self.sel.hash(&mut h);
         self.sel_end.hash(&mut h);
