@@ -1300,6 +1300,13 @@ impl WorkbookBridge {
     pub(crate) fn capture_workbook(wb: &Workbook, live: &Workbook) -> Workbook {
         let mut working_wb = sheetcore::sync::calc_snapshot_workbook(wb);
         working_wb.decrypted = live.decrypted.clone();
+        working_wb.encryption = live.encryption.clone().or_else(|| wb.encryption.clone());
+        working_wb.source_encryption = live
+            .source_encryption
+            .clone()
+            .or_else(|| wb.source_encryption.clone());
+        working_wb.host_has_open_password =
+            live.host_has_open_password || wb.host_has_open_password;
         working_wb.load_incomplete |= live.load_incomplete;
         // `calc_snapshot_workbook` omits drawing pictures, rich text, and freeze panes;
         // clone these lightweight Arc-backed fields so `export_sheet_image` and

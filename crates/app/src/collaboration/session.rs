@@ -1022,6 +1022,9 @@ impl SheetApp {
         timeout: Duration,
     ) -> SessionExitReport {
         doc.state.collab.pending_exit_reason = None;
+        doc.state.collab.delegated_save_pending = None;
+        doc.core.tasks.pending_save_requesters.clear();
+        doc.core.tasks.queued_save_requesters.clear();
         if let Some(pending) = doc.state.collab.pending_host_start.take() {
             pending.cancel();
         }
@@ -1102,6 +1105,9 @@ impl SheetApp {
         doc.state.collab.peer_range_grants.clear();
         doc.state.collab.locks = sheetcore::sync::LockTable::default();
         doc.state.collab.pending_edit = None;
+        doc.state.collab.delegated_save_pending = None;
+        doc.core.tasks.pending_save_requesters.clear();
+        doc.core.tasks.queued_save_requesters.clear();
         doc.state.collab.my_lock = None;
         doc.state.collab.requested_lock = None;
         doc.state.collab.last_cursor = None;
@@ -1239,6 +1245,9 @@ impl SheetApp {
         timeout: Duration,
     ) -> SessionExitReport {
         self.doc.collab.pending_exit_reason = None;
+        self.doc.collab.delegated_save_pending = None;
+        self.tasks.pending_save_requesters.clear();
+        self.tasks.queued_save_requesters.clear();
         if let Some(pending) = self.doc.collab.pending_transfer_move.take() {
             let verb = if pending.copy { "复制" } else { "移动" };
             self.doc.collab.transfer_move_rejected = Some((
@@ -1455,6 +1464,9 @@ impl SheetApp {
         self.doc.collab.peer_range_grants.clear();
         self.doc.collab.locks = sheetcore::sync::LockTable::default();
         self.doc.collab.pending_edit = None;
+        self.doc.collab.delegated_save_pending = None;
+        self.tasks.pending_save_requesters.clear();
+        self.tasks.queued_save_requesters.clear();
         self.doc.collab.my_lock = None;
         self.doc.collab.requested_lock = None;
         self.doc.collab.last_cursor = None;
@@ -1577,6 +1589,9 @@ impl SheetApp {
             n.shutdown();
         }
         self.doc.collab.guest_rejoin = None;
+        self.doc.collab.delegated_save_pending = None;
+        self.tasks.pending_save_requesters.clear();
+        self.tasks.queued_save_requesters.clear();
         self.doc.collab.media.clear();
         self.doc.collab.outbox.clear();
         self.discard_room_peer();
@@ -2207,6 +2222,9 @@ impl SheetApp {
         self.doc.collab.peer_range_grants.clear();
         self.doc.collab.locks = sheetcore::sync::LockTable::default();
         self.doc.collab.pending_edit = None;
+        self.doc.collab.delegated_save_pending = None;
+        self.tasks.pending_save_requesters.clear();
+        self.tasks.queued_save_requesters.clear();
         self.doc.collab.my_lock = None;
         self.doc.collab.requested_lock = None;
         self.doc.collab.room_lost = false;
@@ -2516,6 +2534,7 @@ impl SheetApp {
                 self.doc.collab.in_snapshot = false;
                 self.doc.collab.snapshot_is_delta = false;
                 self.doc.collab.awaiting_initial_discovery = false;
+                self.doc.collab.delegated_save_pending = None;
                 self.doc.collab.media.clear();
                 self.doc.collab.fw_blocked_peer = None;
                 self.doc.collab.collab_ui_cache = None;
@@ -2947,6 +2966,7 @@ impl SheetApp {
                     n.share_secret.clear();
                 }
                 self.doc.collab.shared_client_source = self.wb.path.clone().map(|path| (self.doc_uid, path));
+                self.doc.collab.delegated_save_pending = None;
                 self.doc.collab.joined_doc = false;
                 self.doc.collab.in_snapshot = false;
                 self.doc.collab.snapshot_is_delta = false;
@@ -4013,6 +4033,7 @@ impl SheetApp {
                     .clone()
                     .filter(|_| keep_shared_source)
                     .map(|path| (self.doc_uid, path));
+                self.doc.collab.delegated_save_pending = None;
                 self.doc.collab.joined_doc = false;
                 self.doc.collab.in_snapshot = false;
                 self.doc.collab.snapshot_is_delta = false;

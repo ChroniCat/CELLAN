@@ -4772,9 +4772,30 @@ impl SheetApp {
         }
     }
 
+    fn check_clean_copy_export_guards(&self) -> Result<(), String> {
+        if self.wb.lacks_local_open_password() {
+            return Err(
+                "原协作工作簿设有打开密码，不能直接导出未加密的对外副本；请先另存为带密码的本地副本，或在原文件取消密码后再导出"
+                    .to_string(),
+            );
+        }
+        if crate::doc_io::save::has_unhydrated_remote_media(&self.wb, &self.doc.collab.media) {
+            return Err(
+                "仍有远端图片或单元格图片尚未同步完成或拉取失败，已阻止导出不完整的对外副本；请等待图片同步完成或重新连接后再试"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     /// 导出不含任何审计日志与标记的「干净副本」`.xlsx`（用于安全发给外部客户/甲方/供应商）
     pub(crate) fn export_clean_copy_dialog(&mut self) {
         if !self.finish_pending_edit() {
+            return;
+        }
+        if let Err(msg) = self.check_clean_copy_export_guards() {
+            self.status = msg.clone();
+            self.dialogs.review.audit_archive_msg = Some((false, msg));
             return;
         }
         let stem = self
@@ -4800,6 +4821,11 @@ impl SheetApp {
     }
 
     pub(crate) fn export_clean_copy_to_path(&mut self, dest: PathBuf, sync_override: bool) {
+        if let Err(msg) = self.check_clean_copy_export_guards() {
+            self.status = msg.clone();
+            self.dialogs.review.audit_archive_msg = Some((false, msg));
+            return;
+        }
         let mut protected_paths: Vec<PathBuf> = Vec::new();
         protected_paths.extend(self.wb.path.iter().cloned());
         protected_paths.extend(self.tasks.open_path.iter().cloned());
@@ -5673,7 +5699,7 @@ impl SheetApp {
                 ui.label(
                     RichText::new(format!(
                         "模式：{mode_tag} · 文档标识：{} · 审计链高度：#{}（明细 {} 条 + 折叠 {} 条）· {:.1} / {} KB",
-                        &log.doc_id[..log.doc_id.len().min(12)],
+                        audit_store::safe_prefix(&log.doc_id, 12),
                         ver.head_seq,
                         ver.detailed_commit_count,
                         ver.rolled_up_commit_count,
@@ -5935,7 +5961,7 @@ impl SheetApp {
                             egui::Label::new(
                                 RichText::new(format!(
                                     "{genesis_hint}ID:{} · {:.1}/{}KB · 溯源 {}格",
-                                    &log.doc_id[..log.doc_id.len().min(8)],
+                                    audit_store::safe_prefix(&log.doc_id, 8),
                                     ver.embedded_bytes as f64 / 1024.0,
                                     log.max_embedded_bytes / 1024,
                                     ver.blame_count
@@ -6615,8 +6641,7 @@ impl SheetApp {
                                                         RichText::new(format!(
                                                             "参与人：{authors_txt} · 累计 {} 格改动 · Merkle根：{}…（可导入 .cellan-audit 归档包验真）",
                                                             rollup.total_cell_changes,
-                                                            &rollup.commit_merkle_root
-                                                                [..rollup.commit_merkle_root.len().min(14)],
+                                                            audit_store::safe_prefix(&rollup.commit_merkle_root, 14),
                                                         ))
                                                         .size(11.0)
                                                         .color(pal.text_weak),
@@ -7164,8 +7189,8 @@ pub(crate) fn audit_commit_context(
         ),
         format!(
             "提交哈希：{}…  |  状态根：{}…",
-            &commit.commit_hash[..commit.commit_hash.len().min(16)],
-            &commit.state_hash[..commit.state_hash.len().min(16)],
+            audit_store::safe_prefix(&commit.commit_hash, 16),
+            audit_store::safe_prefix(&commit.state_hash, 16),
         ),
     ];
     for co in &commit.co_signers {
@@ -10234,5 +10259,149 @@ mod tests {
         );
         assert_eq!(resolved, "Sheet1 (已删除)");
         drop(env);
+    }
+
+    #[test]
+    fn h19_audit_ui_renders_multibyte_doc_id_and_hashes_without_panic() {
+        let env = crate::test_env::TestEnv::new("save-ocr-h19-audit-ui");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.app.my_name = "财务复核".into();
+        app.enable_audit_for_current_workbook();
+
+        let kp = app.ensure_audit_keypair().unwrap();
+        let author = audit_store::current_author(&app.app.my_name, &kp);
+        let mut log = sheetcore::audit::AuditLog::enable_with_policy(
+            &app.wb,
+            author.clone(),
+            &kp,
+            1_700_000_000_000,
+            false,
+        )
+        .unwrap();
+        // Inject multi-byte UTF-8 values whose byte offsets 8, 12, 14, 16 fall mid-character.
+        log.doc_id = "财务总账审计标识二零二五".into();
+        let mut c2 = (*log.commits[0]).clone();
+        c2.seq = 2;
+        c2.commit_hash = "提交哈希甲乙丙丁戊己庚辛壬癸子丑".into();
+        c2.state_hash = "状态根哈希甲乙丙丁戊己庚辛壬癸".into();
+        c2.bulk_ops.push(sheetcore::audit::AuditBulkOp {
+            sheet_idx: 0,
+            author_idx: 0,
+            kind: "手动调整".into(),
+            summary: "测试".into(),
+            range_digest: String::new(),
+        });
+        log.commits.push(Arc::new(c2.clone()));
+        log.rollups.push(sheetcore::audit::AuditRollup {
+            from_seq: 1,
+            to_seq: 1,
+            from_ts_ms: 1_700_000_000_000,
+            to_ts_ms: 1_700_000_000_000,
+            prev_anchor_hash: "首提交哈希甲乙丙丁戊己".into(),
+            anchor_hash: "末提交哈希甲乙丙丁戊己".into(),
+            commit_merkle_root: "默克尔根哈希甲乙丙丁戊己庚辛".into(),
+            author_counts: vec![(0, 3)],
+            total_cell_changes: 3,
+            compacted_by_idx: 0,
+            compacted_ts_ms: 1_700_000_000_000,
+            rollup_hash: "折叠哈希甲乙丙丁".into(),
+            sig_hex: String::new(),
+        });
+
+        // 1) `audit_commit_context` formats commit_hash & state_hash (audit_ui.rs:7167-7168).
+        let ctx_info = audit_commit_context(&log, &c2, &log.author_dict, false)
+            .expect("non-genesis commit must build tooltip");
+        assert!(ctx_info.hover_tip.contains("提交哈希甲乙丙丁戊己庚辛壬癸子丑"));
+
+        // 2) Render backstage audit card & audit panel (audit_ui.rs:5676, 5938, 6619) without panic.
+        app.wb.audit.log = Some(Arc::new(log));
+        app.doc.audit.audit_state.verification = Some(sheetcore::audit::AuditVerification {
+            severity: sheetcore::audit::AuditSeverity::Verified,
+            doc_id: Some("财务总账审计标识二零二五".into()),
+            head_seq: 2,
+            head_hash: "提交哈希甲乙丙丁戊己庚辛壬癸子丑".into(),
+            current_state_hash: "状态根哈希甲乙丙丁戊己庚辛壬癸".into(),
+            expected_state_hash: Some("状态根哈希甲乙丙丁戊己庚辛壬癸".into()),
+            detailed_commit_count: 2,
+            rolled_up_commit_count: 1,
+            blame_count: 1,
+            embedded_bytes: 1024,
+            strict_tamper_alert: false,
+            issues: Vec::new(),
+        });
+        app.open_audit_panel();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut close = false;
+                app.draw_backstage_audit_section(ui, &mut close);
+                let mut jump = None;
+                let mut revert = None;
+                app.draw_unified_audit_panel(ui, &mut jump, &mut revert);
+            });
+        });
+        drop(env);
+    }
+
+    #[test]
+    fn h21_clean_copy_export_blocks_lacks_local_open_password_and_unhydrated_remote_media() {
+        let env = crate::test_env::TestEnv::new("save-ocr-h21-clean-copy");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(888.0), formula: None });
+
+        // 1) Guest lacking host open password must be blocked upfront (both dialog & direct path).
+        app.wb.host_has_open_password = true;
+        app.wb.encryption = None;
+        let out_pw = env.path("must_not_export_plaintext.xlsx");
+        app.export_clean_copy_dialog();
+        assert!(
+            matches!(&app.dialogs.review.audit_archive_msg, Some((false, m)) if m.contains("打开密码")),
+            "H21: export_clean_copy_dialog must refuse guest lacking open password, got {:?}",
+            app.dialogs.review.audit_archive_msg
+        );
+        app.dialogs.review.audit_archive_msg = None;
+        app.export_clean_copy_to_path(out_pw.clone(), true);
+        assert!(
+            matches!(&app.dialogs.review.audit_archive_msg, Some((false, m)) if m.contains("打开密码")),
+            "H21: export_clean_copy_to_path must refuse guest lacking open password"
+        );
+        assert!(!out_pw.exists(), "H21: plaintext clean copy must not be created");
+
+        // 2) Unhydrated remote DISPIMG cell image must also block clean copy export.
+        app.wb.host_has_open_password = false;
+        app.wb.sheets[0].set(
+            0,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some(r#"=DISPIMG("ID_H21_REMOTE",1)"#.into()),
+            },
+        );
+        app.doc.collab.media.reset_from_manifest(
+            7,
+            true,
+            Vec::new(),
+            vec![crate::collab_media::PendingCellImageMeta {
+                id: "ID_H21_REMOTE".into(),
+                ext: "png".into(),
+                alt: "remote".into(),
+                width: 16,
+                height: 16,
+                sha256: [0x22; 32],
+                byte_len: 32,
+                needs_fetch: true,
+            }],
+            false,
+        );
+        let out_img = env.path("must_not_export_unhydrated.xlsx");
+        app.export_clean_copy_to_path(out_img.clone(), true);
+        assert!(
+            matches!(&app.dialogs.review.audit_archive_msg, Some((false, m)) if m.contains("图片")),
+            "H21: export_clean_copy_to_path must block unhydrated remote DISPIMG, got {:?}",
+            app.dialogs.review.audit_archive_msg
+        );
+        assert!(!out_img.exists(), "H21: incomplete clean copy must not be created");
     }
 }

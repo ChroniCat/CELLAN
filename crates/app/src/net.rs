@@ -11044,12 +11044,41 @@ impl Net {
             .is_some_and(|s| self.cmd.send(Cmd::Broadcast(s)).is_ok())
     }
 
+    /// Truncates a protocol short-text field on a UTF-8 character boundary to at most
+    /// `sheetcore::sync::MAX_SHORT_TEXT` bytes (reserving 3 bytes for `"…"` when truncated),
+    /// ensuring `Msg::is_within_limits()` never silently drops long UTF-8 error reasons.
+    pub(crate) fn truncate_short_text(text: String) -> String {
+        let max_bytes = sheetcore::sync::MAX_SHORT_TEXT;
+        if text.len() <= max_bytes {
+            return text;
+        }
+        const ELLIPSIS: &str = "…";
+        let ellipsis_len = ELLIPSIS.len();
+        if max_bytes < ellipsis_len {
+            let mut end = max_bytes;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            return text[..end].to_owned();
+        }
+        let mut end = max_bytes - ellipsis_len;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut out = String::with_capacity(end + ellipsis_len);
+        out.push_str(&text[..end]);
+        out.push_str(ELLIPSIS);
+        out
+    }
+
     /// Gen 6 宿主单播拒绝指定访客的远程保存请求（仅向支持 Gen 6 的成员发送）。
     pub fn reject_save_request(&self, site: u32, reason: String) {
         let Some(host) = self.shift_host.as_ref() else {
             return;
         };
-        let msg = Msg::SaveRejected { reason };
+        let msg = Msg::SaveRejected {
+            reason: Self::truncate_short_text(reason),
+        };
         if !msg.is_within_limits() {
             return;
         }
@@ -11070,7 +11099,9 @@ impl Net {
         let Some(host) = self.shift_host.as_ref() else {
             return;
         };
-        let msg = Msg::AuditModeRejected { reason };
+        let msg = Msg::AuditModeRejected {
+            reason: Self::truncate_short_text(reason),
+        };
         if !msg.is_within_limits() {
             return;
         }
@@ -11125,9 +11156,9 @@ impl Net {
         };
         let msg = Msg::RangeUnlockResult {
             sheet,
-            title,
+            title: Self::truncate_short_text(title),
             granted,
-            reason,
+            reason: Self::truncate_short_text(reason),
         };
         if !msg.is_within_limits() {
             return;
@@ -28120,5 +28151,95 @@ mod perf_regression_tests {
             saw_peer_left,
             "host must disconnect peer that sends v2 Text frame after binary_v3 negotiation"
         );
+    }
+}
+
+#[cfg(test)]
+mod save_ocr_h17_tests {
+    use super::*;
+
+    fn wait_ev(net: &Net, ms: u64, pred: impl Fn(&NetEvent) -> bool) -> Option<NetEvent> {
+        let end = std::time::Instant::now() + Duration::from_millis(ms);
+        while std::time::Instant::now() < end {
+            let rem = end.saturating_duration_since(std::time::Instant::now());
+            match net.events.recv_timeout(rem.min(Duration::from_millis(30))) {
+                Ok(e) if pred(&e) => return Some(e),
+                Ok(_) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn h17_reject_messages_truncate_long_utf8_reasons_without_dropping() {
+        let _env = crate::test_env::TestEnv::new("save-ocr-h17-utf8-truncate");
+
+        // 1) Boundary checks on `Net::truncate_short_text`.
+        assert_eq!(Net::truncate_short_text("短原因".into()), "短原因");
+        let long_cn = format!("主持人保存失败：{}", "旧版XLS原包写回超限详细中文说明".repeat(20));
+        assert!(long_cn.len() > sheetcore::sync::MAX_SHORT_TEXT);
+        let clipped = Net::truncate_short_text(long_cn.clone());
+        assert!(clipped.len() <= sheetcore::sync::MAX_SHORT_TEXT);
+        assert!(clipped.ends_with('…'));
+        assert!(Msg::SaveRejected { reason: clipped.clone() }.is_within_limits());
+        assert!(Msg::AuditModeRejected { reason: clipped.clone() }.is_within_limits());
+
+        let emoji_heavy = "🚨报表错误".repeat(50);
+        let clipped_emoji = Net::truncate_short_text(emoji_heavy);
+        assert!(clipped_emoji.len() <= sheetcore::sync::MAX_SHORT_TEXT);
+        assert!(clipped_emoji.ends_with('…'));
+
+        // 2) Live Host -> Gen 6 Guest delivery of oversized Chinese reasons across all 3 methods.
+        let (host, port) = host_for_test(1, "HostH17", "doc", "pw-h17");
+        let guest = join(
+            2,
+            "GuestH17".into(),
+            "doc".into(),
+            &format!("127.0.0.1:{port}"),
+            "pw-h17".into(),
+        )
+        .expect("guest join");
+        assert!(wait_ev(&host, 5000, |e| matches!(e, NetEvent::PeerJoined(2, _, _))).is_some());
+        assert!(wait_ev(&guest, 5000, |e| matches!(e, NetEvent::Welcome { .. })).is_some());
+
+        host.reject_save_request(2, long_cn.clone());
+        let save_rej = wait_ev(&guest, 4000, |e| matches!(e, NetEvent::SaveRejected { .. }));
+        match save_rej {
+            Some(NetEvent::SaveRejected { reason }) => {
+                assert!(reason.len() <= sheetcore::sync::MAX_SHORT_TEXT);
+                assert!(reason.ends_with('…'));
+                assert!(reason.starts_with("主持人保存失败："));
+            }
+            other => panic!("H17: expected truncated SaveRejected over wire, got {other:?}"),
+        }
+
+        host.reject_audit_mode_request(2, long_cn.clone());
+        let audit_rej = wait_ev(&guest, 4000, |e| matches!(e, NetEvent::AuditModeRejected { .. }));
+        match audit_rej {
+            Some(NetEvent::AuditModeRejected { reason }) => {
+                assert!(reason.len() <= sheetcore::sync::MAX_SHORT_TEXT);
+                assert!(reason.ends_with('…'));
+            }
+            other => panic!("H17: expected truncated AuditModeRejected over wire, got {other:?}"),
+        }
+
+        let long_title = "受保护财务区域名称".repeat(30);
+        host.reply_range_unlock(2, 0, long_title, false, long_cn);
+        let unlock_res = wait_ev(&guest, 4000, |e| matches!(e, NetEvent::RangeUnlockResult { .. }));
+        match unlock_res {
+            Some(NetEvent::RangeUnlockResult { title, granted, reason, .. }) => {
+                assert!(!granted);
+                assert!(title.len() <= sheetcore::sync::MAX_SHORT_TEXT);
+                assert!(title.ends_with('…'));
+                assert!(reason.len() <= sheetcore::sync::MAX_SHORT_TEXT);
+                assert!(reason.ends_with('…'));
+            }
+            other => panic!("H17: expected truncated RangeUnlockResult over wire, got {other:?}"),
+        }
+
+        guest.shutdown();
+        host.shutdown();
     }
 }

@@ -22,6 +22,15 @@ const KEY_ENTROPY: &[u8] = b"CELLAN-AUDIT-DEVICE-KEY-V1";
 const MAX_WATERMARK_DOCS: usize = 2000;
 const MAX_TRUST_ENTRIES: usize = 1000;
 
+/// Returns a prefix of at most `max_chars` Unicode scalar values on a valid UTF-8 boundary,
+/// preventing byte-slice panics on untrusted or deserialized audit identifiers/hashes.
+pub(crate) fn safe_prefix(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
 fn audit_path(name: &str) -> PathBuf {
     crate::update::app_dir().join(name)
 }
@@ -1349,8 +1358,8 @@ pub fn verify_workbook_full(
                 message: format!(
                     "检测到审计链分叉！同为第 #{} 版，当前提交哈希（{}…）与本机此前见证（{}…）不一致",
                     seq,
-                    &head_hash[..head_hash.len().min(10)],
-                    &prev.head_hash[..prev.head_hash.len().min(10)],
+                    safe_prefix(&head_hash, 10),
+                    safe_prefix(&prev.head_hash, 10),
                 ),
             });
         }
@@ -1415,8 +1424,8 @@ pub fn verify_workbook_full(
                     message: format!(
                         "检测到审计链分叉！同为第 #{} 版，当前提交哈希（{}…）与本机路径水印此前见证（{}…）不一致",
                         seq,
-                        &head_hash[..head_hash.len().min(10)],
-                        &prev_path.head_hash[..prev_path.head_hash.len().min(10)],
+                        safe_prefix(&head_hash, 10),
+                        safe_prefix(&prev_path.head_hash, 10),
                     ),
                 });
             }
@@ -1625,8 +1634,8 @@ pub fn verify_after_clean_save_with_rebind(
                 message: format!(
                     "检测到审计链分叉！同为第 #{} 版，当前提交哈希（{}…）与本机此前见证（{}…）不一致",
                     seq,
-                    &head_hash[..head_hash.len().min(10)],
-                    &prev.head_hash[..prev.head_hash.len().min(10)],
+                    safe_prefix(&head_hash, 10),
+                    safe_prefix(&prev.head_hash, 10),
                 ),
             });
         }
@@ -1694,8 +1703,8 @@ pub fn verify_after_clean_save_with_rebind(
                     message: format!(
                         "检测到审计链分叉！同为第 #{} 版，当前提交哈希（{}…）与本机路径水印此前见证（{}…）不一致",
                         seq,
-                        &head_hash[..head_hash.len().min(10)],
-                        &prev_path.head_hash[..prev_path.head_hash.len().min(10)],
+                        safe_prefix(&head_hash, 10),
+                        safe_prefix(&prev_path.head_hash, 10),
                     ),
                 });
             }
@@ -2418,6 +2427,100 @@ mod tests {
                 "non-strict path watermark must NOT be silently overwritten on doc_id mismatch"
             );
         }
+        drop(env);
+    }
+
+    #[test]
+    fn h19_safe_prefix_and_watermark_fork_handle_multibyte_utf8_without_panic() {
+        let env = crate::test_env::TestEnv::new("save-ocr-h19-audit-store");
+
+        // 1) Direct prefix truncation checks across multi-byte CJK and 4-byte emoji.
+        assert_eq!(safe_prefix("abcdef0123456789", 10), "abcdef0123");
+        assert_eq!(safe_prefix("财务报表2025年终决算总账", 10), "财务报表2025年终");
+        assert_eq!(safe_prefix("🎉🎊财务审计", 4), "🎉🎊财务");
+        assert_eq!(safe_prefix("短", 10), "短");
+
+        // 2) Exercise all 4 fork message formatting paths in `verify_workbook_full` and
+        //    `verify_after_clean_save` with multi-byte UTF-8 `doc_id` and `commit_hash`
+        //    whose byte index 10 falls mid-character.
+        let kp = sheetcore::audit::generate_keypair().unwrap();
+        let author = current_author("审计员", &kp);
+        let doc_path = env.root().join("utf8_fork.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+
+        let mut log1 = AuditLog::enable_with_policy(&wb, author.clone(), &kp, 1_700_000_000_000, false)
+            .unwrap();
+        log1.doc_id = "财务报表文档标识二零二五".into();
+        let witnessed_hash = "哈希值甲乙丙丁戊己庚辛壬癸".to_string();
+        let ph = normalized_path_hash(&doc_path);
+        // Seed both doc_id and path_hash watermarks directly with multi-byte UTF-8 hashes
+        // (simulating persisted/deserialized watermark state before observing a forked file).
+        {
+            let _g = AuditStoreLockGuard::lock_default();
+            let mut store = WatermarkStore::load();
+            store.by_doc_id.insert(
+                log1.doc_id.clone(),
+                WatermarkEntry {
+                    doc_id: log1.doc_id.clone(),
+                    max_seq: 1,
+                    head_hash: witnessed_hash.clone(),
+                    last_seen_ms: 1_700_000_000_000,
+                    last_author: "审计员".into(),
+                    last_path_hash: ph.clone(),
+                    strict: false,
+                },
+            );
+            store.by_path_hash.insert(
+                ph.clone(),
+                PathWatermark {
+                    doc_id: log1.doc_id.clone(),
+                    max_seq: 1,
+                    head_hash: witnessed_hash,
+                    last_seen_ms: 1_700_000_000_000,
+                    strict: false,
+                },
+            );
+            store.save();
+        }
+
+        // Trigger doc-watermark fork (same doc_id, same seq, different multi-byte head_hash).
+        let mut log_fork = log1.clone();
+        Arc::make_mut(&mut log_fork.commits[0]).commit_hash = "分叉哈希子丑寅卯辰巳午未申酉".into();
+        wb.audit.log = Some(Arc::new(log_fork.clone()));
+
+        let v_full = verify_workbook_full(Some(&doc_path), &wb, None).unwrap();
+        assert!(
+            v_full.issues.iter().any(|i| i.kind == AuditIssueKind::ForkDetected),
+            "expected ForkDetected on doc_id fork without UTF-8 panic"
+        );
+        let v_clean = verify_after_clean_save(
+            Some(&doc_path),
+            &log_fork,
+            sheetcore::audit::workbook_state_hash(&wb),
+            None,
+        );
+        assert!(
+            v_clean.issues.iter().any(|i| i.kind == AuditIssueKind::ForkDetected),
+            "expected ForkDetected in verify_after_clean_save without UTF-8 panic"
+        );
+
+        // Also trigger path-watermark-only fork by clearing `by_doc_id` entry while keeping `by_path_hash`.
+        {
+            let _g = AuditStoreLockGuard::lock_default();
+            let mut store = WatermarkStore::load();
+            store.by_doc_id.remove(&log1.doc_id);
+            let _ = store.save();
+        }
+        let v_path_full = verify_workbook_full(Some(&doc_path), &wb, None).unwrap();
+        assert!(v_path_full.issues.iter().any(|i| i.kind == AuditIssueKind::ForkDetected));
+        let v_path_clean = verify_after_clean_save(
+            Some(&doc_path),
+            &log_fork,
+            sheetcore::audit::workbook_state_hash(&wb),
+            None,
+        );
+        assert!(v_path_clean.issues.iter().any(|i| i.kind == AuditIssueKind::ForkDetected));
         drop(env);
     }
 }

@@ -1,0 +1,15 @@
+# v2.17.3: Save OCR Audit app-layer fixes (H15, H16, H17, H19-app, H20, H21-app, M16, M17, L6).
+app-bin doc_io::save::save_ocr_h15_m17_tests::h15_switch_tab_converts_save_after_recalc_to_manual_queue_and_completes_while_parked
+app-bin doc_io::save::save_ocr_h15_m17_tests::h15_save_all_open_tabs_does_not_strand_parked_recalc_tab
+app-bin doc_io::save::save_ocr_h15_m17_tests::m17_autosave_and_close_save_guard_unhydrated_remote_dispimg_and_pending_media
+app-bin collaboration::events::save_ocr_h16_m16_tests::h16_save_rejected_pauses_closing_guest_without_retry_storm
+app-bin collaboration::events::save_ocr_h16_m16_tests::m16_session_transitions_clear_delegated_save_pending
+app-bin collaboration::events::save_ocr_h16_m16_tests::m16_queued_save_requesters_promoted_on_followup_and_rejected_on_failure
+app-bin net::save_ocr_h17_tests::h17_reject_messages_truncate_long_utf8_reasons_without_dropping
+app-bin audit_store::tests::h19_safe_prefix_and_watermark_fork_handle_multibyte_utf8_without_panic
+app-bin audit_ui::tests::h19_audit_ui_renders_multibyte_doc_id_and_hashes_without_panic
+app-bin audit_ui::tests::h21_clean_copy_export_blocks_lacks_local_open_password_and_unhydrated_remote_media
+app-bin excel_multiselect_export::save_ocr_h21_tests::h21_excel_multiselect_export_blocks_lacks_local_open_password_and_unhydrated_media
+app-bin ai_sandbox::io_helpers::save_ocr_h20_tests::h20_capture_and_filtered_export_preserve_encryption_and_refuse_missing_host_password
+app-bin ui_prefs::view_tests::l6_ui_prefs_save_to_is_atomic_replaces_existing_and_leaves_no_temp_files
+app-bin files::tests::l6_save_roots_to_is_atomic_replaces_existing_and_leaves_no_temp_files

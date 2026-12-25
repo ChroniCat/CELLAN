@@ -96,8 +96,8 @@ fn roots_store() -> PathBuf {
     crate::update::app_dir().join("roots.txt")
 }
 
-fn load_roots() -> Vec<PathBuf> {
-    std::fs::read_to_string(roots_store())
+fn load_roots_from(path: &Path) -> Vec<PathBuf> {
+    std::fs::read_to_string(path)
         .map(|t| {
             t.lines()
                 .map(|l| l.trim())
@@ -108,9 +108,12 @@ fn load_roots() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-fn save_roots(roots: &[PathBuf]) {
-    let p = roots_store();
-    if let Some(d) = p.parent() {
+fn load_roots() -> Vec<PathBuf> {
+    load_roots_from(&roots_store())
+}
+
+fn save_roots_to(path: &Path, roots: &[PathBuf]) {
+    if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
     let text: String = roots
@@ -118,7 +121,11 @@ fn save_roots(roots: &[PathBuf]) {
         .filter(|r| r.parent().is_some()) // 盘符不用存
         .map(|r| format!("{}\n", r.display()))
         .collect();
-    let _ = std::fs::write(p, text);
+    let _ = crate::ui_prefs::write_file_atomic(path, text.as_bytes());
+}
+
+fn save_roots(roots: &[PathBuf]) {
+    save_roots_to(&roots_store(), roots);
 }
 
 /// 用户目录下的常用位置（只做字符串拼装，不在主线程碰网络路径）
@@ -1204,5 +1211,37 @@ mod tests {
             is_dir: false,
         };
         assert!(!t.hit(&other, "报表"), "不匹配的文件要滤掉");
+    }
+
+    #[test]
+    fn l6_save_roots_to_is_atomic_replaces_existing_and_leaves_no_temp_files() {
+        let env = crate::test_env::TestEnv::new("save-ocr-l6-files-roots");
+        let dir = env.path("roots_atomic");
+        let file = dir.join("roots.txt");
+
+        let r1 = vec![
+            PathBuf::from(r"\\server\finance\2026"),
+            PathBuf::from(r"C:\"),
+        ];
+        save_roots_to(&file, &r1);
+        assert_eq!(
+            load_roots_from(&file),
+            vec![PathBuf::from(r"\\server\finance\2026")]
+        );
+
+        let r2 = vec![
+            PathBuf::from(r"\\server\tax\q1"),
+            PathBuf::from(r"\\server\audit\2026"),
+        ];
+        save_roots_to(&file, &r2);
+        assert_eq!(load_roots_from(&file), r2);
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "L6: temp files leaked: {leftovers:?}");
     }
 }

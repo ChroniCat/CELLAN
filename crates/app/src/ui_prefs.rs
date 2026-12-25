@@ -655,7 +655,7 @@ impl UiPrefs {
             self.spotlight_opacity.clamp(5, 50)
         };
         text.push_str(&format!("spotlight_opacity={op}\n"));
-        let _ = std::fs::write(p, text);
+        let _ = write_file_atomic(p, text.as_bytes());
     }
 
     pub fn save(&self) {
@@ -663,6 +663,68 @@ impl UiPrefs {
             self.save_to(&p);
         }
     }
+}
+
+static CONFIG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Writes `body` to a sibling temp file and atomically replaces `path` (falling back to
+/// `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` on Windows),
+/// preventing truncated/corrupted config files on crash or concurrent writes.
+pub(crate) fn write_file_atomic(path: &std::path::Path, body: &[u8]) -> std::io::Result<()> {
+    let seq = CONFIG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = {
+        let mut name = path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_else(|| std::ffi::OsString::from("config"));
+        name.push(format!(".tmp-{}-{seq}", std::process::id()));
+        match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+            _ => std::path::PathBuf::from(name),
+        }
+    };
+    let res = std::fs::write(&tmp, body).and_then(|()| {
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let replaced = {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::ffi::OsStrExt;
+                    use windows_sys::Win32::Storage::FileSystem::{
+                        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+                    };
+                    let src_w: Vec<u16> = tmp
+                        .as_os_str()
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let dst_w: Vec<u16> = path
+                        .as_os_str()
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    unsafe {
+                        MoveFileExW(
+                            src_w.as_ptr(),
+                            dst_w.as_ptr(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                        ) != 0
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            };
+            if !replaced {
+                return Err(err);
+            }
+        }
+        Ok(())
+    });
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 #[cfg(test)]
@@ -1296,5 +1358,68 @@ mod view_tests {
         assert_eq!(back_high.backup_retain_days, 3650);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l6_ui_prefs_save_to_is_atomic_replaces_existing_and_leaves_no_temp_files() {
+        let env = crate::test_env::TestEnv::new("save-ocr-l6-ui-prefs");
+        let dir = env.path("prefs_atomic");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ui.ini");
+
+        let p1 = UiPrefs {
+            user_name: "甲会计".into(),
+            autosave: true,
+            backup_interval_secs: 180,
+            ..UiPrefs::default()
+        };
+        p1.save_to(&file);
+        assert_eq!(UiPrefs::load_from(&file).user_name, "甲会计");
+
+        let p2 = UiPrefs {
+            user_name: "乙复核".into(),
+            autosave: false,
+            backup_interval_secs: 600,
+            ..UiPrefs::default()
+        };
+        p2.save_to(&file);
+        let got = UiPrefs::load_from(&file);
+        assert_eq!(got.user_name, "乙复核");
+        assert!(!got.autosave);
+        assert_eq!(got.backup_interval_secs, 600);
+
+        // Concurrent saves from multiple threads must leave a complete, parseable `ui.ini`
+        // and zero leftover `.tmp-*` sibling files.
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            let f = file.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..10usize {
+                    let prefs = UiPrefs {
+                        user_name: format!("并发用户{tid}_{i}"),
+                        autosave: (tid + i) % 2 == 0,
+                        backup_interval_secs: 120 + (tid as u32) * 60,
+                        ..UiPrefs::default()
+                    };
+                    prefs.save_to(&f);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_prefs = UiPrefs::load_from(&file);
+        assert!(
+            final_prefs.user_name.starts_with("并发用户"),
+            "ui.ini must remain complete and uncorrupted: {:?}",
+            final_prefs.user_name
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "L6: temp files leaked: {leftovers:?}");
     }
 }

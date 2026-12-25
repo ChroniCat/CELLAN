@@ -11,6 +11,10 @@ impl SheetApp {
         if !self.finish_pending_edit() {
             return None;
         }
+        if let Err(msg) = self.check_excel_multiselect_export_guards() {
+            self.status = msg;
+            return None;
+        }
         let ext = if self.wb.has_vba { "xlsm" } else { "xlsx" };
         let stem = self
             .wb
@@ -45,9 +49,29 @@ impl SheetApp {
         }
     }
 
+    fn check_excel_multiselect_export_guards(&self) -> Result<(), String> {
+        if self.wb.lacks_local_open_password() {
+            return Err(
+                "原协作工作簿设有打开密码，不能直接导出未加密的 Excel 多选副本；请先另存为带密码的本地副本，或在原文件取消密码后再导出"
+                    .into(),
+            );
+        }
+        if crate::doc_io::save::has_unhydrated_remote_media(&self.wb, &self.doc.collab.media) {
+            return Err(
+                "仍有远端图片或单元格图片尚未同步完成或拉取失败，已阻止导出不完整的 Excel 多选副本；请等待图片同步完成或重新连接后再试"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn start_excel_multiselect_copy(&mut self, path: PathBuf) {
         if self.tasks.multiselect_export.is_some() {
             self.status = "正在导出此工作簿的多选副本".into();
+            return;
+        }
+        if let Err(msg) = self.check_excel_multiselect_export_guards() {
+            self.status = msg;
             return;
         }
         if self
@@ -87,5 +111,74 @@ impl SheetApp {
             Err(mpsc::TryRecvError::Disconnected) => "多选副本导出线程已中断".into(),
         };
         self.tasks.multiselect_export = None;
+    }
+}
+
+#[cfg(test)]
+mod save_ocr_h21_tests {
+    use super::*;
+    use sheetcore::model::{Cell, Value};
+
+    #[test]
+    fn h21_excel_multiselect_export_blocks_lacks_local_open_password_and_unhydrated_media() {
+        let env = crate::test_env::TestEnv::new("save-ocr-h21-multiselect");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.wb.sheets[0].dv.push(sheetcore::dv::DataValidation {
+            kind: sheetcore::dv::DvKind::List,
+            f1: r#""甲,乙""#.into(),
+            ranges: vec![(0, 0, 0, 0)],
+            multi_select: true,
+            show_dropdown: true,
+            ..Default::default()
+        });
+
+        // 1) Guest lacking host open password must be rejected upfront before picker or worker spawn.
+        app.wb.host_has_open_password = true;
+        app.wb.encryption = None;
+        assert!(
+            app.pick_excel_multiselect_copy_path().is_none(),
+            "H21: pick_excel_multiselect_copy_path must return None without opening file dialog"
+        );
+        assert!(app.status.contains("打开密码"), "unexpected status: {}", app.status);
+
+        let out_pw = env.path("must_not_export_pw_multiselect.xlsx");
+        app.start_excel_multiselect_copy(out_pw.clone());
+        assert!(app.tasks.multiselect_export.is_none());
+        assert!(app.status.contains("打开密码"), "unexpected status: {}", app.status);
+        assert!(!out_pw.exists());
+
+        // 2) Unhydrated remote DISPIMG also blocks multiselect export.
+        app.wb.host_has_open_password = false;
+        app.wb.sheets[0].set(
+            0,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some(r#"=DISPIMG("ID_H21_MS",1)"#.into()),
+            },
+        );
+        app.doc.collab.media.reset_from_manifest(
+            3,
+            true,
+            Vec::new(),
+            vec![crate::collab_media::PendingCellImageMeta {
+                id: "ID_H21_MS".into(),
+                ext: "png".into(),
+                alt: "img".into(),
+                width: 16,
+                height: 16,
+                sha256: [0x33; 32],
+                byte_len: 32,
+                needs_fetch: true,
+            }],
+            false,
+        );
+        let out_img = env.path("must_not_export_img_multiselect.xlsx");
+        app.start_excel_multiselect_copy(out_img.clone());
+        assert!(app.tasks.multiselect_export.is_none());
+        assert!(app.status.contains("图片"), "unexpected status: {}", app.status);
+        assert!(!out_img.exists());
     }
 }
