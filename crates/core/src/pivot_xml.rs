@@ -913,7 +913,10 @@ pub(crate) fn update_cache_refreshed_by(
         return Ok(());
     };
     let text = std::str::from_utf8(&bytes)?;
-    let updated = set_attr(text, "refreshedBy", &esc(refreshed_by));
+    let escaped = esc(refreshed_by);
+    let Some(updated) = set_root_attrs(text, "pivotCacheDefinition", &[("refreshedBy", &escaped)]) else {
+        return Ok(());
+    };
     if updated != text {
         crate::patch::append_entries(path, &[(cache_part.to_owned(), updated.into_bytes())])?;
     }
@@ -1029,23 +1032,23 @@ pub fn set_pivot_layout(path: &std::path::Path, compact: bool) -> anyhow::Result
             continue;
         }
         let Ok(text) = std::str::from_utf8(buf) else { continue };
-        if !text.contains("<pivotTableDefinition") {
-            continue;
-        }
         let (c, cd, o, od) = if compact {
             ("1", "1", "0", "0")
         } else {
             ("0", "0", "1", "1")
         };
-        let mut out = text.to_string();
-        for (attr, val) in [
-            ("compact", c),
-            ("compactData", cd),
-            ("outline", o),
-            ("outlineData", od),
-        ] {
-            out = set_attr(&out, attr, val);
-        }
+        let Some(out) = set_root_attrs(
+            text,
+            "pivotTableDefinition",
+            &[
+                ("compact", c),
+                ("compactData", cd),
+                ("outline", o),
+                ("outlineData", od),
+            ],
+        ) else {
+            continue;
+        };
         if out != *text {
             changed.push((name.clone(), out.into_bytes()));
         }
@@ -1215,6 +1218,218 @@ pub fn add_calculated_fields_on(
     add_calculated_fields_inner(path, Some(sheet), calc)
 }
 
+fn element_prefix<'a>(raw: &'a str, local_name: &str) -> &'a str {
+    raw.strip_prefix('<')
+        .and_then(|s| {
+            s.split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+                .next()
+        })
+        .and_then(|qname| qname.strip_suffix(local_name))
+        .unwrap_or("")
+}
+
+fn element_qname<'a>(raw: &'a str) -> Option<&'a str> {
+    raw.strip_prefix('<')?
+        .split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+        .next()
+        .filter(|s| !s.is_empty())
+}
+
+fn open_tag_insert_pos(xml: &str, start: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'>' => {
+                    return Some(if i > start && bytes[i - 1] == b'/' {
+                        i - 1
+                    } else {
+                        i
+                    });
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Update or insert attributes strictly on the root element matching `expected_root_local`
+/// (namespace-prefix agnostic). Never mutates child elements.
+fn set_root_attrs(
+    xml: &str,
+    expected_root_local: &str,
+    attrs: &[(&str, &str)],
+) -> Option<String> {
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    let root = doc.root_element();
+    if root.tag_name().name() != expected_root_local {
+        return None;
+    }
+    let insert_pos = open_tag_insert_pos(xml, root.range().start)?;
+    let mut replacements: Vec<(std::ops::Range<usize>, &str)> = Vec::new();
+    let mut additions = String::new();
+    for &(k, v) in attrs {
+        if let Some(attr_node) = root.attribute_node(k) {
+            let rv = attr_node.range_value();
+            if &xml[rv.clone()] != v {
+                replacements.push((rv, v));
+            }
+        } else {
+            additions.push(' ');
+            additions.push_str(k);
+            additions.push_str("=\"");
+            additions.push_str(v);
+            additions.push('"');
+        }
+    }
+    if replacements.is_empty() && additions.is_empty() {
+        return Some(xml.to_string());
+    }
+    let mut out = xml.to_string();
+    if !additions.is_empty() {
+        out.insert_str(insert_pos, &additions);
+    }
+    replacements.sort_by(|a, b| b.0.start.cmp(&a.0.start));
+    for (range, val) in replacements {
+        out.replace_range(range, val);
+    }
+    Some(out)
+}
+
+/// Insert `fragment` into `container` (before `insert_before_abs` if provided, else before the
+/// closing tag — expanding self-closing `<tag .../>` as needed) and increment or add `count`.
+fn patch_container_children(
+    xml: &str,
+    container: roxmltree::Node<'_, '_>,
+    insert_before_abs: Option<usize>,
+    fragment: &str,
+    added: usize,
+) -> Option<String> {
+    let range = container.range();
+    let raw = &xml[range.clone()];
+    let qname = element_qname(raw)?;
+    let old_count = container
+        .attribute("count")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| container.children().filter(|c| c.is_element()).count());
+    let new_count = (old_count + added).to_string();
+    let count_val_rel = container.attribute_node("count").map(|a| {
+        let r = a.range_value();
+        (r.start - range.start)..(r.end - range.start)
+    });
+    let updated_container = if raw.ends_with("/>") {
+        let mut open = raw[..raw.len() - 2].to_string();
+        if let Some(r) = count_val_rel {
+            open.replace_range(r, &new_count);
+        } else {
+            open.push_str(&format!(" count=\"{new_count}\""));
+        }
+        format!("{open}>{fragment}</{qname}>")
+    } else {
+        let insert_rel = match insert_before_abs {
+            Some(abs) if abs >= range.start && abs <= range.end => abs - range.start,
+            _ => raw.rfind("</")?,
+        };
+        let mut updated = raw.to_string();
+        updated.insert_str(insert_rel, fragment);
+        if let Some(r) = count_val_rel {
+            updated.replace_range(r, &new_count);
+        } else {
+            updated.insert_str(1 + qname.len(), &format!(" count=\"{new_count}\""));
+        }
+        updated
+    };
+    let mut out = String::with_capacity(xml.len() + fragment.len() + 32);
+    out.push_str(&xml[..range.start]);
+    out.push_str(&updated_container);
+    out.push_str(&xml[range.end..]);
+    Some(out)
+}
+
+fn resolve_table_cache_part(
+    entries: &[(String, Vec<u8>)],
+    table_part: &str,
+    table_xml: &str,
+) -> Option<String> {
+    fn entry_text<'a>(
+        entries: &'a [(String, Vec<u8>)],
+        name: &str,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        entries
+            .iter()
+            .find(|(p, _)| p == name)
+            .and_then(|(_, b)| crate::xlsx::patch_xml_text(b, name).ok())
+    }
+    fn rel_id_attr<'a>(node: roxmltree::Node<'a, '_>) -> Option<&'a str> {
+        node.attributes()
+            .find(|a| {
+                a.name() == "id"
+                    && a.namespace()
+                        .is_some_and(|ns| ns.ends_with("/relationships"))
+            })
+            .or_else(|| node.attributes().find(|a| a.name() == "id"))
+            .map(|a| a.value())
+    }
+    // 1) Direct table .rels -> pivotCacheDefinition target
+    let rels_name = rels_path(table_part);
+    if let Some(rels_text) = entry_text(entries, &rels_name)
+        && let Ok(rels_doc) = roxmltree::Document::parse(&rels_text)
+    {
+        for rel in rels_doc.descendants().filter(|n| {
+            n.is_element()
+                && n.tag_name().name() == "Relationship"
+                && n.attribute("TargetMode") != Some("External")
+        }) {
+            if rel
+                .attribute("Type")
+                .is_some_and(|t| t.trim_end_matches('/').ends_with("/pivotCacheDefinition"))
+                && let Some(target) = rel.attribute("Target")
+                && let Ok(resolved) = resolve_target(table_part, &target.replace('\\', "/"))
+            {
+                return Some(resolved);
+            }
+        }
+    }
+    // 2) Fallback: pivotTableDefinition/@cacheId -> workbook.xml pivotCache -> workbook.xml.rels
+    let pt_doc = roxmltree::Document::parse(table_xml).ok()?;
+    let cache_id = pt_doc
+        .root_element()
+        .attribute("cacheId")?;
+    let wb_text = entry_text(entries, "xl/workbook.xml")?;
+    let wbrels_text = entry_text(entries, "xl/_rels/workbook.xml.rels")?;
+    let wb_doc = roxmltree::Document::parse(&wb_text).ok()?;
+    let wbrels_doc = roxmltree::Document::parse(&wbrels_text).ok()?;
+    let rid = wb_doc
+        .descendants()
+        .find(|n| {
+            n.is_element()
+                && n.tag_name().name() == "pivotCache"
+                && n.attribute("cacheId") == Some(cache_id)
+        })
+        .and_then(rel_id_attr)?;
+    let target = wbrels_doc
+        .descendants()
+        .find(|n| {
+            n.is_element()
+                && n.tag_name().name() == "Relationship"
+                && n.attribute("TargetMode") != Some("External")
+                && n.attribute("Id") == Some(rid)
+        })
+        .and_then(|n| n.attribute("Target"))?;
+    resolve_target("xl/workbook.xml", &target.replace('\\', "/")).ok()
+}
+
 fn add_calculated_fields_inner(
     path: &std::path::Path,
     sheet: Option<&str>,
@@ -1224,9 +1439,7 @@ fn add_calculated_fields_inner(
         return Ok(0);
     }
     let entries = read_selected_parts(path, |name| {
-        pivot_field_part(name)
-            || name.starts_with("xl/pivotTables/_rels/")
-            || (sheet.is_some() && (name == "xl/workbook.xml" || name.ends_with(".rels")))
+        pivot_field_part(name) || name == "xl/workbook.xml" || name.ends_with(".rels")
     })?;
     let targets = sheet.map(|sh| sheet_cache_targets(&entries, sh));
     let mut changed = Vec::new();
@@ -1241,20 +1454,31 @@ fn add_calculated_fields_inner(
             }
         }
         let Ok(text) = std::str::from_utf8(buf) else { continue };
-        let Some(open) = text.find("<cacheFields count=\"") else { continue };
-        let count_start = open + "<cacheFields count=\"".len();
-        let Some(count_len) = text[count_start..].find('"') else { continue };
-        let old_count: usize = text[count_start..count_start + count_len].parse().unwrap_or(0);
-        let Some(close) = text.find("</cacheFields>") else { continue };
+        let Ok(doc) = roxmltree::Document::parse(text) else { continue };
+        let root = doc.root_element();
+        if root.tag_name().name() != "pivotCacheDefinition" {
+            continue;
+        }
+        let Some(cf_container) = root
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "cacheFields")
+        else {
+            continue;
+        };
+        let pfx = element_prefix(&text[cf_container.range()], "cacheFields");
+        let mut existing: HashSet<String> = cf_container
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "cacheField")
+            .filter_map(|n| n.attribute("name").map(|v| crate::xlsx::decode_xstring(v).to_lowercase()))
+            .collect();
         let mut add = String::new();
         let mut added_n = 0usize;
         for (n, f) in calc {
-            let needle = format!("<cacheField name=\"{}\"", esc(n));
-            if text[open..close].contains(&needle) {
+            if !existing.insert(n.to_lowercase()) {
                 continue;
             }
             add.push_str(&format!(
-                "<cacheField name=\"{}\" numFmtId=\"0\" formula=\"{}\" databaseField=\"0\"/>",
+                "<{pfx}cacheField name=\"{}\" numFmtId=\"0\" formula=\"{}\" databaseField=\"0\"/>",
                 esc(n),
                 esc(f)
             ));
@@ -1263,72 +1487,53 @@ fn add_calculated_fields_inner(
         if added_n == 0 {
             continue;
         }
+        let Some(out) = patch_container_children(text, cf_container, None, &add, added_n) else {
+            continue;
+        };
         cache_added.insert(name.clone(), added_n);
-        let mut out = String::with_capacity(text.len() + add.len());
-        out.push_str(&text[..count_start]);
-        out.push_str(&(old_count + added_n).to_string());
-        out.push_str(&text[count_start + count_len..close]);
-        out.push_str(&add);
-        out.push_str(&text[close..]);
         changed.push((name.clone(), out.into_bytes()));
     }
     if cache_added.is_empty() {
         return Ok(0);
     }
-    // 透视表定义里的 pivotFields 条数必须与缓存字段数一致，否则 Excel 打不开（报「不能取得 Open 属性」）
+    // 透视表定义里的 pivotFields 条数必须与缓存字段数一致（包括其他工作表上共享同一缓存的透视表），
+    // 否则 Excel 打开时会报损坏修复。
     for (name, buf) in &entries {
         if !name.starts_with("xl/pivotTables/") || !name.ends_with(".xml") {
             continue;
         }
-        if let Some((_, tables)) = &targets {
-            if !tables.iter().any(|t| t == name) {
-                continue;
+        let Ok(text) = std::str::from_utf8(buf) else { continue };
+        let table_added = match resolve_table_cache_part(&entries, name, text) {
+            Some(cache_part) => cache_added.get(&cache_part).copied().unwrap_or(0),
+            None if sheet.is_none() && cache_added.len() == 1 => {
+                *cache_added.values().next().unwrap_or(&0)
             }
-        }
-        let rels_name = rels_path(name);
-        let table_added = entries
-            .iter()
-            .find(|(p, _)| p == &rels_name)
-            .and_then(|(_, b)| tags(b).ok())
-            .and_then(|rel_tags| {
-                rel_tags.into_iter().find_map(|(_, e)| {
-                    if e.local_name().as_ref() == "Relationship"
-                        && attr(&e, "Type")
-                            .ok()
-                            .flatten()
-                            .is_some_and(|t| t.ends_with("/pivotCacheDefinition"))
-                    {
-                        attr(&e, "Target")
-                            .ok()
-                            .flatten()
-                            .and_then(|t| resolve_target(name, &t).ok())
-                    } else {
-                        None
-                    }
-                })
-            })
-            .map(|cache_part| cache_added.get(&cache_part).copied().unwrap_or(0))
-            .unwrap_or(calc.len());
+            None => 0,
+        };
         if table_added == 0 {
             continue;
         }
-        let Ok(text) = std::str::from_utf8(buf) else { continue };
-        let Some(open) = text.find("<pivotFields count=\"") else { continue };
-        let cs = open + "<pivotFields count=\"".len();
-        let Some(cl) = text[cs..].find('"') else { continue };
-        let old: usize = text[cs..cs + cl].parse().unwrap_or(0);
-        let Some(close) = text.find("</pivotFields>") else { continue };
+        let Ok(doc) = roxmltree::Document::parse(text) else { continue };
+        let root = doc.root_element();
+        if root.tag_name().name() != "pivotTableDefinition" {
+            continue;
+        }
+        let Some(pf_container) = root
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "pivotFields")
+        else {
+            continue;
+        };
+        let pfx = element_prefix(&text[pf_container.range()], "pivotFields");
         let mut ins = String::new();
         for _ in 0..table_added {
-            ins.push_str("<pivotField compact=\"0\" outline=\"0\" showAll=\"0\"/>");
+            ins.push_str(&format!(
+                "<{pfx}pivotField compact=\"0\" outline=\"0\" showAll=\"0\"/>"
+            ));
         }
-        let mut out = String::with_capacity(text.len() + ins.len());
-        out.push_str(&text[..cs]);
-        out.push_str(&(old + table_added).to_string());
-        out.push_str(&text[cs + cl..close]);
-        out.push_str(&ins);
-        out.push_str(&text[close..]);
-        changed.push((name.clone(), out.into_bytes()));
+        if let Some(out) = patch_container_children(text, pf_container, None, &ins, table_added) {
+            changed.push((name.clone(), out.into_bytes()));
+        }
     }
 
     crate::patch::append_entries(path, &changed)?;
@@ -1348,8 +1553,11 @@ pub fn add_calculated_item(
     item_idx: usize,
     pivot_field_idx: usize,
 ) -> anyhow::Result<usize> {
-    let entries = read_selected_parts(path, pivot_field_part)?;
+    let entries = read_selected_parts(path, |name| {
+        pivot_field_part(name) || name == "xl/workbook.xml" || name.ends_with(".rels")
+    })?;
     let mut changed = Vec::new();
+    let mut modified_caches: HashSet<String> = HashSet::new();
 
     for (name, buf) in &entries {
         if !name.contains("pivotCacheDefinition") || !name.ends_with(".xml") {
@@ -1357,6 +1565,10 @@ pub fn add_calculated_item(
         }
         let Ok(text) = std::str::from_utf8(buf) else { continue };
         let Ok(doc) = roxmltree::Document::parse(text) else { continue };
+        let root = doc.root_element();
+        if root.tag_name().name() != "pivotCacheDefinition" {
+            continue;
+        }
         let Some(cache_field) = doc.descendants().find(|n| {
             n.is_element()
                 && n.tag_name().name() == "cacheField"
@@ -1371,129 +1583,143 @@ pub fn add_calculated_item(
         else {
             continue;
         };
-        let si_range = shared_items.range();
-        let si_raw = &text[si_range.clone()];
-        let si_qname = si_raw
-            .strip_prefix('<')
-            .and_then(|s| {
-                s.split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
-                    .next()
-            })
-            .unwrap_or("sharedItems");
-        let pfx = si_qname.strip_suffix("sharedItems").unwrap_or("");
-        let old_count = shared_items
-            .attribute("count")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or_else(|| shared_items.children().filter(|c| c.is_element()).count());
-        let new_count = (old_count + 1).to_string();
+        let pfx = element_prefix(&text[shared_items.range()], "sharedItems");
         let new_item = format!("<{pfx}s v=\"{}\" f=\"1\"/>", esc(item));
-        let count_val_rel = shared_items.attribute_node("count").map(|a| {
-            let r = a.range_value();
-            (r.start - si_range.start)..(r.end - si_range.start)
-        });
-        let updated_si = if si_raw.ends_with("/>") {
-            let mut open = si_raw[..si_raw.len() - 2].to_string();
-            if let Some(r) = count_val_rel {
-                open.replace_range(r, &new_count);
-            } else {
-                open.push_str(&format!(" count=\"{new_count}\""));
-            }
-            format!("{open}>{new_item}</{si_qname}>")
-        } else if let Some(close_rel) = si_raw.rfind("</") {
-            let mut updated = si_raw.to_string();
-            updated.insert_str(close_rel, &new_item);
-            if let Some(r) = count_val_rel {
-                updated.replace_range(r, &new_count);
-            } else {
-                updated.insert_str(1 + si_qname.len(), &format!(" count=\"{new_count}\""));
-            }
-            updated
-        } else {
+        let Some(mut out) = patch_container_children(text, shared_items, None, &new_item, 1) else {
             continue;
         };
-        let mut out = String::with_capacity(text.len() + updated_si.len() + 256);
-        out.push_str(&text[..si_range.start]);
-        out.push_str(&updated_si);
-        out.push_str(&text[si_range.end..]);
-        // calculatedItems 必须排在根 <extLst> 之前
-        let anchor = roxmltree::Document::parse(&out)
-            .ok()
-            .and_then(|d| {
-                let root = d.root_element();
-                root.children()
-                    .find(|n| n.is_element() && n.tag_name().name() == "extLst")
-                    .map(|n| n.range().start)
-                    .or_else(|| {
-                        let rr = root.range();
-                        out[rr.clone()].rfind("</").map(|rel| rr.start + rel)
-                    })
-            })
-            .unwrap_or_else(|| {
-                out.rfind("</pivotCacheDefinition>").unwrap_or(out.len())
-            });
-        let block = format!(
-            "<{pfx}calculatedItems count=\"1\"><{pfx}calculatedItem formula=\"{}\"><{pfx}pivotArea cacheIndex=\"{}\" outline=\"0\" fieldPosition=\"0\"><{pfx}references count=\"1\"><{pfx}reference field=\"{}\" count=\"1\"><{pfx}x v=\"{}\"/></{pfx}reference></{pfx}references></{pfx}pivotArea></{pfx}calculatedItem></{pfx}calculatedItems>",
-            esc(formula), field_idx, field_idx, item_idx
+        // ECMA-376 CT_PivotArea/@cacheIndex is xsd:boolean ("1" = indices refer to cache items).
+        let calc_item_xml = format!(
+            "<{pfx}calculatedItem formula=\"{}\"><{pfx}pivotArea cacheIndex=\"1\" outline=\"0\" fieldPosition=\"0\"><{pfx}references count=\"1\"><{pfx}reference field=\"{field_idx}\" count=\"1\"><{pfx}x v=\"{item_idx}\"/></{pfx}reference></{pfx}references></{pfx}pivotArea></{pfx}calculatedItem>",
+            esc(formula),
         );
-        out.insert_str(anchor, &block);
+        let Ok(doc2) = roxmltree::Document::parse(&out) else { continue };
+        let root2 = doc2.root_element();
+        if let Some(existing_ci) = root2
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "calculatedItems")
+        {
+            if let Some(merged) = patch_container_children(&out, existing_ci, None, &calc_item_xml, 1) {
+                out = merged;
+            } else {
+                continue;
+            }
+        } else {
+            // CT_PivotCacheDefinition places <calculatedItems> before calculatedMembers/dimensions/measureGroups/maps/extLst.
+            let anchor = root2
+                .children()
+                .find(|n| {
+                    n.is_element()
+                        && matches!(
+                            n.tag_name().name(),
+                            "calculatedMembers" | "dimensions" | "measureGroups" | "maps" | "extLst"
+                        )
+                })
+                .map(|n| n.range().start)
+                .or_else(|| {
+                    let rr = root2.range();
+                    out[rr.clone()].rfind("</").map(|rel| rr.start + rel)
+                })
+                .unwrap_or(out.len());
+            let block = format!(
+                "<{pfx}calculatedItems count=\"1\">{calc_item_xml}</{pfx}calculatedItems>"
+            );
+            out.insert_str(anchor, &block);
+        }
+        modified_caches.insert(name.clone());
         changed.push((name.clone(), out.into_bytes()));
     }
 
-    for (name, buf) in &entries {
-        if !name.starts_with("xl/pivotTables/") || !name.ends_with(".xml") {
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(buf) else { continue };
-        // 找第 pivot_field_idx 个 <pivotField ...>...</pivotField>
-        let mut idx = 0usize;
-        let mut start = 0usize;
-        let mut target: Option<(usize, usize)> = None;
-        // 注意：不能用 "<pivotField" 找，否则会先命中 "<pivotFields count=...>"
-        while let Some(p) = text[start..].find("<pivotField ") {
-            let abs = start + p;
-            let Some(rel_close) = text[abs..].find("</pivotField>") else { break };
-            let close = abs + rel_close;
-            if idx == pivot_field_idx {
-                target = Some((abs, close));
-                break;
+    if !modified_caches.is_empty() {
+        for (name, buf) in &entries {
+            if !name.starts_with("xl/pivotTables/") || !name.ends_with(".xml") {
+                continue;
             }
-            idx += 1;
-            start = close + "</pivotField>".len();
-        }
-        let Some((ps, pe)) = target else { continue };
-        let Some(rel_def) = text[ps..pe].find("<item t=\"default\"/>") else { continue };
-        let insert_at = ps + rel_def;
-        let mut out = String::with_capacity(text.len() + 32);
-        out.push_str(&text[..insert_at]);
-        out.push_str(&format!("<item f=\"1\" x=\"{}\"/>", item_idx));
-        out.push_str(&text[insert_at..]);
-        if let Some(ci) = out[ps..].find("<items count=\"") {
-            let cs = ps + ci + "<items count=\"".len();
-            if let Some(cl) = out[cs..].find('"') {
-                let old: usize = out[cs..cs + cl].parse().unwrap_or(0);
-                out.replace_range(cs..cs + cl, &(old + 1).to_string());
+            let Ok(text) = std::str::from_utf8(buf) else { continue };
+            if let Some(cache_part) = resolve_table_cache_part(&entries, name, text)
+                && !modified_caches.contains(&cache_part)
+            {
+                continue;
+            }
+            let Ok(doc) = roxmltree::Document::parse(text) else { continue };
+            let root = doc.root_element();
+            if root.tag_name().name() != "pivotTableDefinition" {
+                continue;
+            }
+            let Some(pf_container) = root
+                .children()
+                .find(|n| n.is_element() && n.tag_name().name() == "pivotFields")
+            else {
+                continue;
+            };
+            let Some(target_pf) = pf_container
+                .children()
+                .filter(|n| n.is_element() && n.tag_name().name() == "pivotField")
+                .nth(pivot_field_idx)
+            else {
+                continue;
+            };
+            let pfx = element_prefix(&text[target_pf.range()], "pivotField");
+            let item_tag = format!("<{pfx}item f=\"1\" x=\"{item_idx}\"/>");
+            let updated = if let Some(items_node) = target_pf
+                .children()
+                .find(|n| n.is_element() && n.tag_name().name() == "items")
+            {
+                let default_pos = items_node
+                    .children()
+                    .find(|n| {
+                        n.is_element()
+                            && n.tag_name().name() == "item"
+                            && n.attribute("t") == Some("default")
+                    })
+                    .map(|n| n.range().start);
+                patch_container_children(text, items_node, default_pos, &item_tag, 1)
+            } else {
+                // Target <pivotField> has no <items> child (possibly self-closing): insert one.
+                let pf_range = target_pf.range();
+                let pf_raw = &text[pf_range.clone()];
+                let pf_qname = element_qname(pf_raw);
+                let items_block = format!("<{pfx}items count=\"1\">{item_tag}</{pfx}items>");
+                if pf_raw.ends_with("/>") {
+                    pf_qname.map(|qname| {
+                        let open = &pf_raw[..pf_raw.len() - 2];
+                        let mut out = String::with_capacity(text.len() + items_block.len() + qname.len() + 8);
+                        out.push_str(&text[..pf_range.start]);
+                        out.push_str(open);
+                        out.push('>');
+                        out.push_str(&items_block);
+                        out.push_str("</");
+                        out.push_str(qname);
+                        out.push('>');
+                        out.push_str(&text[pf_range.end..]);
+                        out
+                    })
+                } else {
+                    let anchor = target_pf
+                        .children()
+                        .find(|n| {
+                            n.is_element()
+                                && matches!(n.tag_name().name(), "autoSortScope" | "extLst")
+                        })
+                        .map(|n| n.range().start)
+                        .or_else(|| pf_raw.rfind("</").map(|rel| pf_range.start + rel));
+                    anchor.map(|pos| {
+                        let mut out = String::with_capacity(text.len() + items_block.len());
+                        out.push_str(&text[..pos]);
+                        out.push_str(&items_block);
+                        out.push_str(&text[pos..]);
+                        out
+                    })
+                }
+            };
+            if let Some(out) = updated {
+                changed.push((name.clone(), out.into_bytes()));
             }
         }
-        changed.push((name.clone(), out.into_bytes()));
     }
 
     crate::patch::append_entries(path, &changed)?;
     Ok(changed.len())
-}
-
-fn set_attr(xml: &str, name: &str, val: &str) -> String {
-    let pat = format!("{name}=\"");
-    if let Some(i) = xml.find(&pat) {
-        let start = i + pat.len();
-        if let Some(len) = xml[start..].find('"') {
-            let mut s = String::with_capacity(xml.len());
-            s.push_str(&xml[..start]);
-            s.push_str(val);
-            s.push_str(&xml[start + len..]);
-            return s;
-        }
-    }
-    xml.to_string()
 }
 
 #[cfg(test)]
@@ -2049,5 +2275,32 @@ mod f10_tests {
             si2.children().any(|n| n.has_tag_name("s") && n.attribute("v") == Some("TotalEW") && n.attribute("f") == Some("1")),
             "self-closing <sharedItems/> must expand to contain <s/>: {c2}"
         );
+    }
+
+    #[test]
+    fn ocr_pivot_m9_update_cache_refreshed_by_inserts_when_missing_on_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m9_refreshed_by.xlsx");
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("xl/pivotCache/pivotCacheDefinition1.xml", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zw,
+                br#"<?xml version="1.0" encoding="UTF-8"?><x:pivotCacheDefinition xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" recordCount="0"><x:cacheFields count="0"/></x:pivotCacheDefinition>"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        update_cache_refreshed_by(&path, "xl/pivotCache/pivotCacheDefinition1.xml", "sheetcore:sess1:abc").unwrap();
+        let xml = String::from_utf8(zip_read_bytes(&path, "xl/pivotCache/pivotCacheDefinition1.xml")).unwrap();
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        assert_eq!(doc.root_element().attribute("refreshedBy"), Some("sheetcore:sess1:abc"));
+        // Updating an existing refreshedBy replaces it in place.
+        update_cache_refreshed_by(&path, "xl/pivotCache/pivotCacheDefinition1.xml", "sheetcore:sess2:def").unwrap();
+        let xml2 = String::from_utf8(zip_read_bytes(&path, "xl/pivotCache/pivotCacheDefinition1.xml")).unwrap();
+        let doc2 = roxmltree::Document::parse(&xml2).unwrap();
+        assert_eq!(doc2.root_element().attribute("refreshedBy"), Some("sheetcore:sess2:def"));
     }
 }

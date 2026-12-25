@@ -80,6 +80,10 @@ mod lambda_values;
 mod large_array_function_parity;
 #[path = "let_reference_parity.rs"]
 mod let_reference_parity;
+#[path = "ocr_formula_accel_fixes.rs"]
+mod ocr_formula_accel_fixes;
+#[path = "ocr_formula_funcs_fixes.rs"]
+mod ocr_formula_funcs_fixes;
 #[path = "perf_calc_probe.rs"]
 mod perf_calc_probe;
 #[path = "perf_text_regex_regressions.rs"]

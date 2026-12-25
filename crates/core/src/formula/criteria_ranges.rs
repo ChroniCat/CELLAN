@@ -417,35 +417,14 @@ impl Calc<'_> {
         }
 
         #[inline]
-        fn exact_text_key(s: &str, all_ascii_alnum: bool) -> Vec<u8> {
-            if all_ascii_alnum && s.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                s.bytes().map(|b| b.to_ascii_lowercase()).collect()
-            } else {
-                crate::collate::formula_text_key(s, false)
-            }
+        fn exact_text_key(s: &str) -> Vec<u8> {
+            crate::collate::formula_text_key(s, false)
         }
 
         // Partition criteria tuples into exact-equality hash buckets + residual non-exact slice
         // to eliminate O(OccupiedRows * CriteriaCount) quadratic scans on large array-lifted criteria.
         let n_conds = conditions.len();
         let use_hash_buckets = crit_tuples.len() >= 16;
-        let mut all_text_crits_ascii_alnum = true;
-        if use_hash_buckets {
-            'scan_ascii: for cs in crit_tuples.iter().flatten() {
-                for c in cs {
-                    if let CondCritKind::Text {
-                        op: "=",
-                        lower,
-                        wild: false,
-                    } = &c.kind
-                        && !lower.bytes().all(|b| b.is_ascii_alphanumeric())
-                    {
-                        all_text_crits_ascii_alnum = false;
-                        break 'scan_ascii;
-                    }
-                }
-            }
-        }
 
         let mut single_buckets: FxHashMap<ExactCritKey, Vec<usize>> = FxHashMap::default();
         let mut single_blank_or_empty_str: Vec<usize> = Vec::new();
@@ -486,7 +465,9 @@ impl Calc<'_> {
                         }
                         CondCritKind::ExactError { op: "=", err } => {
                             single_buckets
-                                .entry(ExactCritKey::Error(*err))
+                                .entry(ExactCritKey::Error(
+                                    conditional_index::canonical_criteria_err(*err),
+                                ))
                                 .or_default()
                                 .push(k);
                         }
@@ -497,10 +478,7 @@ impl Calc<'_> {
                         } => {
                             col_has_text_crit[0] = true;
                             single_buckets
-                                .entry(ExactCritKey::Text(exact_text_key(
-                                    lower,
-                                    all_text_crits_ascii_alnum,
-                                )))
+                                .entry(ExactCritKey::Text(exact_text_key(lower)))
                                 .or_default()
                                 .push(k);
                         }
@@ -525,17 +503,16 @@ impl Calc<'_> {
                                 tuple_key.push(ExactCritKey::Bool(*val));
                             }
                             CondCritKind::ExactError { op: "=", err } => {
-                                tuple_key.push(ExactCritKey::Error(*err));
+                                tuple_key.push(ExactCritKey::Error(
+                                    conditional_index::canonical_criteria_err(*err),
+                                ));
                             }
                             CondCritKind::Text {
                                 op: "=",
                                 lower,
                                 wild: false,
                             } => {
-                                tuple_key.push(ExactCritKey::Text(exact_text_key(
-                                    lower,
-                                    all_text_crits_ascii_alnum,
-                                )));
+                                tuple_key.push(ExactCritKey::Text(exact_text_key(lower)));
                             }
                             _ => {
                                 all_exact = false;
@@ -661,7 +638,9 @@ impl Calc<'_> {
                             }
                         }
                         FValue::Error(e) => {
-                            if let Some(ks) = single_buckets.get(&ExactCritKey::Error(*e)) {
+                            if let Some(ks) = single_buckets.get(&ExactCritKey::Error(
+                                conditional_index::canonical_criteria_err(*e),
+                            )) {
                                 for &k in ks {
                                     accumulate_k!(k);
                                 }
@@ -672,8 +651,7 @@ impl Calc<'_> {
                                 let tk = if let Some(cached) = text_key_memo.get(s) {
                                     cached.clone()
                                 } else {
-                                    let computed =
-                                        exact_text_key(s, all_text_crits_ascii_alnum);
+                                    let computed = exact_text_key(s);
                                     if text_key_memo.len() < 16_384 {
                                         text_key_memo.insert(s.clone(), computed.clone());
                                     }
@@ -728,14 +706,18 @@ impl Calc<'_> {
                                 (Some(ExactCritKey::Num(canon_num_bits(*n))), None)
                             }
                             FValue::Bool(b) => (Some(ExactCritKey::Bool(*b)), None),
-                            FValue::Error(e) => (Some(ExactCritKey::Error(*e)), None),
+                            FValue::Error(e) => (
+                                Some(ExactCritKey::Error(
+                                    conditional_index::canonical_criteria_err(*e),
+                                )),
+                                None,
+                            ),
                             FValue::Text(s) => {
                                 let k1 = if col_has_text_crit[j] {
                                     let tk = if let Some(cached) = text_key_memo.get(s) {
                                         cached.clone()
                                     } else {
-                                        let computed =
-                                            exact_text_key(s, all_text_crits_ascii_alnum);
+                                        let computed = exact_text_key(s);
                                         if text_key_memo.len() < 16_384 {
                                             text_key_memo.insert(s.clone(), computed.clone());
                                         }
@@ -986,7 +968,7 @@ impl Calc<'_> {
             return None;
         }
         let cond_ref = self.resolve_ext_single_col_ref(&rr)?;
-        let cond_ref = match cond_ref {
+        let mut cond_ref = match cond_ref {
             Ok(v) => v,
             Err(e) => return Some(FValue::Error(e)),
         };
@@ -996,7 +978,7 @@ impl Calc<'_> {
                 if !sr.is_ext() || sr.is_3d() {
                     return None;
                 }
-                match self.resolve_ext_single_col_anchor(&sr, cond_ref.2, cond_ref.4) {
+                match self.resolve_ext_single_col_anchor(&sr, &mut cond_ref) {
                     Some(Ok(v)) => Some(v),
                     Some(Err(e)) => return Some(FValue::Error(e)),
                     None => return None,
@@ -1070,24 +1052,19 @@ impl Calc<'_> {
                 if !rr.is_ext() || rr.is_3d() {
                     return None;
                 }
-                let resolved = match self.resolve_ext_single_col_ref(&rr)? {
-                    Ok(v) => v,
-                    Err(e) => return Some(FValue::Error(e)),
+                let resolved = if id == FuncId::AverageIf && i == 2 {
+                    match self.resolve_ext_single_col_anchor(&rr, &mut ext_refs[0])? {
+                        Ok(v) => v,
+                        Err(e) => return Some(FValue::Error(e)),
+                    }
+                } else {
+                    match self.resolve_ext_single_col_ref(&rr)? {
+                        Ok(v) => v,
+                        Err(e) => return Some(FValue::Error(e)),
+                    }
                 };
                 ext_refs.push(resolved);
             }
-        }
-        if id == FuncId::AverageIf && ext_refs.len() == 2 {
-            // AVERAGEIF(criteria_range, criteria, average_range): resize average_range from top-left anchor.
-            let cond = ext_refs[0];
-            let span = cond.4 - cond.2;
-            let amt = &mut ext_refs[1];
-            let new_r2 = amt.2.saturating_add(span);
-            if new_r2 > 1_048_575 {
-                return Some(FValue::Error(ErrKind::Value));
-            }
-            amt.4 = new_r2;
-            amt.5 = amt.3;
         }
         self.eval_ext_single_col_ifs(function, id, ext_refs, raw_criteria)
     }
@@ -1119,8 +1096,7 @@ impl Calc<'_> {
     fn resolve_ext_single_col_anchor(
         &self,
         sr: &super::ResolvedRange<'_>,
-        cond_r1: i64,
-        cond_r2: i64,
+        cond_ref: &mut (usize, usize, i64, i64, i64, i64),
     ) -> Option<Result<(usize, usize, i64, i64, i64, i64), ErrKind>> {
         let book = sr.book.as_deref().unwrap_or("");
         let Some(li) = crate::xlinks::resolve_book(self.wb, book) else {
@@ -1133,10 +1109,13 @@ impl Calc<'_> {
             return Some(Err(ErrKind::Ref));
         };
         let (r1, c1) = (sr.r1(), sr.c1());
-        let r2 = r1.saturating_add(cond_r2 - cond_r1);
-        if r1 < 0 || c1 < 0 || r2 < r1 || r2 > 1_048_575 || c1 > 16_383 {
+        if r1 < 0 || c1 < 0 || r1 > 1_048_575 || c1 > 16_383 {
             return Some(Err(ErrKind::Ref));
         }
+        // Clip both criteria and amount ranges to the sheet edge, matching local `align_amount_anchor`.
+        let height = (cond_ref.4 - cond_ref.2).min(1_048_575 - r1);
+        cond_ref.4 = cond_ref.2 + height;
+        let r2 = r1 + height;
         Some(Ok((li, slot, r1, c1, r2, c1)))
     }
 
@@ -1614,12 +1593,13 @@ impl Calc<'_> {
 
     /// Computed arrays already know their dimensions. Compare them to declared
     /// reference rectangles before reading any potentially large reference.
+    /// Also returns the count of trimmed blank tail cells so `COUNTIFS` preserves blank totals.
     pub(super) fn mixed_ifs_args(
         &mut self,
         id: FuncId,
         nodes: &[Node],
         si: usize,
-    ) -> Result<Vec<Arg>, ErrKind> {
+    ) -> Result<(Vec<Arg>, u64), ErrKind> {
         enum MixedIfsRef {
             Local(RangeKey),
             Ext {
@@ -1693,6 +1673,7 @@ impl Calc<'_> {
         }
         // Align large / whole-column / whole-row local + external reference ranges to one
         // shared used-bounds footprint so mixed whole-column IFS formulas never OOM or mismatch.
+        let mut skipped = 0u64;
         if !references.is_empty()
             && references.len() == range_arg_count
             && let Some((rows, cols)) = shape
@@ -1713,6 +1694,8 @@ impl Calc<'_> {
                 used_rows = used_rows.max((i64::from(bottom) - r1 + 1).min(rows as i64));
                 used_cols = used_cols.max((i64::from(right) - c1 + 1).min(cols as i64));
             }
+            skipped = (rows as u64 * cols as u64)
+                .saturating_sub(used_rows as u64 * used_cols as u64);
             for (_, rref) in &mut references {
                 match rref {
                     MixedIfsRef::Local((_, r1, c1, r2, c2)) => {
@@ -1734,7 +1717,7 @@ impl Calc<'_> {
                 }
             };
         }
-        Ok(args)
+        Ok((args, skipped))
     }
 }
 

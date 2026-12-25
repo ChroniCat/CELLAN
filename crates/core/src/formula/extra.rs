@@ -20,6 +20,74 @@ fn regex_option(args: &[Arg], i: usize) -> Result<i64, ErrKind> {
     }
 }
 
+fn regex_case_insensitive(args: &[Arg], i: usize) -> Result<bool, ErrKind> {
+    match args.get(i) {
+        Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => {
+            let v = num(args, i)?;
+            if !v.is_finite() || v < 0.0 || v >= 2.0 {
+                return Err(ErrKind::Value);
+            }
+            Ok(v.trunc() as i64 == 1)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn regex_return_mode(args: &[Arg], i: usize) -> Result<i64, ErrKind> {
+    match args.get(i) {
+        Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => {
+            let v = num(args, i)?;
+            if !v.is_finite() || v < 0.0 || v >= 3.0 {
+                return Err(ErrKind::Value);
+            }
+            Ok(v.trunc() as i64)
+        }
+        _ => Ok(0),
+    }
+}
+
+/// Validate and parse optional day-count `basis` in `0..=4`, rejecting `< 0.0`
+/// before truncation and preventing `i64 -> i32` wrap-around.
+fn basis_arg(args: &[Arg], i: usize, atp: bool) -> Result<i32, ErrKind> {
+    let raw = match args.get(i) {
+        Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => {
+            if atp { atp_num(args, i)? } else { num(args, i)? }
+        }
+        _ => 0.0,
+    };
+    if !raw.is_finite() || raw < 0.0 || raw.trunc() > 4.0 {
+        return Err(ErrKind::Num);
+    }
+    Ok(raw.trunc() as i32)
+}
+
+fn ifs_ranges_and_criteria<'a>(
+    args: &'a [Arg],
+) -> Result<(&'a [FValue], Vec<&'a [FValue]>, Vec<&'a Arg>), ErrKind> {
+    let target_arg = args.first().ok_or(ErrKind::Value)?;
+    if let Arg::Val(FValue::Error(e)) = target_arg {
+        return Err(*e);
+    }
+    let rest = &args[1..];
+    if rest.is_empty() || !rest.len().is_multiple_of(2) {
+        return Err(ErrKind::Value);
+    }
+    let shape = range_dims(target_arg);
+    let mut ranges = Vec::with_capacity(rest.len() / 2);
+    let mut crit_args = Vec::with_capacity(rest.len() / 2);
+    for pair in rest.chunks_exact(2) {
+        if let Arg::Val(FValue::Error(e)) = &pair[0] {
+            return Err(*e);
+        }
+        if range_dims(&pair[0]) != shape {
+            return Err(ErrKind::Value);
+        }
+        ranges.push(pair[0].slice());
+        crit_args.push(&pair[1]);
+    }
+    Ok((target_arg.slice(), ranges, crit_args))
+}
+
 fn arg_ref(args: &[Arg], i: usize) -> &FValue {
     match args.get(i) {
         Some(Arg::Val(v)) => v,
@@ -1234,7 +1302,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "CHISQ.DIST" => r(|| {
             let x = num(args, 0)?;
-            let df = num(args, 1)?;
+            let df = num(args, 1)?.trunc();
             if x < 0.0 || df < 1.0 {
                 return Err(ErrKind::Num);
             }
@@ -1246,7 +1314,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "CHISQ.DIST.RT" | "CHIDIST" => r(|| {
             let x = num(args, 0)?;
-            let df = num(args, 1)?;
+            let df = num(args, 1)?.trunc();
             if x < 0.0 || df < 1.0 {
                 return Err(ErrKind::Num);
             }
@@ -1254,7 +1322,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "CHISQ.INV" => r(|| {
             let p = num(args, 0)?;
-            let df = num(args, 1)?;
+            let df = num(args, 1)?.trunc();
             if !(0.0..1.0).contains(&p) || df < 1.0 {
                 return Err(ErrKind::Num);
             }
@@ -1271,7 +1339,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "CHISQ.INV.RT" | "CHIINV" => r(|| {
             let p = num(args, 0)?;
-            let df = num(args, 1)?;
+            let df = num(args, 1)?.trunc();
             if p <= 0.0 || p > 1.0 || df < 1.0 {
                 return Err(ErrKind::Num);
             }
@@ -1291,7 +1359,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "T.DIST" => r(|| {
             let t = num(args, 0)?;
-            let df = num(args, 1)?;
+            let df = num(args, 1)?.trunc();
             if df < 1.0 {
                 return Err(ErrKind::Num);
             }
@@ -1303,7 +1371,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "T.DIST.RT" => r(|| {
             let t = num(args, 0)?;
-            let df = num(args, 1)?;
+            let df = num(args, 1)?.trunc();
             if df < 1.0 {
                 return Err(ErrKind::Num);
             }
@@ -1311,7 +1379,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "T.DIST.2T" => r(|| {
             let t = num(args, 0)?;
-            let df = num(args, 1)?;
+            let df = num(args, 1)?.trunc();
             if t < 0.0 || df < 1.0 {
                 return Err(ErrKind::Num);
             }
@@ -1319,7 +1387,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "T.INV" => r(|| {
             let p = check_p_open(num(args, 0)?)?;
-            let df = num(args, 1)?;
+            let df = num(args, 1)?.trunc();
             if df < 1.0 {
                 return Err(ErrKind::Num);
             }
@@ -1332,7 +1400,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "T.INV.2T" | "TINV" => r(|| {
             let p = num(args, 0)?;
-            let df = num(args, 1)?;
+            let df = num(args, 1)?.trunc();
             if p <= 0.0 || p > 1.0 || df < 1.0 {
                 return Err(ErrKind::Num);
             }
@@ -1351,8 +1419,8 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "F.DIST" => r(|| {
             let x = num(args, 0)?;
-            let d1 = num(args, 1)?;
-            let d2 = num(args, 2)?;
+            let d1 = num(args, 1)?.trunc();
+            let d2 = num(args, 2)?.trunc();
             if x < 0.0 || d1 < 1.0 || d2 < 1.0 {
                 return Err(ErrKind::Num);
             }
@@ -1364,8 +1432,8 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "F.DIST.RT" | "FDIST" => r(|| {
             let x = num(args, 0)?;
-            let d1 = num(args, 1)?;
-            let d2 = num(args, 2)?;
+            let d1 = num(args, 1)?.trunc();
+            let d2 = num(args, 2)?.trunc();
             if x < 0.0 || d1 < 1.0 || d2 < 1.0 {
                 return Err(ErrKind::Num);
             }
@@ -1373,8 +1441,8 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "F.INV" => r(|| {
             let p = num(args, 0)?;
-            let d1 = num(args, 1)?;
-            let d2 = num(args, 2)?;
+            let d1 = num(args, 1)?.trunc();
+            let d2 = num(args, 2)?.trunc();
             if !(0.0..1.0).contains(&p) || d1 < 1.0 || d2 < 1.0 {
                 return Err(ErrKind::Num);
             }
@@ -1390,8 +1458,8 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "F.INV.RT" | "FINV" => r(|| {
             let p = num(args, 0)?;
-            let d1 = num(args, 1)?;
-            let d2 = num(args, 2)?;
+            let d1 = num(args, 1)?.trunc();
+            let d2 = num(args, 2)?.trunc();
             if p <= 0.0 || p > 1.0 || d1 < 1.0 || d2 < 1.0 {
                 return Err(ErrKind::Num);
             }
@@ -1425,7 +1493,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         "CONFIDENCE.NORM" | "CONFIDENCE" => r(|| {
             let alpha = check_p_open(num(args, 0)?)?;
             let sd = num(args, 1)?;
-            let n = num(args, 2)?;
+            let n = num(args, 2)?.trunc();
             if sd <= 0.0 || n < 1.0 {
                 return Err(ErrKind::Num);
             }
@@ -1434,7 +1502,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         "CONFIDENCE.T" => r(|| {
             let alpha = check_p_open(num(args, 0)?)?;
             let sd = num(args, 1)?;
-            let n = num(args, 2)?;
+            let n = num(args, 2)?.trunc();
             if sd <= 0.0 || n < 2.0 {
                 return Err(ErrKind::Num);
             }
@@ -1465,11 +1533,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             }
             Ok(FValue::number(0.5 * ((1.0 + x) / (1.0 - x)).ln()))
         }),
-        "FISHERINV" => r(|| {
-            let y = num(args, 0)?;
-            let e = (2.0 * y).exp();
-            Ok(FValue::number((e - 1.0) / (e + 1.0)))
-        }),
+        "FISHERINV" => r(|| Ok(FValue::number(num(args, 0)?.tanh()))),
         "SKEW" | "SKEW.P" => r(|| {
             let v = numbers(args, 0)?;
             let n = v.len() as f64;
@@ -1507,34 +1571,43 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             ))
         }),
         "MINIFS" | "MAXIFS" => r(|| {
-            let target = args.first().ok_or(ErrKind::Value)?.slice();
-            let pairs = super::functions::criteria_pairs(&args[1..], range_dims(&args[0]))?;
-            let mut best: Option<f64> = None;
-            for (i, v) in target.iter().enumerate() {
-                if !pairs.iter().all(|(rg, c)| rg.get(i).is_some_and(|x| c.matches(x))) {
-                    continue;
+            let (target, ranges, crit_args) = ifs_ranges_and_criteria(args)?;
+            lift_broadcast_args(&crit_args, |cvals| {
+                for cv in cvals {
+                    super::functions::check_legacy_key(cv)?;
                 }
-                match v {
-                    FValue::Error(e) => return Err(*e),
-                    FValue::Number(n) => {
-                        best = Some(match best {
-                            None => *n,
-                            Some(b) => {
-                                if name == "MINIFS" {
-                                    b.min(*n)
-                                } else {
-                                    b.max(*n)
-                                }
-                            }
-                        });
+                let crits: Vec<super::functions::Crit> = cvals
+                    .iter()
+                    .map(|cv| super::functions::Crit::from_fvalue(cv))
+                    .collect();
+                let mut best: Option<f64> = None;
+                for (i, v) in target.iter().enumerate() {
+                    if !ranges
+                        .iter()
+                        .zip(&crits)
+                        .all(|(rg, c)| rg.get(i).is_some_and(|x| c.matches(x)))
+                    {
+                        continue;
                     }
-                    _ => {}
+                    match v {
+                        FValue::Error(e) => return Err(*e),
+                        FValue::Number(n) => {
+                            best = Some(match best {
+                                None => *n,
+                                Some(b) => {
+                                    if name == "MINIFS" {
+                                        b.min(*n)
+                                    } else {
+                                        b.max(*n)
+                                    }
+                                }
+                            });
+                        }
+                        _ => {}
+                    }
                 }
-            }
-            match best {
-                Some(b) => Ok(FValue::number(b)),
-                None => Ok(FValue::number(0.0)),
-            }
+                Ok(FValue::number(best.unwrap_or(0.0)))
+            })
         }),
         "TRIMMEAN" => r(|| {
             let mut v = first_numbers(args)?;
@@ -1613,7 +1686,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         "DELTA" => r(|| {
             let a = num(args, 0)?;
             let b = opt_num(args, 1, 0.0)?;
-            Ok(FValue::number(if (a - b).abs() < f64::EPSILON { 1.0 } else { 0.0 }))
+            Ok(FValue::number(if a == b { 1.0 } else { 0.0 }))
         }),
         "GESTEP" => r(|| {
             let a = num(args, 0)?;
@@ -1782,6 +1855,11 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if nper <= 0.0 || !guess.is_finite() || guess <= -1.0 {
                 return Err(ErrKind::Num);
             }
+            let has_pos = pv > 0.0 || pmt_v > 0.0 || fv_ > 0.0;
+            let has_neg = pv < 0.0 || pmt_v < 0.0 || fv_ < 0.0;
+            if !has_pos || !has_neg {
+                return Err(ErrKind::Num);
+            }
             if pmt_v == 0.0 {
                 if pv == 0.0 || fv_ == 0.0 || (-fv_ / pv) <= 0.0 {
                     return Err(ErrKind::Num);
@@ -1799,6 +1877,23 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 }
                 let growth = (nper * rate.ln_1p()).exp_m1();
                 pv_s * (1.0 + growth) + pmt_s * (1.0 + rate * t) * growth / rate + fv_s
+            };
+            let f_scale = |rate: f64| -> f64 {
+                if rate.abs() < 1e-12 {
+                    return pv_s.abs() + pmt_s.abs() * nper + fv_s.abs();
+                }
+                let growth = (nper * rate.ln_1p()).exp_m1();
+                pv_s.abs() * (1.0 + growth).abs()
+                    + pmt_s.abs() * (1.0 + rate * t).abs() * (growth / rate).abs()
+                    + fv_s.abs()
+            };
+            let valid_root = |root: f64| -> bool {
+                if !root.is_finite() || root <= -1.0 {
+                    return false;
+                }
+                let res = f(root).abs();
+                let mag = f_scale(root);
+                res.is_finite() && mag.is_finite() && mag > 0.0 && res <= 1e-6 * mag
             };
             let df = |rate: f64| -> f64 {
                 if rate.abs() < 1e-12 {
@@ -1834,11 +1929,19 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                             break;
                         }
                         if (next2 - x).abs() < 1e-14 * (1.0 + x.abs()) {
-                            return Ok(FValue::number(next2));
+                            return if valid_root(next2) {
+                                Ok(FValue::number(next2))
+                            } else {
+                                Err(ErrKind::Num)
+                            };
                         }
                         x = next2;
                     }
-                    return Ok(FValue::number(x));
+                    return if valid_root(x) {
+                        Ok(FValue::number(x))
+                    } else {
+                        Err(ErrKind::Num)
+                    };
                 }
                 x = next;
             }
@@ -1846,19 +1949,31 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "EFFECT" => r(|| {
             let nominal = atp_num(args, 0)?;
-            let n = atp_int_arg(args, 1)?;
-            if nominal <= 0.0 || n < 1 {
+            let n_raw = atp_num(args, 1)?;
+            if nominal <= 0.0 || n_raw < 1.0 {
                 return Err(ErrKind::Num);
             }
-            Ok(FValue::number((1.0 + nominal / n as f64).powi(n as i32) - 1.0))
+            let n = n_raw.trunc();
+            let eff = if n == 1.0 {
+                nominal
+            } else {
+                (n * (nominal / n).ln_1p()).exp_m1()
+            };
+            Ok(FValue::number(eff))
         }),
         "NOMINAL" => r(|| {
             let effect = atp_num(args, 0)?;
-            let n = atp_int_arg(args, 1)?;
-            if effect <= 0.0 || n < 1 {
+            let n_raw = atp_num(args, 1)?;
+            if effect <= 0.0 || n_raw < 1.0 {
                 return Err(ErrKind::Num);
             }
-            Ok(FValue::number(n as f64 * ((1.0 + effect).powf(1.0 / n as f64) - 1.0)))
+            let n = n_raw.trunc();
+            let nom = if n == 1.0 {
+                effect
+            } else {
+                n * (effect.ln_1p() / n).exp_m1()
+            };
+            Ok(FValue::number(nom))
         }),
         "DDB" => r(|| {
             let cost = num(args, 0)?;
@@ -1984,7 +2099,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let nper = num(args, 0)?;
             let pv = num(args, 1)?;
             let fv_ = num(args, 2)?;
-            if nper <= 0.0 || pv <= 0.0 {
+            if nper <= 0.0 || pv <= 0.0 || fv_ < 0.0 {
                 return Err(ErrKind::Num);
             }
             Ok(FValue::number((fv_ / pv).powf(1.0 / nper) - 1.0))
@@ -2000,31 +2115,33 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "DOLLARDE" => r(|| {
             let frac = num(args, 0)?;
-            let denom = int_arg(args, 1)?;
-            if denom < 0 {
+            let denom_raw = num(args, 1)?;
+            if denom_raw < 0.0 {
                 return Err(ErrKind::Num);
             }
-            if denom == 0 {
+            let denom = denom_raw.trunc();
+            if denom == 0.0 {
                 return Err(ErrKind::Div0);
             }
             let int_part = frac.trunc();
             let frac_part = frac - int_part;
-            let base = 10f64.powi((denom as f64).log10().ceil().max(1.0) as i32);
-            Ok(FValue::number(int_part + frac_part * base / denom as f64))
+            let base = 10f64.powf(denom.log10().ceil().max(1.0));
+            Ok(FValue::number(int_part + frac_part * base / denom))
         }),
         "DOLLARFR" => r(|| {
             let dec = num(args, 0)?;
-            let denom = int_arg(args, 1)?;
-            if denom < 0 {
+            let denom_raw = num(args, 1)?;
+            if denom_raw < 0.0 {
                 return Err(ErrKind::Num);
             }
-            if denom == 0 {
+            let denom = denom_raw.trunc();
+            if denom == 0.0 {
                 return Err(ErrKind::Div0);
             }
             let int_part = dec.trunc();
             let frac_part = dec - int_part;
-            let base = 10f64.powi((denom as f64).log10().ceil().max(1.0) as i32);
-            Ok(FValue::number(int_part + frac_part * denom as f64 / base))
+            let base = 10f64.powf(denom.log10().ceil().max(1.0));
+            Ok(FValue::number(int_part + frac_part * denom / base))
         }),
 
         // ============================ 数据库函数
@@ -2142,12 +2259,12 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             Ok(FValue::number(ln.exp().round()))
         }),
         "FACTDOUBLE" => r(|| {
-            let n = int_arg(args, 0)?;
-            if n < -1 {
+            let n_raw = num(args, 0)?;
+            if !n_raw.is_finite() || n_raw < -1.0 || n_raw >= 301.0 {
                 return Err(ErrKind::Num);
             }
+            let mut i = n_raw.trunc() as i64;
             let mut v = 1.0f64;
-            let mut i = n;
             while i > 1 {
                 v *= i as f64;
                 if v.is_infinite() {
@@ -2158,34 +2275,55 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             Ok(FValue::number(v))
         }),
         "COMBINA" => r(|| {
-            let n = int_arg(args, 0)?;
-            let k = int_arg(args, 1)?;
-            if n < 0 || k < 0 || (n == 0 && k > 0) {
+            let n_raw = num(args, 0)?;
+            let k_raw = num(args, 1)?;
+            if !n_raw.is_finite() || !k_raw.is_finite() || n_raw < 0.0 || k_raw < 0.0 {
                 return Err(ErrKind::Num);
             }
-            // C(n+k-1, k) = C(n+k-1, n-1)，取较小一侧。
-            let nn = n.saturating_add(k).saturating_sub(1);
+            let n = n_raw.trunc();
+            let k = k_raw.trunc();
+            if n == 0.0 && k > 0.0 {
+                return Err(ErrKind::Num);
+            }
+            if k == 0.0 || n <= 1.0 {
+                return Ok(FValue::number(1.0));
+            }
+            // C(n+k-1, k) = C(n+k-1, n-1)，在 f64 域内按较小一侧累乘。
+            let nn = n + k - 1.0;
+            if !nn.is_finite() {
+                return Err(ErrKind::Num);
+            }
+            let m = k.min(n - 1.0);
             let mut v = 1.0f64;
-            for i in 0..k.min((n - 1).max(0)) {
-                v = v * (nn - i) as f64 / (i + 1) as f64;
-                if v.is_infinite() {
+            let mut i = 0.0f64;
+            while i < m {
+                v = v * (nn - i) / (i + 1.0);
+                if !v.is_finite() {
                     return Err(ErrKind::Num);
                 }
+                i += 1.0;
             }
             Ok(FValue::number(v.round()))
         }),
         "PERMUT" => r(|| {
-            let n = int_arg(args, 0)?;
-            let k = int_arg(args, 1)?;
-            if n < 0 || k < 0 || k > n {
+            let n_raw = num(args, 0)?;
+            let k_raw = num(args, 1)?;
+            if !n_raw.is_finite() || !k_raw.is_finite() || n_raw < 0.0 || k_raw < 0.0 {
+                return Err(ErrKind::Num);
+            }
+            let n = n_raw.trunc();
+            let k = k_raw.trunc();
+            if k > n {
                 return Err(ErrKind::Num);
             }
             let mut v = 1.0f64;
-            for i in 0..k {
-                v *= (n - i) as f64;
-                if v.is_infinite() {
+            let mut i = 0.0f64;
+            while i < k {
+                v *= n - i;
+                if !v.is_finite() {
                     return Err(ErrKind::Num);
                 }
+                i += 1.0;
             }
             Ok(FValue::number(v))
         }),
@@ -2362,11 +2500,14 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             lift_broadcast_args(&[val_arg, fmt_arg], |vals| {
                 let fmt = match vals[1] {
                     FValue::Empty => 0i64,
-                    v => v.to_number()?.trunc() as i64,
+                    v => {
+                        let f = v.to_number()?;
+                        if !f.is_finite() || f < 0.0 || f >= 2.0 {
+                            return Err(ErrKind::Value);
+                        }
+                        f.trunc() as i64
+                    }
                 };
-                if fmt != 0 && fmt != 1 {
-                    return Err(ErrKind::Value);
-                }
                 Ok(FValue::Text(crate::model::CellText::from_interned_owned(
                     format_value_to_text_checked(vals[0], fmt == 1)?,
                 )))
@@ -2381,12 +2522,15 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 return Err(ErrKind::Value);
             }
             let fmt = match args.get(1) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 1)?,
+                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => {
+                    let f = num(args, 1)?;
+                    if !f.is_finite() || f < 0.0 || f >= 2.0 {
+                        return Err(ErrKind::Value);
+                    }
+                    f.trunc() as i64
+                }
                 _ => 0,
             };
-            if fmt != 0 && fmt != 1 {
-                return Err(ErrKind::Value);
-            }
             let (rows, cols, data) = arr_arg.grid_slice();
             let mut out = crate::cell_text::CellTextBuffer::default();
             if fmt == 0 {
@@ -2427,10 +2571,11 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             Ok(FValue::Text(out.finish()))
         }),
         "ROMAN" => r(|| {
-            let n = int_arg(args, 0)?;
-            if !(0..4000).contains(&n) {
+            let n_raw = num(args, 0)?;
+            if !n_raw.is_finite() || !(0.0..4000.0).contains(&n_raw) {
                 return Err(ErrKind::Value);
             }
+            let n = n_raw.trunc() as usize;
             let form = match args.get(1) {
                 None => 0usize,
                 Some(a) => match a.first() {
@@ -2438,16 +2583,16 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                     FValue::Bool(true) => 0,
                     FValue::Bool(false) => 4,
                     v => {
-                        let f = v.to_number()?.trunc() as i64;
-                        if !(0..=4).contains(&f) {
+                        let f_raw = v.to_number()?;
+                        if !f_raw.is_finite() || f_raw < 0.0 || f_raw.trunc() > 4.0 {
                             return Err(ErrKind::Value);
                         }
-                        f as usize
+                        f_raw.trunc() as usize
                     }
                 },
             };
             Ok(FValue::Text(crate::model::CellText::from_interned_owned(
-                to_roman_form(n as usize, form),
+                to_roman_form(n, form),
             )))
         }),
         "ARABIC" => r(|| {
@@ -2578,7 +2723,13 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 if e == 0.0 {
                     return Err(ErrKind::Div0);
                 }
+                if e < 0.0 {
+                    return Err(ErrKind::Num);
+                }
                 chi += (o - e).powi(2) / e;
+            }
+            if !chi.is_finite() || chi < 0.0 {
+                return Err(ErrKind::Num);
             }
             let df = if r1 == 1 {
                 (c1 - 1) as f64
@@ -2923,16 +3074,12 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let coupon = num(args, 2)?;
             let yld = num(args, 3)?;
             let freq = int_arg(args, 4)?;
-            let basis = match args.get(5) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 5)? as i32,
-                _ => 0,
-            };
+            let basis = basis_arg(args, 5, false)?;
             if settlement < 0.0
                 || settlement >= maturity
                 || coupon < 0.0
                 || yld < 0.0
                 || !matches!(freq, 1 | 2 | 4)
-                || !(0..=4).contains(&basis)
             {
                 return Err(ErrKind::Num);
             }
@@ -2996,13 +3143,14 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let purchased = date_num(sys, args, 1)?.floor();
             let first_end = date_num(sys, args, 2)?.floor();
             let salvage = num(args, 3)?;
-            let period = int_arg(args, 4)?;
+            let period_raw = num(args, 4)?;
             let rate = num(args, 5)?;
-            let basis = opt_num(args, 6, 0.0)?.trunc() as i32;
-            if cost <= 0.0 || salvage < 0.0 || salvage > cost || period < 0
+            let basis = basis_arg(args, 6, false)?;
+            if cost <= 0.0 || salvage < 0.0 || salvage > cost || period_raw < 0.0
                 || rate <= 0.0 || first_end < purchased || !matches!(basis, 0 | 1 | 3 | 4) {
                 return Err(ErrKind::Num);
             }
+            let p = period_raw.trunc();
             let life = (1.0 / rate).ceil();
             let declining = name == "AMORDEGRC";
             if declining && life < 3.0 {
@@ -3029,9 +3177,9 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let available = cost - salvage;
             let first = (cost * annual_rate * first_fraction).min(available);
             if !declining {
-                let dep = if period == 0 { first } else {
+                let dep = if p == 0.0 { first } else {
                     let annual = cost * rate;
-                    (available - first - (period - 1) as f64 * annual).clamp(0.0, annual)
+                    (available - first - (p - 1.0) * annual).clamp(0.0, annual)
                 };
                 return Ok(FValue::number(dep));
             }
@@ -3039,10 +3187,9 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             // but an asset acquired at its residual value never depreciates.
             if cost == salvage { return Ok(FValue::number(0.0)); }
             let first = first.round();
-            if period == 0 { return Ok(FValue::number(first)); }
+            if p == 0.0 { return Ok(FValue::number(first)); }
             // The final two periods split the remaining book value evenly.
             let split = life - if full_first { 3.0 } else { 2.0 };
-            let p = period as f64;
             if p > life || (split > 0.0 && p > split + 1.0) { return Ok(FValue::number(0.0)); }
             let full_periods = if split <= 0.0 { p - 1.0 } else { (p - 1.0).min(split - 1.0) };
             let mut book = (cost - first) * ((-annual_rate).ln_1p() * full_periods).exp();
@@ -3055,27 +3202,39 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
 
         // ============================ 条件聚合补充
         "AVERAGEIFS" => r(|| {
-            let avg = args.first().ok_or(ErrKind::Value)?.slice();
-            let pairs = super::functions::criteria_pairs(&args[1..], range_dims(&args[0]))?;
-            let len = pairs.iter().map(|(r, _)| r.len()).min().unwrap_or(0).min(avg.len());
-            let mut sum = 0.0;
-            let mut n = 0;
-            for i in 0..len {
-                if pairs.iter().all(|(rg, c)| rg.get(i).is_some_and(|x| c.matches(x))) {
-                    match &avg[i] {
-                        FValue::Number(v) => {
-                            sum += v;
-                            n += 1;
+            let (avg, ranges, crit_args) = ifs_ranges_and_criteria(args)?;
+            let len = ranges.iter().map(|r| r.len()).min().unwrap_or(0).min(avg.len());
+            lift_broadcast_args(&crit_args, |cvals| {
+                for cv in cvals {
+                    super::functions::check_legacy_key(cv)?;
+                }
+                let crits: Vec<super::functions::Crit> = cvals
+                    .iter()
+                    .map(|cv| super::functions::Crit::from_fvalue(cv))
+                    .collect();
+                let mut sum = 0.0;
+                let mut n = 0usize;
+                for i in 0..len {
+                    if ranges
+                        .iter()
+                        .zip(&crits)
+                        .all(|(rg, c)| rg.get(i).is_some_and(|x| c.matches(x)))
+                    {
+                        match &avg[i] {
+                            FValue::Number(v) => {
+                                sum += v;
+                                n += 1;
+                            }
+                            FValue::Error(e) => return Err(*e),
+                            _ => {}
                         }
-                        FValue::Error(e) => return Err(*e),
-                        _ => {}
                     }
                 }
-            }
-            if n == 0 {
-                return Err(ErrKind::Div0);
-            }
-            Ok(FValue::number(sum / n as f64))
+                if n == 0 {
+                    return Err(ErrKind::Div0);
+                }
+                Ok(FValue::number(sum / n as f64))
+            })
         }),
         "MODE.SNGL" => r(|| {
             if args.len() == 1 && is_scalar_empty(&args[0]) {
@@ -3142,12 +3301,17 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 "PERCENTILE.INC", "QUARTILE.INC", "PERCENTILE.EXC", "QUARTILE.EXC",
             ];
             let func = int_arg(args, 0)?;
-            let option = int_arg(args, 1)?;
-            if !(1..=19).contains(&func) || !(0..=7).contains(&option) || args.len() < 3
+            let option_raw = num(args, 1)?;
+            if !(1..=19).contains(&func)
+                || !option_raw.is_finite()
+                || option_raw < 0.0
+                || option_raw.trunc() > 7.0
+                || args.len() < 3
                 || (func >= 14 && args.len() != 4)
             {
                 return Err(ErrKind::Value);
             }
+            let option = option_raw.trunc() as i64;
             let operation = FUNCTIONS[func as usize - 1];
             let data = if func >= 14 { &args[2..3] } else { &args[2..] };
             for item in data {
@@ -3568,51 +3732,66 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             Ok(FValue::number((-z * z / 2.0).exp() / (2.0 * std::f64::consts::PI).sqrt()))
         }),
         "PERMUTATIONA" => r(|| {
-            let n = int_arg(args, 0)? as f64;
-            let k = int_arg(args, 1)? as f64;
-            if n < 0.0 || k < 0.0 {
+            let n_raw = num(args, 0)?;
+            let k_raw = num(args, 1)?;
+            if !n_raw.is_finite() || !k_raw.is_finite() || n_raw < 0.0 || k_raw < 0.0 {
                 return Err(ErrKind::Num);
             }
-            Ok(FValue::number(n.powf(k)))
+            Ok(FValue::number(n_raw.trunc().powf(k_raw.trunc())))
         }),
         "BINOM.DIST.RANGE" => r(|| {
-            let n = int_arg(args, 0)?;
+            let n_raw = num(args, 0)?;
             let p = check_p(num(args, 1)?)?;
-            let s1 = int_arg(args, 2)?;
-            let s2 = match args.get(3) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 3)?,
-                _ => s1,
+            let s1_raw = num(args, 2)?;
+            let s2_raw = match args.get(3) {
+                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => num(args, 3)?,
+                _ => s1_raw,
             };
-            if n < 0 || s1 < 0 || s1 > s2 || s2 > n {
+            if !n_raw.is_finite()
+                || !s1_raw.is_finite()
+                || !s2_raw.is_finite()
+                || n_raw < 0.0
+                || s1_raw < 0.0
+                || s2_raw < 0.0
+            {
                 return Err(ErrKind::Num);
             }
-            if (s2 - s1) as f64 > MAX_DIRECT_TERMS && p > 0.0 && p < 1.0 {
-                let trials = n as f64;
+            let (n, s1, s2) = (n_raw.trunc(), s1_raw.trunc(), s2_raw.trunc());
+            if s1 > s2 || s2 > n {
+                return Err(ErrKind::Num);
+            }
+            if s2 - s1 > MAX_DIRECT_TERMS && p > 0.0 && p < 1.0 {
                 let odds = p / (1.0 - p);
                 let mass = unimodal_range_mass(
-                    (0.0, trials),
-                    (s1 as f64, s2 as f64),
-                    (trials + 1.0) * p,
-                    |k| (trials - k) / (k + 1.0) * odds,
-                    |k| k / (trials - k + 1.0) / odds,
+                    (0.0, n),
+                    (s1, s2),
+                    (n + 1.0) * p,
+                    |k| (n - k) / (k + 1.0) * odds,
+                    |k| k / (n - k + 1.0) / odds,
                 )?;
                 return Ok(FValue::number(mass));
             }
             if p == 0.0 || p == 1.0 {
                 // 全部质量集中在一个点上，不必逐项扫描。
-                let point = if p == 0.0 { 0 } else { n };
+                let point = if p == 0.0 { 0.0 } else { n };
                 return Ok(FValue::number(if (s1..=s2).contains(&point) { 1.0 } else { 0.0 }));
             }
             let mut acc = 0.0;
-            for k in s1..=s2 {
-                acc += binom_pmf_safe(k as f64, n as f64, p);
+            let mut k = s1;
+            while k <= s2 {
+                acc += binom_pmf_safe(k, n, p);
+                let next = k + 1.0;
+                if next == k {
+                    break;
+                }
+                k = next;
             }
             Ok(FValue::number(acc.min(1.0)))
         }),
         "TDIST" => r(|| {
             // 旧版：只给右尾/双尾，没有 cumulative 参数
             let x = num(args, 0)?;
-            let df = num(args, 1)?;
+            let df = num(args, 1)?.trunc();
             let tails = int_arg(args, 2)?;
             if x < 0.0 || df < 1.0 || (tails != 1 && tails != 2) {
                 return Err(ErrKind::Num);
@@ -3997,15 +4176,8 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let settlement = atp_date_num(sys, args, 0)?.floor();
             let maturity = atp_date_num(sys, args, 1)?.floor();
             let freq = atp_int_arg(args, 2)?;
-            let basis = match args.get(3) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => atp_int_arg(args, 3)? as i32,
-                _ => 0,
-            };
-            if settlement < 0.0
-                || settlement >= maturity
-                || !matches!(freq, 1 | 2 | 4)
-                || !(0..=4).contains(&basis)
-            {
+            let basis = basis_arg(args, 3, true)?;
+            if settlement < 0.0 || settlement >= maturity || !matches!(freq, 1 | 2 | 4) {
                 return Err(ErrKind::Num);
             }
             let (pcd, _, ncd, n) = coupon_frame(sys, settlement, maturity, freq)?;
@@ -4051,16 +4223,12 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             // PRICE/YIELD: (settlement, maturity, rate, yld|pr, redemption, frequency, [basis])
             let redemption = if args.len() > 4 { num(args, 4)? } else { 100.0 };
             let freq = int_arg(args, 5)?;
-            let basis = match args.get(6) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 6)? as i32,
-                _ => 0,
-            };
+            let basis = basis_arg(args, 6, false)?;
             if settlement < 0.0
                 || settlement >= maturity
                 || rate < 0.0
                 || redemption <= 0.0
                 || !matches!(freq, 1 | 2 | 4)
-                || !(0..=4).contains(&basis)
             {
                 return Err(ErrKind::Num);
             }
@@ -4079,12 +4247,18 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                     t1 / t2 - c * accrued_frac
                 } else {
                     let y = yld / freq_f;
-                    let mut pv = 0.0;
-                    for k in 1..=n {
-                        let t = (k as f64 - 1.0) + frac;
-                        pv += c / (1.0 + y).powf(t);
+                    let base = 1.0 + y;
+                    if base <= 0.0 {
+                        return f64::INFINITY;
                     }
-                    let red = redemption / (1.0 + y).powf((n as f64 - 1.0) + frac);
+                    let mut pv = 0.0;
+                    if c != 0.0 {
+                        for k in 1..=n {
+                            let t = (k as f64 - 1.0) + frac;
+                            pv += c / base.powf(t);
+                        }
+                    }
+                    let red = redemption / base.powf((n as f64 - 1.0) + frac);
                     pv + red - c * accrued_frac
                 }
             };
@@ -4097,7 +4271,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 return Ok(FValue::number(price_at(yld)));
             }
 
-            // YIELD：N == 1 解析闭式解，N > 1 动态扩界二分求解
+            // YIELD：N == 1 解析闭式解，N > 1 按单调性从 0.0 动态扩界二分求解
             let price = num(args, 3)?;
             if price <= 0.0 {
                 return Err(ErrKind::Num);
@@ -4113,21 +4287,75 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 let yld = ((redemption + c - dirty) / dirty) * (freq_f * e_len / bond_dsc);
                 return Ok(FValue::number(yld));
             }
-            let mut lo = -freq_f + 1e-6;
-            let mut hi = 1.0f64;
-            while price_at(hi) > price && hi < 1e6 {
-                lo = hi;
-                hi *= 2.0;
-            }
-            let flo = price_at(lo) - price;
-            let fhi = price_at(hi) - price;
-            if !flo.is_finite() || !fhi.is_finite() || flo * fhi > 0.0 {
+            let p0 = price_at(0.0);
+            if !p0.is_finite() {
                 return Err(ErrKind::Num);
+            }
+            if p0 == price {
+                return Ok(FValue::number(0.0));
+            }
+            let (mut lo, mut hi);
+            if p0 > price {
+                lo = 0.0;
+                hi = rate.max(0.05);
+                loop {
+                    let fh = price_at(hi) - price;
+                    if fh.is_nan() {
+                        return Err(ErrKind::Num);
+                    }
+                    if fh == 0.0 {
+                        return Ok(FValue::number(hi));
+                    }
+                    if fh < 0.0 {
+                        break;
+                    }
+                    if hi >= 1e9 {
+                        return Err(ErrKind::Num);
+                    }
+                    lo = hi;
+                    hi *= 2.0;
+                }
+            } else {
+                hi = 0.0;
+                let mut cur = 0.0f64;
+                let mut step = 0.01f64;
+                let mut bracketed = None;
+                for _ in 0..200 {
+                    let cand = if cur - step > -freq_f {
+                        cur - step
+                    } else {
+                        0.5 * (cur - freq_f)
+                    };
+                    if cand <= -freq_f || cand == cur {
+                        break;
+                    }
+                    let fc = price_at(cand) - price;
+                    if fc.is_nan() {
+                        return Err(ErrKind::Num);
+                    }
+                    if fc == 0.0 {
+                        return Ok(FValue::number(cand));
+                    }
+                    if fc > 0.0 {
+                        bracketed = Some(cand);
+                        break;
+                    }
+                    hi = cand;
+                    cur = cand;
+                    step *= 2.0;
+                }
+                lo = bracketed.ok_or(ErrKind::Num)?;
             }
             for _ in 0..200 {
                 let mid = 0.5 * (lo + hi);
+                if mid == lo || mid == hi {
+                    break;
+                }
                 let fm = price_at(mid) - price;
-                if fm == 0.0 || (hi - lo) <= 1e-14 * mid.abs().max(1.0) {
+                if fm.is_nan() {
+                    return Err(ErrKind::Num);
+                }
+                if fm == 0.0 || (fm.is_finite() && (hi - lo) <= 1e-14 * mid.abs().max(1.0)) {
                     return Ok(FValue::number(mid));
                 }
                 if fm > 0.0 {
@@ -4136,12 +4364,17 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                     hi = mid;
                 }
             }
-            Ok(FValue::number(0.5 * (lo + hi)))
+            let mid = 0.5 * (lo + hi);
+            let fm = price_at(mid) - price;
+            if !fm.is_finite() || mid <= -freq_f {
+                return Err(ErrKind::Num);
+            }
+            Ok(FValue::number(mid))
         }),
         "DISC" | "INTRATE" | "RECEIVED" | "PRICEDISC" | "YIELDDISC" => r(|| {
             let settlement = atp_date_num(sys, args, 0)?.floor();
             let maturity = atp_date_num(sys, args, 1)?.floor();
-            let basis = opt_num(args, 4, 0.0)?.trunc() as i32;
+            let basis = basis_arg(args, 4, false)?;
             let amount = atp_num(args, 2)?;
             let quote = atp_num(args, 3)?;
             if settlement < 0.0 || settlement >= maturity || amount <= 0.0 || quote <= 0.0 {
@@ -4167,8 +4400,8 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let maturity = atp_date_num(sys, args, 1)?.floor();
             let issue = atp_date_num(sys, args, 2)?.floor();
             let rate = atp_num(args, 3)?;
-            let basis = opt_num(args, 5, 0.0)?.trunc() as i32;
-            if issue < 0.0 || maturity <= settlement || settlement <= issue || !(0..=4).contains(&basis) || rate < 0.0 {
+            let basis = basis_arg(args, 5, false)?;
+            if issue < 0.0 || maturity <= settlement || settlement <= issue || rate < 0.0 {
                 return Err(ErrKind::Num);
             }
             // The same year length B applies to all three intervals. For
@@ -4201,17 +4434,14 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         // ============================ 正则（Excel 365 全可选参数）
         "REGEXTEST" => r(|| {
             let subject = text_cow(args, 0)?;
-            let pattern = regex::compile(&text_cow(args, 1)?, regex_option(args, 2)? == 1)?;
+            let pattern = regex::compile(&text_cow(args, 1)?, regex_case_insensitive(args, 2)?)?;
             Ok(FValue::Bool(pattern.matches(&subject)?.next()?))
         }),
         "REGEXEXTRACT" => r(|| {
             let subject = text_cow(args, 0)?;
-            let pattern = regex::compile(&text_cow(args, 1)?, regex_option(args, 3)? == 1)?;
+            let mode = regex_return_mode(args, 2)?;
+            let pattern = regex::compile(&text_cow(args, 1)?, regex_case_insensitive(args, 3)?)?;
             let mut matches = pattern.matches(&subject)?;
-            let mode = regex_option(args, 2)?;
-            if !(0..=2).contains(&mode) {
-                return Err(ErrKind::Value);
-            }
             if !matches.next()? {
                 return Err(ErrKind::Na);
             }
@@ -4227,7 +4457,10 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 },
                 _ => {
                     let groups = matches.group_count();
-                    for i in usize::from(groups > 1)..groups {
+                    if groups <= 1 {
+                        return Err(ErrKind::Na);
+                    }
+                    for i in 1..groups {
                         hits.push(value(matches.group(i)?));
                     }
                 }
@@ -4235,14 +4468,13 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if hits.len() == 1 {
                 Ok(hits.pop().unwrap())
             } else {
-                let (rows, cols) = if mode == 1 { (hits.len(), 1) } else { (1, hits.len()) };
-                Ok(FValue::Array(Arc::new(super::value::Array::new(rows, cols, hits))))
+                Ok(FValue::Array(Arc::new(super::value::Array::new(1, hits.len(), hits))))
             }
         }),
         "REGEXREPLACE" => r(|| {
             let subject_val = arg_ref(args, 0);
             let subject = value_text_cow(subject_val)?;
-            let pattern = regex::compile(&text_cow(args, 1)?, regex_option(args, 4)? == 1)?;
+            let pattern = regex::compile(&text_cow(args, 1)?, regex_case_insensitive(args, 4)?)?;
             let replacement = text_cow(args, 2)?;
             let result = match pattern.matches(&subject)?.replace(&replacement, regex_option(args, 3)?)? {
                 Some(replaced) => replaced,
@@ -4260,24 +4492,29 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             Ok(FValue::number(n as f64))
         }),
         "LEFTB" | "RIGHTB" => r(|| {
-            let count = opt_num(args, 1, 1.0)?.trunc() as i64;
-            if count < 0 { return Err(ErrKind::Value); }
+            let count_raw = opt_num(args, 1, 1.0)?;
+            if !count_raw.is_finite() || count_raw < 0.0 { return Err(ErrKind::Value); }
+            let count = count_raw.trunc() as usize;
             let text = arg(args, 0).cell_text()?;
             let positions = super::byte_text::ByteText::new(&text);
-            Ok(FValue::Text(positions.edge(count as usize, name == "RIGHTB")))
+            Ok(FValue::Text(positions.edge(count, name == "RIGHTB")))
         }),
         "MIDB" | "REPLACEB" => r(|| {
             let text = arg(args, 0).cell_text()?;
-            let at = int_arg(args, 1)?;
-            let count = int_arg(args, 2)?;
-            if at < 1 || count < 0 { return Err(ErrKind::Value); }
+            let at_raw = num(args, 1)?;
+            let count_raw = num(args, 2)?;
+            if !at_raw.is_finite() || at_raw < 1.0 || !count_raw.is_finite() || count_raw < 0.0 {
+                return Err(ErrKind::Value);
+            }
+            let at = at_raw.trunc() as usize;
+            let count = count_raw.trunc() as usize;
             let positions = super::byte_text::ByteText::new(&text);
-            let start = (at - 1) as usize;
+            let start = at - 1;
             let result = if name == "MIDB" {
-                positions.slice(start, count as usize)
+                positions.slice(start, count)
             } else {
                 positions
-                    .replace(start, count as usize, &arg(args, 3).cell_text()?)
+                    .replace(start, count, &arg(args, 3).cell_text()?)
                     .ok_or(ErrKind::Value)?
             };
             Ok(FValue::Text(result))
@@ -4338,10 +4575,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 _ => 1000.0,
             };
             let freq = int_arg(args, 5)?;
-            let basis = match args.get(6) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 6)? as i32,
-                _ => 0,
-            };
+            let basis = basis_arg(args, 6, false)?;
             let calc_method = match args.get(7) {
                 Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => a.first().to_bool()?,
                 _ => true,
@@ -4352,7 +4586,6 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 || rate <= 0.0
                 || par <= 0.0
                 || !matches!(freq, 1 | 2 | 4)
-                || !(0..=4).contains(&basis)
                 || issue >= settlement
             {
                 return Err(ErrKind::Num);
@@ -4378,11 +4611,8 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                 Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => a.first().to_number()?,
                 _ => 1000.0,
             };
-            let basis = match args.get(4) {
-                Some(a) if !matches!(a, Arg::Val(FValue::Empty)) => int_arg(args, 4)? as i32,
-                _ => 0,
-            };
-            if rate <= 0.0 || par <= 0.0 || !(0..=4).contains(&basis) || issue > settlement {
+            let basis = basis_arg(args, 4, false)?;
+            if rate <= 0.0 || par <= 0.0 || issue > settlement {
                 return Err(ErrKind::Num);
             }
             let yf = super::functions::year_fraction_in(sys, issue, settlement, basis)?;
@@ -4481,10 +4711,10 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let price_or_yield = atp_num(args, index + 1)?;
             let redemption = atp_num(args, index + 2)?;
             let freq = atp_int_arg(args, index + 3)?;
-            let basis = opt_num(args, index + 4, 0.0)?.trunc() as i32;
+            let basis = basis_arg(args, index + 4, false)?;
             let pricing = name.ends_with("PRICE");
             if anchor < 0.0 || !(anchor < settlement && settlement < maturity) || !matches!(freq, 1 | 2 | 4)
-                || !(0..=4).contains(&basis) || rate < 0.0 || redemption <= 0.0
+                || rate < 0.0 || redemption <= 0.0
                 || price_or_yield < 0.0 || (!pricing && price_or_yield == 0.0) {
                 return Err(ErrKind::Num);
             }
@@ -4545,26 +4775,10 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             let (vals, times) = if matches!(name, "FORECAST.ETS" | "FORECAST.ETS.CONFINT") {
                 let v_arg = args.get(1).ok_or(ErrKind::Value)?;
                 let t_arg = args.get(2).ok_or(ErrKind::Value)?;
-                if v_arg.slice().len() != t_arg.slice().len() {
-                    return Err(ErrKind::Na);
-                }
-                let v = v_arg.numbers()?;
-                let t = t_arg.numbers()?;
-                (v, t)
+                extract_ets_series(v_arg, Some(t_arg))?
             } else {
                 let v_arg = args.first().ok_or(ErrKind::Value)?;
-                if let Some(t_arg) = args.get(1) {
-                    if v_arg.slice().len() != t_arg.slice().len() {
-                        return Err(ErrKind::Na);
-                    }
-                    let v = v_arg.numbers()?;
-                    let t = t_arg.numbers()?;
-                    (v, t)
-                } else {
-                    let v = v_arg.numbers()?;
-                    let t = (1..=v.len()).map(|i| i as f64).collect();
-                    (v, t)
-                }
+                extract_ets_series(v_arg, args.get(1))?
             };
             if times.len() != vals.len() {
                 return Err(ErrKind::Na);
@@ -5585,6 +5799,7 @@ fn odd_last_periods(
     if date_to_serial_in(sys, py, pm, pd).is_none_or(|s| s < 0.0) {
         return Err(ErrKind::Num);
     }
+    let freq_f = freq as f64;
     let mut previous = last;
     let (mut full, mut accrued, mut remaining) = (0.0, 0.0, 0.0);
     let mut index = 0;
@@ -5593,7 +5808,11 @@ fn odd_last_periods(
         let (ny, nm, nd) = shift_months_eom(y, m, d, index * (12 / freq), false);
         let next = date_to_serial_in(sys, ny, nm, nd).ok_or(ErrKind::Num)?;
         let end = next.min(maturity);
-        let length = bond_days(sys, previous, next, basis)?;
+        let length = match basis {
+            2 => 360.0 / freq_f,
+            3 => 365.0 / freq_f,
+            _ => bond_days(sys, previous, next, basis)?,
+        };
         full += bond_days(sys, previous, end, basis)? / length;
         accrued += bond_days(sys, previous, end.min(settlement), basis)? / length;
         remaining += bond_days(sys, previous.max(settlement), end, basis)? / length;
@@ -5632,6 +5851,77 @@ fn odd_first_periods(
 
 
 // ---------------------------------------------------------------- ETS
+
+/// Pair `values` and optional `timeline` element-by-element while preserving row alignment:
+/// - Propagates cell errors immediately.
+/// - Returns `#N/A` on mismatched `(rows, cols)` shapes.
+/// - Skips `(Empty, valid finite time)` so `ets_complete_grid` fills missing observations per
+///   `data_completion`, and skips `(Empty, Empty)`.
+/// - Rejects `(valid value, Empty)` and any text/boolean entries with `#VALUE!`.
+pub(super) fn extract_ets_series(
+    v_arg: &Arg,
+    t_arg: Option<&Arg>,
+) -> Result<(Vec<f64>, Vec<f64>), ErrKind> {
+    if let Some(e) = scalar_error(v_arg) {
+        return Err(e);
+    }
+    if let Some(ta) = t_arg
+        && let Some(e) = scalar_error(ta)
+    {
+        return Err(e);
+    }
+    match t_arg {
+        Some(ta) => {
+            if range_dims(v_arg) != range_dims(ta) {
+                return Err(ErrKind::Na);
+            }
+            let vs = v_arg.slice();
+            let ts = ta.slice();
+            let mut vals = Vec::with_capacity(vs.len());
+            let mut times = Vec::with_capacity(ts.len());
+            for (v, t) in vs.iter().zip(ts.iter()) {
+                match (v, t) {
+                    (FValue::Error(e), _) | (_, FValue::Error(e)) => return Err(*e),
+                    (FValue::Empty, FValue::Empty) => {}
+                    (FValue::Empty, FValue::Number(tn)) => {
+                        if !tn.is_finite() {
+                            return Err(ErrKind::Num);
+                        }
+                    }
+                    (FValue::Number(vn), FValue::Number(tn)) => {
+                        if !vn.is_finite() || !tn.is_finite() {
+                            return Err(ErrKind::Num);
+                        }
+                        vals.push(*vn);
+                        times.push(*tn);
+                    }
+                    _ => return Err(ErrKind::Value),
+                }
+            }
+            Ok((vals, times))
+        }
+        None => {
+            let vs = v_arg.slice();
+            let mut vals = Vec::with_capacity(vs.len());
+            let mut times = Vec::with_capacity(vs.len());
+            for (i, v) in vs.iter().enumerate() {
+                match v {
+                    FValue::Error(e) => return Err(*e),
+                    FValue::Empty => {}
+                    FValue::Number(vn) => {
+                        if !vn.is_finite() {
+                            return Err(ErrKind::Num);
+                        }
+                        vals.push(*vn);
+                        times.push((i + 1) as f64);
+                    }
+                    _ => return Err(ErrKind::Value),
+                }
+            }
+            Ok((vals, times))
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct EtsFit {
@@ -6067,12 +6357,17 @@ pub(super) fn eval_ets_from_model(
 fn ets_calendar_months(times: &[f64], gaps: &[f64]) -> Option<i32> {
     if times[0] < 0.0 { return None; }
     let step = 0.5 * gaps[(gaps.len() - 1) / 2] + 0.5 * gaps[gaps.len() / 2];
+    let (min, max) = (gaps[0], gaps[gaps.len() - 1]);
     let years = (step / 365.25).round() as i32;
-    let months = if (1..=100).contains(&years)
-        && (step - (365.25 * years as f64).floor()).abs() <= (2 + years.ilog2()) as f64 {
+    let months = if (1..=100).contains(&years) && {
+        let expected = (365.25 * years as f64).floor();
+        let tol = (2 + years.ilog2()) as f64;
+        (step - expected).abs() <= tol
+            && (min - expected).abs() <= tol
+            && (max - expected).abs() <= tol
+    } {
         12 * years
     } else {
-        let (min, max) = (gaps[0], gaps[gaps.len() - 1]);
         let n = times.len();
         // Repeated identical day counts stop identifying a monthly/quarterly
         // calendar once there is sufficient history to distinguish the two.

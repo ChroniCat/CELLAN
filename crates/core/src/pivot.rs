@@ -202,9 +202,19 @@ impl GroupBy {
 pub fn parse_date_ymd(v: &Value) -> Option<(i32, u32, u32)> {
     match v {
         Value::Number(serial) => {
+            if !serial.is_finite() {
+                return None;
+            }
             let minimum = if crate::formula::current_date_system().is_1904() { 0.0 } else { 1.0 };
-            if *serial >= minimum && *serial < 2_958_466.0 {
-                crate::formula::serial_to_date_pub(*serial)
+            // Snap values within 1e-5s of midnight forward to the next day so
+            // `parse_date_ymd` and `parse_datetime_hms` stay consistent on day boundaries.
+            let adj = if *serial >= 0.0 && serial.fract() * 86_400.0 + 1e-5 >= 86_400.0 {
+                serial.floor() + 1.0
+            } else {
+                *serial
+            };
+            if adj >= minimum && adj < 2_958_466.0 {
+                crate::formula::serial_to_date_pub(adj)
             } else {
                 None
             }
@@ -268,7 +278,10 @@ pub fn parse_datetime_hms(v: &Value) -> Option<(u32, u32, u32)> {
     match v {
         Value::Number(serial) if serial.is_finite() && *serial >= 0.0 => {
             let frac = serial.fract().abs();
-            let total_secs = (frac * 86_400.0).round() as u32 % 86_400;
+            // Floor with a tiny epsilon (1e-5s) so binary rounding of exact timestamps
+            // like `45292 + 1/24` snaps to `01:00:00`, while genuine sub-second times
+            // like `23:59:59.9` stay `23:59:59` instead of wrapping to `00:00:00`.
+            let total_secs = (frac * 86_400.0 + 1e-5).floor() as u32 % 86_400;
             Some((total_secs / 3600, (total_secs % 3600) / 60, total_secs % 60))
         }
         Value::Text(t) => {
@@ -403,9 +416,18 @@ pub fn group_key(v: &Value, g: &GroupBy) -> String {
             auto_start,
             auto_end,
         } => {
+            if !start.is_finite() || !end.is_finite() {
+                return v.display();
+            }
             let step = (*step_days).max(1) as f64;
             let serial = match v {
-                Value::Number(n) if n.is_finite() => n.floor(),
+                Value::Number(n) if parse_date_ymd(v).is_some() => {
+                    if n.fract() * 86_400.0 + 1e-5 >= 86_400.0 {
+                        n.floor() + 1.0
+                    } else {
+                        n.floor()
+                    }
+                }
                 _ => match parse_date_ymd(v) {
                     Some((y, m, d)) => match crate::formula::date_to_serial_in(
                         crate::formula::current_date_system(),
@@ -464,14 +486,12 @@ pub fn group_key(v: &Value, g: &GroupBy) -> String {
             if !w.is_finite() || *w <= 0.0 {
                 return v.display();
             }
-            let n = match v {
-                Value::Number(n) if n.is_finite() => *n,
-                Value::Text(t) => match t.trim().parse::<f64>() {
-                    Ok(n) if n.is_finite() => n,
-                    _ => return v.display(),
-                },
-                _ => return v.display(),
+            let Value::Number(n) = *v else {
+                return v.display();
             };
+            if !n.is_finite() {
+                return v.display();
+            }
             if let GroupBy::BoundedBucket { start, end, auto_start, auto_end, .. } = g {
                 if !auto_start && n < *start { return format!("<{start}") }
                 if !auto_end && n > *end { return format!(">{end}") }

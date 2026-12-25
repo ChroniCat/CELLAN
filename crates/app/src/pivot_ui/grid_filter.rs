@@ -825,6 +825,14 @@ impl GridFilterField {
             || self.value_filter.is_some()
     }
 
+    pub(super) fn has_committed_filter(&self) -> bool {
+        !self.original.items.is_empty()
+            || self.original.top_n.is_some()
+            || self.original.label_filter.is_some()
+            || self.original.date_filter.is_some()
+            || self.original.value_filter.is_some()
+    }
+
     pub(super) fn clear_field_filter(&mut self) {
         self.selected = self.items.iter().map(|it| it.key.clone()).collect();
         self.mark_selection_changed();
@@ -1733,6 +1741,22 @@ impl PivotFilterPopupState {
     }
 }
 
+#[derive(Clone, Debug)]
+enum GridFilterCommit {
+    /// OK / Enter: commit all visited field drafts (requires every draft field to be valid).
+    Drafts,
+    /// Immediate single-field action on the active field only, applied cleanly onto
+    /// `field.original` so uncommitted search text / checkbox drafts neither block nor
+    /// contaminate the commit.
+    QuickSort(FieldSortMode),
+    ClearAllFilters,
+    SetLabelFilter(Option<PivotPredicate>),
+    SetValueFilter(Option<(usize, PivotPredicate)>),
+    SetTopN(Option<TopNFilter>),
+    ClearValueAndTopN,
+    SetDateFilter(Option<DateFilter>),
+}
+
 impl SheetApp {
     fn grid_filter_field(
         &mut self,
@@ -2033,19 +2057,102 @@ impl SheetApp {
         st: &PivotFilterPopupState,
         quick_sort: Option<FieldSortMode>,
     ) {
+        let commit = match quick_sort {
+            Some(sort) => GridFilterCommit::QuickSort(sort),
+            None => GridFilterCommit::Drafts,
+        };
+        self.apply_grid_filter_commit(pidx, st, commit);
+    }
+
+    fn apply_grid_filter_commit(
+        &mut self,
+        pidx: usize,
+        st: &PivotFilterPopupState,
+        commit: GridFilterCommit,
+    ) {
+        let active_target = st.active_field().target;
         let mut changes = Vec::new();
         for field in &st.fields {
-            let settings = if let Some(sort) = quick_sort {
-                // Sorting acts on the live field only. Search and checkboxes remain drafts until OK.
-                if field.target != st.active_field().target {
-                    continue;
+            let settings = match &commit {
+                GridFilterCommit::Drafts => {
+                    if !field.valid() {
+                        return;
+                    }
+                    field.settings()
                 }
-                FieldFilterSettings { sort, ..field.original.clone() }
-            } else {
-                if !field.valid() {
-                    return;
+                other => {
+                    // Immediate actions act on the live active field only.
+                    // Search text, checkboxes, and other visited tabs remain uncommitted drafts.
+                    if field.target != active_target {
+                        continue;
+                    }
+                    let mut next = field.original.clone();
+                    match other {
+                        GridFilterCommit::Drafts => unreachable!(),
+                        GridFilterCommit::QuickSort(sort) => {
+                            next.sort = *sort;
+                        }
+                        GridFilterCommit::ClearAllFilters => {
+                            next.items.clear();
+                            next.top_n = None;
+                            next.label_filter = None;
+                            next.date_filter = None;
+                            next.value_filter = None;
+                        }
+                        GridFilterCommit::SetLabelFilter(pred) => {
+                            if let Some(p) = pred {
+                                if !p.valid(false) {
+                                    return;
+                                }
+                                if !st.multiple_field_filters {
+                                    next.date_filter = None;
+                                    next.value_filter = None;
+                                    next.top_n = None;
+                                }
+                            }
+                            next.label_filter = pred.clone();
+                        }
+                        GridFilterCommit::SetValueFilter(vf) => {
+                            if let Some((_, p)) = vf {
+                                if !p.valid(true) {
+                                    return;
+                                }
+                                if !st.multiple_field_filters {
+                                    next.label_filter = None;
+                                    next.date_filter = None;
+                                }
+                                next.top_n = None;
+                            }
+                            next.value_filter = vf.clone();
+                        }
+                        GridFilterCommit::SetTopN(tn) => {
+                            if let Some(t) = tn {
+                                if !t.mode.valid_threshold(t.threshold) {
+                                    return;
+                                }
+                                if !st.multiple_field_filters {
+                                    next.label_filter = None;
+                                    next.date_filter = None;
+                                }
+                                next.value_filter = None;
+                            }
+                            next.top_n = *tn;
+                        }
+                        GridFilterCommit::ClearValueAndTopN => {
+                            next.value_filter = None;
+                            next.top_n = None;
+                        }
+                        GridFilterCommit::SetDateFilter(df) => {
+                            if df.is_some() && !st.multiple_field_filters {
+                                next.label_filter = None;
+                                next.value_filter = None;
+                                next.top_n = None;
+                            }
+                            next.date_filter = *df;
+                        }
+                    }
+                    next
                 }
-                field.settings()
             };
             if settings == field.original {
                 continue;
@@ -2186,8 +2293,7 @@ impl SheetApp {
         let mut close = false;
         let mut is_resizing = false;
         let mut open_more_sort = false;
-        let mut immediate_apply = false;
-        let mut quick_sort = None;
+        let mut immediate_commit: Option<GridFilterCommit> = None;
         #[derive(Clone, Copy)]
         enum QuickExpandAction {
             ExpandAll,
@@ -2357,7 +2463,8 @@ impl SheetApp {
                                 st.date_period_open = false;
                             }
                             if r_asc.clicked() {
-                                quick_sort = Some(FieldSortMode::PinyinAsc);
+                                immediate_commit =
+                                    Some(GridFilterCommit::QuickSort(FieldSortMode::PinyinAsc));
                             }
 
                             let r_desc = menu_row(
@@ -2375,7 +2482,8 @@ impl SheetApp {
                                 st.date_period_open = false;
                             }
                             if r_desc.clicked() {
-                                quick_sort = Some(FieldSortMode::PinyinDesc);
+                                immediate_commit =
+                                    Some(GridFilterCommit::QuickSort(FieldSortMode::PinyinDesc));
                             }
 
                             let sort_badge = match field.sort {
@@ -2525,7 +2633,7 @@ impl SheetApp {
                         }
 
                         // 3. 清空条件 + 标签筛选 / 日期筛选 / 值筛选 二级菜单
-                        let has_flt = field.has_active_filter();
+                        let has_flt = field.has_active_filter() || field.has_committed_filter();
                         let clear_lbl = pick("清空条件(C)", "Clear Filter");
                         let clear_tip = if en {
                             format!("Clear all filters from \"{}\"", field.field_name)
@@ -2549,7 +2657,7 @@ impl SheetApp {
                         }
                         if has_flt && r_clear.clicked() {
                             field.clear_field_filter();
-                            immediate_apply = true;
+                            immediate_commit = Some(GridFilterCommit::ClearAllFilters);
                         }
 
                         if !is_page {
@@ -3218,7 +3326,8 @@ impl SheetApp {
                                                 {
                                                     field.label_filter = None;
                                                     st.open_submenu = None;
-                                                    immediate_apply = true;
+                                                    immediate_commit =
+                                                        Some(GridFilterCommit::SetLabelFilter(None));
                                                 }
                                             }
                                         }
@@ -3328,7 +3437,8 @@ impl SheetApp {
                                                     field.value_filter = None;
                                                     field.top_n = None;
                                                     st.open_submenu = None;
-                                                    immediate_apply = true;
+                                                    immediate_commit =
+                                                        Some(GridFilterCommit::ClearValueAndTopN);
                                                 }
                                             }
                                         }
@@ -3382,13 +3492,17 @@ impl SheetApp {
                                                         field.set_date_filter(Some(df));
                                                         st.open_submenu = None;
                                                         st.date_period_open = false;
-                                                        immediate_apply = true;
+                                                        immediate_commit = Some(
+                                                            GridFilterCommit::SetDateFilter(Some(df)),
+                                                        );
                                                     }
                                                     DateSubmenuAction::Clear => {
                                                         field.set_date_filter(None);
                                                         st.open_submenu = None;
                                                         st.date_period_open = false;
-                                                        immediate_apply = true;
+                                                        immediate_commit = Some(
+                                                            GridFilterCommit::SetDateFilter(None),
+                                                        );
                                                     }
                                                 }
                                             }
@@ -3444,7 +3558,9 @@ impl SheetApp {
                                             field.set_date_filter(Some(df));
                                             st.open_submenu = None;
                                             st.date_period_open = false;
-                                            immediate_apply = true;
+                                            immediate_commit = Some(
+                                                GridFilterCommit::SetDateFilter(Some(df)),
+                                            );
                                         }
                                     });
                             });
@@ -3482,13 +3598,24 @@ impl SheetApp {
                     }
                 }
                 RuleDialogOutcome::ClearRule => {
-                    match dlg {
-                        PivotRuleDialog::Label { .. } => field.label_filter = None,
-                        PivotRuleDialog::Value { .. } => field.value_filter = None,
-                        PivotRuleDialog::TopN { .. } => field.top_n = None,
-                        PivotRuleDialog::Date { .. } => field.set_date_filter(None),
-                    }
-                    immediate_apply = true;
+                    immediate_commit = Some(match dlg {
+                        PivotRuleDialog::Label { .. } => {
+                            field.label_filter = None;
+                            GridFilterCommit::SetLabelFilter(None)
+                        }
+                        PivotRuleDialog::Value { .. } => {
+                            field.value_filter = None;
+                            GridFilterCommit::SetValueFilter(None)
+                        }
+                        PivotRuleDialog::TopN { .. } => {
+                            field.top_n = None;
+                            GridFilterCommit::SetTopN(None)
+                        }
+                        PivotRuleDialog::Date { .. } => {
+                            field.set_date_filter(None);
+                            GridFilterCommit::SetDateFilter(None)
+                        }
+                    });
                 }
                 RuleDialogOutcome::ApplyLabel(pred) => {
                     if !st.multiple_field_filters {
@@ -3496,8 +3623,8 @@ impl SheetApp {
                         field.value_filter = None;
                         field.top_n = None;
                     }
-                    field.label_filter = Some(pred);
-                    immediate_apply = true;
+                    field.label_filter = Some(pred.clone());
+                    immediate_commit = Some(GridFilterCommit::SetLabelFilter(Some(pred)));
                 }
                 RuleDialogOutcome::ApplyValue(vi, pred) => {
                     if !st.multiple_field_filters {
@@ -3505,9 +3632,9 @@ impl SheetApp {
                         field.set_date_filter(None);
                     }
                     field.filter_value_idx = vi;
-                    field.value_filter = Some((vi, pred));
+                    field.value_filter = Some((vi, pred.clone()));
                     field.top_n = None;
-                    immediate_apply = true;
+                    immediate_commit = Some(GridFilterCommit::SetValueFilter(Some((vi, pred))));
                 }
                 RuleDialogOutcome::ApplyTopN(tn) => {
                     if !st.multiple_field_filters {
@@ -3518,7 +3645,7 @@ impl SheetApp {
                     field.top_n_input = tn.threshold.to_string();
                     field.top_n = Some(tn);
                     field.value_filter = None;
-                    immediate_apply = true;
+                    immediate_commit = Some(GridFilterCommit::SetTopN(Some(tn)));
                 }
                 RuleDialogOutcome::ApplyDate(df) => {
                     if !st.multiple_field_filters {
@@ -3527,7 +3654,7 @@ impl SheetApp {
                         field.top_n = None;
                     }
                     field.set_date_filter(Some(df));
-                    immediate_apply = true;
+                    immediate_commit = Some(GridFilterCommit::SetDateFilter(Some(df)));
                 }
             }
         }
@@ -3603,8 +3730,10 @@ impl SheetApp {
         if close {
             return;
         }
-        if confirm || immediate_apply || quick_sort.is_some() {
-            self.apply_grid_filters(pidx, &st, quick_sort);
+        if let Some(commit) = immediate_commit {
+            self.apply_grid_filter_commit(pidx, &st, commit);
+        } else if confirm {
+            self.apply_grid_filter_commit(pidx, &st, GridFilterCommit::Drafts);
         } else {
             if chosen != target {
                 self.select_grid_filter_field(&mut st, pidx, chosen);
@@ -5748,5 +5877,259 @@ mod tests {
         let out = cascade_frame(&mut app, &ctx, vec![]);
         assert!(locate_text_rect(&out, &|t| t == "确定").is_some());
         assert!(locate_text_rect(&out, &|t| t == "分类汇总").is_none());
+    }
+
+    #[test]
+    fn ocr_pivot_ui_h16_immediate_rule_actions_ignore_invalid_and_uncommitted_drafts() {
+        let _env = TestEnv::new("ocr-pivot-ui-h16-immediate-rules");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let (mut app, pid) = sample(&ctx);
+
+        let draw = |app: &mut SheetApp, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.draw_pivot_grid_filter_popup(ctx);
+                },
+            )
+        };
+        let label_pos = |out: &egui::FullOutput, label: &str| -> Pos2 {
+            locate_text_rect(out, &|t| t == label)
+                .unwrap_or_else(|| panic!("missing UI label: {label}"))
+                .center()
+        };
+        let click = |app: &mut SheetApp, pos: Pos2| {
+            let btn = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            draw(app, vec![egui::Event::PointerMoved(pos)]);
+            draw(app, vec![btn(true)]);
+            draw(app, vec![btn(false)]);
+            draw(app, vec![])
+        };
+
+        // Case 1: Unmatched search "zzz" makes draft invalid (`!field.valid()`).
+        // Applying a Label Filter via dialog OK MUST still commit cleanly (never silently dropped)
+        // and MUST NOT write uncommitted search/checkbox drafts into `hidden_items`.
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(0), Pos2::new(40.0, 40.0));
+        {
+            let st = app.pivot_ui.grid_filter.as_mut().unwrap();
+            st.fields[0].search = "zzz_no_match".into();
+            assert!(!st.fields[0].valid());
+        }
+        draw(&mut app, vec![]);
+        let out = draw(&mut app, vec![]);
+        let out = click(&mut app, label_pos(&out, "标签筛选(L)"));
+        let out = click(&mut app, label_pos(&out, "等于…"));
+        click(&mut app, label_pos(&out, "输入标签内容…"));
+        let out = draw(&mut app, vec![egui::Event::Text("South".into())]);
+        click(&mut app, label_pos(&out, "确定"));
+        assert!(app.pivot_ui.grid_filter.is_none());
+        let p = &app.wb.pivots[0];
+        assert_eq!(
+            p.options.row_ext[0]
+                .label_filter
+                .as_ref()
+                .map(|r| (r.rule.op, r.rule.val.as_str())),
+            Some((CmpOp::Eq, "South"))
+        );
+        assert!(
+            p.options.row_ext[0].hidden_items.is_empty(),
+            "uncommitted search must not contaminate hidden_items"
+        );
+        assert_eq!(p.last_meta.matched_row_count, 1);
+
+        // Case 2: With search draft "zzz_no_match" (`!valid()`), clicking "清除标签筛选"
+        // MUST clear the label filter cleanly instead of silently failing.
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(0), Pos2::new(40.0, 40.0));
+        {
+            let st = app.pivot_ui.grid_filter.as_mut().unwrap();
+            st.fields[0].search = "zzz_no_match".into();
+            assert!(!st.fields[0].valid());
+        }
+        draw(&mut app, vec![]);
+        let out = draw(&mut app, vec![]);
+        let out = click(&mut app, label_pos(&out, "标签筛选(L)"));
+        click(&mut app, label_pos(&out, "清除标签筛选"));
+        assert!(app.pivot_ui.grid_filter.is_none());
+        assert!(app.wb.pivots[0].options.row_ext[0].label_filter.is_none());
+        assert_eq!(app.wb.pivots[0].last_meta.matched_row_count, 3);
+
+        // Case 3: Matching search draft "North" + another compact field's dirty checkbox draft
+        // MUST NOT contaminate hidden_items when setting Label Filter "等于 South".
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(0), Pos2::new(40.0, 40.0));
+        {
+            let mut st = app.pivot_ui.grid_filter.take().unwrap();
+            st.fields[0].search = "North".into();
+            app.select_grid_filter_field(&mut st, 0, PivotFilterTarget::RowField(1));
+            st.fields[1].selected.remove("Tea");
+            st.fields[1].mark_selection_changed();
+            app.select_grid_filter_field(&mut st, 0, PivotFilterTarget::RowField(0));
+            st.fields[0].search = "North".into();
+            app.pivot_ui.grid_filter = Some(st);
+        }
+        draw(&mut app, vec![]);
+        let out = draw(&mut app, vec![]);
+        let out = click(&mut app, label_pos(&out, "标签筛选(L)"));
+        let out = click(&mut app, label_pos(&out, "等于…"));
+        click(&mut app, label_pos(&out, "输入标签内容…"));
+        let out = draw(&mut app, vec![egui::Event::Text("South".into())]);
+        click(&mut app, label_pos(&out, "确定"));
+        let p = &app.wb.pivots[0];
+        assert_eq!(
+            p.options.row_ext[0]
+                .label_filter
+                .as_ref()
+                .map(|r| r.rule.val.as_str()),
+            Some("South")
+        );
+        assert!(
+            p.options.row_ext[0].hidden_items.is_empty(),
+            "matching search draft 'North' must not be committed alongside Label Filter 'South'"
+        );
+        assert!(
+            p.options.row_ext[1].hidden_items.is_empty(),
+            "uncommitted checkbox draft on another visited compact field must not be committed"
+        );
+        assert_eq!(p.last_meta.matched_row_count, 1);
+
+        // Case 4: Clear Filter ("清空条件(C)") with an invalid search draft + another invalid field
+        // MUST still clear the committed filter cleanly and support Undo.
+        let depth_before = app.undo.depth();
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(0), Pos2::new(40.0, 40.0));
+        {
+            let mut st = app.pivot_ui.grid_filter.take().unwrap();
+            app.select_grid_filter_field(&mut st, 0, PivotFilterTarget::RowField(1));
+            st.fields[1].selected.clear();
+            st.fields[1].mark_selection_changed();
+            assert!(!st.fields[1].valid());
+            app.select_grid_filter_field(&mut st, 0, PivotFilterTarget::RowField(0));
+            st.fields[0].search = "zzz_no_match".into();
+            assert!(!st.fields[0].valid());
+            app.pivot_ui.grid_filter = Some(st);
+        }
+        draw(&mut app, vec![]);
+        let out = draw(&mut app, vec![]);
+        click(&mut app, label_pos(&out, "清空条件(C)"));
+        assert!(app.wb.pivots[0].options.row_ext[0].label_filter.is_none());
+        assert_eq!(app.wb.pivots[0].last_meta.matched_row_count, 3);
+        assert_eq!(app.undo.depth().0, depth_before.0 + 1);
+        app.do_undo(false);
+        assert!(app.wb.pivots[0].options.row_ext[0].label_filter.is_some());
+
+        // Case 5: Date period immediate action with invalid search draft commits cleanly.
+        let (mut dapp, dpid) = sample_wps_months(&ctx);
+        dapp.open_pivot_grid_filter(dpid, PivotFilterTarget::RowField(1), Pos2::new(40.0, 40.0));
+        dapp.pivot_ui.grid_filter.as_mut().unwrap().fields[0].search = "zzz_none".into();
+        assert!(!dapp.pivot_ui.grid_filter.as_ref().unwrap().fields[0].valid());
+        let mut st = dapp.pivot_ui.grid_filter.take().unwrap();
+        let df = DateFilter {
+            kind: sheetcore::pivot_field_filter::date::DateFilterKind::InQuarter(1),
+            first: None,
+            last: None,
+        };
+        dapp.apply_grid_filter_commit(0, &st, GridFilterCommit::SetDateFilter(Some(df)));
+        assert_eq!(dapp.wb.pivots[0].options.row_ext[1].date_filter, Some(df));
+        assert!(dapp.wb.pivots[0].options.row_ext[1].hidden_items.is_empty());
+        // Value & TopN immediate actions with invalid search draft also commit cleanly.
+        dapp.open_pivot_grid_filter(dpid, PivotFilterTarget::RowField(0), Pos2::new(40.0, 40.0));
+        st = dapp.pivot_ui.grid_filter.take().unwrap();
+        st.fields[0].search = "zzz_none".into();
+        let tn = TopNFilter::items(TopNKind::Top, 2, 0);
+        dapp.apply_grid_filter_commit(0, &st, GridFilterCommit::SetTopN(Some(tn)));
+        assert_eq!(dapp.wb.pivots[0].options.row_ext[0].top_n, Some(tn));
+        assert!(dapp.wb.pivots[0].options.row_ext[0].hidden_items.is_empty());
+    }
+
+    #[test]
+    fn ocr_pivot_ui_m10_date_tree_excludes_plain_numbers_and_invalid_date_text() {
+        use sheetcore::model::DateSystem;
+        let serial_2024 =
+            sheetcore::formula::date_to_serial_in(DateSystem::D1900, 2024, 3, 15).unwrap();
+        let date_item = DistinctFieldItem {
+            key: sheetcore::pivot::typed_member_key(
+                &Value::Number(serial_2024),
+                &GroupBy::None,
+                true,
+            ),
+            label: "2024/3/15".into(),
+        };
+        let zero_date_item = DistinctFieldItem {
+            key: sheetcore::pivot::typed_member_key(&Value::Number(0.0), &GroupBy::None, true),
+            label: "1904/1/1".into(),
+        };
+        let plain_num_100 = DistinctFieldItem {
+            key: sheetcore::pivot::typed_member_key(&Value::Number(100.0), &GroupBy::None, false),
+            label: "100".into(),
+        };
+        let text_decimal = DistinctFieldItem {
+            key: sheetcore::pivot::typed_member_key(
+                &Value::Text("2024.5".into()),
+                &GroupBy::None,
+                false,
+            ),
+            label: "2024.5".into(),
+        };
+        let text_bad_cal = DistinctFieldItem {
+            key: sheetcore::pivot::typed_member_key(
+                &Value::Text("2024-02-31".into()),
+                &GroupBy::None,
+                false,
+            ),
+            label: "2024-02-31".into(),
+        };
+        let text_date_str = DistinctFieldItem {
+            key: sheetcore::pivot::typed_member_key(
+                &Value::Text("2024-01-15".into()),
+                &GroupBy::None,
+                false,
+            ),
+            label: "2024-01-15".into(),
+        };
+
+        // 1900 date system: only genuine date-tagged serial >= 1.0 belongs in the date tree
+        assert_eq!(item_date_ymd(&date_item, DateSystem::D1900), Some((2024, 3, 15)));
+        assert_eq!(item_date_ymd(&zero_date_item, DateSystem::D1900), None);
+        assert_eq!(item_date_ymd(&plain_num_100, DateSystem::D1900), None);
+        assert_eq!(item_date_ymd(&text_decimal, DateSystem::D1900), None);
+        assert_eq!(item_date_ymd(&text_bad_cal, DateSystem::D1900), None);
+        assert_eq!(item_date_ymd(&text_date_str, DateSystem::D1900), None);
+
+        // 1904 date system: serial 0.0 is valid 1904-01-01
+        assert_eq!(
+            item_date_ymd(&zero_date_item, DateSystem::D1904),
+            Some((1904, 1, 1))
+        );
+        assert_eq!(item_date_ymd(&plain_num_100, DateSystem::D1904), None);
+
+        // Date tree cache puts plain 100 and text items into `non_dates`, never under 1900/2024
+        let items = vec![
+            date_item,
+            plain_num_100,
+            text_decimal,
+            text_bad_cal,
+            text_date_str,
+        ];
+        let mut field = GridFilterField::new(
+            PivotFilterTarget::RowField(0),
+            "MixedDate".into(),
+            empty_filter_settings(0),
+            items,
+            HashMap::new(),
+            Some(DateSystem::D1900),
+        );
+        field.ensure_date_tree_cache(DateSystem::D1900);
+        assert_eq!(field.date_cache.years.len(), 1);
+        assert_eq!(field.date_cache.years[0].year, 2024);
+        assert_eq!(field.date_cache.years[0].item_indices, vec![0]);
+        assert_eq!(field.date_cache.non_dates, vec![1, 2, 3, 4]);
     }
 }

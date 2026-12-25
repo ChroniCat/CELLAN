@@ -109,7 +109,7 @@ fn source_errors_reach_subtotals_and_native_error_and_missing_captions_survive_r
     p.spec.values[0].agg = Agg::Count;
     assert_eq!(compute_table(src, &p).grid.rows[0][1], Value::Number(1.));
     p.spec.values[0].agg = Agg::CountNums;
-    assert_eq!(compute_table(src, &p).grid.rows[0][1], Value::Error(ErrKind::Div0));
+    assert_eq!(compute_table(src, &p).grid.rows[0][1], Value::Number(0.));
     p.spec.values[0].agg = Agg::Sum;
     p.options.error_cell_text = Some("有错误".into());
     p.options.empty_cell_text = "无记录".into();
@@ -673,7 +673,7 @@ fn rank_filters_support_count_percent_and_sum_for_each_parent() {
     }
     assert_eq!(Percent.parse_threshold(" 17.5 "), Some(17.5));
     assert_eq!(Percent.parse_threshold("100.1"), None);
-    assert_eq!(Sum.parse_threshold("-1"), None);
+    assert_eq!(Sum.parse_threshold("-1"), Some(-1.));
     assert_eq!(Sum.parse_threshold("NaN"), None);
     assert_eq!(Items.parse_threshold("0"), Some(0.));
 }
@@ -710,8 +710,8 @@ fn ranking_places_empty_measures_after_negative_numbers_and_honors_ties() {
     for (kind, unit, n, count, total) in [
         (Top, Items, 2., 2, 10.),
         (Bottom, Items, 2., 2, -12.),
-        (Top, Percent, 100., 1, 10.),
-        (Bottom, Percent, 100., 4, -2.),
+        (Top, Percent, 100., 4, -2.),
+        (Bottom, Percent, 100., 1, -9.),
         (Bottom, Sum, 1., 5, -2.),
     ] {
         model.options.row_ext[0].top_n = Some(TopNFilter {
