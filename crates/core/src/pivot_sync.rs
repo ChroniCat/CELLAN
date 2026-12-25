@@ -48,17 +48,32 @@ pub use moved_rules::MovedSheetRules;
 type Rect = (u32, u32, u32, u32);
 
 /// Conservative payload cap for a single serialized `PivotSyncPatch` (24 MiB,
-/// safely inside the 48 MiB wire frame limit).
+/// safely inside the 32 MiB `PivotSyncRequest`/`PivotSyncCommitted` JSON frame limit).
 pub const MAX_PIVOT_SYNC_PAYLOAD_BYTES: usize = 24 * 1024 * 1024;
 /// Cell count threshold above which [`PivotSyncPatch::from_undo_edit`] switches
 /// pivot-backed outputs to [`PivotRecomputeTarget`] deterministic recomputation.
 pub const MAX_PIVOT_SYNC_CELLS: usize = 50_000;
+/// Maximum cell area of a single `recompute_targets[i].old_rect` (prevents OOM DoS).
+pub const MAX_PIVOT_RECOMPUTE_RECT_CELLS: u64 = MAX_BATCH_ITEMS as u64;
+/// Maximum combined cell area across all `recompute_targets[..].old_rect` in one patch.
+pub const MAX_PIVOT_RECOMPUTE_TOTAL_CELLS: u64 = 4_000_000;
 pub const MAX_PIVOT_MODELS_PER_BOOK: usize = 1_024;
 pub const MAX_PIVOT_FIELDS_PER_AXIS: usize = 256;
 pub const MAX_PIVOT_SLICERS_PER_PIVOT: usize = 256;
 pub const MAX_PIVOT_LABEL_MERGES: usize = 65_536;
 pub const MAX_PIVOT_NEW_SHEETS: usize = 256;
 const MAX_AXIS_SIZE: f32 = 100_000.0;
+
+#[inline]
+fn rect_cell_area(rect: &Rect) -> u64 {
+    let rows = u64::from(rect.2)
+        .saturating_sub(u64::from(rect.0))
+        .saturating_add(1);
+    let cols = u64::from(rect.3)
+        .saturating_sub(u64::from(rect.1))
+        .saturating_add(1);
+    rows.saturating_mul(cols)
+}
 
 fn default_true() -> bool {
     true
@@ -1502,7 +1517,7 @@ impl PivotSyncPatch {
             .iter()
             .map(|p| PortablePivotModel::from_model(p, wb_after))
             .collect();
-        Some(Self {
+        let patch = Self {
             label: short_label(label.into()),
             removed_sheets: Vec::new(),
             removed_sheet_digests: Vec::new(),
@@ -1518,7 +1533,8 @@ impl PivotSyncPatch {
             pivot_calc_fields: Some(wb_after.pivot_calc_fields.clone()),
             base_pivots_digest: None,
             recompute_targets: Vec::new(),
-        })
+        };
+        patch.fits_wire_limit().then_some(patch)
     }
 
     /// Build a [`PivotSyncPatch`] from a [`PivotUndoEdit`] and the post-action workbook
@@ -1735,9 +1751,11 @@ impl PivotSyncPatch {
         };
 
         // Oversize fallback: replace large pivot cell payloads with deterministic recompute targets.
+        // Always enforce the serialized payload bound even when `total_cells <= 4_096` so large
+        // cell strings/styles cannot emit 32–48 MiB frames that exceed `max_json_frame_bytes_for_tag`.
         let total_cells = patch.cell_op_count();
         let too_large = total_cells > MAX_PIVOT_SYNC_CELLS
-            || (total_cells > 4_096 && json_exceeds_limit(&patch, MAX_PIVOT_SYNC_PAYLOAD_BYTES));
+            || json_exceeds_limit(&patch, MAX_PIVOT_SYNC_PAYLOAD_BYTES);
         if too_large {
             let old_reports = if forward {
                 &edit.pivots_before
@@ -1867,6 +1885,25 @@ impl PivotSyncPatch {
         if total_items > MAX_BATCH_ITEMS {
             return false;
         }
+        let mut total_recompute_area = 0u64;
+        for t in &self.recompute_targets {
+            if t.old_sheet >= MAX_SHEET_INDEX {
+                return false;
+            }
+            if let Some(ref rect) = t.old_rect {
+                if !valid_rect(rect) {
+                    return false;
+                }
+                let area = rect_cell_area(rect);
+                if area > MAX_PIVOT_RECOMPUTE_RECT_CELLS {
+                    return false;
+                }
+                total_recompute_area = total_recompute_area.saturating_add(area);
+                if total_recompute_area > MAX_PIVOT_RECOMPUTE_TOTAL_CELLS {
+                    return false;
+                }
+            }
+        }
         self.cells.iter().all(|c| {
             c.sheet < MAX_SHEET_INDEX
                 && valid_point(c.row, c.col)
@@ -1894,9 +1931,6 @@ impl PivotSyncPatch {
                             && n.len() <= MAX_SHORT_TEXT
                             && f.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
                     })
-            })
-            && self.recompute_targets.iter().all(|t| {
-                t.old_sheet < MAX_SHEET_INDEX && t.old_rect.as_ref().is_none_or(valid_rect)
             })
     }
 
@@ -2198,46 +2232,42 @@ impl PivotSyncPatch {
             wb.pivot_calc_fields.clone_from(calc_fields);
         }
 
-        // 11. Install new label merges for newly added/changed pivots.
-        for p in &wb.pivots {
-            if p.last_meta.label_merges.is_empty() {
-                continue;
-            }
-            let existed_unchanged = old_pivots_snapshot.iter().any(|(id, ts, anc, merges)| {
-                *id == p.id
-                    && *ts == p.target_sheet
-                    && *anc == p.anchor
-                    && *merges == p.last_meta.label_merges
-            });
-            if !existed_unchanged && let Some(sheet) = wb.sheets.get_mut(p.target_sheet) {
-                sheet.merge_ranges(p.last_meta.label_merge_ranges());
-            }
-        }
-
-        // 12. Oversize fallback: clear old rects and deterministically recompute & render.
+        // 11. Oversize fallback (two passes):
+        //     Pass 1 clears every `old_rect` sparsely (existing cells, explicit styles, merges)
+        //     before any pivot is rendered, so overlapping multi-pivot recomputes cannot erase
+        //     each other and sparse rects never spin over empty coordinates.
+        //     Pass 2 deterministically recomputes and renders every `pivot_id`.
         for target in &self.recompute_targets {
-            if let Some((r1, c1, r2, c2)) = target.old_rect
+            if let Some(rect @ (r1, c1, r2, c2)) = target.old_rect
                 && let Some(sh) = wb.sheets.get_mut(target.old_sheet)
             {
                 let old_merges = sh.merges.len();
-                sh.merges
-                    .retain(|&(mr1, mc1, mr2, mc2)| !(mr1 >= r1 && mc1 >= c1 && mr2 <= r2 && mc2 <= c2));
+                sh.merges.retain(|&(mr1, mc1, mr2, mc2)| {
+                    !(mr1 >= r1 && mc1 >= c1 && mr2 <= r2 && mc2 <= c2)
+                });
                 if sh.merges.len() != old_merges {
                     sh.merges_dirty = true;
                 }
-                for r in r1..=r2 {
-                    for c in c1..=c2 {
-                        sh.remove(r, c);
-                        let key = CellRef::new(r, c);
-                        if sh.styles.remove(&key).is_some() {
-                            sh.style_edits.insert(key);
-                            sh.styles_dirty = true;
-                        }
-                        result.touched_cells.push((target.old_sheet, r, c));
+                let cell_coords: Vec<CellRef> =
+                    sh.iter_rect_views(rect).map(|(k, _)| k).collect();
+                let style_coords: Vec<CellRef> =
+                    sh.styles.iter_rect(rect).map(|(k, _)| k).collect();
+                for k in cell_coords {
+                    sh.remove(k.row, k.col);
+                    result.touched_cells.push((target.old_sheet, k.row, k.col));
+                }
+                for k in style_coords {
+                    if sh.styles.remove(&k).is_some() {
+                        sh.style_edits.insert(k);
+                        sh.styles_dirty = true;
+                        result.touched_cells.push((target.old_sheet, k.row, k.col));
                     }
                 }
                 sh.bump_display_style_revision();
             }
+        }
+        let mut recomputed_ids: HashSet<u64> = HashSet::new();
+        for target in &self.recompute_targets {
             if let Some(pid) = target.pivot_id
                 && let Some(pos) = wb.pivots.iter().position(|p| p.id == pid)
             {
@@ -2272,12 +2302,30 @@ impl PivotSyncPatch {
                     wb.pivots[pos].last_source_rev = src_rev;
                     wb.sheets[dst_idx].styles_dirty = true;
                     wb.sheets[dst_idx].bump_display_style_revision();
+                    recomputed_ids.insert(pid);
                     for r in new_rect.0..=new_rect.2 {
                         for c in new_rect.1..=new_rect.3 {
                             result.touched_cells.push((dst_idx, r, c));
                         }
                     }
                 }
+            }
+        }
+
+        // 12. Install new label merges for newly added/changed non-recomputed pivots
+        //     (recomputed pivots already had their label merges installed by `write_table_styled`).
+        for p in &wb.pivots {
+            if p.last_meta.label_merges.is_empty() || recomputed_ids.contains(&p.id) {
+                continue;
+            }
+            let existed_unchanged = old_pivots_snapshot.iter().any(|(id, ts, anc, merges)| {
+                *id == p.id
+                    && *ts == p.target_sheet
+                    && *anc == p.anchor
+                    && *merges == p.last_meta.label_merges
+            });
+            if !existed_unchanged && let Some(sheet) = wb.sheets.get_mut(p.target_sheet) {
+                sheet.merge_ranges(p.last_meta.label_merge_ranges());
             }
         }
 
@@ -2307,6 +2355,8 @@ impl PivotSyncPatch {
                     push_anchor(p);
                 }
             }
+        }
+        if !result.sheets_changed || !self.recompute_targets.is_empty() {
             result.touched_cells.sort_unstable();
             result.touched_cells.dedup();
         }
@@ -3659,6 +3709,174 @@ mod tests {
         assert_eq!(wb.pivot_calc_fields, vec![(1, "CF".into(), "=1+1".into())]);
         assert!(wb.calc_pending_sheets.contains(&1));
         assert!(!wb.calc_pending_sheets.contains(&2));
+    }
+
+    #[test]
+    fn h6_pivot_sync_enforces_payload_cap_for_inserted_sheet_and_small_cell_count_undo() {
+        assert!(
+            MAX_PIVOT_SYNC_PAYLOAD_BYTES
+                < crate::sync::max_json_frame_bytes_for_tag("PivotSyncRequest") - 4096,
+            "MAX_PIVOT_SYNC_PAYLOAD_BYTES must sit strictly below the 32 MiB wire decode cap"
+        );
+
+        // 1) `for_inserted_sheet` must return None instead of producing a >24 MiB patch.
+        let mut wb = sample_source_workbook();
+        let mut huge_sheet = Sheet::new("DetailHuge");
+        let big_text = "x".repeat(60_000);
+        // 450 * ~60 KiB ≈ 27 MiB > MAX_PIVOT_SYNC_PAYLOAD_BYTES (24 MiB), well under 4,096 cells.
+        for r in 0..450u32 {
+            huge_sheet.set(r, 0, Cell { value: Value::text(big_text.as_str()), formula: None });
+        }
+        wb.sheets.push(huge_sheet);
+        assert!(
+            PivotSyncPatch::for_inserted_sheet("钻取明细", 1, &wb).is_none(),
+            "for_inserted_sheet must reject sheets exceeding MAX_PIVOT_SYNC_PAYLOAD_BYTES"
+        );
+
+        // 2) `from_undo_edit` with <= 4,096 cells but > 24 MiB serialized JSON must switch
+        //    to `recompute_targets` rather than skipping the byte cap check.
+        let mut wb2 = sample_source_workbook();
+        let model = build_rendered_pivot(&mut wb2, 0, (0, 4));
+        wb2.pivots.push(model.clone());
+        let mut deltas = Vec::with_capacity(450);
+        for r in 0..450u32 {
+            deltas.push(CellDelta {
+                sheet: 0,
+                row: r,
+                col: 4,
+                before: Cell::default(),
+                after: Cell { value: Value::text(big_text.as_str()), formula: None },
+                before_style: 0,
+                after_style: 0,
+                dynamic: None,
+            });
+        }
+        let edit = PivotUndoEdit {
+            relocation: None,
+            target_sheet: 0,
+            inserted_sheets: Vec::new(),
+            linked_charts: Vec::new(),
+            deltas,
+            col_widths: Vec::new(),
+            pivots_before: Vec::new(),
+            pivots_after: vec![model],
+            removed_before: Vec::new(),
+            removed_after: Vec::new(),
+        };
+        let patch = PivotSyncPatch::from_undo_edit("新建大字符串透视表", &edit, &wb2, true);
+        assert!(
+            !patch.recompute_targets.is_empty(),
+            "from_undo_edit must switch to recompute_targets even when cell_count <= 4096 if payload > 24 MiB"
+        );
+        assert!(patch.cells.is_empty());
+        assert!(patch.fits_wire_limit());
+        assert!(patch.wire_valid());
+    }
+
+    #[test]
+    fn h11_recompute_targets_rejects_oversize_old_rect_and_two_pass_preserves_overlapping_pivots() {
+        // 1) Crafted 200-byte full-sheet old_rect must be rejected by wire_valid() before apply.
+        let oom_patch = PivotSyncPatch {
+            label: "dos".into(),
+            recompute_targets: vec![PivotRecomputeTarget {
+                pivot_id: None,
+                old_sheet: 0,
+                old_rect: Some((0, 0, MAX_ROWS - 1, MAX_COLS - 1)),
+            }],
+            ..Default::default()
+        };
+        assert!(!oom_patch.wire_valid(), "full-sheet old_rect must fail wire_valid()");
+
+        // 2) Multiple targets whose combined area exceeds MAX_PIVOT_RECOMPUTE_TOTAL_CELLS fail wire_valid().
+        let multi_oom = PivotSyncPatch {
+            label: "dos-total".into(),
+            recompute_targets: vec![
+                PivotRecomputeTarget { pivot_id: None, old_sheet: 0, old_rect: Some((0, 0, 199_999, 9)) }, // 2M
+                PivotRecomputeTarget { pivot_id: None, old_sheet: 0, old_rect: Some((200_000, 0, 399_999, 9)) }, // 2M
+                PivotRecomputeTarget { pivot_id: None, old_sheet: 0, old_rect: Some((400_000, 0, 400_000, 0)) }, // +1 > 4M
+            ],
+            ..Default::default()
+        };
+        assert!(!multi_oom.wire_valid(), "combined old_rect area > 4M must fail wire_valid()");
+
+        // 3) Valid sparse 1,000,000-cell old_rect clears only existing cells & styles quickly without bloating touched_cells.
+        let mut sparse_wb = sample_source_workbook();
+        sparse_wb.sheets[0].set(500, 10, Cell { value: Value::Number(42.0), formula: None });
+        let styled_id = sparse_wb.styles.intern(CellStyle { bold: true, ..Default::default() });
+        sparse_wb.sheets[0].set_style(600, 12, styled_id);
+        let sparse_patch = PivotSyncPatch {
+            label: "sparse-clear".into(),
+            recompute_targets: vec![PivotRecomputeTarget {
+                pivot_id: None,
+                old_sheet: 0,
+                old_rect: Some((100, 5, 100_099, 14)), // 1,000,000 cells area, only 2 occupied
+            }],
+            ..Default::default()
+        };
+        assert!(sparse_patch.wire_valid());
+        let sparse_res = sparse_patch.apply_to_workbook(&mut sparse_wb).expect("apply sparse clear");
+        assert_eq!(sparse_wb.sheets[0].value(500, 10), Value::Empty);
+        assert_eq!(sparse_wb.sheets[0].explicit_style_of(600, 12), None);
+        assert_eq!(
+            sparse_res.touched_cells,
+            vec![(0, 500, 10), (0, 600, 12)],
+            "sparse old_rect clear must touch only actually occupied/styled cells"
+        );
+
+        // 4) Two-pass step 12: target[0] moves INTO target[1]'s old_rect while target[1] moves elsewhere.
+        //    Pass 1 must clear both old_rects BEFORE Pass 2 renders target[0] and target[1],
+        //    so target[1].old_rect NEVER erases target[0]'s newly rendered cells or merges.
+        let mut wb = sample_source_workbook();
+        let mut p1 = build_rendered_pivot(&mut wb, 0, (0, 4)); // initially at col 4..
+        p1.id = next_pivot_id();
+        let mut p2 = build_rendered_pivot(&mut wb, 0, (10, 4)); // initially at row 10..
+        p2.id = next_pivot_id();
+        p2.name = "PivotTable2".into();
+        let p1_old_rect = p1.rect;
+        let p2_old_rect = p2.rect;
+        wb.pivots = vec![p1.clone(), p2.clone()];
+
+        // Move p1 to p2's old anchor (10, 4), and move p2 to (22, 4).
+        let mut p1_after = p1.clone();
+        p1_after.anchor = (10, 4);
+        let mut p2_after = p2.clone();
+        p2_after.anchor = (22, 4);
+
+        let swap_patch = PivotSyncPatch {
+            label: "重排双透视表".into(),
+            pivots: vec![
+                PortablePivotModel::from_model(&p1_after, &wb),
+                PortablePivotModel::from_model(&p2_after, &wb),
+            ],
+            recompute_targets: vec![
+                PivotRecomputeTarget {
+                    pivot_id: Some(p1.id),
+                    old_sheet: 0,
+                    old_rect: Some(p1_old_rect),
+                },
+                PivotRecomputeTarget {
+                    pivot_id: Some(p2.id),
+                    old_sheet: 0,
+                    old_rect: Some(p2_old_rect),
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(swap_patch.wire_valid());
+        swap_patch.apply_to_workbook(&mut wb).expect("apply two-pass swap");
+        // p1's old rect (0, 4) is now cleared, while p1's new rect at (10, 4) (overlapping p2_old_rect!)
+        // AND p2's new rect at (22, 4) are BOTH intact and populated.
+        assert_eq!(wb.sheets[0].value(0, 4), Value::Empty, "p1 old anchor must be cleared");
+        assert_ne!(
+            wb.sheets[0].value(10, 4),
+            Value::Empty,
+            "p1 newly rendered cells inside p2's old_rect must NOT be erased by target[1] clear"
+        );
+        assert_ne!(
+            wb.sheets[0].value(22, 4),
+            Value::Empty,
+            "p2 newly rendered cells at new anchor must be populated"
+        );
     }
 }
 

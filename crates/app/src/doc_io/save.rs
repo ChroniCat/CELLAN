@@ -3739,9 +3739,30 @@ fn resume_save_after_calculation<H: DocIoHost>(host: &mut H) {
     save_committed(host, false, None);
 }
 
+/// Give up pictures that never arrived from a room this document has left and immediately
+/// launch Save As so a disconnected guest can rescue a copy even during mandatory update (M10).
+pub(crate) fn save_copy_without_missing_pictures<H: DocIoHost>(host: &mut H) {
+    host.clear_notice_tag(MISSING_PICTURES_TAG);
+    {
+        let (c, _) = host.io_mut();
+        if c.net.is_some() {
+            *c.status = "已重新加入协作，图片同步完成后即可保存".into();
+            return;
+        }
+        if !unhydrated_remote_picture_parts(c.wb).is_empty() {
+            c.wb.strip_unhydrated_remote_pictures();
+        }
+        c.doc.collab.media.clear();
+    }
+    save(host, true);
+}
+
 pub(crate) fn advance_save_and_exit<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
     resume_save_after_calculation(host);
-    if host.io_mut().0.workspace.tab_close_confirm.is_some() || host.has_resign_dialog() {
+    if host.io_mut().0.workspace.tab_close_confirm.is_some()
+        || host.has_resign_dialog()
+        || host.security_dialogs_mut().2.is_some()
+    {
         return;
     }
     let save_all = host.io_mut().0.workspace.save_all_before_exit;

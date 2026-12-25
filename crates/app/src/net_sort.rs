@@ -1264,6 +1264,19 @@ impl RoomGrids {
             }
         }
 
+        let mut has_delta_style_overlay = false;
+        for (&(_, r, c), _) in self
+            .delta_styles
+            .range((plan.sheet, r1, c1)..=(plan.sheet, r2, c2))
+        {
+            if (c1..=c2).contains(&c) {
+                has_delta_style_overlay = true;
+                if !fill_all_offsets {
+                    mark_slot(&mut occupied_offset, &mut occupied_count, r, c);
+                }
+            }
+        }
+
         if fill_all_offsets {
             occupied_offset.fill(true);
         } else if let Some(base) = &self.baseline {
@@ -1316,6 +1329,16 @@ impl RoomGrids {
                     && let Some(explicit) = self.styles.get(&(plan.sheet, r, c))
                 {
                     explicit.clone()
+                } else if has_delta_style_overlay
+                    && self.delta_styles.get(&(plan.sheet, r, c)).is_some()
+                {
+                    // A `delta_styles` entry absent from `styles` is an explicit clear marker
+                    // written by CellShift/RoomTx/PivotSync: mask `baseline` and inherit axis/default.
+                    if let Some(axis_st) = sheet_axis.and_then(|ax| ax.get(r, c)) {
+                        axis_st.clone()
+                    } else {
+                        default.clone()
+                    }
                 } else if let Some(base) = &self.baseline
                     && let Some(sid) = base.cell_style_id(plan.sheet, r, c)
                 {
@@ -2242,5 +2265,156 @@ mod tests {
             .expect("RoomGrids::expand must skip orthogonal col_styles and match from_sheet");
         assert_eq!(batch_room.ops.len(), 4);
         assert!(batch_room.styles.is_empty());
+    }
+
+    #[test]
+    fn h8_room_grids_expand_respects_delta_styles_clear_markers_ahead_of_baseline() {
+        use super::{Grid, RoomGrids, SheetAxisStyles, SortStyles, digest};
+        use sheetcore::style::CellStyle;
+        use sheetcore::sync::{Op, SortPermutation, ValueWire};
+        use std::sync::Arc;
+
+        // Baseline has explicit red fill on (0, 0) and default on (1, 0).
+        let mut wb = sheetcore::Workbook::new_blank();
+        let red = CellStyle {
+            fill: Some([220, 40, 40]),
+            ..CellStyle::default_dark()
+        };
+        let red_sid = wb.styles.intern(red.clone());
+        let axis_blue = CellStyle {
+            fill: Some([30, 80, 200]),
+            ..CellStyle::default_dark()
+        };
+        let axis_sid = wb.styles.intern(axis_blue.clone());
+        wb.sheets[0].set_col_style(0, axis_sid);
+        wb.sheets[0].set(0, 0, sheetcore::Cell { value: sheetcore::Value::Number(20.0), formula: None });
+        wb.sheets[0].set(1, 0, sheetcore::Cell { value: sheetcore::Value::Number(10.0), formula: None });
+        wb.sheets[0].set_style(0, 0, red_sid);
+        let base = Arc::new(sheetcore::sync::BaselineBook::from_workbook(1, &wb));
+
+        // Now simulate a CellShift/RoomTx clearing the explicit cell style on (0, 0):
+        // Live sheet omits explicit style so (0, 0) inherits col axis style (`axis_blue`).
+        wb.sheets[0].styles.remove(&sheetcore::CellRef::new(0, 0));
+
+        // Build sort plan from the post-clear live sheet (swapping row 0 and row 1).
+        let region = (0, 0, 1, 0);
+        let order = vec![1, 0];
+        let mut plan = SortPermutation {
+            structural_revision: 0,
+            sheet: 0,
+            name: wb.sheets[0].name.clone(),
+            region,
+            horizontal: false,
+            order: order.clone(),
+            first_ts: 50,
+            site: 2,
+            digest: [0; 32],
+        };
+        let ref_ops = vec![
+            Arc::new(Op {
+                sheet: 0,
+                row: 0,
+                col: 0,
+                value: ValueWire::Number(10.0),
+                formula: None,
+                ts: 50,
+                site: 2,
+            }),
+            Arc::new(Op {
+                sheet: 0,
+                row: 1,
+                col: 0,
+                value: ValueWire::Number(20.0),
+                formula: None,
+                ts: 51,
+                site: 2,
+            }),
+        ];
+        // Both rows now have identical inherited `axis_blue` style, so `styles` is empty.
+        plan.digest = digest(&ref_ops, &SortStyles::new());
+
+        let mut delta_styles = Grid::new();
+        delta_styles.insert_cow((0, 0, 0), Arc::new(CellStyle::default_dark()));
+        let mut axis_map = std::collections::HashMap::new();
+        axis_map.insert(
+            0,
+            SheetAxisStyles {
+                rows: Vec::new(),
+                cols: vec![(0, 0, Arc::new(axis_blue))],
+            },
+        );
+        let grids = RoomGrids {
+            baseline: Some(base),
+            axis_styles: Arc::new(axis_map),
+            cells: Arc::new(Grid::new()),
+            delta: Arc::new(Grid::new()),
+            styles: Arc::new(Grid::new()), // cleared from live `styles`
+            delta_styles: Arc::new(delta_styles), // retained as clear marker
+        };
+        let batch = grids
+            .expand(&plan)
+            .expect("RoomGrids::expand must honor delta_styles clear marker and match digest");
+        assert_eq!(batch.ops.len(), 2);
+        assert!(
+            batch.styles.is_empty(),
+            "cleared baseline red style must not be resurrected into sort styles"
+        );
+    }
+
+    #[test]
+    fn m16_from_sheet_respects_spilled_cells_from_search_snapshot() {
+        use super::{SortStyles, digest, from_sheet};
+        use sheetcore::sync::{Op, SortPermutation, ValueWire};
+        use std::sync::Arc;
+
+        let mut wb = sheetcore::Workbook::new_blank();
+        wb.sheets[0].set(0, 0, sheetcore::Cell { value: sheetcore::Value::Number(20.0), formula: None });
+        wb.sheets[0].set(1, 0, sheetcore::Cell { value: sheetcore::Value::Number(10.0), formula: None });
+        // Mark (0, 1) as a dynamic array spilled cache cell (authored input is empty).
+        wb.sheets[0].set(0, 1, sheetcore::Cell { value: sheetcore::Value::Number(999.0), formula: None });
+        wb.sheets[0].spilled.insert(sheetcore::CellRef::new(0, 1));
+
+        let snap = wb.sheets[0].search_snapshot();
+        let region = (0, 0, 1, 1);
+        let order = vec![1, 0];
+        let ref_ops = vec![
+            Arc::new(Op {
+                sheet: 0,
+                row: 0,
+                col: 0,
+                value: ValueWire::Number(10.0),
+                formula: None,
+                ts: 100,
+                site: 2,
+            }),
+            Arc::new(Op {
+                sheet: 0,
+                row: 1,
+                col: 0,
+                value: ValueWire::Number(20.0),
+                formula: None,
+                ts: 101,
+                site: 2,
+            }),
+        ];
+        // Spilled cell (0, 1) has empty authored input (same as (1, 1)), so it must NOT emit an Op.
+        let plan = SortPermutation {
+            structural_revision: 0,
+            sheet: 0,
+            name: wb.sheets[0].name.clone(),
+            region,
+            horizontal: false,
+            order,
+            first_ts: 100,
+            site: 2,
+            digest: digest(&ref_ops, &SortStyles::new()),
+        };
+        let batch = from_sheet(&snap, &wb.styles, &plan, || true)
+            .expect("from_sheet on search_snapshot must ignore spilled cache values");
+        assert_eq!(batch.ops.len(), 2);
+        assert!(
+            batch.ops.iter().all(|o| o.col == 0),
+            "spilled cache cell must not be copied as authored value"
+        );
     }
 }

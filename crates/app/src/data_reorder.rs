@@ -1284,6 +1284,38 @@ impl SheetApp {
         sh.protection.as_ref().is_some_and(|p| p.sheet) && self.local_has_any_locked(sh, rect)
     }
 
+    /// Host-side worksheet protection check for remote `SortPermutation` / `SortData`
+    /// requests (`NetEvent::CheckSort`), enforcing `ProtOp::Sort` and locked-cell rules
+    /// (respecting per-site `peer_range_grants`) identically to local reorder preflight.
+    pub(crate) fn validate_remote_sort_request(
+        &self,
+        site: u32,
+        sheet: usize,
+        region: Rect,
+    ) -> Result<(), String> {
+        let Some(sh) = self.wb.sheets.get(sheet) else {
+            return Err("排序目标工作表不存在".into());
+        };
+        let Some(prot) = sh.protection.as_ref().filter(|p| p.sheet) else {
+            return Ok(());
+        };
+        if !prot.can(sheetcore::protection::ProtOp::Sort) {
+            return Err("工作表已开启保护，禁止排序".into());
+        }
+        if region.0 <= region.2
+            && region.1 <= region.3
+            && crate::column_clip::rect_has_any_locked_with_ranges(
+                &self.wb,
+                sh,
+                region,
+                |pr| self.range_edit_allowed_for_site(site, sh.identity, pr),
+            )
+        {
+            return Err("工作表已开启保护，排序区域包含锁定单元格".into());
+        }
+        Ok(())
+    }
+
     fn dedup_protection_allows_changes(
         &mut self,
         sheet: usize,
@@ -2826,5 +2858,50 @@ mod track_d_sort_tests {
         );
         assert_eq!(app2.wb.sheet(0).value(1, 0), Value::Number(1.0));
         assert_eq!(app2.undo.depth(), (0, 0));
+    }
+
+    #[test]
+    fn m16_validate_remote_sort_request_enforces_sort_perm_locked_cells_and_peer_grants() {
+        use sheetcore::protection::{ProtectedRange, SheetProtection};
+        let _env = crate::test_env::TestEnv::new("m16-validate-remote-sort");
+        let mut host = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        let unlocked = host
+            .wb
+            .styles
+            .intern(CellStyle { locked: false, ..Default::default() });
+        {
+            let sh = host.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(20.0), formula: None });
+            sh.set(1, 0, Cell { value: Value::Number(10.0), formula: None });
+            sh.set_style(0, 0, unlocked);
+            sh.set_style(1, 0, 0); // locked!
+        }
+
+        // Unprotected sheet -> allowed.
+        assert!(host.validate_remote_sort_request(2, 0, (0, 0, 1, 0)).is_ok());
+
+        // Missing sheet -> rejected.
+        assert!(host.validate_remote_sort_request(2, 99, (0, 0, 1, 0)).is_err());
+
+        // Protected sheet with Sort=false -> rejected even on unlocked cell.
+        let mut no_sort = SheetProtection::default();
+        no_sort.perms.sort = false;
+        host.wb.sheet_mut(0).protection = Some(no_sort);
+        assert!(host.validate_remote_sort_request(2, 0, (0, 0, 0, 0)).is_err());
+
+        // Protected sheet with Sort=true -> unlocked sub-rect allowed, locked cell rejected.
+        let mut allow_sort = SheetProtection::default();
+        allow_sort.perms.sort = true;
+        host.wb.sheet_mut(0).protection = Some(allow_sort);
+        assert!(host.validate_remote_sort_request(2, 0, (0, 0, 0, 0)).is_ok());
+        assert!(host.validate_remote_sort_request(2, 0, (0, 0, 1, 0)).is_err());
+
+        // ProtectedRange unlocked only for site 2 -> site 2 allowed, site 3 still rejected.
+        let pr = ProtectedRange::new("Guest2Sort", vec![(1, 0, 1, 0)], "pw");
+        let sid = host.wb.sheet(0).identity;
+        host.wb.sheet_mut(0).protected_ranges.push(pr.clone());
+        host.doc.collab.peer_range_grants.insert((2, sid), vec![pr]);
+        assert!(host.validate_remote_sort_request(2, 0, (0, 0, 1, 0)).is_ok());
+        assert!(host.validate_remote_sort_request(3, 0, (0, 0, 1, 0)).is_err());
     }
 }

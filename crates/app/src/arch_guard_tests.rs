@@ -2131,7 +2131,6 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/cell_edit_ops.rs", 3),
     ("crates/app/src/chart_ui.rs", 1),
     ("crates/app/src/collaboration/events.rs", 6),
-    ("crates/app/src/collaboration/pivot_sync.rs", 1),
     ("crates/app/src/collaboration/rejoin.rs", 2),
     ("crates/app/src/csv_import.rs", 1),
     ("crates/app/src/data_reorder.rs", 1),
@@ -3439,7 +3438,7 @@ fn collab_broadcast_must_use_authored_input_ratchet() {
 
     // Detect both a broken scanner and a new hand-written clock allocation
     // outside the outbox, even if the new caller reads authored_input.
-    let expected = ["collaboration/events", "collaboration/pivot_sync", "data_reorder", "main", "tx_exec"]
+    let expected = ["collaboration/events", "data_reorder", "main", "tx_exec"]
         .into_iter().map(|module| (format!("crates/app/src/{module}.rs"), 1usize)).collect();
     assert_eq!(sites_by_file, expected, "新增协作写入应走统一发件箱");
     let expected = [("crates/app/src/net.rs".to_owned(), 2usize),

@@ -45,10 +45,18 @@ fn three_workbooks_share_one_hidden_folder_and_withdraw_independently() {
     write_join_blocked_hint(first, "访客");
     assert_eq!(read_join_blocked_hint(first).as_deref(), Some("访客"));
     assert!(folder.join(".~sheetflow-汇总.xlsx.fw").is_file());
-    let dead = dead_claim_path(first, "gone").unwrap();
-    fs::write(&dead, b"").unwrap();
+    let dead_stale = dead_claim_path(first, "gone").unwrap();
+    fs::write(&dead_stale, b"").unwrap();
+    backdate(&dead_stale);
+    let dead_fresh = dead_claim_path(first, "active").unwrap();
+    fs::write(&dead_fresh, b"").unwrap();
     withdraw_host_session(first, "host-0");
-    assert!(!dead.exists() && !fw_hint_path(first).exists());
+    assert!(!dead_stale.exists() && !fw_hint_path(first).exists());
+    assert!(
+        dead_fresh.exists(),
+        "fresh active .dead-* marker must NOT be unlinked by cleanup_stale_aux_files"
+    );
+    fs::remove_file(&dead_fresh).unwrap();
     assert_eq!(fs::read_dir(&folder).unwrap().count(), 4);
     for (index, file) in files.iter().enumerate().skip(1) {
         let id = format!("host-{index}");

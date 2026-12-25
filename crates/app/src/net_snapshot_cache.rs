@@ -722,11 +722,76 @@ pub(crate) fn build_snapshot_cells_chunks(
     }
 }
 
+struct BoundedJsonCountWriter {
+    written: usize,
+    limit: usize,
+    overflowed: bool,
+}
+
+impl std::io::Write for BoundedJsonCountWriter {
+    #[inline]
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(data.len());
+        if next > self.limit {
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "json byte limit exceeded",
+            ));
+        }
+        self.written = next;
+        Ok(data.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_len_within<T: serde::Serialize>(value: &T, limit: usize) -> Option<usize> {
+    let mut w = BoundedJsonCountWriter {
+        written: 0,
+        limit,
+        overflowed: false,
+    };
+    match serde_json::to_writer(&mut w, value) {
+        Ok(()) => Some(w.written),
+        Err(_) => None,
+    }
+}
+
+fn compact_sub_style_palette(
+    palette: &[CellStyle],
+    items: &[(usize, u32, u32, u16)],
+) -> (Vec<CellStyle>, Vec<(usize, u32, u32, u16)>) {
+    let mut remap: Vec<u32> = vec![u32::MAX; palette.len()];
+    let mut sub_pal: Vec<CellStyle> = Vec::new();
+    let mut sub_items: Vec<(usize, u32, u32, u16)> = Vec::with_capacity(items.len());
+    for &(si, r, c, idx) in items {
+        let i = idx as usize;
+        let Some(st) = palette.get(i) else {
+            continue;
+        };
+        let mapped = if remap[i] != u32::MAX {
+            remap[i] as u16
+        } else {
+            let next = u16::try_from(sub_pal.len()).expect("sub-palette index fits in u16");
+            sub_pal.push(st.clone());
+            remap[i] = u32::from(next);
+            next
+        };
+        sub_items.push((si, r, c, mapped));
+    }
+    (sub_pal, sub_items)
+}
+
 fn emit_style_snapshot_json_split(
     items: &[(usize, u32, u32, CellStyle)],
     codec: WireCompression,
     emit: &mut dyn FnMut(Arc<PreparedPayload>),
 ) {
+    let limit = sheetcore::sync::max_json_frame_bytes_for_tag("StyleSnapshot").min(MAX_PLAIN_LINE);
     let mut from = 0usize;
     while from < items.len() {
         let mut count = (items.len() - from).min(256);
@@ -735,7 +800,7 @@ fn emit_style_snapshot_json_split(
                 items: items[from..from + count].to_vec(),
             };
             if let Ok(line) = serde_json::to_string(&msg)
-                && line.len() <= MAX_PLAIN_LINE
+                && line.len() <= limit
             {
                 emit(sheetcore::wire::prepare_payload_with_codec(&line, codec));
                 from += count;
@@ -750,6 +815,94 @@ fn emit_style_snapshot_json_split(
     }
 }
 
+fn emit_style_palette_snapshot_bounded(
+    pal: Vec<CellStyle>,
+    it: Vec<(usize, u32, u32, u16)>,
+    profile: SnapshotProfile,
+    emit: &mut dyn FnMut(Arc<PreparedPayload>),
+) {
+    if it.is_empty() {
+        return;
+    }
+    let codec = profile.compression();
+    let max_snap_json =
+        sheetcore::sync::max_json_frame_bytes_for_tag("StylePaletteSnapshot").min(MAX_PLAIN_LINE);
+    if profile.is_compact() {
+        let max_pal_json = sheetcore::sync::MAX_COMPACT_PALETTE_JSON_BYTES;
+        if let Some(pal_json_len) = json_len_within(&pal, max_pal_json)
+            && 1usize
+                .saturating_add(4)
+                .saturating_add(pal_json_len)
+                .saturating_add(4)
+                .saturating_add(it.len().saturating_mul(14))
+                <= MAX_LINE
+        {
+            let msg = Msg::StylePaletteSnapshot {
+                palette: pal,
+                items: it,
+            };
+            let raw = sheetcore::sync::encode_msg_compact(&msg);
+            let fits_wire = if raw.first() == Some(&sheetcore::sync::COMPACT_TAG_JSON) {
+                raw.len().saturating_sub(1) <= max_snap_json && raw.len() <= MAX_LINE
+            } else {
+                raw.len() <= MAX_LINE
+            };
+            if fits_wire {
+                emit(sheetcore::wire::prepare_compact_payload_with_codec(raw, codec));
+                return;
+            }
+            let Msg::StylePaletteSnapshot { palette, items } = msg else {
+                unreachable!()
+            };
+            if items.len() > 1 {
+                let mid = items.len() / 2;
+                let (lp, li) = compact_sub_style_palette(&palette, &items[..mid]);
+                let (rp, ri) = compact_sub_style_palette(&palette, &items[mid..]);
+                emit_style_palette_snapshot_bounded(lp, li, profile, emit);
+                emit_style_palette_snapshot_bounded(rp, ri, profile, emit);
+                return;
+            }
+            let expanded: Vec<(usize, u32, u32, CellStyle)> = items
+                .into_iter()
+                .filter_map(|(s, r, c, idx)| {
+                    palette.get(idx as usize).map(|st| (s, r, c, st.clone()))
+                })
+                .collect();
+            emit_style_snapshot_json_split(&expanded, codec, emit);
+            return;
+        }
+        if it.len() > 1 {
+            let mid = it.len() / 2;
+            let (lp, li) = compact_sub_style_palette(&pal, &it[..mid]);
+            let (rp, ri) = compact_sub_style_palette(&pal, &it[mid..]);
+            emit_style_palette_snapshot_bounded(lp, li, profile, emit);
+            emit_style_palette_snapshot_bounded(rp, ri, profile, emit);
+            return;
+        }
+    }
+    if let Ok(line) = serde_json::to_string(&Msg::StylePaletteSnapshot {
+        palette: pal.clone(),
+        items: it.clone(),
+    }) && line.len() <= max_snap_json
+    {
+        emit(sheetcore::wire::prepare_payload_with_codec(&line, codec));
+        return;
+    }
+    if it.len() > 1 {
+        let mid = it.len() / 2;
+        let (lp, li) = compact_sub_style_palette(&pal, &it[..mid]);
+        let (rp, ri) = compact_sub_style_palette(&pal, &it[mid..]);
+        emit_style_palette_snapshot_bounded(lp, li, profile, emit);
+        emit_style_palette_snapshot_bounded(rp, ri, profile, emit);
+        return;
+    }
+    let expanded: Vec<(usize, u32, u32, CellStyle)> = it
+        .into_iter()
+        .filter_map(|(s, r, c, idx)| pal.get(idx as usize).map(|st| (s, r, c, st.clone())))
+        .collect();
+    emit_style_snapshot_json_split(&expanded, codec, emit);
+}
+
 fn emit_style_palette_snapshot_prepared(
     palette: &mut Vec<CellStyle>,
     items: &mut Vec<(usize, u32, u32, u16)>,
@@ -762,29 +915,7 @@ fn emit_style_palette_snapshot_prepared(
     }
     let pal = std::mem::take(palette);
     let it = std::mem::take(items);
-    let codec = profile.compression();
-    if profile.is_compact() {
-        let msg = Msg::StylePaletteSnapshot {
-            palette: pal,
-            items: it,
-        };
-        let raw = sheetcore::sync::encode_msg_compact(&msg);
-        emit(sheetcore::wire::prepare_compact_payload_with_codec(raw, codec));
-        return;
-    }
-    if let Ok(line) = serde_json::to_string(&Msg::StylePaletteSnapshot {
-        palette: pal.clone(),
-        items: it.clone(),
-    }) && line.len() <= MAX_PLAIN_LINE
-    {
-        emit(sheetcore::wire::prepare_payload_with_codec(&line, codec));
-        return;
-    }
-    let expanded: Vec<(usize, u32, u32, CellStyle)> = it
-        .into_iter()
-        .filter_map(|(s, r, c, idx)| pal.get(idx as usize).map(|st| (s, r, c, st.clone())))
-        .collect();
-    emit_style_snapshot_json_split(&expanded, codec, emit);
+    emit_style_palette_snapshot_bounded(pal, it, profile, emit);
 }
 
 fn flush_v8_style_palette_chunk(
@@ -798,11 +929,12 @@ fn flush_v8_style_palette_chunk(
     }
     if *sent_palette_len < palette.len() {
         let new_styles = &palette[*sent_palette_len..];
-        let raw_def = sheetcore::sync::encode_style_palette_def_compact(new_styles);
-        emit(sheetcore::wire::prepare_compact_payload_with_codec(
-            raw_def,
-            WireCompression::Lz4,
-        ));
+        for raw_def in sheetcore::sync::encode_style_palette_def_compact_frames(new_styles) {
+            emit(sheetcore::wire::prepare_compact_payload_with_codec(
+                raw_def,
+                WireCompression::Lz4,
+            ));
+        }
         *sent_palette_len = palette.len();
     }
     let raw_refs = sheetcore::sync::encode_style_palette_refs_compact(items);
@@ -899,10 +1031,12 @@ impl ChunkedOverlayStyleEmitter {
 pub(crate) fn build_snapshot_styles_chunks(
     baseline: Option<&BaselineBook>,
     overlay: &Grid<CellStyle>,
+    delta_styles: Option<&Grid<CellStyle>>,
     profile: SnapshotProfile,
     emit: &mut dyn FnMut(Arc<PreparedPayload>),
 ) {
     let overlay_nonempty = overlay.range(..).next().is_some();
+    let delta_nonempty = delta_styles.is_some_and(|ds| ds.range(..).next().is_some());
 
     match profile {
         SnapshotProfile::CompactV8Lz4 => {
@@ -919,9 +1053,19 @@ pub(crate) fn build_snapshot_styles_chunks(
                             .range((si, 0, 0)..=(si, u32::MAX, u32::MAX))
                             .next()
                             .is_some();
-                    // Preserve explicit `sid == 0` entries (they mask row/column default styles).
+                    let sheet_has_delta = delta_nonempty
+                        && delta_styles.is_some_and(|ds| {
+                            ds.range((si, 0, 0)..=(si, u32::MAX, u32::MAX))
+                                .next()
+                                .is_some()
+                        });
+                    // Preserve explicit `sid == 0` entries (they mask row/column default styles),
+                    // while skipping any cell superseded by `overlay` or cleared in `delta_styles`.
                     base.for_each_sheet_style_try(si, |row, col, id| {
-                        if sheet_has_overlay && overlay.get(&(si, row, col)).is_some() {
+                        if (sheet_has_overlay && overlay.get(&(si, row, col)).is_some())
+                            || (sheet_has_delta
+                                && delta_styles.is_some_and(|ds| ds.get(&(si, row, col)).is_some()))
+                        {
                             return true;
                         }
                         let id_idx = id as usize;
@@ -1053,8 +1197,17 @@ pub(crate) fn build_snapshot_styles_chunks(
                             .range((si, 0, 0)..=(si, u32::MAX, u32::MAX))
                             .next()
                             .is_some();
+                    let sheet_has_delta = delta_nonempty
+                        && delta_styles.is_some_and(|ds| {
+                            ds.range((si, 0, 0)..=(si, u32::MAX, u32::MAX))
+                                .next()
+                                .is_some()
+                        });
                     base.for_each_sheet_style_try(si, |row, col, id| {
-                        if sheet_has_overlay && overlay.get(&(si, row, col)).is_some() {
+                        if (sheet_has_overlay && overlay.get(&(si, row, col)).is_some())
+                            || (sheet_has_delta
+                                && delta_styles.is_some_and(|ds| ds.get(&(si, row, col)).is_some()))
+                        {
                             return true;
                         }
                         let id_idx = id as usize;
@@ -1120,8 +1273,17 @@ pub(crate) fn build_snapshot_styles_chunks(
                             .range((si, 0, 0)..=(si, u32::MAX, u32::MAX))
                             .next()
                             .is_some();
+                    let sheet_has_delta = delta_nonempty
+                        && delta_styles.is_some_and(|ds| {
+                            ds.range((si, 0, 0)..=(si, u32::MAX, u32::MAX))
+                                .next()
+                                .is_some()
+                        });
                     base.for_each_sheet_style_try(si, |row, col, id| {
-                        if sheet_has_overlay && overlay.get(&(si, row, col)).is_some() {
+                        if (sheet_has_overlay && overlay.get(&(si, row, col)).is_some())
+                            || (sheet_has_delta
+                                && delta_styles.is_some_and(|ds| ds.get(&(si, row, col)).is_some()))
+                        {
                             return true;
                         }
                         buf.push((si, row, col, base.styles.get(id).clone()));
@@ -1233,8 +1395,120 @@ pub(crate) fn build_snapshot_merges_iter<I>(
     }
 }
 
-/// Cache `Msg::AxisStyleSpanSnapshot` for connections that negotiated style wire v1.
-/// Original Gen 9 and Gen 8 peers receive bounded `Msg::AxisStyleSnapshot` chunks.
+fn compact_axis_span_subpatch(
+    palette: &[CellStyle],
+    spans: &[(u32, u32, Option<u16>)],
+    is_rows: bool,
+) -> sheetcore::sync::AxisStyleSpanPatch {
+    let mut remap: Vec<u32> = vec![u32::MAX; palette.len()];
+    let mut sub_pal: Vec<CellStyle> = Vec::new();
+    let mut sub_spans: Vec<(u32, u32, Option<u16>)> = Vec::with_capacity(spans.len());
+    for &(lo, hi, idx_opt) in spans {
+        let mapped = idx_opt.and_then(|idx| {
+            let i = idx as usize;
+            let st = palette.get(i)?;
+            if remap[i] != u32::MAX {
+                Some(remap[i] as u16)
+            } else {
+                let next = u16::try_from(sub_pal.len()).ok()?;
+                sub_pal.push(st.clone());
+                remap[i] = u32::from(next);
+                Some(next)
+            }
+        });
+        sub_spans.push((lo, hi, mapped));
+    }
+    if is_rows {
+        sheetcore::sync::AxisStyleSpanPatch {
+            palette: sub_pal,
+            rows: sub_spans,
+            cols: Vec::new(),
+        }
+    } else {
+        sheetcore::sync::AxisStyleSpanPatch {
+            palette: sub_pal,
+            rows: Vec::new(),
+            cols: sub_spans,
+        }
+    }
+}
+
+fn emit_axis_span_slice_bounded(
+    sheet: usize,
+    palette: &[CellStyle],
+    spans: &[(u32, u32, Option<u16>)],
+    is_rows: bool,
+    limit: usize,
+    codec: WireCompression,
+    emit: &mut dyn FnMut(Arc<PreparedPayload>),
+) {
+    let mut from = 0usize;
+    while from < spans.len() {
+        let mut count = spans.len() - from;
+        loop {
+            let sub = compact_axis_span_subpatch(palette, &spans[from..from + count], is_rows);
+            let msg = Msg::AxisStyleSpanSnapshot { sheet, patch: sub };
+            if let Ok(line) = serde_json::to_string(&msg)
+                && line.len() <= limit
+            {
+                emit(sheetcore::wire::prepare_payload_with_codec(&line, codec));
+                from += count;
+                break;
+            }
+            if count == 1 {
+                from += 1;
+                break;
+            }
+            count /= 2;
+        }
+    }
+}
+
+fn emit_legacy_axis_slice_bounded(
+    sheet: usize,
+    items: &[(u32, Option<CellStyle>)],
+    is_rows: bool,
+    limit: usize,
+    codec: WireCompression,
+    emit: &mut dyn FnMut(Arc<PreparedPayload>),
+) {
+    let mut from = 0usize;
+    while from < items.len() {
+        let mut count = items.len() - from;
+        loop {
+            let slice = items[from..from + count].to_vec();
+            let patch = if is_rows {
+                sheetcore::sync::AxisStylePatch {
+                    rows: slice,
+                    cols: Vec::new(),
+                }
+            } else {
+                sheetcore::sync::AxisStylePatch {
+                    rows: Vec::new(),
+                    cols: slice,
+                }
+            };
+            let msg = Msg::AxisStyleSnapshot { sheet, patch };
+            if let Ok(line) = serde_json::to_string(&msg)
+                && line.len() <= limit
+            {
+                emit(sheetcore::wire::prepare_payload_with_codec(&line, codec));
+                from += count;
+                break;
+            }
+            if count == 1 {
+                from += 1;
+                break;
+            }
+            count /= 2;
+        }
+    }
+}
+
+/// Cache `Msg::AxisStyleSpanSnapshot` for connections that negotiated style wire v1,
+/// splitting oversized patches strictly within `max_json_frame_bytes_for_tag("AxisStyleSpanSnapshot")`
+/// (16 MiB). Original Gen 9 and Gen 8 peers receive bounded `Msg::AxisStyleSnapshot` chunks
+/// within `max_json_frame_bytes_for_tag("AxisStyleSnapshot")` (16 MiB).
 pub(crate) fn build_snapshot_axis_styles_chunks(
     sheets: &[(usize, sheetcore::sync::AxisStyleSpanPatch)],
     profile: SnapshotProfile,
@@ -1243,6 +1517,10 @@ pub(crate) fn build_snapshot_axis_styles_chunks(
 ) {
     const LEGACY_AXIS_STYLE_CHUNK_ENTRIES: usize = 2_048;
     let codec = profile.compression();
+    let span_limit =
+        sheetcore::sync::max_json_frame_bytes_for_tag("AxisStyleSpanSnapshot").min(MAX_PLAIN_LINE);
+    let legacy_limit =
+        sheetcore::sync::max_json_frame_bytes_for_tag("AxisStyleSnapshot").min(MAX_PLAIN_LINE);
     for (sheet, span_patch) in sheets {
         if span_patch.is_empty() {
             continue;
@@ -1252,8 +1530,33 @@ pub(crate) fn build_snapshot_axis_styles_chunks(
                 sheet: *sheet,
                 patch: span_patch.clone(),
             };
-            if let Ok(line) = serde_json::to_string(&msg) {
+            if let Ok(line) = serde_json::to_string(&msg)
+                && line.len() <= span_limit
+            {
                 emit(sheetcore::wire::prepare_payload_with_codec(&line, codec));
+            } else {
+                if !span_patch.rows.is_empty() {
+                    emit_axis_span_slice_bounded(
+                        *sheet,
+                        &span_patch.palette,
+                        &span_patch.rows,
+                        true,
+                        span_limit,
+                        codec,
+                        emit,
+                    );
+                }
+                if !span_patch.cols.is_empty() {
+                    emit_axis_span_slice_bounded(
+                        *sheet,
+                        &span_patch.palette,
+                        &span_patch.cols,
+                        false,
+                        span_limit,
+                        codec,
+                        emit,
+                    );
+                }
             }
         } else {
             span_patch.for_each_legacy_chunk(LEGACY_AXIS_STYLE_CHUNK_ENTRIES, |legacy_chunk| {
@@ -1261,8 +1564,34 @@ pub(crate) fn build_snapshot_axis_styles_chunks(
                     sheet: *sheet,
                     patch: legacy_chunk,
                 };
-                if let Ok(line) = serde_json::to_string(&msg) {
+                if let Ok(line) = serde_json::to_string(&msg)
+                    && line.len() <= legacy_limit
+                {
                     emit(sheetcore::wire::prepare_payload_with_codec(&line, codec));
+                } else {
+                    let Msg::AxisStyleSnapshot { patch, .. } = msg else {
+                        unreachable!()
+                    };
+                    if !patch.rows.is_empty() {
+                        emit_legacy_axis_slice_bounded(
+                            *sheet,
+                            &patch.rows,
+                            true,
+                            legacy_limit,
+                            codec,
+                            emit,
+                        );
+                    }
+                    if !patch.cols.is_empty() {
+                        emit_legacy_axis_slice_bounded(
+                            *sheet,
+                            &patch.cols,
+                            false,
+                            legacy_limit,
+                            codec,
+                            emit,
+                        );
+                    }
                 }
                 true
             });
@@ -1858,7 +2187,7 @@ mod tests {
             SnapshotProfile::JsonLegacyDeflate,
         ] {
             let mut chunks = Vec::new();
-            build_snapshot_styles_chunks(Some(&baseline), &styles_overlay, profile, &mut |p| {
+            build_snapshot_styles_chunks(Some(&baseline), &styles_overlay, None, profile, &mut |p| {
                 chunks.push(p)
             });
             assert!(!chunks.is_empty(), "profile {profile:?} emitted no style chunks");
@@ -2084,5 +2413,256 @@ mod tests {
         assert!(leader_handle.join().unwrap());
         assert_eq!(leader_seqs, (0..total_chunks as u64).collect::<Vec<_>>());
         assert_eq!(build_calls.load(std::sync::atomic::Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn h8_build_snapshot_styles_chunks_respects_delta_styles_clear_markers_across_all_profiles() {
+        let mut wb = Workbook::new_blank();
+        let red = CellStyle {
+            fill: Some([220, 40, 40]),
+            ..CellStyle::default_dark()
+        };
+        let blue = CellStyle {
+            fill: Some([40, 80, 220]),
+            ..CellStyle::default_dark()
+        };
+        let green = CellStyle {
+            fill: Some([40, 180, 80]),
+            ..CellStyle::default_dark()
+        };
+        let red_id = wb.styles.intern(red.clone());
+        let blue_id = wb.styles.intern(blue.clone());
+        wb.sheets[0].set_style(0, 0, red_id);
+        wb.sheets[0].set_style(0, 1, blue_id);
+        wb.sheets[0].set_style(0, 2, red_id);
+        let baseline = BaselineBook::from_workbook(1, &wb);
+
+        // (0, 0) was cleared by CellShift/RoomTx/PivotSync (present in `delta_styles`, absent from `overlay`).
+        // (0, 2) was overwritten with green (present in both `overlay` and `delta_styles`).
+        // (0, 1) untouched -> stays blue from baseline.
+        let mut overlay = Grid::new();
+        overlay.insert_cow((0, 0, 2), Arc::new(green.clone()));
+        let mut delta_styles = Grid::new();
+        delta_styles.insert_cow((0, 0, 0), Arc::new(CellStyle::default_dark()));
+        delta_styles.insert_cow((0, 0, 2), Arc::new(green.clone()));
+
+        for profile in [
+            SnapshotProfile::CompactV8Lz4,
+            SnapshotProfile::CompactV7Deflate,
+            SnapshotProfile::JsonLz4,
+            SnapshotProfile::JsonDeflate,
+            SnapshotProfile::JsonLegacyDeflate,
+        ] {
+            let mut chunks = Vec::new();
+            build_snapshot_styles_chunks(
+                Some(&baseline),
+                &overlay,
+                Some(&delta_styles),
+                profile,
+                &mut |p| chunks.push(p),
+            );
+            let mut shared_palette: Vec<CellStyle> = Vec::new();
+            let mut decoded: BTreeMap<(usize, u32, u32), CellStyle> = BTreeMap::new();
+            for ch in &chunks {
+                match decode_prepared_msg(ch) {
+                    Msg::StylePaletteDef { styles } => shared_palette.extend(styles),
+                    Msg::StylePaletteRefs { items } => {
+                        for (sh, r, c, idx) in items {
+                            decoded.insert((sh, r, c), shared_palette[idx as usize].clone());
+                        }
+                    }
+                    Msg::StylePaletteSnapshot { palette, items } => {
+                        for (sh, r, c, idx) in items {
+                            decoded.insert((sh, r, c), palette[idx as usize].clone());
+                        }
+                    }
+                    Msg::StyleSnapshot { items } => {
+                        for (sh, r, c, st) in items {
+                            decoded.insert((sh, r, c), st);
+                        }
+                    }
+                    other => panic!("unexpected style snapshot msg {other:?}"),
+                }
+            }
+            assert!(
+                !decoded.contains_key(&(0, 0, 0)),
+                "profile {profile:?} must not resurrect cleared baseline style at (0,0)"
+            );
+            assert_eq!(decoded.get(&(0, 0, 1)), Some(&blue), "profile {profile:?} keeps untouched baseline");
+            assert_eq!(decoded.get(&(0, 0, 2)), Some(&green), "profile {profile:?} uses overlay style");
+        }
+
+        // Also test when `overlay` is completely empty (`overlay_nonempty == false`) and only `delta_styles` clears (0,0).
+        let empty_overlay = Grid::new();
+        let mut only_clear_delta = Grid::new();
+        only_clear_delta.insert_cow((0, 0, 0), Arc::new(CellStyle::default_dark()));
+        let mut chunks = Vec::new();
+        build_snapshot_styles_chunks(
+            Some(&baseline),
+            &empty_overlay,
+            Some(&only_clear_delta),
+            SnapshotProfile::CompactV8Lz4,
+            &mut |p| chunks.push(p),
+        );
+        let mut pal = Vec::new();
+        let mut decoded = BTreeMap::new();
+        for ch in &chunks {
+            match decode_prepared_msg(ch) {
+                Msg::StylePaletteDef { styles } => pal.extend(styles),
+                Msg::StylePaletteRefs { items } => {
+                    for (sh, r, c, idx) in items {
+                        decoded.insert((sh, r, c), pal[idx as usize].clone());
+                    }
+                }
+                other => panic!("unexpected msg {other:?}"),
+            }
+        }
+        assert!(!decoded.contains_key(&(0, 0, 0)));
+        assert_eq!(decoded.get(&(0, 0, 1)), Some(&blue));
+        assert_eq!(decoded.get(&(0, 0, 2)), Some(&red));
+    }
+
+    #[test]
+    fn h6_snapshot_palette_and_axis_builders_respect_per_tag_wire_limits() {
+        // 1. Compact `StylePaletteSnapshot` exceeding 8 MiB palette JSON splits cleanly & decodes!
+        let n_styles = 2_400usize;
+        let mut pal: Vec<CellStyle> = Vec::with_capacity(n_styles);
+        let mut items: Vec<(usize, u32, u32, u16)> = Vec::with_capacity(n_styles);
+        let pad = "a".repeat(3_600);
+        for i in 0..n_styles {
+            pal.push(CellStyle {
+                format: format!("\"{pad}_{i}\""),
+                ..CellStyle::default_dark()
+            });
+            items.push((0, i as u32, 0, i as u16));
+        }
+        assert!(
+            serde_json::to_vec(&pal).unwrap().len() > sheetcore::sync::MAX_COMPACT_PALETTE_JSON_BYTES,
+            "test fixture must exceed 8 MiB compact palette JSON cap"
+        );
+        let mut chunks = Vec::new();
+        let mut pal_in = pal.clone();
+        let mut items_in = items.clone();
+        emit_style_palette_snapshot_prepared(
+            &mut pal_in,
+            &mut items_in,
+            SnapshotProfile::CompactV7Deflate,
+            &mut |p| chunks.push(p),
+        );
+        assert!(chunks.len() >= 2, "oversize compact palette snapshot must split");
+        let mut decoded_v7 = BTreeMap::new();
+        for ch in &chunks {
+            let Msg::StylePaletteSnapshot { palette, items } = decode_prepared_msg(ch) else {
+                panic!("expected StylePaletteSnapshot");
+            };
+            for (sh, r, c, idx) in items {
+                decoded_v7.insert((sh, r, c), palette[idx as usize].clone());
+            }
+        }
+        assert_eq!(decoded_v7.len(), n_styles);
+        assert_eq!(decoded_v7.get(&(0, 0, 0)), Some(&pal[0]));
+        assert_eq!(decoded_v7.get(&(0, (n_styles - 1) as u32, 0)), Some(&pal[n_styles - 1]));
+
+        // 2. V8 `flush_v8_style_palette_chunk` with >4096-byte format strings exceeding 16 MiB
+        // JSON fallback chunks `StylePaletteDef` strictly <= 16 MiB without index shift!
+        let big_pad = "b".repeat(7_600);
+        let big_n = 2_300usize;
+        let mut v8_pal: Vec<CellStyle> = Vec::with_capacity(big_n);
+        let mut v8_items: Vec<(usize, u32, u32, u16)> = Vec::with_capacity(big_n);
+        for i in 0..big_n {
+            v8_pal.push(CellStyle {
+                format: format!("\"{big_pad}_{i}\""),
+                ..CellStyle::default_dark()
+            });
+            v8_items.push((0, i as u32, 1, i as u16));
+        }
+        let max_def_json = sheetcore::sync::max_json_frame_bytes_for_tag("StylePaletteDef");
+        let mut sent_len = 0usize;
+        let mut v8_chunks = Vec::new();
+        flush_v8_style_palette_chunk(&v8_pal, &mut sent_len, &mut v8_items, &mut |p| {
+            v8_chunks.push(p)
+        });
+        assert_eq!(sent_len, big_n);
+        let mut def_count = 0usize;
+        let mut rebuilt_pal = Vec::new();
+        let mut rebuilt_refs = BTreeMap::new();
+        for ch in &v8_chunks {
+            let raw = ch.decode_compact_bytes().expect("compact v8 bytes");
+            if raw[0] == COMPACT_TAG_JSON {
+                assert!(
+                    raw.len() - 1 <= max_def_json,
+                    "StylePaletteDef JSON fallback {} exceeded 16 MiB cap {}",
+                    raw.len() - 1,
+                    max_def_json
+                );
+            }
+            match decode_msg_compact(&raw).expect("every chunk must decode under strict cap") {
+                Msg::StylePaletteDef { styles } => {
+                    def_count += 1;
+                    rebuilt_pal.extend(styles);
+                }
+                Msg::StylePaletteRefs { items } => {
+                    for (sh, r, c, idx) in items {
+                        rebuilt_refs.insert((sh, r, c), rebuilt_pal[idx as usize].clone());
+                    }
+                }
+                other => panic!("unexpected v8 chunk {other:?}"),
+            }
+        }
+        assert!(def_count >= 2, "oversize StylePaletteDef JSON fallback must split across chunks");
+        assert_eq!(rebuilt_pal.len(), big_n);
+        assert_eq!(rebuilt_refs.get(&(0, 0, 1)), Some(&v8_pal[0]));
+        assert_eq!(rebuilt_refs.get(&(0, (big_n - 1) as u32, 1)), Some(&v8_pal[big_n - 1]));
+
+        // 3. `build_snapshot_axis_styles_chunks` splits >16 MiB `AxisStyleSpanSnapshot` cleanly!
+        let span_patch = sheetcore::sync::AxisStyleSpanPatch {
+            palette: v8_pal.clone(),
+            rows: (0..big_n).map(|i| (i as u32, i as u32, Some(i as u16))).collect(),
+            cols: Vec::new(),
+        };
+        let max_axis_json = sheetcore::sync::max_json_frame_bytes_for_tag("AxisStyleSpanSnapshot");
+        assert!(
+            serde_json::to_string(&Msg::AxisStyleSpanSnapshot {
+                sheet: 0,
+                patch: span_patch.clone(),
+            })
+            .unwrap()
+            .len()
+                > max_axis_json,
+            "axis span fixture must exceed 16 MiB cap"
+        );
+        let mut axis_chunks = Vec::new();
+        build_snapshot_axis_styles_chunks(
+            &[(0, span_patch)],
+            SnapshotProfile::CompactV8Lz4,
+            true,
+            &mut |p| axis_chunks.push(p),
+        );
+        assert!(axis_chunks.len() >= 2, "oversize AxisStyleSpanSnapshot must split");
+        let mut decoded_rows: BTreeMap<u32, CellStyle> = BTreeMap::new();
+        for ch in &axis_chunks {
+            let plain = ch.decode_plain_bytes().expect("axis plain bytes");
+            assert!(
+                plain.len() <= max_axis_json,
+                "AxisStyleSpanSnapshot chunk {} exceeded 16 MiB cap {}",
+                plain.len(),
+                max_axis_json
+            );
+            let Msg::AxisStyleSpanSnapshot { sheet, patch } =
+                sheetcore::sync::decode_msg_json_bounded(&plain)
+                    .expect("chunk must pass strict bounded JSON decoder")
+            else {
+                panic!("expected AxisStyleSpanSnapshot");
+            };
+            assert_eq!(sheet, 0);
+            for (lo, hi, idx_opt) in patch.rows {
+                assert_eq!(lo, hi);
+                let st = patch.palette[idx_opt.unwrap() as usize].clone();
+                decoded_rows.insert(lo, st);
+            }
+        }
+        assert_eq!(decoded_rows.len(), big_n);
+        assert_eq!(decoded_rows.get(&0), Some(&v8_pal[0]));
+        assert_eq!(decoded_rows.get(&((big_n - 1) as u32)), Some(&v8_pal[big_n - 1]));
     }
 }

@@ -76,6 +76,8 @@ pub(crate) const PASTE_ARRAYS_LINKS_NEEDS_UPGRADE: &str =
     "房间中有旧版本客户端，请所有成员升级后再覆盖数组公式、断开外部链接或新增带打印设置的工作表";
 pub(crate) const MOVED_RULES_NEED_UPGRADE: &str =
     "有条件格式、数据验证或计算列引用了该透视表，请房间所有成员升级后再移动";
+const LEGACY_PIVOT_SYNC_NEEDS_UPGRADE: &str =
+    "房间中有旧版本客户端，请所有成员升级后再执行增删工作表或超大透视表同步";
 /// Another edit landed while the host was checking this one. Nothing was written.
 pub(crate) const ROOM_EDIT_RACED: &str = "核对期间工作簿已有新编辑，请重新执行";
 const MAX_SHIFT_JOURNAL_ENTRIES: usize = 4_096;
@@ -103,6 +105,14 @@ pub(super) struct ShiftJournal {
     entries_floor_seq: u64,
     seq: u64,
     coord_ack_seq: u64,
+    /// Latest committed guest-originated `PivotSyncPatch` seq sent to Host UI.
+    remote_pivot_seq: u64,
+    /// Latest `remote_pivot_seq` confirmed applied to Host UI `self.wb`.
+    host_applied_remote_pivot_seq: u64,
+    /// Last `(top_undo_id, top_redo_id)` observed after a successful Host pivot commit,
+    /// used to disambiguate failed Undo vs failed Redo vs fresh forward push on rollback.
+    host_pivot_undo_boundary: (Option<u64>, Option<u64>),
+    used_pivot_sheet_or_recompute: bool,
     used_room_tx: bool,
     used_conditional_paste: bool,
     used_reorder_tx: bool,
@@ -1535,7 +1545,8 @@ fn phase_wire_str(phase: CellShiftPhase) -> &'static str {
     }
 }
 
-/// Encode `Msg::RoomTxRequest` JSON directly in one pass while enforcing `patch_len <= limit`.
+/// Encode `Msg::RoomTxRequest` JSON directly in one pass while enforcing total wire line
+/// bytes (`prefix + patch + "}"`) `<= limit.min(max_json_frame_bytes_for_tag("RoomTxRequest"))`.
 pub(super) fn encode_room_tx_request_line_bounded(
     site: u32,
     id: u64,
@@ -1551,7 +1562,12 @@ pub(super) fn encode_room_tx_request_line_bounded(
         r#"{{"t":"RoomTxRequest","site":{site},"id":{id},"phase":"{}","revision":{revision},"patch":"#,
         phase_wire_str(phase)
     );
-    let mut writer = BoundedBufWriter::with_prefix(prefix, limit);
+    let total_limit =
+        limit.min(sheetcore::sync::max_json_frame_bytes_for_tag("RoomTxRequest"));
+    let Some(patch_limit) = total_limit.checked_sub(prefix.len().saturating_add(1)) else {
+        return Err("协作事务操作超过单条消息上限".into());
+    };
+    let mut writer = BoundedBufWriter::with_prefix(prefix, patch_limit);
     match serde_json::to_writer(&mut writer, patch) {
         Ok(()) => {
             writer.out.push(b'}');
@@ -1583,7 +1599,8 @@ pub(super) fn encode_room_tx_committed_line(
     line
 }
 
-/// Encode `Msg::CellShiftRequest` JSON directly in one pass while enforcing `patch_len <= limit`.
+/// Encode `Msg::CellShiftRequest` JSON directly in one pass while enforcing total wire line
+/// bytes (`prefix + patch + "}"`) `<= limit.min(max_json_frame_bytes_for_tag("CellShiftRequest"))`.
 pub(super) fn encode_cell_shift_request_line_bounded(
     site: u32,
     id: u64,
@@ -1599,7 +1616,12 @@ pub(super) fn encode_cell_shift_request_line_bounded(
         r#"{{"t":"CellShiftRequest","site":{site},"id":{id},"phase":"{}","revision":{revision},"patch":"#,
         phase_wire_str(phase)
     );
-    let mut writer = BoundedBufWriter::with_prefix(prefix, limit);
+    let total_limit =
+        limit.min(sheetcore::sync::max_json_frame_bytes_for_tag("CellShiftRequest"));
+    let Some(patch_limit) = total_limit.checked_sub(prefix.len().saturating_add(1)) else {
+        return Err("局部插删操作超过协作单条消息上限".into());
+    };
+    let mut writer = BoundedBufWriter::with_prefix(prefix, patch_limit);
     match serde_json::to_writer(&mut writer, patch) {
         Ok(()) => {
             writer.out.push(b'}');
@@ -1631,7 +1653,8 @@ pub(super) fn encode_cell_shift_committed_line(
     line
 }
 
-/// Encode `Msg::PivotSyncRequest` JSON directly in one pass while enforcing `patch_len <= limit`.
+/// Encode `Msg::PivotSyncRequest` JSON directly in one pass while enforcing total wire line
+/// bytes (`prefix + patch + "}"`) `<= limit.min(max_json_frame_bytes_for_tag("PivotSyncRequest"))`.
 pub(super) fn encode_pivot_sync_request_line_bounded(
     site: u32,
     id: u64,
@@ -1645,7 +1668,12 @@ pub(super) fn encode_pivot_sync_request_line_bounded(
         prefix,
         r#"{{"t":"PivotSyncRequest","site":{site},"id":{id},"revision":{revision},"patch":"#
     );
-    let mut writer = BoundedBufWriter::with_prefix(prefix, limit);
+    let total_limit =
+        limit.min(sheetcore::sync::max_json_frame_bytes_for_tag("PivotSyncRequest"));
+    let Some(patch_limit) = total_limit.checked_sub(prefix.len().saturating_add(1)) else {
+        return Err("透视表同步操作超过单条消息上限".into());
+    };
+    let mut writer = BoundedBufWriter::with_prefix(prefix, patch_limit);
     match serde_json::to_writer(&mut writer, patch) {
         Ok(()) => {
             writer.out.push(b'}');
@@ -1777,12 +1805,20 @@ fn cell_shift_wire_identical(a: &CellShiftPatch, b: &CellShiftPatch) -> bool {
         })
 }
 
+#[inline]
+fn pivot_sync_patch_json_limit() -> usize {
+    sheetcore::sync::max_json_frame_bytes_for_tag("PivotSyncRequest")
+        .min(sheetcore::sync::max_json_frame_bytes_for_tag("PivotSyncCommitted"))
+        .min(MAX_PLAIN_LINE)
+        .saturating_sub(256)
+}
+
 fn check_pivot_sync_wire_len(
     patch: &sheetcore::pivot_sync::PivotSyncPatch,
 ) -> Result<usize, String> {
     check_bounded_json_len(
         patch,
-        MAX_PLAIN_LINE - 1024,
+        pivot_sync_patch_json_limit(),
         "透视表同步操作超过单条消息上限",
     )
 }
@@ -1792,7 +1828,7 @@ pub(super) fn serialize_pivot_sync_bounded(
 ) -> Result<String, String> {
     serialize_bounded_json(
         patch,
-        MAX_PLAIN_LINE - 1024,
+        pivot_sync_patch_json_limit(),
         "透视表同步操作超过单条消息上限",
     )
 }
@@ -3891,11 +3927,23 @@ impl CellShiftHost {
         site: u32,
         patch: &sheetcore::pivot_sync::PivotSyncPatch,
     ) -> Result<(), String> {
-        if patch.cells.is_empty() && patch.recompute_targets.is_empty() {
+        if patch.cells.is_empty()
+            && patch.recompute_targets.is_empty()
+            && patch.removed_sheets.is_empty()
+        {
             return Ok(());
         }
         let locks = lock_unpoison(&self.locks);
         let now = self.t0.elapsed().as_millis() as u64;
+        for &pre_sh in &patch.removed_sheets {
+            if let Some(((r, c), holder)) = locks.conflicts_sheet(pre_sh, site, now) {
+                return Err(format!(
+                    "{} 正在编辑待移除工作表的 {}，请等其结束编辑后再操作透视表",
+                    holder.name,
+                    sheetcore::model::cell_name(r, c)
+                ));
+            }
+        }
         for c in &patch.cells {
             let Some(pre_sh) = patch.map_post_sheet_to_pre(c.sheet) else {
                 continue;
@@ -4252,13 +4300,13 @@ impl CellShiftHost {
         &self,
         site: u32,
         id: u64,
+        expected_applied_seq: Option<u64>,
         patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
         fresh_overlay: Option<CellShiftOverlay>,
     ) -> Result<(u64, u64), String> {
         if id == 0 || !patch.wire_valid() {
             return Err("无效的透视表同步操作".into());
         }
-        self.check_moved_rules_support(&patch)?;
         let has_pivot_peers = self.has_pivot_sync_peers();
         if !has_pivot_peers {
             check_pivot_sync_wire_len(&patch)?;
@@ -4268,18 +4316,39 @@ impl CellShiftHost {
             }
         }
         let _order = lock_unpoison(&self.order);
+        {
+            let journal = lock_unpoison(&self.transactions);
+            if journal.remote_pivot_seq > journal.host_applied_remote_pivot_seq {
+                return Err("其他成员的透视表改动正在同步，已回滚本次修改，请稍后重试".into());
+            }
+            if journal.coord_ack_seq != 0
+                && (expected_applied_seq.is_some_and(|s| s < journal.coord_ack_seq)
+                    || journal.acks.get(&site) != Some(&(0, journal.coord_ack_seq)))
+            {
+                return Err("其他成员的工作表结构改动正在同步，已回滚本次修改，请稍后重试".into());
+            }
+        }
+        self.check_pivot_sync_locks(site, &patch)?;
+        self.check_moved_rules_support(&patch)?;
+        let (pivot_peers, legacy_peers) = lock_unpoison(&self.roster).split_pivot_sync_senders(None);
+        let has_recompute = !patch.recompute_targets.is_empty();
+        if !legacy_peers.is_empty() && (patch.changes_sheets() || has_recompute) {
+            return Err(LEGACY_PIVOT_SYNC_NEEDS_UPGRADE.into());
+        }
         let revision = lock_unpoison(&self.structs).len();
         let mut wm = lock_unpoison(&self.wm);
         let op_count = patch.cell_op_count();
+        let ts_slots = (op_count as u64).saturating_add(u64::from(has_recompute));
         let first_ts = self.clock.load(Ordering::Acquire).max(1) + 1;
-        if first_ts.saturating_add(op_count as u64) > sheetcore::sync::MAX_LOGICAL_TS {
+        if first_ts.saturating_add(ts_slots) > sheetcore::sync::MAX_LOGICAL_TS {
             return Err("协作时钟超出范围".into());
         }
         let seq = self.record_pivot_patch_state(&mut wm, site, first_ts, &patch);
-        let accepted_ts = op_count
+        let accepted_ts = ts_slots
             .checked_sub(1)
-            .map(|last| first_ts.saturating_add(last as u64));
+            .map(|last| first_ts.saturating_add(last));
         if let Some(ts) = accepted_ts {
+            self.clock.fetch_max(ts, Ordering::AcqRel);
             let mut acks = lock_unpoison(&self.acked_ts);
             let entry = acks.entry(site).or_default();
             *entry = (*entry).max(ts);
@@ -4287,6 +4356,8 @@ impl CellShiftHost {
         {
             let mut journal = lock_unpoison(&self.transactions);
             journal.seq = seq;
+            journal.used_paste_arrays_links |= patch.needs_moved_rules_gen13();
+            journal.used_pivot_sheet_or_recompute |= patch.changes_sheets() || has_recompute;
             if patch.changes_sheets() {
                 journal.coord_ack_seq = seq;
                 // Auto-ack host author so rapid sequential sheet-inserting pivot ops never self-fence.
@@ -4297,7 +4368,6 @@ impl CellShiftHost {
             self.store_seeded_overlay(wm.overlay_rev, wm.save_gen, wm.current_overlay_tag(), ov);
         }
         drop(wm);
-        let (pivot_peers, legacy_peers) = lock_unpoison(&self.roster).split_pivot_sync_senders(None);
         if !pivot_peers.is_empty() {
             #[cfg(test)]
             {
@@ -4325,6 +4395,26 @@ impl CellShiftHost {
             emit_room_watermark(&self.cmd, &self.roster, seq, revision);
         }
         Ok((first_ts, seq))
+    }
+
+    pub(super) fn note_host_pivot_sync_applied(&self, seq: u64) {
+        if seq == 0 {
+            return;
+        }
+        let mut journal = lock_unpoison(&self.transactions);
+        journal.host_applied_remote_pivot_seq = journal.host_applied_remote_pivot_seq.max(seq);
+    }
+
+    fn check_legacy_pivot_sync_support(
+        &self,
+        patch: &sheetcore::pivot_sync::PivotSyncPatch,
+    ) -> Result<(), String> {
+        if (patch.changes_sheets() || !patch.recompute_targets.is_empty())
+            && !lock_unpoison(&self.roster).all_peers_have_cap(|c| c.pivot_sync)
+        {
+            return Err(LEGACY_PIVOT_SYNC_NEEDS_UPGRADE.into());
+        }
+        Ok(())
     }
 
     fn check_moved_rules_support(
@@ -4417,6 +4507,7 @@ impl CellShiftHost {
             }
             self.check_pivot_sync_locks(site, &patch)?;
             self.check_moved_rules_support(&patch)?;
+            self.check_legacy_pivot_sync_support(&patch)?;
             let seq = lock_unpoison(&self.wm).seq;
             self.events
                 .send(NetEvent::CheckPivotSync {
@@ -4469,20 +4560,24 @@ impl CellShiftHost {
         }
         self.check_pivot_sync_locks(site, &canonical)?;
         self.check_moved_rules_support(&canonical)?;
+        self.check_legacy_pivot_sync_support(&canonical)?;
         let mut wm = lock_unpoison(&self.wm);
         if wm.seq != observed {
             return Ok(false);
         }
         let op_count = canonical.cell_op_count();
+        let has_recompute = !canonical.recompute_targets.is_empty();
+        let ts_slots = (op_count as u64).saturating_add(u64::from(has_recompute));
         let first_ts = self.clock.load(Ordering::Acquire).max(1) + 1;
-        if first_ts.saturating_add(op_count as u64) > sheetcore::sync::MAX_LOGICAL_TS {
+        if first_ts.saturating_add(ts_slots) > sheetcore::sync::MAX_LOGICAL_TS {
             return Err("协作时钟超出范围".into());
         }
         let seq = self.record_pivot_patch_state(&mut wm, site, first_ts, &canonical);
-        let accepted_ts = op_count
+        let accepted_ts = ts_slots
             .checked_sub(1)
-            .map(|last| first_ts.saturating_add(last as u64));
+            .map(|last| first_ts.saturating_add(last));
         if let Some(ts) = accepted_ts {
+            self.clock.fetch_max(ts, Ordering::AcqRel);
             let mut acks = lock_unpoison(&self.acked_ts);
             let entry = acks.entry(site).or_default();
             *entry = (*entry).max(ts);
@@ -4490,6 +4585,9 @@ impl CellShiftHost {
         {
             let mut journal = lock_unpoison(&self.transactions);
             journal.seq = seq;
+            journal.remote_pivot_seq = seq;
+            journal.used_paste_arrays_links |= canonical.needs_moved_rules_gen13();
+            journal.used_pivot_sheet_or_recompute |= canonical.changes_sheets() || has_recompute;
             if canonical.changes_sheets() {
                 journal.coord_ack_seq = seq;
                 // Auto-ack requesting author so sequential guest pivot ops never self-fence.
@@ -4638,6 +4736,9 @@ impl CellShiftHost {
                 }
                 if j.used_paste_arrays_links && !caps.supports_paste_arrays_links() {
                     return Err("该房间已同步数组公式覆盖或断开外部链接，请升级客户端后加入".into());
+                }
+                if j.used_pivot_sheet_or_recompute && !caps.pivot_sync {
+                    return Err("该房间已同步增删工作表或超大透视表，请升级客户端后加入".into());
                 }
                 let rec = j.latest.get_mut(&site).map(|receipt| {
                     receipt.departed_at = None;
@@ -5260,6 +5361,47 @@ impl Net {
         Ok(())
     }
 
+    pub(crate) fn pivot_recompute_ts(
+        first_ts: u64,
+        patch: &sheetcore::pivot_sync::PivotSyncPatch,
+    ) -> Option<u64> {
+        if patch.recompute_targets.is_empty() {
+            None
+        } else {
+            Some(first_ts.saturating_add(patch.cell_op_count() as u64))
+        }
+    }
+
+    pub(crate) fn pivot_sync_patch_fits_wire_limit(
+        patch: &sheetcore::pivot_sync::PivotSyncPatch,
+    ) -> bool {
+        check_pivot_sync_wire_len(patch).is_ok()
+    }
+
+    pub(crate) fn note_host_pivot_sync_applied(&self, seq: u64) {
+        if let Some(host) = &self.shift_host {
+            host.note_host_pivot_sync_applied(seq);
+        }
+    }
+
+    pub(crate) fn record_host_pivot_undo_boundary(
+        &self,
+        top_undo: Option<u64>,
+        top_redo: Option<u64>,
+    ) {
+        if let Some(host) = &self.shift_host {
+            lock_unpoison(&host.transactions).host_pivot_undo_boundary = (top_undo, top_redo);
+        }
+    }
+
+    pub(crate) fn host_pivot_undo_boundary(&self) -> (Option<u64>, Option<u64>) {
+        self.shift_host
+            .as_ref()
+            .map_or((None, None), |host| {
+                lock_unpoison(&host.transactions).host_pivot_undo_boundary
+            })
+    }
+
     pub(crate) fn commit_host_pivot_sync(
         &self,
         id: u64,
@@ -5269,7 +5411,26 @@ impl Net {
         let Some(host) = &self.shift_host else {
             return Err("仅宿主可直接提交透视表同步".into());
         };
-        host.commit_host_pivot_sync(self.site, id, patch, fresh_overlay)
+        host.commit_host_pivot_sync(self.site, id, None, patch, fresh_overlay)
+    }
+
+    pub(crate) fn commit_host_pivot_sync_checked(
+        &self,
+        id: u64,
+        expected_applied_seq: u64,
+        patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
+        fresh_overlay: Option<CellShiftOverlay>,
+    ) -> Result<(u64, u64), String> {
+        let Some(host) = &self.shift_host else {
+            return Err("仅宿主可直接提交透视表同步".into());
+        };
+        host.commit_host_pivot_sync(
+            self.site,
+            id,
+            Some(expected_applied_seq),
+            patch,
+            fresh_overlay,
+        )
     }
 
     /// See [`sheetcore::undo::UndoStack::begin_host_history_with_links`].
@@ -5311,16 +5472,36 @@ impl Net {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_pivot_sync_cap_for_test(&self, enabled: bool) {
+        self.pivot_sync_cap.store(enabled, Ordering::Release);
+    }
+
     pub(crate) fn request_pivot_sync(
         &self,
         id: u64,
         patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
     ) -> Result<(), String> {
-        if !self.is_live() || !self.pivot_sync_cap.load(Ordering::Acquire) {
-            return Err("协作连接不可用或宿主不支持透视表同步".into());
-        }
+        self.request_pivot_sync_checked(id, patch)
+            .map_err(|(_, reason)| reason)
+    }
+
+    /// Submit a guest `PivotSyncRequest`, returning `Err((true, reason))` for permanent
+    /// invalid/oversize payload rejections and `Err((false, reason))` for transient
+    /// disconnect / unsupported-host failures.
+    pub(crate) fn request_pivot_sync_checked(
+        &self,
+        id: u64,
+        patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
+    ) -> Result<(), (bool, String)> {
         if id == 0 || !patch.wire_valid() {
-            return Err("无效的透视表同步操作".into());
+            return Err((true, "无效的透视表同步操作".into()));
+        }
+        if let Err(reason) = check_pivot_sync_wire_len(&patch) {
+            return Err((true, reason));
+        }
+        if !self.is_live() || !self.pivot_sync_cap.load(Ordering::Acquire) {
+            return Err((false, "协作连接不可用或宿主不支持透视表同步".into()));
         }
         let revision = self.structure_seen();
         if self
@@ -5334,7 +5515,7 @@ impl Net {
             })
             .is_err()
         {
-            return Err("协作发送队列已关闭".into());
+            return Err((false, "协作发送队列已关闭".into()));
         }
         Ok(())
     }
@@ -5708,7 +5889,7 @@ mod shift_journal_tests {
                 phase,
                 13,
                 &patch,
-                patch_json.len(),
+                req_expected.len(),
             )
             .unwrap();
             assert_eq!(req_fast, req_expected, "RoomTxRequest mismatch for {phase:?}");
@@ -5719,10 +5900,10 @@ mod shift_journal_tests {
                     phase,
                     13,
                     &patch,
-                    patch_json.len() - 1,
+                    req_expected.len() - 1,
                 )
                 .is_err(),
-                "RoomTxRequest must reject patch_len > limit"
+                "RoomTxRequest must reject encoded wire line > limit"
             );
 
             let com_expected = serde_json::to_string(&Msg::RoomTxCommitted {
@@ -6149,13 +6330,19 @@ mod shift_journal_tests {
             42,
             13,
             &pivot_patch,
-            pivot_json.len(),
+            pivot_req_expected.len(),
         )
         .unwrap();
         assert_eq!(pivot_req_fast, pivot_req_expected);
         assert_eq!(
-            encode_pivot_sync_request_line_bounded(7, 42, 13, &pivot_patch, pivot_json.len() - 1)
-                .unwrap_err(),
+            encode_pivot_sync_request_line_bounded(
+                7,
+                42,
+                13,
+                &pivot_patch,
+                pivot_req_expected.len() - 1,
+            )
+            .unwrap_err(),
             "透视表同步操作超过单条消息上限"
         );
 
@@ -6233,7 +6420,7 @@ mod shift_journal_tests {
                 phase,
                 9,
                 &shift_patch,
-                shift_json.len(),
+                cs_req_expected.len(),
             )
             .unwrap();
             assert_eq!(cs_req_fast, cs_req_expected, "CellShiftRequest mismatch for {phase:?}");
@@ -6244,7 +6431,7 @@ mod shift_journal_tests {
                     phase,
                     9,
                     &shift_patch,
-                    shift_json.len() - 1,
+                    cs_req_expected.len() - 1,
                 )
                 .unwrap_err(),
                 "局部插删操作超过协作单条消息上限"
@@ -6715,5 +6902,302 @@ mod shift_journal_tests {
         // Once invalidated by the rename above, subsequent frames short-circuit in O(1).
         host.sync_app_overlay_state_stamped(&wb, 12, 1, false);
         assert_eq!(host.overlay_hash_runs_for_test(), after_first + 2);
+    }
+
+    #[test]
+    fn h6_bounded_request_encoders_subtract_wrapper_overhead_and_enforce_pivot_32mib_cap() {
+        let rt_patch = RoomTxPatch::DefinedNames(sheetcore::tx::DefinedNamesPatch {
+            sheet_names: vec![(0, "Sheet1".into())],
+            before: Vec::new(),
+            after: vec![("TaxRate".into(), None, "=0.13".into())],
+        });
+        let full_rt = encode_room_tx_request_line_bounded(
+            2,
+            10,
+            CellShiftPhase::Forward,
+            0,
+            &rt_patch,
+            MAX_PLAIN_LINE,
+        )
+        .expect("room_tx fits normal limit");
+        // Exact total length passes; 1 byte tighter MUST fail (proving wrapper prefix + `}` is accounted for).
+        assert!(encode_room_tx_request_line_bounded(
+            2,
+            10,
+            CellShiftPhase::Forward,
+            0,
+            &rt_patch,
+            full_rt.len(),
+        )
+        .is_ok());
+        assert!(encode_room_tx_request_line_bounded(
+            2,
+            10,
+            CellShiftPhase::Forward,
+            0,
+            &rt_patch,
+            full_rt.len() - 1,
+        )
+        .is_err());
+
+        let mut wb = sheetcore::Workbook::new_blank();
+        wb.sheets[0].set(0, 0, sheetcore::Cell { value: sheetcore::Value::Number(1.0), formula: None });
+        let cs_patch = CellShiftPatch::prepare(
+            &wb,
+            0,
+            sheetcore::structural::CellShift::new(
+                (0, 0, 0, 0),
+                sheetcore::cells::Shift::Vertical,
+                true,
+            ),
+        )
+        .expect("prepare CellShiftPatch");
+        let full_cs = encode_cell_shift_request_line_bounded(
+            2,
+            11,
+            CellShiftPhase::Forward,
+            0,
+            &cs_patch,
+            MAX_PLAIN_LINE,
+        )
+        .expect("cell_shift fits normal limit");
+        assert!(encode_cell_shift_request_line_bounded(
+            2,
+            11,
+            CellShiftPhase::Forward,
+            0,
+            &cs_patch,
+            full_cs.len(),
+        )
+        .is_ok());
+        assert!(encode_cell_shift_request_line_bounded(
+            2,
+            11,
+            CellShiftPhase::Forward,
+            0,
+            &cs_patch,
+            full_cs.len() - 1,
+        )
+        .is_err());
+
+        let pv_patch = sheetcore::pivot_sync::PivotSyncPatch {
+            label: "刷新透视表".into(),
+            ..Default::default()
+        };
+        let full_pv = encode_pivot_sync_request_line_bounded(2, 12, 0, &pv_patch, MAX_PLAIN_LINE)
+            .expect("pivot_sync fits normal limit");
+        assert!(encode_pivot_sync_request_line_bounded(2, 12, 0, &pv_patch, full_pv.len()).is_ok());
+        assert!(
+            encode_pivot_sync_request_line_bounded(2, 12, 0, &pv_patch, full_pv.len() - 1).is_err()
+        );
+
+        // Verify pivot sync committed line ceiling is strictly <= 32 MiB decode cap.
+        let committed_cap = sheetcore::sync::max_json_frame_bytes_for_tag("PivotSyncCommitted");
+        let req_cap = sheetcore::sync::max_json_frame_bytes_for_tag("PivotSyncRequest");
+        assert_eq!(committed_cap, 32 * 1024 * 1024);
+        assert_eq!(req_cap, 32 * 1024 * 1024);
+        let max_wrapper_sample = encode_pivot_sync_committed_line(u32::MAX, u64::MAX, u64::MAX, u64::MAX, "");
+        assert!(
+            pivot_sync_patch_json_limit() + max_wrapper_sample.len() <= committed_cap,
+            "PivotSyncCommitted total wire line must never exceed 32 MiB decode cap"
+        );
+    }
+
+    #[test]
+    fn h9_check_pivot_sync_locks_rejects_active_lock_on_removed_sheet() {
+        let _env = crate::test_env::TestEnv::new("h9-pivot-removed-sheet-lock");
+        let (host, _port) = host_for_test(1, "Host", "LockDoc", "pw-lock");
+        let mut wb = sheetcore::Workbook::new_blank();
+        wb.sheets.push(sheetcore::Sheet::new("PivotSheet"));
+        let peer = sheetcore::sync::Peer::new(1);
+        host.seed_snapshot(
+            &peer,
+            &wb,
+            sheetcore::sync::Cursor {
+                site: 1,
+                name: "Host".into(),
+                color: 1,
+                sheet: 0,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+        // Simulate site 2 holding an active edit lease on sheet 1 (`PivotSheet`).
+        let shift_host = host.shift_host.as_ref().expect("host shift_host");
+        {
+            let now = shift_host.t0.elapsed().as_millis() as u64;
+            let mut locks = lock_unpoison(&shift_host.locks);
+            locks.request(1, 3, 2, 2, "GuestB", now);
+        }
+        // Empty `cells` and `recompute_targets` — ONLY `removed_sheets: [1]`!
+        let remove_patch = Arc::new(sheetcore::pivot_sync::PivotSyncPatch {
+            label: "撤销新建透视表".into(),
+            removed_sheets: vec![1],
+            removed_sheet_digests: vec![[1u8; 32]],
+            ..Default::default()
+        });
+        let err = host
+            .commit_host_pivot_sync(9001, remove_patch.clone(), None)
+            .expect_err("must reject removing a sheet with an active remote cell lock");
+        assert!(
+            err.contains("GuestB") && err.contains("C4"),
+            "unexpected lock rejection reason: {err}"
+        );
+        // Release the lock -> commit now succeeds!
+        {
+            let mut locks = lock_unpoison(&shift_host.locks);
+            locks.release(1, 3, 2, 2);
+        }
+        host.commit_host_pivot_sync(9002, remove_patch, None)
+            .expect("must allow removing sheet after lock is released");
+    }
+
+    #[test]
+    fn h10_pivot_sync_moved_rules_sets_gen13_flag_and_rejects_legacy_sheet_or_recompute_peers() {
+        let _env = crate::test_env::TestEnv::new("h10-pivot-gen12-and-legacy");
+        let (host, _port) = host_for_test(1, "Host", "H10Doc", "pw-h10");
+        let wb = sheetcore::Workbook::new_blank();
+        let peer = sheetcore::sync::Peer::new(1);
+        host.seed_snapshot(
+            &peer,
+            &wb,
+            sheetcore::sync::Cursor {
+                site: 1,
+                name: "Host".into(),
+                color: 1,
+                sheet: 0,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+        let shift_host = host.shift_host.as_ref().expect("host shift_host");
+
+        // 1. Register a synthetic legacy `!pivot_sync` peer in roster.
+        let mut legacy_caps = sheetcore::sync::ProtocolCapabilities::from_welcome_fields(
+            sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            0, 0, 0, 0, 0,
+            true, true, true, true, true, true, true, true,
+            false, // pivot_sync = false!
+            true, true, true, true, true, false, false,
+        );
+        legacy_caps.pivot_sync = false;
+        let queue = PeerLiveQueue::new(64, 128, 1024 * 1024, Duration::from_secs(5), false);
+        let (legacy_sender, _low_prio) = LiveSender::new(queue, Arc::new(AtomicBool::new(false)));
+        {
+            let mut roster = lock_unpoison(&shift_host.roster);
+            roster.peers.insert(2, (100, legacy_sender, Weak::new()));
+            roster.set_peer_caps(2, 100, legacy_caps);
+            roster.refresh_senders_snapshot();
+        }
+
+        // 1a. Sheet-changing pivot patch MUST be rejected with upgrade message and NOT advance coord_ack_seq!
+        let ins_patch = Arc::new(sheetcore::pivot_sync::PivotSyncPatch {
+            label: "新建透视表工作表".into(),
+            inserted_sheets: vec![sheetcore::pivot_sync::PortableNewSheet::capture(
+                1,
+                &sheetcore::Sheet::new("透视表1"),
+                |id| id,
+            )],
+            ..Default::default()
+        });
+        let err_sheet = host
+            .commit_host_pivot_sync(9101, ins_patch.clone(), None)
+            .expect_err("must reject sheet-changing pivot sync when !pivot_sync peer is present");
+        assert_eq!(err_sheet, LEGACY_PIVOT_SYNC_NEEDS_UPGRADE);
+        assert_eq!(
+            lock_unpoison(&shift_host.transactions).coord_ack_seq,
+            0,
+            "rejected patch must not wedge legacy peer via coord_ack_seq"
+        );
+
+        // 1b. Oversize `recompute_targets` pivot patch MUST also be rejected while `!pivot_sync` peer is present!
+        let recomp_patch = Arc::new(sheetcore::pivot_sync::PivotSyncPatch {
+            label: "超大透视表刷新".into(),
+            recompute_targets: vec![sheetcore::pivot_sync::PivotRecomputeTarget {
+                pivot_id: None,
+                old_sheet: 0,
+                old_rect: Some((0, 0, 5, 5)),
+            }],
+            ..Default::default()
+        });
+        let err_recomp = host
+            .commit_host_pivot_sync(9102, recomp_patch.clone(), None)
+            .expect_err("must reject recompute_targets pivot sync when !pivot_sync peer is present");
+        assert_eq!(err_recomp, LEGACY_PIVOT_SYNC_NEEDS_UPGRADE);
+
+        // 1c. Normal same-sheet `cells` pivot patch still degrades cleanly for legacy peer!
+        let cell_patch = Arc::new(sheetcore::pivot_sync::PivotSyncPatch {
+            label: "同表刷新".into(),
+            cells: vec![sheetcore::pivot_sync::PivotCellPatch {
+                sheet: 0,
+                row: 1,
+                col: 1,
+                value: sheetcore::cell_shift_patch::ShiftValue {
+                    value: sheetcore::sync::ValueWire::Number(42.0),
+                    formula: None,
+                },
+                style_idx: None,
+            }],
+            ..Default::default()
+        });
+        host.commit_host_pivot_sync(9103, cell_patch, None)
+            .expect("same-sheet cell pivot patch still allowed with legacy peer");
+
+        // 2. Remove legacy peer; commit sheet-changing patch + Gen 13 `moved_rules` patch.
+        {
+            let mut roster = lock_unpoison(&shift_host.roster);
+            roster.peers.remove(&2);
+            roster.peer_caps.remove(&2);
+            roster.refresh_senders_snapshot();
+        }
+        host.commit_host_pivot_sync(9104, ins_patch, None)
+            .expect("sheet-changing pivot sync succeeds without legacy peer");
+        assert!(lock_unpoison(&shift_host.transactions).used_pivot_sheet_or_recompute);
+
+        let moved_rules_patch = Arc::new(sheetcore::pivot_sync::PivotSyncPatch {
+            label: "移动透视表及规则".into(),
+            relocation: Some(sheetcore::pivot_sync::PortablePivotRelocation {
+                rules: vec![sheetcore::pivot_sync::MovedSheetRules {
+                    sheet: 0,
+                    formats: None,
+                    validations: None,
+                    columns: vec![(
+                        "Table1".into(),
+                        "Col1".into(),
+                        "=A1".into(),
+                        "=B1".into(),
+                    )],
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(moved_rules_patch.needs_moved_rules_gen13());
+        host.commit_host_pivot_sync(9105, moved_rules_patch, None)
+            .expect("moved_rules pivot sync succeeds with no Gen 12 peers");
+        assert!(
+            lock_unpoison(&shift_host.transactions).used_paste_arrays_links,
+            "H10: commit_host_pivot_sync must set journal.used_paste_arrays_links for Gen 13 moved_rules"
+        );
+
+        // 3. Late-joining Gen 12 peer (`supports_paste_arrays_links() == false`) and `!pivot_sync` peer
+        //    must both be rejected by `capture_intro`!
+        let gen12_caps = sheetcore::sync::ProtocolCapabilities::from_welcome_fields(
+            12,
+            1, 1, 1, 1, 1,
+            true, true, true, true, true, true, true, true,
+            true, true, true, true, true, true, true, true,
+        );
+        assert!(!gen12_caps.supports_paste_arrays_links());
+        let order = lock_unpoison(&shift_host.order);
+        let gen12_err = match shift_host.capture_intro(order, 3, gen12_caps) {
+            Ok(_) => panic!("Gen 12 peer must be rejected after Gen 13 pivot moved_rules commit"),
+            Err(e) => e,
+        };
+        assert!(gen12_err.contains("升级"), "unexpected gen12 error: {gen12_err}");
     }
 }

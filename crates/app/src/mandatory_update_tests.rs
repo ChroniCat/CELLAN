@@ -228,6 +228,199 @@ fn only_current_peer_attempt_can_start_install_and_timeout_allows_retry() {
     assert!(!ui.begin_peer_install(123, 2, "99.1"));
     assert!(ui.begin_peer_install(123, 2, "99.2"));
     assert!(!ui.begin_peer_install(123, 2, "99.2"));
+    assert!(!ui.can_cancel_download());
     assert_eq!(ui.check_peer_timeout(now + Duration::from_secs(120)), None);
     assert!(ui.downloading && ui.required());
+}
+
+#[test]
+fn m6_peer_transfer_absolute_deadline_stops_slow_drip_attack() {
+    let env = TestEnv::new("mandatory-update-m6-deadline");
+    let mut ui = UpdateUiState::default();
+    let offer = peer(&env);
+    assert!(ui.offer(offer, Some(77)));
+    let t0 = Instant::now();
+    ui.downloading = true;
+    ui.peer_transfer = Some((5, t0));
+    // Slow-drip peer sends 2% every 55s (< 60s idle timeout).
+    for step in 1..=5u64 {
+        let ts = t0 + Duration::from_secs(step * 55);
+        assert!(ui.note_peer_progress(77, 5, step * 1024, 50 * 1024, ts));
+        assert_eq!(
+            ui.check_peer_timeout(ts),
+            None,
+            "step {step} ({}s) must still be within 300s absolute cap",
+            step * 55
+        );
+    }
+    // At t0 + 300s (only 25s after the last 55s progress event!), hard absolute deadline MUST fire.
+    assert_eq!(
+        ui.check_peer_timeout(t0 + PEER_TRANSFER_MAX_DURATION),
+        Some(5)
+    );
+    assert!(!ui.downloading);
+    assert!(ui.required());
+    assert!(
+        ui.error.as_deref().is_some_and(|e| e.contains("总耗时")),
+        "expected total-duration timeout message, got {:?}",
+        ui.error
+    );
+}
+
+#[test]
+fn h16_mandatory_update_renders_encrypt_dialog_for_password_protected_guest_copy() {
+    let env = TestEnv::new("mandatory-update-h16-encrypt");
+    let copy_path = env.path("guest-copy.xlsx");
+    env.sc("SC_SAVE_AS", &copy_path.to_string_lossy());
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.wb.host_has_open_password = true;
+    app.wb.sheets[0].set(
+        0,
+        0,
+        sheetcore::Cell {
+            value: sheetcore::Value::Number(42.0),
+            formula: None,
+        },
+    );
+    app.wb.dirty = true;
+    app.app.update_ui.installed_ready_version = Some("99.2".into());
+    assert!(!app.can_manual_restart_after_update());
+
+    // Clicking "另存为副本" on a password-protected collab guest triggers `EncryptDialog::guest_copy`.
+    click(&mut *app, &ctx, tr("另存为副本", "Save a copy"));
+    assert!(
+        app.dialogs.security.enc_dlg.is_some(),
+        "ask_guest_copy_password must open EncryptDialog"
+    );
+
+    // `run_mandatory_update` must render `EncryptDialog` so the guest can finish saving & restart!
+    click(&mut *app, &ctx, tr("不加密", "Don't Encrypt"));
+    assert!(app.dialogs.security.enc_dlg.is_none());
+    let limit = Instant::now() + Duration::from_secs(12);
+    while !app.can_manual_restart_after_update() && Instant::now() < limit {
+        let _ = frame(&mut *app, &ctx, RawInput::default());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        app.can_manual_restart_after_update(),
+        "guest must be able to complete copy save and restart: {}",
+        app.status
+    );
+    assert!(copy_path.is_file());
+    assert_eq!(
+        sheetcore::xlsx::load(&copy_path).unwrap().sheet(0).value(0, 0),
+        sheetcore::Value::Number(42.0)
+    );
+}
+
+#[test]
+fn m10_mandatory_update_exposes_save_without_missing_pictures_escape_for_disconnected_guest() {
+    let env = TestEnv::new("mandatory-update-m10-media");
+    let orig_path = env.path("orig.xlsx");
+    let copy_path = env.path("rescued-copy.xlsx");
+    let mut seed_wb = sheetcore::Workbook::new_blank();
+    seed_wb.sheets[0].set(
+        0,
+        0,
+        sheetcore::Cell {
+            value: sheetcore::Value::Number(88.0),
+            formula: None,
+        },
+    );
+    sheetcore::xlsx::save(&orig_path, &seed_wb).unwrap();
+    env.sc("SC_SAVE_AS", &copy_path.to_string_lossy());
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.wb = sheetcore::xlsx::load(&orig_path).unwrap();
+    // Simulate a disconnected guest with an unhydrated remote picture placeholder.
+    app.wb.sheets[0].pictures.push(sheetcore::pic::Picture {
+        rect: (0, 0, 2, 2),
+        part: "xl/media/missing_remote.png".into(),
+        name: "Missing".into(),
+        ..Default::default()
+    });
+    app.wb.sheets[0].set(
+        0,
+        0,
+        sheetcore::Cell {
+            value: sheetcore::Value::Number(99.0),
+            formula: None,
+        },
+    );
+    app.wb.dirty = true;
+    app.app.update_ui.installed_ready_version = Some("99.2".into());
+
+    // Normal "另存为副本" is blocked by `media_block` (disconnected guest with missing remote picture).
+    click(&mut *app, &ctx, tr("另存为副本", "Save a copy"));
+    assert!(app.wb.dirty && !copy_path.exists());
+
+    // Escape button "不含缺失图片另存" is visible and clickable right inside `update_dialog`.
+    click(
+        &mut *app,
+        &ctx,
+        tr("不含缺失图片另存", "Save without missing pictures"),
+    );
+    let limit = Instant::now() + Duration::from_secs(12);
+    while !app.can_manual_restart_after_update() && Instant::now() < limit {
+        let _ = frame(&mut *app, &ctx, RawInput::default());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        app.can_manual_restart_after_update(),
+        "escape save without missing pictures must finish cleanly: {}",
+        app.status
+    );
+    assert!(copy_path.is_file());
+    assert!(app.wb.sheets[0].pictures.is_empty());
+    assert_eq!(
+        sheetcore::xlsx::load(&copy_path).unwrap().sheet(0).value(0, 0),
+        sheetcore::Value::Number(99.0)
+    );
+}
+
+#[test]
+fn h18_mandatory_update_download_can_be_cancelled_and_never_traps_user() {
+    let env = TestEnv::new("mandatory-update-h18-cancel-ui");
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    let doc_uid = app.doc_uid;
+    assert!(app.app.update_ui.offer(peer(&env), Some(doc_uid)));
+
+    app.app.update_ui.downloading = true;
+    app.app.update_ui.peer_transfer = Some((1, Instant::now()));
+    app.app.update_ui.progress = Some((1024, 60 * 1024 * 1024));
+
+    // User can immediately click "取消下载" while downloading instead of waiting 60s.
+    click(&mut *app, &ctx, tr("取消下载", "Cancel download"));
+    assert!(!app.app.update_ui.downloading);
+    assert!(app.app.update_ui.peer_transfer.is_none());
+    assert!(app.app.update_ui.peer_transfer_started.is_none());
+    assert!(app.app.update_ui.required());
+    assert!(app.app.update_ui.error.is_some());
+
+    // After cancelling, window close is no longer force-rejected with CancelClose for download lock.
+    let mut close = RawInput::default();
+    close
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let out = frame(&mut *app, &ctx, close);
+    assert!(
+        !out.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::CancelClose)
+    );
 }

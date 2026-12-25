@@ -275,6 +275,31 @@ impl LockInfo {
             .filter(|s| !s.is_empty())
             .any(|s| cands.iter().any(|c| c == s))
     }
+
+    /// 判断卡片上的宿主地址是否相对 `prev_addr_spec` 发生了需要重新拨号的变化：
+    /// - 两者候选地址完全无交集（`!matches_addr`）；或
+    /// - 原首选地址已不在新卡片候选中，且新卡片的首选地址未出现在旧地址列表里
+    ///   （兼容宿主机保留不变的 VirtualBox/VMware 副网卡、但主局域网 IP 已切换的场景）。
+    pub fn addr_changed_from(&self, prev_addr_spec: &str) -> bool {
+        let prev: Vec<&str> = prev_addr_spec
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if prev.is_empty() {
+            return false;
+        }
+        let cands = self.candidate_addrs();
+        if cands.is_empty() {
+            return false;
+        }
+        if !prev.iter().any(|p| cands.iter().any(|c| c == p)) {
+            return true;
+        }
+        let prev_primary = prev[0];
+        let new_primary = cands[0].as_str();
+        !cands.iter().any(|c| c == prev_primary) && !prev.contains(&new_primary)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1084,10 +1109,16 @@ pub(crate) fn foreign_save_host(
     Ok(None)
 }
 
+/// 允许的未来墙钟偏差上限（秒），与 `read_join_blocked_hint` 保持一致；
+/// 超出上界的未来心跳不得单凭墙钟判新鲜，须交由 TCP 房间身份探活或同文件系统时钟裁定。
+pub const MAX_FUTURE_SKEW_SECS: u64 = 10;
+
 /// 心跳还新鲜吗（对方是不是还活着）
 pub fn is_fresh(info: &LockInfo) -> bool {
     let now = now_secs();
-    info.beat > 0 && now.saturating_sub(info.beat) <= STALE_SECS
+    info.beat > 0
+        && now.saturating_sub(info.beat) <= STALE_SECS
+        && info.beat <= now.saturating_add(MAX_FUTURE_SKEW_SECS)
 }
 
 /// 这张卡是不是当前进程写的（兼容未带 session 的旧卡片）
@@ -1277,8 +1308,8 @@ pub fn probe_addr(addr: &str) -> bool {
     matches!(probe_socks_parallel(socks, None), ParallelProbeOutcome::Reachable)
 }
 
-/// 探测卡上的主持人。端口可能已被后来的房间重用，所以排除本进程自己的其他房间；
-/// 心跳过期的卡还要核对应答者的房间身份。心跳新鲜的卡说明主持人仍在续期，不必多等一次应答。
+/// 探测卡上的主持人。端口可能已被后来的房间重用，所以排除本进程自己的其他房间，
+/// 并始终携带 `CardIdentity` 核对应答者的房间身份（`room_tag`），杜绝正向时钟偏差或刚崩溃后的端口复用误判存活。
 fn probe_card_host(info: &LockInfo) -> ParallelProbeOutcome {
     let all = collect_probe_socks_for_lock(info);
     let had_addrs = !all.is_empty();
@@ -1292,7 +1323,7 @@ fn probe_card_host(info: &LockInfo) -> ParallelProbeOutcome {
             ParallelProbeOutcome::NoAddrs
         };
     }
-    let card = (!is_fresh(info)).then(|| room_identity::CardIdentity::of(info));
+    let card = Some(room_identity::CardIdentity::of(info));
     probe_socks_parallel(socks, card)
 }
 
@@ -1515,28 +1546,95 @@ impl ProbeCache {
     }
 }
 
+#[cfg(any(windows, test))]
+#[repr(C)]
+struct WinSockAddrIn {
+    sin_family: u16,
+    sin_port: u16,
+    sin_addr: [u8; 4],
+    sin_zero: [u8; 8],
+}
+
+#[cfg(any(windows, test))]
+#[repr(C)]
+struct WinSocketAddress {
+    lp_sockaddr: *const WinSockAddrIn,
+    i_sockaddr_length: i32,
+}
+
+#[cfg(any(windows, test))]
+#[repr(C)]
+struct WinSocketAddressList {
+    i_address_count: i32,
+    address: [WinSocketAddress; 1],
+}
+
+/// 纯指针边界安全解析 `SIO_ADDRESS_LIST_QUERY` 输出缓冲：
+/// 不构造覆盖 1 元素数组的 `&WinSocketAddressList` 或超界 `from_raw_parts`，
+/// 全程基于 `buf.as_ptr()` + `offset_of!` 计算指针，校验 `bytes_ret`、有符号 `i_sockaddr_length`
+/// 与 `lp_sockaddr` 位于 `buf[..bytes_ret]` 内后用 `ptr::read_unaligned` 读取。
+#[cfg(any(windows, test))]
+fn parse_winsock_address_list(buf: &[u64], bytes_ret: usize) -> Vec<std::net::Ipv4Addr> {
+    const AF_INET: u16 = 2;
+    let buf_bytes = buf.len().saturating_mul(core::mem::size_of::<u64>());
+    if bytes_ret > buf_bytes {
+        return Vec::new();
+    }
+    let count_offset = core::mem::offset_of!(WinSocketAddressList, i_address_count);
+    let addr_offset = core::mem::offset_of!(WinSocketAddressList, address);
+    if bytes_ret < addr_offset || bytes_ret < count_offset + core::mem::size_of::<i32>() {
+        return Vec::new();
+    }
+    let base = buf.as_ptr() as *const u8;
+    let base_addr = base as usize;
+    let Some(end_addr) = base_addr.checked_add(bytes_ret) else {
+        return Vec::new();
+    };
+    // SAFETY: `bytes_ret <= buf_bytes` and `count_offset + size_of::<i32>() <= bytes_ret`.
+    let raw_count = unsafe { core::ptr::read_unaligned(base.add(count_offset) as *const i32) };
+    if raw_count <= 0 {
+        return Vec::new();
+    }
+    let item_size = core::mem::size_of::<WinSocketAddress>();
+    let max_items = (bytes_ret - addr_offset) / item_size;
+    let count = (raw_count as usize).min(64).min(max_items);
+    let sa_min_len = core::mem::size_of::<WinSockAddrIn>();
+
+    let mut out = Vec::new();
+    for idx in 0..count {
+        let item_off = addr_offset + idx * item_size;
+        // SAFETY: `item_off + item_size <= bytes_ret <= buf_bytes`, derived from `base` (full `buf` provenance).
+        let item = unsafe {
+            core::ptr::read_unaligned(base.add(item_off) as *const WinSocketAddress)
+        };
+        if item.lp_sockaddr.is_null() || item.i_sockaddr_length < sa_min_len as i32 {
+            continue;
+        }
+        let sa_len = item.i_sockaddr_length as usize;
+        let sa_addr = item.lp_sockaddr as usize;
+        let Some(sa_end) = sa_addr.checked_add(sa_len) else {
+            continue;
+        };
+        if sa_addr < base_addr || sa_end > end_addr {
+            continue;
+        }
+        let sa_off = sa_addr - base_addr;
+        // SAFETY: `sa_off + sa_min_len <= sa_off + sa_len <= bytes_ret <= buf_bytes`.
+        let sa = unsafe { core::ptr::read_unaligned(base.add(sa_off) as *const WinSockAddrIn) };
+        if sa.sin_family == AF_INET {
+            let ip = std::net::Ipv4Addr::from(sa.sin_addr);
+            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                out.push(ip);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(windows)]
 fn winsock_local_ipv4s() -> Vec<std::net::Ipv4Addr> {
     use std::os::windows::io::AsRawSocket;
     const SIO_ADDRESS_LIST_QUERY: u32 = 0x4800_0016;
-    const AF_INET: u16 = 2;
-    #[repr(C)]
-    struct SockAddrIn {
-        sin_family: u16,
-        sin_port: u16,
-        sin_addr: [u8; 4],
-        sin_zero: [u8; 8],
-    }
-    #[repr(C)]
-    struct SocketAddress {
-        lp_sockaddr: *const SockAddrIn,
-        i_sockaddr_length: i32,
-    }
-    #[repr(C)]
-    struct SocketAddressList {
-        i_address_count: i32,
-        address: [SocketAddress; 1],
-    }
     #[link(name = "ws2_32")]
     unsafe extern "system" {
         fn WSAIoctl(
@@ -1572,24 +1670,7 @@ fn winsock_local_ipv4s() -> Vec<std::net::Ipv4Addr> {
     if rc != 0 {
         return Vec::new();
     }
-    let list = unsafe { &*(buf.as_ptr() as *const SocketAddressList) };
-    let count = list.i_address_count.clamp(0, 64) as usize;
-    let items = unsafe { core::slice::from_raw_parts(list.address.as_ptr(), count) };
-    let mut out = Vec::new();
-    for item in items {
-        if !item.lp_sockaddr.is_null()
-            && (item.i_sockaddr_length as usize) >= core::mem::size_of::<SockAddrIn>()
-        {
-            let sa = unsafe { &*item.lp_sockaddr };
-            if sa.sin_family == AF_INET {
-                let ip = std::net::Ipv4Addr::from(sa.sin_addr);
-                if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
-                    out.push(ip);
-                }
-            }
-        }
-    }
-    out
+    parse_winsock_address_list(&buf, bytes_ret as usize)
 }
 
 fn is_tun_ipv4(v4: &std::net::Ipv4Addr) -> bool {
@@ -1972,6 +2053,28 @@ fn discovery_guard_retry(file: &Path) -> std::io::Result<ReclaimGuard> {
     Err(std::io::ErrorKind::WouldBlock.into())
 }
 
+pub(super) fn marker_file_is_stale(path: &Path) -> bool {
+    match fs_file_age_secs(path) {
+        Some(age) => age > STALE_SECS,
+        None => std::fs::metadata(path)
+            .ok()
+            .and_then(|md| md.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .map(|d| d.as_secs() > STALE_SECS)
+            .unwrap_or(false),
+    }
+}
+
+/// Windows NTFS/SMB 下表示锁标记已被对端持有或正处于 `DELETE_ON_CLOSE` 关闭竞态的错误码；
+/// 不可误判为「共享不支持 `DELETE_ON_CLOSE`」而退化打开。
+#[cfg(any(windows, test))]
+fn is_claim_marker_contention_error(err: &std::io::Error) -> bool {
+    // 5 = ERROR_ACCESS_DENIED, 32 = ERROR_SHARING_VIOLATION, 33 = ERROR_LOCK_VIOLATION,
+    // 80 = ERROR_FILE_EXISTS, 183 = ERROR_ALREADY_EXISTS, 303 = ERROR_DELETE_PENDING
+    err.kind() == std::io::ErrorKind::AlreadyExists
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33 | 80 | 183 | 303))
+}
+
 fn claim_marker(claim: PathBuf) -> Option<ReclaimGuard> {
     let acquire = || {
         #[cfg(windows)]
@@ -1980,9 +2083,10 @@ fn claim_marker(claim: PathBuf) -> Option<ReclaimGuard> {
             // Hold the server's exclusive handle throughout the handoff.
             // DELETE_ON_CLOSE removes our own claim even after a process exit.
             // Some NAS/Samba shares reject FILE_FLAG_DELETE_ON_CLOSE or hidden
-            // exclusive opens with PermissionDenied/InvalidInput/Unsupported;
-            // fall back to atomic `create_new` + explicit unlink on drop while
-            // strictly preserving `AlreadyExists` mutual exclusion.
+            // exclusive opens with InvalidInput/Unsupported; fall back to atomic
+            // `create_new` + `.share_mode(0)` + explicit unlink on drop while
+            // treating `AlreadyExists` and transient NTFS/SMB contention errors
+            // (`5`, `32`, `33`, `80`, `183`, `303`) strictly as lock contention.
             match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1995,13 +2099,11 @@ fn claim_marker(claim: PathBuf) -> Option<ReclaimGuard> {
                     _file: Some(file),
                     unlink_on_drop: None,
                 }),
-                Err(e)
-                    if e.kind() != std::io::ErrorKind::AlreadyExists
-                        && !matches!(e.raw_os_error(), Some(32 | 33 | 80 | 183)) =>
-                {
+                Err(e) if !is_claim_marker_contention_error(&e) => {
                     std::fs::OpenOptions::new()
                         .write(true)
                         .create_new(true)
+                        .share_mode(0)
                         .open(&claim)
                         .ok()
                         .map(|file| ReclaimGuard {
@@ -2020,16 +2122,7 @@ fn claim_marker(claim: PathBuf) -> Option<ReclaimGuard> {
     if let Some(guard) = acquire() {
         return Some(guard);
     }
-    let stale = match fs_file_age_secs(&claim) {
-        Some(age) => age > STALE_SECS,
-        None => std::fs::metadata(&claim)
-            .ok()
-            .and_then(|md| md.modified().ok())
-            .and_then(|t| t.elapsed().ok())
-            .map(|d| d.as_secs() > STALE_SECS)
-            .unwrap_or(false),
-    };
-    if stale && claim_stale_file_via_tombstone(&claim) {
+    if marker_file_is_stale(&claim) && claim_stale_file_via_tombstone(&claim) {
         return acquire();
     }
     None
@@ -2121,6 +2214,19 @@ pub fn claim_election_takeover_with_cache(
     won
 }
 
+fn finish_new_election_file(
+    path: &Path,
+    mut file: std::fs::File,
+    write_fn: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let res = write_fn(&mut file);
+    drop(file);
+    if res.is_err() {
+        let _ = remove_file_retry(path);
+    }
+    res
+}
+
 fn claim_current_election(
     file: &Path,
     session: &str,
@@ -2136,10 +2242,11 @@ fn claim_current_election(
             }
             result => result,
         };
-        opened.and_then(|mut f| {
-            f.write_all(body.as_bytes())?;
-            f.flush()?;
-            Ok(())
+        opened.and_then(|f| {
+            finish_new_election_file(&p, f, |file| {
+                file.write_all(body.as_bytes())?;
+                file.flush()
+            })
         })
     };
     let elect_info = read_election_with_retry(file);
@@ -2402,7 +2509,7 @@ pub fn probe_failover_with_cache(
             };
             match probe_cache.probe_host_for_file(file, &info) {
                 HostLiveness::Reachable => {
-                    if is_same_old_host {
+                    if is_same_old_host && !info.addr_changed_from(prev_host_addr) {
                         FailoverProbe::OldHostAlive(info)
                     } else {
                         FailoverProbe::JoinNewHost(info)
@@ -2710,7 +2817,8 @@ fn query_lanman_share_paths() -> Vec<String> {
         if rc != 0 {
             continue;
         }
-        let share_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+        let clamped_name_len = (name_len as usize).min(name_buf.len());
+        let share_name = String::from_utf16_lossy(&name_buf[..clamped_name_len]);
         // 排除 C$/D$/ADMIN$/IPC$ 等隐藏管理共享
         if share_name.ends_with('$') {
             continue;
@@ -3004,6 +3112,11 @@ enum LockIoOp {
         file: PathBuf,
     },
     Flush(std::sync::mpsc::Sender<()>),
+    #[cfg(test)]
+    TestBlock {
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    },
 }
 
 type DirShareResult = (u64, PathBuf, bool, std::io::Result<()>);
@@ -3095,6 +3208,73 @@ thread_local! {
     static IN_LOCK_IO_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+fn lock_io_root_key(file: &Path) -> String {
+    let raw_lossy = file.to_string_lossy();
+    let raw = sheetcore::path_norm::normalize_nfc(&raw_lossy);
+    #[cfg(windows)]
+    {
+        let s = raw.replace('/', "\\");
+        let (body, is_unc) = if s
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("\\\\?\\UNC\\"))
+        {
+            (&s[8..], true)
+        } else if let Some(rest) = s
+            .strip_prefix("\\\\?\\")
+            .or_else(|| s.strip_prefix("\\\\.\\"))
+        {
+            (rest, false)
+        } else if let Some(rest) = s.strip_prefix("\\\\") {
+            (rest, true)
+        } else {
+            (s.as_str(), false)
+        };
+        if is_unc {
+            let mut parts = body.split('\\').filter(|p| !p.is_empty());
+            let server = parts.next().unwrap_or_default().to_lowercase();
+            let share = parts.next().unwrap_or_default().to_lowercase();
+            if !server.is_empty() && !share.is_empty() {
+                return format!("\\\\{server}\\{share}");
+            }
+            if !server.is_empty() {
+                return format!("\\\\{server}");
+            }
+            return "\\\\unc".to_string();
+        }
+        let bytes = body.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return format!("{}:\\", (bytes[0] as char).to_ascii_lowercase());
+        }
+        "default".to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        let mut comps = Path::new(raw.as_ref()).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::RootDir), Some(std::path::Component::Normal(first))) => {
+                format!("/{}", first.to_string_lossy())
+            }
+            (Some(std::path::Component::RootDir), _) => "/".to_string(),
+            _ => "default".to_string(),
+        }
+    }
+}
+
+fn lock_io_op_root_key(op: &LockIoOp) -> Option<String> {
+    match op {
+        LockIoOp::WriteSessionFull { file, .. }
+        | LockIoOp::WithdrawHostSession { file, .. }
+        | LockIoOp::ReleaseElectionFor { file, .. }
+        | LockIoOp::SetDirMarkedShared { file, .. }
+        | LockIoOp::RefreshReadCache { file, .. }
+        | LockIoOp::WriteJoinBlockedHint { file, .. }
+        | LockIoOp::ClearJoinBlockedHint { file } => Some(lock_io_root_key(file)),
+        LockIoOp::Flush(_) => None,
+        #[cfg(test)]
+        LockIoOp::TestBlock { .. } => None,
+    }
+}
+
 fn flush_pending_writes_for_non_worker_read(file: &Path) {
     if LOCK_IO_PENDING_WRITES.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return;
@@ -3102,9 +3282,8 @@ fn flush_pending_writes_for_non_worker_read(file: &Path) {
     if IN_LOCK_IO_WORKER.with(|f| f.get()) {
         return;
     }
-    // Only flush the global async lock-write worker when THIS file's own `.lock` card
-    // has an in-flight write/withdraw; unrelated tabs' SMB heartbeat writes must never
-    // stall saves or reads for another workbook.
+    // Only flush THIS file's own share/volume root worker when THIS file's `.lock` card
+    // has an in-flight write/withdraw; unrelated shares' hung SMB calls never stall reads here.
     let key = pending_write_key_for_lock_path(&lock_path(file));
     let has_pending_for_file = pending_write_lock_paths()
         .lock()
@@ -3113,7 +3292,7 @@ fn flush_pending_writes_for_non_worker_read(file: &Path) {
     if !has_pending_for_file {
         return;
     }
-    let _ = flush_io_queue_timeout(std::time::Duration::from_secs(2));
+    let _ = flush_io_queue_for_path_timeout(file, std::time::Duration::from_secs(2));
 }
 
 fn lock_read_cache(
@@ -3131,8 +3310,262 @@ fn dir_share_results() -> &'static std::sync::Mutex<Vec<(std::time::Instant, Dir
     RESULTS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-static LOCK_IO_TX: std::sync::OnceLock<Option<std::sync::mpsc::Sender<LockIoOp>>> =
-    std::sync::OnceLock::new();
+const MAX_LOCK_IO_WORKERS: usize = 16;
+
+struct LockIoWorker {
+    tx: std::sync::mpsc::Sender<LockIoOp>,
+    in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stalled: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    last_used_seq: std::sync::atomic::AtomicU64,
+}
+
+impl LockIoWorker {
+    fn spawn(seq: u64) -> Option<std::sync::Arc<Self>> {
+        let (tx, rx) = std::sync::mpsc::channel::<LockIoOp>();
+        let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_in_flight = std::sync::Arc::clone(&in_flight);
+        std::thread::Builder::new()
+            .name("cellan-session-lock-io".into())
+            .spawn(move || {
+                struct WorkerInFlightGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+                impl Drop for WorkerInFlightGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    }
+                }
+                IN_LOCK_IO_WORKER.with(|f| f.set(true));
+                let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
+                while let Ok(first) = rx.recv() {
+                    {
+                        let _done = WorkerInFlightGuard(std::sync::Arc::clone(&worker_in_flight));
+                        execute_lock_io_op(first);
+                    }
+                    while let Ok(next) = rx.try_recv() {
+                        let _done = WorkerInFlightGuard(std::sync::Arc::clone(&worker_in_flight));
+                        execute_lock_io_op(next);
+                    }
+                    crate::recalc_sched::collect_current_thread_heap();
+                }
+            })
+            .ok()?;
+        Some(std::sync::Arc::new(Self {
+            tx,
+            in_flight,
+            stalled: std::sync::Mutex::new(None),
+            last_used_seq: std::sync::atomic::AtomicU64::new(seq),
+        }))
+    }
+
+    fn send(&self, op: LockIoOp) -> Result<(), LockIoOp> {
+        self.in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        match self.tx.send(op) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::SendError(unsent)) => {
+                self.in_flight
+                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                Err(unsent)
+            }
+        }
+    }
+
+    fn is_stalled_now(&self) -> bool {
+        let Ok(mut stalled) = self.stalled.lock() else {
+            return false;
+        };
+        if let Some(pending) = stalled.as_ref() {
+            match pending.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+                Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    *stalled = None;
+                }
+            }
+        }
+        false
+    }
+}
+
+const MAX_LOCK_IO_OVERFLOW_ROUTES: usize = 128;
+
+#[derive(Default)]
+struct LockIoPool {
+    workers: std::collections::HashMap<String, std::sync::Arc<LockIoWorker>>,
+    overflow_routes: std::collections::HashMap<String, std::sync::Weak<LockIoWorker>>,
+    next_seq: u64,
+}
+
+impl LockIoPool {
+    fn dispatch_to_root(pool_mutex: &std::sync::Mutex<Self>, root_key: &str, op: LockIoOp) {
+        let send_res = {
+            let Ok(mut pool) = pool_mutex.lock() else {
+                execute_lock_io_op(op);
+                return;
+            };
+            pool.next_seq = pool.next_seq.wrapping_add(1);
+            let seq = pool.next_seq;
+            if let Some(worker) = pool.workers.get(root_key).cloned() {
+                pool.overflow_routes.remove(root_key);
+                worker
+                    .last_used_seq
+                    .store(seq, std::sync::atomic::Ordering::Relaxed);
+                worker.send(op)
+            } else if let Some(worker) = pool
+                .overflow_routes
+                .get(root_key)
+                .and_then(std::sync::Weak::upgrade)
+                .filter(|w| {
+                    !w.is_stalled_now()
+                        && (w.in_flight.load(std::sync::atomic::Ordering::Acquire) > 0
+                            || pool.workers.len() >= MAX_LOCK_IO_WORKERS)
+                })
+            {
+                worker
+                    .last_used_seq
+                    .store(seq, std::sync::atomic::Ordering::Relaxed);
+                worker.send(op)
+            } else {
+                pool.overflow_routes.remove(root_key);
+                if pool.workers.len() >= MAX_LOCK_IO_WORKERS {
+                    // Evict the least-recently-used completely idle, non-stalled worker so thread count
+                    // stays bounded while preserving strict per-path FIFO ordering.
+                    let evict_key = pool
+                        .workers
+                        .iter()
+                        .filter(|(_, w)| {
+                            std::sync::Arc::strong_count(w) == 1
+                                && w.in_flight.load(std::sync::atomic::Ordering::Acquire) == 0
+                                && !w.is_stalled_now()
+                        })
+                        .min_by_key(|(_, w)| {
+                            w.last_used_seq.load(std::sync::atomic::Ordering::Relaxed)
+                        })
+                        .map(|(k, _)| k.clone());
+                    if let Some(k) = evict_key {
+                        pool.workers.remove(&k);
+                        pool.overflow_routes.retain(|_, w| w.strong_count() > 0);
+                    }
+                }
+                if pool.workers.len() < MAX_LOCK_IO_WORKERS {
+                    if let Some(worker) = LockIoWorker::spawn(seq) {
+                        let res = worker.send(op);
+                        pool.workers.insert(root_key.to_owned(), worker);
+                        res
+                    } else {
+                        Err(op)
+                    }
+                } else {
+                    // All MAX_LOCK_IO_WORKERS roots are simultaneously busy/stalled: deterministically
+                    // share a non-stalled worker (never spawning unbounded threads) and record the
+                    // route so `collect_for_path` flushes it and subsequent ops preserve FIFO order.
+                    let mut healthy: Vec<(String, std::sync::Arc<LockIoWorker>)> = pool
+                        .workers
+                        .iter()
+                        .filter(|(_, w)| !w.is_stalled_now())
+                        .map(|(k, w)| (k.clone(), std::sync::Arc::clone(w)))
+                        .collect();
+                    if healthy.is_empty() {
+                        healthy = pool
+                            .workers
+                            .iter()
+                            .map(|(k, w)| (k.clone(), std::sync::Arc::clone(w)))
+                            .collect();
+                    }
+                    healthy.sort_by(|(a, _), (b, _)| a.cmp(b));
+                    if let Some((_, worker)) = healthy.get(hash_root_key(root_key) % healthy.len())
+                    {
+                        if pool.overflow_routes.len() >= MAX_LOCK_IO_OVERFLOW_ROUTES {
+                            pool.overflow_routes.retain(|_, w| {
+                                w.upgrade().is_some_and(|arc| {
+                                    arc.in_flight.load(std::sync::atomic::Ordering::Acquire) > 0
+                                })
+                            });
+                        }
+                        if pool.overflow_routes.len() < MAX_LOCK_IO_OVERFLOW_ROUTES {
+                            pool.overflow_routes
+                                .insert(root_key.to_owned(), std::sync::Arc::downgrade(worker));
+                        }
+                        worker
+                            .last_used_seq
+                            .store(seq, std::sync::atomic::Ordering::Relaxed);
+                        worker.send(op)
+                    } else {
+                        Err(op)
+                    }
+                }
+            }
+        };
+        if let Err(unsent) = send_res {
+            execute_lock_io_op(unsent);
+        }
+    }
+
+    fn collect_all(pool_mutex: &std::sync::Mutex<Self>) -> Vec<std::sync::Arc<LockIoWorker>> {
+        let Ok(pool) = pool_mutex.lock() else {
+            return Vec::new();
+        };
+        pool.workers.values().cloned().collect()
+    }
+
+    fn collect_for_path(
+        pool_mutex: &std::sync::Mutex<Self>,
+        file: &Path,
+    ) -> Vec<std::sync::Arc<LockIoWorker>> {
+        let root_key = lock_io_root_key(file);
+        let Ok(pool) = pool_mutex.lock() else {
+            return Vec::new();
+        };
+        if let Some(worker) = pool.workers.get(&root_key) {
+            return vec![std::sync::Arc::clone(worker)];
+        }
+        if let Some(worker) = pool
+            .overflow_routes
+            .get(&root_key)
+            .and_then(std::sync::Weak::upgrade)
+        {
+            return vec![worker];
+        }
+        if pool.workers.len() >= MAX_LOCK_IO_WORKERS {
+            let healthy: Vec<_> = pool
+                .workers
+                .values()
+                .filter(|w| !w.is_stalled_now())
+                .cloned()
+                .collect();
+            return if healthy.is_empty() {
+                pool.workers.values().cloned().collect()
+            } else {
+                healthy
+            };
+        }
+        Vec::new()
+    }
+}
+
+fn lock_io_pool() -> &'static std::sync::Mutex<LockIoPool> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<LockIoPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(LockIoPool::default()))
+}
+
+fn hash_root_key(key: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in key.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h as usize
+}
+
+fn dispatch_lock_io_to_root(root_key: &str, op: LockIoOp) {
+    LockIoPool::dispatch_to_root(lock_io_pool(), root_key, op);
+}
+
+fn collect_all_lock_io_workers() -> Vec<std::sync::Arc<LockIoWorker>> {
+    LockIoPool::collect_all(lock_io_pool())
+}
+
+fn collect_lock_io_worker_for_path(file: &Path) -> Vec<std::sync::Arc<LockIoWorker>> {
+    LockIoPool::collect_for_path(lock_io_pool(), file)
+}
 
 fn execute_lock_io_op(op: LockIoOp) {
     struct PendingWriteGuard {
@@ -3266,30 +3699,12 @@ fn execute_lock_io_op(op: LockIoOp) {
         LockIoOp::Flush(ack) => {
             let _ = ack.send(());
         }
+        #[cfg(test)]
+        LockIoOp::TestBlock { entered, release } => {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
     }
-}
-
-fn lock_io_sender() -> Option<&'static std::sync::mpsc::Sender<LockIoOp>> {
-    LOCK_IO_TX
-        .get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<LockIoOp>();
-            std::thread::Builder::new()
-                .name("cellan-session-lock-io".into())
-                .spawn(move || {
-                    IN_LOCK_IO_WORKER.with(|f| f.set(true));
-                    let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
-                    while let Ok(first) = rx.recv() {
-                        execute_lock_io_op(first);
-                        while let Ok(next) = rx.try_recv() {
-                            execute_lock_io_op(next);
-                        }
-                        crate::recalc_sched::collect_current_thread_heap();
-                    }
-                })
-                .ok()
-                .map(|_| tx)
-        })
-        .as_ref()
 }
 
 fn dispatch_lock_io(op: LockIoOp) {
@@ -3309,13 +3724,8 @@ fn dispatch_lock_io(op: LockIoOp) {
     if tracks_write {
         LOCK_IO_PENDING_WRITES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
-    if let Some(tx) = lock_io_sender() {
-        if let Err(std::sync::mpsc::SendError(unsent)) = tx.send(op) {
-            execute_lock_io_op(unsent);
-        }
-    } else {
-        execute_lock_io_op(op);
-    }
+    let root_key = lock_io_op_root_key(&op).unwrap_or_else(|| "default".to_string());
+    dispatch_lock_io_to_root(&root_key, op);
 }
 
 /// Immediately invalidate cached `session_lock::read` data for `file` and fence any
@@ -3510,57 +3920,112 @@ pub(crate) fn enqueue_clear_join_blocked_hint(file: PathBuf) {
 /// Longest a UI-thread caller waits for queued lock-file I/O.
 const UI_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// UI-thread variant of [`flush_io_queue_timeout`]. A disconnected share can block the worker
-/// inside a system call for minutes. After one timed-out wait, later calls return `false` at once
-/// until the worker moves again, so closing several tabs or the window does not add up the waits.
-pub(crate) fn flush_io_queue_bounded() -> bool {
-    static STALLED: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> =
-        std::sync::Mutex::new(None);
-    let Some(tx) = LOCK_IO_TX.get().and_then(Option::as_ref) else {
-        return true;
-    };
-    let mut stalled = STALLED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(pending) = stalled.as_ref()
-        && matches!(pending.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
-    {
-        return false;
-    }
-    *stalled = None;
-    let (ack_tx, ack_rx) = std::sync::mpsc::channel();
-    if tx.send(LockIoOp::Flush(ack_tx)).is_err() {
+fn flush_workers_bounded(workers: &[std::sync::Arc<LockIoWorker>]) -> bool {
+    if workers.is_empty() {
         return true;
     }
-    if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = ack_rx.recv_timeout(UI_FLUSH_WAIT) {
-        *stalled = Some(ack_rx);
-        return false;
+    let mut all_flushed = true;
+    let mut waiting = Vec::with_capacity(workers.len());
+    for worker in workers {
+        if worker.is_stalled_now() {
+            all_flushed = false;
+            continue;
+        }
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        if worker.send(LockIoOp::Flush(ack_tx)).is_ok() {
+            waiting.push((std::sync::Arc::clone(worker), ack_rx));
+        }
     }
-    true
+    if waiting.is_empty() {
+        return all_flushed;
+    }
+    let deadline = std::time::Instant::now() + UI_FLUSH_WAIT;
+    for (worker, ack_rx) in waiting {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = ack_rx.recv_timeout(rem) {
+            if let Ok(mut stalled) = worker.stalled.lock() {
+                if stalled.is_none() {
+                    *stalled = Some(ack_rx);
+                }
+            }
+            all_flushed = false;
+        }
+    }
+    all_flushed
 }
 
-/// Wait until all previously enqueued `session_lock` background I/O operations have finished.
-/// Unbounded, so tests only: production code must use a bounded variant.
+fn flush_workers_timeout(
+    workers: &[std::sync::Arc<LockIoWorker>],
+    timeout: std::time::Duration,
+) -> bool {
+    if workers.is_empty() {
+        return true;
+    }
+    let mut waiting = Vec::with_capacity(workers.len());
+    for worker in workers {
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        if worker.send(LockIoOp::Flush(ack_tx)).is_ok() {
+            waiting.push(ack_rx);
+        }
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let mut all_ok = true;
+    for ack_rx in waiting {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = ack_rx.recv_timeout(rem) {
+            all_ok = false;
+        }
+    }
+    all_ok
+}
+
+/// UI-thread variant of [`flush_io_queue_timeout`]. A disconnected share can block its own
+/// per-root worker inside a system call for minutes. After one timed-out wait, that root is marked
+/// stalled so later calls do not repeat the wait, while every healthy share/volume root continues
+/// to flush cleanly in parallel.
+pub(crate) fn flush_io_queue_bounded() -> bool {
+    let workers = collect_all_lock_io_workers();
+    flush_workers_bounded(&workers)
+}
+
+/// Flush only the `LOCK_IO` worker owning `file`'s share/volume root with UI-bounded timeout,
+/// so a stalled SMB share on another tab never blocks or delays flushing a healthy workbook.
+pub(crate) fn flush_io_queue_bounded_for_path(file: &Path) -> bool {
+    let workers = collect_lock_io_worker_for_path(file);
+    flush_workers_bounded(&workers)
+}
+
+/// Wait up to `timeout` for previously enqueued `session_lock` I/O on `file`'s share/volume root.
+pub(crate) fn flush_io_queue_for_path_timeout(
+    file: &Path,
+    timeout: std::time::Duration,
+) -> bool {
+    let workers = collect_lock_io_worker_for_path(file);
+    flush_workers_timeout(&workers, timeout)
+}
+
+/// Wait until all previously enqueued `session_lock` background I/O operations across all roots
+/// have finished. Unbounded, so tests only: production code must use a bounded variant.
 #[cfg(test)]
 pub(crate) fn flush_io_queue() {
-    let Some(tx) = LOCK_IO_TX.get().and_then(Option::as_ref) else {
-        return;
-    };
-    let (ack_tx, ack_rx) = std::sync::mpsc::channel();
-    if tx.send(LockIoOp::Flush(ack_tx)).is_ok() {
+    let workers = collect_all_lock_io_workers();
+    let mut waiting = Vec::with_capacity(workers.len());
+    for worker in workers {
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        if worker.send(LockIoOp::Flush(ack_tx)).is_ok() {
+            waiting.push(ack_rx);
+        }
+    }
+    for ack_rx in waiting {
         let _ = ack_rx.recv();
     }
 }
 
 /// Wait up to `timeout` for all previously enqueued `session_lock` background I/O operations
-/// to complete. Returns `true` if flushed (or worker never started), `false` on timeout.
+/// to complete. Returns `true` if flushed (or no worker started), `false` on timeout.
 pub(crate) fn flush_io_queue_timeout(timeout: std::time::Duration) -> bool {
-    let Some(tx) = LOCK_IO_TX.get().and_then(Option::as_ref) else {
-        return true;
-    };
-    let (ack_tx, ack_rx) = std::sync::mpsc::channel();
-    if tx.send(LockIoOp::Flush(ack_tx)).is_err() {
-        return true;
-    }
-    ack_rx.recv_timeout(timeout).is_ok()
+    let workers = collect_all_lock_io_workers();
+    flush_workers_timeout(&workers, timeout)
 }
 
 #[cfg(test)]
@@ -5010,5 +5475,559 @@ beat={}
             pending_write_key_for_lock_path(&lock_path(&nfc_file)),
             pending_write_key_for_lock_path(&lock_path(&nfd_file))
         );
+    }
+
+    #[test]
+    fn h2_per_root_lock_io_isolates_stalled_share_from_healthy_share_and_preserves_fifo() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                lock_io_root_key(Path::new(r"\\NAS01\Finance\2026\a.xlsx")),
+                r"\\nas01\finance"
+            );
+            assert_eq!(
+                lock_io_root_key(Path::new(r"\\?\UNC\nas01\FINANCE\sub\b.xlsx")),
+                r"\\nas01\finance"
+            );
+            assert_eq!(
+                lock_io_root_key(Path::new("//NAS01/HR/c.xlsx")),
+                r"\\nas01\hr"
+            );
+            assert_ne!(
+                lock_io_root_key(Path::new(r"\\NAS01\Finance\a.xlsx")),
+                lock_io_root_key(Path::new(r"\\NAS01\HR\b.xlsx"))
+            );
+            assert_eq!(lock_io_root_key(Path::new(r"Z:\team\a.xlsx")), r"z:\");
+            assert_eq!(lock_io_root_key(Path::new(r"\\?\z:/team/b.xlsx")), r"z:\");
+            assert_ne!(
+                lock_io_root_key(Path::new(r"Z:\team\a.xlsx")),
+                lock_io_root_key(Path::new(r"C:\local\b.xlsx"))
+            );
+        }
+
+        let dir = crate::test_env::scratch("h2-per-root-lock-io");
+        std::fs::create_dir_all(&dir).unwrap();
+        let healthy_file = dir.join("healthy.xlsx");
+        std::fs::write(&healthy_file, b"x").unwrap();
+
+        // Use an isolated LockIoPool instance exercising the exact production dispatch/flush
+        // code paths without blocking global pool tests running in parallel.
+        let pool = std::sync::Mutex::new(LockIoPool::default());
+        let hung_root = r"\\mock-hung-nas\share1";
+        let healthy_root = lock_io_root_key(&healthy_file);
+        assert_ne!(hung_root, healthy_root);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        struct UnblockGuard(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for UnblockGuard {
+            fn drop(&mut self) {
+                self.0.take();
+            }
+        }
+        let mut guard = UnblockGuard(Some(release_tx));
+
+        LockIoPool::dispatch_to_root(
+            &pool,
+            hung_root,
+            LockIoOp::TestBlock {
+                entered: entered_tx,
+                release: release_rx,
+            },
+        );
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("mock hung root worker must enter TestBlock");
+
+        // 1. While hung_root is completely stalled, healthy_root completes write -> withdraw -> callback
+        //    in FIFO order with zero head-of-line blocking!
+        assert!(claim_election_for(&healthy_file, "sess-h2-ok"));
+        let cb_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cb_done_clone = std::sync::Arc::clone(&cb_done);
+        let t0 = std::time::Instant::now();
+        // Register pending-write accounting to mirror `dispatch_lock_io`.
+        let key = pending_write_key_for_lock_path(&lock_path(&healthy_file));
+        register_pending_write_path(&key);
+        LOCK_IO_PENDING_WRITES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        LockIoPool::dispatch_to_root(
+            &pool,
+            &healthy_root,
+            LockIoOp::WriteSessionFull {
+                file: healthy_file.clone(),
+                host: "127.0.0.1:7878".into(),
+                hosts: vec!["127.0.0.1:7878".into()],
+                user: "Host2".into(),
+                session: "sess-h2-ok".into(),
+                started_ms: 1000,
+                secret: String::new(),
+                peer_count: Some(1),
+                refresh_election: true,
+            },
+        );
+        register_pending_write_path(&key);
+        LOCK_IO_PENDING_WRITES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        LockIoPool::dispatch_to_root(
+            &pool,
+            &healthy_root,
+            LockIoOp::WithdrawHostSession {
+                file: healthy_file.clone(),
+                session: "sess-h2-ok".into(),
+                after: Some(Box::new(move || {
+                    cb_done_clone.store(true, std::sync::atomic::Ordering::Release);
+                })),
+            },
+        );
+        let healthy_workers = LockIoPool::collect_for_path(&pool, &healthy_file);
+        assert!(
+            flush_workers_bounded(&healthy_workers),
+            "per-path bounded flush on healthy share must succeed immediately despite stalled share"
+        );
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(800),
+            "healthy share took too long: {:?}",
+            t0.elapsed()
+        );
+        assert!(cb_done.load(std::sync::atomic::Ordering::Acquire));
+        assert!(read(&healthy_file).is_none());
+        assert!(!elect_path(&healthy_file).exists());
+
+        // 2. Global bounded flush across all roots: marks hung_root stalled and returns false,
+        //    yet STILL flushes a newly enqueued write on healthy_root!
+        assert!(claim_election_for(&healthy_file, "sess-h2-ok2"));
+        register_pending_write_path(&key);
+        LOCK_IO_PENDING_WRITES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        LockIoPool::dispatch_to_root(
+            &pool,
+            &healthy_root,
+            LockIoOp::WriteSessionFull {
+                file: healthy_file.clone(),
+                host: "127.0.0.1:7879".into(),
+                hosts: vec!["127.0.0.1:7879".into()],
+                user: "Host2".into(),
+                session: "sess-h2-ok2".into(),
+                started_ms: 2000,
+                secret: String::new(),
+                peer_count: Some(1),
+                refresh_election: true,
+            },
+        );
+        let all_workers = LockIoPool::collect_all(&pool);
+        assert!(!flush_workers_bounded(&all_workers));
+        assert_eq!(
+            read(&healthy_file).map(|i| i.session),
+            Some("sess-h2-ok2".to_string()),
+            "healthy root must be flushed even when another root times out"
+        );
+
+        // 3. Subsequent global bounded flush skips already-stalled hung_root immediately (< 500ms)
+        //    while still flushing another withdraw on healthy_root!
+        register_pending_write_path(&key);
+        LOCK_IO_PENDING_WRITES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        LockIoPool::dispatch_to_root(
+            &pool,
+            &healthy_root,
+            LockIoOp::WithdrawHostSession {
+                file: healthy_file.clone(),
+                session: "sess-h2-ok2".into(),
+                after: None,
+            },
+        );
+        let t1 = std::time::Instant::now();
+        assert!(!flush_workers_bounded(&all_workers));
+        assert!(
+            t1.elapsed() < std::time::Duration::from_millis(500),
+            "subsequent flush must skip already-stalled root without waiting again: {:?}",
+            t1.elapsed()
+        );
+        assert!(
+            read(&healthy_file).is_none(),
+            "healthy root withdraw must complete even when hung_root is already marked stalled"
+        );
+
+        // 4. Once hung_root unblocks, bounded flush recovers and returns true.
+        guard.0.take();
+        assert!(flush_workers_timeout(
+            &all_workers,
+            std::time::Duration::from_secs(5)
+        ));
+        assert!(flush_workers_bounded(&all_workers));
+
+        // 5. Overflow routing (> MAX_LOCK_IO_WORKERS simultaneously busy roots):
+        //    root #17 shares a healthy worker AND `collect_for_path` MUST still find & flush it!
+        let ov_pool = std::sync::Mutex::new(LockIoPool::default());
+        let mut ov_releases = Vec::new();
+        let mut ov_entered = Vec::new();
+        // Occupy slots 0..MAX_LOCK_IO_WORKERS-1 with blocked workers, leaving slot MAX-1 healthy & busy briefly.
+        for i in 0..MAX_LOCK_IO_WORKERS {
+            let root = format!(r"\\mock-busy-{i}\share");
+            let (etx, erx) = std::sync::mpsc::channel();
+            let (rtx, rrx) = std::sync::mpsc::channel();
+            LockIoPool::dispatch_to_root(
+                &ov_pool,
+                &root,
+                LockIoOp::TestBlock {
+                    entered: etx,
+                    release: rrx,
+                },
+            );
+            ov_entered.push(erx);
+            ov_releases.push(rtx);
+        }
+        for erx in ov_entered {
+            erx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        }
+        // Unblock the last slot only AFTER verifying it is still counted as a busy worker? Better:
+        // keep 15 blocked and 1 running a callback that finishes once we check, OR unblock all right
+        // after dispatching root #17 so root #17 definitely hits the overflow branch (`workers.len() == 16`).
+        assert!(claim_election_for(&healthy_file, "sess-h2-overflow"));
+        register_pending_write_path(&key);
+        LOCK_IO_PENDING_WRITES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        LockIoPool::dispatch_to_root(
+            &ov_pool,
+            &healthy_root,
+            LockIoOp::WriteSessionFull {
+                file: healthy_file.clone(),
+                host: "127.0.0.1:7880".into(),
+                hosts: vec!["127.0.0.1:7880".into()],
+                user: "OverflowHost".into(),
+                session: "sess-h2-overflow".into(),
+                started_ms: 3000,
+                secret: String::new(),
+                peer_count: Some(1),
+                refresh_election: true,
+            },
+        );
+        let ov_for_path = LockIoPool::collect_for_path(&ov_pool, &healthy_file);
+        assert!(
+            !ov_for_path.is_empty(),
+            "collect_for_path MUST return the shared worker for overflow root #17"
+        );
+        // Unblock the 16 busy roots and verify flushing `ov_for_path` commits root #17 to disk.
+        drop(ov_releases);
+        assert!(flush_workers_timeout(
+            &ov_for_path,
+            std::time::Duration::from_secs(5)
+        ));
+        assert_eq!(
+            read(&healthy_file).map(|i| i.session),
+            Some("sess-h2-overflow".to_string()),
+            "overflow root #17 write must be flushed via collect_for_path"
+        );
+        withdraw_host_session(&healthy_file, "sess-h2-overflow");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h3_probe_failover_detects_same_session_host_ip_change() {
+        let dir = crate::test_env::scratch("h3-same-session-ip-change");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("ip_move.xlsx");
+        std::fs::write(&f, b"x").unwrap();
+
+        let new_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let new_addr = new_listener.local_addr().unwrap().to_string();
+        assert!(claim_election_for(&f, "sess-same-host"));
+        write_session_full(
+            &f,
+            &new_addr,
+            &[new_addr.clone(), "192.168.56.1:7878".into()],
+            "HostA",
+            "sess-same-host",
+            1000,
+            "sec",
+            Some(2),
+        )
+        .unwrap();
+
+        // 1. Disjoint old IP -> JoinNewHost even though session_id is identical!
+        match probe_failover(
+            &f,
+            None,
+            Some("sess-same-host"),
+            "192.168.1.99:7878",
+            false,
+        ) {
+            FailoverProbe::JoinNewHost(info) => {
+                assert_eq!(info.session, "sess-same-host");
+                assert_eq!(info.host, new_addr);
+            }
+            other => panic!("expected JoinNewHost on host IP change, got {other:?}"),
+        }
+
+        // 2. Primary LAN IP changed while secondary VirtualBox virtual NIC stayed in both lists -> JoinNewHost!
+        match probe_failover(
+            &f,
+            None,
+            Some("sess-same-host"),
+            "192.168.1.99:7878,192.168.56.1:7878",
+            false,
+        ) {
+            FailoverProbe::JoinNewHost(info) => {
+                assert_eq!(info.session, "sess-same-host");
+                assert_eq!(info.host, new_addr);
+            }
+            other => panic!(
+                "expected JoinNewHost when primary IP changed alongside shared virtual NIC, got {other:?}"
+            ),
+        }
+
+        // 3. Same primary IP -> OldHostAlive (no spurious reconnect loop).
+        match probe_failover(&f, None, Some("sess-same-host"), &new_addr, false) {
+            FailoverProbe::OldHostAlive(info) => {
+                assert_eq!(info.session, "sess-same-host");
+            }
+            other => panic!("expected OldHostAlive when address matches, got {other:?}"),
+        }
+
+        drop(new_listener);
+        withdraw_host_session(&f, "sess-same-host");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h4_is_fresh_rejects_future_clock_skew_and_probe_checks_room_tag_even_when_fresh() {
+        let dir = crate::test_env::scratch("h4-future-skew-and-room-tag");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("skew.xlsx");
+        std::fs::write(&f, b"x").unwrap();
+        ensure_sidecar_dir(&f).unwrap();
+
+        let make_card = |addr: &str, beat: u64, session: &str| {
+            let body = format!(
+                "version=2\nfile=skew.xlsx\nhost={addr}\nhosts={addr}\nuser=SkewHost\nmachine=REMOTE\npid=77\nbeat={beat}\nsession={session}\nstarted_ms=1000\nproto_gen={}\nmin_proto_gen={}\n",
+                sheetcore::sync::PROTOCOL_GEN_CURRENT,
+                sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            );
+            std::fs::write(lock_path(&f), body).unwrap();
+        };
+
+        // Start a mock room answering with a DIFFERENT room_tag (reused port!).
+        let other_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let reused_addr = other_listener.local_addr().unwrap().to_string();
+        let other_tag = room_tag("sess-other-room");
+        let greeting = serde_json::to_string(&sheetcore::sync::Msg::ChallengeSalt {
+            nonce: 1,
+            salt: sheetcore::wire::b64_encode(&[1; 16]),
+            room_salt: sheetcore::wire::b64_encode(&[2; 16]),
+            protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+            min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            room_tag: other_tag,
+        })
+        .unwrap();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in other_listener.incoming().flatten() {
+                let mut stream = stream;
+                let _ = writeln!(stream, "{greeting}");
+                held.push(stream);
+            }
+        });
+
+        // 1. Small forward skew within MAX_FUTURE_SKEW_SECS is still fresh,
+        //    large forward skew (+1 hour) is rejected by `is_fresh`.
+        make_card(&reused_addr, now_secs() + 5, "sess-crashed-old");
+        let small_skew = read(&f).unwrap();
+        assert!(is_fresh(&small_skew));
+
+        make_card(&reused_addr, now_secs() + 3600, "sess-crashed-old");
+        let future_skew = read(&f).unwrap();
+        assert!(
+            !is_fresh(&future_skew),
+            "future timestamp beyond MAX_FUTURE_SKEW_SECS must NOT be considered fresh"
+        );
+        assert_eq!(
+            probe_host(&future_skew),
+            HostLiveness::Dead,
+            "future-skewed card on port reused by another room must be Dead"
+        );
+
+        // 2. Aged file + future-skewed beat + port reused by another room -> Dead (NOT Reachable).
+        backdate_mtime(&lock_path(&f), STALE_SECS + 60);
+        assert_eq!(
+            probe_host_for_file(&f, &future_skew),
+            HostLiveness::Dead,
+            "aged lock card with future clock skew on reused port must be Dead"
+        );
+
+        // 3. Even a freshly-written card (`is_fresh == true`) MUST still verify `CardIdentity`
+        //    and NEVER report `Reachable` when a different room answers the port!
+        make_card(&reused_addr, now_secs(), "sess-crashed-old");
+        let fresh_wrong_port = read(&f).unwrap();
+        assert!(is_fresh(&fresh_wrong_port));
+        assert_eq!(
+            probe_host_for_file(&f, &fresh_wrong_port),
+            HostLiveness::UnreachableButFresh,
+            "fresh card pointing to another room on reused port must NEVER be Reachable"
+        );
+        backdate_mtime(&lock_path(&f), STALE_SECS + 60);
+        assert_eq!(
+            probe_host_for_file(&f, &fresh_wrong_port),
+            HostLiveness::Dead,
+            "aged card with fresh-looking beat on reused port must be Dead"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m1_parse_winsock_address_list_handles_multi_addr_and_rejects_malformed_bounds() {
+        const AF_INET: u16 = 2;
+        let addr_off = core::mem::offset_of!(WinSocketAddressList, address);
+        let item_sz = core::mem::size_of::<WinSocketAddress>();
+        let sa_sz = core::mem::size_of::<WinSockAddrIn>();
+
+        // Build a synthetic buffer with 4 entries:
+        // [0] 192.168.10.5 (valid LAN)
+        // [1] 127.0.0.1    (loopback -> filtered)
+        // [2] 169.254.1.9  (link-local -> filtered)
+        // [3] 10.20.30.40  (valid LAN, intentionally stored at an unaligned byte offset!)
+        let mut buf = vec![0u64; 64];
+        let base = buf.as_mut_ptr() as *mut u8;
+        let sa_start = addr_off + 4 * item_sz;
+        let sa_offsets = [sa_start, sa_start + sa_sz, sa_start + 2 * sa_sz, sa_start + 3 * sa_sz + 1];
+        let addrs: [[u8; 4]; 4] = [
+            [192, 168, 10, 5],
+            [127, 0, 0, 1],
+            [169, 254, 1, 9],
+            [10, 20, 30, 40],
+        ];
+        let total_bytes = sa_offsets[3] + sa_sz;
+        unsafe {
+            core::ptr::write_unaligned(base as *mut i32, 4i32);
+            for i in 0..4 {
+                let sa_ptr = base.add(sa_offsets[i]);
+                let sa = WinSockAddrIn {
+                    sin_family: AF_INET,
+                    sin_port: 0,
+                    sin_addr: addrs[i],
+                    sin_zero: [0; 8],
+                };
+                core::ptr::write_unaligned(sa_ptr as *mut WinSockAddrIn, sa);
+                let item = WinSocketAddress {
+                    lp_sockaddr: sa_ptr as *const WinSockAddrIn,
+                    i_sockaddr_length: sa_sz as i32,
+                };
+                core::ptr::write_unaligned(
+                    base.add(addr_off + i * item_sz) as *mut WinSocketAddress,
+                    item,
+                );
+            }
+        }
+        assert_eq!(
+            parse_winsock_address_list(&buf, total_bytes),
+            vec![
+                std::net::Ipv4Addr::new(192, 168, 10, 5),
+                std::net::Ipv4Addr::new(10, 20, 30, 40),
+            ]
+        );
+
+        // Truncated bytes_ret cuts off entry 3's sockaddr -> only entry 0 survives.
+        assert_eq!(
+            parse_winsock_address_list(&buf, sa_offsets[3] + sa_sz - 1),
+            vec![std::net::Ipv4Addr::new(192, 168, 10, 5)]
+        );
+        // bytes_ret larger than buffer -> empty.
+        assert!(parse_winsock_address_list(&buf, buf.len() * 8 + 1).is_empty());
+        // bytes_ret smaller than header -> empty.
+        assert!(parse_winsock_address_list(&buf, 2).is_empty());
+
+        // Negative i_sockaddr_length and out-of-bounds lp_sockaddr must be ignored safely.
+        unsafe {
+            let bad_neg = WinSocketAddress {
+                lp_sockaddr: base.add(sa_offsets[0]) as *const WinSockAddrIn,
+                i_sockaddr_length: -1,
+            };
+            core::ptr::write_unaligned(
+                base.add(addr_off) as *mut WinSocketAddress,
+                bad_neg,
+            );
+            let bad_oob = WinSocketAddress {
+                lp_sockaddr: base.add(total_bytes + 64) as *const WinSockAddrIn,
+                i_sockaddr_length: sa_sz as i32,
+            };
+            core::ptr::write_unaligned(
+                base.add(addr_off + 3 * item_sz) as *mut WinSocketAddress,
+                bad_oob,
+            );
+        }
+        assert!(parse_winsock_address_list(&buf, total_bytes).is_empty());
+
+        // Negative i_address_count -> empty.
+        unsafe {
+            core::ptr::write_unaligned(base as *mut i32, -5i32);
+        }
+        assert!(parse_winsock_address_list(&buf, total_bytes).is_empty());
+    }
+
+    #[test]
+    fn m2_claim_marker_contention_errors_and_stale_only_dead_cleanup() {
+        // 5 (ERROR_ACCESS_DENIED) and 303 (ERROR_DELETE_PENDING) must be classified as lock contention.
+        for code in [5, 32, 33, 80, 183, 303] {
+            let err = std::io::Error::from_raw_os_error(code);
+            assert!(
+                is_claim_marker_contention_error(&err),
+                "OS error {code} must be treated as lock contention"
+            );
+        }
+        assert!(is_claim_marker_contention_error(&std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "exists"
+        )));
+        for non_contention in [1, 50, 87] {
+            let err = std::io::Error::from_raw_os_error(non_contention);
+            assert!(
+                !is_claim_marker_contention_error(&err),
+                "OS error {non_contention} should allow fallback"
+            );
+        }
+
+        // cleanup_stale_aux_files deletes only `.dead-*` older than STALE_SECS, preserving fresh ones.
+        let dir = crate::test_env::scratch("m2-dead-cleanup-age");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("aux.xlsx");
+        std::fs::write(&f, b"x").unwrap();
+        ensure_sidecar_dir(&f).unwrap();
+
+        let fresh_dead = dead_claim_path(&f, "active-contender").unwrap();
+        let stale_dead = dead_claim_path(&f, "abandoned-old").unwrap();
+        std::fs::write(&fresh_dead, b"").unwrap();
+        std::fs::write(&stale_dead, b"").unwrap();
+        backdate_mtime(&stale_dead, STALE_SECS + 30);
+
+        cleanup_stale_aux_files(&f);
+        assert!(
+            fresh_dead.exists(),
+            "fresh active .dead-* marker must survive cleanup_stale_aux_files"
+        );
+        assert!(
+            !stale_dead.exists(),
+            "stale .dead-* marker older than STALE_SECS must be deleted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l2_finish_new_election_file_removes_empty_elect_on_write_error() {
+        let dir = crate::test_env::scratch("l2-elect-write-fail");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("elect_fail.xlsx");
+        std::fs::write(&f, b"x").unwrap();
+        ensure_sidecar_dir(&f).unwrap();
+
+        let ep = elect_path(&f);
+        let created = create_new_hidden(&ep).unwrap();
+        assert!(ep.exists());
+        let res = finish_new_election_file(&ep, created, |_file| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "simulated disk full",
+            ))
+        });
+        assert!(res.is_err());
+        assert!(
+            !ep.exists(),
+            "newly created 0-byte .elect must be unlinked when write/flush fails"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

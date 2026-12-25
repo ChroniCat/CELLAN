@@ -3846,6 +3846,7 @@ impl Sheet {
         let mut snapshot = Self::new(&self.name);
         snapshot.cells = self.cells.clone();
         snapshot.rich_vm = self.rich_vm.clone();
+        snapshot.spilled = self.spilled.clone();
         snapshot.declared_dynamic_formulas = self.declared_dynamic_formulas.clone();
         snapshot.spill_tail_overwritten = self.spill_tail_overwritten;
         snapshot.identity = self.identity;
@@ -4221,9 +4222,10 @@ impl Sheet {
         conflicts.dedup();
         result.spilled = self.spilled.iter().copied().filter(|k|
             !hit(*k) || conflicts.binary_search(&(k.row,k.col)).is_ok()).collect();
-        // Search snapshots omit spill ownership, so staged writes cannot flag
-        // a blocker until we know which live tails survived conflict filtering.
-        result.spill_tail_overwritten |= result.spilled.len() < self.spilled.len();
+        // Recompute from live spill ownership after conflict filtering so a staged write
+        // to a conflicted spilled cell does not leave a stale blocker flag set.
+        result.spill_tail_overwritten =
+            self.spill_tail_overwritten || result.spilled.len() < self.spilled.len();
         Some(conflicts)
     }
 
@@ -11099,5 +11101,30 @@ mod store_edit_perf_regression_tests {
         wb.clear_cell_preserving_protection(0, 2, 1, &mut prot_cache);
         assert_eq!(wb.sheets[0].value(2, 1), Value::Empty);
         check_flags(&wb, 2, "clear_cell_preserving_protection");
+    }
+
+    #[test]
+    fn m16_search_snapshot_preserves_spilled_markers_for_sort_and_authored_input() {
+        let mut sh = Sheet::new("SpillSort");
+        sh.set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(1.0),
+                formula: Some("=SEQUENCE(3)".into()),
+            },
+        );
+        sh.set(1, 0, Cell { value: Value::Number(2.0), formula: None });
+        sh.set(2, 0, Cell { value: Value::Number(3.0), formula: None });
+        sh.spilled.insert(CellRef::new(1, 0));
+        sh.spilled.insert(CellRef::new(2, 0));
+
+        let snap = sh.search_snapshot();
+        assert!(!snap.spilled.is_empty(), "search_snapshot must preserve spilled markers");
+        assert!(snap.spilled.contains(&CellRef::new(1, 0)));
+        assert!(snap.spilled.contains(&CellRef::new(2, 0)));
+        assert!(snap.authored_input(0, 0).is_some(), "spill anchor remains authored");
+        assert!(snap.authored_input(1, 0).is_none(), "spilled tail must not appear authored");
+        assert!(snap.authored_input(2, 0).is_none(), "spilled tail must not appear authored");
     }
 }
