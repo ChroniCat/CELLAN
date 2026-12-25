@@ -1,0 +1,6 @@
+# v2.17.2: update packages and audit records signed by earlier versions must stay verifiable after the move to the Rust P-256 code.
+core-lib p256_ecdsa::tests::rfc6979_known_answer_vector_matches_exact_bytes
+core-lib p256_ecdsa::tests::verifier_accepts_both_low_s_and_high_s_signatures
+core-lib p256_ecdsa::tests::malformed_keys_and_signatures_fail_closed
+core-lib p256_ecdsa::tests::bidirectional_interoperability_with_windows_cng_bcrypt
+app-bin update::tests::pure_rust_p256_manifest_signature_verifies_and_rejects_tampering
