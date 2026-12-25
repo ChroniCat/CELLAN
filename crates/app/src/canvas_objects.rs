@@ -76,9 +76,8 @@ fn load_floating_image_payload(p: &std::path::Path) -> Result<LoadedFloatingImag
     let format = reader
         .format()
         .ok_or_else(|| "不支持的图片格式或文件已损坏".to_string())?;
-    let (w, h) = reader
-        .into_dimensions()
-        .map_err(|_| "这张图无法解码（文件可能损坏）".to_string())?;
+    let (w, h) = crate::image_cache::oriented_dimensions(&bytes)
+        .ok_or_else(|| "这张图无法解码（文件可能损坏）".to_string())?;
     if w == 0
         || h == 0
         || w > MAX_IMAGE_DIM
@@ -94,8 +93,12 @@ fn load_floating_image_payload(p: &std::path::Path) -> Result<LoadedFloatingImag
         image::ImageFormat::Bmp => (bytes, "bmp".to_string()),
         // Excel 旧版 drawing 对 WebP/TIFF/ICO 支持不稳定，转为 PNG 以保证跨 Excel/WPS 100% 兼容
         image::ImageFormat::WebP | image::ImageFormat::Tiff | image::ImageFormat::Ico => {
-            let decoded = crate::cell_images::decode_image_for_transcode(&bytes, Some(format))
+            let mut decoded = crate::cell_images::decode_image_for_transcode(&bytes, Some(format))
                 .map_err(|_| "这张图无法解码（文件可能损坏）".to_string())?;
+            let orientation = crate::image_cache::image_orientation(&bytes);
+            if orientation != image::metadata::Orientation::NoTransforms {
+                decoded.apply_orientation(orientation);
+            }
             let mut png = std::io::Cursor::new(Vec::new());
             decoded
                 .write_to(&mut png, image::ImageFormat::Png)
@@ -932,33 +935,39 @@ impl SheetApp {
             self.status = "无法读取原图片数据".into();
             return;
         };
-        let Some((w, h)) = image::ImageReader::new(std::io::Cursor::new(&raw))
-            .with_guessed_format()
-            .ok()
-            .and_then(|r| r.into_dimensions().ok())
+        let Some((w, h)) = crate::image_cache::oriented_dimensions(&raw)
             .filter(|&(w, h)| w > 0 && h > 0)
         else {
             self.status = "无法解析图片尺寸".into();
             return;
         };
-        let slot = self
-            .merge_rect_at(pic.rect.0, pic.rect.1)
-            .unwrap_or((pic.rect.0, pic.rect.1, pic.rect.0, pic.rect.1));
-        let (rect, off) = {
+        let (ar, ac) = {
             let sh = self.wb.sheet(self.sheet_idx);
-            let slot_x0 = sh.cols.pos(slot.1);
-            let slot_y0 = sh.rows.pos(slot.0);
-            let slot_x1 = sh.cols.pos(slot.3) + sh.cols.size(slot.3).max(1.0);
-            let slot_y1 = sh.rows.pos(slot.2) + sh.rows.size(slot.2).max(1.0);
+            let (r1, c1, _, _) = pic.bounding_cells_on_sheet(sh);
+            (r1, c1)
+        };
+        let slot = self.merge_rect_at(ar, ac).unwrap_or((ar, ac, ar, ac));
+        let fitted = {
+            let sh = self.wb.sheet(self.sheet_idx);
+            let mut cols = sh.cols.clone();
+            cols.hide_hidden(&sh.hidden_cols);
+            let mut rows = sh.rows.clone();
+            rows.hide_hidden(&sh.hidden_rows);
+            rows.hide_hidden(&sh.hidden_rows_user);
+            let slot_x0 = cols.pos(slot.1);
+            let slot_y0 = rows.pos(slot.0);
+            let slot_x1 = cols.pos(slot.3) + cols.size(slot.3).max(1.0);
+            let slot_y1 = rows.pos(slot.2) + rows.size(slot.2).max(1.0);
             let (x0, y0, x1, y1) = contain_box_in_slot(slot_x0, slot_y0, slot_x1, slot_y1, w, h);
-            picture_anchor_for_px(&sh.cols, &sh.rows, x0, y0, x1, y1)
+            let mut next = pic.clone();
+            next.set_bounds_px(&cols, &rows, x0, y0, x1, y1);
+            next
         };
         let before = self.wb.sheet(self.sheet_idx).pictures.clone();
         if self.net.is_some() {
             let mut after = before;
             if let Some(p) = after.get_mut(i) {
-                p.rect = rect;
-                p.off = off;
+                *p = fitted;
             }
             self.submit_pictures_patch_in_room(
                 "图片贴合单元格",
@@ -968,8 +977,7 @@ impl SheetApp {
             return;
         }
         if let Some(p) = self.wb.sheet_mut(self.sheet_idx).pictures.get_mut(i) {
-            p.rect = rect;
-            p.off = off;
+            *p = fitted;
         }
         self.pic_commit("图片贴合单元格", before);
         self.status = format!(
@@ -1284,12 +1292,41 @@ impl SheetApp {
         }
         let before = self.wb.sheet(self.sheet_idx).pictures.clone();
         let Some(mut dup) = before.get(i).cloned() else { return };
-        dup.rect = (
-            dup.rect.0.saturating_add(1),
-            dup.rect.1.saturating_add(1),
-            dup.rect.2.saturating_add(1),
-            dup.rect.3.saturating_add(1),
-        );
+        {
+            let sh = self.wb.sheet(self.sheet_idx);
+            match dup.placement {
+                sheetcore::pic::PicturePlacement::TwoCell { .. } => {
+                    dup.rect = (
+                        dup.rect.0.saturating_add(1).min(SHEET_MAX_ROW),
+                        dup.rect.1.saturating_add(1).min(SHEET_MAX_COL),
+                        dup.rect.2.saturating_add(1).min(SHEET_MAX_ROW),
+                        dup.rect.3.saturating_add(1).min(SHEET_MAX_COL),
+                    );
+                }
+                sheetcore::pic::PicturePlacement::OneCell { .. } => {
+                    dup.rect.0 = dup.rect.0.saturating_add(1).min(SHEET_MAX_ROW);
+                    dup.rect.1 = dup.rect.1.saturating_add(1).min(SHEET_MAX_COL);
+                    dup.reconcile_rect_for_sheet(sh);
+                }
+                sheetcore::pic::PicturePlacement::Absolute {
+                    x_emu,
+                    y_emu,
+                    width_emu,
+                    height_emu,
+                } => {
+                    let (r1, c1, _, _) = dup.bounding_cells_on_sheet(sh);
+                    let step_x = sheetcore::pic::px_to_emu(sh.cols.size(c1).max(20.0));
+                    let step_y = sheetcore::pic::px_to_emu(sh.rows.size(r1).max(20.0));
+                    dup.placement = sheetcore::pic::PicturePlacement::Absolute {
+                        x_emu: x_emu.saturating_add(step_x),
+                        y_emu: y_emu.saturating_add(step_y),
+                        width_emu,
+                        height_emu,
+                    };
+                    dup.reconcile_rect_for_sheet(sh);
+                }
+            }
+        }
         dup.name = format!("{} 副本", dup.name);
         if self.net.is_some() {
             let mut after = before;
@@ -4619,5 +4656,146 @@ mod collab_canvas_ui_tests {
         let reopened2 = sheetcore::xlsx::load(&path).unwrap();
         assert_eq!(reopened2.sheets[0].pictures.len(), 2);
         assert_eq!(reopened2.read_picture_bytes(&reopened2.sheets[0].pictures[0]), Some(png1));
+    }
+
+    #[test]
+    fn exif_rotated_portrait_jpeg_inserts_and_fits_with_upright_aspect_ratio() {
+        let env = crate::test_env::TestEnv::new("exif-portrait-insert-fit");
+        let jpeg_path = env.path("phone_portrait.jpg");
+        // Raw sensor 240x120 (2:1 landscape) tagged EXIF Orientation=6 (90 deg CW -> 120x240 portrait 1:2).
+        let bytes = crate::image_cache::make_exif_jpeg_for_test(240, 120, 6);
+        std::fs::write(&jpeg_path, &bytes).unwrap();
+
+        let loaded = load_floating_image_payload(&jpeg_path).expect("load EXIF JPEG");
+        assert_eq!((loaded.width, loaded.height), (120, 240));
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.sel = (1, 1);
+        app.insert_picture_file(&jpeg_path);
+        assert_eq!(app.wb.sheet(0).pictures.len(), 1);
+        let sh = app.wb.sheet(0);
+        let (x0, y0, x1, y1) = sh.pictures[0].bounds_px(&sh.cols, &sh.rows);
+        let (w, h) = (x1 - x0, y1 - y0);
+        assert!(
+            h > w * 1.9 && h < w * 2.1,
+            "inserted Orientation=6 portrait JPEG must have upright 1:2 aspect ratio, got {w}x{h}"
+        );
+
+        // Fit into a square 160x160 cell: upright 1:2 portrait image must fit height=156, width=78.
+        app.wb.sheet_mut(0).cols.set(1, 160.0);
+        app.wb.sheet_mut(0).rows.set(1, 160.0);
+        app.pic_fit_to_cell(0);
+        let sh = app.wb.sheet(0);
+        let (fx0, fy0, fx1, fy1) = sh.pictures[0].bounds_px(&sh.cols, &sh.rows);
+        let (fw, fh) = (fx1 - fx0, fy1 - fy0);
+        assert!(
+            fh > fw * 1.9 && fh < fw * 2.1,
+            "pic_fit_to_cell on Orientation=6 JPEG must keep upright 1:2 aspect ratio, got {fw}x{fh}"
+        );
+    }
+
+    #[test]
+    fn pic_fit_to_cell_and_duplicate_keep_one_cell_and_absolute_placement_coherent() {
+        let _env = crate::test_env::TestEnv::new("pic-placement-fit-dup");
+        let img = image::RgbImage::from_pixel(200, 100, image::Rgb([30, 120, 210]));
+        let mut png_cur = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut png_cur, image::ImageFormat::Png)
+            .unwrap();
+        let png_bytes = png_cur.into_inner();
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.wb.sheet_mut(0).cols.set(1, 160.0);
+        app.wb.sheet_mut(0).rows.set(1, 120.0);
+
+        let part = sheetcore::pic_write::memory_part(&png_bytes, "png");
+        let mut one_cell = sheetcore::pic::Picture {
+            rect: (1, 1, 1, 1),
+            off: [0; 4],
+            placement: sheetcore::pic::PicturePlacement::OneCell {
+                width_emu: 400 * 9525,
+                height_emu: 200 * 9525,
+            },
+            part: part.clone(),
+            data: Some(std::sync::Arc::new(png_bytes.clone())),
+            ext: "png".into(),
+            name: "OneCellPic".into(),
+            ..Default::default()
+        };
+        one_cell.reconcile_rect_for_sheet(app.wb.sheet(0));
+
+        let mut abs_pic = sheetcore::pic::Picture {
+            rect: (1, 1, 1, 1),
+            off: [0; 4],
+            placement: sheetcore::pic::PicturePlacement::Absolute {
+                x_emu: 100 * 9525,
+                y_emu: 40 * 9525,
+                width_emu: 300 * 9525,
+                height_emu: 150 * 9525,
+            },
+            part,
+            data: Some(std::sync::Arc::new(png_bytes)),
+            ext: "png".into(),
+            name: "AbsPic".into(),
+            ..Default::default()
+        };
+        abs_pic.reconcile_rect_for_sheet(app.wb.sheet(0));
+
+        app.wb.sheet_mut(0).pictures = vec![one_cell, abs_pic];
+
+        // 1) pic_fit_to_cell on OneCell updates placement EMU dimensions to fit inside 160x120 cell.
+        app.pic_fit_to_cell(0);
+        match app.wb.sheet(0).pictures[0].placement {
+            sheetcore::pic::PicturePlacement::OneCell {
+                width_emu,
+                height_emu,
+            } => {
+                let w_px = sheetcore::pic::emu_to_px(width_emu);
+                let h_px = sheetcore::pic::emu_to_px(height_emu);
+                assert!(
+                    (w_px - 156.0).abs() < 1.0 && (h_px - 78.0).abs() < 1.0,
+                    "fitted OneCell size mismatch: {w_px}x{h_px}"
+                );
+            }
+            other => panic!("expected OneCell placement preserved, got {other:?}"),
+        }
+
+        // 2) pic_duplicate on OneCell shifts anchor by (+1, +1) and keeps fixed EMU size.
+        let orig_one_cell = app.wb.sheet(0).pictures[0].clone();
+        app.pic_duplicate(0);
+        let dup_one_cell = &app.wb.sheet(0).pictures[2];
+        assert_eq!((dup_one_cell.rect.0, dup_one_cell.rect.1), (orig_one_cell.rect.0 + 1, orig_one_cell.rect.1 + 1));
+        assert_eq!(dup_one_cell.placement, orig_one_cell.placement);
+
+        // 3) pic_duplicate on Absolute shifts x_emu / y_emu so duplicate does not overlap original.
+        let orig_abs = app.wb.sheet(0).pictures[1].clone();
+        app.pic_duplicate(1);
+        let dup_abs = &app.wb.sheet(0).pictures[3];
+        match (orig_abs.placement, dup_abs.placement) {
+            (
+                sheetcore::pic::PicturePlacement::Absolute {
+                    x_emu: ox,
+                    y_emu: oy,
+                    width_emu: ow,
+                    height_emu: oh,
+                },
+                sheetcore::pic::PicturePlacement::Absolute {
+                    x_emu: dx,
+                    y_emu: dy,
+                    width_emu: dw,
+                    height_emu: dh,
+                },
+            ) => {
+                assert!(dx > ox && dy > oy, "duplicated Absolute picture must shift position");
+                assert_eq!((dw, dh), (ow, oh), "duplicated Absolute picture must keep size");
+            }
+            other => panic!("expected Absolute placement preserved, got {other:?}"),
+        }
     }
 }

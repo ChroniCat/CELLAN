@@ -5236,6 +5236,7 @@ mod overlay_capture_async_tests {
             name: "图1".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
 
         let (net_host, _addr) = net::host_for_test(1, "宿主", "资产表.xlsx", "pw");

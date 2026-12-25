@@ -1358,7 +1358,7 @@ fn try_fast_decode_row(
     table: &Strings,
     lookup: &StyleLookup<'_>,
     col_has_xf: &[bool],
-    default_row_ht: f32,
+    default_row_ht_hint: Option<f32>,
     cells: &mut Vec<((u32, u32), ParsedCell)>,
     styles: &mut Vec<(crate::model::CellRef, u16)>,
     non_canon_xfs: &mut Vec<(crate::model::CellRef, u16)>,
@@ -1459,11 +1459,15 @@ fn try_fast_decode_row(
     let Some(r_idx) = row_idx else {
         return FastRow::FallbackChunk;
     };
+    let default_row_ht = default_row_ht_hint.unwrap_or(15.0f32);
     // Excel/WPS routinely auto-write `ht="<defaultRowHeight>"` without `customHeight="1"`.
     // When `ht` already matches the worksheet's `<sheetFormatPr defaultRowHeight="..."/>`
     // (or OOXML default 15pt), omitting it on clean-shell rewrites preserves exact row heights
     // while keeping non-default uncustom `ht` (e.g. wrapped-text auto-fit `ht="18"`) on `OkNotClean`.
-    let row_not_clean = ht > 0.0 && !custom_ht && (ht - default_row_ht).abs() > 0.05;
+    let row_not_clean = ht.is_finite()
+        && ht > 0.0
+        && !custom_ht
+        && (default_row_ht == 0.0 || (ht - default_row_ht).abs() > 0.05);
     let row_has_xf = row_s > 0;
     if row_lv > 0 {
         row_layout.row_levels.push((r_idx, row_lv));
@@ -1474,13 +1478,17 @@ fn try_fast_decode_row(
     if hidden {
         row_layout.hidden_rows.push(r_idx);
     }
-    if ht > 0.0 {
+    if ht.is_finite() && ht > 0.0 {
         let px = crate::layout::pt_to_px(ht);
-        let def_px = if default_row_ht > 0.0 && (default_row_ht - 15.0).abs() > 0.05 {
-            crate::layout::pt_to_px(default_row_ht)
-        } else {
-            crate::layout::DEFAULT_ROW_H
-        };
+        let def_px = default_row_ht_hint
+            .map(|h| {
+                if h <= 0.0 {
+                    0.0
+                } else {
+                    crate::layout::pt_to_px(h)
+                }
+            })
+            .unwrap_or(crate::layout::DEFAULT_ROW_H);
         if custom_ht {
             if (px - def_px).abs() > 0.5 || (px - crate::layout::DEFAULT_ROW_H).abs() > 0.5 {
                 row_layout.row_heights.push((r_idx, px));
@@ -2070,7 +2078,7 @@ impl Rows {
         table: &Strings,
         style_lookup: Option<&StyleLookup<'_>>,
         col_has_xf: &[bool],
-        default_row_ht: f32,
+        default_row_ht_hint: Option<f32>,
         shared_masters: &RwLock<SharedMasters>,
         name: &str,
         part: &str,
@@ -2137,7 +2145,7 @@ impl Rows {
                     table,
                     lookup,
                     col_has_xf,
-                    default_row_ht,
+                    default_row_ht_hint,
                     &mut scratch.row_cells,
                     &mut scratch.row_styles,
                     &mut scratch.row_non_canon,
@@ -2216,7 +2224,7 @@ impl Rows {
                             &mut shared,
                             Some((&mut scratch.row_cells, &mut scratch.row_styles)),
                             chunk.first_row,
-                            Some(default_row_ht),
+                            default_row_ht_hint,
                             Some(text_interner),
                         )?;
                         shell.push_str(&row_shell);
@@ -2281,7 +2289,7 @@ impl Rows {
                 &mut shared,
                 Some((&mut scratch.row_cells, &mut scratch.row_styles)),
                 chunk.first_row,
-                Some(default_row_ht),
+                default_row_ht_hint,
                 Some(text_interner),
             )?;
             for ((r, c), parsed) in scratch.row_cells.drain(..) {
@@ -2617,6 +2625,14 @@ fn scan_worksheet_stream<R: Read>(
     Ok(())
 }
 
+const UNSET_DEFAULT_ROW_HT_BITS: u32 = (-1.0f32).to_bits();
+
+#[inline]
+fn decode_default_row_ht_hint(bits: u32) -> Option<f32> {
+    let v = f32::from_bits(bits);
+    (v.is_finite() && v >= 0.0).then_some(v)
+}
+
 fn parse_default_row_height(xml: &str) -> Option<f32> {
     let mut reader = Reader::from_str(xml);
     loop {
@@ -2626,22 +2642,21 @@ fn parse_default_row_height(xml: &str) -> Option<f32> {
             {
                 let mut default_ht: Option<f32> = None;
                 for a in e.attributes().flatten() {
-                    match a.key.as_ref() {
-                        "zeroHeight" if matches!(a.value.as_ref(), "1" | "true") => {
+                    let key = a.key.as_ref();
+                    if key == "zeroHeight" || key.ends_with(":zeroHeight") {
+                        if a.value.as_ref() == "1" || a.value.eq_ignore_ascii_case("true") {
                             // ECMA-376 §18.3.1.81: under zeroHeight="1", rows without `ht`
                             // are hidden (0pt), so positive uncustom `ht` makes the row visible
                             // and must stay `OkNotClean` to preserve the attribute verbatim.
                             return Some(0.0);
                         }
-                        "defaultRowHeight" => {
-                            if let Ok(ht) = a.value.parse::<f32>()
-                                && ht.is_finite()
-                                && ht > 0.0
-                            {
-                                default_ht = Some(ht);
-                            }
+                    } else if key == "defaultRowHeight" || key.ends_with(":defaultRowHeight") {
+                        if let Ok(ht) = a.value.parse::<f32>()
+                            && ht.is_finite()
+                            && ht > 0.0
+                        {
+                            default_ht = Some(ht);
                         }
-                        _ => {}
                     }
                 }
                 return default_ht;
@@ -2824,7 +2839,7 @@ pub(super) fn worksheet_with_styles_shared(
     let mut shell = String::new();
     let col_has_xf = RwLock::new(Vec::<bool>::new());
     let has_col_xf = AtomicBool::new(false);
-    let default_row_ht_bits = AtomicU32::new(15.0f32.to_bits());
+    let default_row_ht_bits = AtomicU32::new(UNSET_DEFAULT_ROW_HT_BITS);
     let shared_masters = RwLock::new(SharedMasters::default());
     let name = out.sheet.name.clone();
     let part = out.sheet.source_part.clone().unwrap_or_default();
@@ -2842,7 +2857,8 @@ pub(super) fn worksheet_with_styles_shared(
                         text_interner: &mut FastTextInterner<'_>,
                         scratch: &mut WorkerScratch|
      -> Result<Rows> {
-        let default_row_ht = f32::from_bits(default_row_ht_bits.load(Ordering::Acquire));
+        let default_row_ht_hint =
+            decode_default_row_ht_hint(default_row_ht_bits.load(Ordering::Acquire));
         if has_col_xf.load(Ordering::Acquire) {
             let cols = col_has_xf.read().unwrap();
             Rows::decode(
@@ -2850,7 +2866,7 @@ pub(super) fn worksheet_with_styles_shared(
                 table,
                 style_lookup,
                 &cols,
-                default_row_ht,
+                default_row_ht_hint,
                 &shared_masters,
                 &name,
                 &part,
@@ -2863,7 +2879,7 @@ pub(super) fn worksheet_with_styles_shared(
                 table,
                 style_lookup,
                 &[],
-                default_row_ht,
+                default_row_ht_hint,
                 &shared_masters,
                 &name,
                 &part,
@@ -3667,5 +3683,120 @@ mod tests {
             &text_arc(&standalone.sheet, 0, 0),
             &text_arc(&standalone.sheet, 238, 0)
         ));
+    }
+
+    #[test]
+    fn stream_and_buffered_row_heights_match_for_zero_height_15pt_and_omitted_sheet_format_pr() {
+        let styles_xml = concat!(
+            r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+            r#"<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>"#,
+            r#"<fills count="1"><fill><patternFill patternType="none"/></fill></fills>"#,
+            r#"<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"#,
+            r#"<cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellXfs>"#,
+            r#"</styleSheet>"#,
+        );
+        let (parsed, st, ids) = make_test_style_lookup(styles_xml);
+        let lookup = StyleLookup::new(st, ids, &parsed);
+        let table = Strings::default();
+
+        // Case 1: explicit defaultRowHeight="15" with 13.5pt custom/uncustom rows (including FallbackRow).
+        let xml_15 = concat!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+            r#"<sheetFormatPr defaultRowHeight="15"/>"#,
+            r#"<sheetData>"#,
+            r#"<row r="1" ht="15"><c r="A1"><v>1</v></c></row>"#,
+            r#"<row r="5" ht="13.5" customHeight="1"><c r="A5"><v>5</v></c></row>"#,
+            r#"<row r="6" ht="13.5"><c r="A6"><v>6</v></c></row>"#,
+            r#"<row r="7" ht="13.5" customHeight="1" ph="1"><c r="A7"><v>7</v></c></row>"#,
+            r#"<row r="8" ht="13.5" ph="1"><c r="A8"><v>8</v></c></row>"#,
+            r#"</sheetData></worksheet>"#,
+        );
+        let mut ser15 = Loaded::empty("S15", "xl/worksheets/sheet1.xml");
+        super::super::parse(
+            xml_15,
+            &table,
+            Some(&lookup),
+            &mut ser15,
+            calamine::SheetType::WorkSheet,
+        )
+        .unwrap();
+        let mut str15 = Loaded::empty("S15", "xl/worksheets/sheet1.xml");
+        worksheet_with_styles(xml_15.as_bytes(), &table, Some(&lookup), &mut str15, 2, 128)
+            .unwrap();
+        assert_loaded_bit_for_bit_eq(&str15, &ser15, "defaultRowHeight=15");
+        assert_eq!(
+            str15.row_layout.row_heights,
+            vec![(4, 18.0), (5, 18.0), (6, 18.0), (7, 18.0)]
+        );
+        assert_eq!(str15.row_layout.auto_row_heights, vec![5, 7]);
+        assert!(str15.clean_shell.is_none());
+
+        // Case 2: explicit defaultRowHeight="15" with only matching uncustom ht="15" keeps clean_shell.
+        let xml_clean_15 = concat!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+            r#"<sheetFormatPr defaultRowHeight="15"/>"#,
+            r#"<sheetData><row r="1" ht="15"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#,
+        );
+        let mut str_c15 = Loaded::empty("C15", "xl/worksheets/sheet1.xml");
+        worksheet_with_styles(
+            xml_clean_15.as_bytes(),
+            &table,
+            Some(&lookup),
+            &mut str_c15,
+            2,
+            128,
+        )
+        .unwrap();
+        assert!(str_c15.clean_shell.is_some());
+        assert!(str_c15.row_layout.row_heights.is_empty());
+
+        // Case 3: zeroHeight="1" with defaultRowHeight="14.25" keeps every positive ht row and disables clean_shell.
+        let xml_zh = concat!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+            r#"<sheetFormatPr defaultRowHeight="14.25" zeroHeight="1"/>"#,
+            r#"<sheetData>"#,
+            r#"<row r="1" ht="14.25"><c r="A1"><v>1</v></c></row>"#,
+            r#"<row r="2" ht="13.5" customHeight="1"><c r="A2"><v>2</v></c></row>"#,
+            r#"<row r="3" ht="13.5" ph="1"><c r="A3"><v>3</v></c></row>"#,
+            r#"<row r="4"><c r="A4"><v>4</v></c></row>"#,
+            r#"</sheetData></worksheet>"#,
+        );
+        let mut ser_zh = Loaded::empty("ZH", "xl/worksheets/sheet1.xml");
+        super::super::parse(
+            xml_zh,
+            &table,
+            Some(&lookup),
+            &mut ser_zh,
+            calamine::SheetType::WorkSheet,
+        )
+        .unwrap();
+        let mut str_zh = Loaded::empty("ZH", "xl/worksheets/sheet1.xml");
+        worksheet_with_styles(xml_zh.as_bytes(), &table, Some(&lookup), &mut str_zh, 2, 128)
+            .unwrap();
+        assert_loaded_bit_for_bit_eq(&str_zh, &ser_zh, "zeroHeight=1");
+        assert_eq!(
+            str_zh.row_layout.row_heights,
+            vec![(0, 19.0), (1, 18.0), (2, 18.0)]
+        );
+        assert_eq!(str_zh.row_layout.auto_row_heights, vec![0, 2]);
+        assert!(str_zh.clean_shell.is_none());
+
+        // Case 4: omitted sheetFormatPr + uncustom ht="15" preserves clean_shell.
+        let xml_omit = concat!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+            r#"<sheetData><row r="1" ht="15"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#,
+        );
+        let mut str_omit = Loaded::empty("Omit", "xl/worksheets/sheet1.xml");
+        worksheet_with_styles(
+            xml_omit.as_bytes(),
+            &table,
+            Some(&lookup),
+            &mut str_omit,
+            2,
+            128,
+        )
+        .unwrap();
+        assert!(str_omit.clean_shell.is_some());
+        assert!(str_omit.row_layout.row_heights.is_empty());
     }
 }

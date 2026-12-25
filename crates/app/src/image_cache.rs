@@ -162,7 +162,18 @@ impl ImgCache {
     }
 
     pub(crate) fn decode_color_image(bytes: &[u8], max_dim: u32) -> Option<egui::ColorImage> {
-        let mut img = image::load_from_memory(bytes).ok()?;
+        use image::ImageDecoder as _;
+        use image::metadata::Orientation;
+
+        let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?;
+        let mut decoder = reader.into_decoder().ok()?;
+        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+        if orientation != Orientation::NoTransforms {
+            img.apply_orientation(orientation);
+        }
         let (w, h) = (img.width(), img.height());
         if max_dim > 0 && (w > max_dim || h > max_dim) {
             img = img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle);
@@ -447,6 +458,41 @@ impl ImgCache {
     }
 }
 
+/// Returns the EXIF orientation metadata embedded in encoded image bytes,
+/// defaulting to `Orientation::NoTransforms` if absent or unsupported.
+pub(crate) fn image_orientation(bytes: &[u8]) -> image::metadata::Orientation {
+    use image::ImageDecoder as _;
+    use image::metadata::Orientation;
+
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_decoder().ok())
+        .and_then(|mut d| d.orientation().ok())
+        .unwrap_or(Orientation::NoTransforms)
+}
+
+/// Returns display `(width, height)` after applying EXIF orientation transposition
+/// (`Rotate90`, `Rotate270`, `Rotate90FlipH`, `Rotate270FlipH` swap width and height).
+pub(crate) fn oriented_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    use image::ImageDecoder as _;
+    use image::metadata::Orientation;
+
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    match orientation {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => Some((h, w)),
+        _ => Some((w, h)),
+    }
+}
+
 impl SheetApp {
     /// 获取或后台异步解码 ZIP 图片纹理（多线程按需降采样 + 192MB 显存预算 LRU）
     pub(super) fn img_texture_state(
@@ -479,8 +525,52 @@ impl SheetApp {
 }
 
 #[cfg(test)]
+pub(crate) fn make_exif_jpeg_for_test(w: u32, h: u32, orientation: u8) -> Vec<u8> {
+    let mut img = image::RgbImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            // Paint the raw top-left quadrant red and everything else blue so orientation
+            // rotation can be verified by pixel position as well as dimensions.
+            let px = if x < w / 2 && y < h / 2 {
+                image::Rgb([240, 20, 20])
+            } else {
+                image::Rgb([20, 60, 220])
+            };
+            img.put_pixel(x, y, px);
+        }
+    }
+    let mut raw = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut raw, image::ImageFormat::Jpeg)
+        .expect("encode test jpeg");
+    let jpeg = raw.into_inner();
+    assert!(jpeg.starts_with(&[0xFF, 0xD8]), "expected JPEG SOI");
+
+    // Build minimal little-endian EXIF APP1 segment containing Orientation tag (0x0112).
+    let mut app1 = Vec::with_capacity(36);
+    app1.extend_from_slice(&[0xFF, 0xE1]);
+    app1.extend_from_slice(&(34u16).to_be_bytes());
+    app1.extend_from_slice(b"Exif\0\0");
+    app1.extend_from_slice(b"II");
+    app1.extend_from_slice(&42u16.to_le_bytes());
+    app1.extend_from_slice(&8u32.to_le_bytes());
+    app1.extend_from_slice(&1u16.to_le_bytes());
+    app1.extend_from_slice(&0x0112u16.to_le_bytes());
+    app1.extend_from_slice(&3u16.to_le_bytes());
+    app1.extend_from_slice(&1u32.to_le_bytes());
+    app1.extend_from_slice(&[orientation, 0, 0, 0]);
+    app1.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut out = Vec::with_capacity(jpeg.len() + app1.len());
+    out.extend_from_slice(&jpeg[..2]);
+    out.extend_from_slice(&app1);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+#[cfg(test)]
 mod img_cache_tests {
-    use super::{IMG_CACHE_MAX, ImgCache, WorkerZipReader};
+    use super::{IMG_CACHE_MAX, ImgCache, WorkerZipReader, make_exif_jpeg_for_test};
 
     #[test]
     fn img_cache_evicts_lru_over_bound() {
@@ -596,5 +686,49 @@ mod img_cache_tests {
         let b2_new = reader.read_part(&renamed, &part2_new).expect("updated part2");
         assert_eq!(b2_new, b"PNG_TWO_UPDATED_LONGER");
         assert_eq!(reader.open_count, 4);
+    }
+
+    #[test]
+    fn exif_orientation_swaps_dimensions_and_decodes_upright_before_resize() {
+        // Raw 40x20 landscape JPEG tagged Orientation=6 (90 deg CW -> 20x40 portrait).
+        let rot90 = make_exif_jpeg_for_test(40, 20, 6);
+        assert_eq!(super::oriented_dimensions(&rot90), Some((20, 40)));
+
+        let decoded = ImgCache::decode_color_image(&rot90, 1024).expect("decode rot90");
+        assert_eq!(decoded.size, [20, 40], "Orientation=6 must produce upright portrait texture");
+        // Raw top-left red quadrant rotates 90 deg CW to top-right quadrant.
+        let top_right = decoded.pixels[18 + 2 * 20];
+        let top_left = decoded.pixels[2 + 2 * 20];
+        assert!(
+            top_right.r() > 150 && top_right.b() < 100,
+            "expected top-right pixel red after 90 CW rotation, got {top_right:?}"
+        );
+        assert!(
+            top_left.b() > 150 && top_left.r() < 100,
+            "expected top-left pixel blue after 90 CW rotation, got {top_left:?}"
+        );
+
+        // Downscaling with max_dim must preserve upright portrait aspect ratio.
+        let resized = ImgCache::decode_color_image(&rot90, 16).expect("decode resized");
+        assert_eq!(resized.size, [8, 16]);
+
+        // Orientation=8 (270 deg CW), 5 (Rotate90FlipH), 7 (Rotate270FlipH) also swap W/H.
+        for orient in [5u8, 6, 7, 8] {
+            let bytes = make_exif_jpeg_for_test(40, 20, orient);
+            assert_eq!(
+                super::oriented_dimensions(&bytes),
+                Some((20, 40)),
+                "orientation {orient} must swap W/H"
+            );
+        }
+        // Non-transposing orientations preserve W/H.
+        for orient in [1u8, 2, 3, 4] {
+            let bytes = make_exif_jpeg_for_test(40, 20, orient);
+            assert_eq!(
+                super::oriented_dimensions(&bytes),
+                Some((40, 20)),
+                "orientation {orient} must keep W/H"
+            );
+        }
     }
 }

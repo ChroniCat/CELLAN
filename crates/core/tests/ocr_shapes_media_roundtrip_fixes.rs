@@ -1008,7 +1008,21 @@ fn m6_pic_unprefixed_off_absolute_anchor_cnvpr_name_and_non_self_closing_rels() 
     assert_eq!(p0.name, "无前缀标志", "cNvPr/@name must be parsed");
 
     let p1 = &loaded.sheets[0].pictures[1];
-    assert_eq!(p1.rect, (1, 1, 3, 3), "absoluteAnchor pos/ext must map to cells");
+    assert_eq!(
+        p1.placement,
+        sheetcore::pic::PicturePlacement::Absolute {
+            x_emu: 990600,
+            y_emu: 209550,
+            width_emu: 1981200,
+            height_emu: 419100,
+        },
+        "absoluteAnchor pos/ext EMUs must be preserved verbatim"
+    );
+    assert_eq!(
+        p1.rect,
+        (1, 1, 3, 4),
+        "absoluteAnchor pos/ext must reconcile against actual sheet col/row sizes"
+    );
     assert_eq!(p1.name, "绝对定位图", "absoluteAnchor cNvPr/@name must be parsed");
 
     // Verify fixups::fix_drawing_rels also handles non-self-closing </Relationship> without corrupting rels.

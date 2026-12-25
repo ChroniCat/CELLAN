@@ -513,30 +513,12 @@ pub(super) fn update_dimension_in_header(
     out
 }
 
-fn minimal_sheet_shell_xml(sheet: &Sheet, tab_selected: bool) -> String {
-    let sel = if tab_selected { " tabSelected=\"1\"" } else { "" };
-    let merges = build_merge_cells_xml(&sheet.merges, "");
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
-<sheetPr><outlinePr summaryBelow=\"1\" summaryRight=\"1\" showOutlineSymbols=\"1\"/><pageSetUpPr fitToPage=\"0\"/></sheetPr>\
-<dimension ref=\"A1\"/>\
-<sheetViews><sheetView{sel} workbookViewId=\"0\"/></sheetViews>\
-<sheetFormatPr defaultRowHeight=\"15\"/>\
-<sheetData/>{merges}\
-<printOptions gridLines=\"0\" headings=\"0\" horizontalCentered=\"0\" verticalCentered=\"0\"/>\
-<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>\
-<pageSetup paperSize=\"9\" orientation=\"portrait\" scale=\"100\"/>\
-</worksheet>"
-    )
-}
-
-fn direct_sheet_shell_xml(sheet: &Sheet, tab_selected: bool, formula_names: &crate::FormulaNames) -> Result<String> {
+fn sheet_format_pr_and_init_cols(sheet: &Sheet, include_outline_levels: bool) -> (String, String) {
     use std::fmt::Write as _;
-    let sel = if tab_selected { " tabSelected=\"1\"" } else { "" };
-    let merges = build_merge_cells_xml(&sheet.merges, "");
     let mut fmt_pr = String::from("<sheetFormatPr");
-    if (sheet.rows.default_size() - crate::layout::DEFAULT_ROW_H).abs() > 0.01 {
+    if sheet.rows.default_size() <= 0.0 {
+        fmt_pr.push_str(" defaultRowHeight=\"15\" zeroHeight=\"1\"");
+    } else if (sheet.rows.default_size() - crate::layout::DEFAULT_ROW_H).abs() > 0.01 {
         let _ = write!(
             fmt_pr,
             " defaultRowHeight=\"{:.2}\" customHeight=\"1\"",
@@ -545,11 +527,13 @@ fn direct_sheet_shell_xml(sheet: &Sheet, tab_selected: bool, formula_names: &cra
     } else {
         fmt_pr.push_str(" defaultRowHeight=\"15\"");
     }
-    if let Some(max_rlv) = sheet.row_levels.values().copied().max().filter(|&v| v > 0) {
-        let _ = write!(fmt_pr, " outlineLevelRow=\"{max_rlv}\"");
-    }
-    if let Some(max_clv) = sheet.col_levels.values().copied().max().filter(|&v| v > 0) {
-        let _ = write!(fmt_pr, " outlineLevelCol=\"{max_clv}\"");
+    if include_outline_levels {
+        if let Some(max_rlv) = sheet.row_levels.values().copied().max().filter(|&v| v > 0) {
+            let _ = write!(fmt_pr, " outlineLevelRow=\"{max_rlv}\"");
+        }
+        if let Some(max_clv) = sheet.col_levels.values().copied().max().filter(|&v| v > 0) {
+            let _ = write!(fmt_pr, " outlineLevelCol=\"{max_clv}\"");
+        }
     }
     fmt_pr.push_str("/>");
 
@@ -560,6 +544,32 @@ fn direct_sheet_shell_xml(sheet: &Sheet, tab_selected: bool, formula_names: &cra
     } else {
         String::new()
     };
+    (fmt_pr, init_cols)
+}
+
+fn minimal_sheet_shell_xml(sheet: &Sheet, tab_selected: bool) -> String {
+    let sel = if tab_selected { " tabSelected=\"1\"" } else { "" };
+    let merges = build_merge_cells_xml(&sheet.merges, "");
+    let (fmt_pr, init_cols) = sheet_format_pr_and_init_cols(sheet, false);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+<sheetPr><outlinePr summaryBelow=\"1\" summaryRight=\"1\" showOutlineSymbols=\"1\"/><pageSetUpPr fitToPage=\"0\"/></sheetPr>\
+<dimension ref=\"A1\"/>\
+<sheetViews><sheetView{sel} workbookViewId=\"0\"/></sheetViews>\
+{fmt_pr}{init_cols}\
+<sheetData/>{merges}\
+<printOptions gridLines=\"0\" headings=\"0\" horizontalCentered=\"0\" verticalCentered=\"0\"/>\
+<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>\
+<pageSetup paperSize=\"9\" orientation=\"portrait\" scale=\"100\"/>\
+</worksheet>"
+    )
+}
+
+fn direct_sheet_shell_xml(sheet: &Sheet, tab_selected: bool, formula_names: &crate::FormulaNames) -> Result<String> {
+    let sel = if tab_selected { " tabSelected=\"1\"" } else { "" };
+    let merges = build_merge_cells_xml(&sheet.merges, "");
+    let (fmt_pr, init_cols) = sheet_format_pr_and_init_cols(sheet, true);
 
     let mut shell = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\

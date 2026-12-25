@@ -251,7 +251,7 @@ impl SheetApp {
         if !self.finish_on_drag_sheet() {
             return;
         }
-        let Some((rect, off)) = d.preview else { return };
+        let Some((rect, off, placement)) = d.preview else { return };
         let label = if d.mode == 0 {
             "移动图片"
         } else {
@@ -262,14 +262,17 @@ impl SheetApp {
         }
         if self.net.is_some() {
             let sh = self.wb.sheet(self.sheet_idx);
-            if sh.pictures.get(d.idx) != Some(&d.before)
-                || (d.before.rect, d.before.off) == (rect, off)
-            {
+            if sh.pictures.get(d.idx) != Some(&d.before) {
                 return;
             }
             let mut after = sh.pictures.clone();
             after[d.idx].rect = rect;
             after[d.idx].off = off;
+            after[d.idx].placement = placement;
+            after[d.idx].reconcile_rect_for_sheet(sh);
+            if after[d.idx] == d.before {
+                return;
+            }
             self.submit_pictures_patch_in_room(
                 label,
                 after,
@@ -277,15 +280,24 @@ impl SheetApp {
             );
             return;
         }
+        let next = {
+            let sh = self.wb.sheet(self.sheet_idx);
+            if sh.pictures.get(d.idx) != Some(&d.before) {
+                return;
+            }
+            let mut next = d.before.clone();
+            next.rect = rect;
+            next.off = off;
+            next.placement = placement;
+            next.reconcile_rect_for_sheet(sh);
+            if next == d.before {
+                return;
+            }
+            next
+        };
         let sh = self.wb.sheet_mut(self.sheet_idx);
-        if sh.pictures.get(d.idx) != Some(&d.before) || (d.before.rect, d.before.off) == (rect, off)
-        {
-            return;
-        }
         let before = sh.pictures.clone();
-        let pic = &mut sh.pictures[d.idx];
-        pic.rect = rect;
-        pic.off = off;
+        sh.pictures[d.idx] = next;
         self.pic_commit(label, before);
         self.status = "图片位置已更新（Ctrl+Z 可撤销）".into();
     }

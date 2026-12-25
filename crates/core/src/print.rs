@@ -518,8 +518,9 @@ impl PageContentIndex {
             }
         }
         for pic in &sheet.pictures {
-            if rects_overlap(pic.rect, body_bounds) {
-                rects.push(pic.rect);
+            let bounds = pic.bounding_cells_on_sheet(sheet);
+            if rects_overlap(bounds, body_bounds) {
+                rects.push(bounds);
             }
         }
         for tb in &sheet.textboxes {
@@ -595,8 +596,9 @@ pub fn paginate(sheet: &Sheet, setup: &PageSetup) -> Layout {
                 max_c = max_c.max(bc2);
             }
             for pic in &sheet.pictures {
-                max_r = max_r.max(pic.rect.2);
-                max_c = max_c.max(pic.rect.3);
+                let (_, _, br2, bc2) = pic.bounding_cells_on_sheet(sheet);
+                max_r = max_r.max(br2);
+                max_c = max_c.max(bc2);
             }
             for tb in &sheet.textboxes {
                 max_r = max_r.max(tb.to.2);
@@ -828,7 +830,8 @@ pub fn sheet_visual_export_bounds(sheet: &Sheet) -> Option<(u32, u32, u32, u32)>
         });
     };
     for pic in &sheet.pictures {
-        include_rect(pic.rect.0, pic.rect.1, pic.rect.2, pic.rect.3);
+        let b = pic.bounding_cells_on_sheet(sheet);
+        include_rect(b.0, b.1, b.2, b.3);
     }
     for ch in &sheet.charts {
         let b = ch.bounding_cells_on_sheet(sheet);
@@ -1306,8 +1309,8 @@ pub struct SheetRenderCache {
     media_archive: Option<crate::pic::MediaZipSource>,
     media_cache: std::collections::HashMap<String, std::sync::Arc<Vec<u8>>>,
     media_cache_bytes: usize,
-    /// 按锚点首行排序的浮动对象桶 `(anchor_row, index)`，多页导出/预览按页行区间二分裁剪。
-    pics_by_row: Vec<(u32, usize)>,
+    /// 按锚点首行排序的浮动对象桶 `(anchor_row, anchor_col, index)`，多页导出/预览按页行区间二分裁剪。
+    pics_by_row: Vec<(u32, u32, usize)>,
     charts_by_row: Vec<(u32, usize)>,
     textboxes_by_row: Vec<(u32, usize)>,
     obj_counts: (usize, usize, usize),
@@ -1361,13 +1364,12 @@ impl SheetRenderCache {
         self.obj_counts = counts;
         self.pics_by_row.clear();
         self.pics_by_row.extend(
-            sheet
-                .pictures
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (p.rect.0, i)),
+            sheet.pictures.iter().enumerate().map(|(i, p)| {
+                let (r1, c1, _, _) = p.bounding_cells_on_sheet(sheet);
+                (r1, c1, i)
+            }),
         );
-        self.pics_by_row.sort_unstable_by_key(|&(r, i)| (r, i));
+        self.pics_by_row.sort_unstable_by_key(|&(r, _, i)| (r, i));
         self.charts_by_row.clear();
         self.charts_by_row.extend(
             sheet
@@ -2818,6 +2820,119 @@ fn chart_text(out: &mut Out, x: f32, y: f32, size: f32, text: &str, color: [u8; 
         false,
         0.0,
     ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn picture_rect_in_page(
+    sheet: &Sheet,
+    span: &PageSpan,
+    pic: &crate::pic::Picture,
+    sx: f32,
+    sy: f32,
+    px: f32,
+) -> (f32, f32, f32, f32) {
+    let vis_col = |c: u32| -> f32 {
+        if sheet.hidden_cols.contains(&c) {
+            0.0
+        } else {
+            sheet.cols.size(c).max(0.0)
+        }
+    };
+    let vis_row = |r: u32| -> f32 {
+        if sheet.hidden_rows.contains(&r) || sheet.hidden_rows_user.contains(&r) {
+            0.0
+        } else {
+            sheet.rows.size(r).max(0.0)
+        }
+    };
+    let hc = sheet.hidden_cols.intervals();
+    let hr1 = sheet.hidden_rows.intervals();
+    let hr2 = sheet.hidden_rows_user.intervals();
+    let page_x0 = if span.cols.0 > 0 {
+        sum_axis_px(&sheet.cols, hc, &[], 0, span.cols.0 - 1)
+    } else {
+        0.0
+    };
+    let page_y0 = if span.rows.0 > 0 {
+        sum_axis_px(&sheet.rows, hr1, hr2, 0, span.rows.0 - 1)
+    } else {
+        0.0
+    };
+    match pic.placement {
+        crate::pic::PicturePlacement::TwoCell { .. } => {
+            let (r1, c1, r2, c2) = pic.rect;
+            let x1 = if c1 > 0 {
+                sum_axis_px(&sheet.cols, hc, &[], 0, c1 - 1)
+            } else {
+                0.0
+            } + crate::pic::clamp_cell_offset_px(pic.off[0], vis_col(c1))
+                - page_x0;
+            let x2 = if c2 > 0 {
+                sum_axis_px(&sheet.cols, hc, &[], 0, c2 - 1)
+            } else {
+                0.0
+            } + crate::pic::clamp_cell_offset_px(pic.off[2], vis_col(c2))
+                - page_x0;
+            let t1 = if r1 > 0 {
+                sum_axis_px(&sheet.rows, hr1, hr2, 0, r1 - 1)
+            } else {
+                0.0
+            } + crate::pic::clamp_cell_offset_px(pic.off[1], vis_row(r1))
+                - page_y0;
+            let t2 = if r2 > 0 {
+                sum_axis_px(&sheet.rows, hr1, hr2, 0, r2 - 1)
+            } else {
+                0.0
+            } + crate::pic::clamp_cell_offset_px(pic.off[3], vis_row(r2))
+                - page_y0;
+            let (xa, xb) = (x1 * px + sx, x2 * px + sx);
+            let (ta, tb) = (t1 * px, t2 * px);
+            let w = (xb - xa).max(1.0);
+            let h = (tb - ta).max(1.0);
+            (xa, sy - tb, w, h)
+        }
+        crate::pic::PicturePlacement::OneCell {
+            width_emu,
+            height_emu,
+        } => {
+            let (r1, c1, _, _) = pic.rect;
+            let x1 = if c1 > 0 {
+                sum_axis_px(&sheet.cols, hc, &[], 0, c1 - 1)
+            } else {
+                0.0
+            } + crate::pic::clamp_cell_offset_px(pic.off[0], vis_col(c1))
+                - page_x0;
+            let t1 = if r1 > 0 {
+                sum_axis_px(&sheet.rows, hr1, hr2, 0, r1 - 1)
+            } else {
+                0.0
+            } + crate::pic::clamp_cell_offset_px(pic.off[1], vis_row(r1))
+                - page_y0;
+            let w = (crate::pic::emu_to_px(width_emu.max(crate::pic::MIN_PICTURE_EMU)) * px)
+                .max(1.0);
+            let h = (crate::pic::emu_to_px(height_emu.max(crate::pic::MIN_PICTURE_EMU)) * px)
+                .max(1.0);
+            let xa = x1 * px + sx;
+            let tb = t1 * px + h;
+            (xa, sy - tb, w, h)
+        }
+        crate::pic::PicturePlacement::Absolute {
+            x_emu,
+            y_emu,
+            width_emu,
+            height_emu,
+        } => {
+            let x1 = crate::pic::emu_to_px(x_emu.max(0)) - page_x0;
+            let t1 = crate::pic::emu_to_px(y_emu.max(0)) - page_y0;
+            let w = (crate::pic::emu_to_px(width_emu.max(crate::pic::MIN_PICTURE_EMU)) * px)
+                .max(1.0);
+            let h = (crate::pic::emu_to_px(height_emu.max(crate::pic::MIN_PICTURE_EMU)) * px)
+                .max(1.0);
+            let xa = x1 * px + sx;
+            let tb = t1 * px + h;
+            (xa, sy - tb, w, h)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4661,17 +4776,16 @@ fn draw_objects(
         let pic_start = state
             .cache
             .pics_by_row
-            .partition_point(|&(r1, _)| r1 < span.rows.0);
+            .partition_point(|&(r1, _, _)| r1 < span.rows.0);
         let pic_end = state.cache.pics_by_row[pic_start..]
-            .partition_point(|&(r1, _)| r1 <= span.rows.1)
+            .partition_point(|&(r1, _, _)| r1 <= span.rows.1)
             + pic_start;
         let page_pics: Vec<usize> = state.cache.pics_by_row[pic_start..pic_end]
             .iter()
-            .filter_map(|&(_, idx)| col_ok(sheet.pictures[idx].rect.1).then_some(idx))
+            .filter_map(|&(_, c1, idx)| col_ok(c1).then_some(idx))
             .collect();
         for idx in page_pics {
             let pic = &sheet.pictures[idx];
-            let (r1, c1, r2, c2) = pic.rect;
             let name = pdf_picture_xobject_name(pic);
             let bytes = if state.skip_image_bytes.is_some_and(|f| f(&name)) {
                 Some(empty_image_bytes())
@@ -4685,7 +4799,7 @@ fn draw_objects(
                 }
             };
             let Some(bytes) = bytes else { continue };
-            let (x, y, w, h) = grid_rect_in_page(sheet, span, r1, c1, r2, c2, pic.off, sx, sy, px);
+            let (x, y, w, h) = picture_rect_in_page(sheet, span, pic, sx, sy, px);
             out.images.push((x, y, w, h, name, bytes, pic.ext.clone()));
             out.image_transforms.push((pic.crop, pic.rot_deg));
         }
@@ -6207,7 +6321,10 @@ mod wave5_print_tests {
                 .keys()
                 .any(|p| p.row >= r1 && p.row <= r2 && p.col >= c1 && p.col <= c2)
             || sheet.charts.iter().any(|ch| rects_overlap(ch.anchor, rect))
-            || sheet.pictures.iter().any(|pic| rects_overlap(pic.rect, rect))
+            || sheet
+                .pictures
+                .iter()
+                .any(|pic| rects_overlap(pic.bounding_cells_on_sheet(sheet), rect))
             || sheet
                 .textboxes
                 .iter()
@@ -6520,6 +6637,7 @@ mod wave5_print_tests {
             name: format!("Pic{id}"),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         };
         wb.sheet_mut(0).pictures.push(mk_pic(1, 1));
         wb.sheet_mut(0).pictures.push(mk_pic(2, 80));
@@ -6603,6 +6721,7 @@ mod wave5_print_tests {
             name: "EncPic".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         enc_wb.sheet_mut(0).pictures_dirty = true;
         enc_wb.encryption = Some(crate::crypto::EncryptionSettings::new("printpass"));
@@ -6648,6 +6767,7 @@ mod wave5_print_tests {
             name: "OfficePic".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         norm_wb.sheet_mut(0).pictures_dirty = true;
         crate::xlsx::save_atomic(&norm_path, &norm_wb).unwrap();
@@ -6827,6 +6947,7 @@ mod wave5_print_tests {
                 name: String::new(),
                 rot_deg: 0.0,
                 crop,
+                ..Default::default()
             }
         };
 

@@ -99,9 +99,12 @@ fn picture_placement_hash(pics: &[sheetcore::pic::Picture]) -> u64 {
     for p in pics {
         p.rect.hash(&mut h);
         p.off.hash(&mut h);
+        p.placement.hash(&mut h);
         p.part.hash(&mut h);
         p.name.hash(&mut h);
         p.rot_deg.to_bits().hash(&mut h);
+        p.flip_h.hash(&mut h);
+        p.flip_v.hash(&mut h);
         p.crop.map(f32::to_bits).hash(&mut h);
         p.data
             .as_ref()

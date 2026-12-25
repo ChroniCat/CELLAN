@@ -1403,6 +1403,7 @@ impl SheetApp {
             pg.as_deref(),
             self.doc.view.zoom,
         )
+        .with_row_density(density_row_scale(self.app.prefs.grid_density))
         .with_outline_gutter(egui::vec2(
             outline_metrics.row_gutter_w,
             outline_metrics.col_gutter_h,
@@ -4121,7 +4122,8 @@ impl SheetApp {
             snap.split,
             snap.page.as_deref(),
             snap.zoom,
-        );
+        )
+        .with_row_density(density_row_scale(self.app.prefs.grid_density));
         let r = view.y.index_at(pos.y).min(1_048_575);
         let c = view.x.index_at(pos.x).min(16_383);
         Some(self.merge_anchor_at(r, c))

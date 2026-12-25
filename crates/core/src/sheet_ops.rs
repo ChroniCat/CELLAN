@@ -2103,6 +2103,7 @@ mod tests {
                 data: Some(std::sync::Arc::new(PNG_1X1.to_vec())),
                 crop: [0.0; 4],
                 rot_deg: 0.0,
+                ..Default::default()
             });
             sh.pictures_dirty = true;
             sh.protection = Some(crate::protection::SheetProtection::default());

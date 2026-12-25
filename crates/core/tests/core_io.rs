@@ -42,6 +42,8 @@ mod format_audit_roundtrip;
 mod format_contracts;
 #[path = "gap10_objects_io_commands.rs"]
 mod gap10_objects_io_commands;
+#[path = "layout_default_zero_height_fixes.rs"]
+mod layout_default_zero_height_fixes;
 #[path = "load_diag.rs"]
 mod load_diag;
 #[path = "ocr_canvas_rereview.rs"]

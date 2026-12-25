@@ -1165,12 +1165,12 @@ pub(crate) struct ChartDrag {
 /// 图片拖动/缩放：松手才进撤销栈
 pub(crate) struct PicDrag {
     idx: usize,
-    /// 0=移动，5=右下角缩放（图片只给右下角一个手柄，和 Excel 一致）
+    /// 0=移动，1..8=八个手柄
     mode: u8,
     start: egui::Pos2,
     rect: (f32, f32, f32, f32),
     before: sheetcore::pic::Picture,
-    preview: Option<((u32, u32, u32, u32), [i64; 4])>,
+    preview: Option<((u32, u32, u32, u32), [i64; 4], sheetcore::pic::PicturePlacement)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

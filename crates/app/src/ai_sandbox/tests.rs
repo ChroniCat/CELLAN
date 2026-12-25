@@ -756,6 +756,7 @@ fn e2e_scenario3_create_only_output_split_xlsx_export_images_and_guards() {
         name: "产品图".into(),
         rot_deg: 0.0,
         crop: [0.0; 4],
+        ..Default::default()
     });
     let disk_wb_path = root.join("source_wb.xlsx");
     sheetcore::xlsx::save_atomic(&disk_wb_path, &seed_wb).unwrap();
@@ -2023,6 +2024,7 @@ fn polish_styled_filtered_export_by_department_full_fidelity_and_create_only() {
         name: "rd_float".into(),
         rot_deg: 0.0,
         crop: [0.0; 4],
+        ..Default::default()
     });
     // Floating picture 2 (市场部 row 4, col 5, stretch anchor)
     let mk_float_png = make_png(48, 48, [220, 110, 40]);
@@ -2035,6 +2037,7 @@ fn polish_styled_filtered_export_by_department_full_fidelity_and_create_only() {
         name: "mk_float".into(),
         rot_deg: 0.0,
         crop: [0.0; 4],
+        ..Default::default()
     });
     sh.pictures_dirty = true;
 

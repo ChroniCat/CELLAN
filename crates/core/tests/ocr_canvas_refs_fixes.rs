@@ -405,6 +405,7 @@ fn h2_post_op_meta_digests_blocks_concurrent_canvas_edits_and_survives_save() {
         name: "Pic1".into(),
         rot_deg: 0.0,
         crop: [0.0; 4],
+        ..Default::default()
     });
 
     // 1. AxisStructuralPatch: DeleteRows { at: 2, n: 2 } touches chart, textbox, picture!
@@ -779,6 +780,7 @@ fn h16_delete_sheet_hydrates_lazy_pictures_for_slim_save_undo_save_roundtrip() {
         name: "LazyPic".into(),
         rot_deg: 0.0,
         crop: [0.0; 4],
+        ..Default::default()
     });
     pic_sheet.pictures_dirty = true;
     init.sheets.push(pic_sheet);
@@ -858,6 +860,7 @@ fn m3_collapsed_two_cell_anchors_clamp_offsets_and_respect_edit_as() {
             name: "Pic".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         // TextBox spanning rows 2..5, cols 1..4 with dy1 > dy2 and dx1 > dx2.
         sh.textboxes.push(TextBox {

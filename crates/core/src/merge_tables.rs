@@ -3502,6 +3502,7 @@ mod tests {
             name: "外部图".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         ext_wb.sheets[0].pictures_dirty = true;
         crate::xlsx::save_atomic(&ext_path, &ext_wb).unwrap();
@@ -3667,6 +3668,7 @@ mod tests {
             name: "EncPic".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         enc_wb.sheets[0].pictures_dirty = true;
         enc_wb.encryption = Some(crate::crypto::EncryptionSettings::new("secret99"));
@@ -3696,6 +3698,7 @@ mod tests {
             name: "OfficePic".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         norm_wb.sheets[0].pictures_dirty = true;
         crate::xlsx::save_atomic(&norm_path, &norm_wb).unwrap();

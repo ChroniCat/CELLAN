@@ -1208,16 +1208,27 @@ impl OverlayCellImageMeta {
     }
 }
 
+#[inline]
+fn is_default_picture_placement(p: &crate::pic::PicturePlacement) -> bool {
+    p.is_default()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct OverlayPictureAsset {
     part: String,
     rect: Rect,
     off: [i64; 4],
+    #[serde(default, skip_serializing_if = "is_default_picture_placement")]
+    placement: crate::pic::PicturePlacement,
     ext: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     name: String,
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     rot_deg: f32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    flip_h: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    flip_v: bool,
     #[serde(default, skip_serializing_if = "is_zero_crop")]
     crop: [f32; 4],
     data_b64: String,
@@ -1231,6 +1242,7 @@ impl OverlayPictureAsset {
             && self.ext.len() <= 16
             && self.name.len() <= max_short
             && valid_rect(&self.rect)
+            && self.placement.is_valid_wire()
             && self.rot_deg.is_finite()
             && self
                 .crop
@@ -1250,11 +1262,14 @@ impl OverlayPictureAsset {
         Some(crate::pic::Picture {
             rect: self.rect,
             off: self.off,
+            placement: self.placement,
             part: self.part.clone(),
             data: Some(std::sync::Arc::new(bytes)),
             ext: self.ext.clone(),
             name: self.name.clone(),
             rot_deg: self.rot_deg,
+            flip_h: self.flip_h,
+            flip_v: self.flip_v,
             crop: self.crop,
         })
     }
@@ -2672,9 +2687,12 @@ impl CellShiftOverlay {
                                     part: pic.part.clone(),
                                     rect: norm_rect,
                                     off: pic.off,
+                                    placement: pic.placement,
                                     ext,
                                     name: pic_name,
                                     rot_deg,
+                                    flip_h: pic.flip_h,
+                                    flip_v: pic.flip_v,
                                     crop,
                                     data_b64: base64::engine::general_purpose::STANDARD
                                         .encode(bytes.as_ref()),
@@ -4496,6 +4514,7 @@ mod pivot_overlay_tests {
             name: "Pic1".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         guest.sheets[0].textboxes.push(TextBox {
             id: 7,
@@ -4702,6 +4721,7 @@ mod pivot_overlay_tests {
             name: "SharedPic".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         crate::xlsx::save_atomic(&path, &clean_host).unwrap();
         let loaded_host = crate::xlsx::load(&path).unwrap();
@@ -4748,6 +4768,7 @@ mod pivot_overlay_tests {
             name: "InlinePic".into(),
             rot_deg: 30.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         dirty_host.sheets[0].pictures.push(Picture {
             rect: (20, 0, 24, 2),
@@ -4758,6 +4779,7 @@ mod pivot_overlay_tests {
             name: "TooBig".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
 
         let dirty_ov = CellShiftOverlay::capture(&dirty_host);
@@ -4888,6 +4910,7 @@ mod pivot_overlay_tests {
             name: "HostPic".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         crate::xlsx::save_atomic(&host_path, &host).unwrap();
         let mut loaded_host = crate::xlsx::load(&host_path).unwrap();
@@ -5009,6 +5032,7 @@ mod pivot_overlay_tests {
                 name: format!("Swatch {i}"),
                 rot_deg: 0.0,
                 crop: [0.0; 4],
+                ..Default::default()
             });
             unique_blobs.push((part, arc, digest));
         }
@@ -5132,6 +5156,7 @@ mod pivot_overlay_tests {
             name: "DiskPic".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         book.sheets[0].pictures_dirty = true;
         crate::xlsx::save_atomic(&shared_path, &book).unwrap();
@@ -5176,6 +5201,7 @@ mod pivot_overlay_tests {
             name: "NewRemotePic".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         let ov2 = CellShiftOverlay::capture_for_media_channel(&host_edited);
         assert!(ov2.wire_valid());
@@ -5211,6 +5237,7 @@ mod pivot_overlay_tests {
             name: "Missing1".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         missing_host.sheets[0].pictures.push(Picture {
             rect: (3, 0, 5, 2),
@@ -5221,6 +5248,7 @@ mod pivot_overlay_tests {
             name: "Missing2".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
 
         let finalized = CellShiftOverlay::capture_for_media_channel(&missing_host);
@@ -5257,6 +5285,7 @@ mod pivot_overlay_tests {
             name: "HugeMem".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         let mut deferred_huge = CellShiftOverlay::capture_deferred_media(&huge_host, &empty);
         assert!(!deferred_huge.has_unresolved_media_manifest());
