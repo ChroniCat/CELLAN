@@ -378,6 +378,13 @@ pub(crate) struct AutosaveFormatPause {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ForeignHostSavePause {
+    pub(crate) target: PathBuf,
+    pub(crate) host: String,
+    pub(crate) user: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct AutosaveCanSaveCache {
     path: PathBuf,
     load_incomplete: bool,
@@ -540,6 +547,12 @@ pub(crate) struct DocumentTasks {
     /// error, pause automatic retries until the user edits the workbook, updates its source
     /// baseline, or triggers an explicit manual save.
     pub(crate) autosave_paused_for_format: Option<AutosaveFormatPause>,
+    /// Pause background autosave retries for a path actively hosted by another collaborator
+    /// so we never spin a 12-second error storm; cleared on save success, Save As, or host departure.
+    pub(crate) autosave_paused_for_foreign_host: Option<Box<ForeignHostSavePause>>,
+    /// In-flight rescue-copy-then-rejoin `(orig_path, host_addr)` carried while saving a local copy
+    /// before reloading the shared original cleanly and joining the live host.
+    pub(crate) rescue_copy_rejoin: Option<Box<(PathBuf, String)>>,
     /// Cached result of `can_save_document_to(wb, wb.path)` for non-OOXML/non-XLS extensions so
     /// per-frame `autosave_due` never repeats filesystem `canonicalize()` or `lossy_features()` scans.
     autosave_can_save_cache: Option<AutosaveCanSaveCache>,
@@ -694,6 +707,20 @@ impl DocumentTasks {
         }
     }
 
+    pub(crate) fn foreign_host_autosave_paused_for(&self, path: Option<&PathBuf>) -> bool {
+        let Some(path) = path else {
+            return false;
+        };
+        let Some(pause) = self.autosave_paused_for_foreign_host.as_deref() else {
+            return false;
+        };
+        crate::single_instance::same_path_text(&pause.target, path)
+    }
+
+    pub(crate) fn clear_foreign_host_autosave_pause(&mut self) {
+        self.autosave_paused_for_foreign_host = None;
+    }
+
     #[cfg(test)]
     pub(crate) fn set_save_start_generation_for_test(&mut self, generation: Option<u64>) {
         self.save_start_generation = generation;
@@ -713,6 +740,38 @@ fn is_legacy_binary_path(path: &Path) -> bool {
     })
 }
 
+pub(crate) fn is_foreign_host_save_error(error: &str) -> bool {
+    error.contains("正在主持此文件的实时协作")
+}
+
+/// Extract `(user, host)` from `"检测到 {who}（{host}）正在主持此文件的实时协作..."`.
+pub(crate) fn parse_foreign_host_save_error(error: &str) -> Option<(String, String)> {
+    let marker = "正在主持此文件的实时协作";
+    if !error.contains(marker) {
+        return None;
+    }
+    let head = error.split(marker).next()?;
+    let after_prefix = head
+        .rsplit_once("检测到")
+        .map(|(_, rest)| rest)
+        .unwrap_or(head)
+        .trim();
+    let (user_raw, host_raw) = after_prefix
+        .rsplit_once('（')
+        .and_then(|(u, h)| h.strip_suffix('）').map(|h| (u, h)))
+        .or_else(|| {
+            after_prefix
+                .rsplit_once('(')
+                .and_then(|(u, h)| h.strip_suffix(')').map(|h| (u, h)))
+        })?;
+    let user = user_raw.trim().to_string();
+    let host = host_raw.trim().to_string();
+    if user.is_empty() && host.is_empty() {
+        return None;
+    }
+    Some((user, host))
+}
+
 fn is_deterministic_biff8_save_error(wb: &Workbook, target: &Path, error: &str) -> bool {
     let is_xls = wb.biff8_source.is_some()
         || target
@@ -728,7 +787,6 @@ fn is_deterministic_biff8_save_error(wb: &Workbook, target: &Path, error: &str) 
         "找不到目标目录或路径",
         "目标磁盘空间不足",
         "目标路径过长或包含非法字符",
-        "正在主持此文件的实时协作",
         "已由其他标签页打开或正在保存",
         "无法启动后台保存线程",
         "保存线程意外退出",
@@ -1746,6 +1804,14 @@ impl DocumentTasks {
             self.autosave_observed_edit = None;
             self.autosave_wave_edits = 0;
             return false;
+        }
+        if !self.manual_save_queued {
+            if self.foreign_host_autosave_paused_for(wb.path.as_ref()) {
+                return false;
+            }
+            if self.autosave_paused_for_foreign_host.is_some() {
+                self.autosave_paused_for_foreign_host = None;
+            }
         }
         if !self.manual_save_queued
             && let Some(pause) = self.autosave_paused_for_format.as_ref()
@@ -3035,6 +3101,7 @@ impl DocumentTasks {
                 }
                 self.autosave_retry_at = None;
                 self.autosave_paused_for_format = None;
+                self.autosave_paused_for_foreign_host = None;
                 if wb.path.as_ref() != Some(&pending.target)
                     || (self.autosave_after_detach == Some(true) && !wb.dirty)
                 {
@@ -3199,7 +3266,16 @@ impl DocumentTasks {
                 wb.dirty = true;
                 self.manual_save_queued = false;
                 self.close_save_stall_count = 0;
-                if is_deterministic_biff8_save_error(wb, &pending.target, &error) {
+                if is_foreign_host_save_error(&error) {
+                    let (user, host) = parse_foreign_host_save_error(&error)
+                        .unwrap_or_else(|| (String::new(), String::new()));
+                    self.autosave_paused_for_foreign_host = Some(Box::new(ForeignHostSavePause {
+                        target: pending.target,
+                        host,
+                        user,
+                    }));
+                    self.autosave_retry_at = None;
+                } else if is_deterministic_biff8_save_error(wb, &pending.target, &error) {
                     self.autosave_paused_for_format = Some(AutosaveFormatPause {
                         doc_gen: save_start_gen,
                         last_edit: self.last_edit,

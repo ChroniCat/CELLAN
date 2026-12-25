@@ -229,6 +229,7 @@ mod perf_app_probe_tests;
 #[cfg(test)] mod perf_vlookup_e2e_tests;
 #[cfg(test)] mod ux_grid_regression_tests;
 #[cfg(test)] mod cascade_dv_tests;
+#[cfg(test)] mod collab_save_visibility_tests;
 mod net;
 mod protected_axis;
 mod net_sort;
@@ -3646,6 +3647,19 @@ impl SheetApp {
         doc_io::save::save(self, force_dialog);
     }
     pub(crate) fn request_host_save(&mut self) -> bool { doc_io::save::request_host_save(self) }
+    pub(crate) fn save_copy_and_join_host(&mut self, addr: String) {
+        self.dismiss_last_paste();
+        doc_io::save::save_copy_and_join_host(self, addr);
+    }
+    #[allow(dead_code)]
+    pub(crate) fn save_copy_to_path_and_join_host(
+        &mut self,
+        copy_path: PathBuf,
+        addr: String,
+    ) -> Result<(), String> {
+        self.dismiss_last_paste();
+        doc_io::save::save_copy_to_path_and_join_host(self, copy_path, addr)
+    }
     fn save_with_certificate(&mut self, force_dialog: bool, certificate: Option<document_sign_ui::SignatureChoice>) {
         self.dismiss_last_paste();
         doc_io::save::save_with_certificate(self, force_dialog, certificate);
@@ -5548,27 +5562,53 @@ impl SheetApp {
         }
     }
 
+    fn format_notice_status(banner: &NoticeBanner) -> String {
+        action_feedback::banner_status_text(&banner.title, &banner.detail)
+    }
+
+    fn same_notice_content(a: &NoticeBanner, b: &NoticeBanner) -> bool {
+        a.tag == b.tag && a.title == b.title && a.detail == b.detail
+    }
+
     /// 推送顶部可关闭分级消息条（按 Error > Warn > Info 优先级排队且按 tag 去重），并同步写入 `self.status`。
     fn set_notice(&mut self, banner: NoticeBanner) {
-        let title = banner.title.trim();
-        let detail = banner.detail.trim();
-        if detail.is_empty() {
-            self.status = title.to_string();
-        } else if title.ends_with("保存失败") {
-            let stripped = detail
-                .strip_prefix("保存失败：")
-                .or_else(|| detail.strip_prefix("保存失败:"))
-                .map(str::trim)
-                .unwrap_or(detail);
-            self.status = if stripped.is_empty() {
-                title.to_string()
-            } else {
-                format!("{title}：{stripped}")
+        let next_status = Self::format_notice_status(&banner);
+        if self.status != next_status {
+            self.status = next_status;
+        }
+        self.doc.load.push_notice(banner);
+    }
+
+    /// 后台静默任务（如自动保存）推送持久化顶部消息条：
+    /// 相同 `(tag, title, detail)` 已在顶部展示或排队时，不改写 `self.status`、不重复记入消息历史；
+    /// 首次出现时写入 `self.status` 并记一次历史，同时同步 `status_seen` 避免触发多余浮动吐司。
+    fn set_notice_quiet(&mut self, banner: NoticeBanner) {
+        let already_present = self
+            .doc
+            .load
+            .notice
+            .as_ref()
+            .is_some_and(|cur| Self::same_notice_content(cur, &banner))
+            || self
+                .doc
+                .load
+                .notice_queue
+                .iter()
+                .any(|q| Self::same_notice_content(q, &banner));
+        if !already_present {
+            let next_status = Self::format_notice_status(&banner);
+            let level = match banner.level {
+                NoticeLevel::Error => app_state::StatusLevel::Error,
+                NoticeLevel::Warn => app_state::StatusLevel::Warn,
+                NoticeLevel::Info => app_state::StatusLevel::Info,
             };
-        } else if detail.starts_with(title) {
-            self.status = detail.to_string();
-        } else {
-            self.status = format!("{title}：{detail}");
+            if self.status != next_status {
+                self.status = next_status;
+            }
+            self.app.status_level = level;
+            self.app.status_explicit_text = Some(self.status.clone());
+            self.app.record_status_history(level, &self.status);
+            self.app.status_seen = self.status.clone();
         }
         self.doc.load.push_notice(banner);
     }
@@ -7162,7 +7202,7 @@ impl SheetApp {
             },
         );
         let (active_addr, share_secret) = self.active_share_addr_and_secret_with_ctx(Some(ctx));
-        let host_addr = active_addr.or(cached_lock_host);
+        let host_addr = active_addr.or_else(|| cached_lock_host.clone());
         let current_doc_name = self.tab_title(self.workspace.active_tab);
         let remote_doc_name = self
             .net
@@ -7200,6 +7240,46 @@ impl SheetApp {
             .net
             .as_ref()
             .and_then(|n| n.protocol_upgrade_notice());
+        let (detected_host_addr, detected_host_user, detected_host_reason) =
+            if !connected && !show_home_join_card && self.wb.path.is_some() {
+                let block = self.doc.collab.foreign_host_for_path(self.wb.path.as_ref());
+                let pause = self
+                    .tasks
+                    .foreign_host_autosave_paused_for(self.wb.path.as_ref())
+                    .then(|| self.tasks.autosave_paused_for_foreign_host.as_deref())
+                    .flatten();
+                let addr = block
+                    .map(|b| b.host.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| pause.map(|p| p.host.as_str()).filter(|s| !s.is_empty()))
+                    .or(cached_lock_host.as_deref().filter(|s| !s.is_empty()))
+                    .map(str::to_string);
+                let user = block
+                    .map(|b| b.user.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| pause.map(|p| p.user.as_str()).filter(|s| !s.is_empty()))
+                    .or_else(|| {
+                        self.doc
+                            .collab
+                            .remote_editor
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(str::to_string);
+                let reason = block.map(|b| b.reason).or_else(|| {
+                    if self.doc.collab.fw_blocked_peer.is_some() {
+                        Some(doc_session::ForeignHostBlockReason::Firewalled)
+                    } else if pause.is_some() {
+                        Some(doc_session::ForeignHostBlockReason::SaveIntercepted)
+                    } else {
+                        None
+                    }
+                });
+                (addr, user, reason)
+            } else {
+                (None, None, None)
+            };
+        let has_unsaved_local_edits = self.wb.dirty;
         let actions = members_ui::show(
             ctx,
             &mut members_ui::MembersWindowCtx {
@@ -7223,6 +7303,10 @@ impl SheetApp {
                 join_err,
                 protocol_notice,
                 peers,
+                detected_host_addr,
+                detected_host_user,
+                detected_host_reason,
+                has_unsaved_local_edits,
             },
         );
 
@@ -7303,6 +7387,21 @@ impl SheetApp {
                 }
                 members_ui::MembersUiAction::JoinSharedInNewTab => {
                     do_join_new_tab = true;
+                }
+                members_ui::MembersUiAction::JoinDetectedHostClean(addr) => {
+                    self.join_detected_host_clean(addr);
+                }
+                members_ui::MembersUiAction::SaveCopyAndJoinDetectedHost(addr) => {
+                    self.dialogs.collab_chart_app.members_open = false;
+                    self.save_copy_and_join_host(addr);
+                }
+                members_ui::MembersUiAction::DiscardLocalAndJoinDetectedHost(addr) => {
+                    self.dialogs.collab_chart_app.members_open = false;
+                    self.discard_local_edits_and_join_host(addr);
+                }
+                members_ui::MembersUiAction::SaveAsCopy => {
+                    self.dialogs.collab_chart_app.members_open = false;
+                    self.save(true);
                 }
                 members_ui::MembersUiAction::LeaveSession => {
                     self.leave_session();
@@ -21097,6 +21196,11 @@ impl doc_io::DocIoHost for SheetApp {
         )
     }
     fn set_join_addr(&mut self, addr: String) { self.dialogs.collab_chart_app.join_addr = addr; }
+    fn set_join_addr_if_empty(&mut self, addr: String) {
+        if self.dialogs.collab_chart_app.join_addr.trim().is_empty() {
+            self.dialogs.collab_chart_app.join_addr = addr;
+        }
+    }
     fn clear_audit_archive_msg(&mut self) { self.dialogs.review.audit_archive_msg = None; }
     fn security_dialogs_mut(
         &mut self,
@@ -21198,6 +21302,7 @@ impl doc_io::DocIoHost for SheetApp {
     fn on_workbook_loaded_audit(&mut self) { SheetApp::on_workbook_loaded_audit(self); }
     fn views_key(&self) -> String { SheetApp::views_key(self) }
     fn set_notice(&mut self, banner: NoticeBanner) { SheetApp::set_notice(self, banner); }
+    fn set_notice_quiet(&mut self, banner: NoticeBanner) { SheetApp::set_notice_quiet(self, banner); }
     fn clear_notice_tag(&mut self, tag: &str) { SheetApp::clear_notice_tag(self, tag); }
     fn run_post_load_probes(&mut self) { headless_probes::run_post_load_probes(self); }
     fn start_host(&mut self) { SheetApp::start_host(self); }

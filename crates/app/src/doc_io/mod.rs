@@ -171,6 +171,9 @@ pub(crate) trait DocIoHost {
     #[cfg(test)]
     fn print_range_config(&self) -> (u8, usize, u32, u32);
     fn set_join_addr(&mut self, addr: String);
+    fn set_join_addr_if_empty(&mut self, addr: String) {
+        self.set_join_addr(addr);
+    }
     fn clear_audit_archive_msg(&mut self);
     fn security_dialogs_mut(
         &mut self,
@@ -237,6 +240,9 @@ pub(crate) trait DocIoHost {
     fn on_workbook_loaded_audit(&mut self);
     fn views_key(&self) -> String;
     fn set_notice(&mut self, banner: NoticeBanner);
+    fn set_notice_quiet(&mut self, banner: NoticeBanner) {
+        self.io_mut().0.doc.load.push_notice(banner);
+    }
     fn clear_notice_tag(&mut self, tag: &str);
     fn run_post_load_probes(&mut self);
     fn start_host(&mut self);

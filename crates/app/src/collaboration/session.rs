@@ -6,7 +6,8 @@ pub(crate) use crate::collab_outbox::{
     DrainStepReport, OutboxPayload, SessionExitReason, SessionExitReport,
 };
 use crate::doc_session::{
-    ElectedGuard, HostStartKind, HostStartPreflightOutcome, PendingHostStart, ReadyHostStart,
+    ElectedGuard, ForeignHostBlockReason, HostStartKind, HostStartPreflightOutcome,
+    PendingHostStart, ReadyHostStart,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -625,6 +626,18 @@ impl SheetApp {
             info.user.as_str()
         };
         self.doc.collab.remote_editor = Some(who.to_string());
+        if let Some(path) = self.wb.path.clone() {
+            self.doc.collab.set_foreign_host_block(
+                path,
+                info.host.clone(),
+                who.to_string(),
+                info.session.clone(),
+                ForeignHostBlockReason::DirtyAutoJoinBlocked,
+            );
+        }
+        if self.dialogs.collab_chart_app.join_addr.trim().is_empty() {
+            self.dialogs.collab_chart_app.join_addr = info.host.clone();
+        }
         if !self.announce_blocked_host(
             "collab_join_blocked_dirty",
             &format!("{}|{}", info.host, info.session),
@@ -656,11 +669,11 @@ impl SheetApp {
         };
         let detail = if who.is_empty() {
             format!(
-                "检测到其他用户（{disp}）正在编辑此共享文件，但防火墙拦截了协作端口（已在对方顶部提示一键放行）。在此期间的本地编辑无法直接覆盖原文件，请等待对方放行后重试或「另存为」保留副本。"
+                "检测到其他用户（{disp}）正在编辑此共享文件，但防火墙拦截了协作端口（已在对方顶部提示一键放行）。请提醒对方点击「放行防火墙」后重试加入；在此期间的本地编辑无法直接覆盖原文件，也可先「另存为」保留副本。"
             )
         } else {
             format!(
-                "检测到 {who}（{disp}）正在编辑此共享文件，但防火墙拦截了协作端口（已在对方顶部提示一键放行）。在此期间的本地编辑无法直接覆盖原文件，请等待对方放行后重试或「另存为」保留副本。"
+                "检测到 {who}（{disp}）正在编辑此共享文件，但防火墙拦截了协作端口（已在对方顶部提示一键放行）。请提醒 {who} 点击「放行防火墙」后重试加入；在此期间的本地编辑无法直接覆盖原文件，也可先「另存为」保留副本。"
             )
         };
         self.set_notice(NoticeBanner {
@@ -677,6 +690,34 @@ impl SheetApp {
     }
 
     pub(crate) fn set_collab_join_denied_notice(&mut self, reason: &str) {
+        if self.net.is_none()
+            && let Some(path) = self.wb.path.clone()
+        {
+            let existing = self.doc.collab.foreign_host_for_path(Some(&path));
+            let host = {
+                let addr = self.dialogs.collab_chart_app.join_addr.trim();
+                if !addr.is_empty() {
+                    addr.to_string()
+                } else {
+                    existing.map(|b| b.host.clone()).unwrap_or_default()
+                }
+            };
+            let user = existing
+                .map(|b| b.user.clone())
+                .filter(|u| !u.is_empty())
+                .or_else(|| self.doc.collab.remote_editor.clone())
+                .unwrap_or_default();
+            let session = existing.map(|b| b.session.clone()).unwrap_or_default();
+            if !host.is_empty() || !user.is_empty() {
+                self.doc.collab.set_foreign_host_block(
+                    path,
+                    host,
+                    user,
+                    session,
+                    ForeignHostBlockReason::JoinDenied,
+                );
+            }
+        }
         self.set_notice(NoticeBanner {
             level: NoticeLevel::Warn,
             title: "无法加入实时协作，当前处于离线单机状态".into(),
@@ -690,6 +731,37 @@ impl SheetApp {
             tag: Some("collab_join_denied"),
             target_doc_uid: Some(self.doc_uid),
         });
+    }
+
+    /// 远端主持人离开或已失效时，清理因异主阻塞而挂起的拦截态、自动保存暂停与过期提示横幅。
+    fn clear_foreign_host_gone_state(&mut self) {
+        if self.net.is_some() {
+            return;
+        }
+        self.doc.collab.clear_foreign_host_block();
+        self.tasks.clear_foreign_host_autosave_pause();
+        self.clear_notice_tag("collab_fw_blocked");
+        self.clear_notice_tag("collab_join_blocked_dirty");
+        self.clear_notice_tag("collab_join_denied");
+        self.clear_notice_tag("collab_conflict");
+        let save_err_is_foreign = self
+            .doc
+            .load
+            .notice
+            .as_ref()
+            .filter(|b| b.tag == Some("save_err"))
+            .is_some_and(|b| {
+                crate::document_tasks::is_foreign_host_save_error(&b.detail)
+                    || crate::document_tasks::is_foreign_host_save_error(&b.title)
+            })
+            || self.doc.load.notice_queue.iter().any(|b| {
+                b.tag == Some("save_err")
+                    && (crate::document_tasks::is_foreign_host_save_error(&b.detail)
+                        || crate::document_tasks::is_foreign_host_save_error(&b.title))
+            });
+        if save_err_is_foreign {
+            self.clear_notice_tag("save_err");
+        }
     }
 
     // Immediate delivery belongs only to the committing document. Do not give
@@ -1063,6 +1135,7 @@ impl SheetApp {
         doc.state.collab.snapshot_is_delta = false;
         doc.state.collab.media.clear();
         doc.state.collab.auto_share = false;
+        doc.state.collab.last_host_saved_hhmm = None;
         doc.state.collab.bump_collab_session_epoch();
         doc.state.collab.last_exit_report = Some(report.clone());
         report
@@ -1123,16 +1196,28 @@ impl SheetApp {
         doc.state.collab.fw_blocked_peer = None;
         doc.state.collab.lock_beat = None;
         doc.state.collab.collab_ui_cache = None;
+        doc.state.collab.last_host_saved_hhmm = None;
         doc.state.collab.bump_collab_session_epoch();
         match demotion {
             HostDemotion::Conflict(winner) => {
+                let who = if winner.user.is_empty() {
+                    winner.machine.as_str()
+                } else {
+                    winner.user.as_str()
+                };
+                doc.state.collab.remote_editor = Some(who.to_string());
+                if let Some(path) = doc.core.wb.path.clone() {
+                    doc.state.collab.set_foreign_host_block(
+                        path,
+                        winner.host.clone(),
+                        who.to_string(),
+                        winner.session.clone(),
+                        ForeignHostBlockReason::HostDemoted,
+                    );
+                }
                 if doc.core.wb.dirty {
                     doc.state.collab.auto_share = false;
-                    let who = if winner.user.is_empty() {
-                        winner.machine.as_str()
-                    } else {
-                        winner.user.as_str()
-                    };
+                    doc.core.tasks.autosave_after_detach = Some(false);
                     if let Some(reason) = winner
                         .negotiate_protocol()
                         .and_then(|neg| neg.denial_message(sheetcore::sync::ProtocolRole::Guest))
@@ -1153,10 +1238,13 @@ impl SheetApp {
                             level: NoticeLevel::Warn,
                             title: "后台标签页检测到双主持人冲突".into(),
                             detail: format!(
-                                "{who}（{}）已在主持此工作簿，已自动停止该标签页的重复共享以保护未保存改动。",
+                                "{who}（{}）已在主持此工作簿，已自动停止该标签页的重复共享以保护未保存改动；直接覆盖原文件已暂停，请打开协作面板加入或「另存为」保留副本。",
                                 winner.host
                             ),
-                            actions: Vec::new(),
+                            actions: vec![
+                                ("打开协作面板".into(), NoticeAction::ReconnectCollab),
+                                ("另存为".into(), NoticeAction::SaveAs),
+                            ],
                             tag: Some("collab_conflict"),
                             target_doc_uid: Some(doc.core.doc_uid),
                         });
@@ -1302,6 +1390,7 @@ impl SheetApp {
                 }
                 self.doc.collab.fw_blocked_peer = None;
                 self.doc.collab.lock_beat = None;
+                self.doc.collab.last_host_saved_hhmm = None;
                 self.doc.calc.deps_pending = false;
                 self.status = "已退出局域网协作会话".into();
                 if had_collab_state {
@@ -1387,12 +1476,14 @@ impl SheetApp {
         }
         self.doc.collab.fw_blocked_peer = None;
         self.doc.collab.lock_beat = None;
+        self.doc.collab.last_host_saved_hhmm = None;
         if matches!(
             reason,
             SessionExitReason::CloseActiveTab | SessionExitReason::NavigateOrSwitchDoc
         ) {
             self.doc.collab.bg_editor_rx = None;
             self.doc.collab.auto_join_tried = None;
+            self.doc.collab.clear_foreign_host_block();
         }
         self.doc.calc.deps_pending = false;
 
@@ -1482,6 +1573,7 @@ impl SheetApp {
         self.doc.collab.media.clear();
         self.doc.collab.fw_blocked_peer = None;
         self.doc.collab.lock_beat = None;
+        self.doc.collab.last_host_saved_hhmm = None;
         self.on_collab_session_boundary_changed("协作主持状态已变更，当前 AI 会话已重置。");
         match demotion {
             HostDemotion::Conflict(winner) => {
@@ -1500,6 +1592,16 @@ impl SheetApp {
                         || self.doc.collab.pending_edit.is_some()
                         || self.editor.dv_alert.is_some()
                     {
+                        self.doc.collab.remote_editor = Some(who.to_string());
+                        if let Some(path) = self.wb.path.clone() {
+                            self.doc.collab.set_foreign_host_block(
+                                path,
+                                winner.host.clone(),
+                                who.to_string(),
+                                winner.session.clone(),
+                                ForeignHostBlockReason::HostDemoted,
+                            );
+                        }
                         self.status = format!(
                             "检测到 {who}（{}）正在主持此工作簿，已停止本机重复共享；完成当前输入后将自动加入",
                             winner.host
@@ -1507,6 +1609,19 @@ impl SheetApp {
                         eprintln!("[net] {}", self.status);
                         return;
                     }
+                }
+                self.doc.collab.remote_editor = Some(who.to_string());
+                if let Some(path) = self.wb.path.clone() {
+                    self.doc.collab.set_foreign_host_block(
+                        path,
+                        winner.host.clone(),
+                        who.to_string(),
+                        winner.session.clone(),
+                        ForeignHostBlockReason::HostDemoted,
+                    );
+                }
+                if self.wb.dirty {
+                    self.tasks.autosave_after_detach = Some(false);
                 }
                 self.doc.collab.auto_share = false;
                 self.dialogs.collab_chart_app.members_open = true;
@@ -1532,10 +1647,25 @@ impl SheetApp {
                     });
                     self.status = err_msg;
                 } else {
-                    self.status = format!(
+                    let msg = format!(
                         "检测到双主持人冲突：{who}（{}）已在主持此工作簿，已自动停止本机重复共享以保护数据完整性",
                         winner.host
                     );
+                    self.set_notice(NoticeBanner {
+                        level: NoticeLevel::Warn,
+                        title: format!("检测到双主持人冲突，已停止本机共享（{who} 主持中）"),
+                        detail: format!(
+                            "{who}（{}）已在主持此工作簿，已自动停止本机重复共享以保护本地改动；直接覆盖原文件已暂停，请打开协作面板加入或「另存为」保留副本。",
+                            winner.host
+                        ),
+                        actions: vec![
+                            ("打开协作面板".into(), NoticeAction::ReconnectCollab),
+                            ("另存为".into(), NoticeAction::SaveAs),
+                        ],
+                        tag: Some("collab_conflict"),
+                        target_doc_uid: Some(self.doc_uid),
+                    });
+                    self.status = msg;
                 }
             }
             HostDemotion::LeaseLost(reason) => {
@@ -1617,6 +1747,7 @@ impl SheetApp {
         self.doc.collab.shift_intro.overlay = None;
         self.doc.collab.media.clear();
         self.doc.collab.auto_share = false;
+        self.doc.collab.last_host_saved_hhmm = None;
         let err_msg = format!("协作协议版本不兼容：{reason}");
         self.status = err_msg.clone();
         self.dialogs.collab_chart_app.members_join_error = Some(err_msg.clone());
@@ -1940,10 +2071,28 @@ impl SheetApp {
                 }
                 if self.wb.dirty {
                     self.doc.collab.awaiting_initial_discovery = false;
-                    if let HostStartPreflightOutcome::DeferToHost { info, .. }
-                    | HostStartPreflightOutcome::FirewalledHost { info, .. } = &outcome
-                    {
-                        self.set_collab_join_blocked_dirty_notice(info);
+                    match &outcome {
+                        HostStartPreflightOutcome::DeferToHost { info, .. } => {
+                            self.set_collab_join_blocked_dirty_notice(info);
+                        }
+                        HostStartPreflightOutcome::FirewalledHost { info, .. } => {
+                            self.set_collab_join_blocked_dirty_notice(info);
+                            if let Some(path) = self.wb.path.clone() {
+                                let who = if info.user.is_empty() {
+                                    info.machine.clone()
+                                } else {
+                                    info.user.clone()
+                                };
+                                self.doc.collab.set_foreign_host_block(
+                                    path,
+                                    info.host.clone(),
+                                    who,
+                                    info.session.clone(),
+                                    ForeignHostBlockReason::Firewalled,
+                                );
+                            }
+                        }
+                        _ => {}
                     }
                     return;
                 }
@@ -2005,7 +2154,23 @@ impl SheetApp {
                 } else {
                     info.user.as_str()
                 };
+                self.doc.collab.remote_editor = Some(who.to_string());
                 self.dialogs.collab_chart_app.join_addr = info.host.clone();
+                if let Some(path) = self.wb.path.clone() {
+                    let disp_host = if write_hint_sent {
+                        let spec = info.join_spec();
+                        spec.split(',').next().unwrap_or(&spec).to_string()
+                    } else {
+                        info.host.clone()
+                    };
+                    self.doc.collab.set_foreign_host_block(
+                        path,
+                        disp_host,
+                        who.to_string(),
+                        info.session.clone(),
+                        ForeignHostBlockReason::Firewalled,
+                    );
+                }
                 if !allow_auto_join {
                     self.dialogs.collab_chart_app.members_open = true;
                 }
@@ -2239,6 +2404,9 @@ impl SheetApp {
         self.doc.collab.media.clear();
         self.doc.collab.fw_blocked_peer = None;
         self.doc.collab.lock_beat = None;
+        self.doc.collab.clear_foreign_host_block();
+        self.doc.collab.last_host_saved_hhmm = None;
+        self.tasks.clear_foreign_host_autosave_pause();
         self.doc.calc.deps_pending = false;
         self.realign_audit_after_takeover();
         self.on_collab_session_boundary_changed("协作角色已变更，当前 AI 会话已重置。");
@@ -2326,6 +2494,20 @@ impl SheetApp {
         } else {
             info.user.as_str()
         };
+        self.doc.collab.remote_editor = Some(who.to_string());
+        if let Some(path) = self.wb.path.clone() {
+            self.doc.collab.set_foreign_host_block(
+                path,
+                info.host.clone(),
+                who.to_string(),
+                info.session.clone(),
+                if self.wb.dirty {
+                    ForeignHostBlockReason::DirtyAutoJoinBlocked
+                } else {
+                    ForeignHostBlockReason::SaveIntercepted
+                },
+            );
+        }
         self.dialogs.collab_chart_app.join_addr = info.host.clone();
         self.dialogs.collab_chart_app.members_open = true;
         self.status = format!(
@@ -2569,6 +2751,13 @@ impl SheetApp {
                 self.doc.collab.guest_rejoin = None;
                 self.doc.collab.join_backoff = None;
                 self.doc.collab.host_resume = None;
+                self.doc.collab.clear_foreign_host_block();
+                self.doc.collab.last_host_saved_hhmm = None;
+                self.tasks.clear_foreign_host_autosave_pause();
+                self.clear_notice_tag("collab_fw_blocked");
+                self.clear_notice_tag("collab_join_blocked_dirty");
+                self.clear_notice_tag("collab_join_denied");
+                self.clear_notice_tag("collab_conflict");
                 if was_in_room {
                     self.undo.begin_host_history(site);
                 } else {
@@ -2736,11 +2925,24 @@ impl SheetApp {
                     session_lock::HostLiveness::UnreachableButFresh => {
                         let spec = info.join_spec();
                         let disp = spec.split(',').next().unwrap_or(&spec);
+                        let who = if info.user.is_empty() {
+                            info.machine.clone()
+                        } else {
+                            info.user.clone()
+                        };
+                        self.doc.collab.remote_editor = Some(who.clone());
+                        self.doc.collab.set_foreign_host_block(
+                            path.clone(),
+                            disp.to_string(),
+                            who,
+                            info.session.clone(),
+                            ForeignHostBlockReason::Firewalled,
+                        );
                         let p_hint = path.clone();
                         let me_hint = self.app.my_name.clone();
                         session_lock::enqueue_write_join_blocked_hint(p_hint, me_hint);
                         self.status = format!(
-                            "检测到其他用户正在打开此文件，但无法连接 {disp}（已在对方顶部提示一键放行防火墙）"
+                            "检测到其他用户正在打开此文件，但无法连接 {disp}（请提醒对方点击「放行防火墙」）"
                         );
                         eprintln!("[net] 探测失败 {spec}");
                         return;
@@ -2991,10 +3193,14 @@ impl SheetApp {
                     n.set_wake_ctx(&ctx);
                 }
                 self.net = Some(n);
+                self.doc.collab.clear_foreign_host_block();
+                self.doc.collab.last_host_saved_hhmm = None;
+                self.tasks.clear_foreign_host_autosave_pause();
                 self.clear_notice_tag("collab_fw_blocked");
                 self.clear_notice_tag("collab_join_blocked_dirty");
                 self.clear_notice_tag("collab_join_denied");
                 self.clear_notice_tag("collab_lease_lost");
+                self.clear_notice_tag("collab_conflict");
                 self.dialogs.collab_chart_app.join_addr = info.host.clone();
                 self.status = format!("正在与 {} 实时协作…", who);
                 eprintln!("[net] {}", self.status);
@@ -3003,6 +3209,19 @@ impl SheetApp {
             Err(e) => {
                 let msg = format!("{} 正在编辑，但连不上 {}（{}）", who, info.host, e);
                 self.defer_auto_join_after_denial();
+                if let Some(path) = self.wb.path.clone() {
+                    self.doc.collab.remote_editor = Some(who.clone());
+                    self.doc.collab.set_foreign_host_block(
+                        path,
+                        info.host.clone(),
+                        who.clone(),
+                        info.session.clone(),
+                        ForeignHostBlockReason::JoinDenied,
+                    );
+                }
+                if self.dialogs.collab_chart_app.join_addr.trim().is_empty() {
+                    self.dialogs.collab_chart_app.join_addr = info.host.clone();
+                }
                 // 后台仍会退避重试。同一原因只提示一次，用户关掉后不再弹出。
                 if self.wb.path.is_some()
                     && self.doc.load.announce_once("collab_join_denied", msg.clone())
@@ -3428,6 +3647,13 @@ impl SheetApp {
         if hosting || connected || self.wb.path.is_none() {
             self.doc.collab.remote_editor = None;
         }
+        if connected {
+            self.doc.collab.clear_foreign_host_block();
+            self.tasks.clear_foreign_host_autosave_pause();
+        }
+        if hosting {
+            self.doc.collab.last_host_saved_hhmm = None;
+        }
 
         let forced = debug_flags::auto_share_forced();
         let my_session = self
@@ -3561,7 +3787,19 @@ impl SheetApp {
             match ev {
                 SessionMonitorEvent::RemoteEditor(ed) => {
                     if self.net.is_none() {
-                        self.doc.collab.remote_editor = ed;
+                        let cleared = ed.is_none();
+                        self.doc.collab.remote_editor = ed.clone();
+                        if cleared {
+                            self.clear_foreign_host_gone_state();
+                        } else if let Some(user) = ed
+                            && let Some(block) = self.doc.collab.foreign_host_block.as_deref_mut()
+                            && self.wb.path.as_deref().is_some_and(|p| {
+                                crate::single_instance::same_path_text(&block.path, p)
+                            })
+                            && block.user.is_empty()
+                        {
+                            block.user = user;
+                        }
                     }
                 }
                 SessionMonitorEvent::FailoverPromote { expected_dead } => {
@@ -3591,32 +3829,90 @@ impl SheetApp {
                 }
                 SessionMonitorEvent::JoinDiscovered(info) => {
                     self.doc.collab.awaiting_initial_discovery = false;
-                    if self.net.is_none() && self.doc.collab.auto_share && self.auto_join_due(&info) {
-                        self.join_lock(&info);
+                    if self.net.is_none() {
+                        if self.doc.collab.auto_share && self.auto_join_due(&info) {
+                            self.join_lock(&info);
+                        }
+                        if self.net.is_none()
+                            && let Some(path) = self.wb.path.clone()
+                        {
+                            let who = if info.user.is_empty() {
+                                info.machine.clone()
+                            } else {
+                                info.user.clone()
+                            };
+                            self.doc.collab.remote_editor = Some(who.clone());
+                            let reason = self
+                                .doc
+                                .collab
+                                .foreign_host_for_path(Some(&path))
+                                .map(|b| b.reason)
+                                .unwrap_or(if self.wb.dirty {
+                                    ForeignHostBlockReason::DirtyAutoJoinBlocked
+                                } else {
+                                    ForeignHostBlockReason::SaveIntercepted
+                                });
+                            self.doc.collab.set_foreign_host_block(
+                                path,
+                                info.host.clone(),
+                                who,
+                                info.session.clone(),
+                                reason,
+                            );
+                        }
                     }
                 }
                 SessionMonitorEvent::ProbeFailed { disp } => {
                     self.doc.collab.awaiting_initial_discovery = false;
-                    if self.net.is_none() && self.announce_blocked_host("collab_fw_blocked", &disp) {
-                        self.status = format!(
-                            "检测到其他用户正在打开此文件，但无法连接 {disp}（已在对方顶部提示一键放行防火墙）"
-                        );
-                        self.set_collab_fw_blocked_notice("", &disp);
+                    if self.net.is_none() {
+                        if let Some(path) = self.wb.path.clone() {
+                            let existing = self.doc.collab.foreign_host_for_path(Some(&path));
+                            let prev_user = existing
+                                .map(|b| b.user.clone())
+                                .filter(|u| !u.is_empty())
+                                .or_else(|| self.doc.collab.remote_editor.clone())
+                                .unwrap_or_default();
+                            let prev_session =
+                                existing.map(|b| b.session.clone()).unwrap_or_default();
+                            self.doc.collab.set_foreign_host_block(
+                                path,
+                                disp.clone(),
+                                prev_user,
+                                prev_session,
+                                ForeignHostBlockReason::Firewalled,
+                            );
+                        }
+                        if self.dialogs.collab_chart_app.join_addr.trim().is_empty() {
+                            self.dialogs.collab_chart_app.join_addr = disp.clone();
+                        }
+                        if self.announce_blocked_host("collab_fw_blocked", &disp) {
+                            let who = self.doc.collab.remote_editor.clone().unwrap_or_default();
+                            self.status = format!(
+                                "检测到其他用户正在打开此文件，但无法连接 {disp}（请提醒对方点击「放行防火墙」）"
+                            );
+                            self.set_collab_fw_blocked_notice(&who, &disp);
+                        }
                     }
                 }
                 SessionMonitorEvent::AutoHost { prev_expired } => {
                     self.doc.collab.awaiting_initial_discovery = false;
-                    if self.net.is_none() && self.doc.collab.auto_share {
-                        self.start_host_with_options_and_ctx(
-                            prev_expired.as_deref(),
-                            true,
-                            HostStartKind::AutoHost,
-                            Some(ctx.clone()),
-                        );
+                    if self.net.is_none() {
+                        self.clear_foreign_host_gone_state();
+                        if self.doc.collab.auto_share {
+                            self.start_host_with_options_and_ctx(
+                                prev_expired.as_deref(),
+                                true,
+                                HostStartKind::AutoHost,
+                                Some(ctx.clone()),
+                            );
+                        }
                     }
                 }
                 SessionMonitorEvent::InitialDiscoveryDone => {
                     self.doc.collab.awaiting_initial_discovery = false;
+                    if self.net.is_none() {
+                        self.clear_foreign_host_gone_state();
+                    }
                 }
             }
         }
@@ -3657,29 +3953,84 @@ impl SheetApp {
                 }
                 SessionMonitorEvent::JoinDiscovered(info) => {
                     app.doc.collab.awaiting_initial_discovery = false;
-                    if app.net.is_none() && app.doc.collab.auto_share && app.auto_join_due(&info) {
-                        app.join_lock(&info);
+                    if app.net.is_none() {
+                        if app.doc.collab.auto_share && app.auto_join_due(&info) {
+                            app.join_lock(&info);
+                        }
+                        if app.net.is_none()
+                            && let Some(path) = app.wb.path.clone()
+                        {
+                            let who = if info.user.is_empty() {
+                                info.machine.clone()
+                            } else {
+                                info.user.clone()
+                            };
+                            app.doc.collab.remote_editor = Some(who.clone());
+                            let reason = app
+                                .doc
+                                .collab
+                                .foreign_host_for_path(Some(&path))
+                                .map(|b| b.reason)
+                                .unwrap_or(if app.wb.dirty {
+                                    ForeignHostBlockReason::DirtyAutoJoinBlocked
+                                } else {
+                                    ForeignHostBlockReason::SaveIntercepted
+                                });
+                            app.doc.collab.set_foreign_host_block(
+                                path,
+                                info.host.clone(),
+                                who,
+                                info.session.clone(),
+                                reason,
+                            );
+                        }
                     }
                 }
                 SessionMonitorEvent::ProbeFailed { disp } => {
                     app.doc.collab.awaiting_initial_discovery = false;
-                    if app.net.is_none() && app.announce_blocked_host("collab_fw_blocked", &disp) {
-                        app.set_collab_fw_blocked_notice("", &disp);
+                    if app.net.is_none() {
+                        if let Some(path) = app.wb.path.clone() {
+                            let existing = app.doc.collab.foreign_host_for_path(Some(&path));
+                            let prev_user = existing
+                                .map(|b| b.user.clone())
+                                .filter(|u| !u.is_empty())
+                                .or_else(|| app.doc.collab.remote_editor.clone())
+                                .unwrap_or_default();
+                            let prev_session =
+                                existing.map(|b| b.session.clone()).unwrap_or_default();
+                            app.doc.collab.set_foreign_host_block(
+                                path,
+                                disp.clone(),
+                                prev_user,
+                                prev_session,
+                                ForeignHostBlockReason::Firewalled,
+                            );
+                        }
+                        if app.announce_blocked_host("collab_fw_blocked", &disp) {
+                            let who = app.doc.collab.remote_editor.clone().unwrap_or_default();
+                            app.set_collab_fw_blocked_notice(&who, &disp);
+                        }
                     }
                 }
                 SessionMonitorEvent::AutoHost { prev_expired } => {
                     app.doc.collab.awaiting_initial_discovery = false;
-                    if app.net.is_none() && app.doc.collab.auto_share {
-                        app.start_host_with_options_and_ctx(
-                            prev_expired.as_deref(),
-                            true,
-                            HostStartKind::AutoHost,
-                            Some(ctx.clone()),
-                        );
+                    if app.net.is_none() {
+                        app.clear_foreign_host_gone_state();
+                        if app.doc.collab.auto_share {
+                            app.start_host_with_options_and_ctx(
+                                prev_expired.as_deref(),
+                                true,
+                                HostStartKind::AutoHost,
+                                Some(ctx.clone()),
+                            );
+                        }
                     }
                 }
                 SessionMonitorEvent::InitialDiscoveryDone => {
                     app.doc.collab.awaiting_initial_discovery = false;
+                    if app.net.is_none() {
+                        app.clear_foreign_host_gone_state();
+                    }
                 }
                 _ => {}
             });
@@ -3739,6 +4090,39 @@ impl SheetApp {
 
     pub(crate) fn join_shared_in_place(&mut self) {
         self.join_shared_with_options(false, false);
+    }
+
+    /// 检测到共享文件存在活跃主持人且本标签页无未保存修改时，立即就地加入协作。
+    pub(crate) fn join_detected_host_clean(&mut self, addr: String) {
+        let addr = addr.trim().to_string();
+        if addr.is_empty() {
+            return;
+        }
+        self.dialogs.collab_chart_app.join_addr = addr;
+        self.join_shared_in_place();
+    }
+
+    /// 用户二次确认放弃未保存本地改动并加入实时协作：
+    /// 原地无提示重新加载原文件并在加载完成时自动就地加入目标主持人。
+    pub(crate) fn discard_local_edits_and_join_host(&mut self, addr: String) {
+        let addr = addr.trim().to_string();
+        let Some(orig_path) = self.wb.path.clone() else {
+            return;
+        };
+        if addr.is_empty() {
+            return;
+        }
+        if self.tasks.saving.is_some() || self.tasks.csv_export.is_some() {
+            self.status = "当前正在保存或导出，请完成后再重新加载并加入协作".into();
+            return;
+        }
+        self.clear_notice_tag("collab_join_blocked_dirty");
+        self.clear_notice_tag("collab_fw_blocked");
+        self.clear_notice_tag("collab_join_denied");
+        self.clear_notice_tag("collab_conflict");
+        self.clear_notice_tag("save_err");
+        self.dialogs.collab_chart_app.join_addr = addr.clone();
+        crate::doc_io::open::reload_path_and_join_host(self, orig_path, addr);
     }
 
     #[allow(dead_code)]
@@ -4067,10 +4451,14 @@ impl SheetApp {
                     n.set_wake_ctx(&ctx);
                 }
                 self.net = Some(n);
+                self.doc.collab.clear_foreign_host_block();
+                self.doc.collab.last_host_saved_hhmm = None;
+                self.tasks.clear_foreign_host_autosave_pause();
                 self.clear_notice_tag("collab_fw_blocked");
                 self.clear_notice_tag("collab_join_blocked_dirty");
                 self.clear_notice_tag("collab_join_denied");
                 self.clear_notice_tag("collab_lease_lost");
+                self.clear_notice_tag("collab_conflict");
                 self.status = format!("正在后台连接 {addr} …");
                 self.on_collab_session_boundary_changed("正在加入局域网协作会话，当前 AI 会话已重置。");
             }

@@ -439,20 +439,31 @@ pub(crate) fn status_message_visibility(
 
 pub(crate) use crate::action_feedback::classify as classify_status_message;
 
-/// 状态历史用的本地墙钟时间（UTC+8，格式 `HH:MM:SS`）。
-pub(crate) fn status_now_hhmmss() -> String {
+/// 本地墙钟时间三元组（UTC+8，`(hour, minute, second)`）。
+fn local_now_hms() -> (u8, u8, u8) {
     let ts_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
         .saturating_add(8 * 3600);
     let rem = ts_secs % 86_400;
-    format!(
-        "{:02}:{:02}:{:02}",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
+    (
+        (rem / 3600) as u8,
+        ((rem % 3600) / 60) as u8,
+        (rem % 60) as u8,
     )
+}
+
+/// 当前本地墙钟时分（UTC+8，`(hour, minute)`，供协作保存回执等复用）。
+pub(crate) fn local_now_hhmm() -> (u8, u8) {
+    let (h, m, _) = local_now_hms();
+    (h, m)
+}
+
+/// 状态历史用的本地墙钟时间（UTC+8，格式 `HH:MM:SS`）。
+pub(crate) fn status_now_hhmmss() -> String {
+    let (h, m, s) = local_now_hms();
+    format!("{h:02}:{m:02}:{s:02}")
 }
 
 /// 非空工作表删除前的确认弹窗状态。
@@ -694,13 +705,39 @@ impl AppRuntimeState {
     }
     pub(crate) fn record_status_history(&mut self, level: StatusLevel, text: &str) {
         let trimmed = text.trim();
-        if trimmed.is_empty() || trimmed == "就绪" {
+        if trimmed.is_empty()
+            || trimmed == "就绪"
+            || trimmed == "Ready"
+            || trimmed.starts_with("正在编辑 ")
+        {
             return;
+        }
+        let now_ts = status_now_hhmmss();
+        // 相邻完全相同的消息原地刷新时间戳，避免后台轮询或重复提醒把「消息 N」刷爆。
+        if let Some(last) = self.status_history.back_mut()
+            && last.level == level
+            && last.text == trimmed
+        {
+            last.timestamp = now_ts;
+            return;
+        }
+        // 错误/警告若被瞬态提示穿插重复触发，合并最近 3 条内的同款记录并移至最新位置。
+        if matches!(level, StatusLevel::Error | StatusLevel::Warn) {
+            let start = self.status_history.len().saturating_sub(3);
+            if let Some(rel_idx) = self
+                .status_history
+                .iter()
+                .skip(start)
+                .position(|entry| entry.level == level && entry.text == trimmed)
+            {
+                let idx = start + rel_idx;
+                self.status_history.remove(idx);
+            }
         }
         self.status_history.push_back(StatusHistoryEntry {
             level,
             text: trimmed.to_string(),
-            timestamp: status_now_hhmmss(),
+            timestamp: now_ts,
         });
         while self.status_history.len() > STATUS_HISTORY_CAP {
             self.status_history.pop_front();

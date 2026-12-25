@@ -193,18 +193,25 @@ pub(crate) fn receive_host_save_with_watermark(
         && c.doc.collab.joined_doc
         && c.wb.path.is_none();
     let remote_request = remote_guest && was_waiting;
-    let candidate = (delegated || remote_request)
-        && wm_ok
+    let peer_covered = c.doc.collab.peer.as_ref().is_some_and(|p| p.clock <= clock);
+    let receipt_base_ok = wm_ok
         && c.tasks.saving.is_none()
         && c.wb.biff8_row_ops.is_empty()
-        && c.doc.collab.peer.as_ref().is_some_and(|p| p.clock <= clock)
+        && peer_covered;
+    let candidate = (delegated || remote_request)
+        && receipt_base_ok
         && (c.wb.dirty || was_waiting);
+    let timestamp_only = !candidate && (delegated || remote_guest) && receipt_base_ok;
     // Skip metadata and pivot comparisons for receipts that cannot affect this
     // guest. An outstanding remote request still needs the negative response.
-    if !candidate && !(remote_request && wm_ok) {
+    if !candidate && !timestamp_only && !(remote_request && wm_ok) {
         return;
     }
-    let covers = host.host_receipt_covers_workbook();
+    let covers = if timestamp_only && !c.wb.dirty {
+        true
+    } else {
+        host.host_receipt_covers_workbook()
+    };
     let (c, _) = host.io_mut();
     if candidate && covers {
         if let Some(net) = c.net.as_ref() {
@@ -413,6 +420,7 @@ pub(crate) fn receive_host_save_with_watermark(
         c.wb.dirty = false;
         c.doc.collab.outbox.confirm_saved_batches();
         c.doc.collab.shared_cell_generation = Some((*c.doc_uid, *c.doc_gen));
+        c.doc.collab.last_host_saved_hhmm = Some(crate::app_state::local_now_hhmm());
         if was_waiting {
             c.doc.collab.delegated_save_pending = None;
             *c.status = if delegated {
@@ -421,6 +429,8 @@ pub(crate) fn receive_host_save_with_watermark(
                 "主持人已保存共享工作簿".into()
             };
         }
+    } else if timestamp_only && covers {
+        c.doc.collab.last_host_saved_hhmm = Some(crate::app_state::local_now_hhmm());
     } else if remote_request && wm_ok && !covers {
         c.doc.collab.delegated_save_pending = None;
         *c.status =
@@ -429,13 +439,31 @@ pub(crate) fn receive_host_save_with_watermark(
     }
 }
 
-fn save_failure_actions(format_paused: bool) -> Vec<(String, NoticeAction)> {
+fn save_failure_actions(format_paused: bool, foreign_host: bool) -> Vec<(String, NoticeAction)> {
     let mut actions = Vec::new();
-    if !format_paused {
+    if foreign_host {
+        actions.push(("打开协作面板".into(), NoticeAction::ReconnectCollab));
+    } else if !format_paused {
         actions.push(("重试".into(), NoticeAction::RetrySave));
     }
     actions.push(("另存为".into(), NoticeAction::SaveAs));
     actions
+}
+
+fn has_specific_collab_block_banner(load: &crate::doc_session::DocLoadState) -> bool {
+    const ROOT_CAUSE_TAGS: &[&str] = &[
+        "collab_join_blocked_dirty",
+        "collab_fw_blocked",
+        "collab_join_denied",
+        "collab_lease_lost",
+        "collab_conflict",
+        "collab_protocol_upgrade",
+    ];
+    let matches_tag = |banner: &NoticeBanner| {
+        banner.tag.is_some_and(|tag| ROOT_CAUSE_TAGS.contains(&tag))
+    };
+    load.notice.as_ref().is_some_and(matches_tag)
+        || load.notice_queue.iter().any(matches_tag)
 }
 
 pub(crate) fn format_save_error_detail(wb: &Workbook, error: String) -> String {
@@ -560,6 +588,229 @@ pub(crate) fn request_host_save<H: DocIoHost>(host: &mut H) -> bool {
         return true;
     }
     false
+}
+
+/// 当本机存在未保存改动且原共享文件正由他人主持协作时，引导用户先将本机改动异步另存为本地副本，
+/// 副本保存成功后再自动重新加载原文件并加入目标主持人会话（全流程异步不卡 UI，且绝不覆盖原文件）。
+pub(crate) fn save_copy_and_join_host<H: DocIoHost>(host: &mut H, addr: String) {
+    if !host.finish_pending_edit() {
+        return;
+    }
+    let Some(orig_path) = host.io_ref().0.wb.path.clone() else {
+        return;
+    };
+    if host.io_ref().0.tasks.saving.is_some() {
+        *host.io_mut().0.status = "上一次保存还没完成…".into();
+        return;
+    }
+    if host.io_ref().0.tasks.open_rx.is_some() {
+        *host.io_mut().0.status = "正在加载或重算，完成后再保存".into();
+        return;
+    }
+    let picked = {
+        let (c, _) = host.io_ref();
+        pick_rescue_copy_path(c.wb, &orig_path)
+    };
+    let copy_path = match picked {
+        Ok(Some(path)) => path,
+        Ok(None) => {
+            *host.io_mut().0.status = "已取消保存".into();
+            return;
+        }
+        Err(message) => {
+            *host.io_mut().0.status = message;
+            return;
+        }
+    };
+    if single_instance::same_path_text(&copy_path, &orig_path)
+        || sheetcore::xlsx::same_file(&copy_path, &orig_path)
+    {
+        *host.io_mut().0.status =
+            "本地副本不能覆盖正在协作的原文件，请另选其他文件名".into();
+        return;
+    }
+    let confirmed_target = {
+        let (c, _) = host.io_ref();
+        match sheetcore::xlsx::SaveTarget::prepare_deferred(c.wb, &copy_path) {
+            Ok(target) => confirm_bound_export(target)
+                .and_then(|t| confirm_biff8_unmodeled_export(c.wb, t)),
+            Err(e) => {
+                *host.io_mut().0.status = format!("{e:#}");
+                return;
+            }
+        }
+    };
+    let Some(target) = confirmed_target else {
+        *host.io_mut().0.status = "已取消保存".into();
+        return;
+    };
+    let _ = start_rescue_copy_and_join(host, orig_path, target, addr);
+}
+
+/// 无需系统原生保存弹窗的测试/直调入口：将当前工作簿异步另存到 `copy_path`，
+/// 完成后自动重新加载原文件并加入 `addr` 主持的实时协作会话。
+pub(crate) fn save_copy_to_path_and_join_host<H: DocIoHost>(
+    host: &mut H,
+    copy_path: PathBuf,
+    addr: String,
+) -> Result<(), String> {
+    if !host.finish_pending_edit() {
+        return Err("请先完成当前单元格编辑".into());
+    }
+    let Some(orig_path) = host.io_ref().0.wb.path.clone() else {
+        let msg = "当前工作簿尚未保存到原文件".to_string();
+        *host.io_mut().0.status = msg.clone();
+        return Err(msg);
+    };
+    if single_instance::same_path_text(&copy_path, &orig_path)
+        || sheetcore::xlsx::same_file(&copy_path, &orig_path)
+    {
+        let msg = "本地副本不能覆盖正在协作的原文件，请另选其他文件名".to_string();
+        *host.io_mut().0.status = msg.clone();
+        return Err(msg);
+    }
+    let target = sheetcore::xlsx::SaveTarget::prepare_deferred(host.io_ref().0.wb, &copy_path)
+        .map_err(|e| {
+            let msg = format!("{e:#}");
+            *host.io_mut().0.status = msg.clone();
+            msg
+        })?;
+    start_rescue_copy_and_join(host, orig_path, target, addr)
+}
+
+fn pick_rescue_copy_path(wb: &Workbook, orig_path: &Path) -> Result<Option<PathBuf>, String> {
+    if let Ok(path) = std::env::var("SC_SAVE_AS")
+        && !path.trim().is_empty()
+    {
+        return Ok(Some(PathBuf::from(path)));
+    }
+    let biff8_vba = sheetcore::xlsx::has_biff8_only_vba(wb);
+    let dialog = rfd::FileDialog::new().set_title(crate::i18n::pick(
+        "另存本地副本并加入协作",
+        "Save Local Copy & Join Collaboration",
+    ));
+    let dialog = if biff8_vba {
+        dialog
+            .add_filter("Excel 97-2003 工作簿（保留原宏与对象）", &["xls"])
+            .add_filter("Excel 启用宏的工作簿", &["xlsm"])
+            .add_filter("Excel 工作簿", &["xlsx"])
+    } else if wb.has_vba {
+        dialog
+            .add_filter("Excel 启用宏的工作簿", &["xlsm"])
+            .add_filter("Excel 工作簿", &["xlsx"])
+            .add_filter("Excel 97-2003 工作簿", &["xls"])
+    } else {
+        dialog
+            .add_filter("Excel 工作簿", &["xlsx"])
+            .add_filter("Excel 启用宏的工作簿", &["xlsm"])
+            .add_filter("Excel 97-2003 工作簿", &["xls"])
+    };
+    let stem = wb.save_file_stem();
+    let default_ext = if biff8_vba {
+        "xls"
+    } else if wb.has_vba {
+        "xlsm"
+    } else {
+        orig_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| {
+                e.eq_ignore_ascii_case("xlsx")
+                    || e.eq_ignore_ascii_case("xlsm")
+                    || e.eq_ignore_ascii_case("xls")
+            })
+            .unwrap_or("xlsx")
+    };
+    Ok(dialog
+        .set_file_name(format!("{stem}_本地副本.{default_ext}"))
+        .save_file())
+}
+
+fn start_rescue_copy_and_join<H: DocIoHost>(
+    host: &mut H,
+    orig_path: PathBuf,
+    target: sheetcore::xlsx::SaveTarget,
+    addr: String,
+) -> Result<(), String> {
+    let active_tab = host.io_ref().0.workspace.active_tab;
+    let mut other_paths = other_document_paths(host, active_tab);
+    other_paths.push(orig_path.clone());
+    if let Some((_, shared_src)) = host.io_ref().0.doc.collab.shared_client_source.as_ref() {
+        other_paths.push(shared_src.clone());
+    }
+    if other_paths
+        .iter()
+        .any(|p| single_instance::same_path_text(target.path(), p))
+    {
+        let msg = if single_instance::same_path_text(target.path(), &orig_path) {
+            "本地副本不能覆盖正在协作的原文件，请另选其他文件名".to_string()
+        } else {
+            format!(
+                "{} 已由其他标签页打开或正在保存，请选择其他目标",
+                target.path().display()
+            )
+        };
+        *host.io_mut().0.status = msg.clone();
+        return Err(msg);
+    }
+    {
+        let (c, _) = host.io_ref();
+        if has_unhydrated_remote_media(c.wb, &c.doc.collab.media) {
+            let msg = "仍有远端图片未同步完成或拉取失败，暂无法另存副本".to_string();
+            *host.io_mut().0.status = msg.clone();
+            return Err(msg);
+        }
+    }
+    let deps_for_save = host.fresh_deps_for_worker();
+    let revision_barrier = host.revision_barrier();
+    let (c, a) = host.io_mut();
+    H::sync_audit_undo_steps(
+        c.wb,
+        c.undo,
+        &mut c.doc.audit.audit_state,
+        a.my_name,
+        a.audit_keypair.as_ref(),
+    );
+    H::prepare_audit_save_ctx(
+        c.wb,
+        &c.doc.audit.audit_state,
+        c.tasks,
+        c.net.as_ref(),
+        a.my_name,
+        a.audit_keypair,
+        c.doc.audit.rev.len(),
+    );
+    c.tasks.revision_barrier = revision_barrier;
+    c.tasks.save_backup_prefs = Some(crate::document_tasks::SaveBackupPrefs::from_prefs(a.prefs));
+    if c.net.is_none() && !c.doc.collab.joined_doc {
+        c.wb.sync_active_sheet_for_save(*c.sheet_idx);
+    }
+    match start_document_save_to(
+        c.wb,
+        c.tasks,
+        c.doc.load.load_diag.as_ref(),
+        true,
+        &other_paths,
+        None,
+        *c.doc_gen,
+        deps_for_save,
+        Some(target),
+        None,
+    ) {
+        Ok(msg) => {
+            c.tasks.rescue_copy_rejoin = Some(Box::new((orig_path, addr)));
+            c.tasks.manual_save_queued = false;
+            c.tasks.save_after_recalc = false;
+            c.doc.collab.media.clear_deferred_save();
+            *c.status = msg;
+            Ok(())
+        }
+        Err(msg) => {
+            c.tasks.rescue_copy_rejoin = None;
+            *c.status = msg.clone();
+            Err(msg)
+        }
+    }
 }
 
 pub(crate) fn save<H: DocIoHost>(host: &mut H, force_dialog: bool) {
@@ -1806,17 +2057,22 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     let mut active_recalc_prev_gen: Option<u64> = None;
     let mut clear_load_incomplete = false;
     let mut clear_save_converge_err = false;
+    let mut clear_save_err = false;
     let mut clear_biff8_struct_ceiling = false;
     let mut clear_xls_bounds_limit = false;
     let mut clear_collab_join_notices = false;
+    let mut prefill_join_addr: Option<String> = None;
+    let mut active_rescue_rejoin: Option<(PathBuf, String)> = None;
+    let mut parked_rescue_rejoin: Option<(u64, PathBuf, String)> = None;
     let mut notices_to_set: Vec<NoticeBanner> = Vec::new();
+    let mut quiet_notices_to_set: Vec<NoticeBanner> = Vec::new();
     let mut backup_saved: Vec<(u64, Option<PathBuf>, PathBuf)> = Vec::new();
     {
         let (c, a) = host.io_mut();
         let mut export_failed = false;
         poll_csv_export(c.tasks, c.doc, *c.doc_uid, c.status, &mut export_failed);
-        let quiet =
-            c.tasks.saving.as_ref().is_some_and(|s| s.quiet) && c.tasks.autosave_retry_at.is_none();
+        let pending_quiet = c.tasks.saving.as_ref().is_some_and(|s| s.quiet);
+        let quiet = pending_quiet && c.tasks.autosave_retry_at.is_none();
         let saved_host = c
             .tasks
             .saving
@@ -1853,8 +2109,20 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             let save_requesters = std::mem::take(&mut c.tasks.pending_save_requesters);
             match result {
                 Ok((path, applied)) => {
+                    let rescue_rejoin = c.tasks.rescue_copy_rejoin.take();
+                    let is_rescue_rejoin = rescue_rejoin.is_some();
                     let receipt_check = c.tasks.take_last_save_receipt_check();
-                    backup_saved.push((uid_for_backup, prev_path_for_backup, path.clone()));
+                    backup_saved.push((
+                        uid_for_backup,
+                        if is_rescue_rejoin {
+                            None
+                        } else {
+                            prev_path_for_backup
+                        },
+                        path.clone(),
+                    ));
+                    c.doc.collab.clear_foreign_host_block();
+                    clear_save_err = true;
                     if let Some(pos) = crate::open_positions::capture_from_doc(
                         c.wb,
                         *c.sheet_idx,
@@ -1961,7 +2229,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             level: NoticeLevel::Warn,
                             title: "保存后状态未收敛，已停止自动重试".into(),
                             detail: detail.clone(),
-                            actions: save_failure_actions(false),
+                            actions: save_failure_actions(false, false),
                             tag: Some("save_converge_err"),
                             target_doc_uid: Some(*c.doc_uid),
                         });
@@ -1975,56 +2243,97 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         &path,
                         my_pk.as_deref(),
                     );
-                    if xls_dropped_audit {
-                        notices_to_set.push(NoticeBanner {
-                            level: NoticeLevel::Warn,
-                            title: "另存为 .xls 已停止编辑审计".into(),
-                            detail: "旧版 .xls 格式不支持内嵌编辑审计记录，新保存的文件不含审计链；如需保留审计链请另存为 .xlsx。".into(),
-                            actions: Vec::new(),
-                            tag: Some("audit_xls_loss"),
-                            target_doc_uid: Some(*c.doc_uid),
-                        });
-                    } else {
-                        audit_ui::sync_audit_notice_for(
-                            &mut c.doc.load.notice,
-                            c.doc.audit.audit_state.verification.as_ref(),
-                            *c.doc_uid,
-                        );
-                    }
-                    if !prev_biff8_unmodeled.is_empty() && c.wb.biff8_source.is_none() {
-                        let fname = path.file_name().unwrap_or_default().to_string_lossy();
-                        notices_to_set.push(NoticeBanner {
-                            level: NoticeLevel::Warn,
-                            title: "新副本未包含原 .xls 中的未建模对象".into(),
-                            detail: format!(
-                                "已另存至 {fname}；原 .xls 中的{}未写入此副本（原 .xls 文件本身仍完整保留）。",
-                                prev_biff8_unmodeled.join("、")
-                            ),
-                            actions: Vec::new(),
-                            tag: Some("biff8_unmodeled_dropped"),
-                            target_doc_uid: Some(*c.doc_uid),
-                        });
-                    } else if !xls_dropped_audit
-                        && !quiet
-                        && let Some(notice) = biff8_report_notice(c.wb, *c.doc_uid)
-                    {
-                        notices_to_set.push(notice);
-                    }
-                    if !quiet {
-                        *c.status = if let Some(detail) = convergence_err {
-                            detail
-                        } else if let Some(note) = audit_note {
-                            note
+                    if let Some(boxed) = rescue_rejoin {
+                        let (orig_path, host_addr) = *boxed;
+                        if !single_instance::same_path_text(&path, &orig_path) && !c.wb.dirty {
+                            active_rescue_rejoin = Some((orig_path, host_addr));
+                            clear_collab_join_notices = true;
                         } else if c.wb.dirty {
-                            "仍有新改动待保存".into()
-                        } else if c.wb.document_signature_source.is_some() {
-                            "已保存并重新签名".into()
+                            *c.status = crate::i18n::pick(
+                                "本地副本已保存，但保存期间有新改动，未自动重新加载原文件；请再次保存后再加入协作",
+                                "Local copy saved, but new edits occurred during save; skipped auto-reload",
+                            )
+                            .into();
+                        }
+                    }
+                    if active_rescue_rejoin.is_none() {
+                        if xls_dropped_audit {
+                            notices_to_set.push(NoticeBanner {
+                                level: NoticeLevel::Warn,
+                                title: "另存为 .xls 已停止编辑审计".into(),
+                                detail: "旧版 .xls 格式不支持内嵌编辑审计记录，新保存的文件不含审计链；如需保留审计链请另存为 .xlsx。".into(),
+                                actions: Vec::new(),
+                                tag: Some("audit_xls_loss"),
+                                target_doc_uid: Some(*c.doc_uid),
+                            });
                         } else {
-                            "已保存".into()
-                        };
+                            audit_ui::sync_audit_notice_for(
+                                &mut c.doc.load.notice,
+                                c.doc.audit.audit_state.verification.as_ref(),
+                                *c.doc_uid,
+                            );
+                        }
+                        if !prev_biff8_unmodeled.is_empty() && c.wb.biff8_source.is_none() {
+                            let fname = path.file_name().unwrap_or_default().to_string_lossy();
+                            notices_to_set.push(NoticeBanner {
+                                level: NoticeLevel::Warn,
+                                title: "新副本未包含原 .xls 中的未建模对象".into(),
+                                detail: format!(
+                                    "已另存至 {fname}；原 .xls 中的{}未写入此副本（原 .xls 文件本身仍完整保留）。",
+                                    prev_biff8_unmodeled.join("、")
+                                ),
+                                actions: Vec::new(),
+                                tag: Some("biff8_unmodeled_dropped"),
+                                target_doc_uid: Some(*c.doc_uid),
+                            });
+                        } else if !xls_dropped_audit
+                            && !quiet
+                            && let Some(notice) = biff8_report_notice(c.wb, *c.doc_uid)
+                        {
+                            notices_to_set.push(notice);
+                        }
+                        if !quiet && !is_rescue_rejoin {
+                            *c.status = if let Some(detail) = convergence_err {
+                                detail
+                            } else if let Some(note) = audit_note {
+                                note
+                            } else if c.wb.dirty {
+                                "仍有新改动待保存".into()
+                            } else if c.wb.document_signature_source.is_some() {
+                                "已保存并重新签名".into()
+                            } else {
+                                "已保存".into()
+                            };
+                        }
                     }
                 }
                 Err(error) => {
+                    let foreign_host = crate::document_tasks::is_foreign_host_save_error(&error);
+                    let parsed_foreign = foreign_host
+                        .then(|| crate::document_tasks::parse_foreign_host_save_error(&error))
+                        .flatten();
+                    let had_rescue_rejoin = c.tasks.rescue_copy_rejoin.take().is_some();
+                    if foreign_host
+                        && let Some((user, host_addr)) = parsed_foreign
+                    {
+                        if let Some(wb_path) = c.wb.path.clone()
+                            && c.doc.collab.foreign_host_for_path(Some(&wb_path)).is_none()
+                        {
+                            c.doc.collab.set_foreign_host_block(
+                                wb_path,
+                                host_addr.clone(),
+                                user.clone(),
+                                String::new(),
+                                crate::doc_session::ForeignHostBlockReason::SaveIntercepted,
+                            );
+                        }
+                        if c.doc.collab.remote_editor.is_none() && !user.is_empty() {
+                            c.doc.collab.remote_editor = Some(user);
+                        }
+                        if !host_addr.is_empty() {
+                            prefill_join_addr = Some(host_addr);
+                        }
+                    }
                     let detail = format_save_error_detail(c.wb, error);
                     let mut all_requesters = save_requesters;
                     for site in std::mem::take(&mut c.tasks.queued_save_requesters) {
@@ -2044,24 +2353,39 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                     {
                         close_failure = Some((*c.doc_uid, detail.clone()));
                     }
-                    notices_to_set.push(NoticeBanner {
-                        level: NoticeLevel::Error,
-                        title: "保存失败".into(),
-                        detail,
-                        actions: save_failure_actions(c.tasks.autosave_paused_for_format.is_some()),
-                        tag: Some("save_err"),
-                        target_doc_uid: Some(*c.doc_uid),
-                    });
+                    let suppress_generic_foreign_save_err = foreign_host
+                        && pending_quiet
+                        && !had_rescue_rejoin
+                        && has_specific_collab_block_banner(&c.doc.load);
+                    if !suppress_generic_foreign_save_err {
+                        let banner = NoticeBanner {
+                            level: NoticeLevel::Error,
+                            title: "保存失败".into(),
+                            detail,
+                            actions: save_failure_actions(
+                                c.tasks.autosave_paused_for_format.is_some(),
+                                foreign_host,
+                            ),
+                            tag: Some("save_err"),
+                            target_doc_uid: Some(*c.doc_uid),
+                        };
+                        if pending_quiet && !had_rescue_rejoin {
+                            quiet_notices_to_set.push(banner);
+                        } else {
+                            notices_to_set.push(banner);
+                        }
+                    }
                 }
             };
         }
-        let mut parked_save_err: Option<(u64, String, String, bool)> = None;
+        let mut parked_save_err: Option<(u64, String, String, bool, bool, bool)> = None;
         for tab in &mut c.workspace.tabs {
             let TabSlot::Parked(doc) = tab else { continue };
             poll_csv_export(
                 &mut doc.core.tasks, &mut doc.state, doc.core.doc_uid, c.status,
                 &mut export_failed,
             );
+            let parked_pending_quiet = doc.core.tasks.saving.as_ref().is_some_and(|s| s.quiet);
             let saved_host = doc
                 .core
                 .tasks
@@ -2112,8 +2436,20 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                 let save_requesters = std::mem::take(&mut doc.core.tasks.pending_save_requesters);
                 match result {
                     Ok((path, applied)) => {
+                        let rescue_rejoin = doc.core.tasks.rescue_copy_rejoin.take();
+                        let is_rescue_rejoin = rescue_rejoin.is_some();
                         let receipt_check = doc.core.tasks.take_last_save_receipt_check();
-                        backup_saved.push((parked_uid, parked_prev_path, path.clone()));
+                        backup_saved.push((
+                            parked_uid,
+                            if is_rescue_rejoin {
+                                None
+                            } else {
+                                parked_prev_path
+                            },
+                            path.clone(),
+                        ));
+                        doc.state.collab.clear_foreign_host_block();
+                        doc.state.load.clear_notice_tag("save_err");
                         if let Some(pos) = crate::open_positions::capture_from_doc(
                             &doc.core.wb,
                             doc.core.sheet_idx,
@@ -2134,6 +2470,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             doc.state.load.clear_notice_tag("collab_join_blocked_dirty");
                             doc.state.load.clear_notice_tag("collab_join_denied");
                             doc.state.load.clear_notice_tag("collab_lease_lost");
+                            doc.state.load.clear_notice_tag("collab_conflict");
                             *a.recent_cache = None;
                             let uid = doc.core.doc_uid;
                             a.xlink_resolved.retain(|&(doc_uid, _), _| doc_uid != uid);
@@ -2227,7 +2564,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                                 level: NoticeLevel::Warn,
                                 title: format!("{} 保存后状态未收敛，已停止自动重试", doc.title),
                                 detail: detail.clone(),
-                                actions: save_failure_actions(false),
+                                actions: save_failure_actions(false, false),
                                 tag: Some("save_converge_err"),
                                 target_doc_uid: Some(doc.core.doc_uid),
                             };
@@ -2243,6 +2580,15 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             &path,
                             my_pk.as_deref(),
                         );
+                        if let Some(boxed) = rescue_rejoin {
+                            let (orig_path, host_addr) = *boxed;
+                            if !single_instance::same_path_text(&path, &orig_path)
+                                && !doc.core.wb.dirty
+                            {
+                                parked_rescue_rejoin =
+                                    Some((doc.core.doc_uid, orig_path, host_addr));
+                            }
+                        }
                         if xls_dropped_audit {
                             doc.state.load.push_notice(NoticeBanner {
                                 level: NoticeLevel::Warn,
@@ -2282,6 +2628,34 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         }
                     }
                     Err(error) => {
+                        let foreign_host =
+                            crate::document_tasks::is_foreign_host_save_error(&error);
+                        let parsed_foreign = foreign_host
+                            .then(|| crate::document_tasks::parse_foreign_host_save_error(&error))
+                            .flatten();
+                        let had_rescue_rejoin = doc.core.tasks.rescue_copy_rejoin.take().is_some();
+                        if foreign_host
+                            && let Some((user, host_addr)) = parsed_foreign
+                        {
+                            if let Some(wb_path) = doc.core.wb.path.clone()
+                                && doc
+                                    .state
+                                    .collab
+                                    .foreign_host_for_path(Some(&wb_path))
+                                    .is_none()
+                            {
+                                doc.state.collab.set_foreign_host_block(
+                                    wb_path,
+                                    host_addr,
+                                    user.clone(),
+                                    String::new(),
+                                    crate::doc_session::ForeignHostBlockReason::SaveIntercepted,
+                                );
+                            }
+                            if doc.state.collab.remote_editor.is_none() && !user.is_empty() {
+                                doc.state.collab.remote_editor = Some(user);
+                            }
+                        }
                         let detail = format_save_error_detail(&doc.core.wb, error);
                         let mut all_requesters = save_requesters;
                         for site in std::mem::take(&mut doc.core.tasks.queued_save_requesters) {
@@ -2301,21 +2675,31 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         {
                             close_failure.get_or_insert((doc.core.doc_uid, detail.clone()));
                         }
-                        let banner = NoticeBanner {
-                            level: NoticeLevel::Error,
-                            title: format!("{} 保存失败", doc.title),
-                            detail: detail.clone(),
-                            actions: save_failure_actions(doc.core.tasks.autosave_paused_for_format.is_some()),
-                            tag: Some("save_err"),
-                            target_doc_uid: Some(doc.core.doc_uid),
-                        };
-                        doc.state.load.push_notice(banner);
-                        parked_save_err = Some((
-                            doc.core.doc_uid,
-                            doc.title.clone(),
-                            detail,
-                            doc.core.tasks.autosave_paused_for_format.is_some(),
-                        ));
+                        let suppress_generic_foreign_save_err = foreign_host
+                            && parked_pending_quiet
+                            && !had_rescue_rejoin
+                            && has_specific_collab_block_banner(&doc.state.load);
+                        if !suppress_generic_foreign_save_err {
+                            let format_paused =
+                                doc.core.tasks.autosave_paused_for_format.is_some();
+                            let banner = NoticeBanner {
+                                level: NoticeLevel::Error,
+                                title: format!("{} 保存失败", doc.title),
+                                detail: detail.clone(),
+                                actions: save_failure_actions(format_paused, foreign_host),
+                                tag: Some("save_err"),
+                                target_doc_uid: Some(doc.core.doc_uid),
+                            };
+                            doc.state.load.push_notice(banner);
+                            parked_save_err = Some((
+                                doc.core.doc_uid,
+                                doc.title.clone(),
+                                detail,
+                                format_paused,
+                                foreign_host,
+                                parked_pending_quiet && !had_rescue_rejoin,
+                            ));
+                        }
                     }
                 }
             }
@@ -2326,15 +2710,22 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             c.workspace.prompt_next_dirty_on_exit = false;
             c.workspace.resume_exit_after_close_choice = false;
         }
-        if let Some((uid, title, error, format_paused)) = parked_save_err {
-            notices_to_set.push(NoticeBanner {
+        if let Some((uid, title, error, format_paused, foreign_host, quiet_parked)) =
+            parked_save_err
+        {
+            let banner = NoticeBanner {
                 level: NoticeLevel::Error,
                 title: format!("{title} 保存失败"),
                 detail: error,
-                actions: save_failure_actions(format_paused),
+                actions: save_failure_actions(format_paused, foreign_host),
                 tag: Some("save_err"),
                 target_doc_uid: Some(uid),
-            });
+            };
+            if quiet_parked {
+                quiet_notices_to_set.push(banner);
+            } else {
+                notices_to_set.push(banner);
+            }
         }
     }
     if active_applied || active_cancel_stale_bg {
@@ -2349,11 +2740,17 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     if let Some(source) = leave_source.as_deref() {
         host.leave_session_at(Some(source));
     }
+    if let Some(addr) = prefill_join_addr {
+        host.set_join_addr_if_empty(addr);
+    }
     if clear_load_incomplete {
         host.clear_notice_tag("load_incomplete");
     }
     if clear_save_converge_err {
         host.clear_notice_tag("save_converge_err");
+    }
+    if clear_save_err {
+        host.clear_notice_tag("save_err");
     }
     if clear_biff8_struct_ceiling {
         host.clear_notice_tag("biff8_struct_ceiling");
@@ -2366,12 +2763,41 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
         host.clear_notice_tag("collab_join_blocked_dirty");
         host.clear_notice_tag("collab_join_denied");
         host.clear_notice_tag("collab_lease_lost");
+        host.clear_notice_tag("collab_conflict");
     }
     for notice in notices_to_set {
         host.set_notice(notice);
     }
+    for notice in quiet_notices_to_set {
+        host.set_notice_quiet(notice);
+    }
     for (uid, old_path, new_path) in backup_saved {
         host.on_backup_doc_saved(uid, old_path, new_path);
+    }
+    if let Some((orig_path, host_addr)) = active_rescue_rejoin {
+        super::open::reload_path_and_join_host(host, orig_path, host_addr);
+        let (c, _) = host.io_mut();
+        if c.tasks.pending_join.is_some() {
+            *c.status = crate::i18n::pick(
+                "已另存本地副本，正在重新加载原文件并加入协作…",
+                "Local copy saved; reloading original workbook and joining collaboration…",
+            )
+            .into();
+        }
+    } else if let Some((uid, orig_path, host_addr)) = parked_rescue_rejoin
+        && !host.is_editing()
+        && let Some(idx) = tabs::find_tab_by_uid(host, uid)
+    {
+        tabs::switch_tab(host, idx);
+        super::open::reload_path_and_join_host(host, orig_path, host_addr);
+        let (c, _) = host.io_mut();
+        if c.tasks.pending_join.is_some() {
+            *c.status = crate::i18n::pick(
+                "已另存本地副本，正在重新加载原文件并加入协作…",
+                "Local copy saved; reloading original workbook and joining collaboration…",
+            )
+            .into();
+        }
     }
     let no_confirm = host.io_mut().0.workspace.tab_close_confirm.is_none();
     if let Some((uid, error)) = close_failure.filter(|_| no_confirm) {
@@ -2775,7 +3201,13 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                                 c.wb.path.as_ref(),
                                 c.net.as_ref(),
                                 &c.doc.collab,
-                            ) {
+                            ) || (!c.tasks.manual_save_queued
+                                && crate::collab_session::doc_foreign_host_blocks_direct_save(
+                                    c.wb.path.as_ref(),
+                                    c.net.as_ref(),
+                                    c.tasks,
+                                    &c.doc.collab,
+                                )) {
                                 false
                             } else {
                                 c.tasks.autosave_after_detach.unwrap_or(
@@ -2828,7 +3260,13 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                                 doc.core.wb.path.as_ref(),
                                 doc.core.net.as_ref(),
                                 &doc.state.collab,
-                            ) {
+                            ) || (!doc.core.tasks.manual_save_queued
+                                && crate::collab_session::doc_foreign_host_blocks_direct_save(
+                                    doc.core.wb.path.as_ref(),
+                                    doc.core.net.as_ref(),
+                                    &doc.core.tasks,
+                                    &doc.state.collab,
+                                )) {
                                 false
                             } else {
                                 doc.core.tasks.autosave_after_detach.unwrap_or(

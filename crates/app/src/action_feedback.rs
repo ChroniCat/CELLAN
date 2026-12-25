@@ -191,6 +191,69 @@ impl AppRuntimeState {
     }
 }
 
+/// 计算 `set_notice` 为同一顶部横幅生成的等效状态栏文本。
+pub(crate) fn banner_status_text(title: &str, detail: &str) -> String {
+    let title = title.trim();
+    let detail = detail.trim();
+    if detail.is_empty() {
+        title.to_string()
+    } else if title.ends_with("保存失败") {
+        let stripped = detail
+            .strip_prefix("保存失败：")
+            .or_else(|| detail.strip_prefix("保存失败:"))
+            .map(str::trim)
+            .unwrap_or(detail);
+        if stripped.is_empty() {
+            title.to_string()
+        } else {
+            format!("{title}：{stripped}")
+        }
+    } else if detail.starts_with(title) {
+        detail.to_string()
+    } else {
+        format!("{title}：{detail}")
+    }
+}
+
+/// 判断状态消息是否与当前可见的顶部常驻横幅内容一致（避免重复弹出浮窗或在状态栏渲染第三份长文）。
+pub(crate) fn matches_notice_banner(text: &str, title: &str, detail: &str) -> bool {
+    let msg = text.trim();
+    if msg.is_empty() {
+        return false;
+    }
+    let title = title.trim();
+    let detail = detail.trim();
+    if (!title.is_empty() && msg == title) || (!detail.is_empty() && msg == detail) {
+        return true;
+    }
+    let combined = banner_status_text(title, detail);
+    if !combined.is_empty() && msg == combined {
+        return true;
+    }
+    if !title.is_empty()
+        && !detail.is_empty()
+        && let Some(rest) = msg
+            .strip_prefix(title)
+            .and_then(|s| s.strip_prefix('：').or_else(|| s.strip_prefix(':')))
+    {
+        let rest = rest.trim();
+        if rest == detail {
+            return true;
+        }
+        if title.ends_with("保存失败") {
+            let stripped = detail
+                .strip_prefix("保存失败：")
+                .or_else(|| detail.strip_prefix("保存失败:"))
+                .map(str::trim)
+                .unwrap_or(detail);
+            if rest == stripped {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// 点击、按键、输入和粘贴算一次操作。移动鼠标和滚动不算。
 /// 快捷键处理后会从 `events` 里移除，因此还要看未经改动的 `raw`，否则 Delete、Ctrl+V 等都会漏掉。
 pub(crate) fn has_user_action(input: &eframe::egui::InputState) -> bool {
