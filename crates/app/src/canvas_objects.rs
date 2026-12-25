@@ -213,6 +213,7 @@ pub(crate) struct CanvasUiRemoteGuard {
     inline_edit_before: Option<(usize, u32, String)>,
     tb_dlg_before: Option<(usize, u32)>,
     pic_crop_before: Option<(usize, String, String)>,
+    image_viewer_pic_before: Option<(usize, String, String)>,
     chart_title_before: Option<(usize, u64)>,
     chart_popover_before: Option<(usize, u64)>,
 }
@@ -252,6 +253,7 @@ impl CanvasUiRemoteGuard {
             inline_edit_before: None,
             tb_dlg_before: None,
             pic_crop_before: None,
+            image_viewer_pic_before: None,
             chart_title_before: None,
             chart_popover_before: None,
         }
@@ -306,8 +308,11 @@ impl SheetApp {
             }
             self.interaction.chart_ctx_menu = None;
         }
-        if pics && self.interaction.pic_drag.take().is_some() {
-            self.interaction.layout_drag_target = None;
+        if pics {
+            if self.interaction.pic_drag.take().is_some() {
+                self.interaction.layout_drag_target = None;
+            }
+            self.interaction.pic_ctx_menu = None;
         }
         let Some(sh) = self.wb.sheets.get(cur_si) else {
             return CanvasUiRemoteGuard::inactive();
@@ -397,6 +402,29 @@ impl SheetApp {
         } else {
             None
         };
+        let image_viewer_pic_before = if pics {
+            self.dialogs.data.image_viewer.as_ref().and_then(|v| {
+                if let crate::cell_images::viewer::ImageViewerTarget::Floating {
+                    sheet,
+                    index,
+                    part,
+                    name,
+                } = &v.target
+                    && *sheet == cur_si
+                {
+                    let (p, n) = sh
+                        .pictures
+                        .get(*index)
+                        .map(|pic| (pic.part.clone(), pic.name.clone()))
+                        .unwrap_or_else(|| (part.clone(), name.clone()));
+                    Some((*index, p, n))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         let chart_title_before = if charts {
             self.chart_studio
                 .inline_title_modal
@@ -423,6 +451,7 @@ impl SheetApp {
             inline_edit_before,
             tb_dlg_before,
             pic_crop_before,
+            image_viewer_pic_before,
             chart_title_before,
             chart_popover_before,
         }
@@ -445,6 +474,8 @@ impl SheetApp {
             self.interaction.tb_inline_edit = None;
             self.dialogs.collab_chart_app.tb_dlg = None;
             self.dialogs.collab_chart_app.pic_crop_dlg = None;
+            self.dialogs.data.image_viewer = None;
+            self.interaction.pic_ctx_menu = None;
             self.chart_studio.inline_title_modal = None;
             self.chart_studio.template_save_modal = None;
             self.chart_studio.active_popover = None;
@@ -516,6 +547,26 @@ impl SheetApp {
         }
         if let Some((old_idx, part, name)) = guard.pic_crop_before {
             self.dialogs.collab_chart_app.pic_crop_dlg = remap_pic(&self.wb, old_idx, &part, &name);
+        }
+        if let Some((old_idx, part, name)) = guard.image_viewer_pic_before {
+            if let Some(ni) = remap_pic(&self.wb, old_idx, &part, &name) {
+                if let Some(v) = self.dialogs.data.image_viewer.as_mut()
+                    && let crate::cell_images::viewer::ImageViewerTarget::Floating {
+                        index,
+                        part: vp,
+                        name: vn,
+                        ..
+                    } = &mut v.target
+                {
+                    *index = ni;
+                    if let Some(pic) = self.wb.sheet(si).pictures.get(ni) {
+                        *vp = pic.part.clone();
+                        *vn = pic.name.clone();
+                    }
+                }
+            } else {
+                self.dialogs.data.image_viewer = None;
+            }
         }
         if let Some((old_idx, old_uid)) = guard.chart_title_before {
             if let Some(ni) = remap_chart(&self.wb, old_idx, old_uid) {
@@ -1082,6 +1133,16 @@ impl SheetApp {
         if self.dialogs.collab_chart_app.pic_crop_dlg == Some(i) {
             self.dialogs.collab_chart_app.pic_crop_dlg = None;
         }
+        self.interaction.pic_ctx_menu = None;
+        if self.dialogs.data.image_viewer.as_ref().is_some_and(|v| {
+            matches!(
+                v.target,
+                crate::cell_images::viewer::ImageViewerTarget::Floating { sheet, index, .. }
+                    if sheet == si && index == i
+            )
+        }) {
+            self.dialogs.data.image_viewer = None;
+        }
         self.sel = anchor;
         self.sel_end = anchor;
         self.doc.view.extra_sel.clear();
@@ -1124,9 +1185,43 @@ impl SheetApp {
             self.undo.attach_added_image(eid, id, asset);
         }
         self.status = format!(
-            "已将图片嵌入单元格 {}（可撤销）",
+            "已将图片嵌入单元格 {}（双击查看大图，右键可转为浮动图片）",
             cell_name(anchor.0, anchor.1)
         );
+    }
+
+    /// 复制指定索引的浮动图片到内部对象剪贴板（保留旋转与裁剪，且同时写入系统图片剪贴板）。
+    pub(crate) fn copy_picture_at(&mut self, pi: usize) -> bool {
+        let Some(mut pic) = self.wb.sheet(self.sheet_idx).pictures.get(pi).cloned() else {
+            return false;
+        };
+        if pic.data.is_none()
+            && let Some(bytes) = self.wb.read_picture_bytes(&pic)
+        {
+            pic.data = Some(std::sync::Arc::new(bytes));
+        }
+        #[cfg(not(test))]
+        if let Some(bytes) = pic.data.as_deref()
+            && let Ok(decoded) = crate::cell_images::decode_image_for_transcode(bytes, None)
+        {
+            let rgba = decoded.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let raw = rgba.into_raw();
+            let img = arboard::ImageData {
+                width: w as usize,
+                height: h as usize,
+                bytes: std::borrow::Cow::Borrowed(&raw),
+            };
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                let _ = cb.set_image(img);
+            }
+        }
+        self.clipboard.pic_clip_obj = Some(pic);
+        self.clipboard.tb_clip_objs.clear();
+        self.clipboard.chart_clip_obj = None;
+        self.clear_internal_clip();
+        self.status = "已复制图片（Ctrl+V 可粘贴到当前单元格）".into();
+        true
     }
 
     /// Delete 命中选中的图片：删除并进撤销栈
@@ -1182,6 +1277,16 @@ impl SheetApp {
         self.clear_canvas_focus();
         if self.dialogs.collab_chart_app.pic_crop_dlg == Some(i) {
             self.dialogs.collab_chart_app.pic_crop_dlg = None;
+        }
+        self.interaction.pic_ctx_menu = None;
+        if self.dialogs.data.image_viewer.as_ref().is_some_and(|v| {
+            matches!(
+                v.target,
+                crate::cell_images::viewer::ImageViewerTarget::Floating { sheet, index, .. }
+                    if sheet == self.sheet_idx && index == i
+            )
+        }) {
+            self.dialogs.data.image_viewer = None;
         }
         self.pic_commit_layers("删除图片", before, depths);
         self.status = "已删除图片（可撤销）".into();
@@ -2744,6 +2849,8 @@ impl SheetApp {
             Ok(_) => {
                 self.clear_canvas_focus();
                 self.dialogs.collab_chart_app.pic_crop_dlg = None;
+                self.dialogs.data.image_viewer = None;
+                self.interaction.pic_ctx_menu = None;
                 self.dialogs.collab_chart_app.tb_dlg = None;
                 self.chart_studio.inline_title_modal = None;
                 self.sanitize_canvas_focus();

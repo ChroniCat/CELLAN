@@ -286,7 +286,7 @@ fn probe_image_bytes(bytes: &[u8]) -> Result<(image::ImageFormat, &'static str, 
     Ok((format, ext, w, h))
 }
 
-fn encode_dynamic_image(
+pub(super) fn encode_dynamic_image(
     img: &image::DynamicImage,
     prefer_jpeg: bool,
     jpeg_quality: u8,
@@ -340,7 +340,7 @@ pub(crate) fn load_and_prepare_image(
     prepare_image_bytes(raw, max_dim_px, floating_compat)
 }
 
-fn prepare_image_bytes(
+pub(super) fn prepare_image_bytes(
     raw: Vec<u8>,
     max_dim_px: Option<u32>,
     _office_compat: bool,

@@ -2988,6 +2988,7 @@ impl SheetApp {
                 tb_recent_shapes: sheetcore::textbox::ShapeKind::DEFAULT_RECENT.to_vec(),
                 tb_align_guides: Vec::new(),
                 tb_ctx_menu: None,
+                pic_ctx_menu: None,
                 chart_ctx_menu: None,
                 tb_change_picker: None,
                 chart_drag: None,
@@ -3203,6 +3204,7 @@ impl SheetApp {
                     fc_dlg: None,
                     wps_data_dialog: None,
                     batch_image_tools: None,
+                    image_viewer: None,
                     wb_slimmer_dlg: None,
                     cascade_dv_wizard: None,
                     csv_dlg: None,
@@ -10134,20 +10136,10 @@ impl SheetApp {
                 if self.interaction.selected_shape().is_some() && self.tb_copy_selected(false) {
                     return;
                 }
-                if let Some(pi) = self.interaction.selected_picture() {
-                    if let Some(mut pic) = self.wb.sheet(self.sheet_idx).pictures.get(pi).cloned() {
-                        if pic.data.is_none()
-                            && let Some(bytes) = self.wb.read_picture_bytes(&pic)
-                        {
-                            pic.data = Some(std::sync::Arc::new(bytes));
-                        }
-                        self.clipboard.pic_clip_obj = Some(pic);
-                        self.clipboard.tb_clip_objs.clear();
-                        self.clipboard.chart_clip_obj = None;
-                        self.clear_internal_clip();
-                        self.status = "已复制图片（Ctrl+V 可粘贴到当前单元格）".into();
-                        return;
-                    }
+                if let Some(pi) = self.interaction.selected_picture()
+                    && self.copy_picture_at(pi)
+                {
+                    return;
                 }
                 self.clipboard.pic_clip_obj = None;
                 self.clipboard.tb_clip_objs.clear();
@@ -14390,6 +14382,22 @@ impl SheetApp {
             self.dialogs.collab_chart_app.pic_crop_dlg = None;
         }
         if self
+            .interaction
+            .pic_ctx_menu
+            .is_some_and(|(i, _)| i >= pic_len)
+        {
+            self.interaction.pic_ctx_menu = None;
+        }
+        if self.dialogs.data.image_viewer.as_ref().is_some_and(|v| {
+            matches!(
+                v.target,
+                crate::cell_images::viewer::ImageViewerTarget::Floating { sheet, index, .. }
+                    if sheet == self.sheet_idx && index >= pic_len
+            )
+        }) {
+            self.dialogs.data.image_viewer = None;
+        }
+        if self
             .chart_studio
             .inline_title_modal
             .as_ref()
@@ -14489,6 +14497,8 @@ impl SheetApp {
         self.dismiss_last_paste();
         self.dialogs.collab_chart_app.tb_dlg = None;
         self.dialogs.collab_chart_app.pic_crop_dlg = None;
+        self.dialogs.data.image_viewer = None;
+        self.interaction.pic_ctx_menu = None;
         self.chart_studio.inline_title_modal = None;
         self.chart_studio.template_save_modal = None;
         self.chart_studio.active_popover = None;
@@ -15854,6 +15864,10 @@ impl SheetApp {
             audit_active: self.doc.audit.audit_state.tracking_active(&self.wb),
             has_formula: crate::ai_quick_actions::can_explain_formula(&self.wb, self.sheet_idx, self.sel),
             formula_is_error: crate::ai_quick_actions::active_cell_is_formula_error(&self.wb, self.sheet_idx, self.sel),
+            cell_image_kind: self.cell_image_ctx_kind_at_sel(),
+            can_edit_objects: !doc_blocked && self.prot_can(sheetcore::protection::ProtOp::EditObjects),
+            in_collab: self.net.is_some(),
+            room_lost: self.doc.collab.room_lost,
         };
         let native_rows = is_native_pivot.then(|| self.pivot_ctx_menu_rows());
         ctx_menu_ops::build_cell_ctx_menu_rows(&input, native_rows)
@@ -17836,6 +17850,7 @@ impl SheetApp {
             || self.dialogs.collab_chart_app.tb_dlg.is_some()
             || self.interaction.tb_inline_edit.is_some()
             || self.interaction.tb_ctx_menu.is_some()
+            || self.interaction.pic_ctx_menu.is_some()
             || self.interaction.tb_change_picker.is_some()
             || self.dialogs.data.fc_dlg.is_some()
             || self.dialogs.data.st_dlg.is_some()
@@ -17852,6 +17867,7 @@ impl SheetApp {
             || self.dialogs.security.native_edit_dialog.is_some()
             || self.dialogs.data.wps_data_dialog.is_some()
             || self.dialogs.data.batch_image_tools.is_some()
+            || self.dialogs.data.image_viewer.is_some()
             || self.dialogs.data.wb_slimmer_dlg.is_some()
             || self.dialogs.data.cascade_dv_wizard.is_some()
             || self.print_studio.has_open_image_export_dialog()
@@ -18014,7 +18030,9 @@ impl SheetApp {
             | ((self.dialogs.data.batch_image_tools.is_some() as u64) << 1)
             | ((self.dialogs.data.cascade_dv_wizard.is_some() as u64) << 2)
             | ((self.dialogs.data.wb_slimmer_dlg.is_some() as u64) << 3)
-            | ((self.dialogs.cell_sheet.hyper_confirm_dlg.is_some() as u64) << 4);
+            | ((self.dialogs.cell_sheet.hyper_confirm_dlg.is_some() as u64) << 4)
+            | ((self.dialogs.data.image_viewer.is_some() as u64) << 5)
+            | ((self.interaction.pic_ctx_menu.is_some() as u64) << 6);
         mix(bits3);
         mix(self
             .app
@@ -18350,6 +18368,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.cf_quick_window(ctx);
         self.dv_quick_window(ctx);
         self.draw_batch_image_tools_dialog(ctx);
+        self.draw_image_viewer_modal(ctx);
         self.draw_wb_slimmer_dialog(ctx);
         self.draw_cascade_dv_wizard(ctx);
     }
@@ -22093,6 +22112,21 @@ impl ctx_menu_ops::CtxMenuHost for SheetApp {
             Op::InvokeAiQuickAction(kind) => self.invoke_ai_quick_action(kind),
             Op::OpenHyperlinkAtSel => self.open_hyperlink_at_sel(),
             Op::OpenHyperlinkDialog => { self.open_hyperlink_dialog(); }
+            Op::PreviewCellImageAtSel => {
+                self.open_image_viewer_for_cell(
+                    self.sheet_idx,
+                    self.sel.0,
+                    self.sel.1,
+                    ctx.cumulative_pass_nr(),
+                );
+            }
+            Op::FloatCellImagesInSel { clear_source } => {
+                self.float_selected_cell_images(clear_source);
+            }
+            Op::SaveCellImageAtSel => self.save_cell_image_at_sel(),
+            Op::OpenBatchImageConvert => {
+                self.open_batch_image_tools(crate::cell_images::batch_ui::BatchImageTab::Convert);
+            }
             Op::ToggleMerge(m) => self.toggle_merge(m),
             Op::OpenNoteEditor => self.open_note_editor(Some(ctx)),
             Op::DeleteComments(lbl) => self.delete_comments_in_selection(lbl),

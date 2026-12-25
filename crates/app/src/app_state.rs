@@ -953,6 +953,8 @@ pub(crate) struct GridInteractionState {
     pub(crate) tb_align_guides: Vec<(bool, f32)>,
     /// 形状专属右键菜单锚点 `(shape_idx, screen_pos)`
     pub(crate) tb_ctx_menu: Option<(usize, Pos2)>,
+    /// 浮动图片专属右键菜单锚点 `(pic_idx, screen_pos)`
+    pub(crate) pic_ctx_menu: Option<(usize, Pos2)>,
     /// 图表专属右键菜单与顶部悬浮迷你工具条会话态
     pub(crate) chart_ctx_menu: Option<Box<crate::chart_ctx_menu::ChartCtxMenuState>>,
     /// 浮动「更改形状」选择器弹窗 `(shape_idx, screen_pos)`
@@ -1017,6 +1019,7 @@ impl GridInteractionState {
                 self.chart_drag = None;
                 self.chart_ctx_menu = None;
                 self.pic_drag = None;
+                self.pic_ctx_menu = None;
                 self.tb_drag = None;
                 self.tb_align_guides.clear();
                 self.tb_ctx_menu = None;
@@ -1034,6 +1037,7 @@ impl GridInteractionState {
                     self.chart_ctx_menu = None;
                 }
                 self.pic_drag = None;
+                self.pic_ctx_menu = None;
                 self.tb_drag = None;
                 self.tb_align_guides.clear();
                 self.tb_ctx_menu = None;
@@ -1045,6 +1049,9 @@ impl GridInteractionState {
                 if self.pic_drag.as_ref().is_some_and(|d| d.idx != *pi) {
                     self.pic_drag = None;
                 }
+                if self.pic_ctx_menu.is_some_and(|(i, _)| i != *pi) {
+                    self.pic_ctx_menu = None;
+                }
                 self.tb_drag = None;
                 self.tb_align_guides.clear();
                 self.tb_ctx_menu = None;
@@ -1054,6 +1061,7 @@ impl GridInteractionState {
                 self.chart_drag = None;
                 self.chart_ctx_menu = None;
                 self.pic_drag = None;
+                self.pic_ctx_menu = None;
                 if self.tb_drag.as_ref().is_some_and(|d| {
                     d.idx != *primary && !selected.contains(&d.idx) && d.idx != usize::MAX
                 }) {
@@ -1074,6 +1082,7 @@ impl GridInteractionState {
                 self.chart_drag = None;
                 self.chart_ctx_menu = None;
                 self.pic_drag = None;
+                self.pic_ctx_menu = None;
                 self.tb_drag = None;
                 self.tb_align_guides.clear();
                 self.tb_ctx_menu = None;
@@ -1324,6 +1333,7 @@ pub(crate) struct DataDialogsState {
     pub(crate) fc_dlg: Option<ForecastDlg>,
     pub(crate) wps_data_dialog: Option<wps_data_tools::ToolsDialog>,
     pub(crate) batch_image_tools: Option<Box<crate::cell_images::batch_ui::BatchImageToolsDialog>>,
+    pub(crate) image_viewer: Option<Box<crate::cell_images::viewer::ImageViewerModal>>,
     pub(crate) wb_slimmer_dlg: Option<Box<crate::wb_slimmer::WbSlimmerDialog>>,
     pub(crate) cascade_dv_wizard: Option<Box<crate::cascade_dv_ui::CascadeWizardState>>,
     pub(crate) csv_dlg: Option<CsvDlg>,
@@ -1512,6 +1522,7 @@ impl DialogsState {
         self.data.fc_dlg = None;
         self.data.wps_data_dialog = None;
         self.data.batch_image_tools = None;
+        self.data.image_viewer = None;
         self.data.wb_slimmer_dlg = None;
         self.data.cascade_dv_wizard = None;
         self.data.csv_export_dlg = None;

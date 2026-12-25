@@ -1224,10 +1224,23 @@ impl SheetApp {
                         pic_sel_p.rect_stroke(hr, 1.0, Stroke::new(1.2_f32, accent), egui::StrokeKind::Inside);
                     }
                 }
-                if !readonly && !dumping && !self.chrome.dialog_modal && self.interaction.pic_drag.is_none() {
-                    let bar_y = (rect.top() - 30.0).max(origin.y + hh + 2.0);
-                    let bar_x = rect.left().clamp(origin.x + head_w + 2.0, (resp.rect.right() - 410.0).max(origin.x + head_w + 2.0));
-                    egui::Area::new(egui::Id::new("pic_float_toolbar"))
+                if !readonly
+                    && !dumping
+                    && !self.chrome.dialog_modal
+                    && self.interaction.pic_drag.is_none()
+                    && self.interaction.pic_ctx_menu.is_none()
+                {
+                    let bar_y = if rect.top() - 30.0 >= origin.y + hh + 2.0 {
+                        rect.top() - 30.0
+                    } else {
+                        (rect.bottom() + 4.0)
+                            .min((resp.rect.bottom() - 28.0).max(origin.y + hh + 2.0))
+                    };
+                    let bar_x = rect.left().clamp(
+                        origin.x + head_w + 2.0,
+                        (resp.rect.right() - 480.0).max(origin.x + head_w + 2.0),
+                    );
+                    let bar_area = egui::Area::new(egui::Id::new("pic_float_toolbar"))
                         .fixed_pos(egui::pos2(bar_x, bar_y))
                         .order(egui::Order::Foreground)
                         .show(ctx, |ui| {
@@ -1244,6 +1257,7 @@ impl SheetApp {
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
+                                        if crate::ui_kit::small_action(ui, "查看大图").on_hover_text("全屏查看大图（也可双击图片）").clicked() { pic_bar_act = Some((i, 9)); }
                                         if crate::ui_kit::small_action(ui, "嵌入单元格").on_hover_text("转为单元格内嵌图片（随行排序筛选）").clicked() { pic_bar_act = Some((i, 7)); }
                                         if crate::ui_kit::small_action(ui, "贴合单元格").on_hover_text("保持比例居中贴合当前单元格").clicked() { pic_bar_act = Some((i, 8)); }
                                         if crate::ui_kit::small_action(ui, "旋转90°").clicked() { pic_bar_act = Some((i, 1)); }
@@ -1255,6 +1269,7 @@ impl SheetApp {
                                     });
                                 });
                         });
+                    self.interaction.ctx_rects.push(bar_area.response.rect);
                 }
             }
         }
@@ -1272,6 +1287,7 @@ impl SheetApp {
                 6 => self.pic_delete(pi),
                 7 => self.pic_embed_in_cell(pi),
                 8 => self.pic_fit_to_cell(pi),
+                9 => self.open_image_viewer_for_floating(self.sheet_idx, pi, ctx.cumulative_pass_nr()),
                 _ => {}
             }
         }
@@ -1459,6 +1475,54 @@ impl SheetApp {
                 }
             }
 
+            // C1) 浮动图片专属右键菜单
+            if let Some((pi, ctx_pos)) = self.interaction.pic_ctx_menu {
+                if let Some(pic_snap) = self.wb.sheet(self.sheet_idx).pictures.get(pi).cloned() {
+                    let can_edit_objects = !self.is_edit_blocked()
+                        && self.prot_can(sheetcore::protection::ProtOp::EditObjects);
+                    let anchor = self.merge_anchor_at(pic_snap.rect.0, pic_snap.rect.1);
+                    let (act, close, menu_rect) = crate::cell_images::viewer::draw_picture_context_menu(
+                        ctx,
+                        ctx_pos,
+                        can_edit_objects,
+                        anchor,
+                    );
+                    self.interaction.ctx_rects.push(menu_rect);
+                    if close {
+                        self.interaction.pic_ctx_menu = None;
+                    }
+                    if let Some(a) = act {
+                        chart_ui_consumed = true;
+                        use crate::cell_images::viewer::PicCtxAction;
+                        match a {
+                            PicCtxAction::PreviewLarge => self.open_image_viewer_for_floating(
+                                self.sheet_idx,
+                                pi,
+                                ctx.cumulative_pass_nr(),
+                            ),
+                            PicCtxAction::EmbedInCell => self.pic_embed_in_cell(pi),
+                            PicCtxAction::FitToCell => self.pic_fit_to_cell(pi),
+                            PicCtxAction::Rotate90 => self.pic_rotate_90(pi),
+                            PicCtxAction::OpenCropDialog => {
+                                if self.object_edit_allowed("裁剪图片") {
+                                    self.dialogs.collab_chart_app.pic_crop_dlg = Some(pi);
+                                }
+                            }
+                            PicCtxAction::BringToFront => self.pic_zorder(pi, true),
+                            PicCtxAction::SendToBack => self.pic_zorder(pi, false),
+                            PicCtxAction::Copy => {
+                                let _ = self.copy_picture_at(pi);
+                            }
+                            PicCtxAction::Duplicate => self.pic_duplicate(pi),
+                            PicCtxAction::SaveAs => self.save_floating_picture_at(pi),
+                            PicCtxAction::Delete => self.pic_delete(pi),
+                        }
+                    }
+                } else {
+                    self.interaction.pic_ctx_menu = None;
+                }
+            }
+
             // C) 形状右键菜单
             if let Some((ctx_idx, ctx_pos)) = self.interaction.tb_ctx_menu {
                 if let Some(tb_snap) = self.wb.sheet(self.sheet_idx).textboxes.get(ctx_idx).cloned() {
@@ -1540,28 +1604,43 @@ impl SheetApp {
                 )
             });
 
-            // 0) 右键命中图表（图表视觉位于形状之上）→ 打开图表专属右键菜单与顶部迷你工具条
+            // 0) 右键命中图表或浮动图片（按 z-order 优先于形状与单元格）→ 打开专属右键菜单
             if resp.secondary_clicked() && !chart_ui_consumed {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     let sh = self.wb.sheet(self.sheet_idx);
-                    if let Some((true, ci)) = view.top_object(sh, pos) {
-                        let uid = sh.charts[ci].uid.raw();
-                        if self.interaction.selected_chart() != Some(ci) {
-                            self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(ci));
+                    match view.top_object(sh, pos) {
+                        Some((true, ci)) => {
+                            let uid = sh.charts[ci].uid.raw();
+                            if self.interaction.selected_chart() != Some(ci) {
+                                self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(ci));
+                            }
+                            self.interaction.ctx_menu = None;
+                            self.interaction.tb_ctx_menu = None;
+                            self.interaction.pic_ctx_menu = None;
+                            self.chart_studio.active_popover = None;
+                            self.interaction.chart_ctx_menu = Some(Box::new(
+                                crate::chart_ctx_menu::ChartCtxMenuState::open(
+                                    ci,
+                                    uid,
+                                    pos,
+                                    ctx.cumulative_pass_nr(),
+                                ),
+                            ));
+                            chart_ui_consumed = true;
+                            ctx.request_repaint();
                         }
-                        self.interaction.ctx_menu = None;
-                        self.interaction.tb_ctx_menu = None;
-                        self.chart_studio.active_popover = None;
-                        self.interaction.chart_ctx_menu = Some(Box::new(
-                            crate::chart_ctx_menu::ChartCtxMenuState::open(
-                                ci,
-                                uid,
-                                pos,
-                                ctx.cumulative_pass_nr(),
-                            ),
-                        ));
-                        chart_ui_consumed = true;
-                        ctx.request_repaint();
+                        Some((false, pi)) => {
+                            if self.interaction.selected_picture() != Some(pi) {
+                                self.set_canvas_focus(crate::app_state::CanvasFocus::Picture(pi));
+                            }
+                            self.interaction.ctx_menu = None;
+                            self.interaction.tb_ctx_menu = None;
+                            self.interaction.chart_ctx_menu = None;
+                            self.interaction.pic_ctx_menu = Some((pi, pos));
+                            chart_ui_consumed = true;
+                            ctx.request_repaint();
+                        }
+                        None => {}
                     }
                 }
             }

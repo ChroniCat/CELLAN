@@ -1368,9 +1368,10 @@ impl SheetApp {
             }
         }
 
-        // 单元格右键菜单：Excel 365 的条目与几何（自绘，见 ctx_menu_window）；命中图表或形状右键菜单时让路
+        // 单元格右键菜单：Excel 365 的条目与几何（自绘，见 ctx_menu_window）；命中图表、浮动图片或形状右键菜单时让路
         if !secondary_in_head
             && self.interaction.chart_ctx_menu.is_none()
+            && self.interaction.pic_ctx_menu.is_none()
             && self.interaction.tb_ctx_menu.is_none()
             && resp.secondary_clicked()
         {
@@ -1424,6 +1425,18 @@ impl SheetApp {
         }
     }
 
+    pub(super) fn cell_image_preview_btn_rect(&self, sel_box: Rect, clip: Rect) -> Option<Rect> {
+        if self.editing.is_some()
+            || !self.interaction.canvas_focus().is_grid()
+            || self.sel != self.sel_end
+            || !self.doc.view.extra_sel.is_empty()
+            || !self.cell_has_viewable_image(self.sheet_idx, self.sel.0, self.sel.1)
+        {
+            return None;
+        }
+        editor::outside_dropdown_button_rect(sel_box, clip)
+    }
+
     pub(super) fn handle_cell_pointer(
         &mut self, ui: &mut egui::Ui, ctx: &egui::Context, surface: &GridSurface,
         grid_input_enabled: bool, chart_ui_consumed: bool, tb_rects: &[(usize, Rect)], active: (f32,f32,f32,f32),
@@ -1453,6 +1466,14 @@ impl SheetApp {
             .flatten();
         let totals_btn_rect = (!readonly && self.editing.is_none() && !painting)
             .then(|| self.table_totals_arrow_rect(sel_box, grid_clip))
+            .flatten();
+        let cell_img_btn_rect = (dv_btn_rect.is_none()
+            && totals_btn_rect.is_none()
+            && !readonly
+            && self.editing.is_none()
+            && !painting
+            && !self.chrome.dialog_modal)
+            .then(|| self.cell_image_preview_btn_rect(sel_box, grid_clip))
             .flatten();
         // 按下即落锚点（Excel 的行为）。egui 的 clicked() 要等松开、drag_started() 要等超过阈值，
         // 只靠它们的话「快速点按后马上拖」会从上一个选区开始长，手感上也像延迟了一拍。
@@ -1507,6 +1528,7 @@ impl SheetApp {
                         .is_some();
                     let on_dropdown_btn = dv_btn_rect.is_some_and(|r| r.contains(p))
                         || totals_btn_rect.is_some_and(|r| r.contains(p))
+                        || cell_img_btn_rect.is_some_and(|r| r.contains(p))
                         || on_filter_arrow;
                     if on_filter_arrow {
                         self.interaction.grid_press = None;
@@ -1607,7 +1629,7 @@ impl SheetApp {
                     {
                         if self.finish_pending_edit() {
                             ctx.data_mut(|d| {
-                                d.remove::<(u64, usize, (u32, u32))>(last_body_click_id);
+                                d.remove::<(u64, usize, (u32, u32), f64)>(last_body_click_id);
                             });
                             for id in [egui::Id::new("fx_edit"), egui::Id::new("grid_edit")] {
                                 if ctx.memory(|m| m.has_focus(id)) {
@@ -1748,8 +1770,49 @@ impl SheetApp {
                         });
                     if let Some((i, name)) = found_pic {
                         pic_hit = true;
+                        let click_now = ui.input(|inp| inp.time);
+                        let last_pic_click_id = egui::Id::new("grid_last_pic_click");
+                        let prev_pic_focus = self.interaction.selected_picture();
+                        let prev_pic_click =
+                            ctx.data(|d| d.get_temp::<(u64, usize, usize, f64)>(last_pic_click_id));
                         self.set_canvas_focus(crate::app_state::CanvasFocus::Picture(i));
-                        self.status = format!("已选中{name}（Delete 删除，拖动移动，右下角缩放）");
+                        let pic_mod = ui.input(|inp| {
+                            inp.modifiers.ctrl || inp.modifiers.command || inp.modifiers.shift
+                        });
+                        let same_pic_prev = prev_pic_click.is_some_and(|(d, s, p, _)| {
+                            d == self.doc_uid && s == self.sheet_idx && p == i
+                        });
+                        let same_pic_fast_dbl = prev_pic_click.is_some_and(|(d, s, p, pt)| {
+                            d == self.doc_uid
+                                && s == self.sheet_idx
+                                && p == i
+                                && (click_now - pt) >= 0.0
+                                && (click_now - pt) <= 0.45
+                        });
+                        if !pic_mod
+                            && ((resp.double_clicked()
+                                && (same_pic_prev || prev_pic_focus == Some(i)))
+                                || same_pic_fast_dbl)
+                        {
+                            ctx.data_mut(|d| {
+                                d.remove::<(u64, usize, usize, f64)>(last_pic_click_id);
+                            });
+                            self.open_image_viewer_for_floating(
+                                self.sheet_idx,
+                                i,
+                                ctx.cumulative_pass_nr(),
+                            );
+                        } else {
+                            ctx.data_mut(|d| {
+                                d.insert_temp(
+                                    last_pic_click_id,
+                                    (self.doc_uid, self.sheet_idx, i, click_now),
+                                );
+                            });
+                            self.status = format!(
+                                "已选中{name}（双击查看大图，拖动移动，手柄缩放，Delete 删除）"
+                            );
+                        }
                     } else {
                         // 命中可编辑矢量形状/文本框：支持单选与 Shift/Ctrl 多选
                         let found_tb = {
@@ -1858,7 +1921,7 @@ impl SheetApp {
                 });
             if let Some(hit) = filter_arrow_hit {
                 ctx.data_mut(|d| {
-                    d.remove::<(u64, usize, (u32, u32))>(last_body_click_id);
+                    d.remove::<(u64, usize, (u32, u32), f64)>(last_body_click_id);
                 });
                 if self.editing.is_none() && self.editor.wiz_pick.is_none() {
                     self.release_grid_widget_focus(ctx);
@@ -1866,7 +1929,7 @@ impl SheetApp {
                 self.open_filter_arrow_from_click(ctx, hit);
             } else if was_press_filter_arrow {
                 ctx.data_mut(|d| {
-                    d.remove::<(u64, usize, (u32, u32))>(last_body_click_id);
+                    d.remove::<(u64, usize, (u32, u32), f64)>(last_body_click_id);
                 });
             } else {
             // UI-11.3：仅当公式处于合法引用拾取槽位时保留编辑器焦点并跳过选区搬移
@@ -1903,7 +1966,7 @@ impl SheetApp {
                         None => (r, c),
                     };
                     if let Some(source) = self.clipboard.format_painter.as_ref() {
-                        ctx.data_mut(|d| d.remove::<(u64, usize, (u32, u32))>(last_body_click_id));
+                        ctx.data_mut(|d| d.remove::<(u64, usize, (u32, u32), f64)>(last_body_click_id));
                         if let Some(anchor) = painter_anchor {
                             let target = if was_press_modifier {
                                 hit
@@ -1926,7 +1989,8 @@ impl SheetApp {
                     });
                     let ctrl_click = ctrl_mod || armed_ctrl_copy;
                     let hit_dropdown_btn = dv_btn_rect.is_some_and(|btn| btn.contains(pos))
-                        || totals_btn_rect.is_some_and(|btn| btn.contains(pos));
+                        || totals_btn_rect.is_some_and(|btn| btn.contains(pos))
+                        || cell_img_btn_rect.is_some_and(|btn| btn.contains(pos));
                     if hit_dropdown_btn {
                         // 点击外部数据验证或表格汇总下拉按钮时保留当前选区，由对应下拉组件响应
                     } else if let Some((anchor, was_ctrl, press_time, press_pos)) = press_hyperlink {
@@ -1993,18 +2057,28 @@ impl SheetApp {
                     // egui 的 double_clicked 仅按时间窗口判定而不校验两次点击坐标，这里校验两次点击落在同一格且非刚提交编辑，
                     // 杜绝「点击编辑栏或 A1 后 0.3s 内点击 D4」被误判成双击 D4 进入编辑态；Ctrl/Shift 修饰点击同理。
                     let modifier_click = ctrl_click || shift || was_press_modifier;
-                    let cur_click_key = (self.doc_uid, self.sheet_idx, hit);
-                    let prev_body_click =
-                        ctx.data(|d| d.get_temp::<(u64, usize, (u32, u32))>(last_body_click_id));
-                    let body_double = resp.double_clicked()
+                    let click_now = ui.input(|inp| inp.time);
+                    let prev_body_click = ctx
+                        .data(|d| d.get_temp::<(u64, usize, (u32, u32), f64)>(last_body_click_id));
+                    let same_cell_prev = prev_body_click.is_some_and(|(d, s, c, _)| {
+                        d == self.doc_uid && s == self.sheet_idx && c == hit
+                    });
+                    let same_cell_fast_dbl = prev_body_click.is_some_and(|(d, s, c, pt)| {
+                        d == self.doc_uid
+                            && s == self.sheet_idx
+                            && c == hit
+                            && (click_now - pt) >= 0.0
+                            && (click_now - pt) <= 0.45
+                    });
+                    let body_double = ((resp.double_clicked() && same_cell_prev)
+                        || (resp.clicked() && same_cell_fast_dbl))
                         && !hit_dropdown_btn
                         && !modifier_click
-                        && prev_body_click == Some(cur_click_key)
                         && pos.x > origin.x + head_w
                         && pos.y > origin.y + hh;
                     if body_double {
                         ctx.data_mut(|d| {
-                            d.remove::<(u64, usize, (u32, u32))>(last_body_click_id);
+                            d.remove::<(u64, usize, (u32, u32), f64)>(last_body_click_id);
                         });
                         if self.cell_in_any_pivot(self.sheet_idx, hit.0, hit.1) {
                             if !self.try_toggle_pivot_label_collapse_at(hit.0, hit.1)
@@ -2016,6 +2090,13 @@ impl SheetApp {
                                     self.status = "双击透视表的数值汇总单元格可查看源明细".into();
                                 }
                             }
+                        } else if self.cell_has_viewable_image(self.sheet_idx, hit.0, hit.1) {
+                            self.open_image_viewer_for_cell(
+                                self.sheet_idx,
+                                hit.0,
+                                hit.1,
+                                ctx.cumulative_pass_nr(),
+                            );
                         } else {
                             self.begin_edit(None);
                         }
@@ -2024,10 +2105,16 @@ impl SheetApp {
                         && pos.x > origin.x + head_w
                         && pos.y > origin.y + hh
                     {
-                        ctx.data_mut(|d| d.insert_temp(last_body_click_id, cur_click_key));
+                        ctx.data_mut(|d| {
+                            d.insert_temp(
+                                last_body_click_id,
+                                (self.doc_uid, self.sheet_idx, hit, click_now),
+                            );
+                            d.remove::<(u64, usize, usize, f64)>(egui::Id::new("grid_last_pic_click"));
+                        });
                     } else {
                         ctx.data_mut(|d| {
-                            d.remove::<(u64, usize, (u32, u32))>(last_body_click_id);
+                            d.remove::<(u64, usize, (u32, u32), f64)>(last_body_click_id);
                         });
                     }
                 }
@@ -2083,6 +2170,51 @@ impl SheetApp {
                         }
                     });
                 }
+            }
+        }
+
+        // 单元格图片外部快捷预览按钮（位于活动格右侧外部，不遮挡邻格与缩略图，单击即开查看大图）
+        if grid_input_enabled
+            && !readonly
+            && self.editing.is_none()
+            && let Some(button) = cell_img_btn_rect
+            && grid_clip.contains(button.center())
+        {
+            let id = ui.id().with(("cell_img_preview_btn", self.sheet_idx, self.sel));
+            let response = ui.interact(button, id, Sense::click());
+            if response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let pal = self.effective_grid_palette().canvas_ui_palette();
+            let btn_painter = painter.with_clip_rect(grid_clip);
+            let fill = if response.is_pointer_button_down_on() {
+                pal.pressed
+            } else if response.hovered() {
+                pal.hover
+            } else {
+                pal.card_bg
+            };
+            let border = if response.hovered() { pal.accent } else { pal.card_border };
+            let icon_col = if response.hovered() { pal.accent } else { pal.text_weak };
+            let r = crate::tokens::radius::MD as f32;
+            btn_painter.rect_filled(button, r, fill);
+            btn_painter.rect_stroke(
+                button,
+                r,
+                Stroke::new(1.0_f32, border),
+                egui::StrokeKind::Inside,
+            );
+            let glyph = Rect::from_center_size(button.center(), Vec2::splat(11.0));
+            crate::ui_icons::draw_mono(&btn_painter, glyph, crate::ui_icons::Icon::ZoomIn, icon_col);
+            let tip = crate::i18n::pick("查看大图（也可双击单元格）", "View Full Image (or double-click cell)");
+            crate::ui_kit::a11y_name(&response, tip, true, None);
+            if response.on_hover_text(tip).clicked() {
+                self.open_image_viewer_for_cell(
+                    self.sheet_idx,
+                    self.sel.0,
+                    self.sel.1,
+                    ctx.cumulative_pass_nr(),
+                );
             }
         }
     }

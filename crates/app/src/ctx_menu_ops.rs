@@ -74,6 +74,11 @@ pub(crate) enum CtxAct {
     AiTranslateCells,
     OpenHyperlink,
     Hyperlink,
+    PreviewCellImage,
+    FloatCellImage,
+    ExtractCellImageToFloating,
+    SaveCellImageAs,
+    OpenBatchImageConvert,
     CellAuditBlame,
     MergeCells,
     UnmergeCells,
@@ -736,6 +741,19 @@ pub(crate) fn ctx_row_top(rows: &[CtxRow], idx: usize, start: f32) -> f32 {
 // 3. Dynamic Enablement & Menu Construction (Pure Functions)
 // ============================================================================
 
+/// 活动单元格图片状态（用于单元格右键菜单按需展示「查看大图 / 转为浮动图片 / 另存为」）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum CellImageCtxKind {
+    #[default]
+    None,
+    /// 直接本地 `DISPIMG` 内嵌图且字节在内存就绪（支持原地转为浮动图片并清除原格）。
+    LocalDirect,
+    /// 嵌套公式引用图或已下载就绪的远程 `IMAGE(...)`（支持提取为浮动图片并保留原格）。
+    FormulaOrRemoteReady,
+    /// 远程 `IMAGE(...)` 尚未允许/加载中/失败，或远端协作 `DISPIMG` 尚未同步完成。
+    RemoteOrPending,
+}
+
 /// 单元格右键菜单灰态计算所需的只读上下文快照。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CellCtxMenuInput {
@@ -758,6 +776,10 @@ pub(crate) struct CellCtxMenuInput {
     pub(crate) audit_active: bool,
     pub(crate) has_formula: bool,
     pub(crate) formula_is_error: bool,
+    pub(crate) cell_image_kind: CellImageCtxKind,
+    pub(crate) can_edit_objects: bool,
+    pub(crate) in_collab: bool,
+    pub(crate) room_lost: bool,
 }
 
 /// 动态计算单元格右键菜单各行灰态（保留 Excel 365 固定顺序与高度，不可用项置灰禁用而非隐藏）
@@ -815,10 +837,31 @@ pub(crate) fn build_cell_ctx_menu_rows(
         }
         match act {
             CtxAct::Copy
+            | CtxAct::PreviewCellImage
+            | CtxAct::OpenBatchImageConvert
             | CtxAct::AiQuickExplain
             | CtxAct::AiQuickClean
             | CtxAct::AiQuickSummarize
             | CtxAct::AiQuickAsk => true,
+            CtxAct::SaveCellImageAs => matches!(
+                input.cell_image_kind,
+                CellImageCtxKind::LocalDirect | CellImageCtxKind::FormulaOrRemoteReady
+            ),
+            CtxAct::FloatCellImage => {
+                !input.blocked
+                    && input.can_edit_objects
+                    && !input.in_collab
+                    && !input.room_lost
+                    && input.cell_image_kind == CellImageCtxKind::LocalDirect
+            }
+            CtxAct::ExtractCellImageToFloating => {
+                input.can_edit_objects
+                    && !input.room_lost
+                    && matches!(
+                        input.cell_image_kind,
+                        CellImageCtxKind::LocalDirect | CellImageCtxKind::FormulaOrRemoteReady
+                    )
+            }
             CtxAct::Paste
             | CtxAct::PasteValues
             | CtxAct::PasteValuesVisible
@@ -886,6 +929,55 @@ pub(crate) fn build_cell_ctx_menu_rows(
         ];
         pivot_rows.extend(rows);
         rows = pivot_rows;
+    }
+    if !in_pivot && input.cell_image_kind != CellImageCtxKind::None {
+        let p = crate::i18n::pick;
+        let mut img_rows = vec![CtxRow::item(
+            p("查看大图", "View Full Image"),
+            Some(Icon::ZoomIn),
+            p("双击", "Dbl-click"),
+            CtxAct::PreviewCellImage,
+        )];
+        match input.cell_image_kind {
+            CellImageCtxKind::LocalDirect if !input.in_collab => {
+                img_rows.push(CtxRow::item(
+                    p("转为浮动图片", "Float Over Cells"),
+                    Some(Icon::Image),
+                    "",
+                    CtxAct::FloatCellImage,
+                ));
+                img_rows.push(CtxRow::item(
+                    p("另存为图片…", "Save Image As…"),
+                    Some(Icon::SaveAs),
+                    "",
+                    CtxAct::SaveCellImageAs,
+                ));
+            }
+            CellImageCtxKind::LocalDirect | CellImageCtxKind::FormulaOrRemoteReady => {
+                img_rows.push(CtxRow::item(
+                    p("提取为浮动图片（保留原格）", "Extract as Floating Picture"),
+                    Some(Icon::Image),
+                    "",
+                    CtxAct::ExtractCellImageToFloating,
+                ));
+                img_rows.push(CtxRow::item(
+                    p("另存为图片…", "Save Image As…"),
+                    Some(Icon::SaveAs),
+                    "",
+                    CtxAct::SaveCellImageAs,
+                ));
+            }
+            CellImageCtxKind::RemoteOrPending | CellImageCtxKind::None => {}
+        }
+        img_rows.push(CtxRow::item(
+            p("图片批处理…", "Batch Image Tools…"),
+            Some(Icon::Image),
+            "",
+            CtxAct::OpenBatchImageConvert,
+        ));
+        img_rows.push(CtxRow::sep());
+        img_rows.extend(rows);
+        rows = img_rows;
     }
     if input.open_link_ok
         && let Some(pos) = rows.iter().position(|r| r.act == Some(CtxAct::Hyperlink))
@@ -1784,6 +1876,10 @@ pub(crate) enum CtxHostOp {
     InvokeAiQuickAction(crate::ai_quick_actions::AiQuickKind),
     OpenHyperlinkAtSel,
     OpenHyperlinkDialog,
+    PreviewCellImageAtSel,
+    FloatCellImagesInSel { clear_source: bool },
+    SaveCellImageAtSel,
+    OpenBatchImageConvert,
     ToggleMerge(bool),
     OpenNoteEditor,
     DeleteComments(&'static str),
@@ -2209,6 +2305,15 @@ pub(crate) fn run_ctx_menu_action(
         ),
         CtxAct::OpenHyperlink => host.exec_op(CtxHostOp::OpenHyperlinkAtSel, ctx),
         CtxAct::Hyperlink => host.exec_op(CtxHostOp::OpenHyperlinkDialog, ctx),
+        CtxAct::PreviewCellImage => host.exec_op(CtxHostOp::PreviewCellImageAtSel, ctx),
+        CtxAct::FloatCellImage => {
+            host.exec_op(CtxHostOp::FloatCellImagesInSel { clear_source: true }, ctx)
+        }
+        CtxAct::ExtractCellImageToFloating => {
+            host.exec_op(CtxHostOp::FloatCellImagesInSel { clear_source: false }, ctx)
+        }
+        CtxAct::SaveCellImageAs => host.exec_op(CtxHostOp::SaveCellImageAtSel, ctx),
+        CtxAct::OpenBatchImageConvert => host.exec_op(CtxHostOp::OpenBatchImageConvert, ctx),
         CtxAct::CellAuditBlame => {
             let c = host.ctx_mut();
             let sheet_name = c.wb.sheet(c.sheet_idx).name.clone();
@@ -2718,6 +2823,10 @@ mod tests {
             audit_active: false,
             has_formula: false,
             formula_is_error: false,
+            cell_image_kind: CellImageCtxKind::None,
+            can_edit_objects: true,
+            in_collab: false,
+            room_lost: false,
         }
     }
 
