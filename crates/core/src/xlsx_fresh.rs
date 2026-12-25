@@ -8529,12 +8529,15 @@ pub(super) fn rebuild_from_base(
         Rebuild,
     }
 
+    let formula_names = crate::collect_formula_names(wb);
     let compact_styles = wb.save_compaction.styles;
     let compact_sheets = wb.save_compaction.sheets;
     let mut buckets: HashMap<String, SheetBucket> = HashMap::with_capacity(wb.sheets.len());
     let mut rebuild_ordered: Vec<(String, &Sheet)> = Vec::new();
     let mut all_ordered: Vec<(String, &Sheet)> = Vec::with_capacity(wb.sheets.len());
-    let mut any_cell_or_struct_change = wb.names_dirty || targets.len() != wb.sheets.len();
+    let mut any_cell_or_struct_change = wb.names_dirty
+        || crate::workbook_names_need_table_rewrite(wb, &formula_names)
+        || targets.len() != wb.sheets.len();
 
     for sheet in &wb.sheets {
         let part = targets
@@ -8543,7 +8546,8 @@ pub(super) fn rebuild_from_base(
             .clone();
         all_ordered.push((part.clone(), sheet));
         let same_part = sheet.source_part.as_deref() == Some(part.as_str());
-        if !same_part || sheet.cell_data_needs_save() {
+        let needs_table_rewrite = crate::sheet_cells_need_table_rewrite(sheet, &formula_names);
+        if !same_part || sheet.cell_data_needs_save() || needs_table_rewrite {
             any_cell_or_struct_change = true;
         }
         let grid_style_meta_clean = !compact_styles
@@ -8555,13 +8559,14 @@ pub(super) fn rebuild_from_base(
             && !sheet.merges_dirty
             && !sheet.rich_dirty;
 
-        if same_part && grid_style_meta_clean && !sheet.cell_data_needs_save() {
+        if same_part && grid_style_meta_clean && !sheet.cell_data_needs_save() && !needs_table_rewrite {
             buckets.insert(part, SheetBucket::RawCopy);
             continue;
         }
 
         if same_part
             && grid_style_meta_clean
+            && !needs_table_rewrite
             && !sheet.source_needs_dom_repair
             && let Some(src) = sheet.source_cells.as_ref()
             && src.reusable_grid(&mut zip, &part, sheet)
@@ -8714,7 +8719,6 @@ pub(super) fn rebuild_from_base(
         Mem(Vec<u8>),
         Precomp(PrecompressedEntry),
     }
-    let formula_names = crate::collect_formula_names(wb);
     // Precompute CF XML for rebuilt sheets whose DXFs already exist in `xl/styles.xml`
     // (100% true on `InsertRows` / `DeleteRows`, avoiding post-rebuild `apply_cf_patch`!).
     let mut precomputed_cf_xml: HashMap<u64, String> = HashMap::new();

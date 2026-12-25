@@ -948,7 +948,7 @@ impl Page {
         let _ = writeln!(self.ops, "q {w:.2} 0 0 {h:.2} {x:.2} {y:.2} cm /{name} Do Q");
     }
 
-    /// 绘制带可选裁剪（对未在像素层裁切的流如 JPEG）与顺时针旋转角度（度）的图片。
+    /// 绘制带可选裁剪（对未在像素层裁切的流如 JPEG）、水平/垂直翻转与顺时针旋转角度（度）的图片。
     pub fn image_transformed(
         &mut self,
         name: &str,
@@ -958,10 +958,12 @@ impl Page {
         h: f32,
         crop: Option<[f32; 4]>,
         rot_deg: f32,
+        flip_h: bool,
+        flip_v: bool,
     ) {
         let rot = rot_deg.rem_euclid(360.0);
         let has_rot = rot > 0.01 && (360.0 - rot) > 0.01;
-        if crop.is_none() && !has_rot {
+        if crop.is_none() && !has_rot && !flip_h && !flip_v {
             self.image(name, x, y, w, h);
             return;
         }
@@ -980,20 +982,30 @@ impl Page {
             let v1 = (1.0 - cr[3]).clamp((v0 + 0.02).min(1.0), 1.0);
             let full_w = w / (u1 - u0);
             let full_h = h / (v1 - v0);
-            let ox = -u0 * full_w;
-            let oy = -(1.0 - v1) * full_h;
+            let (sx_w, ox) = if flip_h {
+                (-full_w, u1 * full_w)
+            } else {
+                (full_w, -u0 * full_w)
+            };
+            let (sy_h, oy) = if flip_v {
+                (-full_h, (1.0 - v0) * full_h)
+            } else {
+                (full_h, -(1.0 - v1) * full_h)
+            };
             let tx = cx - 0.5 * w * c + 0.5 * h * s;
             let ty = cy - 0.5 * w * s - 0.5 * h * c;
             let _ = writeln!(
                 self.ops,
-                "q {c:.5} {s:.5} {:.5} {c:.5} {tx:.2} {ty:.2} cm 0 0 {w:.2} {h:.2} re W n {full_w:.2} 0 0 {full_h:.2} {ox:.2} {oy:.2} cm /{name} Do Q",
+                "q {c:.5} {s:.5} {:.5} {c:.5} {tx:.2} {ty:.2} cm 0 0 {w:.2} {h:.2} re W n {sx_w:.2} 0 0 {sy_h:.2} {ox:.2} {oy:.2} cm /{name} Do Q",
                 clean(-s),
             );
         } else {
-            let a = clean(w * c);
-            let b = clean(w * s);
-            let cm_c = clean(-h * s);
-            let d = clean(h * c);
+            let sx = if flip_h { -1.0 } else { 1.0 };
+            let sy = if flip_v { -1.0 } else { 1.0 };
+            let a = clean(sx * w * c);
+            let b = clean(sx * w * s);
+            let cm_c = clean(-sy * h * s);
+            let d = clean(sy * h * c);
             let e = cx - 0.5 * a - 0.5 * cm_c;
             let f = cy - 0.5 * b - 0.5 * d;
             let _ = writeln!(

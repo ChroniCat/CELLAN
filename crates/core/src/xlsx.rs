@@ -9466,9 +9466,21 @@ fn save_plain_at(
         );
     }
     let wb: &Workbook = input;
+    let formula_names = crate::collect_formula_names(wb);
+    let names_need_table_rewrite = crate::workbook_names_need_table_rewrite(wb, &formula_names);
+    let sheet_needs_table_sync = |s: &crate::model::Sheet| -> bool {
+        s.tables_dirty
+            || (!fresh_base
+                && s.source_part.is_some()
+                && s.tables.iter().any(|t| {
+                    let raw_display = if t.display.is_empty() { t.name.as_str() } else { t.display.as_str() };
+                    !raw_display.is_empty() && crate::table::looks_like_cell_ref(raw_display)
+                }))
+    };
     let sheet_needs_rebuild = |s: &crate::model::Sheet| -> bool {
         fresh_base
             || s.cell_data_needs_save()
+            || crate::sheet_cells_need_table_rewrite(s, &formula_names)
             || s.styles_dirty
             || s.row_styles_dirty
             || s.col_styles_dirty
@@ -9561,6 +9573,7 @@ fn save_plain_at(
         && wb.external_pivots.is_empty()
         && axis_shifts.is_empty()
         && !wb.names_dirty
+        && !names_need_table_rewrite
         && wb.save_compaction.is_empty()
         && !wb.cell_images_dirty
         && !any_chart_edits
@@ -9580,7 +9593,9 @@ fn save_plain_at(
                 || s.hyperlinks_dirty
                 || s.notes_dirty
                 || s.threads_dirty
-                || s.tables_dirty
+                || sheet_needs_table_sync(s)
+                || crate::sheet_cf_needs_table_rewrite(s, &formula_names)
+                || crate::sheet_dv_needs_table_rewrite(s, &formula_names)
                 || s.dv.iter().any(|v| {
                     v.multi_select || v.pill_style || !v.option_colors.is_empty() || v.cascade_clear
                 })
@@ -9661,7 +9676,6 @@ fn save_plain_at(
     }
 
     let had_vba_blob = vba.is_some();
-    let formula_names = crate::collect_formula_names(wb);
     let mut table_filters = TableFilters::new();
     let mut base_zip_parts: std::collections::HashSet<String> = std::collections::HashSet::new();
     let stage2_committed = if defer_base_copy {
@@ -9807,7 +9821,7 @@ fn save_plain_at(
         }
 
         // 自定义名称（新建簿绕过 write_direct 时骨架不含 definedNames，需同步写出）
-        if wb.names_dirty || (fresh_base && !wb.names.is_empty()) {
+        if wb.names_dirty || names_need_table_rewrite || (fresh_base && !wb.names.is_empty()) {
             crate::patch::write_user_names_with_tables_and_hidden(
                 path,
                 &wb.names,
@@ -9937,12 +9951,14 @@ fn save_plain_at(
         let any_cf = wb.sheets.iter().any(|s| {
             !handled_cf_sheets.contains(&s.identity)
                 && (s.cf_dirty
+                    || crate::sheet_cf_needs_table_rewrite(s, &formula_names)
                     || ((fresh_base || s.source_part.is_none() || fail_step_active)
                         && !s.cf.blocks.is_empty()))
         });
         let any_dv = wb.sheets.iter().any(|s| {
             !handled_dv_sheets.contains(&s.identity)
                 && (s.dv_dirty
+                    || crate::sheet_dv_needs_table_rewrite(s, &formula_names)
                     || ((fresh_base || s.source_part.is_none() || fail_step_active) && !s.dv.is_empty()))
         });
         let any_freeze = !delta_summary.handled_freeze
@@ -10286,7 +10302,7 @@ fn save_plain_at(
     // 表格对象：`table::sync_with_tables` 及其底层 `rewrite_zip_skip_where` 已全面阶段感知，
     // 直接并入当前 Stage 3 暂存窗口，避免每张脏表各自整包重写 ZIP。
     for sheet in &wb.sheets {
-        if sheet.tables_dirty {
+        if sheet_needs_table_sync(sheet) {
             must_save!(
                 "table-sync",
                 crate::table::sync_with_tables(path, &sheet.name, &sheet.tables, &formula_names, Some(sheet))
@@ -11055,6 +11071,7 @@ fn apply_cf_patch(
             let write_cf = do_cf
                 && !handled_cf_sheets.contains(&sheet.identity)
                 && (sheet.cf_dirty
+                    || crate::sheet_cf_needs_table_rewrite(sheet, &formula_names)
                     || force_all_sheets
                     || sheet.source_part.is_none()
                     || (!identity && !sheet.cf.blocks.is_empty()));
@@ -11076,6 +11093,7 @@ fn apply_cf_patch(
             let write_dv = do_dv
                 && !handled_dv_sheets.contains(&sheet.identity)
                 && (sheet.dv_dirty
+                    || crate::sheet_dv_needs_table_rewrite(sheet, &formula_names)
                     || ((force_all_sheets || sheet.source_part.is_none()) && !sheet.dv.is_empty()));
             let dv = if write_dv {
                 Some(crate::patch::dv_xml_with_tables(&sheet.dv, &formula_names))

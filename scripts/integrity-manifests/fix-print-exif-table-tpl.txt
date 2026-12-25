@@ -1,0 +1,6 @@
+# Four targeted fixes: floating picture flip in print/PDF, workbook slimmer EXIF orientation, cell-ref table name formula rewriting, and atomic chart template saving.
+core-test:core_features wps_picture_aspect_fixes::floating_picture_flip_propagates_to_print_ops_and_pdf_matrix
+core-test:core_io save_review_2173::cell_ref_table_name_rewrites_all_formulas_and_roundtrips_cleanly
+app-bin native_print::tests::render_out_to_png_applies_floating_picture_flip_before_rotation
+app-bin wb_slimmer::tests::wb_slimmer_compress_applies_exif_orientation_for_floating_and_cell_images
+app-bin chart_ctx_menu::tests::chart_templates_atomic_save_keeps_existing_on_lock_or_corruption_and_leaves_no_tmp

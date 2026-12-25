@@ -567,3 +567,270 @@ fn pdf_tells_pictures_of_merged_books_apart() {
     opened.sheets[1].pictures[0].data = Some(Arc::new(red.to_vec()));
     assert_eq!(pdf_images(&opened, dir.path().join("same.pdf"), true), 1);
 }
+
+#[test]
+fn cell_ref_table_name_rewrites_all_formulas_and_roundtrips_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("table_t1.xlsx");
+
+    let mut wb = Workbook::new_blank();
+    {
+        let sh = &mut wb.sheets[0];
+        sh.set(0, 0, text("名称"));
+        sh.set(0, 1, text("金额"));
+        sh.set(0, 2, text("税额"));
+        sh.set(1, 0, text("苹果"));
+        sh.set(1, 1, num(100.0));
+        sh.set(1, 2, formula("T1[@金额]*0.1"));
+        sh.set(2, 0, text("香蕉"));
+        sh.set(2, 1, num(200.0));
+        sh.set(2, 2, formula("T1[@金额]*0.1"));
+        // Totals row at row 3
+        sh.set(3, 0, text("总计"));
+        sh.set(3, 1, formula("SUBTOTAL(109,T1[金额])"));
+        sh.set(3, 2, formula("SUM(T1[税额])*2"));
+        // Cell T1 (row 0, col 19) holds 7 to test mixed structured-ref + real cell T1 formula.
+        sh.set(0, 19, num(7.0));
+        // Formulas referencing T1 across fast-path, colon range, nested brackets, LET slow-path,
+        // lowercase, mixed with cell T1, and quoted literal that must NOT be rewritten.
+        sh.set(0, 4, formula("SUM(T1[金额])"));
+        sh.set(1, 4, formula("SUM(T1[金额]:T1[税额])"));
+        sh.set(2, 4, formula("SUM(T1[[#Data],[金额]])"));
+        sh.set(3, 4, formula("SUM(T1[金额])+T1"));
+        sh.set(4, 4, formula("LET(x,SUM(T1[金额]),x*2)"));
+        sh.set(5, 4, formula("\"T1[金额]\""));
+        sh.set(6, 4, formula("SUM(t1[金额])"));
+
+        let mut calc_cols = std::collections::BTreeMap::new();
+        calc_cols.insert("税额".to_string(), "T1[@金额]*0.1".to_string());
+        sh.tables.push(Table {
+            name: "T1".into(),
+            display: "T1".into(),
+            range: (0, 0, 3, 2),
+            columns: vec!["名称".into(), "金额".into(), "税额".into()],
+            column_ids: vec![1, 2, 3],
+            header_row: true,
+            totals_row: true,
+            totals_fns: vec!["none".into(), "sum".into(), "custom".into()],
+            calculated_columns: calc_cols,
+            ..Default::default()
+        });
+        sh.tables_dirty = true;
+
+        // Conditional formatting & data validation referencing T1[...]
+        let dxf = sh.cf.dxfs.len();
+        sh.cf.dxfs.push(sheetcore::cf::Dxf {
+            fill: Some([255, 240, 200]),
+            ..Default::default()
+        });
+        sh.cf.blocks.push(sheetcore::cf::CfBlock {
+            ranges: vec![(0, 4, 0, 4)],
+            rules: vec![sheetcore::cf::CfRule {
+                priority: 1,
+                stop: false,
+                kind: sheetcore::cf::CfKind::Expr {
+                    formula: "SUM(T1[金额])>10".into(),
+                    dxf,
+                },
+            }],
+            pivot: false,
+        });
+        sh.cf_dirty = true;
+        sh.dv.push(sheetcore::dv::DataValidation {
+            ranges: vec![(8, 0, 8, 0)],
+            kind: sheetcore::dv::DvKind::List,
+            f1: "T1[名称]".into(),
+            ..Default::default()
+        });
+        sh.dv_dirty = true;
+    }
+    wb.names.push(("T1Total".into(), None, "SUM(T1[金额])".into()));
+    wb.names_dirty = true;
+    sheetcore::formula::recalc_all_force(&mut wb);
+    save(&path, &wb);
+
+    let all = parts(&path);
+    let table_xml = all
+        .iter()
+        .find(|(n, _)| n == "xl/tables/table1.xml")
+        .map(|(_, s)| s.as_str())
+        .expect("table1.xml");
+    let sheet_xml = all
+        .iter()
+        .find(|(n, _)| n == "xl/worksheets/sheet1.xml")
+        .map(|(_, s)| s.as_str())
+        .expect("sheet1.xml");
+    let wb_xml = all
+        .iter()
+        .find(|(n, _)| n == "xl/workbook.xml")
+        .map(|(_, s)| s.as_str())
+        .expect("workbook.xml");
+
+    assert!(table_xml.contains("displayName=\"T1_\""), "table1.xml: {table_xml}");
+    assert!(
+        table_xml.contains("<calculatedColumnFormula>T1_[@金额]*0.1</calculatedColumnFormula>"),
+        "calculatedColumnFormula must rewrite T1 -> T1_: {table_xml}"
+    );
+    assert!(
+        table_xml.contains("<totalsRowFormula>SUM(T1_[税额])*2</totalsRowFormula>"),
+        "totalsRowFormula must rewrite T1 -> T1_: {table_xml}"
+    );
+    assert!(!table_xml.contains("T1["), "no raw T1[ in table1.xml: {table_xml}");
+
+    for expected in [
+        "SUM(T1_[金额])",
+        "SUM(T1_[金额]:T1_[税额])",
+        "SUM(T1_[[#Data],[金额]])",
+        "SUM(T1_[金额])+T1<",
+        "_xlfn.LET(_xlpm.x,SUM(T1_[金额]),_xlpm.x*2)",
+        "<f>\"T1[金额]\"</f>",
+        ">SUM(T1_[金额])&gt;10<",
+        "<formula1>T1_[名称]</formula1>",
+    ] {
+        assert!(sheet_xml.contains(expected), "sheet1.xml missing {expected}: {sheet_xml}");
+    }
+    // Strip the single intentional quoted string literal `"T1[金额]"` (formula & cached value) and ensure zero raw `T1[` or `t1[` remain.
+    let sheet_unquoted = sheet_xml
+        .replace("<f>\"T1[金额]\"</f>", "")
+        .replace("<v>T1[金额]</v>", "");
+    assert!(
+        !sheet_unquoted.contains("T1[") && !sheet_unquoted.contains("t1["),
+        "sheet1.xml must have zero unrewritten T1[ references: {sheet_xml}"
+    );
+    assert!(
+        wb_xml.contains("SUM(T1_[金额])") && !wb_xml.contains("T1["),
+        "workbook.xml definedName must rewrite T1 -> T1_: {wb_xml}"
+    );
+
+    // Reload, recalculate, and verify every formula result matches.
+    let mut reopened = load(&path);
+    sheetcore::formula::recalc_all_force(&mut reopened);
+    assert_eq!(reopened.sheets[0].value(0, 4), Value::Number(300.0));
+    assert_eq!(reopened.sheets[0].value(1, 4), Value::Number(330.0));
+    assert_eq!(reopened.sheets[0].value(2, 4), Value::Number(300.0));
+    assert_eq!(reopened.sheets[0].value(3, 4), Value::Number(307.0));
+    assert_eq!(reopened.sheets[0].value(4, 4), Value::Number(600.0));
+    assert_eq!(reopened.sheets[0].value(5, 4), Value::Text("T1[金额]".into()));
+    assert_eq!(reopened.sheets[0].value(6, 4), Value::Number(300.0));
+
+    // Second save (after reload, where table has name="T1" and display="T1_"):
+    // adding a formula that references `T1[金额]` must STILL be rewritten to `T1_[金额]`.
+    reopened.sheets[0].set(7, 4, formula("SUM(T1[金额])+1"));
+    reopened.dirty = true;
+    save(&path, &reopened);
+    let all2 = parts(&path);
+    let sheet_xml2 = all2
+        .iter()
+        .find(|(n, _)| n == "xl/worksheets/sheet1.xml")
+        .map(|(_, s)| s.as_str())
+        .unwrap();
+    assert!(sheet_xml2.contains("SUM(T1_[金额])+1"), "second save must rewrite T1 -> T1_: {sheet_xml2}");
+    let sheet_unquoted2 = sheet_xml2
+        .replace("<f>\"T1[金额]\"</f>", "")
+        .replace("<v>T1[金额]</v>", "");
+    assert!(!sheet_unquoted2.contains("T1["), "second save leaked raw T1[: {sheet_xml2}");
+
+    // Collision + R1C1 case: workbook has `T1`, `T1_`, and `R1C1` tables simultaneously.
+    let path_col = dir.path().join("table_t1_collision_r1c1.xlsx");
+    let mut wb_col = Workbook::new_blank();
+    {
+        let sh = &mut wb_col.sheets[0];
+        sh.set(0, 0, text("金额"));
+        sh.set(1, 0, num(10.0));
+        sh.set(0, 2, text("金额"));
+        sh.set(1, 2, num(20.0));
+        sh.set(0, 4, text("金额"));
+        sh.set(1, 4, num(30.0));
+        sh.set(0, 6, formula("SUM(T1[金额])+SUM(T1_[金额])"));
+        sh.set(1, 6, formula("SUM(R1C1)+SUM(R1C1[金额])"));
+        sh.tables.push(Table {
+            name: "T1".into(),
+            display: "T1".into(),
+            range: (0, 0, 1, 0),
+            columns: vec!["金额".into()],
+            column_ids: vec![1],
+            header_row: true,
+            ..Default::default()
+        });
+        sh.tables.push(Table {
+            name: "T1_".into(),
+            display: "T1_".into(),
+            range: (0, 2, 1, 2),
+            columns: vec!["金额".into()],
+            column_ids: vec![1],
+            header_row: true,
+            ..Default::default()
+        });
+        sh.tables.push(Table {
+            name: "R1C1".into(),
+            display: "R1C1".into(),
+            range: (0, 4, 1, 4),
+            columns: vec!["金额".into()],
+            column_ids: vec![1],
+            header_row: true,
+            ..Default::default()
+        });
+        sh.tables_dirty = true;
+    }
+    sheetcore::formula::recalc_all_force(&mut wb_col);
+    save(&path_col, &wb_col);
+    let col_parts = parts(&path_col);
+    let col_sheet = col_parts.iter().find(|(n, _)| n == "xl/worksheets/sheet1.xml").unwrap().1.as_str();
+    let table_displays: Vec<&str> = col_parts
+        .iter()
+        .filter(|(n, _)| n.starts_with("xl/tables/table"))
+        .map(|(_, s)| s.as_str())
+        .collect();
+    assert!(table_displays.iter().any(|x| x.contains("displayName=\"T1__\"")), "{table_displays:?}");
+    assert!(table_displays.iter().any(|x| x.contains("displayName=\"T1_\"")), "{table_displays:?}");
+    assert!(table_displays.iter().any(|x| x.contains("displayName=\"R1C1_\"")), "{table_displays:?}");
+    assert!(
+        col_sheet.contains("SUM(T1__[金额])+SUM(T1_[金额])"),
+        "collision must map T1->T1__ while preserving T1_: {col_sheet}"
+    );
+    assert!(
+        col_sheet.contains("SUM(R1C1_[])+SUM(R1C1_[金额])"),
+        "R1C1 bare & structured refs must rewrite to R1C1_: {col_sheet}"
+    );
+    let mut reopened_col = load(&path_col);
+    sheetcore::formula::recalc_all_force(&mut reopened_col);
+    assert_eq!(reopened_col.sheets[0].value(0, 6), Value::Number(30.0));
+    assert_eq!(reopened_col.sheets[0].value(1, 6), Value::Number(60.0));
+
+    // Pre-existing third-party file on disk with invalid `displayName="T1"` + `<f>SUM(T1[金额])</f>`:
+    // opening and saving after editing an unrelated cell must heal both table XML and untouched formula.
+    let path_broken = dir.path().join("broken_t1.xlsx");
+    {
+        let mut raw_parts = parts(&path);
+        for (name, body) in &mut raw_parts {
+            if name == "xl/tables/table1.xml" {
+                *body = body.replace("displayName=\"T1_\"", "displayName=\"T1\"");
+            } else if name == "xl/worksheets/sheet1.xml" {
+                *body = body.replace("SUM(T1_[金额])", "SUM(T1[金额])");
+            }
+        }
+        let f = std::fs::File::create(&path_broken).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let opt = zip::write::SimpleFileOptions::default();
+        for (name, body) in &raw_parts {
+            z.start_file(name, opt).unwrap();
+            std::io::Write::write_all(&mut z, body.as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+    }
+    let mut wb_heal = load(&path_broken);
+    wb_heal.sheets[0].set(10, 0, text("unrelated edit"));
+    wb_heal.dirty = true;
+    save(&path_broken, &wb_heal);
+    let healed_parts = parts(&path_broken);
+    let healed_table = healed_parts.iter().find(|(n, _)| n == "xl/tables/table1.xml").unwrap().1.as_str();
+    let healed_sheet = healed_parts.iter().find(|(n, _)| n == "xl/worksheets/sheet1.xml").unwrap().1.as_str();
+    assert!(healed_table.contains("displayName=\"T1_\""), "healed table1.xml: {healed_table}");
+    let healed_unquoted = healed_sheet
+        .replace("<f>\"T1[金额]\"</f>", "")
+        .replace("<v>T1[金额]</v>", "");
+    assert!(
+        !healed_unquoted.contains("T1["),
+        "healed sheet1.xml must rewrite untouched T1[ formulas: {healed_sheet}"
+    );
+}
