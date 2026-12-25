@@ -507,225 +507,36 @@ pub fn check(dir: &Path) -> std::io::Result<Option<Remote>> {
 }
 
 // ---------------------------------------------------------------------------
-// Windows CNG (bcrypt.dll) 原生 ECDSA P-256 验签（零外部依赖，保持 --offline 构建）
+// 纯 Rust ECDSA P-256 验签（委托 sheetcore::p256_ecdsa，跨平台一致且兼容历史 CNG 签名）
 // ---------------------------------------------------------------------------
 
-#[cfg(windows)]
 pub(crate) mod cng {
-    use core::ffi::c_void;
-
-    type NtStatus = i32;
-    type AlgHandle = *mut c_void;
-    type KeyHandle = *mut c_void;
-
-    const BCRYPT_ECDSA_PUBLIC_P256_MAGIC: u32 = 0x3153_4345; // "ECS1"
-
-    #[repr(C)]
-    struct BcryptEccKeyBlob {
-        dw_magic: u32,
-        cb_key: u32,
-    }
-
-    #[link(name = "bcrypt")]
-    unsafe extern "system" {
-        fn BCryptOpenAlgorithmProvider(
-            ph_algorithm: *mut AlgHandle,
-            psz_alg_id: *const u16,
-            psz_implementation: *const u16,
-            dw_flags: u32,
-        ) -> NtStatus;
-        fn BCryptCloseAlgorithmProvider(h_algorithm: AlgHandle, dw_flags: u32) -> NtStatus;
-        fn BCryptImportKeyPair(
-            h_algorithm: AlgHandle,
-            h_import_key: KeyHandle,
-            psz_blob_type: *const u16,
-            ph_key: *mut KeyHandle,
-            pb_input: *const u8,
-            cb_input: u32,
-            dw_flags: u32,
-        ) -> NtStatus;
-        fn BCryptDestroyKey(h_key: KeyHandle) -> NtStatus;
-        fn BCryptVerifySignature(
-            h_key: KeyHandle,
-            p_padding_info: *const c_void,
-            pb_hash: *const u8,
-            cb_hash: u32,
-            pb_signature: *const u8,
-            cb_signature: u32,
-            dw_flags: u32,
-        ) -> NtStatus;
-
-        #[cfg(test)]
-        fn BCryptGenerateKeyPair(
-            h_algorithm: AlgHandle,
-            ph_key: *mut KeyHandle,
-            dw_length: u32,
-            dw_flags: u32,
-        ) -> NtStatus;
-        #[cfg(test)]
-        fn BCryptFinalizeKeyPair(h_key: KeyHandle, dw_flags: u32) -> NtStatus;
-        #[cfg(test)]
-        fn BCryptExportKey(
-            h_key: KeyHandle,
-            h_export_key: KeyHandle,
-            psz_blob_type: *const u16,
-            pb_output: *mut u8,
-            cb_output: u32,
-            pcb_result: *mut u32,
-            dw_flags: u32,
-        ) -> NtStatus;
-        #[cfg(test)]
-        fn BCryptSignHash(
-            h_key: KeyHandle,
-            p_padding_info: *const c_void,
-            pb_input: *const u8,
-            cb_input: u32,
-            pb_output: *mut u8,
-            cb_output: u32,
-            pcb_result: *mut u32,
-            dw_flags: u32,
-        ) -> NtStatus;
-    }
-
-    fn wide_z(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(core::iter::once(0)).collect()
-    }
-
     pub fn verify_p256_sha256(pubkey_xy: &[u8; 64], digest: &[u8; 32], sig_rs: &[u8; 64]) -> bool {
-        let alg_name = wide_z("ECDSA_P256");
-        let blob_type = wide_z("ECCPUBLICBLOB");
-
-        let mut alg: AlgHandle = core::ptr::null_mut();
-        let st = unsafe {
-            BCryptOpenAlgorithmProvider(&mut alg, alg_name.as_ptr(), core::ptr::null(), 0)
-        };
-        if st != 0 || alg.is_null() {
-            return false;
-        }
-
-        let mut blob = Vec::with_capacity(8 + 64);
-        let hdr = BcryptEccKeyBlob {
-            dw_magic: BCRYPT_ECDSA_PUBLIC_P256_MAGIC,
-            cb_key: 32,
-        };
-        blob.extend_from_slice(&hdr.dw_magic.to_le_bytes());
-        blob.extend_from_slice(&hdr.cb_key.to_le_bytes());
-        blob.extend_from_slice(pubkey_xy);
-
-        let mut key: KeyHandle = core::ptr::null_mut();
-        let import_st = unsafe {
-            BCryptImportKeyPair(
-                alg,
-                core::ptr::null_mut(),
-                blob_type.as_ptr(),
-                &mut key,
-                blob.as_ptr(),
-                blob.len() as u32,
-                0,
-            )
-        };
-        if import_st != 0 || key.is_null() {
-            unsafe {
-                let _ = BCryptCloseAlgorithmProvider(alg, 0);
-            }
-            return false;
-        }
-
-        let verify_st = unsafe {
-            BCryptVerifySignature(
-                key,
-                core::ptr::null(),
-                digest.as_ptr(),
-                digest.len() as u32,
-                sig_rs.as_ptr(),
-                sig_rs.len() as u32,
-                0,
-            )
-        };
-
-        unsafe {
-            let _ = BCryptDestroyKey(key);
-            let _ = BCryptCloseAlgorithmProvider(alg, 0);
-        }
-        verify_st == 0
+        sheetcore::p256_ecdsa::verify_prehash(pubkey_xy, digest, sig_rs)
     }
 
     #[cfg(test)]
     pub struct TestKeyPair {
-        alg: AlgHandle,
-        key: KeyHandle,
+        priv_blob: [u8; 96],
         pub pubkey_hex: String,
     }
 
     #[cfg(test)]
     impl TestKeyPair {
         pub fn generate() -> Self {
-            let alg_name = wide_z("ECDSA_P256");
-            let blob_type = wide_z("ECCPUBLICBLOB");
-            let mut alg: AlgHandle = core::ptr::null_mut();
-            assert_eq!(
-                unsafe {
-                    BCryptOpenAlgorithmProvider(&mut alg, alg_name.as_ptr(), core::ptr::null(), 0)
-                },
-                0
-            );
-            let mut key: KeyHandle = core::ptr::null_mut();
-            assert_eq!(unsafe { BCryptGenerateKeyPair(alg, &mut key, 256, 0) }, 0);
-            assert_eq!(unsafe { BCryptFinalizeKeyPair(key, 0) }, 0);
-            let mut buf = [0u8; 72];
-            let mut got = 0u32;
-            assert_eq!(
-                unsafe {
-                    BCryptExportKey(
-                        key,
-                        core::ptr::null_mut(),
-                        blob_type.as_ptr(),
-                        buf.as_mut_ptr(),
-                        buf.len() as u32,
-                        &mut got,
-                        0,
-                    )
-                },
-                0
-            );
-            assert_eq!(got, 72);
+            let priv_blob = sheetcore::p256_ecdsa::generate_keypair_blob()
+                .expect("生成测试 ECDSA P-256 密钥对");
+            let pubkey_hex = hex::encode(&priv_blob[0..64]);
             Self {
-                alg,
-                key,
-                pubkey_hex: hex::encode(&buf[8..72]),
+                priv_blob,
+                pubkey_hex,
             }
         }
 
         pub fn sign_digest(&self, digest: &[u8; 32]) -> String {
-            let mut sig = [0u8; 64];
-            let mut got = 0u32;
-            assert_eq!(
-                unsafe {
-                    BCryptSignHash(
-                        self.key,
-                        core::ptr::null(),
-                        digest.as_ptr(),
-                        digest.len() as u32,
-                        sig.as_mut_ptr(),
-                        sig.len() as u32,
-                        &mut got,
-                        0,
-                    )
-                },
-                0
-            );
-            assert_eq!(got, 64);
+            let sig = sheetcore::p256_ecdsa::sign_prehash(&self.priv_blob, digest)
+                .expect("ECDSA P-256 测试签名失败");
             hex::encode(sig)
-        }
-    }
-
-    #[cfg(test)]
-    impl Drop for TestKeyPair {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = BCryptDestroyKey(self.key);
-                let _ = BCryptCloseAlgorithmProvider(self.alg, 0);
-            }
         }
     }
 }
@@ -756,15 +567,7 @@ pub fn verify_manifest_sig_with_pubkey(manifest: &SignedManifest, pubkey_hex: &s
     let mut digest = [0u8; 32];
     digest.copy_from_slice(&digest_ga);
 
-    #[cfg(windows)]
-    {
-        cng::verify_p256_sha256(&pubkey_xy, &digest, &sig_rs)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (pubkey_xy, digest, sig_rs);
-        false
-    }
+    cng::verify_p256_sha256(&pubkey_xy, &digest, &sig_rs)
 }
 
 /// 用客户端当前生效的官方公钥校验发版清单签名
@@ -2257,7 +2060,7 @@ fn write_simple_http(
     write_http_bytes(stream, code, reason, "text/plain; charset=utf-8", body, false)
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 pub(crate) fn make_test_signed_release(
     kp: &cng::TestKeyPair,
     version: &str,
@@ -2796,5 +2599,30 @@ mod tests {
         assert!(!legacy_rollback_old.exists(), "历史 .rollback.old 应清理");
         assert!(!stale_new.exists(), "过期 .new 临时文件应清理");
         assert_eq!(std::fs::read(&target_exe).unwrap(), full_v2);
+    }
+
+    #[test]
+    fn pure_rust_p256_manifest_signature_verifies_and_rejects_tampering() {
+        let kp = cng::TestKeyPair::generate();
+        let other = cng::TestKeyPair::generate();
+        let (manifest, _full) = make_test_signed_release(&kp, "99.9", b"payload", "pure-rust");
+
+        assert!(verify_manifest_sig_with_pubkey(&manifest, &kp.pubkey_hex));
+        assert!(!verify_manifest_sig_with_pubkey(&manifest, &other.pubkey_hex));
+        assert!(!verify_manifest_sig_with_pubkey(&manifest, "not-valid-hex"));
+
+        let mut bad_notes = manifest.clone();
+        bad_notes.notes = "tampered".into();
+        assert!(!verify_manifest_sig_with_pubkey(&bad_notes, &kp.pubkey_hex));
+
+        let mut bad_ver = manifest.clone();
+        bad_ver.version = "99.10".into();
+        assert!(!verify_manifest_sig_with_pubkey(&bad_ver, &kp.pubkey_hex));
+
+        let mut bad_sig = manifest.clone();
+        let mut sig_bytes = hex::decode(&bad_sig.sig).unwrap();
+        sig_bytes[0] ^= 0x01;
+        bad_sig.sig = hex::encode(sig_bytes);
+        assert!(!verify_manifest_sig_with_pubkey(&bad_sig, &kp.pubkey_hex));
     }
 }
