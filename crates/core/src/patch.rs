@@ -244,22 +244,47 @@ pub(crate) fn sheet_targets_xml(wb_xml_opt: Option<&str>, rels_xml_opt: Option<&
     let mut order: Vec<(String, String)> = Vec::new();
     if let Some(xml) = wb_xml_opt {
         let mut r = Reader::from_str(xml);
+        let mut in_sheets = false;
+        let mut sheets_depth: usize = 0;
+        let extract_sheet = |e: &quick_xml::events::BytesStart<'_>, order: &mut Vec<(String, String)>| {
+            let mut name = String::new();
+            let mut rid = String::new();
+            for a in e.attributes().flatten() {
+                let k = a.key.as_ref();
+                let v = crate::model::xml_unescape(&a.value.to_string());
+                if k == "name" {
+                    name = v;
+                } else if k == "r:id" || k.ends_with(":id") {
+                    rid = v;
+                }
+            }
+            if !name.is_empty() {
+                order.push((name, rid));
+            }
+        };
         loop {
             match r.read_event() {
-                Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.name().as_ref().ends_with("sheet") => {
-                    let mut name = String::new();
-                    let mut rid = String::new();
-                    for a in e.attributes().flatten() {
-                        let k = a.key.as_ref();
-                        let v = crate::model::xml_unescape(&a.value.to_string());
-                        if k.ends_with("name") {
-                            name = v;
-                        } else if k == "r:id" || k.ends_with(":id") {
-                            rid = v;
+                Ok(Event::Start(e)) => {
+                    let local = e.local_name();
+                    if !in_sheets && local.as_ref() == "sheets" {
+                        in_sheets = true;
+                        sheets_depth = 1;
+                    } else if in_sheets {
+                        if sheets_depth == 1 && local.as_ref() == "sheet" {
+                            extract_sheet(&e, &mut order);
                         }
+                        sheets_depth += 1;
                     }
-                    if !name.is_empty() {
-                        order.push((name, rid));
+                }
+                Ok(Event::Empty(e)) => {
+                    if in_sheets && sheets_depth == 1 && e.local_name().as_ref() == "sheet" {
+                        extract_sheet(&e, &mut order);
+                    }
+                }
+                Ok(Event::End(_)) if in_sheets => {
+                    sheets_depth -= 1;
+                    if sheets_depth == 0 {
+                        in_sheets = false;
                     }
                 }
                 Ok(Event::Eof) => break,
@@ -273,9 +298,10 @@ pub(crate) fn sheet_targets_xml(wb_xml_opt: Option<&str>, rels_xml_opt: Option<&
         let mut r = Reader::from_str(xml);
         loop {
             match r.read_event() {
-                Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.name().as_ref().ends_with("Relationship") => {
+                Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.local_name().as_ref() == "Relationship" => {
                     let mut id = String::new();
                     let mut t = String::new();
+                    let mut external = false;
                     for a in e.attributes().flatten() {
                         let k = a.key.as_ref();
                         let v = crate::model::xml_unescape(&a.value.to_string());
@@ -283,11 +309,20 @@ pub(crate) fn sheet_targets_xml(wb_xml_opt: Option<&str>, rels_xml_opt: Option<&
                             id = v;
                         } else if k == "Target" {
                             t = v;
+                        } else if k == "TargetMode" && v.eq_ignore_ascii_case("external") {
+                            external = true;
                         }
                     }
-                    if !id.is_empty() && !t.is_empty() {
-                        let p = if t.starts_with('/') { t.trim_start_matches('/').to_string() } else { format!("xl/{t}") };
-                        targets.insert(id, p);
+                    if !external && !id.is_empty() && !t.is_empty() {
+                        let normalized = t.split('#').next().unwrap_or(&t).replace('\\', "/");
+                        let p = if normalized.starts_with('/') {
+                            crate::fixups::resolve_target("", normalized.trim_start_matches('/'))
+                        } else {
+                            crate::fixups::resolve_target("xl/_rels/workbook.xml.rels", &normalized)
+                        };
+                        if !p.is_empty() {
+                            targets.insert(id, p);
+                        }
                     }
                 }
                 Ok(Event::Eof) => break,
@@ -512,7 +547,18 @@ where
 // ---------------------------------------------------------------------------
 
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            c if crate::model::is_illegal_xml_char(c) => {}
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 pub fn dxf_xml(d: &crate::cf::Dxf) -> String {
@@ -664,9 +710,10 @@ pub(crate) fn cf_blocks_xml_with_tables(blocks: &[crate::cf::CfBlock], formula_n
                         esc(contains)
                     ));
                     let anchor = b.ranges.first().map(|r| format!("{}{}", crate::model::col_label(r.1), r.0 + 1)).unwrap_or_else(|| "A1".into());
+                    let fml_text = esc(&contains.replace('"', "\"\""));
                     out.push_str(&format!(
                         "<formula>NOT(ISERROR(SEARCH(\"{}\",{})))</formula>",
-                        esc(contains),
+                        fml_text,
                         anchor
                     ));
                     out.push_str("</cfRule>");
@@ -675,11 +722,13 @@ pub(crate) fn cf_blocks_xml_with_tables(blocks: &[crate::cf::CfBlock], formula_n
                     let ty = op.ooxml_type();
                     let oper = op.ooxml_operator();
                     let anchor = b.ranges.first().map(|r| format!("{}{}", crate::model::col_label(r.1), r.0 + 1)).unwrap_or_else(|| "A1".into());
+                    let fml_text = esc(&text.replace('"', "\"\""));
+                    let clean_len = text.chars().filter(|&c| !crate::model::is_illegal_xml_char(c)).count();
                     let fml = match op {
-                        crate::cf::TextOp::Contains => format!("NOT(ISERROR(SEARCH(\"{}\",{})))", esc(text), anchor),
-                        crate::cf::TextOp::NotContains => format!("ISERROR(SEARCH(\"{}\",{}))", esc(text), anchor),
-                        crate::cf::TextOp::BeginsWith => format!("LEFT({},{})= \"{}\"", anchor, text.chars().count(), esc(text)),
-                        crate::cf::TextOp::EndsWith => format!("RIGHT({},{})=\"{}\"", anchor, text.chars().count(), esc(text)),
+                        crate::cf::TextOp::Contains => format!("NOT(ISERROR(SEARCH(\"{}\",{})))", fml_text, anchor),
+                        crate::cf::TextOp::NotContains => format!("ISERROR(SEARCH(\"{}\",{}))", fml_text, anchor),
+                        crate::cf::TextOp::BeginsWith => format!("LEFT({},{})= \"{}\"", anchor, clean_len, fml_text),
+                        crate::cf::TextOp::EndsWith => format!("RIGHT({},{})=\"{}\"", anchor, clean_len, fml_text),
                     };
                     out.push_str(&format!(
                         "<cfRule type=\"{ty}\" operator=\"{oper}\" text=\"{}\" dxfId=\"{dxf}\" priority=\"{prio}\"{stop}><formula>{fml}</formula></cfRule>",
@@ -1156,7 +1205,7 @@ pub(crate) fn dv_xml_with_tables(list: &[crate::dv::DataValidation], formula_nam
             DvKind::List => {
                 let t = d.f1.trim();
                 if !t.starts_with(['"', '=']) && crate::dv::inline_list_literal(t).is_some() {
-                    format!("\"{}\"", t.replace('，', ","))
+                    format!("\"{}\"", t.replace('，', ",").replace('"', "\"\""))
                 } else {
                     d.f1.clone()
                 }
@@ -4026,7 +4075,7 @@ pub fn write_manual_hidden(
 fn write_manual_hidden_encoded(path: &Path, text: &str) -> Result<()> {
     if text.is_empty() {
         if let Some(bytes) = stage_read_part(path, "xl/workbook.xml")
-            && let Ok(xml) = std::str::from_utf8(&bytes)
+            && let Ok(xml) = crate::xlsx::patch_xml_text(&bytes, "xl/workbook.xml")
             && !xml.contains(MANUAL_HIDDEN_NAME)
         {
             return Ok(());
@@ -4036,12 +4085,15 @@ fn write_manual_hidden_encoded(path: &Path, text: &str) -> Result<()> {
         path,
         |n| n == "xl/workbook.xml",
         |_, buf| {
-            let Ok(xml) = String::from_utf8(buf.clone()) else { return buf };
+            let Ok(xml) = crate::xlsx::patch_xml_text(&buf, "xl/workbook.xml") else { return buf };
             if text.is_empty() && !xml.contains(MANUAL_HIDDEN_NAME) {
-                return xml.into_bytes();
+                return buf;
             }
             let out = strip_defined_names_where(&xml, |name, _, _| name == MANUAL_HIDDEN_NAME);
             if text.is_empty() {
+                if out == xml.as_ref() {
+                    return buf;
+                }
                 return out.into_bytes();
             }
             let pfx = workbook_ns_prefix(&out);
@@ -4066,11 +4118,11 @@ pub(crate) fn update_filter_database_ranges(path: &Path, wb: &crate::Workbook) -
         path,
         |n| n == "xl/workbook.xml",
         |_, bytes| {
-            let xml = std::str::from_utf8(bytes)?;
+            let xml = crate::xlsx::patch_xml_text(bytes, "xl/workbook.xml")?;
             if !xml.contains("_FilterDatabase") {
                 return Ok(None);
             }
-            let doc = roxmltree::Document::parse(xml)?;
+            let doc = roxmltree::Document::parse(&xml)?;
             let main = doc.root_element().tag_name().namespace();
             let mut edits = Vec::new();
             for node in doc.descendants().filter(|n| {
@@ -4129,17 +4181,20 @@ pub fn remove_filter_database(path: &Path, sheet_name: &str) -> Result<()> {
         path,
         |n| n == "xl/workbook.xml",
         |_, buf| {
-            let Ok(xml) = String::from_utf8(buf.clone()) else {
+            let Ok(xml) = crate::xlsx::patch_xml_text(&buf, "xl/workbook.xml") else {
                 return buf;
             };
             if !xml.contains("_xlnm._FilterDatabase") {
-                return xml.into_bytes();
+                return buf;
             }
-            strip_defined_names_where(&xml, |name, _, body| {
+            let out = strip_defined_names_where(&xml, |name, _, body| {
                 name == "_xlnm._FilterDatabase"
                     && (body.starts_with(&quoted) || body.starts_with(&plain))
-            })
-            .into_bytes()
+            });
+            if out == xml.as_ref() {
+                return buf;
+            }
+            out.into_bytes()
         },
     )
 }
@@ -5149,13 +5204,14 @@ pub(crate) fn prune_content_types_staged(path: &Path) -> Result<usize> {
         .into_iter()
         .map(|n| n.trim_start_matches('/').to_string())
         .collect();
-    let Some(ct) =
-        stage_read_part(path, "[Content_Types].xml").and_then(|b| String::from_utf8(b).ok())
-    else {
+    let Some(ct_bytes) = stage_read_part(path, "[Content_Types].xml") else {
+        return Ok(0);
+    };
+    let Ok(ct) = crate::xlsx::patch_xml_text(&ct_bytes, "[Content_Types].xml") else {
         return Ok(0);
     };
     let mut out = String::with_capacity(ct.len());
-    let mut rest = ct.as_str();
+    let mut rest = ct.as_ref();
     let mut removed = 0usize;
     while let Some(i) = find_exact_open_tag(rest, "<Override") {
         out.push_str(&rest[..i]);
@@ -5194,7 +5250,7 @@ pub(crate) fn normalise_workbook_ct_staged(path: &Path, macro_enabled: bool) -> 
     let Some(bytes) = stage_read_part(path, "[Content_Types].xml") else {
         return Ok(());
     };
-    let Ok(xml) = String::from_utf8(bytes) else {
+    let Ok(xml) = crate::xlsx::patch_xml_text(&bytes, "[Content_Types].xml") else {
         return Ok(());
     };
     let want = if macro_enabled {
@@ -5202,7 +5258,7 @@ pub(crate) fn normalise_workbook_ct_staged(path: &Path, macro_enabled: bool) -> 
     } else {
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
     };
-    let mut out = xml.clone();
+    let mut out = xml.to_string();
     for old in [
         "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
@@ -5211,7 +5267,7 @@ pub(crate) fn normalise_workbook_ct_staged(path: &Path, macro_enabled: bool) -> 
     ] {
         out = out.replace(old, want);
     }
-    if out == xml {
+    if out == xml.as_ref() {
         return Ok(());
     }
     append_entry(path, "[Content_Types].xml", out.as_bytes())?;
@@ -5403,9 +5459,12 @@ pub fn append_entry(path: &Path, name: &str, body: &[u8]) -> Result<()> {
     use std::io::Write;
     let file = std::fs::File::open(path)?;
     let mut zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, file))?;
-    let tmp = path.with_extension("addtmp");
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let (out, tmp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
     {
-        let out = std::fs::File::create(&tmp)?;
         let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, out));
         let mut replaced = false;
         for i in 0..zip.len() {
@@ -5429,7 +5488,11 @@ pub fn append_entry(path: &Path, name: &str, body: &[u8]) -> Result<()> {
         zw.finish()?.flush()?;
     }
     drop(zip);
-    std::fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    if path.exists() {
+        std::fs::set_permissions(&tmp, std::fs::metadata(path)?.permissions())?;
+    }
+    persist_staged(tmp, path)?;
     Ok(())
 }
 
@@ -5450,9 +5513,12 @@ pub fn append_entries(path: &Path, items: &[(String, Vec<u8>)]) -> Result<()> {
         items.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
     let file = std::fs::File::open(path)?;
     let mut zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, file))?;
-    let tmp = path.with_extension("addtmp");
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let (out, tmp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
     {
-        let out = std::fs::File::create(&tmp)?;
         let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, out));
         for i in 0..zip.len() {
             let name = zip.name_for_index(i).context("缺少 ZIP 条目名")?.to_owned();
@@ -5475,7 +5541,11 @@ pub fn append_entries(path: &Path, items: &[(String, Vec<u8>)]) -> Result<()> {
         zw.finish()?.flush()?;
     }
     drop(zip);
-    std::fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    if path.exists() {
+        std::fs::set_permissions(&tmp, std::fs::metadata(path)?.permissions())?;
+    }
+    persist_staged(tmp, path)?;
     Ok(())
 }
 
@@ -5504,9 +5574,12 @@ pub fn remove_entries(path: &Path, names: &[String]) -> Result<()> {
     if !any_found {
         return Ok(());
     }
-    let tmp = path.with_extension("rmtmp");
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let (out, tmp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
     {
-        let out = std::fs::File::create(&tmp)?;
         let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, out));
         for i in 0..zip.len() {
             let n = zip.name_for_index(i).context("缺少 ZIP 条目名")?;
@@ -5519,7 +5592,11 @@ pub fn remove_entries(path: &Path, names: &[String]) -> Result<()> {
         zw.finish()?.flush()?;
     }
     drop(zip);
-    std::fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    if path.exists() {
+        std::fs::set_permissions(&tmp, std::fs::metadata(path)?.permissions())?;
+    }
+    persist_staged(tmp, path)?;
     Ok(())
 }
 
@@ -5744,7 +5821,7 @@ pub(crate) fn write_user_names_with_tables_and_hidden(
         if n != "xl/workbook.xml" {
             return buf;
         }
-        let Ok(xml) = String::from_utf8(buf.clone()) else { return buf };
+        let Ok(xml) = crate::xlsx::patch_xml_text(&buf, "xl/workbook.xml") else { return buf };
         let x = strip_defined_names_where(&xml, |name, _, _| prev_names.contains(name));
         let pfx = workbook_ns_prefix(&x);
         let mut defs = String::new();
@@ -5797,10 +5874,10 @@ pub(crate) fn sync_pivot_cache_sources(
             if crate::xlsx::is_session_pivot_cache_xml(bytes, session) {
                 return Ok(None);
             }
-            let xml = std::str::from_utf8(bytes)?;
+            let xml = crate::xlsx::patch_xml_text(bytes, name)?;
             let source = sources[name.trim_start_matches('/')];
-            Ok(pivot_source_ref_edit(xml, source).map(|(range, next)| {
-                let mut updated = xml.to_owned();
+            Ok(pivot_source_ref_edit(&xml, source).map(|(range, next)| {
+                let mut updated = xml.into_owned();
                 updated.replace_range(range, &next);
                 updated.into_bytes()
             }))
@@ -5974,14 +6051,14 @@ pub fn shift_pivot_caches_skip_session(
         if !session.is_empty() && crate::xlsx::is_session_pivot_cache_xml(&raw, session) {
             continue;
         }
-        let Ok(s) = String::from_utf8(raw) else {
+        let Ok(s) = crate::xlsx::patch_xml_text(&raw, t) else {
             continue;
         };
         if s.is_empty() {
             continue;
         }
         let xml = shift_pivot_cache_xml(&s, shifts);
-        if xml != s {
+        if xml != s.as_ref() {
             bodies.push((t.clone(), xml.into_bytes()));
         }
     }
@@ -6095,7 +6172,7 @@ pub fn restore_missing_parts(path: &Path, base: &Path) -> Result<Vec<String>> {
             path,
             |n| n == "[Content_Types].xml",
             |_, buf| {
-                let Ok(xml) = std::str::from_utf8(buf) else { return Ok(None) };
+                let Ok(xml) = crate::xlsx::patch_xml_text(buf, "[Content_Types].xml") else { return Ok(None) };
                 let mut x = xml.to_string();
                 let mut changed = false;
                 for (part, ct) in ct_additions.iter() {
@@ -6491,13 +6568,18 @@ pub(crate) fn rewrite_zip_skip_where(
     }
     let file = std::fs::File::open(path).with_context(|| format!("打开 {}", path.display()))?;
     let mut zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, file))?;
-    let tmp = path.with_extension("patchtmp");
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let (out, tmp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
+    let mut any_changed = false;
     {
-        let out = std::fs::File::create(&tmp)?;
         let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, out));
         for i in 0..zip.len() {
             let name = zip.name_for_index(i).context("缺少 ZIP 条目名")?.to_owned();
             if skip.contains(&name) {
+                any_changed = true;
                 continue;
             }
             if !pred(&name) {
@@ -6513,6 +6595,7 @@ pub(crate) fn rewrite_zip_skip_where(
                 zw.raw_copy_file(zip.by_index_raw(i)?)?;
                 continue;
             }
+            any_changed = true;
             let opts = zip_options_for_part(&name, Some(4));
             zw.start_file(name, opts)?;
             zw.write_all(&updated)?;
@@ -6520,9 +6603,12 @@ pub(crate) fn rewrite_zip_skip_where(
         zw.finish()?.flush()?;
     }
     drop(zip);
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
+    if any_changed {
+        #[cfg(unix)]
+        if path.exists() {
+            std::fs::set_permissions(&tmp, std::fs::metadata(path)?.permissions())?;
+        }
+        persist_staged(tmp, path)?;
     }
     Ok(())
 }
@@ -7304,6 +7390,10 @@ fn sheet_header_tab_selected_prefix(prefix_xml: &str) -> Option<bool> {
     }
 }
 
+fn decode_xml_header_prefix<'a>(buf: &'a [u8], part: &str) -> Option<std::borrow::Cow<'a, str>> {
+    crate::xlsx::patch_xml_prefix(buf, part)
+}
+
 /// 保存收尾：活动表相对原文件变更时写回 `workbookView/@activeTab` 并对齐受影响表的 `tabSelected`。
 pub fn apply_workbook_active_tab(
     path: &std::path::Path,
@@ -7327,31 +7417,61 @@ pub fn apply_workbook_active_tab(
         .and_then(|b| crate::xlsx::patch_xml_text(b, "xl/_rels/workbook.xml.rels").ok());
     let targets = sheet_targets_xml(Some(&next_xml), rels_xml.as_deref());
     let mut want_updates: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
-    let mut zip = std::fs::File::open(path)
-        .ok()
-        .and_then(|f| zip::ZipArchive::new(f).ok());
+    let staged_here = stage_active_for(path);
+    let read_path = stage_read_path(path);
+    let mut disk_zip = (!staged_here)
+        .then(|| {
+            std::fs::File::open(&read_path)
+                .ok()
+                .and_then(|f| zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, f)).ok())
+        })
+        .flatten();
+    const HEADER_PEEK_CAP: usize = 16 * 1024;
     for (idx, sh) in wb.sheets.iter().enumerate() {
         let Some(sheet_part) = targets.get(&sh.name) else {
             continue;
         };
         let want_selected = idx == target;
-        // 仅读取工作表前 16 KiB 头部判断 `tabSelected`，避免解压未改动的大表。
-        let needs_rewrite = if let Some(z) = zip.as_mut()
-            && let Ok(entry) = z.by_name(sheet_part)
-        {
-            use std::io::Read as _;
-            let mut buf = Vec::with_capacity(4096);
-            let _ = entry.take(16 * 1024).read_to_end(&mut buf);
-            let head = String::from_utf8_lossy(&buf);
-            sheet_header_tab_selected_prefix(&head) != Some(want_selected)
-        } else {
-            want_selected
+        // 仅读取工作表前 16 KiB 头部判断 `tabSelected`，避免解压未改动的大表；
+        // 优先读暂存缓冲，再回退 `stage_read_path(path)`（支持 `defer_base_copy = true`），
+        // 并按编码解码（支持 UTF-16 工作表头）。
+        let header_selected: Option<Option<bool>> = match staged_shared_at(path, sheet_part) {
+            Some(Some(body)) => {
+                let prefix = &body[..body.len().min(HEADER_PEEK_CAP)];
+                Some(
+                    decode_xml_header_prefix(prefix, sheet_part)
+                        .and_then(|head| sheet_header_tab_selected_prefix(&head)),
+                )
+            }
+            Some(None) => continue,
+            None => {
+                let read_prefix = |z: &mut zip::ZipArchive<BufReader<std::fs::File>>| -> Option<Vec<u8>> {
+                    use std::io::Read as _;
+                    let entry = z.by_name(sheet_part).ok()?;
+                    let mut buf = Vec::with_capacity(4096);
+                    let _ = entry.take(HEADER_PEEK_CAP as u64).read_to_end(&mut buf);
+                    Some(buf)
+                };
+                let buf = if staged_here {
+                    with_stage_zip(path, read_prefix).flatten()
+                } else {
+                    disk_zip.as_mut().and_then(read_prefix)
+                };
+                buf.map(|b| {
+                    decode_xml_header_prefix(&b, sheet_part)
+                        .and_then(|head| sheet_header_tab_selected_prefix(&head))
+                })
+            }
+        };
+        let needs_rewrite = match header_selected {
+            Some(current) => current != Some(want_selected),
+            None => want_selected,
         };
         if needs_rewrite {
             want_updates.insert(sheet_part.clone(), want_selected);
         }
     }
-    drop(zip);
+    drop(disk_zip);
     if !want_updates.is_empty() {
         rewrite_sheet_metadata(path, &want_updates, |xml, &sel| {
             Ok(set_sheet_tab_selected_xml(xml, sel))
@@ -8251,5 +8371,574 @@ mod scmh2_tests {
         save(&mut wb);
         save(&mut wb);
         assert!(read().contains("<xm:sqref>C2:C5</xm:sqref>"), "{}", read());
+    }
+
+    #[test]
+    fn h1_active_tab_only_save_clears_old_tab_selected_under_defer_base_copy() {
+        fn encode_utf16le_with_bom(s: &str) -> Vec<u8> {
+            let mut out = vec![0xFF, 0xFE];
+            for u in s.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out
+        }
+
+        // 1) End-to-end active-tab-only save (no cell edits -> defer_base_copy = true)
+        //    must clear old tabSelected="1" on Sheet1 so Excel never opens in [Group] mode.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h1_active_tab_defer.xlsx");
+        let mut seed = crate::model::Workbook::new_blank();
+        seed.sheets[0].name = "总账".into();
+        seed.sheets[0].set(
+            0,
+            0,
+            crate::model::Cell {
+                value: crate::model::Value::Number(10.0),
+                formula: None,
+            },
+        );
+        let mut s2 = crate::model::Sheet::new("明细");
+        s2.set(
+            0,
+            0,
+            crate::model::Cell {
+                value: crate::model::Value::Number(20.0),
+                formula: None,
+            },
+        );
+        seed.sheets.push(s2);
+        seed.active_sheet = Some(0);
+        seed.active_sheet_dirty = true;
+        crate::xlsx::save_atomic(&path, &seed).unwrap();
+
+        let s1_initial = String::from_utf8(
+            crate::fixups::read_part_file(&path, "xl/worksheets/sheet1.xml").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sheet_header_tab_selected_prefix(&s1_initial), Some(true));
+
+        let mut loaded = crate::xlsx::load(&path).unwrap();
+        loaded.active_sheet = Some(1);
+        loaded.active_sheet_dirty = true;
+        loaded.dirty = true;
+        let receipt = crate::xlsx::save_atomic_with_receipt(&path, &loaded).unwrap();
+        receipt.adopt_document(&mut loaded, &path, true);
+
+        let wb_xml = String::from_utf8(
+            crate::fixups::read_part_file(&path, "xl/workbook.xml").unwrap(),
+        )
+        .unwrap();
+        let s1_after = String::from_utf8(
+            crate::fixups::read_part_file(&path, "xl/worksheets/sheet1.xml").unwrap(),
+        )
+        .unwrap();
+        let s2_after = String::from_utf8(
+            crate::fixups::read_part_file(&path, "xl/worksheets/sheet2.xml").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(workbook_active_tab_xml(&wb_xml), Some(1));
+        assert_eq!(
+            sheet_header_tab_selected_prefix(&s1_after),
+            Some(false),
+            "old active sheet must have tabSelected cleared under defer_base_copy: {s1_after}"
+        );
+        assert_eq!(
+            sheet_header_tab_selected_prefix(&s2_after),
+            Some(true),
+            "new active sheet must have tabSelected=1: {s2_after}"
+        );
+
+        // 2) UTF-16LE worksheet header + virtual read_base (dst not yet on disk) + staged override.
+        let base_u16 = dir.path().join("h1_utf16_base.xlsx");
+        std::fs::copy(&path, &base_u16).unwrap();
+        let s2_u16 = encode_utf16le_with_bom(&s2_after.replace(
+            "encoding=\"UTF-8\"",
+            "encoding=\"UTF-16\"",
+        ));
+        append_entry(&base_u16, "xl/worksheets/sheet2.xml", &s2_u16).unwrap();
+
+        let dst_virtual = dir.path().join("h1_virtual_dst.xlsx");
+        assert!(!dst_virtual.exists());
+        loaded.active_sheet = Some(0);
+        loaded.active_sheet_dirty = true;
+        begin_stage_with_base(&dst_virtual, &base_u16);
+        apply_workbook_active_tab(&dst_virtual, &loaded).unwrap();
+        commit_stage(&dst_virtual).unwrap();
+
+        let s1_v = String::from_utf8(
+            crate::fixups::read_part_file(&dst_virtual, "xl/worksheets/sheet1.xml").unwrap(),
+        )
+        .unwrap();
+        let s2_v = crate::xlsx::patch_xml_text(
+            &crate::fixups::read_part_file(&dst_virtual, "xl/worksheets/sheet2.xml").unwrap(),
+            "xl/worksheets/sheet2.xml",
+        )
+        .unwrap()
+        .into_owned();
+        assert_eq!(sheet_header_tab_selected_prefix(&s1_v), Some(true));
+        assert_eq!(
+            sheet_header_tab_selected_prefix(&s2_v),
+            Some(false),
+            "UTF-16LE sheet2 tabSelected must be cleared from read_base: {s2_v}"
+        );
+
+        // 3) Staged buffer takes precedence over disk base when a prior Stage 3 step already staged a sheet.
+        let dst_staged = dir.path().join("h1_staged_override.xlsx");
+        begin_stage_with_base(&dst_staged, &dst_virtual);
+        // Disk base has sheet2 unselected, but staged buffer sets tabSelected="1" on sheet2.
+        let s2_staged_sel = set_sheet_tab_selected_xml(&s2_v, true);
+        stage_put("xl/worksheets/sheet2.xml", s2_staged_sel.into_bytes());
+        loaded.active_sheet = Some(0);
+        loaded.active_sheet_dirty = true;
+        apply_workbook_active_tab(&dst_staged, &loaded).unwrap();
+        commit_stage(&dst_staged).unwrap();
+        let s2_final = String::from_utf8(
+            crate::fixups::read_part_file(&dst_staged, "xl/worksheets/sheet2.xml").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sheet_header_tab_selected_prefix(&s2_final),
+            Some(false),
+            "apply_workbook_active_tab must read staged buffer and clear stale tabSelected: {s2_final}"
+        );
+    }
+
+    #[test]
+    fn h3_patch_esc_strips_illegal_control_chars_in_cf_dv_filter_and_names() {
+        let dirty = "财务\x00\x07\x08\x0B\x0C\x1F\u{FFFE}\u{FFFF}\t\n\r&<>\"测试";
+        assert_eq!(esc(dirty), "财务\t\n\r&amp;&lt;&gt;&quot;测试");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h3_control_chars.xlsx");
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].set(
+            0,
+            0,
+            crate::model::Cell {
+                value: crate::model::Value::Text("科目".into()),
+                formula: None,
+            },
+        );
+        wb.sheets[0].set(
+            1,
+            0,
+            crate::model::Cell {
+                value: crate::model::Value::Text("收入\x0B明细".into()),
+                formula: None,
+            },
+        );
+        wb.sheets[0].cf.dxfs.push(crate::cf::Dxf::default());
+        wb.sheets[0].cf.blocks.push(crate::cf::CfBlock {
+            ranges: vec![(1, 0, 5, 0)],
+            pivot: false,
+            rules: vec![crate::cf::CfRule {
+                priority: 1,
+                stop: false,
+                kind: crate::cf::CfKind::Text {
+                    contains: "收入\x0B\x0C\u{FFFE}明细".into(),
+                    dxf: 0,
+                },
+            }],
+        });
+        wb.sheets[0].cf_dirty = true;
+        wb.sheets[0].dv.push(crate::dv::DataValidation {
+            ranges: vec![(1, 1, 5, 1)],
+            kind: crate::dv::DvKind::List,
+            f1: "甲\x0B项,乙\x0C项".into(),
+            prompt_title: "提示\x0B标题".into(),
+            prompt_msg: "第一行\x0C\n第二行".into(),
+            error_title: "错误\x00标题".into(),
+            error_msg: "非法\u{FFFF}输入".into(),
+            ..Default::default()
+        });
+        wb.sheets[0].dv_dirty = true;
+        let mut allows = std::collections::HashMap::new();
+        let mut set = std::collections::HashSet::new();
+        set.insert("收入\x0B明细".to_string());
+        allows.insert(0, set);
+        wb.sheets[0].filter = Some(crate::sort_filter::Filter {
+            range: (0, 0, 5, 0),
+            allows: allows.into(),
+            ..Default::default()
+        });
+        wb.sheets[0].filter_dirty = true;
+        wb.names.push(("销售\x0B报表".into(), None, "Sheet1!$A$1".into()));
+        wb.names_dirty = true;
+
+        crate::xlsx::save_atomic(&path, &wb).expect("save with sanitized control chars must pass verify");
+        crate::xlsx::verify_saved_package(&path).expect("saved package must be valid XML 1.0");
+        for part in ["xl/workbook.xml", "xl/worksheets/sheet1.xml"] {
+            let xml = String::from_utf8(crate::fixups::read_part_file(&path, part).unwrap()).unwrap();
+            roxmltree::Document::parse(&xml)
+                .unwrap_or_else(|e| panic!("{part} must parse cleanly in roxmltree: {e}\n{xml}"));
+            assert!(
+                !xml.chars().any(crate::model::is_illegal_xml_char),
+                "{part} must contain zero illegal XML 1.0 chars"
+            );
+        }
+    }
+
+    #[test]
+    fn h4_sheet_targets_xml_normalizes_opc_paths_and_strictly_matches_sheets() {
+        let wb_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<x:workbook xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:foo="http://example.com/foo">
+  <x:sheets>
+    <x:sheet foo:name="Wrong" name="总账&amp;明细" sheetId="1" r:id="rId1"/>
+    <x:sheet name="表2" sheetId="2" r:id="rId2"/>
+    <x:sheet name="表3" sheetId="3" r:id="rId3"/>
+    <x:sheet name="表4" sheetId="4" r:id="rId4"/>
+    <foo:mysheet name="DecoySuffix" sheetId="9" r:id="rId9"/>
+  </x:sheets>
+  <x:extLst>
+    <x:ext uri="{00000000-0000-0000-0000-000000000000}">
+      <x:sheet name="DecoyOutsideSheets" sheetId="99" r:id="rId99"/>
+    </x:ext>
+  </x:extLst>
+</x:workbook>"#;
+        let rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="./worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="../xl/worksheets/sheet2.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets\sheet3.xml"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/./worksheets/sheet4.xml"/>
+  <Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/>
+</Relationships>"#;
+
+        let map = sheet_targets_xml(Some(wb_xml), Some(rels_xml));
+        assert_eq!(map.len(), 4, "must ignore decoys outside <sheets> and suffix-matched tags: {map:?}");
+        assert_eq!(map.get("总账&明细").map(String::as_str), Some("xl/worksheets/sheet1.xml"));
+        assert_eq!(map.get("表2").map(String::as_str), Some("xl/worksheets/sheet2.xml"));
+        assert_eq!(map.get("表3").map(String::as_str), Some("xl/worksheets/sheet3.xml"));
+        assert_eq!(map.get("表4").map(String::as_str), Some("xl/worksheets/sheet4.xml"));
+        assert!(!map.contains_key("DecoySuffix"));
+        assert!(!map.contains_key("DecoyOutsideSheets"));
+        assert!(!map.contains_key("Wrong"));
+    }
+
+    #[test]
+    fn m1_cf_text_and_dv_inline_list_double_embedded_quotes_in_formulas() {
+        let cf_blocks = vec![crate::cf::CfBlock {
+            ranges: vec![(0, 0, 9, 0)],
+            pivot: false,
+            rules: vec![
+                crate::cf::CfRule {
+                    priority: 1,
+                    stop: false,
+                    kind: crate::cf::CfKind::Text {
+                        contains: "12\" 管件".into(),
+                        dxf: 0,
+                    },
+                },
+                crate::cf::CfRule {
+                    priority: 2,
+                    stop: false,
+                    kind: crate::cf::CfKind::TextMatch {
+                        op: crate::cf::TextOp::NotContains,
+                        text: "A\"B".into(),
+                        dxf: 0,
+                    },
+                },
+                crate::cf::CfRule {
+                    priority: 3,
+                    stop: false,
+                    kind: crate::cf::CfKind::TextMatch {
+                        op: crate::cf::TextOp::BeginsWith,
+                        text: "12\" 管件".into(),
+                        dxf: 0,
+                    },
+                },
+                crate::cf::CfRule {
+                    priority: 4,
+                    stop: false,
+                    kind: crate::cf::CfKind::TextMatch {
+                        op: crate::cf::TextOp::EndsWith,
+                        text: "12\" 管件".into(),
+                        dxf: 0,
+                    },
+                },
+            ],
+        }];
+        let cf_xml = format!("<root>{}</root>", cf_blocks_xml(&cf_blocks));
+        let cf_doc = roxmltree::Document::parse(&cf_xml).expect("CF XML must be valid");
+        let formulas: Vec<&str> = cf_doc
+            .descendants()
+            .filter(|n| n.has_tag_name("formula"))
+            .filter_map(|n| n.text())
+            .collect();
+        assert_eq!(
+            formulas,
+            vec![
+                r#"NOT(ISERROR(SEARCH("12"" 管件",A1)))"#,
+                r#"ISERROR(SEARCH("A""B",A1))"#,
+                r#"LEFT(A1,6)= "12"" 管件""#,
+                r#"RIGHT(A1,6)="12"" 管件""#,
+            ]
+        );
+        let text_attrs: Vec<&str> = cf_doc
+            .descendants()
+            .filter(|n| n.has_tag_name("cfRule"))
+            .filter_map(|n| n.attribute("text"))
+            .collect();
+        assert_eq!(text_attrs[0], "12\" 管件");
+
+        let dvs = vec![crate::dv::DataValidation {
+            ranges: vec![(0, 1, 9, 1)],
+            kind: crate::dv::DvKind::List,
+            f1: r#"甲,12"管件,16"管件,乙"#.into(),
+            ..Default::default()
+        }];
+        let dv_out = dv_xml(&dvs);
+        let dv_doc = roxmltree::Document::parse(&dv_out).expect("DV XML must be valid");
+        let f1_text = dv_doc
+            .descendants()
+            .find(|n| n.has_tag_name("formula1"))
+            .and_then(|n| n.text())
+            .unwrap();
+        assert_eq!(f1_text, r#""甲,12""管件,16""管件,乙""#);
+
+        // End-to-end save verification with both rules.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m1_embedded_quotes.xlsx");
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].cf.dxfs.push(crate::cf::Dxf::default());
+        wb.sheets[0].cf.blocks = cf_blocks;
+        wb.sheets[0].cf_dirty = true;
+        wb.sheets[0].dv = dvs;
+        wb.sheets[0].dv_dirty = true;
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+        crate::xlsx::verify_saved_package(&path).unwrap();
+    }
+
+    #[test]
+    fn m3_utf16_workbook_and_content_types_save_filter_names_calc_and_ct_cleanly() {
+        fn encode_utf16le_xml(utf8_xml: &str) -> Vec<u8> {
+            let redecl = if utf8_xml.contains("encoding=\"UTF-8\"") {
+                utf8_xml.replace("encoding=\"UTF-8\"", "encoding=\"UTF-16\"")
+            } else if utf8_xml.starts_with("<?xml") {
+                utf8_xml.to_string()
+            } else {
+                format!("<?xml version=\"1.0\" encoding=\"UTF-16\"?>{utf8_xml}")
+            };
+            let mut out = vec![0xFF, 0xFE];
+            for u in redecl.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m3_utf16.xlsx");
+        let mut seed = crate::model::Workbook::new_blank();
+        seed.sheets[0].set(
+            0,
+            0,
+            crate::model::Cell {
+                value: crate::model::Value::Text("项目".into()),
+                formula: None,
+            },
+        );
+        seed.sheets[0].set(
+            1,
+            0,
+            crate::model::Cell {
+                value: crate::model::Value::Number(100.0),
+                formula: None,
+            },
+        );
+        seed.sheets[0].set(
+            2,
+            0,
+            crate::model::Cell {
+                value: crate::model::Value::Number(200.0),
+                formula: None,
+            },
+        );
+        crate::xlsx::save_atomic(&path, &seed).unwrap();
+
+        // Rewrite xl/workbook.xml (with _xlnm._FilterDatabase) as UTF-16LE.
+        let wb_utf8 = String::from_utf8(
+            crate::fixups::read_part_file(&path, "xl/workbook.xml").unwrap(),
+        )
+        .unwrap();
+        let wb_with_fdb = insert_defined_names_xml(
+            &wb_utf8,
+            "<definedName name=\"_xlnm._FilterDatabase\" localSheetId=\"0\" hidden=\"1\">Sheet1!$A$1:$A$2</definedName>",
+        );
+        append_entry(&path, "xl/workbook.xml", &encode_utf16le_xml(&wb_with_fdb)).unwrap();
+
+        // 1) Delta path (names_dirty = false): edit cell + toggle calc_manual/calc_iterate on UTF-16LE workbook.xml.
+        let mut wb1 = crate::xlsx::load(&path).unwrap();
+        wb1.sheets[0].set(
+            1,
+            0,
+            crate::model::Cell {
+                value: crate::model::Value::Number(150.0),
+                formula: None,
+            },
+        );
+        wb1.calc_manual = true;
+        wb1.calc_iterate = true;
+        wb1.calc_max_iterations = 42;
+        wb1.calc_max_change = 0.002;
+        let r1 = crate::xlsx::save_atomic_with_receipt(&path, &wb1).unwrap();
+        r1.adopt_document(&mut wb1, &path, true);
+        let reopened1 = crate::xlsx::load(&path).unwrap();
+        assert!(reopened1.calc_manual);
+        assert!(reopened1.calc_iterate);
+        assert_eq!(reopened1.calc_max_iterations, 42);
+
+        // 2) Re-encode xl/workbook.xml to UTF-16LE and test AutoFilter update, user defined name, manual hidden, calc_manual.
+        let wb_utf8_2 = String::from_utf8(
+            crate::fixups::read_part_file(&path, "xl/workbook.xml").unwrap(),
+        )
+        .unwrap();
+        append_entry(&path, "xl/workbook.xml", &encode_utf16le_xml(&wb_utf8_2)).unwrap();
+
+        let mut wb2 = crate::xlsx::load(&path).unwrap();
+        wb2.sheets[0].filter = Some(crate::sort_filter::Filter {
+            range: (0, 0, 2, 0),
+            ..Default::default()
+        });
+        wb2.sheets[0].filter_dirty = true;
+        wb2.sheets[0].hidden_rows_user.insert(2);
+        wb2.sheets[0].layout_dirty = true;
+        wb2.names.push(("销售总额".into(), None, "Sheet1!$A$2:$A$3".into()));
+        wb2.names_dirty = true;
+        wb2.calc_manual = false;
+        let r2 = crate::xlsx::save_atomic_with_receipt(&path, &wb2).unwrap();
+        r2.adopt_document(&mut wb2, &path, true);
+
+        let reopened2 = crate::xlsx::load(&path).unwrap();
+        assert!(!reopened2.calc_manual);
+        assert!(
+            reopened2.names.iter().any(|(n, _, _)| n == "销售总额"),
+            "defined name must persist on UTF-16 workbook.xml: {:?}",
+            reopened2.names
+        );
+        assert!(reopened2.sheets[0].hidden_rows_user.contains(&2));
+        let final_wb = String::from_utf8(
+            crate::fixups::read_part_file(&path, "xl/workbook.xml").unwrap(),
+        )
+        .unwrap();
+        assert!(
+            final_wb.contains("$A$1:$A$3"),
+            "_FilterDatabase must update on UTF-16 workbook.xml: {final_wb}"
+        );
+
+        // 3) Re-encode xl/workbook.xml to UTF-16LE and remove AutoFilter (`remove_filter_database`).
+        append_entry(&path, "xl/workbook.xml", &encode_utf16le_xml(&final_wb)).unwrap();
+        let mut wb3 = crate::xlsx::load(&path).unwrap();
+        wb3.sheets[0].filter = None;
+        wb3.sheets[0].filter_dirty = true;
+        crate::xlsx::save_atomic(&path, &wb3).unwrap();
+        let wb_after_rm = String::from_utf8(
+            crate::fixups::read_part_file(&path, "xl/workbook.xml").unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !wb_after_rm.contains("_xlnm._FilterDatabase"),
+            "remove_filter_database must strip _FilterDatabase from UTF-16 workbook.xml: {wb_after_rm}"
+        );
+
+        // 4) UTF-16LE `[Content_Types].xml`: prune dangling Override + normalize template main CT to sheet.main+xml.
+        let ct_path = dir.path().join("m3_utf16_ct.xlsx");
+        std::fs::copy(&path, &ct_path).unwrap();
+        let ct_utf8 = String::from_utf8(
+            crate::fixups::read_part_file(&ct_path, "[Content_Types].xml").unwrap(),
+        )
+        .unwrap()
+        .replace(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml",
+        )
+        .replace(
+            "</Types>",
+            "<Override PartName=\"/xl/ghostPart.xml\" ContentType=\"application/xml\"/></Types>",
+        );
+        append_entry(&ct_path, "[Content_Types].xml", &encode_utf16le_xml(&ct_utf8)).unwrap();
+        begin_stage_for(&ct_path);
+        let pruned = prune_content_types_staged(&ct_path).unwrap();
+        assert_eq!(pruned, 1, "prune_content_types_staged must prune dangling Override in UTF-16 [Content_Types].xml");
+        normalise_workbook_ct_staged(&ct_path, false).unwrap();
+        commit_stage(&ct_path).unwrap();
+        let final_ct = String::from_utf8(
+            crate::fixups::read_part_file(&ct_path, "[Content_Types].xml").unwrap(),
+        )
+        .unwrap();
+        assert!(!final_ct.contains("ghostPart.xml"), "{final_ct}");
+        assert!(
+            final_ct.contains("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"),
+            "UTF-16 [Content_Types].xml template type must be normalized to sheet.main+xml: {final_ct}"
+        );
+        crate::xlsx::verify_saved_package(&ct_path).unwrap();
+    }
+
+    #[test]
+    fn m4_unstaged_zip_helpers_use_atomic_tempfiles_with_zero_leaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m4_unstaged.zip");
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip_options_for_part("a.xml", Some(4));
+            zw.start_file("a.xml", opts).unwrap();
+            zw.write_all(b"<a/>").unwrap();
+            zw.start_file("b.xml", opts).unwrap();
+            zw.write_all(b"<b/>").unwrap();
+            zw.finish().unwrap();
+        }
+        let assert_no_stray_files = |step: &str| {
+            let entries: Vec<String> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect();
+            assert_eq!(
+                entries,
+                vec!["m4_unstaged.zip".to_string()],
+                "unexpected leftover temp files after {step}: {entries:?}"
+            );
+        };
+
+        append_entry(&path, "c.xml", b"<c/>").unwrap();
+        assert_no_stray_files("append_entry");
+        assert_eq!(crate::fixups::read_part_file(&path, "c.xml").unwrap(), b"<c/>");
+
+        append_entries(
+            &path,
+            &[("a.xml".into(), b"<a2/>".to_vec()), ("d.xml".into(), b"<d/>".to_vec())],
+        )
+        .unwrap();
+        assert_no_stray_files("append_entries");
+        assert_eq!(crate::fixups::read_part_file(&path, "a.xml").unwrap(), b"<a2/>");
+        assert_eq!(crate::fixups::read_part_file(&path, "d.xml").unwrap(), b"<d/>");
+
+        remove_entries(&path, &["b.xml".into()]).unwrap();
+        assert_no_stray_files("remove_entries");
+        assert!(!has_entry(&path, "b.xml"));
+
+        let skip: std::collections::HashSet<String> = ["c.xml".into()].into_iter().collect();
+        rewrite_zip_skip_where(
+            &path,
+            &skip,
+            |n| n == "d.xml",
+            |_, _| b"<d2/>".to_vec(),
+        )
+        .unwrap();
+        assert_no_stray_files("rewrite_zip_skip_where(change)");
+        assert!(!has_entry(&path, "c.xml"));
+        assert_eq!(crate::fixups::read_part_file(&path, "d.xml").unwrap(), b"<d2/>");
+
+        // No-op rewrite_zip_skip_where must also leave zero temp files.
+        rewrite_zip_skip_where(
+            &path,
+            &std::collections::HashSet::new(),
+            |n| n == "d.xml",
+            |_, b| b,
+        )
+        .unwrap();
+        assert_no_stray_files("rewrite_zip_skip_where(noop)");
     }
 }

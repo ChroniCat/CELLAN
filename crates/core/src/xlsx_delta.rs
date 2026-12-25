@@ -4685,10 +4685,10 @@ where
                 }),
         };
         if let Some(wb_bytes) = wb_bytes
-            && let Ok(wb_xml) = String::from_utf8(wb_bytes.clone())
+            && let Ok(wb_xml) = super::patch_xml_text(&wb_bytes, "xl/workbook.xml")
         {
             let mode_xml = if crate::patch::calc_manual_xml(&wb_xml) == wb.calc_manual {
-                std::borrow::Cow::Borrowed(wb_xml.as_str())
+                std::borrow::Cow::Borrowed(wb_xml.as_ref())
             } else {
                 std::borrow::Cow::Owned(crate::patch::set_calc_mode(&wb_xml, wb.calc_manual))
             };
@@ -4722,7 +4722,7 @@ where
             } else {
                 next_xml.into_bytes()
             };
-            if updated != wb_bytes {
+            if updated != wb_xml.as_bytes() {
                 parts.insert("xl/workbook.xml".to_owned(), updated);
             }
             handled_workbook_calc_props = true;
@@ -4737,7 +4737,7 @@ where
                     return Ok(DeltaSummary::default());
                 }
                 let mut xml = match parts.remove(rel_or_ct) {
-                    Some(bytes) => String::from_utf8(bytes)?,
+                    Some(bytes) => super::patch_xml_text(&bytes, rel_or_ct)?.into_owned(),
                     None => super::read_zip_text(&mut zip, rel_or_ct)?,
                 };
                 let _ = super::dynamic::declare(&mut xml, rel_or_ct);
@@ -4752,7 +4752,7 @@ where
                 return Ok(DeltaSummary::default());
             }
             let mut xml = match parts.remove(meta_part) {
-                Some(bytes) => String::from_utf8(bytes)?,
+                Some(bytes) => super::patch_xml_text(&bytes, meta_part)?.into_owned(),
                 None => super::read_zip_text(&mut zip, meta_part)?,
             };
             if super::dynamic::declare(&mut xml, meta_part).is_err() {

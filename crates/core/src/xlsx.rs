@@ -2049,7 +2049,7 @@ fn load_rust_inner_opts<'a>(
                 .and_then(|zip| read_zip_text(zip, "xl/sharedStrings.xml").ok())
                 .or_else(|| {
                     crate::fixups::read_part_file(path, "xl/sharedStrings.xml")
-                        .and_then(|b| String::from_utf8(b).ok())
+                        .and_then(|b| patch_xml_text(&b, "xl/sharedStrings.xml").ok().map(|s| s.into_owned()))
                 })
         {
             let table = if xml.contains("<r>") || xml.contains("<r ") { crate::richtext::sst_runs(&xml) } else { Vec::new() };
@@ -4587,6 +4587,227 @@ fn resolve_part(base: &str, target: &str) -> Option<String> {
     Some(segs.join("/"))
 }
 
+/// Fast check whether a valid UTF-8 byte slice contains any character forbidden by XML 1.0 `Char`:
+/// control bytes `< 0x20` other than `\t`/`\n`/`\r`, or UTF-8 encodings of `U+FFFE`/`U+FFFF`
+/// (`0xEF 0xBF 0xBE` / `0xEF 0xBF 0xBF`).
+#[inline]
+pub(crate) fn has_illegal_xml_utf8(bytes: &[u8]) -> bool {
+    #[inline(always)]
+    fn is_illegal_at(bytes: &[u8], idx: usize) -> bool {
+        let b = bytes[idx];
+        if b < 0x20 {
+            return !matches!(b, b'\t' | b'\n' | b'\r');
+        }
+        b == 0xEF
+            && idx + 2 < bytes.len()
+            && bytes[idx + 1] == 0xBF
+            && (bytes[idx + 2] == 0xBE || bytes[idx + 2] == 0xBF)
+    }
+
+    let len = bytes.len();
+    let mut i = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let ptr = bytes.as_ptr();
+        if len >= 16 {
+            let v20 = unsafe { _mm_set1_epi8(0x20) };
+            let vzero = unsafe { _mm_setzero_si128() };
+            let vef = unsafe { _mm_set1_epi8(0xEF_u8 as i8) };
+            while i + 16 <= len {
+                let chunk = unsafe { _mm_loadu_si128(ptr.add(i) as *const __m128i) };
+                let ge20 = unsafe { _mm_cmpeq_epi8(_mm_subs_epu8(v20, chunk), vzero) };
+                let lt20_mask = (!(unsafe { _mm_movemask_epi8(ge20) } as u32)) & 0xFFFF;
+                let ef_mask = unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vef)) } as u32;
+                let mut hit = lt20_mask | ef_mask;
+                while hit != 0 {
+                    let tz = hit.trailing_zeros() as usize;
+                    hit &= hit - 1;
+                    if is_illegal_at(bytes, i + tz) {
+                        return true;
+                    }
+                }
+                i += 16;
+            }
+        }
+    }
+    while i < len {
+        if is_illegal_at(bytes, i) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn is_legal_xml_char_codepoint(cp: u32) -> bool {
+    matches!(cp, 0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
+}
+
+fn check_numeric_char_ref(part: &str, entity: &str) -> Result<()> {
+    let Some(rest) = entity.strip_prefix('#') else {
+        return Ok(());
+    };
+    let cp = if let Some(hex) = rest.strip_prefix('x') {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        rest.parse::<u32>().ok()
+    };
+    match cp {
+        Some(cp) if is_legal_xml_char_codepoint(cp) => Ok(()),
+        _ => anyhow::bail!("保存产物里的 {part} 包含非法 XML 字符引用：&{entity};"),
+    }
+}
+
+fn check_attr_char_refs(part: &str, raw_value: &str) -> Result<()> {
+    let mut rest = raw_value;
+    while let Some(pos) = rest.find("&#") {
+        let after_amp = &rest[pos + 1..];
+        if let Some(semi) = after_amp.find(';') {
+            check_numeric_char_ref(part, &after_amp[..semi])?;
+            rest = &after_amp[semi + 1..];
+        } else {
+            break;
+        }
+    }
+    Ok(())
+}
+
+struct XmlCharBufReader<R> {
+    inner: R,
+    validated_len: usize,
+    utf8_tail: [u8; 4],
+    utf8_tail_len: usize,
+}
+
+impl<R> XmlCharBufReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            validated_len: 0,
+            utf8_tail: [0; 4],
+            utf8_tail_len: 0,
+        }
+    }
+
+    fn has_pending_utf8(&self) -> bool {
+        self.utf8_tail_len != 0
+    }
+
+    fn validate_chunk(&mut self, mut bytes: &[u8]) -> std::io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let illegal_err = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "包含 XML 1.0 非法控制字符或非字符",
+            )
+        };
+        let utf8_err = || {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "包含无效 UTF-8 字节序列")
+        };
+        if self.utf8_tail_len > 0 {
+            let need = (4 - self.utf8_tail_len).min(bytes.len());
+            self.utf8_tail[self.utf8_tail_len..self.utf8_tail_len + need]
+                .copy_from_slice(&bytes[..need]);
+            let combined_len = self.utf8_tail_len + need;
+            match std::str::from_utf8(&self.utf8_tail[..combined_len]) {
+                Ok(s) => {
+                    if has_illegal_xml_utf8(s.as_bytes()) {
+                        return Err(illegal_err());
+                    }
+                    self.utf8_tail_len = 0;
+                    bytes = &bytes[need..];
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid >= self.utf8_tail_len {
+                        if has_illegal_xml_utf8(&self.utf8_tail[..valid]) {
+                            return Err(illegal_err());
+                        }
+                        let used = valid - self.utf8_tail_len;
+                        self.utf8_tail_len = 0;
+                        bytes = &bytes[used..];
+                    } else if e.error_len().is_some() {
+                        return Err(utf8_err());
+                    } else {
+                        self.utf8_tail_len = combined_len;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(s) => {
+                if has_illegal_xml_utf8(s.as_bytes()) {
+                    return Err(illegal_err());
+                }
+            }
+            Err(e) => {
+                if e.error_len().is_some() {
+                    return Err(utf8_err());
+                }
+                let valid = e.valid_up_to();
+                if has_illegal_xml_utf8(&bytes[..valid]) {
+                    return Err(illegal_err());
+                }
+                let rem = &bytes[valid..];
+                self.utf8_tail[..rem.len()].copy_from_slice(rem);
+                self.utf8_tail_len = rem.len();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<R: std::io::BufRead> std::io::Read for XmlCharBufReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let avail = std::io::BufRead::fill_buf(self)?;
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        std::io::BufRead::consume(self, n);
+        Ok(n)
+    }
+}
+
+impl<R: std::io::BufRead> std::io::BufRead for XmlCharBufReader<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        let buf = self.inner.fill_buf()?;
+        if buf.len() > self.validated_len {
+            let tail = &buf[self.validated_len..];
+            // Validate newly buffered bytes without copying.
+            let mut copy_tail = self.utf8_tail;
+            let mut tail_len = self.utf8_tail_len;
+            // Temporarily decouple borrow of `self.inner` from `&mut self` state update.
+            let mut validator = XmlCharBufReader {
+                inner: (),
+                validated_len: 0,
+                utf8_tail: copy_tail,
+                utf8_tail_len: tail_len,
+            };
+            validator.validate_chunk(tail)?;
+            copy_tail = validator.utf8_tail;
+            tail_len = validator.utf8_tail_len;
+            self.utf8_tail = copy_tail;
+            self.utf8_tail_len = tail_len;
+            self.validated_len = buf.len();
+        } else if buf.is_empty() && self.utf8_tail_len != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "流末尾存在截断的 UTF-8 字节序列",
+            ));
+        }
+        Ok(buf)
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.inner.consume(amt);
+        self.validated_len = self.validated_len.saturating_sub(amt);
+    }
+}
+
 /// XML 必须「有且只有一个根元素」，根之后不允许再出现元素或非空白文本。
 /// 自闭合根（`<a/>`）也算根；根后再来一个 `<extra/>` 或第二段文本都要拒。
 fn check_single_root(part: &str, body: &str) -> Result<()> {
@@ -4594,7 +4815,7 @@ fn check_single_root(part: &str, body: &str) -> Result<()> {
 }
 
 fn check_xml_reader(part: &str, input: impl std::io::BufRead, expected: Option<&str>) -> Result<()> {
-    let mut reader = quick_xml::Reader::from_reader(input);
+    let mut reader = quick_xml::Reader::from_reader(XmlCharBufReader::new(input));
     let mut buffer = Vec::new();
     reader.config_mut().check_end_names = true;
     let mut depth: i32 = 0;
@@ -4604,7 +4825,12 @@ fn check_xml_reader(part: &str, input: impl std::io::BufRead, expected: Option<&
         buffer.clear();
         match reader.read_event_into(&mut buffer) {
             Ok(quick_xml::events::Event::Start(ref tag)) => {
-                for attr in tag.attributes() { attr.with_context(|| format!("{part}: invalid attribute"))?; }
+                for attr in tag.attributes() {
+                    let attr = attr.with_context(|| format!("{part}: invalid attribute"))?;
+                    if attr.value.contains("&#") {
+                        check_attr_char_refs(part, attr.value.as_ref())?;
+                    }
+                }
                 if closed {
                     anyhow::bail!("{part} 在根元素之后又出现了元素（多个根）");
                 }
@@ -4615,7 +4841,12 @@ fn check_xml_reader(part: &str, input: impl std::io::BufRead, expected: Option<&
                 depth += 1;
             }
             Ok(quick_xml::events::Event::Empty(ref tag)) => {
-                for attr in tag.attributes() { attr.with_context(|| format!("{part}: invalid attribute"))?; }
+                for attr in tag.attributes() {
+                    let attr = attr.with_context(|| format!("{part}: invalid attribute"))?;
+                    if attr.value.contains("&#") {
+                        check_attr_char_refs(part, attr.value.as_ref())?;
+                    }
+                }
                 if closed {
                     anyhow::bail!("{part} 在根元素之后又出现了元素（多个根）");
                 }
@@ -4644,6 +4875,9 @@ fn check_xml_reader(part: &str, input: impl std::io::BufRead, expected: Option<&
                     anyhow::bail!("{part} 在根元素之外还有 CDATA 内容");
                 }
             }
+            Ok(quick_xml::events::Event::GeneralRef(ref r)) => {
+                check_numeric_char_ref(part, r.as_ref())?;
+            }
             Ok(quick_xml::events::Event::Eof) => break,
             Ok(_) => {}
             Err(e) => anyhow::bail!("保存产物里的 {part} 不是良构 XML：{e}"),
@@ -4651,6 +4885,9 @@ fn check_xml_reader(part: &str, input: impl std::io::BufRead, expected: Option<&
         if depth < 0 {
             anyhow::bail!("保存产物里的 {part} 结束标签多于开始标签");
         }
+    }
+    if reader.get_ref().has_pending_utf8() {
+        anyhow::bail!("保存产物里的 {part} 包含截断的 UTF-8 字节序列");
     }
     if roots == 0 {
         anyhow::bail!("保存产物里的 {part} 没有任何根元素（空文件？）");
@@ -4729,6 +4966,65 @@ mod gate_tests {
     }
 
     #[test]
+    fn h3_check_xml_reader_rejects_illegal_xml10_chars_and_char_refs() {
+        use super::check_xml_reader;
+
+        // Raw illegal XML 1.0 chars in text, attributes, comments, and >16B SSE2 paths.
+        let padding = "0123456789abcdef0123456789abcdef";
+        for bad in [
+            format!("<a>{padding}\x00ok</a>"),
+            format!("<a>{padding}\x08ok</a>"),
+            format!("<a>{padding}\x0Bok</a>"),
+            format!("<a>{padding}\x0Cok</a>"),
+            format!("<a>{padding}\x1Fok</a>"),
+            format!("<a attr=\"x\x0By\"/>"),
+            format!("<a><!-- comment \x0C --></a>"),
+            format!("<a>{padding}\u{FFFE}</a>"),
+            format!("<a>{padding}\u{FFFF}</a>"),
+        ] {
+            assert!(
+                check_single_root("sheet1.xml", &bad).is_err(),
+                "must reject raw illegal XML 1.0 char in {bad:?}"
+            );
+            // Also verify streaming chunk boundaries (2-byte chunks split 3-byte U+FFFE/U+FFFF).
+            let tiny = std::io::BufReader::with_capacity(2, bad.as_bytes());
+            assert!(
+                check_xml_reader("sheet1.xml", tiny, Some("a")).is_err(),
+                "must reject chunk-split illegal XML 1.0 char in {bad:?}"
+            );
+        }
+
+        // Illegal numeric character references in text and attributes.
+        for bad_ref in [
+            "<a>&#0;</a>",
+            "<a>&#11;</a>",
+            "<a>&#x0B;</a>",
+            "<a>&#x0C;</a>",
+            "<a>&#xFFFE;</a>",
+            "<a>&#xFFFF;</a>",
+            "<a>&#xD800;</a>",
+            "<a v=\"ok&#x0B;bad\"/>",
+            "<a v=\"ok&#12;bad\"/>",
+        ] {
+            assert!(
+                check_single_root("sheet1.xml", bad_ref).is_err(),
+                "must reject illegal numeric char ref {bad_ref:?}"
+            );
+        }
+
+        // Valid UTF-8 CJK, BOM, \t/\n/\r, and legal char refs MUST pass (including split multi-byte chunks).
+        let ok = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<worksheet a=\"\t\n\r&#9;&#10;&#13;&#x4E2D;\">财务报表&#10;正常\t\r\n</worksheet>";
+        check_single_root("sheet1.xml", ok).expect("valid XML with CJK/whitespace/legal refs must pass");
+        let split_bom = std::io::BufReader::with_capacity(4, ok.as_bytes());
+        check_xml_reader("sheet1.xml", split_bom, Some("worksheet"))
+            .expect("chunk-split valid UTF-8 CJK XML with BOM must pass");
+        let ok_no_bom = ok.trim_start_matches('\u{feff}');
+        let tiny_ok = std::io::BufReader::with_capacity(2, ok_no_bom.as_bytes());
+        check_xml_reader("sheet1.xml", tiny_ok, Some("worksheet"))
+            .expect("2-byte chunk-split valid UTF-8 CJK XML must pass");
+    }
+
+    #[test]
     fn workbook_main_content_type_accepts_default_xml_and_respects_override_precedence() {
         use super::override_is_workbook_main;
 
@@ -4768,6 +5064,32 @@ pub(crate) fn patch_xml_text<'a>(bytes: &'a [u8], part: &str) -> Result<std::bor
         Ok(sheets::decode_xml_part(bytes.to_owned(),part)?.into())
     } else {
         Ok(std::str::from_utf8(bytes).with_context(|| format!("invalid XML encoding in {part}"))?.into())
+    }
+}
+
+/// Decode a capped header prefix of an XML part (UTF-8 or UTF-16LE/BE), trimming any code point
+/// or UTF-16 surrogate pair split across the prefix read cap.
+pub(crate) fn patch_xml_prefix<'a>(bytes: &'a [u8], part: &str) -> Option<std::borrow::Cow<'a, str>> {
+    if let Some(enc) = sheets::utf16_encoding(bytes) {
+        let mut end = bytes.len() & !1;
+        if end >= 2 {
+            let last_u16 = if std::ptr::eq(enc, encoding_rs::UTF_16LE) {
+                u16::from_le_bytes([bytes[end - 2], bytes[end - 1]])
+            } else {
+                u16::from_be_bytes([bytes[end - 2], bytes[end - 1]])
+            };
+            if (0xD800..=0xDBFF).contains(&last_u16) {
+                end -= 2;
+            }
+        }
+        return patch_xml_text(&bytes[..end], part).ok();
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Some(std::borrow::Cow::Borrowed(s)),
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&bytes[..e.valid_up_to()])
+            .ok()
+            .map(std::borrow::Cow::Borrowed),
+        Err(_) => None,
     }
 }
 
@@ -5131,7 +5453,58 @@ fn sweep_stale_saving_files_throttled(
     true
 }
 
-/// 清理同目录下因异常中断残留的临时文件/目录（绝不触碰活跃保存任务正在使用的暂存目录）。
+#[derive(Default)]
+struct ActiveSavingRegistry {
+    paths: std::collections::HashSet<std::path::PathBuf>,
+    seqs: std::collections::HashSet<u64>,
+}
+
+fn active_saving_registry() -> &'static std::sync::Mutex<ActiveSavingRegistry> {
+    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<ActiveSavingRegistry>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(ActiveSavingRegistry::default()))
+}
+
+/// RAII guard protecting an in-process `.saving-<pid>-<seq>` temp file from sibling-thread
+/// stale-file sweeps during slow SMB writes or Windows Defender lock retries.
+struct ActiveSavingFileGuard {
+    path: std::path::PathBuf,
+    seq: u64,
+}
+
+impl ActiveSavingFileGuard {
+    fn register(seq: u64, path: &Path) -> Self {
+        let owned = path.to_path_buf();
+        let mut reg = active_saving_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reg.paths.insert(owned.clone());
+        reg.seqs.insert(seq);
+        Self { path: owned, seq }
+    }
+}
+
+impl Drop for ActiveSavingFileGuard {
+    fn drop(&mut self) {
+        let mut reg = active_saving_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reg.paths.remove(&self.path);
+        reg.seqs.remove(&self.seq);
+    }
+}
+
+fn is_active_saving_file(path: &Path, owner_pid: Option<u32>, owner_seq: Option<u64>, my_pid: u32) -> bool {
+    let reg = active_saving_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if reg.paths.contains(path) {
+        return true;
+    }
+    owner_pid == Some(my_pid) && owner_seq.is_some_and(|seq| reg.seqs.contains(&seq))
+}
+
+/// 清理同目录下因异常中断残留的临时文件/目录（绝不触碰活跃保存任务正在使用的暂存目录或临时文件）。
 fn sweep_stale_saving_files(dir: &Path, name: &str, keep_active: Option<&Path>) {
     let prefix = format!(".~{name}.saving-");
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -5167,13 +5540,19 @@ fn sweep_stale_saving_files(dir: &Path, name: &str, keep_active: Option<&Path>) 
             continue;
         }
         let Some(rest) = fname.strip_prefix(&prefix) else { continue };
+        let (owner_pid, owner_seq) = match rest.split_once('-') {
+            Some((p_str, seq_str)) => (p_str.parse::<u32>().ok(), seq_str.parse::<u64>().ok()),
+            None => (None, None),
+        };
+        if is_active_saving_file(&p, owner_pid, owner_seq, my_pid) {
+            continue;
+        }
         let age = entry
             .metadata()
             .ok()
             .and_then(|m| m.modified().ok())
             .and_then(|t| now.duration_since(t).ok())
             .unwrap_or_default();
-        let owner_pid = rest.split_once('-').and_then(|(p_str, _)| p_str.parse::<u32>().ok());
         let is_mine = rest.starts_with(&my_pid_prefix) && age >= std::time::Duration::from_secs(5);
         let is_dead_other = owner_pid.is_some_and(|pid| pid != my_pid && !is_process_alive(pid))
             && age >= std::time::Duration::from_secs(30);
@@ -5813,11 +6192,11 @@ fn save_atomic_model_inner(
     rebase_xlinks: bool,
     allow_lossy_biff8_rebuild: bool,
 ) -> Result<SaveReceipt> {
-    // If the target carries an in-flight async open retain, wait on the background save worker
-    // thread now so we obtain the authoritative open-time digest AND guarantee the source file's
-    // read-only Windows mmap is unmapped before any write/replace touches `path`.
+    // If the target carries an in-flight async open retain or deferred file identity, resolve it
+    // once up front so we obtain the authoritative digest, unmap any read-only Windows mmap before
+    // writing, enable `replace_locked` fallback, and avoid re-hashing across lock retries.
     let resolved_pending_target;
-    let target = if target.has_pending_base() {
+    let target = if target.has_pending_base() || target.is_deferred() {
         resolved_pending_target = target.clone().resolve()?;
         &resolved_pending_target
     } else {
@@ -6096,6 +6475,7 @@ fn save_atomic_model_inner(
         let plain=crate::crypto::decrypt(&staged,&wb.encryption.as_ref().unwrap().password)?;
         let package=crate::cfb::Compound::open(plain)?;
         let stream=package.stream_by_path("Workbook").context("加密 XLS 缺工作簿流")?;
+        crate::xls_read::verify_biff8_stream(&stream)?;
         let reopened = crate::xls_read::read_biff8_character_fonts(&staged, &stream)?;
         biff_text_io::verify(wb, &reopened)?;
     } else if let Some(source)=receipt.office_source.as_ref() {
@@ -6157,6 +6537,7 @@ fn save_atomic_model_inner(
     static NEXT_SAVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let sequence = NEXT_SAVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(".~{name}.saving-{}-{sequence}", std::process::id()));
+    let active_saving_guard = ActiveSavingFileGuard::register(sequence, &tmp);
     #[cfg(windows)]
     let orig_attrs = {
         use std::os::windows::fs::MetadataExt;
@@ -6512,6 +6893,7 @@ fn save_atomic_model_inner(
     let tmp_cleanup_err = std::fs::remove_file(&tmp)
         .err()
         .is_some_and(|e| e.kind() != std::io::ErrorKind::NotFound);
+    drop(active_saving_guard);
     let force_sweep = replace_res.is_err() || had_retry || tmp_cleanup_err;
     sweep_stale_saving_files_throttled(dir, &name, None, force_sweep);
 
@@ -7193,7 +7575,29 @@ fn try_save_encrypted_delta_in_memory(
         return Ok(None);
     };
     if crate::patch::date1904_xml(&wb_xml) != wb.date_system.is_1904()
+        || crate::patch::calc_manual_xml(&wb_xml) != wb.calc_manual
+        || crate::patch::set_calc_iteration(
+            &wb_xml,
+            wb.calc_iterate,
+            wb.calc_max_iterations,
+            wb.calc_max_change,
+        ) != wb_xml
         || wb_xml.contains("state=")
+    {
+        return Ok(None);
+    }
+    let edited_sheets: Vec<&str> = wb
+        .sheets
+        .iter()
+        .filter(|s| s.cell_data_needs_save())
+        .map(|s| s.name.as_str())
+        .collect();
+    if !edited_sheets.is_empty()
+        && wb.sheets.iter().any(|s| {
+            s.charts.iter().any(|ch| {
+                crate::chart_write::chart_references_any_sheet(ch, &s.name, &edited_sheets)
+            })
+        })
     {
         return Ok(None);
     }
@@ -8715,8 +9119,8 @@ fn sync_imported_pivot_locations(
         |name| parts.contains_key(name.trim_start_matches('/')),
         |name, bytes| {
             let model = parts[name.trim_start_matches('/')];
-            let xml = std::str::from_utf8(bytes)?;
-            let doc = roxmltree::Document::parse(xml)?;
+            let xml = patch_xml_text(bytes, name)?;
+            let doc = roxmltree::Document::parse(&xml)?;
             let loc = doc
                 .root_element()
                 .children()
@@ -8765,8 +9169,9 @@ fn sync_imported_pivot_locations(
                 crate::model::cell_name(target_rect.0, target_rect.1),
                 crate::model::cell_name(target_rect.2, target_rect.3)
             );
-            let mut updated = xml.to_owned();
-            updated.replace_range(attr.range_value(), &next);
+            let range = attr.range_value();
+            let mut updated = xml.into_owned();
+            updated.replace_range(range, &next);
             Ok(Some(updated.into_bytes()))
         },
     )
@@ -9738,7 +10143,7 @@ fn save_plain_at(
         let manual_hidden: std::collections::BTreeMap<String, Vec<(u32, u32)>> = crate::patch::manual_hidden_payload(wb);
         let skip_noop_manual_hidden = !fail_step_active
             && crate::patch::stage_read_part(path, "xl/workbook.xml")
-                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|b| patch_xml_text(&b, "xl/workbook.xml").ok().map(|s| s.into_owned()))
                 .is_some_and(|xml| {
                     if manual_hidden.is_empty() {
                         !xml.contains(crate::patch::MANUAL_HIDDEN_NAME)
@@ -9827,9 +10232,9 @@ fn save_plain_at(
     if need_stage3_calc_props
         && let Some(wb_bytes) = crate::patch::stage_read_part(path, "xl/workbook.xml")
     {
-        if let Ok(wb_xml) = String::from_utf8(wb_bytes) {
+        if let Ok(wb_xml) = patch_xml_text(&wb_bytes, "xl/workbook.xml") {
             let mode_xml = if crate::patch::calc_manual_xml(&wb_xml) == wb.calc_manual {
-                std::borrow::Cow::Borrowed(wb_xml.as_str())
+                std::borrow::Cow::Borrowed(wb_xml.as_ref())
             } else {
                 std::borrow::Cow::Owned(crate::patch::set_calc_mode(&wb_xml, wb.calc_manual))
             };
@@ -10535,8 +10940,8 @@ fn write_table_filters(path: &Path, filters: &TableFilters) -> Result<()> {
         path,
         |part| by_part.contains_key(part),
         |part, bytes| {
-            let xml = std::str::from_utf8(bytes)?;
-            let doc = roxmltree::Document::parse(xml)?;
+            let xml = patch_xml_text(bytes, part)?;
+            let doc = roxmltree::Document::parse(&xml)?;
             let table = doc.root_element();
             let Some(filter) = table.attribute("ref").and_then(crate::table::parse_a1)
                 .and_then(|range| by_part[part].get(&range)) else {
@@ -10557,7 +10962,7 @@ fn write_table_filters(path: &Path, filters: &TableFilters) -> Result<()> {
             if xml[range.clone()] == filter {
                 return Ok(None);
             }
-            let mut updated = xml.to_owned();
+            let mut updated = xml.into_owned();
             updated.replace_range(range, &filter);
             Ok(Some(updated.into_bytes()))
         },
@@ -16625,6 +17030,210 @@ mod tests {
             "SaveReceipt must clear protection_dirty when persistent file_sharing policy matches"
         );
         assert!(!matching.dirty);
+    }
+
+    #[test]
+    fn h2_encrypted_in_memory_delta_preserves_calc_settings_and_refreshes_chart_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h2_enc_calc_chart.xlsx");
+        let pw = "enc-h2-pw";
+        let mut seed = Workbook::new_blank();
+        seed.encryption = Some(crate::crypto::EncryptionSettings::new(pw));
+        {
+            let sh = &mut seed.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Text("月份".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("金额".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Text("一月".into()), formula: None });
+            sh.set(1, 1, Cell { value: Value::Number(100.0), formula: None });
+            sh.set(2, 0, Cell { value: Value::Text("二月".into()), formula: None });
+            sh.set(2, 1, Cell { value: Value::Number(200.0), formula: None });
+            let chart = crate::chart_write::chart_from_selection(
+                sh,
+                &sh.name,
+                (0, 0, 2, 1),
+                "月度金额",
+                crate::charts::ChartKind::Column,
+            );
+            sh.charts.push(chart);
+            sh.charts_dirty = true;
+        }
+        save_atomic(&path, &seed).unwrap();
+
+        // Reload with password so decrypted_cache is hot (eligible for try_save_encrypted_delta_in_memory).
+        let (mut wb, diag) = load_with_password_diag(&path, pw).unwrap();
+        assert!(diag.is_complete());
+        assert!(!wb.calc_manual);
+        assert!(!wb.calc_iterate);
+        assert_eq!(wb.sheets[0].charts.len(), 1);
+        let chart_part = wb.sheets[0].charts[0].part.clone();
+        assert!(!chart_part.is_empty());
+
+        // Part A: Calc-settings-only edit (calc_manual + calc_iterate) must NOT be silently dropped.
+        wb.calc_manual = true;
+        wb.calc_iterate = true;
+        wb.calc_max_iterations = 55;
+        wb.calc_max_change = 0.004;
+        wb.dirty = true;
+        let r1 = save_atomic_with_receipt(&path, &wb).unwrap();
+        r1.adopt_document(&mut wb, &path, true);
+
+        let (reopened1, diag1) = load_with_password_diag(&path, pw).unwrap();
+        assert!(diag1.is_complete());
+        assert!(reopened1.calc_manual, "encrypted calc_manual must persist");
+        assert!(reopened1.calc_iterate, "encrypted calc_iterate must persist");
+        assert_eq!(reopened1.calc_max_iterations, 55);
+        assert!((reopened1.calc_max_change - 0.004).abs() < 1e-9);
+
+        // Part B: Editing a cell referenced by a chart must refresh <c:numCache> in xl/charts/chart1.xml.
+        wb.sheets[0].set(1, 1, Cell { value: Value::Number(9876.0), formula: None });
+        wb.dirty = true;
+        let r2 = save_atomic_with_receipt(&path, &wb).unwrap();
+        r2.adopt_document(&mut wb, &path, true);
+
+        let plain = crate::crypto::decrypt(&path, pw).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(plain)).unwrap();
+        let chart_xml = read_zip_text(&mut zip, &chart_part).unwrap();
+        assert!(
+            chart_xml.contains("<c:v>9876</c:v>"),
+            "encrypted chart cache must refresh after source cell edit, got: {chart_xml}"
+        );
+    }
+
+    #[test]
+    fn m2_sweep_stale_saving_files_protects_active_in_process_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "m2_concurrent.xlsx";
+        let my_pid = std::process::id();
+        let active_seq = 987_654_321u64;
+        let abandoned_seq = 987_654_322u64;
+        let active_tmp = dir.path().join(format!(".~{name}.saving-{my_pid}-{active_seq}"));
+        let abandoned_tmp = dir.path().join(format!(".~{name}.saving-{my_pid}-{abandoned_seq}"));
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        for p in [&active_tmp, &abandoned_tmp] {
+            let f = std::fs::File::create(p).unwrap();
+            f.set_modified(old_time).unwrap();
+        }
+
+        // Register `active_tmp` as an active in-process save (e.g., sibling thread in slow SMB/AV retry >5s).
+        let guard = ActiveSavingFileGuard::register(active_seq, &active_tmp);
+        sweep_stale_saving_files(dir.path(), name, None);
+        assert!(
+            active_tmp.exists(),
+            "sweep_stale_saving_files must NEVER delete an active in-process .saving-* temp file"
+        );
+        assert!(
+            !abandoned_tmp.exists(),
+            "unprotected stale .saving-* temp file must still be swept"
+        );
+
+        // Once the guard drops, stale cleanup works normally.
+        drop(guard);
+        sweep_stale_saving_files(dir.path(), name, None);
+        assert!(
+            !active_tmp.exists(),
+            "after guard drops, aged .saving-* file must be swept"
+        );
+    }
+
+    #[test]
+    fn m11_encrypted_xls_save_verification_runs_verify_biff8_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m11_encrypted.xls");
+        let pw = "xls-secret-2026";
+        let mut wb = Workbook::new_blank();
+        wb.encryption = Some(crate::crypto::EncryptionSettings::new(pw));
+        wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("利润总额".into()),
+                formula: None,
+            },
+        );
+        wb.sheets[0].set(
+            0,
+            1,
+            Cell {
+                value: Value::Number(12345.5),
+                formula: None,
+            },
+        );
+        wb.sheets[0].set(
+            1,
+            1,
+            Cell {
+                value: Value::Number(24691.0),
+                formula: Some("=B1*2".into()),
+            },
+        );
+
+        // Valid encrypted .xls passes verify_biff8_stream + character font verification and reloads cleanly.
+        save_atomic(&path, &wb).expect("encrypted .xls save must succeed");
+        let reopened = load_with_password(&path, pw).unwrap();
+        assert_eq!(reopened.sheets[0].value(0, 0), Value::Text("利润总额".into()));
+        assert_eq!(reopened.sheets[0].value(0, 1), Value::Number(12345.5));
+
+        // Verify that the decrypted Workbook stream passes verify_biff8_stream,
+        // and that an oversized (>8224B) BIFF8 record header is rejected by verify_biff8_stream.
+        let plain = crate::crypto::decrypt(&path, pw).unwrap();
+        let package = crate::cfb::Compound::open(plain).unwrap();
+        let mut stream = package.stream_by_path("Workbook").unwrap();
+        crate::xls_read::verify_biff8_stream(&stream).expect("saved encrypted BIFF8 stream must be valid");
+        // Append an oversized BIFF8 record header (type=0x00FC SST, len=8225 > 8224) before EOF.
+        let bad_rec = [0xFC, 0x00, 0x21, 0x20]; // len = 0x2021 = 8225
+        stream.splice(0..0, bad_rec);
+        assert!(
+            crate::xls_read::verify_biff8_stream(&stream).is_err(),
+            "verify_biff8_stream must reject invalid/oversized BIFF8 stream"
+        );
+    }
+
+    #[test]
+    fn l2_save_atomic_resolves_deferred_target_and_enables_locked_fallback() {
+        struct ClearReplaceErr;
+        impl Drop for ClearReplaceErr {
+            fn drop(&mut self) {
+                TEST_REPLACE_ERR.with(|c| c.set(None));
+            }
+        }
+        let _guard = ClearReplaceErr;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("l2_deferred_target.xlsx");
+        let mut seed = Workbook::new_blank();
+        seed.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        save_atomic(&path, &seed).unwrap();
+
+        // 1) Unresolved deferred SaveTarget succeeds and rejects external modification cleanly.
+        let deferred = SaveTarget::capture_deferred(&path).unwrap();
+        assert!(deferred.is_deferred());
+        assert!(deferred.expected_digest().is_none());
+
+        let mut wb1 = load(&path).unwrap();
+        wb1.sheets[0].set(0, 0, Cell { value: Value::Number(42.0), formula: None });
+        save_snapshot_to_target(&deferred, wb1).unwrap();
+        assert_eq!(load(&path).unwrap().sheets[0].value(0, 0), Value::Number(42.0));
+
+        // Reusing stale deferred target after file changed must fail closed before overwriting.
+        let mut wb_stale = load(&path).unwrap();
+        wb_stale.sheets[0].set(0, 0, Cell { value: Value::Number(999.0), formula: None });
+        assert!(save_snapshot_to_target(&deferred, wb_stale).is_err());
+        assert_eq!(load(&path).unwrap().sheets[0].value(0, 0), Value::Number(42.0));
+
+        // 2) On Windows, persistent sharing violation (os error 32 > 9 retries) with an UNRESOLVED
+        //    deferred SaveTarget must resolve `expected` up front and succeed via `replace_locked` fallback.
+        #[cfg(windows)]
+        {
+            let deferred_locked = SaveTarget::capture_deferred(&path).unwrap();
+            assert!(deferred_locked.is_deferred());
+            let mut wb2 = load(&path).unwrap();
+            wb2.sheets[0].set(0, 0, Cell { value: Value::Number(88.0), formula: None });
+            TEST_REPLACE_ERR.with(|c| c.set(Some((32, 20))));
+            save_snapshot_to_target(&deferred_locked, wb2)
+                .expect("unresolved deferred SaveTarget must resolve and use replace_locked fallback");
+            TEST_REPLACE_ERR.with(|c| c.set(None));
+            assert_eq!(load(&path).unwrap().sheets[0].value(0, 0), Value::Number(88.0));
+        }
     }
 }
 

@@ -207,7 +207,15 @@ pub(super) fn decode_cell_value(id: u16, b: &[u8], sst: &[CellText]) -> Option<V
             b[8..16].try_into().unwrap(),
         ))),
         0x0006 | 0x0008 => wide_cow(b, 8).map(|(s, _)| Value::Text(CellText::from(s.as_ref()))),
-        0x003e => wide_cow(b, 9).map(|(s, _)| Value::Text(CellText::from(s.as_ref()))),
+        // Align with worksheet load (`load_sheet`), which skips `BrtCellRString` (`0x003E`)
+        // records with `cch == 0` so post-save verification never mismatches empty inline rich text.
+        0x003e => wide_cow(b, 9).map(|(s, _)| {
+            if s.is_empty() {
+                Value::Empty
+            } else {
+                Value::Text(CellText::from(s.as_ref()))
+            }
+        }),
         0x0007 if b.len() >= 12 => {
             let isst = dword(b, 8) as usize;
             sst.get(isst).cloned().map(Value::Text)
