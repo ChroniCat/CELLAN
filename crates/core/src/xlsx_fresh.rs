@@ -1514,13 +1514,21 @@ impl XmlCheckState {
                 .copy_from_slice(&bytes[..need]);
             let combined_len = self.utf8_tail_len + need;
             match std::str::from_utf8(&self.utf8_tail[..combined_len]) {
-                Ok(_) => {
+                Ok(s) => {
+                    if super::has_illegal_xml_utf8(s.as_bytes()) {
+                        self.failed = true;
+                        return;
+                    }
                     self.utf8_tail_len = 0;
                     bytes = &bytes[need..];
                 }
                 Err(e) => {
                     let valid = e.valid_up_to();
                     if valid >= self.utf8_tail_len {
+                        if super::has_illegal_xml_utf8(&self.utf8_tail[..valid]) {
+                            self.failed = true;
+                            return;
+                        }
                         let used_from_bytes = valid - self.utf8_tail_len;
                         self.utf8_tail_len = 0;
                         bytes = &bytes[used_from_bytes..];
@@ -1535,12 +1543,21 @@ impl XmlCheckState {
             }
         }
         match std::str::from_utf8(bytes) {
-            Ok(_) => {}
+            Ok(s) => {
+                if super::has_illegal_xml_utf8(s.as_bytes()) {
+                    self.failed = true;
+                }
+            }
             Err(e) => {
                 if e.error_len().is_some() {
                     self.failed = true;
                 } else {
-                    let rem = &bytes[e.valid_up_to()..];
+                    let valid = e.valid_up_to();
+                    if super::has_illegal_xml_utf8(&bytes[..valid]) {
+                        self.failed = true;
+                        return;
+                    }
+                    let rem = &bytes[valid..];
                     self.utf8_tail[..rem.len()].copy_from_slice(rem);
                     self.utf8_tail_len = rem.len();
                 }
@@ -2759,7 +2776,24 @@ pub(super) fn format_a1_buf(row: u32, col: u32, buf: &mut [u8; 16]) -> &str {
 fn declare_sst(xml: &mut String, part: &str) -> Result<()> {
     let doc = roxmltree::Document::parse(xml)?;
     let root = doc.root_element();
-    let (closing, record) = if part == super::dynamic::RELS {
+    let expected_root = if part == super::dynamic::RELS {
+        "Relationships"
+    } else {
+        "Types"
+    };
+    anyhow::ensure!(root.tag_name().name() == expected_root, "共享字符串清单无效");
+    let bounds = root.range();
+    let root_slice = &xml[bounds.clone()];
+    let root_qname = root_slice
+        .strip_prefix('<')
+        .and_then(|s| s.split(|c: char| c.is_whitespace() || c == '>' || c == '/').next())
+        .filter(|s| !s.is_empty())
+        .context("共享字符串清单无效")?;
+    let pfx = root_qname
+        .split_once(':')
+        .map(|(p, _)| format!("{p}:"))
+        .unwrap_or_default();
+    let record = if part == super::dynamic::RELS {
         if root.children().any(|r| r.attribute("Type") == Some(SST_REL)) {
             return Ok(());
         }
@@ -2771,10 +2805,7 @@ fn declare_sst(xml: &mut String, part: &str) -> Result<()> {
             }
             n += 1;
         };
-        (
-            "</Relationships>",
-            format!("<Relationship Id=\"{id}\" Type=\"{SST_REL}\" Target=\"sharedStrings.xml\"/>"),
-        )
+        format!("<{pfx}Relationship Id=\"{id}\" Type=\"{SST_REL}\" Target=\"sharedStrings.xml\"/>")
     } else {
         if root
             .children()
@@ -2782,15 +2813,19 @@ fn declare_sst(xml: &mut String, part: &str) -> Result<()> {
         {
             return Ok(());
         }
-        (
-            "</Types>",
-            format!("<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"{SST_CONTENT_TYPE}\"/>"),
-        )
+        format!("<{pfx}Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"{SST_CONTENT_TYPE}\"/>")
     };
-    let index = xml[..root.range().end]
-        .rfind(closing)
-        .context("共享字符串清单无效")?;
-    xml.insert_str(index, &record);
+    if root_slice.ends_with("/>") {
+        let replacement = format!(">{record}</{root_qname}>");
+        xml.replace_range(bounds.end - 2..bounds.end, &replacement);
+    } else {
+        let close_tag = format!("</{root_qname}");
+        let rel = root_slice
+            .rfind(&close_tag)
+            .or_else(|| root_slice.rfind("</"))
+            .context("共享字符串清单无效")?;
+        xml.insert_str(bounds.start + rel, &record);
+    }
     Ok(())
 }
 
@@ -11352,5 +11387,77 @@ mod tests {
         assert_eq!(reloaded.styles.get(p_sid).fill, Some([0xFF, 0xEE, 0xAA]));
         assert!(reloaded.sheets[0].cols.custom_size_at(0).is_some());
         assert!(reloaded.sheets[0].cols.custom_size_at(15).is_some());
+    }
+
+    #[test]
+    fn h3_xml_check_state_rejects_illegal_xml10_chars_across_chunks() {
+        let padding = "0123456789abcdef0123456789abcdef";
+        for bad in [
+            format!("<worksheet><c>{padding}\x00</c></worksheet>"),
+            format!("<worksheet><c>{padding}\x0B</c></worksheet>"),
+            format!("<worksheet><c>{padding}\x0C</c></worksheet>"),
+            format!("<worksheet><c>{padding}\x1F</c></worksheet>"),
+            format!("<worksheet><c>{padding}\u{FFFE}</c></worksheet>"),
+            format!("<worksheet><c>{padding}\u{FFFF}</c></worksheet>"),
+        ] {
+            let mut whole = XmlCheckState::new_document();
+            whole.feed(bad.as_bytes());
+            assert!(!whole.finish_document(Some("worksheet")), "must reject whole: {bad:?}");
+
+            // Feed 2 bytes at a time so 3-byte U+FFFE / U+FFFF cross chunk boundaries.
+            let mut chunked = XmlCheckState::new_document();
+            for chunk in bad.as_bytes().chunks(2) {
+                chunked.feed(chunk);
+            }
+            assert!(!chunked.finish_document(Some("worksheet")), "must reject chunked: {bad:?}");
+        }
+
+        let ok = "\u{feff}<worksheet><c>财务报表\t\n\r正常数据0123456789abcdef</c></worksheet>";
+        let mut st = XmlCheckState::new_document();
+        for chunk in ok.as_bytes().chunks(4) {
+            st.feed(chunk);
+        }
+        assert!(st.finish_document(Some("worksheet")), "valid CJK + BOM + whitespace must pass");
+        let ok_no_bom = ok.trim_start_matches('\u{feff}');
+        let mut st2 = XmlCheckState::new_document();
+        for chunk in ok_no_bom.as_bytes().chunks(2) {
+            st2.feed(chunk);
+        }
+        assert!(st2.finish_document(Some("worksheet")), "2-byte chunked valid CJK + whitespace must pass");
+    }
+
+    #[test]
+    fn l1_declare_sst_supports_prefixed_and_self_closing_manifests() {
+        use super::super::dynamic::{RELS, TYPES};
+        let mut rels_pfx = r#"<r:Relationships xmlns:r="http://schemas.openxmlformats.org/package/2006/relationships"><r:Relationship Id="rId1" Type="http://example.com/ws" Target="worksheets/sheet1.xml"/></r:Relationships>"#.to_string();
+        declare_sst(&mut rels_pfx, RELS).unwrap();
+        assert!(rels_pfx.contains("<r:Relationship Id=\"rId2\""), "{rels_pfx}");
+        assert!(rels_pfx.contains("Target=\"sharedStrings.xml\""), "{rels_pfx}");
+        roxmltree::Document::parse(&rels_pfx).expect("prefixed sst rels must parse");
+        // Idempotent when already declared.
+        let snap = rels_pfx.clone();
+        declare_sst(&mut rels_pfx, RELS).unwrap();
+        assert_eq!(rels_pfx, snap);
+
+        let mut rels_empty = r#"<r:Relationships xmlns:r="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.to_string();
+        declare_sst(&mut rels_empty, RELS).unwrap();
+        assert!(rels_empty.contains("<r:Relationship Id=\"rId1\""), "{rels_empty}");
+        assert!(rels_empty.ends_with("</r:Relationships>"), "{rels_empty}");
+        roxmltree::Document::parse(&rels_empty).expect("self-closing sst rels must parse");
+
+        let mut ct_pfx = r#"<ct:Types xmlns:ct="http://schemas.openxmlformats.org/package/2006/content-types"><ct:Default Extension="xml" ContentType="application/xml"/></ct:Types>"#.to_string();
+        declare_sst(&mut ct_pfx, TYPES).unwrap();
+        assert!(ct_pfx.contains("<ct:Override PartName=\"/xl/sharedStrings.xml\""), "{ct_pfx}");
+        roxmltree::Document::parse(&ct_pfx).expect("prefixed sst Types must parse");
+
+        let mut ct_empty = r#"<ct:Types xmlns:ct="http://schemas.openxmlformats.org/package/2006/content-types"/>"#.to_string();
+        declare_sst(&mut ct_empty, TYPES).unwrap();
+        assert!(ct_empty.contains("<ct:Override PartName=\"/xl/sharedStrings.xml\""), "{ct_empty}");
+        assert!(ct_empty.ends_with("</ct:Types>"), "{ct_empty}");
+        roxmltree::Document::parse(&ct_empty).expect("self-closing sst Types must parse");
+
+        let mut invalid = "<Other/>".to_string();
+        assert!(declare_sst(&mut invalid, RELS).is_err());
+        assert!(declare_sst(&mut invalid, TYPES).is_err());
     }
 }

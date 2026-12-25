@@ -1,0 +1,17 @@
+# v2.17.3: Save OCR audit OOXML/XLSB core fixes (H1, H2, H3-core, H4, H5, M1, M2, M3, M4, M11, L1, L2)
+core-lib model::tests::h3_xml_escape_strips_illegal_xml10_control_chars_and_preserves_valid_cjk_whitespace
+core-lib patch::scmh2_tests::h1_active_tab_only_save_clears_old_tab_selected_under_defer_base_copy
+core-lib patch::scmh2_tests::h3_patch_esc_strips_illegal_control_chars_in_cf_dv_filter_and_names
+core-lib patch::scmh2_tests::h4_sheet_targets_xml_normalizes_opc_paths_and_strictly_matches_sheets
+core-lib patch::scmh2_tests::m1_cf_text_and_dv_inline_list_double_embedded_quotes_in_formulas
+core-lib patch::scmh2_tests::m3_utf16_workbook_and_content_types_save_filter_names_calc_and_ct_cleanly
+core-lib patch::scmh2_tests::m4_unstaged_zip_helpers_use_atomic_tempfiles_with_zero_leaks
+core-lib xlsx::gate_tests::h3_check_xml_reader_rejects_illegal_xml10_chars_and_char_refs
+core-lib xlsx::tests::h2_encrypted_in_memory_delta_preserves_calc_settings_and_refreshes_chart_cache
+core-lib xlsx::tests::m2_sweep_stale_saving_files_protects_active_in_process_temp_files
+core-lib xlsx::tests::m11_encrypted_xls_save_verification_runs_verify_biff8_stream
+core-lib xlsx::tests::l2_save_atomic_resolves_deferred_target_and_enables_locked_fallback
+core-lib xlsx::dynamic::tests::l1_declare_supports_prefixed_and_self_closing_manifests
+core-lib xlsx::fresh::tests::h3_xml_check_state_rejects_illegal_xml10_chars_across_chunks
+core-lib xlsx::fresh::tests::l1_declare_sst_supports_prefixed_and_self_closing_manifests
+core-lib xlsx::binary::native::tests::h5_empty_brt_cell_rstring_loads_and_saves_inplace_without_false_failure

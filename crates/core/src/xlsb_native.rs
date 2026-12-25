@@ -1065,4 +1065,84 @@ mod tests {
         std::fs::write(&truncated, &raw[..raw.len() / 2]).unwrap();
         assert!(verify_staged_patches(&truncated, zip_len, true, false, &patched, &wb).is_err());
     }
+
+    #[test]
+    fn h5_empty_brt_cell_rstring_loads_and_saves_inplace_without_false_failure() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/office-compat/real.xlsb");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h5_empty_rstring.xlsb");
+        std::fs::copy(&fixture, &path).unwrap();
+
+        fn push_biff12_rec(out: &mut Vec<u8>, id: u16, body: &[u8]) {
+            if id < 128 {
+                out.push(id as u8);
+            } else {
+                out.push((id as u8 & 127) | 128);
+                out.push((id >> 7) as u8);
+            }
+            let mut n = body.len();
+            loop {
+                let mut byte = (n & 127) as u8;
+                n >>= 7;
+                if n != 0 {
+                    byte |= 128;
+                }
+                out.push(byte);
+                if n == 0 {
+                    break;
+                }
+            }
+            out.extend_from_slice(body);
+        }
+
+        // Inject an empty BrtCellRString (0x003E, flags=0, cch=0) inside a new row before BrtEndSheetData (0x0092).
+        let base_sheet = crate::fixups::read_part_file(&path, "xl/worksheets/sheet1.bin").unwrap();
+        let mut rebuilt = Vec::with_capacity(base_sheet.len() + 64);
+        let mut pos = 0usize;
+        let mut injected = false;
+        while let Some((id, r)) = next(&base_sheet, &mut pos).unwrap() {
+            if id == 0x0092 && !injected {
+                // BrtRowHdr (0x0000) for unused row 250
+                let mut row_hdr = vec![0u8; 17];
+                row_hdr[0..4].copy_from_slice(&250u32.to_le_bytes());
+                push_biff12_rec(&mut rebuilt, 0x0000, &row_hdr);
+                // BrtCellRString (0x003E): col=3 (4B) + style=0 (4B) + flags=0 (1B) + cch=0 (4B) = 13B
+                let mut empty_rstr = vec![0u8; 13];
+                empty_rstr[0..4].copy_from_slice(&3u32.to_le_bytes());
+                push_biff12_rec(&mut rebuilt, 0x003e, &empty_rstr);
+                injected = true;
+            }
+            push_biff12_rec(&mut rebuilt, id, &base_sheet[r.clone()]);
+        }
+        assert!(injected, "sheet1.bin must have BrtEndSheetData (0x0092)");
+        crate::patch::append_entry(&path, "xl/worksheets/sheet1.bin", &rebuilt).unwrap();
+
+        // Load workbook, edit an existing numeric cell on sheet 0, and save in-place.
+        let mut wb = crate::xlsx::load(&path).expect("xlsb with empty BrtCellRString must load");
+        assert_eq!(wb.sheets[0].value(250, 3), Value::Empty);
+        let (nr, nc, old_num) = wb.sheets[0]
+            .iter()
+            .find_map(|(p, c)| match (c.formula.as_ref(), &c.value) {
+                (None, Value::Number(v)) => Some((p.row, p.col, *v)),
+                _ => None,
+            })
+            .expect("expected numeric cell in real.xlsb sheet 0");
+        let new_num = old_num + 77.25;
+        wb.sheets[0].set(
+            nr,
+            nc,
+            crate::Cell {
+                value: Value::Number(new_num),
+                formula: None,
+            },
+        );
+        let receipt = crate::xlsx::save_atomic_with_receipt(&path, &wb)
+            .expect("in-place XLSB save with untouched empty BrtCellRString must pass verification");
+        receipt.adopt_document(&mut wb, &path, true);
+
+        let reopened = crate::xlsx::load(&path).unwrap();
+        assert_eq!(reopened.sheets[0].value(nr, nc), Value::Number(new_num));
+        assert_eq!(reopened.sheets[0].value(250, 3), Value::Empty);
+    }
 }

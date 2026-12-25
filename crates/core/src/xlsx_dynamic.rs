@@ -226,7 +226,20 @@ pub(super) fn reference(rect: (u32, u32, u32, u32)) -> String {
 pub(super) fn declare(xml: &mut String, part: &str) -> Result<()> {
     let doc = Document::parse(xml)?;
     let root = doc.root_element();
-    let (closing, record) = if part == RELS {
+    let expected_root = if part == RELS { "Relationships" } else { "Types" };
+    ensure!(root.tag_name().name() == expected_root, "元数据清单无效");
+    let bounds = root.range();
+    let root_slice = &xml[bounds.clone()];
+    let root_qname = root_slice
+        .strip_prefix('<')
+        .and_then(|s| s.split(|c: char| c.is_whitespace() || c == '>' || c == '/').next())
+        .filter(|s| !s.is_empty())
+        .context("元数据清单无效")?;
+    let pfx = root_qname
+        .split_once(':')
+        .map(|(p, _)| format!("{p}:"))
+        .unwrap_or_default();
+    let record = if part == RELS {
         ensure!(
             !root.children().any(|r| r.attribute("Type") == Some(REL)),
             "工作簿已引用元数据"
@@ -242,10 +255,7 @@ pub(super) fn declare(xml: &mut String, part: &str) -> Result<()> {
             }
             n += 1;
         };
-        (
-            "</Relationships>",
-            format!("<Relationship Id=\"{id}\" Type=\"{REL}\" Target=\"metadata.xml\"/>"),
-        )
+        format!("<{pfx}Relationship Id=\"{id}\" Type=\"{REL}\" Target=\"metadata.xml\"/>")
     } else {
         ensure!(
             !root
@@ -253,15 +263,19 @@ pub(super) fn declare(xml: &mut String, part: &str) -> Result<()> {
                 .any(|r| r.attribute("PartName") == Some("/xl/metadata.xml")),
             "元数据类型已占用"
         );
-        (
-            "</Types>",
-            format!("<Override PartName=\"/xl/metadata.xml\" ContentType=\"{TYPE}\"/>"),
-        )
+        format!("<{pfx}Override PartName=\"/xl/metadata.xml\" ContentType=\"{TYPE}\"/>")
     };
-    let index = xml[..root.range().end]
-        .rfind(closing)
-        .context("元数据清单无效")?;
-    xml.insert_str(index, &record);
+    if root_slice.ends_with("/>") {
+        let replacement = format!(">{record}</{root_qname}>");
+        xml.replace_range(bounds.end - 2..bounds.end, &replacement);
+    } else {
+        let close_tag = format!("</{root_qname}");
+        let rel = root_slice
+            .rfind(&close_tag)
+            .or_else(|| root_slice.rfind("</"))
+            .context("元数据清单无效")?;
+        xml.insert_str(bounds.start + rel, &record);
+    }
     Ok(())
 }
 
@@ -397,5 +411,42 @@ mod tests {
         let before = meta.clone();
         assert_eq!(ensure_dynamic_metadata(&mut meta).unwrap(), 1);
         assert_eq!(meta, before);
+    }
+
+    #[test]
+    fn l1_declare_supports_prefixed_and_self_closing_manifests() {
+        // 1) Namespace-prefixed <r:Relationships>
+        let mut rels_pfx = r#"<?xml version="1.0" encoding="UTF-8"?>
+<r:Relationships xmlns:r="http://schemas.openxmlformats.org/package/2006/relationships"><r:Relationship Id="rId1" Type="http://example.com/ws" Target="worksheets/sheet1.xml"/></r:Relationships>"#.to_string();
+        declare(&mut rels_pfx, RELS).unwrap();
+        assert!(rels_pfx.contains("<r:Relationship Id=\"rId2\""), "{rels_pfx}");
+        let doc = Document::parse(&rels_pfx).expect("prefixed rels must parse");
+        assert!(doc.root_element().children().any(|n| n.attribute("Type") == Some(REL)));
+
+        // 2) Self-closing prefixed <r:Relationships .../>
+        let mut rels_empty = r#"<r:Relationships xmlns:r="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.to_string();
+        declare(&mut rels_empty, RELS).unwrap();
+        assert!(rels_empty.contains("<r:Relationship Id=\"rId1\""), "{rels_empty}");
+        assert!(rels_empty.ends_with("</r:Relationships>"), "{rels_empty}");
+        Document::parse(&rels_empty).expect("expanded self-closing rels must parse");
+
+        // 3) Namespace-prefixed <ct:Types>
+        let mut ct_pfx = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ct:Types xmlns:ct="http://schemas.openxmlformats.org/package/2006/content-types"><ct:Default Extension="xml" ContentType="application/xml"/></ct:Types>"#.to_string();
+        declare(&mut ct_pfx, TYPES).unwrap();
+        assert!(ct_pfx.contains("<ct:Override PartName=\"/xl/metadata.xml\""), "{ct_pfx}");
+        Document::parse(&ct_pfx).expect("prefixed Types must parse");
+
+        // 4) Self-closing <ct:Types .../>
+        let mut ct_empty = r#"<ct:Types xmlns:ct="http://schemas.openxmlformats.org/package/2006/content-types"/>"#.to_string();
+        declare(&mut ct_empty, TYPES).unwrap();
+        assert!(ct_empty.contains("<ct:Override PartName=\"/xl/metadata.xml\""), "{ct_empty}");
+        assert!(ct_empty.ends_with("</ct:Types>"), "{ct_empty}");
+        Document::parse(&ct_empty).expect("expanded self-closing Types must parse");
+
+        // 5) Invalid root tag still rejected.
+        let mut invalid = "<Other/>".to_string();
+        assert!(declare(&mut invalid, RELS).is_err());
+        assert!(declare(&mut invalid, TYPES).is_err());
     }
 }

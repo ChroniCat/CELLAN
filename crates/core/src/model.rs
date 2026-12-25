@@ -10341,9 +10341,26 @@ mod tests {
         assert_eq!(reopened.sheet(0).value(0, 0), Value::Text("初始值".into()));
         assert_eq!(reopened.sheet(0).value(0, 1), Value::Number(888.5));
     }
+
+    #[test]
+    fn h3_xml_escape_strips_illegal_xml10_control_chars_and_preserves_valid_cjk_whitespace() {
+        let raw = "财务\x00\x01\x07\x08\x0B\x0C\x0E\x1F\u{FFFE}\u{FFFF}\t\n\r&<>\"'报表";
+        let escaped = xml_escape(raw);
+        assert_eq!(escaped, "财务\t\n\r&amp;&lt;&gt;&quot;&apos;报表");
+        let doc = format!("<item v=\"{escaped}\">{escaped}</item>");
+        let parsed = roxmltree::Document::parse(&doc).expect("escaped XML must parse cleanly");
+        assert_eq!(parsed.root_element().text(), Some("财务\t\n\r&<>\"'报表"));
+    }
 }
 
-/// XML 属性/文本转义
+/// Returns `true` if `ch` is forbidden by the XML 1.0 `Char` production
+/// (control chars `< 0x20` other than `\t`, `\n`, `\r`, plus noncharacters `U+FFFE`/`U+FFFF`).
+#[inline]
+pub(crate) fn is_illegal_xml_char(ch: char) -> bool {
+    (ch < ' ' && !matches!(ch, '\t' | '\n' | '\r')) || matches!(ch, '\u{fffe}' | '\u{ffff}')
+}
+
+/// XML 属性/文本转义（同时剥离 XML 1.0 非法控制字符与 U+FFFE/U+FFFF）
 pub fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -10353,6 +10370,7 @@ pub fn xml_escape(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            c if is_illegal_xml_char(c) => {}
             _ => out.push(ch),
         }
     }

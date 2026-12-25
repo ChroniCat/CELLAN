@@ -74,7 +74,8 @@ fn sheet_rid_attr(tag: &BytesStart<'_>, rid_attr_name: &str) -> Option<String> {
 
 fn strip_calc_chain_rels(rels_xml: &[u8]) -> Result<(Vec<u8>, HashSet<String>, bool)> {
     const RELS: &str = "xl/_rels/workbook.xml.rels";
-    let mut reader = Reader::from_reader(rels_xml);
+    let text = crate::xlsx::patch_xml_text(rels_xml, RELS)?;
+    let mut reader = Reader::from_str(&text);
     let mut writer = Writer::new(Vec::new());
     let mut calc_chain_parts = HashSet::new();
     let mut removed_any = false;
@@ -116,7 +117,8 @@ fn strip_removed_overrides(
     calc_chain_parts: &HashSet<String>,
     removed_parts: &HashSet<String>,
 ) -> Result<(Vec<u8>, bool)> {
-    let mut reader = Reader::from_reader(types_xml);
+    let text = crate::xlsx::patch_xml_text(types_xml, "[Content_Types].xml")?;
+    let mut reader = Reader::from_str(&text);
     let mut writer = Writer::new(Vec::new());
     let mut removed_any = false;
     let is_removed_override = |e: &BytesStart<'_>| -> bool {
@@ -169,7 +171,7 @@ fn parse_rels_targets<R: std::io::Read + std::io::Seek>(
     else {
         return Vec::new();
     };
-    let Ok(text) = String::from_utf8(bytes) else {
+    let Ok(text) = crate::xlsx::patch_xml_text(&bytes, rels_part) else {
         return Vec::new();
     };
     let Ok(doc) = roxmltree::Document::parse(&text) else {
@@ -480,7 +482,8 @@ fn rewrite_qualifiers(text: &str, changes: &[(String, Option<String>)]) -> Strin
 }
 
 pub(super) fn rewrite_pivot_source(xml: &[u8], changes: &[(String, Option<String>)]) -> Result<Vec<u8>> {
-    let mut reader = Reader::from_reader(xml);
+    let text = crate::xlsx::patch_xml_text(xml, "xl/pivotCache/pivotCacheDefinition.xml")?;
+    let mut reader = Reader::from_str(&text);
     let mut writer = Writer::new(Vec::new());
     loop {
         let event = reader.read_event()?;
@@ -584,7 +587,8 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
             .collect();
         (wb_bytes, rels_bytes, names, targets)
     };
-    let mut reader = Reader::from_reader(xml.as_slice());
+    let wb_text = crate::xlsx::patch_xml_text(&xml, "xl/workbook.xml")?;
+    let mut reader = Reader::from_str(&wb_text);
     let mut old = Vec::new();
     let mut sheet_tag_name = String::from("sheet");
     let mut declared_rels_prefix: Option<String> = None;
@@ -688,12 +692,13 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
     // Otherwise localSheetId values refer to a shorter list here, and restoring
     // the original workbook skeleton would drop the new sheets/relationships.
     let rels = rels_from_base.context("读取基准工作簿关系失败")?;
+    let rels_text = crate::xlsx::patch_xml_text(&rels, "xl/_rels/workbook.xml.rels")?;
     let mut relationship_ids = HashSet::new();
     let mut calc_chain_parts = HashSet::new();
     if any_sheet_deleted {
         calc_chain_parts.insert("xl/calcChain.xml".to_owned());
     }
-    let mut reader = Reader::from_reader(rels.as_slice());
+    let mut reader = Reader::from_str(&rels_text);
     loop {
         match reader.read_event()? {
             Event::Empty(e) | Event::Start(e) if e.local_name().as_ref() == "Relationship" => {
@@ -768,7 +773,7 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
     }
 
     let mut writer = Writer::new(Vec::new());
-    let mut reader = Reader::from_reader(xml.as_slice());
+    let mut reader = Reader::from_str(&wb_text);
     loop {
         let event = reader.read_event()?;
         match event {
@@ -819,7 +824,7 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
         workbook = updated;
     }
     let mut writer = Writer::new(Vec::new());
-    let mut reader = Reader::from_reader(rels.as_slice());
+    let mut reader = Reader::from_str(&rels_text);
     let should_drop_rel = |e: &BytesStart<'_>| -> bool {
         if e.local_name().as_ref() != "Relationship" {
             return false;
@@ -859,8 +864,9 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
     } else {
         types
     };
+    let types_text = crate::xlsx::patch_xml_text(&types_stripped, "[Content_Types].xml")?;
     let mut writer = Writer::new(Vec::new());
-    let mut reader = Reader::from_reader(types_stripped.as_slice());
+    let mut reader = Reader::from_str(&types_text);
     loop {
         let event = reader.read_event()?;
         match &event {
