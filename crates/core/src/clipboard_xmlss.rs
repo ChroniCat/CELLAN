@@ -12,7 +12,7 @@
 //! 所以"带公式的粘贴"不需要解 OLE/BIFF：把 R1C1 折成 A1 就够了。
 
 mod columns;
-pub use columns::{sparse_column_xmlss, write_interior};
+pub use columns::{escape_xmlss_into, sparse_column_xmlss, write_interior, xmlss_border_style};
 
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -75,7 +75,11 @@ pub fn serial_to_iso(sys: crate::model::DateSystem, serial: f64) -> Option<Strin
     if ms < 0 {
         ms = 0;
     }
-    let (y, m, d) = crate::formula::serial_to_date_in(sys, day)?;
+    let (y, m, d) = if !sys.is_1904() && day == 0.0 {
+        (1899, 12, 31)
+    } else {
+        crate::formula::serial_to_date_in(sys, day)?
+    };
     let hh = ms / 3_600_000;
     let rem = ms % 3_600_000;
     let mm = rem / 60_000;
@@ -340,6 +344,59 @@ fn finish_tag_head(b: &[u8], pos: &mut usize) -> Result<bool, FastTableErr> {
     } else {
         Err(FastTableErr::Fallback)
     }
+}
+
+/// Skip the body of a non-value child element (`<Comment>`, `<PhoneticText>`, `<NamedCell>`)
+/// after its non-self-closing opening tag `>` has been consumed. Respects quoted attribute values
+/// (so `>` inside quotes cannot desync depth) and falls back to `quick-xml` on `<!` / `<?`
+/// (comments, CDATA, PIs) or malformed syntax.
+fn skip_fast_subtree(b: &[u8], pos: &mut usize) -> Result<(), FastTableErr> {
+    let len = b.len();
+    let mut i = *pos;
+    let mut depth = 1usize;
+    while depth > 0 {
+        let Some(rel) = crate::xlsx::sheets::stream::simd_memchr(b'<', &b[i..]) else {
+            return Err(FastTableErr::Fallback);
+        };
+        i += rel + 1;
+        if i >= len {
+            return Err(FastTableErr::Fallback);
+        }
+        if b[i] == b'!' || b[i] == b'?' {
+            return Err(FastTableErr::Fallback);
+        }
+        if b[i] == b'/' {
+            i += 1;
+            let nstart = i;
+            while i < len && !is_name_end(b[i]) {
+                i += 1;
+            }
+            if i == nstart {
+                return Err(FastTableErr::Fallback);
+            }
+            i = skip_ws(b, i);
+            if i >= len || b[i] != b'>' {
+                return Err(FastTableErr::Fallback);
+            }
+            i += 1;
+            depth -= 1;
+        } else {
+            let nstart = i;
+            while i < len && !is_name_end(b[i]) {
+                i += 1;
+            }
+            if i == nstart {
+                return Err(FastTableErr::Fallback);
+            }
+            while next_attr(b, &mut i)?.is_some() {}
+            let sc = finish_tag_head(b, &mut i)?;
+            if !sc {
+                depth += 1;
+            }
+        }
+    }
+    *pos = i;
+    Ok(())
 }
 
 /// 在 `<Table ...>` 与 `</Table>` 之间走单遍零拷贝字节快速路径，
@@ -750,38 +807,7 @@ fn parse_sparse_table_fast(
                                 while next_attr(b, &mut i)?.is_some() {}
                                 let child_sc = finish_tag_head(b, &mut i)?;
                                 if !child_sc {
-                                    let mut depth = 1usize;
-                                    while i < len && depth > 0 {
-                                        let Some(rel) = b[i..].iter().position(|&c| c == b'<') else {
-                                            return Err(FastTableErr::Fallback);
-                                        };
-                                        i += rel + 1;
-                                        if i >= len {
-                                            return Err(FastTableErr::Fallback);
-                                        }
-                                        if b[i] == b'/' {
-                                            i += 1;
-                                            let Some(gt) = b[i..].iter().position(|&c| c == b'>') else {
-                                                return Err(FastTableErr::Fallback);
-                                            };
-                                            i += gt + 1;
-                                            depth -= 1;
-                                        } else if b[i] == b'!' || b[i] == b'?' {
-                                            let Some(gt) = b[i..].iter().position(|&c| c == b'>') else {
-                                                return Err(FastTableErr::Fallback);
-                                            };
-                                            i += gt + 1;
-                                        } else {
-                                            let Some(gt) = b[i..].iter().position(|&c| c == b'>') else {
-                                                return Err(FastTableErr::Fallback);
-                                            };
-                                            let sc = gt > 0 && b[i + gt - 1] == b'/';
-                                            i += gt + 1;
-                                            if !sc {
-                                                depth += 1;
-                                            }
-                                        }
-                                    }
+                                    skip_fast_subtree(b, &mut i)?;
                                 }
                             } else {
                                 return Err(FastTableErr::Fallback);
@@ -923,13 +949,17 @@ struct RawCell {
     rowspan: u32,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_cell(
     e: &quick_xml::events::BytesStart<'_>,
     row: &mut Vec<RawCell>,
     r: usize,
     next_col: &mut usize,
     extent: &mut DenseExtent,
+    row_style: Option<u32>,
+    col_styles: &std::collections::HashMap<u32, u32>,
     style_lookup: &std::collections::HashMap<String, u32>,
+    occupied: &mut std::collections::HashSet<(usize, usize)>,
 ) -> Option<RawCell> {
     let col = index_attr(e, b"Index", *next_col + 1)?.checked_sub(1)?;
     let across = index_attr(e, b"MergeAcross", 0)?.checked_add(1)?;
@@ -938,11 +968,31 @@ fn prepare_cell(
         return None;
     }
     extent.include(r.checked_add(down)?, col.checked_add(across)?)?;
-    row.resize_with(row.len() + (col - *next_col), RawCell::default);
+    for c in *next_col..col {
+        if !occupied.contains(&(r, c)) {
+            let filler_style = row_style
+                .or_else(|| col_styles.get(&(c as u32)).copied())
+                .unwrap_or(0);
+            row.push(RawCell {
+                style_idx: filler_style,
+                ..Default::default()
+            });
+        }
+    }
+    if down > 1 {
+        for dr in 1..down {
+            for dc in 0..across {
+                occupied.insert((r + dr, col + dc));
+            }
+        }
+    }
     *next_col = col + across;
-    let style_idx = attr_cow(e, b"StyleID")
-        .and_then(|id| style_lookup.get(id.as_ref()).copied())
-        .unwrap_or(0);
+    let style_idx = match attr_cow(e, b"StyleID") {
+        Some(id) => style_lookup.get(id.as_ref()).copied().unwrap_or(0),
+        None => row_style
+            .or_else(|| col_styles.get(&(col as u32)).copied())
+            .unwrap_or(0),
+    };
     Some(RawCell {
         style_idx,
         formula: attr_cow(e, b"Formula").map(|f| r1c1_to_a1(&f, r as u32, col as u32)),
@@ -952,90 +1002,303 @@ fn prepare_cell(
     })
 }
 
-fn apply_style_tag(tag_local: &[u8], e: &quick_xml::events::BytesStart<'_>, cur_style: &mut Style) {
+#[derive(Clone, Default)]
+struct StylePatch {
+    parent: Option<String>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underline: Option<bool>,
+    double_underline: Option<bool>,
+    accounting_underline: Option<bool>,
+    strike: Option<bool>,
+    font: Option<String>,
+    size: Option<f32>,
+    color: Option<Option<[u8; 3]>>,
+    fill: Option<Option<[u8; 3]>>,
+    border_fallback: Option<Option<[u8; 3]>>,
+    borders: [Option<Option<[u8; 3]>>; 4],
+    num_format: Option<String>,
+    halign: Option<u8>,
+    valign: Option<u8>,
+    wrap: Option<bool>,
+}
+
+impl StylePatch {
+    fn apply_to(&self, st: &mut Style) {
+        if let Some(v) = self.bold {
+            st.bold = v;
+        }
+        if let Some(v) = self.italic {
+            st.italic = v;
+        }
+        if let Some(v) = self.underline {
+            st.underline = v;
+        }
+        if let Some(v) = self.double_underline {
+            st.double_underline = v;
+        }
+        if let Some(v) = self.accounting_underline {
+            st.accounting_underline = v;
+        }
+        if let Some(v) = self.strike {
+            st.strike = v;
+        }
+        if let Some(ref f) = self.font {
+            st.font = f.clone();
+        }
+        if let Some(sz) = self.size {
+            st.size = sz;
+        }
+        if let Some(c) = self.color {
+            st.color = c;
+        }
+        if let Some(f) = self.fill {
+            st.fill = f;
+        }
+        for i in 0..4 {
+            if let Some(side) = self.borders[i] {
+                st.borders[i] = side;
+            }
+        }
+        if let Some(fb) = self.border_fallback {
+            st.border = fb;
+        }
+        if let Some(first_side) = st.borders.iter().copied().flatten().next() {
+            if st.border.is_none() || self.borders.iter().any(|b| b.is_some()) {
+                st.border = Some(first_side);
+            }
+        } else if self.borders.iter().any(|b| matches!(b, Some(None)))
+            && self.border_fallback.is_none()
+        {
+            st.border = None;
+        }
+        if let Some(ref fmt) = self.num_format {
+            st.num_format = fmt.clone();
+        }
+        if let Some(h) = self.halign {
+            st.halign = h;
+        }
+        if let Some(v) = self.valign {
+            st.valign = v;
+        }
+        if let Some(w) = self.wrap {
+            st.wrap = w;
+        }
+    }
+}
+
+#[derive(Default)]
+struct StyleCollector {
+    order: Vec<String>,
+    patches: std::collections::HashMap<String, StylePatch>,
+    finalized: bool,
+}
+
+impl StyleCollector {
+    fn insert(&mut self, id: String, patch: StylePatch) {
+        if !self.patches.contains_key(&id) {
+            self.order.push(id.clone());
+        }
+        self.patches.insert(id, patch);
+    }
+
+    fn finalize(
+        &mut self,
+        style_table: &mut Vec<Style>,
+        style_lookup: &mut std::collections::HashMap<String, u32>,
+    ) {
+        if self.finalized {
+            return;
+        }
+        self.finalized = true;
+        let mut cache: std::collections::HashMap<String, Style> =
+            std::collections::HashMap::with_capacity(self.order.len());
+        let mut visiting: Vec<&str> = Vec::new();
+        for id in &self.order {
+            let Some((key, _)) = self.patches.get_key_value(id) else {
+                continue;
+            };
+            let st = resolve_style_patch(key.as_str(), &self.patches, &mut cache, &mut visiting);
+            if st == Style::default() {
+                style_lookup.insert(id.clone(), 0);
+            } else {
+                let idx = style_table.len() as u32;
+                style_table.push(st);
+                style_lookup.insert(id.clone(), idx);
+            }
+        }
+    }
+}
+
+fn resolve_style_patch<'a>(
+    id: &'a str,
+    patches: &'a std::collections::HashMap<String, StylePatch>,
+    cache: &mut std::collections::HashMap<String, Style>,
+    visiting: &mut Vec<&'a str>,
+) -> Style {
+    if let Some(found) = cache.get(id) {
+        return found.clone();
+    }
+    if visiting.len() >= 16 || visiting.contains(&id) {
+        return Style::default();
+    }
+    let Some(patch) = patches.get(id) else {
+        return Style::default();
+    };
+    visiting.push(id);
+    let mut st = match patch.parent.as_deref() {
+        Some(parent_id) if !parent_id.is_empty() && parent_id != id => {
+            resolve_style_patch(parent_id, patches, cache, visiting)
+        }
+        _ => Style::default(),
+    };
+    visiting.pop();
+    patch.apply_to(&mut st);
+    cache.insert(id.to_string(), st.clone());
+    st
+}
+
+fn apply_style_patch_tag(
+    tag_local: &[u8],
+    e: &quick_xml::events::BytesStart<'_>,
+    patch: &mut StylePatch,
+) {
     match tag_local {
         b"Font" => {
-            cur_style.bold = matches!(attr_cow(e, b"Bold").as_deref(), Some("1" | "true"));
-            cur_style.italic = matches!(attr_cow(e, b"Italic").as_deref(), Some("1" | "true"));
-            let underline = attr_cow(e, b"Underline");
-            let kind = underline.as_deref().unwrap_or_default();
-            cur_style.underline = !kind.is_empty() && !kind.eq_ignore_ascii_case("None")
-                && kind != "0" && !kind.eq_ignore_ascii_case("false");
-            cur_style.double_underline = kind.eq_ignore_ascii_case("Double") || kind.eq_ignore_ascii_case("DoubleAccounting");
-            cur_style.accounting_underline = kind.eq_ignore_ascii_case("SingleAccounting") || kind.eq_ignore_ascii_case("DoubleAccounting");
-            cur_style.strike = matches!(attr_cow(e, b"StrikeThrough").as_deref(), Some("1" | "true"));
-            cur_style.font = attr_cow(e, b"FontName").map(|c| c.into_owned()).unwrap_or_default();
+            if let Some(v) = attr_cow(e, b"Bold") {
+                patch.bold = Some(matches!(v.as_ref(), "1" | "true"));
+            }
+            if let Some(v) = attr_cow(e, b"Italic") {
+                patch.italic = Some(matches!(v.as_ref(), "1" | "true"));
+            }
+            if let Some(v) = attr_cow(e, b"Underline") {
+                let kind = v.as_ref();
+                let u = !kind.is_empty()
+                    && !kind.eq_ignore_ascii_case("None")
+                    && kind != "0"
+                    && !kind.eq_ignore_ascii_case("false");
+                patch.underline = Some(u);
+                patch.double_underline = Some(
+                    kind.eq_ignore_ascii_case("Double")
+                        || kind.eq_ignore_ascii_case("DoubleAccounting"),
+                );
+                patch.accounting_underline = Some(
+                    kind.eq_ignore_ascii_case("SingleAccounting")
+                        || kind.eq_ignore_ascii_case("DoubleAccounting"),
+                );
+            }
+            if let Some(v) = attr_cow(e, b"StrikeThrough") {
+                patch.strike = Some(matches!(v.as_ref(), "1" | "true"));
+            }
+            if let Some(v) = attr_cow(e, b"FontName") {
+                patch.font = Some(v.into_owned());
+            }
             if let Some(sz) = attr_cow(e, b"Size").and_then(|s| s.parse::<f32>().ok()) {
-                if sz > 0.0 {
-                    cur_style.size = sz;
+                if sz.is_finite() && sz > 0.0 && sz <= 409.0 {
+                    patch.size = Some(sz);
                 }
             }
-            cur_style.color = attr_cow(e, b"Color").and_then(|c| hex_rgb(&c));
+            if let Some(rgb) = attr_cow(e, b"Color").and_then(|c| hex_rgb(&c)) {
+                patch.color = Some(Some(rgb));
+            }
         }
         b"Interior" => {
-            let pattern = attr_cow(e, b"Pattern");
-            if pattern.as_deref().is_some_and(|p| !p.is_empty() && p != "None") {
-                cur_style.fill = attr_cow(e, b"Color").and_then(|c| hex_rgb(&c));
+            if let Some(pattern) = attr_cow(e, b"Pattern") {
+                if pattern.is_empty() || pattern.eq_ignore_ascii_case("None") {
+                    patch.fill = Some(None);
+                } else if let Some(rgb) = attr_cow(e, b"Color").and_then(|c| hex_rgb(&c)) {
+                    patch.fill = Some(Some(rgb));
+                }
             }
         }
         b"Border" => {
             let line_style = attr_cow(e, b"LineStyle");
-            let explicit_none = line_style.as_deref().is_some_and(|ls| ls.eq_ignore_ascii_case("None"));
+            let explicit_none = line_style
+                .as_deref()
+                .is_some_and(|ls| ls.eq_ignore_ascii_case("None"));
+            let pos = attr_cow(e, b"Position");
             if explicit_none {
+                match pos.as_deref() {
+                    Some("Top") => patch.borders[0] = Some(None),
+                    Some("Bottom") => patch.borders[1] = Some(None),
+                    Some("Left") => patch.borders[2] = Some(None),
+                    Some("Right") => patch.borders[3] = Some(None),
+                    None => patch.border_fallback = Some(None),
+                    Some(_) => {}
+                }
                 return;
             }
             let color = attr_cow(e, b"Color").and_then(|c| hex_rgb(&c));
             let has_line = line_style.as_deref().is_some_and(|ls| !ls.is_empty())
                 || attr_cow(e, b"Weight").is_some();
             if let Some(rgb) = color.or_else(|| has_line.then_some([0, 0, 0])) {
-                match attr_cow(e, b"Position").as_deref() {
-                    Some("Top") => cur_style.borders[0] = Some(rgb),
-                    Some("Bottom") => cur_style.borders[1] = Some(rgb),
-                    Some("Left") => cur_style.borders[2] = Some(rgb),
-                    Some("Right") => cur_style.borders[3] = Some(rgb),
-                    _ => {}
+                match pos.as_deref() {
+                    Some("Top") => patch.borders[0] = Some(Some(rgb)),
+                    Some("Bottom") => patch.borders[1] = Some(Some(rgb)),
+                    Some("Left") => patch.borders[2] = Some(Some(rgb)),
+                    Some("Right") => patch.borders[3] = Some(Some(rgb)),
+                    None => patch.border_fallback = Some(Some(rgb)),
+                    Some(_) => {}
                 }
-                cur_style.border.get_or_insert(rgb);
             }
         }
         b"NumberFormat" => {
             if let Some(f) = attr_cow(e, b"Format") {
-                cur_style.num_format = normalize_num_format(&f);
+                patch.num_format = Some(normalize_num_format(&f));
             }
         }
         b"Alignment" => {
-            cur_style.halign = match attr_cow(e, b"Horizontal").as_deref() {
-                Some("Left") => 1,
-                Some("Center") => 2,
-                Some("Right") => 3,
-                _ => 0,
-            };
-            cur_style.valign = match attr_cow(e, b"Vertical").as_deref() {
-                Some("Top") => 2,
-                Some("Center") => 1,
-                _ => 0,
-            };
-            cur_style.wrap = matches!(attr_cow(e, b"WrapText").as_deref(), Some("1" | "true"));
+            if let Some(h) = attr_cow(e, b"Horizontal") {
+                patch.halign = Some(match h.as_ref() {
+                    "Left" => 1,
+                    "Center" => 2,
+                    "Right" => 3,
+                    _ => 0,
+                });
+            }
+            if let Some(v) = attr_cow(e, b"Vertical") {
+                patch.valign = Some(match v.as_ref() {
+                    "Top" => 2,
+                    "Center" => 1,
+                    _ => 0,
+                });
+            }
+            if let Some(w) = attr_cow(e, b"WrapText") {
+                patch.wrap = Some(matches!(w.as_ref(), "1" | "true"));
+            }
         }
         _ => {}
     }
 }
 
-/// 解析整份 XML Spreadsheet；不是这个格式（没有 Workbook/Worksheet）就返回空
+/// 解析整份 XML Spreadsheet；不是这个格式（没有 Workbook/Worksheet）或截断就返回空
 pub fn parse(xml: &str) -> Block {
     let mut style_table: Vec<Style> = vec![Style::default()];
     let mut style_lookup: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut style_collector = StyleCollector::default();
     let mut col_styles: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut raw_rows: Vec<Vec<RawCell>> = Vec::new();
+    let mut row_next_col: Vec<usize> = Vec::new();
+    let mut row_styles_by_row: Vec<Option<u32>> = Vec::new();
+    let mut has_any_row_style = false;
+    let mut occupied: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
     let mut r = Reader::from_str(xml);
     r.config_mut().trim_text(false);
 
     let mut style_id = String::new();
-    let mut cur_style = Style::default();
+    let mut cur_patch = StylePatch::default();
     let mut in_style = false;
+
+    let mut saw_workbook = false;
+    let mut saw_worksheet = false;
+    let mut in_table = false;
+    let mut saw_table_end = false;
+    let mut in_row = false;
+    let mut cur_row_style: Option<u32> = None;
 
     let mut row: Vec<RawCell> = Vec::new();
     let mut cur: Option<RawCell> = None;
+    let mut comment_depth: usize = 0;
     let mut data_type = Kind::Number;
     let mut in_data = false;
     let mut text = String::new();
@@ -1048,22 +1311,35 @@ pub fn parse(xml: &str) -> Block {
                 let qname = e.name();
                 let n = local_bytes(qname.as_ref().as_bytes());
                 match n {
+                    b"Workbook" => saw_workbook = true,
+                    b"Worksheet" => {
+                        style_collector.finalize(&mut style_table, &mut style_lookup);
+                        saw_worksheet = true;
+                    }
                     b"Style" => {
                         in_style = true;
                         style_id = attr_cow(&e, b"ID").map(|c| c.into_owned()).unwrap_or_default();
-                        cur_style = Style::default();
+                        cur_patch = StylePatch {
+                            parent: attr_cow(&e, b"Parent").map(|c| c.into_owned()),
+                            ..Default::default()
+                        };
                     }
                     b"Font" | b"Interior" | b"Border" | b"NumberFormat" | b"Alignment" if in_style => {
-                        apply_style_tag(n, &e, &mut cur_style);
+                        apply_style_patch_tag(n, &e, &mut cur_patch);
                     }
                     b"Table" => {
+                        style_collector.finalize(&mut style_table, &mut style_lookup);
                         let dims = index_attr(&e, b"ExpandedRowCount", 0)
                             .zip(index_attr(&e, b"ExpandedColumnCount", 0));
                         if dims.and_then(|(rows, cols)| extent.include(rows, cols)).is_none() {
                             return Block::default();
                         }
+                        in_table = true;
                     }
                     b"Column" => {
+                        if !in_table || in_row {
+                            return Block::default();
+                        }
                         let Some(c_idx) = index_attr(&e, b"Index", col_cursor + 1).and_then(|v| v.checked_sub(1)) else {
                             return Block::default();
                         };
@@ -1085,20 +1361,49 @@ pub fn parse(xml: &str) -> Block {
                         col_cursor = c_idx + c_span;
                     }
                     b"Row" => {
+                        if !in_table || in_row {
+                            return Block::default();
+                        }
                         let Some((ri, span)) = prepare_row(&e, raw_rows.len(), &mut extent) else {
                             return Block::default();
                         };
                         raw_rows.resize_with(ri, Vec::new);
+                        row_next_col.resize(ri, 0);
+                        row_styles_by_row.resize(ri, None);
+                        cur_row_style = attr_cow(&e, b"StyleID")
+                            .and_then(|id| style_lookup.get(id.as_ref()).copied())
+                            .filter(|&id| id != 0);
+                        if cur_row_style.is_some() {
+                            has_any_row_style = true;
+                        }
                         (row_index, row_span, next_col) = (ri, span, 0);
+                        in_row = true;
                         row.clear();
                     }
                     b"Cell" => {
-                        cur = prepare_cell(&e, &mut row, row_index, &mut next_col, &mut extent, &style_lookup);
+                        if !in_row || cur.is_some() {
+                            return Block::default();
+                        }
+                        cur = prepare_cell(
+                            &e,
+                            &mut row,
+                            row_index,
+                            &mut next_col,
+                            &mut extent,
+                            cur_row_style,
+                            &col_styles,
+                            &style_lookup,
+                            &mut occupied,
+                        );
                         if cur.is_none() {
                             return Block::default();
                         }
+                        comment_depth = 0;
                     }
-                    b"Data" => {
+                    b"Comment" => {
+                        comment_depth += 1;
+                    }
+                    b"Data" if comment_depth == 0 => {
                         data_type = match attr_cow(&e, b"Type").as_deref() {
                             Some("String") => Kind::Text,
                             Some("Boolean") => Kind::Bool,
@@ -1116,15 +1421,47 @@ pub fn parse(xml: &str) -> Block {
                 let qname = e.name();
                 let n = local_bytes(qname.as_ref().as_bytes());
                 if in_style {
-                    apply_style_tag(n, &e, &mut cur_style);
+                    apply_style_patch_tag(n, &e, &mut cur_patch);
+                } else if n == b"Style" {
+                    let sid = attr_cow(&e, b"ID").map(|c| c.into_owned()).unwrap_or_default();
+                    let patch = StylePatch {
+                        parent: attr_cow(&e, b"Parent").map(|c| c.into_owned()),
+                        ..Default::default()
+                    };
+                    style_collector.insert(sid, patch);
+                } else if n == b"Worksheet" {
+                    style_collector.finalize(&mut style_table, &mut style_lookup);
+                    saw_worksheet = true;
+                } else if n == b"Table" {
+                    style_collector.finalize(&mut style_table, &mut style_lookup);
+                    let dims = index_attr(&e, b"ExpandedRowCount", 0)
+                        .zip(index_attr(&e, b"ExpandedColumnCount", 0));
+                    if dims.and_then(|(rows, cols)| extent.include(rows, cols)).is_none() {
+                        return Block::default();
+                    }
+                    saw_table_end = true;
                 } else if n == b"Cell" {
-                    let Some(cell) =
-                        prepare_cell(&e, &mut row, row_index, &mut next_col, &mut extent, &style_lookup)
-                    else {
+                    if !in_row || cur.is_some() {
+                        return Block::default();
+                    }
+                    let Some(cell) = prepare_cell(
+                        &e,
+                        &mut row,
+                        row_index,
+                        &mut next_col,
+                        &mut extent,
+                        cur_row_style,
+                        &col_styles,
+                        &style_lookup,
+                        &mut occupied,
+                    ) else {
                         return Block::default();
                     };
                     row.push(cell);
                 } else if n == b"Column" {
+                    if !in_table || in_row {
+                        return Block::default();
+                    }
                     let Some(c_idx) = index_attr(&e, b"Index", col_cursor + 1).and_then(|v| v.checked_sub(1)) else {
                         return Block::default();
                     };
@@ -1145,10 +1482,24 @@ pub fn parse(xml: &str) -> Block {
                     }
                     col_cursor = c_idx + c_span;
                 } else if n == b"Row" {
+                    if !in_table || in_row {
+                        return Block::default();
+                    }
                     let Some((ri, span)) = prepare_row(&e, raw_rows.len(), &mut extent) else {
                         return Block::default();
                     };
+                    raw_rows.resize_with(ri, Vec::new);
+                    row_next_col.resize(ri, 0);
+                    row_styles_by_row.resize(ri, None);
+                    let rsty = attr_cow(&e, b"StyleID")
+                        .and_then(|id| style_lookup.get(id.as_ref()).copied())
+                        .filter(|&id| id != 0);
+                    if rsty.is_some() {
+                        has_any_row_style = true;
+                    }
                     raw_rows.resize_with(ri + span, Vec::new);
+                    row_next_col.resize(ri + span, 0);
+                    row_styles_by_row.resize(ri + span, rsty);
                 }
             }
             Ok(Event::GeneralRef(r_ref)) => {
@@ -1180,21 +1531,29 @@ pub fn parse(xml: &str) -> Block {
                     }
                 }
             }
+            Ok(Event::CData(cd)) => {
+                if in_data {
+                    text.push_str(cd.as_ref());
+                }
+            }
             Ok(Event::End(e)) => {
                 let qname = e.name();
                 let n = local_bytes(qname.as_ref().as_bytes());
                 match n {
                     b"Style" => {
                         in_style = false;
-                        if cur_style == Style::default() {
-                            style_lookup.insert(std::mem::take(&mut style_id), 0);
-                        } else {
-                            let idx = style_table.len() as u32;
-                            style_table.push(std::mem::take(&mut cur_style));
-                            style_lookup.insert(std::mem::take(&mut style_id), idx);
-                        }
+                        style_collector.insert(
+                            std::mem::take(&mut style_id),
+                            std::mem::take(&mut cur_patch),
+                        );
                     }
-                    b"Data" => {
+                    b"Styles" => {
+                        style_collector.finalize(&mut style_table, &mut style_lookup);
+                    }
+                    b"Comment" => {
+                        comment_depth = comment_depth.saturating_sub(1);
+                    }
+                    b"Data" if comment_depth == 0 => {
                         in_data = false;
                         if let Some(c) = cur.as_mut() {
                             c.text = std::mem::take(&mut text);
@@ -1202,13 +1561,33 @@ pub fn parse(xml: &str) -> Block {
                         }
                     }
                     b"Cell" => {
+                        comment_depth = 0;
+                        in_data = false;
                         if let Some(c) = cur.take() {
                             row.push(c);
                         }
                     }
                     b"Row" => {
+                        if !in_row || cur.is_some() {
+                            return Block::default();
+                        }
+                        in_row = false;
                         raw_rows.push(std::mem::take(&mut row));
-                        raw_rows.resize_with(row_index + row_span, Vec::new);
+                        row_next_col.push(next_col);
+                        row_styles_by_row.push(cur_row_style);
+                        if row_span > 1 {
+                            raw_rows.resize_with(row_index + row_span, Vec::new);
+                            row_next_col.resize(row_index + row_span, 0);
+                            row_styles_by_row.resize(row_index + row_span, cur_row_style);
+                        }
+                        cur_row_style = None;
+                    }
+                    b"Table" => {
+                        if !in_table || in_row || cur.is_some() {
+                            return Block::default();
+                        }
+                        in_table = false;
+                        saw_table_end = true;
                     }
                     b"Worksheet" => break,
                     _ => {}
@@ -1220,24 +1599,48 @@ pub fn parse(xml: &str) -> Block {
         }
     }
 
-    if !col_styles.is_empty() && extent.rows > 0 && extent.cols > 0 {
-        if raw_rows.len() < extent.rows {
+    if !saw_workbook
+        || !saw_worksheet
+        || !saw_table_end
+        || in_table
+        || in_row
+        || cur.is_some()
+        || in_data
+        || in_style
+    {
+        return Block::default();
+    }
+
+    if (!col_styles.is_empty() || has_any_row_style) && extent.rows > 0 && extent.cols > 0 {
+        if !col_styles.is_empty() && raw_rows.len() < extent.rows {
             raw_rows.resize_with(extent.rows, Vec::new);
+            row_next_col.resize(extent.rows, 0);
+            row_styles_by_row.resize(extent.rows, None);
         }
-        let max_styled_col = col_styles.keys().copied().max().unwrap_or(0) as usize;
-        for row_vec in &mut raw_rows {
-            if row_vec.len() <= max_styled_col {
-                row_vec.resize_with(max_styled_col + 1, RawCell::default);
-            }
-            for (&cc, &sid) in &col_styles {
-                let ci = cc as usize;
-                if row_vec[ci].style_idx == 0
-                    && row_vec[ci].text.is_empty()
-                    && row_vec[ci].formula.is_none()
-                    && row_vec[ci].colspan == 0
-                    && row_vec[ci].rowspan == 0
-                {
-                    row_vec[ci].style_idx = sid;
+        let col_target = col_styles
+            .keys()
+            .copied()
+            .max()
+            .map_or(0, |m| m as usize + 1);
+        for r_idx in 0..raw_rows.len() {
+            let rsty = row_styles_by_row[r_idx];
+            let target_cols = if rsty.is_some() {
+                extent.cols.max(col_target)
+            } else {
+                col_target
+            };
+            let start_c = row_next_col[r_idx];
+            if start_c < target_cols {
+                for c in start_c..target_cols {
+                    if !occupied.contains(&(r_idx, c)) {
+                        let sid = rsty
+                            .or_else(|| col_styles.get(&(c as u32)).copied())
+                            .unwrap_or(0);
+                        raw_rows[r_idx].push(RawCell {
+                            style_idx: sid,
+                            ..Default::default()
+                        });
+                    }
                 }
             }
         }
@@ -1274,6 +1677,7 @@ pub fn parse_sparse(xml: &str) -> Option<SparseBlock> {
 
     let mut styles: Vec<Style> = vec![Style::default()];
     let mut style_lookup: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut style_collector = StyleCollector::default();
     let mut col_styles: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut cells: Vec<SparseCell> = Vec::new();
 
@@ -1281,10 +1685,15 @@ pub fn parse_sparse(xml: &str) -> Option<SparseBlock> {
     r.config_mut().trim_text(false);
 
     let mut style_id = String::new();
-    let mut cur_style = Style::default();
+    let mut cur_patch = StylePatch::default();
     let mut in_style = false;
 
+    let mut saw_workbook = false;
+    let mut saw_worksheet = false;
     let mut saw_table = false;
+    let mut in_table = false;
+    let mut saw_table_end = false;
+    let mut in_row = false;
     let mut full_columns = false;
     let mut date1904 = false;
     let mut max_rows = 0usize;
@@ -1297,6 +1706,7 @@ pub fn parse_sparse(xml: &str) -> Option<SparseBlock> {
     let mut next_col = 0usize;
 
     let mut cur: Option<(SparseCell, bool)> = None;
+    let mut comment_depth: usize = 0;
     let mut data_type = Kind::Number;
     let mut in_data = false;
     let mut text = String::new();
@@ -1366,16 +1776,25 @@ pub fn parse_sparse(xml: &str) -> Option<SparseBlock> {
                 let qname = e.name();
                 let n = local_bytes(qname.as_ref().as_bytes());
                 match n {
+                    b"Workbook" => saw_workbook = true,
+                    b"Worksheet" => {
+                        style_collector.finalize(&mut styles, &mut style_lookup);
+                        saw_worksheet = true;
+                    }
                     b"Date1904" => date1904 = true,
                     b"Style" => {
                         in_style = true;
                         style_id = attr_cow(&e, b"ID").map(|c| c.into_owned()).unwrap_or_default();
-                        cur_style = Style::default();
+                        cur_patch = StylePatch {
+                            parent: attr_cow(&e, b"Parent").map(|c| c.into_owned()),
+                            ..Default::default()
+                        };
                     }
                     b"Font" | b"Interior" | b"Border" | b"NumberFormat" | b"Alignment" if in_style => {
-                        apply_style_tag(n, &e, &mut cur_style);
+                        apply_style_patch_tag(n, &e, &mut cur_patch);
                     }
                     b"Table" => {
+                        style_collector.finalize(&mut styles, &mut style_lookup);
                         saw_table = true;
                         let dims = index_attr(&e, b"ExpandedRowCount", 0)
                             .zip(index_attr(&e, b"ExpandedColumnCount", 0));
@@ -1396,17 +1815,31 @@ pub fn parse_sparse(xml: &str) -> Option<SparseBlock> {
                             &mut max_rows,
                             &mut max_cols,
                         ) {
-                            Ok(_end_pos) => break,
+                            Ok(_end_pos) => {
+                                saw_table_end = true;
+                                in_table = false;
+                                break;
+                            }
                             Err(FastTableErr::Reject) => return None,
                             Err(FastTableErr::Fallback) => {
                                 cells.clear();
                                 col_styles.clear();
                                 max_rows = saved_mr;
                                 max_cols = saved_mc;
+                                col_cursor = 0;
+                                row_cursor = 0;
+                                in_row = false;
+                                cur = None;
+                                comment_depth = 0;
+                                in_data = false;
+                                in_table = true;
                             }
                         }
                     }
                     b"Column" => {
+                        if !in_table || in_row {
+                            return None;
+                        }
                         let c_idx = index_attr(&e, b"Index", col_cursor + 1)?.checked_sub(1)?;
                         let c_span = index_attr(&e, b"Span", 0)?.checked_add(1)?;
                         if c_idx < col_cursor {
@@ -1423,6 +1856,9 @@ pub fn parse_sparse(xml: &str) -> Option<SparseBlock> {
                         col_cursor = c_idx + c_span;
                     }
                     b"Row" => {
+                        if !in_table || in_row {
+                            return None;
+                        }
                         let ri = index_attr(&e, b"Index", row_cursor + 1)?.checked_sub(1)?;
                         let span = index_attr(&e, b"Span", 0)?.checked_add(1)?;
                         if ri < row_cursor {
@@ -1435,8 +1871,12 @@ pub fn parse_sparse(xml: &str) -> Option<SparseBlock> {
                             .and_then(|id| style_lookup.get(id.as_ref()).copied())
                             .filter(|&id| id != 0);
                         next_col = 0;
+                        in_row = true;
                     }
                     b"Cell" => {
+                        if !in_row || cur.is_some() {
+                            return None;
+                        }
                         let cell = parse_sparse_cell(
                             &e,
                             row_index,
@@ -1448,8 +1888,12 @@ pub fn parse_sparse(xml: &str) -> Option<SparseBlock> {
                             &style_lookup,
                         )?;
                         cur = Some((cell, false));
+                        comment_depth = 0;
                     }
-                    b"Data" => {
+                    b"Comment" => {
+                        comment_depth += 1;
+                    }
+                    b"Data" if comment_depth == 0 => {
                         data_type = match attr_cow(&e, b"Type").as_deref() {
                             Some("String") => Kind::Text,
                             Some("Boolean") => Kind::Bool,
@@ -1467,12 +1911,26 @@ pub fn parse_sparse(xml: &str) -> Option<SparseBlock> {
                 let qname = e.name();
                 let n = local_bytes(qname.as_ref().as_bytes());
                 if in_style {
-                    apply_style_tag(n, &e, &mut cur_style);
+                    apply_style_patch_tag(n, &e, &mut cur_patch);
                 } else {
                     match n {
                         b"Date1904" => date1904 = true,
+                        b"Style" => {
+                            let sid = attr_cow(&e, b"ID").map(|c| c.into_owned()).unwrap_or_default();
+                            let patch = StylePatch {
+                                parent: attr_cow(&e, b"Parent").map(|c| c.into_owned()),
+                                ..Default::default()
+                            };
+                            style_collector.insert(sid, patch);
+                        }
+                        b"Worksheet" => {
+                            style_collector.finalize(&mut styles, &mut style_lookup);
+                            saw_worksheet = true;
+                        }
                         b"Table" => {
+                            style_collector.finalize(&mut styles, &mut style_lookup);
                             saw_table = true;
+                            saw_table_end = true;
                             let (er, ec) = index_attr(&e, b"ExpandedRowCount", 0)
                                 .zip(index_attr(&e, b"ExpandedColumnCount", 0))?;
                             include_bounds(er, ec, &mut max_rows, &mut max_cols)?;
@@ -1481,6 +1939,9 @@ pub fn parse_sparse(xml: &str) -> Option<SparseBlock> {
                             }
                         }
                         b"Column" => {
+                            if !in_table || in_row {
+                                return None;
+                            }
                             let c_idx = index_attr(&e, b"Index", col_cursor + 1)?.checked_sub(1)?;
                             let c_span = index_attr(&e, b"Span", 0)?.checked_add(1)?;
                             if c_idx < col_cursor {
@@ -1497,6 +1958,9 @@ pub fn parse_sparse(xml: &str) -> Option<SparseBlock> {
                             col_cursor = c_idx + c_span;
                         }
                         b"Row" => {
+                            if !in_table || in_row {
+                                return None;
+                            }
                             let ri = index_attr(&e, b"Index", row_cursor + 1)?.checked_sub(1)?;
                             let span = index_attr(&e, b"Span", 0)?.checked_add(1)?;
                             if ri < row_cursor {
@@ -1506,6 +1970,9 @@ pub fn parse_sparse(xml: &str) -> Option<SparseBlock> {
                             row_cursor = ri + span;
                         }
                         b"Cell" => {
+                            if !in_row || cur.is_some() {
+                                return None;
+                            }
                             let cell = parse_sparse_cell(
                                 &e,
                                 row_index,
@@ -1551,21 +2018,29 @@ pub fn parse_sparse(xml: &str) -> Option<SparseBlock> {
                     }
                 }
             }
+            Ok(Event::CData(cd)) => {
+                if in_data {
+                    text.push_str(cd.as_ref());
+                }
+            }
             Ok(Event::End(e)) => {
                 let qname = e.name();
                 let n = local_bytes(qname.as_ref().as_bytes());
                 match n {
                     b"Style" => {
                         in_style = false;
-                        if cur_style == Style::default() {
-                            style_lookup.insert(std::mem::take(&mut style_id), 0);
-                        } else {
-                            let idx = styles.len() as u32;
-                            styles.push(std::mem::take(&mut cur_style));
-                            style_lookup.insert(std::mem::take(&mut style_id), idx);
-                        }
+                        style_collector.insert(
+                            std::mem::take(&mut style_id),
+                            std::mem::take(&mut cur_patch),
+                        );
                     }
-                    b"Data" => {
+                    b"Styles" => {
+                        style_collector.finalize(&mut styles, &mut style_lookup);
+                    }
+                    b"Comment" => {
+                        comment_depth = comment_depth.saturating_sub(1);
+                    }
+                    b"Data" if comment_depth == 0 => {
                         in_data = false;
                         if let Some((c, had_data)) = cur.as_mut() {
                             c.text = std::mem::take(&mut text);
@@ -1574,13 +2049,26 @@ pub fn parse_sparse(xml: &str) -> Option<SparseBlock> {
                         }
                     }
                     b"Cell" => {
+                        comment_depth = 0;
+                        in_data = false;
                         if let Some((c, had_data)) = cur.take() {
                             push_if_meaningful(&mut cells, c, had_data)?;
                         }
                     }
                     b"Row" => {
+                        if !in_row || cur.is_some() {
+                            return None;
+                        }
+                        in_row = false;
                         row_cursor = row_index + row_span;
                         row_style_idx = None;
+                    }
+                    b"Table" => {
+                        if !in_table || in_row || cur.is_some() {
+                            return None;
+                        }
+                        in_table = false;
+                        saw_table_end = true;
                     }
                     b"Worksheet" => break,
                     _ => {}
@@ -1592,7 +2080,18 @@ pub fn parse_sparse(xml: &str) -> Option<SparseBlock> {
         }
     }
 
-    if !saw_table || max_rows == 0 || max_cols == 0 {
+    if !saw_workbook
+        || !saw_worksheet
+        || !saw_table
+        || !saw_table_end
+        || in_table
+        || in_row
+        || cur.is_some()
+        || in_data
+        || in_style
+        || max_rows == 0
+        || max_cols == 0
+    {
         return None;
     }
     Some(SparseBlock {
@@ -1632,6 +2131,47 @@ pub struct BorrowedSparseBlock<'a> {
     pub cells: Vec<BorrowedSparseCell<'a>>,
 }
 
+fn owned_sparse_to_borrowed<'a>(
+    owned: SparseBlock,
+    values_only: bool,
+) -> BorrowedSparseBlock<'a> {
+    BorrowedSparseBlock {
+        rows: owned.rows,
+        cols: owned.cols,
+        full_columns: owned.full_columns,
+        date1904: owned.date1904,
+        styles: if values_only {
+            vec![Style::default()]
+        } else {
+            owned.styles
+        },
+        col_styles: if values_only {
+            Vec::new()
+        } else {
+            owned.col_styles
+        },
+        cells: owned
+            .cells
+            .into_iter()
+            .map(|c| BorrowedSparseCell {
+                row: c.row,
+                col: c.col,
+                text: std::borrow::Cow::Owned(c.text),
+                kind: c.kind,
+                r1c1_formula: if values_only {
+                    None
+                } else {
+                    c.r1c1_formula.map(std::borrow::Cow::Owned)
+                },
+                style_idx: if values_only { 0 } else { c.style_idx },
+                has_explicit_style: !values_only && c.has_explicit_style,
+                colspan: if values_only { 1 } else { c.colspan },
+                rowspan: if values_only { 1 } else { c.rowspan },
+            })
+            .collect(),
+    }
+}
+
 /// Zero-copy fast parser for `<Table>` body into `BorrowedSparseCell<'a>`, skipping `<Styles>`
 /// entirely when `values_only == true`.
 pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<BorrowedSparseBlock<'a>> {
@@ -1640,13 +2180,16 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
 
     let mut styles: Vec<Style> = vec![Style::default()];
     let mut style_lookup: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut style_collector = StyleCollector::default();
     let mut col_styles: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
 
     let mut r = Reader::from_str(xml);
     r.config_mut().trim_text(false);
     let mut style_id = String::new();
-    let mut cur_style = Style::default();
+    let mut cur_patch = StylePatch::default();
     let mut in_style = false;
+    let mut saw_workbook = false;
+    let mut saw_worksheet = false;
     let mut date1904 = false;
     let mut max_rows = 0usize;
     let mut max_cols = 0usize;
@@ -1660,18 +2203,34 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
                 let qname = e.name();
                 let n = local_bytes(qname.as_ref().as_bytes());
                 match n {
+                    b"Workbook" => saw_workbook = true,
+                    b"Worksheet" => {
+                        if !values_only {
+                            style_collector.finalize(&mut styles, &mut style_lookup);
+                        }
+                        saw_worksheet = true;
+                    }
                     b"Date1904" => date1904 = true,
                     b"Style" if !values_only => {
                         in_style = true;
                         style_id = attr_cow(&e, b"ID").map(|c| c.into_owned()).unwrap_or_default();
-                        cur_style = Style::default();
+                        cur_patch = StylePatch {
+                            parent: attr_cow(&e, b"Parent").map(|c| c.into_owned()),
+                            ..Default::default()
+                        };
                     }
                     b"Font" | b"Interior" | b"Border" | b"NumberFormat" | b"Alignment"
                         if in_style && !values_only =>
                     {
-                        apply_style_tag(n, &e, &mut cur_style);
+                        apply_style_patch_tag(n, &e, &mut cur_patch);
                     }
                     b"Table" => {
+                        if !saw_workbook || !saw_worksheet {
+                            return None;
+                        }
+                        if !values_only {
+                            style_collector.finalize(&mut styles, &mut style_lookup);
+                        }
                         let (er, ec) = index_attr(&e, b"ExpandedRowCount", 0)
                             .zip(index_attr(&e, b"ExpandedColumnCount", 0))?;
                         max_rows = max_rows.max(er);
@@ -1692,10 +2251,28 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
                 let qname = e.name();
                 let n = local_bytes(qname.as_ref().as_bytes());
                 if in_style && !values_only {
-                    apply_style_tag(n, &e, &mut cur_style);
+                    apply_style_patch_tag(n, &e, &mut cur_patch);
+                } else if n == b"Style" && !values_only {
+                    let sid = attr_cow(&e, b"ID").map(|c| c.into_owned()).unwrap_or_default();
+                    let patch = StylePatch {
+                        parent: attr_cow(&e, b"Parent").map(|c| c.into_owned()),
+                        ..Default::default()
+                    };
+                    style_collector.insert(sid, patch);
                 } else if n == b"Date1904" {
                     date1904 = true;
+                } else if n == b"Worksheet" {
+                    if !values_only {
+                        style_collector.finalize(&mut styles, &mut style_lookup);
+                    }
+                    saw_worksheet = true;
                 } else if n == b"Table" {
+                    if !saw_workbook || !saw_worksheet {
+                        return None;
+                    }
+                    if !values_only {
+                        style_collector.finalize(&mut styles, &mut style_lookup);
+                    }
                     let (er, ec) = index_attr(&e, b"ExpandedRowCount", 0)
                         .zip(index_attr(&e, b"ExpandedColumnCount", 0))?;
                     max_rows = max_rows.max(er);
@@ -1715,13 +2292,12 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
                 let n = local_bytes(qname.as_ref().as_bytes());
                 if n == b"Style" && !values_only {
                     in_style = false;
-                    if cur_style == Style::default() {
-                        style_lookup.insert(std::mem::take(&mut style_id), 0);
-                    } else {
-                        let idx = styles.len() as u32;
-                        styles.push(std::mem::take(&mut cur_style));
-                        style_lookup.insert(std::mem::take(&mut style_id), idx);
-                    }
+                    style_collector.insert(
+                        std::mem::take(&mut style_id),
+                        std::mem::take(&mut cur_patch),
+                    );
+                } else if n == b"Styles" && !values_only {
+                    style_collector.finalize(&mut styles, &mut style_lookup);
                 }
             }
             Ok(Event::Eof) => return None,
@@ -1766,29 +2342,7 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
         }
         let first = b[i];
         if first == b'!' || first == b'?' {
-            return parse_sparse(xml).map(|owned| BorrowedSparseBlock {
-                rows: owned.rows,
-                cols: owned.cols,
-                full_columns: owned.full_columns,
-                date1904: owned.date1904,
-                styles: owned.styles,
-                col_styles: if values_only { Vec::new() } else { owned.col_styles },
-                cells: owned
-                    .cells
-                    .into_iter()
-                    .map(|c| BorrowedSparseCell {
-                        row: c.row,
-                        col: c.col,
-                        text: std::borrow::Cow::Owned(c.text),
-                        kind: c.kind,
-                        r1c1_formula: c.r1c1_formula.map(std::borrow::Cow::Owned),
-                        style_idx: c.style_idx,
-                        has_explicit_style: c.has_explicit_style,
-                        colspan: c.colspan,
-                        rowspan: c.rowspan,
-                    })
-                    .collect(),
-            });
+            return parse_sparse(xml).map(|owned| owned_sparse_to_borrowed(owned, values_only));
         }
         if first == b'/' {
             i += 1;
@@ -2084,52 +2638,17 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
                             had_data = true;
                             i = close_i + 1;
                         } else if ctag == b"NamedCell" || ctag == b"Comment" || ctag == b"PhoneticText" {
-                            while let Ok(Some(_)) = next_attr(b, &mut i) {}
-                            let Ok(child_sc) = finish_tag_head(b, &mut i) else {
+                            let skipped = (|| -> Result<(), FastTableErr> {
+                                while next_attr(b, &mut i)?.is_some() {}
+                                let child_sc = finish_tag_head(b, &mut i)?;
+                                if !child_sc {
+                                    skip_fast_subtree(b, &mut i)?;
+                                }
+                                Ok(())
+                            })();
+                            if skipped.is_err() {
                                 fallback = true;
                                 break;
-                            };
-                            if !child_sc {
-                                let mut depth = 1usize;
-                                while i < len && depth > 0 {
-                                    let Some(rel) = b[i..].iter().position(|&c| c == b'<') else {
-                                        fallback = true;
-                                        break;
-                                    };
-                                    i += rel + 1;
-                                    if i >= len {
-                                        fallback = true;
-                                        break;
-                                    }
-                                    if b[i] == b'/' {
-                                        i += 1;
-                                        let Some(gt) = b[i..].iter().position(|&c| c == b'>') else {
-                                            fallback = true;
-                                            break;
-                                        };
-                                        i += gt + 1;
-                                        depth -= 1;
-                                    } else if b[i] == b'!' || b[i] == b'?' {
-                                        let Some(gt) = b[i..].iter().position(|&c| c == b'>') else {
-                                            fallback = true;
-                                            break;
-                                        };
-                                        i += gt + 1;
-                                    } else {
-                                        let Some(gt) = b[i..].iter().position(|&c| c == b'>') else {
-                                            fallback = true;
-                                            break;
-                                        };
-                                        let sc = gt > 0 && b[i + gt - 1] == b'/';
-                                        i += gt + 1;
-                                        if !sc {
-                                            depth += 1;
-                                        }
-                                    }
-                                }
-                                if fallback {
-                                    break;
-                                }
                             }
                         } else {
                             fallback = true;
@@ -2137,29 +2656,8 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
                         }
                     }
                     if fallback {
-                        return parse_sparse(xml).map(|owned| BorrowedSparseBlock {
-                            rows: owned.rows,
-                            cols: owned.cols,
-                            full_columns: owned.full_columns,
-                            date1904: owned.date1904,
-                            styles: owned.styles,
-                            col_styles: if values_only { Vec::new() } else { owned.col_styles },
-                            cells: owned
-                                .cells
-                                .into_iter()
-                                .map(|c| BorrowedSparseCell {
-                                    row: c.row,
-                                    col: c.col,
-                                    text: std::borrow::Cow::Owned(c.text),
-                                    kind: c.kind,
-                                    r1c1_formula: c.r1c1_formula.map(std::borrow::Cow::Owned),
-                                    style_idx: c.style_idx,
-                                    has_explicit_style: c.has_explicit_style,
-                                    colspan: c.colspan,
-                                    rowspan: c.rowspan,
-                                })
-                                .collect(),
-                        });
+                        return parse_sparse(xml)
+                            .map(|owned| owned_sparse_to_borrowed(owned, values_only));
                     }
                 }
 
@@ -2327,6 +2825,10 @@ pub fn apply_borrowed_sparse_to_sheet<'a>(
             cs.accounting_underline = st.accounting_underline;
             changed = true;
         }
+        if st.strike != cs.strikethrough {
+            cs.strikethrough = st.strike;
+            changed = true;
+        }
         if let Some(fill) = st.fill {
             cs.fill = Some(fill);
             changed = true;
@@ -2339,7 +2841,29 @@ pub fn apply_borrowed_sparse_to_sheet<'a>(
             cs.halign = st.halign;
             changed = true;
         }
-        if let Some(bc) = st.border {
+        let mapped_va = match st.valign {
+            2 => 1,
+            1 => 2,
+            _ => 0,
+        };
+        if mapped_va != 0 && mapped_va != cs.valign {
+            cs.valign = mapped_va;
+            changed = true;
+        }
+        if st.wrap != cs.wrap {
+            cs.wrap = st.wrap;
+            changed = true;
+        }
+        if st.borders.iter().any(|b| b.is_some()) {
+            // st.borders = [Top, Bottom, Left, Right] -> cs.border = [Left, Right, Top, Bottom]
+            for (src_i, dst_i) in [(0, 2), (1, 3), (2, 0), (3, 1)] {
+                if let Some(bc) = st.borders[src_i] {
+                    cs.border[dst_i].style = 1;
+                    cs.border[dst_i].color = bc;
+                }
+            }
+            changed = true;
+        } else if let Some(bc) = st.border {
             for side in cs.border.iter_mut() {
                 if side.style == 0 {
                     side.style = 1;
@@ -2355,7 +2879,7 @@ pub fn apply_borrowed_sparse_to_sheet<'a>(
                 changed = true;
             }
         }
-        if st.size > 0.0 && (st.size - cs.size).abs() > 0.01 {
+        if st.size.is_finite() && st.size > 0.0 && (st.size - cs.size).abs() > 0.01 {
             cs.size = st.size;
             changed = true;
         }
@@ -2414,6 +2938,10 @@ pub fn apply_borrowed_sparse_to_sheet<'a>(
         }
     };
 
+    let rebase_date_numbers = !values_only && block.date1904 != date_sys.is_1904();
+    let date_delta = if block.date1904 { 1462.0 } else { -1462.0 };
+    let mut incoming_merges: Vec<(u32, u32, u32, u32)> = Vec::new();
+
     for idx in order {
         let c = &block.cells[idx];
         let tr = r0 + c.row;
@@ -2429,16 +2957,30 @@ pub fn apply_borrowed_sparse_to_sheet<'a>(
         let val = match c.kind {
             Kind::Number => {
                 let raw_bytes = c.text.as_bytes();
-                let parsed = crate::xlsx::sheets::stream::fast_parse_f64_bytes(raw_bytes).or_else(
-                    || {
+                let parsed = crate::xlsx::sheets::stream::fast_parse_f64_bytes(raw_bytes)
+                    .or_else(|| {
                         raw_bytes
                             .contains(&b',')
                             .then(|| c.text.replace(',', "").trim().parse::<f64>().ok())
                             .flatten()
-                    },
-                );
+                    })
+                    .filter(|n| n.is_finite());
                 match parsed {
-                    Some(n) => crate::model::Value::Number(n),
+                    Some(mut n) => {
+                        if rebase_date_numbers
+                            && formula.is_none()
+                            && block.styles.get(c.style_idx as usize).is_some_and(|st| {
+                                !st.num_format.is_empty()
+                                    && crate::style::is_date_format(&st.num_format)
+                            })
+                        {
+                            let shifted = n + date_delta;
+                            if shifted >= 0.0 {
+                                n = shifted;
+                            }
+                        }
+                        crate::model::Value::Number(n)
+                    }
                     None if c.text.trim().is_empty() => crate::model::Value::Empty,
                     None if formula.is_some() => crate::model::Value::Empty,
                     None => crate::model::Value::text(intern_cow(&c.text)),
@@ -2528,11 +3070,19 @@ pub fn apply_borrowed_sparse_to_sheet<'a>(
             } else if c.has_explicit_style && col_has_src && !needs_iso_date_fmt {
                 wb.sheet_mut(sheet_idx).set_style(tr, tc, 0);
             }
-            if c.colspan > 1 || c.rowspan > 1 {
-                wb.sheet_mut(sheet_idx)
-                    .merges
-                    .push((tr, tc, tr + c.rowspan - 1, tc + c.colspan - 1));
+            if (c.colspan > 1 || c.rowspan > 1) && c.colspan >= 1 && c.rowspan >= 1 {
+                incoming_merges.push((tr, tc, tr + c.rowspan - 1, tc + c.colspan - 1));
             }
+        }
+    }
+    if !incoming_merges.is_empty() {
+        let sh = wb.sheet_mut(sheet_idx);
+        let safe_merges: Vec<(u32, u32, u32, u32)> = incoming_merges
+            .into_iter()
+            .filter(|&(mr1, mc1, mr2, mc2)| !sh.merges.any_overlapping_rect(mr1, mc1, mr2, mc2))
+            .collect();
+        if !safe_merges.is_empty() {
+            sh.merge_ranges(safe_merges);
         }
     }
     Some((block.rows, block.cols))
@@ -2554,7 +3104,7 @@ pub fn apply_sparse_xmlss_to_sheet(
 
 fn hex_rgb(s: &str) -> Option<[u8; 3]> {
     let s = s.trim().trim_start_matches('#');
-    if s.len() != 6 {
+    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(&s[0..2], 16).ok()?;
@@ -2568,16 +3118,19 @@ fn hex_rgb(s: &str) -> Option<[u8; 3]> {
 fn normalize_num_format(f: &str) -> String {
     let t = f.trim();
     match t.to_ascii_lowercase().as_str() {
-        "" | "general" => String::new(),
+        "" | "general" | "general number" => String::new(),
         "fixed" => "0.00".into(),
         "standard" => "#,##0.00".into(),
         "percent" => "0.00%".into(),
         "scientific" => "0.00E+00".into(),
         "currency" => "¥#,##0.00".into(),
+        "euro currency" => "€#,##0.00".into(),
         "short date" | "medium date" => "yyyy-mm-dd".into(),
         "long date" => "yyyy年m月d日".into(),
-        "time" => "h:mm:ss".into(),
-        "short time" => "h:mm".into(),
+        "time" | "long time" => "h:mm:ss".into(),
+        "short time" | "medium time" => "h:mm".into(),
+        "general date" => "yyyy-mm-dd hh:mm:ss".into(),
+        "yes/no" | "true/false" | "on/off" => String::new(),
         _ => t.to_string(),
     }
 }
@@ -2679,7 +3232,7 @@ fn ref_end_boundary_ok(f: &str, bytes: &[u8], k: usize) -> bool {
         true
     } else if bytes[k] < 0x80 {
         !(bytes[k].is_ascii_alphanumeric()
-            || matches!(bytes[k], b'_' | b'(' | b'$' | b'!' | b'.'))
+            || matches!(bytes[k], b'_' | b'(' | b'$' | b'!' | b'.' | b'['))
     } else {
         !f[k..].chars().next().is_some_and(char::is_alphanumeric)
     }
@@ -2882,12 +3435,20 @@ fn try_parse_r1c1_cell(f: &str, bytes: &[u8], i: usize) -> Option<(usize, Part, 
 }
 
 fn resolve_r1c1_row(r: &Part, row0: u32) -> Option<u32> {
-    let row = if r.abs { r.n } else { row0 as i64 + r.n + 1 };
+    let row = if r.abs {
+        r.n
+    } else {
+        i64::from(row0).checked_add(1)?.checked_add(r.n)?
+    };
     (1..=1_048_576).contains(&row).then_some(row as u32)
 }
 
 fn resolve_r1c1_col(c: &Part, col0: u32) -> Option<u32> {
-    let col = if c.abs { c.n } else { col0 as i64 + c.n + 1 };
+    let col = if c.abs {
+        c.n
+    } else {
+        i64::from(col0).checked_add(1)?.checked_add(c.n)?
+    };
     (1..=16_384).contains(&col).then_some(col as u32)
 }
 
@@ -3014,6 +3575,22 @@ pub fn r1c1_to_a1(f: &str, row0: u32, col0: u32) -> String {
                     continue;
                 }
             }
+            // Standalone whole-row reference `R1`, `R[-1]`, `R`.
+            if !matches!(bytes.get(rend1), Some(b'C' | b'c' | b':'))
+                && ref_end_boundary_ok(f, bytes, rend1)
+            {
+                match resolve_r1c1_row(&rpart1, row0) {
+                    Some(ra) => {
+                        push_row_a1(&mut out, ra, rpart1.abs);
+                        out.push(':');
+                        push_row_a1(&mut out, ra, rpart1.abs);
+                    }
+                    None => out.push_str("#REF!"),
+                }
+                prev_ident = true;
+                i = rend1;
+                continue;
+            }
         }
         if !prev_ident && matches!(b, b'C' | b'c') {
             // Whole-column range `C1:C2` / `C[-1]:C`.
@@ -3039,11 +3616,25 @@ pub fn r1c1_to_a1(f: &str, row0: u32, col0: u32) -> String {
                     continue;
                 }
             }
+            // Standalone whole-column reference `C1`, `C[-1]`, `C`.
+            if bytes.get(cend1) != Some(&b':') && ref_end_boundary_ok(f, bytes, cend1) {
+                match resolve_r1c1_col(&cpart1, col0) {
+                    Some(ca) => {
+                        push_col_a1(&mut out, ca, cpart1.abs);
+                        out.push(':');
+                        push_col_a1(&mut out, ca, cpart1.abs);
+                    }
+                    None => out.push_str("#REF!"),
+                }
+                prev_ident = true;
+                i = cend1;
+                continue;
+            }
         }
         if b < 0x80 {
             let ch = b as char;
             out.push(ch);
-            prev_ident = ch.is_ascii_alphanumeric() || ch == '_' || ch == '.';
+            prev_ident = ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || ch == '$';
             i += 1;
         } else {
             let ch = f[i..].chars().next().unwrap();
@@ -3080,7 +3671,7 @@ fn parse_offset_bytes(bytes: &[u8], i: usize) -> (usize, Part) {
             k += 1;
         }
         if k > start && k < bytes.len() && bytes[k] == b']' {
-            return (k + 1, Part { abs: false, n: sign * acc });
+            return (k + 1, Part { abs: false, n: acc.saturating_mul(sign) });
         }
         return (j, Part { abs: false, n: 0 });
     }
@@ -3091,7 +3682,7 @@ fn parse_offset_bytes(bytes: &[u8], i: usize) -> (usize, Part) {
         j += 1;
     }
     if j > start {
-        return (j, Part { abs: true, n: acc.max(1) });
+        return (j, Part { abs: true, n: acc });
     }
     (i, Part { abs: false, n: 0 })
 }
@@ -3367,6 +3958,7 @@ mod tests {
 
         let dense = parse(xml);
         assert_eq!(dense.rows.len(), 50);
+        assert_eq!(dense.rows[0][1].style.fill, Some([255, 242, 204]));
         assert_eq!(dense.rows[10][1].style.fill, Some([255, 242, 204]));
         assert_eq!(dense.rows[24][1].style.fill, None);
 
@@ -3375,5 +3967,426 @@ mod tests {
         assert_eq!(wb.styles.get(wb.sheets[0].style_of(11, 2)).fill, Some([255, 242, 204]));
         assert_eq!(wb.styles.get(wb.sheets[0].style_of(25, 2)).fill, None);
         assert_eq!(wb.sheets[0].style_of(51, 2), 0);
+    }
+
+    #[test]
+    fn h8_hex_rgb_rejects_six_byte_non_ascii_without_panicking() {
+        assert_eq!(hex_rgb("黑色"), None);
+        assert_eq!(hex_rgb("#红色"), None);
+        assert_eq!(hex_rgb("#自动"), None);
+        assert_eq!(hex_rgb("#GGGGGG"), None);
+        assert_eq!(hex_rgb("#1a2B3c"), Some([0x1a, 0x2b, 0x3c]));
+
+        let xml = r##"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+<Styles><Style ss:ID="s1">
+  <Font ss:Color="黑色" ss:Bold="1"/>
+  <Interior ss:Pattern="Solid" ss:Color="#红色"/>
+</Style></Styles>
+<Worksheet><Table><Row><Cell ss:StyleID="s1"><Data ss:Type="Number">1</Data></Cell></Row></Table></Worksheet>
+</Workbook>"##;
+        let dense = parse(xml);
+        assert_eq!(dense.rows.len(), 1);
+        assert!(dense.rows[0][0].style.bold);
+        assert_eq!(dense.rows[0][0].style.color, None);
+        assert_eq!(dense.rows[0][0].style.fill, None);
+        let sparse = parse_sparse(xml).unwrap();
+        assert_eq!(sparse.styles[sparse.cells[0].style_idx as usize].color, None);
+    }
+
+    #[test]
+    fn h9_m10_r1c1_single_whole_row_col_overflow_and_zero_index() {
+        // Standalone whole-column references (H9)
+        assert_eq!(r1c1_to_a1("=SUM(C1)", 0, 1), "=SUM($A:$A)");
+        assert_eq!(r1c1_to_a1("=SUM(C[-1])", 0, 1), "=SUM(A:A)");
+        assert_eq!(r1c1_to_a1("=SUM(C)", 0, 1), "=SUM(B:B)");
+        assert_eq!(r1c1_to_a1("=SUM(C[2])", 0, 1), "=SUM(D:D)");
+        assert_eq!(r1c1_to_a1("=SUM(Sheet1!C1)", 0, 2), "=SUM(Sheet1!$A:$A)");
+        assert_eq!(r1c1_to_a1("=SUM(C[-5])", 0, 1), "=SUM(#REF!)");
+        assert_eq!(r1c1_to_a1("=SUM(C16385)", 0, 1), "=SUM(#REF!)");
+
+        // Standalone whole-row references (H9)
+        assert_eq!(r1c1_to_a1("=SUM(R1)", 3, 0), "=SUM($1:$1)");
+        assert_eq!(r1c1_to_a1("=SUM(R[-1])", 3, 0), "=SUM(3:3)");
+        assert_eq!(r1c1_to_a1("=SUM(R)", 3, 0), "=SUM(4:4)");
+        assert_eq!(r1c1_to_a1("=SUM('表 1'!R[1])", 3, 0), "=SUM('表 1'!5:5)");
+        assert_eq!(r1c1_to_a1("=SUM(R[-10])", 3, 0), "=SUM(#REF!)");
+        assert_eq!(r1c1_to_a1("=SUM(R1048577)", 3, 0), "=SUM(#REF!)");
+
+        // Non-R1C1 constructs (structured table ref, sheet name, function, A1 $) must stay intact
+        assert_eq!(r1c1_to_a1("=SUM(C[Amount])", 0, 1), "=SUM(C[Amount])");
+        assert_eq!(r1c1_to_a1("=SUM(R[Total])", 0, 1), "=SUM(R[Total])");
+        assert_eq!(r1c1_to_a1("=C!A1+R!B2", 0, 1), "=C!A1+R!B2");
+        assert_eq!(r1c1_to_a1("=ROWS(C1)+COLUMNS(R1)", 0, 1), "=ROWS($A:$A)+COLUMNS($1:$1)");
+
+        // M10: i64 overflow and zero absolute indices yield #REF! without panicking
+        assert_eq!(r1c1_to_a1("=R[9223372036854775807]C", 0, 0), "=#REF!");
+        assert_eq!(r1c1_to_a1("=RC[9223372036854775807]", 0, 0), "=#REF!");
+        assert_eq!(r1c1_to_a1("=R[-9223372036854775807]C", 5, 5), "=#REF!");
+        assert_eq!(r1c1_to_a1("=R0C1", 0, 0), "=#REF!");
+        assert_eq!(r1c1_to_a1("=R1C0", 0, 0), "=#REF!");
+        assert_eq!(r1c1_to_a1("=SUM(R0)", 0, 0), "=SUM(#REF!)");
+        assert_eq!(r1c1_to_a1("=SUM(C0)", 0, 0), "=SUM(#REF!)");
+    }
+
+    #[test]
+    fn h10_comment_data_never_overwrites_cell_value_in_dense_or_sparse() {
+        // Include an XML comment in <Table> so parse_sparse exercises quick-xml fallback too!
+        let xml = r##"<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+ xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+ <Worksheet ss:Name="S1"><Table>
+  <!-- force quick-xml fallback in parse_sparse -->
+  <Row>
+   <Cell><Data ss:Type="Number">100</Data><Comment ss:Author="A"><ss:Data>Note text</ss:Data></Comment></Cell>
+   <Cell><Comment ss:Author="B"><ss:Data>Only comment</ss:Data></Comment></Cell>
+   <Cell><Comment ss:Author="C"><ss:Data>Before</ss:Data></Comment><Data ss:Type="String">Real</Data></Cell>
+  </Row>
+ </Table></Worksheet>
+</Workbook>"##;
+        let dense = parse(xml);
+        assert_eq!(dense.rows.len(), 1);
+        assert_eq!(dense.rows[0].len(), 3);
+        assert_eq!(dense.rows[0][0].text, "100");
+        assert_eq!(dense.rows[0][0].kind, Kind::Number);
+        assert_eq!(dense.rows[0][1].text, "");
+        assert_eq!(dense.rows[0][2].text, "Real");
+        assert_eq!(dense.rows[0][2].kind, Kind::Text);
+
+        let sparse = parse_sparse(xml).unwrap();
+        assert_eq!(sparse.cells.len(), 2, "comment-only cell must not produce value cell");
+        assert_eq!((sparse.cells[0].col, sparse.cells[0].text.as_str()), (0, "100"));
+        assert_eq!((sparse.cells[1].col, sparse.cells[1].text.as_str()), (2, "Real"));
+
+        let borrowed = parse_sparse_borrowed(xml, false).unwrap();
+        assert_eq!(borrowed.cells.len(), 2);
+        assert_eq!(borrowed.cells[0].text.as_ref(), "100");
+        assert_eq!(borrowed.cells[1].text.as_ref(), "Real");
+    }
+
+    #[test]
+    fn h11_truncated_xmlss_rejected_by_all_parsers() {
+        let cases = [
+            // Truncated right after </Row> before </Table>
+            r#"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet><Table ss:ExpandedRowCount="1000" ss:ExpandedColumnCount="2"><Row><Cell><Data ss:Type="Number">1</Data></Cell></Row>"#,
+            // Truncated mid-row before </Row>
+            r#"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet><Table><Row><Cell><Data ss:Type="Number">1</Data></Cell>"#,
+            // Truncated mid-cell before </Cell>
+            r#"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet><Table><Row><Cell><Data ss:Type="Number">1</Data>"#,
+            // Missing </Table> before </Worksheet>
+            r#"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet><Table><Row><Cell><Data ss:Type="Number">1</Data></Cell></Row></Worksheet></Workbook>"#,
+            // Missing Workbook/Worksheet wrapper
+            r#"<Table><Row><Cell><Data ss:Type="Number">1</Data></Cell></Row></Table>"#,
+        ];
+        for xml in cases {
+            assert!(parse(xml).is_empty(), "dense parse must reject truncated/incomplete: {xml}");
+            assert!(parse_sparse(xml).is_none(), "parse_sparse must reject truncated/incomplete: {xml}");
+            assert!(
+                parse_sparse_borrowed(xml, false).is_none(),
+                "parse_sparse_borrowed must reject truncated/incomplete: {xml}"
+            );
+            assert!(
+                parse_sparse_borrowed(xml, true).is_none(),
+                "parse_sparse_borrowed(values_only) must reject truncated/incomplete: {xml}"
+            );
+        }
+    }
+
+    #[test]
+    fn m9_serial_to_iso_d1900_time_only_roundtrips_cleanly() {
+        let iso0 = serial_to_iso(crate::model::DateSystem::D1900, 0.0).unwrap();
+        assert_eq!(iso0, "1899-12-31T00:00:00.000");
+        assert_eq!(
+            iso_to_serial(crate::model::DateSystem::D1900, &iso0),
+            Some((0.0, (1899, 12, 31)))
+        );
+
+        let iso_half = serial_to_iso(crate::model::DateSystem::D1900, 0.5).unwrap();
+        assert_eq!(iso_half, "1899-12-31T12:00:00.000");
+        let (rt, ymd) = iso_to_serial(crate::model::DateSystem::D1900, &iso_half).unwrap();
+        assert_eq!(ymd, (1899, 12, 31));
+        assert!((rt - 0.5).abs() < 1e-9);
+
+        // Rounding up across midnight from 0.999999999 moves to 1900-01-01
+        assert_eq!(
+            serial_to_iso(crate::model::DateSystem::D1900, 0.999_999_999).as_deref(),
+            Some("1900-01-01T00:00:00.000")
+        );
+        // D1904 day 0 stays 1904-01-01
+        assert_eq!(
+            serial_to_iso(crate::model::DateSystem::D1904, 0.5).as_deref(),
+            Some("1904-01-01T12:00:00.000")
+        );
+    }
+
+    #[test]
+    fn m11_dense_parse_handles_mergedown_mergeacross_and_col_row_styles() {
+        let xml = r##"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+<Styles>
+  <Style ss:ID="sColB"><Interior ss:Pattern="Solid" ss:Color="#112233"/></Style>
+  <Style ss:ID="sColD"><Interior ss:Pattern="Solid" ss:Color="#445566"/></Style>
+  <Style ss:ID="sRow"><Font ss:Italic="1"/></Style>
+</Styles>
+<Worksheet><Table ss:ExpandedColumnCount="4" ss:ExpandedRowCount="3">
+  <Column ss:Index="2" ss:StyleID="sColB"/>
+  <Column ss:Index="4" ss:StyleID="sColD"/>
+  <Row>
+    <Cell ss:MergeAcross="1" ss:MergeDown="1"><Data ss:Type="String">AB</Data></Cell>
+    <Cell><Data ss:Type="String">C1</Data></Cell>
+  </Row>
+  <Row>
+    <Cell ss:Index="3"><Data ss:Type="String">C2</Data></Cell>
+  </Row>
+  <Row ss:StyleID="sRow">
+    <Cell ss:Index="2"><Data ss:Type="String">B3</Data></Cell>
+  </Row>
+</Table></Worksheet>
+</Workbook>"##;
+        let b = parse(xml);
+        assert_eq!(b.rows.len(), 3);
+        // Row 0: [AB(cs=2,rs=2,fill=None), C1(fill=None), trailing D1(fill=#445566)]
+        assert_eq!(b.rows[0].len(), 3);
+        assert_eq!(b.rows[0][0].text, "AB");
+        assert_eq!((b.rows[0][0].colspan, b.rows[0][0].rowspan), (2, 2));
+        assert_eq!(b.rows[0][1].text, "C1");
+        assert_eq!(b.rows[0][1].style.fill, None, "C1 at logical col 2 must NOT get col B style");
+        assert_eq!(b.rows[0][2].style.fill, Some([0x44, 0x55, 0x66]));
+
+        // Row 1: cols 0..=1 covered by MergeDown -> NO blank fillers before C2!
+        assert_eq!(b.rows[1].len(), 2);
+        assert_eq!(b.rows[1][0].text, "C2");
+        assert_eq!(b.rows[1][0].style.fill, None);
+        assert_eq!(b.rows[1][1].style.fill, Some([0x44, 0x55, 0x66]));
+
+        // Row 2: row style applies to cells without explicit StyleID and trailing cells
+        assert_eq!(b.rows[2].len(), 4);
+        assert!(b.rows[2][0].style.italic);
+        assert_eq!(b.rows[2][1].text, "B3");
+        assert!(b.rows[2][1].style.italic);
+        assert!(b.rows[2][3].style.italic);
+    }
+
+    #[test]
+    fn m12_cdata_inside_data_is_preserved_in_all_parsers() {
+        let xml = r##"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+<Worksheet><Table>
+  <Row>
+    <Cell><Data ss:Type="String"><![CDATA[A < B && C > D]]></Data></Cell>
+    <Cell><Data ss:Type="String">prefix<![CDATA[&raw]]>suffix</Data></Cell>
+  </Row>
+</Table></Worksheet>
+</Workbook>"##;
+        let dense = parse(xml);
+        assert_eq!(dense.rows[0][0].text, "A < B && C > D");
+        assert_eq!(dense.rows[0][1].text, "prefix&rawsuffix");
+
+        let sparse = parse_sparse(xml).unwrap();
+        assert_eq!(sparse.cells[0].text, "A < B && C > D");
+        assert_eq!(sparse.cells[1].text, "prefix&rawsuffix");
+
+        let borrowed = parse_sparse_borrowed(xml, false).unwrap();
+        assert_eq!(borrowed.cells[0].text.as_ref(), "A < B && C > D");
+        assert_eq!(borrowed.cells[1].text.as_ref(), "prefix&rawsuffix");
+    }
+
+    #[test]
+    fn m14_normalize_num_format_covers_builtin_xmlss_names() {
+        assert_eq!(normalize_num_format("Long Time"), "h:mm:ss");
+        assert_eq!(normalize_num_format("Medium Time"), "h:mm");
+        assert_eq!(normalize_num_format("General Date"), "yyyy-mm-dd hh:mm:ss");
+        assert_eq!(normalize_num_format("General Number"), "");
+        assert_eq!(normalize_num_format("Yes/No"), "");
+        assert_eq!(normalize_num_format("True/False"), "");
+        assert_eq!(normalize_num_format("On/Off"), "");
+        assert_eq!(normalize_num_format("Euro Currency"), "€#,##0.00");
+    }
+
+    #[test]
+    fn m15_style_guards_non_finite_size_and_diagonal_only_borders() {
+        let xml = r##"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+<Styles>
+  <Style ss:ID="sInf"><Font ss:Size="inf"/></Style>
+  <Style ss:ID="sHuge"><Font ss:Size="999"/></Style>
+  <Style ss:ID="sDiag">
+    <Borders>
+      <Border ss:Position="DiagonalLeft" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#FF0000"/>
+      <Border ss:Position="DiagonalRight" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#00FF00"/>
+    </Borders>
+  </Style>
+</Styles>
+<Worksheet><Table>
+  <Row>
+    <Cell ss:StyleID="sInf"><Data ss:Type="Number">1</Data></Cell>
+    <Cell ss:StyleID="sHuge"><Data ss:Type="Number">2</Data></Cell>
+    <Cell ss:StyleID="sDiag"><Data ss:Type="Number">3</Data></Cell>
+  </Row>
+</Table></Worksheet>
+</Workbook>"##;
+        let dense = parse(xml);
+        assert_eq!(dense.rows[0][0].style.size, 0.0);
+        assert_eq!(dense.rows[0][1].style.size, 0.0);
+        assert_eq!(dense.rows[0][2].style.border, None);
+        assert_eq!(dense.rows[0][2].style.borders, [None; 4]);
+
+        let sparse = parse_sparse(xml).unwrap();
+        for c in &sparse.cells {
+            let st = &sparse.styles[c.style_idx as usize];
+            assert_eq!(st.size, 0.0);
+            assert_eq!(st.border, None);
+            assert_eq!(st.borders, [None; 4]);
+        }
+    }
+
+    #[test]
+    fn l8_apply_borrowed_sparse_applies_full_style_filters_nan_and_guards_merges() {
+        let xml = r##"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+<Styles>
+  <Style ss:ID="sFull">
+    <Alignment ss:Horizontal="Right" ss:Vertical="Top" ss:WrapText="1"/>
+    <Borders>
+      <Border ss:Position="Top" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#FF0000"/>
+      <Border ss:Position="Left" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#0000FF"/>
+    </Borders>
+    <Font ss:StrikeThrough="1"/>
+  </Style>
+</Styles>
+<Worksheet><Table ss:ExpandedColumnCount="3" ss:ExpandedRowCount="2">
+  <Row>
+    <Cell ss:StyleID="sFull" ss:MergeAcross="1"><Data ss:Type="Number">NaN</Data></Cell>
+    <Cell><Data ss:Type="Number">inf</Data></Cell>
+  </Row>
+  <Row>
+    <Cell ss:MergeAcross="1"><Data ss:Type="Number">1,inf</Data></Cell>
+    <Cell><Data ss:Type="Number">42.5</Data></Cell>
+  </Row>
+</Table></Worksheet>
+</Workbook>"##;
+        let mut wb = crate::model::Workbook::new_blank();
+        // Existing merge (0, 1, 0, 2) overlaps incoming (0, 0, 0, 1) -> incoming must be skipped!
+        wb.sheets[0].merge_range(0, 1, 0, 2);
+        assert_eq!(
+            apply_sparse_xmlss_to_sheet(xml, &mut wb, 0, (0, 0), false),
+            Some((2, 3))
+        );
+        let sh = &wb.sheets[0];
+        let st = wb.styles.get(sh.style_of(0, 0));
+        assert!(st.strikethrough);
+        assert_eq!(st.valign, 1, "XMLSS Top(2) must map to CellStyle Top(1)");
+        assert!(st.wrap);
+        assert_eq!(st.border[2].style, 1); // Top
+        assert_eq!(st.border[2].color, [255, 0, 0]);
+        assert_eq!(st.border[0].style, 1); // Left
+        assert_eq!(st.border[0].color, [0, 0, 255]);
+        assert_eq!(st.border[1].style, 0); // Right untouched
+        assert_eq!(st.border[3].style, 0); // Bottom untouched
+
+        // Non-finite numeric strings must NEVER become Value::Number(NaN/inf)
+        assert_eq!(sh.value(0, 0), crate::model::Value::Text("NaN".into()));
+        assert_eq!(sh.value(0, 2), crate::model::Value::Text("inf".into()));
+        assert_eq!(sh.value(1, 0), crate::model::Value::Text("1,inf".into()));
+        assert_eq!(sh.value(1, 2), crate::model::Value::Number(42.5));
+
+        // Existing merge (0,1,0,2) preserved, overlapping (0,0,0,1) skipped, non-overlapping (1,0,1,1) added
+        assert_eq!(sh.merges.as_slice(), &[(0, 1, 0, 2), (1, 0, 1, 1)]);
+    }
+
+    #[test]
+    fn l9_style_parent_inheritance_and_cycle_guard_across_all_parsers() {
+        let xml = r##"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+<Styles>
+  <Style ss:ID="sChild" ss:Parent="sBase">
+    <Font ss:Italic="1"/>
+    <Borders>
+      <Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#00FF00"/>
+    </Borders>
+  </Style>
+  <Style ss:ID="sBase">
+    <Font ss:FontName="微软雅黑" ss:Size="12" ss:Bold="1" ss:Color="#FF0000"/>
+    <Interior ss:Pattern="Solid" ss:Color="#FFFF00"/>
+    <NumberFormat ss:Format="Fixed"/>
+    <Alignment ss:Horizontal="Right" ss:Vertical="Top" ss:WrapText="1"/>
+    <Borders>
+      <Border ss:Position="Top" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#0000FF"/>
+    </Borders>
+  </Style>
+  <Style ss:ID="sAlias" ss:Parent="sChild"/>
+  <Style ss:ID="sCycA" ss:Parent="sCycB"><Font ss:Bold="1"/></Style>
+  <Style ss:ID="sCycB" ss:Parent="sCycA"><Font ss:Italic="1"/></Style>
+</Styles>
+<Worksheet><Table>
+  <Row>
+    <Cell ss:StyleID="sChild"><Data ss:Type="Number">1</Data></Cell>
+    <Cell ss:StyleID="sAlias"><Data ss:Type="Number">2</Data></Cell>
+    <Cell ss:StyleID="sCycA"><Data ss:Type="Number">3</Data></Cell>
+  </Row>
+</Table></Worksheet>
+</Workbook>"##;
+
+        let check_child = |st: &Style| {
+            assert!(st.bold, "inherited bold");
+            assert!(st.italic, "child italic");
+            assert_eq!(st.font, "微软雅黑");
+            assert_eq!(st.size, 12.0);
+            assert_eq!(st.color, Some([255, 0, 0]));
+            assert_eq!(st.fill, Some([255, 255, 0]));
+            assert_eq!(st.num_format, "0.00");
+            assert_eq!(st.halign, 3);
+            assert_eq!(st.valign, 2);
+            assert!(st.wrap);
+            assert_eq!(st.borders[0], Some([0, 0, 255]));
+            assert_eq!(st.borders[1], Some([0, 255, 0]));
+        };
+
+        let dense = parse(xml);
+        check_child(&dense.rows[0][0].style);
+        check_child(&dense.rows[0][1].style);
+        assert!(dense.rows[0][2].style.bold);
+
+        let sparse = parse_sparse(xml).unwrap();
+        check_child(&sparse.styles[sparse.cells[0].style_idx as usize]);
+        check_child(&sparse.styles[sparse.cells[1].style_idx as usize]);
+        assert!(sparse.styles[sparse.cells[2].style_idx as usize].bold);
+
+        let borrowed = parse_sparse_borrowed(xml, false).unwrap();
+        check_child(&borrowed.styles[borrowed.cells[0].style_idx as usize]);
+        check_child(&borrowed.styles[borrowed.cells[1].style_idx as usize]);
+        assert!(borrowed.styles[borrowed.cells[2].style_idx as usize].bold);
+    }
+
+    #[test]
+    fn l10_fast_comment_skipper_handles_gt_in_attrs_xml_comments_and_cdata() {
+        // Case 1: `>` and `/>` inside quoted attributes inside <Comment> (stays on fast path!)
+        let xml_attr_gt = r##"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+<Worksheet><Table>
+  <Row>
+    <Cell><Data ss:Type="Number">7</Data><Comment ss:Author="x>y"><ss:Data><Font html:Face="a>b" html:Title='c/>d'>note</Font></ss:Data></Comment></Cell>
+    <Cell><Data ss:Type="String">next</Data></Cell>
+  </Row>
+</Table></Worksheet>
+</Workbook>"##;
+        let sp1 = parse_sparse(xml_attr_gt).unwrap();
+        assert_eq!(sp1.cells.len(), 2);
+        assert_eq!(sp1.cells[0].text, "7");
+        assert_eq!(sp1.cells[1].text, "next");
+        let b1 = parse_sparse_borrowed(xml_attr_gt, false).unwrap();
+        assert_eq!(b1.cells.len(), 2);
+        assert_eq!(b1.cells[0].text.as_ref(), "7");
+        assert_eq!(b1.cells[1].text.as_ref(), "next");
+
+        // Case 2: XML comment and CDATA containing fake `</Comment>` inside <Comment> (falls back cleanly!)
+        let xml_cdata_comment = r##"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+<Worksheet><Table>
+  <Row>
+    <Cell><Data ss:Type="Number">42</Data><Comment><ss:Data><!-- </Comment><Data ss:Type="String">spoof</Data> --><![CDATA[</Comment>]]></ss:Data></Comment></Cell>
+    <Cell><Data ss:Type="String">after</Data></Cell>
+  </Row>
+</Table></Worksheet>
+</Workbook>"##;
+        let sp2 = parse_sparse(xml_cdata_comment).unwrap();
+        assert_eq!(sp2.cells.len(), 2);
+        assert_eq!(sp2.cells[0].text, "42");
+        assert_eq!(sp2.cells[1].text, "after");
+        let b2 = parse_sparse_borrowed(xml_cdata_comment, false).unwrap();
+        assert_eq!(b2.cells.len(), 2);
+        assert_eq!(b2.cells[0].text.as_ref(), "42");
+        assert_eq!(b2.cells[1].text.as_ref(), "after");
     }
 }

@@ -3,6 +3,135 @@
 use crate::{NoticeBanner, NoticeLevel, SheetApp, office_clipboard};
 use sheetcore::{Cell, Value};
 
+fn is_xmlss_calendar_date_format(fmt: &str) -> bool {
+    if fmt.is_empty() || !sheetcore::style::is_date_format(fmt) {
+        return false;
+    }
+    let mut tokens = String::with_capacity(fmt.len());
+    let mut chars = fmt.chars();
+    let mut has_elapsed = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                for c2 in chars.by_ref() {
+                    if c2 == '"' {
+                        break;
+                    }
+                }
+            }
+            '\\' | '!' | '_' | '*' => {
+                let _ = chars.next();
+            }
+            '[' => {
+                let mut buf = String::new();
+                for c2 in chars.by_ref() {
+                    if c2 == ']' {
+                        break;
+                    }
+                    buf.push(c2.to_ascii_lowercase());
+                }
+                if !buf.is_empty()
+                    && (buf.bytes().all(|b| b == b'h')
+                        || buf.bytes().all(|b| b == b'm')
+                        || buf.bytes().all(|b| b == b's'))
+                {
+                    has_elapsed = true;
+                }
+            }
+            _ => tokens.push(c.to_ascii_lowercase()),
+        }
+    }
+    !has_elapsed
+        && (tokens.contains(['y', 'd'])
+            || tokens.contains("aaa")
+            || (tokens.contains('m') && !tokens.contains(['h', 's', ':', '0', '#'])))
+}
+
+fn effective_sparse_cell_format<'a>(
+    sb: &'a sheetcore::clipboard_xmlss::SparseBlock,
+    sc: &sheetcore::clipboard_xmlss::SparseCell,
+) -> &'a str {
+    if sc.style_idx != 0 {
+        return sb
+            .styles
+            .get(sc.style_idx as usize)
+            .map_or("", |s| s.num_format.as_str());
+    }
+    if !sc.has_explicit_style
+        && let Ok(idx) = sb.col_styles.binary_search_by_key(&sc.col, |&(c, _)| c)
+    {
+        let col_sid = sb.col_styles[idx].1;
+        return sb
+            .styles
+            .get(col_sid as usize)
+            .map_or("", |s| s.num_format.as_str());
+    }
+    ""
+}
+
+fn rebase_xmlss_date_serial(
+    n: f64,
+    src_sys: sheetcore::model::DateSystem,
+    dst_sys: sheetcore::model::DateSystem,
+) -> f64 {
+    if src_sys == dst_sys || !n.is_finite() {
+        return n;
+    }
+    if let Some((y, m, d)) = sheetcore::formula::serial_to_date_in(src_sys, n)
+        && let Some(base) = sheetcore::formula::date_to_serial_in(dst_sys, y, m, d)
+    {
+        return base + n.rem_euclid(1.0);
+    }
+    if !src_sys.is_1904() && n >= 0.0 && n < 1.0 {
+        return n;
+    }
+    if src_sys.is_1904() {
+        n + sheetcore::model::DateSystem::OFFSET
+    } else {
+        n - sheetcore::model::DateSystem::OFFSET
+    }
+}
+
+/// When pasting an XMLSS `SparseBlock` across differing 1900 / 1904 date systems, rebase
+/// `Kind::Number` cells whose effective style is a calendar date format by ±1462 days
+/// (consistent with `sheetcore` 1900↔1904 conversion). `Kind::DateTime` ISO values are
+/// already decoded directly into `target_sys` via `iso_to_serial`.
+pub(super) fn rebase_sparse_block_dates(
+    sb: &mut sheetcore::clipboard_xmlss::SparseBlock,
+    target_sys: sheetcore::model::DateSystem,
+) {
+    let src_sys = if sb.date1904 {
+        sheetcore::model::DateSystem::D1904
+    } else {
+        sheetcore::model::DateSystem::D1900
+    };
+    if src_sys == target_sys {
+        return;
+    }
+    for i in 0..sb.cells.len() {
+        if sb.cells[i].kind != sheetcore::clipboard_xmlss::Kind::Number {
+            continue;
+        }
+        let is_date = is_xmlss_calendar_date_format(effective_sparse_cell_format(sb, &sb.cells[i]));
+        if !is_date {
+            continue;
+        }
+        let raw = sb.cells[i].text.trim();
+        let parsed = if raw.contains(',') {
+            raw.replace(',', "").parse::<f64>().ok()
+        } else {
+            raw.parse::<f64>().ok()
+        };
+        if let Some(n) = parsed.filter(|v| v.is_finite()) {
+            let rebased = rebase_xmlss_date_serial(n, src_sys, target_sys);
+            if rebased.is_finite() {
+                sb.cells[i].text = rebased.to_string();
+            }
+        }
+    }
+    sb.date1904 = target_sys.is_1904();
+}
+
 #[derive(Hash, PartialEq, Eq)]
 pub(super) struct OfficeStyleKey<'a> {
     base_id: u16,
@@ -623,7 +752,8 @@ impl SheetApp {
     ) -> Option<super::text::ClipTable> {
         let date_sys = self.wb.date_system;
         match rich {
-            office_clipboard::RichClipboard::Sparse(sb) => {
+            office_clipboard::RichClipboard::Sparse(mut sb) => {
+                rebase_sparse_block_dates(&mut sb, date_sys);
                 let h = sb.rows as usize;
                 let w = sb.cols as usize;
                 if h == 0 || w == 0 || (h as u64) * (w as u64) > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64 {
@@ -643,7 +773,7 @@ impl SheetApp {
                     st.fill = s.fill;
                     if let Some(c) = s.color { st.color = c; }
                     st.halign = s.halign;
-                    st.valign = s.valign;
+                    st.valign = match s.valign { 2 => 1, 1 => 2, _ => 0 };
                     st.wrap = s.wrap;
                     if !s.font.is_empty() { st.font = sheetcore::style::normalize_font(&s.font); }
                     if s.size > 0.0 { st.size = s.size; }
@@ -711,7 +841,7 @@ impl SheetApp {
                                 st.fill = cell.fill;
                                 if let Some(c) = cell.color { st.color = c; }
                                 st.halign = cell.halign;
-                                st.valign = cell.valign;
+                                st.valign = match cell.valign { 2 => 1, 1 => 2, _ => 0 };
                                 st.wrap = cell.wrap;
                                 if !cell.font.is_empty() { st.font = sheetcore::style::normalize_font(&cell.font); }
                                 if cell.size > 0.0 { st.size = cell.size; }
@@ -866,5 +996,130 @@ impl SheetApp {
                 eprintln!("[paste] A1=5 后 B1={b1:?}（应 7）");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui;
+    use sheetcore::clipboard_xmlss::{Kind, SparseBlock, SparseCell, Style as XmlssStyle};
+    use sheetcore::model::DateSystem;
+
+    #[test]
+    fn m13_materialize_rich_clipboard_matrix_maps_valign_for_sparse_and_block() {
+        let _env = crate::test_env::TestEnv::new("m13-valign-materialize");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        // XMLSS / OfficeCell valign: 2 = Top, 1 = Center, 0 = Bottom/Default
+        // CellStyle valign:          1 = Top, 2 = Center, 0 = Default
+        let sb = SparseBlock {
+            rows: 1,
+            cols: 3,
+            styles: vec![
+                XmlssStyle::default(),
+                XmlssStyle { valign: 2, ..Default::default() }, // Top -> 1
+                XmlssStyle { valign: 1, ..Default::default() }, // Center -> 2
+                XmlssStyle { valign: 0, ..Default::default() }, // Bottom -> 0
+            ],
+            cells: vec![
+                SparseCell { row: 0, col: 0, text: "T".into(), kind: Kind::Text, style_idx: 1, has_explicit_style: true, ..Default::default() },
+                SparseCell { row: 0, col: 1, text: "C".into(), kind: Kind::Text, style_idx: 2, has_explicit_style: true, ..Default::default() },
+                SparseCell { row: 0, col: 2, text: "B".into(), kind: Kind::Text, style_idx: 3, has_explicit_style: true, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let mut styles_sparse = app.wb.styles.clone();
+        let mat_sparse = app
+            .materialize_rich_clipboard_matrix(office_clipboard::RichClipboard::Sparse(sb), &mut styles_sparse)
+            .expect("sparse matrix");
+        assert_eq!(styles_sparse.get(mat_sparse.rows[0][0].1).valign, 1, "Sparse Top must map 2 -> 1");
+        assert_eq!(styles_sparse.get(mat_sparse.rows[0][1].1).valign, 2, "Sparse Center must map 1 -> 2");
+        assert_eq!(styles_sparse.get(mat_sparse.rows[0][2].1).valign, 0, "Sparse Bottom must map 0 -> 0");
+
+        let blk = office_clipboard::OfficeBlock {
+            rows: vec![vec![
+                office_clipboard::OfficeCell { text: "T".into(), valign: 2, kind: 1, colspan: 1, rowspan: 1, ..Default::default() },
+                office_clipboard::OfficeCell { text: "C".into(), valign: 1, kind: 1, colspan: 1, rowspan: 1, ..Default::default() },
+                office_clipboard::OfficeCell { text: "B".into(), valign: 0, kind: 1, colspan: 1, rowspan: 1, ..Default::default() },
+            ]],
+        };
+        let mut styles_blk = app.wb.styles.clone();
+        let mat_blk = app
+            .materialize_rich_clipboard_matrix(office_clipboard::RichClipboard::Block(blk), &mut styles_blk)
+            .expect("block matrix");
+        assert_eq!(styles_blk.get(mat_blk.rows[0][0].1).valign, 1, "Block Top must map 2 -> 1");
+        assert_eq!(styles_blk.get(mat_blk.rows[0][1].1).valign, 2, "Block Center must map 1 -> 2");
+        assert_eq!(styles_blk.get(mat_blk.rows[0][2].1).valign, 0, "Block Bottom must map 0 -> 0");
+    }
+
+    #[test]
+    fn m17_sparse_xmlss_rebases_date_formatted_numbers_across_1900_and_1904() {
+        let _env = crate::test_env::TestEnv::new("m17-date1904-rebase");
+        let ctx = egui::Context::default();
+
+        // 1) D1904 source -> D1900 target (+1462 days for calendar dates, untouched for numbers/pure time/DateTime).
+        let mut app_1900 = SheetApp::new_with_context(&ctx, None);
+        app_1900.wb.date_system = DateSystem::D1900;
+        let sb_from_1904 = SparseBlock {
+            rows: 1,
+            cols: 5,
+            date1904: true,
+            styles: vec![
+                XmlssStyle::default(),
+                XmlssStyle { num_format: "yyyy年m月d日".into(), ..Default::default() },
+                XmlssStyle { num_format: "0.00".into(), ..Default::default() },
+                XmlssStyle { num_format: "hh:mm:ss".into(), ..Default::default() },
+                XmlssStyle { num_format: "yyyy-mm-dd hh:mm".into(), ..Default::default() },
+            ],
+            col_styles: vec![(3, 4)],
+            cells: vec![
+                // 2024-01-01 in D1904 = 43830 -> D1900 = 45292
+                SparseCell { row: 0, col: 0, text: "43830".into(), kind: Kind::Number, style_idx: 1, has_explicit_style: true, ..Default::default() },
+                // Plain number with 0.00 format must NOT shift
+                SparseCell { row: 0, col: 1, text: "43830".into(), kind: Kind::Number, style_idx: 2, has_explicit_style: true, ..Default::default() },
+                // Pure time 0.5 (12:00:00) must NOT shift
+                SparseCell { row: 0, col: 2, text: "0.5".into(), kind: Kind::Number, style_idx: 3, has_explicit_style: true, ..Default::default() },
+                // Inherited column date style with fractional time: 43830.5 -> 45292.5
+                SparseCell { row: 0, col: 3, text: "43830.5".into(), kind: Kind::Number, style_idx: 0, has_explicit_style: false, ..Default::default() },
+                // ISO DateTime already converts directly via iso_to_serial (must NOT double-shift)
+                SparseCell { row: 0, col: 4, text: "2024-01-01T00:00:00.000".into(), kind: Kind::DateTime, style_idx: 1, has_explicit_style: true, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let mut styles = app_1900.wb.styles.clone();
+        let table = app_1900
+            .materialize_rich_clipboard_matrix(office_clipboard::RichClipboard::Sparse(sb_from_1904), &mut styles)
+            .expect("materialize 1904 -> 1900");
+        assert_eq!(table.rows[0][0].0.value, Value::Number(45_292.0));
+        assert_eq!(table.rows[0][1].0.value, Value::Number(43_830.0));
+        assert_eq!(table.rows[0][2].0.value, Value::Number(0.5));
+        assert_eq!(table.rows[0][3].0.value, Value::Number(45_292.5));
+        assert_eq!(table.rows[0][4].0.value, Value::Number(45_292.0));
+
+        // 2) D1900 source -> D1904 target (-1462 days)
+        let mut app_1904 = SheetApp::new_with_context(&ctx, None);
+        app_1904.wb.date_system = DateSystem::D1904;
+        let sb_from_1900 = SparseBlock {
+            rows: 1,
+            cols: 2,
+            date1904: false,
+            styles: vec![
+                XmlssStyle::default(),
+                XmlssStyle { num_format: "yyyy.mm.dd".into(), ..Default::default() },
+            ],
+            cells: vec![
+                SparseCell { row: 0, col: 0, text: "45292".into(), kind: Kind::Number, style_idx: 1, has_explicit_style: true, ..Default::default() },
+                SparseCell { row: 0, col: 1, text: "2024-01-01T00:00:00.000".into(), kind: Kind::DateTime, style_idx: 1, has_explicit_style: true, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let mut styles2 = app_1904.wb.styles.clone();
+        let table2 = app_1904
+            .materialize_rich_clipboard_matrix(office_clipboard::RichClipboard::Sparse(sb_from_1900), &mut styles2)
+            .expect("materialize 1900 -> 1904");
+        assert_eq!(table2.rows[0][0].0.value, Value::Number(43_830.0));
+        assert_eq!(table2.rows[0][1].0.value, Value::Number(43_830.0));
     }
 }

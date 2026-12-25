@@ -472,6 +472,29 @@ std::thread_local! {
     /// 单测专用剪贴板：按线程隔离，避免并行用例互相污染。
     pub(super) static TEST_CLIP_GEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_CLIP: std::cell::RefCell<Option<SysClip>> = const { std::cell::RefCell::new(None) };
+    static TEST_OS_CLIP_SEQ: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestOsClipSeqGuard(Option<u32>);
+
+#[cfg(test)]
+impl TestOsClipSeqGuard {
+    pub(crate) fn set(seq: Option<u32>) -> Self {
+        let prev = TEST_OS_CLIP_SEQ.with(|s| s.replace(seq));
+        Self(prev)
+    }
+
+    pub(crate) fn update(&self, seq: Option<u32>) {
+        TEST_OS_CLIP_SEQ.with(|s| s.set(seq));
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestOsClipSeqGuard {
+    fn drop(&mut self) {
+        TEST_OS_CLIP_SEQ.with(|s| s.set(self.0));
+    }
 }
 
 #[cfg(test)]
@@ -548,7 +571,11 @@ pub(crate) fn current_os_clipboard_seq() -> Option<u32> {
         let seq = unsafe { GetClipboardSequenceNumber() };
         (seq != 0).then_some(seq)
     }
-    #[cfg(not(all(windows, not(test))))]
+    #[cfg(test)]
+    {
+        TEST_OS_CLIP_SEQ.with(|s| s.get())
+    }
+    #[cfg(not(any(windows, test)))]
     {
         None
     }
@@ -831,6 +858,11 @@ impl SheetApp {
 
     #[inline]
     pub(crate) fn clipboard_seq_changed_now(&self, now_seq: Option<u32>) -> bool {
+        // Delayed Win32 rendering increments `GetClipboardSequenceNumber()` on `WM_RENDERFORMAT`
+        // while CELLAN remains the authoritative clipboard owner (`GetClipboardOwner() == hwnd`).
+        if self.deferred_clip_current() == Some(true) {
+            return false;
+        }
         match (self.clipboard.clip_seq, now_seq) {
             (Some(saved), Some(now)) => saved != now,
             _ => false,
@@ -1035,14 +1067,15 @@ impl SheetApp {
         {
             return None;
         }
+        if let Some(current) = self.deferred_clip_current() {
+            return current.then_some(clip);
+        }
         if self.clipboard_seq_changed_now(current_os_clipboard_seq()) {
             return None;
         }
-        let current = self.deferred_clip_current().unwrap_or_else(|| {
-            text.is_none_or(|text| match &self.clipboard.clip_stamp {
-                Some(stamp) => copied_text_matches(stamp, text),
-                None => trust_unstamped || self.clip_matches(text, clip),
-            })
+        let current = text.is_none_or(|text| match &self.clipboard.clip_stamp {
+            Some(stamp) => copied_text_matches(stamp, text),
+            None => trust_unstamped || self.clip_matches(text, clip),
         });
         current.then_some(clip)
     }
@@ -1060,11 +1093,11 @@ impl SheetApp {
         {
             return false;
         }
-        if self.clipboard_seq_changed_now(current_os_clipboard_seq()) {
-            return false;
-        }
         if let Some(current) = self.deferred_clip_current() {
             return current;
+        }
+        if self.clipboard_seq_changed_now(current_os_clipboard_seq()) {
+            return false;
         }
         match &self.clipboard.clip_stamp {
             Some(stamp) => utf16_matches_copied_text(stamp, utf16),
@@ -1165,5 +1198,207 @@ impl SheetApp {
         self.clipboard.clip.is_some()
             || self.clipboard.clip_pic.is_some()
             || crate::office_clipboard::has_pasteable()
+    }
+}
+
+#[cfg(test)]
+mod c2_delayed_seq_tests {
+    use super::*;
+    use eframe::egui;
+    use sheetcore::Value;
+
+    #[test]
+    fn c2_delayed_cut_survives_os_sequence_increment_from_renderformat() {
+        let _env = crate::test_env::TestEnv::new("c2-delayed-cut-seq-bump");
+        let seq_guard = TestOsClipSeqGuard::set(Some(500));
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        {
+            let sh = &mut app.wb.sheets[0];
+            sh.set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(1, 0, Cell { value: Value::Number(20.0), formula: Some("=A1*2".into()) });
+            sh.set(2, 0, Cell { value: Value::Text("merged".into()), formula: None });
+            sh.merges.push((2, 0, 3, 0));
+            sh.set(1024, 0, Cell { value: Value::Number(99.0), formula: None });
+            sh.cf.dxfs.push(sheetcore::cf::Dxf {
+                bold: true,
+                ..Default::default()
+            });
+            sh.cf.blocks.push(sheetcore::cf::CfBlock {
+                ranges: vec![(0, 0, 10, 0)],
+                rules: vec![sheetcore::cf::CfRule {
+                    kind: sheetcore::cf::CfKind::Dup { unique: false, dxf: 0 },
+                    stop: false,
+                    priority: 1,
+                }],
+                pivot: false,
+            });
+            sh.dv.push(sheetcore::dv::DataValidation {
+                ranges: vec![(0, 0, 10, 0)],
+                kind: sheetcore::dv::DvKind::List,
+                f1: r#""A,B""#.into(),
+                ..Default::default()
+            });
+        }
+
+        // >1,024 cells triggers delayed clipboard publishing.
+        app.sel = (0, 0);
+        app.sel_end = (1024, 0);
+        app.clip_copy(true, &ctx);
+        assert_eq!(app.deferred_clip_current(), Some(true));
+        assert_eq!(
+            app.clipboard.clip_seq, None,
+            "delayed owner copy/cut must not pin pre-render clipboard sequence"
+        );
+
+        // Simulate Win+V / rdpclip.exe triggering WM_RENDERFORMAT which bumps OS sequence 500 -> 501,
+        // AND explicitly inject a stale `clip_seq = Some(500)` to prove every guard checks
+        // `deferred_clip_current()` first.
+        app.clipboard.clip_seq = Some(500);
+        seq_guard.update(Some(501));
+        assert!(!app.clipboard_seq_changed_now(Some(501)));
+        assert!(app.internal_clip_for(None, false).is_some());
+        assert!(app.internal_clip_for(Some("rendered-text"), false).is_some());
+        assert!(app.internal_clip_matches_utf16(&[b'x' as u16]));
+
+        app.sel = (0, 2); // C1
+        app.sel_end = (0, 2);
+        app.clip_paste(false, None);
+
+        let sh = app.wb.sheet(0);
+        assert!(sh.get(0, 0).is_none(), "delayed cut source A1 must be cleared after seq increment");
+        assert!(sh.get(1024, 0).is_none(), "delayed cut source A1025 must be cleared");
+        assert_eq!(sh.value(0, 2), Value::Number(10.0));
+        assert_eq!(sh.formula_of(1, 2), Some("=C1*2"));
+        assert_eq!(sh.value(1, 2), Value::Number(20.0));
+        assert_eq!(sh.value(1024, 2), Value::Number(99.0));
+        assert!(
+            sh.merges.contains(&(2, 2, 3, 2)) && !sh.merges.contains(&(2, 0, 3, 0)),
+            "merge must move from A3:A4 to C3:C4: {:?}",
+            sh.merges
+        );
+        assert!(
+            sh.cf.blocks.iter().any(|b| b.ranges.contains(&(0, 2, 10, 2)))
+                && !sh.cf.blocks.iter().any(|b| b.ranges.contains(&(0, 0, 10, 0))),
+            "CF must move to C1:C11: {:?}",
+            sh.cf.blocks
+        );
+        assert!(
+            sh.dv.iter().any(|r| r.ranges.contains(&(0, 2, 10, 2)))
+                && !sh.dv.iter().any(|r| r.ranges.contains(&(0, 0, 10, 0))),
+            "DV must move to C1:C11: {:?}",
+            sh.dv
+        );
+
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(10.0));
+        assert!(app.wb.sheet(0).get(0, 2).is_none());
+    }
+
+    #[test]
+    fn c2_delayed_copy_preserves_metadata_paste_special_and_visible_paste_after_seq_increment() {
+        let _env = crate::test_env::TestEnv::new("c2-delayed-copy-seq-bump");
+        let seq_guard = TestOsClipSeqGuard::set(Some(800));
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        {
+            let sh = &mut app.wb.sheets[0];
+            sh.cols.set(0, 145.0);
+            sh.set(0, 0, Cell { value: Value::Number(11.0), formula: None });
+            sh.set(1, 0, Cell { value: Value::Number(22.0), formula: Some("=A1*2".into()) });
+            sh.set(1024, 0, Cell { value: Value::Text("tail".into()), formula: None });
+            sh.cf.dxfs.push(sheetcore::cf::Dxf {
+                bold: true,
+                ..Default::default()
+            });
+            sh.cf.blocks.push(sheetcore::cf::CfBlock {
+                ranges: vec![(0, 0, 5, 0)],
+                rules: vec![sheetcore::cf::CfRule {
+                    kind: sheetcore::cf::CfKind::Dup { unique: false, dxf: 0 },
+                    stop: false,
+                    priority: 1,
+                }],
+                pivot: false,
+            });
+            sh.dv.push(sheetcore::dv::DataValidation {
+                ranges: vec![(0, 0, 5, 0)],
+                kind: sheetcore::dv::DvKind::List,
+                f1: r#""Yes,No""#.into(),
+                ..Default::default()
+            });
+            sh.notes.insert(
+                sheetcore::CellRef::new(0, 0),
+                sheetcore::notes::Note {
+                    r: 0,
+                    c: 0,
+                    text: "delayed-note".into(),
+                    author: String::new(),
+                },
+            );
+        }
+
+        app.sel = (0, 0);
+        app.sel_end = (1024, 0);
+        app.clip_copy(false, &ctx);
+        assert_eq!(app.deferred_clip_current(), Some(true));
+        assert_eq!(app.clipboard.clip_seq, None);
+
+        // Simulate WM_RENDERFORMAT sequence increment with a stale pinned clip_seq.
+        app.clipboard.clip_seq = Some(800);
+        seq_guard.update(Some(802));
+
+        // 1) Normal paste preserves CF, DV, note, and formula.
+        app.sel = (0, 2); // C1
+        app.sel_end = (0, 2);
+        app.clip_paste(false, None);
+        assert_eq!(app.wb.sheet(0).formula_of(1, 2), Some("=C1*2"));
+        assert!(app.wb.sheet(0).cf.blocks.iter().any(|b| b.ranges.contains(&(0, 2, 5, 2))));
+        assert!(app.wb.sheet(0).dv.iter().any(|r| r.ranges.contains(&(0, 2, 5, 2))));
+        assert_eq!(
+            app.wb.sheet(0).notes.get(&sheetcore::CellRef::new(0, 2)).map(|n| n.text.as_str()),
+            Some("delayed-note")
+        );
+
+        // 2) Paste Special -> Column Widths (ps_kind = 5) still sees internal clip.
+        app.sel = (0, 4); // E1
+        app.sel_end = (0, 4);
+        app.dialogs.cell_sheet.ps_kind = 5;
+        app.paste_special_apply(&ctx);
+        assert!(
+            (app.wb.sheet(0).cols.size(4) - 145.0).abs() < 0.01,
+            "Paste Special Widths must work on delayed clip after seq increment; status={}",
+            app.status
+        );
+
+        // 3) Paste Values Visible still uses internal delayed clip under bumped OS sequence.
+        app.sel = (0, 6); // G1
+        app.sel_end = (1024, 6);
+        app.paste_values_visible(&ctx);
+        assert_eq!(app.wb.sheet(0).value(0, 6), Value::Number(11.0), "status={}", app.status);
+        assert_eq!(app.wb.sheet(0).value(1, 6), Value::Number(22.0));
+        assert!(app.wb.sheet(0).formula_of(1, 6).is_none());
+
+        // 4) Full-column delayed copy keeps head_clip_insert_kind(true) available after seq bump.
+        app.sel = (0, 0);
+        app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 0);
+        app.clip_copy(false, &ctx);
+        app.clipboard.clip_seq = Some(802);
+        seq_guard.update(Some(805));
+        assert_eq!(
+            app.head_clip_insert_kind(true),
+            Some(crate::ctx_menu_ops::HeadClipInsertKind::CopiedCols(1))
+        );
+
+        // 5) Genuine external overwrite flips deferred_clip_current() to Some(false) and takes over.
+        set_test_clipboard("external-val");
+        assert_eq!(app.deferred_clip_current(), Some(false));
+        assert!(app.internal_clip_for(Some("external-val"), false).is_none());
+        assert_eq!(app.head_clip_insert_kind(true), None);
+        app.sel = (0, 8); // I1
+        app.sel_end = (0, 8);
+        app.clip_paste(false, None);
+        assert_eq!(app.wb.sheet(0).value(0, 8), Value::Text("external-val".into()));
     }
 }

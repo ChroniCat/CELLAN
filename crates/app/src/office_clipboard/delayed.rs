@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 #[cfg(windows)]
 use std::thread::JoinHandle;
 use std::time::Duration;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use std::time::Instant;
 #[cfg(windows)]
 use windows_sys::Win32::{
@@ -32,7 +32,7 @@ pub fn is_full_columns((first_row, _, last_row, _): (u32, u32, u32, u32)) -> boo
 /// (well below `update.rs`'s 5,000 ms `WaitForSingleObject` restart timeout).
 pub(crate) const EXIT_PERSIST_BUDGET: Duration = Duration::from_millis(1_200);
 /// Maximum time to retry `OpenClipboard` on GUI exit when another process holds the clipboard lock.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const EXIT_OPEN_RETRY_BUDGET: Duration = Duration::from_millis(450);
 #[cfg(windows)]
 const EXIT_RETRY_INTERVAL_MS: u32 = 30;
@@ -66,7 +66,6 @@ pub struct Range {
     book: OnceLock<sheetcore::Workbook>,
     rect: (u32, u32, u32, u32),
     visible_rows: Option<Vec<u32>>,
-    source_used_bounds: Option<(u32, u32, u32, u32)>,
     source_has_formulas: bool,
     source_meta: CrossBookSourceMeta,
     cell_images: sheetcore::cell_images::Assets,
@@ -248,7 +247,6 @@ impl Range {
         visible_cols: Option<&[u32]>,
     ) -> Self {
         let source = wb.sheet(si);
-        let source_used_bounds = source.used_bounds();
         let source_has_formulas = source.has_formulas();
         let cell_images = sheetcore::cell_images::collect_range_assets(
             wb,
@@ -277,7 +275,6 @@ impl Range {
             book: OnceLock::new(),
             rect,
             visible_rows,
-            source_used_bounds,
             source_has_formulas,
             source_meta,
             cell_images,
@@ -451,7 +448,7 @@ impl Range {
             return area;
         }
         let sh = self.book().sheet(0);
-        let Some((_, _, ur2, uc2)) = self.source_used_bounds.or_else(|| sh.used_bounds()) else {
+        let Some((_, _, ur2, uc2)) = sh.used_bounds() else {
             return 0;
         };
         let er = r2.min(ur2);
@@ -858,7 +855,7 @@ impl Range {
         };
         let trim_empty = r2 >= 1_000_000 || c2 >= 16_000 || area > 4_096;
         let (eff_r2, eff_c2) = if trim_empty {
-            let Some((_, _, ur2, uc2)) = self.source_used_bounds.or_else(|| sh.used_bounds()) else {
+            let Some((_, _, ur2, uc2)) = sh.used_bounds() else {
                 return String::new();
             };
             let er = r2.min(ur2);
@@ -930,43 +927,12 @@ impl Range {
 
     /// Render `CF_UNICODETEXT` for Win32 clipboard: always returns at least `"\n"`
     /// so `egui-winit` never silently drops `Ctrl+V` on blank DV or full-column copies,
-    /// while avoiding huge TSV renders when a full column has sparse data at distant rows.
+    /// while avoiding huge TSV renders for any large selection (full rows, full columns,
+    /// or oversized rectangles) whose trimmed area exceeds 200,000 cells.
     fn clipboard_text(&self) -> String {
-        if !self.is_filtered() && is_full_columns(self.rect) {
-            let (r1, c1, r2, c2) = self.rect;
-            let sh = self.book().sheet(0);
-            let Some((_, _, ur2, uc2)) = sh.used_bounds() else {
-                return "\n".into();
-            };
-            let er = r2.min(ur2);
-            let ec = c2.min(uc2);
-            if er < r1 || ec < c1 {
-                return "\n".into();
-            }
-            let tight_r = if (ec - c1) <= 64 {
-                let mut max_r: Option<u32> = None;
-                for col in c1..=ec {
-                    let hit = if sh.get(er, col).is_some() {
-                        Some(er)
-                    } else {
-                        sh.next_occupied_in_col(col, er, false).filter(|&r| r >= r1)
-                    };
-                    if let Some(r) = hit {
-                        max_r = Some(max_r.map_or(r, |m| m.max(r)));
-                    }
-                }
-                let Some(tr) = max_r else {
-                    return "\n".into();
-                };
-                tr
-            } else {
-                er
-            };
-            let cols = u64::from(ec - c1 + 1);
-            let rows = u64::from(tight_r - r1 + 1);
-            if rows.saturating_mul(cols) > 200_000 {
-                return "\n".into();
-            }
+        const MAX_CLIPBOARD_TEXT_AREA: u64 = 200_000;
+        if self.trimmed_text_area() > MAX_CLIPBOARD_TEXT_AREA {
+            return "\n".into();
         }
         let text = self.text();
         if text.is_empty() {
@@ -1032,6 +998,9 @@ impl Selection {
                 if SetClipboardData(format, mem).is_null() {
                     super::GlobalFree(mem);
                 } else {
+                    // Win32 increments GetClipboardSequenceNumber() on delayed SetClipboardData;
+                    // refresh LAST_INTERNAL_CLIP_SEQ immediately so is_external_clipboard() stays false.
+                    super::record_internal_clipboard_seq();
                     self.pending.swap_remove(i);
                 }
             }
@@ -1060,12 +1029,82 @@ thread_local! { static SELECTION: RefCell<Option<Selection>> = const { RefCell::
 
 // The owner thread can be asked to retire after egui publishes a replacement,
 // or to persist pending formats after the application window has gone away.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 const PUBLISHED: u8 = 0;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const AFTER_REPLACEMENT: u8 = 1;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const FINISH: u8 = 2;
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoopExitAction {
+    Continue,
+    StartTimer,
+    Destroy { kill_timer: bool },
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct DelayedLoopState {
+    finish_started: Option<Instant>,
+    timer_active: bool,
+    destroyed: bool,
+}
+
+#[cfg(any(windows, test))]
+impl DelayedLoopState {
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &mut self,
+        mode: u8,
+        now: Instant,
+        budget: Duration,
+        open_retry_budget: Duration,
+        owns_clipboard: impl FnOnce() -> bool,
+        persist_with_deadline: impl FnOnce(Instant) -> bool,
+        start_timer: impl FnOnce() -> bool,
+        now_after_persist: impl FnOnce() -> Instant,
+    ) -> LoopExitAction {
+        if self.destroyed {
+            return LoopExitAction::Continue;
+        }
+        match mode {
+            AFTER_REPLACEMENT if !owns_clipboard() => {
+                let kill_timer = std::mem::replace(&mut self.timer_active, false);
+                self.destroyed = true;
+                LoopExitAction::Destroy { kill_timer }
+            }
+            FINISH => {
+                let start = *self.finish_started.get_or_insert(now);
+                let total_deadline = start + budget;
+                let open_deadline = start + budget.min(open_retry_budget);
+                if now >= total_deadline
+                    || persist_with_deadline(total_deadline)
+                    || now_after_persist() >= open_deadline
+                {
+                    let kill_timer = std::mem::replace(&mut self.timer_active, false);
+                    self.destroyed = true;
+                    LoopExitAction::Destroy { kill_timer }
+                } else if !self.timer_active {
+                    if start_timer() {
+                        self.timer_active = true;
+                        LoopExitAction::StartTimer
+                    } else {
+                        // Without a retry timer `GetMessageW` would block forever and overrun
+                        // self-update's restart wait window; tear down immediately.
+                        self.destroyed = true;
+                        LoopExitAction::Destroy { kill_timer: false }
+                    }
+                } else {
+                    LoopExitAction::Continue
+                }
+            }
+            _ => LoopExitAction::Continue,
+        }
+    }
+}
 
 #[cfg(windows)]
 unsafe fn persist_formats_with_deadline(hwnd: HWND, deadline: Instant) -> bool {
@@ -1076,6 +1115,7 @@ unsafe fn persist_formats_with_deadline(hwnd: HWND, deadline: Instant) -> bool {
         if OpenClipboard(hwnd) == 0 {
             return false;
         }
+        let _close_guard = super::ClipboardOpenGuard;
         let _ = GetClipboardOwner() != hwnd
             || SELECTION.with_borrow_mut(|state| {
                 state.as_mut().is_none_or(|s| {
@@ -1090,31 +1130,50 @@ unsafe fn persist_formats_with_deadline(hwnd: HWND, deadline: Instant) -> bool {
                     true
                 })
             });
-        CloseClipboard();
         true
     }
 }
 
 #[cfg(windows)]
 unsafe extern "system" fn messages(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe {
-        match msg {
-            WM_RENDERFORMAT => SELECTION.with_borrow_mut(|data| {
-                if let Some(s) = data {
-                    s.render(wp as u32);
+    match msg {
+        WM_RENDERFORMAT | WM_RENDERALLFORMATS | WM_DESTROYCLIPBOARD => {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                match msg {
+                    WM_RENDERFORMAT => SELECTION.with_borrow_mut(|data| {
+                        if let Some(s) = data {
+                            s.render(wp as u32);
+                        }
+                    }),
+                    WM_RENDERALLFORMATS => {
+                        let _ = persist_formats_with_deadline(
+                            hwnd,
+                            Instant::now() + EXIT_PERSIST_BUDGET,
+                        );
+                    }
+                    WM_DESTROYCLIPBOARD => {
+                        SELECTION.with_borrow_mut(|s| *s = None);
+                        PostMessageW(hwnd, WM_NULL, 0, 0);
+                    }
+                    _ => unreachable!(),
                 }
-            }),
-            WM_RENDERALLFORMATS => {
-                let _ = persist_formats_with_deadline(hwnd, Instant::now() + EXIT_PERSIST_BUDGET);
+            }));
+            if res.is_err() {
+                // Never allow a panic to unwind across `extern "system"`. Clear SELECTION so
+                // subsequent clipboard callbacks remain inert.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    SELECTION.with_borrow_mut(|s| *s = None);
+                }));
             }
-            WM_DESTROYCLIPBOARD => {
-                SELECTION.with_borrow_mut(|s| *s = None);
-                PostMessageW(hwnd, WM_NULL, 0, 0);
-            }
-            WM_DESTROY => PostQuitMessage(0),
-            _ => return DefWindowProcW(hwnd, msg, wp, lp),
+            0
         }
-        0
+        WM_DESTROY => {
+            unsafe {
+                PostQuitMessage(0);
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
 }
 
@@ -1237,34 +1296,44 @@ impl Owner {
             }
             let xml = RegisterClipboardFormatW(wide("XML Spreadsheet").as_ptr());
             let html = RegisterClipboardFormatW(wide("HTML Format").as_ptr());
-            if xml == 0 || html == 0 || OpenClipboard(hwnd) == 0 {
+            if xml == 0 || html == 0 {
                 DestroyWindow(hwnd);
                 return;
             }
-            let pending = if !allow_html || has_formula {
-                // 整列、超大选区与含公式选区：省略 HTML（防 WPS 优先用 HTML 丢公式，且避免 50 万格
-                // 稠密 HTML 展开），保留 XMLSS 与 CF_UNICODETEXT
-                vec![xml, 13]
-            } else {
-                vec![xml, html, 13]
+            let ready = {
+                let Some(_clip) = super::open_clipboard_with_retry(
+                    hwnd,
+                    super::CLIPBOARD_OPEN_ATTEMPTS,
+                    super::CLIPBOARD_OPEN_DELAY,
+                ) else {
+                    DestroyWindow(hwnd);
+                    return;
+                };
+                let pending = if !allow_html || has_formula {
+                    // 整列、超大选区与含公式选区：省略 HTML（防 WPS 优先用 HTML 丢公式，且避免 50 万格
+                    // 稠密 HTML 展开），保留 XMLSS 与 CF_UNICODETEXT
+                    vec![xml, 13]
+                } else {
+                    vec![xml, html, 13]
+                };
+                let ok = EmptyClipboard() != 0
+                    && pending.iter().all(|&f| {
+                        SetClipboardData(f, null_mut());
+                        IsClipboardFormatAvailable(f) != 0
+                    });
+                if ok {
+                    super::record_internal_clipboard_seq();
+                    SELECTION.with_borrow_mut(|s| {
+                        *s = Some(Selection {
+                            range,
+                            xml,
+                            html,
+                            pending,
+                        })
+                    });
+                }
+                ok
             };
-            let ready = EmptyClipboard() != 0
-                && pending.iter().all(|&f| {
-                    SetClipboardData(f, null_mut());
-                    IsClipboardFormatAvailable(f) != 0
-                });
-            if ready {
-                super::record_internal_clipboard_seq();
-                SELECTION.with_borrow_mut(|s| {
-                    *s = Some(Selection {
-                        range,
-                        xml,
-                        html,
-                        pending,
-                    })
-                });
-            }
-            CloseClipboard();
             if !ready || tx.send(hwnd as usize).is_err() {
                 SELECTION.with_borrow_mut(|s| *s = None);
                 DestroyWindow(hwnd);
@@ -1280,41 +1349,26 @@ impl Owner {
                 });
             }
             let mut msg = MSG::default();
-            let mut finish_started: Option<Instant> = None;
-            let mut timer_active = false;
+            let mut loop_state = DelayedLoopState::default();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 DispatchMessageW(&msg);
-                match mode.load(Ordering::Acquire) {
-                    AFTER_REPLACEMENT if GetClipboardOwner() != hwnd => {
-                        if timer_active {
-                            KillTimer(hwnd, 1);
-                            timer_active = false;
-                        }
-                        SELECTION.with_borrow_mut(|s| *s = None);
-                        DestroyWindow(hwnd);
+                let budget =
+                    Duration::from_millis(u64::from(budget_ref.load(Ordering::Acquire)));
+                if let LoopExitAction::Destroy { kill_timer } = loop_state.step(
+                    mode.load(Ordering::Acquire),
+                    Instant::now(),
+                    budget,
+                    EXIT_OPEN_RETRY_BUDGET,
+                    || GetClipboardOwner() == hwnd,
+                    |deadline| persist_formats_with_deadline(hwnd, deadline),
+                    || SetTimer(hwnd, 1, EXIT_RETRY_INTERVAL_MS, None) != 0,
+                    Instant::now,
+                ) {
+                    if kill_timer {
+                        KillTimer(hwnd, 1);
                     }
-                    FINISH => {
-                        let now = Instant::now();
-                        let start = *finish_started.get_or_insert(now);
-                        let budget = Duration::from_millis(u64::from(budget_ref.load(Ordering::Acquire)));
-                        let total_deadline = start + budget;
-                        let open_deadline = start + budget.min(EXIT_OPEN_RETRY_BUDGET);
-                        if now >= total_deadline
-                            || persist_formats_with_deadline(hwnd, total_deadline)
-                            || Instant::now() >= open_deadline
-                        {
-                            if timer_active {
-                                KillTimer(hwnd, 1);
-                                timer_active = false;
-                            }
-                            SELECTION.with_borrow_mut(|s| *s = None);
-                            DestroyWindow(hwnd);
-                        } else if !timer_active {
-                            SetTimer(hwnd, 1, EXIT_RETRY_INTERVAL_MS, None);
-                            timer_active = true;
-                        }
-                    }
-                    _ => {}
+                    SELECTION.with_borrow_mut(|s| *s = None);
+                    DestroyWindow(hwnd);
                 }
             }
             SELECTION.with_borrow_mut(|s| *s = None);
@@ -1499,6 +1553,12 @@ mod tests {
             String::from_utf8(super::super::read_format(format).expect("clipboard data")).unwrap()
         };
         assert!(read(xml_format).contains(">快照</Data>"));
+        // C2: WM_RENDERFORMAT increments GetClipboardSequenceNumber(); Selection::render must
+        // refresh LAST_INTERNAL_CLIP_SEQ immediately so CELLAN does not classify itself as external.
+        assert!(
+            !super::super::is_external_clipboard(),
+            "delayed WM_RENDERFORMAT must not make is_external_clipboard() report true"
+        );
         // Hold the clipboard open as an external reader. Releasing the GUI's
         // owner must return before that reader releases its lock; process exit
         // still waits until every outstanding format has been persisted.
@@ -1615,6 +1675,7 @@ mod tests {
         let html = String::from_utf8(selection.bytes(101)).unwrap();
         assert!(html.contains("colspan=\"2\""));
         assert!(html.contains("中文"));
+        assert!(html.ends_with('\0'), "CF_HTML bytes must end with trailing NUL");
         let bytes = selection.bytes(13);
         let words: Vec<_> = bytes
             .chunks_exact(2)
@@ -1790,7 +1851,7 @@ mod tests {
         assert_eq!(empty_col_b.text(), "");
 
         let full_row_0 = Range::new(&wb, 0, (0, 0, 0, sheetcore::sync::MAX_COLS - 1));
-        assert_eq!(full_row_0.text(), "A1\t\t\t\t\t\n");
+        assert_eq!(full_row_0.text(), "A1\n");
 
         let html = full_col_a.html();
         assert!(html.contains("A1") && html.contains("99"));
@@ -2271,5 +2332,109 @@ mod tests {
                 "locked-clipboard exit must return within budget, took {elapsed:?}"
             );
         }
+    }
+
+    #[test]
+    fn m6_cropped_used_bounds_and_clipboard_text_cap_all_large_selections() {
+        let mut wb = Workbook::new_blank();
+        // Distant cell at row 10, col 5000 (outside row 0 and outside A1:B5)
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("A1".into()), formula: None });
+        wb.sheets[0].set(10, 5_000, Cell { value: Value::Number(7.0), formula: None });
+
+        // 1) Full row 0 uses cropped sh.used_bounds() -> only (0, 0), NOT uncropped col 5000.
+        let row0 = Range::new(&wb, 0, (0, 0, 0, sheetcore::sync::MAX_COLS - 1));
+        assert_eq!(row0.trimmed_text_area(), 1);
+        assert_eq!(row0.text(), "A1\n");
+        assert_eq!(row0.clipboard_text(), "A1\n");
+        assert!(row0.should_persist_format_on_exit(13, 100, 101));
+
+        // 2) Full rows 1:5000 spanning col 0..=5000 (> 200_000 cells) must cap clipboard_text() to "\n".
+        let mut wide_wb = Workbook::new_blank();
+        wide_wb.sheets[0].set(0, 0, Cell { value: Value::Text("top".into()), formula: None });
+        wide_wb.sheets[0].set(4_999, 100, Cell { value: Value::Text("far".into()), formula: None });
+        let full_rows = Range::new(&wide_wb, 0, (0, 0, 4_999, sheetcore::sync::MAX_COLS - 1));
+        assert_eq!(full_rows.trimmed_text_area(), 5_000 * 101);
+        assert_eq!(
+            full_rows.clipboard_text(),
+            "\n",
+            "full-row selections > 200,000 trimmed cells must cap CF_UNICODETEXT"
+        );
+
+        // 3) Oversized rectangle (not full columns and not full rows) also enforces the 200,000 cap.
+        let rect_over = Range::new(&wide_wb, 0, (0, 0, 4_999, 100));
+        assert_eq!(rect_over.trimmed_text_area(), 5_000 * 101);
+        assert_eq!(rect_over.clipboard_text(), "\n");
+
+        // 4) Bounded rectangle with distant uncopied cells outside rect stays small and renders text.
+        wide_wb.sheets[0].set(400_000, 500, Cell { value: Value::Number(9.0), formula: None });
+        let sub_rect = Range::new(&wide_wb, 0, (0, 0, 100, 50));
+        assert_eq!(sub_rect.trimmed_text_area(), 1);
+        assert_eq!(sub_rect.text(), "top\n");
+        assert_eq!(sub_rect.clipboard_text(), "top\n");
+    }
+
+    #[test]
+    fn l5_delayed_exit_loop_prevents_double_destroy_and_handles_set_timer_failure() {
+        let base = Instant::now();
+        let budget = Duration::from_millis(1_200);
+        let open_budget = Duration::from_millis(450);
+
+        // 1) Duplicate WM_NULL after AFTER_REPLACEMENT destroys once and ignores subsequent ticks.
+        let mut st = DelayedLoopState::default();
+        assert_eq!(
+            st.step(AFTER_REPLACEMENT, base, budget, open_budget, || false, |_| true, || true, || base),
+            LoopExitAction::Destroy { kill_timer: false }
+        );
+        let mut called_owner = false;
+        assert_eq!(
+            st.step(
+                AFTER_REPLACEMENT,
+                base,
+                budget,
+                open_budget,
+                || {
+                    called_owner = true;
+                    false
+                },
+                |_| unreachable!(),
+                || unreachable!(),
+                || base,
+            ),
+            LoopExitAction::Continue
+        );
+        assert!(!called_owner, "destroyed loop must never re-enter AFTER_REPLACEMENT");
+
+        // 2) SetTimer failure (returns false) tears down immediately instead of hanging forever.
+        let mut st_timer_fail = DelayedLoopState::default();
+        assert_eq!(
+            st_timer_fail.step(FINISH, base, budget, open_budget, || true, |_| false, || false, || base),
+            LoopExitAction::Destroy { kill_timer: false }
+        );
+        assert_eq!(
+            st_timer_fail.step(FINISH, base, budget, open_budget, || true, |_| unreachable!(), || unreachable!(), || base),
+            LoopExitAction::Continue
+        );
+
+        // 3) SetTimer success starts timer, retries while locked, then destroys with kill_timer on deadline.
+        let mut st_retry = DelayedLoopState::default();
+        assert_eq!(
+            st_retry.step(FINISH, base, budget, open_budget, || true, |_| false, || true, || base),
+            LoopExitAction::StartTimer
+        );
+        let mid = base + Duration::from_millis(100);
+        assert_eq!(
+            st_retry.step(FINISH, mid, budget, open_budget, || true, |_| false, || unreachable!(), || mid),
+            LoopExitAction::Continue
+        );
+        let expired = base + open_budget;
+        assert_eq!(
+            st_retry.step(FINISH, expired, budget, open_budget, || true, |_| false, || unreachable!(), || expired),
+            LoopExitAction::Destroy { kill_timer: true }
+        );
+        // Subsequent WM_NULL after destroy is ignored.
+        assert_eq!(
+            st_retry.step(FINISH, expired, budget, open_budget, || true, |_| unreachable!(), || unreachable!(), || expired),
+            LoopExitAction::Continue
+        );
     }
 }

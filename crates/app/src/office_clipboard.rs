@@ -112,33 +112,167 @@ pub const MAX_CLIPBOARD_HTML_EXPORT_BYTES: usize = 4 * 1024 * 1024;
 /// CF_HTML 外层头/样式包装的额外探测余量，用于提前拦截超限剪贴板而不整块拷贝
 #[cfg_attr(test, allow(dead_code))]
 const CF_HTML_WRAPPER_ALLOWANCE: usize = 1024 * 1024;
+/// 从 CF_HTML `<head>` 中保留给 CSS 类解析的 `<style>` 字节上限
+const MAX_CF_HTML_HEAD_STYLE_BYTES: usize = 512 * 1024;
 
-#[cfg(all(windows, not(test)))]
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
+#[cfg(windows)]
+pub(crate) const CLIPBOARD_OPEN_ATTEMPTS: u32 = 8;
+#[cfg(windows)]
+pub(crate) const CLIPBOARD_OPEN_DELAY: std::time::Duration = std::time::Duration::from_millis(15);
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn retry_open_loop(
+    attempts: u32,
+    mut try_open: impl FnMut(u32) -> bool,
+    mut on_wait: impl FnMut(),
+) -> bool {
+    let attempts = attempts.max(1);
+    for attempt in 0..attempts {
+        if try_open(attempt) {
+            return true;
+        }
+        if attempt + 1 < attempts {
+            on_wait();
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+pub(crate) struct ClipboardOpenGuard;
+
+#[cfg(windows)]
+impl Drop for ClipboardOpenGuard {
+    fn drop(&mut self) {
+        unsafe {
+            CloseClipboard();
+        }
+    }
+}
+
+#[cfg(windows)]
+struct GlobalLockGuard(*mut c_void);
+
+#[cfg(windows)]
+impl Drop for GlobalLockGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                GlobalUnlock(self.0);
+            }
+        }
+    }
+}
+
+/// Retry `OpenClipboard(hwnd)` up to `attempts` times with `delay` between failed attempts,
+/// returning an RAII guard that always calls `CloseClipboard()` on drop.
+#[cfg(windows)]
+pub(crate) unsafe fn open_clipboard_with_retry(
+    hwnd: *mut c_void,
+    attempts: u32,
+    delay: std::time::Duration,
+) -> Option<ClipboardOpenGuard> {
+    let opened = retry_open_loop(
+        attempts,
+        |_| unsafe { OpenClipboard(hwnd) != 0 },
+        || std::thread::sleep(delay),
+    );
+    opened.then_some(ClipboardOpenGuard)
+}
+
+#[inline]
+fn find_bytes_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    let n = needle_lower.len();
+    if n == 0 {
         return Some(0);
     }
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-#[cfg(all(windows, not(test)))]
-fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(haystack.len());
+    if haystack.len() < n {
+        return None;
     }
-    haystack.windows(needle.len()).rposition(|w| w == needle)
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let limit = haystack.len() - n;
+    let mut i = 0usize;
+    while i <= limit {
+        let b = haystack[i];
+        if (b == first || b == first_upper) && starts_with_ascii_ci(&haystack[i..], needle_lower) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
-pub(crate) fn extract_html_fragment_bytes(raw: &[u8]) -> &[u8] {
+fn split_cf_html_bytes(raw: &[u8]) -> (&[u8], &[u8]) {
     let find_first = |h: &[u8], n: &[u8]| h.windows(n.len()).position(|w| w == n);
     let find_last = |h: &[u8], n: &[u8]| h.windows(n.len()).rposition(|w| w == n);
     match (
         find_first(raw, b"<!--StartFragment"),
         find_last(raw, b"<!--EndFragment"),
     ) {
-        (Some(a), Some(b)) if b > a => &raw[a..b],
-        _ => raw,
+        (Some(a), Some(b)) if b > a => (&raw[..a], &raw[a..b]),
+        _ => (&[], raw),
     }
+}
+
+pub(crate) fn extract_html_fragment_bytes(raw: &[u8]) -> &[u8] {
+    split_cf_html_bytes(raw).1
+}
+
+/// Extract bounded `<style>...</style>` blocks from CF_HTML `<head>` bytes preceding
+/// `<!--StartFragment` so class-based Excel/WPS styles survive fragment slicing.
+fn extract_style_blocks_bytes(prefix: &[u8], max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < prefix.len() && out.len() < max_bytes {
+        let Some(rel_open) = find_bytes_ascii_ci(&prefix[pos..], b"<style") else {
+            break;
+        };
+        let open = pos + rel_open;
+        let after_name = open + b"<style".len();
+        if after_name < prefix.len()
+            && !matches!(
+                prefix[after_name],
+                b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/'
+            )
+        {
+            pos = after_name;
+            continue;
+        }
+        let Some(rel_close) = find_bytes_ascii_ci(&prefix[after_name..], b"</style>") else {
+            break;
+        };
+        let end = after_name + rel_close + b"</style>".len();
+        let block = &prefix[open..end];
+        if out.len().saturating_add(block.len()) > max_bytes {
+            break;
+        }
+        out.extend_from_slice(block);
+        pos = end;
+    }
+    out
+}
+
+/// Package raw CF_HTML bytes for downstream parsing: enforce `max_fragment_bytes` strictly on the
+/// fragment payload while preserving bounded `<style>` blocks from `<head>` ahead of the markers.
+fn package_cf_html_for_parse(raw: &[u8], max_fragment_bytes: usize) -> Result<Vec<u8>, HtmlLimitKind> {
+    let (prefix, frag) = split_cf_html_bytes(raw);
+    if frag.len() > max_fragment_bytes {
+        return Err(HtmlLimitKind::InputBytes {
+            actual: frag.len(),
+            limit: max_fragment_bytes,
+        });
+    }
+    let head_styles = extract_style_blocks_bytes(prefix, MAX_CF_HTML_HEAD_STYLE_BYTES);
+    if head_styles.is_empty() {
+        return Ok(frag.to_vec());
+    }
+    const END_MARKER: &[u8] = b"<!--EndFragment-->";
+    let mut buf = Vec::with_capacity(head_styles.len() + frag.len() + END_MARKER.len());
+    buf.extend_from_slice(&head_styles);
+    buf.extend_from_slice(frag);
+    buf.extend_from_slice(END_MARKER);
+    Ok(buf)
 }
 
 /// 原始 `"HTML Format"` 剪贴板读取结果（先校验 `GlobalSize`/片段字节上限，超限时零拷贝直接拒绝）
@@ -161,27 +295,25 @@ fn read_format(fmt: u32) -> Option<Vec<u8>> {
         return None;
     }
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return None;
-        }
+        let _clip = open_clipboard_with_retry(
+            std::ptr::null_mut(),
+            CLIPBOARD_OPEN_ATTEMPTS,
+            CLIPBOARD_OPEN_DELAY,
+        )?;
         let handle = GetClipboardData(fmt);
         if handle.is_null() {
-            CloseClipboard();
             return None;
         }
         let ptr = GlobalLock(handle) as *const u8;
         if ptr.is_null() {
-            CloseClipboard();
             return None;
         }
+        let _lock = GlobalLockGuard(handle);
         // GlobalSize 给的是分配大小，HTML Format 结尾有 \0，按字符串截断
         let size = GlobalSize(handle);
         let slice = std::slice::from_raw_parts(ptr, size);
         let len = slice.iter().position(|&b| b == 0).unwrap_or(size);
-        let buf = slice[..len].to_vec();
-        GlobalUnlock(handle);
-        CloseClipboard();
-        Some(buf)
+        Some(slice[..len].to_vec())
     }
 }
 
@@ -191,26 +323,25 @@ fn read_html_format_checked(fmt: u32, max_bytes: usize) -> Option<RawHtmlRead> {
         return None;
     }
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return None;
-        }
+        let _clip = open_clipboard_with_retry(
+            std::ptr::null_mut(),
+            CLIPBOARD_OPEN_ATTEMPTS,
+            CLIPBOARD_OPEN_DELAY,
+        )?;
         let handle = GetClipboardData(fmt);
         if handle.is_null() {
-            CloseClipboard();
             return None;
         }
         let ptr = GlobalLock(handle) as *const u8;
         if ptr.is_null() {
-            CloseClipboard();
             return None;
         }
+        let _lock = GlobalLockGuard(handle);
         let size = GlobalSize(handle);
         let slice = std::slice::from_raw_parts(ptr, size);
         // 在分配/拷贝 Vec 和 UTF-8 解码前先基于 GlobalSize 拦截超限 HTML
         let probe_limit = max_bytes.saturating_add(CF_HTML_WRAPPER_ALLOWANCE);
         if size > probe_limit && !slice[..probe_limit].contains(&0) {
-            GlobalUnlock(handle);
-            CloseClipboard();
             return Some(RawHtmlRead::TooLarge(HtmlLimitKind::InputBytes {
                 actual: size,
                 limit: max_bytes,
@@ -218,26 +349,10 @@ fn read_html_format_checked(fmt: u32, max_bytes: usize) -> Option<RawHtmlRead> {
         }
         let len = slice.iter().position(|&b| b == 0).unwrap_or(size);
         let raw_slice = &slice[..len];
-        let frag_slice = match (
-            find_subslice(raw_slice, b"<!--StartFragment"),
-            rfind_subslice(raw_slice, b"<!--EndFragment"),
-        ) {
-            (Some(a), Some(b)) if b > a => &raw_slice[a..b],
-            _ => raw_slice,
-        };
-        if frag_slice.len() > max_bytes {
-            let actual = frag_slice.len();
-            GlobalUnlock(handle);
-            CloseClipboard();
-            return Some(RawHtmlRead::TooLarge(HtmlLimitKind::InputBytes {
-                actual,
-                limit: max_bytes,
-            }));
+        match package_cf_html_for_parse(raw_slice, max_bytes) {
+            Ok(buf) => Some(RawHtmlRead::Bytes(buf)),
+            Err(limit) => Some(RawHtmlRead::TooLarge(limit)),
         }
-        let buf = frag_slice.to_vec();
-        GlobalUnlock(handle);
-        CloseClipboard();
-        Some(RawHtmlRead::Bytes(buf))
     }
 }
 
@@ -548,19 +663,20 @@ pub fn read_raw_unicode_text_checked(max_utf8_bytes: usize) -> Option<RawTextRea
         if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
             return None;
         }
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return None;
-        }
+        let _clip = open_clipboard_with_retry(
+            std::ptr::null_mut(),
+            CLIPBOARD_OPEN_ATTEMPTS,
+            CLIPBOARD_OPEN_DELAY,
+        )?;
         let handle = GetClipboardData(CF_UNICODETEXT);
         if handle.is_null() {
-            CloseClipboard();
             return None;
         }
         let ptr = GlobalLock(handle) as *const u8;
         if ptr.is_null() {
-            CloseClipboard();
             return None;
         }
+        let _lock = GlobalLockGuard(handle);
         let size = GlobalSize(handle);
         let max_utf16_bytes = max_utf8_bytes.saturating_mul(2);
         let probe_bytes = size.min(max_utf16_bytes.saturating_add(4));
@@ -577,13 +693,9 @@ pub fn read_raw_unicode_text_checked(max_utf8_bytes: usize) -> Option<RawTextRea
             for chunk in slice[..units * 2].chunks_exact(2) {
                 out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
             }
-            GlobalUnlock(handle);
-            CloseClipboard();
             return (!out.is_empty()).then_some(RawTextRead::Utf16(out));
         }
         if size > max_utf16_bytes {
-            GlobalUnlock(handle);
-            CloseClipboard();
             return Some(RawTextRead::TooLarge {
                 actual_bytes: size / 2,
                 limit_bytes: max_utf8_bytes,
@@ -598,8 +710,6 @@ pub fn read_raw_unicode_text_checked(max_utf8_bytes: usize) -> Option<RawTextRea
             }
             out.push(u);
         }
-        GlobalUnlock(handle);
-        CloseClipboard();
         (!out.is_empty()).then_some(RawTextRead::Utf16(out))
     }
     #[cfg(all(not(windows), not(test)))]
@@ -646,37 +756,42 @@ pub fn read_raw_html_checked() -> Option<RawHtmlRead> {
                 limit: MAX_HTML_INPUT_BYTES,
             }));
         }
-        let frag = extract_html_fragment_bytes(html.as_bytes());
-        if frag.len() > MAX_HTML_INPUT_BYTES {
-            return Some(RawHtmlRead::TooLarge(HtmlLimitKind::InputBytes {
-                actual: frag.len(),
-                limit: MAX_HTML_INPUT_BYTES,
-            }));
+        match package_cf_html_for_parse(html.as_bytes(), MAX_HTML_INPUT_BYTES) {
+            Ok(buf) => Some(RawHtmlRead::Bytes(buf)),
+            Err(limit) => Some(RawHtmlRead::TooLarge(limit)),
         }
-        Some(RawHtmlRead::Bytes(frag.to_vec()))
     }
 }
 
-/// Parse raw `"HTML Format"` bytes (complete CF_HTML or pre-sliced fragment), checking the
-/// byte ceiling before UTF-8 lossy conversion so oversized payloads are rejected without
-/// allocating a decoded `String`.
+/// Parse raw `"HTML Format"` bytes (complete CF_HTML or pre-packaged `<style>` + fragment),
+/// checking the fragment byte ceiling before UTF-8 lossy conversion so oversized payloads are
+/// rejected without allocating a decoded `String`, while preserving bounded `<head><style>` rules.
 pub fn parse_raw_html_checked(raw: &[u8]) -> Option<Result<OfficeBlock, HtmlLimitKind>> {
     let nul_trimmed = match raw.iter().position(|&b| b == 0) {
         Some(pos) => &raw[..pos],
         None => raw,
     };
-    let frag = extract_html_fragment_bytes(nul_trimmed);
+    let (prefix, frag) = split_cf_html_bytes(nul_trimmed);
     if frag.len() > MAX_HTML_INPUT_BYTES {
         return Some(Err(HtmlLimitKind::InputBytes {
             actual: frag.len(),
             limit: MAX_HTML_INPUT_BYTES,
         }));
     }
+    let head_styles = extract_style_blocks_bytes(prefix, MAX_CF_HTML_HEAD_STYLE_BYTES);
+    let head_style_text = if head_styles.is_empty() {
+        String::new()
+    } else {
+        match String::from_utf8(head_styles) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        }
+    };
     let text = match std::str::from_utf8(frag) {
         Ok(s) => std::borrow::Cow::Borrowed(s),
         Err(_) => String::from_utf8_lossy(frag),
     };
-    match parse_html_checked(&text) {
+    match parse_html_checked_with_head_styles(&text, &head_style_text) {
         Ok(block) => (!block.is_empty()).then_some(Ok(block)),
         Err(limit) => Some(Err(limit)),
     }
@@ -743,26 +858,7 @@ fn starts_with_ascii_ci(bytes: &[u8], needle_lower: &[u8]) -> bool {
 
 #[inline]
 fn find_ascii_ci(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
-    let hb = haystack.as_bytes();
-    let n = needle_lower.len();
-    if n == 0 {
-        return Some(0);
-    }
-    if hb.len() < n {
-        return None;
-    }
-    let first = needle_lower[0];
-    let first_upper = first.to_ascii_uppercase();
-    let mut i = 0usize;
-    let limit = hb.len() - n;
-    while i <= limit {
-        let b = hb[i];
-        if (b == first || b == first_upper) && starts_with_ascii_ci(&hb[i..], needle_lower) {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+    find_bytes_ascii_ci(haystack.as_bytes(), needle_lower)
 }
 
 #[inline]
@@ -770,40 +866,240 @@ fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
     find_ascii_ci(haystack, needle_lower).is_some()
 }
 
-/// 解析 `<table>`：只认 tr/td，属性看 style 和 colspan/rowspan（字节级 ASCII 不区分大小写扫描，零全量拷贝）
-fn parse_style_classes(html: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let Some(a) = find_ascii_ci(html, b"<style") else {
-        return map;
-    };
-    let Some(rel_b) = find_ascii_ci(&html[a..], b"</style>") else {
-        return map;
-    };
-    let css = &html[a..a + rel_b];
-    let mut i = 0usize;
-    while let Some(rel) = css[i..].find('.') {
-        let at = i + rel;
-        let name_start = at + 1;
-        let name_end = css[name_start..]
-            .find(|c: char| c.is_whitespace() || c == '{' || c == ',')
-            .map(|p| name_start + p)
-            .unwrap_or(css.len());
-        let name = css[name_start..name_end].trim().to_ascii_lowercase();
-        if name.is_empty() {
-            i = at + 1;
+/// Find the closing `>` of an HTML opening tag starting at `start`, respecting quoted attributes.
+fn find_html_tag_close(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut quote: u8 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Scan a balanced `{ ... }` block starting at `open_brace` (`css.as_bytes()[open_brace] == b'{'`),
+/// respecting nested braces, CSS comments `/* ... */`, and quoted strings with backslash escapes.
+/// Returns the byte offset of the matching `}`.
+fn scan_balanced_css_block(css: &str, open_brace: usize) -> Option<usize> {
+    let b = css.as_bytes();
+    let mut i = open_brace + 1;
+    let mut depth = 1usize;
+    let mut quote: u8 = 0;
+    while i < b.len() {
+        let ch = b[i];
+        if quote != 0 {
+            if ch == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if ch == quote {
+                quote = 0;
+            }
+            i += 1;
             continue;
         }
-        let Some(brace_rel) = css[name_end..].find('{') else {
-            break;
-        };
-        let brace = name_end + brace_rel;
-        let Some(close_rel) = css[brace..].find('}') else {
-            break;
-        };
-        let close = brace + close_rel;
-        map.insert(name, css[brace + 1..close].trim().to_string());
-        i = close + 1;
+        if ch == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            continue;
+        }
+        if ch == b'"' || ch == b'\'' {
+            quote = ch;
+            i += 1;
+            continue;
+        }
+        if ch == b'{' {
+            depth += 1;
+        } else if ch == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
     }
+    None
+}
+
+fn is_css_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80
+}
+
+/// Extract `.class` names from a single comma-separated selector part (e.g. `.xl65`, `td.xl65`,
+/// `table td.xl65.bold`) without scanning declaration bodies.
+fn extract_selector_classes(part: &str, out: &mut Vec<String>) {
+    // Take the rightmost compound selector after combinators (whitespace, `>`, `+`, `~`).
+    let mut compound = part.trim();
+    if let Some((pos, ch)) = compound
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| c.is_whitespace() || matches!(c, '>' | '+' | '~'))
+    {
+        compound = &compound[pos + ch.len_utf8()..];
+    }
+    let bytes = compound.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'.' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && is_css_ident_byte(bytes[end]) {
+                end += 1;
+            }
+            if end > start {
+                if let Some(name) = compound.get(start..end) {
+                    out.push(name.to_ascii_lowercase());
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn parse_css_rules_into(css: &str, map: &mut HashMap<String, String>) {
+    let b = css.as_bytes();
+    let mut i = 0usize;
+    let mut selector = String::new();
+    let mut classes = Vec::new();
+    while i < b.len() {
+        // Skip HTML comment wrappers Excel/WPS emit inside `<style><!-- ... --></style>`
+        if b[i..].starts_with(b"<!--") {
+            i += 4;
+            continue;
+        }
+        if b[i..].starts_with(b"-->") {
+            i += 3;
+            continue;
+        }
+        // Skip CSS comments `/* ... */`
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            continue;
+        }
+        // Quoted strings inside top-level at-rules (e.g. `@charset "utf-8";`)
+        if b[i] == b'"' || b[i] == b'\'' {
+            let q = b[i];
+            let start = i;
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            if let Some(s) = css.get(start..i) {
+                selector.push_str(s);
+            }
+            continue;
+        }
+        if b[i] == b';' || b[i] == b'}' {
+            // End of top-level at-rule statement (`@charset ...;`) or stray brace
+            selector.clear();
+            i += 1;
+            continue;
+        }
+        if b[i] == b'{' {
+            let Some(close) = scan_balanced_css_block(css, i) else {
+                break;
+            };
+            let decls = css[i + 1..close].trim();
+            let sel = selector.trim();
+            if !sel.is_empty() && !sel.starts_with('@') && !decls.is_empty() {
+                classes.clear();
+                for part in sel.split(',') {
+                    extract_selector_classes(part, &mut classes);
+                }
+                for name in classes.drain(..) {
+                    map.entry(name)
+                        .and_modify(|existing| {
+                            existing.push(';');
+                            existing.push_str(decls);
+                        })
+                        .or_insert_with(|| decls.to_string());
+                }
+            }
+            selector.clear();
+            i = close + 1;
+            continue;
+        }
+        // Copy a UTF-8 safe chunk up to the next syntax-significant ASCII byte
+        let start = i;
+        i += 1;
+        while i < b.len()
+            && !matches!(
+                b[i],
+                b'{' | b'}' | b';' | b'/' | b'"' | b'\'' | b'<' | b'-'
+            )
+        {
+            i += 1;
+        }
+        if let Some(chunk) = css.get(start..i) {
+            selector.push_str(chunk);
+        }
+    }
+}
+
+/// 解析 `<style>...</style>` 中的顶层 `selector { declarations }` 规则并合并到类映射表。
+fn parse_style_classes_into(html: &str, map: &mut HashMap<String, String>) {
+    let bytes = html.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(rel_a) = find_bytes_ascii_ci(&bytes[pos..], b"<style") else {
+            break;
+        };
+        let open = pos + rel_a;
+        let after_name = open + b"<style".len();
+        if after_name < bytes.len()
+            && !matches!(
+                bytes[after_name],
+                b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/'
+            )
+        {
+            pos = after_name;
+            continue;
+        }
+        let Some(tag_close) = find_html_tag_close(bytes, after_name) else {
+            break;
+        };
+        let body_start = tag_close + 1;
+        let Some(rel_end) = find_bytes_ascii_ci(&bytes[body_start..], b"</style") else {
+            break;
+        };
+        let body_end = body_start + rel_end;
+        if let Some(css) = html.get(body_start..body_end) {
+            parse_css_rules_into(css, map);
+        }
+        pos = find_html_tag_close(bytes, body_end + b"</style".len())
+            .map_or(bytes.len(), |gt| gt + 1);
+    }
+}
+
+fn parse_style_classes(html: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    parse_style_classes_into(html, &mut map);
     map
 }
 
@@ -908,6 +1204,13 @@ fn find_html_cell_end(slice: &str) -> (usize, usize) {
 /// 显式带上限检查的 HTML 表格解析：超过 `MAX_HTML_INPUT_BYTES` 或 `MAX_HTML_CELLS` 时返回 `Err(HtmlLimitKind)`，
 /// 绝不静默截断为残缺表格。
 pub fn parse_html_checked(html: &str) -> Result<OfficeBlock, HtmlLimitKind> {
+    parse_html_checked_with_head_styles(html, "")
+}
+
+fn parse_html_checked_with_head_styles(
+    html: &str,
+    head_styles: &str,
+) -> Result<OfficeBlock, HtmlLimitKind> {
     if html.len() > MAX_HTML_INPUT_BYTES {
         return Err(HtmlLimitKind::InputBytes {
             actual: html.len(),
@@ -915,7 +1218,12 @@ pub fn parse_html_checked(html: &str) -> Result<OfficeBlock, HtmlLimitKind> {
         });
     }
     let mut block = OfficeBlock::default();
-    let classes = parse_style_classes(html);
+    let mut classes = if head_styles.is_empty() {
+        HashMap::new()
+    } else {
+        parse_style_classes(head_styles)
+    };
+    parse_style_classes_into(html, &mut classes);
     let mut row: Vec<OfficeCell> = Vec::new();
     let mut total_cells = 0usize;
     let mut i = 0usize;
@@ -1351,24 +1659,22 @@ fn read_format_raw(fmt: u32) -> Option<Vec<u8>> {
         return None;
     }
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return None;
-        }
+        let _clip = open_clipboard_with_retry(
+            std::ptr::null_mut(),
+            CLIPBOARD_OPEN_ATTEMPTS,
+            CLIPBOARD_OPEN_DELAY,
+        )?;
         let handle = GetClipboardData(fmt);
         if handle.is_null() {
-            CloseClipboard();
             return None;
         }
         let ptr = GlobalLock(handle) as *const u8;
         if ptr.is_null() {
-            CloseClipboard();
             return None;
         }
+        let _lock = GlobalLockGuard(handle);
         let size = GlobalSize(handle);
-        let buf = std::slice::from_raw_parts(ptr, size).to_vec();
-        GlobalUnlock(handle);
-        CloseClipboard();
-        Some(buf)
+        Some(std::slice::from_raw_parts(ptr, size).to_vec())
     }
 }
 
@@ -1385,7 +1691,8 @@ fn write_u64_010(dst: &mut [u8; 10], mut v: usize) {
 }
 
 /// `CF_HTML` 头：Excel/WPS 都按这四个偏移切片段，偏移是**字节**数（UTF-8）。
-/// 单缓冲一次性预分配构造，消除中间 `String` 与 `format!` 二次整块拷贝。
+/// 单缓冲一次性预分配构造，消除中间 `String` 与 `format!` 二次整块拷贝；
+/// 末尾附加 NUL 字节防止外部 Win32 客户端按 C 字符串扫描越界，`EndHTML` 按规范不含 NUL。
 #[cfg_attr(all(not(windows), not(test)), allow(dead_code))]
 fn cf_html(fragment: &str) -> Vec<u8> {
     const HEAD_TPL: &[u8] = b"Version:1.0\r\nStartHTML:0000000000\r\nEndHTML:0000000000\r\nStartFragment:0000000000\r\nEndFragment:0000000000\r\n";
@@ -1399,7 +1706,7 @@ fn cf_html(fragment: &str) -> Vec<u8> {
     let ef = sf + fragment.len();
     let end = ef + MARKER_E.len() + DOC_TAIL.len();
 
-    let mut out = Vec::with_capacity(end);
+    let mut out = Vec::with_capacity(end + 1);
     out.extend_from_slice(HEAD_TPL);
     write_u64_010((&mut out[23..33]).try_into().unwrap(), head_len);
     write_u64_010((&mut out[43..53]).try_into().unwrap(), end);
@@ -1410,14 +1717,15 @@ fn cf_html(fragment: &str) -> Vec<u8> {
     out.extend_from_slice(fragment.as_bytes());
     out.extend_from_slice(MARKER_E);
     out.extend_from_slice(DOC_TAIL);
-    debug_assert_eq!(out.len(), end, "CF_HTML 偏移算错");
+    out.push(0);
+    debug_assert_eq!(out.len(), end + 1, "CF_HTML 偏移算错");
     out
 }
 #[cfg(windows)]
 fn alloc_global(bytes: &[u8]) -> *mut c_void {
-    const GMEM_MOVEABLE: u32 = 0x0002;
+    const GHND: u32 = 0x0002 | 0x0040; // GMEM_MOVEABLE | GMEM_ZEROINIT
     unsafe {
-        let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1));
+        let h = GlobalAlloc(GHND, bytes.len().max(1));
         if h.is_null() {
             return h;
         }
@@ -1489,27 +1797,14 @@ fn with_empty_clipboard(write: impl FnOnce() -> bool) -> bool {
     }
     unsafe {
         // 别的进程/本进程的 arboard 实例可能正开着剪贴板：重试几次再放弃。
-        let mut opened = false;
-        for _ in 0..8 {
-            if OpenClipboard(window) != 0 {
-                opened = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(15));
-        }
-        if !opened {
+        let Some(_close) =
+            open_clipboard_with_retry(window, CLIPBOARD_OPEN_ATTEMPTS, CLIPBOARD_OPEN_DELAY)
+        else {
             if std::env::var("SC_CLIP_LOG").is_ok() {
                 eprintln!("[clip] OpenClipboard 失败，错误 {}", std::io::Error::last_os_error());
             }
             return false;
-        }
-        struct CloseOnDrop;
-        impl Drop for CloseOnDrop {
-            fn drop(&mut self) {
-                unsafe { CloseClipboard(); }
-            }
-        }
-        let _close = CloseOnDrop;
+        };
         EmptyClipboard() != 0 && write()
     }
 }
@@ -1844,14 +2139,8 @@ pub fn build_xmlss_rows(
                     ("Bottom", st.border[3]),
                 ] {
                     if side.style != 0 {
-                        let (line_style, weight) = match side.style {
-                            2 => ("Continuous", 2),
-                            3 => ("Continuous", 3),
-                            4 => ("Dash", 1),
-                            5 => ("Dot", 1),
-                            6 => ("Double", 3),
-                            _ => ("Continuous", 1),
-                        };
+                        let (line_style, weight) =
+                            sheetcore::clipboard_xmlss::xmlss_border_style(side.style);
                         let _ = write!(
                             style_xml,
                             "<Border ss:Position=\"{pos_name}\" ss:LineStyle=\"{line_style}\" ss:Weight=\"{weight}\" ss:Color=\"#{:02X}{:02X}{:02X}\"/>",
@@ -1881,19 +2170,20 @@ pub fn build_xmlss_rows(
         idx
     };
 
-    // Pre-cache whether a style format looks like a date so we don't allocate `.to_lowercase()` per numeric cell.
+    // Pre-cache whether a style format is a date/time format using sheetcore's single source of truth.
     let mut date_style_cache: HashMap<u16, bool> = HashMap::new();
     let mut is_date_style = |style: u16| -> bool {
         *date_style_cache.entry(style).or_insert_with(|| {
-            let fmt = &wb.styles.get(style).format;
-            fmt.bytes().any(|b| matches!(b, b'y' | b'Y')) && (fmt.contains('-') || fmt.contains('/'))
+            sheetcore::style::is_date_format(&wb.styles.get(style).format)
         })
     };
 
     let mut col_style_map: HashMap<u32, u16> = HashMap::new();
-    for (&c, &sid) in &sh.col_styles {
-        if sid != 0 && c >= c1 && c <= c2 {
-            col_style_map.insert(c, sid);
+    for sp in sh.col_styles.spans_in_range(c1, c2) {
+        if sp.style_id != 0 {
+            for c in sp.start..=sp.end {
+                col_style_map.insert(c, sp.style_id);
+            }
         }
     }
     let mut col_xml = String::new();
@@ -1916,6 +2206,7 @@ pub fn build_xmlss_rows(
     } else {
         None
     };
+    let mut styled_empty_row_runs: Vec<(u32, u32, usize)> = Vec::new();
     let sparse_active_rows: Option<BTreeSet<u32>> = if area > 8_192 || wide_cols {
         let mut set = BTreeSet::new();
         for (key, _) in sh.iter_rect_views(rect) {
@@ -1925,24 +2216,55 @@ pub fn build_xmlss_rows(
             }
         }
         for (key, sid) in sh.styles.iter_rect(rect) {
-            // Also retain explicit `sid == 0` overrides inside styled columns so clearing a column
-            // style on a specific cell round-trips as `Default`.
-            if sid != 0 || col_style_map.contains_key(&key.col) {
+            // Also retain explicit `sid == 0` overrides inside styled columns/rows so clearing an
+            // inherited style on a specific cell round-trips as `Default`.
+            if sid != 0
+                || col_style_map.contains_key(&key.col)
+                || sh.row_styles.contains_key(&key.row)
+            {
                 set.insert(key.row);
                 if let Some(rc) = sparse_row_cols.as_mut() {
                     rc.entry(key.row).or_default().push(key.col);
                 }
             }
         }
-        for (&r, &sid) in &sh.row_styles {
-            if sid != 0 && r >= r1 && r <= r2 {
-                set.insert(r);
-            }
-        }
         for &(a, b, _, _) in &merges {
             set.insert(a);
             if let Some(rc) = sparse_row_cols.as_mut() {
                 rc.entry(a).or_default().push(b);
+            }
+        }
+        // Iterate compressed `AxisStyles` spans intersected with `r1..=r2` rather than expanding
+        // million-row spans one key at a time into `BTreeSet`.
+        if let Some(rows) = visible_rows {
+            if sh.row_styles.intersects_range(r1, r2) {
+                for &r in rows {
+                    if r >= r1 && r <= r2 && sh.row_styles.get(&r).copied().unwrap_or(0) != 0 {
+                        set.insert(r);
+                    }
+                }
+            }
+        } else {
+            for sp in sh.row_styles.spans_in_range(r1, r2) {
+                if sp.style_id == 0 {
+                    continue;
+                }
+                let mut cur = sp.start;
+                let mut sid_idx: Option<usize> = None;
+                for &occ_r in set.range(sp.start..=sp.end) {
+                    if cur < occ_r {
+                        let resolved = *sid_idx.get_or_insert_with(|| style_idx_of(sp.style_id, &mut ids));
+                        styled_empty_row_runs.push((cur, occ_r - 1, resolved));
+                    }
+                    cur = occ_r.saturating_add(1);
+                    if cur > sp.end {
+                        break;
+                    }
+                }
+                if cur <= sp.end {
+                    let resolved = *sid_idx.get_or_insert_with(|| style_idx_of(sp.style_id, &mut ids));
+                    styled_empty_row_runs.push((cur, sp.end, resolved));
+                }
             }
         }
         if let Some(rc) = sparse_row_cols.as_mut() {
@@ -1958,13 +2280,36 @@ pub fn build_xmlss_rows(
 
     let est_rows = match (&visible_rows, &sparse_active_rows) {
         (Some(v), _) => v.len(),
-        (None, Some(s)) => s.len(),
+        (None, Some(s)) => s.len().saturating_add(styled_empty_row_runs.len()),
         (None, None) => (r2 - r1 + 1) as usize,
     };
     let mut body = String::with_capacity(est_rows.saturating_mul(64).clamp(1024, 8 * 1024 * 1024));
     let mut expected_out_row: usize = 0;
 
-    let mut emit_one_row = |out_row: usize, r: u32| {
+    fn write_styled_empty_row_run(
+        body: &mut String,
+        expected_out_row: &mut usize,
+        r1: u32,
+        run_lo: u32,
+        run_hi: u32,
+        sid_idx: usize,
+    ) {
+        use std::fmt::Write as _;
+        let out_row = (run_lo - r1) as usize;
+        let span = run_hi - run_lo;
+        body.push_str("<Row");
+        if out_row != *expected_out_row {
+            let _ = write!(body, " ss:Index=\"{}\"", out_row + 1);
+        }
+        if span > 0 {
+            let _ = write!(body, " ss:Span=\"{span}\"");
+        }
+        let _ = write!(body, " ss:StyleID=\"sc{sid_idx}\"/>");
+        *expected_out_row = (run_hi - r1) as usize + 1;
+    }
+
+    let is_sparse_mode = sparse_active_rows.is_some();
+    let mut emit_one_row = |out_row: usize, r: u32, body: &mut String, expected_out_row: &mut usize| {
         if let Some(ref active) = sparse_active_rows {
             if !active.contains(&r) {
                 return;
@@ -1972,10 +2317,10 @@ pub fn build_xmlss_rows(
         }
         let mut row_started = false;
         let mut expected_col = c1;
-        let has_row_style = sh.row_styles.get(&r).copied().unwrap_or(0) != 0;
-        let row_sparse_cols = (!has_row_style)
-            .then(|| sparse_row_cols.as_ref().and_then(|m| m.get(&r)))
-            .flatten();
+        let row_sid = sh.row_styles.get(&r).copied().unwrap_or(0);
+        let has_row_style = row_sid != 0;
+        let row_sid_idx = has_row_style.then(|| style_idx_of(row_sid, &mut ids));
+        let row_sparse_cols = sparse_row_cols.as_ref().and_then(|m| m.get(&r));
         let mut emit_col = |c: u32| {
             let merge = merge_index.at(r, c);
             if merge.is_some_and(|(a, b, _, _)| (r, c) != (a, b)) {
@@ -1993,26 +2338,33 @@ pub fn build_xmlss_rows(
             let has_value = val_cow
                 .as_deref()
                 .is_some_and(|v| !matches!(v, sheetcore::Value::Empty));
-            // Blank cells that purely inherit their `<Column ss:StyleID="..."/>` default need no
-            // per-row `<Cell/>` emission; explicit overrides (including `Some(0)` clearing a
-            // styled column back to Default) and row styles are still emitted.
-            let inherits_col_only = style == col_sid && explicit_sid.is_none() && !has_row_style;
+            // Blank cells that purely inherit their `<Column ss:StyleID="..."/>` (or sparse `<Row ss:StyleID="..."/>`)
+            // default need no per-row `<Cell/>` emission; explicit overrides (including `Some(0)` clearing
+            // an inherited style back to Default) are still emitted.
+            let inherits_col_only = if is_sparse_mode && wide_cols && has_row_style {
+                style == row_sid && explicit_sid.is_none()
+            } else {
+                style == col_sid && explicit_sid.is_none() && !has_row_style
+            };
             if !has_formula && !has_value && merge.is_none() && inherits_col_only {
                 return;
             }
             if !row_started {
-                if out_row == expected_out_row {
-                    body.push_str("<Row>");
-                } else {
-                    let _ = write!(body, "<Row ss:Index=\"{}\">", out_row + 1);
+                body.push_str("<Row");
+                if out_row != *expected_out_row {
+                    let _ = write!(body, " ss:Index=\"{}\"", out_row + 1);
                 }
+                if let Some(ridx) = row_sid_idx {
+                    let _ = write!(body, " ss:StyleID=\"sc{ridx}\"");
+                }
+                body.push('>');
                 row_started = true;
             }
             body.push_str("<Cell");
             if c != expected_col {
                 let _ = write!(body, " ss:Index=\"{}\"", c - c1 + 1);
             }
-            if style == 0 && col_sid != 0 {
+            if style == 0 && (col_sid != 0 || has_row_style) {
                 body.push_str(" ss:StyleID=\"Default\"");
             } else {
                 let sid_idx = style_idx_of(style, &mut ids);
@@ -2035,7 +2387,7 @@ pub fn build_xmlss_rows(
                 let prepared = sheetcore::clipboard_xmlss::prepare_formula_for_xmlss(wb, f);
                 let r1c1 = sheetcore::clipboard_xmlss::a1_to_r1c1(prepared.as_ref(), r, c);
                 body.push_str(" ss:Formula=\"");
-                xml_escape_into(&mut body, &r1c1);
+                xml_escape_into(body, &r1c1);
                 body.push('"');
             }
 
@@ -2048,33 +2400,37 @@ pub fn build_xmlss_rows(
                 }
                 Some(sheetcore::Value::Text(t)) => {
                     body.push_str("><Data ss:Type=\"String\">");
-                    xml_escape_into(&mut body, t);
+                    xml_escape_into(body, t);
                     body.push_str("</Data></Cell>");
                 }
                 Some(sheetcore::Value::Number(n)) => {
-                    let push_num = |b: &mut String, val: f64| {
-                        b.push_str("><Data ss:Type=\"Number\">");
-                        let val = if val == 0.0 { 0.0 } else { val };
-                        let iv = val as i64;
-                        if (iv as f64) == val && iv.unsigned_abs() < 10_000_000_000_000_000 {
-                            let _ = std::fmt::Write::write_fmt(b, format_args!("{iv}"));
-                        } else {
-                            // SAFETY: `serde_json::to_writer` appends valid ASCII decimal bytes.
-                            let _ = serde_json::to_writer(unsafe { b.as_mut_vec() }, &val);
-                        }
-                        b.push_str("</Data></Cell>");
-                    };
-                    if is_date_style(style) {
-                        if let Some(iso) = sheetcore::clipboard_xmlss::serial_to_iso(wb.date_system, *n) {
-                            let _ = write!(
-                                body,
-                                "><Data ss:Type=\"DateTime\">{iso}</Data></Cell>"
-                            );
-                        } else {
-                            push_num(&mut body, *n);
-                        }
+                    if !n.is_finite() {
+                        body.push_str("><Data ss:Type=\"Error\">#NUM!</Data></Cell>");
                     } else {
-                        push_num(&mut body, *n);
+                        let push_num = |b: &mut String, val: f64| {
+                            b.push_str("><Data ss:Type=\"Number\">");
+                            let val = if val == 0.0 { 0.0 } else { val };
+                            let iv = val as i64;
+                            if (iv as f64) == val && iv.unsigned_abs() < 10_000_000_000_000_000 {
+                                let _ = std::fmt::Write::write_fmt(b, format_args!("{iv}"));
+                            } else {
+                                // SAFETY: `serde_json::to_writer` appends valid ASCII decimal bytes for finite f64.
+                                let _ = serde_json::to_writer(unsafe { b.as_mut_vec() }, &val);
+                            }
+                            b.push_str("</Data></Cell>");
+                        };
+                        if is_date_style(style) {
+                            if let Some(iso) = sheetcore::clipboard_xmlss::serial_to_iso(wb.date_system, *n) {
+                                let _ = write!(
+                                    body,
+                                    "><Data ss:Type=\"DateTime\">{iso}</Data></Cell>"
+                                );
+                            } else {
+                                push_num(body, *n);
+                            }
+                        } else {
+                            push_num(body, *n);
+                        }
                     }
                 }
                 Some(sheetcore::Value::Bool(b)) => {
@@ -2086,7 +2442,7 @@ pub fn build_xmlss_rows(
                 }
                 Some(sheetcore::Value::Error(e)) => {
                     body.push_str("><Data ss:Type=\"Error\">");
-                    xml_escape_into(&mut body, e.text());
+                    xml_escape_into(body, e.text());
                     body.push_str("</Data></Cell>");
                 }
             }
@@ -2095,30 +2451,48 @@ pub fn build_xmlss_rows(
             for &c in cols_v {
                 emit_col(c);
             }
-        } else {
+        } else if !wide_cols {
             for c in c1..=c2 {
                 emit_col(c);
             }
         }
         if row_started {
             body.push_str("</Row>");
-            expected_out_row = out_row + 1;
+            *expected_out_row = out_row + 1;
+        } else if let Some(ridx) = row_sid_idx {
+            body.push_str("<Row");
+            if out_row != *expected_out_row {
+                let _ = write!(body, " ss:Index=\"{}\"", out_row + 1);
+            }
+            let _ = write!(body, " ss:StyleID=\"sc{ridx}\"/>");
+            *expected_out_row = out_row + 1;
         }
     };
 
     let out_row_count = if let Some(rows) = visible_rows {
         for (out_row, &r) in rows.iter().enumerate() {
-            emit_one_row(out_row, r);
+            emit_one_row(out_row, r, &mut body, &mut expected_out_row);
         }
         rows.len()
     } else if let Some(ref active) = sparse_active_rows {
+        let mut run_idx = 0usize;
         for &r in active {
-            emit_one_row((r - r1) as usize, r);
+            while run_idx < styled_empty_row_runs.len() && styled_empty_row_runs[run_idx].0 < r {
+                let (lo, hi, sid_idx) = styled_empty_row_runs[run_idx];
+                write_styled_empty_row_run(&mut body, &mut expected_out_row, r1, lo, hi, sid_idx);
+                run_idx += 1;
+            }
+            emit_one_row((r - r1) as usize, r, &mut body, &mut expected_out_row);
+        }
+        while run_idx < styled_empty_row_runs.len() {
+            let (lo, hi, sid_idx) = styled_empty_row_runs[run_idx];
+            write_styled_empty_row_run(&mut body, &mut expected_out_row, r1, lo, hi, sid_idx);
+            run_idx += 1;
         }
         (r2 - r1 + 1) as usize
     } else {
         for r in r1..=r2 {
-            emit_one_row((r - r1) as usize, r);
+            emit_one_row((r - r1) as usize, r, &mut body, &mut expected_out_row);
         }
         (r2 - r1 + 1) as usize
     };
@@ -2133,8 +2507,15 @@ pub fn build_xmlss_rows(
  xmlns:o=\"urn:schemas-microsoft-com:office:office\"\n\
  xmlns:x=\"urn:schemas-microsoft-com:office:excel\"\n\
  xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\"\n\
- xmlns:html=\"http://www.w3.org/TR/REC-html40\">\n\
-<Styles><Style ss:ID=\"Default\" ss:Name=\"Normal\"><Alignment ss:Vertical=\"Center\"/><Borders/><Font ss:FontName=\"等线\" ss:Size=\"11\"/><Interior/><NumberFormat/><Protection/></Style>",
+ xmlns:html=\"http://www.w3.org/TR/REC-html40\">\n",
+    );
+    if wb.date_system.is_1904() {
+        out.push_str(
+            "<ExcelWorkbook xmlns=\"urn:schemas-microsoft-com:office:excel\"><Date1904/></ExcelWorkbook>\n",
+        );
+    }
+    out.push_str(
+        "<Styles><Style ss:ID=\"Default\" ss:Name=\"Normal\"><Alignment ss:Vertical=\"Center\"/><Borders/><Font ss:FontName=\"等线\" ss:Size=\"11\"/><Interior/><NumberFormat/><Protection/></Style>",
     );
     out.push_str(&style_xml);
     out.push_str("</Styles>\n<Worksheet ss:Name=\"");
@@ -2150,27 +2531,10 @@ pub fn build_xmlss_rows(
 }
 
 fn xml_escape_into(out: &mut String, s: &str) {
-    let bytes = s.as_bytes();
-    let mut last = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        let rep = match b {
-            b'&' => "&amp;",
-            b'<' => "&lt;",
-            b'>' => "&gt;",
-            b'"' => "&quot;",
-            _ => continue,
-        };
-        if i > last {
-            out.push_str(&s[last..i]);
-        }
-        out.push_str(rep);
-        last = i + 1;
-    }
-    if last < s.len() {
-        out.push_str(&s[last..]);
-    }
+    sheetcore::clipboard_xmlss::escape_xmlss_into(out, s);
 }
 
+#[allow(dead_code)]
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     xml_escape_into(&mut out, s);
@@ -2410,5 +2774,357 @@ mod audit_regression_tests {
             elapsed < std::time::Duration::from_millis(500),
             "early byte rejection should avoid decoding >32 MiB invalid UTF-8, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn h4_cf_html_appends_nul_preserving_end_html_and_alloc_global_zero_initializes() {
+        let frag = "<table><tr><td>中文123</td></tr></table>";
+        let bytes = cf_html(frag);
+        assert_eq!(bytes.last(), Some(&0), "CF_HTML buffer must end with NUL");
+        let without_nul = &bytes[..bytes.len() - 1];
+        assert!(
+            !without_nul.contains(&0),
+            "CF_HTML payload before trailing NUL must not contain interior NULs"
+        );
+        let text = std::str::from_utf8(without_nul).expect("valid UTF-8");
+        let parse_hdr = |key: &str| -> usize {
+            let pos = text.find(key).expect(key);
+            text[pos + key.len()..pos + key.len() + 10].parse().unwrap()
+        };
+        let start_html = parse_hdr("StartHTML:");
+        let end_html = parse_hdr("EndHTML:");
+        let start_frag = parse_hdr("StartFragment:");
+        let end_frag = parse_hdr("EndFragment:");
+        assert_eq!(end_html, without_nul.len(), "EndHTML must exclude trailing NUL per spec");
+        assert!(text[start_html..end_html].starts_with("<html>"));
+        assert!(text[start_html..end_html].ends_with("</body></html>"));
+        assert_eq!(&text[start_frag..end_frag], frag);
+
+        #[cfg(windows)]
+        unsafe {
+            // Empty slice allocates 1 zero-initialized byte via GHND (GMEM_MOVEABLE | GMEM_ZEROINIT).
+            let h_empty = alloc_global(&[]);
+            assert!(!h_empty.is_null());
+            let sz_empty = GlobalSize(h_empty);
+            assert!(sz_empty >= 1);
+            let ptr_empty = GlobalLock(h_empty) as *const u8;
+            assert!(!ptr_empty.is_null());
+            assert_eq!(*ptr_empty, 0, "empty alloc_global byte must be zero-initialized");
+            GlobalUnlock(h_empty);
+            GlobalFree(h_empty);
+
+            // Non-empty slice has all trailing allocator slack bytes zeroed.
+            let h = alloc_global(b"abc");
+            assert!(!h.is_null());
+            let sz = GlobalSize(h);
+            assert!(sz >= 3);
+            let ptr = GlobalLock(h) as *const u8;
+            assert!(!ptr.is_null());
+            let mem = std::slice::from_raw_parts(ptr, sz);
+            assert_eq!(&mem[..3], b"abc");
+            assert!(
+                mem[3..].iter().all(|&b| b == 0),
+                "trailing heap slack after alloc_global must be zero-initialized"
+            );
+            GlobalUnlock(h);
+            GlobalFree(h);
+        }
+    }
+
+    #[test]
+    fn h5_cf_html_preserves_head_styles_and_parses_classes_after_decimals() {
+        let cf = concat!(
+            "Version:1.0\r\n",
+            "StartHTML:0000000105\r\n",
+            "EndHTML:0000000620\r\n",
+            "StartFragment:0000000460\r\n",
+            "EndFragment:0000000590\r\n",
+            "<html><head><style type=\"text/css\">\r\n",
+            "<!--table { mso-displayed-decimal-separator:\"\\.\"; }\r\n",
+            "@page { margin:.75in .7in; }\r\n",
+            "td { font-size:11.0pt; border-width:0.5pt; /* .fake { color:#00FF00; } */ }\r\n",
+            "table\u{3000}.xl65 { font-weight:700; mso-number-format:\"yyyy-mm-dd\"; background-color:#FFFF00; }\r\n",
+            "td\u{00A0}.xl66, .xl67 { color:#FF0000; font-style:italic; }\r\n",
+            "-->\r\n",
+            "</style></head><body><table><tr><td>OUTSIDE</td></tr></table>",
+            "<!--StartFragment--><table>",
+            "<tr><td class=\"xl65\" x:num=\"45292\">2024-01-01</td>",
+            "<td class=\"xl66\">甲</td><td class=\"xl67\">乙</td></tr>",
+            "</table><!--EndFragment--></body></html>\0"
+        );
+
+        // 1) Direct parse_raw_html_checked on full CF_HTML payload
+        let blk = parse_raw_html_checked(cf.as_bytes())
+            .expect("should parse")
+            .expect("should not hit limit");
+        assert_eq!(blk.rows.len(), 1, "only fragment table should be parsed, not header table");
+        assert_eq!(blk.rows[0].len(), 3);
+        let c0 = &blk.rows[0][0];
+        assert_eq!(c0.text, "2024-01-01");
+        assert!(c0.bold, ".xl65 bold must not be swallowed by td {{ font-size:11.0pt; }}");
+        assert_eq!(c0.num_format, "yyyy-mm-dd");
+        assert_eq!(c0.fill, Some([255, 255, 0]));
+        assert_eq!(c0.raw.as_deref(), Some("45292"));
+        assert_eq!(blk.rows[0][1].color, Some([255, 0, 0]));
+        assert!(blk.rows[0][1].italic);
+        assert_eq!(blk.rows[0][2].color, Some([255, 0, 0]));
+        assert!(blk.rows[0][2].italic);
+
+        // 2) Packaged Win32 read_html_format_checked buffer preserves <head><style> and keeps
+        // extract_html_fragment_bytes() scoped strictly to the fragment.
+        let packaged = package_cf_html_for_parse(cf.trim_end_matches('\0').as_bytes(), MAX_HTML_INPUT_BYTES)
+            .expect("package_cf_html_for_parse");
+        let frag_only = extract_html_fragment_bytes(&packaged);
+        assert!(!frag_only.windows(b"<style".len()).any(|w| w == b"<style"));
+        assert!(!frag_only.windows(b"OUTSIDE".len()).any(|w| w == b"OUTSIDE"));
+        let blk2 = parse_raw_html_checked(&packaged)
+            .expect("should parse packaged")
+            .expect("no limit");
+        assert_eq!(blk2.rows.len(), 1);
+        assert!(blk2.rows[0][0].bold);
+        assert_eq!(blk2.rows[0][0].num_format, "yyyy-mm-dd");
+        assert_eq!(blk2.rows[0][1].color, Some([255, 0, 0]));
+        assert_eq!(blk2.rows[0][2].color, Some([255, 0, 0]));
+    }
+
+    #[test]
+    fn h12_build_xmlss_rows_escapes_controls_whitespace_and_strips_illegal_xml_chars() {
+        let mut wb = sheetcore::Workbook::new_blank();
+        wb.sheets[0].name = "S1\0\u{FFFE}\u{FFFF}\x01".into();
+        wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Text("a\tb\nc\rd\0\x01\u{FFFE}\u{FFFF}".into()),
+                formula: Some("=\"x\ny\tz\"\0".into()),
+            },
+        );
+        let xml = selection_xmlss(&wb, 0, (0, 0, 0, 0));
+        assert!(!xml.contains('\0'), "XMLSS must never contain raw NUL: {xml}");
+        assert!(!xml.contains("&#0;"), "XMLSS must never emit illegal &#0;: {xml}");
+        assert!(!xml.contains('\u{FFFE}') && !xml.contains('\u{FFFF}'));
+        assert!(!xml.contains('\x01'), "XMLSS must strip illegal C0 controls: {xml}");
+        assert!(
+            xml.contains("a&#9;b&#10;c&#13;d"),
+            "tab/LF/CR must be entity-escaped so XML attribute/text normalization preserves them: {xml}"
+        );
+        assert!(
+            xml.contains("ss:Formula=\"=&quot;x&#10;y&#9;z&quot;\""),
+            "multiline/tab formula literals must preserve whitespace via entities: {xml}"
+        );
+        let parsed = sheetcore::clipboard_xmlss::parse_sparse(&xml)
+            .expect("escaped XMLSS must parse cleanly");
+        assert_eq!(parsed.cells[0].text, "a\tb\nc\rd");
+        assert_eq!(parsed.cells[0].r1c1_formula.as_deref(), Some("=\"x\ny\tz\""));
+    }
+
+    #[test]
+    fn m5_retry_open_loop_retries_with_exact_attempt_and_wait_counts() {
+        let mut tries = 0u32;
+        let mut waits = 0u32;
+        assert!(retry_open_loop(
+            8,
+            |_| {
+                tries += 1;
+                true
+            },
+            || waits += 1
+        ));
+        assert_eq!((tries, waits), (1, 0));
+
+        let (mut tries, mut waits) = (0u32, 0u32);
+        assert!(retry_open_loop(
+            8,
+            |attempt| {
+                tries += 1;
+                attempt == 3
+            },
+            || waits += 1
+        ));
+        assert_eq!((tries, waits), (4, 3));
+
+        let (mut tries, mut waits) = (0u32, 0u32);
+        assert!(!retry_open_loop(
+            8,
+            |_| {
+                tries += 1;
+                false
+            },
+            || waits += 1
+        ));
+        assert_eq!((tries, waits), (8, 7));
+
+        let (mut tries, mut waits) = (0u32, 0u32);
+        assert!(!retry_open_loop(
+            0,
+            |_| {
+                tries += 1;
+                false
+            },
+            || waits += 1
+        ));
+        assert_eq!((tries, waits), (1, 0));
+    }
+
+    #[test]
+    fn m16_build_xmlss_rows_maps_all_border_styles_via_core_truth_source() {
+        let mut wb = sheetcore::Workbook::new_blank();
+        let cases: &[(u8, &str, u8)] = &[
+            (1, "Continuous", 1), // thin
+            (2, "Continuous", 2), // medium
+            (3, "Continuous", 3), // thick
+            (4, "Double", 3),     // double (was wrongly Dash/1)
+            (5, "Dash", 1),       // dashed (was wrongly Dot/1)
+            (6, "Dot", 1),        // dotted (was wrongly Double/3)
+            (7, "Continuous", 0), // hair
+            (8, "DashDot", 1),    // dashDot
+            (10, "Dash", 2),      // mediumDashed
+            (13, "SlantDashDot", 2),
+        ];
+        for (col, &(style_id, line, weight)) in cases.iter().enumerate() {
+            let mut st = sheetcore::style::CellStyle::default();
+            st.border[3] = sheetcore::style::Border {
+                style: style_id,
+                color: [0x11, 0x22, 0x33],
+            };
+            let sid = wb.styles.intern(st);
+            wb.sheets[0].set(
+                0,
+                col as u32,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Number(f64::from(style_id)),
+                    formula: None,
+                },
+            );
+            wb.sheets[0].set_style(0, col as u32, sid);
+            let xml = selection_xmlss(&wb, 0, (0, col as u32, 0, col as u32));
+            let expected = format!(
+                "<Border ss:Position=\"Bottom\" ss:LineStyle=\"{line}\" ss:Weight=\"{weight}\" ss:Color=\"#112233\"/>"
+            );
+            assert!(
+                xml.contains(&expected),
+                "border style {style_id} expected {expected} in {xml}"
+            );
+        }
+    }
+
+    #[test]
+    fn m17_build_xmlss_rows_exports_chinese_dot_time_dates_date1904_and_non_finite_error() {
+        let mut wb = sheetcore::Workbook::new_blank();
+        wb.date_system = sheetcore::model::DateSystem::D1904;
+        let cn_fmt = wb.styles.intern(sheetcore::style::CellStyle {
+            format: "yyyy年m月d日".into(),
+            ..Default::default()
+        });
+        let dot_fmt = wb.styles.intern(sheetcore::style::CellStyle {
+            format: "yyyy.mm.dd".into(),
+            ..Default::default()
+        });
+        let time_fmt = wb.styles.intern(sheetcore::style::CellStyle {
+            format: "hh:mm:ss".into(),
+            ..Default::default()
+        });
+        // 2024-01-01 in D1904 is serial 43830.0
+        wb.sheets[0].set(0, 0, sheetcore::Cell { value: sheetcore::Value::Number(43830.0), formula: None });
+        wb.sheets[0].set_style(0, 0, cn_fmt);
+        wb.sheets[0].set(0, 1, sheetcore::Cell { value: sheetcore::Value::Number(43830.0), formula: None });
+        wb.sheets[0].set_style(0, 1, dot_fmt);
+        wb.sheets[0].set(0, 2, sheetcore::Cell { value: sheetcore::Value::Number(0.5), formula: None });
+        wb.sheets[0].set_style(0, 2, time_fmt);
+        // Non-finite numbers must emit #NUM! Error rather than `null`.
+        wb.sheets[0].set(1, 0, sheetcore::Cell { value: sheetcore::Value::Number(f64::NAN), formula: None });
+        wb.sheets[0].set(1, 1, sheetcore::Cell { value: sheetcore::Value::Number(f64::INFINITY), formula: None });
+        wb.sheets[0].set(1, 2, sheetcore::Cell { value: sheetcore::Value::Number(f64::NEG_INFINITY), formula: None });
+
+        let xml = selection_xmlss(&wb, 0, (0, 0, 1, 2));
+        assert!(
+            xml.contains("<ExcelWorkbook xmlns=\"urn:schemas-microsoft-com:office:excel\"><Date1904/></ExcelWorkbook>"),
+            "D1904 workbook must emit <Date1904/>: {xml}"
+        );
+        assert!(
+            xml.matches("ss:Type=\"DateTime\">2024-01-01T00:00:00.000</Data>").count() == 2,
+            "Chinese and dot date formats must export as DateTime: {xml}"
+        );
+        assert!(
+            xml.contains("ss:Type=\"DateTime\">1904-01-01T12:00:00.000</Data>"),
+            "time format must export as DateTime: {xml}"
+        );
+        assert!(
+            !xml.contains(">null<"),
+            "non-finite numbers must never serialize as JSON null: {xml}"
+        );
+        assert_eq!(
+            xml.matches("<Data ss:Type=\"Error\">#NUM!</Data>").count(),
+            3,
+            "NaN/+inf/-inf must each export as #NUM! Error: {xml}"
+        );
+        let parsed = sheetcore::clipboard_xmlss::parse_sparse(&xml).expect("parse D1904 XMLSS");
+        assert!(parsed.date1904);
+    }
+
+    #[test]
+    fn m18_build_xmlss_rows_million_row_style_span_emits_compact_runs_without_expanding() {
+        let mut wb = sheetcore::Workbook::new_blank();
+        let bold_sid = wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            fill: Some([255, 240, 200]),
+            ..Default::default()
+        });
+        {
+            let sh = &mut wb.sheets[0];
+            // Install a million-row compressed span in `row_styles`.
+            sh.row_styles.set_range(0, 999_999, bold_sid);
+            sh.set(
+                50,
+                1,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Number(42.0),
+                    formula: None,
+                },
+            );
+        }
+
+        // 1) Large selection intersecting the million-row span stays compact & fast.
+        let t0 = std::time::Instant::now();
+        let xml = selection_xmlss(&wb, 0, (0, 0, 500_000, 3));
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "million-row row_styles export took {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            xml.len() < 8_192,
+            "million-row row_styles must emit compact <Row ss:Span=.../> runs, got {} bytes",
+            xml.len()
+        );
+        assert!(
+            xml.contains("ss:Span=\"49\""),
+            "empty styled run before occupied row 50 should emit ss:Span=49: {xml}"
+        );
+        assert!(
+            xml.contains("ss:Span=\"499949\""),
+            "empty styled run after occupied row 50 should emit ss:Span=499949: {xml}"
+        );
+        let parsed = sheetcore::clipboard_xmlss::parse_sparse(&xml)
+            .expect("compact row_styles XMLSS must parse cleanly");
+        assert_eq!(parsed.rows, 500_001);
+        assert_eq!(parsed.cols, 4);
+        assert!(parsed.cells.len() <= 4, "only row 50 should emit cells, got {}", parsed.cells.len());
+        let val_cell = parsed
+            .cells
+            .iter()
+            .find(|c| (c.row, c.col) == (50, 1))
+            .expect("occupied cell (50, 1) present");
+        assert_eq!(val_cell.text, "42");
+
+        // 2) Filtered selection inside a million-row span also skips expanding the span.
+        let t1 = std::time::Instant::now();
+        let filt_xml = selection_xmlss_filtered(&wb, 0, (0, 0, 500_000, 3), &[0, 50]);
+        assert!(
+            t1.elapsed() < std::time::Duration::from_millis(500),
+            "filtered million-row row_styles export took {:?}",
+            t1.elapsed()
+        );
+        assert!(filt_xml.len() < 4_096);
     }
 }

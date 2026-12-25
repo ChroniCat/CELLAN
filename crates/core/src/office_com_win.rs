@@ -52,7 +52,11 @@ const VT_INT: u16 = 22;
 const VT_UINT: u16 = 23;
 
 const DISP_E_PARAMNOTFOUND: u32 = 0x8002_0004;
+const RPC_E_CALL_REJECTED: i32 = 0x8001_0001u32 as i32;
+const RPC_E_SERVERCALL_RETRYLATER: i32 = 0x8001_010Au32 as i32;
 const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
+
+const ERROR_NO_MORE_FILES: i32 = 18;
 
 const WAIT_OBJECT_0: u32 = 0x0000_0000;
 const WAIT_ABANDONED: u32 = 0x0000_0080;
@@ -60,11 +64,27 @@ const WAIT_TIMEOUT: u32 = 0x0000_0102;
 
 const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 const INVALID_HANDLE_VALUE: isize = -1;
+const SYNCHRONIZE: u32 = 0x0010_0000;
 const PROCESS_TERMINATE: u32 = 0x0001;
 const PROCESS_SET_QUOTA: u32 = 0x0100;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+const GRACEFUL_EXIT_WAIT_MS: u32 = 2_000;
+
+const COM_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(50);
+const COM_RETRY_MAX_DELAY: Duration = Duration::from_millis(200);
+const COM_RETRY_BUDGET: Duration = Duration::from_secs(3);
+const COM_RETRY_CANCEL_POLL: Duration = Duration::from_millis(25);
+const COM_RETRY_MAX_ATTEMPTS: usize = 20;
+
+#[cfg(not(any(target_pointer_width = "64", target_pointer_width = "32")))]
+compile_error!("office_com_win requires 32-bit or 64-bit Windows");
+
+#[cfg(target_pointer_width = "64")]
+const VARIANT_DATA_WORDS: usize = 2;
+#[cfg(target_pointer_width = "32")]
+const VARIANT_DATA_WORDS: usize = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,7 +115,7 @@ struct Variant {
     reserved1: u16,
     reserved2: u16,
     reserved3: u16,
-    data: [u64; 2],
+    data: [u64; VARIANT_DATA_WORDS],
 }
 
 #[repr(C)]
@@ -258,6 +278,28 @@ struct JobObjectExtendedLimitInformation {
     peak_job_memory_used: usize,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<Variant>() == 24);
+    assert!(std::mem::align_of::<Variant>() == 8);
+    assert!(std::mem::size_of::<Guid>() == 16);
+    assert!(std::mem::size_of::<DispParams>() == 24);
+    assert!(std::mem::size_of::<ExcepInfo>() == 64);
+    assert!(std::mem::size_of::<ProcessEntry32W>() == 568);
+    assert!(std::mem::size_of::<JobObjectExtendedLimitInformation>() == 144);
+};
+
+#[cfg(target_pointer_width = "32")]
+const _: () = {
+    assert!(std::mem::size_of::<Variant>() == 16);
+    assert!(std::mem::align_of::<Variant>() == 8);
+    assert!(std::mem::size_of::<Guid>() == 16);
+    assert!(std::mem::size_of::<DispParams>() == 16);
+    assert!(std::mem::size_of::<ExcepInfo>() == 32);
+    assert!(std::mem::size_of::<ProcessEntry32W>() == 556);
+    assert!(std::mem::size_of::<JobObjectExtendedLimitInformation>() == 112);
+};
+
 #[link(name = "ole32")]
 unsafe extern "system" {
     fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
@@ -366,7 +408,7 @@ impl Var {
             reserved1: 0,
             reserved2: 0,
             reserved3: 0,
-            data: [0; 2],
+            data: [0; VARIANT_DATA_WORDS],
         };
         unsafe { VariantInit(&mut v) };
         Self(v)
@@ -395,7 +437,8 @@ impl Var {
 
     fn bstr(s: &str) -> Result<Self> {
         let units: Vec<u16> = s.encode_utf16().collect();
-        let ptr = unsafe { SysAllocStringLen(units.as_ptr(), units.len() as u32) };
+        let len = u32::try_from(units.len()).context("COM BSTR 过长")?;
+        let ptr = unsafe { SysAllocStringLen(units.as_ptr(), len) };
         ensure!(!ptr.is_null(), "COM BSTR 分配失败");
         let mut v = Self::empty();
         v.0.vt = VT_BSTR;
@@ -412,9 +455,8 @@ impl Var {
 
     fn as_bool(&self) -> Option<bool> {
         match self.0.vt {
-            VT_BOOL => Some((self.0.data[0] as u16) != 0),
-            VT_I2 | VT_I4 | VT_INT => Some((self.0.data[0] as i32) != 0),
-            VT_UI2 | VT_UI4 | VT_UINT => Some((self.0.data[0] as u32) != 0),
+            VT_BOOL | VT_I2 | VT_UI2 => Some((self.0.data[0] as u16) != 0),
+            VT_I4 | VT_INT | VT_UI4 | VT_UINT => Some((self.0.data[0] as u32) != 0),
             VT_I8 | VT_UI8 => Some(self.0.data[0] != 0),
             _ => None,
         }
@@ -458,7 +500,7 @@ impl Var {
         }
     }
 
-    fn into_obj(mut self) -> Result<ComObj> {
+    fn into_obj(mut self, cancel: Option<Arc<AtomicBool>>) -> Result<ComObj> {
         ensure!(
             self.0.vt == VT_DISPATCH,
             "COM 属性未返回对象（vt={}）",
@@ -468,8 +510,8 @@ impl Var {
         ensure!(!ptr.is_null(), "COM 对象为空指针");
         // Transfer ownership out of Variant so VariantClear won't Release it.
         self.0.vt = VT_EMPTY;
-        self.0.data = [0; 2];
-        Ok(ComObj(ptr))
+        self.0.data = [0; VARIANT_DATA_WORDS];
+        Ok(ComObj::from_raw(ptr, cancel))
     }
 }
 
@@ -481,28 +523,114 @@ impl Drop for Var {
     }
 }
 
-struct ComObj(*mut IDispatch);
+fn is_transient_rpc_hr(hr: i32) -> bool {
+    matches!(hr, RPC_E_CALL_REJECTED | RPC_E_SERVERCALL_RETRYLATER)
+}
+
+fn sleep_cancelable(duration: Duration, cancel: Option<&AtomicBool>) -> Result<()> {
+    let deadline = Instant::now() + duration;
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            bail!(LOAD_CANCELLED_ERR);
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(());
+        };
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(remaining.min(COM_RETRY_CANCEL_POLL));
+    }
+}
+
+fn retry_transient_com_with<T, F>(
+    cancel: Option<&AtomicBool>,
+    initial_delay: Duration,
+    max_delay: Duration,
+    budget: Duration,
+    max_attempts: usize,
+    mut sleep_fn: impl FnMut(Duration, Option<&AtomicBool>) -> Result<()>,
+    mut attempt: F,
+) -> Result<(i32, T)>
+where
+    F: FnMut() -> (i32, T),
+{
+    let started = Instant::now();
+    let mut delay = initial_delay;
+    let mut attempts = 0usize;
+    loop {
+        attempts += 1;
+        let (hr, value) = attempt();
+        if !is_transient_rpc_hr(hr) {
+            return Ok((hr, value));
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            bail!(LOAD_CANCELLED_ERR);
+        }
+        if attempts >= max_attempts {
+            return Ok((hr, value));
+        }
+        let Some(remaining) = budget.checked_sub(started.elapsed()) else {
+            return Ok((hr, value));
+        };
+        if remaining.is_zero() {
+            return Ok((hr, value));
+        }
+        // Release any temporary Variant / ExcepInfo before waiting to retry.
+        drop(value);
+        let step = delay.min(max_delay).min(remaining);
+        sleep_fn(step, cancel)?;
+        delay = delay.saturating_mul(2).min(max_delay);
+    }
+}
+
+fn retry_transient_com<T, F>(cancel: Option<&AtomicBool>, attempt: F) -> Result<(i32, T)>
+where
+    F: FnMut() -> (i32, T),
+{
+    retry_transient_com_with(
+        cancel,
+        COM_RETRY_INITIAL_DELAY,
+        COM_RETRY_MAX_DELAY,
+        COM_RETRY_BUDGET,
+        COM_RETRY_MAX_ATTEMPTS,
+        sleep_cancelable,
+        attempt,
+    )
+}
+
+struct ComObj {
+    ptr: *mut IDispatch,
+    cancel: Option<Arc<AtomicBool>>,
+}
 
 impl Drop for ComObj {
     fn drop(&mut self) {
-        if !self.0.is_null() {
+        if !self.ptr.is_null() {
             unsafe {
-                let vtbl = &*(*self.0).lp_vtbl;
-                (vtbl.release)(self.0);
+                let vtbl = &*(*self.ptr).lp_vtbl;
+                (vtbl.release)(self.ptr);
             }
         }
     }
 }
 
 impl ComObj {
+    fn from_raw(ptr: *mut IDispatch, cancel: Option<Arc<AtomicBool>>) -> Self {
+        Self { ptr, cancel }
+    }
+
     fn dispid(&self, name: &str) -> Result<i32> {
         let wide = to_wide_null(name);
-        let mut ptr = wide.as_ptr();
-        let mut id = 0i32;
-        let hr = unsafe {
-            let vtbl = &*(*self.0).lp_vtbl;
-            (vtbl.get_ids_of_names)(self.0, &IID_NULL, &mut ptr, 1, LCID_EN_US, &mut id)
-        };
+        let (hr, id) = retry_transient_com(self.cancel.as_deref(), || {
+            let mut ptr = wide.as_ptr();
+            let mut id = 0i32;
+            let hr = unsafe {
+                let vtbl = &*(*self.ptr).lp_vtbl;
+                (vtbl.get_ids_of_names)(self.ptr, &IID_NULL, &mut ptr, 1, LCID_EN_US, &mut id)
+            };
+            (hr, id)
+        })?;
         if hr < 0 {
             bail!("COM 成员 {name} 不存在（0x{:08X}）", hr as u32);
         }
@@ -523,7 +651,7 @@ impl ComObj {
                     data: v.0.data,
                 };
                 v.0.vt = VT_EMPTY;
-                v.0.data = [0; 2];
+                v.0.data = [0; VARIANT_DATA_WORDS];
                 raw
             })
             .collect();
@@ -541,41 +669,44 @@ impl ComObj {
         let mut raw_guard = RawArgsGuard(raw_args);
         let mut named_put = DISPID_PROPERTYPUT;
         let is_put = (flags & DISPATCH_PROPERTYPUT) != 0;
-        let mut params = DispParams {
-            rgvarg: if raw_guard.0.is_empty() {
-                std::ptr::null_mut()
-            } else {
-                raw_guard.0.as_mut_ptr()
-            },
-            rgdispid_named_args: if is_put {
-                &mut named_put
-            } else {
-                std::ptr::null_mut()
-            },
-            c_args: raw_guard.0.len() as u32,
-            c_named_args: if is_put { 1 } else { 0 },
-        };
-        let mut result = Var::empty();
-        let mut excep = ExcepInfo::default();
-        let mut arg_err = 0u32;
-        let hr = unsafe {
-            let vtbl = &*(*self.0).lp_vtbl;
-            (vtbl.invoke)(
-                self.0,
-                dispid,
-                &IID_NULL,
-                LCID_EN_US,
-                flags,
-                &mut params,
-                if is_put {
+        let (hr, (result, excep)) = retry_transient_com(self.cancel.as_deref(), || {
+            let mut params = DispParams {
+                rgvarg: if raw_guard.0.is_empty() {
                     std::ptr::null_mut()
                 } else {
-                    &mut result.0
+                    raw_guard.0.as_mut_ptr()
                 },
-                &mut excep,
-                &mut arg_err,
-            )
-        };
+                rgdispid_named_args: if is_put {
+                    &mut named_put
+                } else {
+                    std::ptr::null_mut()
+                },
+                c_args: raw_guard.0.len() as u32,
+                c_named_args: if is_put { 1 } else { 0 },
+            };
+            let mut result = Var::empty();
+            let mut excep = ExcepInfo::default();
+            let mut arg_err = 0u32;
+            let hr = unsafe {
+                let vtbl = &*(*self.ptr).lp_vtbl;
+                (vtbl.invoke)(
+                    self.ptr,
+                    dispid,
+                    &IID_NULL,
+                    LCID_EN_US,
+                    flags,
+                    &mut params,
+                    if is_put {
+                        std::ptr::null_mut()
+                    } else {
+                        &mut result.0
+                    },
+                    &mut excep,
+                    &mut arg_err,
+                )
+            };
+            (hr, (result, excep))
+        })?;
         drop(raw_guard);
         if hr < 0 {
             let detail = excep
@@ -595,6 +726,17 @@ impl ComObj {
         Ok(result)
     }
 
+    fn invoke_id_obj(
+        &self,
+        dispid: i32,
+        name: &str,
+        flags: u16,
+        args: Vec<Var>,
+    ) -> Result<ComObj> {
+        self.invoke_id(dispid, name, flags, args)?
+            .into_obj(self.cancel.clone())
+    }
+
     fn invoke(&self, name: &str, flags: u16, args: Vec<Var>) -> Result<Var> {
         let dispid = self.dispid(name)?;
         self.invoke_id(dispid, name, flags, args)
@@ -605,17 +747,17 @@ impl ComObj {
     }
 
     fn get_obj(&self, name: &str) -> Result<ComObj> {
-        self.get(name)?.into_obj()
+        self.get(name)?.into_obj(self.cancel.clone())
     }
 
     fn get_indexed_obj(&self, name: &str, args: Vec<Var>) -> Result<ComObj> {
         self.invoke(name, DISPATCH_PROPERTYGET | DISPATCH_METHOD, args)?
-            .into_obj()
+            .into_obj(self.cancel.clone())
     }
 
     fn call_obj(&self, name: &str, args: Vec<Var>) -> Result<ComObj> {
         self.invoke(name, DISPATCH_METHOD | DISPATCH_PROPERTYGET, args)?
-            .into_obj()
+            .into_obj(self.cancel.clone())
     }
 
     fn call_void(&self, name: &str, args: Vec<Var>) -> Result<()> {
@@ -718,9 +860,19 @@ impl Drop for SessionMutex {
 
 struct HandleGuard(isize);
 
+impl HandleGuard {
+    fn is_valid(&self) -> bool {
+        self.0 != 0 && self.0 != INVALID_HANDLE_VALUE
+    }
+
+    fn as_raw(&self) -> *mut c_void {
+        self.0 as *mut c_void
+    }
+}
+
 impl Drop for HandleGuard {
     fn drop(&mut self) {
-        if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
+        if self.is_valid() {
             unsafe {
                 let _ = CloseHandle(self.0 as *mut c_void);
             }
@@ -741,8 +893,17 @@ impl JobSlot {
         }
     }
 
+    fn is_terminated(&self) -> bool {
+        self.terminated.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn is_open(&self) -> bool {
+        self.handle.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
     fn install(&self, job: isize) -> bool {
-        let mut guard = self.handle.lock().unwrap();
+        let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
         if self.terminated.load(Ordering::Acquire) {
             let h = job as *mut c_void;
             unsafe {
@@ -757,7 +918,7 @@ impl JobSlot {
 
     fn terminate(&self) {
         self.terminated.store(true, Ordering::Release);
-        let guard = self.handle.lock().unwrap();
+        let guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(job) = *guard {
             unsafe {
                 let _ = TerminateJobObject(job as *mut c_void, 1);
@@ -766,7 +927,7 @@ impl JobSlot {
     }
 
     fn close(&self) {
-        let mut guard = self.handle.lock().unwrap();
+        let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(job) = guard.take() {
             unsafe {
                 let _ = CloseHandle(job as *mut c_void);
@@ -781,12 +942,11 @@ impl Drop for JobSlot {
     }
 }
 
-fn snapshot_processes() -> Result<(HashSet<u32>, bool)> {
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snap as isize == INVALID_HANDLE_VALUE || snap.is_null() {
-        return Err(std::io::Error::last_os_error()).context("无法读取进程列表");
-    }
-    let _guard = HandleGuard(snap as isize);
+fn collect_process_snapshot<F, N>(mut first: F, mut next: N) -> Result<(HashSet<u32>, bool)>
+where
+    F: FnMut(&mut ProcessEntry32W) -> Result<(), std::io::Error>,
+    N: FnMut(&mut ProcessEntry32W) -> Result<bool, std::io::Error>,
+{
     let mut entry = ProcessEntry32W {
         dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
         cnt_usage: 0,
@@ -799,27 +959,56 @@ fn snapshot_processes() -> Result<(HashSet<u32>, bool)> {
         dw_flags: 0,
         sz_exe_file: [0; 260],
     };
+    first(&mut entry).context("无法枚举进程列表")?;
     let mut pids = HashSet::with_capacity(256);
     let mut has_wps = false;
-    if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
-        loop {
-            pids.insert(entry.th32_process_id);
-            let nul = entry
-                .sz_exe_file
-                .iter()
-                .position(|&u| u == 0)
-                .unwrap_or(entry.sz_exe_file.len());
-            if let Ok(exe) = String::from_utf16(&entry.sz_exe_file[..nul]) {
-                if exe.eq_ignore_ascii_case("wps.exe") || exe.eq_ignore_ascii_case("et.exe") {
-                    has_wps = true;
-                }
-            }
-            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
-                break;
+    loop {
+        pids.insert(entry.th32_process_id);
+        let nul = entry
+            .sz_exe_file
+            .iter()
+            .position(|&u| u == 0)
+            .unwrap_or(entry.sz_exe_file.len());
+        if let Ok(exe) = String::from_utf16(&entry.sz_exe_file[..nul]) {
+            if exe.eq_ignore_ascii_case("wps.exe") || exe.eq_ignore_ascii_case("et.exe") {
+                has_wps = true;
             }
         }
+        if !next(&mut entry).context("无法枚举进程列表")? {
+            break;
+        }
     }
+    ensure!(!pids.is_empty(), "无法枚举进程列表");
     Ok((pids, has_wps))
+}
+
+fn snapshot_processes() -> Result<(HashSet<u32>, bool)> {
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap as isize == INVALID_HANDLE_VALUE || snap.is_null() {
+        return Err(std::io::Error::last_os_error()).context("无法读取进程列表");
+    }
+    let _guard = HandleGuard(snap as isize);
+    collect_process_snapshot(
+        |entry| {
+            if unsafe { Process32FirstW(snap, entry) } != 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        },
+        |entry| {
+            if unsafe { Process32NextW(snap, entry) } != 0 {
+                Ok(true)
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
+                    Ok(false)
+                } else {
+                    Err(err)
+                }
+            }
+        },
+    )
 }
 
 #[cfg(test)]
@@ -937,25 +1126,137 @@ enum ActivateOutcome {
     Owned {
         provider: String,
         app: ComObj,
+        proc_handle: HandleGuard,
         _mutex: SessionMutex,
     },
     RetryFallback(anyhow::Error),
     Fatal(anyhow::Error),
 }
 
+impl ActivateOutcome {
+    fn fail(err: anyhow::Error, can_fallback: bool) -> Self {
+        if can_fallback && !crate::xlsx::is_load_cancelled_err(&err) {
+            Self::RetryFallback(err)
+        } else {
+            Self::Fatal(err)
+        }
+    }
+}
+
+struct ActivationHooks {
+    window_pid: fn(isize) -> u32,
+    open_process: fn(u32) -> *mut c_void,
+    process_creation_time: fn(*mut c_void) -> Option<u64>,
+    bind_job: fn(*mut c_void) -> Result<isize>,
+}
+
+fn prod_window_pid(hwnd: isize) -> u32 {
+    let mut pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    pid
+}
+
+fn prod_open_process(pid: u32) -> *mut c_void {
+    unsafe {
+        OpenProcess(
+            SYNCHRONIZE
+                | PROCESS_SET_QUOTA
+                | PROCESS_TERMINATE
+                | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    }
+}
+
+fn prod_process_creation_time(proc_handle: *mut c_void) -> Option<u64> {
+    let mut creation = FileTime::default();
+    let mut exit = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    if unsafe { GetProcessTimes(proc_handle, &mut creation, &mut exit, &mut kernel, &mut user) }
+        == 0
+    {
+        None
+    } else {
+        Some(creation.as_u64())
+    }
+}
+
+const PROD_ACTIVATION_HOOKS: ActivationHooks = ActivationHooks {
+    window_pid: prod_window_pid,
+    open_process: prod_open_process,
+    process_creation_time: prod_process_creation_time,
+    bind_job: bind_job_object,
+};
+
+#[allow(clippy::too_many_arguments)]
+fn verify_and_bind_private_office(
+    provider: &str,
+    app: ComObj,
+    mutex: SessionMutex,
+    prior: &HashSet<u32>,
+    started: u64,
+    can_fallback: bool,
+    job_slot: &Arc<JobSlot>,
+    hooks: &ActivationHooks,
+) -> ActivateOutcome {
+    // Ownership verification: NEVER bind or Quit an existing interactive session.
+    let hwnd = match app.get_i64("Hwnd") {
+        Ok(h) => h,
+        Err(e) => return ActivateOutcome::fail(e, can_fallback),
+    };
+    let pid = (hooks.window_pid)(hwnd as isize);
+    if pid == 0 || prior.contains(&pid) {
+        // Drop `app` without calling Quit() so any interactive user session is untouched.
+        return ActivateOutcome::fail(anyhow!("工作区已有交互式办公软件实例"), can_fallback);
+    }
+    let proc_handle = (hooks.open_process)(pid);
+    if proc_handle.is_null() {
+        return ActivateOutcome::fail(anyhow!("无法验证办公软件进程归属"), can_fallback);
+    }
+    let proc_guard = HandleGuard(proc_handle as isize);
+    let Some(creation) = (hooks.process_creation_time)(proc_handle) else {
+        return ActivateOutcome::fail(anyhow!("实例归属无法确认"), can_fallback);
+    };
+    let wb_count = match app.get_obj("Workbooks").and_then(|w| w.get_i32("Count")) {
+        Ok(c) => c,
+        Err(e) => return ActivateOutcome::fail(e, can_fallback),
+    };
+    // 2 seconds in 100ns FILETIME ticks = 20_000_000.
+    if creation.saturating_add(20_000_000) < started || wb_count != 0 {
+        return ActivateOutcome::fail(anyhow!("实例归属无法确认"), can_fallback);
+    }
+
+    let job = match (hooks.bind_job)(proc_handle) {
+        Ok(j) => j,
+        Err(e) => {
+            let _ = app.call_void("Quit", Vec::new());
+            drop(app);
+            return ActivateOutcome::fail(e, can_fallback);
+        }
+    };
+    if !job_slot.install(job) {
+        return ActivateOutcome::Fatal(anyhow!(LOAD_CANCELLED_ERR));
+    }
+    ActivateOutcome::Owned {
+        provider: provider.to_owned(),
+        app,
+        proc_handle: proc_guard,
+        _mutex: mutex,
+    }
+}
+
 fn activate_private_office(
     provider: &str,
     can_fallback: bool,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
     job_slot: &Arc<JobSlot>,
 ) -> ActivateOutcome {
     let Some(clsid) = clsid_for_progid(provider) else {
-        let err = anyhow!("未安装本机办公软件 {provider}");
-        return if can_fallback {
-            ActivateOutcome::RetryFallback(err)
-        } else {
-            ActivateOutcome::Fatal(err)
-        };
+        return ActivateOutcome::fail(anyhow!("未安装本机办公软件 {provider}"), can_fallback);
     };
     let mutex = match SessionMutex::acquire(provider, cancel) {
         Ok(m) => m,
@@ -965,6 +1266,9 @@ fn activate_private_office(
         Ok(p) => p,
         Err(e) => return ActivateOutcome::Fatal(e),
     };
+    if cancel.load(Ordering::Acquire) {
+        return ActivateOutcome::Fatal(anyhow!(LOAD_CANCELLED_ERR));
+    }
     // WPS is single-instance: if interactive `wps.exe`/`et.exe` is already running and a
     // fallback provider (Excel) is available for `.xls`, avoid poking the user's WPS session
     // (which stalls ~5s in CoCreateInstance only to be rejected as an interactive PID).
@@ -983,112 +1287,81 @@ fn activate_private_office(
         )
     };
     if hr < 0 || raw.is_null() {
-        let err = anyhow!("启动本机办公软件 {provider} 失败（0x{:08X}）", hr as u32);
-        return if can_fallback {
-            ActivateOutcome::RetryFallback(err)
-        } else {
-            ActivateOutcome::Fatal(err)
-        };
+        return ActivateOutcome::fail(
+            anyhow!("启动本机办公软件 {provider} 失败（0x{:08X}）", hr as u32),
+            can_fallback,
+        );
     }
-    let app = ComObj(raw.cast::<IDispatch>());
-
-    // Ownership verification: NEVER bind or Quit an existing interactive session.
-    let hwnd = match app.get_i64("Hwnd") {
-        Ok(h) => h,
-        Err(e) => return ActivateOutcome::Fatal(e),
-    };
-    let mut pid = 0u32;
-    unsafe {
-        let _ = GetWindowThreadProcessId(hwnd as isize, &mut pid);
-    }
-    if pid == 0 || prior.contains(&pid) {
-        // Drop `app` without calling Quit() so any interactive user session is untouched.
-        let err = anyhow!("工作区已有交互式办公软件实例");
-        return if can_fallback {
-            ActivateOutcome::RetryFallback(err)
-        } else {
-            ActivateOutcome::Fatal(err)
-        };
-    }
-    let proc_handle = unsafe {
-        OpenProcess(
-            PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
-            0,
-            pid,
-        )
-    };
-    if proc_handle.is_null() {
-        let err = anyhow!("无法验证办公软件进程归属");
-        return if can_fallback {
-            ActivateOutcome::RetryFallback(err)
-        } else {
-            ActivateOutcome::Fatal(err)
-        };
-    }
-    let _proc_guard = HandleGuard(proc_handle as isize);
-    let mut creation = FileTime::default();
-    let mut exit = FileTime::default();
-    let mut kernel = FileTime::default();
-    let mut user = FileTime::default();
-    if unsafe { GetProcessTimes(proc_handle, &mut creation, &mut exit, &mut kernel, &mut user) }
-        == 0
-    {
-        return ActivateOutcome::Fatal(anyhow!("实例归属无法确认"));
-    }
-    let wb_count = match app.get_obj("Workbooks").and_then(|w| w.get_i32("Count")) {
-        Ok(c) => c,
-        Err(e) => return ActivateOutcome::Fatal(e),
-    };
-    // 2 seconds in 100ns FILETIME ticks = 20_000_000.
-    if creation.as_u64().saturating_add(20_000_000) < started || wb_count != 0 {
-        let err = anyhow!("实例归属无法确认");
-        return if can_fallback {
-            ActivateOutcome::RetryFallback(err)
-        } else {
-            ActivateOutcome::Fatal(err)
-        };
-    }
-
-    let job = match bind_job_object(proc_handle) {
-        Ok(j) => j,
-        Err(e) => {
-            let _ = app.call_void("Quit", Vec::new());
-            return ActivateOutcome::Fatal(e);
-        }
-    };
-    if !job_slot.install(job) {
-        return ActivateOutcome::Fatal(anyhow!(LOAD_CANCELLED_ERR));
-    }
-    ActivateOutcome::Owned {
-        provider: provider.to_owned(),
+    let app = ComObj::from_raw(raw.cast::<IDispatch>(), Some(Arc::clone(cancel)));
+    verify_and_bind_private_office(
+        provider,
         app,
-        _mutex: mutex,
-    }
+        mutex,
+        &prior,
+        started,
+        can_fallback,
+        job_slot,
+        &PROD_ACTIVATION_HOOKS,
+    )
 }
 
 struct OwnedSession {
     provider: String,
-    app: ComObj,
+    app: Option<ComObj>,
     blank: Option<ComObj>,
     book: Option<ComObj>,
     check: Option<ComObj>,
+    proc_handle: HandleGuard,
     job_slot: Arc<JobSlot>,
     _mutex: SessionMutex,
 }
 
+impl OwnedSession {
+    fn app(&self) -> &ComObj {
+        self.app.as_ref().expect("COM application active")
+    }
+}
+
 impl Drop for OwnedSession {
     fn drop(&mut self) {
-        if let Some(c) = self.check.take() {
-            let _ = c.call_void("Close", vec![Var::bool(false)]);
+        let check = self.check.take();
+        let book = self.book.take();
+        let blank = self.blank.take();
+        let app = self.app.take();
+
+        if !self.job_slot.is_terminated() {
+            if let Some(c) = check {
+                let _ = c.call_void("Close", vec![Var::bool(false)]);
+                drop(c);
+            }
+            if let Some(b) = book {
+                let _ = b.call_void("Close", vec![Var::bool(false)]);
+                drop(b);
+            }
+            if let Some(b) = blank {
+                let _ = b.call_void("Close", vec![Var::bool(false)]);
+                drop(b);
+            }
+            if let Some(a) = app {
+                let _ = a.call_void("Quit", Vec::new());
+                drop(a);
+            }
+        } else {
+            // Release local COM proxies before closing the Job handle even when already terminated.
+            drop(check);
+            drop(book);
+            drop(blank);
+            drop(app);
         }
-        if let Some(b) = self.book.take() {
-            let _ = b.call_void("Close", vec![Var::bool(false)]);
+
+        if !self.job_slot.is_terminated() && self.proc_handle.is_valid() {
+            unsafe {
+                let _ = WaitForSingleObject(self.proc_handle.as_raw(), GRACEFUL_EXIT_WAIT_MS);
+            }
         }
-        if let Some(b) = self.blank.take() {
-            let _ = b.call_void("Close", vec![Var::bool(false)]);
-        }
-        let _ = self.app.call_void("Quit", Vec::new());
-        // Close Job handle AFTER Quit so KILL_ON_JOB_CLOSE reaps any lingering server.
+
+        // Close Job handle AFTER Quit + Release + graceful wait so KILL_ON_JOB_CLOSE
+        // only reaps genuinely lingering servers instead of hard-killing clean exits.
         self.job_slot.close();
     }
 }
@@ -1132,14 +1405,12 @@ fn snapshot_workbook(
         if cancel.load(Ordering::Acquire) {
             bail!(LOAD_CANCELLED_ERR);
         }
-        let sh = worksheets
-            .invoke_id(
-                item_id,
-                "Item",
-                DISPATCH_PROPERTYGET | DISPATCH_METHOD,
-                vec![Var::i32(idx)],
-            )?
-            .into_obj()?;
+        let sh = worksheets.invoke_id_obj(
+            item_id,
+            "Item",
+            DISPATCH_PROPERTYGET | DISPATCH_METHOD,
+            vec![Var::i32(idx)],
+        )?;
         let ws = match &ids {
             Some(w) => w,
             None => {
@@ -1207,74 +1478,64 @@ fn snapshot_workbook(
             .as_bool()
             .context("COM 属性 AutoFilterMode 不是布尔值")?;
         let comments_count = sh
-            .invoke_id(ws.comments, "Comments", DISPATCH_PROPERTYGET, Vec::new())?
-            .into_obj()?
+            .invoke_id_obj(ws.comments, "Comments", DISPATCH_PROPERTYGET, Vec::new())?
             .get_i32("Count")?;
         let hyperlinks_count = sh
-            .invoke_id(
+            .invoke_id_obj(
                 ws.hyperlinks,
                 "Hyperlinks",
                 DISPATCH_PROPERTYGET,
                 Vec::new(),
             )?
-            .into_obj()?
             .get_i32("Count")?;
         let shapes_count = match ws.shapes {
             Some(id) => sh
-                .invoke_id(id, "Shapes", DISPATCH_PROPERTYGET, Vec::new())?
-                .into_obj()?
+                .invoke_id_obj(id, "Shapes", DISPATCH_PROPERTYGET, Vec::new())?
                 .get_i32("Count")?,
             None => 0,
         };
         let tables_count = sh
-            .invoke_id(
+            .invoke_id_obj(
                 ws.list_objects,
                 "ListObjects",
                 DISPATCH_PROPERTYGET,
                 Vec::new(),
             )?
-            .into_obj()?
             .get_i32("Count")?;
         let pivots_count = match ws.pivot_tables {
             Some(id) => sh
-                .invoke_id(
+                .invoke_id_obj(
                     id,
                     "PivotTables",
                     DISPATCH_METHOD | DISPATCH_PROPERTYGET,
                     Vec::new(),
                 )?
-                .into_obj()?
                 .get_i32("Count")?,
             None => 0,
         };
         let cf_count = sh
-            .invoke_id(ws.cells, "Cells", DISPATCH_PROPERTYGET, Vec::new())?
-            .into_obj()?
+            .invoke_id_obj(ws.cells, "Cells", DISPATCH_PROPERTYGET, Vec::new())?
             .get_obj("FormatConditions")?
             .get_i32("Count")?;
 
-        let chart_objs = sh
-            .invoke_id(
-                ws.chart_objects,
-                "ChartObjects",
-                DISPATCH_METHOD | DISPATCH_PROPERTYGET,
-                Vec::new(),
-            )?
-            .into_obj()?;
+        let chart_objs = sh.invoke_id_obj(
+            ws.chart_objects,
+            "ChartObjects",
+            DISPATCH_METHOD | DISPATCH_PROPERTYGET,
+            Vec::new(),
+        )?;
         let charts_count = chart_objs.get_i32("Count")?;
         let mut charts = Vec::new();
         if full_charts_and_shapes && charts_count > 0 {
             charts.reserve(charts_count as usize);
             let co_item_id = chart_objs.dispid("Item")?;
             for ci in 1..=charts_count {
-                let co = chart_objs
-                    .invoke_id(
-                        co_item_id,
-                        "Item",
-                        DISPATCH_METHOD | DISPATCH_PROPERTYGET,
-                        vec![Var::i32(ci)],
-                    )?
-                    .into_obj()?;
+                let co = chart_objs.invoke_id_obj(
+                    co_item_id,
+                    "Item",
+                    DISPATCH_METHOD | DISPATCH_PROPERTYGET,
+                    vec![Var::i32(ci)],
+                )?;
                 let ch = co.get_obj("Chart")?;
                 let kind = ch.get_i32("ChartType")?;
                 let sc = ch.call_obj("SeriesCollection", Vec::new())?;
@@ -1283,14 +1544,12 @@ fn snapshot_workbook(
                 if sc_count > 0 {
                     let sc_item_id = sc.dispid("Item")?;
                     for si in 1..=sc_count {
-                        let line = sc
-                            .invoke_id(
-                                sc_item_id,
-                                "Item",
-                                DISPATCH_METHOD | DISPATCH_PROPERTYGET,
-                                vec![Var::i32(si)],
-                            )?
-                            .into_obj()?;
+                        let line = sc.invoke_id_obj(
+                            sc_item_id,
+                            "Item",
+                            DISPATCH_METHOD | DISPATCH_PROPERTYGET,
+                            vec![Var::i32(si)],
+                        )?;
                         series.push(line.get_string("Formula")?);
                     }
                 }
@@ -1328,7 +1587,7 @@ fn run_conversion_sta(
     let echo_path = req.echo.as_deref().map(com_path).transpose()?;
 
     let mut stage = "启动本机办公软件";
-    let (provider, app, mutex) = match activate_private_office(
+    let (provider, app, proc_handle, mutex) = match activate_private_office(
         &req.provider,
         req.fallback_provider.is_some(),
         &cancel,
@@ -1337,16 +1596,18 @@ fn run_conversion_sta(
         ActivateOutcome::Owned {
             provider,
             app,
+            proc_handle,
             _mutex,
-        } => (provider, app, _mutex),
+        } => (provider, app, proc_handle, _mutex),
         ActivateOutcome::RetryFallback(first_err) => {
             if let Some(fb) = req.fallback_provider.as_deref() {
                 match activate_private_office(fb, false, &cancel, &job_slot) {
                     ActivateOutcome::Owned {
                         provider,
                         app,
+                        proc_handle,
                         _mutex,
-                    } => (provider, app, _mutex),
+                    } => (provider, app, proc_handle, _mutex),
                     ActivateOutcome::Fatal(e) | ActivateOutcome::RetryFallback(e) => {
                         return Err(e.context(format!("{stage} 失败（主提供方：{first_err}）")));
                     }
@@ -1360,32 +1621,33 @@ fn run_conversion_sta(
 
     let mut session = OwnedSession {
         provider,
-        app,
+        app: Some(app),
         blank: None,
         book: None,
         check: None,
+        proc_handle,
         job_slot,
         _mutex: mutex,
     };
 
     let body = (|| -> Result<ConvertReport> {
-        session.app.put_bool("Visible", false)?;
-        let _ = session.app.put_bool("ScreenUpdating", false);
-        session.app.put_bool("DisplayAlerts", false)?;
-        session.app.put_bool("EnableEvents", false)?;
-        session.app.put_bool("AskToUpdateLinks", false)?;
-        session.app.put_i32("AutomationSecurity", 3)?;
+        session.app().put_bool("Visible", false)?;
+        let _ = session.app().put_bool("ScreenUpdating", false);
+        session.app().put_bool("DisplayAlerts", false)?;
+        session.app().put_bool("EnableEvents", false)?;
+        session.app().put_bool("AskToUpdateLinks", false)?;
+        session.app().put_i32("AutomationSecurity", 3)?;
         ensure!(
-            session.app.get_i32("AutomationSecurity")? == 3
-                && !session.app.get_bool("EnableEvents")?,
+            session.app().get_i32("AutomationSecurity")? == 3
+                && !session.app().get_bool("EnableEvents")?,
             "无法禁用宏或事件"
         );
 
-        let workbooks = session.app.get_obj("Workbooks")?;
+        let workbooks = session.app().get_obj("Workbooks")?;
         // The first workbook sets the application's calculation mode.
         session.blank = Some(workbooks.call_obj("Add", Vec::new())?);
-        session.app.put_i32("Calculation", -4135)?; // xlCalculationManual
-        session.app.put_bool("CalculateBeforeSave", false)?;
+        session.app().put_i32("Calculation", -4135)?; // xlCalculationManual
+        session.app().put_bool("CalculateBeforeSave", false)?;
 
         if cancel.load(Ordering::Acquire) {
             bail!(LOAD_CANCELLED_ERR);
@@ -1396,23 +1658,24 @@ fn run_conversion_sta(
             "Open",
             vec![Var::bstr(&source_path)?, Var::i32(0), Var::bool(true)],
         )?;
-        let has_vb = book.get_bool("HasVBProject")?;
-        let sheets_count = book.get_obj("Sheets")?.get_i32("Count")?;
-        let ws_count = book.get_obj("Worksheets")?.get_i32("Count")?;
+        // Register immediately so OwnedSession::drop closes it even on early validation errors.
+        session.book = Some(book);
+        let book_ref = session.book.as_ref().unwrap();
+        let has_vb = book_ref.get_bool("HasVBProject")?;
+        let sheets_count = book_ref.get_obj("Sheets")?.get_i32("Count")?;
+        let ws_count = book_ref.get_obj("Worksheets")?.get_i32("Count")?;
         ensure!(
             has_vb == req.project && sheets_count == ws_count,
             "需要纯工作表工作簿"
         );
-        let conn_count = book.get_obj("Connections")?.get_i32("Count")?;
+        let conn_count = book_ref.get_obj("Connections")?.get_i32("Count")?;
         ensure!(conn_count == 0, "工作簿含数据连接");
-        session.book = Some(book);
 
         if cancel.load(Ordering::Acquire) {
             bail!(LOAD_CANCELLED_ERR);
         }
 
         stage = "读取工作表对象";
-        let book_ref = session.book.as_ref().unwrap();
         let book_code_name = if req.project {
             book_ref.get_string("CodeName")?
         } else {
@@ -1457,7 +1720,7 @@ fn run_conversion_sta(
         // stay in xlCalculationManual to preserve cached values and avoid a slow recalc;
         // `xlsx_office::load` restores `wb.calc_manual` from the original BIFF8 stream.
         if echo_path.is_some() && !req.manual {
-            session.app.put_i32("Calculation", -4105)?; // xlCalculationAutomatic
+            session.app().put_i32("Calculation", -4105)?; // xlCalculationAutomatic
         }
         book_ref.call_void(
             "SaveAs",
@@ -1493,9 +1756,12 @@ fn run_conversion_sta(
                     vec![Var::bstr(&target_path)?, Var::i32(0), Var::bool(true)],
                 )?
             };
-            let check_vb = check.get_bool("HasVBProject")?;
+            // Register immediately so OwnedSession::drop closes it even on early validation errors.
+            session.check = Some(check);
+            let check_ref = session.check.as_ref().unwrap();
+            let check_vb = check_ref.get_bool("HasVBProject")?;
             let check_code = if req.project {
-                check.get_string("CodeName")?
+                check_ref.get_string("CodeName")?
             } else {
                 String::new()
             };
@@ -1503,16 +1769,16 @@ fn run_conversion_sta(
                 check_vb == req.project && (!req.project || book_code_name == check_code),
                 "VBA project identity changed"
             );
-            let after = snapshot_workbook(&check, req.project, true, &cancel)?;
+            let after = snapshot_workbook(check_ref, req.project, true, &cancel)?;
             ensure!(after == before, "工作表或对象属性改变");
-            let actual_fmt = check.get_i32("FileFormat")?;
+            let actual_fmt = check_ref.get_i32("FileFormat")?;
             let fmt_ok = actual_fmt == req.output_format
                 || (session.provider == "Ket.Application"
                     && matches!(req.output_format, 65521 | 65522)
                     && matches!(actual_fmt, 56 | 17));
             ensure!(fmt_ok, "文件格式不匹配");
             let echo_fmt = if req.project { 52 } else { 51 };
-            check.call_void(
+            check_ref.call_void(
                 "SaveAs",
                 vec![
                     Var::bstr(&echo_str)?,
@@ -1520,7 +1786,6 @@ fn run_conversion_sta(
                     Var::bstr("")?,
                 ],
             )?;
-            session.check = Some(check);
         }
 
         Ok(ConvertReport {
@@ -1590,6 +1855,305 @@ pub(crate) fn convert(req: ConvertRequest, control: Option<&LoadControl>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicU32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateEventW(
+            attrs: *mut c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> *mut c_void;
+        fn SetEvent(event: *mut c_void) -> i32;
+    }
+
+    const E_FAIL: i32 = 0x8000_4005u32 as i32;
+    const DISP_E_UNKNOWNNAME: i32 = 0x8002_0006u32 as i32;
+
+    enum FakeInvokeAction {
+        OkEmpty,
+        OkI32(i32),
+        OkI64(i64),
+        OkDispatch(*mut IDispatch),
+        Fail {
+            hr: i32,
+            with_excep_bstr: bool,
+        },
+    }
+
+    struct FakeDispatchInner {
+        label: &'static str,
+        events: Arc<Mutex<Vec<String>>>,
+        dispid_responses: VecDeque<Result<i32, i32>>,
+        invoke_responses: VecDeque<FakeInvokeAction>,
+        last_bstr_arg: Option<String>,
+        dispid_calls: usize,
+        invoke_calls: usize,
+        saw_dirty_result: bool,
+        saw_dirty_excep: bool,
+        on_release: Option<Box<dyn FnOnce() + Send>>,
+    }
+
+    #[repr(C)]
+    struct FakeDispatch {
+        vtbl: *const IDispatchVtbl,
+        refcount: AtomicU32,
+        inner: Mutex<FakeDispatchInner>,
+    }
+
+    static FAKE_DISPATCH_VTBL: IDispatchVtbl = IDispatchVtbl {
+        query_interface: fake_qi,
+        add_ref: fake_add_ref,
+        release: fake_release,
+        get_type_info_count: fake_get_type_info_count,
+        get_type_info: fake_get_type_info,
+        get_ids_of_names: fake_get_ids_of_names,
+        invoke: fake_invoke,
+    };
+
+    unsafe extern "system" fn fake_qi(
+        _this: *mut IDispatch,
+        _riid: *const Guid,
+        ppv: *mut *mut c_void,
+    ) -> i32 {
+        if !ppv.is_null() {
+            unsafe { *ppv = std::ptr::null_mut() };
+        }
+        0x8000_4002u32 as i32 // E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn fake_add_ref(this: *mut IDispatch) -> u32 {
+        let obj = unsafe { &*this.cast::<FakeDispatch>() };
+        obj.refcount.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn fake_release(this: *mut IDispatch) -> u32 {
+        let obj = unsafe { &*this.cast::<FakeDispatch>() };
+        let prev = obj.refcount.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            let boxed = unsafe { Box::from_raw(this.cast::<FakeDispatch>()) };
+            let mut inner = boxed.inner.lock().unwrap();
+            inner
+                .events
+                .lock()
+                .unwrap()
+                .push(format!("{}:Release", inner.label));
+            if let Some(cb) = inner.on_release.take() {
+                drop(inner);
+                cb();
+            }
+            0
+        } else {
+            prev - 1
+        }
+    }
+
+    unsafe extern "system" fn fake_get_type_info_count(
+        _this: *mut IDispatch,
+        pctinfo: *mut u32,
+    ) -> i32 {
+        if !pctinfo.is_null() {
+            unsafe { *pctinfo = 0 };
+        }
+        0
+    }
+
+    unsafe extern "system" fn fake_get_type_info(
+        _this: *mut IDispatch,
+        _itinfo: u32,
+        _lcid: u32,
+        pptinfo: *mut *mut c_void,
+    ) -> i32 {
+        if !pptinfo.is_null() {
+            unsafe { *pptinfo = std::ptr::null_mut() };
+        }
+        E_FAIL
+    }
+
+    unsafe extern "system" fn fake_get_ids_of_names(
+        this: *mut IDispatch,
+        _riid: *const Guid,
+        rgsz_names: *const *const u16,
+        c_names: u32,
+        _lcid: u32,
+        rgdispid: *mut i32,
+    ) -> i32 {
+        let obj = unsafe { &*this.cast::<FakeDispatch>() };
+        let mut inner = obj.inner.lock().unwrap();
+        inner.dispid_calls += 1;
+        let name = if c_names > 0 && !rgsz_names.is_null() {
+            let p = unsafe { *rgsz_names };
+            if p.is_null() {
+                String::new()
+            } else {
+                let mut len = 0usize;
+                while unsafe { *p.add(len) } != 0 {
+                    len += 1;
+                }
+                String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) })
+            }
+        } else {
+            String::new()
+        };
+        if let Some(resp) = inner.dispid_responses.pop_front() {
+            return match resp {
+                Ok(id) => {
+                    if !rgdispid.is_null() {
+                        unsafe { *rgdispid = id };
+                    }
+                    0
+                }
+                Err(hr) => hr,
+            };
+        }
+        let id = match name.as_str() {
+            "Close" => 1,
+            "Quit" => 2,
+            "Hwnd" => 3,
+            "Workbooks" => 4,
+            "Count" => 5,
+            _ => 99,
+        };
+        if !rgdispid.is_null() {
+            unsafe { *rgdispid = id };
+        }
+        0
+    }
+
+    unsafe extern "system" fn fake_invoke(
+        this: *mut IDispatch,
+        dispid: i32,
+        _riid: *const Guid,
+        _lcid: u32,
+        _flags: u16,
+        params: *mut DispParams,
+        result: *mut Variant,
+        excep: *mut ExcepInfo,
+        _arg_err: *mut u32,
+    ) -> i32 {
+        let obj = unsafe { &*this.cast::<FakeDispatch>() };
+        let mut inner = obj.inner.lock().unwrap();
+        inner.invoke_calls += 1;
+        if !params.is_null() {
+            let dp = unsafe { &*params };
+            if dp.c_args > 0 && !dp.rgvarg.is_null() {
+                let first = unsafe { &*dp.rgvarg };
+                if first.vt == VT_BSTR {
+                    let bstr = first.data[0] as usize as *const u16;
+                    inner.last_bstr_arg = Some(unsafe { bstr_to_string(bstr) });
+                }
+            }
+        }
+        let method = match dispid {
+            1 => "Close",
+            2 => "Quit",
+            3 => "Hwnd",
+            4 => "Workbooks",
+            5 => "Count",
+            _ => "Invoke",
+        };
+        inner
+            .events
+            .lock()
+            .unwrap()
+            .push(format!("{}:{method}", inner.label));
+
+        if let Some(action) = inner.invoke_responses.pop_front() {
+            return match action {
+                FakeInvokeAction::OkEmpty => 0,
+                FakeInvokeAction::OkI32(v) => {
+                    if !result.is_null() {
+                        let r = unsafe { &mut *result };
+                        if r.vt != VT_EMPTY {
+                            inner.saw_dirty_result = true;
+                        }
+                        r.vt = VT_I4;
+                        r.data[0] = (v as u32) as u64;
+                    }
+                    0
+                }
+                FakeInvokeAction::OkI64(v) => {
+                    if !result.is_null() {
+                        let r = unsafe { &mut *result };
+                        if r.vt != VT_EMPTY {
+                            inner.saw_dirty_result = true;
+                        }
+                        r.vt = VT_I8;
+                        r.data[0] = v as u64;
+                    }
+                    0
+                }
+                FakeInvokeAction::OkDispatch(ptr) => {
+                    if !result.is_null() {
+                        let r = unsafe { &mut *result };
+                        if r.vt != VT_EMPTY {
+                            inner.saw_dirty_result = true;
+                        }
+                        r.vt = VT_DISPATCH;
+                        r.data[0] = ptr as usize as u64;
+                    }
+                    0
+                }
+                FakeInvokeAction::Fail {
+                    hr,
+                    with_excep_bstr,
+                } => {
+                    if with_excep_bstr && !excep.is_null() {
+                        let e = unsafe { &mut *excep };
+                        if !e.bstr_description.is_null() {
+                            inner.saw_dirty_excep = true;
+                        }
+                        let msg: Vec<u16> = "busy".encode_utf16().collect();
+                        e.bstr_description =
+                            unsafe { SysAllocStringLen(msg.as_ptr(), msg.len() as u32) };
+                    }
+                    hr
+                }
+            };
+        }
+        0
+    }
+
+    fn make_fake_dispatch_raw(
+        label: &'static str,
+        events: Arc<Mutex<Vec<String>>>,
+        dispid_responses: Vec<Result<i32, i32>>,
+        invoke_responses: Vec<FakeInvokeAction>,
+        on_release: Option<Box<dyn FnOnce() + Send>>,
+    ) -> *mut IDispatch {
+        let obj = Box::new(FakeDispatch {
+            vtbl: &FAKE_DISPATCH_VTBL,
+            refcount: AtomicU32::new(1),
+            inner: Mutex::new(FakeDispatchInner {
+                label,
+                events,
+                dispid_responses: dispid_responses.into(),
+                invoke_responses: invoke_responses.into(),
+                last_bstr_arg: None,
+                dispid_calls: 0,
+                invoke_calls: 0,
+                saw_dirty_result: false,
+                saw_dirty_excep: false,
+                on_release,
+            }),
+        });
+        Box::into_raw(obj).cast::<IDispatch>()
+    }
+
+    fn make_fake_com_obj(
+        label: &'static str,
+        events: Arc<Mutex<Vec<String>>>,
+        dispid_responses: Vec<Result<i32, i32>>,
+        invoke_responses: Vec<FakeInvokeAction>,
+        cancel: Option<Arc<AtomicBool>>,
+        on_release: Option<Box<dyn FnOnce() + Send>>,
+    ) -> ComObj {
+        let raw =
+            make_fake_dispatch_raw(label, events, dispid_responses, invoke_responses, on_release);
+        ComObj::from_raw(raw, cancel)
+    }
 
     #[test]
     fn win32_abi_layouts_match_x64_windows() {
@@ -1598,8 +2162,20 @@ mod tests {
             assert_eq!(std::mem::size_of::<Variant>(), 24);
             assert_eq!(std::mem::align_of::<Variant>(), 8);
             assert_eq!(std::mem::size_of::<Guid>(), 16);
+            assert_eq!(std::mem::size_of::<DispParams>(), 24);
+            assert_eq!(std::mem::size_of::<ExcepInfo>(), 64);
             assert_eq!(std::mem::size_of::<ProcessEntry32W>(), 568);
             assert_eq!(std::mem::size_of::<JobObjectExtendedLimitInformation>(), 144);
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(std::mem::size_of::<Variant>(), 16);
+            assert_eq!(std::mem::align_of::<Variant>(), 8);
+            assert_eq!(std::mem::size_of::<Guid>(), 16);
+            assert_eq!(std::mem::size_of::<DispParams>(), 16);
+            assert_eq!(std::mem::size_of::<ExcepInfo>(), 32);
+            assert_eq!(std::mem::size_of::<ProcessEntry32W>(), 556);
+            assert_eq!(std::mem::size_of::<JobObjectExtendedLimitInformation>(), 112);
         }
     }
 
@@ -1614,5 +2190,697 @@ mod tests {
 
         let pids = snapshot_pids().unwrap();
         assert!(pids.contains(&std::process::id()));
+    }
+
+    #[test]
+    fn var_as_bool_masks_16bit_and_32bit_dirty_upper_union_bytes() {
+        let make_raw = |vt: u16, word: u64| {
+            let mut v = Var::empty();
+            v.0.vt = vt;
+            v.0.data[0] = word;
+            v
+        };
+
+        // 16-bit variants must ignore dirty bits 16..63.
+        for vt in [VT_BOOL, VT_I2, VT_UI2] {
+            assert_eq!(
+                make_raw(vt, 0xDEAD_BEEF_FFFF_0000).as_bool(),
+                Some(false),
+                "vt={vt} with low 16 bits zero must decode as false despite dirty upper bytes"
+            );
+            assert_eq!(
+                make_raw(vt, 0xDEAD_BEEF_0000_0001).as_bool(),
+                Some(true),
+                "vt={vt} with non-zero low 16 bits must decode as true"
+            );
+            assert_eq!(
+                make_raw(vt, 0x0000_0000_0000_FFFF).as_bool(),
+                Some(true),
+                "vt={vt} with 0xFFFF must decode as true"
+            );
+        }
+
+        // 32-bit variants must ignore dirty bits 32..63.
+        for vt in [VT_I4, VT_INT, VT_UI4, VT_UINT] {
+            assert_eq!(
+                make_raw(vt, 0xDEAD_BEEF_0000_0000).as_bool(),
+                Some(false),
+                "vt={vt} with low 32 bits zero must decode as false despite dirty upper bytes"
+            );
+            assert_eq!(
+                make_raw(vt, 0x0000_0000_0001_0000).as_bool(),
+                Some(true),
+                "vt={vt} with non-zero low 32 bits must decode as true"
+            );
+        }
+
+        // 64-bit variants inspect all 64 bits.
+        for vt in [VT_I8, VT_UI8] {
+            assert_eq!(make_raw(vt, 0).as_bool(), Some(false));
+            assert_eq!(make_raw(vt, 1u64 << 40).as_bool(), Some(true));
+        }
+    }
+
+    #[test]
+    fn snapshot_processes_errors_on_first_or_next_failure_and_detects_wps() {
+        // Process32FirstW == 0 must return Err instead of silently succeeding with empty PIDs.
+        let err = collect_process_snapshot(
+            |_| Err(std::io::Error::from_raw_os_error(6)),
+            |_| Ok(false),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("无法枚举进程列表"),
+            "unexpected error: {err:#}"
+        );
+
+        // Unexpected Process32NextW error must also propagate as Err.
+        let err = collect_process_snapshot(
+            |entry| {
+                entry.th32_process_id = 100;
+                Ok(())
+            },
+            |_| Err(std::io::Error::from_raw_os_error(5)),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("无法枚举进程列表"),
+            "unexpected error: {err:#}"
+        );
+
+        // Normal enumeration populates PIDs and detects ET.EXE / WPS.EXE case-insensitively.
+        let idx = std::cell::Cell::new(0usize);
+        let rows: &[(u32, &str)] = &[(101, "explorer.exe"), (202, "ET.EXE")];
+        let (pids, has_wps) = collect_process_snapshot(
+            |entry| {
+                let i = idx.get();
+                let (pid, name) = rows[i];
+                idx.set(i + 1);
+                entry.th32_process_id = pid;
+                entry.sz_exe_file.fill(0);
+                for (dst, u) in entry.sz_exe_file.iter_mut().zip(name.encode_utf16()) {
+                    *dst = u;
+                }
+                Ok(())
+            },
+            |entry| {
+                let i = idx.get();
+                if i >= rows.len() {
+                    return Ok(false);
+                }
+                let (pid, name) = rows[i];
+                idx.set(i + 1);
+                entry.th32_process_id = pid;
+                entry.sz_exe_file.fill(0);
+                for (dst, u) in entry.sz_exe_file.iter_mut().zip(name.encode_utf16()) {
+                    *dst = u;
+                }
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(pids.contains(&101) && pids.contains(&202));
+        assert!(has_wps);
+    }
+
+    #[test]
+    fn transient_rpc_retry_backoff_cancellation_and_com_obj_reinvocation() {
+        // 1) Bounded exponential backoff sequence without real sleeping.
+        let mut sleeps = Vec::new();
+        let mut calls = 0usize;
+        let (hr, ()) = retry_transient_com_with(
+            None,
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            Duration::from_secs(3),
+            5,
+            |d, _| {
+                sleeps.push(d);
+                Ok(())
+            },
+            || {
+                calls += 1;
+                (RPC_E_CALL_REJECTED, ())
+            },
+        )
+        .unwrap();
+        assert_eq!(hr, RPC_E_CALL_REJECTED);
+        assert_eq!(calls, 5);
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_millis(50),
+                Duration::from_millis(100),
+                Duration::from_millis(200),
+                Duration::from_millis(200),
+            ]
+        );
+
+        // 2) Non-transient error fails immediately on attempt 1 with zero sleeps.
+        let mut non_transient_sleeps = 0usize;
+        let mut non_transient_calls = 0usize;
+        let (hr, ()) = retry_transient_com_with(
+            None,
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            Duration::from_secs(3),
+            5,
+            |_, _| {
+                non_transient_sleeps += 1;
+                Ok(())
+            },
+            || {
+                non_transient_calls += 1;
+                (DISP_E_UNKNOWNNAME, ())
+            },
+        )
+        .unwrap();
+        assert_eq!(hr, DISP_E_UNKNOWNNAME);
+        assert_eq!(non_transient_calls, 1);
+        assert_eq!(non_transient_sleeps, 0);
+
+        // 3) Cancellation aborts retry immediately with LOAD_CANCELLED_ERR.
+        let cancel = AtomicBool::new(true);
+        let err = retry_transient_com_with(
+            Some(&cancel),
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            Duration::from_secs(3),
+            5,
+            |_, _| unreachable!("cancelled retry must not sleep"),
+            || (RPC_E_SERVERCALL_RETRYLATER, ()),
+        )
+        .unwrap_err();
+        assert!(crate::xlsx::is_load_cancelled_err(&err));
+
+        // 4) Real ComObj::dispid and ComObj::invoke_id retry on transient STA errors,
+        //    keep input args intact, and reinitialize Var / ExcepInfo on each attempt.
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let obj = make_fake_com_obj(
+            "retry",
+            Arc::clone(&events),
+            vec![
+                Err(RPC_E_CALL_REJECTED),
+                Err(RPC_E_SERVERCALL_RETRYLATER),
+                Ok(77),
+            ],
+            vec![
+                FakeInvokeAction::Fail {
+                    hr: RPC_E_CALL_REJECTED,
+                    with_excep_bstr: true,
+                },
+                FakeInvokeAction::Fail {
+                    hr: RPC_E_SERVERCALL_RETRYLATER,
+                    with_excep_bstr: true,
+                },
+                FakeInvokeAction::OkI32(42),
+            ],
+            Some(Arc::new(AtomicBool::new(false))),
+            None,
+        );
+        let id = obj.dispid("Count").unwrap();
+        assert_eq!(id, 77);
+        let val = obj
+            .invoke_id(
+                id,
+                "Count",
+                DISPATCH_METHOD,
+                vec![Var::bstr("payload-arg").unwrap()],
+            )
+            .unwrap();
+        assert_eq!(val.as_i32(), Some(42));
+        {
+            let raw_fake = unsafe { &*obj.ptr.cast::<FakeDispatch>() };
+            let inner = raw_fake.inner.lock().unwrap();
+            assert_eq!(inner.dispid_calls, 3);
+            assert_eq!(inner.invoke_calls, 3);
+            assert_eq!(inner.last_bstr_arg.as_deref(), Some("payload-arg"));
+            assert!(
+                !inner.saw_dirty_result,
+                "result Variant must be freshly initialized on each retry attempt"
+            );
+            assert!(
+                !inner.saw_dirty_excep,
+                "ExcepInfo must be freshly zeroed on each retry attempt"
+            );
+        }
+
+        // 5) Cancelled ComObj::invoke_id aborts immediately without sleeping.
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let obj_cancel = make_fake_com_obj(
+            "cancel",
+            Arc::clone(&events),
+            vec![],
+            vec![FakeInvokeAction::Fail {
+                hr: RPC_E_CALL_REJECTED,
+                with_excep_bstr: false,
+            }],
+            Some(cancelled),
+            None,
+        );
+        let t0 = Instant::now();
+        let res = obj_cancel.invoke_id(5, "Count", DISPATCH_PROPERTYGET, Vec::new());
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        assert!(crate::xlsx::is_load_cancelled_err(&res.err().unwrap()));
+    }
+
+    #[test]
+    fn activate_private_office_routes_errors_to_fallback_and_preserves_cancel_fatal() {
+        fn fake_window_pid(_hwnd: isize) -> u32 {
+            4242
+        }
+        fn fake_open_event_process(_pid: u32) -> *mut c_void {
+            unsafe { CreateEventW(std::ptr::null_mut(), 1, 1, std::ptr::null()) }
+        }
+        fn fake_times_ok(_h: *mut c_void) -> Option<u64> {
+            Some(1_000_000_000)
+        }
+        fn fake_times_fail(_h: *mut c_void) -> Option<u64> {
+            None
+        }
+        fn fake_bind_fail(_h: *mut c_void) -> Result<isize> {
+            bail!("Office Job unavailable")
+        }
+        fn fake_bind_real_job(_h: *mut c_void) -> Result<isize> {
+            let job = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+            ensure!(!job.is_null(), "CreateJobObjectW failed");
+            Ok(job as isize)
+        }
+
+        let prior = HashSet::new();
+        let started = 1_000_000_000u64;
+        let events = Arc::new(Mutex::new(Vec::new()));
+
+        // Case 1: Hwnd error honors can_fallback, except LOAD_CANCELLED_ERR stays Fatal.
+        for can_fallback in [true, false] {
+            let app = make_fake_com_obj(
+                "hwnd_err",
+                Arc::clone(&events),
+                vec![],
+                vec![FakeInvokeAction::Fail {
+                    hr: E_FAIL,
+                    with_excep_bstr: false,
+                }],
+                None,
+                None,
+            );
+            let hooks = ActivationHooks {
+                window_pid: fake_window_pid,
+                open_process: fake_open_event_process,
+                process_creation_time: fake_times_ok,
+                bind_job: fake_bind_real_job,
+            };
+            let out = verify_and_bind_private_office(
+                "Ket.Application",
+                app,
+                SessionMutex(0),
+                &prior,
+                started,
+                can_fallback,
+                &Arc::new(JobSlot::new()),
+                &hooks,
+            );
+            assert!(
+                matches!(
+                    (&out, can_fallback),
+                    (ActivateOutcome::RetryFallback(_), true) | (ActivateOutcome::Fatal(_), false)
+                ),
+                "Hwnd error must route via can_fallback={can_fallback}"
+            );
+        }
+        {
+            let cancelled = Arc::new(AtomicBool::new(true));
+            let app = make_fake_com_obj(
+                "hwnd_cancel",
+                Arc::clone(&events),
+                vec![],
+                vec![FakeInvokeAction::Fail {
+                    hr: RPC_E_CALL_REJECTED,
+                    with_excep_bstr: false,
+                }],
+                Some(cancelled),
+                None,
+            );
+            let hooks = ActivationHooks {
+                window_pid: fake_window_pid,
+                open_process: fake_open_event_process,
+                process_creation_time: fake_times_ok,
+                bind_job: fake_bind_real_job,
+            };
+            let out = verify_and_bind_private_office(
+                "Ket.Application",
+                app,
+                SessionMutex(0),
+                &prior,
+                started,
+                true,
+                &Arc::new(JobSlot::new()),
+                &hooks,
+            );
+            match out {
+                ActivateOutcome::Fatal(e) => assert!(crate::xlsx::is_load_cancelled_err(&e)),
+                _ => panic!("cancelled Hwnd lookup must remain Fatal even when can_fallback=true"),
+            }
+        }
+
+        // Case 2: GetProcessTimes failure honors can_fallback.
+        for can_fallback in [true, false] {
+            let app = make_fake_com_obj(
+                "times_err",
+                Arc::clone(&events),
+                vec![],
+                vec![FakeInvokeAction::OkI64(1234)],
+                None,
+                None,
+            );
+            let hooks = ActivationHooks {
+                window_pid: fake_window_pid,
+                open_process: fake_open_event_process,
+                process_creation_time: fake_times_fail,
+                bind_job: fake_bind_real_job,
+            };
+            let out = verify_and_bind_private_office(
+                "Ket.Application",
+                app,
+                SessionMutex(0),
+                &prior,
+                started,
+                can_fallback,
+                &Arc::new(JobSlot::new()),
+                &hooks,
+            );
+            assert!(
+                matches!(
+                    (&out, can_fallback),
+                    (ActivateOutcome::RetryFallback(_), true) | (ActivateOutcome::Fatal(_), false)
+                ),
+                "GetProcessTimes error must route via can_fallback={can_fallback}"
+            );
+        }
+
+        // Case 3: Workbooks.Count failure honors can_fallback.
+        for can_fallback in [true, false] {
+            let wb_raw = make_fake_dispatch_raw(
+                "wb_err",
+                Arc::clone(&events),
+                vec![],
+                vec![FakeInvokeAction::Fail {
+                    hr: E_FAIL,
+                    with_excep_bstr: false,
+                }],
+                None,
+            );
+            let app = make_fake_com_obj(
+                "app_wb_err",
+                Arc::clone(&events),
+                vec![],
+                vec![
+                    FakeInvokeAction::OkI64(1234),
+                    FakeInvokeAction::OkDispatch(wb_raw),
+                ],
+                None,
+                None,
+            );
+            let hooks = ActivationHooks {
+                window_pid: fake_window_pid,
+                open_process: fake_open_event_process,
+                process_creation_time: fake_times_ok,
+                bind_job: fake_bind_real_job,
+            };
+            let out = verify_and_bind_private_office(
+                "Ket.Application",
+                app,
+                SessionMutex(0),
+                &prior,
+                started,
+                can_fallback,
+                &Arc::new(JobSlot::new()),
+                &hooks,
+            );
+            assert!(
+                matches!(
+                    (&out, can_fallback),
+                    (ActivateOutcome::RetryFallback(_), true) | (ActivateOutcome::Fatal(_), false)
+                ),
+                "Workbooks.Count error must route via can_fallback={can_fallback}"
+            );
+        }
+
+        // Case 4: bind_job_object failure calls Quit() + Release() and honors can_fallback.
+        for can_fallback in [true, false] {
+            let bind_events = Arc::new(Mutex::new(Vec::new()));
+            let wb_raw = make_fake_dispatch_raw(
+                "wb_ok",
+                Arc::clone(&bind_events),
+                vec![],
+                vec![FakeInvokeAction::OkI32(0)],
+                None,
+            );
+            let app = make_fake_com_obj(
+                "app_bind_err",
+                Arc::clone(&bind_events),
+                vec![],
+                vec![
+                    FakeInvokeAction::OkI64(1234),
+                    FakeInvokeAction::OkDispatch(wb_raw),
+                    FakeInvokeAction::OkEmpty, // Quit
+                ],
+                None,
+                None,
+            );
+            let hooks = ActivationHooks {
+                window_pid: fake_window_pid,
+                open_process: fake_open_event_process,
+                process_creation_time: fake_times_ok,
+                bind_job: fake_bind_fail,
+            };
+            let out = verify_and_bind_private_office(
+                "Ket.Application",
+                app,
+                SessionMutex(0),
+                &prior,
+                started,
+                can_fallback,
+                &Arc::new(JobSlot::new()),
+                &hooks,
+            );
+            assert!(
+                matches!(
+                    (&out, can_fallback),
+                    (ActivateOutcome::RetryFallback(_), true) | (ActivateOutcome::Fatal(_), false)
+                ),
+                "bind_job error must route via can_fallback={can_fallback}"
+            );
+            let log = bind_events.lock().unwrap();
+            let quit_pos = log.iter().position(|e| e == "app_bind_err:Quit");
+            let rel_pos = log.iter().position(|e| e == "app_bind_err:Release");
+            assert!(
+                quit_pos.is_some() && rel_pos.is_some() && quit_pos < rel_pos,
+                "bind_job failure must Quit then Release app: {log:?}"
+            );
+        }
+
+        // Case 5: job_slot.install failure (pre-cancelled) stays Fatal even with can_fallback=true.
+        {
+            let job_slot = Arc::new(JobSlot::new());
+            job_slot.terminate();
+            let wb_raw = make_fake_dispatch_raw(
+                "wb_cancel",
+                Arc::clone(&events),
+                vec![],
+                vec![FakeInvokeAction::OkI32(0)],
+                None,
+            );
+            let app = make_fake_com_obj(
+                "app_install_cancel",
+                Arc::clone(&events),
+                vec![],
+                vec![
+                    FakeInvokeAction::OkI64(1234),
+                    FakeInvokeAction::OkDispatch(wb_raw),
+                ],
+                None,
+                None,
+            );
+            let hooks = ActivationHooks {
+                window_pid: fake_window_pid,
+                open_process: fake_open_event_process,
+                process_creation_time: fake_times_ok,
+                bind_job: fake_bind_real_job,
+            };
+            let out = verify_and_bind_private_office(
+                "Ket.Application",
+                app,
+                SessionMutex(0),
+                &prior,
+                started,
+                true,
+                &job_slot,
+                &hooks,
+            );
+            match out {
+                ActivateOutcome::Fatal(e) => assert!(crate::xlsx::is_load_cancelled_err(&e)),
+                _ => panic!("job_slot.install cancellation must remain Fatal"),
+            }
+        }
+    }
+
+    #[test]
+    fn owned_session_drop_releases_app_and_waits_before_closing_job_slot() {
+        // 1) Graceful drop: Close check/book/blank -> Quit app -> Release app (while Job is
+        //    STILL OPEN!) -> wait on proc_handle -> close Job.
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let job_slot = Arc::new(JobSlot::new());
+        let job = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+        assert!(!job.is_null());
+        assert!(job_slot.install(job as isize));
+        assert!(!job_slot.is_terminated());
+        assert!(job_slot.is_open());
+
+        let exit_event = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+        assert!(!exit_event.is_null());
+        let exit_event_raw = exit_event as isize;
+        let job_for_cb = Arc::clone(&job_slot);
+        let events_for_cb = Arc::clone(&events);
+        let job_open_at_release = Arc::new(AtomicBool::new(false));
+        let job_open_for_cb = Arc::clone(&job_open_at_release);
+
+        let session = OwnedSession {
+            provider: "Excel.Application".to_owned(),
+            check: Some(make_fake_com_obj(
+                "check",
+                Arc::clone(&events),
+                vec![],
+                vec![FakeInvokeAction::OkEmpty],
+                None,
+                None,
+            )),
+            book: Some(make_fake_com_obj(
+                "book",
+                Arc::clone(&events),
+                vec![],
+                vec![FakeInvokeAction::OkEmpty],
+                None,
+                None,
+            )),
+            blank: Some(make_fake_com_obj(
+                "blank",
+                Arc::clone(&events),
+                vec![],
+                vec![FakeInvokeAction::OkEmpty],
+                None,
+                None,
+            )),
+            app: Some(make_fake_com_obj(
+                "app",
+                Arc::clone(&events),
+                vec![],
+                vec![FakeInvokeAction::OkEmpty],
+                None,
+                Some(Box::new(move || {
+                    let still_open = job_for_cb.is_open();
+                    job_open_for_cb.store(still_open, Ordering::Release);
+                    if still_open {
+                        events_for_cb
+                            .lock()
+                            .unwrap()
+                            .push("job_still_open_at_app_release".to_owned());
+                    }
+                    // Simulate Excel exiting cleanly right after receiving final Release().
+                    unsafe {
+                        let _ = SetEvent(exit_event_raw as *mut c_void);
+                    }
+                })),
+            )),
+            proc_handle: HandleGuard(exit_event_raw),
+            job_slot: Arc::clone(&job_slot),
+            _mutex: SessionMutex(0),
+        };
+
+        let t0 = Instant::now();
+        drop(session);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "graceful drop should wake immediately once proc_handle signals"
+        );
+        assert!(
+            job_open_at_release.load(Ordering::Acquire),
+            "Job handle must STILL be open when app IDispatch::Release runs"
+        );
+        assert!(
+            !job_slot.is_open(),
+            "Job handle must be closed after OwnedSession::drop completes"
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "check:Close",
+                "check:Release",
+                "book:Close",
+                "book:Release",
+                "blank:Close",
+                "blank:Release",
+                "app:Quit",
+                "app:Release",
+                "job_still_open_at_app_release",
+            ]
+        );
+
+        // 2) Terminated job: skips Close/Quit RPCs and skips 2s graceful wait,
+        //    still releases COM proxies and closes Job handle promptly.
+        let term_events = Arc::new(Mutex::new(Vec::new()));
+        let term_job_slot = Arc::new(JobSlot::new());
+        let term_job = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+        assert!(!term_job.is_null());
+        assert!(term_job_slot.install(term_job as isize));
+        term_job_slot.terminate();
+        assert!(term_job_slot.is_terminated());
+
+        // Unsignaled event: if OwnedSession::drop waited 2000ms, elapsed would exceed 1500ms.
+        let unsignaled = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+        assert!(!unsignaled.is_null());
+        let term_session = OwnedSession {
+            provider: "Excel.Application".to_owned(),
+            check: Some(make_fake_com_obj(
+                "check",
+                Arc::clone(&term_events),
+                vec![],
+                vec![],
+                None,
+                None,
+            )),
+            book: Some(make_fake_com_obj(
+                "book",
+                Arc::clone(&term_events),
+                vec![],
+                vec![],
+                None,
+                None,
+            )),
+            blank: None,
+            app: Some(make_fake_com_obj(
+                "app",
+                Arc::clone(&term_events),
+                vec![],
+                vec![],
+                None,
+                None,
+            )),
+            proc_handle: HandleGuard(unsignaled as isize),
+            job_slot: Arc::clone(&term_job_slot),
+            _mutex: SessionMutex(0),
+        };
+
+        let t1 = Instant::now();
+        drop(term_session);
+        assert!(
+            t1.elapsed() < Duration::from_millis(500),
+            "terminated session must NOT block waiting for graceful exit"
+        );
+        assert!(!term_job_slot.is_open());
+        assert_eq!(
+            *term_events.lock().unwrap(),
+            vec!["check:Release", "book:Release", "app:Release"]
+        );
     }
 }

@@ -27,6 +27,7 @@ const JIT_STACK_MAX: usize = 512 * 1024;
 const DEFAULT_OVEC_CAPACITY: u32 = 32;
 const MAX_POOLED_OVEC_CAPACITY: u32 = 256;
 const MAX_POOLED_OUT_BUF: usize = 64 * 1024;
+const MAX_POOLED_HEAPFRAMES: usize = 64 * 1024;
 const CALLOUT_STEP_BUDGET: u32 = 2_000_000;
 const TLS_PATTERN_CACHE_CAP: usize = 8;
 
@@ -319,17 +320,32 @@ impl Drop for ScratchLease {
         let Some(mut scratch) = self.scratch.take() else {
             return;
         };
-        if scratch.ovec_capacity > MAX_POOLED_OVEC_CAPACITY {
-            return; // Drop oversized match_data rather than pinning it in TLS.
-        }
-        if scratch.out_buf.capacity() > MAX_POOLED_OUT_BUF {
-            scratch.out_buf = Vec::new();
-        }
         let _ = SCRATCH.try_with(|slot| {
             let mut guard = slot.borrow_mut();
-            if guard.is_none() {
-                *guard = Some(scratch);
+            if guard.is_some() {
+                return;
             }
+            let heapframes =
+                unsafe { pcre2_get_match_data_heapframes_size_8(scratch.data.as_ptr()) };
+            if scratch.ovec_capacity > MAX_POOLED_OVEC_CAPACITY
+                || heapframes > MAX_POOLED_HEAPFRAMES
+            {
+                // Replace bloated match_data (oversized ovec or interpreter heapframes,
+                // which can grow up to HEAP_LIMIT_KIB = 8 MiB) with a fresh small block
+                // while keeping the warm match_context and jit_stack.
+                let Some(fresh) = NonNull::new(unsafe {
+                    pcre2_match_data_create_8(DEFAULT_OVEC_CAPACITY, ptr::null_mut())
+                }) else {
+                    return;
+                };
+                unsafe { pcre2_match_data_free_8(scratch.data.as_ptr()) };
+                scratch.data = fresh;
+                scratch.ovec_capacity = DEFAULT_OVEC_CAPACITY;
+            }
+            if scratch.out_buf.capacity() > MAX_POOLED_OUT_BUF {
+                scratch.out_buf = Vec::new();
+            }
+            *guard = Some(scratch);
         });
     }
 }
@@ -908,5 +924,91 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 5_000);
+    }
+
+    #[test]
+    fn interpreter_bloated_heapframes_is_not_pinned_in_tls() {
+        // 25 capture groups keeps ovec_capacity == DEFAULT_OVEC_CAPACITY (32 <= 256)
+        // while inflating each interpreter heapframe (~528 B) so ~250 nested frames
+        // grow match_data->heapframes past MAX_POOLED_HEAPFRAMES (64 KiB) without
+        // reaching DEPTH_LIMIT (1_000).
+        let pattern_str = format!("(*NO_JIT)(*NO_AUTO_POSSESS)(a)+a{}", "(x)?".repeat(24));
+        let interp = compile(&pattern_str, false).unwrap();
+        assert_eq!(
+            interp.jit_size(),
+            0,
+            "(*NO_JIT) pattern must run on the PCRE2 interpreter"
+        );
+        assert!(
+            interp.capture_count + 1 <= MAX_POOLED_OVEC_CAPACITY,
+            "test must isolate heapframes eviction from ovec_capacity eviction"
+        );
+
+        let subject = "a".repeat(251);
+        let (ctx_before, bloated_heapframes) = {
+            let mut m = interp.matches(&subject).unwrap();
+            assert_eq!(m.next(), Ok(true));
+            let hf = unsafe { pcre2_get_match_data_heapframes_size_8(m.scratch.data.as_ptr()) };
+            (m.scratch.context.as_ptr(), hf)
+        };
+        assert!(
+            bloated_heapframes > MAX_POOLED_HEAPFRAMES,
+            "expected interpreter backtracking to grow heapframes > {MAX_POOLED_HEAPFRAMES}, got {bloated_heapframes}"
+        );
+
+        // Immediately after ScratchLease::drop, the pooled TLS match_data must not
+        // retain the bloated heapframes allocation.
+        SCRATCH.with(|slot| {
+            let guard = slot.borrow();
+            let pooled = guard
+                .as_ref()
+                .expect("fresh match_data should remain pooled with warm context");
+            let pooled_hf =
+                unsafe { pcre2_get_match_data_heapframes_size_8(pooled.data.as_ptr()) };
+            assert_eq!(
+                pooled_hf, 0,
+                "bloated heapframes ({bloated_heapframes} B) must not stay pinned in TLS"
+            );
+            assert_eq!(
+                pooled.context.as_ptr(),
+                ctx_before,
+                "warm match_context should stay pooled after replacing bloated match_data"
+            );
+        });
+
+        // Subsequent normal call starts with clean match_data (0 heapframes).
+        let normal = compile(r"^ok-(\d+)$", false).unwrap();
+        {
+            let mut m = normal.matches("ok-42").unwrap();
+            let hf_before =
+                unsafe { pcre2_get_match_data_heapframes_size_8(m.scratch.data.as_ptr()) };
+            assert_eq!(
+                hf_before, 0,
+                "match_data after heapframes eviction must start clean"
+            );
+            assert_eq!(m.next(), Ok(true));
+            assert_eq!(m.group(1), Ok("42"));
+        }
+
+        // Small interpreter usage (<= MAX_POOLED_HEAPFRAMES) remains pooled without churn.
+        let small_interp = compile("(*NO_JIT)(a)+a", false).unwrap();
+        let (small_data, small_hf) = {
+            let mut m = small_interp.matches("aaaa").unwrap();
+            assert_eq!(m.next(), Ok(true));
+            let hf = unsafe { pcre2_get_match_data_heapframes_size_8(m.scratch.data.as_ptr()) };
+            (m.scratch.data.as_ptr(), hf)
+        };
+        assert!(
+            small_hf > 0 && small_hf <= MAX_POOLED_HEAPFRAMES,
+            "expected small interpreter heapframes in (0, {MAX_POOLED_HEAPFRAMES}], got {small_hf}"
+        );
+        {
+            let m = normal.matches("ok-7").unwrap();
+            assert_eq!(
+                m.scratch.data.as_ptr(),
+                small_data,
+                "small interpreter match_data ({small_hf} B) should remain pooled in TLS"
+            );
+        }
     }
 }
