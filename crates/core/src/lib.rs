@@ -121,6 +121,7 @@ pub mod undo;
 pub mod vba;
 pub mod clipboard_xmlss;
 pub mod revision;
+pub mod p256_ecdsa;
 pub mod audit;
 pub mod audit_ops;
 pub mod xlinks;

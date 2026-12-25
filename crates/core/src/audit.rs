@@ -14,7 +14,7 @@
 //!    - 哈希链（`prev_hash` + 单调 `seq`）防止删改历史记录；
 //!    - 业务数据规范化状态根（`state_hash`）绑定整本工作簿的值、公式、结构、合并区、名称与保护状态，
 //!      一旦绕过 CELLAN 用 Excel/WPS 偷偷改数，重新打开立即告警；
-//!    - Windows CNG（`bcrypt.dll`）原生 ECDSA P-256 非对称签名与验签（零外部依赖，支持离线构建），
+//!    - 纯 Rust `p256`（`sheetcore::p256_ecdsa`）跨平台 ECDSA P-256 非对称签名与验签（与既有 Windows CNG 密钥/签名二进制格式完全兼容），
 //!      支持多人协作提交的联署签名（`CoSignerAttestation`）与 Windows DPAPI 私钥保护。
 
 use crate::audit_ops::{CellLineage, KeptCellSelector, KeptCells, KIND_OVERFLOW, KIND_STRUCTURAL};
@@ -58,14 +58,14 @@ const MAX_UNARCHIVED: usize = 64;
 const CLOCK_SKEW_TOLERANCE_MS: u64 = 60_000;
 
 // ---------------------------------------------------------------------------
-// 密码学原语：Windows CNG (bcrypt.dll) ECDSA P-256 签名/验签 + DPAPI 保护
+// 密码学原语：纯 Rust ECDSA P-256（sheetcore::p256_ecdsa）签名/验签 + DPAPI 保护
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditKeyPair {
     /// 64 字节未压缩公钥 X||Y 的小写十六进制（128 字符）
     pub pubkey_hex: String,
-    /// Windows CNG ECCPRIVATEBLOB 载荷：X(32) || Y(32) || d(32)
+    /// 与 Windows CNG ECCPRIVATEBLOB 载荷兼容的格式：X(32) || Y(32) || d(32)
     pub priv_blob: [u8; 96],
 }
 
@@ -75,7 +75,7 @@ impl AuditKeyPair {
     }
 
     pub fn sign_digest(&self, digest: &[u8; 32]) -> Result<String> {
-        let sig = crypto_cng::sign_p256_sha256(&self.priv_blob, digest)?;
+        let sig = crate::p256_ecdsa::sign_prehash(&self.priv_blob, digest)?;
         Ok(hex_encode(&sig))
     }
 
@@ -94,7 +94,7 @@ impl AuditKeyPair {
 }
 
 pub fn generate_keypair() -> Result<AuditKeyPair> {
-    let priv_blob = crypto_cng::generate_p256_keypair()?;
+    let priv_blob = crate::p256_ecdsa::generate_keypair_blob()?;
     let pubkey_hex = hex_encode(&priv_blob[..64]);
     Ok(AuditKeyPair { pubkey_hex, priv_blob })
 }
@@ -106,7 +106,7 @@ pub fn verify_digest_hex(pubkey_hex: &str, digest: &[u8; 32], sig_hex: &str) -> 
     let Some(sig_bytes) = hex_decode_64(sig_hex) else {
         return false;
     };
-    crypto_cng::verify_p256_sha256(&pub_bytes, digest, &sig_bytes)
+    crate::p256_ecdsa::verify_prehash(&pub_bytes, digest, &sig_bytes)
 }
 
 pub fn pubkey_fingerprint(pubkey_hex: &str) -> String {
@@ -121,80 +121,17 @@ pub fn pubkey_fingerprint(pubkey_hex: &str) -> String {
 }
 
 pub fn dpapi_protect(plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>> {
-    crypto_cng::dpapi_protect(plaintext, entropy)
+    dpapi::protect(plaintext, entropy)
 }
 
 pub fn dpapi_unprotect(ciphertext: &[u8], entropy: &[u8]) -> Result<Vec<u8>> {
-    crypto_cng::dpapi_unprotect(ciphertext, entropy)
+    dpapi::unprotect(ciphertext, entropy)
 }
 
 #[cfg(windows)]
-mod crypto_cng {
+mod dpapi {
     use anyhow::{bail, Result};
     use core::ffi::c_void;
-
-    type NtStatus = i32;
-    type AlgHandle = *mut c_void;
-    type KeyHandle = *mut c_void;
-
-    const BCRYPT_ECDSA_PUBLIC_P256_MAGIC: u32 = 0x3153_4345; // "ECS1"
-    const BCRYPT_ECDSA_PRIVATE_P256_MAGIC: u32 = 0x3253_4345; // "ECS2"
-
-    #[link(name = "bcrypt")]
-    unsafe extern "system" {
-        fn BCryptOpenAlgorithmProvider(
-            ph_algorithm: *mut AlgHandle,
-            psz_alg_id: *const u16,
-            psz_implementation: *const u16,
-            dw_flags: u32,
-        ) -> NtStatus;
-        fn BCryptCloseAlgorithmProvider(h_algorithm: AlgHandle, dw_flags: u32) -> NtStatus;
-        fn BCryptGenerateKeyPair(
-            h_algorithm: AlgHandle,
-            ph_key: *mut KeyHandle,
-            dw_length: u32,
-            dw_flags: u32,
-        ) -> NtStatus;
-        fn BCryptFinalizeKeyPair(h_key: KeyHandle, dw_flags: u32) -> NtStatus;
-        fn BCryptExportKey(
-            h_key: KeyHandle,
-            h_export_key: KeyHandle,
-            psz_blob_type: *const u16,
-            pb_output: *mut u8,
-            cb_output: u32,
-            pcb_result: *mut u32,
-            dw_flags: u32,
-        ) -> NtStatus;
-        fn BCryptImportKeyPair(
-            h_algorithm: AlgHandle,
-            h_import_key: KeyHandle,
-            psz_blob_type: *const u16,
-            ph_key: *mut KeyHandle,
-            pb_input: *const u8,
-            cb_input: u32,
-            dw_flags: u32,
-        ) -> NtStatus;
-        fn BCryptDestroyKey(h_key: KeyHandle) -> NtStatus;
-        fn BCryptSignHash(
-            h_key: KeyHandle,
-            p_padding_info: *const c_void,
-            pb_input: *const u8,
-            cb_input: u32,
-            pb_output: *mut u8,
-            cb_output: u32,
-            pcb_result: *mut u32,
-            dw_flags: u32,
-        ) -> NtStatus;
-        fn BCryptVerifySignature(
-            h_key: KeyHandle,
-            p_padding_info: *const c_void,
-            pb_hash: *const u8,
-            cb_hash: u32,
-            pb_signature: *const u8,
-            cb_signature: u32,
-            dw_flags: u32,
-        ) -> NtStatus;
-    }
 
     #[repr(C)]
     struct CryptDataBlob {
@@ -233,226 +170,7 @@ mod crypto_cng {
         s.encode_utf16().chain(core::iter::once(0)).collect()
     }
 
-    struct AlgGuard(AlgHandle);
-    impl Drop for AlgGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let _ = BCryptCloseAlgorithmProvider(self.0, 0);
-                }
-            }
-        }
-    }
-
-    struct KeyGuard(KeyHandle);
-    impl Drop for KeyGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let _ = BCryptDestroyKey(self.0);
-                }
-            }
-        }
-    }
-
-    fn open_p256() -> Result<AlgGuard> {
-        let alg_name = wide_z("ECDSA_P256");
-        let mut alg: AlgHandle = core::ptr::null_mut();
-        let st = unsafe {
-            BCryptOpenAlgorithmProvider(&mut alg, alg_name.as_ptr(), core::ptr::null(), 0)
-        };
-        if st != 0 || alg.is_null() {
-            bail!("打开 Windows CNG ECDSA_P256 算法提供器失败 (NTSTATUS=0x{st:08x})");
-        }
-        Ok(AlgGuard(alg))
-    }
-
-    pub fn generate_p256_keypair() -> Result<[u8; 96]> {
-        let alg = open_p256()?;
-        let mut key: KeyHandle = core::ptr::null_mut();
-        let st = unsafe { BCryptGenerateKeyPair(alg.0, &mut key, 256, 0) };
-        if st != 0 || key.is_null() {
-            bail!("生成 ECDSA P-256 密钥对失败 (NTSTATUS=0x{st:08x})");
-        }
-        let key = KeyGuard(key);
-        let st = unsafe { BCryptFinalizeKeyPair(key.0, 0) };
-        if st != 0 {
-            bail!("定型 ECDSA P-256 密钥对失败 (NTSTATUS=0x{st:08x})");
-        }
-        let blob_type = wide_z("ECCPRIVATEBLOB");
-        let mut buf = [0u8; 8 + 96];
-        let mut got = 0u32;
-        let st = unsafe {
-            BCryptExportKey(
-                key.0,
-                core::ptr::null_mut(),
-                blob_type.as_ptr(),
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                &mut got,
-                0,
-            )
-        };
-        if st != 0 || got != 104 {
-            bail!("导出 ECDSA P-256 私钥块失败 (NTSTATUS=0x{st:08x}, len={got})");
-        }
-        let mut out = [0u8; 96];
-        out.copy_from_slice(&buf[8..104]);
-        Ok(out)
-    }
-
-    pub fn sign_p256_sha256(priv_blob: &[u8; 96], digest: &[u8; 32]) -> Result<[u8; 64]> {
-        let alg = open_p256()?;
-        let blob_type = wide_z("ECCPRIVATEBLOB");
-        let mut raw = [0u8; 8 + 96];
-        raw[0..4].copy_from_slice(&BCRYPT_ECDSA_PRIVATE_P256_MAGIC.to_le_bytes());
-        raw[4..8].copy_from_slice(&32u32.to_le_bytes());
-        raw[8..104].copy_from_slice(priv_blob);
-
-        let mut key: KeyHandle = core::ptr::null_mut();
-        let st = unsafe {
-            BCryptImportKeyPair(
-                alg.0,
-                core::ptr::null_mut(),
-                blob_type.as_ptr(),
-                &mut key,
-                raw.as_ptr(),
-                raw.len() as u32,
-                0,
-            )
-        };
-        if st != 0 || key.is_null() {
-            bail!("导入 ECDSA P-256 私钥失败 (NTSTATUS=0x{st:08x})");
-        }
-        let key = KeyGuard(key);
-        let mut sig = [0u8; 64];
-        let mut got = 0u32;
-        let st = unsafe {
-            BCryptSignHash(
-                key.0,
-                core::ptr::null(),
-                digest.as_ptr(),
-                digest.len() as u32,
-                sig.as_mut_ptr(),
-                sig.len() as u32,
-                &mut got,
-                0,
-            )
-        };
-        if st != 0 || got != 64 {
-            bail!("ECDSA P-256 签名失败 (NTSTATUS=0x{st:08x}, len={got})");
-        }
-        Ok(sig)
-    }
-
-    pub fn verify_p256_sha256(pubkey_xy: &[u8; 64], digest: &[u8; 32], sig_rs: &[u8; 64]) -> bool {
-        let Ok(alg) = open_p256() else {
-            return false;
-        };
-        let blob_type = wide_z("ECCPUBLICBLOB");
-        let mut raw = [0u8; 8 + 64];
-        raw[0..4].copy_from_slice(&BCRYPT_ECDSA_PUBLIC_P256_MAGIC.to_le_bytes());
-        raw[4..8].copy_from_slice(&32u32.to_le_bytes());
-        raw[8..72].copy_from_slice(pubkey_xy);
-
-        let mut key: KeyHandle = core::ptr::null_mut();
-        let st = unsafe {
-            BCryptImportKeyPair(
-                alg.0,
-                core::ptr::null_mut(),
-                blob_type.as_ptr(),
-                &mut key,
-                raw.as_ptr(),
-                raw.len() as u32,
-                0,
-            )
-        };
-        if st != 0 || key.is_null() {
-            return false;
-        }
-        let key = KeyGuard(key);
-        let verify_st = unsafe {
-            BCryptVerifySignature(
-                key.0,
-                core::ptr::null(),
-                digest.as_ptr(),
-                digest.len() as u32,
-                sig_rs.as_ptr(),
-                sig_rs.len() as u32,
-                0,
-            )
-        };
-        verify_st == 0
-    }
-
-    pub struct BatchVerifier {
-        alg: Option<AlgGuard>,
-        blob_type: Vec<u16>,
-        keys: std::collections::HashMap<[u8; 64], Option<KeyGuard>>,
-    }
-
-    impl BatchVerifier {
-        pub fn new() -> Self {
-            Self {
-                alg: open_p256().ok(),
-                blob_type: wide_z("ECCPUBLICBLOB"),
-                keys: std::collections::HashMap::new(),
-            }
-        }
-
-        pub fn verify_p256_sha256(
-            &mut self,
-            pubkey_xy: &[u8; 64],
-            digest: &[u8; 32],
-            sig_rs: &[u8; 64],
-        ) -> bool {
-            let Some(alg) = &self.alg else {
-                return false;
-            };
-            let alg_h = alg.0;
-            let blob_ptr = self.blob_type.as_ptr();
-            let entry = self.keys.entry(*pubkey_xy).or_insert_with(|| {
-                let mut raw = [0u8; 8 + 64];
-                raw[0..4].copy_from_slice(&BCRYPT_ECDSA_PUBLIC_P256_MAGIC.to_le_bytes());
-                raw[4..8].copy_from_slice(&32u32.to_le_bytes());
-                raw[8..72].copy_from_slice(pubkey_xy);
-                let mut key: KeyHandle = core::ptr::null_mut();
-                let st = unsafe {
-                    BCryptImportKeyPair(
-                        alg_h,
-                        core::ptr::null_mut(),
-                        blob_ptr,
-                        &mut key,
-                        raw.as_ptr(),
-                        raw.len() as u32,
-                        0,
-                    )
-                };
-                if st != 0 || key.is_null() {
-                    None
-                } else {
-                    Some(KeyGuard(key))
-                }
-            });
-            let Some(key) = entry.as_ref() else {
-                return false;
-            };
-            let verify_st = unsafe {
-                BCryptVerifySignature(
-                    key.0,
-                    core::ptr::null(),
-                    digest.as_ptr(),
-                    digest.len() as u32,
-                    sig_rs.as_ptr(),
-                    sig_rs.len() as u32,
-                    0,
-                )
-            };
-            verify_st == 0
-        }
-    }
-
-    pub fn dpapi_protect(plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>> {
+    pub fn protect(plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>> {
         const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
         let in_blob = CryptDataBlob {
             cb_data: plaintext.len() as u32,
@@ -486,7 +204,7 @@ mod crypto_cng {
         Ok(res)
     }
 
-    pub fn dpapi_unprotect(ciphertext: &[u8], entropy: &[u8]) -> Result<Vec<u8>> {
+    pub fn unprotect(ciphertext: &[u8], entropy: &[u8]) -> Result<Vec<u8>> {
         const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
         let in_blob = CryptDataBlob {
             cb_data: ciphertext.len() as u32,
@@ -521,72 +239,14 @@ mod crypto_cng {
 }
 
 #[cfg(not(windows))]
-mod crypto_cng {
+mod dpapi {
     use anyhow::Result;
-    use sha2::{Digest, Sha256};
 
-    pub fn generate_p256_keypair() -> Result<[u8; 96]> {
-        let mut blob = [0u8; 96];
-        getrandom::fill(&mut blob).map_err(|e| anyhow::anyhow!("随机数失败: {e}"))?;
-        let d_pub = Sha256::digest(&blob[64..96]);
-        let d_pub2 = Sha256::digest(&d_pub);
-        blob[0..32].copy_from_slice(&d_pub);
-        blob[32..64].copy_from_slice(&d_pub2);
-        Ok(blob)
-    }
-
-    pub fn sign_p256_sha256(priv_blob: &[u8; 96], digest: &[u8; 32]) -> Result<[u8; 64]> {
-        let mut sig = [0u8; 64];
-        let mut h1 = Sha256::new();
-        h1.update(b"nonwin-fallback-sig-1:");
-        h1.update(&priv_blob[0..64]);
-        h1.update(digest);
-        sig[0..32].copy_from_slice(&h1.finalize());
-        let mut h2 = Sha256::new();
-        h2.update(b"nonwin-fallback-sig-2:");
-        h2.update(&priv_blob[0..64]);
-        h2.update(digest);
-        sig[32..64].copy_from_slice(&h2.finalize());
-        Ok(sig)
-    }
-
-    pub fn verify_p256_sha256(pubkey_xy: &[u8; 64], digest: &[u8; 32], sig_rs: &[u8; 64]) -> bool {
-        let mut expect = [0u8; 64];
-        let mut h1 = Sha256::new();
-        h1.update(b"nonwin-fallback-sig-1:");
-        h1.update(pubkey_xy);
-        h1.update(digest);
-        expect[0..32].copy_from_slice(&h1.finalize());
-        let mut h2 = Sha256::new();
-        h2.update(b"nonwin-fallback-sig-2:");
-        h2.update(pubkey_xy);
-        h2.update(digest);
-        expect[32..64].copy_from_slice(&h2.finalize());
-        expect == *sig_rs
-    }
-
-    pub struct BatchVerifier;
-
-    impl BatchVerifier {
-        pub fn new() -> Self {
-            Self
-        }
-
-        pub fn verify_p256_sha256(
-            &mut self,
-            pubkey_xy: &[u8; 64],
-            digest: &[u8; 32],
-            sig_rs: &[u8; 64],
-        ) -> bool {
-            verify_p256_sha256(pubkey_xy, digest, sig_rs)
-        }
-    }
-
-    pub fn dpapi_protect(plaintext: &[u8], _entropy: &[u8]) -> Result<Vec<u8>> {
+    pub fn protect(plaintext: &[u8], _entropy: &[u8]) -> Result<Vec<u8>> {
         Ok(plaintext.to_vec())
     }
 
-    pub fn dpapi_unprotect(ciphertext: &[u8], _entropy: &[u8]) -> Result<Vec<u8>> {
+    pub fn unprotect(ciphertext: &[u8], _entropy: &[u8]) -> Result<Vec<u8>> {
         Ok(ciphertext.to_vec())
     }
 }
@@ -4661,19 +4321,21 @@ impl AuditLog {
             prev_ts = c.ts_ms;
         }
 
-        // Batch verify ECDSA signatures with per-thread cached CNG provider & imported keys.
+        // Batch verify ECDSA signatures with per-thread cached parsed VerifyingKeys.
         let sig_ok_vec: Vec<std::sync::atomic::AtomicBool> = (0..sig_jobs.len())
             .map(|_| std::sync::atomic::AtomicBool::new(false))
             .collect();
-        let run_verify = |job: &SigCheckJob<'_>, verifier: &mut crypto_cng::BatchVerifier| -> bool {
-            let Some(pk_hex) = job.pubkey_hex else {
-                return false;
+        let run_verify =
+            |job: &SigCheckJob<'_>, verifier: &mut crate::p256_ecdsa::BatchVerifier| -> bool {
+                let Some(pk_hex) = job.pubkey_hex else {
+                    return false;
+                };
+                let (Some(pk), Some(sig)) = (hex_decode_64(pk_hex), hex_decode_64(job.sig_hex))
+                else {
+                    return false;
+                };
+                verifier.verify_prehash(&pk, &job.digest, &sig)
             };
-            let (Some(pk), Some(sig)) = (hex_decode_64(pk_hex), hex_decode_64(job.sig_hex)) else {
-                return false;
-            };
-            verifier.verify_p256_sha256(&pk, &job.digest, &sig)
-        };
         if sig_jobs.len() >= 16 {
             let workers = crate::formula::pool::max_workers()
                 .min(8)
@@ -4683,7 +4345,7 @@ impl AuditLog {
             let jobs_ref = &sig_jobs;
             let out_ref = &sig_ok_vec;
             crate::formula::pool::run_parallel(workers, |_| {
-                let mut verifier = crypto_cng::BatchVerifier::new();
+                let mut verifier = crate::p256_ecdsa::BatchVerifier::new();
                 loop {
                     let start = next_idx.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
                     if start >= jobs_ref.len() {
@@ -4698,7 +4360,7 @@ impl AuditLog {
                 }
             });
         } else if !sig_jobs.is_empty() {
-            let mut verifier = crypto_cng::BatchVerifier::new();
+            let mut verifier = crate::p256_ecdsa::BatchVerifier::new();
             for (job, out) in sig_jobs.iter().zip(sig_ok_vec.iter()) {
                 if run_verify(job, &mut verifier) {
                     out.store(true, std::sync::atomic::Ordering::Relaxed);
