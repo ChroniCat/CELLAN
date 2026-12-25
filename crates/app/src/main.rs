@@ -21649,8 +21649,13 @@ fn main() -> eframe::Result<()> {
         };
         opts.wgpu_options.desired_maximum_frame_latency =
             Some(present_policy.desired_maximum_frame_latency);
+        win_chrome::install_surface_diag_logger(|detail| {
+            let _ = append_crash_log("WGPU_SURFACE", detail);
+        });
         opts.wgpu_options.on_surface_error =
             std::sync::Arc::new(win_chrome::handle_wgpu_surface_error);
+        opts.wgpu_options.on_surface_present =
+            Some(std::sync::Arc::new(win_chrome::note_wgpu_surface_present_ok));
         if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = opts.wgpu_options.wgpu_setup
         {
             // wgpu 24 在 Windows 上总是编译 Vulkan，DX12 则取决于 Cargo feature。

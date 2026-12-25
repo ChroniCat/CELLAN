@@ -299,6 +299,9 @@ pub struct WgpuConfiguration {
 
     /// Callback for surface errors.
     pub on_surface_error: Arc<dyn Fn(wgpu::SurfaceError) -> SurfaceErrorAction + Send + Sync>,
+
+    /// Optional callback invoked after a frame is presented cleanly to a surface.
+    pub on_surface_present: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[test]
@@ -314,6 +317,7 @@ impl std::fmt::Debug for WgpuConfiguration {
             desired_maximum_frame_latency,
             wgpu_setup,
             on_surface_error: _,
+            on_surface_present: _,
         } = self;
         f.debug_struct("WgpuConfiguration")
             .field("present_mode", &present_mode)
@@ -342,6 +346,7 @@ impl Default for WgpuConfiguration {
                 }
                 SurfaceErrorAction::SkipFrame
             }),
+            on_surface_present: None,
         }
     }
 }

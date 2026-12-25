@@ -407,13 +407,27 @@ static SURFACE_RESYNC_ON_WAKE: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static DISPLAY_WAS_OFF: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
-static POWER_NOTIFY_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static POWER_NOTIFY_HANDLES: [AtomicIsize; 3] = [
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+];
+#[cfg(windows)]
+const TIMER_ID_POST_WAKE_RESYNC: usize = 0x434C_4E01;
+#[cfg(windows)]
+const POST_WAKE_RESYNC_DELAY_MS: u32 = 600;
 #[cfg(windows)]
 static WTS_SESSION_REGISTERED: AtomicBool = AtomicBool::new(false);
 static WAKE_EGUI_CTX: OnceLock<Mutex<Option<egui::Context>>> = OnceLock::new();
 
 #[cfg(any(feature = "wgpu", test))]
 static SURFACE_BACKOFF: OnceLock<Mutex<SurfaceRecoveryBackoff>> = OnceLock::new();
+#[cfg(any(feature = "wgpu", test))]
+static SURFACE_DIAG_LOGGER: OnceLock<fn(&str)> = OnceLock::new();
+#[cfg(feature = "wgpu")]
+static LAST_SURFACE_DIAG_LOG: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+#[cfg(any(feature = "wgpu", test))]
+const SURFACE_DIAG_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
 #[cfg(any(windows, test))]
 #[inline]
@@ -453,6 +467,17 @@ pub(crate) enum SurfaceErrorKind {
     Lost,
     Timeout,
     Other,
+    OutOfMemory,
+}
+
+#[cfg(any(feature = "wgpu", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackoffDecision {
+    /// Execute a recovery action now; `attempt` is the 0-based consecutive attempt index.
+    Attempt { attempt: u32, cooldown: Duration },
+    /// Inside cooldown window: skip heavy recreation right now, but schedule a repaint
+    /// after `wait` so recovery automatically resumes once the display settles.
+    Cooldown { wait: Duration, streak: u32 },
 }
 
 #[cfg(any(feature = "wgpu", test))]
@@ -478,6 +503,7 @@ impl SurfaceRecoveryPlan {
 #[derive(Debug, Default)]
 pub(crate) struct SurfaceRecoveryBackoff {
     streak: u32,
+    healthy_presents: u8,
     last_attempt: Option<Instant>,
 }
 
@@ -485,7 +511,8 @@ pub(crate) struct SurfaceRecoveryBackoff {
 impl SurfaceRecoveryBackoff {
     const QUIET_RESET: Duration = Duration::from_secs(3);
 
-    pub(crate) fn next_delay(&mut self, now: Instant) -> Option<Duration> {
+    pub(crate) fn poll(&mut self, now: Instant) -> BackoffDecision {
+        self.healthy_presents = 0;
         if let Some(last) = self.last_attempt {
             if now.saturating_duration_since(last) >= Self::QUIET_RESET {
                 self.streak = 0;
@@ -500,19 +527,61 @@ impl SurfaceRecoveryBackoff {
         };
         if self.streak >= 2 {
             if let Some(last) = self.last_attempt {
-                if now.saturating_duration_since(last) < cooldown {
-                    return None;
+                let elapsed = now.saturating_duration_since(last);
+                if elapsed < cooldown {
+                    return BackoffDecision::Cooldown {
+                        wait: cooldown.saturating_sub(elapsed),
+                        streak: self.streak,
+                    };
                 }
             }
         }
+        let attempt = self.streak;
         self.streak = self.streak.saturating_add(1);
         self.last_attempt = Some(now);
-        Some(cooldown)
+        BackoffDecision::Attempt { attempt, cooldown }
+    }
+
+    /// Requires two consecutive error-free presents before clearing the backoff streak,
+    /// so an alternating `acquire Ok -> present Outdated -> acquire Outdated` loop cannot
+    /// continuously reset backoff and spin.
+    pub(crate) fn note_present_ok(&mut self) {
+        if self.streak == 0 {
+            return;
+        }
+        self.healthy_presents = self.healthy_presents.saturating_add(1);
+        if self.healthy_presents >= 2 {
+            self.reset();
+        }
     }
 
     pub(crate) fn reset(&mut self) {
         self.streak = 0;
+        self.healthy_presents = 0;
         self.last_attempt = None;
+    }
+}
+
+#[cfg(any(feature = "wgpu", test))]
+pub(crate) fn should_emit_surface_diag_log(last: &mut Option<Instant>, now: Instant) -> bool {
+    if let Some(prev) = *last {
+        if now.saturating_duration_since(prev) < SURFACE_DIAG_LOG_INTERVAL {
+            return false;
+        }
+    }
+    *last = Some(now);
+    true
+}
+
+#[cfg(any(feature = "wgpu", test))]
+pub fn install_surface_diag_logger(logger: fn(&str)) {
+    let _ = SURFACE_DIAG_LOGGER.set(logger);
+}
+
+#[cfg(any(feature = "wgpu", test))]
+pub fn note_wgpu_surface_present_ok() {
+    if let Some(lock) = SURFACE_BACKOFF.get() {
+        lock.lock().unwrap_or_else(|e| e.into_inner()).note_present_ok();
     }
 }
 
@@ -520,50 +589,93 @@ impl SurfaceRecoveryBackoff {
 pub(crate) fn decide_surface_error_recovery(
     kind: SurfaceErrorKind,
     state: SurfaceWindowState,
-    retry_delay: Option<Duration>,
+    decision: BackoffDecision,
 ) -> SurfaceRecoveryPlan {
+    if kind == SurfaceErrorKind::OutOfMemory {
+        return SurfaceRecoveryPlan::NONE;
+    }
+    if state == SurfaceWindowState::MinimizedOrHidden {
+        return SurfaceRecoveryPlan {
+            mark_resync_on_wake: true,
+            ..SurfaceRecoveryPlan::NONE
+        };
+    }
+    let attempt = match decision {
+        BackoffDecision::Cooldown { wait, streak } => {
+            if kind == SurfaceErrorKind::Other && streak >= 4 {
+                return SurfaceRecoveryPlan::NONE;
+            }
+            return SurfaceRecoveryPlan {
+                request_repaint_delay: Some(wait.max(Duration::from_millis(16))),
+                ..SurfaceRecoveryPlan::NONE
+            };
+        }
+        BackoffDecision::Attempt { attempt, .. } => attempt,
+    };
     match kind {
         SurfaceErrorKind::Outdated | SurfaceErrorKind::Lost => match state {
-            SurfaceWindowState::MinimizedOrHidden => SurfaceRecoveryPlan {
-                mark_resync_on_wake: true,
-                ..SurfaceRecoveryPlan::NONE
-            },
-            SurfaceWindowState::PresentableSizeMismatch => match retry_delay {
-                Some(delay) if delay.is_zero() => SurfaceRecoveryPlan {
-                    post_size_resync: true,
-                    ..SurfaceRecoveryPlan::NONE
-                },
-                Some(delay) => SurfaceRecoveryPlan {
-                    mark_resync_on_wake: true,
-                    request_repaint_delay: Some(delay),
-                    ..SurfaceRecoveryPlan::NONE
-                },
-                None => SurfaceRecoveryPlan::NONE,
+            SurfaceWindowState::PresentableSizeMismatch => SurfaceRecoveryPlan {
+                recreate_immediately: attempt >= 1,
+                post_size_resync: true,
+                mark_resync_on_wake: false,
+                request_repaint_delay: Some(Duration::ZERO),
             },
             SurfaceWindowState::PresentableSizeMatched | SurfaceWindowState::Unknown => {
-                match retry_delay {
-                    Some(delay) => SurfaceRecoveryPlan {
-                        recreate_immediately: true,
-                        request_repaint_delay: Some(delay),
-                        ..SurfaceRecoveryPlan::NONE
-                    },
-                    None => SurfaceRecoveryPlan::NONE,
+                SurfaceRecoveryPlan {
+                    recreate_immediately: true,
+                    post_size_resync: attempt >= 1,
+                    mark_resync_on_wake: false,
+                    request_repaint_delay: Some(Duration::ZERO),
                 }
             }
+            SurfaceWindowState::MinimizedOrHidden => unreachable!(),
         },
         SurfaceErrorKind::Timeout => match state {
-            SurfaceWindowState::MinimizedOrHidden => SurfaceRecoveryPlan::NONE,
-            SurfaceWindowState::PresentableSizeMismatch
-            | SurfaceWindowState::PresentableSizeMatched
-            | SurfaceWindowState::Unknown => match retry_delay {
-                Some(delay) => SurfaceRecoveryPlan {
-                    request_repaint_delay: Some(delay.max(Duration::from_millis(100))),
-                    ..SurfaceRecoveryPlan::NONE
-                },
-                None => SurfaceRecoveryPlan::NONE,
+            SurfaceWindowState::PresentableSizeMismatch => SurfaceRecoveryPlan {
+                recreate_immediately: attempt >= 1,
+                post_size_resync: true,
+                mark_resync_on_wake: false,
+                request_repaint_delay: Some(Duration::ZERO),
             },
+            SurfaceWindowState::PresentableSizeMatched | SurfaceWindowState::Unknown => {
+                if attempt == 0 {
+                    SurfaceRecoveryPlan {
+                        request_repaint_delay: Some(Duration::from_millis(100)),
+                        ..SurfaceRecoveryPlan::NONE
+                    }
+                } else {
+                    // Persistent `Timeout` means `vkAcquireNextImageKHR` / DXGI waited the full
+                    // 1s timeout repeatedly on a visible window (typical after display wake).
+                    // Escalate to swapchain/surface recreation instead of looping `SkipFrame`.
+                    SurfaceRecoveryPlan {
+                        recreate_immediately: true,
+                        post_size_resync: attempt >= 2,
+                        mark_resync_on_wake: false,
+                        request_repaint_delay: Some(Duration::ZERO),
+                    }
+                }
+            }
+            SurfaceWindowState::MinimizedOrHidden => unreachable!(),
         },
-        SurfaceErrorKind::Other => SurfaceRecoveryPlan::NONE,
+        SurfaceErrorKind::Other => {
+            // `SurfaceError::Other` covers `NotConfigured`/`Unknown` after a transient mid-wake
+            // `Surface::configure` failure; bound retries so permanently broken devices do not spin.
+            if attempt < 4 {
+                SurfaceRecoveryPlan {
+                    recreate_immediately: true,
+                    post_size_resync: attempt >= 1,
+                    mark_resync_on_wake: false,
+                    request_repaint_delay: Some(if attempt == 0 {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_millis(150)
+                    }),
+                }
+            } else {
+                SurfaceRecoveryPlan::NONE
+            }
+        }
+        SurfaceErrorKind::OutOfMemory => unreachable!(),
     }
 }
 
@@ -627,7 +739,7 @@ fn current_surface_window_state() -> SurfaceWindowState {
 }
 
 /// Custom `egui-wgpu` surface error handler replacing 0.31's default `SkipFrame` sink,
-/// which leaves the swapchain permanently stuck on `Outdated`/`Lost` after display sleep or unlock.
+/// which leaves the swapchain permanently stuck on `Outdated`/`Lost`/`Timeout` after display sleep or unlock.
 #[cfg(feature = "wgpu")]
 pub fn handle_wgpu_surface_error(
     err: eframe::wgpu::SurfaceError,
@@ -636,21 +748,24 @@ pub fn handle_wgpu_surface_error(
         eframe::wgpu::SurfaceError::Outdated => SurfaceErrorKind::Outdated,
         eframe::wgpu::SurfaceError::Lost => SurfaceErrorKind::Lost,
         eframe::wgpu::SurfaceError::Timeout => SurfaceErrorKind::Timeout,
-        eframe::wgpu::SurfaceError::OutOfMemory | eframe::wgpu::SurfaceError::Other => {
-            SurfaceErrorKind::Other
-        }
+        eframe::wgpu::SurfaceError::Other => SurfaceErrorKind::Other,
+        eframe::wgpu::SurfaceError::OutOfMemory => SurfaceErrorKind::OutOfMemory,
     };
     let state = current_surface_window_state();
-    let retry_delay = match (kind, state) {
-        (SurfaceErrorKind::Other, _) | (_, SurfaceWindowState::MinimizedOrHidden) => None,
+    let now = Instant::now();
+    let decision = match (kind, state) {
+        (SurfaceErrorKind::OutOfMemory, _) | (_, SurfaceWindowState::MinimizedOrHidden) => {
+            BackoffDecision::Attempt {
+                attempt: 0,
+                cooldown: Duration::ZERO,
+            }
+        }
         _ => {
             let lock = SURFACE_BACKOFF.get_or_init(|| Mutex::new(SurfaceRecoveryBackoff::default()));
-            lock.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .next_delay(Instant::now())
+            lock.lock().unwrap_or_else(|e| e.into_inner()).poll(now)
         }
     };
-    let plan = decide_surface_error_recovery(kind, state, retry_delay);
+    let plan = decide_surface_error_recovery(kind, state, decision);
     #[cfg(windows)]
     {
         if plan.mark_resync_on_wake {
@@ -670,7 +785,20 @@ pub fn handle_wgpu_surface_error(
         (kind, state),
         (SurfaceErrorKind::Outdated, SurfaceWindowState::MinimizedOrHidden)
     ) {
-        eprintln!("[wgpu] surface error {err:?} (state={state:?}, plan={plan:?})");
+        let detail = format!(
+            "surface error {err:?} (state={state:?}, decision={decision:?}, plan={plan:?})"
+        );
+        eprintln!("[wgpu] {detail}");
+        if let Some(logger) = SURFACE_DIAG_LOGGER.get().copied() {
+            let lock = LAST_SURFACE_DIAG_LOG.get_or_init(|| Mutex::new(None));
+            let should_log = {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                should_emit_surface_diag_log(&mut guard, now)
+            };
+            if should_log {
+                logger(&detail);
+            }
+        }
     }
     if plan.recreate_immediately {
         eframe::egui_wgpu::SurfaceErrorAction::RecreateSurface
@@ -680,7 +808,8 @@ pub fn handle_wgpu_surface_error(
 }
 
 /// Per-frame cheap desync detector: catches silent DXGI `DXGI_SCALING_STRETCH` size drift
-/// (where DX12 presents without raising `Outdated`) and resyncs `winit`/`eframe` to the live client rect.
+/// (where DX12 presents without raising `Outdated`) and missed display-wake notifications,
+/// resyncing `winit`/`eframe` to the live client rect.
 pub fn sync_window_surface_if_desynced(ctx: &egui::Context) {
     #[cfg(windows)]
     {
@@ -706,19 +835,58 @@ pub fn sync_window_surface_if_desynced(ctx: &egui::Context) {
                 return;
             }
             let zoomed = IsZoomed(hwnd) != 0;
-            let need_wake = SURFACE_RESYNC_ON_WAKE.swap(false, Ordering::AcqRel);
+            let has_user_input = ctx.input(|i| {
+                i.events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        egui::Event::PointerMoved(_)
+                            | egui::Event::PointerButton { .. }
+                            | egui::Event::MouseWheel { .. }
+                            | egui::Event::Key { .. }
+                            | egui::Event::Text(_)
+                            | egui::Event::Touch { .. }
+                    )
+                })
+            });
+            // Preserve `DISPLAY_WAS_OFF` while the monitor is still asleep so background timers
+            // do not consume it prematurely; only treat it as a missed display-ON if real user
+            // input has already arrived on this visible window.
+            let missed_display_on = has_user_input && DISPLAY_WAS_OFF.swap(false, Ordering::AcqRel);
+            let need_wake = SURFACE_RESYNC_ON_WAKE.swap(false, Ordering::AcqRel) | missed_display_on;
             let last = LAST_DELIVERED_CLIENT_SIZE.load(Ordering::Acquire);
             let size_drift = last != 0 && last != pack_client_size(w, h);
             let bad_max_client = zoomed && is_suspicious_maximized_client(w, h);
-            if need_wake || size_drift || bad_max_client {
-                schedule_surface_resync_internal(hwnd, need_wake || bad_max_client);
+            if need_wake {
+                #[cfg(any(feature = "wgpu", test))]
+                reset_surface_backoff();
+                schedule_wake_resync_with_followup(hwnd);
+            } else if size_drift || bad_max_client {
+                schedule_surface_resync_internal(hwnd, bad_max_client);
             }
         }
-        let _ = ctx;
     }
     #[cfg(not(windows))]
     {
         let _ = ctx;
+    }
+}
+
+#[cfg(windows)]
+fn schedule_wake_resync_with_followup(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetTimer;
+    schedule_surface_resync_internal(hwnd, true);
+    if !hwnd.is_null() {
+        // Monitor link training / DWM wake often settles 200-500 ms after the initial
+        // power/session broadcast; arm a single one-shot timer (killed on WM_TIMER) so
+        // the swapchain is resynced once more after the display settles without hurting 0Hz idle.
+        unsafe {
+            let _ = SetTimer(
+                hwnd,
+                TIMER_ID_POST_WAKE_RESYNC,
+                POST_WAKE_RESYNC_DELAY_MS,
+                None,
+            );
+        }
     }
 }
 
@@ -1732,28 +1900,25 @@ pub fn install_snap_layouts(cc: &eframe::CreationContext<'_>) {
                 }
             }
 
-            // Register display power-state notifications (Modern Standby / display auto-off -> wake)
-            let prev_power = POWER_NOTIFY_HANDLE.swap(0, Ordering::AcqRel);
-            if prev_power != 0 {
-                let _ = UnregisterPowerSettingNotification(prev_power);
+            // Register all display power-state notifications (Modern Standby, S3, and monitor auto-off -> wake)
+            for slot in &POWER_NOTIFY_HANDLES {
+                let prev = slot.swap(0, Ordering::AcqRel);
+                if prev != 0 {
+                    let _ = UnregisterPowerSettingNotification(prev);
+                }
             }
-            let mut power_handle = 0isize;
-            for guid in [
+            for (slot, guid) in POWER_NOTIFY_HANDLES.iter().zip([
                 &GUID_SESSION_DISPLAY_STATUS,
                 &GUID_CONSOLE_DISPLAY_STATE,
                 &GUID_MONITOR_POWER_ON,
-            ] {
+            ]) {
                 let h = RegisterPowerSettingNotification(
                     hwnd.cast(),
                     guid,
                     DEVICE_NOTIFY_WINDOW_HANDLE,
                 );
-                if h != 0 {
-                    power_handle = h;
-                    break;
-                }
+                slot.store(h, Ordering::Release);
             }
-            POWER_NOTIFY_HANDLE.store(power_handle, Ordering::Release);
 
             // Register lock/unlock & console/RDP reconnect notifications
             let wts_ok = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0;
@@ -1780,14 +1945,14 @@ unsafe extern "system" fn snap_wndproc(
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetCursor, SetWindowPos,
-        HTCLIENT, HTMAXBUTTON, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL,
+        GetClientRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, SetCursor,
+        SetWindowPos, HTCLIENT, HTMAXBUTTON, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL,
         PBT_APMRESUMESTANDBY, PBT_APMRESUMESUSPEND, PBT_POWERSETTINGCHANGE, SIZE_MAXIMIZED,
         SIZE_MINIMIZED, SIZE_RESTORED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_NOZORDER, WA_INACTIVE, WM_ACTIVATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
         WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE,
         WM_NCMOUSEMOVE, WM_POWERBROADCAST, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
-        WM_THEMECHANGED, WM_WINDOWPOSCHANGED, WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT,
+        WM_THEMECHANGED, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT,
         WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
     };
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
@@ -1832,7 +1997,7 @@ unsafe extern "system" fn snap_wndproc(
         #[cfg(any(feature = "wgpu", test))]
         reset_surface_backoff();
         if unsafe { IsIconic(hwnd) == 0 && IsWindowVisible(hwnd) != 0 } {
-            schedule_surface_resync_internal(hwnd, true);
+            schedule_wake_resync_with_followup(hwnd);
         } else {
             SURFACE_RESYNC_ON_WAKE.store(true, Ordering::Release);
         }
@@ -1849,7 +2014,7 @@ unsafe extern "system" fn snap_wndproc(
             #[cfg(any(feature = "wgpu", test))]
             reset_surface_backoff();
             if unsafe { IsIconic(hwnd) == 0 && IsWindowVisible(hwnd) != 0 } {
-                schedule_surface_resync_internal(hwnd, true);
+                schedule_wake_resync_with_followup(hwnd);
             } else {
                 SURFACE_RESYNC_ON_WAKE.store(true, Ordering::Release);
             }
@@ -1862,12 +2027,14 @@ unsafe extern "system" fn snap_wndproc(
                 let state = pbs.Data[0];
                 if state == 0 {
                     DISPLAY_WAS_OFF.store(true, Ordering::Release);
-                    SURFACE_RESYNC_ON_WAKE.store(true, Ordering::Release);
-                } else if state == 1 && DISPLAY_WAS_OFF.swap(false, Ordering::AcqRel) {
+                } else if state == 1
+                    && (DISPLAY_WAS_OFF.swap(false, Ordering::AcqRel)
+                        || SURFACE_RESYNC_ON_WAKE.swap(false, Ordering::AcqRel))
+                {
                     #[cfg(any(feature = "wgpu", test))]
                     reset_surface_backoff();
                     if unsafe { IsIconic(hwnd) == 0 && IsWindowVisible(hwnd) != 0 } {
-                        schedule_surface_resync_internal(hwnd, true);
+                        schedule_wake_resync_with_followup(hwnd);
                     } else {
                         SURFACE_RESYNC_ON_WAKE.store(true, Ordering::Release);
                     }
@@ -1884,7 +2051,7 @@ unsafe extern "system" fn snap_wndproc(
             #[cfg(any(feature = "wgpu", test))]
             reset_surface_backoff();
             if unsafe { IsIconic(hwnd) == 0 && IsWindowVisible(hwnd) != 0 } {
-                schedule_surface_resync_internal(hwnd, true);
+                schedule_wake_resync_with_followup(hwnd);
             } else {
                 SURFACE_RESYNC_ON_WAKE.store(true, Ordering::Release);
             }
@@ -1903,7 +2070,8 @@ unsafe extern "system" fn snap_wndproc(
         }
         if is_active {
             invalidate_system_theme_cache();
-            let need_wake = SURFACE_RESYNC_ON_WAKE.swap(false, Ordering::AcqRel);
+            let need_wake = SURFACE_RESYNC_ON_WAKE.swap(false, Ordering::AcqRel)
+                | DISPLAY_WAS_OFF.swap(false, Ordering::AcqRel);
             let mut client = RECT::default();
             let size_drift = if unsafe { GetClientRect(hwnd, &mut client) } != 0 {
                 let w = (client.right - client.left).max(0) as u32;
@@ -1913,10 +2081,24 @@ unsafe extern "system" fn snap_wndproc(
             } else {
                 false
             };
-            if need_wake || size_drift {
-                schedule_surface_resync_internal(hwnd, need_wake);
+            if need_wake {
+                #[cfg(any(feature = "wgpu", test))]
+                reset_surface_backoff();
+                schedule_wake_resync_with_followup(hwnd);
+            } else if size_drift {
+                schedule_surface_resync_internal(hwnd, false);
             }
         }
+    } else if msg == WM_TIMER && wparam == TIMER_ID_POST_WAKE_RESYNC {
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_ID_POST_WAKE_RESYNC);
+        }
+        if unsafe { IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 } {
+            schedule_surface_resync_internal(hwnd, true);
+        } else {
+            SURFACE_RESYNC_ON_WAKE.store(true, Ordering::Release);
+        }
+        return 0;
     } else if msg == WM_APP_SYNC_SURFACE {
         SURFACE_SYNC_POSTED.store(false, Ordering::Release);
         let refresh_frame = SURFACE_SYNC_REFRESH_FRAME.swap(false, Ordering::AcqRel);
@@ -1965,10 +2147,15 @@ unsafe extern "system" fn snap_wndproc(
         }
         return 0;
     } else if msg == WM_DESTROY {
-        let power = POWER_NOTIFY_HANDLE.swap(0, Ordering::AcqRel);
-        if power != 0 {
-            unsafe {
-                let _ = UnregisterPowerSettingNotification(power);
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_ID_POST_WAKE_RESYNC);
+        }
+        for slot in &POWER_NOTIFY_HANDLES {
+            let power = slot.swap(0, Ordering::AcqRel);
+            if power != 0 {
+                unsafe {
+                    let _ = UnregisterPowerSettingNotification(power);
+                }
             }
         }
         if WTS_SESSION_REGISTERED.swap(false, Ordering::AcqRel) {
@@ -1986,6 +2173,8 @@ unsafe extern "system" fn snap_wndproc(
         SURFACE_SYNC_POSTED.store(false, Ordering::Release);
         SURFACE_SYNC_REFRESH_FRAME.store(false, Ordering::Release);
         SURFACE_RESYNC_ON_WAKE.store(false, Ordering::Release);
+        DISPLAY_WAS_OFF.store(false, Ordering::Release);
+        CELL_CURSOR_ACTIVE.store(false, Ordering::Release);
         WINDOW_FOCUSED.store(true, Ordering::Release);
         FRAME_THEME_CONFIGURED.store(false, Ordering::Release);
         MICA_ACTIVE.store(false, Ordering::Release);
@@ -2173,99 +2362,312 @@ mod surface_recovery_tests {
 
     #[test]
     fn surface_error_recovery_handles_minimized_mismatch_and_backoff() {
+        let attempt0 = BackoffDecision::Attempt {
+            attempt: 0,
+            cooldown: Duration::ZERO,
+        };
+        let attempt1 = BackoffDecision::Attempt {
+            attempt: 1,
+            cooldown: Duration::ZERO,
+        };
+        let attempt2 = BackoffDecision::Attempt {
+            attempt: 2,
+            cooldown: Duration::from_millis(150),
+        };
+        let attempt4 = BackoffDecision::Attempt {
+            attempt: 4,
+            cooldown: Duration::from_millis(1500),
+        };
+
         // Minimized window must never recreate swapchain (prevents Vulkan 0x0 configure crash)
         // and instead defers resync until wake/restore.
-        let min_outdated = decide_surface_error_recovery(
+        for kind in [
             SurfaceErrorKind::Outdated,
-            SurfaceWindowState::MinimizedOrHidden,
-            Some(Duration::ZERO),
-        );
-        assert!(!min_outdated.recreate_immediately);
-        assert!(!min_outdated.post_size_resync);
-        assert!(min_outdated.mark_resync_on_wake);
-        assert_eq!(min_outdated.request_repaint_delay, None);
+            SurfaceErrorKind::Lost,
+            SurfaceErrorKind::Timeout,
+            SurfaceErrorKind::Other,
+        ] {
+            let min_plan = decide_surface_error_recovery(
+                kind,
+                SurfaceWindowState::MinimizedOrHidden,
+                attempt0,
+            );
+            assert!(!min_plan.recreate_immediately);
+            assert!(!min_plan.post_size_resync);
+            assert!(min_plan.mark_resync_on_wake);
+            assert_eq!(min_plan.request_repaint_delay, None);
+        }
 
-        // Presentable window with drifted client rect must resync size via WM_APP_SYNC_SURFACE
-        // instead of reconfiguring with stale swapchain dimensions.
+        // Presentable window with drifted client rect resyncs size via WM_APP_SYNC_SURFACE
+        // first, and escalates to immediate recreation too if drift persists on attempt >= 1.
         let drift_outdated = decide_surface_error_recovery(
             SurfaceErrorKind::Outdated,
             SurfaceWindowState::PresentableSizeMismatch,
-            Some(Duration::ZERO),
+            attempt0,
         );
         assert!(!drift_outdated.recreate_immediately);
         assert!(drift_outdated.post_size_resync);
         assert!(!drift_outdated.mark_resync_on_wake);
+        assert_eq!(drift_outdated.request_repaint_delay, Some(Duration::ZERO));
 
-        // Presentable window with matched dimensions recovers immediately via RecreateSurface
-        // AND requests a repaint so the dropped frame does not stay frozen.
+        let drift_escalated = decide_surface_error_recovery(
+            SurfaceErrorKind::Outdated,
+            SurfaceWindowState::PresentableSizeMismatch,
+            attempt1,
+        );
+        assert!(drift_escalated.recreate_immediately);
+        assert!(drift_escalated.post_size_resync);
+
+        // Presentable window with matched dimensions recovers immediately via RecreateSurface,
+        // escalates to also post WM_SIZE on attempt >= 1, and NEVER drops retries during cooldown.
         for kind in [SurfaceErrorKind::Outdated, SurfaceErrorKind::Lost] {
-            let matched = decide_surface_error_recovery(
+            let matched0 = decide_surface_error_recovery(
                 kind,
                 SurfaceWindowState::PresentableSizeMatched,
-                Some(Duration::ZERO),
+                attempt0,
             );
-            assert!(matched.recreate_immediately);
-            assert!(!matched.post_size_resync);
-            assert_eq!(matched.request_repaint_delay, Some(Duration::ZERO));
+            assert!(matched0.recreate_immediately);
+            assert!(!matched0.post_size_resync);
+            assert_eq!(matched0.request_repaint_delay, Some(Duration::ZERO));
 
-            let throttled = decide_surface_error_recovery(
+            let matched1 = decide_surface_error_recovery(
                 kind,
                 SurfaceWindowState::PresentableSizeMatched,
-                None,
+                attempt1,
             );
-            assert_eq!(throttled, SurfaceRecoveryPlan::NONE);
+            assert!(matched1.recreate_immediately);
+            assert!(matched1.post_size_resync);
+            assert_eq!(matched1.request_repaint_delay, Some(Duration::ZERO));
+
+            let cooldown = decide_surface_error_recovery(
+                kind,
+                SurfaceWindowState::PresentableSizeMatched,
+                BackoffDecision::Cooldown {
+                    wait: Duration::from_millis(120),
+                    streak: 2,
+                },
+            );
+            assert!(!cooldown.recreate_immediately);
+            assert!(!cooldown.post_size_resync);
+            assert_eq!(
+                cooldown.request_repaint_delay,
+                Some(Duration::from_millis(120))
+            );
         }
 
-        // Transient Timeout skips current frame and schedules a gentle repaint.
-        let timeout = decide_surface_error_recovery(
+        // Timeout: attempt 0 skips gently (100ms); persistent Timeout (attempt >= 1, e.g. after
+        // display wake when vkAcquireNextImageKHR stalls for 1s repeatedly) escalates to
+        // RecreateSurface and then WM_SIZE resync; cooldown still schedules the next retry.
+        let timeout0 = decide_surface_error_recovery(
             SurfaceErrorKind::Timeout,
             SurfaceWindowState::PresentableSizeMatched,
-            Some(Duration::ZERO),
+            attempt0,
         );
-        assert!(!timeout.recreate_immediately);
-        assert_eq!(timeout.request_repaint_delay, Some(Duration::from_millis(100)));
+        assert!(!timeout0.recreate_immediately);
+        assert!(!timeout0.post_size_resync);
+        assert_eq!(timeout0.request_repaint_delay, Some(Duration::from_millis(100)));
+
+        let timeout1 = decide_surface_error_recovery(
+            SurfaceErrorKind::Timeout,
+            SurfaceWindowState::PresentableSizeMatched,
+            attempt1,
+        );
+        assert!(timeout1.recreate_immediately);
+        assert!(!timeout1.post_size_resync);
+        assert_eq!(timeout1.request_repaint_delay, Some(Duration::ZERO));
+
+        let timeout2 = decide_surface_error_recovery(
+            SurfaceErrorKind::Timeout,
+            SurfaceWindowState::PresentableSizeMatched,
+            attempt2,
+        );
+        assert!(timeout2.recreate_immediately);
+        assert!(timeout2.post_size_resync);
+        assert_eq!(timeout2.request_repaint_delay, Some(Duration::ZERO));
+
+        let timeout_drift = decide_surface_error_recovery(
+            SurfaceErrorKind::Timeout,
+            SurfaceWindowState::PresentableSizeMismatch,
+            attempt0,
+        );
+        assert!(timeout_drift.post_size_resync);
+        assert_eq!(timeout_drift.request_repaint_delay, Some(Duration::ZERO));
+
+        let timeout_cooldown = decide_surface_error_recovery(
+            SurfaceErrorKind::Timeout,
+            SurfaceWindowState::PresentableSizeMatched,
+            BackoffDecision::Cooldown {
+                wait: Duration::from_millis(5),
+                streak: 2,
+            },
+        );
+        assert!(!timeout_cooldown.recreate_immediately);
+        assert_eq!(
+            timeout_cooldown.request_repaint_delay,
+            Some(Duration::from_millis(16))
+        );
 
         // Unknown window state (e.g. non-Windows or pre-subclass) still recovers via RecreateSurface.
         let unknown = decide_surface_error_recovery(
             SurfaceErrorKind::Outdated,
             SurfaceWindowState::Unknown,
-            Some(Duration::ZERO),
+            attempt0,
         );
         assert!(unknown.recreate_immediately);
         assert_eq!(unknown.request_repaint_delay, Some(Duration::ZERO));
 
-        // Unrecoverable Other/OutOfMemory never spins.
+        // SurfaceError::Other (e.g. NotConfigured/Unknown after transient mid-wake configure failure)
+        // performs bounded recovery attempts and stops after 4 consecutive failures.
+        let other0 = decide_surface_error_recovery(
+            SurfaceErrorKind::Other,
+            SurfaceWindowState::PresentableSizeMatched,
+            attempt0,
+        );
+        assert!(other0.recreate_immediately);
+        assert!(!other0.post_size_resync);
+        assert_eq!(other0.request_repaint_delay, Some(Duration::ZERO));
+
+        let other1 = decide_surface_error_recovery(
+            SurfaceErrorKind::Other,
+            SurfaceWindowState::PresentableSizeMatched,
+            attempt1,
+        );
+        assert!(other1.recreate_immediately);
+        assert!(other1.post_size_resync);
+        assert_eq!(other1.request_repaint_delay, Some(Duration::from_millis(150)));
+
         assert_eq!(
             decide_surface_error_recovery(
                 SurfaceErrorKind::Other,
                 SurfaceWindowState::PresentableSizeMatched,
-                Some(Duration::ZERO),
+                attempt4,
+            ),
+            SurfaceRecoveryPlan::NONE
+        );
+        assert_eq!(
+            decide_surface_error_recovery(
+                SurfaceErrorKind::Other,
+                SurfaceWindowState::PresentableSizeMatched,
+                BackoffDecision::Cooldown {
+                    wait: Duration::from_millis(500),
+                    streak: 4,
+                },
             ),
             SurfaceRecoveryPlan::NONE
         );
 
-        // Backoff: 2 immediate attempts, then exponential cooldown, then reset after quiet period.
+        // OutOfMemory never spins.
+        assert_eq!(
+            decide_surface_error_recovery(
+                SurfaceErrorKind::OutOfMemory,
+                SurfaceWindowState::PresentableSizeMatched,
+                attempt0,
+            ),
+            SurfaceRecoveryPlan::NONE
+        );
+
+        // Backoff: 2 immediate attempts, then exponential cooldowns returning remaining wait,
+        // quiet-window reset, and two-healthy-presents reset (single present does not reset).
         let mut backoff = SurfaceRecoveryBackoff::default();
         let t0 = Instant::now();
-        assert_eq!(backoff.next_delay(t0), Some(Duration::ZERO));
-        assert_eq!(backoff.next_delay(t0), Some(Duration::ZERO));
-        assert_eq!(backoff.next_delay(t0 + Duration::from_millis(50)), None);
         assert_eq!(
-            backoff.next_delay(t0 + Duration::from_millis(150)),
-            Some(Duration::from_millis(150))
+            backoff.poll(t0),
+            BackoffDecision::Attempt {
+                attempt: 0,
+                cooldown: Duration::ZERO,
+            }
         );
-        assert_eq!(backoff.next_delay(t0 + Duration::from_millis(400)), None);
         assert_eq!(
-            backoff.next_delay(t0 + Duration::from_millis(650)),
-            Some(Duration::from_millis(500))
+            backoff.poll(t0),
+            BackoffDecision::Attempt {
+                attempt: 1,
+                cooldown: Duration::ZERO,
+            }
+        );
+        assert_eq!(
+            backoff.poll(t0 + Duration::from_millis(50)),
+            BackoffDecision::Cooldown {
+                wait: Duration::from_millis(100),
+                streak: 2,
+            }
+        );
+        assert_eq!(
+            backoff.poll(t0 + Duration::from_millis(150)),
+            BackoffDecision::Attempt {
+                attempt: 2,
+                cooldown: Duration::from_millis(150),
+            }
+        );
+        assert_eq!(
+            backoff.poll(t0 + Duration::from_millis(400)),
+            BackoffDecision::Cooldown {
+                wait: Duration::from_millis(250),
+                streak: 3,
+            }
+        );
+        assert_eq!(
+            backoff.poll(t0 + Duration::from_millis(650)),
+            BackoffDecision::Attempt {
+                attempt: 3,
+                cooldown: Duration::from_millis(500),
+            }
+        );
+        // Single healthy present followed by another error must not reset streak.
+        backoff.note_present_ok();
+        assert_eq!(
+            backoff.poll(t0 + Duration::from_millis(700)),
+            BackoffDecision::Cooldown {
+                wait: Duration::from_millis(1450),
+                streak: 4,
+            }
+        );
+        // Two consecutive healthy presents clear the backoff streak cleanly.
+        backoff.note_present_ok();
+        backoff.note_present_ok();
+        assert_eq!(
+            backoff.poll(t0 + Duration::from_millis(710)),
+            BackoffDecision::Attempt {
+                attempt: 0,
+                cooldown: Duration::ZERO,
+            }
         );
         // After quiet window, streak resets to immediate recovery.
         assert_eq!(
-            backoff.next_delay(t0 + Duration::from_secs(4)),
-            Some(Duration::ZERO)
+            backoff.poll(t0 + Duration::from_secs(4)),
+            BackoffDecision::Attempt {
+                attempt: 0,
+                cooldown: Duration::ZERO,
+            }
         );
         backoff.reset();
-        assert_eq!(backoff.next_delay(t0), Some(Duration::ZERO));
+        assert_eq!(
+            backoff.poll(t0),
+            BackoffDecision::Attempt {
+                attempt: 0,
+                cooldown: Duration::ZERO,
+            }
+        );
+
+        // Diagnostic logging is rate-limited to at most once per 30 seconds.
+        let mut last_log = None;
+        assert!(should_emit_surface_diag_log(&mut last_log, t0));
+        assert!(!should_emit_surface_diag_log(
+            &mut last_log,
+            t0 + Duration::from_secs(10)
+        ));
+        assert!(!should_emit_surface_diag_log(
+            &mut last_log,
+            t0 + Duration::from_secs(29)
+        ));
+        assert!(should_emit_surface_diag_log(
+            &mut last_log,
+            t0 + Duration::from_secs(30)
+        ));
+
+        // Exercise public hooks cleanly in both glow and wgpu builds.
+        fn noop_diag(_detail: &str) {}
+        install_surface_diag_logger(noop_diag);
+        note_wgpu_surface_present_ok();
     }
 
     #[cfg(windows)]
@@ -2433,9 +2835,10 @@ mod surface_recovery_tests {
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
             RegisterClassW, SendMessageW, SetWindowLongPtrW, ShowWindow, UnregisterClassW,
             GWLP_USERDATA, GWLP_WNDPROC, MSG, NCCALCSIZE_PARAMS, PBT_POWERSETTINGCHANGE,
-            PM_REMOVE, SIZE_MINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WM_DISPLAYCHANGE,
-            WM_NCCALCSIZE, WM_POWERBROADCAST, WM_SIZE, WM_WTSSESSION_CHANGE, WNDCLASSW,
-            WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW, WTS_SESSION_UNLOCK,
+            PM_REMOVE, SIZE_MINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WA_ACTIVE,
+            WM_ACTIVATE, WM_DISPLAYCHANGE, WM_NCCALCSIZE, WM_POWERBROADCAST, WM_SIZE, WM_TIMER,
+            WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+            WTS_SESSION_UNLOCK,
         };
 
         struct BaseLog {
@@ -2603,6 +3006,13 @@ mod surface_recovery_tests {
         pump(hwnd);
         assert!(log.sizes.lock().unwrap().is_empty());
 
+        // Background repaint with no user input while display is still OFF must NOT consume DISPLAY_WAS_OFF.
+        let idle_ctx = egui::Context::default();
+        sync_window_surface_if_desynced(&idle_ctx);
+        pump(hwnd);
+        assert!(log.sizes.lock().unwrap().is_empty());
+        assert!(DISPLAY_WAS_OFF.load(Ordering::Acquire));
+
         pbs.Data[0] = 1;
         unsafe {
             SendMessageW(
@@ -2614,6 +3024,32 @@ mod surface_recovery_tests {
         }
         pump(hwnd);
         assert_eq!(log.sizes.lock().unwrap().last().copied(), Some((0, 800, 500)));
+
+        // 2b. Post-wake follow-up timer (600ms after wake) fires a second resync WM_SIZE(800, 500).
+        log.sizes.lock().unwrap().clear();
+        unsafe { SendMessageW(hwnd, WM_TIMER, TIMER_ID_POST_WAKE_RESYNC, 0) };
+        pump(hwnd);
+        assert_eq!(log.sizes.lock().unwrap().last().copied(), Some((0, 800, 500)));
+
+        // 2c. Missed display-ON notification is healed by WM_ACTIVATE or by first user input frame.
+        log.sizes.lock().unwrap().clear();
+        DISPLAY_WAS_OFF.store(true, Ordering::Release);
+        unsafe { SendMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0) };
+        pump(hwnd);
+        assert_eq!(log.sizes.lock().unwrap().last().copied(), Some((0, 800, 500)));
+        assert!(!DISPLAY_WAS_OFF.load(Ordering::Acquire));
+
+        log.sizes.lock().unwrap().clear();
+        DISPLAY_WAS_OFF.store(true, Ordering::Release);
+        let input_ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::PointerMoved(egui::pos2(10.0, 10.0)));
+        let _ = input_ctx.run(raw, |ctx| {
+            sync_window_surface_if_desynced(ctx);
+        });
+        pump(hwnd);
+        assert_eq!(log.sizes.lock().unwrap().last().copied(), Some((0, 800, 500)));
+        assert!(!DISPLAY_WAS_OFF.load(Ordering::Acquire));
 
         // 3. WM_DISPLAYCHANGE and WTS_SESSION_UNLOCK both trigger fresh WM_SIZE(800, 500).
         log.sizes.lock().unwrap().clear();
@@ -2638,14 +3074,35 @@ mod surface_recovery_tests {
             pack_client_size(800, 500)
         );
 
-        // 5. wgpu surface error handling: matched -> RecreateSurface; drifted -> SkipFrame + resync;
-        //    minimized -> SkipFrame + deferred wake resync (and WM_SIZE(SIZE_MINIMIZED) stays 0x0).
+        // 5. wgpu surface error handling: matched -> RecreateSurface; persistent Timeout -> escalates
+        //    from SkipFrame to RecreateSurface; Other -> RecreateSurface; OutOfMemory -> SkipFrame;
+        //    drifted -> SkipFrame + resync; minimized -> SkipFrame + deferred wake resync.
         #[cfg(feature = "wgpu")]
         {
             reset_surface_backoff();
             assert!(matches!(
                 handle_wgpu_surface_error(eframe::wgpu::SurfaceError::Outdated),
                 eframe::egui_wgpu::SurfaceErrorAction::RecreateSurface
+            ));
+
+            reset_surface_backoff();
+            assert!(matches!(
+                handle_wgpu_surface_error(eframe::wgpu::SurfaceError::Timeout),
+                eframe::egui_wgpu::SurfaceErrorAction::SkipFrame
+            ));
+            assert!(matches!(
+                handle_wgpu_surface_error(eframe::wgpu::SurfaceError::Timeout),
+                eframe::egui_wgpu::SurfaceErrorAction::RecreateSurface
+            ));
+
+            reset_surface_backoff();
+            assert!(matches!(
+                handle_wgpu_surface_error(eframe::wgpu::SurfaceError::Other),
+                eframe::egui_wgpu::SurfaceErrorAction::RecreateSurface
+            ));
+            assert!(matches!(
+                handle_wgpu_surface_error(eframe::wgpu::SurfaceError::OutOfMemory),
+                eframe::egui_wgpu::SurfaceErrorAction::SkipFrame
             ));
 
             log.sizes.lock().unwrap().clear();
