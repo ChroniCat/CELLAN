@@ -4423,7 +4423,7 @@ fn verify_saved_zip_reader_with_path<R: std::io::Read + std::io::Seek>(
             let mut e = zip
                 .by_index(i)
                 .with_context(|| format!("读取保存产物第 {i} 个条目失败"))?;
-            delta::stream::xml_input(&mut e, &name, |source| {
+            delta::stream::xml_input_as_is(&mut e, &name, |source| {
                 check_xml_reader(
                     &name,
                     std::io::BufReader::with_capacity(128 * 1024, source),
@@ -4641,7 +4641,7 @@ pub(crate) fn has_illegal_xml_utf8(bytes: &[u8]) -> bool {
 }
 
 #[inline]
-fn is_legal_xml_char_codepoint(cp: u32) -> bool {
+pub(crate) fn is_legal_xml_char_codepoint(cp: u32) -> bool {
     matches!(cp, 0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
 }
 
@@ -5063,7 +5063,14 @@ pub(crate) fn patch_xml_text<'a>(bytes: &'a [u8], part: &str) -> Result<std::bor
     if sheets::utf16_encoding(bytes).is_some() {
         Ok(sheets::decode_xml_part(bytes.to_owned(),part)?.into())
     } else {
-        Ok(std::str::from_utf8(bytes).with_context(|| format!("invalid XML encoding in {part}"))?.into())
+        Ok(match crate::xml_legal::clean(bytes) {
+            std::borrow::Cow::Borrowed(bytes) => std::str::from_utf8(bytes)
+                .with_context(|| format!("invalid XML encoding in {part}"))?
+                .into(),
+            std::borrow::Cow::Owned(bytes) => String::from_utf8(bytes)
+                .with_context(|| format!("invalid XML encoding in {part}"))?
+                .into(),
+        })
     }
 }
 
@@ -9950,7 +9957,7 @@ fn save_plain_at(
                 {
                     must_save!(
                         "table-attach",
-                        crate::table::attach_with_tables(path, &sheet.name, &sheet.tables, &formula_names)
+                        crate::table::attach_with_tables(path, &sheet.name, &sheet.tables, &formula_names, Some(sheet))
                     );
                 }
             }
@@ -10311,7 +10318,7 @@ fn save_plain_at(
         if sheet.tables_dirty {
             must_save!(
                 "table-sync",
-                crate::table::sync_with_tables(path, &sheet.name, &sheet.tables, &formula_names)
+                crate::table::sync_with_tables(path, &sheet.name, &sheet.tables, &formula_names, Some(sheet))
             );
         }
     }

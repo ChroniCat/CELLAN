@@ -157,6 +157,7 @@ pub(crate) mod biff8_structural;
 pub mod office_compat;
 pub mod document_sign;
 pub mod write_guard;
+mod xml_legal;
 
 pub use model::*;
 

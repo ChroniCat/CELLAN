@@ -1389,7 +1389,7 @@ fn xf_record(x: &XfKey) -> Vec<u8> {
 struct ColFormulaTemplate {
     base_text: String,
     base_rgce: Vec<u8>,
-    rel_rows: Vec<(u16, u16)>,
+    rel_rows: Vec<crate::xls_formula::RelRowSlot>,
 }
 
 fn sheet_stream(

@@ -536,6 +536,8 @@ pub(crate) struct DocumentTasks {
     /// Timestamp of the most recently completed automatic save for this document.
     pub(crate) last_autosave_completed_at: Option<Instant>,
     pub autosave_retry_at: Option<Instant>,
+    /// The user knows that autosave waits for pictures this document never received.
+    pub(crate) autosave_missing_pictures_told: bool,
     /// When a BIFF8 `.xls` save hits a deterministic format ceiling or unsupported metadata
     /// error, pause automatic retries until the user edits the workbook, updates its source
     /// baseline, or triggers an explicit manual save.

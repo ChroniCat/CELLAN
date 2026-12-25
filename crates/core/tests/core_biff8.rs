@@ -30,6 +30,8 @@ mod biff8_m3_structural;
 mod biff8_m4_release_matrix;
 #[path = "biff8_note_export.rs"]
 mod biff8_note_export;
+#[path = "biff8_review_2173.rs"]
+mod biff8_review_2173;
 #[path = "biff8_rich_export.rs"]
 mod biff8_rich_export;
 #[path = "biff8_rich_source.rs"]

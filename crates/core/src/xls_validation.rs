@@ -165,10 +165,11 @@ fn literal(tokens: &[u8]) -> Option<String> {
     let n = usize::from(take(&mut rest, 1)?[0]);
     let text = string_units(&mut rest, n)?;
     // An embedded comma in a choice cannot be represented by the model's CSV list.
-    if !rest.is_empty() || text.contains([',', '，', '"']) {
+    if !rest.is_empty() || text.contains([',', '，']) {
         return None;
     }
-    Some(format!("\"{}\"", text.replace('\0', ",")))
+    // The record keeps a quote as one character; the formula text doubles it.
+    Some(crate::dv::quoted_inline_list(&text.replace('\0', ",")))
 }
 
 fn needs_two(kind: DvKind, op: DvOp) -> bool {
@@ -495,9 +496,9 @@ fn encode_rule(
     let choices = list
         .then(|| crate::dv::inline_list_literal(&rule.f1))
         .flatten();
-    let first = if let Some(items) = choices {
+    let first = if let Some(items) = &choices {
         ensure!(
-            !items.contains(['\0', '"']),
+            !items.contains('\0'),
             "数据验证字面量列表含不可重建的字符"
         );
         let text = items.replace([',', '，'], "\0");

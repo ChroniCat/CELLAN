@@ -18,7 +18,17 @@ mod utf16;
 #[path = "xlsx_sst_merge.rs"]
 pub(in crate::xlsx) mod sst;
 
+/// Read a source part as UTF-8, without characters that would later fail the saved-package check.
 pub(in crate::xlsx) fn xml_input<T>(
+    input: impl Read,
+    part: &str,
+    process: impl FnOnce(&mut dyn Read) -> Result<T>,
+) -> Result<T> {
+    xml_input_as_is(input, part, |xml| process(&mut crate::xml_legal::LegalXml::new(xml)))
+}
+
+/// [`xml_input`] without removing anything, for checking what was written.
+pub(in crate::xlsx) fn xml_input_as_is<T>(
     mut input: impl Read,
     part: &str,
     process: impl FnOnce(&mut dyn Read) -> Result<T>,

@@ -894,29 +894,7 @@ impl Compiler<'_> {
     ) -> Result<()> {
         let mut a = a.clone();
         let mut b = b.clone();
-        let max_row = (crate::sync::MAX_ROWS - 1) as i64;
-        let max_col = (crate::sync::MAX_COLS - 1) as i64;
-        // Whole-column reference (`A:A` -> `$A$1:$A$1048576`) clamps to BIFF8 65536 rows.
-        if a.row == 0 && b.row == max_row {
-            b.row = 65535;
-        } else if b.row == 0 && a.row == max_row {
-            a.row = 65535;
-        }
-        // Whole-row reference (`1:3` -> `$A1:$XFD3`) clamps to BIFF8 256 columns.
-        if a.col == 0 && b.col == max_col {
-            b.col = 255;
-        } else if b.col == 0 && a.col == max_col {
-            a.col = 255;
-        }
-        // MS-XLS RgceArea requires rwFirst <= rwLast and colFirst <= colLast.
-        if a.row > b.row {
-            std::mem::swap(&mut a.row, &mut b.row);
-            std::mem::swap(&mut a.row_abs, &mut b.row_abs);
-        }
-        if a.col > b.col {
-            std::mem::swap(&mut a.col, &mut b.col);
-            std::mem::swap(&mut a.col_abs, &mut b.col_abs);
-        }
+        normalize_area(&mut a, &mut b);
         let (r1, c1) = self.check_coords(&a)?;
         let (r2, c2) = self.check_coords(&b)?;
         let book = a.book.clone().or_else(|| b.book.clone());
@@ -2851,11 +2829,42 @@ const BIFF8_FTAB_ARGC: [u8; 485] = [
     2, 128, 129, 3, 129,
 ];
 
+/// A relative row inside a compiled formula, with the rows it may move to while the token stays
+/// valid. An area whose other row is absolute must not be shifted past that row: BIFF8 needs
+/// first <= last, so such a formula has to be compiled again with the two ends swapped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RelRowSlot {
+    off: u16,
+    row: u16,
+    min: u16,
+    max: u16,
+}
+
+impl RelRowSlot {
+    fn free(off: u16, row: u16) -> Self {
+        Self { off, row, min: 0, max: u16::MAX }
+    }
+}
+
+/// `off` is the position of the first row; the last row follows it. The column words carry the
+/// "row is relative" flag.
+fn push_area_slots(slots: &mut Vec<RelRowSlot>, off: u16, first: (u16, u16), last: (u16, u16)) {
+    let (first_rel, last_rel) = (first.1 & 0x8000 != 0, last.1 & 0x8000 != 0);
+    if first_rel {
+        let max = if last_rel { u16::MAX } else { last.0 };
+        slots.push(RelRowSlot { max, ..RelRowSlot::free(off, first.0) });
+    }
+    if last_rel {
+        let min = if first_rel { 0 } else { first.0 };
+        slots.push(RelRowSlot { min, ..RelRowSlot::free(off + 2, last.0) });
+    }
+}
+
 /// Walk a compiled BIFF8 `rgce` token stream produced by `Compiler` and collect
 /// every `(byte_offset, orig_row_0based)` where a reference token carries `fRwRel (0x8000)`.
 /// Returns `None` if the stream contains tokens unsupported by fast row-shifting (e.g. `PtgArray`).
-pub(crate) fn extract_rel_row_slots(rgce: &[u8]) -> Option<Vec<(u16, u16)>> {
-    let mut slots: Vec<(u16, u16)> = Vec::new();
+pub(crate) fn extract_rel_row_slots(rgce: &[u8]) -> Option<Vec<RelRowSlot>> {
+    let mut slots: Vec<RelRowSlot> = Vec::new();
     let mut p = 0usize;
     while p < rgce.len() {
         let ptg = rgce[p];
@@ -2898,7 +2907,7 @@ pub(crate) fn extract_rel_row_slots(rgce: &[u8]) -> Option<Vec<(u16, u16)>> {
                 let rw = u16::from_le_bytes([rgce[p + 1], rgce[p + 2]]);
                 let colw = u16::from_le_bytes([rgce[p + 3], rgce[p + 4]]);
                 if (colw & 0x8000) != 0 {
-                    slots.push((u16::try_from(p + 1).ok()?, rw));
+                    slots.push(RelRowSlot::free(u16::try_from(p + 1).ok()?, rw));
                 }
                 p += 5;
             }
@@ -2911,12 +2920,7 @@ pub(crate) fn extract_rel_row_slots(rgce: &[u8]) -> Option<Vec<(u16, u16)>> {
                 let r2 = u16::from_le_bytes([rgce[p + 3], rgce[p + 4]]);
                 let c1 = u16::from_le_bytes([rgce[p + 5], rgce[p + 6]]);
                 let c2 = u16::from_le_bytes([rgce[p + 7], rgce[p + 8]]);
-                if (c1 & 0x8000) != 0 {
-                    slots.push((u16::try_from(p + 1).ok()?, r1));
-                }
-                if (c2 & 0x8000) != 0 {
-                    slots.push((u16::try_from(p + 3).ok()?, r2));
-                }
+                push_area_slots(&mut slots, u16::try_from(p + 1).ok()?, (r1, c1), (r2, c2));
                 p += 9;
             }
             // PtgRefErr
@@ -2933,7 +2937,7 @@ pub(crate) fn extract_rel_row_slots(rgce: &[u8]) -> Option<Vec<(u16, u16)>> {
                 let rw = u16::from_le_bytes([rgce[p + 3], rgce[p + 4]]);
                 let colw = u16::from_le_bytes([rgce[p + 5], rgce[p + 6]]);
                 if (colw & 0x8000) != 0 {
-                    slots.push((u16::try_from(p + 3).ok()?, rw));
+                    slots.push(RelRowSlot::free(u16::try_from(p + 3).ok()?, rw));
                 }
                 p += 7;
             }
@@ -2946,12 +2950,7 @@ pub(crate) fn extract_rel_row_slots(rgce: &[u8]) -> Option<Vec<(u16, u16)>> {
                 let r2 = u16::from_le_bytes([rgce[p + 5], rgce[p + 6]]);
                 let c1 = u16::from_le_bytes([rgce[p + 7], rgce[p + 8]]);
                 let c2 = u16::from_le_bytes([rgce[p + 9], rgce[p + 10]]);
-                if (c1 & 0x8000) != 0 {
-                    slots.push((u16::try_from(p + 3).ok()?, r1));
-                }
-                if (c2 & 0x8000) != 0 {
-                    slots.push((u16::try_from(p + 5).ok()?, r2));
-                }
+                push_area_slots(&mut slots, u16::try_from(p + 3).ok()?, (r1, c1), (r2, c2));
                 p += 11;
             }
             // PtgRefErr3d / PtgAreaErr3d
@@ -2966,6 +2965,34 @@ pub(crate) fn extract_rel_row_slots(rgce: &[u8]) -> Option<Vec<(u16, u16)>> {
     Some(slots)
 }
 
+/// Brings a range into the form a BIFF8 area token can hold. The writer and the check that
+/// compares a reopened file with memory both use it, so they agree on every range.
+pub(crate) fn normalize_area(a: &mut RefExpr, b: &mut RefExpr) {
+    let max_row = (crate::sync::MAX_ROWS - 1) as i64;
+    let max_col = (crate::sync::MAX_COLS - 1) as i64;
+    // Whole-column reference (`A:A` -> `$A$1:$A$1048576`) clamps to BIFF8 65536 rows.
+    if a.row == 0 && b.row == max_row {
+        b.row = 65535;
+    } else if b.row == 0 && a.row == max_row {
+        a.row = 65535;
+    }
+    // Whole-row reference (`1:3` -> `$A1:$XFD3`) clamps to BIFF8 256 columns.
+    if a.col == 0 && b.col == max_col {
+        b.col = 255;
+    } else if b.col == 0 && a.col == max_col {
+        a.col = 255;
+    }
+    // MS-XLS RgceArea requires rwFirst <= rwLast and colFirst <= colLast.
+    if a.row > b.row {
+        std::mem::swap(&mut a.row, &mut b.row);
+        std::mem::swap(&mut a.row_abs, &mut b.row_abs);
+    }
+    if a.col > b.col {
+        std::mem::swap(&mut a.col, &mut b.col);
+        std::mem::swap(&mut a.col_abs, &mut b.col_abs);
+    }
+}
+
 /// Fast, bit-for-bit exact row-shift compilation from a previously compiled formula template
 /// on the same worksheet. Succeeds ONLY when `cur_text` is identical to `base_text` (delta=0)
 /// OR differs strictly at every relative-row BIFF8 cell reference (`[A..IV]<row>`) by the
@@ -2974,7 +3001,7 @@ pub(crate) fn try_shift_formula_rpn(
     base_text: &str,
     cur_text: &str,
     base_rgce: &[u8],
-    rel_rows: &[(u16, u16)],
+    rel_rows: &[RelRowSlot],
     out: &mut Vec<u8>,
 ) -> bool {
     if base_text == cur_text {
@@ -3104,10 +3131,10 @@ pub(crate) fn try_shift_formula_rpn(
             _ => {}
         }
 
-        let Some(&(_, orig_row)) = rel_rows.get(slot_idx) else {
+        let Some(slot) = rel_rows.get(slot_idx) else {
             return false;
         };
-        if orig_row != (n0 - 1) as u16 {
+        if slot.row != (n0 - 1) as u16 {
             return false;
         }
         slot_idx += 1;
@@ -3122,12 +3149,12 @@ pub(crate) fn try_shift_formula_rpn(
 
     out.clear();
     out.extend_from_slice(base_rgce);
-    for &(off, orig_row) in rel_rows {
-        let shifted = orig_row as i32 + delta;
-        if !(0..=65535).contains(&shifted) {
+    for slot in rel_rows {
+        let shifted = i32::from(slot.row) + delta;
+        if !(i32::from(slot.min)..=i32::from(slot.max)).contains(&shifted) {
             return false;
         }
-        let pos = usize::from(off);
+        let pos = usize::from(slot.off);
         out[pos..pos + 2].copy_from_slice(&(shifted as u16).to_le_bytes());
     }
     true
@@ -3550,6 +3577,35 @@ mod tests {
                 assert_eq!(shifted, fix.go(&moved[1..]).unwrap(), "seed {seed} step {step}");
             }
         }
+    }
+
+    /// Filling `=SUM(A$5:A1)` down moves the relative end past the fixed one. The shifted token
+    /// would then hold a reversed area, which Excel treats as damage.
+    #[test]
+    fn row_shift_never_moves_an_area_end_past_its_fixed_end() {
+        let mut f = Fix::new();
+        f.sheets = vec!["Sheet1".into(), "S1".into()];
+        let mut out = Vec::new();
+        for (base, cur, fast) in [
+            ("=SUM(A$5:A1)", "=SUM(A$5:A6)", false),
+            ("=SUM(A1:A$5)", "=SUM(A6:A$5)", false),
+            ("=SUM(A$5:A9)", "=SUM(A$5:A4)", false),
+            ("=SUM(S1!A$5:A1)", "=SUM(S1!A$5:A6)", false),
+            ("=SUM(A$1:A5)", "=SUM(A$1:A6)", true),
+            ("=SUM(S1!A$1:A5)", "=SUM(S1!A$1:A900)", true),
+        ] {
+            let compiled = f.go(&base[1..]).unwrap();
+            let slots = extract_rel_row_slots(&compiled).unwrap();
+            assert_eq!(try_shift_formula_rpn(base, cur, &compiled, &slots, &mut out), fast, "{base} -> {cur}");
+            if fast {
+                assert_eq!(out, f.go(&cur[1..]).unwrap(), "{base} -> {cur}");
+            }
+        }
+        // Both ends on the fixed row name one cell, whichever is written first.
+        let compiled = f.go("SUM(A$5:A1)").unwrap();
+        let slots = extract_rel_row_slots(&compiled).unwrap();
+        assert!(try_shift_formula_rpn("=SUM(A$5:A1)", "=SUM(A$5:A5)", &compiled, &slots, &mut out));
+        assert_eq!(out, f.go("SUM(A5:A$5)").unwrap());
     }
 
     #[test]

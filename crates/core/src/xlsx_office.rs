@@ -692,8 +692,8 @@ fn normalized_dv_groups(
         let inline_lit = (rule.kind == crate::dv::DvKind::List)
             .then(|| crate::dv::inline_list_literal(&rule.f1))
             .flatten();
-        let f1 = if let Some(lit) = inline_lit {
-            format!("\"{}\"", lit.replace('，', ","))
+        let f1 = if let Some(lit) = &inline_lit {
+            crate::dv::quoted_inline_list(&lit.replace('，', ","))
         } else {
             rule.f1.trim().trim_start_matches('=').trim().to_string()
         };

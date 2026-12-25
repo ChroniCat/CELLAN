@@ -747,7 +747,13 @@ pub(crate) fn normalize_dv_list_source(wb: &Workbook, raw: &str) -> String {
         return t.to_string();
     }
     if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
-        return t.to_string();
+        // `"12"管,16"管"`：外面的引号是用户加的，选项自己的引号还没有写成两个。
+        return match sheetcore::dv::inline_list_literal(t) {
+            Some(choices) if sheetcore::formula::parse(t).is_err() => {
+                sheetcore::dv::quoted_inline_list(&choices)
+            }
+            _ => t.to_string(),
+        };
     }
     let is_defined_name = wb.names.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(t));
     // OOXML stores formulas without the editor's leading '='. Commas inside
@@ -761,7 +767,7 @@ pub(crate) fn normalize_dv_list_source(wb: &Workbook, raw: &str) -> String {
     if is_defined_name || is_dv_list_ref(wb, t) || is_dynamic {
         return t.to_string();
     }
-    format!("\"{}\"", t.replace('，', ","))
+    sheetcore::dv::quoted_inline_list(&t.replace('，', ","))
 }
 
 pub(crate) fn resolve_dv_dialog_target_rects(
@@ -835,12 +841,11 @@ pub(crate) fn open_dv_dialog<H: CellSheetHost>(host: &mut H) {
         let stripped = {
             let trimmed = draft.f1.trim();
             trimmed
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .filter(|inner| {
-                    !inner.contains('"') && normalize_dv_list_source(ctx.wb, inner) == trimmed
-                })
-                .map(str::to_owned)
+                .starts_with('"')
+                .then(|| sheetcore::dv::inline_list_literal(trimmed))
+                .flatten()
+                .filter(|inner| normalize_dv_list_source(ctx.wb, inner) == trimmed)
+                .map(|inner| inner.into_owned())
         };
         if let Some(inner) = stripped {
             draft.f1 = inner;
@@ -4760,6 +4765,31 @@ mod tests {
         assert_eq!(normalize_dv_list_source(&wb, "甲，乙，丙"), "\"甲,乙,丙\"");
         assert_eq!(normalize_dv_list_source(&wb, "$A$1:$A$5"), "$A$1:$A$5");
         assert_eq!(normalize_dv_list_source(&wb, "地区列表"), "地区列表");
+        // Quotes inside a choice are doubled once, however the list was typed.
+        let stored = r#""12""管,16""管""#;
+        for typed in [r#"12"管,16"管"#, r#""12"管,16"管""#, stored] {
+            assert_eq!(normalize_dv_list_source(&wb, typed), stored, "{typed}");
+        }
+        assert_eq!(normalize_dv_list_source(&wb, "\"甲\"&\"乙\""), "\"甲\"&\"乙\"");
+    }
+
+    #[test]
+    fn list_dialog_shows_and_stores_choices_with_quotes_unchanged() {
+        let ctx = egui::Context::default();
+        let _env = crate::test_env::TestEnv::new("dv-quotes-dialog");
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        let stored = r#""12""管,16""管,乙""#;
+        app.wb.sheets[0].dv.push(sheetcore::dv::DataValidation {
+            ranges: vec![(0, 0, 3, 0)],
+            kind: sheetcore::dv::DvKind::List,
+            f1: stored.into(),
+            ..Default::default()
+        });
+        app.sel = (0, 0);
+        open_dv_dialog(&mut *app);
+        let shown = app.dialogs.data.dv_edit.as_ref().unwrap().f1.clone();
+        assert_eq!(shown, r#"12"管,16"管,乙"#);
+        assert_eq!(normalize_dv_list_source(&app.wb, &shown), stored);
     }
 
     #[test]

@@ -1966,8 +1966,15 @@ pub(super) fn decode_xml_part(bytes: Vec<u8>, part: &str) -> Result<String> {
                 xml.replace_range(..end, std::str::from_utf8(&writer.into_inner())?);
             }
         }
-        return Ok(xml);
+        return match crate::xml_legal::clean(xml.as_bytes()) {
+            std::borrow::Cow::Owned(legal) => Ok(String::from_utf8(legal)?),
+            std::borrow::Cow::Borrowed(_) => Ok(xml),
+        };
     }
+    let bytes = match crate::xml_legal::clean(&bytes) {
+        std::borrow::Cow::Owned(legal) => legal,
+        std::borrow::Cow::Borrowed(_) => bytes,
+    };
     Ok(String::from_utf8(bytes).with_context(|| format!("{part}: 工作表 XML 编码无效"))?)
 }
 

@@ -415,7 +415,8 @@ pub(crate) fn rewrite_zip_borrowed(
             if let Some(updated) = update(&name, &buf)? {
                 any_changed = true;
                 let opts = zip_options_for_part(&name, Some(4));
-                zw.start_file(name, opts)?;
+                let updated = crate::xml_legal::clean_part(&name, &updated);
+                zw.start_file(name.as_str(), opts)?;
                 zw.write_all(&updated)?;
             } else {
                 zw.raw_copy_file(zip.by_index_raw(i)?)?;
@@ -1205,7 +1206,7 @@ pub(crate) fn dv_xml_with_tables(list: &[crate::dv::DataValidation], formula_nam
             DvKind::List => {
                 let t = d.f1.trim();
                 if !t.starts_with(['"', '=']) && crate::dv::inline_list_literal(t).is_some() {
-                    format!("\"{}\"", t.replace('，', ",").replace('"', "\"\""))
+                    crate::dv::quoted_inline_list(&t.replace('，', ","))
                 } else {
                     d.f1.clone()
                 }
@@ -5389,7 +5390,8 @@ fn commit_package(path: &Path, raw_source: Option<&Path>, take_stage: bool) -> R
         match part {
             Part::Write(body) => {
                 let opts = zip_options_for_part(&name, Some(4));
-                out.start_file(name, opts)?;
+                let body = crate::xml_legal::clean_part(&name, &body);
+                out.start_file(name.as_str(), opts)?;
                 out.write_all(&body)?;
             }
             Part::Remove => {}
@@ -5457,6 +5459,7 @@ pub fn append_entry(path: &Path, name: &str, body: &[u8]) -> Result<()> {
         return Ok(());
     }
     use std::io::Write;
+    let body = &*crate::xml_legal::clean_part(name, body);
     let file = std::fs::File::open(path)?;
     let mut zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, file))?;
     let dir = path
@@ -5524,8 +5527,9 @@ pub fn append_entries(path: &Path, items: &[(String, Vec<u8>)]) -> Result<()> {
             let name = zip.name_for_index(i).context("缺少 ZIP 条目名")?.to_owned();
             if let Some(body) = left.remove(name.as_str()) {
                 let opts = zip_options_for_part(&name, Some(4));
-                zw.start_file(name, opts)?;
-                zw.write_all(body)?;
+                let body = crate::xml_legal::clean_part(&name, body);
+                zw.start_file(name.as_str(), opts)?;
+                zw.write_all(&body)?;
             } else {
                 let e = zip.by_index_raw(i)?;
                 zw.raw_copy_file(e)?;
@@ -5535,7 +5539,7 @@ pub fn append_entries(path: &Path, items: &[(String, Vec<u8>)]) -> Result<()> {
             if let Some(body) = left.remove(name.as_str()) {
                 let opts = zip_options_for_part(name, Some(4));
                 zw.start_file(name.clone(), opts)?;
-                zw.write_all(body)?;
+                zw.write_all(&crate::xml_legal::clean_part(name, body))?;
             }
         }
         zw.finish()?.flush()?;

@@ -1303,6 +1303,8 @@ pub struct SheetRenderCache {
     /// 复用打开的源包 ZIP 句柄与内存字节缓存，避免逐张图片重开 `File::open` + 解析整个中央目录。
     media_source: Option<std::path::PathBuf>,
     media_archive_opened: bool,
+    /// Part names that stand for more than one picture; worked out when first needed.
+    clashing_parts: Option<std::collections::HashSet<String>>,
     media_archive: Option<crate::pic::MediaZipSource>,
     media_cache: std::collections::HashMap<String, std::sync::Arc<Vec<u8>>>,
     media_cache_bytes: usize,
@@ -1346,6 +1348,7 @@ impl SheetRenderCache {
             charts_by_row: Vec::new(),
             textboxes_by_row: Vec::new(),
             obj_counts: (usize::MAX, usize::MAX, usize::MAX),
+            clashing_parts: None,
             #[cfg(test)]
             media_archive_opens: 0,
         };
@@ -1359,6 +1362,7 @@ impl SheetRenderCache {
             return;
         }
         self.obj_counts = counts;
+        self.clashing_parts = None;
         self.pics_by_row.clear();
         self.pics_by_row.extend(
             sheet
@@ -1386,6 +1390,68 @@ impl SheetRenderCache {
                 .map(|(i, tb)| (tb.from.2, i)),
         );
         self.textboxes_by_row.sort_unstable_by_key(|&(r, i)| (r, i));
+    }
+
+    /// The resource name of a picture in the exported document. Sheets merged from several books
+    /// can each bring their own `xl/media/image1.png`, so when one part name stands for different
+    /// pictures in this workbook, those held in memory are told apart by their content.
+    fn picture_name(&mut self, wb: &Workbook, source: Option<&Path>, pic: &crate::pic::Picture) -> String {
+        let mut name = pdf_picture_xobject_name(pic);
+        let Some(data) = pic.data.as_ref().filter(|_| !pic.part.is_empty()) else {
+            return name;
+        };
+        if self.clashing_parts.is_none() {
+            self.clashing_parts = Some(self.find_clashing_parts(wb, source));
+        }
+        if self.clashing_parts.as_ref().is_some_and(|parts| parts.contains(&pic.part)) {
+            use std::fmt::Write as _;
+            name.push('m');
+            for b in &crate::pic::MediaDigest::of_arc(data).sha256[..12] {
+                let _ = write!(&mut name, "{b:02x}");
+            }
+        }
+        name
+    }
+
+    fn find_clashing_parts(
+        &mut self,
+        wb: &Workbook,
+        source: Option<&Path>,
+    ) -> std::collections::HashSet<String> {
+        use std::sync::Arc;
+        // Per part: the first picture held in memory, whether another one differs from it, and
+        // whether some picture still reads the part from the file.
+        let mut seen: std::collections::HashMap<&str, (Option<&Arc<Vec<u8>>>, bool, bool)> =
+            Default::default();
+        for pic in wb.sheets.iter().flat_map(|sheet| sheet.pictures.iter()) {
+            if pic.part.is_empty() {
+                continue;
+            }
+            let entry = seen.entry(pic.part.as_str()).or_default();
+            match (&pic.data, entry.0) {
+                (None, _) => entry.2 = true,
+                (Some(data), None) => entry.0 = Some(data),
+                (Some(data), Some(first)) => {
+                    entry.1 |= !Arc::ptr_eq(data, first)
+                        && (data.len() != first.len()
+                            || crate::pic::MediaDigest::of_arc(data)
+                                != crate::pic::MediaDigest::of_arc(first));
+                }
+            }
+        }
+        let mut clashing = std::collections::HashSet::new();
+        for (part, (first, differs, from_file)) in seen {
+            let Some(first) = first else { continue };
+            if differs
+                || (from_file
+                    && self
+                        .load_media(wb, source, part)
+                        .is_some_and(|stored| stored.as_slice() != first.as_slice()))
+            {
+                clashing.insert(part.to_owned());
+            }
+        }
+        clashing
     }
 
     fn load_media(
@@ -4672,7 +4738,7 @@ fn draw_objects(
         for idx in page_pics {
             let pic = &sheet.pictures[idx];
             let (r1, c1, r2, c2) = pic.rect;
-            let name = pdf_picture_xobject_name(pic);
+            let name = state.cache.picture_name(wb, source, pic);
             let bytes = if state.skip_image_bytes.is_some_and(|f| f(&name)) {
                 Some(empty_image_bytes())
             } else {

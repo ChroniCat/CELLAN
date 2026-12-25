@@ -536,7 +536,21 @@ pub fn list_items(dv: &DataValidation, sheet: &Sheet) -> Vec<String> {
 /// 内联序列 `"甲,乙"`（Excel 英文双引号格式）。
 fn inline_items(src: &str) -> Option<Vec<String>> {
     let rest = src.trim().strip_prefix('"')?.strip_suffix('"')?;
-    Some(split_inline_items(rest))
+    Some(split_inline_items(&undouble_quotes(rest)))
+}
+
+/// 双引号常量里连写的两个引号代表一个引号字符：`"12""管"` 的内容是 `12"管`。
+fn undouble_quotes(inner: &str) -> std::borrow::Cow<'_, str> {
+    if inner.contains("\"\"") {
+        inner.replace("\"\"", "\"").into()
+    } else {
+        inner.into()
+    }
+}
+
+/// 把 `甲,12"管` 这样的可选项写成 Excel 的双引号常量，选项里的引号按规则写成两个。
+pub fn quoted_inline_list(choices: &str) -> String {
+    format!("\"{}\"", choices.replace('"', "\"\""))
 }
 
 fn split_inline_items(text: &str) -> Vec<String> {
@@ -574,23 +588,24 @@ fn has_top_level_list_comma(t: &str) -> bool {
     saw_comma && depth == 0 && !in_single && !in_double
 }
 
-/// 识别原始 `dv.f1` 中的字面量内联列表（返回去掉外层双引号后的原始内容）：
+/// 识别原始 `dv.f1` 中的字面量内联列表（返回去掉外层双引号、并把 `""` 还原为一个引号后的内容）：
 /// - 带双引号：`"甲,乙"`、`"普通常规"`、`"普通常规(A),普通常规(B)"`（以及 `="甲,乙"`）；
 /// - 未加双引号且无前导 `=`：含顶层逗号且至少有一项非空文本（如 `普通常规(A),普通常规(B)`、`08:30,14:00`、`注意!,普通`）。
-pub fn inline_list_literal(raw: &str) -> Option<&str> {
+pub fn inline_list_literal(raw: &str) -> Option<std::borrow::Cow<'_, str>> {
     let t = raw.trim();
     if t.is_empty() {
         return None;
     }
     if let Some(inner) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        return Some(inner);
+        return Some(undouble_quotes(inner));
     }
     if let Some(after_eq) = t.strip_prefix('=') {
         let after_eq = after_eq.trim();
         if let Some(inner) = after_eq.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-            && !inner.contains('"')
+            // 剩下单个引号的是 `="甲"&"乙"` 这类公式。
+            && !inner.replace("\"\"", "").contains('"')
         {
-            return Some(inner);
+            return Some(undouble_quotes(inner));
         }
         return None;
     }
@@ -598,13 +613,13 @@ pub fn inline_list_literal(raw: &str) -> Option<&str> {
         && t.split(|c| c == ',' || c == '，')
             .any(|s| !s.trim().is_empty())
     {
-        return Some(t);
+        return Some(t.into());
     }
     None
 }
 
 fn inline_list_items(raw: &str) -> Option<Vec<String>> {
-    inline_list_literal(raw).map(split_inline_items)
+    inline_list_literal(raw).map(|choices| split_inline_items(&choices))
 }
 
 /// 兼容未加双引号的逗号分隔字面量序列（如 UI 提示中的 `甲,乙,丙`、`普通常规(A),普通常规(B)`），
@@ -1589,7 +1604,7 @@ pub struct ListMembership<'a> {
     sheet: usize,
     rule: &'a DataValidation,
     expr: &'a str,
-    inline_literal: Option<&'a str>,
+    inline_literal: Option<std::borrow::Cow<'a, str>>,
     allow_unquoted: bool,
     portable_original: Option<&'a str>,
     shift_invariant: bool,
@@ -1636,7 +1651,7 @@ impl<'a> ListMembership<'a> {
                     _ => choices.contains(&value.display()),
                 });
         }
-        if let Some(literal) = self.inline_literal {
+        if let Some(literal) = &self.inline_literal {
             if self.last_expression.is_none() {
                 self.items = Some(cached_inline_list_set(literal));
                 self.last_expression = Some(String::new());
@@ -1927,7 +1942,7 @@ fn cached_list_set_for_shifted(
         return Some(Default::default());
     }
     if let Some(inner) = shifted.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        return Some(cached_inline_list_set(inner));
+        return Some(cached_inline_list_set(&undouble_quotes(inner)));
     }
     let reference = list_reference(wb, si, shifted, at);
     if matches!(reference, ListSrc::Invalid) {
@@ -1993,7 +2008,7 @@ pub fn cached_list_set_wb(
             .map(|choices| std::sync::Arc::new(choices.into_iter().collect()));
     }
     if let Some(literal) = inline_list_literal(&dv.f1) {
-        return Some(cached_inline_list_set(literal));
+        return Some(cached_inline_list_set(&literal));
     }
     let allow_unquoted = !dv.f1.trim().starts_with('=');
     let expr = list_expression(wb, si, dv);

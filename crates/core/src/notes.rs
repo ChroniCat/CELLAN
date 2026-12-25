@@ -1784,6 +1784,7 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
     let mut keep_ids: Vec<String> = Vec::new();
     let mut rewritten_vmls: Vec<(String, Vec<u8>)> = Vec::new();
     let mut rels_changed = false;
+    let legacy = legacy_drawing_ids(path, part, rels);
     for node in doc.descendants().filter(|n| n.has_tag_name("Relationship")) {
         let ty = node.attribute("Type").unwrap_or("").trim_end_matches('/');
         let external = node
@@ -1806,7 +1807,19 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
                 let stripped = strip_note_shapes_from_vml(&text);
                 Some((text.into_owned(), stripped))
             });
-            if let Some((orig_text, info)) = preserved
+            let id = node.attribute("Id").unwrap_or("");
+            if legacy.header.contains(id) {
+                // 页眉页脚图片：关系和部件都留下，只去掉旧版本误并进来的批注形状。
+                keep_ids.push(id.to_string());
+                if let (Some((orig_text, info)), Some(vp)) = (preserved, vml_part) {
+                    if legacy.note.as_deref() == Some(id) && !has_vml_controls(&info.stripped_xml) {
+                        removed_vml_ids.push(id.to_string());
+                    }
+                    if info.stripped_xml != orig_text {
+                        rewritten_vmls.push((vp, info.stripped_xml.into_bytes()));
+                    }
+                }
+            } else if let Some((orig_text, info)) = preserved
                 && info.has_non_note_shapes
             {
                 if let Some(id) = node.attribute("Id") {
@@ -1906,6 +1919,7 @@ pub fn write_sheet_notes(
 
     let mut existing_comments: Option<String> = None;
     let mut existing_vml: Option<(String, String)> = None; // (rid, part)
+    let mut header_vmls: Vec<String> = Vec::new();
     let mut extra_removed: Vec<String> = Vec::new();
     let mut kept_rels: Vec<String> = Vec::new();
     let mut taken_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1938,6 +1952,7 @@ pub fn write_sheet_notes(
         hdr.push('>');
         rels_ns_header = hdr;
 
+        let legacy = legacy_drawing_ids(path, &part, &rels_text);
         for node in doc.descendants().filter(|n| n.has_tag_name("Relationship")) {
             let ty = node.attribute("Type").unwrap_or("").trim_end_matches('/');
             let external = node
@@ -1955,15 +1970,21 @@ pub fn write_sheet_notes(
                 continue;
             }
             if !external && ty.ends_with("/vmlDrawing") {
-                if let (Some(id), Some(t)) = (node.attribute("Id"), node.attribute("Target")) {
-                    let resolved = resolve(dir, t);
-                    if existing_vml.is_none() {
-                        existing_vml = Some((id.to_string(), resolved));
-                    } else {
-                        extra_removed.push(resolved);
+                let id = node.attribute("Id").unwrap_or("");
+                let target = node.attribute("Target").map(|t| resolve(dir, t));
+                // 页眉页脚图片也用 vmlDrawing 关系，不是批注的，原样保留。
+                if !legacy.header.contains(id) {
+                    if let (false, Some(resolved)) = (id.is_empty(), target) {
+                        if existing_vml.is_none() || legacy.note.as_deref() == Some(id) {
+                            let old = existing_vml.replace((id.to_string(), resolved));
+                            extra_removed.extend(old.map(|(_, part)| part));
+                        } else {
+                            extra_removed.push(resolved);
+                        }
                     }
+                    continue;
                 }
-                continue;
+                header_vmls.extend(target);
             }
             if let Some(id) = node.attribute("Id") {
                 taken_ids.insert(id.to_string());
@@ -1974,6 +1995,26 @@ pub fn write_sheet_notes(
             }
             tag.push_str("/>");
             kept_rels.push(tag);
+        }
+    }
+
+    extra_removed.retain(|p| !header_vmls.contains(p));
+    // 旧版本会把批注形状并进页眉图片的部件。拆开：图片留在原处，批注另起一个部件。
+    let mut cleaned_headers: Vec<(String, Vec<u8>)> = Vec::new();
+    for vp in &header_vmls {
+        let Some(raw) = crate::fixups::read_part(path, vp) else { continue };
+        let Ok(text) = crate::xlsx::patch_xml_text(&raw, vp) else { continue };
+        let stripped = strip_note_shapes_from_vml(&text).stripped_xml;
+        if has_vml_controls(&stripped) {
+            // 里面还有表单控件，分不清归属，继续共用这个部件。
+            existing_vml.get_or_insert_with(|| (String::new(), vp.clone()));
+        } else {
+            if existing_vml.as_ref().is_some_and(|(_, p)| p == vp) {
+                existing_vml = None;
+            }
+            if stripped != text.as_ref() {
+                cleaned_headers.push((vp.clone(), stripped.into_bytes()));
+            }
         }
     }
 
@@ -1988,7 +2029,7 @@ pub fn write_sheet_notes(
         }
     });
     let (vml_rid, vml_part) = match existing_vml {
-        Some((rid, p)) if !taken_ids.contains(&rid) => {
+        Some((rid, p)) if !rid.is_empty() && !taken_ids.contains(&rid) => {
             taken_ids.insert(rid.clone());
             (rid, p)
         }
@@ -2083,6 +2124,7 @@ pub fn write_sheet_notes(
         (vml_part, vml_xml.into_bytes()),
         (rels_part, rels_out.into_bytes()),
     ];
+    pending.extend(cleaned_headers);
     if let Some(raw_sheet) = crate::fixups::read_part(path, &part) {
         let sheet_xml = crate::xlsx::patch_xml_text(&raw_sheet, &part)?;
         let updated = set_legacy_drawing(&sheet_xml, &vml_rid);
@@ -2174,6 +2216,44 @@ fn escape_note_xml(s: &str) -> String {
         }
     }
     out
+}
+
+/// Which relationship each legacy drawing element of a worksheet uses.
+#[derive(Default)]
+struct LegacyDrawingIds {
+    /// `<legacyDrawing>`: comments and form controls.
+    note: Option<String>,
+    /// `<legacyDrawingHF>`: header and footer pictures.
+    header: std::collections::HashSet<String>,
+}
+
+/// Comments and header/footer pictures share one relationship type, so only the worksheet itself
+/// can tell them apart. Sheets without header pictures skip the XML parse.
+fn legacy_drawing_ids(path: &Path, part: &str, rels: &str) -> LegacyDrawingIds {
+    let mut ids = LegacyDrawingIds::default();
+    if !rels.contains("/vmlDrawing") {
+        return ids;
+    }
+    let Some(raw) = crate::fixups::read_part(path, part) else { return ids };
+    let Ok(xml) = crate::xlsx::patch_xml_text(&raw, part) else { return ids };
+    if !xml.contains("legacyDrawingHF") {
+        return ids;
+    }
+    let Ok(doc) = roxmltree::Document::parse(&xml) else { return ids };
+    for node in doc.root_element().children().filter(|n| n.is_element()) {
+        let id = node.attributes().find(|a| a.name() == "id").map(|a| a.value().to_string());
+        match node.tag_name().name() {
+            "legacyDrawing" => ids.note = id,
+            "legacyDrawingHF" => ids.header.extend(id),
+            _ => {}
+        }
+    }
+    ids
+}
+
+/// After the note shapes are gone, any remaining `ClientData` belongs to a form control.
+fn has_vml_controls(stripped: &str) -> bool {
+    stripped.to_ascii_lowercase().contains("clientdata")
 }
 
 fn strip_legacy_drawing(xml: &str, only_rids: Option<&[String]>) -> String {

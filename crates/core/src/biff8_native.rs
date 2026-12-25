@@ -608,18 +608,7 @@ fn normalize_node_for_biff8_equiv(node: &crate::formula::Node) -> crate::formula
         Node::Range(a, b) => {
             let mut ra = a.clone();
             let mut rb = b.clone();
-            let max_row = (crate::sync::MAX_ROWS - 1) as i64;
-            let max_col = (crate::sync::MAX_COLS - 1) as i64;
-            if ra.row == 0 && rb.row == max_row {
-                rb.row = 65535;
-            } else if rb.row == 0 && ra.row == max_row {
-                ra.row = 65535;
-            }
-            if ra.col == 0 && rb.col == max_col {
-                rb.col = 255;
-            } else if rb.col == 0 && ra.col == max_col {
-                ra.col = 255;
-            }
+            crate::xls_formula::normalize_area(&mut ra, &mut rb);
             ra.sheet = ra.sheet.map(|s| s.to_ascii_lowercase());
             ra.sheet2 = ra.sheet2.map(|s| s.to_ascii_lowercase());
             rb.sheet = rb.sheet.map(|s| s.to_ascii_lowercase());

@@ -806,14 +806,7 @@ pub(crate) fn save_committed<H: DocIoHost>(
         let (c, _) = host.io_ref();
         let (left_room, doc_uid) = (c.net.is_none(), c.doc_uid);
         if left_room {
-            host.set_notice(NoticeBanner {
-                level: NoticeLevel::Warn,
-                title: "部分远端图片没有同步完成".into(),
-                detail: "已离开协作，这些图片不会再继续下载。可重新加入协作后再保存，或另存一份不含这些图片的副本。".into(),
-                actions: vec![("不含缺失图片另存".into(), NoticeAction::SaveWithoutMissingPictures)],
-                tag: Some("collab_missing_pictures"),
-                target_doc_uid: Some(doc_uid),
-            });
+            host.set_notice(missing_pictures_notice(doc_uid, false));
         }
         *host.io_mut().0.status = msg;
         return;
@@ -1415,6 +1408,8 @@ pub(crate) fn start_document_save(
 /// placeholder target (`NULL` / `*/NULL`, explicitly preserved by `pic_write.rs`) so offline
 /// local workbooks containing lost-picture relationships can still save cleanly.
 pub(crate) fn unhydrated_remote_picture_parts(wb: &Workbook) -> Vec<String> {
+    #[cfg(test)]
+    PICTURE_CHECKS.with(|n| n.set(n.get() + 1));
     wb.unhydrated_picture_parts()
         .into_iter()
         .filter(|part| {
@@ -1422,6 +1417,79 @@ pub(crate) fn unhydrated_remote_picture_parts(wb: &Workbook) -> Vec<String> {
             !tail.eq_ignore_ascii_case("NULL")
         })
         .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread looked for missing pictures, which opens the source file.
+    static PICTURE_CHECKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+const MISSING_PICTURES_TAG: &str = "collab_missing_pictures";
+
+/// Autosave stops while pictures are missing, so the document has to say so and offer a way on.
+fn missing_pictures_notice(doc_uid: u64, in_room: bool) -> NoticeBanner {
+    let (detail, actions) = if in_room {
+        (
+            "图片同步完成前，自动保存已暂停，改动还没有写入文件。请等待图片同步完成或重新连接协作；也可以先离开协作，再另存一份不含这些图片的副本。",
+            Vec::new(),
+        )
+    } else {
+        (
+            "已离开协作，这些图片不会再继续下载，自动保存也已暂停。可重新加入协作后再保存，或另存一份不含这些图片的副本。",
+            vec![("不含缺失图片另存".into(), NoticeAction::SaveWithoutMissingPictures)],
+        )
+    };
+    NoticeBanner {
+        level: NoticeLevel::Warn,
+        title: "部分远端图片没有同步完成".into(),
+        detail: detail.into(),
+        actions,
+        tag: Some(MISSING_PICTURES_TAG),
+        target_doc_uid: Some(doc_uid),
+    }
+}
+
+/// Whether a due autosave of this tab has to wait for missing pictures. Looking for them opens
+/// the source file, so this runs only when a save is about to start, and after finding some it
+/// runs again no sooner than the retry time. The user is told once until the pictures arrive.
+fn autosave_waits_for_pictures<H: DocIoHost>(host: &mut H, index: usize, ctx: Option<&egui::Context>) -> bool {
+    const RETRY: Duration = Duration::from_secs(15);
+    let title = tabs::tab_title(host, index);
+    let (c, _) = host.io_mut();
+    let (missing, uid, in_room, tasks, load) = match &mut c.workspace.tabs[index] {
+        TabSlot::Active => (
+            has_unhydrated_remote_media(c.wb, &c.doc.collab.media),
+            *c.doc_uid,
+            c.net.is_some(),
+            &mut *c.tasks,
+            &mut c.doc.load,
+        ),
+        TabSlot::Parked(doc) => (
+            has_unhydrated_remote_media(&doc.core.wb, &doc.state.collab.media),
+            doc.core.doc_uid,
+            doc.core.net.is_some(),
+            &mut doc.core.tasks,
+            &mut doc.state.load,
+        ),
+    };
+    if !missing {
+        if std::mem::take(&mut tasks.autosave_missing_pictures_told) {
+            load.clear_notice_tag(MISSING_PICTURES_TAG);
+        }
+        return false;
+    }
+    let asked = std::mem::take(&mut tasks.manual_save_queued);
+    tasks.autosave_retry_at = Some(Instant::now() + RETRY);
+    if !std::mem::replace(&mut tasks.autosave_missing_pictures_told, true) || asked {
+        let notice = missing_pictures_notice(uid, in_room);
+        *c.status = format!("「{title}」{}：{}", notice.title, notice.detail);
+        load.push_notice(notice);
+    }
+    if let Some(ctx) = ctx {
+        ctx.request_repaint_after(RETRY);
+    }
+    true
 }
 
 /// Returns `true` when remote collaboration pictures or `DISPIMG` cell images are still
@@ -2750,7 +2818,7 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
             };
             large_running |= tasks.large_autosave_running;
             other_saving |= tasks.saving.is_some() || (active && tasks.save_after_recalc);
-            let (uid, enabled, media_blocked, media_downloading) = match &c.workspace.tabs[index] {
+            let (uid, enabled, media_downloading) = match &c.workspace.tabs[index] {
                 TabSlot::Active => {
                     let enabled = a.autosave || c.tasks.manual_save_queued;
                     let allowed = match &*c.net {
@@ -2788,7 +2856,6 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                     (
                         *c.doc_uid,
                         allowed,
-                        has_unhydrated_remote_media(c.wb, &c.doc.collab.media),
                         c.doc.collab.media.has_pending(),
                     )
                 }
@@ -2841,7 +2908,6 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                     (
                         doc.core.doc_uid,
                         allowed,
-                        has_unhydrated_remote_media(&doc.core.wb, &doc.state.collab.media),
                         doc.state.collab.media.has_pending(),
                     )
                 }
@@ -2854,8 +2920,8 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
             if !enabled || is_closing || deferred_manual || (active && pivot_running) {
                 continue;
             }
-            if media_blocked {
-                media_hydration_pending |= media_downloading;
+            if media_downloading {
+                media_hydration_pending = true;
                 continue;
             }
             let last_typing = a.last_typing_input;
@@ -2957,6 +3023,9 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
             if let Some(ctx) = ctx {
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
+            continue;
+        }
+        if autosave_waits_for_pictures(host, index, ctx) {
             continue;
         }
         let active_deps_for_save = if active {
@@ -3137,6 +3206,15 @@ pub(crate) fn commit_edit_before_close(host: &mut impl DocIoHost, ctx: &egui::Co
         }
         ctx.request_repaint();
     }
+}
+
+/// Give up closing: the user first has something to answer in the workbook itself.
+fn stop_closing(host: &mut impl DocIoHost, uid: u64) {
+    let workspace = host.io_mut().0.workspace;
+    workspace.save_all_before_exit = false;
+    workspace.resume_exit_after_close_choice = false;
+    workspace.pending_tab_closes.retain(|&pending| pending != uid);
+    workspace.tab_close_confirm = None;
 }
 
 // A missing path or failed write pauses the close on its owning document.
@@ -3711,24 +3789,37 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
             return;
         }
         PreAction::Proceed { uid, original } => {
-            let media_blocked = {
+            let (media_blocked, in_room) = {
                 let (c, _) = host.io_ref();
                 match &c.workspace.tabs[idx] {
-                    TabSlot::Active => has_unhydrated_remote_media(c.wb, &c.doc.collab.media),
-                    TabSlot::Parked(doc) => {
-                        has_unhydrated_remote_media(&doc.core.wb, &doc.state.collab.media)
+                    TabSlot::Active => {
+                        (has_unhydrated_remote_media(c.wb, &c.doc.collab.media), c.net.is_some())
                     }
+                    TabSlot::Parked(doc) => (
+                        has_unhydrated_remote_media(&doc.core.wb, &doc.state.collab.media),
+                        doc.core.net.is_some(),
+                    ),
                 }
             };
+            if media_blocked && choose_path && !in_room {
+                // 图片不会再来了。先停下关闭，由提示里的「不含缺失图片另存」接着保存；
+                // 直接另存为会让用户选好文件名之后才被拒绝。
+                if idx != host.io_ref().0.workspace.active_tab {
+                    tabs::switch_tab(host, idx);
+                }
+                let notice = missing_pictures_notice(uid, false);
+                *host.io_mut().0.status = format!("{}：{}", notice.title, notice.detail);
+                host.set_notice(notice);
+                stop_closing(host, uid);
+                return;
+            }
             if media_blocked {
-                pause_close(
-                    host,
-                    uid,
-                    Some(
-                        "仍有远端图片或单元格图片尚未同步完成或拉取失败，已暂停关闭保存以避免丢失图片；请等待同步完成后重试或重新连接协作。"
-                            .into(),
-                    ),
-                );
+                let message = if in_room {
+                    "仍有远端图片或单元格图片尚未同步完成或拉取失败，已暂停关闭保存以避免丢失图片；请等待同步完成后重试或重新连接协作。"
+                } else {
+                    "部分远端图片没有同步完成，已暂停关闭保存。可重新加入协作后再关闭，或点「另存为」，保存一份不含这些图片的副本。"
+                };
+                pause_close(host, uid, Some(message.into()));
                 return;
             }
             if idx == active_tab && active_calculation_in_flight(host) {
@@ -3759,11 +3850,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
         }
         save(host, true);
         if host.security_dialogs_mut().2.is_some() {
-            let workspace = host.io_mut().0.workspace;
-            workspace.save_all_before_exit = false;
-            workspace.resume_exit_after_close_choice = false;
-            workspace.pending_tab_closes.retain(|&pending| pending != uid);
-            workspace.tab_close_confirm = None;
+            stop_closing(host, uid);
         } else if host.io_ref().0.tasks.saving.is_none() {
             let status = host.io_mut().0.status.clone();
             pause_close(host, uid, Some(status));
@@ -4204,5 +4291,106 @@ mod save_ocr_h15_m17_tests {
             sheetcore::xlsx::load(&local_copy).unwrap().sheet(0).value(0, 0),
             Value::Number(100.0)
         );
+    }
+    /// A workbook opened from `path` that shows a picture its file does not contain.
+    fn book_missing_a_picture(ctx: &egui::Context, path: &Path) -> Box<SheetApp> {
+        make_saved_xlsx(path, 100.0, None);
+        let mut app = SheetApp::new_with_context(ctx, None);
+        app.app.autosave = true;
+        app.doc.collab.auto_share = false;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.wb = sheetcore::xlsx::load(path).unwrap();
+        app.wb.sheets[0].pictures.push(sheetcore::pic::Picture {
+            rect: (0, 0, 2, 2),
+            part: "xl/media/never_arrived.png".into(),
+            name: "Missing".into(),
+            ..Default::default()
+        });
+        app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(7.0), formula: None });
+        app.wb.dirty = true;
+        app
+    }
+
+    fn missing_pictures_shown(app: &SheetApp) -> bool {
+        app.doc.load.notice.as_ref().is_some_and(|n| n.tag == Some(MISSING_PICTURES_TAG))
+    }
+
+    #[test]
+    fn missing_pictures_pause_autosave_once_without_reading_the_file_every_frame() {
+        let env = crate::test_env::TestEnv::new("autosave-missing-pictures");
+        let ctx = egui::Context::default();
+        let path = env.path("book.xlsx");
+        let mut app = book_missing_a_picture(&ctx, &path);
+        let checks = |app: &mut SheetApp, frames: u32| {
+            let before = PICTURE_CHECKS.with(std::cell::Cell::get);
+            (0..frames).for_each(|_| tick_autosave(app, Some(&ctx)));
+            PICTURE_CHECKS.with(std::cell::Cell::get) - before
+        };
+
+        // Nothing is due yet, so nothing is read.
+        app.tasks.last_edit = Some(Instant::now());
+        assert_eq!(checks(&mut app, 60), 0);
+        assert!(!missing_pictures_shown(&app));
+
+        // Due: one look, one notice with a way out, and no save.
+        app.tasks.last_edit = Instant::now().checked_sub(Duration::from_secs(3600));
+        assert_eq!(checks(&mut app, 60), 1);
+        assert!(app.tasks.saving.is_none());
+        assert!(missing_pictures_shown(&app), "{}", app.status);
+        let notice = app.doc.load.notice.as_ref().unwrap();
+        assert!(notice.detail.contains("自动保存也已暂停"), "{}", notice.detail);
+        assert!(notice.actions.iter().any(|(_, a)| *a == NoticeAction::SaveWithoutMissingPictures));
+
+        // Later tries stay quiet once the user has closed the notice.
+        app.doc.load.dismiss_notice();
+        app.tasks.autosave_retry_at = None;
+        assert_eq!(checks(&mut app, 1), 1);
+        assert!(!missing_pictures_shown(&app));
+        // A save the user asked for gets an answer every time and does not stay queued.
+        app.tasks.manual_save_queued = true;
+        assert_eq!(checks(&mut app, 60), 1);
+        assert!(missing_pictures_shown(&app) && !app.tasks.manual_save_queued);
+
+        // The picture is there again: autosave goes on and the notice leaves.
+        app.wb.sheets[0].pictures.clear();
+        app.tasks.autosave_retry_at = None;
+        tick_autosave(&mut *app, Some(&ctx));
+        assert!(app.tasks.saving.is_some(), "{}", app.status);
+        assert!(!missing_pictures_shown(&app));
+        wait_for_tab_saves_done(&mut *app, &ctx, 15);
+        assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(7.0));
+    }
+
+    #[test]
+    fn closing_a_book_with_missing_pictures_offers_a_copy_without_them() {
+        let env = crate::test_env::TestEnv::new("close-missing-pictures");
+        let ctx = egui::Context::default();
+        let path = env.path("book.xlsx");
+        let mut app = book_missing_a_picture(&ctx, &path);
+        let uid = app.doc_uid;
+
+        app.workspace.pending_tab_closes.push(uid);
+        save_closing_document(&mut *app, 0, false);
+        assert_eq!(app.workspace.tab_close_confirm, Some(uid));
+        let explained = app.workspace.close_save_error.take().unwrap_or_default();
+        assert!(explained.contains("图片") && explained.contains("另存为"), "{explained}");
+
+        // 另存为 in that dialog.
+        app.workspace.tab_close_confirm = None;
+        app.workspace.pending_tab_closes.push(uid);
+        save_closing_document(&mut *app, 0, true);
+        assert!(app.workspace.tab_close_confirm.is_none(), "the same dialog must not come back");
+        assert!(!app.workspace.pending_tab_closes.contains(&uid), "the book stays open meanwhile");
+        let notice = app.doc.load.notice.as_ref().expect("a way to save the copy");
+        assert!(notice.actions.iter().any(|(_, a)| *a == NoticeAction::SaveWithoutMissingPictures));
+
+        assert!(app.drop_missing_room_pictures());
+        let copy = env.path("copy.xlsx");
+        let target = sheetcore::xlsx::SaveTarget::new_file(&copy).unwrap();
+        resume_deferred_media_save(&mut *app, true, Some(target));
+        wait_for_tab_saves_done(&mut *app, &ctx, 15);
+        assert_eq!(sheetcore::xlsx::load(&copy).unwrap().sheet(0).value(0, 0), Value::Number(7.0));
+        assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(100.0), "the original is untouched");
     }
 }

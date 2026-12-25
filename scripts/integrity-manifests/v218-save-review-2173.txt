@@ -1,0 +1,14 @@
+# 2.17.3 保存修复复审：倒序区域、页眉图片与批注、表格设置、选项引号、源文件非法字符、合并工作簿 PDF 图片、缺图时的自动保存与关闭。
+core-lib xls_formula::tests::row_shift_never_moves_an_area_end_past_its_fixed_end
+core-lib xml_legal::tests::copied_markup_loses_only_what_xml_forbids
+core-test:core_biff8 biff8_review_2173::reversed_ranges_save_in_opened_and_new_xls_files
+core-test:core_biff8 biff8_review_2173::filled_down_ranges_that_turn_over_stay_correct
+core-test:core_io save_review_2173::editing_comments_keeps_the_header_picture_and_separates_merged_drawings
+core-test:core_io save_review_2173::editing_a_table_keeps_the_settings_excel_stored_in_it
+core-test:core_io save_review_2173::a_table_whose_relationships_use_a_prefix_can_become_a_plain_range
+core-test:core_io save_review_2173::list_choices_may_contain_quotes
+core-test:core_io save_review_2173::illegal_characters_already_in_the_file_never_block_a_save
+core-test:core_io save_review_2173::pdf_tells_pictures_of_merged_books_apart
+app-bin small_dialogs::cell_sheet::tests::list_dialog_shows_and_stores_choices_with_quotes_unchanged
+app-bin doc_io::save::save_ocr_h15_m17_tests::missing_pictures_pause_autosave_once_without_reading_the_file_every_frame
+app-bin doc_io::save::save_ocr_h15_m17_tests::closing_a_book_with_missing_pictures_offers_a_copy_without_them

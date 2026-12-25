@@ -7,6 +7,8 @@
 use std::collections::{HashMap, BTreeMap};
 use std::path::Path;
 
+mod carry;
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Table {
     /// 程序用的名字（不能有空格），公式里写这个
@@ -347,13 +349,14 @@ pub(crate) fn load_with_filter_xml_from_zip<R: std::io::Read + std::io::Seek>(
         };
         let Ok(parts) = related_parts(&rels, &xml) else { continue };
         for target in parts {
-            let Some(definition) = crate::fixups::read_zip_part_string_limited(
+            let Some(bytes) = crate::fixups::read_zip_part_limited(
                 zip,
                 &target,
                 crate::fixups::MAX_META_PART_BYTES,
             ) else {
                 continue;
             };
+            let Ok(definition) = crate::xlsx::patch_xml_text(&bytes, &target) else { continue };
             if let Some((table, filter)) = parse_table_with_filter(&definition)
             {
                 out.entry(sheet_name.clone()).or_default().push((table, filter.map(str::to_owned)));
@@ -570,7 +573,7 @@ pub fn attach(path: &Path, sheet_name: &str, tables: &[Table]) -> anyhow::Result
             }
         }
     }
-    attach_with_tables(path, sheet_name, tables, &crate::FormulaNames { tables: names, ..Default::default() })
+    attach_with_tables(path, sheet_name, tables, &crate::FormulaNames { tables: names, ..Default::default() }, None)
 }
 
 pub(crate) fn attach_with_tables(
@@ -578,6 +581,18 @@ pub(crate) fn attach_with_tables(
     sheet_name: &str,
     tables: &[Table],
     formula_names: &crate::FormulaNames,
+    sheet: Option<&crate::model::Sheet>,
+) -> anyhow::Result<()> {
+    attach_replacing(path, sheet_name, tables, formula_names, sheet, &[])
+}
+
+fn attach_replacing(
+    path: &Path,
+    sheet_name: &str,
+    tables: &[Table],
+    formula_names: &crate::FormulaNames,
+    sheet: Option<&crate::model::Sheet>,
+    old: &[carry::OldTable],
 ) -> anyhow::Result<()> {
     if tables.is_empty() {
         return Ok(());
@@ -588,7 +603,7 @@ pub(crate) fn attach_with_tables(
     if owns_stage {
         crate::patch::begin_stage_for(path);
     }
-    let res = attach_with_tables_inner(path, sheet_name, tables, formula_names);
+    let res = attach_with_tables_inner(path, sheet_name, tables, formula_names, sheet, old);
     if owns_stage {
         match res {
             Ok(()) => {
@@ -746,6 +761,8 @@ fn attach_with_tables_inner(
     sheet_name: &str,
     tables: &[Table],
     formula_names: &crate::FormulaNames,
+    sheet: Option<&crate::model::Sheet>,
+    old: &[carry::OldTable],
 ) -> anyhow::Result<()> {
     let targets = crate::patch::sheet_targets(path)?;
     let Some(part) = targets.get(sheet_name) else {
@@ -788,6 +805,7 @@ fn attach_with_tables_inner(
     let mut new_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(tables.len() + 1);
     let mut assigned: Vec<(u32, String)> = Vec::with_capacity(tables.len());
     let mut refs = String::new();
+    let replaced = carry::pair(tables, old);
     for (i, t) in tables.iter().enumerate() {
         let part_no = next_part_no + i as u32;
         let table_id = next_table_id + i as u32;
@@ -801,7 +819,7 @@ fn attach_with_tables_inner(
         };
         new_entries.push((
             format!("xl/tables/table{part_no}.xml"),
-            table_xml_with_tables(t, table_id, formula_names).into_bytes(),
+            carry::complete(table_xml_with_tables(t, table_id, formula_names), t, replaced[i], sheet, formula_names).into_bytes(),
         ));
         refs.push_str(&format!(
             "<{rel_pfx}Relationship Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/table{part_no}.xml\"/>"
@@ -878,7 +896,17 @@ fn attach_with_tables_inner(
                     }
                 }
                 if !add.is_empty() {
-                    return xml.replace("</Types>", &format!("{add}</Types>")).into_bytes();
+                    if xml.contains("</Types>") {
+                        return xml.replace("</Types>", &format!("{add}</Types>")).into_bytes();
+                    }
+                    // 根元素带命名空间前缀（`<ct:Types>`）
+                    if let Some(at) = xml.rfind("</") {
+                        let add = add.replace(
+                            "<Override ",
+                            "<Override xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\" ",
+                        );
+                        return format!("{}{add}{}", &xml[..at], &xml[at..]).into_bytes();
+                    }
                 }
             }
         }
@@ -2858,20 +2886,23 @@ pub fn sync(path: &Path, sheet_name: &str, tables: &[Table]) -> anyhow::Result<(
             tables: names,
             ..Default::default()
         },
+        None,
     )
 }
 
+/// `sheet` supplies the totals row's text and formulas, which the table part repeats.
 pub(crate) fn sync_with_tables(
     path: &Path,
     sheet_name: &str,
     tables: &[Table],
     formula_names: &crate::FormulaNames,
+    sheet: Option<&crate::model::Sheet>,
 ) -> anyhow::Result<()> {
     let owns_stage = !crate::patch::stage_active_for(path);
     if owns_stage {
         crate::patch::begin_stage_for(path);
     }
-    let res = sync_inner(path, sheet_name, tables, formula_names);
+    let res = sync_inner(path, sheet_name, tables, formula_names, sheet);
     if owns_stage {
         match res {
             Ok(()) => {
@@ -2887,21 +2918,27 @@ pub(crate) fn sync_with_tables(
     res
 }
 
-fn sync_inner(
-    path: &Path,
-    sheet_name: &str,
-    tables: &[Table],
-    formula_names: &crate::FormulaNames,
-) -> anyhow::Result<()> {
-    let targets = crate::patch::sheet_targets(path)?;
-    let Some(part) = targets.get(sheet_name).cloned() else {
-        return Ok(());
-    };
-    let rels_path = part.replace("worksheets/", "worksheets/_rels/") + ".rels";
+/// Drops the content-type entries of removed parts. `None` if the XML does not parse.
+fn without_overrides(xml: &str, removed: &[String]) -> Option<String> {
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    let mut out = xml.to_string();
+    let ranges: Vec<_> = doc
+        .root_element()
+        .children()
+        .filter(|n| {
+            n.tag_name().name() == "Override"
+                && n.attribute("PartName")
+                    .is_some_and(|p| removed.iter().any(|r| r == p.trim_start_matches('/')))
+        })
+        .map(|n| n.range())
+        .collect();
+    for range in ranges.into_iter().rev() {
+        out.replace_range(range, "");
+    }
+    Some(out)
+}
 
-    let rels_xml = crate::patch::stage_read_part(path, &rels_path)
-        .and_then(|b| String::from_utf8(b).ok())
-        .unwrap_or_default();
+fn table_targets_from_text(part: &str, rels_xml: &str) -> Vec<String> {
     let mut old_parts: Vec<String> = Vec::new();
     for chunk in rels_xml.split("<Relationship").skip(1) {
         let end = chunk.find("/>").map(|i| i + 2).unwrap_or(chunk.len());
@@ -2922,9 +2959,32 @@ fn sync_inner(
             }
         }
     }
+    old_parts
+}
+
+fn sync_inner(
+    path: &Path,
+    sheet_name: &str,
+    tables: &[Table],
+    formula_names: &crate::FormulaNames,
+    sheet: Option<&crate::model::Sheet>,
+) -> anyhow::Result<()> {
+    let targets = crate::patch::sheet_targets(path)?;
+    let Some(part) = targets.get(sheet_name).cloned() else {
+        return Ok(());
+    };
+    let rels_path = part.replace("worksheets/", "worksheets/_rels/") + ".rels";
+
+    let rels_xml = crate::patch::stage_read_part(path, &rels_path)
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default();
+    // 关系部件可以带命名空间前缀（`<r:Relationship>`），按 XML 读；坏到解析不了的才按文本找。
+    let old_parts = related_parts(&rels_path, &rels_xml)
+        .unwrap_or_else(|_| table_targets_from_text(&part, &rels_xml));
     if old_parts.is_empty() && tables.is_empty() {
         return Ok(());
     }
+    let old_tables = if tables.is_empty() { Vec::new() } else { carry::read_old(path, &old_parts) };
     // Fast in-place table update when the sheet already has the exact same number of table
     // parts: rewrite only the small `xl/tables/tableN.xml` entries without decompressing or
     // recompressing the (potentially 100MB+) worksheet XML or invalidating `trusted_parts`!
@@ -2932,7 +2992,8 @@ fn sync_inner(
         let mut in_place: Vec<(String, Vec<u8>)> = Vec::with_capacity(tables.len());
         let mut seen_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut all_valid = true;
-        for (old_part, t) in old_parts.iter().zip(tables.iter()) {
+        let replaced = carry::pair(tables, &old_tables);
+        for ((old_part, t), old) in old_parts.iter().zip(tables.iter()).zip(replaced) {
             let Some(bytes) = crate::patch::stage_read_part(path, old_part) else {
                 all_valid = false;
                 break;
@@ -2951,7 +3012,7 @@ fn sync_inner(
             }
             in_place.push((
                 old_part.clone(),
-                table_xml_with_tables(t, id, formula_names).into_bytes(),
+                carry::complete(table_xml_with_tables(t, id, formula_names), t, old, sheet, formula_names).into_bytes(),
             ));
         }
         if all_valid {
@@ -2969,6 +3030,9 @@ fn sync_inner(
         }
         if name == "[Content_Types].xml" {
             if let Ok(xml) = String::from_utf8(buf.clone()) {
+                if let Some(out) = without_overrides(&xml, &originals) {
+                    return out.into_bytes();
+                }
                 let mut out = String::with_capacity(xml.len());
                 let mut rest = xml.as_str();
                 while let Some(i) = crate::patch::find_exact_open_tag(rest, "<Override") {
@@ -3033,7 +3097,7 @@ fn sync_inner(
         buf
     })?;
     if !tables.is_empty() {
-        attach_with_tables(path, sheet_name, tables, formula_names)?;
+        attach_replacing(path, sheet_name, tables, formula_names, sheet, &old_tables)?;
     }
     Ok(())
 }
