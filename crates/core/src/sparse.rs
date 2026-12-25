@@ -222,18 +222,6 @@ pub fn shift_refs(formula: &str, dr: i64, dc: i64) -> String {
 }
 
 
-/// XML 实体还原：Excel 把公式里的 > < 写成 &gt; &lt;
-fn unescape(s: &str) -> String {
-    if !s.contains('&') {
-        return s.to_string();
-    }
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
-}
-
 
 /// 共享公式：calamine 交给子格的是主格原文（没按位移改），
 /// 这里按 XML 里的 si 组重新推导，返回需要覆盖的 (行, 列, 公式)。
@@ -952,7 +940,7 @@ fn parse_sheet_xml_impl(
                     if let Some(si) = f_si.take() {
                         let body = formula
                         .as_ref()
-                        .map(|x| unescape(x.trim()))
+                        .map(|x| crate::xml_text::unescape(x.trim()))
                         .unwrap_or_default();
                         if !body.is_empty() {
                             if let Some(pos) = here {
@@ -972,7 +960,7 @@ fn parse_sheet_xml_impl(
                             formula = Some(derived);
                         }
                     } else if let Some(f) = formula.as_mut() {
-                        let t = unescape(f.trim());
+                        let t = crate::xml_text::unescape(f.trim());
                         if !t.is_empty() {
                             *f = crate::formula_from_ooxml(&format!("={t}"));
                         }

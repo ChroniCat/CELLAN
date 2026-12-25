@@ -172,7 +172,7 @@ fn completed(
         let mut attrs = String::new();
         for ns in old_root.namespaces() {
             if let Some(prefix) = ns.name().filter(|p| *p != "xml") {
-                attrs.push_str(&format!(" xmlns:{prefix}=\"{}\"", crate::model::xml_escape(ns.uri())));
+                attrs.push_str(&format!(" xmlns:{prefix}=\"{}\"", crate::xml_text::attr(ns.uri())));
             }
         }
         if let Some(a) = old_root.attribute_node((MARKUP_COMPATIBILITY, "Ignorable")) {
@@ -244,14 +244,14 @@ fn completed(
                 match (cell, old_formula) {
                     (TotalsCell::Formula(formula), _) => {
                         let formula = crate::add_fn_prefixes_with_names(&formula, names);
-                        body = format!("<totalsRowFormula>{}</totalsRowFormula>", crate::model::xml_escape(&formula));
+                        body = format!("<totalsRowFormula>{}</totalsRowFormula>", crate::xml_text::text(&formula));
                     }
                     (_, Some(raw)) => body = raw.to_string(),
                     _ => {}
                 }
             } else if function.is_none() {
                 let label = match cell {
-                    TotalsCell::Label(text) => format!(" totalsRowLabel=\"{}\"", crate::model::xml_escape(&text)),
+                    TotalsCell::Label(text) => format!(" totalsRowLabel=\"{}\"", crate::xml_text::xstring_attr(&text)),
                     TotalsCell::Unknown => match old_column.and_then(|(old, found)| raw_attr(&old.xml, found, "totalsRowLabel")) {
                         Some(raw) => raw,
                         None => column.attribute_node("totalsRowLabel").map(|a| format!(" {}", &xml[a.range()])).unwrap_or_default(),

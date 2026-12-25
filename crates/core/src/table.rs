@@ -178,53 +178,6 @@ pub fn parse_a1(s: &str) -> Option<(u32, u32, u32, u32)> {
     Some((r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
 }
 
-fn esc(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    for (i, ch) in s.char_indices() {
-        if ch == '_'
-            && i + 7 <= bytes.len()
-            && bytes[i + 1] == b'x'
-            && bytes[i + 6] == b'_'
-            && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
-        {
-            out.push_str("_x005F_");
-            continue;
-        }
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\t' | '\n' => out.push(ch),
-            '\r' => out.push_str("_x000D_"),
-            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "_x{:04X}_", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn esc_attr(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\r' => out.push_str("&#13;"),
-            '\t' | '\n' => out.push(ch),
-            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// 从一段 tableDefinition XML 里抠出字段
 pub fn parse_table_xml(xml: &str) -> Option<Table> {
     let (mut table, xml) = parse_table_with_filter(xml)?;
@@ -503,26 +456,26 @@ pub(crate) fn table_xml_with_tables(t: &Table, id: u32, formula_names: &crate::F
                 cols.push_str(&format!(
                     "<tableColumn id=\"{}\" name=\"{}\" totalsRowLabel=\"总计\"/>",
                     id,
-                    esc(name)
+                    crate::xml_text::xstring_attr(name)
                 ));
             } else if custom_fn == "none" {
-                cols.push_str(&format!("<tableColumn id=\"{}\" name=\"{}\"/>", id, esc(name)));
+                cols.push_str(&format!("<tableColumn id=\"{}\" name=\"{}\"/>", id, crate::xml_text::xstring_attr(name)));
             } else {
                 cols.push_str(&format!(
                     "<tableColumn id=\"{}\" name=\"{}\" totalsRowFunction=\"{}\"/>",
                     id,
-                    esc(name),
-                    esc_attr(custom_fn)
+                    crate::xml_text::xstring_attr(name),
+                    crate::xml_text::attr(custom_fn)
                 ));
             }
         } else {
-            cols.push_str(&format!("<tableColumn id=\"{}\" name=\"{}\"/>", id, esc(name)));
+            cols.push_str(&format!("<tableColumn id=\"{}\" name=\"{}\"/>", id, crate::xml_text::xstring_attr(name)));
         }
         if let Some(formula) = t.calculated_columns.get(name) {
             cols.truncate(cols.len() - 2); // Replace the empty-element terminator with the column body.
             cols.push_str("><calculatedColumnFormula>");
             let prefixed = crate::add_fn_prefixes_with_names(formula.trim_start_matches('='), formula_names);
-            cols.push_str(&esc_attr(&prefixed));
+            cols.push_str(&crate::xml_text::text(&prefixed));
             cols.push_str("</calculatedColumnFormula></tableColumn>");
         }
     }
@@ -548,15 +501,15 @@ name=\"{name}\" displayName=\"{display}\" ref=\"{range}\"{header_count} totalsRo
 {filter_xml}<tableColumns count=\"{count}\">{cols}</tableColumns>\
 <tableStyleInfo name=\"{style}\" showFirstColumn=\"0\" showLastColumn=\"0\" \
 showRowStripes=\"1\" showColumnStripes=\"0\"/></table>",
-        name = esc(&t.name),
+        name = crate::xml_text::xstring_attr(&t.name),
         totals = if t.totals_row { 1 } else { 0 },
         totals_count = if t.totals_row { " totalsRowCount=\"1\"" } else { "" },
         header_count = if t.header_row { "" } else { " headerRowCount=\"0\"" },
-        display = esc(&display_fixed),
+        display = crate::xml_text::xstring_attr(&display_fixed),
         range = a1(t.range),
         count = count,
         cols = cols,
-        style = esc_attr(style_name)
+        style = crate::xml_text::attr(style_name)
     )
 }
 

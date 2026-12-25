@@ -636,17 +636,17 @@ pub(crate) fn apply_after_save(
                 links_xml.push_str(&format!(" r:id=\"{rid}\""));
                 rels_add.push_str(&format!(
                     "<{rel_qname} Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"{}\"{}/>",
-                    esc(&link.target), if link.external { " TargetMode=\"External\"" } else { "" }
+                    crate::xml_text::attr(&link.target), if link.external { " TargetMode=\"External\"" } else { "" }
                 ));
             }
             if !link.location.is_empty() {
-                links_xml.push_str(&format!(" location=\"{}\"", esc(&link.location)));
+                links_xml.push_str(&format!(" location=\"{}\"", crate::xml_text::attr(&link.location)));
             }
             if !link.tooltip.is_empty() {
-                links_xml.push_str(&format!(" tooltip=\"{}\"", esc(&link.tooltip)));
+                links_xml.push_str(&format!(" tooltip=\"{}\"", crate::xml_text::attr(&link.tooltip)));
             }
             for (name, value) in &link.attributes {
-                links_xml.push_str(&format!(" {name}=\"{}\"", esc(value)));
+                links_xml.push_str(&format!(" {name}=\"{}\"", crate::xml_text::attr(value)));
             }
             links_xml.push_str("/>");
         }
@@ -762,23 +762,6 @@ fn find_insert(xml: &str, pfx: &str) -> usize {
     crate::patch::find_worksheet_insert_pos(xml, pfx, AFTER_HYPERLINKS)
 }
 
-fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\r' => out.push_str("&#13;"),
-            '\t' | '\n' => out.push(ch),
-            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -870,7 +853,7 @@ mod tests {
 
     #[test]
     fn h3_hyperlinks_esc_strips_xml_illegal_control_chars() {
-        let escaped = esc("提示\x00\x08\x0B\x0C\x1F\r\n\t\u{FFFE}\u{FFFF}&<>\"");
+        let escaped = crate::xml_text::attr("提示\x00\x08\x0B\x0C\x1F\r\n\t\u{FFFE}\u{FFFF}&<>\"");
         let xml = format!(r#"<hyperlink ref="A1" tooltip="{escaped}"/>"#);
         roxmltree::Document::parse(&xml).expect("escaped hyperlink attribute must be valid XML 1.0");
         assert!(escaped.contains("&#13;"));

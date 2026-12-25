@@ -547,21 +547,6 @@ where
 // 条件格式
 // ---------------------------------------------------------------------------
 
-fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            c if crate::model::is_illegal_xml_char(c) => {}
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 pub fn dxf_xml(d: &crate::cf::Dxf) -> String {
     let mut out = String::from("<dxf>");
     if d.bold || d.italic || d.color.is_some() || d.font.is_some() {
@@ -576,7 +561,7 @@ pub fn dxf_xml(d: &crate::cf::Dxf) -> String {
             out.push_str(&format!("<color rgb=\"FF{:02X}{:02X}{:02X}\"/>", c[0], c[1], c[2]));
         }
         if let Some(f) = &d.font {
-            out.push_str(&format!("<name val=\"{}\"/>", esc(f)));
+            out.push_str(&format!("<name val=\"{}\"/>", crate::xml_text::attr(f)));
         }
         out.push_str("</font>");
     }
@@ -587,7 +572,7 @@ pub fn dxf_xml(d: &crate::cf::Dxf) -> String {
         ));
     }
     if let Some(code) = &d.num_fmt {
-        out.push_str(&format!("<numFmt numFmtId=\"0\" formatCode=\"{}\"/>", esc(code)));
+        out.push_str(&format!("<numFmt numFmtId=\"0\" formatCode=\"{}\"/>", crate::xml_text::attr(code)));
     }
     if let Some(b) = &d.border {
         // 四边各自写各自的 style/颜色，不再拿最后一条套满四边
@@ -599,7 +584,7 @@ pub fn dxf_xml(d: &crate::cf::Dxf) -> String {
                     color[0],
                     color[1],
                     color[2],
-                    s = esc(style)
+                    s = crate::xml_text::attr(style)
                 ));
             }
         }
@@ -627,7 +612,7 @@ fn cfvo_xml(c: &crate::cf::Cfvo, formula_names: &crate::FormulaNames) -> String 
         CfvoKind::Max => "<cfvo type=\"max\"/>".to_string(),
         CfvoKind::Formula => {
             let f = crate::add_fn_prefixes_with_names(c.formula.trim_start_matches('='), formula_names);
-            format!("<cfvo type=\"formula\" val=\"{}\"/>", esc(&f))
+            format!("<cfvo type=\"formula\" val=\"{}\"/>", crate::xml_text::attr(&f))
         }
         _ => format!("<cfvo type=\"{}\" val=\"{}\"/>", c.type_name(), crate::model::format_number(c.val)),
     }
@@ -698,20 +683,20 @@ pub(crate) fn cf_blocks_xml_with_tables(blocks: &[crate::cf::CfBlock], formula_n
                         "<cfRule type=\"cellIs\" operator=\"{opname}\" dxfId=\"{dxf}\" priority=\"{prio}\"{stop}>"
                     ));
                     let fa = crate::add_fn_prefixes_with_names(a.trim_start_matches('='), formula_names);
-                    out.push_str(&format!("<formula>{}</formula>", esc(&fa)));
+                    out.push_str(&format!("<formula>{}</formula>", crate::xml_text::text(&fa)));
                     if matches!(op, crate::cf::CfOp::Between | crate::cf::CfOp::NotBetween) {
                         let fb = crate::add_fn_prefixes_with_names(b2.trim_start_matches('='), formula_names);
-                        out.push_str(&format!("<formula>{}</formula>", esc(&fb)));
+                        out.push_str(&format!("<formula>{}</formula>", crate::xml_text::text(&fb)));
                     }
                     out.push_str("</cfRule>");
                 }
                 CfKind::Text { contains, dxf } => {
                     out.push_str(&format!(
                         "<cfRule type=\"containsText\" operator=\"containsText\" text=\"{}\" dxfId=\"{dxf}\" priority=\"{prio}\"{stop}>",
-                        esc(contains)
+                        crate::xml_text::attr(contains)
                     ));
                     let anchor = b.ranges.first().map(|r| format!("{}{}", crate::model::col_label(r.1), r.0 + 1)).unwrap_or_else(|| "A1".into());
-                    let fml_text = esc(&contains.replace('"', "\"\""));
+                    let fml_text = crate::xml_text::text(&contains.replace('"', "\"\""));
                     out.push_str(&format!(
                         "<formula>NOT(ISERROR(SEARCH(\"{}\",{})))</formula>",
                         fml_text,
@@ -723,7 +708,7 @@ pub(crate) fn cf_blocks_xml_with_tables(blocks: &[crate::cf::CfBlock], formula_n
                     let ty = op.ooxml_type();
                     let oper = op.ooxml_operator();
                     let anchor = b.ranges.first().map(|r| format!("{}{}", crate::model::col_label(r.1), r.0 + 1)).unwrap_or_else(|| "A1".into());
-                    let fml_text = esc(&text.replace('"', "\"\""));
+                    let fml_text = crate::xml_text::text(&text.replace('"', "\"\""));
                     let clean_len = text.chars().filter(|&c| !crate::model::is_illegal_xml_char(c)).count();
                     let fml = match op {
                         crate::cf::TextOp::Contains => format!("NOT(ISERROR(SEARCH(\"{}\",{})))", fml_text, anchor),
@@ -733,7 +718,7 @@ pub(crate) fn cf_blocks_xml_with_tables(blocks: &[crate::cf::CfBlock], formula_n
                     };
                     out.push_str(&format!(
                         "<cfRule type=\"{ty}\" operator=\"{oper}\" text=\"{}\" dxfId=\"{dxf}\" priority=\"{prio}\"{stop}><formula>{fml}</formula></cfRule>",
-                        esc(text)
+                        crate::xml_text::attr(text)
                     ));
                 }
                 CfKind::TimePeriod { period, dxf } => {
@@ -790,7 +775,7 @@ pub(crate) fn cf_blocks_xml_with_tables(blocks: &[crate::cf::CfBlock], formula_n
                     let f = crate::add_fn_prefixes_with_names(formula.trim_start_matches('='), formula_names);
                     out.push_str(&format!(
                         "<cfRule type=\"expression\" dxfId=\"{dxf}\" priority=\"{prio}\"{stop}><formula>{}</formula></cfRule>",
-                        esc(&f)
+                        crate::xml_text::text(&f)
                     ));
                 }
                 CfKind::Scale { points } => {
@@ -810,7 +795,7 @@ pub(crate) fn cf_blocks_xml_with_tables(blocks: &[crate::cf::CfBlock], formula_n
                 CfKind::IconSet { set, reverse, thresholds, show_value } => {
                     out.push_str(&format!(
                         "<cfRule type=\"iconSet\" priority=\"{prio}\"{stop}><iconSet iconSet=\"{}\"{} showValue=\"{}\">",
-                        esc(set),
+                        crate::xml_text::attr(set),
                         if *reverse { " reverse=\"1\"" } else { "" },
                         if *show_value { 1 } else { 0 }
                     ));
@@ -1171,7 +1156,7 @@ pub(crate) fn dv_xml_with_tables(list: &[crate::dv::DataValidation], formula_nam
             }
             if !d.option_colors.is_empty() {
                 let encoded = crate::dv::encode_option_colors_attr(&d.option_colors);
-                out.push_str(&format!(r#" cln:optionColors="{}""#, esc(&encoded)));
+                out.push_str(&format!(r#" cln:optionColors="{}""#, crate::xml_text::attr(&encoded)));
             }
             if d.cascade_clear {
                 out.push_str(r#" cln:cascadeClear="1""#);
@@ -1197,9 +1182,7 @@ pub(crate) fn dv_xml_with_tables(list: &[crate::dv::DataValidation], formula_nam
             ("prompt", &d.prompt_msg),
         ] {
             if !text.is_empty() {
-                // XML 属性中的字面换行和制表符会在读取时折叠为空格。
-                let value = esc(text).replace('\n', "&#10;").replace('\r', "&#13;").replace('\t', "&#9;");
-                out.push_str(&format!(" {name}=\"{value}\""));
+                out.push_str(&format!(" {name}=\"{}\"", crate::xml_text::attr(text)));
             }
         }
         let f1 = match d.kind {
@@ -1223,10 +1206,10 @@ pub(crate) fn dv_xml_with_tables(list: &[crate::dv::DataValidation], formula_nam
         };
         out.push('>');
         let f1_xml = crate::add_fn_prefixes_with_names(f1.trim_start_matches('='), formula_names);
-        out.push_str(&format!("<formula1>{}</formula1>", esc(&f1_xml)));
+        out.push_str(&format!("<formula1>{}</formula1>", crate::xml_text::text(&f1_xml)));
         if let Some(f2) = f2 {
             let f2_xml = crate::add_fn_prefixes_with_names(f2.trim_start_matches('='), formula_names);
-            out.push_str(&format!("<formula2>{}</formula2>", esc(&f2_xml)));
+            out.push_str(&format!("<formula2>{}</formula2>", crate::xml_text::text(&f2_xml)));
         }
         out.push_str("</dataValidation>");
     }
@@ -1530,17 +1513,17 @@ pub fn insert_dv(xml: &str, dv: &str) -> String {
             x14.push('>');
             if let Some(f1) = &it.f1 {
                 x14.push_str("<x14:formula1><xm:f>");
-                x14.push_str(&esc(f1));
+                x14.push_str(&crate::xml_text::text(f1));
                 x14.push_str("</xm:f></x14:formula1>");
             }
             if let Some(f2) = &it.f2 {
                 x14.push_str("<x14:formula2><xm:f>");
-                x14.push_str(&esc(f2));
+                x14.push_str(&crate::xml_text::text(f2));
                 x14.push_str("</xm:f></x14:formula2>");
             }
             if !it.sqref.is_empty() {
                 x14.push_str("<xm:sqref>");
-                x14.push_str(&esc(&it.sqref));
+                x14.push_str(&crate::xml_text::text(&it.sqref));
                 x14.push_str("</xm:sqref>");
             }
             x14.push_str("</x14:dataValidation>");
@@ -2320,7 +2303,7 @@ pub fn auto_filter_xml_with_dxfs(
                 .and_then(|colors| serde_json::to_string(colors).ok())
                 .map(|json| format!(
                     r#" xmlns:cln="urn:cellan:filter:1" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="cln" cln:colors="{}""#,
-                    esc(&json)
+                    crate::xml_text::attr(&json)
                 ))
                 .unwrap_or_default();
             match cf {
@@ -2372,24 +2355,24 @@ pub fn auto_filter_xml_with_dxfs(
                 match op {
                     crate::sort_filter::CmpOp::Contains => {
                         let pat = format!("*{}*", esc_wild(val));
-                        out.push_str(&format!("<customFilter operator=\"equal\" val=\"{}\"/>", esc(&pat)));
+                        out.push_str(&format!("<customFilter operator=\"equal\" val=\"{}\"/>", crate::xml_text::attr(&pat)));
                     }
                     crate::sort_filter::CmpOp::NotContains => {
                         let pat = format!("*{}*", esc_wild(val));
-                        out.push_str(&format!("<customFilter operator=\"notEqual\" val=\"{}\"/>", esc(&pat)));
+                        out.push_str(&format!("<customFilter operator=\"notEqual\" val=\"{}\"/>", crate::xml_text::attr(&pat)));
                     }
                     crate::sort_filter::CmpOp::Begins => {
                         let pat = format!("{}*", esc_wild(val));
-                        out.push_str(&format!("<customFilter operator=\"equal\" val=\"{}\"/>", esc(&pat)));
+                        out.push_str(&format!("<customFilter operator=\"equal\" val=\"{}\"/>", crate::xml_text::attr(&pat)));
                     }
                     crate::sort_filter::CmpOp::Ends => {
                         let pat = format!("*{}", esc_wild(val));
-                        out.push_str(&format!("<customFilter operator=\"equal\" val=\"{}\"/>", esc(&pat)));
+                        out.push_str(&format!("<customFilter operator=\"equal\" val=\"{}\"/>", crate::xml_text::attr(&pat)));
                     }
                     other => out.push_str(&format!(
                         "<customFilter operator=\"{}\" val=\"{}\"/>",
                         other.xml_operator(),
-                        esc(val)
+                        crate::xml_text::attr(val)
                     )),
                 }
             };
@@ -2402,11 +2385,11 @@ pub fn auto_filter_xml_with_dxfs(
                 let hi = crit.val2.clone().unwrap_or_default();
                 out.push_str(&format!(
                     "<customFilter operator=\"greaterThanOrEqual\" val=\"{}\"/>",
-                    esc(&crit.val)
+                    crate::xml_text::attr(&crit.val)
                 ));
                 out.push_str(&format!(
                     "<customFilter operator=\"lessThanOrEqual\" val=\"{}\"/>",
-                    esc(&hi)
+                    crate::xml_text::attr(&hi)
                 ));
             } else {
                 write_one_custom(&mut out, crit.op, &crit.val);
@@ -2429,7 +2412,7 @@ pub fn auto_filter_xml_with_dxfs(
             let mut vals: Vec<&String> = set.iter().filter(|v| !v.is_empty()).collect();
             vals.sort();
             for v in vals {
-                out.push_str(&format!("<filter val=\"{}\"/>", esc(v)));
+                out.push_str(&format!("<filter val=\"{}\"/>", crate::xml_text::attr(v)));
             }
         }
         if let Some(groups) = dgs {
@@ -3543,7 +3526,7 @@ fn rewrite_single_x14_cf_block(
                             let next =
                                 rewrite_x14_formula(&buf, own_sheet, sheet_renames, shifts);
                             if next != buf {
-                                f_edits.push((content_start..at, esc(&next)));
+                                f_edits.push((content_start..at, crate::xml_text::text(&next)));
                             }
                         }
                         in_text_tag = None;
@@ -3585,13 +3568,13 @@ fn rewrite_single_x14_cf_block(
     if let Some((sq_span, old_sq)) = sqref_text_span {
         if let Some(new_sq) = paired_sqref_override {
             if new_sq != old_sq {
-                edits.push((sq_span, esc(&new_sq)));
+                edits.push((sq_span, crate::xml_text::text(&new_sq)));
             }
         } else if !shifts.is_empty() && !own_sheet.is_empty() {
             match shift_x14_sqref(&old_sq, own_sheet, shifts) {
                 None => return None,
                 Some(new_sq) if new_sq != old_sq => {
-                    edits.push((sq_span, esc(&new_sq)));
+                    edits.push((sq_span, crate::xml_text::text(&new_sq)));
                 }
                 _ => {}
             }
@@ -3693,7 +3676,7 @@ fn patch_x14_dv_ext_block(
                                         break;
                                     }
                                     Some(next) if next != buf => {
-                                        edits.push((content_start..at, esc(&next)));
+                                        edits.push((content_start..at, crate::xml_text::text(&next)));
                                     }
                                     _ => {}
                                 }
@@ -3704,7 +3687,7 @@ fn patch_x14_dv_ext_block(
                             let next =
                                 rewrite_x14_formula(&buf, own_sheet, sheet_renames, shifts);
                             if next != buf {
-                                edits.push((content_start..at, esc(&next)));
+                                edits.push((content_start..at, crate::xml_text::text(&next)));
                             }
                             in_text = None;
                             buf.clear();
@@ -4158,7 +4141,7 @@ pub(crate) fn update_filter_database_ranges(path: &Path, wb: &crate::Workbook) -
                 if text.text() != Some(&formula)
                     && text.text() != Some(&format!("{}!{range}", sheet.name))
                 {
-                    edits.push((text.range(), esc(&formula)));
+                    edits.push((text.range(), crate::xml_text::text(&formula)));
                 }
             }
             if edits.is_empty() {
@@ -4632,25 +4615,25 @@ fn header_footer_xml(ps: &crate::page::PageSetup) -> String {
     }
     out.push('>');
     if !ps.header.is_empty() {
-        out.push_str(&format!("<oddHeader>{}</oddHeader>", esc(&ps.header)));
+        out.push_str(&format!("<oddHeader>{}</oddHeader>", crate::xml_text::text(&ps.header)));
     }
     if !ps.footer.is_empty() {
-        out.push_str(&format!("<oddFooter>{}</oddFooter>", esc(&ps.footer)));
+        out.push_str(&format!("<oddFooter>{}</oddFooter>", crate::xml_text::text(&ps.footer)));
     }
     if ps.different_odd_even {
         if !ps.even_header.is_empty() {
-            out.push_str(&format!("<evenHeader>{}</evenHeader>", esc(&ps.even_header)));
+            out.push_str(&format!("<evenHeader>{}</evenHeader>", crate::xml_text::text(&ps.even_header)));
         }
         if !ps.even_footer.is_empty() {
-            out.push_str(&format!("<evenFooter>{}</evenFooter>", esc(&ps.even_footer)));
+            out.push_str(&format!("<evenFooter>{}</evenFooter>", crate::xml_text::text(&ps.even_footer)));
         }
     }
     if ps.different_first_page {
         if !ps.first_header.is_empty() {
-            out.push_str(&format!("<firstHeader>{}</firstHeader>", esc(&ps.first_header)));
+            out.push_str(&format!("<firstHeader>{}</firstHeader>", crate::xml_text::text(&ps.first_header)));
         }
         if !ps.first_footer.is_empty() {
-            out.push_str(&format!("<firstFooter>{}</firstFooter>", esc(&ps.first_footer)));
+            out.push_str(&format!("<firstFooter>{}</firstFooter>", crate::xml_text::text(&ps.first_footer)));
         }
     }
     out.push_str("</headerFooter>");
@@ -4722,7 +4705,7 @@ pub fn set_print_names(xml: &str, sheet_index: u32, sheet_name: &str, ps: &crate
     if let Some((r1, c1, r2, c2)) = ps.print_area {
         defs.push_str(&format!(
             "<{pfx}definedName name=\"_xlnm.Print_Area\" localSheetId=\"{sheet_index}\">{}!${}${}:${}${}</{pfx}definedName>",
-            esc(&quoted),
+            crate::xml_text::text(&quoted),
             crate::model::col_label(c1),
             r1 + 1,
             crate::model::col_label(c2),
@@ -4744,7 +4727,7 @@ pub fn set_print_names(xml: &str, sheet_index: u32, sheet_name: &str, ps: &crate
     if !titles.is_empty() {
         defs.push_str(&format!(
             "<{pfx}definedName name=\"_xlnm.Print_Titles\" localSheetId=\"{sheet_index}\">{}</{pfx}definedName>",
-            esc(&titles.join(","))
+            crate::xml_text::text(&titles.join(","))
         ));
     }
     if defs.is_empty() {
@@ -5838,13 +5821,13 @@ pub(crate) fn write_user_names_with_tables_and_hidden(
             match local {
                 Some(i) => defs.push_str(&format!(
                     "<{pfx}definedName name=\"{}\" localSheetId=\"{i}\"{hidden_attr}>{}</{pfx}definedName>",
-                    esc(name),
-                    esc(&body)
+                    crate::xml_text::attr(name),
+                    crate::xml_text::text(&body)
                 )),
                 None => defs.push_str(&format!(
                     "<{pfx}definedName name=\"{}\"{hidden_attr}>{}</{pfx}definedName>",
-                    esc(name),
-                    esc(&body)
+                    crate::xml_text::attr(name),
+                    crate::xml_text::text(&body)
                 )),
             }
         }
@@ -8510,7 +8493,8 @@ mod scmh2_tests {
     #[test]
     fn h3_patch_esc_strips_illegal_control_chars_in_cf_dv_filter_and_names() {
         let dirty = "财务\x00\x07\x08\x0B\x0C\x1F\u{FFFE}\u{FFFF}\t\n\r&<>\"测试";
-        assert_eq!(esc(dirty), "财务\t\n\r&amp;&lt;&gt;&quot;测试");
+        assert_eq!(crate::xml_text::text(dirty), "财务\t\n&#13;&amp;&lt;&gt;&quot;测试");
+        assert_eq!(crate::xml_text::attr(dirty), "财务&#9;&#10;&#13;&amp;&lt;&gt;&quot;测试");
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("h3_control_chars.xlsx");

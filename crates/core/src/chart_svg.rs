@@ -16,13 +16,6 @@ use crate::charts::{Chart, ChartKind, LineDash, RefLineAxis, Series};
 use crate::model::DateSystem;
 use std::fmt::Write as _;
 
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
 fn hex(c: [u8; 3]) -> String {
     format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
 }
@@ -126,7 +119,7 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
             w * 0.5,
             top + fs * 0.93,
             hex(th.title_fg),
-            esc(&chart.title)
+            crate::xml_text::text(&chart.title)
         );
         top += fs * 1.6;
     }
@@ -138,7 +131,7 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
             w * 0.5,
             top + fs * 0.91,
             hex(th.subtitle_fg),
-            esc(&chart.subtitle)
+            crate::xml_text::text(&chart.subtitle)
         );
         top += fs * 1.63;
     }
@@ -153,7 +146,7 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
             w * 0.5,
             bottom,
             hex(th.muted_fg),
-            esc(&sum.text)
+            crate::xml_text::text(&sum.text)
         );
         bottom -= 18.0;
     }
@@ -242,7 +235,7 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
                             w - right_pad + 24.0,
                             ly + 1.0,
                             hex(th.text_fg),
-                            esc(name)
+                            crate::xml_text::text(name)
                         );
                         ly += 18.0;
                     }
@@ -261,7 +254,7 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
                             "<text x=\"26.0\" y=\"{:.1}\" font-size=\"11\" fill=\"{}\">{}</text>",
                             ly + 1.0,
                             hex(th.text_fg),
-                            esc(name)
+                            crate::xml_text::text(name)
                         );
                         ly += 18.0;
                     }
@@ -280,7 +273,7 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
                             "<text x=\"{:.1}\" y=\"{ly:.1}\" font-size=\"11\" fill=\"{}\">{}</text>",
                             lx + 14.0,
                             hex(th.text_fg),
-                            esc(name)
+                            crate::xml_text::text(name)
                         );
                         lx += 26.0 + (name.chars().count() as f32 * 9.0).min(110.0);
                         if lx > w - 60.0 {
@@ -303,7 +296,7 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
                             "<text x=\"{:.1}\" y=\"{ly:.1}\" font-size=\"11\" fill=\"{}\">{}</text>",
                             lx + 14.0,
                             hex(th.text_fg),
-                            esc(name)
+                            crate::xml_text::text(name)
                         );
                         lx += 26.0 + (name.chars().count() as f32 * 9.0).min(110.0);
                         if lx > w - 60.0 {
@@ -382,13 +375,13 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
                                 out,
                                 "<text x=\"{:.1}\" y=\"{y1:.1}\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"600\" fill=\"{fg}\">{}</text>",
                                 t.x + t.w * 0.5,
-                                esc(&line1)
+                                crate::xml_text::text(&line1)
                             );
                             let _ = writeln!(
                                 out,
                                 "<text x=\"{:.1}\" y=\"{y2:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{fg}\" fill-opacity=\"0.88\">{}</text>",
                                 t.x + t.w * 0.5,
-                                esc(&line2)
+                                crate::xml_text::text(&line2)
                             );
                         } else {
                             let single = if !line1.is_empty() && !line2.is_empty() {
@@ -408,7 +401,7 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
                                     out,
                                     "<text x=\"{:.1}\" y=\"{y:.1}\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"600\" fill=\"{fg}\">{}</text>",
                                     t.x + t.w * 0.5,
-                                    esc(&single)
+                                    crate::xml_text::text(&single)
                                 );
                             }
                         }
@@ -475,7 +468,7 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
                                     cx + w_top.max(w_bot) * 0.5 + 8.0,
                                     (y1 + y2) * 0.5 + 3.5,
                                     hex(th.text_fg),
-                                    esc(&txt)
+                                    crate::xml_text::text(&txt)
                                 );
                             } else {
                                 let _ = writeln!(
@@ -483,7 +476,7 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
                                     "<text x=\"{cx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"600\" fill=\"{}\">{}</text>",
                                     (y1 + y2) * 0.5 + 4.0,
                                     contrast_hex(col_rgb),
-                                    esc(&txt)
+                                    crate::xml_text::text(&txt)
                                 );
                             }
                         }
@@ -546,7 +539,7 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
                         bx + bw * 0.5,
                         py0 + ph + 15.0,
                         hex(th.text_fg),
-                        esc(&b.label)
+                        crate::xml_text::text(&b.label)
                     );
                     if has_lbl {
                         let prefix = match b.kind {
@@ -581,7 +574,7 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
                                 out,
                                 "<text x=\"{:.1}\" y=\"{ly:.1}\" text-anchor=\"middle\" font-size=\"10\" font-weight=\"600\" fill=\"{fill}\">{}</text>",
                                 bx + bw * 0.5,
-                                esc(&lbl)
+                                crate::xml_text::text(&lbl)
                             );
                         }
                     }
@@ -637,7 +630,7 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
                             let _ = writeln!(
                                 out,
                                 "<text x=\"{cx:.1}\" y=\"{ly:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{fill}\">{}</text>",
-                                esc(&lbl)
+                                crate::xml_text::text(&lbl)
                             );
                         }
                     }
@@ -651,7 +644,7 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
                             "<text x=\"{cx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"9\" fill=\"{}\">{}</text>",
                             py0 + ph + 14.0,
                             hex(th.text_fg),
-                            esc(&b.label)
+                            crate::xml_text::text(&b.label)
                         );
                     }
                 }
@@ -768,7 +761,7 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
                             out,
                             "<text x=\"{lx:.1}\" y=\"{ly:.1}\" text-anchor=\"{anchor}\" font-size=\"10\" fill=\"{}\">{}</text>",
                             hex(th.text_fg),
-                            esc(&lbl)
+                            crate::xml_text::text(&lbl)
                         );
                     }
                 }
@@ -777,7 +770,7 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
                     "<text x=\"{cx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{}\">{}</text>",
                     py0 + ph + 15.0,
                     hex(th.text_fg),
-                    esc(&b.label)
+                    crate::xml_text::text(&b.label)
                 );
             }
         }
@@ -827,7 +820,7 @@ fn draw_cartesian_grid_svg(
             px0 - 6.0,
             y + 3.5,
             hex(th.muted_fg),
-            esc(&lbl)
+            crate::xml_text::text(&lbl)
         );
     }
     let _ = writeln!(
@@ -845,7 +838,7 @@ fn draw_cartesian_grid_svg(
             py0 + ph * 0.5,
             hex(th.text_fg),
             py0 + ph * 0.5,
-            esc(&y_ax.title)
+            crate::xml_text::text(&y_ax.title)
         );
     }
     let x_ax = chart.effective_x_axis();
@@ -856,7 +849,7 @@ fn draw_cartesian_grid_svg(
             px0 + pw * 0.5,
             py0 + ph + 26.0,
             hex(th.text_fg),
-            esc(&x_ax.title)
+            crate::xml_text::text(&x_ax.title)
         );
     }
 }
@@ -956,7 +949,7 @@ fn render_cartesian_svg(
                 "<text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{}\">{}</text>",
                 py0 + ph + 14.0,
                 hex(th.muted_fg),
-                esc(&format_chart_number(t, &y_ax_eff.num_fmt, sys))
+                crate::xml_text::text(&format_chart_number(t, &y_ax_eff.num_fmt, sys))
             );
         }
         let row_slot = ph / n as f32;
@@ -1064,7 +1057,7 @@ fn render_cartesian_svg(
                             out,
                             "<text x=\"{lx:.1}\" y=\"{:.1}\" text-anchor=\"{anchor}\" font-size=\"10\" fill=\"{fill}\">{}</text>",
                             by + bh * 0.5 + 3.5,
-                            esc(&lbl)
+                            crate::xml_text::text(&lbl)
                         );
                     }
                 }
@@ -1077,7 +1070,7 @@ fn render_cartesian_svg(
                 "<text x=\"{:.1}\" y=\"{y:.1}\" text-anchor=\"end\" font-size=\"10\" fill=\"{}\">{}</text>",
                 px0 - 6.0,
                 hex(th.text_fg),
-                esc(lbl)
+                crate::xml_text::text(lbl)
             );
         }
         return;
@@ -1093,7 +1086,7 @@ fn render_cartesian_svg(
                 px0 + pw + 6.0,
                 y + 3.5,
                 hex(th.muted_fg),
-                esc(&format_chart_number(t, &chart.y2_axis.num_fmt, sys))
+                crate::xml_text::text(&format_chart_number(t, &chart.y2_axis.num_fmt, sys))
             );
         }
     }
@@ -1126,7 +1119,7 @@ fn render_cartesian_svg(
                         "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\" font-size=\"9.5\" font-weight=\"600\" fill=\"{col}\">{}</text>",
                         px0 + pw - 4.0,
                         y - 3.0,
-                        esc(&label)
+                        crate::xml_text::text(&label)
                     );
                 }
                 ResolvedRefLine::Band { low, high, label } => {
@@ -1143,7 +1136,7 @@ fn render_cartesian_svg(
                         "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\" font-size=\"9\" fill=\"{col}\">{}</text>",
                         px0 + pw - 4.0,
                         y1.min(y2) + 11.0,
-                        esc(&label)
+                        crate::xml_text::text(&label)
                     );
                 }
             }
@@ -1264,7 +1257,7 @@ fn render_cartesian_svg(
                             out,
                             "<text x=\"{lx:.1}\" y=\"{ly:.1}\" text-anchor=\"{anchor}\" font-size=\"10\" fill=\"{}\">{}</text>",
                             hex(th.text_fg),
-                            esc(&lbl)
+                            crate::xml_text::text(&lbl)
                         );
                     }
                 }
@@ -1365,7 +1358,7 @@ fn render_cartesian_svg(
                             out,
                             "<text x=\"{:.1}\" y=\"{ly:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{fill}\">{}</text>",
                             bx + bw * 0.5,
-                            esc(&lbl)
+                            crate::xml_text::text(&lbl)
                         );
                     }
                 }
@@ -1436,7 +1429,7 @@ fn render_cartesian_svg(
                     let _ = writeln!(
                         out,
                         "<text x=\"{lx:.1}\" y=\"{ly:.1}\" text-anchor=\"end\" font-size=\"9.5\" font-weight=\"600\" fill=\"{tcol}\">{}</text>",
-                        esc(&eq)
+                        crate::xml_text::text(&eq)
                     );
                 }
             }
@@ -1455,7 +1448,7 @@ fn render_cartesian_svg(
             "<text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{}\">{}</text>",
             py0 + ph + 15.0,
             hex(th.text_fg),
-            esc(c)
+            crate::xml_text::text(c)
         );
     }
 }
@@ -1506,7 +1499,7 @@ fn render_scatter_bubble_svg(
             "<text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{}\">{}</text>",
             py0 + ph + 15.0,
             hex(th.muted_fg),
-            esc(&format_chart_number(tx, &chart.effective_x_axis().num_fmt, sys))
+            crate::xml_text::text(&format_chart_number(tx, &chart.effective_x_axis().num_fmt, sys))
         );
     }
     let is_bubble = chart.kind == ChartKind::Bubble;
@@ -1576,7 +1569,7 @@ fn render_scatter_bubble_svg(
                         out,
                         "<text x=\"{lx:.1}\" y=\"{ly:.1}\" text-anchor=\"{anchor}\" font-size=\"10\" fill=\"{}\">{}</text>",
                         hex(th.text_fg),
-                        esc(&lbl)
+                        crate::xml_text::text(&lbl)
                     );
                 }
             }
@@ -1709,7 +1702,7 @@ fn render_pie_svg(
             out,
             "<text x=\"{lx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{fg}\">{}</text>",
             ly + 3.5,
-            esc(&txt)
+            crate::xml_text::text(&txt)
         );
     }
     if !callout_inputs.is_empty() {
@@ -1748,7 +1741,7 @@ fn render_pie_svg(
                 "<text x=\"{tx:.1}\" y=\"{:.1}\" text-anchor=\"{align}\" font-size=\"10\" fill=\"{}\">{}</text>",
                 c.label_y + 3.5,
                 hex(th.text_fg),
-                esc(&c.text)
+                crate::xml_text::text(&c.text)
             );
         }
     }
@@ -1764,14 +1757,14 @@ fn render_pie_svg(
             "<text x=\"{cx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"{}\">{}</text>",
             cy + 2.0,
             hex(th.title_fg),
-            esc(&kpi_val)
+            crate::xml_text::text(&kpi_val)
         );
         let _ = writeln!(
             out,
             "<text x=\"{cx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{}\">{}</text>",
             cy + 16.0,
             hex(th.muted_fg),
-            esc(kpi_lbl)
+            crate::xml_text::text(kpi_lbl)
         );
     }
 }
@@ -1834,7 +1827,7 @@ fn render_radar_svg(
                 cx + (rad + 14.0) * a.cos(),
                 cy + (rad + 14.0) * a.sin() + 3.5,
                 hex(th.text_fg),
-                esc(c)
+                crate::xml_text::text(c)
             );
         }
     }
@@ -1886,7 +1879,7 @@ fn render_radar_svg(
                     out,
                     "<text x=\"{lx:.1}\" y=\"{ly:.1}\" text-anchor=\"{anchor}\" font-size=\"9.5\" fill=\"{}\">{}</text>",
                     hex(th.text_fg),
-                    esc(&lbl)
+                    crate::xml_text::text(&lbl)
                 );
             }
         }

@@ -10353,7 +10353,7 @@ mod tests {
     fn h3_xml_escape_strips_illegal_xml10_control_chars_and_preserves_valid_cjk_whitespace() {
         let raw = "财务\x00\x01\x07\x08\x0B\x0C\x0E\x1F\u{FFFE}\u{FFFF}\t\n\r&<>\"'报表";
         let escaped = xml_escape(raw);
-        assert_eq!(escaped, "财务\t\n\r&amp;&lt;&gt;&quot;&apos;报表");
+        assert_eq!(escaped, "财务&#9;&#10;&#13;&amp;&lt;&gt;&quot;&apos;报表");
         let doc = format!("<item v=\"{escaped}\">{escaped}</item>");
         let parsed = roxmltree::Document::parse(&doc).expect("escaped XML must parse cleanly");
         assert_eq!(parsed.root_element().text(), Some("财务\t\n\r&<>\"'报表"));
@@ -10369,33 +10369,12 @@ pub(crate) fn is_illegal_xml_char(ch: char) -> bool {
 
 /// XML 属性/文本转义（同时剥离 XML 1.0 非法控制字符与 U+FFFE/U+FFFF）
 pub fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c if is_illegal_xml_char(c) => {}
-            _ => out.push(ch),
-        }
-    }
-    out
+    crate::xml_text::attr_any_quote(s)
 }
 
 /// XML 属性/文本里的实体还原（够用即可）
 pub fn xml_unescape(s: &str) -> String {
-    if !s.contains('&') {
-        return s.to_string();
-    }
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#10;", "
-")
-        .replace("&amp;", "&")
+    crate::xml_text::unescape(s)
 }
 
 /// 解析 XML 实体引用（quick-xml 把 &amp; 单独发成 GeneralRef 事件）

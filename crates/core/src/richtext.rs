@@ -256,12 +256,6 @@ pub fn trim_runs_whitespace(
     }
 }
 
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
 fn color_hex(c: [u8; 3]) -> String {
     format!("FF{:02X}{:02X}{:02X}", c[0], c[1], c[2])
 }
@@ -270,7 +264,7 @@ fn color_hex(c: [u8; 3]) -> String {
 pub fn runs_to_inline(runs: &[RichRun]) -> String {
     if runs.iter().all(|r| r.is_plain()) {
         // 全普通时写一个 <t> 就够，省字节
-        return format!("<is><t xml:space=\"preserve\">{}</t></is>", esc(&runs_text(runs)));
+        return format!("<is><t xml:space=\"preserve\">{}</t></is>", crate::xml_text::xstring_text(&runs_text(runs)));
     }
     let mut out = String::from("<is>");
     for r in runs {
@@ -278,7 +272,7 @@ pub fn runs_to_inline(runs: &[RichRun]) -> String {
         let mut props = String::new();
         // Follow ECMA-376 CT_RPrElt child order: rFont, b, i, strike, color, sz, u, vertAlign.
         if let Some(f) = r.font.as_deref().filter(|f| !f.is_empty()) {
-            props.push_str(&format!("<rFont val=\"{}\"/>", esc(f).replace('"', "&quot;")));
+            props.push_str(&format!("<rFont val=\"{}\"/>", crate::xml_text::attr(f)));
         }
         if r.bold {
             props.push_str("<b/>");
@@ -306,7 +300,7 @@ pub fn runs_to_inline(runs: &[RichRun]) -> String {
         if !props.is_empty() {
             out.push_str(&format!("<rPr>{props}</rPr>"));
         }
-        out.push_str(&format!("<t xml:space=\"preserve\">{}</t></r>", esc(&r.text)));
+        out.push_str(&format!("<t xml:space=\"preserve\">{}</t></r>", crate::xml_text::xstring_text(&r.text)));
     }
     out.push_str("</is>");
     out
@@ -349,7 +343,7 @@ pub fn parse_inline(xml: &str) -> Option<Vec<RichRun>> {
                 let font = pr.find("<rFont val=\"").and_then(|p| {
                     let rest = &pr[p + 12..];
                     let q = rest.find('"')?;
-                    Some(unescape(&rest[..q]))
+                    Some(crate::xml_text::unescape(&rest[..q]))
                 });
                 let underline = pr.contains("<u/>")
                     || (pr.contains("<u ") && !pr.contains("<u val=\"none\""));
@@ -379,7 +373,7 @@ pub fn parse_inline(xml: &str) -> Option<Vec<RichRun>> {
             .and_then(|p| {
                 let gt = seg[p..].find('>')? + p + 1;
                 let lt = seg[gt..].find("</t>")? + gt;
-                Some(unescape(&seg[gt..lt]))
+                Some(crate::xlsx::decode_xstring(&crate::xml_text::unescape(&seg[gt..lt])).into_owned())
             })
             .unwrap_or_default();
         if !text.is_empty() {
@@ -404,7 +398,7 @@ pub fn parse_inline(xml: &str) -> Option<Vec<RichRun>> {
             .and_then(|p| {
                 let gt = body[p..].find('>')? + p + 1;
                 let lt = body[gt..].find("</t>")? + gt;
-                Some(unescape(&body[gt..lt]))
+                Some(crate::xlsx::decode_xstring(&crate::xml_text::unescape(&body[gt..lt])).into_owned())
             })
             .unwrap_or_default();
         if text.is_empty() {
@@ -413,14 +407,6 @@ pub fn parse_inline(xml: &str) -> Option<Vec<RichRun>> {
         return Some(vec![RichRun::plain(text)]);
     }
     Some(runs)
-}
-
-fn unescape(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
 }
 
 /// 解析 sharedStrings.xml：返回 (整段文字, runs) 列表。

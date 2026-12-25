@@ -418,12 +418,12 @@ fn editing_a_table_keeps_the_settings_excel_stored_in_it() {
     let mut wb = load(&path);
     wb.sheets[0].insert_rows(2, 1);
     wb.sheets[0].tables[0].range = (0, 3, 5, 5);
-    wb.sheets[0].set(5, 3, text("总计金额"));
+    wb.sheets[0].set(5, 3, text("总计\n金额"));
     wb.sheets[0].tables_dirty = true;
     wb.dirty = true;
     save(&path, &wb);
     let xml = table_xml(&path, "销售");
-    assert!(xml.contains("totalsRowLabel=\"总计金额\""), "{xml}");
+    assert!(xml.contains("totalsRowLabel=\"总计_x000A_金额\""), "{xml}");
     assert!(xml.contains("<sortState ref=\"D2:F5\">") && xml.contains("ref=\"E2:E5\""), "{xml}");
 }
 

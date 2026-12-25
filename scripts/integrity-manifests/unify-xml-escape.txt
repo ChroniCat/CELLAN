@@ -1,0 +1,11 @@
+# One shared XML escape: line breaks and tabs in table headers, scenarios, tooltips, picture text and filters survive a save.
+core-lib xml_text::tests::each_destination_reads_back_what_was_written
+core-lib xml_text::tests::escaped_spelling_of_each_destination
+core-lib xml_text::tests::unescape_decodes_references_once_and_keeps_anything_else
+core-lib xml_text::tests::no_other_module_escapes_xml_on_its_own
+core-test:core_io xml_line_breaks::table_headers_keep_line_breaks_through_new_and_repeated_saves
+core-test:core_io xml_line_breaks::scenario_text_keeps_line_breaks_through_new_and_repeated_saves
+core-test:core_io xml_line_breaks::single_quoted_scenario_attributes_accept_line_breaks_and_quotes
+core-test:core_io xml_line_breaks::tooltips_and_picture_text_keep_line_breaks_and_tabs
+core-test:core_io xml_line_breaks::filter_values_keep_line_breaks_and_tabs
+core-test:core_io xml_line_breaks::rich_text_matches_its_cell_after_new_and_repeated_saves
