@@ -179,6 +179,7 @@ Invoke-ScriptExpectFailure $abScript @('-BaseRef', 'HEAD', '-HeadRef', 'HEAD', '
 $pubScript = Join-Path $PSScriptRoot 'publish.ps1'
 Invoke-ScriptExpectFailure $pubScript @('-SkipAdmission') '-SkipAdmission requires -SkipReason'
 Invoke-ScriptExpectFailure $pubScript @('-SkipReason', 'urgent') '-SkipReason is only valid together with -SkipAdmission'
+Invoke-ScriptExpectFailure $pubScript @('-NoSkipLabel') '-NoSkipLabel is only valid together with -SkipAdmission'
 # Syntax parse verification for modified PowerShell scripts
 foreach ($psName in 'arch-baseline.ps1','performance-inventory.ps1','performance-report.ps1','test-performance.ps1','test-performance-ab.ps1','verify-main.ps1','publish.ps1','update-service.ps1') {
     $parseErrs = $null

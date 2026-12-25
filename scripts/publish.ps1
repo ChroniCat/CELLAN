@@ -18,7 +18,10 @@
     # marked as not admitted in 版本.txt and the release notes. No performance reference is recorded;
     # the version file keeps an explicit pointer to the stable release that has a scorecard.
     [switch]$SkipAdmission,
-    [string]$SkipReason = ""
+    [string]$SkipReason = "",
+    # Owner's explicit request only: leave the not-admitted label out of the update notes that colleagues
+    # see. The version file still records the skipped admission and its reason.
+    [switch]$NoSkipLabel
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,6 +31,9 @@ if ($SkipAdmission -and [string]::IsNullOrWhiteSpace($SkipReason)) {
 }
 if (-not $SkipAdmission -and $SkipReason) {
     throw "-SkipReason is only valid together with -SkipAdmission."
+}
+if ($NoSkipLabel -and -not $SkipAdmission) {
+    throw "-NoSkipLabel is only valid together with -SkipAdmission."
 }
 if ($SkipReason.Length -gt 120) { $SkipReason = $SkipReason.Substring(0, 120) }
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -576,7 +582,7 @@ $sha256Obj.Dispose()
 if (-not [string]::IsNullOrWhiteSpace($NotesFile)) {
     $Notes = Read-Utf8Text $NotesFile
 }
-if ($SkipAdmission) {
+if ($SkipAdmission -and -not $NoSkipLabel) {
     # Signed together with the notes, so colleagues see that this build did not pass admission.
     $Notes = "【未过准入：$SkipReason】`n$Notes"
 }
