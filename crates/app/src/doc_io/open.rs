@@ -440,6 +440,28 @@ pub(crate) fn open_path(host: &mut impl DocIoHost, path: PathBuf) {
     open_path_with_candidates(host, path, Vec::new());
 }
 
+/// 在当前标签页原地无提示重新加载指定文件，并在 `OpenMsg::Loaded` 后自动就地加入 `join_addr`。
+/// 注意：必须先调用 `open_path`（内部会重置 `*tasks = Box::default()`），再写入 `pending_join`。
+pub(crate) fn reload_path_and_join_host(
+    host: &mut impl DocIoHost,
+    path: PathBuf,
+    join_addr: String,
+) {
+    {
+        let (c, _) = host.io_mut();
+        if c.tasks.saving.is_some() || c.tasks.csv_export.is_some() {
+            *c.status = "当前正在保存或导出，请完成后再重新加载并加入协作".into();
+            return;
+        }
+        c.doc.collab.clear_foreign_host_block();
+        c.tasks.clear_foreign_host_autosave_pause();
+        c.tasks.rescue_copy_rejoin = None;
+        c.tasks.autosave_after_detach = None;
+    }
+    open_path(host, path);
+    host.io_mut().0.tasks.pending_join = Some(join_addr);
+}
+
 fn open_path_with_candidates(host: &mut impl DocIoHost, path: PathBuf, paths: Vec<PathBuf>) {
     {
         let (c, _) = host.io_mut();
@@ -751,7 +773,9 @@ pub(crate) fn open_path_with_password_inner(
     let ctrl_bg = ctrl.clone();
     let (job, open_cancel, cached_pubkey, aux_tx, xlink_flag_bg) = {
         let (c, a) = host.io_mut();
+        let preserved_pending_join = c.tasks.pending_join.take();
         *c.tasks = Box::default();
+        c.tasks.pending_join = preserved_pending_join;
         let use_async_aux = !debug_flags::is_set("SC_REV_REVERT");
         let cached_pubkey = a.audit_keypair.as_ref().map(|k| k.pubkey_hex.clone());
         let aux_tx = if use_async_aux {
@@ -1086,6 +1110,10 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     // The workbook now matches the disk, so earlier refusals no longer apply.
                     c.doc.collab.host_resume = None;
                     c.doc.collab.join_backoff = None;
+                    c.doc.collab.foreign_host_block = None;
+                    c.doc.collab.last_host_saved_hhmm = None;
+                    c.tasks.autosave_paused_for_foreign_host = None;
+                    c.tasks.rescue_copy_rejoin = None;
                     c.doc.load.show_load_diag = should_open_load_diag(&wb, &diag);
                     c.doc.load.load_diag = if diag.is_complete() { None } else { Some(*diag) };
                     let old_wb = std::mem::replace(c.wb, *wb);
@@ -1255,14 +1283,14 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     host.run_post_load_probes();
                 }
                 let post_collab = {
-                    let (c, _) = host.io_mut();
+                    let (c, a) = host.io_mut();
                     if c.tasks.pending_host {
                         c.tasks.pending_host = false;
                         c.doc.collab.awaiting_initial_discovery = false;
                         0u8
                     } else if let Some(addr) = c.tasks.pending_join.take() {
                         c.doc.collab.awaiting_initial_discovery = false;
-                        drop(c);
+                        drop((c, a));
                         host.set_join_addr(addr);
                         1u8
                     } else if c
@@ -1271,11 +1299,21 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                         .as_deref()
                         .is_some_and(session_lock::is_unc_path)
                     {
-                        // UNC 网络共享路径推迟至首帧渲染后的 SessionMonitor 异步发现，避免 SMB 元数据读取阻塞开表首帧
-                        c.doc.collab.auto_tick = None;
+                        let has_async_wake = c.doc.collab.host_start_wake_ctx.is_some()
+                            || a.shared_instance_state
+                                .as_ref()
+                                .and_then(|st| st.lock().ok().and_then(|g| g.wake_ctx.clone()))
+                                .is_some();
                         c.doc.collab.awaiting_initial_discovery =
                             c.net.is_none() && c.doc.collab.auto_share && !c.wb.dirty;
-                        2u8
+                        if has_async_wake {
+                            // 已有 UI 唤醒上下文时直接走异步 `cellan-host-preflight` 线程，零 UI 阻塞且无需干等 SessionMonitor ~1.9s 轮询
+                            3u8
+                        } else {
+                            // 无异步唤醒上下文时推迟至首帧渲染后的 SessionMonitor 异步发现，避免 SMB 元数据读取阻塞开表首帧
+                            c.doc.collab.auto_tick = None;
+                            2u8
+                        }
                     } else {
                         c.doc.collab.awaiting_initial_discovery = c.wb.path.is_some()
                             && c.net.is_none()
@@ -1343,6 +1381,12 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     }
                     c.doc.calc.manual_calc = c.wb.calc_manual;
                     c.workspace.wb_epoch += 1;
+                    if let Some(pending) = c.doc.collab.pending_host_start.as_mut()
+                        && pending.doc_uid == *c.doc_uid
+                        && pending.path == c.wb.path
+                    {
+                        pending.wb_epoch = c.workspace.wb_epoch;
+                    }
                     c.doc.calc.recalc_epoch_bumps = c.doc.calc.recalc_epoch_bumps.wrapping_add(1);
                     c.doc.calc.note_recalc_gen_bump();
                     c.doc.collab.history_last_epoch = c.workspace.wb_epoch;
@@ -1507,6 +1551,12 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     } else {
                         let mut deps_slot = Some(deps);
                         c.workspace.wb_epoch += 1;
+                        if let Some(pending) = c.doc.collab.pending_host_start.as_mut()
+                            && pending.doc_uid == *c.doc_uid
+                            && pending.path == c.wb.path
+                        {
+                            pending.wb_epoch = c.workspace.wb_epoch;
+                        }
                         c.doc.calc.recalc_epoch_bumps =
                             c.doc.calc.recalc_epoch_bumps.wrapping_add(1);
                         let xlinks_auto_updated: Vec<String> = wb
@@ -1909,6 +1959,10 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                         doc.state.collab.wb_base_hash = base_hash;
                         doc.state.collab.host_resume = None;
                         doc.state.collab.join_backoff = None;
+                        doc.state.collab.foreign_host_block = None;
+                        doc.state.collab.last_host_saved_hhmm = None;
+                        doc.core.tasks.autosave_paused_for_foreign_host = None;
+                        doc.core.tasks.rescue_copy_rejoin = None;
                         doc.state.load.show_load_diag = should_open_load_diag(&wb, &diag);
                         doc.state.load.clear_notice_tag("load_incomplete");
                         doc.state.load.load_diag =

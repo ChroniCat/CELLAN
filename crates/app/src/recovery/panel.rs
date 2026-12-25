@@ -456,6 +456,12 @@ fn healthy_autosave_backstop_wait(
             tasks,
             collab,
         )
+        || crate::collab_session::doc_foreign_host_blocks_direct_save(
+            wb.path.as_ref(),
+            net,
+            tasks,
+            collab,
+        )
     {
         return None;
     }
@@ -469,6 +475,7 @@ fn healthy_autosave_backstop_wait(
     if !enabled
         || tasks.autosave_retry_at.is_some()
         || tasks.autosave_paused_for_format.is_some()
+        || tasks.autosave_paused_for_foreign_host.is_some()
     {
         return None;
     }

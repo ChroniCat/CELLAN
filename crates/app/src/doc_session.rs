@@ -623,6 +623,26 @@ pub(crate) struct PendingCrossTabSheetMove {
     pub(crate) copy: bool,
 }
 
+/// 检测到其他用户正在主持同一共享文件而本标签页未加入时的具体拦截原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForeignHostBlockReason {
+    DirtyAutoJoinBlocked,
+    Firewalled,
+    JoinDenied,
+    HostDemoted,
+    SaveIntercepted,
+}
+
+/// 单文档记录的远端活跃宿主阻止信息（挂在 `DocCollabState` 的 `Option<Box<...>>` 中，保持栈尺寸极小）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ForeignHostBlock {
+    pub(crate) path: PathBuf,
+    pub(crate) host: String,
+    pub(crate) user: String,
+    pub(crate) session: String,
+    pub(crate) reason: ForeignHostBlockReason,
+}
+
 /// 单文档局域网协同会话、租约、文档/会话级发件箱、离线补发队列与同步基线状态。
 pub(crate) struct DocCollabState {
     pub(crate) peer: Option<Peer>,
@@ -778,6 +798,10 @@ pub(crate) struct DocCollabState {
     pub(crate) media: crate::collab_media::GuestMediaState,
     /// 单文档局域网协作会话边界单调代次（开房/升主/加入/全量快照/断线/拒绝/离房时严格递增）。
     pub(crate) collab_session_epoch: u64,
+    /// 未加入协作但检测到其他成员正在主持本文件时的直写拦截信息（跨切标签保留）。
+    pub(crate) foreign_host_block: Option<Box<ForeignHostBlock>>,
+    /// 作为协作访客时，最近一次收到主持人落盘回执的本地时间 `(时, 分)`（跨切标签保留）。
+    pub(crate) last_host_saved_hhmm: Option<(u8, u8)>,
 }
 
 /// 对同一张占用卡重复自动加入的退避状态。
@@ -906,7 +930,39 @@ impl DocCollabState {
             pending_dispatch: None,
             media: crate::collab_media::GuestMediaState::default(),
             collab_session_epoch: 0,
+            foreign_host_block: None,
+            last_host_saved_hhmm: None,
         }
+    }
+
+    pub(crate) fn set_foreign_host_block(
+        &mut self,
+        path: PathBuf,
+        host: String,
+        user: String,
+        session: String,
+        reason: ForeignHostBlockReason,
+    ) {
+        self.foreign_host_block = Some(Box::new(ForeignHostBlock {
+            path,
+            host,
+            user,
+            session,
+            reason,
+        }));
+    }
+
+    pub(crate) fn clear_foreign_host_block(&mut self) {
+        self.foreign_host_block = None;
+    }
+
+    pub(crate) fn foreign_host_for_path<'a>(
+        &'a self,
+        path: Option<&PathBuf>,
+    ) -> Option<&'a ForeignHostBlock> {
+        let path = path?;
+        let block = self.foreign_host_block.as_deref()?;
+        crate::single_instance::same_path_text(&block.path, path).then_some(block)
     }
 
     #[inline]

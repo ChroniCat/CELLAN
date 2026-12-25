@@ -166,7 +166,11 @@ fn large_autosave_allows_queued_ctrl_s_and_releases_slot_on_error() {
     assert!(!app.tasks.manual_save_queued && !app.tasks.large_autosave_running);
     wait_for_background_saves(&mut app);
     let failed = parked(&app, 0);
-    assert!(failed.core.wb.dirty && failed.core.tasks.autosave_retry_at.is_some());
+    assert!(
+        failed.core.wb.dirty
+            && failed.core.tasks.autosave_paused_for_foreign_host.is_some()
+            && failed.core.tasks.autosave_retry_at.is_none()
+    );
     assert!(!failed.core.tasks.large_autosave_running && !blocked.exists());
     assert_eq!(sheetcore::xlsx::load(&manual).unwrap().sheet(0).value(0, 0), Value::Number(8.0));
 }
@@ -191,10 +195,14 @@ fn autosave_probes_a_foreign_host_only_after_idle_and_backoff() {
     assert!(listener.accept().is_ok());
     assert!(app.tasks.saving.is_none() && app.wb.dirty);
     assert!(app.status.contains("阻止直接覆盖"));
+    assert!(
+        app.tasks.autosave_paused_for_foreign_host.is_some()
+            && app.tasks.autosave_retry_at.is_none()
+    );
     app.tick_autosave(None);
     assert!(app.tasks.saving.is_none());
     assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
-    // A retry delay belongs only to the workbook whose save failed.
+    // A foreign-host pause belongs only to the workbook whose save was blocked.
     app.workspace.has_open_workbook = true;
     app.open_in_new_tab(PathBuf::new());
     let second = env.path("second.xlsx");
@@ -207,7 +215,8 @@ fn autosave_probes_a_foreign_host_only_after_idle_and_backoff() {
     drop(listener);
     session_lock::remove(&path);
     app.switch_tab(0);
-    app.tasks.autosave_retry_at = Some(Instant::now());
+    app.doc.collab.clear_foreign_host_block();
+    app.tasks.clear_foreign_host_autosave_pause();
     app.tick_autosave(None);
     wait_for_background_saves(&mut app);
     assert!(path.is_file() && !app.wb.dirty);

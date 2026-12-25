@@ -90,7 +90,34 @@ pub(crate) fn update_window_title(host: &mut impl DocIoHost, ctx: &egui::Context
                 " · Connected to shared session",
             ));
         }
-    } else if let Some(who) = &c.doc.collab.remote_editor {
+    } else if let Some(who) = c
+        .doc
+        .collab
+        .foreign_host_for_path(c.wb.path.as_ref())
+        .map(|b| {
+            if !b.user.trim().is_empty() {
+                b.user.trim()
+            } else {
+                b.host.trim()
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            c.tasks
+                .foreign_host_autosave_paused_for(c.wb.path.as_ref())
+                .then(|| c.tasks.autosave_paused_for_foreign_host.as_deref())
+                .flatten()
+                .map(|p| {
+                    if !p.user.trim().is_empty() {
+                        p.user.trim()
+                    } else {
+                        p.host.trim()
+                    }
+                })
+                .filter(|s| !s.is_empty())
+        })
+        .or(c.doc.collab.remote_editor.as_deref())
+    {
         if en {
             title.push_str(&format!(" · {who} is editing"));
         } else {

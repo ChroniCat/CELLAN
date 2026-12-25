@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use sheetcore::Workbook;
 
-use crate::doc_session::{DocCollabState, DocSession};
+use crate::doc_session::{DocCollabState, DocSession, ForeignHostBlockReason};
 use crate::document_tasks::DocumentTasks;
 use crate::net;
 
@@ -837,6 +837,157 @@ pub(crate) fn doc_shared_source_requires_host(
     net.is_none_or(|n| !n.hosting)
         && (tasks.autosave_after_detach == Some(false)
             || is_doc_shared_client_source(doc_uid, wb_path, collab))
+}
+
+/// 当前未连入协作的文档是否因检测到他人在主持协作而禁止自动直写覆盖原文件。
+pub(crate) fn doc_foreign_host_blocks_direct_save(
+    wb_path: Option<&PathBuf>,
+    net: Option<&net::Net>,
+    tasks: &DocumentTasks,
+    collab: &DocCollabState,
+) -> bool {
+    net.is_none()
+        && (tasks.foreign_host_autosave_paused_for(wb_path)
+            || collab.foreign_host_for_path(wb_path).is_some())
+}
+
+/// 顶部自动保存开关、顶部共享胶囊与底部状态栏共享的单一协作保存状态真源。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CollabSaveStatus {
+    LocalStandalone,
+    Discovering,
+    BlockedByForeignHost {
+        user: String,
+        host: String,
+        dirty: bool,
+        firewalled: bool,
+    },
+    DetachedSharedSource {
+        dirty: bool,
+    },
+    Hosting {
+        peers: usize,
+        dirty: bool,
+    },
+    GuestDisconnected {
+        dirty: bool,
+    },
+    GuestSyncing,
+    GuestSyncedUnsyncedLocal,
+    GuestSyncedWaitingHostSave {
+        requesting_save: bool,
+        last_saved_hhmm: Option<(u8, u8)>,
+    },
+    GuestSyncedHostSaved {
+        last_saved_hhmm: Option<(u8, u8)>,
+    },
+}
+
+/// 统一计算当前文档的协作与保存状态真源。
+pub(crate) fn compute_collab_save_status(
+    doc_uid: u64,
+    doc_gen: u64,
+    wb: &Workbook,
+    net: Option<&net::Net>,
+    tasks: &DocumentTasks,
+    collab: &DocCollabState,
+) -> CollabSaveStatus {
+    if let Some(n) = net {
+        if n.hosting {
+            if collab.room_lost {
+                return CollabSaveStatus::GuestDisconnected { dirty: wb.dirty };
+            }
+            return CollabSaveStatus::Hosting {
+                peers: collab.peers_list.len().max(1),
+                dirty: wb.dirty,
+            };
+        }
+        if collab.room_lost || (!n.is_live() && collab.joined_doc) {
+            return CollabSaveStatus::GuestDisconnected { dirty: wb.dirty };
+        }
+        if !n.is_live()
+            || !collab.joined_doc
+            || collab.in_snapshot
+            || !collab.outbox.is_empty()
+            || n.has_unconfirmed_guest_edits()
+            || !collab.shift_intro.pending_pivot_sync.is_empty()
+        {
+            return CollabSaveStatus::GuestSyncing;
+        }
+        if wb.dirty && !doc_host_receipt_covers_workbook(doc_uid, doc_gen, wb, collab) {
+            return CollabSaveStatus::GuestSyncedUnsyncedLocal;
+        }
+        if wb.dirty || collab.delegated_save_pending.is_some() {
+            return CollabSaveStatus::GuestSyncedWaitingHostSave {
+                requesting_save: collab.delegated_save_pending.is_some(),
+                last_saved_hhmm: collab.last_host_saved_hhmm,
+            };
+        }
+        return CollabSaveStatus::GuestSyncedHostSaved {
+            last_saved_hhmm: collab.last_host_saved_hhmm,
+        };
+    }
+
+    if collab.room_lost {
+        return CollabSaveStatus::GuestDisconnected { dirty: wb.dirty };
+    }
+
+    if let Some(block) = collab.foreign_host_for_path(wb.path.as_ref()) {
+        let pause = tasks
+            .foreign_host_autosave_paused_for(wb.path.as_ref())
+            .then(|| tasks.autosave_paused_for_foreign_host.as_deref())
+            .flatten();
+        let user = if !block.user.is_empty() {
+            block.user.clone()
+        } else if let Some(u) = pause.map(|p| p.user.as_str()).filter(|s| !s.is_empty()) {
+            u.to_string()
+        } else {
+            collab.remote_editor.clone().unwrap_or_default()
+        };
+        let host = if !block.host.is_empty() {
+            block.host.clone()
+        } else {
+            pause.map(|p| p.host.clone()).unwrap_or_default()
+        };
+        return CollabSaveStatus::BlockedByForeignHost {
+            user,
+            host,
+            dirty: wb.dirty,
+            firewalled: block.reason == ForeignHostBlockReason::Firewalled
+                || collab.fw_blocked_peer.is_some(),
+        };
+    }
+
+    if tasks.foreign_host_autosave_paused_for(wb.path.as_ref())
+        && let Some(pause) = tasks.autosave_paused_for_foreign_host.as_deref()
+    {
+        let user = if !pause.user.is_empty() {
+            pause.user.clone()
+        } else {
+            collab.remote_editor.clone().unwrap_or_default()
+        };
+        return CollabSaveStatus::BlockedByForeignHost {
+            user,
+            host: pause.host.clone(),
+            dirty: wb.dirty,
+            firewalled: collab.fw_blocked_peer.is_some(),
+        };
+    }
+
+    if doc_shared_source_requires_host(doc_uid, wb.path.as_ref(), net, tasks, collab) {
+        return CollabSaveStatus::DetachedSharedSource { dirty: wb.dirty };
+    }
+
+    if collab.awaiting_initial_discovery
+        || collab
+            .pending_host_start
+            .as_ref()
+            .is_some_and(|p| p.doc_uid == doc_uid)
+    {
+        return CollabSaveStatus::Discovering;
+    }
+
+    CollabSaveStatus::LocalStandalone
 }
 
 /// 目标文档是否仅包含已发送给协作房间的修改。其中的透视表修改可能仍在等待主持人确认

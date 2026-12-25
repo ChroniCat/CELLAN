@@ -363,6 +363,9 @@ pub fn tr_status(raw: &str) -> String {
         "主持人已保存共享工作簿" => return "Host saved shared workbook".to_string(),
         "已向主持人发送保存请求…" => return "Save request sent to host…".to_string(),
         "已退出局域网协作会话" => return "Left LAN collaboration session".to_string(),
+        "已另存本地副本，正在重新加载原文件并加入协作…" => {
+            return "Local copy saved; reloading original file to join collaboration…".to_string();
+        }
         "已取消保存" => return "Save cancelled".to_string(),
         "已取消打开" => return "Open cancelled".to_string(),
         "正在取消重算…" => return "Cancelling recalculation…".to_string(),
@@ -477,6 +480,24 @@ pub fn tr_status(raw: &str) -> String {
     }
     if let Some(rest) = raw.strip_prefix("正在重算 ").and_then(|s| s.strip_suffix("（Esc 取消）")) {
         return format!("Recalculating {rest} (Esc to cancel)");
+    }
+    if raw.contains("正在主持此文件的实时协作") {
+        let trimmed = raw
+            .strip_prefix("保存失败：")
+            .or_else(|| raw.strip_prefix("保存失败:"))
+            .unwrap_or(raw)
+            .trim();
+        if let Some((who, host)) = crate::document_tasks::parse_foreign_host_save_error(trimmed) {
+            let who_host = match (who.is_empty(), host.is_empty()) {
+                (false, false) => format!("{who} ({host})"),
+                (false, true) => who,
+                (true, false) => host,
+                (true, true) => "another user".to_string(),
+            };
+            return format!(
+                "Save blocked: {who_host} is hosting live collaboration for this file. Join collaboration or Save As a copy."
+            );
+        }
     }
     let text = tr_dynamic_label(raw);
     match status_dict::protected_text(raw) {

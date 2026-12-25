@@ -160,6 +160,14 @@ pub(crate) struct MembersWindowCtx<'a> {
     /// 相邻代际（`N ↔ N-1` 或 `N ↔ N+1`）互通时的非阻塞升级引导文案
     pub(crate) protocol_notice: Option<String>,
     pub(crate) peers: Vec<MembersPeerRow>,
+    /// 未连入协作时探测到的活跃远端主持人地址（来源：`foreign_host_block` / `autosave_paused_for_foreign_host` / `.lock` 探针）
+    pub(crate) detected_host_addr: Option<String>,
+    /// 探测到的远端主持人显示名
+    pub(crate) detected_host_user: Option<String>,
+    /// 远端主持人阻止直写/自动加入的原因（用于区分防火墙拦截与本地未保存改动等）
+    pub(crate) detected_host_reason: Option<crate::doc_session::ForeignHostBlockReason>,
+    /// 当前标签页是否存在尚未保存的本地改动
+    pub(crate) has_unsaved_local_edits: bool,
 }
 
 /// 成员协作窗口向宿主返回的动作。
@@ -173,6 +181,10 @@ pub(crate) enum MembersUiAction {
     JoinShared,
     PasteAndJoinInNewTab,
     JoinSharedInNewTab,
+    JoinDetectedHostClean(String),
+    SaveCopyAndJoinDetectedHost(String),
+    DiscardLocalAndJoinDetectedHost(String),
+    SaveAsCopy,
     OpenNewWindow,
     LeaveSession,
     RequestHostSave,
@@ -335,6 +347,10 @@ pub(crate) fn show(
     let mut do_paste_join = false;
     let mut do_join_new_tab = false;
     let mut do_paste_join_new_tab = false;
+    let mut do_join_detected_clean: Option<String> = None;
+    let mut do_save_copy_and_join: Option<String> = None;
+    let mut do_discard_and_join: Option<String> = None;
+    let mut do_save_as_copy = false;
     let mut do_new_window = false;
     let mut do_leave = false;
     let mut do_request_host_save = false;
@@ -349,6 +365,7 @@ pub(crate) fn show(
     let copied_id = egui::Id::new("share_panel_copied_at");
     let folder_opts_id = egui::Id::new("share_panel_folder_opts_open");
     let confirm_stop_id = egui::Id::new("share_panel_confirm_stop_host");
+    let confirm_discard_id = egui::Id::new("members_discard_join_confirm");
     let edit_name_open_id = egui::Id::new("share_panel_edit_name_open");
     let edit_name_buf_id = egui::Id::new("share_panel_edit_name_buf");
     let edit_name_err_id = egui::Id::new("share_panel_edit_name_err");
@@ -366,6 +383,18 @@ pub(crate) fn show(
         ctx.data(|d| d.get_temp::<bool>(confirm_stop_id).unwrap_or(false))
     } else {
         ctx.data_mut(|d| d.remove_temp::<bool>(confirm_stop_id));
+        false
+    };
+    let detected_host_active = !state.connected
+        && !state.show_home_join_card
+        && state
+            .detected_host_addr
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    let confirm_discard = if detected_host_active && state.has_unsaved_local_edits {
+        ctx.data(|d| d.get_temp::<bool>(confirm_discard_id).unwrap_or(false))
+    } else {
+        ctx.data_mut(|d| d.remove_temp::<bool>(confirm_discard_id));
         false
     };
 
@@ -614,6 +643,168 @@ pub(crate) fn show(
                     },
                 );
             } else if !state.connected {
+                // 0. 探测到远端活跃主持人时的置顶恢复卡片（自动回填 join_addr，提供一键加入/另存副本后加入/二次确认放弃加入）
+                if let Some(host_addr) = state
+                    .detected_host_addr
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if state.join_addr.trim().is_empty() {
+                        *state.join_addr = host_addr.to_string();
+                    }
+                    let who = state
+                        .detected_host_user
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(tr("其他成员", "Another user"));
+                    let is_firewalled = state.detected_host_reason
+                        == Some(crate::doc_session::ForeignHostBlockReason::Firewalled);
+                    let card_title = if en {
+                        format!("{who} ({host_addr}) is hosting this file")
+                    } else {
+                        format!("检测到 {who}（{host_addr}）正在主持此文件")
+                    };
+                    egui::Frame::NONE
+                        .fill(pal.warn_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.warn_border()))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_top(|ui| {
+                                let (irect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                ui_icons::draw_warn_vector(ui.painter(), irect, pal.warn_fg);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&card_title)
+                                            .font(ui_kit::medium_in(ctx, 13.0))
+                                            .color(pal.warn_fg),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            ui.add_space(5.0);
+                            if is_firewalled {
+                                let fw_msg = if en {
+                                    format!(
+                                        "The host's firewall may be blocking LAN collaboration ports (7878–7898). Ask {who} to click Allow Firewall, then retry joining or save a local copy."
+                                    )
+                                } else {
+                                    format!(
+                                        "主持人本机防火墙可能拦截了局域网协作端口（7878–7898）。请提醒 {who} 点击「放行防火墙」后重试加入；在此期间直接覆盖原文件会被阻止，你也可以先另存本地副本。"
+                                    )
+                                };
+                                ui.label(egui::RichText::new(fw_msg).size(12.0).color(pal.text));
+                            } else if state.has_unsaved_local_edits {
+                                ui.label(
+                                    egui::RichText::new(tr(
+                                        "本地未保存改动已受保护，直接覆盖原文件已被阻止。请选择先另存本地副本并加入、仅另存为副本，或放弃本地改动后加入协作：",
+                                        "Your local unsaved edits are protected and direct overwrite of the original file is blocked. Save a local copy and join, save a copy only, or discard local edits to join:",
+                                    ))
+                                    .size(12.0)
+                                    .color(pal.text),
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(tr(
+                                        "当前标签页尚未加入该实时协作会话，直接保存原文件会被阻止。请立即加入协作或另存为独立本地副本：",
+                                        "This tab has not joined the live collaboration session yet and direct saves are blocked. Join now or save a local copy:",
+                                    ))
+                                    .size(12.0)
+                                    .color(pal.text),
+                                );
+                            }
+                            ui.add_space(8.0);
+                            if state.has_unsaved_local_edits {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui_kit::primary_button(
+                                        ui,
+                                        tr("先另存本地副本并加入", "Save Local Copy & Join"),
+                                    )
+                                    .clicked()
+                                    {
+                                        ctx.data_mut(|d| d.insert_temp(confirm_discard_id, false));
+                                        do_save_copy_and_join = Some(host_addr.to_string());
+                                    }
+                                    if ui_kit::secondary_button(
+                                        ui,
+                                        tr("仅另存为副本", "Save Copy Only"),
+                                    )
+                                    .clicked()
+                                    {
+                                        ctx.data_mut(|d| d.insert_temp(confirm_discard_id, false));
+                                        do_save_as_copy = true;
+                                    }
+                                    if !confirm_discard
+                                        && ui_kit::danger_button(
+                                            ui,
+                                            tr("放弃本地改动并加入", "Discard & Join"),
+                                            false,
+                                        )
+                                        .clicked()
+                                    {
+                                        ctx.data_mut(|d| d.insert_temp(confirm_discard_id, true));
+                                    }
+                                });
+                                if confirm_discard {
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(tr(
+                                                "确认放弃本地未保存改动并加入？",
+                                                "Discard local unsaved edits and join?",
+                                            ))
+                                            .size(11.0)
+                                            .color(pal.err_fg),
+                                        );
+                                        if ui_kit::danger_button(
+                                            ui,
+                                            tr("确认放弃并加入", "Confirm Discard & Join"),
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            ctx.data_mut(|d| {
+                                                d.insert_temp(confirm_discard_id, false)
+                                            });
+                                            do_discard_and_join = Some(host_addr.to_string());
+                                        }
+                                        if ui_kit::secondary_button(ui, tr("取消", "Cancel"))
+                                            .clicked()
+                                        {
+                                            ctx.data_mut(|d| {
+                                                d.insert_temp(confirm_discard_id, false)
+                                            });
+                                        }
+                                    });
+                                }
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    let join_label = if is_firewalled {
+                                        tr("重试加入协作", "Retry Joining")
+                                    } else {
+                                        tr("立即加入协作", "Join Collaboration Now")
+                                    };
+                                    if ui_kit::primary_button(ui, join_label).clicked() {
+                                        do_join_detected_clean = Some(host_addr.to_string());
+                                    }
+                                    if ui_kit::secondary_button(
+                                        ui,
+                                        tr("另存为副本", "Save Copy"),
+                                    )
+                                    .clicked()
+                                    {
+                                        do_save_as_copy = true;
+                                    }
+                                });
+                            }
+                        });
+                    ui.add_space(10.0);
+                }
+
                 // 1. 主推卡片：仅共享当前这一个表格（不共享文件夹）
                 egui::Frame::NONE
                     .fill(pal.accent_tint)
@@ -1457,12 +1648,25 @@ pub(crate) fn show(
     if !open {
         ctx.data_mut(|d| {
             d.insert_temp(confirm_stop_id, false);
+            d.insert_temp(confirm_discard_id, false);
             d.insert_temp(edit_name_open_id, false);
         });
         if state.home_joining {
             actions.push(MembersUiAction::ClosedWhileHomeJoining);
         }
         *state.open = false;
+    }
+    if open && let Some(addr) = do_join_detected_clean {
+        actions.push(MembersUiAction::JoinDetectedHostClean(addr));
+    }
+    if open && let Some(addr) = do_save_copy_and_join {
+        actions.push(MembersUiAction::SaveCopyAndJoinDetectedHost(addr));
+    }
+    if open && let Some(addr) = do_discard_and_join {
+        actions.push(MembersUiAction::DiscardLocalAndJoinDetectedHost(addr));
+    }
+    if open && do_save_as_copy {
+        actions.push(MembersUiAction::SaveAsCopy);
     }
     if open && !do_paste_join && do_join {
         actions.push(MembersUiAction::JoinShared);
@@ -1528,6 +1732,10 @@ mod tests {
                 join_err: String::new(),
                 protocol_notice: None,
                 peers: Vec::new(),
+                detected_host_addr: None,
+                detected_host_user: None,
+                detected_host_reason: None,
+                has_unsaved_local_edits: false,
             };
             let draw = |state: &mut MembersWindowCtx<'_>, events| {
                 let mut actions = Vec::new();
@@ -1646,6 +1854,10 @@ mod tests {
                         locked: false,
                         target: Some((0, "Sheet1".into(), 0, 0)),
                     }],
+                    detected_host_addr: None,
+                    detected_host_user: None,
+                    detected_host_reason: None,
+                    has_unsaved_local_edits: false,
                 },
             );
         });
@@ -1692,6 +1904,10 @@ mod tests {
                     join_err: "协作协议版本不兼容：协作宿主协议代际过旧（宿主为第 1 代，最低要求第 2 代），请升级宿主后加入".into(),
                     protocol_notice: None,
                     peers: Vec::new(),
+                    detected_host_addr: None,
+                    detected_host_user: None,
+                    detected_host_reason: None,
+                    has_unsaved_local_edits: false,
                 },
             );
         });
@@ -1723,6 +1939,10 @@ mod tests {
                     join_err: "协作协议版本不兼容：当前客户端协作协议代际（第 3 代）低于房间最低要求（第 4 代），请升级客户端后加入".into(),
                     protocol_notice: None,
                     peers: Vec::new(),
+                    detected_host_addr: None,
+                    detected_host_user: None,
+                    detected_host_reason: None,
+                    has_unsaved_local_edits: false,
                 },
             );
         });
@@ -1767,6 +1987,10 @@ mod tests {
                         locked: false,
                         target: Some((0, "Sheet1".into(), 0, 0)),
                     }],
+                    detected_host_addr: None,
+                    detected_host_user: None,
+                    detected_host_reason: None,
+                    has_unsaved_local_edits: false,
                 },
             );
         });
@@ -1827,6 +2051,10 @@ mod tests {
                         join_err: String::new(),
                         protocol_notice: None,
                         peers: Vec::new(),
+                        detected_host_addr: None,
+                        detected_host_user: None,
+                        detected_host_reason: None,
+                        has_unsaved_local_edits: false,
                     },
                 );
             }));
@@ -1871,6 +2099,10 @@ mod tests {
                         join_err: String::new(),
                         protocol_notice: None,
                         peers: Vec::new(),
+                        detected_host_addr: None,
+                        detected_host_user: None,
+                        detected_host_reason: None,
+                        has_unsaved_local_edits: false,
                     },
                 );
             }));
@@ -1928,6 +2160,10 @@ mod tests {
                     join_err: String::new(),
                     protocol_notice: None,
                     peers: Vec::new(),
+                    detected_host_addr: None,
+                    detected_host_user: None,
+                    detected_host_reason: None,
+                    has_unsaved_local_edits: false,
                 },
             );
             blocking_idle = ui_kit::is_dialog_blocking(ctx);
@@ -1961,6 +2197,10 @@ mod tests {
                     join_err: String::new(),
                     protocol_notice: None,
                     peers: Vec::new(),
+                    detected_host_addr: None,
+                    detected_host_user: None,
+                    detected_host_reason: None,
+                    has_unsaved_local_edits: false,
                 },
             );
             blocking_live = ui_kit::is_dialog_blocking(ctx);
