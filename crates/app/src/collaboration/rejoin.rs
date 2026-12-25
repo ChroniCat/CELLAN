@@ -366,7 +366,9 @@ impl SheetApp {
         }
         let Some(peer) = self.doc.collab.peer.as_ref() else { return };
         // ts = 1 是宿主播种的磁盘基准格；ts <= acked_ts 已由宿主确认提交，均不属于待补发的断线编辑
-        let sorts = self.net.as_ref().map(|n| n.sort_clock_ranges()).unwrap_or_default();
+        let sorts = normalize_sort_clock_ranges(
+            self.net.as_ref().map(|n| n.sort_clock_ranges()).unwrap_or_default(),
+        );
         let pre_shift_stale_ts = self.doc.collab.shift_intro.pre_shift_stale_ts;
         // A live shift has already isolated the conflicting queue entries.
         // The surviving, never-submitted cells are valid in the new epoch.
@@ -1695,5 +1697,63 @@ impl SheetApp {
         } else if replayed_count > 0 {
             self.set_status_info(format!("已重新连上，补发了断线期间的 {} 处修改", replayed_count));
         }
+    }
+}
+
+/// Normalize half-open `[first, end)` sort timestamp intervals into sorted, merged,
+/// non-overlapping ranges so `partition_point` lookup is always exact even after
+/// out-of-order or overlapping range insertions.
+fn normalize_sort_clock_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.retain(|&(first, end)| first < end);
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    if !ranges.windows(2).all(|w| w[0].0 <= w[1].0) {
+        ranges.sort_unstable_by_key(|&(first, _)| first);
+    }
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (first, end) in ranges {
+        if let Some(last) = merged.last_mut()
+            && first <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((first, end));
+        }
+    }
+    merged
+}
+
+#[cfg(test)]
+mod m17_sort_range_tests {
+    use super::normalize_sort_clock_ranges;
+
+    fn contains_ts(ranges: &[(u64, u64)], ts: u64) -> bool {
+        let i = ranges.partition_point(|(first, _)| *first <= ts);
+        i > 0 && ts < ranges[i - 1].1
+    }
+
+    #[test]
+    fn m17_normalize_sort_clock_ranges_handles_unsorted_overlapping_and_inverted_intervals() {
+        let raw = vec![
+            (500, 510),
+            (100, 120),
+            (115, 130),
+            (130, 140),
+            (50, 50),  // empty
+            (80, 70),  // inverted
+            (505, 508), // nested inside [500, 510)
+        ];
+        let norm = normalize_sort_clock_ranges(raw);
+        assert_eq!(norm, vec![(100, 140), (500, 510)]);
+        assert!(!contains_ts(&norm, 99));
+        assert!(contains_ts(&norm, 100));
+        assert!(contains_ts(&norm, 125));
+        assert!(contains_ts(&norm, 139));
+        assert!(!contains_ts(&norm, 140));
+        assert!(!contains_ts(&norm, 499));
+        assert!(contains_ts(&norm, 500));
+        assert!(contains_ts(&norm, 509));
+        assert!(!contains_ts(&norm, 510));
     }
 }

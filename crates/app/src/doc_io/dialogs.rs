@@ -761,14 +761,26 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
     let mut open_win = true;
     let mut action = 0;
     let title = tabs::tab_title(host, idx);
-    let (retry, has_saveable_path, close_save_error) = {
+    let (retry, has_saveable_path, close_save_error, missing_media_detached) = {
         let (c, _) = host.io_mut();
         let retry = c.workspace.close_save_error.is_some();
-        let has_saveable_path = match &mut c.workspace.tabs[idx] {
-            TabSlot::Active => c.tasks.can_save_original(c.wb),
-            TabSlot::Parked(doc) => doc.core.tasks.can_save_original(&doc.core.wb),
+        let (has_saveable_path, missing_media_detached) = match &mut c.workspace.tabs[idx] {
+            TabSlot::Active => (
+                c.tasks.can_save_original(c.wb),
+                c.net.is_none() && save::has_unhydrated_remote_media(c.wb, &c.doc.collab.media),
+            ),
+            TabSlot::Parked(doc) => (
+                doc.core.tasks.can_save_original(&doc.core.wb),
+                doc.core.net.is_none()
+                    && save::has_unhydrated_remote_media(&doc.core.wb, &doc.state.collab.media),
+            ),
         };
-        (retry, has_saveable_path, c.workspace.close_save_error.clone())
+        (
+            retry,
+            has_saveable_path,
+            c.workspace.close_save_error.clone(),
+            missing_media_detached,
+        )
     };
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         action = 3;
@@ -813,6 +825,15 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
                 if ui_kit::secondary_button(ui, tr("不保存", "Don't Save")).clicked() {
                     action = 2;
                 }
+                if missing_media_detached
+                    && ui_kit::secondary_button(
+                        ui,
+                        tr("不含缺失图片另存", "Save without missing pictures"),
+                    )
+                    .clicked()
+                {
+                    action = 5;
+                }
                 if (retry || has_saveable_path)
                     && ui_kit::secondary_button(ui, tr("另存为", "Save As")).clicked()
                 {
@@ -852,6 +873,22 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
         c.workspace.save_all_before_exit = exiting;
         exiting
     };
+    if action == 5 {
+        {
+            let (c, _) = host.io_mut();
+            c.workspace.save_all_before_exit = false;
+            c.workspace.prompt_next_dirty_on_exit = false;
+            c.workspace.pending_tab_closes.retain(|&pending| pending != uid);
+        }
+        if idx != host.io_ref().0.workspace.active_tab {
+            tabs::switch_tab(host, idx);
+        }
+        if tabs::tab_uid(host, idx) == Some(host.io_ref().0.doc_uid) {
+            save::save_copy_without_missing_pictures(host);
+        }
+        ctx.request_repaint();
+        return;
+    }
     if action == 2 {
         {
             let (c, a) = host.io_mut();
@@ -1338,15 +1375,28 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
         return;
     }
     let downloading = state.downloading;
+    let can_cancel_download = state.can_cancel_download();
     let dirty = c.workspace.tabs.iter().position(|tab| match tab {
         TabSlot::Active => c.workspace.has_open_workbook && c.wb.dirty,
         TabSlot::Parked(d) => d.core.wb.dirty,
     });
+    let dirty_missing_media = dirty.is_some_and(|idx| match &c.workspace.tabs[idx] {
+        TabSlot::Active => {
+            c.net.is_none() && save::has_unhydrated_remote_media(c.wb, &c.doc.collab.media)
+        }
+        TabSlot::Parked(d) => {
+            d.core.net.is_none()
+                && save::has_unhydrated_remote_media(&d.core.wb, &d.state.collab.media)
+        }
+    });
     let mut save_copy = None;
+    let mut save_without_missing = None;
     let mut do_install = false;
     let mut do_restart = false;
     let mut do_save = false;
     let mut do_recheck = false;
+    let mut do_cancel_download = false;
+    let mut do_switch_source = false;
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
     ui_kit::window(ctx, tr("软件更新", "Software Update"), 456.0)
@@ -1370,10 +1420,19 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                     ui.label(name.to_string_lossy());
                 }
                 ui.add_enabled_ui(!c.workspace.save_all_before_exit, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         do_save = ui_kit::secondary_button(ui, tr("保存更改", "Save changes")).clicked();
                         if ui_kit::secondary_button(ui, tr("另存为副本", "Save a copy")).clicked() {
                             save_copy = Some(idx);
+                        }
+                        if dirty_missing_media
+                            && ui_kit::secondary_button(
+                                ui,
+                                tr("不含缺失图片另存", "Save without missing pictures"),
+                            )
+                            .clicked()
+                        {
+                            save_without_missing = Some(idx);
                         }
                     });
                 });
@@ -1535,10 +1594,27 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                         do_install = true;
                     }
                 });
+            } else if can_cancel_download {
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, tr("切换更新源", "Switch source")).clicked() {
+                        do_switch_source = true;
+                    }
+                    if ui_kit::secondary_button(ui, tr("取消下载", "Cancel download")).clicked() {
+                        do_cancel_download = true;
+                    }
+                });
             }
         });
 
-    if let Some(idx) = save_copy {
+    if let Some(idx) = save_without_missing {
+        let uid = tabs::tab_uid(host, idx);
+        if idx != host.io_ref().0.workspace.active_tab {
+            tabs::switch_tab(host, idx);
+        }
+        if uid == Some(host.io_ref().0.doc_uid) {
+            save::save_copy_without_missing_pictures(host);
+        }
+    } else if let Some(idx) = save_copy {
         let uid = tabs::tab_uid(host, idx);
         if idx != host.io_ref().0.workspace.active_tab {
             tabs::switch_tab(host, idx);
@@ -1554,6 +1630,39 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
         tabs::restart_for_update_now(host, ctx);
     } else if do_recheck {
         tabs::spawn_update_check(host, true, Some(ctx.clone()));
+    } else if do_cancel_download || do_switch_source {
+        let was_http_or_shared = {
+            let (c, a) = host.io_mut();
+            let (cancelled_peer, was_http_or_shared) = a.update_ui.cancel_download(do_switch_source);
+            if let Some((attempt, owner)) = cancelled_peer {
+                let peer_net = if owner == Some(*c.doc_uid) {
+                    c.net.as_ref()
+                } else {
+                    c.workspace.tabs.iter().find_map(|tab| match tab {
+                        TabSlot::Parked(doc) if Some(doc.core.doc_uid) == owner => {
+                            doc.core.net.as_ref()
+                        }
+                        _ => None,
+                    })
+                };
+                if let Some(net) = peer_net {
+                    net.cancel_peer_update(attempt);
+                }
+            }
+            *c.status = if do_switch_source {
+                tr("已取消当前下载，正在检查其他更新源…", "Download cancelled; checking sources…")
+                    .into()
+            } else {
+                tr("已取消更新下载", "Update download cancelled").into()
+            };
+            was_http_or_shared
+        };
+        if was_http_or_shared {
+            update::request_cancel_http_download();
+        }
+        if do_switch_source {
+            tabs::spawn_update_check(host, true, Some(ctx.clone()));
+        }
     }
 }
 

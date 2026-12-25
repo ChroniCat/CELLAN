@@ -1344,6 +1344,8 @@ pub(crate) struct UpdateUiState {
     next_check: Option<std::time::Instant>,
     peer_doc_uid: Option<u64>,
     peer_transfer: Option<(u64, std::time::Instant)>,
+    peer_transfer_started: Option<(u64, std::time::Instant)>,
+    peer_installing: bool,
 }
 
 /// `CentralPanel` 前后用于同帧同步顶部编辑栏/功能区/浮窗/对话框状态的紧凑快照键（避免超过 12 元组限制）。
@@ -16982,6 +16984,20 @@ impl HostHeartbeat {
                     return;
                 }
 
+                // H1: 一旦真实墙钟失联达到 STALE_SECS，期间可能已有接任者保存后退出/崩溃，
+                // 或被外部程序（如 Excel/WPS）改写原文件；即使此刻未发现存活的外部卡，也必须
+                // 立即自围栏并交由 HostResume 在 `.elect` 保护下重验磁盘摘要，绝不静默续卡或重持 WriteGuard。
+                if superseded {
+                    self_fence_and_wait(
+                        write_guard,
+                        "协作主持租约在休眠或长时间中断期间已超过有效期，已自动退出主持以便重新核验原文件后再恢复共享"
+                            .to_string(),
+                        last_blocked.is_some(),
+                        reported_publish_err.is_some(),
+                    );
+                    return;
+                }
+
                 // 2) 刷新 `.lock`（含实时人数）与 `.elect`，双向核验租约续期成功；
                 //    持续超过 `lease_timeout`（默认 20s == STALE_SECS）即自我隔离并释放 `WriteGuard`。
                 let skip_publish = skip_publish_reason.is_some();
@@ -17530,27 +17546,40 @@ impl SessionMonitor {
                         }
 
                         if !cfg.connected {
-                            let ed = foreign_info.and_then(|i| {
-                                let live = match probed_liveness {
-                                    Some(session_lock::HostLiveness::Reachable)
-                                    | Some(session_lock::HostLiveness::UnreachableButFresh) => true,
-                                    Some(session_lock::HostLiveness::Dead) => false,
-                                    None => {
-                                        session_lock::is_fresh(i)
-                                            || (auto_due
-                                                && probe_cache.probe_host_for_file(path, i)
-                                                    != session_lock::HostLiveness::Dead)
-                                    }
-                                };
-                                if !live {
-                                    None
-                                } else if i.user.is_empty() {
-                                    Some(i.machine.clone())
-                                } else {
-                                    Some(i.user.clone())
+                            let ed_update: Option<Option<String>> = match foreign_info {
+                                None => Some(None),
+                                Some(i) => {
+                                    let live = match probed_liveness {
+                                        Some(session_lock::HostLiveness::Reachable)
+                                        | Some(session_lock::HostLiveness::UnreachableButFresh) => {
+                                            Some(true)
+                                        }
+                                        Some(session_lock::HostLiveness::Dead) => Some(false),
+                                        None if auto_due => {
+                                            next_last_check = Some(std::time::Instant::now());
+                                            Some(
+                                                probe_cache.probe_host_for_file(path, i)
+                                                    != session_lock::HostLiveness::Dead,
+                                            )
+                                        }
+                                        // 节流窗口内不回落到未探活的 `is_fresh(i)`，保持 `last_editor` 不变，
+                                        // 防止刚崩溃或端口复用的旧卡在 150ms 唤醒时闪出假 `RemoteEditor(Some)`。
+                                        None => None,
+                                    };
+                                    live.map(|is_live| {
+                                        if !is_live {
+                                            None
+                                        } else if i.user.is_empty() {
+                                            Some(i.machine.clone())
+                                        } else {
+                                            Some(i.user.clone())
+                                        }
+                                    })
                                 }
-                            });
-                            if ed != last_editor {
+                            };
+                            if let Some(ed) = ed_update
+                                && ed != last_editor
+                            {
                                 last_editor = ed.clone();
                                 if send_event(SessionMonitorEvent::RemoteEditor(ed)).is_err() {
                                     break;
@@ -18382,6 +18411,8 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
             self.password_prompt_ui(ctx);
         } else if self.dialogs.security.file_passwords.asking(self.doc_uid) {
             self.file_password_ui(ctx);
+        } else if self.dialogs.security.enc_dlg.is_some() {
+            self.encrypt_dialog_ui(ctx);
         } else if self.dialogs.security.resign_dialog.is_some() {
             self.draw_resign_dialog(ctx);
         } else if self.workspace.tab_close_confirm.is_some() {
@@ -22975,6 +23006,271 @@ mod lock_host_ocr_tests {
 
         // Keep `fs_v1` alive for readability assertions.
         assert!(fs_v1.requires_password());
+    }
+
+    #[test]
+    fn h1_host_waking_after_lease_lapse_self_fences_without_live_successor_and_blocks_modified_disk()
+    {
+        let env = test_env::TestEnv::new("h1-superseded-self-fence");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        env.sc("SC_AUTO_SHARE", "1");
+
+        // Subcases: (a) observed == None (successor saved & exited),
+        // (b) observed == Dead foreign card (successor saved & crashed),
+        // (c) observed == own stale card (Excel/WPS modified disk during sleep).
+        for case in ["none", "dead_foreign", "own_stale"] {
+            let path = env.path(&format!("h1_{case}.xlsx"));
+            let mut wb = Workbook::new_blank();
+            wb.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+            sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+
+            match case {
+                "none" => {}
+                "dead_foreign" => {
+                    let dead_port = {
+                        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                        l.local_addr().unwrap().port()
+                    };
+                    let addr = format!("127.0.0.1:{dead_port}");
+                    session_lock::write_session(&path, &addr, "successor", "sess-dead-succ", 2000)
+                        .unwrap();
+                }
+                "own_stale" => {
+                    assert!(session_lock::claim_election_for(&path, "sess-h1-self"));
+                    session_lock::write_session(
+                        &path,
+                        "127.0.0.1:7878",
+                        "self",
+                        "sess-h1-self",
+                        1000,
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            let mut hb = HostHeartbeat::start_with_interval(
+                path.clone(),
+                7878,
+                "self".into(),
+                "sess-h1-self".into(),
+                1000,
+                "sec".into(),
+                None,
+                None,
+                None,
+                false,
+                Duration::from_secs(3600),
+            );
+            hb.shared.0.lock().unwrap().renewed_at = Instant::now() - Duration::from_secs(60);
+            hb.trigger_now();
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut got_lease_lost = None;
+            while Instant::now() < deadline {
+                let st = hb.take_status();
+                assert!(
+                    st.conflict_winner.is_none(),
+                    "case={case}: must self-fence via lease_lost, not conflict_winner"
+                );
+                if st.lease_lost.is_some() {
+                    got_lease_lost = st.lease_lost;
+                    break;
+                }
+                assert_eq!(
+                    hb.beats(),
+                    0,
+                    "case={case}: superseded host must NEVER silently complete a renewal beat"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                got_lease_lost.is_some(),
+                "case={case}: superseded host must unconditionally self-fence via lease_lost"
+            );
+            assert_eq!(hb.beats(), 0);
+            hb.stop();
+
+            // WriteGuard must be released and own card must not have been republished.
+            assert!(
+                std::fs::OpenOptions::new().write(true).open(&path).is_ok(),
+                "case={case}: WriteGuard must be released on superseded self-fence"
+            );
+            let card_after = session_lock::read(&path);
+            assert!(
+                card_after.as_ref().is_none_or(|c| c.session != "sess-h1-self"),
+                "case={case}: superseded host must not leave or republish its own lock card: {card_after:?}"
+            );
+        }
+
+        // End-to-end check: after H1 self-fence triggers `demote_lost_lease_host`, if disk was
+        // modified while asleep, `HostResume` MUST verify `file_base_hash` under `.elect` and refuse to re-host.
+        let e2e_path = env.path("h1_e2e_modified.xlsx");
+        let mut orig = Workbook::new_blank();
+        orig.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        sheetcore::xlsx::save_atomic(&e2e_path, &orig).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut host = SheetApp::new_with_context(&ctx, None);
+        host.workspace.show_start = false;
+        host.workspace.has_open_workbook = true;
+        host.wb = sheetcore::xlsx::load(&e2e_path).unwrap();
+        host.doc.collab.auto_share = true;
+        host.start_host_auto(&e2e_path);
+        assert!(host.net.as_ref().is_some_and(|n| n.hosting));
+
+        // Simulate >20s sleep lapse on the live HostHeartbeat while an external editor modifies disk.
+        let hb = host.doc.collab.host_heartbeat.as_ref().expect("host heartbeat");
+        hb.shared.0.lock().unwrap().renewed_at = Instant::now() - Duration::from_secs(60);
+        hb.trigger_now();
+
+        let dl = Instant::now() + Duration::from_secs(10);
+        while host.net.is_some() && Instant::now() < dl {
+            host.tick_session_monitor(&ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            host.net.is_none() && host.doc.collab.host_resume.is_some(),
+            "superseded heartbeat must demote host into HostResume"
+        );
+        session_lock::flush_io_queue_bounded_for_path(&e2e_path);
+
+        // External save overwrote the file while host slept.
+        let mut modified = Workbook::new_blank();
+        modified.sheets[0].set(0, 0, Cell { value: Value::Number(999.0), formula: None });
+        sheetcore::xlsx::save_atomic(&e2e_path, &modified).unwrap();
+
+        let dl2 = Instant::now() + Duration::from_secs(10);
+        while !host
+            .doc
+            .collab
+            .host_resume
+            .as_ref()
+            .is_some_and(|r| r.disk_changed)
+            && Instant::now() < dl2
+        {
+            host.tick_session_monitor(&ctx);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            host.doc
+                .collab
+                .host_resume
+                .as_ref()
+                .is_some_and(|r| r.disk_changed),
+            "HostResume must detect external disk modification and refuse re-hosting"
+        );
+        assert!(host.net.is_none());
+        assert_eq!(
+            sheetcore::xlsx::load(&e2e_path).unwrap().sheet(0).value(0, 0),
+            Value::Number(999.0)
+        );
+    }
+
+    #[test]
+    fn h4_session_monitor_remote_editor_ignores_skewed_dead_card_on_reused_port() {
+        let env = test_env::TestEnv::new("h4-monitor-remote-editor");
+        let path = env.path("remote_ed.xlsx");
+        std::fs::write(&path, b"workbook").unwrap();
+
+        // Another room reuses the old port and answers with a different room_tag.
+        let other_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = other_listener.local_addr().unwrap().to_string();
+        let greeting = serde_json::to_string(&sheetcore::sync::Msg::ChallengeSalt {
+            nonce: 1,
+            salt: sheetcore::wire::b64_encode(&[1; 16]),
+            room_salt: sheetcore::wire::b64_encode(&[2; 16]),
+            protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+            min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            room_tag: session_lock::room_tag("sess-different-room"),
+        })
+        .unwrap();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in other_listener.incoming().flatten() {
+                use std::io::Write;
+                let mut stream = stream;
+                let _ = writeln!(stream, "{greeting}");
+                held.push(stream);
+            }
+        });
+
+        session_lock::ensure_sidecar_dir(&path).unwrap();
+        let card = session_lock::lock_path(&path);
+        // Forward-skewed +1h beat on an aged crashed card whose port is reused by another room.
+        let future_beat = session_lock::now_secs() + 3600;
+        std::fs::write(
+            &card,
+            format!(
+                "version=2\nfile=remote_ed.xlsx\nhost={addr}\nhosts={addr}\nuser=崩溃旧主持\nmachine=OLDPC\npid=88\nbeat={future_beat}\nsession=sess-crashed-host\nstarted_ms=1000\nproto_gen={}\nmin_proto_gen={}\n",
+                sheetcore::sync::PROTOCOL_GEN_CURRENT,
+                sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            ),
+        )
+        .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&card)
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::now()
+                    - Duration::from_secs(session_lock::STALE_SECS + 60),
+            )
+            .unwrap();
+
+        let cfg = SessionMonitorConfig {
+            doc_uid: 99,
+            path: Some(path.clone()),
+            auto_share: false,
+            auto_share_forced: false,
+            connected: false,
+            hosting: false,
+            room_lost: false,
+            ..Default::default()
+        };
+        let mon = SessionMonitor::start(cfg.clone(), Vec::new(), egui::Context::default());
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < deadline {
+            if let Ok((_, SessionMonitorEvent::RemoteEditor(Some(who)))) =
+                mon.evt_rx.recv_timeout(Duration::from_millis(50))
+            {
+                mon.stop();
+                panic!("dead skewed card on reused port must not report RemoteEditor({who})");
+            }
+        }
+
+        // Also verify a freshly-written crashed card (TCP RST -> Dead, yet `is_fresh == true`)
+        // does NOT flap `RemoteEditor(Some)` when woken within 1900ms (`!auto_due`) by an Update cmd.
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let dead_addr = format!("127.0.0.1:{dead_port}");
+        std::fs::write(
+            &card,
+            format!(
+                "version=2\nfile=remote_ed.xlsx\nhost={dead_addr}\nhosts={dead_addr}\nuser=刚崩溃主持\nmachine=OLDPC\npid=89\nbeat={}\nsession=sess-just-crashed\nstarted_ms=2000\nproto_gen={}\nmin_proto_gen={}\n",
+                session_lock::now_secs(),
+                sheetcore::sync::PROTOCOL_GEN_CURRENT,
+                sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            ),
+        )
+        .unwrap();
+        let mut wake_cfg = cfg;
+        wake_cfg.my_name = "trigger-non-reset-update".into();
+        let _ = mon
+            .cmd_tx
+            .send(SessionMonitorCmd::Update(wake_cfg.clone(), Vec::new()));
+        let deadline2 = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < deadline2 {
+            if let Ok((_, SessionMonitorEvent::RemoteEditor(Some(who)))) =
+                mon.evt_rx.recv_timeout(Duration::from_millis(40))
+            {
+                mon.stop();
+                panic!("!auto_due wake must NOT flap RemoteEditor({who}) for dead fresh card");
+            }
+        }
+        mon.stop();
     }
 }
 

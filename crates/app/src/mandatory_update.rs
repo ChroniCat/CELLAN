@@ -6,6 +6,12 @@ use eframe::egui;
 
 use crate::{EditState, UpdateUiState, i18n::pick as tr, ui_kit, update};
 
+/// Maximum idle gap between peer update progress events before aborting.
+pub(crate) const PEER_TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Hard absolute total deadline for a single P2P update transfer, preventing a slow-drip
+/// peer sending 2% every 58s from trapping the modal for ~49 minutes (M6).
+pub(crate) const PEER_TRANSFER_MAX_DURATION: Duration = Duration::from_secs(300);
+
 impl UpdateUiState {
     pub(crate) fn required(&self) -> bool {
         self.installed_ready_version.is_some() || self.available.is_some()
@@ -37,6 +43,7 @@ impl UpdateUiState {
         update::remember_required_manifest(&offer.manifest);
         self.available = Some(offer);
         self.peer_doc_uid = doc;
+        self.peer_installing = false;
         self.error = None;
         self.dialog_open = true;
         true
@@ -60,9 +67,67 @@ impl UpdateUiState {
             && self.peer_doc_uid == Some(doc)
     }
 
+    pub(crate) fn note_peer_progress(
+        &mut self,
+        doc: u64,
+        attempt: u64,
+        received: u64,
+        total: u64,
+        now: Instant,
+    ) -> bool {
+        if !self.receiving_from(doc, attempt) {
+            return false;
+        }
+        let prev_last = self.peer_transfer.map(|(_, t)| t).unwrap_or(now);
+        if !self
+            .peer_transfer_started
+            .is_some_and(|(id, _)| id == attempt)
+        {
+            self.peer_transfer_started = Some((attempt, prev_last.min(now)));
+        }
+        self.peer_transfer = Some((attempt, now));
+        self.progress = Some((received, total));
+        true
+    }
+
+    pub(crate) fn can_cancel_download(&self) -> bool {
+        self.downloading && self.installed_ready_version.is_none() && !self.peer_installing
+    }
+
+    /// Cancels an active download (either P2P or HTTP/SharedDir) so the user is never trapped
+    /// waiting for a 60s timeout (H18). Returns `(cancelled_peer_attempt, was_http_or_shared)`.
+    pub(crate) fn cancel_download(
+        &mut self,
+        switch_source: bool,
+    ) -> (Option<(u64, Option<u64>)>, bool) {
+        if !self.can_cancel_download() {
+            return (None, false);
+        }
+        let cancelled_peer = self
+            .peer_transfer
+            .take()
+            .map(|(attempt, _)| (attempt, self.peer_doc_uid));
+        let was_http_or_shared = cancelled_peer.is_none();
+        self.downloading = false;
+        self.peer_installing = false;
+        self.peer_transfer_started = None;
+        self.progress = None;
+        self.rx = None;
+        self.checking = false;
+        self.error = Some(if switch_source {
+            "已取消当前下载，正在检查其他更新源…".into()
+        } else {
+            "已取消更新下载，请重试或重新检查更新源。".into()
+        });
+        self.dialog_open = self.required();
+        (cancelled_peer, was_http_or_shared)
+    }
+
     pub(crate) fn fail_download(&mut self, error: String) {
         self.downloading = false;
+        self.peer_installing = false;
         self.peer_transfer = None;
+        self.peer_transfer_started = None;
         self.progress = None;
         self.error = Some(error);
         self.dialog_open = self.required();
@@ -70,11 +135,22 @@ impl UpdateUiState {
 
     pub(crate) fn check_peer_timeout(&mut self, now: Instant) -> Option<u64> {
         let (attempt, last) = self.peer_transfer?;
-        if now.saturating_duration_since(last) < Duration::from_secs(60) {
-            return None;
+        let started = match self.peer_transfer_started {
+            Some((id, s)) if id == attempt => s,
+            _ => {
+                self.peer_transfer_started = Some((attempt, last));
+                last
+            }
+        };
+        if now.saturating_duration_since(started) >= PEER_TRANSFER_MAX_DURATION {
+            self.fail_download("协作成员传输总耗时超时，请重试或重新检查更新源。".into());
+            return Some(attempt);
         }
-        self.fail_download("协作成员传输超时，请重试或重新检查更新源。".into());
-        Some(attempt)
+        if now.saturating_duration_since(last) >= PEER_TRANSFER_IDLE_TIMEOUT {
+            self.fail_download("协作成员传输超时，请重试或重新检查更新源。".into());
+            return Some(attempt);
+        }
+        None
     }
 
     pub(crate) fn begin_peer_install(&mut self, doc: u64, attempt: u64, version: &str) -> bool {
@@ -88,6 +164,8 @@ impl UpdateUiState {
         }
         // Only the installation worker can complete this attempt from now on.
         self.peer_transfer = None;
+        self.peer_transfer_started = None;
+        self.peer_installing = true;
         true
     }
 }

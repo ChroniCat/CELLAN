@@ -206,9 +206,12 @@ fn elect_host(
     if cancelled.load(Ordering::Acquire) {
         return HostStartPreflightOutcome::Cancelled;
     }
-    // Wait for any previously enqueued async lock withdrawal/write to settle on disk
-    // before probing `.lock`/`.elect`, preventing close->reopen races.
-    let _ = session_lock::flush_io_queue_timeout(Duration::from_secs(2));
+    // Wait for any previously enqueued async lock withdrawal/write on THIS file's share/volume
+    // root to settle on disk before probing `.lock`/`.elect`, preventing close->reopen races
+    // without blocking on unrelated stalled shares.
+    if let Some(ref p) = req.path {
+        let _ = session_lock::flush_io_queue_for_path_timeout(p, Duration::from_secs(2));
+    }
     if cancelled.load(Ordering::Acquire) {
         return HostStartPreflightOutcome::Cancelled;
     }
@@ -244,15 +247,10 @@ fn elect_host(
         }
         (Some(path), HostStartKind::AutoJoin) => {
             // 即使当前路径是本地盘符，只要目录里已有其他用户的在线占用卡（含跨机时钟偏差导致心跳看似过期但 TCP 可达或文件时钟仍新鲜的情况），
-            // 优先加入或提示防火墙受阻，绝不误开第二个宿主。
+            // 始终通过 `probe_host_for_file`（含 `CardIdentity` 房间身份核验与同文件系统时钟）裁定存活，
+            // 绝不因墙钟正向偏差跳过房间核验，也不误开第二个宿主。
             if let Some(info) = session_lock::read_for_coordination(path, &mut probe_cache) {
                 if !session_lock::is_owned_by_session(&info, req.my_host_session.as_deref()) {
-                    if session_lock::is_fresh(&info) {
-                        return HostStartPreflightOutcome::DeferToHost {
-                            info,
-                            mark_auto_join_tried: true,
-                        };
-                    }
                     match probe_cache.probe_host_for_file(path, &info) {
                         session_lock::HostLiveness::Reachable => {
                             return HostStartPreflightOutcome::DeferToHost {
@@ -498,9 +496,9 @@ fn flush_and_shutdown_session_net(
         let rejected = net.write_deny_count() > baseline_deny;
         let expired = !room_lost && net.is_live() && remaining.is_zero();
         if let Some((path, sess)) = withdraw_target {
-            session_lock::enqueue_withdraw_host_session(path, sess);
+            session_lock::enqueue_withdraw_host_session(path.clone(), sess);
             if !async_lock_io {
-                session_lock::flush_io_queue_bounded();
+                session_lock::flush_io_queue_bounded_for_path(&path);
             }
         }
         net.shutdown();
@@ -1167,7 +1165,7 @@ impl SheetApp {
             if !my_session.is_empty() {
                 session_lock::enqueue_withdraw_host_session(p.to_path_buf(), my_session);
                 if doc.state.collab.host_start_wake_ctx.is_none() {
-                    session_lock::flush_io_queue_bounded();
+                    session_lock::flush_io_queue_bounded_for_path(p);
                 }
             }
         }
@@ -1543,9 +1541,9 @@ impl SheetApp {
         if let Some(p) = self.wb.path.clone()
             && !my_session.is_empty()
         {
-            session_lock::enqueue_withdraw_host_session(p, my_session);
+            session_lock::enqueue_withdraw_host_session(p.clone(), my_session);
             if self.async_host_start_wake_ctx().is_none() {
-                session_lock::flush_io_queue_bounded();
+                session_lock::flush_io_queue_bounded_for_path(&p);
             }
         }
         self.doc.collab.outbox.clear();
@@ -2801,7 +2799,7 @@ impl SheetApp {
                             true,
                         );
                         if wake_ctx.is_none() {
-                            session_lock::flush_io_queue_bounded();
+                            session_lock::flush_io_queue_bounded_for_path(&p);
                         }
                     } else {
                         session_lock::invalidate_read_cache(&p);
@@ -3108,13 +3106,17 @@ impl SheetApp {
     pub(crate) fn join_lock(&mut self, info: &session_lock::LockInfo) {
         self.doc.collab.awaiting_initial_discovery = false;
         // 自动发现不能用远端快照替换独立编辑或尚未提交的输入。断线访客的操作由重连队列保留。
-        // 上次接管失败的访客留有核对基线，可以再试；替换前仍会逐项核对接任者的完整快照。
-        if self.net.is_none()
-            && self.wb.dirty
-            && !(self.can_retry_guest_rejoin(info) && self.guest_rejoin_due(info))
-        {
-            self.set_collab_join_blocked_dirty_notice(info);
-            return;
+        // 上次接管失败的访客留有核对基线，退避窗口内静默等待到期重试（不误弹脏文档拒入告警），
+        // 到期后再逐项核对接任者的完整快照。
+        if self.net.is_none() && self.wb.dirty {
+            if self.can_retry_guest_rejoin(info) {
+                if !self.guest_rejoin_due(info) {
+                    return;
+                }
+            } else {
+                self.set_collab_join_blocked_dirty_notice(info);
+                return;
+            }
         }
         if self.editing.is_some()
             || self.doc.collab.pending_edit.is_some()
@@ -3573,9 +3575,8 @@ impl SheetApp {
                 if session_lock::is_owned_by_session(&info, my_sess.as_deref()) {
                     return None;
                 }
-                let live = session_lock::is_fresh(&info)
-                    || session_lock::probe_host_for_file(&path, &info)
-                        != session_lock::HostLiveness::Dead;
+                let live = session_lock::probe_host_for_file(&path, &info)
+                    != session_lock::HostLiveness::Dead;
                 if !live {
                     None
                 } else if info.user.is_empty() {
@@ -3609,6 +3610,7 @@ impl SheetApp {
                 if doc.core.net.is_some()
                     || doc.state.collab.room_lost
                     || doc.state.collab.pending_host_start.is_some()
+                    || doc.state.collab.host_resume.is_some()
                 {
                     doc.state.collab.host_start_wake_ctx = Some(ctx.clone());
                 }
@@ -3821,7 +3823,7 @@ impl SheetApp {
                             .map(|n| n.connected_room_id())
                             .unwrap_or_default();
                         let different_room = (!info.session.is_empty() && info.session != cur_room)
-                            || !info.matches_addr(&cur_addr);
+                            || info.addr_changed_from(&cur_addr);
                         if different_room {
                             self.join_lock(&info);
                         }
@@ -3847,11 +3849,13 @@ impl SheetApp {
                                 .collab
                                 .foreign_host_for_path(Some(&path))
                                 .map(|b| b.reason)
-                                .unwrap_or(if self.wb.dirty {
-                                    ForeignHostBlockReason::DirtyAutoJoinBlocked
-                                } else {
-                                    ForeignHostBlockReason::SaveIntercepted
-                                });
+                                .unwrap_or(
+                                    if self.wb.dirty && !self.can_retry_guest_rejoin(&info) {
+                                        ForeignHostBlockReason::DirtyAutoJoinBlocked
+                                    } else {
+                                        ForeignHostBlockReason::SaveIntercepted
+                                    },
+                                );
                             self.doc.collab.set_foreign_host_block(
                                 path,
                                 info.host.clone(),
@@ -3945,7 +3949,7 @@ impl SheetApp {
                             .map(|n| n.connected_room_id())
                             .unwrap_or_default();
                         let different_room = (!info.session.is_empty() && info.session != cur_room)
-                            || !info.matches_addr(&cur_addr);
+                            || info.addr_changed_from(&cur_addr);
                         if different_room {
                             app.join_lock(&info);
                         }
@@ -3971,11 +3975,13 @@ impl SheetApp {
                                 .collab
                                 .foreign_host_for_path(Some(&path))
                                 .map(|b| b.reason)
-                                .unwrap_or(if app.wb.dirty {
-                                    ForeignHostBlockReason::DirtyAutoJoinBlocked
-                                } else {
-                                    ForeignHostBlockReason::SaveIntercepted
-                                });
+                                .unwrap_or(
+                                    if app.wb.dirty && !app.can_retry_guest_rejoin(&info) {
+                                        ForeignHostBlockReason::DirtyAutoJoinBlocked
+                                    } else {
+                                        ForeignHostBlockReason::SaveIntercepted
+                                    },
+                                );
                             app.doc.collab.set_foreign_host_block(
                                 path,
                                 info.host.clone(),
@@ -4163,9 +4169,8 @@ impl SheetApp {
                     .spawn(move || {
                         let matching_lock = session_lock::read(&probe_path).filter(|info| {
                             info.matches_addr(&addr_bg)
-                                && (session_lock::is_fresh(info)
-                                    || session_lock::probe_host_for_file(&probe_path, info)
-                                        == session_lock::HostLiveness::Reachable)
+                                && session_lock::probe_host_for_file(&probe_path, info)
+                                    != session_lock::HostLiveness::Dead
                         });
                         let _ = tx.send(matching_lock);
                         wake_ctx.request_repaint();
@@ -4191,9 +4196,8 @@ impl SheetApp {
             }
             let matching_lock = session_lock::read(&probe_path).filter(|info| {
                 info.matches_addr(&addr)
-                    && (session_lock::is_fresh(info)
-                        || session_lock::probe_host_for_file(&probe_path, info)
-                            == session_lock::HostLiveness::Reachable)
+                    && session_lock::probe_host_for_file(&probe_path, info)
+                        != session_lock::HostLiveness::Dead
             });
             self.finish_join_shared_with_lock(
                 addr,
@@ -6019,5 +6023,419 @@ mod collab_outbox_session_tests {
                 "local edit at row {r} must remain intact after offline fallback"
             );
         }
+    }
+
+    #[test]
+    fn h3_guest_failover_reconnects_when_same_session_host_changes_ip() {
+        let env = TestEnv::new("h3-same-session-host-ip-change");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let ctx = egui::Context::default();
+        let file = env.path("ip_failover.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, text("initial"));
+        sheetcore::xlsx::save_atomic(&file, &wb).unwrap();
+
+        let same_sess = "sess-h3-same-host".to_string();
+        let secret = session_lock::new_room_secret().unwrap();
+        let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr1 = l1.local_addr().unwrap().to_string();
+        let host1 = net::host_on_with_session(
+            l1,
+            1,
+            "HostA".into(),
+            "ip_failover.xlsx".into(),
+            secret.clone(),
+            same_sess.clone(),
+            session_lock::now_ms(),
+        )
+        .unwrap();
+        let mut p1 = Peer::new(1);
+        p1.seed_workbook(&wb);
+        host1.seed_snapshot(
+            &p1,
+            &wb,
+            Cursor {
+                sheet: 0,
+                site: 1,
+                name: "HostA".into(),
+                color: 1,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+        assert!(session_lock::claim_election_for(&file, &same_sess));
+        session_lock::write_session_full(
+            &file,
+            &addr1,
+            std::slice::from_ref(&addr1),
+            "HostA",
+            &same_sess,
+            1000,
+            &secret,
+            Some(1),
+        )
+        .unwrap();
+
+        let mut guest = SheetApp::new_with_context(&ctx, None);
+        guest.workspace.show_start = false;
+        guest.workspace.has_open_workbook = true;
+        guest.wb = sheetcore::xlsx::load(&file).unwrap();
+        guest.doc.collab.auto_share = true;
+        let card1 = session_lock::read(&file).unwrap();
+        guest.join_lock(&card1);
+
+        let dl1 = std::time::Instant::now() + Duration::from_secs(6);
+        while !(guest.doc.collab.joined_doc && !guest.doc.collab.in_snapshot)
+            && std::time::Instant::now() < dl1
+        {
+            guest.poll_net();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(guest.doc.collab.joined_doc, "guest must join initial host address");
+        assert_eq!(guest.net.as_ref().unwrap().addr, addr1);
+
+        // Simulate Host changing LAN IP while keeping the exact same `session_id`:
+        // old listener stops -> guest enters `room_lost`; new listener starts on `addr2` and updates `.lock`.
+        host1.shutdown();
+        drop(host1);
+        let dl_lost = std::time::Instant::now() + Duration::from_secs(6);
+        while !guest.doc.collab.room_lost && std::time::Instant::now() < dl_lost {
+            guest.poll_net();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(guest.doc.collab.room_lost, "guest must enter room_lost when old IP drops");
+
+        let mut wb2 = Workbook::new_blank();
+        wb2.sheets[0].set(0, 0, text("after-ip-change"));
+        let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = l2.local_addr().unwrap().to_string();
+        assert_ne!(addr1, addr2);
+        let host2 = net::host_on_with_session(
+            l2,
+            1,
+            "HostA".into(),
+            "ip_failover.xlsx".into(),
+            secret.clone(),
+            same_sess.clone(),
+            1000,
+        )
+        .unwrap();
+        let mut p2 = Peer::new(1);
+        p2.seed_workbook(&wb2);
+        host2.seed_snapshot(
+            &p2,
+            &wb2,
+            Cursor {
+                sheet: 0,
+                site: 1,
+                name: "HostA".into(),
+                color: 1,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+        session_lock::write_session_full(
+            &file,
+            &addr2,
+            std::slice::from_ref(&addr2),
+            "HostA",
+            &same_sess,
+            1000,
+            &secret,
+            Some(1),
+        )
+        .unwrap();
+
+        let dl2 = std::time::Instant::now() + Duration::from_secs(8);
+        while std::time::Instant::now() < dl2 {
+            guest.tick_session_monitor(&ctx);
+            guest.poll_net();
+            if guest.doc.collab.joined_doc
+                && !guest.doc.collab.room_lost
+                && guest.net.as_ref().is_some_and(|n| n.addr == addr2)
+                && guest.wb.sheet(0).value(0, 0) == Value::Text("after-ip-change".into())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            guest.doc.collab.joined_doc && !guest.doc.collab.room_lost,
+            "guest must reconnect to same-session host on its new IP"
+        );
+        assert_eq!(guest.net.as_ref().unwrap().addr, addr2);
+        assert_eq!(
+            guest.wb.sheet(0).value(0, 0),
+            Value::Text("after-ip-change".into())
+        );
+        guest.leave_session();
+        host2.shutdown();
+        session_lock::withdraw_host_session(&file, &same_sess);
+    }
+
+    #[test]
+    fn h4_auto_join_does_not_defer_to_reused_port_with_skewed_or_fresh_card() {
+        let env = TestEnv::new("h4-auto-join-reused-port");
+        let file = env.path("auto_join_skew.xlsx");
+        let wb = Workbook::new_blank();
+        sheetcore::xlsx::save_atomic(&file, &wb).unwrap();
+
+        // Another room answers on the reused port with a different room_tag.
+        let other_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = other_listener.local_addr().unwrap().to_string();
+        let greeting = serde_json::to_string(&sheetcore::sync::Msg::ChallengeSalt {
+            nonce: 1,
+            salt: sheetcore::wire::b64_encode(&[1; 16]),
+            room_salt: sheetcore::wire::b64_encode(&[2; 16]),
+            protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+            min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+            room_tag: session_lock::room_tag("sess-unrelated-room"),
+        })
+        .unwrap();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in other_listener.incoming().flatten() {
+                use std::io::Write;
+                let mut stream = stream;
+                let _ = writeln!(stream, "{greeting}");
+                held.push(stream);
+            }
+        });
+
+        session_lock::ensure_sidecar_dir(&file).unwrap();
+        let card_path = session_lock::lock_path(&file);
+        for beat in [session_lock::now_secs() + 3600, session_lock::now_secs()] {
+            std::fs::write(
+                &card_path,
+                format!(
+                    "version=2\nfile=auto_join_skew.xlsx\nhost={addr}\nhosts={addr}\nuser=OldHost\nmachine=PC-OLD\npid=11\nbeat={beat}\nsession=sess-dead-old\nstarted_ms=1000\nproto_gen={}\nmin_proto_gen={}\n",
+                    sheetcore::sync::PROTOCOL_GEN_CURRENT,
+                    sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+                ),
+            )
+            .unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&card_path)
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::now()
+                        - Duration::from_secs(session_lock::STALE_SECS + 60),
+                )
+                .unwrap();
+
+            let outcome = elect_host(
+                HostStartPreflightRequest {
+                    path: Some(file.clone()),
+                    kind: HostStartKind::AutoJoin,
+                    my_host_session: None,
+                    takeover_from: None,
+                    auto_share_forced: true,
+                    my_name: "Guest".into(),
+                    verify_digest: None,
+                },
+                &AtomicBool::new(false),
+            );
+            assert!(
+                matches!(outcome, HostStartPreflightOutcome::ReadyToHost { .. }),
+                "beat={beat}: AutoJoin must verify CardIdentity and take over aged dead card instead of deferring to another room on reused port"
+            );
+            outcome.release_election_now();
+        }
+    }
+
+    #[test]
+    fn l1_parked_tab_with_host_resume_auto_resumes_when_share_recovers() {
+        let env = TestEnv::new("l1-parked-host-resume");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        env.sc("SC_AUTO_SHARE", "1");
+        let ctx = egui::Context::default();
+        let file = env.path("parked_resume.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, text("v1"));
+        sheetcore::xlsx::save_atomic(&file, &wb).unwrap();
+
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.wb = sheetcore::xlsx::load(&file).unwrap();
+        app.doc.collab.auto_share = true;
+        let tab0_uid = app.doc_uid;
+        app.start_host_auto(&file);
+        assert!(app.net.as_ref().is_some_and(|n| n.hosting));
+
+        // Open a second tab so Tab 0 becomes Parked while hosting.
+        app.open_in_new_tab(PathBuf::new());
+        let parked_doc = app
+            .workspace
+            .tabs
+            .iter_mut()
+            .find_map(|t| match t {
+                TabSlot::Parked(d) if d.core.doc_uid == tab0_uid => Some(d),
+                _ => None,
+            })
+            .expect("Tab 0 must be parked");
+        assert!(parked_doc.core.net.as_ref().is_some_and(|n| n.hosting));
+
+        // Simulate host lease loss while Tab 0 is parked.
+        SheetApp::demote_parked_lost_lease_host(parked_doc, "share-offline");
+        session_lock::flush_io_queue_bounded_for_path(&file);
+        assert!(parked_doc.core.net.is_none());
+        assert!(parked_doc.state.collab.host_resume.is_some());
+        assert!(crate::collab_session::parked_tab_needs_failover_monitor(
+            parked_doc
+        ));
+
+        // Drive SessionMonitor WITHOUT switching back to Tab 0: parked tab must auto-resume hosting!
+        let dl = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < dl {
+            app.tick_session_monitor(&ctx);
+            let resumed = app.workspace.tabs.iter().any(|t| match t {
+                TabSlot::Parked(d) if d.core.doc_uid == tab0_uid => {
+                    d.core.net.as_ref().is_some_and(|n| n.hosting)
+                        && d.state.collab.host_resume.is_none()
+                }
+                _ => false,
+            });
+            if resumed {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let parked_after = app
+            .workspace
+            .tabs
+            .iter()
+            .find_map(|t| match t {
+                TabSlot::Parked(d) if d.core.doc_uid == tab0_uid => Some(d),
+                _ => None,
+            })
+            .expect("Tab 0 parked");
+        assert!(
+            parked_after.core.net.as_ref().is_some_and(|n| n.hosting),
+            "parked tab must automatically resume hosting when share recovers with unchanged file"
+        );
+        assert!(parked_after.state.collab.host_resume.is_none());
+
+        // Cleanup: demote again, mutate disk file, and verify parked tab refuses to resume.
+        let parked_mut = app
+            .workspace
+            .tabs
+            .iter_mut()
+            .find_map(|t| match t {
+                TabSlot::Parked(d) if d.core.doc_uid == tab0_uid => Some(d),
+                _ => None,
+            })
+            .unwrap();
+        SheetApp::demote_parked_lost_lease_host(parked_mut, "share-offline-2");
+        session_lock::flush_io_queue_bounded_for_path(&file);
+
+        let mut wb_changed = Workbook::new_blank();
+        wb_changed.sheets[0].set(0, 0, text("external-v2"));
+        sheetcore::xlsx::save_atomic(&file, &wb_changed).unwrap();
+
+        let dl2 = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < dl2 {
+            app.tick_session_monitor(&ctx);
+            let refused = app.workspace.tabs.iter().any(|t| match t {
+                TabSlot::Parked(d) if d.core.doc_uid == tab0_uid => d
+                    .state
+                    .collab
+                    .host_resume
+                    .as_ref()
+                    .is_some_and(|r| r.disk_changed),
+                _ => false,
+            });
+            if refused {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let parked_final = app
+            .workspace
+            .tabs
+            .iter()
+            .find_map(|t| match t {
+                TabSlot::Parked(d) if d.core.doc_uid == tab0_uid => Some(d),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            parked_final
+                .state
+                .collab
+                .host_resume
+                .as_ref()
+                .is_some_and(|r| r.disk_changed)
+        );
+        assert!(parked_final.core.net.is_none());
+    }
+
+    #[test]
+    fn l2_guest_rejoin_backoff_does_not_show_spurious_dirty_blocked_notice() {
+        let env = TestEnv::new("l2-guest-rejoin-backoff-notice");
+        let ctx = egui::Context::default();
+        let file = env.path("rejoin_backoff.xlsx");
+        let wb = Workbook::new_blank();
+        sheetcore::xlsx::save_atomic(&file, &wb).unwrap();
+
+        let mut guest = SheetApp::new_with_context(&ctx, None);
+        guest.workspace.show_start = false;
+        guest.workspace.has_open_workbook = true;
+        guest.wb = sheetcore::xlsx::load(&file).unwrap();
+        guest.wb.dirty = true;
+        guest.doc.collab.shared_client_source = Some((guest.doc_uid, file.clone()));
+        guest.doc.collab.shift_intro.room_id = "orig-room".into();
+
+        let card = session_lock::LockInfo {
+            legacy_path: false,
+            file: "rejoin_backoff.xlsx".into(),
+            host: "127.0.0.1:7878".into(),
+            hosts: vec!["127.0.0.1:7878".into()],
+            user: "Successor".into(),
+            machine: "PC-SUCC".into(),
+            pid: 55,
+            beat: session_lock::now_secs(),
+            session: "succ-room".into(),
+            started_ms: 2000,
+            secret: "sec".into(),
+            peer_count: Some(2),
+            protocol_gen: Some(sheetcore::sync::PROTOCOL_GEN_CURRENT),
+            min_protocol_gen: Some(sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED),
+        };
+        guest.doc.collab.guest_rejoin = Some(Box::new(crate::doc_session::GuestRejoin {
+            room_id: "orig-room".into(),
+            takeover: Default::default(),
+            confirmed: guest.wb.sheets.clone(),
+            card: (card.session.clone(), card.join_spec()),
+            failures: 1,
+            retrying: true,
+            next_try: std::time::Instant::now() + Duration::from_secs(30),
+        }));
+        assert!(guest.can_retry_guest_rejoin(&card));
+        assert!(!guest.guest_rejoin_due(&card));
+
+        // During active guest_rejoin backoff, join_lock must silently defer without showing
+        // the spurious `collab_join_blocked_dirty` notice banner.
+        guest.join_lock(&card);
+        assert!(
+            guest.doc.load.notice.is_none(),
+            "active guest_rejoin backoff must NOT show dirty auto-join refusal banner: {:?}",
+            guest.doc.load.notice.as_ref().map(|n| (&n.tag, &n.title))
+        );
+        assert!(guest.doc.collab.foreign_host_block.is_none());
+
+        // Without guest_rejoin (genuinely independent dirty edits), the banner MUST still appear.
+        guest.doc.collab.guest_rejoin = None;
+        guest.join_lock(&card);
+        assert_eq!(
+            guest.doc.load.notice.as_ref().and_then(|n| n.tag),
+            Some("collab_join_blocked_dirty"),
+            "independent dirty workbook must still show dirty auto-join refusal banner"
+        );
     }
 }

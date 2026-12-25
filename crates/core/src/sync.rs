@@ -197,6 +197,30 @@ impl Op {
         matches!(self.value, ValueWire::Text(ref s) if s.unpaired_units().is_some())
     }
 
+    /// True if this cell's text/error/formula lengths fit within the `compact_v3` binary
+    /// decoder caps (`MAX_COMPACT_TEXT_BYTES` / `MAX_SHORT_TEXT`). Oversize ops must fall
+    /// back to `COMPACT_TAG_JSON` instead of emitting undecodable compact binary frames.
+    pub fn fits_compact_encoding(&self) -> bool {
+        let value_ok = match &self.value {
+            ValueWire::Empty | ValueWire::Number(_) | ValueWire::Bool(_) => true,
+            ValueWire::Text(s) => match s.unpaired_units() {
+                Some(units) => units.len() <= MAX_COMPACT_TEXT_BYTES / 2,
+                None => s.len() <= MAX_COMPACT_TEXT_BYTES,
+            },
+            ValueWire::Error(s) => s.len() <= MAX_SHORT_TEXT,
+        };
+        value_ok
+            && self
+                .formula
+                .as_deref()
+                .is_none_or(|f| f.len() <= MAX_COMPACT_TEXT_BYTES)
+    }
+
+    #[inline]
+    fn needs_compact_json_fallback(&self, allow_utf16_tag: bool) -> bool {
+        (!allow_utf16_tag && self.needs_utf16_text()) || !self.fits_compact_encoding()
+    }
+
     /// 全序比较：(ts, site)
     fn newer_than(&self, other: &Op) -> bool {
         (self.ts, self.site) > (other.ts, other.site)
@@ -1679,7 +1703,9 @@ impl AxisStyleSpanPatch {
     }
 
     /// Compress an expanded legacy [`AxisStylePatch`] into a deduped palette + coalesced spans.
-    pub fn from_legacy(patch: &AxisStylePatch) -> Self {
+    /// Returns `None` if distinct styles exceed `u16::MAX + 1` (65,536), never mapping palette
+    /// overflow into the `None` "clear axis style" sentinel.
+    pub fn try_from_legacy(patch: &AxisStylePatch) -> Option<Self> {
         let mut palette: Vec<crate::style::CellStyle> = Vec::new();
         let mut by_hash: HashMap<u64, Vec<u16>> = HashMap::new();
         let mut intern = |st: &crate::style::CellStyle| -> Option<u16> {
@@ -1696,25 +1722,12 @@ impl AxisStyleSpanPatch {
             by_hash.entry(h).or_default().push(idx);
             Some(idx)
         };
-        let mut compress_axis = |items: &[(u32, Option<crate::style::CellStyle>)]| -> Vec<(u32, u32, Option<u16>)> {
+        let mut compress_axis = |items: &[(u32, Option<crate::style::CellStyle>)]| -> Option<Vec<(u32, u32, Option<u16>)>> {
             if items.is_empty() {
-                return Vec::new();
-            }
-            let mut indexed: Vec<(u32, Option<u16>)> = Vec::with_capacity(items.len());
-            for (pos, st_opt) in items {
-                let idx = st_opt.as_ref().and_then(&mut intern);
-                indexed.push((*pos, idx));
-            }
-            if !indexed.windows(2).all(|w| w[0].0 < w[1].0) {
-                // Keep last write per duplicate index while preserving sorted order.
-                let mut dedup: BTreeMap<u32, Option<u16>> = BTreeMap::new();
-                for (pos, idx) in indexed {
-                    dedup.insert(pos, idx);
-                }
-                indexed = dedup.into_iter().collect();
+                return Some(Vec::new());
             }
             let mut spans: Vec<(u32, u32, Option<u16>)> = Vec::new();
-            for (pos, idx) in indexed {
+            let mut push_span = |pos: u32, idx: Option<u16>| {
                 if let Some(last) = spans.last_mut()
                     && last.2 == idx
                     && last.1.checked_add(1) == Some(pos)
@@ -1723,12 +1736,124 @@ impl AxisStyleSpanPatch {
                 } else {
                     spans.push((pos, pos, idx));
                 }
+            };
+            if items.windows(2).all(|w| w[0].0 < w[1].0) {
+                for (pos, st_opt) in items {
+                    let idx = match st_opt {
+                        Some(st) => Some(intern(st)?),
+                        None => None,
+                    };
+                    push_span(*pos, idx);
+                }
+            } else {
+                // Keep last write per duplicate index in sorted order before interning so
+                // overwritten entries do not needlessly consume palette slots.
+                let mut dedup: BTreeMap<u32, Option<&crate::style::CellStyle>> = BTreeMap::new();
+                for (pos, st_opt) in items {
+                    dedup.insert(*pos, st_opt.as_ref());
+                }
+                for (pos, st_opt) in dedup {
+                    let idx = match st_opt {
+                        Some(st) => Some(intern(st)?),
+                        None => None,
+                    };
+                    push_span(pos, idx);
+                }
             }
-            spans
+            Some(spans)
         };
-        let rows = compress_axis(&patch.rows);
-        let cols = compress_axis(&patch.cols);
-        Self { palette, rows, cols }
+        let rows = compress_axis(&patch.rows)?;
+        let cols = compress_axis(&patch.cols)?;
+        Some(Self { palette, rows, cols })
+    }
+
+    /// Compress an expanded legacy [`AxisStylePatch`] into one or more [`AxisStyleSpanPatch`]
+    /// chunks so inputs with > 65,536 distinct styles split losslessly without palette aliasing
+    /// or clearing styles.
+    pub fn from_legacy_chunks(patch: &AxisStylePatch) -> Vec<Self> {
+        if patch.is_empty() {
+            return Vec::new();
+        }
+        if let Some(single) = Self::try_from_legacy(patch) {
+            return vec![single];
+        }
+        fn dedup_axis<'a>(
+            items: &'a [(u32, Option<crate::style::CellStyle>)],
+        ) -> Vec<(u32, Option<&'a crate::style::CellStyle>)> {
+            if items.windows(2).all(|w| w[0].0 < w[1].0) {
+                items.iter().map(|(p, s)| (*p, s.as_ref())).collect()
+            } else {
+                let mut dedup: BTreeMap<u32, Option<&'a crate::style::CellStyle>> = BTreeMap::new();
+                for (pos, st_opt) in items {
+                    dedup.insert(*pos, st_opt.as_ref());
+                }
+                dedup.into_iter().collect()
+            }
+        }
+        let push_span = |spans: &mut Vec<(u32, u32, Option<u16>)>, pos: u32, idx: Option<u16>| {
+            if let Some(last) = spans.last_mut()
+                && last.2 == idx
+                && last.1.checked_add(1) == Some(pos)
+            {
+                last.1 = pos;
+            } else {
+                spans.push((pos, pos, idx));
+            }
+        };
+        let mut chunks: Vec<Self> = Vec::new();
+        let mut palette: Vec<crate::style::CellStyle> = Vec::new();
+        let mut by_hash: HashMap<u64, Vec<u16>> = HashMap::new();
+        let mut rows: Vec<(u32, u32, Option<u16>)> = Vec::new();
+        let mut cols: Vec<(u32, u32, Option<u16>)> = Vec::new();
+        let flush = |chunks: &mut Vec<Self>,
+                     palette: &mut Vec<crate::style::CellStyle>,
+                     by_hash: &mut HashMap<u64, Vec<u16>>,
+                     rows: &mut Vec<(u32, u32, Option<u16>)>,
+                     cols: &mut Vec<(u32, u32, Option<u16>)>| {
+            if !rows.is_empty() || !cols.is_empty() {
+                chunks.push(Self {
+                    palette: std::mem::take(palette),
+                    rows: std::mem::take(rows),
+                    cols: std::mem::take(cols),
+                });
+                by_hash.clear();
+            }
+        };
+        for (is_row, entries) in [
+            (true, dedup_axis(&patch.rows)),
+            (false, dedup_axis(&patch.cols)),
+        ] {
+            for (pos, st_opt) in entries {
+                let idx = match st_opt {
+                    None => None,
+                    Some(st) => match intern_palette_style(&mut palette, &mut by_hash, st) {
+                        Some(id) => Some(id),
+                        None => {
+                            flush(&mut chunks, &mut palette, &mut by_hash, &mut rows, &mut cols);
+                            let id = intern_palette_style(&mut palette, &mut by_hash, st)
+                                .expect("empty palette always accepts first style");
+                            Some(id)
+                        }
+                    },
+                };
+                if is_row {
+                    push_span(&mut rows, pos, idx);
+                } else {
+                    push_span(&mut cols, pos, idx);
+                }
+            }
+        }
+        flush(&mut chunks, &mut palette, &mut by_hash, &mut rows, &mut cols);
+        chunks
+    }
+
+    /// Compress an expanded legacy [`AxisStylePatch`] into a deduped palette + coalesced spans.
+    /// Panics if distinct styles exceed 65,536; production callers handling unbounded inputs
+    /// must use [`Self::try_from_legacy`] or [`Self::from_legacy_chunks`].
+    pub fn from_legacy(patch: &AxisStylePatch) -> Self {
+        Self::try_from_legacy(patch).expect(
+            "AxisStyleSpanPatch palette overflow (> 65536 distinct styles): use try_from_legacy or from_legacy_chunks",
+        )
     }
 
     /// Stream bounded legacy [`AxisStylePatch`] chunks for Gen 8 / legacy peers without
@@ -1860,6 +1985,9 @@ pub const PROTOCOL_GEN_CURRENT: u16 = 13;
 /// 最低允许互操作的协作协议代际（严格维持 `N - 1` 互操作窗口）。
 pub const PROTOCOL_GEN_MIN_SUPPORTED: u16 = 12;
 
+/// 保证支持 255 Unicode 字符表格/保护区名称快照校验（`overlay_unicode_labels`）的最低协议代际。
+pub const PROTOCOL_GEN_OVERLAY_UNICODE_LABELS: u16 = 3;
+
 /// 引入全员工作表协同事务（`RoomTxPatch::SheetTab`）的协议代际。
 pub const PROTOCOL_GEN_SHEET_TAB_TX: u16 = 4;
 
@@ -1953,6 +2081,10 @@ const fn negotiated_style_wire_version(protocol_gen: u16, peer_version: u16) -> 
 
 fn is_legacy_wire_version(version: &u16) -> bool {
     *version == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 /// 未携带 `protocol_gen` 字段的 v1.99 过渡客户端（已宣告 `reorder_tx: true`）映射到的代际号。
@@ -2474,7 +2606,7 @@ impl ProtocolCapabilities {
                 full_tx_overlay,
                 conditional_paste,
                 table_image_sync,
-                overlay_unicode_labels: false,
+                overlay_unicode_labels: eff_gen >= PROTOCOL_GEN_OVERLAY_UNICODE_LABELS,
                 pivot_sync,
                 validation_sync,
                 table_filter_sync,
@@ -3057,6 +3189,9 @@ pub enum Msg {
         revert_axis_styles: Option<Box<AxisStylePatch>>,
         #[serde(default)]
         revert_merge: Option<(u32, u32, u32, u32, bool)>,
+        /// 宿主因格式/整行整列样式被拒而发回的回滚通知（即使改由分片 `AxisStyleSpanSnapshot` 下发回滚）。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        style_denied: bool,
     },
     /// 释放（编辑结束/取消/断线）
     LockRelease { site: u32, sheet: usize, row: u32, col: u32 },
@@ -3099,6 +3234,28 @@ pub enum Msg {
         from_site: u32,
         to_site: u32,
         version: String,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        req_id: u64,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        window_bytes: u64,
+    },
+    /// 取消正在进行或排队中的新版安装包拉取/供种
+    UpdateCancel {
+        from_site: u32,
+        to_site: u32,
+        version: String,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        req_id: u64,
+    },
+    /// 接收方向供种方上报已接收偏移与信用窗口（端到端 P2P 供种流控）
+    UpdateCredit {
+        from_site: u32,
+        to_site: u32,
+        version: String,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        req_id: u64,
+        acked_offset: u64,
+        window_bytes: u64,
     },
     /// 定向转发的新版二进制分片（宿主按 `to_site` 单播路由，不向无关成员广播）
     UpdateSlice {
@@ -3422,34 +3579,72 @@ fn intern_palette_style(
     palette: &mut Vec<crate::style::CellStyle>,
     buckets: &mut HashMap<u64, Vec<u16>>,
     st: &crate::style::CellStyle,
-) -> u16 {
+) -> Option<u16> {
     let h = cell_style_hash(st);
     if let Some(cands) = buckets.get(&h) {
         for &id in cands {
             if &palette[id as usize] == st {
-                return id;
+                return Some(id);
             }
         }
     }
-    let id = u16::try_from(palette.len()).unwrap_or(u16::MAX);
-    if (id as usize) == palette.len() {
-        palette.push(st.clone());
-        buckets.entry(h).or_default().push(id);
+    let id = u16::try_from(palette.len()).ok()?;
+    palette.push(st.clone());
+    buckets.entry(h).or_default().push(id);
+    Some(id)
+}
+
+/// Fallible palette encoder that returns `None` instead of silently saturating/aliasing
+/// style #65,535 when `items` contains more than 65,536 distinct styles.
+pub fn try_encode_style_palette(
+    items: &[(u32, u32, crate::style::CellStyle)],
+) -> Option<(Vec<crate::style::CellStyle>, Vec<(u32, u32, u16)>)> {
+    let mut palette: Vec<crate::style::CellStyle> = Vec::new();
+    let mut buckets: HashMap<u64, Vec<u16>> = HashMap::new();
+    let mut encoded = Vec::with_capacity(items.len());
+    for (r, c, st) in items {
+        let idx = intern_palette_style(&mut palette, &mut buckets, st)?;
+        encoded.push((*r, *c, idx));
     }
-    id
+    Some((palette, encoded))
+}
+
+/// Losslessly split `items` into one or more `u16`-indexed `(palette, items)` chunks so
+/// inputs exceeding 65,536 distinct styles never alias or drop styles.
+pub fn encode_style_palette_chunks(
+    items: &[(u32, u32, crate::style::CellStyle)],
+) -> Vec<(Vec<crate::style::CellStyle>, Vec<(u32, u32, u16)>)> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut palette: Vec<crate::style::CellStyle> = Vec::new();
+    let mut buckets: HashMap<u64, Vec<u16>> = HashMap::new();
+    let mut encoded = Vec::with_capacity(items.len().min(65_536));
+    for (r, c, st) in items {
+        let idx = match intern_palette_style(&mut palette, &mut buckets, st) {
+            Some(id) => id,
+            None => {
+                chunks.push((std::mem::take(&mut palette), std::mem::take(&mut encoded)));
+                buckets.clear();
+                intern_palette_style(&mut palette, &mut buckets, st)
+                    .expect("empty palette always accepts first style")
+            }
+        };
+        encoded.push((*r, *c, idx));
+    }
+    if !encoded.is_empty() {
+        chunks.push((palette, encoded));
+    }
+    chunks
 }
 
 pub fn encode_style_palette(
     items: &[(u32, u32, crate::style::CellStyle)],
 ) -> (Vec<crate::style::CellStyle>, Vec<(u32, u32, u16)>) {
-    let mut palette: Vec<crate::style::CellStyle> = Vec::new();
-    let mut buckets: HashMap<u64, Vec<u16>> = HashMap::new();
-    let mut encoded = Vec::with_capacity(items.len());
-    for (r, c, st) in items {
-        let idx = intern_palette_style(&mut palette, &mut buckets, st);
-        encoded.push((*r, *c, idx));
-    }
-    (palette, encoded)
+    try_encode_style_palette(items).expect(
+        "style palette overflow (> 65536 distinct styles): use try_encode_style_palette or encode_style_palette_chunks",
+    )
 }
 
 pub fn decode_style_palette(
@@ -3464,17 +3659,56 @@ pub fn decode_style_palette(
     Some(out)
 }
 
-pub fn encode_style_snapshot_palette(
+/// Fallible snapshot palette encoder that returns `None` instead of aliasing style #65,535
+/// when `items` exceeds 65,536 distinct styles.
+pub fn try_encode_style_snapshot_palette(
     items: &[(usize, u32, u32, crate::style::CellStyle)],
-) -> (Vec<crate::style::CellStyle>, Vec<(usize, u32, u32, u16)>) {
+) -> Option<(Vec<crate::style::CellStyle>, Vec<(usize, u32, u32, u16)>)> {
     let mut palette: Vec<crate::style::CellStyle> = Vec::new();
     let mut buckets: HashMap<u64, Vec<u16>> = HashMap::new();
     let mut encoded = Vec::with_capacity(items.len());
     for (s, r, c, st) in items {
-        let idx = intern_palette_style(&mut palette, &mut buckets, st);
+        let idx = intern_palette_style(&mut palette, &mut buckets, st)?;
         encoded.push((*s, *r, *c, idx));
     }
-    (palette, encoded)
+    Some((palette, encoded))
+}
+
+/// Losslessly split snapshot style items into one or more `u16`-indexed `(palette, items)` chunks.
+pub fn encode_style_snapshot_palette_chunks(
+    items: &[(usize, u32, u32, crate::style::CellStyle)],
+) -> Vec<(Vec<crate::style::CellStyle>, Vec<(usize, u32, u32, u16)>)> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut palette: Vec<crate::style::CellStyle> = Vec::new();
+    let mut buckets: HashMap<u64, Vec<u16>> = HashMap::new();
+    let mut encoded = Vec::with_capacity(items.len().min(65_536));
+    for (s, r, c, st) in items {
+        let idx = match intern_palette_style(&mut palette, &mut buckets, st) {
+            Some(id) => id,
+            None => {
+                chunks.push((std::mem::take(&mut palette), std::mem::take(&mut encoded)));
+                buckets.clear();
+                intern_palette_style(&mut palette, &mut buckets, st)
+                    .expect("empty palette always accepts first style")
+            }
+        };
+        encoded.push((*s, *r, *c, idx));
+    }
+    if !encoded.is_empty() {
+        chunks.push((palette, encoded));
+    }
+    chunks
+}
+
+pub fn encode_style_snapshot_palette(
+    items: &[(usize, u32, u32, crate::style::CellStyle)],
+) -> (Vec<crate::style::CellStyle>, Vec<(usize, u32, u32, u16)>) {
+    try_encode_style_snapshot_palette(items).expect(
+        "snapshot style palette overflow (> 65536 distinct styles): use try_encode_style_snapshot_palette or encode_style_snapshot_palette_chunks",
+    )
 }
 
 pub fn decode_style_snapshot_palette(
@@ -3511,9 +3745,11 @@ fn structural_ok(sheet: usize, op: &crate::structural::Structural) -> bool {
 }
 
 impl Op {
-    /// 坐标在表内、时间戳未越界
+    /// 坐标在表内、时间戳未越界、数值非 NaN/Infinity
     pub fn is_valid(&self) -> bool {
-        cell_in_bounds(self.sheet, self.row, self.col) && ts_ok(self.ts)
+        cell_in_bounds(self.sheet, self.row, self.col)
+            && ts_ok(self.ts)
+            && !matches!(self.value, ValueWire::Number(n) if !n.is_finite())
     }
 }
 
@@ -3952,7 +4188,23 @@ impl Msg {
                     && sig.len() == 128
                     && notes.len() <= 1024
             }
-            Msg::UpdatePull { version, .. } => !version.is_empty() && version.len() <= 32,
+            Msg::UpdatePull {
+                version,
+                window_bytes,
+                ..
+            } => !version.is_empty() && version.len() <= 32 && *window_bytes <= 32 * 1024 * 1024,
+            Msg::UpdateCancel { version, .. } => !version.is_empty() && version.len() <= 32,
+            Msg::UpdateCredit {
+                version,
+                acked_offset,
+                window_bytes,
+                ..
+            } => {
+                !version.is_empty()
+                    && version.len() <= 32
+                    && *acked_offset <= 256 * 1024 * 1024 + 16 * 1024
+                    && *window_bytes <= 32 * 1024 * 1024
+            }
             Msg::UpdateSlice {
                 version,
                 offset,
@@ -4129,10 +4381,10 @@ pub const COMPACT_TAG_MEDIA_CHUNK: u8 = 0x10;
 pub const COMPACT_TAG_MEDIA_ERROR: u8 = 0x11;
 pub const COMPACT_TAG_MEDIA_CANCEL: u8 = 0x12;
 
-pub(crate) const MAX_COMPACT_TEXT_BYTES: usize = 2 * 1024 * 1024;
-const MAX_COMPACT_PALETTE_JSON_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_COMPACT_TEXT_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_COMPACT_PALETTE_JSON_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_COMPACT_OVERLAY_PART_BYTES: usize = 512 * 1024;
-const MAX_COMPACT_STYLE_STR_BYTES: usize = 4096;
+pub const MAX_COMPACT_STYLE_STR_BYTES: usize = 4096;
 /// Minimum encoded byte length of a `CellStyle` in `COMPACT_TAG_STYLE_PALETTE_DEF`:
 /// `2B flags + 4B u8s + 2B rotation + 4B size + 3B color + 2B font_len + 2B fmt_len`.
 const MIN_COMPACT_CELL_STYLE_BYTES: usize = 19;
@@ -4517,7 +4769,11 @@ fn read_compact_op(cur: &mut &[u8]) -> Option<Op> {
         0 => ValueWire::Empty,
         1 => {
             let bits = read_u64(cur)?;
-            ValueWire::Number(f64::from_bits(bits))
+            let n = f64::from_bits(bits);
+            if !n.is_finite() {
+                return None;
+            }
+            ValueWire::Number(n)
         }
         2 => ValueWire::Bool(false),
         3 => ValueWire::Bool(true),
@@ -4602,38 +4858,72 @@ fn encode_arc_ops_compact_slice(ops: &[Arc<Op>], allow_utf16_tag: bool) -> Vec<u
 }
 
 /// 零深拷贝直接从 `&[&Op]` 生成 `SnapshotChunk` 紧凑二进制帧列表：
-/// - `allow_utf16_tag == true`（Gen 8）：单帧二进制直出（孤立 UTF-16 代理对走 `value_tag = 6`），零 JSON 回退与深拷贝；
-/// - `allow_utf16_tag == false`（Gen 7）：仅把含孤立 UTF-16 代理对的连续片段拆成极小 `COMPACT_TAG_JSON` 帧，
+/// - `allow_utf16_tag == true`（Gen 8）：正常单元格单帧二进制直出（孤立 UTF-16 代理对走 `value_tag = 6`），
+///   仅把超出 `compact_v3` 载荷上限（`MAX_COMPACT_TEXT_BYTES` / `MAX_SHORT_TEXT`）的单元格拆成有界 `COMPACT_TAG_JSON` 帧；
+/// - `allow_utf16_tag == false`（Gen 7）：额外把含孤立 UTF-16 代理对的连续片段拆成极小 `COMPACT_TAG_JSON` 帧，
 ///   其余正常片段仍保持零深拷贝二进制紧凑编码，`last` 仅置于最后一帧。
 pub fn encode_snapshot_chunk_ref_compact_frames(
     ops: &[&Op],
     last: bool,
     allow_utf16_tag: bool,
 ) -> Vec<Vec<u8>> {
-    if allow_utf16_tag || ops.is_empty() || !ops.iter().any(|op| op.needs_utf16_text()) {
+    if ops.is_empty()
+        || !ops
+            .iter()
+            .any(|op| op.needs_compact_json_fallback(allow_utf16_tag))
+    {
         return vec![encode_snapshot_chunk_ref_compact_slice(ops, last, allow_utf16_tag)];
     }
+    let json_cap = max_json_frame_bytes_for_tag("SnapshotChunk");
     let mut frames = Vec::new();
     let mut i = 0usize;
     while i < ops.len() {
-        let is_utf16 = ops[i].needs_utf16_text();
+        let needs_json = ops[i].needs_compact_json_fallback(allow_utf16_tag);
         let mut j = i + 1;
-        while j < ops.len() && ops[j].needs_utf16_text() == is_utf16 {
+        while j < ops.len() && ops[j].needs_compact_json_fallback(allow_utf16_tag) == needs_json {
             j += 1;
         }
-        let frame_last = last && j == ops.len();
-        if is_utf16 {
-            let mut buf = Vec::new();
-            write_compact_json(
-                &mut buf,
-                &Msg::SnapshotChunk {
-                    ops: ops[i..j].iter().map(|op| (*op).clone()).collect(),
-                    last: frame_last,
-                },
-            );
-            frames.push(buf);
+        let is_last_run = j == ops.len();
+        if needs_json {
+            let mut batch: Vec<Op> = Vec::new();
+            let mut est_bytes = 64usize;
+            for (k, op) in ops[i..j].iter().enumerate() {
+                let op_est = op.value.text_payload_len()
+                    .saturating_add(op.formula.as_deref().map_or(0, str::len))
+                    .saturating_mul(6)
+                    .saturating_add(160);
+                if !batch.is_empty() && est_bytes.saturating_add(op_est) > json_cap {
+                    let mut buf = Vec::new();
+                    write_compact_json(
+                        &mut buf,
+                        &Msg::SnapshotChunk {
+                            ops: std::mem::take(&mut batch),
+                            last: false,
+                        },
+                    );
+                    frames.push(buf);
+                    est_bytes = 64;
+                }
+                batch.push((*op).clone());
+                est_bytes = est_bytes.saturating_add(op_est);
+                if k + 1 == j - i {
+                    let mut buf = Vec::new();
+                    write_compact_json(
+                        &mut buf,
+                        &Msg::SnapshotChunk {
+                            ops: std::mem::take(&mut batch),
+                            last: last && is_last_run,
+                        },
+                    );
+                    frames.push(buf);
+                }
+            }
         } else {
-            frames.push(encode_snapshot_chunk_ref_compact_slice(&ops[i..j], frame_last, false));
+            frames.push(encode_snapshot_chunk_ref_compact_slice(
+                &ops[i..j],
+                last && is_last_run,
+                allow_utf16_tag,
+            ));
         }
         i = j;
     }
@@ -4641,33 +4931,66 @@ pub fn encode_snapshot_chunk_ref_compact_frames(
 }
 
 /// 零深拷贝直接从 `&[&Op]` 生成 `Snapshot` 紧凑二进制帧列表（`allow_utf16_tag` 规则同上；
-/// Gen 7 拆分时前置片段为 `SnapshotChunk { last: false }`，最后一段为 `Snapshot`）。
+/// 拆分时前置片段为 `SnapshotChunk { last: false }`，最后一段为 `Snapshot`）。
 pub fn encode_snapshot_ref_compact_frames(ops: &[&Op], allow_utf16_tag: bool) -> Vec<Vec<u8>> {
-    if allow_utf16_tag || ops.is_empty() || !ops.iter().any(|op| op.needs_utf16_text()) {
+    if ops.is_empty()
+        || !ops
+            .iter()
+            .any(|op| op.needs_compact_json_fallback(allow_utf16_tag))
+    {
         return vec![encode_snapshot_ref_compact_slice(ops, allow_utf16_tag)];
     }
+    let json_cap = max_json_frame_bytes_for_tag("Snapshot");
     let mut frames = Vec::new();
     let mut i = 0usize;
     while i < ops.len() {
-        let is_utf16 = ops[i].needs_utf16_text();
+        let needs_json = ops[i].needs_compact_json_fallback(allow_utf16_tag);
         let mut j = i + 1;
-        while j < ops.len() && ops[j].needs_utf16_text() == is_utf16 {
+        while j < ops.len() && ops[j].needs_compact_json_fallback(allow_utf16_tag) == needs_json {
             j += 1;
         }
         let is_final = j == ops.len();
-        if is_utf16 {
-            let mut buf = Vec::new();
-            let cloned: Vec<Op> = ops[i..j].iter().map(|op| (*op).clone()).collect();
-            if is_final {
-                write_compact_json(&mut buf, &Msg::Snapshot { ops: cloned });
-            } else {
-                write_compact_json(&mut buf, &Msg::SnapshotChunk { ops: cloned, last: false });
+        if needs_json {
+            let mut batch: Vec<Op> = Vec::new();
+            let mut est_bytes = 64usize;
+            for (k, op) in ops[i..j].iter().enumerate() {
+                let op_est = op.value.text_payload_len()
+                    .saturating_add(op.formula.as_deref().map_or(0, str::len))
+                    .saturating_mul(6)
+                    .saturating_add(160);
+                if !batch.is_empty() && est_bytes.saturating_add(op_est) > json_cap {
+                    let mut buf = Vec::new();
+                    write_compact_json(
+                        &mut buf,
+                        &Msg::SnapshotChunk {
+                            ops: std::mem::take(&mut batch),
+                            last: false,
+                        },
+                    );
+                    frames.push(buf);
+                    est_bytes = 64;
+                }
+                batch.push((*op).clone());
+                est_bytes = est_bytes.saturating_add(op_est);
+                if k + 1 == j - i {
+                    let mut buf = Vec::new();
+                    let cloned = std::mem::take(&mut batch);
+                    if is_final {
+                        write_compact_json(&mut buf, &Msg::Snapshot { ops: cloned });
+                    } else {
+                        write_compact_json(&mut buf, &Msg::SnapshotChunk { ops: cloned, last: false });
+                    }
+                    frames.push(buf);
+                }
             }
-            frames.push(buf);
         } else if is_final {
-            frames.push(encode_snapshot_ref_compact_slice(&ops[i..j], false));
+            frames.push(encode_snapshot_ref_compact_slice(&ops[i..j], allow_utf16_tag));
         } else {
-            frames.push(encode_snapshot_chunk_ref_compact_slice(&ops[i..j], false, false));
+            frames.push(encode_snapshot_chunk_ref_compact_slice(
+                &ops[i..j],
+                false,
+                allow_utf16_tag,
+            ));
         }
         i = j;
     }
@@ -4675,37 +4998,60 @@ pub fn encode_snapshot_ref_compact_frames(ops: &[&Op], allow_utf16_tag: bool) ->
 }
 
 /// 零深拷贝直接从 `&[Arc<Op>]` 生成 `Ops` / `Op` 紧凑二进制帧列表（空切片返回空列表；
-/// Gen 8 单帧直出 `value_tag = 6`，Gen 7 仅隔离孤立 UTF-16 片段走 JSON，不降级整批）。
+/// Gen 8 单帧直出 `value_tag = 6`，仅将超 `compact_v3` 文本上限或 Gen 7 孤立 UTF-16 片段隔离走有界 JSON）。
 pub fn encode_arc_ops_compact_frames(ops: &[Arc<Op>], allow_utf16_tag: bool) -> Vec<Vec<u8>> {
     if ops.is_empty() {
         return Vec::new();
     }
-    if allow_utf16_tag || !ops.iter().any(|op| op.needs_utf16_text()) {
+    if !ops
+        .iter()
+        .any(|op| op.needs_compact_json_fallback(allow_utf16_tag))
+    {
         return vec![encode_arc_ops_compact_slice(ops, allow_utf16_tag)];
     }
+    let json_cap = max_json_frame_bytes_for_tag("Ops");
     let mut frames = Vec::new();
     let mut i = 0usize;
     while i < ops.len() {
-        let is_utf16 = ops[i].needs_utf16_text();
+        let needs_json = ops[i].needs_compact_json_fallback(allow_utf16_tag);
         let mut j = i + 1;
-        while j < ops.len() && ops[j].needs_utf16_text() == is_utf16 {
+        while j < ops.len() && ops[j].needs_compact_json_fallback(allow_utf16_tag) == needs_json {
             j += 1;
         }
-        if is_utf16 {
-            let mut buf = Vec::new();
-            if j - i == 1 {
-                write_compact_json(&mut buf, &Msg::Op((*ops[i]).clone()));
-            } else {
-                write_compact_json(
-                    &mut buf,
-                    &Msg::Ops {
-                        ops: ops[i..j].iter().map(|op| (**op).clone()).collect(),
-                    },
-                );
+        if needs_json {
+            let mut batch: Vec<Op> = Vec::new();
+            let mut est_bytes = 64usize;
+            for (k, op) in ops[i..j].iter().enumerate() {
+                let op_est = op.value.text_payload_len()
+                    .saturating_add(op.formula.as_deref().map_or(0, str::len))
+                    .saturating_mul(6)
+                    .saturating_add(160);
+                if !batch.is_empty() && est_bytes.saturating_add(op_est) > json_cap {
+                    let mut buf = Vec::new();
+                    let chunk = std::mem::take(&mut batch);
+                    if chunk.len() == 1 {
+                        write_compact_json(&mut buf, &Msg::Op(chunk.into_iter().next().unwrap()));
+                    } else {
+                        write_compact_json(&mut buf, &Msg::Ops { ops: chunk });
+                    }
+                    frames.push(buf);
+                    est_bytes = 64;
+                }
+                batch.push((**op).clone());
+                est_bytes = est_bytes.saturating_add(op_est);
+                if k + 1 == j - i {
+                    let mut buf = Vec::new();
+                    let chunk = std::mem::take(&mut batch);
+                    if chunk.len() == 1 {
+                        write_compact_json(&mut buf, &Msg::Op(chunk.into_iter().next().unwrap()));
+                    } else {
+                        write_compact_json(&mut buf, &Msg::Ops { ops: chunk });
+                    }
+                    frames.push(buf);
+                }
             }
-            frames.push(buf);
         } else {
-            frames.push(encode_arc_ops_compact_slice(&ops[i..j], false));
+            frames.push(encode_arc_ops_compact_slice(&ops[i..j], allow_utf16_tag));
         }
         i = j;
     }
@@ -4714,7 +5060,7 @@ pub fn encode_arc_ops_compact_frames(ops: &[Arc<Op>], allow_utf16_tag: bool) -> 
 
 /// 零深拷贝直接从 `&[&Op]` 生成 `SnapshotChunk` 紧凑二进制帧负载（保留 Gen 7 兼容签名）
 pub fn encode_snapshot_chunk_ref_compact(ops: &[&Op], last: bool) -> Vec<u8> {
-    if ops.iter().any(|op| op.needs_utf16_text()) {
+    if ops.iter().any(|op| op.needs_compact_json_fallback(false)) {
         return encode_msg_compact(&Msg::SnapshotChunk { ops: ops.iter().map(|op| (*op).clone()).collect(), last });
     }
     encode_snapshot_chunk_ref_compact_slice(ops, last, false)
@@ -4722,7 +5068,7 @@ pub fn encode_snapshot_chunk_ref_compact(ops: &[&Op], last: bool) -> Vec<u8> {
 
 /// 零深拷贝直接从 `&[&Op]` 生成 `Snapshot` 紧凑二进制帧负载（保留 Gen 7 兼容签名）
 pub fn encode_snapshot_ref_compact(ops: &[&Op]) -> Vec<u8> {
-    if ops.iter().any(|op| op.needs_utf16_text()) {
+    if ops.iter().any(|op| op.needs_compact_json_fallback(false)) {
         return encode_msg_compact(&Msg::Snapshot { ops: ops.iter().map(|op| (*op).clone()).collect() });
     }
     encode_snapshot_ref_compact_slice(ops, false)
@@ -4730,7 +5076,7 @@ pub fn encode_snapshot_ref_compact(ops: &[&Op]) -> Vec<u8> {
 
 /// 零深拷贝直接从 `&[Arc<Op>]` 生成 `Ops`（或单条 `Op`）紧凑二进制帧负载（保留 Gen 7 兼容签名）
 pub fn encode_arc_ops_compact(ops: &[Arc<Op>]) -> Vec<u8> {
-    if ops.iter().any(|op| op.needs_utf16_text()) {
+    if ops.iter().any(|op| op.needs_compact_json_fallback(false)) {
         return if ops.len() == 1 { encode_msg_compact(&Msg::Op((*ops[0]).clone())) } else {
             encode_msg_compact(&Msg::Ops { ops: ops.iter().map(|op| (**op).clone()).collect() })
         };
@@ -4769,6 +5115,7 @@ fn write_compact_style_palette_def_into(
 
 /// 直接编码 Gen 8 共享样式调色板定义（`COMPACT_TAG_STYLE_PALETTE_DEF = 0x0B`）。
 /// 若个别样式含超长字符串则自动回退 `COMPACT_TAG_JSON`。
+/// 批量发送多条样式时请使用 [`encode_style_palette_def_compact_frames`]，避免单帧回退超过 16 MiB 上限导致后续下标错位。
 pub fn encode_style_palette_def_compact(styles: &[crate::style::CellStyle]) -> Vec<u8> {
     let mut out = Vec::new();
     if write_compact_style_palette_def_into(styles, &mut out) {
@@ -4776,6 +5123,105 @@ pub fn encode_style_palette_def_compact(styles: &[crate::style::CellStyle]) -> V
     }
     write_compact_json(&mut out, &Msg::StylePaletteDef { styles: styles.to_vec() });
     out
+}
+
+/// 将 Gen 8 共享样式调色板定义按序拆分为一个或多个保证可解码的帧：
+/// - 普通样式保持紧凑二进制 `0x0B`（单帧上限 16 MiB）；
+/// - 含 > 4096B 字符串或非有限浮点数的样式仅隔离至 `COMPACT_TAG_JSON` 帧，
+///   严格满足 `json_bytes.len() <= max_json_frame_bytes_for_tag("StylePaletteDef")`（16 MiB），
+///   绝不拖累整批回退或丢帧导致后续 `StylePaletteRefs` 下标错位。
+pub fn encode_style_palette_def_compact_frames(
+    styles: &[crate::style::CellStyle],
+) -> Vec<Vec<u8>> {
+    if styles.is_empty() {
+        return Vec::new();
+    }
+    let json_cap = max_json_frame_bytes_for_tag("StylePaletteDef");
+    // Fast path: all styles fit in one compact binary frame within `json_cap`.
+    let mut fast = Vec::new();
+    if write_compact_style_palette_def_into(styles, &mut fast) && fast.len() <= json_cap {
+        return vec![fast];
+    }
+
+    const JSON_PREFIX: &[u8] = b"{\"t\":\"StylePaletteDef\",\"styles\":[";
+    const JSON_SUFFIX: &[u8] = b"]}";
+
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    let mut bin_buf: Vec<u8> = Vec::new();
+    let mut bin_count: u32 = 0;
+    let mut json_buf: Vec<u8> = Vec::new();
+    let mut json_count: usize = 0;
+
+    let flush_bin = |frames: &mut Vec<Vec<u8>>, bin_buf: &mut Vec<u8>, bin_count: &mut u32| {
+        if *bin_count > 0 {
+            bin_buf[1..5].copy_from_slice(&bin_count.to_le_bytes());
+            frames.push(std::mem::take(bin_buf));
+            *bin_count = 0;
+        }
+    };
+    let flush_json = |frames: &mut Vec<Vec<u8>>, json_buf: &mut Vec<u8>, json_count: &mut usize| {
+        if *json_count > 0 {
+            json_buf.extend_from_slice(JSON_SUFFIX);
+            frames.push(std::mem::take(json_buf));
+            *json_count = 0;
+        }
+    };
+
+    for st in styles {
+        if bin_count == 0 {
+            bin_buf.clear();
+            bin_buf.push(COMPACT_TAG_STYLE_PALETTE_DEF);
+            bin_buf.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let prev_len = bin_buf.len();
+        if write_compact_cell_style(&mut bin_buf, st) {
+            if json_count > 0 {
+                // Flush pending JSON run before emitting this binary style so palette indices stay strictly ordered.
+                let encoded_style = bin_buf.split_off(prev_len);
+                flush_json(&mut frames, &mut json_buf, &mut json_count);
+                bin_buf.clear();
+                bin_buf.push(COMPACT_TAG_STYLE_PALETTE_DEF);
+                bin_buf.extend_from_slice(&0u32.to_le_bytes());
+                bin_buf.extend_from_slice(&encoded_style);
+                bin_count = 1;
+            } else if bin_buf.len() > json_cap && bin_count > 0 {
+                let encoded_style = bin_buf.split_off(prev_len);
+                flush_bin(&mut frames, &mut bin_buf, &mut bin_count);
+                bin_buf.push(COMPACT_TAG_STYLE_PALETTE_DEF);
+                bin_buf.extend_from_slice(&0u32.to_le_bytes());
+                bin_buf.extend_from_slice(&encoded_style);
+                bin_count = 1;
+            } else {
+                bin_count += 1;
+            }
+        } else {
+            bin_buf.truncate(prev_len);
+            flush_bin(&mut frames, &mut bin_buf, &mut bin_count);
+            let st_json = serde_json::to_vec(st).expect("serializing CellStyle into memory");
+            let sep = usize::from(json_count > 0);
+            if json_count > 0
+                && (json_buf.len() - 1)
+                    .saturating_add(sep)
+                    .saturating_add(st_json.len())
+                    .saturating_add(JSON_SUFFIX.len())
+                    > json_cap
+            {
+                flush_json(&mut frames, &mut json_buf, &mut json_count);
+            }
+            if json_count == 0 {
+                json_buf.reserve(1 + JSON_PREFIX.len() + st_json.len() + JSON_SUFFIX.len());
+                json_buf.push(COMPACT_TAG_JSON);
+                json_buf.extend_from_slice(JSON_PREFIX);
+            } else {
+                json_buf.push(b',');
+            }
+            json_buf.extend_from_slice(&st_json);
+            json_count += 1;
+        }
+    }
+    flush_bin(&mut frames, &mut bin_buf, &mut bin_count);
+    flush_json(&mut frames, &mut json_buf, &mut json_count);
+    frames
 }
 
 /// 直接编码 Gen 8 共享样式调色板引用分片（`COMPACT_TAG_STYLE_PALETTE_REFS = 0x0C`，14B/条，零重复样式字节）。
@@ -4939,9 +5385,14 @@ pub fn encode_media_cancel_compact(site: u32, req_id: u64) -> Vec<u8> {
 pub fn encode_msg_compact_for_gen_into(msg: &Msg, allow_v8: bool, out: &mut Vec<u8>) {
     out.clear();
     match msg {
-        Msg::Op(op) if !allow_v8 && op.needs_utf16_text() => write_compact_json(out, msg),
+        Msg::Op(op) if op.needs_compact_json_fallback(allow_v8) => write_compact_json(out, msg),
         Msg::Ops { ops } | Msg::Snapshot { ops } | Msg::SnapshotChunk { ops, .. }
-            if !allow_v8 && ops.iter().any(Op::needs_utf16_text) => write_compact_json(out, msg),
+            if ops
+                .iter()
+                .any(|op| op.needs_compact_json_fallback(allow_v8)) =>
+        {
+            write_compact_json(out, msg)
+        }
         Msg::Op(op) => {
             out.reserve(40);
             out.push(COMPACT_TAG_OP);
@@ -4979,7 +5430,9 @@ pub fn encode_msg_compact_for_gen_into(msg: &Msg, allow_v8: bool, out: &mut Vec<
             palette,
             items,
         } => {
-            if let Ok(pal_json) = serde_json::to_vec(palette) {
+            if let Ok(pal_json) = serde_json::to_vec(palette)
+                && pal_json.len() <= MAX_COMPACT_PALETTE_JSON_BYTES
+            {
                 out.reserve(1 + 4 + 4 + 8 + 4 + pal_json.len() + 4 + items.len() * 10);
                 out.push(COMPACT_TAG_STYLE_PALETTE_OP);
                 out.extend_from_slice(&site.to_le_bytes());
@@ -4999,7 +5452,9 @@ pub fn encode_msg_compact_for_gen_into(msg: &Msg, allow_v8: bool, out: &mut Vec<
             let _ = serde_json::to_writer(&mut *out, msg);
         }
         Msg::StylePaletteSnapshot { palette, items } => {
-            if let Ok(pal_json) = serde_json::to_vec(palette) {
+            if let Ok(pal_json) = serde_json::to_vec(palette)
+                && pal_json.len() <= MAX_COMPACT_PALETTE_JSON_BYTES
+            {
                 out.reserve(1 + 4 + pal_json.len() + 4 + items.len() * 14);
                 out.push(COMPACT_TAG_STYLE_PALETTE_SNAP);
                 out.extend_from_slice(&(pal_json.len() as u32).to_le_bytes());
@@ -5295,6 +5750,8 @@ pub fn max_json_frame_bytes_for_tag(tag: &str) -> usize {
         | "SaveRejected"
         | "UpdateAnnounce"
         | "UpdatePull"
+        | "UpdateCancel"
+        | "UpdateCredit"
         | "AuditIdentity"
         | "AuditAttest"
         | "AuditModeReq"
@@ -5365,7 +5822,14 @@ pub fn max_json_frame_bytes_for_tag(tag: &str) -> usize {
     }
 }
 
-fn msg_tag_name(msg: &Msg) -> &'static str {
+/// Return the per-message-type JSON byte upper bound for `msg` (single source of truth
+/// matching [`decode_msg_json_bounded`]).
+#[inline]
+pub fn max_json_frame_bytes_for_msg(msg: &Msg) -> usize {
+    max_json_frame_bytes_for_tag(msg_tag_name(msg))
+}
+
+pub fn msg_tag_name(msg: &Msg) -> &'static str {
     match msg {
         Msg::Challenge { .. } => "Challenge",
         Msg::ChallengeSalt { .. } => "ChallengeSalt",
@@ -5415,6 +5879,8 @@ fn msg_tag_name(msg: &Msg) -> &'static str {
         Msg::SaveRejected { .. } => "SaveRejected",
         Msg::UpdateAnnounce { .. } => "UpdateAnnounce",
         Msg::UpdatePull { .. } => "UpdatePull",
+        Msg::UpdateCancel { .. } => "UpdateCancel",
+        Msg::UpdateCredit { .. } => "UpdateCredit",
         Msg::UpdateSlice { .. } => "UpdateSlice",
         Msg::AuditIdentity { .. } => "AuditIdentity",
         Msg::AuditAttest { .. } => "AuditAttest",
@@ -7384,6 +7850,11 @@ fn rewrite_formula_through_pending(
     }
 }
 
+/// Sentinel `site` stamped on post-save compacted [`BaselineBook`] instances so local peer
+/// sites never invert equal-timestamp `(ts, site)` LWW tiebreaks and joining guests can identify
+/// compacted baseline cells to preserve zero-overlay joins.
+pub const COMPACTED_BASELINE_SITE: u32 = u32::MAX;
+
 /// 宿主开房时的零拷贝 CoW 基准工作簿快照（基于 `Sheet::search_snapshot` 列块共享）
 #[derive(Clone, Debug)]
 pub struct BaselineBook {
@@ -7392,6 +7863,10 @@ pub struct BaselineBook {
     /// seed; `saved_clock.max(1)` after post-save compaction so delayed stale ops cannot overwrite
     /// compacted cells).
     pub base_ts: u64,
+    /// Monotonic post-save compaction floor (`0` on initial seed; `cutoff_clock` after post-save
+    /// compaction). Any op with `op.ts <= compacted_floor_ts` is rejected even for empty/deleted
+    /// coordinates so compaction never resurrects deleted cells.
+    pub compacted_floor_ts: u64,
     pub sheets: Vec<Sheet>,
     pub styles: Arc<crate::style::StyleTable>,
     /// Source grid for rewriting formulas in the room snapshot, never sent as a capability.
@@ -7406,14 +7881,66 @@ impl BaselineBook {
     }
 
     pub fn from_workbook_at(site: u32, wb: &crate::model::Workbook, base_ts: u64) -> Self {
+        let is_compacted = base_ts > 1;
         Self {
-            site,
+            site: if is_compacted {
+                COMPACTED_BASELINE_SITE
+            } else {
+                site
+            },
             base_ts: base_ts.max(1),
+            compacted_floor_ts: if is_compacted { base_ts } else { 0 },
             sheets: wb.sheets.iter().map(Sheet::search_snapshot).collect(),
             styles: Arc::new(wb.styles.clone()),
             biff8: wb.biff8_source.is_some(),
             pending_structural: Vec::new(),
         }
+    }
+
+    /// Construct a post-save compacted baseline at `cutoff_clock`, enforcing both the deleted-cell
+    /// floor (`compacted_floor_ts`) and [`COMPACTED_BASELINE_SITE`] tiebreak protection.
+    pub fn compacted_from_workbook(wb: &crate::model::Workbook, cutoff_clock: u64) -> Self {
+        let floor = cutoff_clock.max(1);
+        Self {
+            site: COMPACTED_BASELINE_SITE,
+            base_ts: floor,
+            compacted_floor_ts: floor,
+            sheets: wb.sheets.iter().map(Sheet::search_snapshot).collect(),
+            styles: Arc::new(wb.styles.clone()),
+            biff8: wb.biff8_source.is_some(),
+            pending_structural: Vec::new(),
+        }
+    }
+
+    /// Returns `true` if `op` beats this baseline under LWW semantics (single source of truth
+    /// shared by `Peer::apply_shared` and host shadow-grid ingestion).
+    #[inline]
+    pub fn op_beats_baseline(&self, op: &Op) -> bool {
+        self.op_beats_baseline_with_removed(op, false)
+    }
+
+    /// Same as [`Self::op_beats_baseline`], accounting for explicit baseline removals
+    /// (`CellOps::removed_baseline`, e.g. from host lease rollback).
+    #[inline]
+    pub fn op_beats_baseline_with_removed(&self, op: &Op, removed_from_baseline: bool) -> bool {
+        if self.compacted_floor_ts > 0 && op.ts <= self.compacted_floor_ts {
+            return false;
+        }
+        if !removed_from_baseline
+            && (op.ts, op.site) <= (self.base_ts, self.site)
+            && self.has_cell(op.sheet, op.row, op.col)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Returns `true` if a full-snapshot `Op` originated directly from a `BaselineBook`
+    /// (either initial seed `ts <= 1` or post-save compacted baseline `site == COMPACTED_BASELINE_SITE`),
+    /// allowing joining guests to install it directly into their baseline with zero overlay bloat.
+    #[inline]
+    pub fn is_baseline_snapshot_op(op: &Op) -> bool {
+        op.ts <= 1 || op.site == COMPACTED_BASELINE_SITE
     }
 
     #[inline]
@@ -8779,15 +9306,26 @@ impl CellOps {
 
     /// Rebase saved overlay entries into a fresh CoW `BaselineBook` when the in-memory overlay
     /// grows large across long-running sessions (M9), preserving any concurrent ops with
-    /// `op.ts > cutoff_clock` or content that diverges from the saved baseline.
+    /// `op.ts > cutoff_clock` or content that diverges from the saved baseline, while maintaining
+    /// a monotonic `compacted_floor_ts` and [`COMPACTED_BASELINE_SITE`] so compaction neither
+    /// resurrects deleted cells nor inverts equal-timestamp `(ts, site)` tiebreaks.
     pub fn compact_overlay_into_baseline(
         &mut self,
-        baseline: BaselineBook,
+        mut baseline: BaselineBook,
         cutoff_clock: u64,
     ) -> usize {
+        let prev_floor = self.baseline.as_ref().map_or(0, |b| b.compacted_floor_ts);
+        let floor = cutoff_clock
+            .max(baseline.compacted_floor_ts)
+            .max(prev_floor);
+        baseline.base_ts = baseline.base_ts.max(floor.max(1));
+        baseline.compacted_floor_ts = floor;
+        if floor > 0 {
+            baseline.site = COMPACTED_BASELINE_SITE;
+        }
         let before = self.overlay.len();
         self.overlay.retain(|&(si, r, c), op| {
-            if op.ts > cutoff_clock {
+            if op.ts > floor {
                 return true;
             }
             match baseline.cell_value_wire(si, r, c) {
@@ -9468,9 +10006,10 @@ impl Peer {
             }
             std::collections::btree_map::Entry::Vacant(vac) => {
                 if let Some(base) = self.cells.baseline.as_ref()
-                    && (op.ts, op.site) <= (base.base_ts, base.site)
-                    && !self.cells.removed_baseline.contains(&key)
-                    && base.has_cell(op.sheet, op.row, op.col)
+                    && !base.op_beats_baseline_with_removed(
+                        &op,
+                        self.cells.removed_baseline.contains(&key),
+                    )
                 {
                     return false;
                 }
@@ -9498,15 +10037,16 @@ impl Peer {
         if batch.len() < 32 {
             return None;
         }
-        let base_stamp = self.cells.baseline.as_ref().map(|b| (b.base_ts, b.site));
+        let base_ref = self.cells.baseline.as_ref();
         let mut prev_key: Option<(usize, u32, u32)> = None;
         let mut max_ts = self.clock;
         for op in batch {
             if !op.is_valid() {
                 return None;
             }
-            if let Some((bt, bs)) = base_stamp
-                && (op.ts, op.site) <= (bt, bs)
+            if let Some(base) = base_ref
+                && ((base.compacted_floor_ts > 0 && op.ts <= base.compacted_floor_ts)
+                    || (op.ts, op.site) <= (base.base_ts, base.site))
             {
                 return None;
             }
@@ -12884,5 +13424,536 @@ mod tests {
         assert_eq!(max_json_frame_bytes_for_tag("RoomTxCommitted"), 48 * 1024 * 1024);
         assert_eq!(max_json_frame_bytes_for_tag("PivotSyncCommitted"), 32 * 1024 * 1024);
         assert_eq!(max_json_frame_bytes_for_tag("CursorMsg"), 64 * 1024);
+    }
+
+    #[test]
+    fn h6_compact_codec_respects_palette_def_and_op_payload_caps() {
+        // 1. StylePaletteOp & StylePaletteSnapshot with pal_json > MAX_COMPACT_PALETTE_JSON_BYTES
+        //    must fall back to COMPACT_TAG_JSON and round-trip via decode_msg_compact.
+        let mut big_palette = Vec::with_capacity(2_200);
+        let pad_fmt = "0".repeat(4_000);
+        for i in 0..2_200u32 {
+            let mut st = crate::style::CellStyle::default();
+            st.format = format!("{pad_fmt}_{i}");
+            big_palette.push(st);
+        }
+        let pal_json_len = serde_json::to_vec(&big_palette).unwrap().len();
+        assert!(
+            pal_json_len > MAX_COMPACT_PALETTE_JSON_BYTES,
+            "test palette json ({pal_json_len}) must exceed 8 MiB"
+        );
+        let op_msg = Msg::StylePaletteOp {
+            site: 2,
+            sheet: 0,
+            ts: 99,
+            palette: big_palette.clone(),
+            items: vec![(0, 0, 0), (1, 1, 2_199)],
+        };
+        let encoded_op = encode_msg_compact_v8(&op_msg);
+        assert_eq!(encoded_op[0], COMPACT_TAG_JSON, "oversize StylePaletteOp must fall back to JSON");
+        match decode_msg_compact(&encoded_op) {
+            Some(Msg::StylePaletteOp { site: 2, sheet: 0, ts: 99, palette, items }) => {
+                assert_eq!(palette.len(), 2_200);
+                assert_eq!(items, vec![(0, 0, 0), (1, 1, 2_199)]);
+            }
+            other => panic!("expected decoded StylePaletteOp, got {other:?}"),
+        }
+
+        let snap_msg = Msg::StylePaletteSnapshot {
+            palette: big_palette,
+            items: vec![(0, 2, 3, 1)],
+        };
+        let encoded_snap = encode_msg_compact_v8(&snap_msg);
+        assert_eq!(
+            encoded_snap[0], COMPACT_TAG_JSON,
+            "oversize StylePaletteSnapshot must fall back to JSON"
+        );
+        match decode_msg_compact(&encoded_snap) {
+            Some(Msg::StylePaletteSnapshot { palette, items }) => {
+                assert_eq!(palette.len(), 2_200);
+                assert_eq!(items, vec![(0, 2, 3, 1)]);
+            }
+            other => panic!("expected decoded StylePaletteSnapshot, got {other:?}"),
+        }
+
+        // 2. encode_style_palette_def_compact_frames isolates >4096B styles into <=16 MiB JSON
+        //    frames while keeping normal styles binary and preserving exact append index order.
+        let mut mixed_styles: Vec<crate::style::CellStyle> = Vec::new();
+        for i in 0..5u8 {
+            let mut st = crate::style::CellStyle::default();
+            st.color = [i, 0, 0];
+            mixed_styles.push(st);
+        }
+        // Push 10 oversize styles (~2 MiB each -> ~20 MiB total JSON > 16 MiB cap).
+        let huge_fmt = "A".repeat(2 * 1024 * 1024);
+        for i in 0..10u8 {
+            let mut st = crate::style::CellStyle::default();
+            st.color = [0, i, 0];
+            st.format = format!("{huge_fmt}_{i}");
+            mixed_styles.push(st);
+        }
+        for i in 0..3u8 {
+            let mut st = crate::style::CellStyle::default();
+            st.color = [0, 0, i];
+            mixed_styles.push(st);
+        }
+        let def_frames = encode_style_palette_def_compact_frames(&mixed_styles);
+        assert!(def_frames.len() >= 4, "must split binary & bounded <=16 MiB JSON frames");
+        assert_eq!(def_frames[0][0], COMPACT_TAG_STYLE_PALETTE_DEF);
+        assert_eq!(def_frames.last().unwrap()[0], COMPACT_TAG_STYLE_PALETTE_DEF);
+        let mut decoded_all = Vec::new();
+        let def_cap = max_json_frame_bytes_for_tag("StylePaletteDef");
+        for frame in &def_frames {
+            if frame[0] == COMPACT_TAG_JSON {
+                assert!(
+                    frame.len() - 1 <= def_cap,
+                    "JSON fallback StylePaletteDef frame must stay <= 16 MiB"
+                );
+            }
+            match decode_msg_compact(frame) {
+                Some(Msg::StylePaletteDef { styles }) => decoded_all.extend(styles),
+                other => panic!("expected StylePaletteDef, got {other:?}"),
+            }
+        }
+        assert_eq!(decoded_all, mixed_styles, "style index order must match 1:1");
+
+        // 3. write_compact_op_ext vs read_compact_op symmetry: >2 MiB text/formula and >256B error
+        //    must fall back to COMPACT_TAG_JSON and decode losslessly.
+        let big_text_op = Op {
+            sheet: 0,
+            row: 0,
+            col: 0,
+            value: ValueWire::Text("T".repeat(MAX_COMPACT_TEXT_BYTES + 16).into()),
+            formula: None,
+            ts: 10,
+            site: 1,
+        };
+        assert!(!big_text_op.fits_compact_encoding());
+        let big_err_op = Op {
+            sheet: 0,
+            row: 0,
+            col: 1,
+            value: ValueWire::Error(Arc::from("E".repeat(MAX_SHORT_TEXT + 8))),
+            formula: None,
+            ts: 11,
+            site: 1,
+        };
+        assert!(!big_err_op.fits_compact_encoding());
+        let big_formula_op = Op {
+            sheet: 0,
+            row: 0,
+            col: 2,
+            value: ValueWire::Empty,
+            formula: Some(Arc::from(format!("=\"{}\"", "F".repeat(MAX_COMPACT_TEXT_BYTES + 8)))),
+            ts: 12,
+            site: 1,
+        };
+        assert!(!big_formula_op.fits_compact_encoding());
+        let normal_op = Op {
+            sheet: 0,
+            row: 0,
+            col: 3,
+            value: ValueWire::Number(42.0),
+            formula: None,
+            ts: 13,
+            site: 1,
+        };
+        assert!(normal_op.fits_compact_encoding());
+
+        for op in [&big_text_op, &big_err_op, &big_formula_op] {
+            let enc = encode_msg_compact_v8(&Msg::Op(op.clone()));
+            assert_eq!(enc[0], COMPACT_TAG_JSON);
+            assert!(matches!(decode_msg_compact(&enc), Some(Msg::Op(back)) if &back == op));
+        }
+        let arc_batch = vec![
+            Arc::new(normal_op.clone()),
+            Arc::new(big_err_op.clone()),
+            Arc::new(normal_op.clone()),
+        ];
+        let arc_frames = encode_arc_ops_compact_frames(&arc_batch, true);
+        assert_eq!(arc_frames.len(), 3);
+        assert_eq!(arc_frames[0][0], COMPACT_TAG_OP);
+        assert_eq!(arc_frames[1][0], COMPACT_TAG_JSON);
+        assert_eq!(arc_frames[2][0], COMPACT_TAG_OP);
+        for f in &arc_frames {
+            assert!(decode_msg_compact(f).is_some());
+        }
+        let ref_slice = [&normal_op, &big_err_op];
+        let snap_frames = encode_snapshot_chunk_ref_compact_frames(&ref_slice, true, true);
+        assert_eq!(snap_frames.len(), 2);
+        assert!(matches!(
+            decode_msg_compact(&snap_frames[0]),
+            Some(Msg::SnapshotChunk { last: false, .. })
+        ));
+        assert!(matches!(
+            decode_msg_compact(&snap_frames[1]),
+            Some(Msg::SnapshotChunk { last: true, .. })
+        ));
+        assert_eq!(
+            max_json_frame_bytes_for_msg(&Msg::PivotSyncAck { site: 1, seq: 1 }),
+            max_json_frame_bytes_for_tag("PivotSyncAck")
+        );
+    }
+
+    #[test]
+    fn h12_compacted_baseline_blocks_resurrection_tiebreak_inversion_and_preserves_zero_overlay() {
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None }); // A1
+        wb.sheets[0].set(0, 1, Cell { value: Value::text("Init"), formula: None }); // B1
+
+        let mut host = Peer::new(1);
+        host.seed_workbook(&wb);
+        let mut guest2 = Peer::new(2);
+        guest2.seed_workbook(&wb);
+
+        // A1 written at ts=100, then deleted at ts=500.
+        let write_a1 = Op {
+            sheet: 0,
+            row: 0,
+            col: 0,
+            value: ValueWire::Number(100.0),
+            formula: None,
+            ts: 100,
+            site: 2,
+        };
+        let delete_a1 = Op {
+            sheet: 0,
+            row: 0,
+            col: 0,
+            value: ValueWire::Empty,
+            formula: None,
+            ts: 500,
+            site: 2,
+        };
+        // B1 won by site 5 at (505, 5) -> "Winner".
+        let win_b1 = Op {
+            sheet: 0,
+            row: 0,
+            col: 1,
+            value: ValueWire::Text("Winner".into()),
+            formula: None,
+            ts: 505,
+            site: 5,
+        };
+        for op in [&write_a1, &delete_a1, &win_b1] {
+            assert!(host.apply(op.clone()));
+            assert!(guest2.apply(op.clone()));
+        }
+
+        // Reflect saved workbook state (A1 blank, B1="Winner") and compact both host & guest2 at cutoff=505.
+        wb.sheets[0].remove(0, 0);
+        wb.sheets[0].set(0, 1, Cell { value: Value::text("Winner"), formula: None });
+        let host_base = BaselineBook::compacted_from_workbook(&wb, 505);
+        assert_eq!(host_base.site, COMPACTED_BASELINE_SITE);
+        assert_eq!(host_base.compacted_floor_ts, 505);
+        host.cells.compact_overlay_into_baseline(host_base, 505);
+
+        // Passing local site=2 to from_workbook_at(2, &wb, 505) must ALSO normalize to COMPACTED_BASELINE_SITE.
+        let guest2_base = BaselineBook::from_workbook_at(2, &wb, 505);
+        assert_eq!(guest2_base.site, COMPACTED_BASELINE_SITE);
+        assert_eq!(guest2_base.compacted_floor_ts, 505);
+        guest2.cells.compact_overlay_into_baseline(guest2_base, 505);
+        assert_eq!(host.cells.overlay_len(), 0);
+        assert_eq!(guest2.cells.overlay_len(), 0);
+
+        // 1) Delayed op on DELETED cell A1 (ts=400 <= 505) must NOT resurrect A1!
+        let stale_a1 = Op {
+            sheet: 0,
+            row: 0,
+            col: 0,
+            value: ValueWire::Number(999.0),
+            formula: None,
+            ts: 400,
+            site: 9,
+        };
+        assert!(!host.cells.baseline().unwrap().op_beats_baseline(&stale_a1));
+        assert!(!host.apply(stale_a1.clone()), "host must not resurrect deleted cell A1");
+        assert!(!guest2.apply(stale_a1.clone()), "guest2 must not resurrect deleted cell A1");
+        assert!(host.cells.get(&(0, 0, 0)).is_none());
+        assert!(guest2.cells.get(&(0, 0, 0)).is_none());
+
+        // Also check >=32 batch fast path does not resurrect deleted cells.
+        let stale_batch: Vec<Op> = (0..40u32)
+            .map(|r| Op {
+                sheet: 0,
+                row: r,
+                col: 5,
+                value: ValueWire::Number(1.0),
+                formula: None,
+                ts: 400,
+                site: 9,
+            })
+            .collect();
+        assert_eq!(host.apply_batch(stale_batch), 0, "batch fast path must respect compacted_floor_ts");
+
+        // 2) Concurrent equal-timestamp (505, site=3, "Loser") must NOT invert (505, site=5, "Winner")!
+        let tie_loser = Op {
+            sheet: 0,
+            row: 0,
+            col: 1,
+            value: ValueWire::Text("Loser".into()),
+            formula: None,
+            ts: 505,
+            site: 3,
+        };
+        assert!(!host.cells.baseline().unwrap().op_beats_baseline(&tie_loser));
+        assert!(!host.apply(tie_loser.clone()), "host must not let (505,3) beat compacted (505,5)");
+        assert!(!guest2.apply(tie_loser), "guest2 must not let (505,3) beat compacted (505,5)");
+        assert_eq!(host.cells.get(&(0, 0, 1)).unwrap().value, ValueWire::Text("Winner".into()));
+        assert_eq!(guest2.cells.get(&(0, 0, 1)).unwrap().value, ValueWire::Text("Winner".into()));
+
+        // 3) Zero-overlay join snapshot check: compacted baseline ops are recognized as baseline ops.
+        let snap = host.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].ts, 505);
+        assert_eq!(snap[0].site, COMPACTED_BASELINE_SITE);
+        assert!(BaselineBook::is_baseline_snapshot_op(&snap[0]));
+
+        // 4) Post-compaction edits with ts=506 > 505 win cleanly on both deleted and kept cells.
+        let fresh_a1 = Op {
+            sheet: 0,
+            row: 0,
+            col: 0,
+            value: ValueWire::Number(777.0),
+            formula: None,
+            ts: 506,
+            site: 3,
+        };
+        assert!(!BaselineBook::is_baseline_snapshot_op(&fresh_a1));
+        assert!(host.apply(fresh_a1.clone()));
+        assert!(guest2.apply(fresh_a1));
+        assert_eq!(host.cells.get(&(0, 0, 0)).unwrap().value, ValueWire::Number(777.0));
+        assert_eq!(guest2.cells.get(&(0, 0, 0)).unwrap().value, ValueWire::Number(777.0));
+    }
+
+    #[test]
+    fn h13_non_finite_numbers_rejected_in_op_validation_and_compact_decode() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let op = Op {
+                sheet: 0,
+                row: 0,
+                col: 0,
+                value: ValueWire::Number(bad),
+                formula: None,
+                ts: 5,
+                site: 1,
+            };
+            assert!(!op.is_valid(), "non-finite {bad} must fail Op::is_valid()");
+            assert!(!Msg::Op(op.clone()).is_within_limits());
+            let mut peer = Peer::new(1);
+            assert!(!peer.apply(op.clone()), "Peer::apply must reject non-finite {bad}");
+            assert!(peer.cells.is_empty());
+
+            // Crafted raw compact binary frame encoding tag 1 + non-finite f64 bits.
+            let mut raw = Vec::new();
+            raw.push(COMPACT_TAG_OP);
+            raw.extend_from_slice(&0u32.to_le_bytes()); // sheet
+            raw.extend_from_slice(&0u32.to_le_bytes()); // row
+            raw.extend_from_slice(&0u32.to_le_bytes()); // col
+            raw.extend_from_slice(&5u64.to_le_bytes()); // ts
+            raw.extend_from_slice(&1u32.to_le_bytes()); // site
+            raw.push(1u8); // ValueWire::Number
+            raw.extend_from_slice(&bad.to_le_bytes());
+            assert!(
+                decode_msg_compact(&raw).is_none(),
+                "decode_msg_compact must reject non-finite {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn m12_style_palette_and_axis_span_overflow_never_alias_or_clear() {
+        let distinct_count = u16::MAX as usize + 2; // 65,537 distinct styles (> u16::MAX + 1)
+        let make_style = |i: usize| -> crate::style::CellStyle {
+            crate::style::CellStyle {
+                color: [(i & 0xff) as u8, ((i >> 8) & 0xff) as u8, ((i >> 16) & 0xff) as u8],
+                ..Default::default()
+            }
+        };
+
+        // 1) Cell style palette overflow: try_encode returns None; chunked encoder preserves all 65,537.
+        let cell_items: Vec<(u32, u32, crate::style::CellStyle)> = (0..distinct_count)
+            .map(|i| (i as u32, 0, make_style(i)))
+            .collect();
+        assert!(
+            try_encode_style_palette(&cell_items).is_none(),
+            "try_encode_style_palette must return None above 65,536 distinct styles"
+        );
+        let chunks = encode_style_palette_chunks(&cell_items);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].0.len(), 65_536);
+        assert_eq!(chunks[1].0.len(), 1);
+        let mut decoded_cells = Vec::with_capacity(distinct_count);
+        for (pal, enc) in &chunks {
+            decoded_cells.extend(decode_style_palette(pal, enc).expect("valid palette chunk"));
+        }
+        assert_eq!(decoded_cells.len(), distinct_count);
+        assert_eq!(decoded_cells[65_535].2.color, make_style(65_535).color);
+        assert_eq!(
+            decoded_cells[65_536].2.color,
+            make_style(65_536).color,
+            "style #65,536 must NOT be aliased to style #65,535"
+        );
+
+        // 2) Snapshot style palette overflow.
+        let snap_items: Vec<(usize, u32, u32, crate::style::CellStyle)> = (0..distinct_count)
+            .map(|i| (0, i as u32, 1, make_style(i)))
+            .collect();
+        assert!(try_encode_style_snapshot_palette(&snap_items).is_none());
+        let snap_chunks = encode_style_snapshot_palette_chunks(&snap_items);
+        assert_eq!(snap_chunks.len(), 2);
+        let mut decoded_snap = Vec::with_capacity(distinct_count);
+        for (pal, enc) in &snap_chunks {
+            decoded_snap.extend(decode_style_snapshot_palette(pal, enc).expect("valid snap chunk"));
+        }
+        assert_eq!(decoded_snap.len(), distinct_count);
+        assert_eq!(decoded_snap[65_536].3.color, make_style(65_536).color);
+
+        // 3) AxisStyleSpanPatch overflow: try_from_legacy returns None (never maps style to None clear);
+        //    from_legacy_chunks preserves every distinct style AND explicit None clear entries.
+        let mut rows: Vec<(u32, Option<crate::style::CellStyle>)> = (0..distinct_count)
+            .map(|i| (i as u32, Some(make_style(i))))
+            .collect();
+        rows.push((distinct_count as u32, None));
+        let axis_patch = AxisStylePatch { rows, cols: Vec::new() };
+        assert!(
+            AxisStyleSpanPatch::try_from_legacy(&axis_patch).is_none(),
+            "try_from_legacy must return None instead of turning overflow styles into clear sentinel"
+        );
+        let span_chunks = AxisStyleSpanPatch::from_legacy_chunks(&axis_patch);
+        assert_eq!(span_chunks.len(), 2);
+        assert!(span_chunks.iter().all(AxisStyleSpanPatch::is_within_limits));
+        // Row 65,536 must have Some(style 65,536), NOT None!
+        let second = &span_chunks[1];
+        assert_eq!(second.rows[0], (65_536, 65_536, Some(0)));
+        assert_eq!(second.palette[0].color, make_style(65_536).color);
+        // Row 65,537 must retain its explicit None clear sentinel.
+        assert_eq!(second.rows[1], (65_537, 65_537, None));
+    }
+
+    #[test]
+    fn l5_welcome_gen12_preserves_overlay_unicode_labels_and_current_overlay() {
+        let gen12_welcome: Msg = serde_json::from_str(
+            r#"{"t":"Welcome","site":2,"doc":"d","peers":[],"protocol_gen":12,"min_protocol_gen":11,"cell_shifts_v2":true,"reorder_tx":true}"#,
+        )
+        .unwrap();
+        let caps12 = gen12_welcome.effective_capabilities().unwrap();
+        assert!(
+            caps12.overlay_unicode_labels,
+            "Gen 12 Welcome must infer overlay_unicode_labels=true (guaranteed since Gen 3)"
+        );
+        assert!(
+            caps12.supports_current_overlay(),
+            "Gen 12 Welcome with cell_shifts must report supports_current_overlay() == true"
+        );
+
+        let gen2_welcome: Msg = serde_json::from_str(
+            r#"{"t":"Welcome","site":2,"doc":"d","peers":[],"protocol_gen":2,"min_protocol_gen":2,"cell_shifts_v2":true,"reorder_tx":true}"#,
+        )
+        .unwrap();
+        let caps2 = gen2_welcome.effective_capabilities().unwrap();
+        assert!(!caps2.overlay_unicode_labels);
+        assert!(!caps2.supports_current_overlay());
+    }
+
+    #[test]
+    fn wire_compat_write_deny_style_denied_and_update_pull_cancel_credit() {
+        // 1) WriteDeny style_denied defaults false on legacy JSON, omitted when false, preserved when true.
+        let legacy_deny: Msg = serde_json::from_str(
+            r#"{"t":"WriteDeny","holder":1,"holder_name":"H","sheet":0,"row":0,"col":0}"#,
+        )
+        .unwrap();
+        assert!(matches!(legacy_deny, Msg::WriteDeny { style_denied: false, .. }));
+        let legacy_rt = serde_json::to_string(&legacy_deny).unwrap();
+        assert!(!legacy_rt.contains("style_denied"));
+
+        let style_deny = Msg::WriteDeny {
+            holder: 0,
+            holder_name: "protected".into(),
+            sheet: 0,
+            row: 0,
+            col: 0,
+            revert_ops: Vec::new(),
+            revert_styles: Vec::new(),
+            revert_axis_styles: None,
+            revert_merge: None,
+            style_denied: true,
+        };
+        assert!(style_deny.is_within_limits());
+        let rt = decode_msg_compact(&encode_msg_compact_v8(&style_deny)).unwrap();
+        assert!(matches!(rt, Msg::WriteDeny { style_denied: true, .. }));
+
+        // 2) UpdatePull backward compatibility + req_id/window_bytes validation.
+        let legacy_pull: Msg = serde_json::from_str(
+            r#"{"t":"UpdatePull","from_site":2,"to_site":1,"version":"2.18"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_pull,
+            Msg::UpdatePull { req_id: 0, window_bytes: 0, .. }
+        ));
+        assert!(!serde_json::to_string(&legacy_pull).unwrap().contains("req_id"));
+
+        let new_pull = Msg::UpdatePull {
+            from_site: 2,
+            to_site: 1,
+            version: "2.18".into(),
+            req_id: 7,
+            window_bytes: 2 * 1024 * 1024,
+        };
+        assert!(new_pull.is_within_limits());
+        let bad_pull = Msg::UpdatePull {
+            from_site: 2,
+            to_site: 1,
+            version: "2.18".into(),
+            req_id: 7,
+            window_bytes: 64 * 1024 * 1024,
+        };
+        assert!(!bad_pull.is_within_limits());
+
+        // 3) UpdateCancel & UpdateCredit round-trip, 64 KiB cap, and validation.
+        let cancel = Msg::UpdateCancel {
+            from_site: 2,
+            to_site: 1,
+            version: "2.18".into(),
+            req_id: 7,
+        };
+        assert!(cancel.is_within_limits());
+        assert_eq!(max_json_frame_bytes_for_msg(&cancel), 64 * 1024);
+        assert!(matches!(
+            decode_msg_compact(&encode_msg_compact_v8(&cancel)),
+            Some(Msg::UpdateCancel { from_site: 2, to_site: 1, req_id: 7, .. })
+        ));
+
+        let credit = Msg::UpdateCredit {
+            from_site: 2,
+            to_site: 1,
+            version: "2.18".into(),
+            req_id: 7,
+            acked_offset: 1_048_576,
+            window_bytes: 1_966_080,
+        };
+        assert!(credit.is_within_limits());
+        assert_eq!(max_json_frame_bytes_for_msg(&credit), 64 * 1024);
+        assert!(matches!(
+            decode_msg_compact(&encode_msg_compact_v8(&credit)),
+            Some(Msg::UpdateCredit {
+                from_site: 2,
+                to_site: 1,
+                req_id: 7,
+                acked_offset: 1_048_576,
+                window_bytes: 1_966_080,
+                ..
+            })
+        ));
+        let bad_credit = Msg::UpdateCredit {
+            from_site: 2,
+            to_site: 1,
+            version: "2.18".into(),
+            req_id: 7,
+            acked_offset: 1_048_576,
+            window_bytes: 64 * 1024 * 1024,
+        };
+        assert!(!bad_credit.is_within_limits());
     }
 }

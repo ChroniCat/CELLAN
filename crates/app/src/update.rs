@@ -45,9 +45,23 @@ pub const COMPILED_PUBKEY_HEX: Option<&str> = option_env!("CELLAN_UPDATE_PUBKEY"
 /// PE Overlay 尾部魔数：标记该 `CELLAN.exe` 末尾附带了官方签名清单
 pub const TRAILER_MAGIC: &[u8; 8] = b"CLNUPD01";
 
-const MAX_MANIFEST_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_MANIFEST_BYTES: usize = 8 * 1024;
 const MAX_EXE_BYTES: u64 = 256 * 1024 * 1024;
 const IO_BUF_BYTES: usize = 256 * 1024;
+const MAX_HTTP_REDIRECTS: usize = 3;
+
+static HTTP_DOWNLOAD_CANCEL_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Cooperative cancellation signal for an in-flight HTTP or shared-directory update download.
+pub(crate) fn request_cancel_http_download() {
+    HTTP_DOWNLOAD_CANCEL_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
+#[inline]
+fn is_http_download_cancelled(start_gen: u64) -> bool {
+    HTTP_DOWNLOAD_CANCEL_GEN.load(Ordering::Acquire) != start_gen
+}
 
 #[derive(Clone, Debug)]
 pub struct Remote {
@@ -323,8 +337,12 @@ pub fn is_valid_version_str(version: &str) -> bool {
 pub fn is_safe_exe_filename(exe: &str) -> bool {
     !exe.is_empty()
         && exe.len() <= 128
-        && !exe.contains(['/', '\\', ':'])
+        && exe.len() > 4
+        && !exe.starts_with('.')
         && !exe.contains("..")
+        && exe
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
         && exe.to_ascii_lowercase().ends_with(".exe")
 }
 
@@ -384,10 +402,17 @@ pub fn parse_signed_manifest(text: &str) -> Option<SignedManifest> {
     let mut sha256 = None;
     let mut sig = None;
     let mut notes = String::new();
-    for line in text.lines() {
-        let line = line.trim();
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
+        }
+        if let Some(v) = line.strip_prefix("notes=") {
+            notes = sanitize_notes(v);
+            continue;
+        }
+        if line.contains('\r') {
+            return None;
         }
         if let Some(v) = line.strip_prefix("version=") {
             version = Some(v.trim().to_string());
@@ -399,8 +424,6 @@ pub fn parse_signed_manifest(text: &str) -> Option<SignedManifest> {
             sha256 = Some(v.trim().to_ascii_lowercase());
         } else if let Some(v) = line.strip_prefix("sig=") {
             sig = Some(v.trim().to_ascii_lowercase());
-        } else if let Some(v) = line.strip_prefix("notes=") {
-            notes = sanitize_notes(v);
         }
     }
     let version = version?;
@@ -408,6 +431,83 @@ pub fn parse_signed_manifest(text: &str) -> Option<SignedManifest> {
     let size = size?;
     let sha256 = sha256?;
     let sig = sig?;
+    if !is_valid_version_str(&version)
+        || !is_safe_exe_filename(&exe)
+        || size == 0
+        || size > MAX_EXE_BYTES
+        || !is_valid_hex(&sha256, 64)
+        || !is_valid_hex(&sig, 128)
+    {
+        return None;
+    }
+    Some(SignedManifest {
+        version,
+        exe,
+        size,
+        sha256,
+        sig,
+        notes,
+    })
+}
+
+/// 严格解析 `CLNUPD01` PE Overlay 尾部清单：禁止 BOM、空行、`#` 注释、未知键、重复键与未规范化 `notes`，
+/// 防止未签名载荷夹带进入已安装可执行文件尾部。
+fn parse_signed_manifest_strict(text: &str) -> Option<SignedManifest> {
+    if text.is_empty() || text.starts_with('\u{feff}') {
+        return None;
+    }
+    let mut version = None;
+    let mut exe = None;
+    let mut size: Option<u64> = None;
+    let mut sha256 = None;
+    let mut sig = None;
+    let mut notes: Option<String> = None;
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    for raw_line in body.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() || line.starts_with('#') || line.contains('\r') {
+            return None;
+        }
+        if let Some(v) = line.strip_prefix("version=") {
+            if version.is_some() || v != v.trim() {
+                return None;
+            }
+            version = Some(v.to_string());
+        } else if let Some(v) = line.strip_prefix("exe=") {
+            if exe.is_some() || v != v.trim() {
+                return None;
+            }
+            exe = Some(v.to_string());
+        } else if let Some(v) = line.strip_prefix("size=") {
+            if size.is_some() || v != v.trim() {
+                return None;
+            }
+            size = v.parse::<u64>().ok();
+        } else if let Some(v) = line.strip_prefix("sha256=") {
+            if sha256.is_some() || v != v.trim() {
+                return None;
+            }
+            sha256 = Some(v.to_ascii_lowercase());
+        } else if let Some(v) = line.strip_prefix("sig=") {
+            if sig.is_some() || v != v.trim() {
+                return None;
+            }
+            sig = Some(v.to_ascii_lowercase());
+        } else if let Some(v) = line.strip_prefix("notes=") {
+            if notes.is_some() || v != sanitize_notes(v) {
+                return None;
+            }
+            notes = Some(v.to_string());
+        } else {
+            return None;
+        }
+    }
+    let version = version?;
+    let exe = exe?;
+    let size = size?;
+    let sha256 = sha256?;
+    let sig = sig?;
+    let notes = notes.unwrap_or_default();
     if !is_valid_version_str(&version)
         || !is_safe_exe_filename(&exe)
         || size == 0
@@ -543,6 +643,16 @@ pub(crate) mod cng {
 
 /// 校验 `SignedManifest` 的 ECDSA P-256 数字签名（使用指定公钥十六进制串）
 pub fn verify_manifest_sig_with_pubkey(manifest: &SignedManifest, pubkey_hex: &str) -> bool {
+    if !is_valid_version_str(&manifest.version)
+        || !is_safe_exe_filename(&manifest.exe)
+        || manifest.size == 0
+        || manifest.size > MAX_EXE_BYTES
+        || !is_valid_hex(&manifest.sha256, 64)
+        || !is_valid_hex(&manifest.sig, 128)
+        || manifest.notes != sanitize_notes(&manifest.notes)
+    {
+        return false;
+    }
     let Ok(pub_vec) = hex::decode(pubkey_hex.trim()) else {
         return false;
     };
@@ -651,9 +761,8 @@ impl PrefixSha256 {
     }
 }
 
-/// 仅校验可执行文件末尾的 `CLNUPD01` 签名清单与文件长度自洽性（只读末尾 <= 8 KB，不做全文件哈希）。
-pub fn inspect_signed_exe_trailer(exe_path: &Path) -> Option<SignedManifest> {
-    let mut f = std::fs::File::open(exe_path).ok()?;
+/// 仅校验已打开文件句柄末尾的 `CLNUPD01` 签名清单与文件长度自洽性（严格校验、无未知键/注释），并回卷文件游标至 0。
+pub(crate) fn inspect_signed_exe_trailer_file(f: &mut std::fs::File) -> Option<SignedManifest> {
     let file_len = f.metadata().ok()?.len();
     if file_len < 16 {
         return None;
@@ -676,14 +785,21 @@ pub fn inspect_signed_exe_trailer(exe_path: &Path) -> Option<SignedManifest> {
     let mut raw = vec![0u8; manifest_len];
     f.read_exact(&mut raw).ok()?;
     let text = std::str::from_utf8(&raw).ok()?;
-    let manifest = parse_signed_manifest(text)?;
+    let manifest = parse_signed_manifest_strict(text)?;
     if file_len != manifest.size.saturating_add(trailer_total) {
         return None;
     }
     if !verify_manifest_sig(&manifest) {
         return None;
     }
+    f.seek(SeekFrom::Start(0)).ok()?;
     Some(manifest)
+}
+
+/// 仅校验可执行文件末尾的 `CLNUPD01` 签名清单与文件长度自洽性（只读末尾 <= 8 KB，不做全文件哈希）。
+pub fn inspect_signed_exe_trailer(exe_path: &Path) -> Option<SignedManifest> {
+    let mut f = std::fs::File::open(exe_path).ok()?;
+    inspect_signed_exe_trailer_file(&mut f)
 }
 
 /// 检查任意一个 `CELLAN.exe` 是否带有合法且自洽的官方签名尾部（`CLNUPD01`），并校验全文件 SHA-256。
@@ -696,38 +812,160 @@ pub fn inspect_signed_exe(exe_path: &Path) -> Option<SignedManifest> {
     Some(manifest)
 }
 
-static LOCAL_BUNDLE_CACHE: std::sync::OnceLock<Option<(PathBuf, SignedManifest)>> =
-    std::sync::OnceLock::new();
-static LOCAL_BUNDLE_WARMING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExeDiskStamp {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+fn exe_disk_stamp(path: &Path) -> Option<ExeDiskStamp> {
+    let md = std::fs::metadata(path).ok()?;
+    Some(ExeDiskStamp {
+        path: path.to_path_buf(),
+        len: md.len(),
+        modified: md.modified().ok(),
+    })
+}
+
+#[derive(Clone)]
+struct LocalBundleCacheEntry {
+    epoch: u64,
+    stamp: Option<ExeDiskStamp>,
+    bundle: Option<(PathBuf, SignedManifest)>,
+}
+
+struct LocalBundleCacheState {
+    entry: Option<LocalBundleCacheEntry>,
+    warming_epoch: Option<u64>,
+}
+
+impl LocalBundleCacheState {
+    const fn new() -> Self {
+        Self {
+            entry: None,
+            warming_epoch: None,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.entry = None;
+        self.warming_epoch = None;
+    }
+
+    fn get_fresh(
+        &mut self,
+        epoch: u64,
+        cur_stamp: &Option<ExeDiskStamp>,
+    ) -> Option<Option<(PathBuf, SignedManifest)>> {
+        if let Some(entry) = &self.entry {
+            if entry.epoch == epoch && &entry.stamp == cur_stamp {
+                return Some(entry.bundle.clone());
+            }
+            // Disk executable changed (e.g., replaced in place); discard stale cached manifest.
+            self.entry = None;
+            self.warming_epoch = None;
+        }
+        None
+    }
+
+    fn store_if_current(
+        &mut self,
+        start_epoch: u64,
+        live_epoch: u64,
+        stamp: Option<ExeDiskStamp>,
+        live_stamp: Option<ExeDiskStamp>,
+        bundle: Option<(PathBuf, SignedManifest)>,
+    ) -> Option<(PathBuf, SignedManifest)> {
+        if self.warming_epoch == Some(start_epoch) {
+            self.warming_epoch = None;
+        }
+        if start_epoch == live_epoch && stamp == live_stamp {
+            self.entry = Some(LocalBundleCacheEntry {
+                epoch: start_epoch,
+                stamp,
+                bundle: bundle.clone(),
+            });
+            bundle
+        } else {
+            None
+        }
+    }
+}
+
+static LOCAL_BUNDLE_CACHE: std::sync::Mutex<LocalBundleCacheState> =
+    std::sync::Mutex::new(LocalBundleCacheState::new());
+static LOCAL_BUNDLE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// 主动失效本机签名安装包缓存（如 `install_in_place` 原地替换磁盘 exe 后立即调用，
+/// 防止未重启进程用旧版本清单继续对外供种新版字节）。
+pub(crate) fn invalidate_local_signed_bundle_cache() {
+    LOCAL_BUNDLE_EPOCH.fetch_add(1, Ordering::AcqRel);
+    let mut g = LOCAL_BUNDLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    g.invalidate();
+}
+
+fn compute_local_signed_bundle_for(
+    exe: &Path,
+    expected_version: &str,
+) -> (Option<ExeDiskStamp>, Option<(PathBuf, SignedManifest)>) {
+    let stamp = exe_disk_stamp(exe);
+    let bundle = inspect_signed_exe(exe)
+        .filter(|m| m.version == expected_version)
+        .map(|m| (exe.to_path_buf(), m));
+    (stamp, bundle)
+}
 
 fn compute_local_signed_bundle() -> Option<(PathBuf, SignedManifest)> {
     let exe = std::env::current_exe().ok()?;
-    let m = inspect_signed_exe(&exe)?;
-    (m.version == VERSION).then_some((exe, m))
+    compute_local_signed_bundle_for(&exe, VERSION).1
+}
+
+fn compute_and_cache_local_signed_bundle() -> Option<(PathBuf, SignedManifest)> {
+    let start_epoch = LOCAL_BUNDLE_EPOCH.load(Ordering::Acquire);
+    let exe = std::env::current_exe().ok();
+    let (stamp, bundle) = match exe.as_deref() {
+        Some(path) => compute_local_signed_bundle_for(path, VERSION),
+        None => (None, None),
+    };
+    let live_epoch = LOCAL_BUNDLE_EPOCH.load(Ordering::Acquire);
+    let live_stamp = exe.as_deref().and_then(exe_disk_stamp);
+    let mut g = LOCAL_BUNDLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    g.store_if_current(start_epoch, live_epoch, stamp, live_stamp, bundle)
 }
 
 /// 触发后台异步预热 `local_signed_bundle()` 缓存（立即返回，绝不阻塞调用线程）；
-/// 若缓存已就绪则直接返回克隆。
+/// 若缓存已就绪且磁盘 exe 未变化则直接返回克隆。
 pub fn try_cached_local_signed_bundle() -> Option<(PathBuf, SignedManifest)> {
     if cfg!(test) {
         return compute_local_signed_bundle();
     }
-    if let Some(cached) = LOCAL_BUNDLE_CACHE.get() {
-        return cached.clone();
-    }
-    if LOCAL_BUNDLE_WARMING
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
+    let epoch = LOCAL_BUNDLE_EPOCH.load(Ordering::Acquire);
+    let cur_stamp = std::env::current_exe()
+        .ok()
+        .as_deref()
+        .and_then(exe_disk_stamp);
+    let need_spawn = {
+        let mut g = LOCAL_BUNDLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = g.get_fresh(epoch, &cur_stamp) {
+            return cached;
+        }
+        if g.warming_epoch != Some(epoch) {
+            g.warming_epoch = Some(epoch);
+            true
+        } else {
+            false
+        }
+    };
+    if need_spawn {
         crate::bg_gate::spawn_named("cellan-update", || {
-            let _ = LOCAL_BUNDLE_CACHE.get_or_init(compute_local_signed_bundle);
+            let _ = compute_and_cache_local_signed_bundle();
         });
     }
     None
 }
 
-/// 异步获取本机已签名安装包：若缓存已热则当场回调，否则放入后台线程校验后再回调，避免 UI 主线程同步算 60 MB SHA-256。
+/// 异步获取本机已签名安装包：若缓存已热且磁盘 exe 未变化则当场回调，否则放入后台线程校验后再回调，避免 UI 主线程同步算 60 MB SHA-256。
 pub fn warm_local_signed_bundle_async(
     on_ready: impl FnOnce(Option<(PathBuf, SignedManifest)>) + Send + 'static,
 ) {
@@ -735,14 +973,21 @@ pub fn warm_local_signed_bundle_async(
         on_ready(compute_local_signed_bundle());
         return;
     }
-    if let Some(cached) = LOCAL_BUNDLE_CACHE.get() {
-        on_ready(cached.clone());
-        return;
+    let epoch = LOCAL_BUNDLE_EPOCH.load(Ordering::Acquire);
+    let cur_stamp = std::env::current_exe()
+        .ok()
+        .as_deref()
+        .and_then(exe_disk_stamp);
+    {
+        let mut g = LOCAL_BUNDLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = g.get_fresh(epoch, &cur_stamp) {
+            drop(g);
+            on_ready(cached);
+            return;
+        }
     }
     crate::bg_gate::spawn_named("cellan-update", move || {
-        let val = LOCAL_BUNDLE_CACHE
-            .get_or_init(compute_local_signed_bundle)
-            .clone();
+        let val = compute_and_cache_local_signed_bundle();
         on_ready(val);
     });
 }
@@ -753,9 +998,18 @@ pub fn local_signed_bundle() -> Option<(PathBuf, SignedManifest)> {
     if cfg!(test) {
         return compute_local_signed_bundle();
     }
-    LOCAL_BUNDLE_CACHE
-        .get_or_init(compute_local_signed_bundle)
-        .clone()
+    let epoch = LOCAL_BUNDLE_EPOCH.load(Ordering::Acquire);
+    let cur_stamp = std::env::current_exe()
+        .ok()
+        .as_deref()
+        .and_then(exe_disk_stamp);
+    {
+        let mut g = LOCAL_BUNDLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = g.get_fresh(epoch, &cur_stamp) {
+            return cached;
+        }
+    }
+    compute_and_cache_local_signed_bundle()
 }
 
 /// 对下载落盘的临时文件执行严格的「公钥验签 + SHA-256 全量校验 + 尾部补全」。
@@ -811,14 +1065,16 @@ pub fn verify_and_finalize_staged_exe_with_sha(
     }
 
     // 文件已带尾部：前面已验证主体前 `expected.size` 字节的 SHA-256 与 expected 一致，
-    // 这里仅验证末尾 `CLNUPD01` 尾部清单、签名与总长度严格匹配，彻底避免第二遍 60 MB 哈希。
+    // 这里严格验证末尾 `CLNUPD01` 尾部清单（禁止注释/未知键）、签名与总长度严格匹配，彻底避免第二遍 60 MB 哈希。
     let Some(embedded) = inspect_signed_exe_trailer(staged_path) else {
         return Err("更新包附加数据异常，已拒绝安装".into());
     };
     if embedded.version != expected.version
+        || embedded.exe != expected.exe
         || embedded.size != expected.size
         || !embedded.sha256.eq_ignore_ascii_case(&expected.sha256)
         || !embedded.sig.eq_ignore_ascii_case(&expected.sig)
+        || embedded.notes != expected.notes
     {
         return Err("更新包内嵌签名清单与通告不一致，已拒绝安装".into());
     }
@@ -838,11 +1094,18 @@ pub fn verify_and_finalize_staged_exe(
 // 轻量内网直连 HTTP 客户端（绕过企业系统代理直连内网 IP，防 502 与长阻塞）
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug)]
 struct ParsedHttpBase {
     host_header: String,
     connect_host: String,
     port: u16,
     prefix: String,
+}
+
+#[derive(Clone, Debug)]
+struct ParsedHttpTarget {
+    base: ParsedHttpBase,
+    req_path: String,
 }
 
 fn parse_http_base(raw: &str) -> Result<ParsedHttpBase, String> {
@@ -886,6 +1149,77 @@ fn parse_http_base(raw: &str) -> Result<ParsedHttpBase, String> {
     })
 }
 
+fn parse_http_target(raw_url: &str) -> Result<ParsedHttpTarget, String> {
+    let no_frag = raw_url.trim().split('#').next().unwrap_or("");
+    if no_frag.is_empty()
+        || no_frag.len() > 2048
+        || no_frag.bytes().any(|b| b <= 0x20 || b == 0x7F)
+    {
+        return Err("更新源地址格式异常，请联系管理员检查更新源".into());
+    }
+    let rest = if no_frag.len() >= 7 && no_frag[..7].eq_ignore_ascii_case("http://") {
+        &no_frag[7..]
+    } else {
+        return Err("更新源仅支持内网明文地址重定向，请联系管理员检查更新源".into());
+    };
+    let split_idx = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..split_idx];
+    let tail = &rest[split_idx..];
+    let base = parse_http_base(&format!("http://{authority}"))?;
+    let req_path = if tail.is_empty() {
+        "/".to_string()
+    } else if tail.starts_with('?') {
+        format!("/{tail}")
+    } else {
+        tail.to_string()
+    };
+    Ok(ParsedHttpTarget { base, req_path })
+}
+
+fn resolve_redirect_target(
+    current: &ParsedHttpTarget,
+    location: &str,
+) -> Result<ParsedHttpTarget, String> {
+    let loc = location.trim().split('#').next().unwrap_or("");
+    if loc.is_empty() || loc.len() > 2048 || loc.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err("更新源重定向地址无效，请联系管理员检查更新源".into());
+    }
+    if loc.len() >= 7 && loc[..7].eq_ignore_ascii_case("http://") {
+        return parse_http_target(loc);
+    }
+    if let Some(after_slashes) = loc.strip_prefix("//") {
+        return parse_http_target(&format!("http://{after_slashes}"));
+    }
+    let first_delim = loc.find(['/', '?']).unwrap_or(loc.len());
+    if loc[..first_delim].contains(':') {
+        return Err("更新源重定向到不受支持的协议，已拒绝，请联系管理员检查更新源".into());
+    }
+    let req_path = if loc.starts_with('/') {
+        loc.to_string()
+    } else {
+        let base_path = current.req_path.split('?').next().unwrap_or("/");
+        let dir_prefix = match base_path.rfind('/') {
+            Some(pos) => &base_path[..=pos],
+            None => "/",
+        };
+        format!("{dir_prefix}{loc}")
+    };
+    Ok(ParsedHttpTarget {
+        base: ParsedHttpBase {
+            host_header: current.base.host_header.clone(),
+            connect_host: current.base.connect_host.clone(),
+            port: current.base.port,
+            prefix: String::new(),
+        },
+        req_path,
+    })
+}
+
+#[inline]
+fn is_redirect_status(code: u16) -> bool {
+    matches!(code, 301 | 302 | 303 | 307 | 308)
+}
+
 fn connect_http_direct(base: &ParsedHttpBase, timeout: Duration) -> Result<TcpStream, String> {
     let addrs: Vec<SocketAddr> = (base.connect_host.as_str(), base.port)
         .to_socket_addrs()
@@ -927,42 +1261,90 @@ fn connect_http_direct(base: &ParsedHttpBase, timeout: Duration) -> Result<TcpSt
 
 const MAX_HTTP_LINE_BYTES: usize = 4096;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HttpLineErr {
+    Timeout,
+    Io,
+    TooLong,
+    InvalidUtf8,
+}
+
+impl HttpLineErr {
+    fn client_message(self) -> String {
+        match self {
+            Self::Timeout => "检查更新超时，请稍后重试".into(),
+            Self::Io => "检查更新时网络连接中断，请稍后重试".into(),
+            Self::TooLong | Self::InvalidUtf8 => {
+                "更新服务响应格式异常，请联系管理员检查更新源".into()
+            }
+        }
+    }
+}
+
+fn read_bounded_http_line_typed(
+    reader: &mut BufReader<TcpStream>,
+    max_len: usize,
+    deadline: std::time::Instant,
+) -> Result<Option<String>, HttpLineErr> {
+    let mut buf = Vec::new();
+    let n = loop {
+        let before = buf.len();
+        let rem_cap = (max_len as u64).saturating_add(1).saturating_sub(before as u64);
+        match crate::read_deadline::DeadlineReader::new(reader, deadline)
+            .take(rem_cap)
+            .read_until(b'\n', &mut buf)
+        {
+            Ok(n) => break before + n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(HttpLineErr::Timeout);
+            }
+            Err(_) => return Err(HttpLineErr::Io),
+        }
+    };
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_len {
+        return Err(HttpLineErr::TooLong);
+    }
+    let line = String::from_utf8(buf).map_err(|_| HttpLineErr::InvalidUtf8)?;
+    Ok(Some(line))
+}
+
 fn read_bounded_http_line(
     reader: &mut BufReader<TcpStream>,
     max_len: usize,
     deadline: std::time::Instant,
 ) -> Result<Option<String>, String> {
-    let mut buf = Vec::new();
-    let n = crate::read_deadline::DeadlineReader::new(reader, deadline)
-        .take((max_len as u64).saturating_add(1))
-        .read_until(b'\n', &mut buf)
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock =>
-                "检查更新超时，请稍后重试".to_string(),
-            _ => "检查更新时网络连接中断，请稍后重试".to_string(),
-        })?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if buf.len() > max_len {
-        return Err("更新服务响应格式异常，请联系管理员检查更新源".into());
-    }
-    let line = String::from_utf8(buf)
-        .map_err(|_| "更新服务响应格式异常，请联系管理员检查更新源".to_string())?;
-    Ok(Some(line))
+    read_bounded_http_line_typed(reader, max_len, deadline).map_err(HttpLineErr::client_message)
 }
 
 struct HttpResponseHead {
     code: u16,
     content_len: Option<u64>,
-    /// `Content-Range: bytes <start>-<end>/<total>` 的起点与总长。
-    range: Option<(u64, u64)>,
+    /// `Content-Range: bytes <start>-<end>/<total>` 的起点、终点与总长。
+    range: Option<(u64, u64, u64)>,
+    chunked: bool,
+    location: Option<String>,
 }
 
-fn parse_content_range(value: &str) -> Option<(u64, u64)> {
-    let (span, total) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
-    let (start, _) = span.split_once('-')?;
-    Some((start.trim().parse().ok()?, total.trim().parse().ok()?))
+fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = value.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes ") {
+        return None;
+    }
+    let (span, total) = trimmed[6..].trim_start().split_once('/')?;
+    let (start, end) = span.split_once('-')?;
+    let start: u64 = start.trim().parse().ok()?;
+    let end: u64 = end.trim().parse().ok()?;
+    let total: u64 = total.trim().parse().ok()?;
+    (start <= end && end < total).then_some((start, end, total))
 }
 
 fn read_http_response_head(
@@ -980,12 +1362,16 @@ fn read_http_response_head(
         .ok_or_else(|| "更新服务响应格式异常，请联系管理员检查更新源".to_string())?;
     let mut content_len: Option<u64> = None;
     let mut range = None;
+    let mut chunked = false;
+    let mut location = None;
     let mut header_bytes = 0usize;
+    let mut saw_end = false;
     loop {
         let Some(line) = read_bounded_http_line(reader, MAX_HTTP_LINE_BYTES, deadline)? else {
             break;
         };
         if line == "\r\n" || line == "\n" {
+            saw_end = true;
             break;
         }
         header_bytes += line.len();
@@ -993,14 +1379,185 @@ fn read_http_response_head(
             return Err("更新服务响应格式异常，请联系管理员检查更新源".into());
         }
         if let Some((name, val)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                content_len = val.trim().parse::<u64>().ok();
-            } else if name.trim().eq_ignore_ascii_case("content-range") {
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                let parsed = val
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| "更新服务响应格式异常，请联系管理员检查更新源".to_string())?;
+                if let Some(prev) = content_len
+                    && prev != parsed
+                {
+                    return Err("更新服务响应格式异常，请联系管理员检查更新源".into());
+                }
+                content_len = Some(parsed);
+            } else if name.eq_ignore_ascii_case("content-range") {
                 range = parse_content_range(val);
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                for tok in val.split(',') {
+                    let tok = tok.trim();
+                    if tok.is_empty() || tok.eq_ignore_ascii_case("identity") {
+                        continue;
+                    }
+                    if tok.eq_ignore_ascii_case("chunked") {
+                        chunked = true;
+                    } else {
+                        return Err("更新服务响应格式异常，请联系管理员检查更新源".into());
+                    }
+                }
+            } else if name.eq_ignore_ascii_case("location") && location.is_none() {
+                let loc = val.trim();
+                if !loc.is_empty() {
+                    location = Some(loc.to_string());
+                }
             }
         }
     }
-    Ok(HttpResponseHead { code, content_len, range })
+    if !saw_end {
+        return Err("更新服务提前关闭了连接".into());
+    }
+    if chunked {
+        content_len = None;
+    }
+    Ok(HttpResponseHead {
+        code,
+        content_len,
+        range,
+        chunked,
+        location,
+    })
+}
+
+enum ChunkedReadErr {
+    Retry(String),
+    Fatal(String),
+}
+
+fn read_chunked_body(
+    reader: &mut BufReader<TcpStream>,
+    deadline: std::time::Instant,
+    stall_timeout: Duration,
+    max_total_bytes: u64,
+    cancel_gen: Option<u64>,
+    buf: &mut [u8],
+    mut on_bytes: impl FnMut(&[u8]) -> Result<(), ChunkedReadErr>,
+) -> Result<(), ChunkedReadErr> {
+    use ChunkedReadErr::{Fatal, Retry};
+    let bad_chunk = || "更新服务响应格式异常，请联系管理员检查更新源".to_string();
+    let mut total_read = 0u64;
+    loop {
+        if let Some(cgen) = cancel_gen
+            && is_http_download_cancelled(cgen)
+        {
+            return Err(Fatal("已取消更新下载".into()));
+        }
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return Err(Fatal("检查或下载更新超时，请稍后重试".into()));
+        };
+        if remaining.is_zero() {
+            return Err(Fatal("检查或下载更新超时，请稍后重试".into()));
+        }
+        let line_deadline = std::time::Instant::now() + remaining.min(stall_timeout);
+        let size_line = match read_bounded_http_line_typed(reader, MAX_HTTP_LINE_BYTES, line_deadline)
+        {
+            Ok(Some(line)) => line,
+            Ok(None) => return Err(Retry("更新服务提前关闭了连接".into())),
+            Err(HttpLineErr::Timeout | HttpLineErr::Io) => {
+                return Err(Retry("下载中断：网络连接异常".into()));
+            }
+            Err(HttpLineErr::TooLong | HttpLineErr::InvalidUtf8) => return Err(Fatal(bad_chunk())),
+        };
+        let size_token = size_line
+            .trim_end_matches(['\r', '\n'])
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if size_token.is_empty() || size_token.len() > 16 {
+            return Err(Fatal(bad_chunk()));
+        }
+        let chunk_size = u64::from_str_radix(size_token, 16).map_err(|_| Fatal(bad_chunk()))?;
+        if chunk_size == 0 {
+            let mut trailer_bytes = 0usize;
+            loop {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    return Err(Fatal("检查或下载更新超时，请稍后重试".into()));
+                };
+                if rem.is_zero() {
+                    return Err(Fatal("检查或下载更新超时，请稍后重试".into()));
+                }
+                let tr_deadline = std::time::Instant::now() + rem.min(stall_timeout);
+                let line = match read_bounded_http_line_typed(
+                    reader,
+                    MAX_HTTP_LINE_BYTES,
+                    tr_deadline,
+                ) {
+                    Ok(Some(line)) => line,
+                    Ok(None) => return Err(Retry("更新服务提前关闭了连接".into())),
+                    Err(HttpLineErr::Timeout | HttpLineErr::Io) => {
+                        return Err(Retry("下载中断：网络连接异常".into()));
+                    }
+                    Err(HttpLineErr::TooLong | HttpLineErr::InvalidUtf8) => {
+                        return Err(Fatal(bad_chunk()));
+                    }
+                };
+                if line == "\r\n" || line == "\n" {
+                    return Ok(());
+                }
+                trailer_bytes += line.len();
+                if trailer_bytes > 16 * 1024 {
+                    return Err(Fatal(bad_chunk()));
+                }
+            }
+        }
+        if chunk_size > max_total_bytes.saturating_sub(total_read) {
+            return Err(Fatal("下载数据超过大小上限".into()));
+        }
+        let mut left = chunk_size;
+        while left > 0 {
+            if let Some(cgen) = cancel_gen
+                && is_http_download_cancelled(cgen)
+            {
+                return Err(Fatal("已取消更新下载".into()));
+            }
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return Err(Fatal("检查或下载更新超时，请稍后重试".into()));
+            };
+            if rem.is_zero() {
+                return Err(Fatal("检查或下载更新超时，请稍后重试".into()));
+            }
+            let _ = reader
+                .get_ref()
+                .set_read_timeout(Some(rem.min(stall_timeout)));
+            let to_read = (left as usize).min(buf.len());
+            let n = match reader.read(&mut buf[..to_read]) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Retry(format!("下载中断：{e}"))),
+            };
+            if n == 0 {
+                return Err(Retry("下载中断：更新服务提前关闭了连接".into()));
+            }
+            total_read += n as u64;
+            left -= n as u64;
+            on_bytes(&buf[..n])?;
+        }
+        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return Err(Fatal("检查或下载更新超时，请稍后重试".into()));
+        };
+        if rem.is_zero() {
+            return Err(Fatal("检查或下载更新超时，请稍后重试".into()));
+        }
+        let term_deadline = std::time::Instant::now() + rem.min(stall_timeout);
+        match read_bounded_http_line_typed(reader, 2, term_deadline) {
+            Ok(Some(line)) if line == "\r\n" || line == "\n" => {}
+            Ok(None) => return Err(Retry("更新服务提前关闭了连接".into())),
+            Err(HttpLineErr::Timeout | HttpLineErr::Io) => {
+                return Err(Retry("下载中断：网络连接异常".into()));
+            }
+            _ => return Err(Fatal(bad_chunk())),
+        }
+    }
 }
 
 fn check_http_with_pubkey(
@@ -1008,54 +1565,127 @@ fn check_http_with_pubkey(
     pubkey_hex: Option<&str>,
 ) -> Result<(Option<AvailableUpdate>, String), String> {
     let parsed = parse_http_base(base_url)?;
-    let mut stream = connect_http_direct(&parsed, Duration::from_millis(2_200))?;
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
-    let req_path = format!("{}/manifest.txt", parsed.prefix);
-    let req = format!(
-        "GET {req_path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CELLAN/{VERSION}\r\nConnection: close\r\n\r\n",
-        parsed.host_header
-    );
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|_| stream.flush())
-        .map_err(|_| "连接更新服务失败，请检查网络连接后重试".to_string())?;
-
+    let mut target = ParsedHttpTarget {
+        req_path: format!("{}/manifest.txt", parsed.prefix),
+        base: parsed,
+    };
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    let mut reader = BufReader::new(stream);
-    let HttpResponseHead { code, content_len, .. } = read_http_response_head(&mut reader, deadline)?;
-    if code != 200 {
-        return Err(match code {
-            404 => "更新服务暂未发布安装包，请联系管理员检查更新源".into(),
-            401 | 403 => "无权访问内网更新源，请联系管理员检查访问权限".into(),
-            500..=599 => "内网更新服务暂时不可用，请稍后重试或联系管理员".into(),
-            _ => "更新服务响应异常，请稍后重试或联系管理员检查更新源".into(),
-        });
-    }
-    if let Some(len) = content_len {
-        if len > MAX_MANIFEST_BYTES as u64 {
-            return Err("更新服务返回的更新信息异常，已忽略此更新源，请联系管理员重新发布".into());
-        }
-    }
-    let mut body = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
+    let mut redirects = 0usize;
+    let (mut reader, head) = loop {
         let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
             return Err("检查更新超时，请稍后重试或联系管理员检查网络".into());
         };
         if remaining.is_zero() {
             return Err("检查更新超时，请稍后重试或联系管理员检查网络".into());
         }
-        let _ = reader.get_ref().set_read_timeout(Some(remaining));
-        let n = reader
-            .read(&mut chunk)
-            .map_err(|_| "读取更新信息失败，请检查网络连接后重试".to_string())?;
-        if n == 0 {
-            break;
+        let mut stream =
+            connect_http_direct(&target.base, remaining.min(Duration::from_millis(2_200)))?;
+        let _ = stream.set_write_timeout(Some(remaining.min(Duration::from_secs(3))));
+        let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_secs(4))));
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CELLAN/{VERSION}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+            target.req_path, target.base.host_header
+        );
+        stream
+            .write_all(req.as_bytes())
+            .and_then(|_| stream.flush())
+            .map_err(|_| "连接更新服务失败，请检查网络连接后重试".to_string())?;
+
+        let mut reader = BufReader::new(stream);
+        let head = read_http_response_head(&mut reader, deadline)?;
+        if is_redirect_status(head.code) {
+            if redirects >= MAX_HTTP_REDIRECTS {
+                return Err("更新源重定向次数过多，请联系管理员检查更新源".into());
+            }
+            let Some(loc) = head.location.as_deref() else {
+                return Err("更新服务响应异常，请稍后重试或联系管理员检查更新源".into());
+            };
+            target = resolve_redirect_target(&target, loc)?;
+            redirects += 1;
+            continue;
         }
-        body.extend_from_slice(&chunk[..n]);
-        if body.len() > MAX_MANIFEST_BYTES {
+        break (reader, head);
+    };
+
+    if head.code != 200 {
+        return Err(match head.code {
+            404 => "更新服务暂未发布安装包，请联系管理员检查更新源".into(),
+            401 | 403 => "无权访问内网更新源，请联系管理员检查访问权限".into(),
+            500..=599 => "内网更新服务暂时不可用，请稍后重试或联系管理员".into(),
+            _ => "更新服务响应异常，请稍后重试或联系管理员检查更新源".into(),
+        });
+    }
+    if let Some(len) = head.content_len {
+        if len > MAX_MANIFEST_BYTES as u64 {
             return Err("更新服务返回的更新信息异常，已忽略此更新源，请联系管理员重新发布".into());
+        }
+    }
+    let mut body = Vec::new();
+    let mut chunk = [0u8; 4096];
+    if head.chunked {
+        read_chunked_body(
+            &mut reader,
+            deadline,
+            Duration::from_secs(4),
+            MAX_MANIFEST_BYTES as u64,
+            None,
+            &mut chunk,
+            |bytes| {
+                body.extend_from_slice(bytes);
+                Ok(())
+            },
+        )
+        .map_err(|e| -> String {
+            match e {
+                ChunkedReadErr::Retry(_) => "读取更新信息失败，请检查网络连接后重试".into(),
+                ChunkedReadErr::Fatal(_) => {
+                    "更新服务返回的更新信息异常，已忽略此更新源，请联系管理员重新发布".into()
+                }
+            }
+        })?;
+    } else if let Some(len) = head.content_len {
+        let target_len = len as usize;
+        body.reserve(target_len.min(MAX_MANIFEST_BYTES));
+        while body.len() < target_len {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return Err("检查更新超时，请稍后重试或联系管理员检查网络".into());
+            };
+            if remaining.is_zero() {
+                return Err("检查更新超时，请稍后重试或联系管理员检查网络".into());
+            }
+            let _ = reader.get_ref().set_read_timeout(Some(remaining));
+            let want = (target_len - body.len()).min(chunk.len());
+            let n = match reader.read(&mut chunk[..want]) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err("读取更新信息失败，请检查网络连接后重试".into()),
+            };
+            if n == 0 {
+                return Err("更新服务提前关闭了连接，请稍后重试".into());
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+    } else {
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return Err("检查更新超时，请稍后重试或联系管理员检查网络".into());
+            };
+            if remaining.is_zero() {
+                return Err("检查更新超时，请稍后重试或联系管理员检查网络".into());
+            }
+            let _ = reader.get_ref().set_read_timeout(Some(remaining));
+            let n = match reader.read(&mut chunk) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err("读取更新信息失败，请检查网络连接后重试".into()),
+            };
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+            if body.len() > MAX_MANIFEST_BYTES {
+                return Err("更新服务返回的更新信息异常，已忽略此更新源，请联系管理员重新发布".into());
+            }
         }
     }
     let text = String::from_utf8(body)
@@ -1066,7 +1696,16 @@ fn check_http_with_pubkey(
     if !sig_ok {
         return Err("更新包安全校验未通过，已忽略此更新源，请联系管理员重新发布".into());
     }
-    let clean_url = base_url.trim().trim_end_matches('/').to_string();
+    let clean_url = if redirects > 0 {
+        let path_no_q = target.req_path.split('?').next().unwrap_or("");
+        if let Some(dir_prefix) = path_no_q.strip_suffix("/manifest.txt") {
+            format!("http://{}{}", target.base.host_header, dir_prefix)
+        } else {
+            base_url.trim().trim_end_matches('/').to_string()
+        }
+    } else {
+        base_url.trim().trim_end_matches('/').to_string()
+    };
     if !is_newer(&manifest.version, VERSION) {
         return Ok((None, clean_url));
     }
@@ -1256,6 +1895,7 @@ pub fn download_and_verify(
     avail: &AvailableUpdate,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
+    let cancel_gen = HTTP_DOWNLOAD_CANCEL_GEN.load(Ordering::Acquire);
     if !is_newer(&avail.manifest.version, VERSION) {
         return Err(format!(
             "更新包版本（v{}）不高于当前版本（v{}），已拒绝安装",
@@ -1273,12 +1913,20 @@ pub fn download_and_verify(
     let _ = std::fs::remove_file(&verified_path);
 
     let res: Result<Option<String>, String> = match &avail.source {
-        UpdateSource::Http { base_url } => {
-            download_from_http(base_url, &avail.manifest, &part_path, &mut on_progress)
-        }
-        UpdateSource::SharedDir { dir } => {
-            copy_from_shared_dir(&dir.join(&avail.manifest.exe), &avail.manifest, &part_path, &mut on_progress)
-        }
+        UpdateSource::Http { base_url } => download_from_http(
+            base_url,
+            &avail.manifest,
+            &part_path,
+            cancel_gen,
+            &mut on_progress,
+        ),
+        UpdateSource::SharedDir { dir } => copy_from_shared_dir(
+            &dir.join(&avail.manifest.exe),
+            &avail.manifest,
+            &part_path,
+            cancel_gen,
+            &mut on_progress,
+        ),
         UpdateSource::CollabPeer { .. } => {
             Err("协作节点更新通过实时协作连接直接传输".into())
         }
@@ -1294,11 +1942,19 @@ pub fn download_and_verify(
             return Err(e);
         }
     };
+    if is_http_download_cancelled(cancel_gen) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("已取消更新下载".into());
+    }
     if let Err(e) =
         verify_and_finalize_staged_exe_with_sha(&part_path, &avail.manifest, streamed_sha.as_deref())
     {
         let _ = std::fs::remove_file(&part_path);
         return Err(e);
+    }
+    if is_http_download_cancelled(cancel_gen) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("已取消更新下载".into());
     }
     if let Err(e) = std::fs::rename(&part_path, &verified_path) {
         let _ = std::fs::remove_file(&part_path);
@@ -1354,14 +2010,19 @@ fn download_from_http(
     base_url: &str,
     manifest: &SignedManifest,
     dest: &Path,
+    cancel_gen: u64,
     on_progress: &mut impl FnMut(u64, u64),
 ) -> Result<Option<String>, String> {
     let parsed = parse_http_base(base_url)?;
     if !is_safe_exe_filename(&manifest.exe) {
         return Err("非法可执行文件名".into());
     }
+    let mut target = ParsedHttpTarget {
+        req_path: format!("{}/{}", parsed.prefix, manifest.exe),
+        base: parsed,
+    };
     let deadline = std::time::Instant::now() + TRANSFER_LIMIT;
-    let mut stream = connect_http_direct(&parsed, Duration::from_secs(4))?;
+    let mut stream = connect_http_direct(&target.base, Duration::from_secs(4))?;
     let mut sink = DownloadSink {
         out: std::fs::File::create(dest).map_err(|e| format!("创建临时安装包失败：{e}"))?,
         hash: PrefixSha256::new(manifest.size),
@@ -1373,7 +2034,17 @@ fn download_from_http(
     let mut best = 0u64;
     let mut idle = 0u32;
     loop {
-        let err = match fetch_http_part(stream, &parsed, &mut sink, deadline, on_progress) {
+        if is_http_download_cancelled(cancel_gen) {
+            return Err("已取消更新下载".into());
+        }
+        let err = match fetch_http_part(
+            stream,
+            &mut target,
+            &mut sink,
+            deadline,
+            cancel_gen,
+            on_progress,
+        ) {
             Ok(()) => break,
             Err(DownloadError::Fatal(e)) => return Err(e),
             Err(DownloadError::Retry(e)) => e,
@@ -1384,12 +2055,24 @@ fn download_from_http(
         }
         // 重连；连不上也计入无进展次数。
         stream = loop {
+            if is_http_download_cancelled(cancel_gen) {
+                return Err("已取消更新下载".into());
+            }
             idle += 1;
             if idle > DOWNLOAD_MAX_IDLE_RETRIES || std::time::Instant::now() >= deadline {
                 return Err(err);
             }
-            std::thread::sleep(Duration::from_millis(500u64 << (idle - 1)));
-            if let Ok(stream) = connect_http_direct(&parsed, Duration::from_secs(4)) {
+            let wait_ms = 500u64 << (idle - 1);
+            let wait_until = std::time::Instant::now() + Duration::from_millis(wait_ms);
+            while std::time::Instant::now() < wait_until {
+                if is_http_download_cancelled(cancel_gen) {
+                    return Err("已取消更新下载".into());
+                }
+                std::thread::sleep(Duration::from_millis(50).min(
+                    wait_until.saturating_duration_since(std::time::Instant::now()),
+                ));
+            }
+            if let Ok(stream) = connect_http_direct(&target.base, Duration::from_secs(4)) {
                 break stream;
             }
         };
@@ -1404,33 +2087,56 @@ fn download_from_http(
 /// 用一条连接从 `sink.received` 处接着下载，直到收完或连接中断。
 fn fetch_http_part(
     mut stream: TcpStream,
-    parsed: &ParsedHttpBase,
+    target: &mut ParsedHttpTarget,
     sink: &mut DownloadSink<'_>,
     deadline: std::time::Instant,
+    cancel_gen: u64,
     on_progress: &mut impl FnMut(u64, u64),
 ) -> Result<(), DownloadError> {
     use DownloadError::{Fatal, Retry};
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_read_timeout(Some(DOWNLOAD_STALL));
-    let range = if sink.received > 0 {
-        format!("Range: bytes={}-\r\n", sink.received)
-    } else {
-        String::new()
-    };
-    let req = format!(
-        "GET {}/{} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CELLAN/{VERSION}\r\n{range}Connection: close\r\n\r\n",
-        parsed.prefix, sink.manifest.exe, parsed.host_header
-    );
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|_| stream.flush())
-        .map_err(|e| Retry(format!("请求下载更新包失败：{e}")))?;
-
-    let head_deadline = std::time::Instant::now() + Duration::from_secs(15);
-    let mut reader = BufReader::new(stream);
-    let head = read_http_response_head(&mut reader, head_deadline).map_err(Retry)?;
     let bad_response =
         || "下载更新包失败，更新服务响应异常，请稍后重试或联系管理员".to_string();
+    let mut redirects = 0usize;
+    let (mut reader, head) = loop {
+        if is_http_download_cancelled(cancel_gen) {
+            return Err(Fatal("已取消更新下载".into()));
+        }
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_read_timeout(Some(DOWNLOAD_STALL));
+        let range = if sink.received > 0 {
+            format!("Range: bytes={}-\r\n", sink.received)
+        } else {
+            String::new()
+        };
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CELLAN/{VERSION}\r\nAccept-Encoding: identity\r\n{range}Connection: close\r\n\r\n",
+            target.req_path, target.base.host_header
+        );
+        stream
+            .write_all(req.as_bytes())
+            .and_then(|_| stream.flush())
+            .map_err(|e| Retry(format!("请求下载更新包失败：{e}")))?;
+
+        let head_deadline = (std::time::Instant::now() + Duration::from_secs(15)).min(deadline);
+        let mut reader = BufReader::new(stream);
+        let head = read_http_response_head(&mut reader, head_deadline).map_err(Retry)?;
+        if is_redirect_status(head.code) {
+            if redirects >= MAX_HTTP_REDIRECTS {
+                return Err(Fatal("下载更新包失败：重定向次数过多，请联系管理员检查更新源".into()));
+            }
+            let Some(loc) = head.location.as_deref() else {
+                return Err(Fatal(bad_response()));
+            };
+            let next_target = resolve_redirect_target(target, loc).map_err(Fatal)?;
+            *target = next_target;
+            redirects += 1;
+            stream = connect_http_direct(&target.base, Duration::from_secs(4)).map_err(Retry)?;
+            continue;
+        }
+        break (reader, head);
+    };
+
+    let max_bytes = MAX_EXE_BYTES + (MAX_MANIFEST_BYTES as u64) + 64;
     let full_len = match head.code {
         200 => {
             if sink.received > 0 {
@@ -1439,8 +2145,15 @@ fn fetch_http_part(
             head.content_len
         }
         206 if sink.received > 0 => match head.range {
-            // 总长变了说明服务器已换成另一个安装包，不能拼接。
-            Some((start, total)) if start == sink.received && sink.total == Some(total) => {
+            // 总长变了说明服务器已换成另一个安装包，不能拼接；若上次采用分块/未知长度，校验起点、终点与总长边界后可安全续传。
+            Some((start, end, total))
+                if start == sink.received
+                    && end.saturating_add(1) == total
+                    && total >= sink.manifest.size
+                    && total <= max_bytes
+                    && sink.total.is_none_or(|prev| prev == total)
+                    && head.content_len.is_none_or(|cl| start.saturating_add(cl) == total) =>
+            {
                 Some(total)
             }
             _ => return Err(Fatal("更新包在下载期间发生变化，请重新检查更新".into())),
@@ -1451,13 +2164,50 @@ fn fetch_http_part(
     };
     sink.total = full_len;
     let total = full_len.unwrap_or(sink.manifest.size).max(sink.manifest.size);
-    let max_bytes = MAX_EXE_BYTES + (MAX_MANIFEST_BYTES as u64) + 64;
     if total > max_bytes {
         return Err(Fatal("远端更新包大小超出安全上限".into()));
     }
     let mut buf = vec![0u8; IO_BUF_BYTES];
     on_progress(sink.received.min(total), total);
+    if head.chunked {
+        let max_chunk_total = full_len
+            .map(|len| len.saturating_sub(sink.received))
+            .unwrap_or_else(|| max_bytes.saturating_sub(sink.received));
+        read_chunked_body(
+            &mut reader,
+            deadline,
+            DOWNLOAD_STALL,
+            max_chunk_total,
+            Some(cancel_gen),
+            &mut buf,
+            |bytes| {
+                if sink.received + bytes.len() as u64 > max_bytes {
+                    return Err(ChunkedReadErr::Fatal("下载数据超过大小上限".into()));
+                }
+                sink.out
+                    .write_all(bytes)
+                    .map_err(|e| ChunkedReadErr::Fatal(format!("写入临时安装包失败：{e}")))?;
+                sink.hash.update(bytes);
+                sink.received += bytes.len() as u64;
+                on_progress(sink.received.min(total), total);
+                Ok(())
+            },
+        )
+        .map_err(|e| match e {
+            ChunkedReadErr::Retry(m) => Retry(m),
+            ChunkedReadErr::Fatal(m) => Fatal(m),
+        })?;
+        if let Some(len) = full_len
+            && sink.received != len
+        {
+            return Err(Retry("下载中断：更新服务提前关闭了连接".into()));
+        }
+        return Ok(());
+    }
     while full_len.is_none_or(|len| sink.received < len) {
+        if is_http_download_cancelled(cancel_gen) {
+            return Err(Fatal("已取消更新下载".into()));
+        }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
             return Err(Fatal("下载更新包总耗时超时".into()));
@@ -1465,7 +2215,11 @@ fn fetch_http_part(
         let _ = reader
             .get_ref()
             .set_read_timeout(Some(remaining.min(DOWNLOAD_STALL)));
-        let n = match reader.read(&mut buf) {
+        let max_read = match full_len {
+            Some(len) => (len - sink.received).min(buf.len() as u64) as usize,
+            None => buf.len(),
+        };
+        let n = match reader.read(&mut buf[..max_read]) {
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(Retry(format!("下载中断：{e}"))),
@@ -1493,6 +2247,7 @@ fn copy_from_shared_dir(
     src_exe: &Path,
     manifest: &SignedManifest,
     dest: &Path,
+    cancel_gen: u64,
     on_progress: &mut impl FnMut(u64, u64),
 ) -> Result<Option<String>, String> {
     let mut src = std::fs::File::open(src_exe).map_err(|e| format!("打开共享盘更新包失败：{e}"))?;
@@ -1510,6 +2265,9 @@ fn copy_from_shared_dir(
     let mut received = 0u64;
     on_progress(0, total);
     loop {
+        if is_http_download_cancelled(cancel_gen) {
+            return Err("已取消更新下载".into());
+        }
         let n = src
             .read(&mut buf)
             .map_err(|e| format!("从共享盘读取失败：{e}"))?;
@@ -1604,6 +2362,7 @@ pub fn install_to_target(verified_exe: &Path, target_exe: &Path) -> Result<(), S
 pub fn install_in_place(verified_exe: &Path) -> Result<PathBuf, String> {
     let current = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
     install_to_target(verified_exe, &current)?;
+    invalidate_local_signed_bundle_cache();
     Ok(current)
 }
 
@@ -1900,38 +2659,80 @@ fn resolve_allowed_exe_cached(
 
 /// 只支持续传用的 `bytes=<起点>-`；其他写法按规范忽略，返回整个文件。
 fn parse_range_start(value: &str) -> Option<u64> {
-    value.trim().strip_prefix("bytes=")?.strip_suffix('-')?.trim().parse().ok()
+    let trimmed = value.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+        return None;
+    }
+    trimmed[6..].strip_suffix('-')?.trim().parse().ok()
 }
 
 fn handle_update_http_conn(
-    mut stream: TcpStream,
+    stream: TcpStream,
     dir: &Path,
     cache: &std::sync::Mutex<ServerManifestCache>,
 ) -> std::io::Result<()> {
-    let head_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    handle_update_http_conn_with_head_timeout(stream, dir, cache, Duration::from_secs(10))
+}
+
+fn handle_update_http_conn_with_head_timeout(
+    mut stream: TcpStream,
+    dir: &Path,
+    cache: &std::sync::Mutex<ServerManifestCache>,
+    head_timeout: Duration,
+) -> std::io::Result<()> {
+    let head_deadline = std::time::Instant::now() + head_timeout;
     // 卡住的连接由下面 30 秒的写超时清走；总时限只兜底，不能按安装包大小和人数去猜。
     let transfer_deadline = std::time::Instant::now() + TRANSFER_LIMIT;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(head_timeout.min(Duration::from_secs(5))));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let mut reader = BufReader::new(stream.try_clone()?);
-    let Ok(Some(req_line)) = read_bounded_http_line(&mut reader, MAX_HTTP_LINE_BYTES, head_deadline)
-    else {
-        return Ok(());
+    let req_line = match read_bounded_http_line_typed(&mut reader, MAX_HTTP_LINE_BYTES, head_deadline)
+    {
+        Ok(Some(line)) => line,
+        Ok(None) | Err(HttpLineErr::Timeout | HttpLineErr::Io) => return Ok(()),
+        Err(HttpLineErr::TooLong) => {
+            return write_simple_http(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                b"request line too large",
+            );
+        }
+        Err(HttpLineErr::InvalidUtf8) => {
+            return write_simple_http(&mut stream, 400, "Bad Request", b"bad request");
+        }
     };
-    // 消费剩余请求头（受总字节数、单行上限与总截止时间三重约束）
+    // 消费剩余请求头（受总字节数、单行上限与总截止时间三重约束；超时/超长/非 UTF-8/提前 EOF 一律中止，绝不继续吐出 exe）
     let mut hdr_bytes = 0usize;
     let mut range_start = None;
     loop {
-        let Ok(Some(line)) = read_bounded_http_line(&mut reader, MAX_HTTP_LINE_BYTES, head_deadline)
-        else {
-            break;
+        let line = match read_bounded_http_line_typed(&mut reader, MAX_HTTP_LINE_BYTES, head_deadline)
+        {
+            Ok(Some(line)) => line,
+            Ok(None) | Err(HttpLineErr::Timeout | HttpLineErr::Io) => return Ok(()),
+            Err(HttpLineErr::TooLong) => {
+                return write_simple_http(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    b"header line too large",
+                );
+            }
+            Err(HttpLineErr::InvalidUtf8) => {
+                return write_simple_http(&mut stream, 400, "Bad Request", b"bad request");
+            }
         };
         if line == "\r\n" || line == "\n" {
             break;
         }
         hdr_bytes += line.len();
         if hdr_bytes > 16 * 1024 {
-            return Ok(());
+            return write_simple_http(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                b"headers too large",
+            );
         }
         if let Some((name, val)) = line.split_once(':')
             && name.trim().eq_ignore_ascii_case("range")
@@ -2624,5 +3425,524 @@ mod tests {
         sig_bytes[0] ^= 0x01;
         bad_sig.sig = hex::encode(sig_bytes);
         assert!(!verify_manifest_sig_with_pubkey(&bad_sig, &kp.pubkey_hex));
+    }
+
+    #[cfg(windows)]
+    fn encode_http_chunked(data: &[u8], chunk_size: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for chunk in data.chunks(chunk_size.max(1)) {
+            out.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            out.extend_from_slice(chunk);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"0\r\n\r\n");
+        out
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn m3_http_client_handles_chunked_redirects_eof_retry_content_length_bounds_and_keepalive() {
+        let env = crate::test_env::TestEnv::new("update-m3-http11");
+        let kp = cng::TestKeyPair::generate();
+        env.sc("SC_UPDATE_PUBKEY", &kp.pubkey_hex);
+
+        let raw_payload: Vec<u8> = (0..180_000u32).map(|i| (i % 251) as u8).collect();
+        let (manifest, full) = make_test_signed_release(&kp, "99.31", &raw_payload, "HTTP/1.1 M3");
+        let man_text = manifest.to_manifest_text();
+
+        // 1. Transfer-Encoding: chunked for BOTH manifest.txt and CELLAN.exe + 302/307 redirects!
+        let final_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let final_addr = final_listener.local_addr().unwrap();
+        let man_chunked = encode_http_chunked(man_text.as_bytes(), 37);
+        let exe_chunked = encode_http_chunked(&full, 19_000);
+        let final_srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = final_listener.accept().unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                }
+                if req_line.contains("/v2/manifest.txt") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = s.write_all(&man_chunked);
+                } else if req_line.contains("/v2/CELLAN.exe") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = s.write_all(&exe_chunked);
+                }
+                let _ = s.flush();
+            }
+        });
+        let redir_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let redir_url = format!("http://{}", redir_listener.local_addr().unwrap());
+        let redir_srv = std::thread::spawn(move || {
+            let (mut s, _) = redir_listener.accept().unwrap();
+            let _ = read_test_request(&s);
+            let _ = write!(
+                s,
+                "HTTP/1.1 302 Found\r\nLocation: http://{final_addr}/v2/manifest.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.flush();
+        });
+        let avail = check_http(&redir_url)
+            .expect("302 + chunked manifest must succeed")
+            .expect("newer release");
+        assert_eq!(avail.manifest.version, "99.31");
+        let verified = download_and_verify(&avail, |_, _| {}).expect("chunked exe download must succeed");
+        assert_eq!(std::fs::read(&verified).unwrap(), full);
+        redir_srv.join().unwrap();
+        final_srv.join().unwrap();
+
+        // 2. Redirect loop (>3 hops) and non-http scheme redirects must be rejected cleanly.
+        let loop_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let loop_addr = loop_listener.local_addr().unwrap();
+        let loop_srv = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut s, _) = loop_listener.accept().unwrap();
+                let _ = read_test_request(&s);
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{loop_addr}/manifest.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.flush();
+            }
+        });
+        assert!(check_http(&format!("http://{loop_addr}")).is_err());
+        loop_srv.join().unwrap();
+
+        let https_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let https_addr = https_listener.local_addr().unwrap();
+        let https_srv = std::thread::spawn(move || {
+            let (mut s, _) = https_listener.accept().unwrap();
+            let _ = read_test_request(&s);
+            let _ = s.write_all(
+                b"HTTP/1.1 301 Moved Permanently\r\nLocation: https://example.invalid/manifest.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = s.flush();
+        });
+        assert!(check_http(&format!("http://{https_addr}")).is_err());
+        https_srv.join().unwrap();
+
+        // 3. Premature EOF before blank line in response headers triggers retry (NOT Ok(200, None)),
+        //    trailing garbage past Content-Length is never written, and keep-alive stops immediately at Content-Length.
+        let ka_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let ka_url = format!("http://{}", ka_listener.local_addr().unwrap());
+        let man_bytes = man_text.clone().into_bytes();
+        let ka_hold = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let ka_hold_bg = Arc::clone(&ka_hold);
+        let ka_srv = std::thread::spawn(move || {
+            let (mut s, _) = ka_listener.accept().unwrap();
+            let _ = read_test_request(&s);
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                man_bytes.len()
+            );
+            let _ = s.write_all(&man_bytes);
+            let _ = s.flush();
+            // Deliberately keep TCP socket open (no FIN) until client finishes!
+            while ka_hold_bg.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let ka_t0 = std::time::Instant::now();
+        let ka_avail = check_http(&ka_url).unwrap().unwrap();
+        assert!(
+            ka_t0.elapsed() < Duration::from_secs(2),
+            "keep-alive response must return immediately at Content-Length without waiting 8s for FIN ({:?})",
+            ka_t0.elapsed()
+        );
+        ka_hold.store(false, Ordering::Release);
+        ka_srv.join().unwrap();
+
+        // 4. Premature header EOF -> retries -> trailing bytes past Content-Length ignored!
+        let eof_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let eof_url = format!("http://{}", eof_listener.local_addr().unwrap());
+        let full_bg = full.clone();
+        let eof_srv = std::thread::spawn(move || {
+            // Attempt 1: premature EOF inside response headers (no \r\n\r\n)
+            let (mut s1, _) = eof_listener.accept().unwrap();
+            let _ = read_test_request(&s1);
+            let _ = s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 999999\r\n");
+            let _ = s1.flush();
+            drop(s1);
+            // Attempt 2: valid Content-Length + extra trailing bytes that MUST NOT be written to .part
+            let (mut s2, _) = eof_listener.accept().unwrap();
+            let _ = read_test_request(&s2);
+            let _ = write!(
+                s2,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                full_bg.len()
+            );
+            let _ = s2.write_all(&full_bg);
+            let _ = s2.write_all(b"TRAILING-GARBAGE-PAST-CONTENT-LENGTH");
+            let _ = s2.flush();
+        });
+        let eof_avail = AvailableUpdate {
+            manifest: ka_avail.manifest.clone(),
+            source: UpdateSource::Http { base_url: eof_url },
+        };
+        let eof_path = download_and_verify(&eof_avail, |_, _| {})
+            .expect("premature header EOF must retry and cap body strictly to Content-Length");
+        assert_eq!(std::fs::read(&eof_path).unwrap(), full);
+        eof_srv.join().unwrap();
+
+        // 5. Conflicting duplicate Content-Length headers must be rejected.
+        let dup_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let dup_url = format!("http://{}", dup_listener.local_addr().unwrap());
+        let dup_srv = std::thread::spawn(move || {
+            let (mut s, _) = dup_listener.accept().unwrap();
+            let _ = read_test_request(&s);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Length: 20\r\nConnection: close\r\n\r\n0123456789",
+            );
+            let _ = s.flush();
+        });
+        assert!(check_http(&dup_url).is_err());
+        dup_srv.join().unwrap();
+
+        // 6. Case-insensitive Content-Range ("Bytes ...") + 206 resume when attempt 1 had total == None (chunked).
+        assert_eq!(parse_content_range("Bytes 100-199/200"), Some((100, 199, 200)));
+        assert_eq!(parse_content_range("BYTES 0-9/10"), Some((0, 9, 10)));
+        assert_eq!(parse_content_range("bytes 20-10/30"), None);
+
+        let cr_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let cr_url = format!("http://{}", cr_listener.local_addr().unwrap());
+        let half = full.len() / 2;
+        let full_bg2 = full.clone();
+        let cr_srv = std::thread::spawn(move || {
+            // Attempt 1: chunked (so sink.total == None), drops right after sending `half` bytes.
+            let (mut s1, _) = cr_listener.accept().unwrap();
+            let _ = read_test_request(&s1);
+            let _ = s1.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            let _ = write!(s1, "{:x}\r\n", half);
+            let _ = s1.write_all(&full_bg2[..half]);
+            let _ = s1.write_all(b"\r\n");
+            let _ = s1.flush();
+            drop(s1);
+            // Attempt 2: 206 Partial Content with uppercase "Bytes" unit and remaining bytes.
+            let (mut s2, _) = cr_listener.accept().unwrap();
+            let range = read_test_request(&s2);
+            assert_eq!(range.as_deref(), Some(format!("bytes={half}-").as_str()));
+            let rem = full_bg2.len() - half;
+            let _ = write!(
+                s2,
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: Bytes {half}-{}/{}\r\nContent-Length: {rem}\r\nConnection: close\r\n\r\n",
+                full_bg2.len() - 1,
+                full_bg2.len()
+            );
+            let _ = s2.write_all(&full_bg2[half..]);
+            let _ = s2.flush();
+        });
+        let cr_avail = AvailableUpdate {
+            manifest,
+            source: UpdateSource::Http { base_url: cr_url },
+        };
+        let cr_path = download_and_verify(&cr_avail, |_, _| {})
+            .expect("206 resume after chunked (total=None) with case-insensitive Bytes must succeed");
+        assert_eq!(std::fs::read(&cr_path).unwrap(), full);
+        cr_srv.join().unwrap();
+
+        // 7. 307 redirect on CELLAN.exe preserves Range header on resume.
+        let exe_dst = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let exe_dst_addr = exe_dst.local_addr().unwrap();
+        let full_bg3 = full.clone();
+        let dst_srv = std::thread::spawn(move || {
+            let (mut s, _) = exe_dst.accept().unwrap();
+            let range = read_test_request(&s);
+            assert_eq!(range.as_deref(), Some(format!("bytes={half}-").as_str()));
+            let rem = full_bg3.len() - half;
+            let _ = write!(
+                s,
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {half}-{}/{}\r\nContent-Length: {rem}\r\nConnection: close\r\n\r\n",
+                full_bg3.len() - 1,
+                full_bg3.len()
+            );
+            let _ = s.write_all(&full_bg3[half..]);
+            let _ = s.flush();
+        });
+        let exe_src = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let exe_src_url = format!("http://{}", exe_src.local_addr().unwrap());
+        let full_bg4 = full.clone();
+        let src_srv = std::thread::spawn(move || {
+            // Attempt 1: send first half then close.
+            let (mut s1, _) = exe_src.accept().unwrap();
+            let _ = read_test_request(&s1);
+            let _ = write!(
+                s1,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                full_bg4.len()
+            );
+            let _ = s1.write_all(&full_bg4[..half]);
+            let _ = s1.flush();
+            drop(s1);
+            // Attempt 2: 307 Temporary Redirect to exe_dst; client must preserve Range!
+            let (mut s2, _) = exe_src.accept().unwrap();
+            let _ = read_test_request(&s2);
+            let _ = write!(
+                s2,
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{exe_dst_addr}/rel/CELLAN.exe\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s2.flush();
+        });
+        let r307_avail = AvailableUpdate {
+            manifest: ka_avail.manifest,
+            source: UpdateSource::Http {
+                base_url: exe_src_url,
+            },
+        };
+        let r307_path = download_and_verify(&r307_avail, |_, _| {})
+            .expect("307 redirect on exe resume must preserve Range and succeed");
+        assert_eq!(std::fs::read(&r307_path).unwrap(), full);
+        src_srv.join().unwrap();
+        dst_srv.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn m4_embedded_http_server_aborts_on_bad_or_timed_out_headers_without_streaming_exe() {
+        let env = crate::test_env::TestEnv::new("update-m4-server-headers");
+        let kp = cng::TestKeyPair::generate();
+        env.sc("SC_UPDATE_PUBKEY", &kp.pubkey_hex);
+        let payload = vec![0xABu8; 64 * 1024];
+        let (manifest, full) = make_test_signed_release(&kp, "99.4", &payload, "M4");
+        let serve_dir = env.path("serve");
+        std::fs::create_dir_all(&serve_dir).unwrap();
+        std::fs::write(serve_dir.join("manifest.txt"), manifest.to_manifest_text()).unwrap();
+        std::fs::write(serve_dir.join("CELLAN.exe"), &full).unwrap();
+
+        let run_case = |raw_req: Vec<u8>, half_close: bool, head_timeout: Duration| -> Vec<u8> {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let dir_bg = serve_dir.clone();
+            let srv = std::thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                let cache = std::sync::Mutex::new(ServerManifestCache::default());
+                let _ = handle_update_http_conn_with_head_timeout(s, &dir_bg, &cache, head_timeout);
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            let _ = client.set_read_timeout(Some(Duration::from_secs(2)));
+            client.write_all(&raw_req).unwrap();
+            client.flush().unwrap();
+            if half_close {
+                let _ = client.shutdown(std::net::Shutdown::Write);
+            }
+            let mut resp = Vec::new();
+            let _ = client.read_to_end(&mut resp);
+            srv.join().unwrap();
+            resp
+        };
+
+        // 1. Premature EOF before blank line: server closes with 0 bytes (must NOT send 200 + exe!).
+        let r_eof = run_case(
+            b"GET /CELLAN.exe HTTP/1.1\r\nHost: 127.0.0.1\r\n".to_vec(),
+            true,
+            Duration::from_secs(2),
+        );
+        assert!(r_eof.is_empty(), "premature header EOF must not stream exe (got {} bytes)", r_eof.len());
+
+        // 2. Oversized single header line (>4096 B): server returns 431 and closes (no exe bytes).
+        let mut oversized = b"GET /CELLAN.exe HTTP/1.1\r\nX-Big: ".to_vec();
+        oversized.extend(std::iter::repeat_n(b'A', 5000));
+        oversized.extend_from_slice(b"\r\n\r\n");
+        let r_big = run_case(oversized, true, Duration::from_secs(2));
+        let r_big_str = String::from_utf8_lossy(&r_big);
+        assert!(r_big_str.starts_with("HTTP/1.1 431"), "expected 431, got: {r_big_str}");
+        assert!(r_big.len() < 512);
+
+        // 3. Invalid UTF-8 in header line: server returns 400 and closes (no exe bytes).
+        let r_utf8 = run_case(
+            b"GET /CELLAN.exe HTTP/1.1\r\nX-Bad: \xFF\xFE\r\n\r\n".to_vec(),
+            true,
+            Duration::from_secs(2),
+        );
+        let r_utf8_str = String::from_utf8_lossy(&r_utf8);
+        assert!(r_utf8_str.starts_with("HTTP/1.1 400"), "expected 400, got: {r_utf8_str}");
+        assert!(r_utf8.len() < 512);
+
+        // 4. Stalled header timeout (no final \r\n\r\n): server closes with 0 bytes (never streams exe).
+        let r_to = run_case(
+            b"GET /CELLAN.exe HTTP/1.1\r\nHost: 127.0.0.1\r\n".to_vec(),
+            false,
+            Duration::from_millis(120),
+        );
+        assert!(r_to.is_empty(), "header timeout must not stream exe (got {} bytes)", r_to.len());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn m5_signing_canonicalization_blocks_unsafe_exe_unsanitized_notes_and_trailer_smuggling() {
+        let env = crate::test_env::TestEnv::new("update-m5-canonical");
+        let kp = cng::TestKeyPair::generate();
+        env.sc("SC_UPDATE_PUBKEY", &kp.pubkey_hex);
+
+        // 1. Strict `is_safe_exe_filename` allowlist.
+        assert!(is_safe_exe_filename("CELLAN.exe"));
+        assert!(is_safe_exe_filename("CELLAN-2.18_rc1.exe"));
+        for bad in [
+            "",
+            ".exe",
+            "..exe",
+            "CELLAN.exe\rX-Injected: 1",
+            "CELLAN.exe HTTP/1.1",
+            "CELLAN.exe?foo=bar",
+            "CELLAN.exe#frag",
+            "CELLAN .exe",
+            "sub/CELLAN.exe",
+            "sub\\CELLAN.exe",
+            "C:CELLAN.exe",
+            "CELLAN.bat",
+            "中文.exe",
+        ] {
+            assert!(!is_safe_exe_filename(bad), "must reject unsafe exe filename: {bad:?}");
+        }
+
+        // 2. `verify_manifest_sig_with_pubkey` rejects unsanitized notes even when canonical sig matches.
+        let raw = b"MZ-m5-canonical-test-payload";
+        let (manifest, _full) = make_test_signed_release(&kp, "99.5", raw, "clean notes");
+        assert!(verify_manifest_sig_with_pubkey(&manifest, &kp.pubkey_hex));
+
+        let mut unsanitized = manifest.clone();
+        unsanitized.notes = "  clean notes\r\n".into();
+        assert!(
+            !verify_manifest_sig_with_pubkey(&unsanitized, &kp.pubkey_hex),
+            "unsanitized notes with whitespace/CRLF must fail verify_manifest_sig"
+        );
+        let mut bad_exe = manifest.clone();
+        bad_exe.exe = "CELLAN.exe\rX-Evil: 1".into();
+        assert!(
+            !verify_manifest_sig_with_pubkey(&bad_exe, &kp.pubkey_hex),
+            "unsafe exe filename must fail verify_manifest_sig"
+        );
+
+        // 3. `inspect_signed_exe_trailer` and `verify_and_finalize_staged_exe_with_sha` reject
+        //    CLNUPD01 PE overlay smuggling `# comments`, unknown keys, or duplicate keys!
+        let smuggled_cases = [
+            format!("{}# smuggled comment payload\n", manifest.to_manifest_text()),
+            format!("{}evil_key=unsigned_7kb_payload\n", manifest.to_manifest_text()),
+            format!("{}notes=clean notes\n", manifest.to_manifest_text()),
+        ];
+        for (idx, smuggled_text) in smuggled_cases.into_iter().enumerate() {
+            let mut exe = raw.to_vec();
+            let body = smuggled_text.as_bytes();
+            exe.extend_from_slice(body);
+            exe.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            exe.extend_from_slice(TRAILER_MAGIC);
+            let p = env.path(&format!("smuggled-{idx}.part"));
+            std::fs::write(&p, &exe).unwrap();
+            assert!(
+                inspect_signed_exe_trailer(&p).is_none(),
+                "case {idx}: strict trailer inspection must reject smuggled overlay"
+            );
+            assert!(
+                verify_and_finalize_staged_exe_with_sha(&p, &manifest, None).is_err(),
+                "case {idx}: finalize must reject smuggled CLNUPD01 trailer"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn l6_local_bundle_cache_invalidates_on_disk_swap_and_explicit_invalidate() {
+        let env = crate::test_env::TestEnv::new("update-l6-bundle-cache");
+        let kp = cng::TestKeyPair::generate();
+        env.sc("SC_UPDATE_PUBKEY", &kp.pubkey_hex);
+
+        let (m_v1, full_v1) = make_test_signed_release(&kp, "99.1", b"MZ-v1-exe-bytes", "v1");
+        let (_m_v2, full_v2) =
+            make_test_signed_release(&kp, "99.2", b"MZ-v2-new-exe-bytes-longer", "v2");
+
+        let exe = env.path("CELLAN.exe");
+        std::fs::write(&exe, &full_v1).unwrap();
+
+        let mut cache = LocalBundleCacheState::new();
+        let (stamp_v1, bundle_v1) = compute_local_signed_bundle_for(&exe, "99.1");
+        assert!(bundle_v1.is_some());
+        cache.store_if_current(1, 1, stamp_v1.clone(), stamp_v1.clone(), bundle_v1);
+        assert_eq!(
+            cache
+                .get_fresh(1, &stamp_v1)
+                .flatten()
+                .map(|(_, m)| m.version),
+            Some("99.1".to_string())
+        );
+
+        // Swap exe on disk to v2 (simulating `install_in_place` before process restart).
+        let staged_v2 = env.path("v2.verified.exe");
+        std::fs::write(&staged_v2, &full_v2).unwrap();
+        install_to_target(&staged_v2, &exe).unwrap();
+
+        // Disk stamp changed -> cache MUST miss instead of serving v2 bytes under v1 manifest!
+        let stamp_v2 = exe_disk_stamp(&exe);
+        assert_ne!(stamp_v1, stamp_v2);
+        assert!(cache.get_fresh(1, &stamp_v2).is_none());
+        let (_, recomputed_for_v1) = compute_local_signed_bundle_for(&exe, "99.1");
+        assert!(
+            recomputed_for_v1.is_none(),
+            "running v1 process must return None once disk exe has been swapped to v2"
+        );
+
+        // Explicit epoch invalidation also prevents an in-flight v1 compute from poisoning cache.
+        cache.invalidate();
+        assert!(cache
+            .store_if_current(1, 2, stamp_v1.clone(), stamp_v1.clone(), Some((exe.clone(), m_v1)))
+            .is_none());
+        assert!(cache.get_fresh(2, &stamp_v1).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn h18_http_download_cooperative_cancel_aborts_cleanly_and_cleans_part() {
+        let env = crate::test_env::TestEnv::new("update-h18-http-cancel");
+        let kp = cng::TestKeyPair::generate();
+        env.sc("SC_UPDATE_PUBKEY", &kp.pubkey_hex);
+
+        let payload = vec![0x77u8; 512 * 1024];
+        let (manifest, full) = make_test_signed_release(&kp, "99.82", &payload, "cancel test");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let full_bg = full.clone();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_test_request(&s);
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                full_bg.len()
+            );
+            for chunk in full_bg.chunks(4096) {
+                if s.write_all(chunk).is_err() {
+                    break;
+                }
+                let _ = s.flush();
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        });
+
+        let avail = AvailableUpdate {
+            manifest,
+            source: UpdateSource::Http { base_url },
+        };
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let res = download_and_verify(&avail, |done, _| {
+            if done > 0 && !cancelled.swap(true, Ordering::AcqRel) {
+                request_cancel_http_download();
+            }
+        });
+        let err = res.expect_err("cancelled HTTP download must abort");
+        assert!(err.contains("已取消"), "unexpected error: {err}");
+        let part = staging_file_path("99.82", "part").unwrap();
+        assert!(!part.exists(), "cancelled HTTP download must remove .part");
+        let _ = srv.join();
     }
 }

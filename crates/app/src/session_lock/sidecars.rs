@@ -83,13 +83,17 @@ pub(super) fn cleanup_stale_aux_files(file: &Path) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             // foo.xlsx.dead-bar.xlsx 也可能是一份工作簿，不能只匹配前缀。
+            // 仅清理龄期已超过 `STALE_SECS` 的残留 `.dead-<sid>`，绝不误删并发候选人正持有的活跃锁。
             if name
                 .to_str()
                 .and_then(|s| s.strip_prefix(prefix))
                 .is_some_and(is_valid_session_id)
                 && entry.file_type().is_ok_and(|t| t.is_file())
             {
-                let _ = remove_file_retry(&entry.path());
+                let path = entry.path();
+                if marker_file_is_stale(&path) {
+                    let _ = remove_file_retry(&path);
+                }
             }
         }
     }

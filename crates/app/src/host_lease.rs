@@ -6,7 +6,10 @@
 //!   machine runs must end the session. A laptop that just woke up has not failed yet and gets the
 //!   same window to reconnect.
 //! - Elapsed time (includes sleep) decides whether peers could already have taken over. Once it
-//!   passes `STALE_SECS`, any live foreign host is the legitimate successor and wins at once.
+//!   passes `STALE_SECS`, any live foreign host is the legitimate successor and wins at once; even
+//!   if no live foreign card is currently visible (e.g. a successor saved and exited/crashed, or an
+//!   external editor saved to disk), the waking host must self-fence so `HostResume` re-verifies
+//!   the on-disk file digest under `.elect` before hosting again.
 use std::time::Duration;
 
 /// Monotonic time that does not advance while the machine sleeps.

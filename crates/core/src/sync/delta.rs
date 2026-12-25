@@ -4,6 +4,7 @@ use super::{Cell, CellOps, Peer, Sheet, Value};
 use crate::model::{CellJournal, CellMetadata, CellRef, CellSet, Workbook};
 use crate::richtext::RichRun;
 use crate::store::CellVersion;
+use std::collections::HashMap;
 
 type Key = (usize, u32, u32);
 
@@ -15,6 +16,8 @@ struct StagedSheet {
     formula_revision: u64,
     cleared: CellJournal,
     rich_before: CellMetadata<(u32, u32), Vec<RichRun>>,
+    rich_vm_before: CellMetadata<CellRef, u32>,
+    overwritten_vm_before: HashMap<CellRef, (u32, Cell)>,
     spilled_before: CellSet<CellRef>,
     declared_before: CellSet<CellRef>,
     spill_shapes_before: CellMetadata<CellRef, (u32, u32)>,
@@ -43,6 +46,8 @@ impl DeltaBase {
                     grid.cleared = sh.cleared.clone();
                     grid.formula_revision = sh.formula_revision;
                     grid.rich = sh.rich.clone();
+                    grid.rich_vm = sh.rich_vm.clone();
+                    grid.overwritten_vm = sh.overwritten_vm.clone();
                     grid.rich_dirty = sh.rich_dirty;
                     grid.spilled = sh.spilled.clone();
                     grid.declared_dynamic_formulas = sh.declared_dynamic_formulas.clone();
@@ -56,6 +61,8 @@ impl DeltaBase {
                         formula_revision: sh.formula_revision,
                         cleared: sh.cleared.clone(),
                         rich_before: sh.rich.clone(),
+                        rich_vm_before: sh.rich_vm.clone(),
+                        overwritten_vm_before: sh.overwritten_vm.clone(),
                         spilled_before: sh.spilled.clone(),
                         declared_before: sh.declared_dynamic_formulas.clone(),
                         spill_shapes_before: sh.spill_shapes.clone(),
@@ -137,10 +144,23 @@ impl PreparedDelta {
     pub fn install(mut self, peer: &mut Peer, wb: &mut Workbook) -> (Vec<Key>, DeltaBase) {
         peer.clock = peer.clock.max(self.clock);
         if !peer.cells.is_empty() || peer.cells.baseline().is_some() {
+            let mut applied = Vec::new();
             for op in self.cells.values() {
-                peer.apply_shared(op.clone());
+                if peer.apply_shared(op.clone()) {
+                    if let Some(sh) = wb.sheets.get_mut(op.sheet) {
+                        sh.apply_collab_cell(
+                            op.row,
+                            op.col,
+                            Cell {
+                                value: Value::from(&op.value),
+                                formula: op.formula.clone(),
+                            },
+                        );
+                    }
+                    applied.push((op.sheet, op.row, op.col));
+                }
             }
-            return (peer.apply_delta_to_workbook(wb), self.sheets);
+            return (applied, self.sheets);
         }
         peer.cells = self.cells;
         let valid = !self.keys.is_empty()
@@ -152,6 +172,8 @@ impl PreparedDelta {
                         && sh.cleared == p.cleared
                         && sh.formula_revision == p.formula_revision
                         && sh.rich.ptr_eq(&p.rich_before)
+                        && sh.rich_vm.ptr_eq(&p.rich_vm_before)
+                        && sh.overwritten_vm == p.overwritten_vm_before
                         && sh.spilled.ptr_eq(&p.spilled_before)
                         && sh.declared_dynamic_formulas.ptr_eq(&p.declared_before)
                         && sh.spill_shapes.ptr_eq(&p.spill_shapes_before)
@@ -169,6 +191,8 @@ impl PreparedDelta {
             std::mem::swap(&mut sh.cells, &mut page.grid.cells);
             std::mem::swap(&mut sh.cleared, &mut page.grid.cleared);
             std::mem::swap(&mut sh.rich, &mut page.grid.rich);
+            std::mem::swap(&mut sh.rich_vm, &mut page.grid.rich_vm);
+            std::mem::swap(&mut sh.overwritten_vm, &mut page.grid.overwritten_vm);
             std::mem::swap(&mut sh.spilled, &mut page.grid.spilled);
             std::mem::swap(
                 &mut sh.declared_dynamic_formulas,
@@ -381,5 +405,102 @@ mod tests {
         assert!(wb.sheet(0).rich_dirty);
         assert!(wb.sheet(0).spilled.contains(&CellRef::new(10, 2)));
         assert!(wb.sheet(0).declared_dynamic_formulas.contains(&CellRef::new(9, 2)));
+    }
+
+    #[test]
+    fn h14_delta_page_swap_tracks_validates_and_swaps_rich_vm_and_overwritten_vm() {
+        let mut wb = Workbook::new_blank();
+        let img_cell = Cell {
+            value: Value::Error(crate::formula::ErrKind::Value),
+            formula: None,
+        };
+        {
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, img_cell.clone());
+            sh.rich_vm.insert(CellRef::new(0, 0), 7);
+            sh.set(1, 0, img_cell.clone());
+            sh.rich_vm.insert(CellRef::new(1, 0), 9);
+        }
+
+        // 1) Fast CoW swap overwrites (0,0) and clears (1,0): both `rich_vm` bindings must be
+        //    detached and recorded into `overwritten_vm` on the live sheet after install.
+        let mut source = Peer::new(1);
+        source.apply(edit(0, 10, ValueWire::Text("replaced".into())));
+        source.apply(edit(1, 11, ValueWire::Empty));
+        let prepared = PreparedDelta::build(source, DeltaBase::capture(&wb));
+        assert!(!prepared.sheets.0.is_empty(), "fast CoW swap must stay eligible with rich_vm");
+        let (keys, _) = wb.install_collab_delta(&mut Peer::new(2), Some(Box::new(prepared)));
+        assert_eq!(keys, [(0, 0, 0), (0, 1, 0)]);
+        assert!(!wb.sheet(0).rich_vm.contains_key(&CellRef::new(0, 0)));
+        assert!(!wb.sheet(0).rich_vm.contains_key(&CellRef::new(1, 0)));
+        assert_eq!(
+            wb.sheet(0).overwritten_vm.get(&CellRef::new(0, 0)),
+            Some(&(7, img_cell.clone()))
+        );
+        assert_eq!(
+            wb.sheet(0).overwritten_vm.get(&CellRef::new(1, 0)),
+            Some(&(9, img_cell.clone()))
+        );
+
+        // 2) Fast CoW swap restoring the original cell rebinds `rich_vm` from `overwritten_vm`.
+        let mut restore = Peer::new(1);
+        restore.apply(edit(0, 20, ValueWire::Error("#VALUE!".into())));
+        let prepared_restore = PreparedDelta::build(restore, DeltaBase::capture(&wb));
+        assert!(!prepared_restore.sheets.0.is_empty());
+        let _ = wb.install_collab_delta(&mut Peer::new(2), Some(Box::new(prepared_restore)));
+        assert_eq!(wb.sheet(0).rich_vm.get(&CellRef::new(0, 0)), Some(&7));
+        assert!(!wb.sheet(0).overwritten_vm.contains_key(&CellRef::new(0, 0)));
+
+        // 3) Concurrent mutation of `rich_vm` after `DeltaBase::capture` invalidates fast swap
+        //    so the unrelated `rich_vm` change is not clobbered by stale staged state.
+        let mut delta_src = Peer::new(1);
+        delta_src.apply(edit(2, 30, ValueWire::Number(123.0)));
+        let pending = PreparedDelta::build(delta_src, DeltaBase::capture(&wb));
+        wb.sheet_mut(0).rich_vm.insert(CellRef::new(5, 5), 42);
+        let _ = wb.install_collab_delta(&mut Peer::new(2), Some(Box::new(pending)));
+        assert_eq!(wb.sheet(0).value(2, 0), Value::Number(123.0));
+        assert_eq!(
+            wb.sheet(0).rich_vm.get(&CellRef::new(5, 5)),
+            Some(&42),
+            "concurrent rich_vm edit must survive delta install fallback"
+        );
+    }
+
+    #[test]
+    fn m11_delta_install_with_existing_peer_applies_only_winning_delta_ops() {
+        let mut wb = Workbook::new_blank();
+        wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        wb.sheet_mut(0).set(1, 0, Cell { value: Value::Number(20.0), formula: None });
+
+        let mut peer = Peer::new(2);
+        peer.seed_workbook(&wb);
+        // Existing historical overlay entry (ts=50) on (0,0) and (1,0).
+        peer.apply(edit(0, 50, ValueWire::Number(100.0)));
+        peer.apply(edit(1, 50, ValueWire::Number(200.0)));
+        wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(100.0), formula: None });
+        wb.sheet_mut(0).set(1, 0, Cell { value: Value::Number(200.0), formula: None });
+        wb.sheet_mut(0).edited = false;
+
+        // 1) Delta whose ops ALL lose LWW against existing peer overlay: must return empty keys
+        //    and MUST NOT re-apply historical overlay or flip `sh.edited = true`.
+        let mut losing_src = Peer::new(1);
+        losing_src.apply(edit(0, 40, ValueWire::Number(999.0)));
+        let losing_delta = PreparedDelta::build(losing_src, DeltaBase::capture(&wb));
+        let (keys, _) = wb.install_collab_delta(&mut peer, Some(Box::new(losing_delta)));
+        assert!(keys.is_empty(), "losing delta ops must not return historical overlay keys");
+        assert!(!wb.sheet(0).edited, "losing delta must not mark sheet edited");
+        assert_eq!(wb.sheet(0).value(0, 0), Value::Number(100.0));
+
+        // 2) Delta with one losing op (row 0, ts=40) and one winning op (row 2, ts=60):
+        //    only the winning op (0, 2, 0) is applied and returned, NOT historical (0,0)/(1,0).
+        let mut mixed_src = Peer::new(1);
+        mixed_src.apply(edit(0, 40, ValueWire::Number(888.0)));
+        mixed_src.apply(edit(2, 60, ValueWire::Number(300.0)));
+        let mixed_delta = PreparedDelta::build(mixed_src, DeltaBase::capture(&wb));
+        let (keys2, _) = wb.install_collab_delta(&mut peer, Some(Box::new(mixed_delta)));
+        assert_eq!(keys2, vec![(0, 2, 0)]);
+        assert_eq!(wb.sheet(0).value(0, 0), Value::Number(100.0));
+        assert_eq!(wb.sheet(0).value(1, 0), Value::Number(200.0));
+        assert_eq!(wb.sheet(0).value(2, 0), Value::Number(300.0));
     }
 }

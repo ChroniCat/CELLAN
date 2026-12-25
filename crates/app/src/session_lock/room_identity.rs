@@ -11,7 +11,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// 房间在连通后立即发出首包。等不到就维持“在线”结论，不拖慢多网卡探活。
+/// 本机回环接口与 `probe_single_sock` 一致使用更短上限，避免无首包应答者在短心跳窗口内触发租约误判。
 const GREETING_WAIT: Duration = Duration::from_millis(400);
+const GREETING_WAIT_LOOPBACK: Duration = Duration::from_millis(120);
 const GREETING_MAX_BYTES: usize = 4096;
 
 /// 房间在握手首包里公开的身份标记。会话号是占用卡的围栏令牌，只公开摘要。
@@ -91,7 +93,12 @@ impl CardIdentity {
 }
 
 fn read_greeting(mut stream: &TcpStream) -> Option<Vec<u8>> {
-    let deadline = Instant::now() + GREETING_WAIT;
+    let wait = if stream.peer_addr().is_ok_and(|a| a.ip().is_loopback()) {
+        GREETING_WAIT_LOOPBACK
+    } else {
+        GREETING_WAIT
+    };
+    let deadline = Instant::now() + wait;
     let mut line = Vec::new();
     let mut chunk = [0u8; 512];
     while line.len() < GREETING_MAX_BYTES {

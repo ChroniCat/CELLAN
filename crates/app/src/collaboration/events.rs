@@ -1450,6 +1450,9 @@ impl SheetApp {
                 net::NetEvent::CheckPivotSync { site, patch, reply } => {
                     let _ = reply.send(self.validate_pivot_sync_request(site, patch));
                 }
+                net::NetEvent::CheckSort { site, sheet, region, reply } => {
+                    let _ = reply.send(self.validate_remote_sort_request(site, sheet, region));
+                }
                 net::NetEvent::PivotSyncCommitted { site, id, first_ts, seq, patch } => {
                     self.apply_committed_pivot_sync(site, id, first_ts, seq, patch);
                 }
@@ -2709,6 +2712,9 @@ impl SheetApp {
                     if let Some(net) = &self.net {
                         net.finish_unconfirmed_axis_structure();
                         net.reset_coord_epoch();
+                        if !same_room || !delta_sync {
+                            net.clear_local_sort_ranges();
+                        }
                         for ts in net.discard_pending_sorts() { self.undo.reject_sort(ts); }
                     }
                     if !delta_sync {
@@ -4283,21 +4289,27 @@ impl SheetApp {
                             n.remember_saved_inputs(&self.wb);
                         }
                     }
-                    // M9: Rebase/compact guest `Peer::cells` overlay into an immutable `BaselineBook`
-                    // once the workbook is clean and outbox is drained so long-running sessions bound RAM.
+                    // M9 / H12: Rebase/compact guest `Peer::cells` overlay into an immutable
+                    // compacted `BaselineBook` once the workbook is clean, outbox is drained,
+                    // and the save watermark is satisfied so delayed ops (`ts <= cutoff`)
+                    // never resurrect deleted cells or invert equal-timestamp LWW tiebreaks.
                     const PEER_OVERLAY_COMPACT_THRESHOLD: usize = 16_384;
                     if !self.wb.dirty
                         && self.doc.collab.outbox.is_empty()
+                        && self
+                            .net
+                            .as_ref()
+                            .is_none_or(|n| n.save_watermark_satisfied(watermark_seq))
                         && let Some(peer) = self.doc.collab.peer.as_mut()
                         && peer.cells.overlay_len() >= PEER_OVERLAY_COMPACT_THRESHOLD
                     {
                         let cutoff = clock.max(acked_op_ts).max(1);
-                        let base = sheetcore::sync::BaselineBook::from_workbook_at(
-                            peer.site,
+                        let base = sheetcore::sync::BaselineBook::compacted_from_workbook(
                             &self.wb,
                             cutoff,
                         );
                         let evicted = peer.cells.compact_overlay_into_baseline(base, cutoff);
+                        peer.clock = peer.clock.max(cutoff);
                         if evicted > 0 {
                             crate::recalc_sched::collect_current_thread_heap();
                         }
@@ -4374,10 +4386,13 @@ impl SheetApp {
                     }
                 }
                 net::NetEvent::PeerUpdateProgress { attempt, received, total } => {
-                    if self.app.update_ui.receiving_from(self.doc_uid, attempt) {
-                        self.app.update_ui.peer_transfer = Some((attempt, std::time::Instant::now()));
-                        self.app.update_ui.progress = Some((received, total));
-                    }
+                    self.app.update_ui.note_peer_progress(
+                        self.doc_uid,
+                        attempt,
+                        received,
+                        total,
+                        std::time::Instant::now(),
+                    );
                 }
                 net::NetEvent::PeerUpdateReady { attempt, version, verified_exe } => {
                     if !self.app.update_ui.begin_peer_install(self.doc_uid, attempt, &version) {
@@ -7874,6 +7889,164 @@ mod save_ocr_h16_m16_tests {
             crate::doc_io::save::poll_save(&mut *host);
             std::thread::sleep(Duration::from_millis(10));
         }
+
+        guest.leave_session();
+        host.leave_session();
+    }
+
+    #[test]
+    fn m17_welcome_clears_local_sort_ranges_on_room_switch_and_full_snapshot() {
+        let env = crate::test_env::TestEnv::new("m17-welcome-clears-sort-ranges");
+        let ctx = egui::Context::default();
+        let (mut host, mut guest) = connect_host_and_guest(&env, &ctx, None);
+
+        // Simulate a local sort on the guest in Room 1 recording a high timestamp range.
+        guest.wb.sheets[0].set(0, 0, sheetcore::Cell { value: sheetcore::Value::Number(10.0), formula: None });
+        guest.wb.sheets[0].set(1, 0, sheetcore::Cell { value: sheetcore::Value::Number(20.0), formula: None });
+        guest.doc.collab.peer.as_mut().unwrap().clock = 5_000;
+        let _ = guest.broadcast_line_permutation(
+            0,
+            ((0, 0, 1, 0), false, vec![1, 0]),
+            [(0u32, 0u32, false), (1, 0, false)].into_iter(),
+        );
+        assert!(
+            !guest.net.as_ref().unwrap().sort_clock_ranges().is_empty(),
+            "sort must record local_sort_ranges before room switch"
+        );
+
+        // Simulate failover `Welcome` into a different room (low clock = 10, delta_sync = false).
+        guest.net.as_ref().unwrap().inject_event_for_test(net::NetEvent::Welcome {
+            room_id: "new-room-after-failover".into(),
+            peers: vec![(1, "NewHost".into(), 1), (2, "Guest".into(), 2)],
+            delta_sync: false,
+            clock: 10,
+        });
+        guest.poll_net();
+
+        assert!(
+            guest.net.as_ref().unwrap().sort_clock_ranges().is_empty(),
+            "M17: Welcome switching rooms / resetting full snapshot must clear stale local_sort_ranges"
+        );
+
+        guest.leave_session();
+        host.leave_session();
+    }
+
+    #[test]
+    fn h12_guest_post_save_compaction_preserves_deleted_tombstones_and_lww_tiebreaks() {
+        let env = crate::test_env::TestEnv::new("h12-guest-post-save-compaction");
+        let ctx = egui::Context::default();
+        let (mut host, mut guest) = connect_host_and_guest(&env, &ctx, None);
+        let room_id = guest.doc.collab.shift_intro.room_id.clone();
+
+        // Populate >= 16,384 overlay entries on guest so Saved triggers post-save compaction,
+        // including (0, 0) deleted at ts=500 and (0, 1) won by site 5 at (ts=505, site=5).
+        {
+            let peer = guest.doc.collab.peer.as_mut().unwrap();
+            for r in 0..16_400u32 {
+                let op = sheetcore::sync::Op {
+                    site: 1,
+                    sheet: 0,
+                    row: r,
+                    col: 2,
+                    ts: 100,
+                    value: sheetcore::sync::ValueWire::Number(r as f64),
+                    formula: None,
+                };
+                peer.apply(op);
+                guest.wb.sheets[0].set(
+                    r,
+                    2,
+                    sheetcore::Cell {
+                        value: sheetcore::Value::Number(r as f64),
+                        formula: None,
+                    },
+                );
+            }
+            peer.apply(sheetcore::sync::Op {
+                site: 1,
+                sheet: 0,
+                row: 0,
+                col: 0,
+                ts: 500,
+                value: sheetcore::sync::ValueWire::Empty,
+                formula: None,
+            });
+            guest.wb.sheets[0].remove(0, 0);
+            peer.apply(sheetcore::sync::Op {
+                site: 5,
+                sheet: 0,
+                row: 0,
+                col: 1,
+                ts: 505,
+                value: sheetcore::sync::ValueWire::Text("Winner".into()),
+                formula: None,
+            });
+            guest.wb.sheets[0].set(
+                0,
+                1,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Text("Winner".into()),
+                    formula: None,
+                },
+            );
+        }
+        guest.wb.dirty = false;
+
+        guest.net.as_ref().unwrap().inject_event_for_test(net::NetEvent::Saved {
+            room_id,
+            acked_op_ts: 505,
+            clock: 505,
+            watermark_seq: None,
+            biff8: None,
+            ooxml_charts: None,
+            ooxml_revision: None,
+        });
+        guest.poll_net();
+
+        let peer = guest.doc.collab.peer.as_mut().unwrap();
+        let base = peer.cells.baseline().expect("guest overlay must compact into BaselineBook");
+        assert_eq!(base.compacted_floor_ts, 505);
+        assert_eq!(base.site, sheetcore::sync::COMPACTED_BASELINE_SITE);
+        assert_eq!(peer.cells.overlay_len(), 0);
+        assert!(peer.clock >= 505);
+
+        // Delayed op (ts=400 < 500) must NOT resurrect deleted cell (0, 0)!
+        assert!(
+            !peer.apply(sheetcore::sync::Op {
+                site: 2,
+                sheet: 0,
+                row: 0,
+                col: 0,
+                ts: 400,
+                value: sheetcore::sync::ValueWire::Text("Zombie".into()),
+                formula: None,
+            }),
+            "H12: delayed op must not resurrect compacted deleted cell"
+        );
+        // Equal-timestamp op (ts=505, site=3) must NOT overturn site=5's "Winner"!
+        assert!(
+            !peer.apply(sheetcore::sync::Op {
+                site: 3,
+                sheet: 0,
+                row: 0,
+                col: 1,
+                ts: 505,
+                value: sheetcore::sync::ValueWire::Text("Loser".into()),
+                formula: None,
+            }),
+            "H12: equal-timestamp op must not invert compacted baseline LWW tiebreak"
+        );
+        // Newer op (ts=506) MUST still win!
+        assert!(peer.apply(sheetcore::sync::Op {
+            site: 3,
+            sheet: 0,
+            row: 0,
+            col: 0,
+            ts: 506,
+            value: sheetcore::sync::ValueWire::Text("Fresh".into()),
+            formula: None,
+        }));
 
         guest.leave_session();
         host.leave_session();

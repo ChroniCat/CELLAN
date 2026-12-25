@@ -1,0 +1,74 @@
+# Collaboration transport, room lifecycle, failover & signed self-update 46-defect OCR remediation suite (C1-C4, H1-H19, M1-M17, L1-L6; 68 required regressions).
+# --- Core Sync, Delta, Pivot Sync & Search Snapshot (H6, H11-H14, M11-M12, M16, L5 + H15/H17/H18 wire; 11 core-lib) ---
+core-lib sync::tests::h6_compact_codec_respects_palette_def_and_op_payload_caps
+core-lib pivot_sync::tests::h6_pivot_sync_enforces_payload_cap_for_inserted_sheet_and_small_cell_count_undo
+core-lib pivot_sync::tests::h11_recompute_targets_rejects_oversize_old_rect_and_two_pass_preserves_overlapping_pivots
+core-lib sync::tests::h12_compacted_baseline_blocks_resurrection_tiebreak_inversion_and_preserves_zero_overlay
+core-lib sync::tests::h13_non_finite_numbers_rejected_in_op_validation_and_compact_decode
+core-lib sync::delta::tests::h14_delta_page_swap_tracks_validates_and_swaps_rich_vm_and_overwritten_vm
+core-lib sync::delta::tests::m11_delta_install_with_existing_peer_applies_only_winning_delta_ops
+core-lib sync::tests::m12_style_palette_and_axis_span_overflow_never_alias_or_clear
+core-lib model::store_edit_perf_regression_tests::m16_search_snapshot_preserves_spilled_markers_for_sort_and_authored_input
+core-lib sync::tests::l5_welcome_gen12_preserves_overlay_unicode_labels_and_current_overlay
+core-lib sync::tests::wire_compat_write_deny_style_denied_and_update_pull_cancel_credit
+# --- Session Lock, Host Lease, Failover & Winsock Safety (H1-H4, M1-M2, L1-L2; 12 app-bin) ---
+app-bin lock_host_ocr_tests::h1_host_waking_after_lease_lapse_self_fences_without_live_successor_and_blocks_modified_disk
+app-bin session_lock::tests::h2_per_root_lock_io_isolates_stalled_share_from_healthy_share_and_preserves_fifo
+app-bin session_lock::tests::h3_probe_failover_detects_same_session_host_ip_change
+app-bin collaboration::session::collab_outbox_session_tests::h3_guest_failover_reconnects_when_same_session_host_changes_ip
+app-bin session_lock::tests::h4_is_fresh_rejects_future_clock_skew_and_probe_checks_room_tag_even_when_fresh
+app-bin lock_host_ocr_tests::h4_session_monitor_remote_editor_ignores_skewed_dead_card_on_reused_port
+app-bin collaboration::session::collab_outbox_session_tests::h4_auto_join_does_not_defer_to_reused_port_with_skewed_or_fresh_card
+app-bin session_lock::tests::m1_parse_winsock_address_list_handles_multi_addr_and_rejects_malformed_bounds
+app-bin session_lock::tests::m2_claim_marker_contention_errors_and_stale_only_dead_cleanup
+app-bin collaboration::session::collab_outbox_session_tests::l1_parked_tab_with_host_resume_auto_resumes_when_share_recovers
+app-bin collaboration::session::collab_outbox_session_tests::l2_guest_rejoin_backoff_does_not_show_spurious_dirty_blocked_notice
+app-bin session_lock::tests::l2_finish_new_election_file_removes_empty_elect_on_write_error
+# --- Pivot Sync, Sort Grid, Snapshot Cache & Collab Events/Rejoin (C3-C4, H6, H8-H10, H12, M15-M17; 16 app-bin) ---
+app-bin collaboration::pivot_sync::ocr_pivot_sync_regression_tests::c3_host_local_pivot_sync_linearizes_against_unpolled_remote_commit_and_rolls_back
+app-bin collaboration::pivot_sync::ocr_pivot_sync_regression_tests::c3_host_failed_undo_after_two_same_label_same_sheet_pivot_edits_redoes_op2
+app-bin collaboration::pivot_sync::ocr_pivot_sync_regression_tests::c4_oversize_recompute_targets_uses_deterministic_single_ts_and_accepts_subsequent_guest_edits
+app-bin net::cell_shift::shift_journal_tests::h6_bounded_request_encoders_subtract_wrapper_overhead_and_enforce_pivot_32mib_cap
+app-bin net::net_snapshot_cache::tests::h6_snapshot_palette_and_axis_builders_respect_per_tag_wire_limits
+app-bin net_sort::tests::h8_room_grids_expand_respects_delta_styles_clear_markers_ahead_of_baseline
+app-bin net::net_snapshot_cache::tests::h8_build_snapshot_styles_chunks_respects_delta_styles_clear_markers_across_all_profiles
+app-bin net::cell_shift::shift_journal_tests::h9_check_pivot_sync_locks_rejects_active_lock_on_removed_sheet
+app-bin collaboration::pivot_sync::ocr_pivot_sync_regression_tests::h9_sheet_changing_pivot_sync_remaps_outbox_and_active_edit_and_validates_removed_locks
+app-bin net::cell_shift::shift_journal_tests::h10_pivot_sync_moved_rules_sets_gen13_flag_and_rejects_legacy_sheet_or_recompute_peers
+app-bin collaboration::events::save_ocr_h16_m16_tests::h12_guest_post_save_compaction_preserves_deleted_tombstones_and_lww_tiebreaks
+app-bin collaboration::pivot_sync::ocr_pivot_sync_regression_tests::m15_invalid_pivot_patch_skipped_without_deadlock_and_legacy_replay_remaps_sheets
+app-bin data_reorder::track_d_sort_tests::m16_validate_remote_sort_request_enforces_sort_perm_locked_cells_and_peer_grants
+app-bin net_sort::tests::m16_from_sheet_respects_spilled_cells_from_search_snapshot
+app-bin collaboration::events::save_ocr_h16_m16_tests::m17_welcome_clears_local_sort_ranges_on_room_switch_and_full_snapshot
+app-bin collaboration::rejoin::m17_sort_range_tests::m17_normalize_sort_clock_ranges_handles_unsorted_overlapping_and_inverted_intervals
+# --- Net Transport, Causal Ordering, Sort/Rollback & P2P Integration (C1-C2, H2, H5-H8, H12, H15, H17-H19, M5-M9, M13-M14, M16-M17, L3-L4; 16 app-bin) ---
+app-bin net::ocr_net_transport_tests::c1_causal_state_frames_stay_on_bulk_lane_and_never_preempt_structural
+app-bin net::ocr_net_transport_tests::c2_guest_sort_reply_uses_shared_writer_without_ctr_reorder_or_frame_interleave
+app-bin net::ocr_net_transport_tests::h2_host_closing_fence_blocks_writes_and_bounds_hung_withdraw
+app-bin net::ocr_net_transport_tests::h5_wm_delta_chunks_large_ops_by_bytes_and_clears_resume_state_on_incomplete_delta
+app-bin net::ocr_net_transport_tests::h6_outbound_limits_clamp_to_per_tag_caps_and_chunk_axis_spans_and_sheet_meta
+app-bin net::ocr_net_transport_tests::h7_sort_rejection_under_needs_ack_emits_bulk_resync
+app-bin net::ocr_net_transport_tests::h8_sort_repairs_respects_delta_styles_clear_marker_over_baseline
+app-bin net::ocr_net_transport_tests::h12_compacted_baseline_lww_and_prepared_guest_snapshot_zero_overlay
+app-bin net::ocr_net_transport_tests::h15_lease_rejected_op_and_large_axis_span_deny_unblock_guest_exit_flush
+app-bin net::ocr_net_transport_tests::h17_h18_h19_m5_m6_m7_m8_m9_p2p_update_security_and_lifecycle
+app-bin net::ocr_net_transport_tests::m13_guest_preauth_times_out_on_stalled_host_and_enforces_line_cap
+app-bin net::ocr_net_transport_tests::m14_host_request_and_release_lock_serialize_under_room_order
+app-bin net::ocr_net_transport_tests::m16_host_remote_sort_invokes_check_sort_protection_gate
+app-bin net::ocr_net_transport_tests::m17_clear_local_sort_ranges_resets_stale_ranges
+app-bin net::ocr_net_transport_tests::l3_roster_admit_eviction_cleans_up_stale_locks_and_state
+app-bin net::ocr_net_transport_tests::l4_decode_semaphore_conservatively_bounds_compressed_frames
+# --- Signed Self-Update HTTP, Mandatory Update Modal & P2P Seeder/Relay (H16-H19, M3-M8, M10, L6; 13 app-bin) ---
+app-bin update::tests::m3_http_client_handles_chunked_redirects_eof_retry_content_length_bounds_and_keepalive
+app-bin update::tests::m4_embedded_http_server_aborts_on_bad_or_timed_out_headers_without_streaming_exe
+app-bin update::tests::m5_signing_canonicalization_blocks_unsafe_exe_unsanitized_notes_and_trailer_smuggling
+app-bin update::tests::l6_local_bundle_cache_invalidates_on_disk_swap_and_explicit_invalidate
+app-bin update::tests::h18_http_download_cooperative_cancel_aborts_cleanly_and_cleans_part
+app-bin net::net_seeder::tests::m7_stalled_seeder_delivers_cancel_sentinel_even_when_bounded_slice_queue_is_full
+app-bin net::net_seeder::tests::m8_bogus_versions_and_per_peer_spam_cannot_saturate_seeder_queue
+app-bin net::net_seeder::tests::h17_h18_credit_flow_control_and_req_id_preemption_work_without_interleaving
+app-bin net::net_seeder::tests::h19_h17_relay_isolates_routes_avoids_starvation_and_signals_abort
+app-bin mandatory_update::tests::m6_peer_transfer_absolute_deadline_stops_slow_drip_attack
+app-bin mandatory_update::tests::h16_mandatory_update_renders_encrypt_dialog_for_password_protected_guest_copy
+app-bin mandatory_update::tests::m10_mandatory_update_exposes_save_without_missing_pictures_escape_for_disconnected_guest
+app-bin mandatory_update::tests::h18_mandatory_update_download_can_be_cancelled_and_never_traps_user
