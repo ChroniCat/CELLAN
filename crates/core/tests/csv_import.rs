@@ -97,7 +97,7 @@ fn decodes_bom_utf16_and_gb18030() {
     assert_eq!(text(&sh3, 1, 1), "3");
 }
 
-/// 标记为文本的列：00123 与 18 位账号逐字保留；没标记的按原规则转数字。
+/// 标记为文本的列：00123 与 18 位账号逐字保留；没标记的列也不能丢前导零和末几位。
 #[test]
 fn text_columns_keep_leading_zeros_and_long_accounts() {
     let d = std::env::temp_dir().join(format!("sc_c09_txt_{}", std::process::id()));
@@ -122,10 +122,12 @@ fn text_columns_keep_leading_zeros_and_long_accounts() {
     assert_eq!(text(&sh, 1, 1), "622202123456789012", "18 位账号不能变成浮点");
     assert_eq!(text(&sh, 1, 2), "12.5", "未标记的列仍按数字解析");
 
-    // 不标记时按原规则：00123 → 123（这是 v1 行为，保持兼容）
+    // 不标记时与粘贴、分列、网页表格共用同一套规则
     let mut sh2 = sheet();
     import_csv_with(&mut sh2, csv.to_str().unwrap(), ',', true, None, &[], (0, 0), (0, 0)).unwrap();
-    assert_eq!(text(&sh2, 1, 0), "123");
+    assert_eq!(sh2.value(1, 0), Value::Text("00123".into()));
+    assert_eq!(sh2.value(1, 1), Value::Text("622202123456789012".into()));
+    assert_eq!(sh2.value(1, 2), Value::Number(12.5));
 }
 
 /// 编码失败不能先清旧值。

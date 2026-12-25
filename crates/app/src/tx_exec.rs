@@ -3453,7 +3453,7 @@ impl SheetApp {
                     std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         let styles = palette.get_or_insert_with(|| self.wb.styles.clone());
-                        *entry.insert(crate::flash_fill::derived_format(styles, base, fmt)?)
+                        *entry.insert(styles.derive_format(base, fmt)?)
                     }
                 };
                 CellWrite::cell_and_style(w.row, w.col, w.cell.clone(), id)

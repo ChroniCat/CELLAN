@@ -1370,6 +1370,10 @@ pub(crate) fn convert_text_cells_to_numbers<H: ReviewSecurityHost>(
                         Some(p) => (p.trim(), true),
                         None => (core.as_str(), false),
                     };
+                    // 超过 15 位的卡号、证件号转成数字会丢掉末几位
+                    if sheetcore::input_parse::is_long_digit_code(core_num) {
+                        continue;
+                    }
                     let Ok(n) = core_num.parse::<f64>() else {
                         continue;
                     };

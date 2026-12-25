@@ -1111,6 +1111,21 @@ impl StyleTable {
     }
 
     /// Intern a style with explicit `quotePrefix` flag without mutating shared unquoted styles.
+    /// `base` 只换数字格式后的样式。样式表已满、登记不了时返回错误。
+    pub fn derive_format(&mut self, base: u16, format: &str) -> Result<u16, String> {
+        let mut style = self.get(base).clone();
+        style.format = format.to_owned();
+        let id = self.intern_derived(base, style.clone());
+        if self.get(id) != &style
+            || self.quote_of(id) != self.quote_of(base)
+            || self.theme_of(id) != self.theme_of(base)
+            || self.pattern_of(id) != self.pattern_of(base)
+        {
+            return Err("单元格格式数量已达上限，未写入数据".into());
+        }
+        Ok(id)
+    }
+
     pub fn intern_with_quote(&mut self, s: CellStyle, quote: bool) -> u16 {
         self.intern_with_ext(s, crate::style_theme::XfTheme::default(), None, quote)
     }

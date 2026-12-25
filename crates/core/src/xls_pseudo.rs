@@ -674,35 +674,9 @@ fn contains_tag_ci(haystack: &str, tag_lower: &[u8]) -> bool {
     false
 }
 
-/// True when `t` is a leading-zero identifier (`"001234"`, `"00"`, `"010"`) or
-/// an integer-like digit string with `> 15` digits (bank cards, 18-digit IDs,
-/// 20-digit e-invoice numbers) that would lose leading zeros or IEEE-754 precision
-/// if coerced to `f64`.
+/// Identifiers that would lose leading zeros or IEEE-754 precision if coerced to `f64`.
 fn is_leading_zero_or_long_id(t: &str) -> bool {
-    let b = t.as_bytes();
-    if b.is_empty() {
-        return false;
-    }
-    // Check unsigned or signed leading-zero multi-digit strings like "001234", "00", "0123E4"
-    let body = if b[0] == b'+' || b[0] == b'-' {
-        &b[1..]
-    } else {
-        b
-    };
-    if body.len() >= 2 && body[0] == b'0' && body[1].is_ascii_digit() {
-        // Only treat as leading-zero code if it looks numeric-ish (digits, optionally E/e)
-        if body
-            .iter()
-            .all(|&c| c.is_ascii_digit() || matches!(c, b'e' | b'E' | b'+' | b'-' | b'.'))
-        {
-            return true;
-        }
-    }
-    // Pure integer string (optionally signed) with > 15 digits -> preserve exact digits as Text!
-    if body.len() > 15 && body.iter().all(u8::is_ascii_digit) {
-        return true;
-    }
-    false
+    crate::input_parse::is_leading_zero_code(t) || crate::input_parse::is_long_digit_code(t)
 }
 
 /// Unwrap Excel's CSV/TSV text-protection idiom `="001234"` -> `Some("001234")`.
@@ -727,25 +701,6 @@ fn unwrap_excel_text_formula_literal(s: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// True for unambiguous 4-digit-year dates (`YYYY-MM-DD`, `YYYY/MM/DD`, `YYYY年M月D日`,
-/// with optional time) or `HH:MM:SS` times. Avoids turning ambiguous short tokens like
-/// `"1-2"` or `"3/4"` into dates during pseudo-`.xls` import.
-fn looks_like_unambiguous_date_or_time(t: &str) -> bool {
-    let b = t.as_bytes();
-    // 4-digit year followed by '-', '/', or '年'
-    if b.len() >= 7
-        && b[0..4].iter().all(u8::is_ascii_digit)
-        && (matches!(b[4], b'-' | b'/') || t[4..].starts_with('年'))
-    {
-        return true;
-    }
-    // Explicit HH:MM:SS (two colons)
-    if t.matches(':').count() == 2 && b[0].is_ascii_digit() {
-        return true;
-    }
-    false
 }
 
 fn parse_strict_plain_f64(t: &str) -> Option<f64> {
@@ -819,14 +774,6 @@ fn coerce_pseudo_text_cell_with_eu(
         return (Value::Text(trimmed.into()), None, false);
     }
 
-    // Booleans
-    if trimmed.eq_ignore_ascii_case("TRUE") {
-        return (Value::Bool(true), None, false);
-    }
-    if trimmed.eq_ignore_ascii_case("FALSE") {
-        return (Value::Bool(false), None, false);
-    }
-
     // Excel error literals
     if trimmed.starts_with('#') {
         if let Some(err) = crate::formula::ErrKind::from_text(trimmed) {
@@ -845,29 +792,10 @@ fn coerce_pseudo_text_cell_with_eu(
         }
     }
 
-    // Plain finite numbers (without implicit /100 percent division when raw text has no '%')
-    if let Some(n) = parse_strict_plain_f64(trimmed) {
-        return (Value::Number(n), None, false);
-    }
-
-    // Grouped numbers (`1,234.56`), currency (`¥1,234.50`), percent (`15.5%`),
-    // accounting negatives (`(1,234.50)`), or unambiguous 4-digit-year dates.
-    let maybe_structured = trimmed.contains(',')
-        || trimmed.ends_with('%')
-        || trimmed.starts_with('(')
-        || trimmed.starts_with(['¥', '￥', '$', '€', '£'])
-        || trimmed.starts_with("-¥")
-        || trimmed.starts_with("-￥")
-        || trimmed.starts_with("-$")
-        || looks_like_unambiguous_date_or_time(trimmed);
-    if maybe_structured {
-        let parsed = crate::input_parse::parse_cell_input(trimmed, "", sys);
-        if !matches!(parsed.value, Value::Text(_) | Value::Empty) {
-            return (parsed.value, parsed.auto_format, parsed.quote_prefix);
-        }
-    }
-
-    (Value::Text(raw.into()), None, false)
+    // Plain numbers, grouped numbers, currency, percent, accounting negatives, and dates or times
+    // that carry a full year or two-digit minutes.
+    let parsed = crate::input_parse::parse_external_text(raw, "", sys);
+    (parsed.value, parsed.auto_format, parsed.quote_prefix)
 }
 
 fn normalize_xmlss_num_format(f: &str) -> String {

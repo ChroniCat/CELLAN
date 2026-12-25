@@ -143,7 +143,7 @@ pub(super) fn stage(
         }
         *input = Some(write.cell.clone());
         if let Some(format) = &write.auto_format {
-            *sid = crate::flash_fill::derived_format(&mut styles, *sid, format)?;
+            *sid = styles.derive_format(*sid, format)?;
         }
     }
     if !staged.before_runs.has_runs()

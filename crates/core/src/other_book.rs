@@ -84,7 +84,7 @@ fn load_text(path: &Path, tabs: bool, cancelled: &(dyn Fn() -> bool + Sync)) -> 
     let delim = if tabs { '\t' } else { crate::csv::sniff(&text) };
     let mut book = Workbook::new_blank();
     let sheet = &mut book.sheets[0];
-    crate::external::import_csv_str_parallel_with_key_limit(
+    let imported = crate::external::import_csv_str_parallel_with_key_limit(
         sheet,
         &text,
         delim,
@@ -94,9 +94,14 @@ fn load_text(path: &Path, tabs: bool, cancelled: &(dyn Fn() -> bool + Sync)) -> 
         (0, 0),
         (0, 0),
         Some(0),
+        Some(book.date_system),
         &|| !cancelled(),
     )
     .map_err(|e| anyhow!("{e}"))?;
+    imported
+        .formats
+        .apply(sheet, &mut book.styles, true)
+        .map_err(|e| anyhow!("{e}"))?;
     Ok(book)
 }
 

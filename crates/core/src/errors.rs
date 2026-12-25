@@ -160,7 +160,7 @@ pub fn error_kind(s: &str) -> Option<IssueKind> {
     }
 }
 
-/// 「看起来是数字的文本」：纯数字（可带正负号、小数、科学计数、千分位、百分号）
+/// 「看起来是数字的文本」：纯数字（可带正负号、小数、科学计数、千分位、百分号），长号码除外
 pub fn looks_numeric(s: &str) -> bool {
     let t = s.trim();
     if t.is_empty() {
@@ -178,6 +178,10 @@ pub fn looks_numeric(s: &str) -> bool {
             .is_some_and(|ch| crate::currency::unique_unicode_currency_char(ch).is_some()))
         || (first.is_ascii_uppercase() && crate::currency::strip_currency_input_prefix(t).is_some());
     if !plausible {
+        return false;
+    }
+    // 超过 15 位的卡号、证件号本来就该是文本，不提示转成数字
+    if crate::input_parse::is_long_digit_code(t) {
         return false;
     }
     if t.parse::<f64>().is_ok() {

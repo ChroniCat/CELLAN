@@ -772,24 +772,6 @@ impl Job {
     }
 }
 
-pub(super) fn derived_format(
-    palette: &mut sheetcore::style::StyleTable,
-    base: u16,
-    fmt: &str,
-) -> Result<u16, String> {
-    let mut style = palette.get(base).clone();
-    style.format = fmt.to_owned();
-    let id = palette.intern_derived(base, style.clone());
-    if palette.get(id) != &style
-        || palette.quote_of(id) != palette.quote_of(base)
-        || palette.theme_of(id) != palette.theme_of(base)
-        || palette.pattern_of(id) != palette.pattern_of(base)
-    {
-        return Err("无法新增填充格式，未写入数据".into());
-    }
-    Ok(id)
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum Action {
     Locate(bool),

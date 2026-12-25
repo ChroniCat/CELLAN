@@ -265,13 +265,39 @@ pub struct OfficeCell {
     pub borders: [Option<[u8; 3]>; 4],
     /// 公式（A1 形式、带 `=`）；来自 XML Spreadsheet 那条路径
     pub formula: Option<String>,
-    /// 缓存值类型：0 数字 1 文本 2 布尔 3 日期
+    /// 来源写明的类型：0 数字 1 文本 2 布尔 3 日期 4 错误；5 没有写明（网页表格）
     pub kind: u8,
     pub font: String,
     pub size: f32,
     pub num_format: String,
     /// 原始值（HTML 的 x:num/x:str），text 保留显示文本用于比对
     pub raw: Option<String>,
+}
+
+impl OfficeCell {
+    /// 这一格的值，以及来源没有给数字格式时该补的格式。`target_format` 是目标格现有的数字格式。
+    pub(crate) fn clip_value(
+        &self,
+        target_format: &str,
+        sys: sheetcore::model::DateSystem,
+    ) -> (sheetcore::Value, Option<String>) {
+        use sheetcore::clipboard_xmlss::Kind;
+        let kind = match self.kind {
+            0 => Some(Kind::Number),
+            1 => Some(Kind::Text),
+            2 => Some(Kind::Bool),
+            3 => Some(Kind::DateTime),
+            4 => Some(Kind::Error),
+            _ => None,
+        };
+        let format = if self.num_format.trim().is_empty() { target_format } else { &self.num_format };
+        crate::clipboard::text::clip_value(kind, self.source_text(), format, self.formula.is_some(), sys)
+    }
+
+    /// 原始值优先于显示文本。
+    pub(crate) fn source_text(&self) -> &str {
+        self.raw.as_deref().unwrap_or(&self.text)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1075,10 +1101,15 @@ fn parse_cell(attrs: &str, inner: &str, classes: &HashMap<String, String>) -> Of
     if let Some(nf) = style_value(&style, "mso-number-format") {
         cell.num_format = nf;
     }
-    if let Some(v) = attr_value(attrs, b"x:num") {
+    // 只有带值的 `x:num="…"` 和 `x:str` 写明了类型；普通网页没有这两个属性，要按文字识别。
+    if let Some(v) = attr_value(attrs, b"x:num").filter(|v| !v.trim().is_empty()) {
         cell.raw = Some(clean_text(&v));
+        cell.kind = 0;
     } else if contains_ascii_ci(attrs, b"x:str") {
         cell.raw = Some(clean_text(inner));
+        cell.kind = 1;
+    } else {
+        cell.kind = 5;
     }
     cell.text = clean_text(inner);
     cell

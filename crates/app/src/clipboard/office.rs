@@ -283,18 +283,9 @@ impl SheetApp {
             placements.iter().any(|&(ri, ci, rr, cc)| {
                 let cell = &block.rows[ri][ci];
                 let old = sh.style_of(dest_rows.at(rr), c0 + cc);
-                let base = if cell.kind == 3 && cell.raw.is_none() && cell.formula.is_none()
-                    && cell.num_format.trim().is_empty()
-                    && sheetcore::clipboard_xmlss::iso_to_serial(date_system, cell.text.trim()).is_some()
-                {
-                    preview.intern(sheetcore::style::CellStyle {
-                        format: "yyyy-mm-dd".into(),
-                        ..Default::default()
-                    })
-                } else {
-                    old
-                };
-                OfficeStyleKey::from_cell(base, cell).resolve(&mut preview).unwrap_or(base) != old
+                let id = OfficeStyleKey::from_cell(old, cell).resolve(&mut preview).unwrap_or(old);
+                id != old
+                    || (cell.kind == 3 && cell.clip_value(&styles.get(old).format, date_system).1.is_some())
             })
         }) {
             req = req.with_format_cells();
@@ -390,13 +381,7 @@ impl SheetApp {
             std::collections::HashMap::new();
         let mut style_cache: std::collections::HashMap<OfficeStyleKey<'_>, Option<u16>> =
             std::collections::HashMap::new();
-        let parse_office_num = |s: &str| -> Result<f64, std::num::ParseFloatError> {
-            if s.as_bytes().contains(&b',') {
-                s.replace(',', "").parse::<f64>()
-            } else {
-                s.parse::<f64>()
-            }
-        };
+        let formats_locked = self.needs_format_cells_permission(si, |_, _| true);
         for &(ri, ci, rel_r, rel_c) in &placements {
             let cell = &block.rows[ri][ci];
             let r = dest_rows.at(rel_r);
@@ -404,81 +389,28 @@ impl SheetApp {
             if !use_cow {
                 touched.push((si, r, c));
             }
-                // 值：带公式的按缓存值类型走，之后统一重算
-                let text = cell.text.trim();
-                let value = if cell.formula.is_some() {
-                    match cell.kind {
-                        0 => parse_office_num(text)
-                            .map(Value::Number)
-                            .unwrap_or(Value::Empty),
-                        2 => Value::Bool(text == "1" || text.eq_ignore_ascii_case("true")),
-                        4 => sheetcore::formula::ErrKind::from_text(text)
-                            .map(Value::Error)
-                            .unwrap_or(Value::Text(text.into())),
-                        _ => {
-                            if text.is_empty() {
-                                Value::Empty
-                            } else {
-                                Value::Text(text.into())
-                            }
-                        }
+                // 格式：按 (基准样式号, Office 样式属性) 缓存去重，避免 10 万格粘贴逐格克隆与重复 intern
+                let base_id = self.wb.sheet(si).style_of(r, c);
+                let (mut value, suggested) =
+                    cell.clip_value(&self.wb.styles.get(base_id).format, date_system);
+                let cache_key = OfficeStyleKey::from_cell(base_id, cell);
+                let mut resolved_id = match style_cache.get(&cache_key).copied() {
+                    Some(cached) => cached,
+                    None => {
+                        let id_opt = cache_key.resolve(&mut self.wb.styles);
+                        style_cache.insert(cache_key, id_opt);
+                        id_opt
                     }
-                } else if let Some(raw) = cell.raw.as_deref() {
-                    // HTML 的 x:num/x:str 是原始值；text 只是显示文本。日期按序列号
-                    // 存回，配合 mso-number-format 保持类型和显示都正确。
-                    if raw.is_empty() {
-                        Value::Empty
-                    } else if cell.kind == 2 {
-                        Value::Bool(raw == "1" || raw.eq_ignore_ascii_case("true"))
-                    } else if cell.kind == 0 {
-                        match parse_office_num(raw) {
-                            Ok(n) => Value::Number(n),
-                            Err(_) => Value::Text(raw.into()),
-                        }
-                    } else {
-                        Value::Text(raw.into())
-                    }
-                } else if text.is_empty() {
-                    Value::Empty
-                } else if cell.kind == 4 {
-                    // 从 Excel 复制的错误格：还原成错误值，别当文本也别当 0
-                    sheetcore::formula::ErrKind::from_text(text)
-                        .map(Value::Error)
-                        .unwrap_or_else(|| Value::Text(text.into()))
-                } else if cell.kind == 3 {
-                    // 从 Excel/WPS 复制的日期：XMLSS 给的是 ISO 文本，不是序列号。
-                    // 按**目标簿的日期体系**重算序列号（1900/1904 差 1462 天），
-                    // 顺手补一个日期格式，否则粘进来是 45293 这样的裸数字。
-                    match sheetcore::clipboard_xmlss::iso_to_serial(self.wb.date_system, text) {
-                        Some((serial, _)) => {
-                            if cell.num_format.trim().is_empty() {
-                                let mut date_st = sheetcore::style::CellStyle {
-                                    format: "yyyy-mm-dd".into(),
-                                    ..Default::default()
-                                };
-                                if dst_protected {
-                                    let old_st =
-                                        self.wb.styles.get(self.wb.sheet(si).style_of(r, c));
-                                    (date_st.locked, date_st.hidden) =
-                                        (old_st.locked, old_st.hidden);
-                                }
-                                let sid = self.wb.styles.intern(date_st);
-                                self.wb.sheet_mut(si).set_style(r, c, sid);
-                            }
-                            Value::Number(serial)
-                        }
-                        None => Value::Text(text.into()),
-                    }
-                } else if cell.kind == 0 {
-                    // 只有 XMLSS 标成 Number 的才按数字落格；Text 一律保持文本，
-                    // 否则 "00123" 这类前导零文本会被 f64 吃掉零（Excel 自己粘不丢）。
-                    match parse_office_num(text) {
-                        Ok(n) => Value::Number(n),
-                        Err(_) => Value::Text(text.into()),
-                    }
-                } else {
-                    Value::Text(text.into())
                 };
+                if let Some(format) = suggested {
+                    // 声明为日期的格子在权限预检里已按改格式检查过。
+                    let locked = formats_locked && cell.kind != 3;
+                    let from = resolved_id.unwrap_or(base_id);
+                    match self.wb.styles.derive_format(from, &format) {
+                        Ok(id) if !locked => resolved_id = Some(id),
+                        _ => value = sheetcore::input_parse::value_without_format(value, &format, cell.source_text()),
+                    }
+                }
                 let sh = self.wb.sheet_mut(si);
                 sh.set_with_dynamic_declaration(
                     r,
@@ -493,17 +425,6 @@ impl SheetApp {
                     sh.bump_display_style_revision();
                 }
 
-                // 格式：按 (基准样式号, Office 样式属性) 缓存去重，避免 10 万格粘贴逐格克隆与重复 intern
-                let base_id = self.wb.sheet(si).style_of(r, c);
-                let cache_key = OfficeStyleKey::from_cell(base_id, cell);
-                let resolved_id = match style_cache.get(&cache_key).copied() {
-                    Some(cached) => cached,
-                    None => {
-                        let id_opt = cache_key.resolve(&mut self.wb.styles);
-                        style_cache.insert(cache_key, id_opt);
-                        id_opt
-                    }
-                };
                 if let Some(id) = resolved_id {
                     let id = if dst_protected {
                         self.wb.protected_format_id(base_id, id, &mut prot_cache)
@@ -628,83 +549,24 @@ impl SheetApp {
         let mut style_cache: std::collections::HashMap<OfficeStyleKey<'_>, Option<u16>> =
             std::collections::HashMap::new();
         let mut matrix = vec![vec![(Cell::default(), 0u16); cols]; rows];
-        let parse_office_num = |s: &str| -> Result<f64, std::num::ParseFloatError> {
-            if s.as_bytes().contains(&b',') {
-                s.replace(',', "").parse::<f64>()
-            } else {
-                s.parse::<f64>()
-            }
-        };
         for &(ri, ci, rel_r, rel_c) in &placements {
             let cell = &block.rows[ri][ci];
-            let text = cell.text.trim();
-            let mut base_id = 0u16;
-            let value = if cell.formula.is_some() {
-                match cell.kind {
-                    0 => parse_office_num(text)
-                        .map(Value::Number)
-                        .unwrap_or(Value::Empty),
-                    2 => Value::Bool(text == "1" || text.eq_ignore_ascii_case("true")),
-                    4 => sheetcore::formula::ErrKind::from_text(text)
-                        .map(Value::Error)
-                        .unwrap_or(Value::Text(text.into())),
-                    _ => {
-                        if text.is_empty() {
-                            Value::Empty
-                        } else {
-                            Value::Text(text.into())
-                        }
-                    }
-                }
-            } else if let Some(raw) = cell.raw.as_deref() {
-                if raw.is_empty() {
-                    Value::Empty
-                } else if cell.kind == 2 {
-                    Value::Bool(raw == "1" || raw.eq_ignore_ascii_case("true"))
-                } else if cell.kind == 0 {
-                    match parse_office_num(raw) {
-                        Ok(n) => Value::Number(n),
-                        Err(_) => Value::Text(raw.into()),
-                    }
-                } else {
-                    Value::Text(raw.into())
-                }
-            } else if text.is_empty() {
-                Value::Empty
-            } else if cell.kind == 4 {
-                sheetcore::formula::ErrKind::from_text(text)
-                    .map(Value::Error)
-                    .unwrap_or_else(|| Value::Text(text.into()))
-            } else if cell.kind == 3 {
-                match sheetcore::clipboard_xmlss::iso_to_serial(date_system, text) {
-                    Some((serial, _)) => {
-                        if cell.num_format.trim().is_empty() {
-                            base_id = paste_styles.intern(sheetcore::style::CellStyle {
-                                format: "yyyy-mm-dd".into(),
-                                ..Default::default()
-                            });
-                        }
-                        Value::Number(serial)
-                    }
-                    None => Value::Text(text.into()),
-                }
-            } else if cell.kind == 0 {
-                match parse_office_num(text) {
-                    Ok(n) => Value::Number(n),
-                    Err(_) => Value::Text(text.into()),
-                }
-            } else {
-                Value::Text(text.into())
-            };
-            let cache_key = OfficeStyleKey::from_cell(base_id, cell);
-            let sid = match style_cache.get(&cache_key).copied() {
-                Some(cached) => cached.unwrap_or(base_id),
+            let (mut value, suggested) = cell.clip_value("", date_system);
+            let cache_key = OfficeStyleKey::from_cell(0, cell);
+            let mut sid = match style_cache.get(&cache_key).copied() {
+                Some(cached) => cached.unwrap_or(0),
                 None => {
                     let resolved = cache_key.resolve(&mut paste_styles);
                     style_cache.insert(cache_key, resolved);
-                    resolved.unwrap_or(base_id)
+                    resolved.unwrap_or(0)
                 }
             };
+            if let Some(format) = suggested {
+                match paste_styles.derive_format(sid, &format) {
+                    Ok(id) => sid = id,
+                    Err(_) => value = sheetcore::input_parse::value_without_format(value, &format, cell.source_text()),
+                }
+            }
             matrix[rel_r as usize][rel_c as usize] = (
                 Cell {
                     value,
@@ -721,6 +583,7 @@ impl SheetApp {
             sheet: self.sheet_idx,
             policy,
             matrix: &matrix,
+            text: None,
             pre_transpose_tile: (rows as u32, cols as u32),
             source_styles: &paste_styles,
             styles_already_in_wb: false,
@@ -757,7 +620,7 @@ impl SheetApp {
         &mut self,
         rich: office_clipboard::RichClipboard,
         styles: &mut sheetcore::style::StyleTable,
-    ) -> Option<Vec<Vec<(sheetcore::model::Cell, u16)>>> {
+    ) -> Option<super::text::ClipTable> {
         let date_sys = self.wb.date_system;
         match rich {
             office_clipboard::RichClipboard::Sparse(sb) => {
@@ -812,43 +675,30 @@ impl SheetApp {
                 for sc in &sb.cells {
                     let (rr, cc) = (sc.row as usize, sc.col as usize);
                     if rr >= h || cc >= w { continue; }
-                    let val = match sc.kind {
-                        sheetcore::clipboard_xmlss::Kind::Number => {
-                            let t = sc.text.trim();
-                            let parsed = if t.as_bytes().contains(&b',') {
-                                t.replace(',', "").parse::<f64>()
-                            } else {
-                                t.parse::<f64>()
-                            };
-                            parsed
-                                .map(sheetcore::model::Value::Number)
-                                .unwrap_or_else(|_| if sc.text.is_empty() { sheetcore::model::Value::Empty } else { sheetcore::model::Value::Text(sc.text.clone().into()) })
-                        }
-                        sheetcore::clipboard_xmlss::Kind::Bool => sheetcore::model::Value::Bool(sc.text == "1" || sc.text.eq_ignore_ascii_case("true")),
-                        sheetcore::clipboard_xmlss::Kind::Error => sheetcore::formula::ErrKind::from_text(sc.text.trim())
-                            .map(sheetcore::model::Value::Error)
-                            .unwrap_or_else(|| sheetcore::model::Value::Text(sc.text.clone().into())),
-                        sheetcore::clipboard_xmlss::Kind::DateTime => sheetcore::clipboard_xmlss::iso_to_serial(date_sys, &sc.text)
-                            .map(|(ser, _)| sheetcore::model::Value::Number(ser))
-                            .unwrap_or_else(|| sheetcore::model::Value::Text(sc.text.clone().into())),
-                        sheetcore::clipboard_xmlss::Kind::Text => if sc.text.is_empty() { sheetcore::model::Value::Empty } else { sheetcore::model::Value::Text(sc.text.clone().into()) },
-                    };
                     // Resolve relative R1C1 only after filtered rows, tiling and transpose are known.
-                    let formula = sc.r1c1_formula.as_deref().map(Into::into);
-                    let sid = sty_map.get(sc.style_idx as usize).copied().unwrap_or(0);
+                    let formula: Option<std::sync::Arc<str>> = sc.r1c1_formula.as_deref().map(Into::into);
+                    let mut sid = sty_map.get(sc.style_idx as usize).copied().unwrap_or(0);
+                    let source_format = &styles.get(sid).format;
+                    let (val, suggested) = super::text::clip_value(
+                        Some(sc.kind), &sc.text, source_format, formula.is_some(), date_sys,
+                    );
+                    if let Some(format) = suggested {
+                        sid = styles.derive_format(sid, &format).unwrap_or(sid);
+                    }
                     grid[rr][cc] = (sheetcore::model::Cell { value: val, formula }, sid);
                 }
-                Some(grid)
+                Some(super::text::ClipTable { rows: grid, ..Default::default() })
             }
             office_clipboard::RichClipboard::Block(blk) => {
                 let mut grid = Vec::with_capacity(blk.rows.len());
+                let mut clip_text = super::text::ClipText::default();
                 let mut style_cache: std::collections::HashMap<OfficeStyleKey<'_>, u16> =
                     std::collections::HashMap::new();
                 for row in &blk.rows {
                     let mut out_row = Vec::with_capacity(row.len());
                     for cell in row {
                         let cache_key = OfficeStyleKey::from_cell(0, cell);
-                        let sid = match style_cache.get(&cache_key).copied() {
+                        let mut sid = match style_cache.get(&cache_key).copied() {
                             Some(id) => id,
                             None => {
                                 let mut st = sheetcore::style::CellStyle::default();
@@ -881,31 +731,14 @@ impl SheetApp {
                                 id
                             }
                         };
-                        let raw_text = cell.raw.as_deref().unwrap_or(cell.text.trim());
-                        let val = if raw_text.is_empty() {
-                            sheetcore::model::Value::Empty
-                        } else if cell.kind == 0 {
-                            let parsed = if raw_text.as_bytes().contains(&b',') {
-                                raw_text.replace(',', "").parse::<f64>()
-                            } else {
-                                raw_text.parse::<f64>()
-                            };
-                            parsed
-                                .map(sheetcore::model::Value::Number)
-                                .unwrap_or_else(|_| sheetcore::model::Value::Text(raw_text.into()))
-                        } else if cell.kind == 2 {
-                            sheetcore::model::Value::Bool(raw_text == "1" || raw_text.eq_ignore_ascii_case("true"))
-                        } else if cell.kind == 3 {
-                            sheetcore::clipboard_xmlss::iso_to_serial(date_sys, raw_text)
-                                .map(|(ser, _)| sheetcore::model::Value::Number(ser))
-                                .unwrap_or_else(|| sheetcore::model::Value::Text(raw_text.into()))
-                        } else if cell.kind == 4 {
-                            sheetcore::formula::ErrKind::from_text(raw_text)
-                                .map(sheetcore::model::Value::Error)
-                                .unwrap_or_else(|| sheetcore::model::Value::Text(raw_text.into()))
-                        } else {
-                            sheetcore::model::Value::Text(raw_text.into())
-                        };
+                        let (val, suggested) = cell.clip_value("", date_sys);
+                        if let Some(format) = &suggested {
+                            sid = styles.derive_format(sid, format).unwrap_or(sid);
+                        }
+                        if cell.kind == 5 {
+                            // 只粘贴数值时不带来源样式，要按目标格重新落格。
+                            clip_text.push(grid.len() as u32, out_row.len() as u32, cell.source_text(), &val, suggested);
+                        }
                         out_row.push((
                             sheetcore::model::Cell {
                                 value: val,
@@ -916,7 +749,8 @@ impl SheetApp {
                     }
                     grid.push(out_row);
                 }
-                Some(grid)
+                let text = clip_text.finish(&grid);
+                Some(super::text::ClipTable { rows: grid, text })
             }
             office_clipboard::RichClipboard::HtmlTruncated(limit) => {
                 self.report_html_clipboard_limit(limit);

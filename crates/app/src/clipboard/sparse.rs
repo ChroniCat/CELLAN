@@ -18,7 +18,7 @@ pub(super) enum BackgroundPastePayload {
     Xmlss(sheetcore::clipboard_xmlss::SparseBlock),
     Html(crate::office_clipboard::OfficeBlock),
     HtmlTruncated(crate::office_clipboard::HtmlLimitKind),
-    Tsv(Vec<Vec<(Cell, u16)>>),
+    Tsv(super::text::ClipTable),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -32,7 +32,7 @@ pub(super) struct PasteSpecialBgConfig {
 enum BackgroundPasteReceiver {
     Xmlss(mpsc::Receiver<ParsedPaste>),
     Payload(mpsc::Receiver<Result<BackgroundPastePayload, String>>),
-    ReadyTsv(Vec<Vec<(Cell, u16)>>),
+    ReadyTsv(super::text::ClipTable),
     ForceExternal,
 }
 
@@ -56,7 +56,7 @@ impl BackgroundPaste {
 
     pub(super) fn ready_tsv(
         app: &SheetApp,
-        rows: Vec<Vec<(Cell, u16)>>,
+        table: super::text::ClipTable,
     ) -> Self {
         let gate = crate::bg_gate::CoordGate::sheet(app.doc_uid, &app.wb, app.sheet_idx)
             .unwrap_or_else(|| crate::bg_gate::CoordGate::workbook(app.doc_uid, &app.wb));
@@ -67,17 +67,17 @@ impl BackgroundPaste {
             gate,
             values_only: false,
             special: None,
-            result: BackgroundPasteReceiver::ReadyTsv(rows),
+            result: BackgroundPasteReceiver::ReadyTsv(table),
         }
     }
 
-    pub(super) fn take_ready_tsv(slot: &mut Option<Self>) -> Option<Vec<Vec<(Cell, u16)>>> {
+    pub(super) fn take_ready_tsv(slot: &mut Option<Self>) -> Option<super::text::ClipTable> {
         if matches!(
             slot.as_ref().map(|p| &p.result),
             Some(BackgroundPasteReceiver::ReadyTsv(_))
         ) {
             match slot.take().map(|p| p.result) {
-                Some(BackgroundPasteReceiver::ReadyTsv(rows)) => Some(rows),
+                Some(BackgroundPasteReceiver::ReadyTsv(table)) => Some(table),
                 _ => None,
             }
         } else {
@@ -328,7 +328,7 @@ impl SheetApp {
                     BackgroundPastePayload::HtmlTruncated(limit) => {
                         self.report_html_clipboard_limit(limit);
                     }
-                    BackgroundPastePayload::Tsv(rows) => {
+                    BackgroundPastePayload::Tsv(table) => {
                         let saved = self.sel;
                         let saved_end = self.sel_end;
                         let saved_extra = self.doc.view.extra_sel.clone();
@@ -337,7 +337,7 @@ impl SheetApp {
                         self.doc.view.extra_sel = extra_sel;
                         let prior_clock = self.doc.collab.peer.as_ref().map(|p| p.clock);
                         let undo_before = self.undo.top_undo_id();
-                        self.clipboard.bg_paste = Some(BackgroundPaste::ready_tsv(self, rows));
+                        self.clipboard.bg_paste = Some(BackgroundPaste::ready_tsv(self, table));
                         self.clip_paste(values_only, None);
                         let _ = BackgroundPaste::take_ready_tsv(&mut self.clipboard.bg_paste);
                         if self.undo.top_undo_id() == undo_before {
@@ -1936,14 +1936,6 @@ impl SheetApp {
         }
 
         let mut style_cache: HashMap<(u16, u32), Option<u16>> = HashMap::new();
-        let parse_office_num = |s: &str| -> Result<f64, std::num::ParseFloatError> {
-            if s.as_bytes().contains(&b',') {
-                s.replace(',', "").parse::<f64>()
-            } else {
-                s.parse::<f64>()
-            }
-        };
-
         // Write in `(col, row)` column-major order so writes land in contiguous 256-row `ColSlab` pages.
         let mut order: Vec<usize> = (0..block.cells.len()).collect();
         order.sort_unstable_by_key(|&idx| {
@@ -1970,73 +1962,15 @@ impl SheetApp {
                     }
                 })
             };
-            let mut had_date_fallback = false;
-            let text = sc.text.trim();
-            let value = if formula.is_some() {
-                match sc.kind {
-                    Kind::Number => parse_office_num(text)
-                        .map(Value::Number)
-                        .unwrap_or(Value::Empty),
-                    Kind::Bool => Value::Bool(text == "1" || text.eq_ignore_ascii_case("true")),
-                    Kind::Error => sheetcore::formula::ErrKind::from_text(text)
-                        .map(Value::Error)
-                        .unwrap_or_else(|| Value::Text(text.into())),
-                    Kind::DateTime => sheetcore::clipboard_xmlss::iso_to_serial(self.wb.date_system, text)
-                        .map(|(serial, _)| Value::Number(serial))
-                        .unwrap_or_else(|| Value::Text(text.into())),
-                    Kind::Text => {
-                        if text.is_empty() {
-                            Value::Empty
-                        } else {
-                            Value::Text(text.into())
-                        }
-                    }
-                }
-            } else if text.is_empty() {
-                Value::Empty
-            } else {
-                match sc.kind {
-                    Kind::Error => sheetcore::formula::ErrKind::from_text(text)
-                        .map(Value::Error)
-                        .unwrap_or_else(|| Value::Text(text.into())),
-                    Kind::DateTime => {
-                        match sheetcore::clipboard_xmlss::iso_to_serial(self.wb.date_system, text) {
-                            Some((serial, _)) => {
-                                if policy.writes_styles() {
-                                    let cell_sty = block
-                                        .styles
-                                        .get(sc.style_idx as usize)
-                                        .cloned()
-                                        .unwrap_or_default();
-                                    if cell_sty.num_format.trim().is_empty() {
-                                        let sid = self.wb.styles.intern(sheetcore::style::CellStyle {
-                                            format: "yyyy-mm-dd".into(),
-                                            ..Default::default()
-                                        });
-                                        let sid = if dst_protected {
-                                            let old_sid = self.wb.sheet(si).style_of(r, c);
-                                            self.wb
-                                                .protected_format_id(old_sid, sid, &mut prot_cache)
-                                        } else {
-                                            sid
-                                        };
-                                        self.wb.sheet_mut(si).set_style(r, c, sid);
-                                        had_date_fallback = true;
-                                    }
-                                }
-                                Value::Number(serial)
-                            }
-                            None => Value::Text(text.into()),
-                        }
-                    }
-                    Kind::Bool => Value::Bool(text == "1" || text.eq_ignore_ascii_case("true")),
-                    Kind::Number => match parse_office_num(text) {
-                        Ok(n) => Value::Number(n),
-                        Err(_) => Value::Text(text.into()),
-                    },
-                    Kind::Text => Value::Text(text.into()),
-                }
-            };
+            let source_format =
+                block.styles.get(sc.style_idx as usize).map_or("", |style| style.num_format.as_str());
+            let (value, suggested) = super::text::clip_value(
+                Some(sc.kind), &sc.text, source_format, formula.is_some(), self.wb.date_system,
+            );
+            // 来源没有给日期格式时补一个，与下面的来源样式合并后一次写入。
+            let date_style = suggested.filter(|_| policy.writes_styles()).map(|format| {
+                self.wb.styles.intern(sheetcore::style::CellStyle { format, ..Default::default() })
+            });
             if !matches!(value, Value::Empty) || formula.is_some() {
                 self.wb.sheet_mut(si).set(
                     r,
@@ -2048,25 +1982,23 @@ impl SheetApp {
                 );
             }
 
-            if policy.writes_styles() && (sc.style_idx != 0 || sc.has_explicit_style) {
+            if policy.writes_styles()
+                && (sc.style_idx != 0 || sc.has_explicit_style || date_style.is_some())
+            {
                 let col_has_src_style = resolved_col_styles.contains_key(&sc.col);
                 let resolved_id = if sc.style_idx != 0 {
-                    let base_id = if col_has_src_style && !had_date_fallback {
-                        0
-                    } else {
-                        self.wb.sheet(si).style_of(r, c)
-                    };
+                    let base_id = date_style.unwrap_or_else(|| {
+                        if col_has_src_style { 0 } else { self.wb.sheet(si).style_of(r, c) }
+                    });
                     let mapped = *style_cache
                         .entry((base_id, sc.style_idx))
                         .or_insert_with(|| {
                             let cell = block.styles.get(sc.style_idx as usize)?;
                             super::office::OfficeStyleKey::from_xmlss(base_id, cell).resolve(&mut self.wb.styles)
                         });
-                    mapped.or((col_has_src_style && !had_date_fallback).then_some(0))
-                } else if col_has_src_style && !had_date_fallback {
-                    Some(0)
+                    mapped.or(date_style).or(col_has_src_style.then_some(0))
                 } else {
-                    None
+                    date_style.or(col_has_src_style.then_some(0))
                 };
                 if let Some(id) = resolved_id {
                     let id = if dst_protected {
@@ -2152,7 +2084,6 @@ impl SheetApp {
         block: &sheetcore::clipboard_xmlss::SparseBlock,
         values_only: bool,
     ) -> bool {
-        use sheetcore::clipboard_xmlss::Kind;
         use std::collections::HashMap;
         if block.full_columns {
             self.status = crate::i18n::pick(
@@ -2200,13 +2131,6 @@ impl SheetApp {
         }
         let mut style_cache: HashMap<(u16, u32), Option<u16>> = HashMap::new();
         let mut compact_merges: Vec<(u32, u32, u32, u32)> = Vec::new();
-        let parse_office_num = |s: &str| -> Result<f64, std::num::ParseFloatError> {
-            if s.as_bytes().contains(&b',') {
-                s.replace(',', "").parse::<f64>()
-            } else {
-                s.parse::<f64>()
-            }
-        };
         for sc in &block.cells {
             let (rr, cc) = (sc.row as usize, sc.col as usize);
             if rr >= rows || cc >= cols {
@@ -2220,53 +2144,25 @@ impl SheetApp {
                     sc.col + sc.colspan.max(1) - 1,
                 ));
             }
-            let formula = if policy.evaluates_formulas_to_values() {
+            let formula: Option<std::sync::Arc<str>> = if policy.evaluates_formulas_to_values() {
                 None
             } else {
                 sc.r1c1_formula.as_deref().map(Into::into)
             };
             let mut base_id = 0u16;
             let mut had_date_fallback = false;
-            let text = sc.text.trim();
-            let value = match sc.kind {
-                Kind::Number => {
-                    if text.is_empty() {
-                        Value::Empty
-                    } else {
-                        parse_office_num(text)
-                            .map(Value::Number)
-                            .unwrap_or_else(|_| Value::Text(text.into()))
-                    }
-                }
-                Kind::Bool => Value::Bool(text == "1" || text.eq_ignore_ascii_case("true")),
-                Kind::Error => sheetcore::formula::ErrKind::from_text(text)
-                    .map(Value::Error)
-                    .unwrap_or_else(|| Value::Text(text.into())),
-                Kind::DateTime => match sheetcore::clipboard_xmlss::iso_to_serial(date_system, text) {
-                    Some((serial, _)) => {
-                        let has_num_fmt = block
-                            .styles
-                            .get(sc.style_idx as usize)
-                            .is_some_and(|s| !s.num_format.trim().is_empty());
-                        if policy.writes_styles() && !has_num_fmt {
-                            base_id = paste_styles.intern(sheetcore::style::CellStyle {
-                                format: "yyyy-mm-dd".into(),
-                                ..Default::default()
-                            });
-                            had_date_fallback = true;
-                        }
-                        Value::Number(serial)
-                    }
-                    None => Value::Text(text.into()),
-                },
-                Kind::Text => {
-                    if sc.text.is_empty() {
-                        Value::Empty
-                    } else {
-                        Value::Text(sc.text.clone().into())
-                    }
-                }
-            };
+            let source_format =
+                block.styles.get(sc.style_idx as usize).map_or("", |style| style.num_format.as_str());
+            let (value, suggested) = super::text::clip_value(
+                Some(sc.kind), &sc.text, source_format, formula.is_some(), date_system,
+            );
+            if let Some(format) = suggested.filter(|_| policy.writes_styles()) {
+                base_id = paste_styles.intern(sheetcore::style::CellStyle {
+                    format,
+                    ..Default::default()
+                });
+                had_date_fallback = true;
+            }
             let sid = if policy.writes_styles() {
                 if sc.style_idx != 0 {
                     let mapped = *style_cache
@@ -2301,6 +2197,7 @@ impl SheetApp {
             sheet: self.sheet_idx,
             policy,
             matrix: &matrix,
+            text: None,
             pre_transpose_tile: (block.rows, block.cols),
             source_styles: &paste_styles,
             styles_already_in_wb: false,
@@ -2581,9 +2478,9 @@ mod tests {
         assert_eq!(app.wb.sheet(0).value(5_999, 7), Value::Empty);
 
         // 6) parse_tsv_checked rejects byte overflow and cell-count overflow cleanly.
-        let too_many_bytes = SheetApp::parse_tsv_checked("1234567890", 4, 100);
+        let too_many_bytes = SheetApp::parse_tsv_checked("1234567890", Default::default(), 4, 100);
         assert!(too_many_bytes.is_err());
-        let too_many_cells = SheetApp::parse_tsv_checked("1\t2\t3\n4\t5\t6\n", 1024, 4);
+        let too_many_cells = SheetApp::parse_tsv_checked("1\t2\t3\n4\t5\t6\n", Default::default(), 1024, 4);
         assert!(too_many_cells.is_err());
     }
 
@@ -2627,13 +2524,7 @@ mod tests {
         app.sel_end = (2, 4);
         app.begin_edit(Some("=SUM(A1:A3".into()));
         tsv_tx
-            .send(Ok(BackgroundPastePayload::Tsv(vec![vec![(
-                Cell {
-                    value: Value::Number(999.0),
-                    formula: None,
-                },
-                0,
-            )]])))
+            .send(Ok(BackgroundPastePayload::Tsv(SheetApp::parse_clip_text("999", app.wb.date_system))))
             .unwrap();
         app.poll_background_paste();
         assert!(app.clipboard.bg_paste.is_none());

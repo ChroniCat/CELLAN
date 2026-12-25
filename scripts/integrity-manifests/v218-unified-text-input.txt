@@ -1,0 +1,17 @@
+# 外来文字转值规则统一：粘贴、分列、CSV、网页表格、替换、转换为数字共用 input_parse::parse_external_text。
+core-lib input_parse::external_text_tests::every_external_entry_reads_the_same_text_the_same_way
+core-lib input_parse::external_text_tests::text_targets_keep_the_source_text
+core-lib input_parse::external_text_tests::typed_long_codes_keep_every_digit
+core-lib input_parse::external_text_tests::suggested_formats_respect_the_existing_format
+core-test:core_io csv_import::text_columns_keep_leading_zeros_and_long_accounts
+app-bin clipboard::text_tests::every_paste_entry_reads_the_same_text_the_same_way
+app-bin clipboard::text_tests::multi_selection_paste_uses_the_same_rule
+app-bin clipboard::text_tests::text_formatted_targets_keep_the_source_text
+app-bin clipboard::text_tests::existing_number_formats_survive_except_for_dates
+app-bin clipboard::text_tests::switching_paste_options_keeps_text_rules
+app-bin clipboard::text_tests::large_text_paste_uses_the_same_rule
+app-bin clipboard::text_tests::protected_sheets_keep_dates_readable_without_format_permission
+app-bin clipboard::text_tests::declared_types_win_over_the_displayed_text
+app-bin clipboard::text_tests::arithmetic_paste_reads_grouped_amounts_and_leaves_formats_alone
+app-bin clipboard::text_tests::replace_and_convert_never_shorten_codes
+app-bin clipboard::text_tests::csv_import_follows_the_same_rule_and_respects_format_locks

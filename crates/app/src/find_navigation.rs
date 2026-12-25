@@ -303,7 +303,21 @@ fn replacement_with_compiled(
         } else {
             // The preview and the committed value must use the source workbook's date system
             // and the target cell's existing number format (preserving Text '@' & '%' scaling).
-            let value = sheetcore::input_parse::parse_cell_input(&next, existing_format, wb.date_system).value;
+            // Text cells hold imported codes and account numbers, so they follow the external-text
+            // rule: removing a separator must not drop leading zeros or guess a date.
+            use sheetcore::input_parse as input;
+            let parsed = if matches!(cell.value, Value::Text(_)) {
+                input::parse_external_text(&next, existing_format, wb.date_system)
+            } else {
+                input::parse_cell_input(&next, existing_format, wb.date_system)
+            };
+            // Replace never writes number formats.
+            let value = match &parsed.auto_format {
+                Some(format) if input::applies_external_format(existing_format, format) => {
+                    input::value_without_format(parsed.value, format, &next)
+                }
+                _ => parsed.value,
+            };
             Some(Cell { value, formula: None })
         }
     }

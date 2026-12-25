@@ -6201,10 +6201,10 @@ fn multi_select_paste_ctrl_g_visible_cells_and_blanks_skip_all_hidden_rows_and_c
     app.sel_end = (10, 0);
     app.doc.view.extra_sel = vec![(10, 2, 10, 2), (12, 1, 12, 1)];
     let tx = app.begin_background_paste_payload(false, None);
-    tx.send(Ok(super::sparse::BackgroundPastePayload::Tsv(vec![vec![(
-        number(42.0),
-        0,
-    )]])))
+    tx.send(Ok(super::sparse::BackgroundPastePayload::Tsv(SheetApp::parse_clip_text(
+        "42",
+        app.wb.date_system,
+    ))))
     .unwrap();
     app.poll_background_paste();
     for &(rr, cc) in &[(10, 0), (10, 2), (12, 1)] {
@@ -7189,6 +7189,7 @@ fn multi_select_paste_col_widths_staggered_hidden_r1_queued_links_and_skip_blank
         sheet: 0,
         policy: CellTransferPolicy::for_op(TransferOpKind::PasteAll),
         matrix: &matrix,
+        text: None,
         pre_transpose_tile: (1, 1),
         source_styles: &guest.wb.styles.clone(),
         styles_already_in_wb: true,
@@ -7273,6 +7274,7 @@ fn multi_select_paste_col_widths_staggered_hidden_r1_queued_links_and_skip_blank
         sheet: 0,
         policy: CellTransferPolicy::for_op(TransferOpKind::PasteAll),
         matrix: &src_matrix,
+        text: None,
         pre_transpose_tile: (2, 1),
         source_styles: &wb.styles,
         styles_already_in_wb: true,

@@ -50,6 +50,8 @@ pub(crate) struct MultiPasteSource<'a> {
     pub(crate) policy: CellTransferPolicy,
     /// Compact `base_h × base_w` source matrix (already transposed when `transpose == true`).
     pub(crate) matrix: &'a [Vec<(Cell, u16)>],
+    /// 外来文字中没有写明类型的格子的原文，按转置前的位置记录。
+    pub(crate) text: Option<&'a super::text::ClipText>,
     /// Pre-transpose source tile dimensions `(orig_h, orig_w)` for CF/DV/dynamic/runs indexing.
     pub(crate) pre_transpose_tile: (u32, u32),
     /// Style table that owns the `u16` style IDs inside `matrix`.
@@ -663,7 +665,7 @@ pub(super) fn build_multi_paste(
         };
 
         // 3a. Cell value / formula transform.
-        let cell_write = if policy.writes_cells() {
+        let mut cell_write = if policy.writes_cells() {
             any_cell_written = true;
             if source.ps_op != 0 {
                 let target_owned = sh.get(rr, cc).map(|c| c.into_owned());
@@ -722,6 +724,15 @@ pub(super) fn build_multi_paste(
             None
         };
 
+        let text_format = source
+            .text
+            .filter(|text| source.ps_op == 0 && (text.plain || !policy.writes_styles()))
+            .and_then(|text| {
+                let current = &wb.styles.get(sh.style_of(rr, cc)).format;
+                text.settle(pre_ij.0, pre_ij.1, cell_write.as_mut()?, current)
+            });
+        let plain_cell = policy.writes_cells() && source.text.is_some_and(|text| text.plain);
+
         // 3b. Dynamic array declaration flag.
         let dynamic = if policy.writes_cells() {
             if source.ps_op != 0 {
@@ -745,7 +756,15 @@ pub(super) fn build_multi_paste(
         };
 
         // 3c. Style projection (only emit when actually differing from destination effective style).
-        let style_write = if policy.writes_styles() {
+        let style_write = if let Some(format) = text_format {
+            let dst_sid = sh.style_of(rr, cc);
+            let mut style = wb.styles.get(dst_sid).clone();
+            style.format = format.to_owned();
+            Some(PasteStyleWrite::Style {
+                style,
+                quote_prefix: wb.styles.quote_of(dst_sid),
+            })
+        } else if policy.writes_styles() && !plain_cell {
             let dst_sid = sh.style_of(rr, cc);
             let dst_style = wb.styles.get(dst_sid);
             let dst_quote = wb.styles.quote_of(dst_sid);

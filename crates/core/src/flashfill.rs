@@ -2426,25 +2426,14 @@ fn build_typed_cell(
 }
 
 fn should_store_as_number(s: &str) -> bool {
+    use crate::input_parse::{is_leading_zero_code, is_long_digit_code};
     let t = s.trim();
-    if t.is_empty() {
-        return false;
-    }
-    let body = t.strip_prefix('-').or_else(|| t.strip_prefix('+')).unwrap_or(t);
-    if body.is_empty() {
-        return false;
-    }
-    // 保留带前导零的编码（如 "00123"）和超长号段（如 18 位身份证/16 位银行卡）为文本
-    let int_part = body.split('.').next().unwrap_or(body);
-    if int_part.len() > 1 && int_part.starts_with('0') {
-        return false;
-    }
-    let digit_count = body.bytes().filter(|b| b.is_ascii_digit()).count();
-    if digit_count == 0 || digit_count > 15 {
-        return false;
-    }
-    body.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    let body = t.strip_prefix(['-', '+']).unwrap_or(t);
+    body.bytes().any(|b| b.is_ascii_digit())
+        && body.bytes().all(|b| b.is_ascii_digit() || b == b'.')
         && body.bytes().filter(|&b| b == b'.').count() <= 1
+        && !is_leading_zero_code(t)
+        && !is_long_digit_code(t)
 }
 
 fn inspect_example_typing(

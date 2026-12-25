@@ -61,6 +61,8 @@ pub(super) fn option_changes(
         .map(|&(r, c, _, sid)| ((r, c), sid))
         .collect();
     let style = match mode {
+        // 纯文本没有来源格式；识别出的数字格式和手动输入一样，只需要内容权限。
+        _ if lp.text.plain && mode != 3 => Mode::Preserve,
         1 | 2 | 9 => Mode::Preserve,
         5 => Mode::CopyNumberFormatOnly,
         7 => Mode::CopyWithoutBorders,

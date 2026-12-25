@@ -4,6 +4,8 @@
 //! - 文本格式（`@`）列保持原样为文本，避免长账号/身份证号丢失精度；
 //! - 前导单引号 `'` 强制按文本存储并记录 `quote_prefix`；
 //! - 自动识别日期、时间、日期时间、百分比、千分位数值、货币金额，并给出建议数字格式；
+//! - 超过 15 位的长号码保持文本，任何入口都不丢末尾数字；
+//! - 粘贴、CSV、分列、网页表格、图片和 PDF 等外来文字共用 [`parse_external_text`]；
 //! - 进入编辑态 / 编辑栏时，将日期、百分比、前导撇号格格式化为人类可读的可编辑文本。
 
 use crate::formula::functions::{date_to_serial_in, serial_to_date_in};
@@ -29,6 +31,110 @@ impl ParsedInput {
             auto_format: None,
             quote_prefix: false,
         }
+    }
+}
+
+/// 整数部分超过 15 位的纯数字（银行卡号、18 位身份证号、发票号）。`f64` 只能准确保存 15 位
+/// 有效数字，转成数字会丢掉末几位，所以一律按文本保存。
+pub fn is_long_digit_code(t: &str) -> bool {
+    if t.len() <= 15 {
+        return false;
+    }
+    let body = t.strip_prefix(['-', '+']).unwrap_or(t);
+    let (int, frac) = body.split_once('.').unwrap_or((body, ""));
+    int.len() > 15
+        && int.bytes().all(|b| b.is_ascii_digit())
+        && frac.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// 带前导零的编号（`00123`、`010`、`0123E4`）。`0`、`0.5` 是普通数字。
+pub fn is_leading_zero_code(t: &str) -> bool {
+    let body = t.strip_prefix(['-', '+']).unwrap_or(t).as_bytes();
+    body.len() >= 2
+        && body[0] == b'0'
+        && body[1].is_ascii_digit()
+        && body
+            .iter()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'e' | b'E' | b'+' | b'-' | b'.'))
+}
+
+/// 解析不是用户在格子里亲手输入的文字：粘贴的纯文本和网页表格、CSV、分列、图片和 PDF 表格。
+///
+/// 所有这类入口都走这里，同一段文字从哪里进来结果都一样。与手动输入相比更保守：
+/// - 前导零编号保持文本；
+/// - 没有年份的 `3-4`、`1/2` 和带分数保持文本，不猜成今年的日期；
+/// - 首尾空格不影响识别数字，识别不出时原样保留。
+///
+/// `existing_format` 只用来判断目标是否为文本格式（`@`）。
+pub fn parse_external_text(raw: &str, existing_format: &str, sys: DateSystem) -> ParsedInput {
+    if raw.is_empty() {
+        return ParsedInput::plain(Value::Empty);
+    }
+    let t = raw.trim();
+    if existing_format.trim() != "@" {
+        // 导出文件常用 `'00123` 防止编号被改写；其他撇号是正文的一部分。
+        if let Some(rest) = t.strip_prefix('\'')
+            && (is_long_digit_code(rest)
+                || is_leading_zero_code(rest)
+                || parse_strict_plain_f64(rest).is_some())
+        {
+            return ParsedInput {
+                value: Value::text(intern_short_str(rest)),
+                auto_format: None,
+                quote_prefix: true,
+            };
+        }
+        if let Some(parsed) = parse_external_value(t, sys) {
+            return parsed;
+        }
+    }
+    ParsedInput::plain(Value::text(intern_short_str(raw)))
+}
+
+/// [`parse_external_text`] 的识别部分。`t` 已去掉首尾空格；返回 `None` 表示保持文本，
+/// 由调用方决定怎样保存原文（CSV 按批去重字符串）。
+pub(crate) fn parse_external_value(t: &str, sys: DateSystem) -> Option<ParsedInput> {
+    let first = *t.as_bytes().first()?;
+    // 数字、日期和金额不以普通字母开头，只有 `US$100`、`USD 100` 这类货币写法例外。
+    // 大文件里绝大多数文字在这里就能排除。
+    if first.is_ascii_lowercase() && !t.starts_with('z') {
+        return parse_bool(t).map(ParsedInput::plain);
+    }
+    if !t.bytes().any(|b| b.is_ascii_digit()) {
+        return parse_bool(t).map(ParsedInput::plain);
+    }
+    if is_long_digit_code(t) || is_leading_zero_code(t) {
+        return None;
+    }
+    if let Some(n) = parse_strict_plain_f64(t) {
+        return Some(ParsedInput::plain(Value::Number(n)));
+    }
+    // 金额、百分比和日期都很短，长句子不必逐项尝试。
+    if t.len() > 64 {
+        return None;
+    }
+    parse_formatted_amount(t).or_else(|| parse_date_or_time(t, sys, None))
+}
+
+/// 识别出的数字格式只写进「常规」格，不覆盖用户已设的格式。
+pub fn accepts_auto_format(current: &str) -> bool {
+    let current = current.trim();
+    current.is_empty() || crate::style::is_general_format_code(current)
+}
+
+/// 外来文字识别出的数字格式是否写进格式为 `current` 的单元格。常规格都写；已设成其他数字格式的
+/// 单元格只接受日期，否则日期会显示成五位数字。`@` 格保留原文，由调用方先行处理。
+pub fn applies_external_format(current: &str, suggested: &str) -> bool {
+    accepts_auto_format(current)
+        || (crate::style::is_date_format(suggested) && !crate::style::is_date_format(current))
+}
+
+/// 建议格式写不进去时该存的值：金额和百分比不带格式也读得懂，日期会变成五位数字，只能保留原文。
+pub fn value_without_format(value: Value, format: &str, source: &str) -> Value {
+    if crate::style::is_date_format(format) {
+        Value::text(intern_short_str(source))
+    } else {
+        value
     }
 }
 
@@ -70,16 +176,16 @@ pub fn parse_cell_input_with_year(
     let t = raw;
 
     // 1) 布尔值
-    if t.len() <= 5 {
-        if t.eq_ignore_ascii_case("TRUE") {
-            return ParsedInput::plain(Value::Bool(true));
-        }
-        if t.eq_ignore_ascii_case("FALSE") {
-            return ParsedInput::plain(Value::Bool(false));
-        }
+    if let Some(v) = parse_bool(t) {
+        return ParsedInput::plain(v);
     }
 
-    // 2) 纯数字（排除 inf / nan 等 Rust f64 特殊字面量）
+    // 2) 超过 15 位的长号码保持文本，避免丢失末尾数字
+    if is_long_digit_code(t) {
+        return ParsedInput::plain(Value::text(intern_short_str(raw)));
+    }
+
+    // 3) 纯数字（排除 inf / nan 等 Rust f64 特殊字面量）
     if let Some(n) = parse_strict_plain_f64(t) {
         if is_percent_format(existing_format) {
             return ParsedInput::plain(Value::Number(n / 100.0));
@@ -87,37 +193,44 @@ pub fn parse_cell_input_with_year(
         return ParsedInput::plain(Value::Number(n));
     }
 
-    // 3) 会计括号负数（如 (1,000)、(1,000.50)、(¥1,000)、($500.25)、¥(1,000)、(15%)）
-    if let Some(parsed) = parse_paren_negative(t) {
+    // 4) 会计括号负数、百分比、货币金额、千分位数值
+    if let Some(parsed) = parse_formatted_amount(t) {
         return parsed;
     }
 
-    // 4) 百分比（如 15%、-12.5%、1,234.5%）
-    if let Some(parsed) = parse_percent(t) {
-        return parsed;
-    }
-
-    // 5) 货币金额（如 ¥1,000、￥1,234.56、$1,000.50、€50、£99.9、-$500、¥-100）
-    if let Some(parsed) = parse_currency(t) {
-        return parsed;
-    }
-
-    // 6) 千分位数值（如 1,234、-1,234,567.89）
-    if let Some(parsed) = parse_grouped_number(t) {
-        return parsed;
-    }
-
-    // 7) 带分数（如 1 1/2、0 3/4、-2 3/8；遵循 Excel 规则，避免裸 3/4 与 3月4日 冲突）
+    // 5) 带分数（如 1 1/2、0 3/4、-2 3/8；遵循 Excel 规则，避免裸 3/4 与 3月4日 冲突）
     if let Some(parsed) = parse_mixed_fraction(t) {
         return parsed;
     }
 
-    // 8) 日期 / 日期时间 / 时间（含 11/25、11月25日、2026-11、9:5、25:00 累计时间）
-    if let Some(parsed) = parse_date_or_time(t, sys, default_year) {
+    // 6) 日期 / 日期时间 / 时间（含 11/25、11月25日、2026-11、9:5、25:00 累计时间）
+    if let Some(parsed) = parse_date_or_time(t, sys, Some(default_year)) {
         return parsed;
     }
 
     ParsedInput::plain(Value::text(intern_short_str(raw)))
+}
+
+fn parse_bool(t: &str) -> Option<Value> {
+    if t.eq_ignore_ascii_case("TRUE") {
+        Some(Value::Bool(true))
+    } else if t.eq_ignore_ascii_case("FALSE") {
+        Some(Value::Bool(false))
+    } else {
+        None
+    }
+}
+
+/// 带格式的数值，按顺序尝试：
+/// - 会计括号负数（`(1,000.50)`、`(¥1,000)`、`¥(1,000)`、`(15%)`）；
+/// - 百分比（`15%`、`-12.5%`、`1,234.5%`）；
+/// - 货币金额（`¥1,000`、`$1,000.50`、`-$500`、`¥-100`）；
+/// - 千分位数值（`1,234`、`-1,234,567.89`）。
+fn parse_formatted_amount(t: &str) -> Option<ParsedInput> {
+    parse_paren_negative(t)
+        .or_else(|| parse_percent(t))
+        .or_else(|| parse_currency(t))
+        .or_else(|| parse_grouped_number(t))
 }
 
 fn current_local_year() -> i32 {
@@ -517,6 +630,10 @@ fn parse_decimal_with_optional_commas(s: &str) -> Option<(f64, bool, usize)> {
         clean_int = int_part.to_string();
     }
 
+    if clean_int.len() > 15 {
+        return None; // 括号、货币符里的长号码同样不能丢位
+    }
+
     let decimals = frac_part.map(|f| f.len()).unwrap_or(0);
     let mut num_str = String::with_capacity(clean_int.len() + decimals + 2);
     if neg {
@@ -795,9 +912,18 @@ fn parse_cn_md(s: &str, default_year: i32) -> Option<(i32, u32, u32)> {
     is_valid_ymd(default_year, m, d).then_some((default_year, m, d))
 }
 
-fn parse_date_or_time(t: &str, sys: DateSystem, default_year: i32) -> Option<ParsedInput> {
+/// `default_year` 为 `None` 时只认写明年份的日期和 `H:MM` 形式的时间。
+fn parse_date_or_time(
+    t: &str,
+    sys: DateSystem,
+    default_year: Option<i32>,
+) -> Option<ParsedInput> {
     // 1) 纯时间 H:M / H:MM / H:MM:SS / 累计时间 25:00 / 100:30:15
     if t.contains(':') && !t.contains('/') && !t.contains('-') && !t.contains('年') && !t.contains('月') && !t.contains(' ') {
+        // `3:2` 在外来文字里多半是比分或比例
+        if default_year.is_none() && t.split(':').skip(1).any(|part| part.trim().len() != 2) {
+            return None;
+        }
         let (frac, has_sec, is_elapsed) = parse_time_part(t, true)?;
         let fmt = match (is_elapsed, has_sec) {
             (true, true) => "[h]:mm:ss",
@@ -833,11 +959,11 @@ fn parse_date_or_time(t: &str, sys: DateSystem, default_year: i32) -> Option<Par
         (ymd, "yyyy/mm")
     } else if let Some(ymd) = parse_cn_ym(date_part) {
         (ymd, "yyyy\"年\"m\"月\"")
-    } else if let Some(ymd) = parse_md_sep(date_part, '/', default_year) {
+    } else if let Some(ymd) = default_year.and_then(|y| parse_md_sep(date_part, '/', y)) {
         (ymd, "m/d")
-    } else if let Some(ymd) = parse_md_sep(date_part, '-', default_year) {
+    } else if let Some(ymd) = default_year.and_then(|y| parse_md_sep(date_part, '-', y)) {
         (ymd, "m-d")
-    } else if let Some(ymd) = parse_cn_md(date_part, default_year) {
+    } else if let Some(ymd) = default_year.and_then(|y| parse_cn_md(date_part, y)) {
         (ymd, "m\"月\"d\"日\"")
     } else {
         return None;
@@ -1091,5 +1217,136 @@ mod tests {
             format_cell_for_edit(DateSystem::D1900, &Value::Text("00123".into()), "", true),
             "'00123"
         );
+    }
+}
+
+/// 同一段文字从哪个入口进来，结果都必须一样。
+#[cfg(test)]
+mod external_text_tests {
+    use super::*;
+    use crate::model::{Sheet, Workbook};
+
+    fn serial(y: i32, m: u32, d: u32) -> Value {
+        Value::Number(date_to_serial_in(DateSystem::D1900, y, m, d).unwrap())
+    }
+
+    fn text(t: &str) -> Value {
+        Value::Text(t.into())
+    }
+
+    /// (原文, 值, 数字格式)。格式为空表示不写格式。
+    fn cases() -> Vec<(&'static str, Value, &'static str)> {
+        vec![
+            ("110101199003078515", text("110101199003078515"), ""),
+            ("6222021234567890123", text("6222021234567890123"), ""),
+            ("-1234567890123456", text("-1234567890123456"), ""),
+            ("00123", text("00123"), ""),
+            ("007", text("007"), ""),
+            ("123456789012345", Value::Number(123456789012345.0), ""),
+            ("0", Value::Number(0.0), ""),
+            ("0.5", Value::Number(0.5), ""),
+            ("-12.5", Value::Number(-12.5), ""),
+            ("1.20E+03", Value::Number(1200.0), ""),
+            ("nan", text("nan"), ""),
+            ("inf", text("inf"), ""),
+            ("TRUE", Value::Bool(true), ""),
+            ("1,234.56", Value::Number(1234.56), "#,##0.00"),
+            ("12.5%", Value::Number(0.125), "0.0%"),
+            ("2026-12-01", serial(2026, 12, 1), "yyyy-mm-dd"),
+            ("2026/12/1", serial(2026, 12, 1), "yyyy/mm/dd"),
+            // 没有年份的日期和比分不猜
+            ("3-4", text("3-4"), ""),
+            ("1/2", text("1/2"), ""),
+            ("3:2", text("3:2"), ""),
+            ("A-001", text("A-001"), ""),
+            ("合计", text("合计"), ""),
+        ]
+    }
+
+    #[test]
+    fn every_external_entry_reads_the_same_text_the_same_way() {
+        for (raw, value, format) in cases() {
+            let direct = parse_external_text(raw, "", DateSystem::D1900);
+            assert_eq!(direct.value, value, "公共规则：{raw}");
+            assert_eq!(direct.auto_format.as_deref().unwrap_or(""), format, "公共规则格式：{raw}");
+
+            // CSV：字段加引号，避免千分位被当成分隔符
+            let mut wb = Workbook::new_blank();
+            let imported = crate::external::import_csv_str_parallel_with_key_limit(
+                &mut wb.sheets[0], &format!("\"{raw}\"\n"), ',', '"', false, &[], (0, 0), (0, 0),
+                None, Some(DateSystem::D1900), &|| true,
+            )
+            .unwrap();
+            imported.formats.apply(&mut wb.sheets[0], &mut wb.styles, true).unwrap();
+            let shown = |wb: &Workbook| wb.styles.get(wb.sheets[0].style_of(0, 0)).format.clone();
+            assert_eq!(wb.sheets[0].value(0, 0), value, "CSV：{raw}");
+            assert_eq!(shown(&wb), format, "CSV 格式：{raw}");
+
+            // 不能写格式时：日期保留原文，其余仍是数字
+            let mut wb = Workbook::new_blank();
+            let imported = crate::external::import_csv_str_parallel_with_key_limit(
+                &mut wb.sheets[0], &format!("x,\"{raw}\"\n"), ',', '"', false, &[], (0, 0), (0, 0),
+                None, Some(DateSystem::D1900), &|| true,
+            )
+            .unwrap();
+            assert!(imported.formats.apply(&mut wb.sheets[0], &mut wb.styles, false).unwrap().is_empty());
+            assert_eq!(wb.sheets[0].style_of(0, 1), 0);
+            let kept = if crate::style::is_date_format(format) { text(raw) } else { value.clone() };
+            assert_eq!(wb.sheets[0].value(0, 1), kept, "CSV 不改格式：{raw}");
+
+            // 分列
+            let mut sheet = Sheet::new("分列");
+            sheet.set(0, 0, crate::model::Cell { value: Value::Text(raw.into()), formula: None });
+            let opts = crate::data_tools::SplitOpts {
+                delim: '\t',
+                detect_types: true,
+                ..Default::default()
+            };
+            let report = crate::data_tools::text_to_columns_ex(&mut sheet, (0, 0, 0, 0), &opts, false);
+            assert_eq!(sheet.value(0, 0), value, "分列：{raw}");
+            let split_format = report.formatted_cells.first().map_or("", |(_, _, f)| f.as_str());
+            assert_eq!(split_format, format, "分列格式：{raw}");
+
+            // 网页表格存成的 .xls
+            let html = format!("<html><body><table><tr><td>{raw}</td></tr></table></body></html>");
+            let (wb, _) = crate::xls_pseudo::try_parse_pseudo_xls_bytes(html.as_bytes(), None)
+                .unwrap()
+                .expect("网页表格");
+            assert_eq!(wb.sheets[0].value(0, 0), value, "网页表格：{raw}");
+            assert_eq!(shown(&wb), format, "网页表格格式：{raw}");
+        }
+    }
+
+    #[test]
+    fn text_targets_keep_the_source_text() {
+        for (raw, _, _) in cases() {
+            let parsed = parse_external_text(raw, "@", DateSystem::D1900);
+            assert_eq!(parsed.value, Value::Text(raw.into()), "{raw}");
+            assert_eq!(parsed.auto_format, None);
+        }
+    }
+
+    #[test]
+    fn typed_long_codes_keep_every_digit() {
+        for raw in ["110101199003078515", "6222021234567890123", "¥1234567890123456"] {
+            assert_eq!(parse_cell_input(raw, "", DateSystem::D1900).value, Value::Text(raw.into()));
+        }
+        // 手动输入的短编号仍按 Excel 习惯转成数字
+        assert_eq!(parse_cell_input("00123", "", DateSystem::D1900).value, Value::Number(123.0));
+        assert!(!crate::errors::looks_numeric("110101199003078515"), "长号码不提示转成数字");
+        assert!(crate::errors::looks_numeric("00123"));
+    }
+
+    #[test]
+    fn suggested_formats_respect_the_existing_format() {
+        assert!(applies_external_format("", "0%"));
+        assert!(applies_external_format("general", "0%"));
+        assert!(!applies_external_format("0.00", "#,##0.00"));
+        assert!(applies_external_format("0.00", "yyyy-mm-dd"), "日期不能显示成五位数字");
+        assert!(!applies_external_format("yyyy年m月d日", "yyyy-mm-dd"));
+        let date = parse_external_text("2026-12-01", "", DateSystem::D1900);
+        let kept = value_without_format(date.value, "yyyy-mm-dd", "2026-12-01");
+        assert_eq!(kept, Value::Text("2026-12-01".into()));
+        assert_eq!(value_without_format(Value::Number(0.125), "0.0%", "12.5%"), Value::Number(0.125));
     }
 }

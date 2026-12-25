@@ -8081,7 +8081,7 @@ fn paste_special_all_keeps_format_and_divide_by_zero_is_an_error() {
 /// UI-06.3：外部 TSV 保留中间空行（不能 filter 掉）。
 #[test]
 fn tsv_parsing_keeps_blank_rows_between_values() {
-    let rows = SheetApp::parse_clip_text("甲\t1\n\n乙\t2\n");
+    let rows = SheetApp::parse_clip_text("甲\t1\n\n乙\t2\n", Default::default()).rows;
     assert_eq!(rows.len(), 3, "中间空行必须保留");
     assert_eq!(rows[1][0].0.value, sheetcore::model::Value::Empty);
     assert_eq!(rows[2][0].0.value, sheetcore::model::Value::Text("乙".into()));

@@ -2051,7 +2051,7 @@ impl SheetApp {
         if decoded.is_none() {
             let ext = crate::read_system_clip().text;
             if !ext.trim().is_empty() {
-                let mat = Self::parse_clip_text(&ext);
+                let mat = Self::parse_clip_text(&ext, self.wb.date_system).into_source_text();
                 if !mat.is_empty() {
                     let (w, h, rgba) = self.render_matrix_to_rgba(&mat);
                     let png = encode_rgba_png(w, h, &rgba);
@@ -2191,6 +2191,7 @@ impl SheetApp {
         // Imported style IDs stay private until the entire paste passes preflight.
         let mut paste_styles = self.wb.styles.clone();
         let mut xmlss_formulas = false;
+        let mut clip_text = crate::clipboard::text::ClipText::default();
         let (mut matrix, coords, src_col_widths) = if let Some(clip) = internal {
             if !self.doc.view.extra_sel.is_empty() && clip.cut {
                 self.status = crate::i18n::pick(
@@ -2235,16 +2236,20 @@ impl SheetApp {
                 .flatten()
         }) {
             xmlss_formulas = matches!(rich, crate::office_clipboard::RichClipboard::Sparse(_));
-            let Some(grid) = self.materialize_rich_clipboard_matrix(rich, &mut paste_styles) else {
+            let Some(table) = self.materialize_rich_clipboard_matrix(rich, &mut paste_styles) else {
                 return;
             };
-            (grid, None, Vec::new())
+            clip_text = table.text;
+            (table.rows, None, Vec::new())
         } else if let Some(t) = ext_text {
-            (Self::parse_clip_text(&t), None, Vec::new())
+            let table = Self::parse_clip_text(&t, self.wb.date_system);
+            clip_text = table.text;
+            (table.rows, None, Vec::new())
         } else {
             self.status = "剪贴板是空的".into();
             return;
         };
+        self.lock_clip_text_formats(&mut clip_text);
         let base_rows = matrix.len() as u32;
         let base_cols = matrix.iter().map(|r| r.len()).max().unwrap_or(0) as u32;
         if base_rows == 0 || base_cols == 0 {
@@ -2318,6 +2323,7 @@ impl SheetApp {
                 sheet: self.sheet_idx,
                 policy,
                 matrix: &matrix,
+                text: Some(&clip_text),
                 pre_transpose_tile: (base_rows, base_cols),
                 source_styles: &paste_styles,
                 styles_already_in_wb: use_internal && deferred_remap.is_none(),
@@ -2687,6 +2693,9 @@ impl SheetApp {
                     _ => {}
                 }
 
+                if write_cell && (clip_text.plain || new_style_id.is_none()) {
+                    new_style_id = clip_text.land((i, j), &mut cell, dst_sid, &mut self.wb.styles);
+                }
                 if write_cell && self.wb.sheet(si).is_redundant_spill_clear(r, c, &cell) {
                     write_cell = false;
                 }
@@ -2748,6 +2757,7 @@ impl SheetApp {
             rect: (dst_rows.at(0), c0, last_row, c0 + cols - 1),
             original_rows: dst_rows,
             cells: matrix,
+            text: clip_text,
             mode: badge_mode,
             before: paste_before,
             popup_open: false,

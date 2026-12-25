@@ -18,8 +18,11 @@ mod office;
 mod paste;
 mod sparse;
 mod special;
+pub(crate) mod text;
 #[cfg(test)]
 mod regression_tests;
+#[cfg(test)]
+mod text_tests;
 
 pub(super) use sparse::{BackgroundPaste, PasteRows};
 
@@ -274,6 +277,8 @@ pub(crate) struct LastPasteState {
     pub(crate) selection: PasteSelectionStamp,
     pub(crate) rect: (u32, u32, u32, u32),
     pub(crate) cells: Vec<Vec<(sheetcore::model::Cell, u16)>>,
+    /// 没有写明类型的格子的原文，换粘贴方式时重新按目标格式落格。
+    pub(crate) text: text::ClipText,
     pub(crate) mode: u8,
     pub(crate) before: Vec<(u32, u32, Option<sheetcore::model::Cell>, u16)>,
     pub(crate) popup_open: bool,

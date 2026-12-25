@@ -145,8 +145,8 @@ impl SheetApp {
             super::sparse::BackgroundPastePayload::HtmlTruncated(limit) => {
                 self.report_html_clipboard_limit(limit);
             }
-            super::sparse::BackgroundPastePayload::Tsv(rows) => {
-                self.clipboard.bg_paste = Some(super::BackgroundPaste::ready_tsv(self, rows));
+            super::sparse::BackgroundPastePayload::Tsv(table) => {
+                self.clipboard.bg_paste = Some(super::BackgroundPaste::ready_tsv(self, table));
                 self.paste_special_apply_impl(&dummy_ctx, None, None, false);
                 let _ = super::BackgroundPaste::take_ready_tsv(&mut self.clipboard.bg_paste);
             }
@@ -450,6 +450,8 @@ impl SheetApp {
         // Imported style IDs stay private until the entire paste passes preflight.
         let mut paste_styles = self.wb.styles.clone();
         let mut xmlss_formulas = false;
+        let date_system = self.wb.date_system;
+        let mut clip_text = super::text::ClipText::default();
         let ps_cfg = super::sparse::PasteSpecialBgConfig {
             ps_kind: self.dialogs.cell_sheet.ps_kind,
             ps_op: self.dialogs.cell_sheet.ps_op,
@@ -468,8 +470,9 @@ impl SheetApp {
                 );
             }
             (clip.cells().to_vec(), Some(coords))
-        } else if let Some(parsed_rows) = pre_parsed_tsv {
-            (parsed_rows, None)
+        } else if let Some(table) = pre_parsed_tsv {
+            clip_text = table.text;
+            (table.rows, None)
         } else {
             let mut resolved_rich = ext_rich;
             if resolved_rich.is_none()
@@ -542,6 +545,7 @@ impl SheetApp {
                                             if let Some(t) = fallback_text.filter(|s| !s.is_empty()) {
                                                 Self::parse_tsv_checked(
                                                     &t,
+                                                    date_system,
                                                     super::paste::MAX_TSV_INPUT_BYTES,
                                                     sheetcore::undo::MAX_DENSE_RECT_KEYS,
                                                 )
@@ -566,6 +570,7 @@ impl SheetApp {
                                                             } else {
                                                                 Self::parse_tsv_checked(
                                                                     &decoded,
+                                                                    date_system,
                                                                     super::paste::MAX_TSV_INPUT_BYTES,
                                                                     sheetcore::undo::MAX_DENSE_RECT_KEYS,
                                                                 )
@@ -602,10 +607,11 @@ impl SheetApp {
             }
             if let Some(rich) = resolved_rich {
                 xmlss_formulas = matches!(rich, office_clipboard::RichClipboard::Sparse(_));
-                let Some(grid) = self.materialize_rich_clipboard_matrix(rich, &mut paste_styles) else {
+                let Some(table) = self.materialize_rich_clipboard_matrix(rich, &mut paste_styles) else {
                     return;
                 };
-                (grid, None)
+                clip_text = table.text;
+                (table.rows, None)
             } else {
                 let text = if let Some(t) = ext_text.filter(|s| !s.is_empty()) {
                     t
@@ -634,6 +640,7 @@ impl SheetApp {
                                     let decoded = String::from_utf16_lossy(&words);
                                     let res = Self::parse_tsv_checked(
                                         &decoded,
+                                        date_system,
                                         super::paste::MAX_TSV_INPUT_BYTES,
                                         sheetcore::undo::MAX_DENSE_RECT_KEYS,
                                     )
@@ -670,6 +677,7 @@ impl SheetApp {
                     crate::bg_gate::spawn_named("cellan-clipboard-special", move || {
                         let res = Self::parse_tsv_checked(
                             &text,
+                            date_system,
                             super::paste::MAX_TSV_INPUT_BYTES,
                             sheetcore::undo::MAX_DENSE_RECT_KEYS,
                         )
@@ -680,10 +688,14 @@ impl SheetApp {
                 }
                 match Self::parse_tsv_checked(
                     &text,
+                    date_system,
                     super::paste::MAX_TSV_INPUT_BYTES,
                     sheetcore::undo::MAX_DENSE_RECT_KEYS,
                 ) {
-                    Ok(parsed) => (parsed, None),
+                    Ok(table) => {
+                        clip_text = table.text;
+                        (table.rows, None)
+                    }
                     Err(msg) => {
                         self.status = msg;
                         return;
@@ -695,6 +707,7 @@ impl SheetApp {
             self.status = "剪贴板是空的".into();
             return;
         }
+        self.lock_clip_text_formats(&mut clip_text);
         let init_h = matrix.len() as u64;
         let init_w = matrix.iter().map(|r| r.len()).max().unwrap_or(0) as u64;
         let declarations = super::PasteDeclarations::new(self, use_internal, (init_h as u32, init_w as u32));
@@ -839,6 +852,7 @@ impl SheetApp {
                 sheet: self.sheet_idx,
                 policy,
                 matrix: &matrix,
+                text: Some(&clip_text),
                 pre_transpose_tile: (init_h as u32, init_w as u32),
                 source_styles: &paste_styles,
                 styles_already_in_wb: use_internal && deferred_remap.is_none(),
@@ -1621,6 +1635,15 @@ impl SheetApp {
                         cell = orig;
                     }
                 }
+                let plain_cell = clip_text.plain && policy.writes_cells();
+                let text_style = (self.dialogs.cell_sheet.ps_op == 0
+                    && policy.writes_cells()
+                    && (plain_cell || !policy.writes_styles()))
+                .then(|| {
+                    let source = if self.dialogs.cell_sheet.ps_transpose { (j, i) } else { (i, j) };
+                    clip_text.land(source, &mut cell, dst_sid, &mut self.wb.styles)
+                })
+                .flatten();
                 let sheet = self.wb.sheet_mut(self.sheet_idx);
                 if policy.writes_cells() {
                     let declared = if self.dialogs.cell_sheet.ps_op != 0 {
@@ -1635,7 +1658,8 @@ impl SheetApp {
                     sheet.set_with_dynamic_declaration(r, c, cell, declared);
                     touched.push((si_cur, r, c));
                 }
-                if policy.writes_styles() {
+                let style = if plain_cell || !policy.writes_styles() { text_style } else { Some(style) };
+                if let Some(style) = style {
                     sheet.set_style(r, c, style);
                     if self.net.is_some() || self.doc.collab.room_lost {
                         wire_styles.push((r, c, self.wb.styles.get(style).clone()));

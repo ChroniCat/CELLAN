@@ -4281,8 +4281,8 @@ pub struct SplitReport {
     pub overwritten: usize,
     /// 拆出来的最大列数
     pub width: usize,
-    /// 识别成日期的格子（调用方补日期格式）
-    pub date_cells: Vec<(u32, u32)>,
+    /// 识别出日期、百分比、金额的格子及其建议数字格式
+    pub formatted_cells: Vec<(u32, u32, String)>,
 }
 
 /// 按选项拆一行文本
@@ -4321,43 +4321,14 @@ pub fn split_fields(line: &str, opts: &SplitOpts) -> Vec<String> {
     out
 }
 
-fn detect_value(text: &str, opts: &SplitOpts) -> (Value, bool) {
-    let t = text.trim();
-    if !opts.detect_types || t.is_empty() {
-        return (Value::text(crate::model::intern_short_str(text)), false);
+/// 返回值和建议数字格式；与粘贴、CSV 等入口共用同一套外来文字规则。
+/// 「常规」列会把原来按文本存的数字转成数值，所以这里不看目标格的 `@` 格式。
+fn detect_value(text: &str, opts: &SplitOpts) -> (Value, Option<String>) {
+    if !opts.detect_types || text.trim().is_empty() {
+        return (Value::text(crate::model::intern_short_str(text)), None);
     }
-    // 前导零（00123、007）当文本，避免变成 123
-    if t.len() > 1 && t.starts_with('0') && t.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        return (Value::text(crate::model::intern_short_str(text)), false);
-    }
-    if let Ok(n) = t.parse::<f64>() {
-        return (Value::Number(n), false);
-    }
-    // 日期：2026-03-05 / 2026/3/5（零堆分配切分）
-    if t.len() >= 8 && t.len() <= 10 && t.is_ascii() {
-        let sep = if t.as_bytes().get(4) == Some(&b'-') {
-            Some(b'-')
-        } else if t.as_bytes().get(4) == Some(&b'/') {
-            Some(b'/')
-        } else {
-            None
-        };
-        if let Some(sep_b) = sep
-            && let Some(rel) = t.as_bytes()[5..].iter().position(|&b| b == sep_b)
-        {
-            let p2 = 5 + rel;
-            if let (Ok(y), Ok(m), Ok(d)) = (
-                t[..4].parse::<i32>(),
-                t[5..p2].parse::<u32>(),
-                t[p2 + 1..].parse::<u32>(),
-            ) && (1900..=9999).contains(&y)
-                && let Some(serial) = crate::formula::date_to_serial_in(opts.date_system, y, m, d)
-            {
-                return (Value::Number(serial), true);
-            }
-        }
-    }
-    (Value::text(crate::model::intern_short_str(text)), false)
+    let parsed = crate::input_parse::parse_external_text(text, "", opts.date_system);
+    (parsed.value, parsed.auto_format)
 }
 
 /// 单次分列展开后的最大单元格上限（与 UI 权限/撤销批量展开上限对齐）。
@@ -4737,7 +4708,7 @@ impl SplitPlan {
         let (r1, c1, _r2, c2) = self.region;
         let mut report = self.preview;
         report.written = 0;
-        report.date_cells.clear();
+        report.formatted_cells.clear();
         let Some((min_row, max_row)) = self.non_empty_row_span else {
             return report;
         };
@@ -4990,20 +4961,16 @@ impl SplitPlan {
                 if out_c >= 16_384 {
                     break;
                 }
-                let (v, is_date) = match mode {
-                    ColMode::Text => (Value::text(crate::model::intern_short_str(f)), false),
-                    ColMode::Date => {
-                        let (v, d) = detect_value(f, &self.opts);
-                        if d {
-                            (v, true)
-                        } else {
-                            (Value::text(crate::model::intern_short_str(f)), false)
-                        }
-                    }
+                let (v, format) = match mode {
+                    ColMode::Text => (Value::text(crate::model::intern_short_str(f)), None),
+                    ColMode::Date => match detect_value(f, &self.opts) {
+                        (v, Some(fmt)) if crate::style::is_date_format(&fmt) => (v, Some(fmt)),
+                        _ => (Value::text(crate::model::intern_short_str(f)), None),
+                    },
                     _ => detect_value(f, &self.opts),
                 };
-                if is_date {
-                    report.date_cells.push((dr, out_c));
+                if let Some(format) = format {
+                    report.formatted_cells.push((dr, out_c, format));
                 }
                 let new_cell = Cell { value: v, formula: None };
                 let keep_rich = sheet.rich.get(&(dr, out_c)).is_some_and(|runs| {
@@ -5023,12 +4990,21 @@ impl SplitPlan {
 
     /// 在 CoW 副本上暂存分列并构造声明式 [`crate::tx::SheetPasteIntent`]，
     /// 供应用层统一走 `execute_sheet_paste_edit` 实现保护预检、单步原子撤销/重做、重算与协作同步。
-    pub fn into_sheet_paste_intent(self, before: &Sheet, sheet_idx: usize) -> SplitPastePlan {
+    pub fn into_sheet_paste_intent(
+        self,
+        before: &Sheet,
+        styles: &crate::style::StyleTable,
+        sheet_idx: usize,
+    ) -> SplitPastePlan {
         let expanded_rect = self.expanded_rect();
         let mut staged = before.clone();
         let report = self.apply(&mut staged);
 
-        let date_set: HashSet<(u32, u32)> = report.date_cells.iter().copied().collect();
+        let formats: HashMap<(u32, u32), &str> = report
+            .formatted_cells
+            .iter()
+            .map(|(r, c, fmt)| ((*r, *c), fmt.as_str()))
+            .collect();
         let mut coords: Vec<(u32, u32)> = Vec::new();
         for k in before.changed_cells(&staged).chain(staged.changed_cells(before)) {
             coords.push((k.row, k.col));
@@ -5046,7 +5022,7 @@ impl SplitPlan {
         {
             coords.push((k.row, k.col));
         }
-        coords.extend(report.date_cells.iter().copied());
+        coords.extend(formats.keys().copied());
         if before.rich != staged.rich {
             for &pos in before.rich.keys().chain(staged.rich.keys()) {
                 if before.rich.get(&pos) != staged.rich.get(&pos) {
@@ -5058,10 +5034,6 @@ impl SplitPlan {
         coords.dedup();
 
         let mut intent = crate::tx::SheetPasteIntent::new(sheet_idx);
-        let date_style = crate::style::CellStyle {
-            format: "yyyy-mm-dd".into(),
-            ..Default::default()
-        };
         let mut has_style_or_rich_change = false;
         intent.writes.reserve(coords.len());
         for (r, c) in coords {
@@ -5075,15 +5047,18 @@ impl SplitPlan {
                 None
             };
             let dynamic = (b_dyn != a_dyn).then_some(a_dyn);
-            let style = if date_set.contains(&(r, c)) {
-                has_style_or_rich_change = true;
-                Some(crate::tx::PasteStyleWrite::Style {
-                    style: date_style.clone(),
-                    quote_prefix: false,
-                })
+            let a_st = staged.style_of(r, c);
+            let derived = formats.get(&(r, c)).filter(|fmt| {
+                let current = styles.get(a_st).format.trim();
+                current == "@" || crate::input_parse::applies_external_format(current, fmt)
+            });
+            let style = if let Some(fmt) = derived {
+                // 由内容推断的格式与手动输入一样，只需要内容权限。
+                let mut style = styles.get(a_st).clone();
+                style.format = (*fmt).to_owned();
+                Some(crate::tx::PasteStyleWrite::Style { style, quote_prefix: false })
             } else {
                 let b_st = before.style_of(r, c);
-                let a_st = staged.style_of(r, c);
                 if b_st != a_st {
                     has_style_or_rich_change = true;
                     Some(crate::tx::PasteStyleWrite::Id(a_st))
@@ -5778,7 +5753,7 @@ mod tests {
             Value::Number(n) => assert!((*n - 46086.0).abs() < 0.001, "2026-03-05 的序列值：{n}"),
             v => panic!("日期应识别为日期序列：{v:?}"),
         }
-        assert_eq!(rep.date_cells, vec![(1, 0)]);
+        assert_eq!(rep.formatted_cells, vec![(1, 0, "yyyy-mm-dd".to_string())]);
         assert!(matches!(s.get(2, 0).unwrap().value, Value::Number(_)));
     }
 
@@ -6244,7 +6219,7 @@ mod wave5_data_tools_tests {
         let rep_ex = text_to_columns_ex(&mut via_ex, (0, 0, 4, 0), &opts, false);
         assert_eq!(rep_plan.written, rep_ex.written);
         assert_eq!(rep_plan.width, rep_ex.width);
-        assert_eq!(rep_plan.date_cells, rep_ex.date_cells);
+        assert_eq!(rep_plan.formatted_cells, rep_ex.formatted_cells);
         for r in 0..5u32 {
             for c in 0..=2u32 {
                 assert_eq!(sparse.get(r, c), via_ex.get(r, c), "mismatch at ({r},{c})");
@@ -6551,7 +6526,7 @@ mod wave5_data_tools_tests {
         plan.clone().apply(&mut direct_sh);
 
         let before_wb = wb.clone();
-        let split_paste = plan.into_sheet_paste_intent(&wb.sheets[0], 0);
+        let split_paste = plan.into_sheet_paste_intent(&wb.sheets[0], &wb.styles, 0);
         assert!(split_paste.has_style_or_rich_change);
         assert!(split_paste.has_thread_change);
 

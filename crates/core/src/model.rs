@@ -3978,6 +3978,13 @@ impl Sheet {
             && self.hidden_rows == source.hidden_rows && self.hidden_rows_user == source.hidden_rows_user
     }
 
+    /// 单元格、行、列的样式自快照以来都没变过。
+    pub fn same_style_sources(&self, before: &Self) -> bool {
+        self.styles == before.styles
+            && self.row_styles == before.row_styles
+            && self.col_styles == before.col_styles
+    }
+
     /// CSV writes cells, while a sort also depends on cached values and formats.
     /// Changed storage slabs can be shared with the worker even on very large sheets.
     pub fn csv_inputs_match(&self, before: &Self, keys: &[(u32, u32)]) -> bool {

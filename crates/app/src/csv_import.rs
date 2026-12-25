@@ -2,7 +2,8 @@ use crate::{egui, SheetApp};
 use sheetcore::csv::{self, Encoding};
 use sheetcore::{
     external::{self, CsvOpts, Kind, Source},
-    model::{Sheet, Workbook},
+    model::{DateSystem, Sheet, Workbook},
+    style::StyleTable,
     undo::{self, Action, PreparedAction},
 };
 use std::io::Read;
@@ -320,7 +321,27 @@ impl Drop for CsvDlg {
 
 use super::sheet_edit_target::SheetEditTarget as Target;
 
-enum Input {
+/// 后台导入的任务，以及识别日期、金额格式所需的现场信息。
+struct Input {
+    request: Request,
+    styles: StyleTable,
+    date_system: DateSystem,
+    /// 能不能给目标格写数字格式
+    can_format: bool,
+}
+
+impl From<Request> for Input {
+    fn from(request: Request) -> Self {
+        Self {
+            request,
+            styles: StyleTable::default(),
+            date_system: DateSystem::default(),
+            can_format: true,
+        }
+    }
+}
+
+enum Request {
     Import {
         path: PathBuf,
         delim: char,
@@ -361,6 +382,8 @@ struct PreparedImport {
     label: &'static str,
     status: String,
     internal: Vec<Sheet>,
+    /// 后台新登记的 `(原样式, 格式, 新样式)`；提交前要在现场样式表里得到相同编号
+    formats: Vec<(u16, String, u16)>,
 }
 
 fn within_grid(at: (u32, u32), rows: usize, cols: usize) -> bool {
@@ -552,7 +575,9 @@ fn prepare(
     internal: Vec<Sheet>,
     cancel: &AtomicBool,
 ) -> Result<PreparedImport, String> {
+    let Input { request: input, mut styles, date_system, can_format } = input;
     let mut result = before.reorder_snapshot();
+    let mut formats = Vec::new();
     let allow_cow = target.room.is_none();
     let mut keys = Vec::new();
     let mut total_touched: usize = 0;
@@ -568,9 +593,9 @@ fn prepare(
     };
     let mut refresh_sizes = None;
     let mut registration = None;
-    let linking = matches!(&input, Input::Link(_));
+    let linking = matches!(&input, Request::Link(_));
     let (label, status) = match input {
-        Input::Import {
+        Request::Import {
             path,
             delim,
             header,
@@ -655,8 +680,10 @@ fn prepare(
                 (0, 0),
                 target.at,
                 key_limit,
+                Some(date_system),
                 &|| !cancel.load(Ordering::Relaxed),
             )?;
+            formats.extend(imported.formats.apply(&mut result, &mut styles, can_format)?);
             let rows = imported.rows;
             let cols = imported.cols;
             if rows == 0 {
@@ -690,8 +717,8 @@ fn prepare(
             });
             ("导入 CSV", format!("已导入 {} 行 × {} 列", size.0, size.1))
         }
-        Input::Refresh | Input::Link(_) => {
-            if let Input::Link(source) = input {
+        Request::Refresh | Request::Link(_) => {
+            if let Request::Link(source) = input {
                 sources = vec![source];
             }
             let old_sizes = sizes(&sources);
@@ -739,6 +766,7 @@ fn prepare(
                             (src.rows, src.cols),
                             src.at,
                             src_key_limit,
+                            Some(date_system),
                             &|| !cancel.load(Ordering::Relaxed),
                         )?;
                         let rows = imported.rows;
@@ -750,6 +778,7 @@ fn prepare(
                         ) {
                             return Err("数据超出工作表边界".into());
                         }
+                        formats.extend(imported.formats.apply(&mut scratch_sheet, &mut styles, can_format)?);
                         result = scratch_sheet;
                         total_touched = total_touched.saturating_add(imported.total_cells);
                         if allow_cow
@@ -1004,6 +1033,7 @@ fn prepare(
         status,
         internal,
         registration,
+        formats,
     })
 }
 
@@ -1023,8 +1053,8 @@ impl SheetApp {
         }
         self.dialogs.data.csv_dlg = None;
         let before = before.unwrap_or_else(|| self.wb.sheet(target.sheet).reorder_snapshot());
-        let refreshing = matches!(&input, Input::Refresh);
-        let link = if let Input::Link(src) = &input { Some(src) } else { None };
+        let refreshing = matches!(&input.request, Request::Refresh);
+        let link = if let Request::Link(src) = &input.request { Some(src) } else { None };
         let linking = link.is_some();
         let internal = if refreshing || linking {
             self.wb
@@ -1048,6 +1078,14 @@ impl SheetApp {
         let worker_path = path.clone();
         let worker_sources = sources.clone();
         let worker_target = target.clone();
+        let input = Input {
+            styles: self.wb.styles.clone(),
+            date_system: self.wb.date_system,
+            // 房间里导入只同步单元格内容，不改格式。
+            can_format: target.room.is_none()
+                && !self.needs_format_cells_permission(target.sheet, |_, _| true),
+            ..input
+        };
         self.status = "正在准备外部数据…".into();
         self.app.csv_job = Some(PendingImport {
             target,
@@ -1080,13 +1118,14 @@ impl SheetApp {
             return;
         };
         self.start_import_from(
-            Input::Import {
+            Request::Import {
                 path: dlg.path.clone(),
                 delim: dlg.delim,
                 header: dlg.header,
                 opts,
                 parsed: Some(parsed),
-            },
+            }
+            .into(),
             dlg.target.clone(),
             dlg.before.take(),
         );
@@ -1107,13 +1146,14 @@ impl SheetApp {
             quote,
         };
         self.start_import(
-            Input::Import {
+            Request::Import {
                 path: path.to_owned(),
                 delim,
                 header,
                 opts,
                 parsed: None,
-            },
+            }
+            .into(),
             Target::current(self, self.sel),
         );
     }
@@ -1137,21 +1177,22 @@ impl SheetApp {
             at: target.at, target_sheet: Some(self.wb.sheet(target.sheet).name.clone()),
             rows: 0, cols: 0, csv_opts: None,
         };
-        self.start_import(Input::Link(source), target);
+        self.start_import(Request::Link(source).into(), target);
     }
 
     pub(super) fn refresh_import(&mut self) {
         if !self.wb.sources.is_empty() {
-            self.start_import(Input::Refresh, Target::current(self, self.sel));
+            self.start_import(Request::Refresh.into(), Target::current(self, self.sel));
         } else if let Some((path, r, c)) = self.doc.analysis.last_import.clone() {
             self.start_import(
-                Input::Import {
+                Request::Import {
                     path,
                     delim: ',',
                     header: false,
                     opts: CsvOpts::default(),
                     parsed: None,
-                },
+                }
+                .into(),
                 Target::current(self, (r, c)),
             );
         } else {
@@ -1217,7 +1258,14 @@ impl SheetApp {
             } else {
                 live.csv_inputs_match(&update.before, &update.keys)
             };
-        if source_changed || !inputs_ok {
+        // 识别出的日期和金额格式在后台按当时的样式表编号，现场必须得到同样的编号。
+        let mut styles = self.wb.styles.clone();
+        let formats_ok = update.formats.is_empty()
+            || (live.same_style_sources(&update.before)
+                && update.formats.iter().all(|(base, format, id)| {
+                    styles.derive_format(*base, format).as_ref() == Ok(id)
+                }));
+        if source_changed || !inputs_ok || !formats_ok {
             self.status = "来源表或目标表已改变，请重新操作".into();
             crate::recalc_sched::dispose_large_value(update);
             return;
@@ -1238,6 +1286,9 @@ impl SheetApp {
         if !preflight_ok {
             crate::recalc_sched::dispose_large_value(update);
             return;
+        }
+        if !update.formats.is_empty() {
+            self.wb.styles = styles;
         }
         let audit_before = self
             .doc
@@ -1957,13 +2008,14 @@ mod tests {
         let target = Target::current(&app, (0, 0));
         let cancel = AtomicBool::new(false);
         let prepared = prepare(
-            Input::Import {
+            Request::Import {
                 path: path.clone(),
                 delim: ',',
                 header: false,
                 opts: CsvOpts::default(),
                 parsed: None,
-            },
+            }
+            .into(),
             target.clone(),
             None,
             Vec::new(),
@@ -2008,7 +2060,7 @@ mod tests {
         }
         std::fs::write(&path, &csv_updated).unwrap();
         let prep_ref = prepare(
-            Input::Refresh,
+            Request::Refresh.into(),
             Target::current(&app, (0, 0)),
             app.wb.path.clone(),
             app.wb.sources.clone(),

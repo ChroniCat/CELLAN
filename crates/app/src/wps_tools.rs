@@ -3104,6 +3104,7 @@ impl SheetApp {
                     .unwrap_or_default();
                 let rr = dst_rows.at(i as u32);
                 let cc = c0 + j as u32;
+                let mut text_style = None;
                 if !matches!(mode, 3 | 9) {
                     let mut input = cell;
                     if matches!(mode, 1 | 5 | 6) {
@@ -3120,6 +3121,10 @@ impl SheetApp {
                     if matches!(mode, 1 | 2 | 5) {
                         input.value = input.value.without_character_formatting();
                     }
+                    if lp.text.plain || matches!(mode, 1 | 2) {
+                        let base = self.wb.sheet(si).style_of(rr, cc);
+                        text_style = lp.text.land((src_i, src_j), &mut input, base, &mut self.wb.styles);
+                    }
                     let sh = self.wb.sheet_mut(si);
                     if !sh.is_redundant_spill_clear(rr, cc, &input) {
                         let declared = if transpose { lp.declarations.at(j, i) } else { lp.declarations.at(i, j) };
@@ -3127,7 +3132,8 @@ impl SheetApp {
                     }
                 }
                 let style = match mode {
-                    1 | 2 | 9 => None,
+                    _ if lp.text.plain && mode != 3 => text_style,
+                    1 | 2 | 9 => text_style,
                     3 => {
                         let dst_sid = self.wb.sheet(si).style_of(rr, cc);
                         Some(self.paste_only_format_id_on(si, dst_sid, sid))
@@ -3223,6 +3229,7 @@ impl SheetApp {
             rect: new_rect,
             original_rows: lp.original_rows,
             cells: lp.cells,
+            text: lp.text,
             mode,
             before: new_before,
             popup_open: false,

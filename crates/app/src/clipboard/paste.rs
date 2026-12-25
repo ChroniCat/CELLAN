@@ -188,8 +188,19 @@ impl SheetApp {
     }
 
     /// values_only=true 时只贴值（不贴公式和格式）
+    /// 系统剪贴板文本 → 粘贴矩阵。与普通粘贴共用同一个解析器，保留中间空行。
+    pub(crate) fn parse_clip_text(text: &str, sys: sheetcore::model::DateSystem) -> super::text::ClipTable {
+        Self::parse_tsv(text, sys, None).unwrap_or_default()
+    }
+
+    /// 当前表受保护且不许改格式时，粘贴文字也不能改格式。
+    pub(crate) fn lock_clip_text_formats(&self, text: &mut super::text::ClipText) {
+        text.formats_locked = self.needs_format_cells_permission(self.sheet_idx, |_, _| true);
+    }
+
     pub(crate) fn clip_paste(&mut self, values_only: bool, text: Option<String>) {
         let ready_tsv = super::BackgroundPaste::take_ready_tsv(&mut self.clipboard.bg_paste);
+        let date_system = self.wb.date_system;
         let owns_range = ready_tsv.is_none() && self.deferred_clip_current() == Some(true);
         if ready_tsv.is_none()
             && let Some((range, sc1, sc2, clip_has_merges)) = self
@@ -366,6 +377,7 @@ impl SheetApp {
                                     let decoded = String::from_utf16_lossy(&words);
                                     let res = Self::parse_tsv_checked(
                                         &decoded,
+                                        date_system,
                                         MAX_TSV_INPUT_BYTES,
                                         MAX_TSV_PARSE_CELLS,
                                     )
@@ -424,6 +436,7 @@ impl SheetApp {
             }
         }
         let mut tsv_paste = false;
+        let mut clip_text = super::text::ClipText::default();
         let mut rows: Vec<Vec<(sheetcore::model::Cell, u16)>> = Vec::new();
         let mut pasted_merges: Vec<(u32, u32, u32, u32)> = Vec::new();
         let mut pasted_clip_notes: Vec<(u32, u32, sheetcore::notes::Note)> = Vec::new();
@@ -441,8 +454,8 @@ impl SheetApp {
 
         // Borrow the previous block only when it will actually be pasted. External plain
         // text must not copy or reformat the last internal selection.
-        if let Some(bg_rows) = ready_tsv {
-            rows = bg_rows;
+        if let Some(table) = ready_tsv {
+            (rows, clip_text) = (table.rows, table.text);
             tsv_paste = true;
         } else if let Some(clip) = self.clipboard.clip.as_ref().filter(|_| use_internal) {
             if clip.cut && !self.cut_source_matches(clip) {
@@ -538,14 +551,14 @@ impl SheetApp {
                 let tx = self.begin_background_paste_payload(values_only, None);
                 self.status = format!("正在后台解析剪贴板文本（{mb:.1} MB）…");
                 crate::bg_gate::spawn_named("cellan-clipboard-paste", move || {
-                    let res = Self::parse_tsv_checked(&t, MAX_TSV_INPUT_BYTES, MAX_TSV_PARSE_CELLS)
+                    let res = Self::parse_tsv_checked(&t, date_system, MAX_TSV_INPUT_BYTES, MAX_TSV_PARSE_CELLS)
                         .map(super::sparse::BackgroundPastePayload::Tsv);
                     let _ = tx.send(res);
                 });
                 return;
             }
-            match Self::parse_tsv_checked(&t, MAX_TSV_INPUT_BYTES, MAX_TSV_PARSE_CELLS) {
-                Ok(parsed) => rows = parsed,
+            match Self::parse_tsv_checked(&t, date_system, MAX_TSV_INPUT_BYTES, MAX_TSV_PARSE_CELLS) {
+                Ok(table) => (rows, clip_text) = (table.rows, table.text),
                 Err(msg) => {
                     self.status = msg;
                     return;
@@ -563,8 +576,9 @@ impl SheetApp {
         if rows.is_empty() {
             return;
         }
+        self.lock_clip_text_formats(&mut clip_text);
         if !self.doc.view.extra_sel.is_empty() {
-            self.clip_paste_tsv_multi(&rows, values_only);
+            self.clip_paste_tsv_multi(&rows, &clip_text, values_only);
             return;
         }
 
@@ -1579,6 +1593,14 @@ impl SheetApp {
                     let rr = r + i as u32;
                     for (j, (cell, st)) in row.iter().enumerate() {
                         let cc = c + j as u32;
+                        let mut landed = None;
+                        let mut text_style = None;
+                        if tsv_paste {
+                            let base = sh.style_of(rr, cc);
+                            let own = landed.insert(cell.clone());
+                            text_style = clip_text.land((i, j), own, base, &mut styles);
+                        }
+                        let cell = landed.as_ref().unwrap_or(cell);
                         let need_sample = sample.len() < sheetcore::revision::MAX_CELLS;
                         let (prev_cell, prev_st) = if need_sample || (policy.writes_styles() && dst_protected) {
                             (
@@ -1599,14 +1621,14 @@ impl SheetApp {
                         } else {
                             *st
                         };
-                        let st = &eff_st;
+                        let st = &text_style.unwrap_or(eff_st);
                         sh.set_with_dynamic_declaration(
                             rr,
                             cc,
                             cell.clone(),
                             policy.carries_dynamic_declaration() && declarations.at(i, j),
                         );
-                        let new_st = if policy.writes_styles() {
+                        let new_st = if policy.writes_styles() || text_style.is_some() {
                             sh.set_style(rr, cc, *st);
                             *st
                         } else if need_sample {
@@ -1966,14 +1988,23 @@ impl SheetApp {
                 } else {
                     *st
                 };
-                let st = &eff_st;
+                let mut landed;
+                let (cell, text_style) = if tsv_paste {
+                    landed = cell.clone();
+                    let base = self.wb.sheet(si).style_of(rr, cc);
+                    let style = clip_text.land((i, j), &mut landed, base, &mut self.wb.styles);
+                    (&landed, style)
+                } else {
+                    (cell, None)
+                };
+                let st = &text_style.unwrap_or(eff_st);
                 self.wb.sheet_mut(si).set_with_dynamic_declaration(
                     rr,
                     cc,
                     cell.clone(),
                     policy.carries_dynamic_declaration() && declarations.at(i, j),
                 );
-                if policy.writes_styles() {
+                if policy.writes_styles() || text_style.is_some() {
                     self.wb.sheet_mut(si).set_style(rr, cc, *st);
                 }
             }
@@ -2046,6 +2077,7 @@ impl SheetApp {
                 selection: self.paste_selection_stamp(),
                 rect: (dst_rows.as_ref().map_or(r, |v| v[0]), c, target_last_row, c + w - 1),
                 cells: rows,
+                text: clip_text,
                 mode: if values_only { 1 } else { 0 },
                 before: paste_before,
                 popup_open: false,
@@ -2208,6 +2240,7 @@ impl SheetApp {
         fallback_text: Option<String>,
         allow_bg: bool,
     ) -> bool {
+        let date_system = self.wb.date_system;
         let nul_len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
         let frag = office_clipboard::extract_html_fragment_bytes(&raw[..nul_len]);
         if frag.len() > office_clipboard::MAX_HTML_INPUT_BYTES {
@@ -2229,7 +2262,7 @@ impl SheetApp {
                     }
                     None => {
                         if let Some(t) = fallback_text.filter(|s| !s.is_empty()) {
-                            Self::parse_tsv_checked(&t, MAX_TSV_INPUT_BYTES, MAX_TSV_PARSE_CELLS)
+                            Self::parse_tsv_checked(&t, date_system, MAX_TSV_INPUT_BYTES, MAX_TSV_PARSE_CELLS)
                                 .map(super::sparse::BackgroundPastePayload::Tsv)
                         } else {
                             #[cfg(not(test))]
@@ -2251,6 +2284,7 @@ impl SheetApp {
                                         } else {
                                             Self::parse_tsv_checked(
                                                 &decoded,
+                                                date_system,
                                                 MAX_TSV_INPUT_BYTES,
                                                 MAX_TSV_PARSE_CELLS,
                                             )
@@ -2419,6 +2453,7 @@ impl SheetApp {
         if use_internal && !self.refresh_cut_sheet() {
             return;
         }
+        let mut clip_text = super::text::ClipText::default();
         let values: Vec<Vec<sheetcore::Value>> = if use_internal {
             let Some(clip) = self.clipboard.clip.as_ref() else {
                 self.status = "剪贴板是空的".into();
@@ -2459,10 +2494,11 @@ impl SheetApp {
                 return;
             }
             let mut tmp_styles = self.wb.styles.clone();
-            let Some(grid) = self.materialize_rich_clipboard_matrix(rich, &mut tmp_styles) else {
+            let Some(table) = self.materialize_rich_clipboard_matrix(rich, &mut tmp_styles) else {
                 return;
             };
-            grid.into_iter()
+            clip_text = table.text;
+            table.rows.into_iter()
                 .map(|row| {
                     row.into_iter()
                         .map(|(cell, _)| cell.value.without_character_formatting())
@@ -2470,7 +2506,9 @@ impl SheetApp {
                 })
                 .collect()
         } else if let Some(t) = ext_text.filter(|s| !s.is_empty()) {
-            Self::parse_clip_text(&t)
+            let table = Self::parse_clip_text(&t, self.wb.date_system);
+            clip_text = table.text;
+            table.rows
                 .into_iter()
                 .map(|row| {
                     row.into_iter()
@@ -2591,7 +2629,8 @@ impl SheetApp {
             return;
         };
 
-        let mut writes = Vec::with_capacity(target.cell_count() as usize);
+        self.lock_clip_text_formats(&mut clip_text);
+        let mut landing = Vec::with_capacity(target.cell_count() as usize);
         match &target {
             VisiblePasteTarget::Grid { rows, cols, .. } => {
                 for r_run in rows.runs() {
@@ -2608,14 +2647,7 @@ impl SheetApp {
                                     .filter(|_| !slave)
                                     .cloned()
                                     .unwrap_or(sheetcore::Value::Empty);
-                                writes.push(sheetcore::tx::CellWrite::cell(
-                                    rr,
-                                    cc,
-                                    Cell {
-                                        value: val,
-                                        formula: None,
-                                    },
-                                ));
+                                landing.push((rr, cc, (li as usize, lj as usize), val));
                             }
                         }
                     }
@@ -2638,17 +2670,22 @@ impl SheetApp {
                 coords.dedup();
                 for (rr, cc) in coords {
                     let slave = super::is_merge_slave(self.wb.sheet(si), rr, cc);
-                    writes.push(sheetcore::tx::CellWrite::cell(
-                        rr,
-                        cc,
-                        Cell {
-                            value: if slave { sheetcore::Value::Empty } else { val.clone() },
-                            formula: None,
-                        },
-                    ));
+                    let val = if slave { sheetcore::Value::Empty } else { val.clone() };
+                    landing.push((rr, cc, (0, 0), val));
                 }
             }
         }
+        let writes = landing
+            .into_iter()
+            .map(|(rr, cc, source, value)| {
+                let mut cell = Cell { value, formula: None };
+                let base = self.wb.sheet(si).style_of(rr, cc);
+                match clip_text.land(source, &mut cell, base, &mut self.wb.styles) {
+                    Some(style) => sheetcore::tx::CellWrite::cell_and_style(rr, cc, cell, style),
+                    None => sheetcore::tx::CellWrite::cell(rr, cc, cell),
+                }
+            })
+            .collect();
 
         let en = crate::i18n::is_en();
         let label = crate::i18n::pick("粘贴值到可见单元格", "Paste Values to Visible Cells");
@@ -3157,6 +3194,7 @@ impl SheetApp {
             sheet: self.sheet_idx,
             policy,
             matrix: &matrix,
+            text: None,
             pre_transpose_tile: (base_h, base_w),
             source_styles,
             styles_already_in_wb: staged_styles.is_none(),
@@ -3186,7 +3224,12 @@ impl SheetApp {
         self.paste_multi_selection_exec(source, cross_book, label, zh, en);
     }
 
-    fn clip_paste_tsv_multi(&mut self, rows: &[Vec<(Cell, u16)>], values_only: bool) {
+    fn clip_paste_tsv_multi(
+        &mut self,
+        rows: &[Vec<(Cell, u16)>],
+        text: &super::text::ClipText,
+        values_only: bool,
+    ) {
         let base_h = rows.len() as u32;
         let base_w = rows.iter().map(Vec::len).max().unwrap_or(0) as u32;
         let policy = CellTransferPolicy::for_op(TransferOpKind::for_paste(false, values_only, true));
@@ -3195,6 +3238,7 @@ impl SheetApp {
             sheet: self.sheet_idx,
             policy,
             matrix: rows,
+            text: Some(text),
             pre_transpose_tile: (base_h, base_w),
             source_styles: &styles,
             styles_already_in_wb: true,
@@ -3307,47 +3351,34 @@ impl SheetApp {
 
     pub(super) fn parse_tsv_checked(
         text: &str,
+        date_system: sheetcore::model::DateSystem,
         max_bytes: usize,
         max_cells: usize,
-    ) -> Result<Vec<Vec<(sheetcore::model::Cell, u16)>>, String> {
-        Self::parse_tsv_impl(text, Some((max_bytes, max_cells)))
+    ) -> Result<super::text::ClipTable, String> {
+        Self::parse_tsv(text, date_system, Some((max_bytes, max_cells)))
     }
 
-    fn parse_tsv(text: &str) -> Vec<Vec<(sheetcore::model::Cell, u16)>> {
-        Self::parse_tsv_impl(text, None).unwrap_or_default()
-    }
-
-    fn parse_tsv_impl(
+    pub(super) fn parse_tsv(
         text: &str,
+        date_system: sheetcore::model::DateSystem,
         limits: Option<(usize, usize)>,
-    ) -> Result<Vec<Vec<(sheetcore::model::Cell, u16)>>, String> {
+    ) -> Result<super::text::ClipTable, String> {
         if let Some((max_bytes, _)) = limits
             && text.len() > max_bytes
         {
             return Err(format_tsv_size_limit_msg(text.len(), max_bytes));
         }
-        fn cell_of(field: &str, quoted: bool) -> (sheetcore::model::Cell, u16) {
-            let leading_zero = field.len() > 1
-                && field.starts_with('0')
-                && field.as_bytes()[1..].iter().all(u8::is_ascii_digit);
-            let cell = if !quoted && field.starts_with('=') {
-                sheetcore::model::Cell {
-                    value: sheetcore::model::Value::Text(field.into()),
-                    formula: Some(field.into()),
-                }
-            } else if quoted || leading_zero {
-                sheetcore::model::Cell {
-                    value: sheetcore::model::Value::Text(field.into()),
-                    formula: None,
-                }
+        let mut clip_text = super::text::ClipText::plain();
+        let mut cell_of = |at: (usize, usize), field: &str, quoted: bool| {
+            let formula = !quoted && field.starts_with('=');
+            let value = if quoted || formula {
+                sheetcore::model::Value::Text(field.into())
             } else {
-                sheetcore::model::Cell {
-                    value: sheetcore::model::Value::parse_input(field),
-                    formula: None,
-                }
+                clip_text.read(at.0 as u32, at.1 as u32, field, date_system)
             };
-            (cell, 0u16)
-        }
+            let formula = formula.then(|| field.into());
+            (sheetcore::model::Cell { value, formula }, 0u16)
+        };
 
         let max_cells = limits.map(|(_, c)| c);
         let bytes = text.as_bytes();
@@ -3381,7 +3412,7 @@ impl SheetApp {
                         return Err("剪贴板文本超出工作表列上限，已中止粘贴".to_string());
                     }
                 }
-                row.push(cell_of($slice, $quoted));
+                row.push(cell_of((rows.len(), row.len()), $slice, $quoted));
             }};
         }
         macro_rules! push_row {
@@ -3507,12 +3538,8 @@ impl SheetApp {
             }
             rows.push(row);
         }
-        Ok(rows)
-    }
-
-    /// 系统剪贴板文本 → 粘贴矩阵。与普通粘贴共用 parse_tsv，保留中间空行。
-    pub(crate) fn parse_clip_text(text: &str) -> Vec<Vec<(sheetcore::model::Cell, u16)>> {
-        Self::parse_tsv(text)
+        let text = clip_text.finish(&rows);
+        Ok(super::text::ClipTable { rows, text })
     }
 
     /// 判断当前内部剪贴板是否包含可直接「插入已复制/已剪切的行或列」的整行/整列快照。
@@ -4046,7 +4073,7 @@ mod tsv_tests {
     #[test]
     fn parse_tsv_handles_crlf_quotes_newlines_formulas_and_leading_zeros() {
         let input = "00123\t=SUM(A1:A2)\t\"line1\n\"\"quoted\"\"\"\r\n42\t中文\t\r\n";
-        let rows = SheetApp::parse_clip_text(input);
+        let rows = SheetApp::parse_clip_text(input, Default::default()).rows;
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].len(), 3);
         assert_eq!(rows[0][0].0.value, Value::Text("00123".into()));

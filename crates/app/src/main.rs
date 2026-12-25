@@ -6953,7 +6953,7 @@ impl SheetApp {
             return;
         }
         let overwritten = plan.preview.overwritten;
-        let split_paste = plan.into_sheet_paste_intent(self.wb.sheet(si), si);
+        let split_paste = plan.into_sheet_paste_intent(self.wb.sheet(si), &self.wb.styles, si);
         let mut req = crate::tx_exec::AccessRequirements::for_sheet(si)
             .with_content_rect((dst_r1, dst_c1, dst_r2, dst_c2));
         if split_paste.has_style_or_rich_change {

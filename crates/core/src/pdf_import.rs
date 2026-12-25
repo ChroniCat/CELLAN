@@ -5373,24 +5373,13 @@ fn is_preserved_code_or_long_id(trimmed: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let body = trimmed
-        .strip_prefix('-')
-        .or_else(|| trimmed.strip_prefix('+'))
-        .unwrap_or(trimmed);
-    // 1. Leading-zero integer code (e.g. "00123", "01", "0000") — note "0" and "0.5" are NOT preserved as text.
-    if body.len() >= 2
-        && body.starts_with('0')
-        && body.as_bytes()[1].is_ascii_digit()
-        && body.bytes().all(|b| b.is_ascii_digit())
+    if crate::input_parse::is_leading_zero_code(trimmed)
+        || crate::input_parse::is_long_digit_code(trimmed)
     {
         return true;
     }
-    // 2. >= 16 ASCII digits pure numeric ID / bank card / order ID (IEEE 754 f64 loses precision above 15 digits!)
-    let digits_only = body.bytes().all(|b| b.is_ascii_digit());
-    if digits_only && body.len() >= 16 {
-        return true;
-    }
-    // 3. 18-digit resident ID ending with X/x
+    let body = trimmed.strip_prefix(['-', '+']).unwrap_or(trimmed);
+    // 18-digit resident ID ending with X/x
     if body.len() == 18
         && body[..17].bytes().all(|b| b.is_ascii_digit())
         && matches!(body.as_bytes()[17], b'X' | b'x')

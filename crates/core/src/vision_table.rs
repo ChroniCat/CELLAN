@@ -14,7 +14,7 @@
 //! 5. `Sheet`, detached `Workbook`, and `SheetPasteIntent` builders for atomic single-undo commits.
 
 use crate::formula::functions::date_to_serial_in;
-use crate::input_parse::parse_cell_input;
+use crate::input_parse::parse_external_text;
 use crate::merges::{MergeRect, Merges};
 use crate::model::{Cell, DateSystem, Sheet, Value, Workbook};
 use crate::style::{CellStyle, StyleTable};
@@ -908,51 +908,6 @@ pub fn parse_vision_table(raw: &str) -> Result<VisionTable> {
 // Smart Value Typing
 // ============================================================================
 
-fn looks_like_leading_zero_code(t: &str) -> bool {
-    let body = t
-        .strip_prefix('-')
-        .or_else(|| t.strip_prefix('+'))
-        .unwrap_or(t);
-    body.len() >= 2 && body.starts_with('0') && body.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn looks_like_long_digit_id(t: &str) -> bool {
-    let body = t
-        .strip_prefix('-')
-        .or_else(|| t.strip_prefix('+'))
-        .unwrap_or(t);
-    // Pure integer string with >= 16 digits (e.g. bank card, 18-digit ID, long order code)
-    // or plain decimal with >= 16 integer digits that would lose precision in IEEE-754 f64.
-    if body.len() >= 16 && body.bytes().all(|b| b.is_ascii_digit()) {
-        return true;
-    }
-    if let Some((int_part, frac_part)) = body.split_once('.')
-        && int_part.len() >= 16
-        && int_part.bytes().all(|b| b.is_ascii_digit())
-        && frac_part.bytes().all(|b| b.is_ascii_digit())
-    {
-        return true;
-    }
-    false
-}
-
-/// Detects short `m/d` or `m-d` tokens (like `1/2`, `3-4`) that should stay text in
-/// OCR'd tables rather than being silently rewritten as current-year dates.
-fn looks_like_ambiguous_short_md(t: &str) -> bool {
-    for sep in ['/', '-'] {
-        if let Some((a, b)) = t.split_once(sep)
-            && !b.contains(sep)
-            && (1..=2).contains(&a.len())
-            && (1..=2).contains(&b.len())
-            && a.bytes().all(|c| c.is_ascii_digit())
-            && b.bytes().all(|c| c.is_ascii_digit())
-        {
-            return true;
-        }
-    }
-    false
-}
-
 /// Parses dot-separated full dates like `2026.12.23` or `2026.5.1`.
 fn parse_dot_ymd(t: &str, date_system: DateSystem) -> Option<(Value, String)> {
     let mut parts = t.split('.');
@@ -1021,14 +976,9 @@ pub fn parse_smart_cell_value(
             None,
         );
     }
-    // Security & fidelity guards: never turn OCR text into executable formulas,
-    // never strip leading zeros from codes, never truncate >=16-digit IDs/cards,
-    // and never misinterpret ratios like "1/2" or "3-4" as dates.
-    if trimmed.starts_with('=')
-        || looks_like_leading_zero_code(trimmed)
-        || looks_like_long_digit_id(trimmed)
-        || looks_like_ambiguous_short_md(trimmed)
-    {
+    // Never turn OCR text into executable formulas. The shared external-text rule below keeps
+    // codes, long IDs and ratios like "1/2" as text.
+    if trimmed.starts_with('=') {
         return (
             Cell {
                 value: Value::Text(trimmed.into()),
@@ -1046,7 +996,7 @@ pub fn parse_smart_cell_value(
             Some(fmt),
         );
     }
-    let parsed = parse_cell_input(trimmed, "", date_system);
+    let parsed = parse_external_text(trimmed, "", date_system);
     (
         Cell {
             value: parsed.value,

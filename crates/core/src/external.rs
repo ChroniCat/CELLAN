@@ -7,7 +7,9 @@
 //! 数据源信息存在工作簿的自定义名称里（`_sc_src_1` …），文本是一个字符串常量，
 //! Excel 打开时只会看到几个名字，不影响任何计算。
 
-use crate::model::{Cell, Sheet, Value};
+use crate::model::{Cell, DateSystem, Sheet, Value};
+use crate::style::StyleTable;
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
@@ -1050,6 +1052,24 @@ pub fn import_csv_opts(
     old: (u32, u32),
     at: (u32, u32),
 ) -> std::io::Result<(u32, u32, crate::csv::Encoding)> {
+    let (imported, used) =
+        read_csv_file(sheet, path, delim, header, encoding, text_cols, quote, old, at, None)?;
+    Ok((imported.rows, imported.cols, used))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_csv_file(
+    sheet: &mut Sheet,
+    path: &str,
+    delim: char,
+    header: bool,
+    encoding: Option<crate::csv::Encoding>,
+    text_cols: &[u32],
+    quote: char,
+    old: (u32, u32),
+    at: (u32, u32),
+    date_system: Option<DateSystem>,
+) -> std::io::Result<(CsvParallelImport, crate::csv::Encoding)> {
     let bytes = std::fs::read(path)?;
     let (text, used, had_errors) = crate::csv::decode_cow(&bytes, encoding);
     if had_errors {
@@ -1058,46 +1078,133 @@ pub fn import_csv_opts(
             "CSV 编码无法完整解码（文件可能不是声明的编码）",
         ));
     }
-    let (rows, cols, _keys) =
-        import_csv_str_parallel(sheet, &text, delim, quote, header, text_cols, old, at, &|| true)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    Ok((rows, cols, used))
+    let imported = import_csv_str_parallel_with_key_limit(
+        sheet, &text, delim, quote, header, text_cols, old, at, Some(0), date_system, &|| true,
+    )
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok((imported, used))
 }
 
+/// 没有前导零、不超过 15 位的纯整数。大文件里最常见，先走这条快路。
 #[inline]
-fn fast_parse_csv_number(t: &str, was_quoted: bool) -> Option<f64> {
+fn fast_parse_csv_integer(t: &str) -> Option<f64> {
     let bytes = t.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-    let (neg, digits) = match bytes[0] {
+    let (neg, digits) = match bytes.first()? {
         b'-' => (true, &bytes[1..]),
         b'+' => (false, &bytes[1..]),
         _ => (false, bytes),
     };
-    if digits.is_empty() {
+    if digits.is_empty()
+        || digits.len() > 15
+        || (digits.len() > 1 && digits[0] == b'0')
+        || !digits.iter().all(u8::is_ascii_digit)
+    {
         return None;
     }
-    if digits.iter().all(|b| b.is_ascii_digit()) {
-        // 超过 15 位纯整数（如 18 位身份证号/银行卡号）转 f64 会静默截断末尾精度，必须保留文本；
-        // 带引号的前导零编码（如 "00123"）同样保留文本。
-        if digits.len() > 15 || (was_quoted && digits.len() > 1 && digits[0] == b'0') {
-            return None;
-        }
-        let mut acc: u64 = 0;
-        for &b in digits {
-            acc = acc * 10 + u64::from(b - b'0');
-        }
-        let val = acc as f64;
-        return Some(if neg { -val } else { val });
+    let acc = digits.iter().fold(0u64, |acc, b| acc * 10 + u64::from(b - b'0'));
+    let val = acc as f64;
+    Some(if neg { -val } else { val })
+}
+
+/// 一个字段里认出的数字格式。日期另存原文：格式写不进去时日期只能保留原文。
+struct FieldFormat {
+    format: String,
+    date_text: String,
+}
+
+/// 导入时从文字里认出的数字格式（日期、百分比、金额）。相同格式只存一份。
+#[derive(Clone, Debug, Default)]
+pub struct CellFormats {
+    names: Vec<String>,
+    /// (行, 列, `names` 下标, 日期原文在 `dates` 里的结尾)
+    cells: Vec<(u32, u32, u32, usize)>,
+    dates: String,
+}
+
+impl CellFormats {
+    fn push(&mut self, r: u32, c: u32, format: &str, date_text: &str) {
+        let id = self.names.iter().position(|n| n == format).unwrap_or_else(|| {
+            self.names.push(format.to_owned());
+            self.names.len() - 1
+        });
+        self.dates.push_str(date_text);
+        self.cells.push((r, c, id as u32, self.dates.len()));
     }
-    if bytes
-        .iter()
-        .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E'))
-    {
-        return t.parse::<f64>().ok().filter(|n| n.is_finite());
+
+    fn append(&mut self, other: Self) {
+        if self.cells.is_empty() {
+            *self = other;
+            return;
+        }
+        for (r, c, name, date_text) in other.iter() {
+            self.push(r, c, &other.names[name as usize], date_text);
+        }
     }
-    None
+
+    fn iter(&self) -> impl Iterator<Item = (u32, u32, u32, &str)> {
+        let mut start = 0;
+        self.cells.iter().map(move |&(r, c, name, end)| {
+            let date_text = &self.dates[start..end];
+            start = end;
+            (r, c, name, date_text)
+        })
+    }
+
+    /// 把格式写进工作表：用户设过的格式保持不变，只有日期会换掉非日期格式。
+    /// 样式先在副本里登记，样式表已满时返回错误，工作表不变。
+    /// 返回新登记的 `(原样式, 格式, 新样式)`，后台准备的结果据此和现场样式表核对。
+    ///
+    /// `can_format` 为假（没有格式权限、协作房间里）时不改格式：金额和百分比照样是数字，
+    /// 目标格不是日期格式的日期改回原文，免得显示成五位数字。
+    pub fn apply(
+        &self,
+        sheet: &mut Sheet,
+        styles: &mut StyleTable,
+        can_format: bool,
+    ) -> Result<Vec<(u16, String, u16)>, String> {
+        if !can_format {
+            self.keep_date_texts(sheet, styles);
+            return Ok(Vec::new());
+        }
+        let mut palette = styles.clone();
+        let mut ids: HashMap<(u16, u32), Option<u16>> = HashMap::new();
+        let mut derived = Vec::new();
+        let mut writes = Vec::with_capacity(self.cells.len());
+        for (r, c, name, _) in self.iter() {
+            let base = sheet.style_of(r, c);
+            let id = match ids.entry((base, name)) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let format = &self.names[name as usize];
+                    let current = &palette.get(base).format;
+                    let id = if crate::input_parse::applies_external_format(current, format) {
+                        let id = palette.derive_format(base, format)?;
+                        derived.push((base, format.clone(), id));
+                        Some(id)
+                    } else {
+                        None
+                    };
+                    *e.insert(id)
+                }
+            };
+            if let Some(id) = id {
+                writes.push((r, c, id));
+            }
+        }
+        for (r, c, id) in writes {
+            sheet.set_style(r, c, id);
+        }
+        *styles = palette;
+        Ok(derived)
+    }
+
+    fn keep_date_texts(&self, sheet: &mut Sheet, styles: &StyleTable) {
+        for (r, c, _, date_text) in self.iter().filter(|(.., date_text)| !date_text.is_empty()) {
+            if !crate::style::is_date_format(&styles.get(sheet.style_of(r, c)).format) {
+                sheet.set(r, c, Cell { value: Value::Text(date_text.into()), formula: None });
+            }
+        }
+    }
 }
 
 /// Output of [`import_csv_str_parallel_with_key_limit`].
@@ -1109,6 +1216,17 @@ pub struct CsvParallelImport {
     pub cols: u32,
     pub total_cells: usize,
     pub keys: Option<Vec<(u32, u32)>>,
+    /// 日期、百分比、金额的显示格式，由调用方用 [`CellFormats::apply`] 写进工作表
+    pub formats: CellFormats,
+}
+
+struct CsvChunk {
+    rows: usize,
+    cols: u32,
+    cells: usize,
+    columns: Vec<Vec<(u32, Cell)>>,
+    keys: Option<Vec<(u32, u32)>>,
+    formats: CellFormats,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1122,8 +1240,9 @@ fn parse_csv_slice_chunk<'a>(
     text_cols_extra: &[u32],
     at: (u32, u32),
     key_limit: Option<usize>,
+    date_system: Option<DateSystem>,
     keep_going: &(dyn Fn() -> bool + Sync),
-) -> Result<(usize, u32, usize, Vec<Vec<(u32, Cell)>>, Option<Vec<(u32, u32)>>), String> {
+) -> Result<CsvChunk, String> {
     let bytes = slice.as_bytes();
     let db = delim as u8;
     let qb = quote as u8;
@@ -1162,11 +1281,15 @@ fn parse_csv_slice_chunk<'a>(
     let mut field_start = 0usize;
     let mut field_end = 0usize;
 
+    let mut formats = CellFormats::default();
+    // 空行不占行号，格式先按本行暂存，写出这一行时再定坐标。
+    let mut row_formats: Vec<(u32, FieldFormat)> = Vec::new();
+
     let mut finish_field = |raw: &str,
-                            was_quoted: bool,
                             ci: usize,
                             ri: usize,
-                            row_cells: &mut Vec<Cell>| {
+                            row_cells: &mut Vec<Cell>,
+                            row_formats: &mut Vec<(u32, FieldFormat)>| {
         let cell = if header && ri == 0 {
             Cell {
                 value: text_value(raw),
@@ -1181,16 +1304,12 @@ fn parse_csv_slice_chunk<'a>(
             let t = raw.trim();
             if t.is_empty() {
                 Cell::default()
-            } else if let Some(n) = fast_parse_csv_number(t, was_quoted) {
-                Cell {
-                    value: Value::Number(n),
-                    formula: None,
-                }
             } else {
-                Cell {
-                    value: text_value(t),
-                    formula: None,
+                let (value, format) = parse_csv_field(t, date_system, &mut text_value);
+                if let Some(format) = format {
+                    row_formats.push((ci as u32, format));
                 }
+                Cell { value, formula: None }
             }
         };
         row_cells.push(cell);
@@ -1199,7 +1318,8 @@ fn parse_csv_slice_chunk<'a>(
     let mut flush_row = |ri: &mut usize,
                          first_was_quoted: bool,
                          first_raw_ws_only: bool,
-                         row_cells: &mut Vec<Cell>|
+                         row_cells: &mut Vec<Cell>,
+                         row_formats: &mut Vec<(u32, FieldFormat)>|
      -> Result<(), String> {
         let skip = row_cells.len() == 1 && !first_was_quoted && first_raw_ws_only;
         if skip {
@@ -1234,6 +1354,9 @@ fn parse_csv_slice_chunk<'a>(
                 keys.push((r_abs, c_abs));
             }
             col_batches[ci].push((r_abs, cell));
+        }
+        for (ci, format) in row_formats.drain(..) {
+            formats.push(r_abs, at.1 + ci, &format.format, &format.date_text);
         }
         *ri += 1;
         Ok(())
@@ -1309,7 +1432,7 @@ fn parse_csv_slice_chunk<'a>(
                 first_was_quoted = quoted_field;
                 first_raw_ws_only = !quoted_field && raw.trim().is_empty();
             }
-            finish_field(raw, quoted_field, ci, ri, &mut row_cells);
+            finish_field(raw, ci, ri, &mut row_cells, &mut row_formats);
             quoted_field = false;
             had_escaped_quote = false;
             closed = false;
@@ -1357,8 +1480,8 @@ fn parse_csv_slice_chunk<'a>(
                 first_was_quoted = quoted_field;
                 first_raw_ws_only = !quoted_field && raw.trim().is_empty();
             }
-            finish_field(raw, quoted_field, ci, ri, &mut row_cells);
-            flush_row(&mut ri, first_was_quoted, first_raw_ws_only, &mut row_cells)?;
+            finish_field(raw, ci, ri, &mut row_cells, &mut row_formats);
+            flush_row(&mut ri, first_was_quoted, first_raw_ws_only, &mut row_cells, &mut row_formats)?;
             quoted_field = false;
             had_escaped_quote = false;
             closed = false;
@@ -1398,17 +1521,18 @@ fn parse_csv_slice_chunk<'a>(
             first_was_quoted = quoted_field;
             first_raw_ws_only = !quoted_field && raw.trim().is_empty();
         }
-        finish_field(raw, quoted_field, ci, ri, &mut row_cells);
-        flush_row(&mut ri, first_was_quoted, first_raw_ws_only, &mut row_cells)?;
+        finish_field(raw, ci, ri, &mut row_cells, &mut row_formats);
+        flush_row(&mut ri, first_was_quoted, first_raw_ws_only, &mut row_cells, &mut row_formats)?;
     }
 
-    Ok((
-        ri - start_row,
-        max_cols,
-        cell_count,
-        col_batches,
-        collect_keys.then_some(keys),
-    ))
+    Ok(CsvChunk {
+        rows: ri - start_row,
+        cols: max_cols,
+        cells: cell_count,
+        columns: col_batches,
+        keys: collect_keys.then_some(keys),
+        formats,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1424,11 +1548,13 @@ pub fn import_csv_str_parallel(
     keep_going: &(dyn Fn() -> bool + Sync),
 ) -> Result<(u32, u32, Vec<(u32, u32)>), String> {
     let imported = import_csv_str_parallel_with_key_limit(
-        sheet, text, delim, quote, header, text_cols, old, at, None, keep_going,
+        sheet, text, delim, quote, header, text_cols, old, at, None, None, keep_going,
     )?;
     Ok((imported.rows, imported.cols, imported.keys.unwrap_or_default()))
 }
 
+/// `date_system` 为 `None` 表示调用方只有工作表、没有地方登记格式，这时日期、百分比和金额
+/// 保持文本，不会变成看不懂的数字。
 #[allow(clippy::too_many_arguments)]
 pub fn import_csv_str_parallel_with_key_limit(
     sheet: &mut Sheet,
@@ -1440,6 +1566,7 @@ pub fn import_csv_str_parallel_with_key_limit(
     old: (u32, u32),
     at: (u32, u32),
     key_limit: Option<usize>,
+    date_system: Option<DateSystem>,
     keep_going: &(dyn Fn() -> bool + Sync),
 ) -> Result<CsvParallelImport, String> {
     if !delim.is_ascii()
@@ -1453,7 +1580,8 @@ pub fn import_csv_str_parallel_with_key_limit(
         let mut keys = Vec::new();
         let mut collect_keys = key_limit != Some(0);
         let mut total_cells: usize = 0;
-        let (rows, cols) = visit_csv_records(records, header, text_cols, old, at, |r, c, cell| {
+        let mut formats = CellFormats::default();
+        let write = |r, c, cell, format: Option<FieldFormat>| {
             if total_cells % 1024 == 0 && !keep_going() {
                 return Err(String::from("已取消"));
             }
@@ -1469,13 +1597,19 @@ pub fn import_csv_str_parallel_with_key_limit(
                 }
             }
             sheet.set(r, c, cell);
+            if let Some(format) = format {
+                formats.push(r, c, &format.format, &format.date_text);
+            }
             Ok(())
-        })?;
+        };
+        let (rows, cols) =
+            visit_csv_records(records, header, text_cols, old, at, date_system, write)?;
         return Ok(CsvParallelImport {
             rows,
             cols,
             total_cells,
             keys: collect_keys.then_some(keys),
+            formats,
         });
     }
 
@@ -1507,10 +1641,7 @@ pub fn import_csv_str_parallel_with_key_limit(
         vec![(0, text.len(), 0)]
     };
 
-    #[allow(clippy::type_complexity)]
-    let chunk_results: Vec<
-        Result<(usize, u32, usize, Vec<Vec<(u32, Cell)>>, Option<Vec<(u32, u32)>>), String>,
-    > = if chunks.len() <= 1 {
+    let chunk_results: Vec<Result<CsvChunk, String>> = if chunks.len() <= 1 {
         chunks
             .into_iter()
             .map(|(s, e, r0)| {
@@ -1524,6 +1655,7 @@ pub fn import_csv_str_parallel_with_key_limit(
                     &extra,
                     at,
                     key_limit,
+                    date_system,
                     keep_going,
                 )
             })
@@ -1546,6 +1678,7 @@ pub fn import_csv_str_parallel_with_key_limit(
                             extra_ref,
                             at,
                             key_limit,
+                            date_system,
                             keep_going,
                         )
                     })
@@ -1560,15 +1693,17 @@ pub fn import_csv_str_parallel_with_key_limit(
     let mut total_cells = 0usize;
     let mut all_chunks_kept_keys = key_limit != Some(0);
     let mut unpacked = Vec::with_capacity(chunk_results.len());
+    let mut formats = CellFormats::default();
     for res in chunk_results {
-        let (rc, mc, cc, batches, k) = res?;
-        total_rows = total_rows.saturating_add(rc as u32);
-        max_cols = max_cols.max(mc);
-        total_cells = total_cells.saturating_add(cc);
-        if k.is_none() {
+        let chunk = res?;
+        total_rows = total_rows.saturating_add(chunk.rows as u32);
+        max_cols = max_cols.max(chunk.cols);
+        total_cells = total_cells.saturating_add(chunk.cells);
+        if chunk.keys.is_none() {
             all_chunks_kept_keys = false;
         }
-        unpacked.push((batches, k));
+        formats.append(chunk.formats);
+        unpacked.push((chunk.columns, chunk.keys));
     }
 
     let Some((at, old_rows, old_cols)) = clamp_source_bounds(at, old.0, old.1) else {
@@ -1672,28 +1807,20 @@ pub fn import_csv_str_parallel_with_key_limit(
         cols: max_cols,
         total_cells,
         keys: collect_keys.then_some(all_keys),
+        formats,
     })
 }
 
 /// Apply fully validated CSV records, including the shorter rows of a refreshed source.
-pub fn import_csv_records(
-    sheet: &mut Sheet,
+/// `write` may stop a detached preparation; its last argument is the number format to add.
+fn visit_csv_records<E>(
     records: Vec<Vec<String>>,
     header: bool,
     text_cols: &[u32],
     old: (u32, u32),
     at: (u32, u32),
-) -> (u32, u32) {
-    visit_csv_records(records, header, text_cols, old, at, |r, c, cell| {
-        sheet.set(r, c, cell);
-        Ok::<_, std::convert::Infallible>(())
-    }).unwrap()
-}
-
-/// Emit the same writes as import_csv_records, allowing a detached preparation to stop.
-pub fn visit_csv_records<E>(
-    records: Vec<Vec<String>>, header: bool, text_cols: &[u32], old: (u32, u32), at: (u32, u32),
-    mut write: impl FnMut(u32, u32, Cell) -> Result<(), E>,
+    date_system: Option<DateSystem>,
+    mut write: impl FnMut(u32, u32, Cell, Option<FieldFormat>) -> Result<(), E>,
 ) -> Result<(u32, u32), E> {
     let Some((at, old_rows, old_cols)) = clamp_source_bounds(at, old.0, old.1) else {
         return Ok((0, 0));
@@ -1706,7 +1833,7 @@ pub fn visit_csv_records<E>(
     // 旧区域里超出新数据的部分要清掉（只清自己上次写的那块）
     for r in 0..old.0 {
         for c in (if r >= rows { 0 } else { cols.min(old.1) })..old.1 {
-            write(at.0 + r, at.1 + c, Cell::default())?;
+            write(at.0 + r, at.1 + c, Cell::default(), None)?;
         }
     }
     for (ri, row) in records.into_iter().take(max_r).enumerate() {
@@ -1715,34 +1842,45 @@ pub fn visit_csv_records<E>(
             // 短行补齐：新矩形里这一行没有的列要清空，才能和首次导入一致
             for ci in row.len()..cols as usize {
                 if (ci as u32) < old.1 {
-                    write(r_abs, at.1 + ci as u32, Cell::default())?;
+                    write(r_abs, at.1 + ci as u32, Cell::default(), None)?;
                 }
             }
         }
         for (ci, field) in row.into_iter().take(max_c).enumerate() {
-            let cell = if header && ri == 0 {
-                Cell { value: Value::Text(field.into()), formula: None }
-            } else if text_cols.contains(&(ci as u32)) && !field.is_empty() {
-                Cell { value: Value::Text(field.into()), formula: None }
+            let as_text = (header && ri == 0)
+                || (text_cols.contains(&(ci as u32)) && !field.is_empty());
+            let (value, format) = if as_text {
+                (Value::Text(field.into()), None)
+            } else if field.trim().is_empty() {
+                (Value::Empty, None)
             } else {
-                parse_field(&field)
+                parse_csv_field(field.trim(), date_system, &mut |t| Value::Text(t.into()))
             };
-            write(r_abs, at.1 + ci as u32, cell)?;
+            write(r_abs, at.1 + ci as u32, Cell { value, formula: None }, format)?;
         }
     }
     Ok((rows, cols))
 }
 
-/// 数字就当数字，空就是空，别的原样当文本
-fn parse_field(f: &str) -> Cell {
-    let t = f.trim();
-    if t.is_empty() {
-        return Cell::default();
+/// 一个已去掉首尾空格的非空字段，按外来文字的公共规则转换。返回值和建议的数字格式。
+fn parse_csv_field(
+    t: &str,
+    date_system: Option<DateSystem>,
+    text_value: &mut impl FnMut(&str) -> Value,
+) -> (Value, Option<FieldFormat>) {
+    if let Some(n) = fast_parse_csv_integer(t) {
+        return (Value::Number(n), None);
     }
-    if let Some(n) = fast_parse_csv_number(t, false) {
-        return Cell { value: Value::Number(n), formula: None };
+    match crate::input_parse::parse_external_value(t, date_system.unwrap_or_default()) {
+        Some(parsed) if parsed.auto_format.is_none() || date_system.is_some() => {
+            let format = parsed.auto_format.map(|format| {
+                let is_date = crate::style::is_date_format(&format);
+                FieldFormat { date_text: if is_date { t.to_owned() } else { String::new() }, format }
+            });
+            (parsed.value, format)
+        }
+        _ => (text_value(t), None),
     }
-    Cell { value: Value::Text(t.into()), formula: None }
 }
 
 /// 从另一张表取一段，原样贴到目标位置
@@ -1810,8 +1948,10 @@ pub fn refresh(wb: &mut crate::model::Workbook, sheet_idx: usize, src: &Source) 
                 Some(o) => (o.encoding, o.text_cols.as_slice(), o.quote),
                 None => (None, &[][..], '"'),
             };
-            let (rows, cols, _enc) = import_csv_opts(
-                &mut wb.sheets[sheet_idx],
+            let date_system = wb.date_system;
+            let sheet = &mut wb.sheets[sheet_idx];
+            let (imported, _enc) = read_csv_file(
+                sheet,
                 &real.to_string_lossy(),
                 *delim,
                 *header,
@@ -1820,8 +1960,13 @@ pub fn refresh(wb: &mut crate::model::Workbook, sheet_idx: usize, src: &Source) 
                 quote,
                 (src.rows, src.cols),
                 src.at,
+                Some(date_system),
             )?;
-            Ok((rows, cols))
+            imported
+                .formats
+                .apply(sheet, &mut wb.styles, true)
+                .map_err(std::io::Error::other)?;
+            Ok((imported.rows, imported.cols))
         }
         Kind::Internal { sheet, rect } => {
             let Some(si) = wb.sheets.iter().position(|s| &s.name == sheet) else {
@@ -1893,6 +2038,7 @@ mod tests {
                 (0, 0),
                 (0, 0),
                 Some(lim),
+                None,
                 &|| true,
             )
             .unwrap();
@@ -1923,6 +2069,7 @@ mod tests {
             (0, 0),
             (1, 2),
             Some(16_384),
+            None,
             &|| true,
         )
         .unwrap();
@@ -1948,6 +2095,7 @@ mod tests {
             (0, 0),
             (0, 0),
             Some(10),
+            None,
             &|| true,
         )
         .unwrap();
@@ -1969,6 +2117,7 @@ mod tests {
             (6, 2),
             (0, 0),
             Some(4),
+            None,
             &|| true,
         )
         .unwrap();
