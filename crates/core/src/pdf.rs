@@ -207,22 +207,33 @@ impl Font {
             "不是 TrueType 字体"
         );
         let n_tables = be16(&data, 4) as usize;
+        anyhow::ensure!(
+            12usize
+                .checked_add(n_tables * 16)
+                .is_some_and(|e| e <= data.len()),
+            "字体表目录被截断"
+        );
         let mut tables: HashMap<[u8; 4], (usize, usize)> = HashMap::with_capacity(n_tables);
         for i in 0..n_tables {
             let off = 12 + i * 16;
-            if off + 16 > data.len() {
-                break;
-            }
             let tag = [data[off], data[off + 1], data[off + 2], data[off + 3]];
             let toff = be32(&data, off + 8) as usize;
             let tlen = be32(&data, off + 12) as usize;
+            anyhow::ensure!(
+                toff.checked_add(tlen).is_some_and(|e| e <= data.len()),
+                "字体表范围越界"
+            );
             tables.insert(tag, (toff, tlen));
         }
-        let head = tables.get(b"head").context("缺少 head 表")?.0;
-        let hhea = tables.get(b"hhea").context("缺少 hhea 表")?.0;
-        let maxp = tables.get(b"maxp").context("缺少 maxp 表")?.0;
-        let hmtx = tables.get(b"hmtx").context("缺少 hmtx 表")?.0;
-        let cmap_off = tables.get(b"cmap").context("缺少 cmap 表")?.0;
+        let &(head, head_len) = tables.get(b"head").context("缺少 head 表")?;
+        let &(hhea, hhea_len) = tables.get(b"hhea").context("缺少 hhea 表")?;
+        let &(maxp, maxp_len) = tables.get(b"maxp").context("缺少 maxp 表")?;
+        let &(hmtx, hmtx_len) = tables.get(b"hmtx").context("缺少 hmtx 表")?;
+        let &(cmap_off, _cmap_len) = tables.get(b"cmap").context("缺少 cmap 表")?;
+
+        anyhow::ensure!(head_len >= 44, "head 表长度不足");
+        anyhow::ensure!(hhea_len >= 36, "hhea 表长度不足");
+        anyhow::ensure!(maxp_len >= 6, "maxp 表长度不足");
 
         let units_per_em = be16(&data, head + 18);
         let ascender = bei16(&data, hhea + 4);
@@ -234,10 +245,13 @@ impl Font {
         let n_glyphs = be16(&data, maxp + 4) as usize;
         let n_hmetrics = be16(&data, hhea + 34) as usize;
 
+        let hmtx_end = hmtx + hmtx_len;
         let mut widths = vec![0u16; n_glyphs];
         for gid in 0..n_glyphs {
             let idx = gid.min(n_hmetrics.saturating_sub(1));
-            if hmtx + idx * 4 + 2 <= data.len() {
+            if let Some(end) = hmtx.checked_add(idx * 4).and_then(|o| o.checked_add(2))
+                && end <= hmtx_end
+            {
                 let adv = be16(&data, hmtx + idx * 4);
                 widths[gid] = ((adv as u32 * 1000) / units_per_em.max(1) as u32) as u16;
             }
@@ -327,8 +341,10 @@ fn parse_cmap(data: &[u8], cmap_off: usize) -> HashMap<char, u16> {
         }
         let platform = be16(data, rec);
         let encoding = be16(data, rec + 2);
-        let sub = cmap_off + be32(data, rec + 4) as usize;
-        if sub + 2 > data.len() {
+        let Some(sub) = cmap_off.checked_add(be32(data, rec + 4) as usize) else {
+            continue;
+        };
+        if sub.checked_add(2).is_none_or(|e| e > data.len()) {
             continue;
         }
         let format = be16(data, sub);
@@ -405,8 +421,8 @@ fn parse_cmap(data: &[u8], cmap_off: usize) -> HashMap<char, u16> {
                 let start = be32(data, g);
                 let end = be32(data, g + 4);
                 let start_gid = be32(data, g + 8);
-                for c in start..=end.min(start + 0xffff) {
-                    let gid = start_gid + (c - start);
+                for c in start..=end.min(start.saturating_add(0xffff)) {
+                    let gid = start_gid.saturating_add(c - start);
                     if gid <= u16::MAX as u32
                         && let Some(ch) = char::from_u32(c)
                     {
@@ -2066,5 +2082,103 @@ mod tests {
         doc.write(&out).unwrap();
         let bytes = std::fs::read(&out).unwrap();
         verify_pdf_xref_and_structure(&bytes, 20);
+    }
+
+    fn craft_sfnt(tables: &[(&[u8; 4], Option<(u32, u32)>, &[u8])]) -> Vec<u8> {
+        let count = tables.len() as u16;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x00\x01\x00\x00");
+        out.extend_from_slice(&count.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        let mut cur = (12 + tables.len() * 16) as u32;
+        let mut bodies = Vec::new();
+        for (tag, raw_span, body) in tables {
+            let (off, len) = raw_span.unwrap_or((cur, body.len() as u32));
+            out.extend_from_slice(*tag);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&off.to_be_bytes());
+            out.extend_from_slice(&len.to_be_bytes());
+            bodies.extend_from_slice(body);
+            while bodies.len() % 4 != 0 {
+                bodies.push(0);
+            }
+            cur = (12 + tables.len() * 16 + bodies.len()) as u32;
+        }
+        out.extend_from_slice(&bodies);
+        out
+    }
+
+    #[test]
+    fn l5_font_parse_rejects_oob_table_directory_and_truncated_required_tables() {
+        let ok_head = vec![0u8; 54];
+        let ok_hhea = vec![0u8; 36];
+        let ok_maxp = [0, 1, 0, 0, 0, 1];
+        let ok_hmtx = [0, 100, 0, 0];
+        let ok_cmap = [0, 0, 0, 0];
+
+        // Valid minimal font parses cleanly.
+        let valid = craft_sfnt(&[
+            (b"head", None, &ok_head),
+            (b"hhea", None, &ok_hhea),
+            (b"maxp", None, &ok_maxp),
+            (b"hmtx", None, &ok_hmtx),
+            (b"cmap", None, &ok_cmap),
+        ]);
+        assert!(Font::parse(valid).is_ok());
+
+        // 1. Out-of-bounds table offset/length in directory returns Err instead of panicking.
+        let oob_table = craft_sfnt(&[
+            (b"head", Some((99_999, 54)), &ok_head),
+            (b"hhea", None, &ok_hhea),
+            (b"maxp", None, &ok_maxp),
+            (b"hmtx", None, &ok_hmtx),
+            (b"cmap", None, &ok_cmap),
+        ]);
+        assert!(Font::parse(oob_table).is_err());
+
+        // 2. Integer overflow in toff + tlen returns Err.
+        let overflow_table = craft_sfnt(&[
+            (b"head", Some((u32::MAX - 4, 54)), &ok_head),
+            (b"hhea", None, &ok_hhea),
+            (b"maxp", None, &ok_maxp),
+            (b"hmtx", None, &ok_hmtx),
+            (b"cmap", None, &ok_cmap),
+        ]);
+        assert!(Font::parse(overflow_table).is_err());
+
+        // 3. Truncated head (< 44), hhea (< 36), and maxp (< 6) each return Err cleanly.
+        let short_head = craft_sfnt(&[
+            (b"head", None, &vec![0u8; 43]),
+            (b"hhea", None, &ok_hhea),
+            (b"maxp", None, &ok_maxp),
+            (b"hmtx", None, &ok_hmtx),
+            (b"cmap", None, &ok_cmap),
+        ]);
+        assert!(Font::parse(short_head).is_err());
+
+        let short_hhea = craft_sfnt(&[
+            (b"head", None, &ok_head),
+            (b"hhea", None, &vec![0u8; 35]),
+            (b"maxp", None, &ok_maxp),
+            (b"hmtx", None, &ok_hmtx),
+            (b"cmap", None, &ok_cmap),
+        ]);
+        assert!(Font::parse(short_hhea).is_err());
+
+        let short_maxp = craft_sfnt(&[
+            (b"head", None, &ok_head),
+            (b"hhea", None, &ok_hhea),
+            (b"maxp", None, &[0, 1, 0, 0, 0]),
+            (b"hmtx", None, &ok_hmtx),
+            (b"cmap", None, &ok_cmap),
+        ]);
+        assert!(Font::parse(short_maxp).is_err());
+
+        // 4. Truncated table directory header (n_tables claims 50 tables in a tiny buffer) returns Err.
+        let mut trunc_dir = b"\x00\x01\x00\x00\x00\x32\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        trunc_dir.extend_from_slice(&[0u8; 20]);
+        assert!(Font::parse(trunc_dir).is_err());
     }
 }

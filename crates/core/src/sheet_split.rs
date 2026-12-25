@@ -1461,13 +1461,17 @@ impl<'a> PartBuilder<'a> {
         }
         if let (Some(f), Some(header)) = (&src.filter, self.plan.request.layout.header)
             && f.range.0 == header
+            && kept_len > 0
             && data_last >= kept_len
         {
-            sh.filter = Some(crate::sort_filter::Filter {
-                range: (kept_len - 1, f.range.1.max(c1), data_last, f.range.3.min(c2)),
-                ..Default::default()
-            });
-            sh.filter_dirty = true;
+            let (fc1, fc2) = (f.range.1.max(c1), f.range.3.min(c2));
+            if fc1 <= fc2 {
+                sh.filter = Some(crate::sort_filter::Filter {
+                    range: (kept_len - 1, fc1, data_last, fc2),
+                    ..Default::default()
+                });
+                sh.filter_dirty = true;
+            }
         }
         if src.page != crate::page::PageSetup::default() {
             let mut page = src.page.clone();
@@ -1997,3 +2001,104 @@ pub fn left_behind(sh: &Sheet) -> Vec<&'static str> {
 #[cfg(test)]
 #[path = "sheet_split_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod ocr_filter_tests {
+    use super::*;
+
+    fn text(s: &str) -> Cell {
+        Cell {
+            value: Value::Text(s.into()),
+            formula: None,
+        }
+    }
+    fn num(n: f64) -> Cell {
+        Cell {
+            value: Value::Number(n),
+            formula: None,
+        }
+    }
+
+    #[test]
+    fn m14_finish_view_skips_disjoint_autofilter_and_clips_overlapping() {
+        // 1. Disjoint AutoFilter (E1:G4) vs split table columns (A1:C4): must omit sh.filter
+        // instead of emitting an inverted E1:C... range, and round-trip cleanly through xlsx save.
+        let mut wb = Workbook::new_blank();
+        {
+            let sh = &mut wb.sheets[0];
+            sh.set(0, 0, text("部门"));
+            sh.set(0, 1, text("项目"));
+            sh.set(0, 2, text("金额"));
+            sh.set(1, 0, text("华东"));
+            sh.set(1, 1, text("A"));
+            sh.set(1, 2, num(100.0));
+            sh.set(2, 0, text("华北"));
+            sh.set(2, 1, text("B"));
+            sh.set(2, 2, num(200.0));
+            // Populate a separate side table in E1:G3 so `used_bounds()` spans A:G
+            // and `PartBuilder` scopes the split strictly to A:C (`cols = (0, 2)`).
+            sh.set(0, 4, text("右侧表头1"));
+            sh.set(0, 5, text("右侧表头2"));
+            sh.set(0, 6, text("右侧表头3"));
+            sh.set(1, 4, text("X"));
+            sh.set(1, 6, num(9.0));
+            sh.filter = Some(crate::sort_filter::Filter {
+                range: (0, 4, 2, 6), // E1:G3, completely disjoint from A:C (0..=2)
+                ..Default::default()
+            });
+        }
+        let layout = SplitLayout {
+            rows: (0, 2),
+            cols: (0, 2),
+            header: Some(0),
+        };
+        let req = SplitRequest {
+            layout,
+            by: SplitBy::Columns(vec![SplitKey {
+                col: 0,
+                part: DatePart::Value,
+            }]),
+            blanks: BlankKeys::Separate,
+            skip_totals: true,
+            visible_only: false,
+            keep_titles: true,
+            keep_formulas: false,
+            keep_footer: true,
+        };
+        let plan = plan_split(&wb.sheets[0], &wb.styles, wb.date_system, &req, &SplitControl::default())
+            .unwrap();
+        let all: Vec<usize> = (0..plan.groups.len()).collect();
+        let parts = name_parts(&plan, &all, "", &wb.sheets[0].name, &mut HashSet::new());
+        let sheets = build_sheets(&wb.sheets[0], &plan, &parts, &SplitControl::default()).unwrap();
+        assert_eq!(sheets.len(), 2);
+        for s in &sheets {
+            assert!(
+                s.filter.is_none(),
+                "disjoint sheet filter E1:G3 must not produce inverted filter on A:C split, got {:?}",
+                s.filter
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("split_disjoint_filter.xlsx");
+        let mut out_wb = Workbook::new_blank();
+        out_wb.sheets = sheets;
+        crate::xlsx::save_atomic(&out_path, &out_wb).expect("disjoint-filter split workbook must save cleanly");
+        let reopened = crate::xlsx::load(&out_path).unwrap();
+        assert!(reopened.sheets.iter().all(|s| s.filter.is_none()));
+
+        // 2. Overlapping AutoFilter (B1:F3) vs split table columns (A1:C3): must clip to B1:C2.
+        wb.sheets[0].filter = Some(crate::sort_filter::Filter {
+            range: (0, 1, 2, 5), // B1:F3 -> clipped to B..=C (1..=2)
+            ..Default::default()
+        });
+        let overlap_sheets =
+            build_sheets(&wb.sheets[0], &plan, &parts, &SplitControl::default()).unwrap();
+        assert_eq!(overlap_sheets.len(), 2);
+        for s in &overlap_sheets {
+            let f = s.filter.as_ref().expect("overlapping filter must be preserved");
+            assert_eq!(f.range, (0, 1, 1, 2));
+            assert!(f.range.1 <= f.range.3);
+        }
+    }
+}

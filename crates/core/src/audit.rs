@@ -4435,14 +4435,14 @@ impl AuditLog {
     /// 验证一份外部导入的 `.cellan-audit` 冷归档包是否与当前文件中的 `AuditRollup` 锚点严丝合缝匹配
     pub fn verify_cold_archive(&self, archive: &AuditColdArchive) -> ColdArchiveVerifyResult {
         if archive.doc_id != self.doc_id {
+            let archive_prefix: String = archive.doc_id.chars().take(8).collect();
+            let current_prefix: String = self.doc_id.chars().take(8).collect();
             return ColdArchiveVerifyResult {
                 valid: false,
                 matched_rollup_idx: None,
                 commit_count: archive.commits.len(),
                 summary: format!(
-                    "归档包文档标识不匹配（归档={}，当前={}）",
-                    &archive.doc_id[..archive.doc_id.len().min(8)],
-                    &self.doc_id[..self.doc_id.len().min(8)]
+                    "归档包文档标识不匹配（归档={archive_prefix}，当前={current_prefix}）"
                 ),
             };
         }
@@ -6526,11 +6526,8 @@ fn upsert_custom_prop_xml(
         }
         Some(val) => {
             let pid = max_pid + 1;
-            let prop_prefix = if kept_xml.contains("<cp:Properties") {
-                "cp:"
-            } else {
-                ""
-            };
+            let root = find_properties_root(&kept_xml);
+            let prop_prefix = root.map_or("", |(_, _, _, p)| p);
             let prop_frag = format!(
                 "<{prop_prefix}property fmtid=\"{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}\" pid=\"{pid}\" name=\"{}\"><vt:lpwstr>{}</vt:lpwstr></{prop_prefix}property>",
                 crate::model::xml_escape(prop_name),
@@ -6541,25 +6538,81 @@ fn upsert_custom_prop_xml(
                 .or_else(|| kept_xml.rfind("</Properties>"));
             if let Some(pos) = close_pos {
                 // 确保根元素声明了 xmlns:vt
-                if !kept_xml[..pos].contains("xmlns:vt=") {
-                    if let Some(root_end) = kept_xml
-                        .find("Properties")
-                        .and_then(|i| kept_xml[i..].find('>').map(|j| i + j))
-                    {
-                        kept_xml.insert_str(root_end, &format!(" xmlns:vt=\"{VT_NS}\""));
-                    }
+                if let Some((root_start, root_end, false, _)) = root
+                    && !kept_xml[root_start..=root_end].contains("xmlns:vt=")
+                {
+                    kept_xml.insert_str(root_end, &format!(" xmlns:vt=\"{VT_NS}\""));
                 }
                 let pos = kept_xml
                     .rfind("</cp:Properties>")
                     .or_else(|| kept_xml.rfind("</Properties>"))
-                    .unwrap_or(kept_xml.len());
+                    .unwrap_or(pos);
                 kept_xml.insert_str(pos, &prop_frag);
+                CustomPropUpdate::Write(kept_xml)
+            } else if let Some((root_start, root_gt, true, root_prefix)) = root {
+                // 兼容合法自闭合根元素 `<Properties .../>` 与 `<cp:Properties .../>`
+                let slash_pos = root_gt - 1;
+                let has_vt = kept_xml[root_start..=root_gt].contains("xmlns:vt=");
+                let vt_decl = if has_vt {
+                    String::new()
+                } else {
+                    format!(" xmlns:vt=\"{VT_NS}\"")
+                };
+                let replacement = format!("{vt_decl}>{prop_frag}</{root_prefix}Properties>");
+                kept_xml.replace_range(slash_pos..=root_gt, &replacement);
                 CustomPropUpdate::Write(kept_xml)
             } else {
                 CustomPropUpdate::Unchanged
             }
         }
     }
+}
+
+/// 定位 `docProps/custom.xml` 的根元素 `<Properties ...>` 或 `<cp:Properties ...>`：
+/// 返回 `(tag_start, gt_pos, is_self_closing, prefix)`。
+fn find_properties_root(xml: &str) -> Option<(usize, usize, bool, &'static str)> {
+    let bytes = xml.as_bytes();
+    let mut scan = 0usize;
+    while let Some(rel) = xml[scan..].find('<') {
+        let start = scan + rel;
+        let rest = &xml[start..];
+        if rest.starts_with("<!--") {
+            let Some(end) = rest.find("-->") else {
+                return None;
+            };
+            scan = start + end + 3;
+            continue;
+        }
+        let (name_len, prefix) = if rest.starts_with("<cp:Properties") {
+            ("<cp:Properties".len(), "cp:")
+        } else if rest.starts_with("<Properties") {
+            ("<Properties".len(), "")
+        } else {
+            scan = start + 1;
+            continue;
+        };
+        let after = bytes.get(start + name_len).copied();
+        if !matches!(after, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
+            scan = start + 1;
+            continue;
+        }
+        let mut quote: Option<u8> = None;
+        for (i, &b) in bytes[start + name_len..].iter().enumerate() {
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => {
+                    let gt_pos = start + name_len + i;
+                    let is_self_closing = gt_pos > start && bytes[gt_pos - 1] == b'/';
+                    return Some((start, gt_pos, is_self_closing, prefix));
+                }
+                None => {}
+            }
+        }
+        return None;
+    }
+    None
 }
 
 fn extract_custom_prop(xml: &str, want_name: &str) -> Option<String> {
@@ -6586,10 +6639,13 @@ fn extract_custom_prop(xml: &str, want_name: &str) -> Option<String> {
             Ok(quick_xml::events::Event::Text(t)) if in_val => {
                 text.push_str(t.as_ref());
             }
+            Ok(quick_xml::events::Event::GeneralRef(g)) if in_val => {
+                text.push_str(&crate::model::resolve_entity(g.as_ref()));
+            }
             Ok(quick_xml::events::Event::End(e)) => {
                 let local = e.local_name();
                 if local.as_ref() == "lpwstr" && in_val {
-                    return Some(crate::model::xml_unescape(&text));
+                    return Some(text);
                 }
                 if local.as_ref() == "property" && in_target {
                     in_target = false;
@@ -8356,5 +8412,91 @@ mod tests {
         crate::xlsx::save_atomic(&path2, &shifted).unwrap();
         let reloaded_shifted = crate::xlsx::load(&path2).unwrap();
         assert_eq!(h_shifted_cached, workbook_state_hash(&reloaded_shifted));
+    }
+
+    #[test]
+    fn h19_verify_cold_archive_handles_multibyte_doc_id_without_panic() {
+        let kp = generate_keypair().unwrap();
+        let alice = test_author("财务审核", &kp);
+        let wb = Workbook::new_blank();
+        let mut log = AuditLog::enable(&wb, alice, &kp, 1_700_000_000_000).unwrap();
+        // Byte index 8 falls right in the middle of the 3rd Chinese character in UTF-8.
+        log.doc_id = "财务报表2026年度汇总".into();
+
+        let archive = AuditColdArchive {
+            version: AUDIT_FORMAT_VERSION,
+            doc_id: "成本核算2026明细表".into(),
+            author_dict: log.author_dict.clone(),
+            sheet_dict: log.sheet_dict.clone(),
+            rollup: AuditRollup {
+                from_seq: 1,
+                to_seq: 1,
+                from_ts_ms: 1_700_000_000_000,
+                to_ts_ms: 1_700_000_000_000,
+                prev_anchor_hash: String::new(),
+                anchor_hash: "00".repeat(32),
+                commit_merkle_root: "11".repeat(32),
+                author_counts: vec![(0, 1)],
+                total_cell_changes: 0,
+                compacted_by_idx: 0,
+                compacted_ts_ms: 1_700_000_001_000,
+                rollup_hash: "22".repeat(32),
+                sig_hex: "33".repeat(64),
+            },
+            commits: Vec::new(),
+        };
+
+        let res = log.verify_cold_archive(&archive);
+        assert!(!res.valid);
+        assert!(res.summary.contains("成本核算2026"), "{}", res.summary);
+        assert!(res.summary.contains("财务报表2026"), "{}", res.summary);
+    }
+
+    #[test]
+    fn m15_upsert_custom_prop_xml_expands_self_closing_properties_roots() {
+        let cases = [
+            (
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/custom-properties\"/>",
+                "</Properties>",
+            ),
+            (
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/custom-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\" />",
+                "</Properties>",
+            ),
+            (
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><cp:Properties xmlns:cp=\"http://schemas.openxmlformats.org/officeDocument/2006/custom-properties\"/>",
+                "</cp:Properties>",
+            ),
+            (
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><cp:Properties xmlns:cp=\"http://schemas.openxmlformats.org/officeDocument/2006/custom-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\"/>",
+                "</cp:Properties>",
+            ),
+        ];
+
+        for (input, expected_close) in cases {
+            let updated = match upsert_custom_prop_xml(
+                Some(input),
+                "_sc_audit_meta",
+                Some("doc=1;seq=2&tag=<ok>"),
+            ) {
+                CustomPropUpdate::Write(xml) => xml,
+                CustomPropUpdate::Unchanged => panic!("self-closing root must not return Unchanged: {input}"),
+                CustomPropUpdate::CreateNew(_) => panic!("unexpected CreateNew for existing xml"),
+                CustomPropUpdate::RemovePart => panic!("unexpected RemovePart when writing value"),
+            };
+            assert!(updated.contains(expected_close), "missing {expected_close}: {updated}");
+            assert_eq!(
+                updated.matches("xmlns:vt=").count(),
+                1,
+                "xmlns:vt must be declared exactly once: {updated}"
+            );
+            // Must parse as namespace-valid XML (verifies xmlns:vt binding for <vt:lpwstr>).
+            roxmltree::Document::parse(&updated)
+                .unwrap_or_else(|e| panic!("invalid XML produced: {e}\n{updated}"));
+            assert_eq!(
+                extract_custom_prop(&updated, "_sc_audit_meta").as_deref(),
+                Some("doc=1;seq=2&tag=<ok>")
+            );
+        }
     }
 }

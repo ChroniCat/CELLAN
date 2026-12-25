@@ -998,10 +998,12 @@ enum PublishOutcome {
     Skipped(PathBuf),
 }
 
-/// 在目标目录同级创建点前缀临时文件，先完整写入临时文件并检查取消信号，
+/// 在目标目录同级分配点前缀暂存路径，先完整写入暂存文件并检查取消信号，
 /// 确认未取消后再以非覆盖原子移动（`persist_noclobber`）发布到最终目标路径。
 ///
 /// 同级暂存确保 `.xlsx` 保存时的相对外部链接重基以 `target_dir` 为基准（避免嵌套子目录多拼一层 `../`）；
+/// 当 `precreate_staged` 为 `false` 时，在调用 `write_staged` 前释放 0 字节占位文件，
+/// 使 `xlsx::save_atomic` 对带整簿签名的工作簿可正常走 `save_unsigned_copy`（要求目标尚不存在）；
 /// 失败或取消时 `TempPath` 自动回收，绝不在输出目录残留半成品文件。
 fn write_and_publish_atomic(
     target_dir: &Path,
@@ -1009,6 +1011,7 @@ fn write_and_publish_atomic(
     ext: &str,
     collision: CollisionPolicy,
     ctl: &ConvertControl,
+    precreate_staged: bool,
     write_staged: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<ExportOutcome> {
     if ctl.is_cancelled() {
@@ -1021,10 +1024,19 @@ fn write_and_publish_atomic(
         .with_context(|| format!("无法在 {} 创建临时暂存文件", target_dir.display()))?
         .into_temp_path();
 
+    if !precreate_staged {
+        ensure!(
+            remove_file_with_retry(&staged_temp),
+            "无法释放临时暂存路径：{}",
+            staged_temp.display()
+        );
+    }
+
     write_staged(&staged_temp)?;
 
     if ctl.is_cancelled() {
         // `staged_temp` 随作用域自动删除，绝不留下未完成产物。
+        let _ = remove_file_with_retry(&staged_temp);
         return Ok(ExportOutcome::Cancelled);
     }
 
@@ -1033,13 +1045,16 @@ fn write_and_publish_atomic(
             staged_temp.disable_cleanup(true);
             Ok(ExportOutcome::Written(vec![dest]))
         }
-        PublishOutcome::Skipped(existing) => Ok(ExportOutcome::Skipped(format!(
-            "目标文件已存在：{}",
-            existing
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-        ))),
+        PublishOutcome::Skipped(existing) => {
+            let _ = remove_file_with_retry(&staged_temp);
+            Ok(ExportOutcome::Skipped(format!(
+                "目标文件已存在：{}",
+                existing
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+            )))
+        }
     }
 }
 
@@ -1142,12 +1157,14 @@ fn export_single_xlsx(
     ctl: &ConvertControl,
 ) -> Result<ExportOutcome> {
     ensure!(!book.sheets.is_empty(), "工作簿不包含任何工作表");
+    let precreate_staged = book.document_signature_source.is_none();
     write_and_publish_atomic(
         target_dir,
         base_stem,
         "xlsx",
         options.collision,
         ctl,
+        precreate_staged,
         |staged| crate::xlsx::save_atomic(staged, book),
     )
 }
@@ -1172,6 +1189,7 @@ fn export_single_pdf(
         "pdf",
         options.collision,
         ctl,
+        true,
         |staged| {
             let pages = render(book, Some(source_path), options.pdf_scope, staged)?;
             ensure!(pages > 0, "PDF 渲染未生成任何页面");
@@ -2407,6 +2425,148 @@ mod tests {
                 assert!(!staged.exists());
             }
             PublishOutcome::Skipped(p) => panic!("unexpected skip: {}", p.display()),
+        }
+    }
+
+    #[test]
+    fn h6_batch_convert_signed_workbook_to_xlsx_succeeds_without_clobber() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("signed_in");
+        let sub_out = src_dir.join("xlsx_out");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&sub_out).unwrap();
+
+        let signed_xls = src_dir.join("signed_report.xls");
+        let wb = make_sample_workbook("已签报表", 1234.5);
+        crate::xlsx::save_atomic(&signed_xls, &wb).unwrap();
+        {
+            let mut cf = cfb::open_rw(&signed_xls).unwrap();
+            cf.create_storage("/_xmlsignatures").unwrap();
+            cf.create_stream("/_xmlsignatures/1")
+                .unwrap()
+                .write_all(b"<Signature/>")
+                .unwrap();
+            cf.flush().unwrap();
+        }
+        assert!(crate::document_sign::is_signed(&signed_xls).unwrap());
+        let orig_bytes = std::fs::read(&signed_xls).unwrap();
+
+        let mut loaded = crate::xlsx::load(&signed_xls).unwrap();
+        assert!(
+            loaded.document_signature_source.is_some(),
+            "loaded signed workbook must retain document_signature_source"
+        );
+        // Attach a relative external link to verify H6 keeps sibling staging so link rebasing
+        // uses `target_dir` directly (no extra `../` from nested staging subdirs).
+        loaded.links.push(crate::xlinks::ExternalBook {
+            index: 1,
+            part: "xl/externalLinks/externalLink1.xml".into(),
+            target: "prices.xlsx".into(),
+            abs: None,
+            sheets: vec!["单价".into()],
+            defined_names: Vec::new(),
+            cache: Default::default(),
+            refreshed: false,
+        });
+
+        let opts_auto = ConvertOptions {
+            format: ConvertFormat::Xlsx,
+            output_dir: sub_out.clone(),
+            collision: CollisionPolicy::AutoRename,
+            recalc_formulas: false,
+            ..Default::default()
+        };
+
+        // 1. Export signed workbook to subdirectory `signed_in/xlsx_out/signed_report.xlsx`.
+        let out_xlsx = match export_single_xlsx(
+            &loaded,
+            &sub_out,
+            "signed_report",
+            &opts_auto,
+            &ConvertControl::default(),
+        )
+        .expect("signed workbook export_single_xlsx must not fail save_unsigned_copy existence guard")
+        {
+            ExportOutcome::Written(paths) => {
+                assert_eq!(paths.len(), 1);
+                paths[0].clone()
+            }
+            ExportOutcome::Skipped(r) => panic!("unexpected skip: {r}"),
+            ExportOutcome::Cancelled => panic!("unexpected cancel"),
+        };
+        assert_eq!(out_xlsx, sub_out.join("signed_report.xlsx"));
+        assert!(
+            !crate::document_sign::is_signed(&out_xlsx).unwrap(),
+            "converted xlsx must be unsigned"
+        );
+        let reopened = crate::xlsx::load(&out_xlsx).unwrap();
+        assert_eq!(reopened.sheets[0].value(1, 0), Value::text("已签报表"));
+        assert_eq!(reopened.sheets[0].value(1, 1), Value::Number(1234.5));
+        assert_eq!(
+            reopened.links.first().map(|l| l.target.as_str()),
+            Some("../prices.xlsx"),
+            "signed workbook export to subdir must rebase relative link to ../prices.xlsx (not ../../prices.xlsx)"
+        );
+
+        // 2. Second run with AutoRename must not clobber the first output and writes "(2)".
+        let out_xlsx_2 = match export_single_xlsx(
+            &loaded,
+            &sub_out,
+            "signed_report",
+            &opts_auto,
+            &ConvertControl::default(),
+        )
+        .unwrap()
+        {
+            ExportOutcome::Written(paths) => paths[0].clone(),
+            other => panic!("expected Written, got {}", matches!(other, ExportOutcome::Cancelled)),
+        };
+        assert_eq!(out_xlsx_2, sub_out.join("signed_report (2).xlsx"));
+
+        // 3. SkipExisting must return Skipped and clean up staged file without touching existing output.
+        let opts_skip = ConvertOptions {
+            collision: CollisionPolicy::SkipExisting,
+            ..opts_auto.clone()
+        };
+        let skipped = export_single_xlsx(
+            &loaded,
+            &sub_out,
+            "signed_report",
+            &opts_skip,
+            &ConvertControl::default(),
+        )
+        .unwrap();
+        assert!(matches!(skipped, ExportOutcome::Skipped(_)));
+
+        // 4. Same-dir export preserves relative link as `prices.xlsx` without adding `../`.
+        let same_dir_out = match export_single_xlsx(
+            &loaded,
+            &src_dir,
+            "signed_report",
+            &opts_auto,
+            &ConvertControl::default(),
+        )
+        .unwrap()
+        {
+            ExportOutcome::Written(paths) => paths[0].clone(),
+            _ => panic!("expected Written for same-dir signed export"),
+        };
+        assert_eq!(same_dir_out, src_dir.join("signed_report.xlsx"));
+        let reopened_same = crate::xlsx::load(&same_dir_out).unwrap();
+        assert_eq!(
+            reopened_same.links.first().map(|l| l.target.as_str()),
+            Some("prices.xlsx")
+        );
+
+        // 5. Original signed file stays byte-for-byte untouched and no temp files remain.
+        assert_eq!(std::fs::read(&signed_xls).unwrap(), orig_bytes);
+        for d in [&src_dir, &sub_out] {
+            for entry in std::fs::read_dir(d).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(!name.contains("cellan-convert"), "leftover temp file: {name}");
+            }
         }
     }
 }
