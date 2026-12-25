@@ -2926,9 +2926,8 @@ fn value_to_coerced_number(v: &Value) -> Result<f64, ErrKind> {
             if t.is_empty() {
                 Err(ErrKind::Value)
             } else {
-                t.parse::<f64>()
-                    .ok()
-                    .filter(|n| n.is_finite())
+                super::value::parse_excel_decimal(t)
+                    .map(|n| if n == 0.0 { 0.0 } else { n })
                     .ok_or(ErrKind::Value)
             }
         }

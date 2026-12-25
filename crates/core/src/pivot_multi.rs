@@ -532,12 +532,17 @@ pub(crate) fn eval_item_formula(
         CalcItemAst::Bin(op, a, b) => {
             let x = eval_item_formula(a, item)?;
             let y = eval_item_formula(b, item)?;
-            match op {
-                ItemOp::Add => Ok(x + y),
-                ItemOp::Sub => Ok(x - y),
-                ItemOp::Mul => Ok(x * y),
-                ItemOp::Div if y == 0.0 => Err(crate::formula::ErrKind::Div0),
-                ItemOp::Div => Ok(x / y),
+            let out = match op {
+                ItemOp::Add => x + y,
+                ItemOp::Sub => x - y,
+                ItemOp::Mul => x * y,
+                ItemOp::Div if y == 0.0 => return Err(crate::formula::ErrKind::Div0),
+                ItemOp::Div => x / y,
+            };
+            if out.is_finite() {
+                Ok(if out == 0.0 { 0.0 } else { out })
+            } else {
+                Err(crate::formula::ErrKind::Num)
             }
         }
     }
@@ -553,7 +558,17 @@ pub fn append_calc_item_formula(
     expr: &str,
 ) -> Option<usize> {
     let rd = grid.row_depth.max(1);
-    if name.trim().is_empty() {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return None;
+    }
+    let folded_new = crate::pivot::fold_case(trimmed_name);
+    if grid.rows.iter().enumerate().any(|(r, row)| {
+        Some(r) != grid.grand_total_row
+            && row
+                .first()
+                .is_some_and(|v| crate::pivot::fold_case(&v.display()) == folded_new)
+    }) {
         return None;
     }
     let has_item_ref = std::cell::Cell::new(false);

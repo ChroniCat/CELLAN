@@ -5,11 +5,11 @@ fn eval(formula: &str) -> FValue {
     eval_formula(&Workbook::new_blank(), 0, formula)
 }
 
-fn array(rows: usize, formula: &str) -> Vec<String> {
+fn array(rows: usize, cols: usize, formula: &str) -> Vec<String> {
     let FValue::Array(array) = eval(formula) else {
         panic!("expected an array from {formula}");
     };
-    assert_eq!(array.rows, rows);
+    assert_eq!((array.rows, array.cols), (rows, cols), "{formula}");
     array.data.iter().map(FValue::display).collect()
 }
 
@@ -38,6 +38,7 @@ fn utf_captures_case_and_replacement_occurrence() {
     assert_eq!(
         array(
             1,
+            2,
             r#"=REGEXEXTRACT("甲甲 蓝","(?<word>\p{Han})\k<word>(Z)?",2)"#
         ),
         ["甲", ""]
@@ -73,14 +74,14 @@ fn utf_captures_case_and_replacement_occurrence() {
 
 #[test]
 fn empty_matches_advance_on_unicode_boundaries_and_retry_nonempty_alternatives() {
-    // Microsoft REGEXEXTRACT example 1 spills these two matches down A5:A6.
+    // Excel 365 REGEXEXTRACT return_mode=1 spills all matches horizontally across columns (1×N).
     assert_eq!(
-        array(2, r#"=REGEXEXTRACT("DylanWilliams","[A-Z][a-z]+",1)"#),
+        array(1, 2, r#"=REGEXEXTRACT("DylanWilliams","[A-Z][a-z]+",1)"#),
         ["Dylan", "Williams"]
     );
-    assert_eq!(array(2, r#"=REGEXEXTRACT("aa","a\K",1)"#), ["", ""]);
+    assert_eq!(array(1, 2, r#"=REGEXEXTRACT("aa","a\K",1)"#), ["", ""]);
     assert_eq!(
-        array(3, r#"=REGEXEXTRACT("🙂","(?=.)|.|$",1)"#),
+        array(1, 3, r#"=REGEXEXTRACT("🙂","(?=.)|.|$",1)"#),
         ["", "🙂", ""]
     );
     assert_eq!(
@@ -97,7 +98,7 @@ fn empty_matches_advance_on_unicode_boundaries_and_retry_nonempty_alternatives()
     );
     assert_eq!(eval(r#"=REGEXREPLACE("🙂z","","|")"#).display(), "|🙂|z|");
     assert_eq!(
-        array(2, "=REGEXEXTRACT(CHAR(13)&CHAR(10),\"(*CRLF)(?=)\",1)"),
+        array(1, 2, "=REGEXEXTRACT(CHAR(13)&CHAR(10),\"(*CRLF)(?=)\",1)"),
         ["", ""]
     );
 }

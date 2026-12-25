@@ -497,9 +497,7 @@ pub fn inspect_number_format(fmt: &str) -> FormatInspection {
                 && !unquoted_lower.contains(':'));
         let has_time_tok = unquoted_lower.contains('h')
             || unquoted_lower.contains(':')
-            || lower_first.contains("[h]")
-            || lower_first.contains("[m]")
-            || lower_first.contains("[s]");
+            || crate::style::is_elapsed_time_format(first_sec);
         let cat = if has_time_tok && !has_date_tok { 5 } else { 4 };
         return FormatInspection {
             category: cat,
@@ -545,17 +543,32 @@ pub fn inspect_number_format(fmt: &str) -> FormatInspection {
     }
 
     let has_accounting_star = has_unquoted_char(first_sec, '*');
-    let detected_currency = detect_currency_in_format(first_sec);
+    let detected_currency = detect_currency_in_format_tagged(first_sec);
     let decimals = parse_decimals(first_sec).unwrap_or(0);
     let thousands_sep = unquoted.contains(',');
     let neg_style = detect_neg_style(trimmed);
     let zero_mode = detect_zero_mode(trimmed);
+    let scaled = has_scaling_comma(&unquoted);
+    let extra_lit_with_bracket = detected_currency.is_some_and(|(_, _, from_bracket)| from_bracket)
+        && extract_literal_prefix_and_suffix(first_sec)
+            .chars()
+            .any(|c| !matches!(c, ' ' | '-' | '+' | '(' | ')'));
+
+    // 带千/百万缩放逗号或币种外附加自定义单位（如 `$#,##0.00,,"M"`、`¥#,##0.00,"千"`、`[$¥-804]#,##0.00"万元"`）
+    // 归入「自定义」(11)，避免经 `Ctrl+1` 确认后丢失缩放造成千倍至百万倍显示错误。
+    if scaled || extra_lit_with_bracket {
+        return FormatInspection {
+            category: 11,
+            ..Default::default()
+        };
+    }
 
     // 会计专用（含未加引号的 `*<ch>` 重复填充，如 `_ ¥* #,##0.00_ ` 或 `_-* #,##0.00_-`）
     // 必须在分数判断之前，因为会计零值段通常含 `"-"??`
     if has_accounting_star {
-        let (currency_idx, currency_mode) =
-            detected_currency.unwrap_or((CURRENCY_NONE_IDX, CurrencyDisplayMode::Symbol));
+        let (currency_idx, currency_mode) = detected_currency
+            .map(|(i, m, _)| (i, m))
+            .unwrap_or((CURRENCY_NONE_IDX, CurrencyDisplayMode::Symbol));
         return FormatInspection {
             category: 3,
             decimals,
@@ -576,7 +589,7 @@ pub fn inspect_number_format(fmt: &str) -> FormatInspection {
     }
 
     // 货币
-    if let Some((currency_idx, currency_mode)) = detected_currency {
+    if let Some((currency_idx, currency_mode, _)) = detected_currency {
         return FormatInspection {
             category: 2,
             decimals,
@@ -619,6 +632,10 @@ pub fn inspect_number_format(fmt: &str) -> FormatInspection {
 
 /// 从数字格式串中检测币种及其显示模式（符号 / ISO 代码）。
 pub fn detect_currency_in_format(fmt: &str) -> Option<(usize, CurrencyDisplayMode)> {
+    detect_currency_in_format_tagged(fmt).map(|(idx, mode, _)| (idx, mode))
+}
+
+fn detect_currency_in_format_tagged(fmt: &str) -> Option<(usize, CurrencyDisplayMode, bool)> {
     let sec = first_section(fmt);
 
     // 1) 优先解析标准 Excel `[$sym-LCID]` / `[$sym]` 方括号标记
@@ -627,7 +644,7 @@ pub fn detect_currency_in_format(fmt: &str) -> Option<(usize, CurrencyDisplayMod
     while let Some(ch) = chars.next() {
         match ch {
             '"' => in_quote = !in_quote,
-            '\\' | '!' if !in_quote => {
+            '\\' | '!' | '_' | '*' if !in_quote => {
                 let _ = chars.next();
             }
             '[' if !in_quote => {
@@ -646,8 +663,8 @@ pub fn detect_currency_in_format(fmt: &str) -> Option<(usize, CurrencyDisplayMod
                     if raw_sym.is_empty() {
                         continue; // `[$-804]` 仅表示区域设置，不含货币符号
                     }
-                    if let Some(hit) = match_bracket_currency(raw_sym, raw_lcid) {
-                        return Some(hit);
+                    if let Some((idx, mode)) = match_bracket_currency(raw_sym, raw_lcid) {
+                        return Some((idx, mode, true));
                     }
                 }
             }
@@ -659,8 +676,8 @@ pub fn detect_currency_in_format(fmt: &str) -> Option<(usize, CurrencyDisplayMod
     let lit = extract_literal_prefix_and_suffix(sec);
     let lit_t = lit.trim();
     if !lit_t.is_empty() {
-        if let Some(hit) = match_literal_currency(lit_t) {
-            return Some(hit);
+        if let Some((idx, mode)) = match_literal_currency(lit_t) {
+            return Some((idx, mode, false));
         }
     }
     None
@@ -675,7 +692,7 @@ fn match_bracket_currency(
         .map(|l| l.trim_start_matches('0'))
         .filter(|l| !l.is_empty());
 
-    // 先按 (符号 + LCID) 精确匹配，完美区分 CNY(¥-804)/JPY(¥-411) 与 SEK/NOK/DKK/ISK(kr)
+    // 1) (符号 + LCID) 精确匹配，完美区分 CNY(¥-804)/JPY(¥-411) 与 SEK/NOK/DKK/ISK(kr)
     if let Some(lcid) = norm_lcid {
         if let Some(idx) = CURRENCIES.iter().enumerate().skip(1).find_map(|(i, spec)| {
             let spec_lcid = spec.lcid.map(|l| l.trim_start_matches('0'));
@@ -684,37 +701,28 @@ fn match_bracket_currency(
         }) {
             return Some((idx, CurrencyDisplayMode::Symbol));
         }
-        // 代码 + LCID（如 [$AED-3801]、[$SAR-401]）
+        // 2) (代码 + LCID) 精确匹配（如 [$AED-3801]、[$SAR-401]、[$USD-409]）
         if let Some(idx) = CURRENCIES.iter().enumerate().skip(1).find_map(|(i, spec)| {
             let spec_lcid = spec.lcid.map(|l| l.trim_start_matches('0'));
             (spec.code.eq_ignore_ascii_case(norm_sym)
                 && spec_lcid.is_some_and(|sl| sl.eq_ignore_ascii_case(lcid)))
             .then_some(i)
         }) {
-            return Some((idx, CurrencyDisplayMode::Symbol));
-        }
-        // 仅凭 LCID 回退（例如旧文件里 [$د.إ.-3801] 或 [$€-2]）
-        if norm_sym == "€" {
-            return find_by_code("EUR").map(|i| (i, CurrencyDisplayMode::Symbol));
-        }
-        if let Some(idx) = CURRENCIES.iter().enumerate().skip(1).find_map(|(i, spec)| {
-            spec.lcid
-                .map(|l| l.trim_start_matches('0'))
-                .is_some_and(|sl| sl.eq_ignore_ascii_case(lcid))
-                .then_some(i)
-        }) {
-            return Some((idx, CurrencyDisplayMode::Symbol));
+            let mode = if CURRENCIES[idx].symbol.eq_ignore_ascii_case(CURRENCIES[idx].code) {
+                CurrencyDisplayMode::Symbol
+            } else {
+                CurrencyDisplayMode::IsoCode
+            };
+            return Some((idx, mode));
         }
     }
 
-    // 无 LCID 时：若精确命中 ISO 4217 三字码（如 `[$USD]`、`[$CNY]`、`[$HKD]`），识别为 IsoCode 模式
-    // （除非该币种的默认符号本身就是三字码且用户未指定 LCID，这时若符号 == 代码且属于 Symbol 也没区别，但明确保留 IsoCode 方便切换）
-    if raw_lcid.is_none() && norm_sym.len() == 3 && norm_sym.bytes().all(|b| b.is_ascii_alphabetic())
-    {
+    // 3) 精确 ISO 4217 三字码匹配（优先于 LCID-only 回退，避免 `[$USD-804]` 误判为 CNY）
+    if norm_sym.len() == 3 && norm_sym.bytes().all(|b| b.is_ascii_alphabetic()) {
         if let Some(idx) = find_by_code(norm_sym) {
             if idx != CURRENCY_NONE_IDX {
-                let mode = if CURRENCIES[idx].symbol == CURRENCIES[idx].code
-                    && CURRENCIES[idx].lcid.is_none()
+                let mode = if CURRENCIES[idx].symbol.eq_ignore_ascii_case(CURRENCIES[idx].code)
+                    && (CURRENCIES[idx].lcid.is_none() || raw_lcid.is_some())
                 {
                     CurrencyDisplayMode::Symbol
                 } else {
@@ -725,7 +733,7 @@ fn match_bracket_currency(
         }
     }
 
-    // 符号精确匹配（优先常用币种，因表中常用币种排在前列）
+    // 4) 精确符号匹配（优先于 LCID-only 回退，避免 `[$£-409]`->USD、`[$$-804]`->CNY、`[$HK$-804]`->CNY）
     if let Some(idx) = CURRENCIES
         .iter()
         .enumerate()
@@ -735,8 +743,8 @@ fn match_bracket_currency(
         return Some((idx, CurrencyDisplayMode::Symbol));
     }
 
-    // 常见别名
-    match norm_sym {
+    // 5) 常见别名（优先于 LCID-only 回退）
+    if let Some(hit) = match norm_sym {
         "US$" => find_by_code("USD").map(|i| (i, CurrencyDisplayMode::Symbol)),
         "CN¥" | "RMB" => Some((CURRENCY_CNY_IDX, CurrencyDisplayMode::Symbol)),
         "JP¥" => find_by_code("JPY").map(|i| (i, CurrencyDisplayMode::Symbol)),
@@ -744,7 +752,23 @@ fn match_bracket_currency(
         "CA$" => find_by_code("CAD").map(|i| (i, CurrencyDisplayMode::Symbol)),
         "SG$" => find_by_code("SGD").map(|i| (i, CurrencyDisplayMode::Symbol)),
         _ => None,
+    } {
+        return Some(hit);
     }
+
+    // 6) 仅凭 LCID 回退（用于未入表的本地化字形，如旧文件里的 `[$د.إ.-3801]`）
+    if let Some(lcid) = norm_lcid {
+        if let Some(idx) = CURRENCIES.iter().enumerate().skip(1).find_map(|(i, spec)| {
+            spec.lcid
+                .map(|l| l.trim_start_matches('0'))
+                .is_some_and(|sl| sl.eq_ignore_ascii_case(lcid))
+                .then_some(i)
+        }) {
+            return Some((idx, CurrencyDisplayMode::Symbol));
+        }
+    }
+
+    None
 }
 
 fn match_literal_currency(lit: &str) -> Option<(usize, CurrencyDisplayMode)> {
@@ -757,30 +781,43 @@ fn match_literal_currency(lit: &str) -> Option<(usize, CurrencyDisplayMode)> {
     }
     let norm = if cleaned == "￥" { "¥" } else { cleaned };
 
-    // 多字符专属符号优先
-    if let Some(idx) = CURRENCIES
-        .iter()
-        .enumerate()
-        .skip(1)
-        .find_map(|(i, spec)| (spec.symbol == norm).then_some(i))
-    {
-        return Some((idx, CurrencyDisplayMode::Symbol));
+    // 仅匹配含真实非纯 ASCII 字母货币符号的字面量（如 `¥`、`$`、`€`、`£`、`HK$`、`Kč`、`zł`），
+    // 防止普通单位字面量（`"KM"`、`"L"`、`"G"`、`"MT"`、`"P"`、`"Q"`、`"R"`、`"Ft"`、`"Db"`）误判为冷门币种。
+    let pure_ascii_word = norm
+        .bytes()
+        .all(|b| b.is_ascii_alphabetic() || b == b'.');
+    if !pure_ascii_word {
+        if let Some(idx) = CURRENCIES
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(i, spec)| (spec.symbol == norm).then_some(i))
+        {
+            return Some((idx, CurrencyDisplayMode::Symbol));
+        }
+        return match norm {
+            "US$" => find_by_code("USD").map(|i| (i, CurrencyDisplayMode::Symbol)),
+            "CN¥" => Some((CURRENCY_CNY_IDX, CurrencyDisplayMode::Symbol)),
+            "JP¥" => find_by_code("JPY").map(|i| (i, CurrencyDisplayMode::Symbol)),
+            "AU$" => find_by_code("AUD").map(|i| (i, CurrencyDisplayMode::Symbol)),
+            "CA$" => find_by_code("CAD").map(|i| (i, CurrencyDisplayMode::Symbol)),
+            "SG$" => find_by_code("SGD").map(|i| (i, CurrencyDisplayMode::Symbol)),
+            _ => None,
+        };
     }
-    if norm.len() == 3 && norm.bytes().all(|b| b.is_ascii_uppercase()) {
+
+    // 纯 ASCII 字母字面量仅认无歧义的安全 ISO 4217 三字码（排除 `"TOP"`/`"ALL"`/`"CUP"` 等普通词）
+    if norm.len() == 3
+        && norm.bytes().all(|b| b.is_ascii_uppercase())
+        && is_safe_auto_parse_iso_code(norm)
+    {
         if let Some(idx) = find_by_code(norm) {
             if idx != CURRENCY_NONE_IDX {
                 return Some((idx, CurrencyDisplayMode::IsoCode));
             }
         }
     }
-    // 兜底：包含独一无二的单字符 Unicode 货币符号
-    for ch in cleaned.chars() {
-        if let Some(code) = unique_unicode_currency_char(ch) {
-            if let Some(idx) = find_by_code(code) {
-                return Some((idx, CurrencyDisplayMode::Symbol));
-            }
-        }
-    }
+
     None
 }
 
@@ -993,76 +1030,47 @@ fn is_safe_auto_parse_iso_code(code: &str) -> bool {
 // 内部格式串解析小工具
 // ---------------------------------------------------------------------------
 
-fn first_section(fmt: &str) -> &str {
+fn section_at(fmt: &str, target: usize) -> Option<&str> {
     let mut in_quote = false;
     let mut in_bracket = false;
+    let mut cur_idx = 0usize;
+    let mut start = 0usize;
     let mut chars = fmt.char_indices().peekable();
     while let Some((idx, ch)) = chars.next() {
         match ch {
-            '"' => in_quote = !in_quote,
-            '\\' | '!' => {
+            '"' if !in_bracket => in_quote = !in_quote,
+            '\\' | '!' | '_' | '*' if !in_quote && !in_bracket => {
                 let _ = chars.next();
             }
             '[' if !in_quote => in_bracket = true,
             ']' if !in_quote => in_bracket = false,
-            ';' if !in_quote && !in_bracket => return &fmt[..idx],
+            ';' if !in_quote && !in_bracket => {
+                if cur_idx == target {
+                    return Some(&fmt[start..idx]);
+                }
+                cur_idx += 1;
+                start = idx + 1;
+            }
             _ => {}
         }
     }
-    fmt
+    if cur_idx == target {
+        Some(&fmt[start..])
+    } else {
+        None
+    }
+}
+
+fn first_section(fmt: &str) -> &str {
+    section_at(fmt, 0).unwrap_or(fmt)
 }
 
 fn second_section(fmt: &str) -> Option<&str> {
-    let mut in_quote = false;
-    let mut in_bracket = false;
-    let mut first_semi = None;
-    let mut chars = fmt.char_indices().peekable();
-    while let Some((idx, ch)) = chars.next() {
-        match ch {
-            '"' => in_quote = !in_quote,
-            '\\' | '!' => {
-                let _ = chars.next();
-            }
-            '[' if !in_quote => in_bracket = true,
-            ']' if !in_quote => in_bracket = false,
-            ';' if !in_quote && !in_bracket => {
-                if let Some(s1) = first_semi {
-                    return Some(&fmt[s1 + 1..idx]);
-                }
-                first_semi = Some(idx);
-            }
-            _ => {}
-        }
-    }
-    first_semi.map(|s1| &fmt[s1 + 1..])
+    section_at(fmt, 1)
 }
 
 fn third_section(fmt: &str) -> Option<&str> {
-    let mut in_quote = false;
-    let mut in_bracket = false;
-    let mut semis = 0u8;
-    let mut start = None;
-    let mut chars = fmt.char_indices().peekable();
-    while let Some((idx, ch)) = chars.next() {
-        match ch {
-            '"' => in_quote = !in_quote,
-            '\\' | '!' => {
-                let _ = chars.next();
-            }
-            '[' if !in_quote => in_bracket = true,
-            ']' if !in_quote => in_bracket = false,
-            ';' if !in_quote && !in_bracket => {
-                semis += 1;
-                if semis == 2 {
-                    start = Some(idx + 1);
-                } else if semis == 3 {
-                    return start.map(|s| &fmt[s..idx]);
-                }
-            }
-            _ => {}
-        }
-    }
-    start.map(|s| &fmt[s..])
+    section_at(fmt, 2)
 }
 
 fn detect_neg_style(fmt: &str) -> u8 {
@@ -1159,6 +1167,18 @@ fn has_unquoted_char(sec: &str, needle: char) -> bool {
                         break;
                     }
                 }
+            }
+            '_' => {
+                if needle == '_' {
+                    return true;
+                }
+                let _ = chars.next();
+            }
+            '*' => {
+                if needle == '*' {
+                    return chars.peek().is_some();
+                }
+                let _ = chars.next();
             }
             x if x == needle => return true,
             _ => {}

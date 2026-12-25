@@ -1369,8 +1369,8 @@ impl Calc<'_> {
         if let Arg::Val(FValue::Error(e)) = values {
             return Err(e);
         }
+        let mut raw_h: Option<usize> = None;
         if exact_rows.is_some() {
-            let mut raw_h: Option<usize> = None;
             for &n in &data_nodes[..if pivot { 3 } else { 2 }] {
                 if !matches!(n, Node::Empty) && let Some((h, _)) = self.node_uncropped_dims(n, si) {
                     if let Some(prev) = raw_h {
@@ -1468,9 +1468,8 @@ impl Calc<'_> {
         if let Some(Arg::Val(FValue::Error(e))) = mask {
             return Err(e);
         }
-        if let (Some(_), Some(mn)) = (exact_rows, mask_node)
+        if let (Some(rh), Some(mn)) = (raw_h, mask_node)
             && let Some((mh, _)) = self.node_uncropped_dims(mn, si)
-            && let Some((rh, _)) = self.node_uncropped_dims(&nodes[0], si)
             && mh != rh
         {
             return Err(ErrKind::Value);

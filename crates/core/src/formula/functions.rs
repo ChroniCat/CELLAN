@@ -250,6 +250,19 @@ pub(crate) fn int_arg(args: &[Arg], i: usize) -> Result<i64, ErrKind> {
     Ok(num(args, i)?.trunc() as i64)
 }
 
+/// Truncate a finite `f64` to `i64` without saturation; values outside `[i64::MIN, i64::MAX]` return `#NUM!`.
+pub(crate) fn checked_i64_trunc(x: f64) -> Result<i64, ErrKind> {
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    if !x.is_finite() {
+        return Err(ErrKind::Num);
+    }
+    let t = x.trunc();
+    if !(-TWO_POW_63..TWO_POW_63).contains(&t) {
+        return Err(ErrKind::Num);
+    }
+    Ok(t as i64)
+}
+
 /// 只取第一个参数的数字序列。带 k / p 这类标量参数的函数必须用它，
 /// 否则 numbers(args, 0) 会把后面的标量也当成数据（曾导致 TRIMMEAN/LARGE 结果错）。
 pub(crate) fn first_numbers(args: &[Arg]) -> Result<Vec<f64>, ErrKind> {
@@ -2162,24 +2175,6 @@ pub(crate) fn match_criteria(v: &FValue, crit: &str) -> bool {
     Crit::parse(crit).matches(v)
 }
 
-pub(super) fn criteria_pairs(args: &[Arg], shape: (usize, usize)) -> Result<Vec<(&[FValue], Crit)>, ErrKind> {
-    if args.is_empty() || !args.len().is_multiple_of(2) {
-        return Err(ErrKind::Value);
-    }
-    let pairs = args
-        .chunks_exact(2)
-        .map(|pair| {
-            let v = pair[1].first();
-            check_legacy_key(&v)?;
-            Ok((pair[0].slice(), Crit::from_fvalue(&v)))
-        })
-        .collect::<Result<Vec<_>, ErrKind>>()?;
-    if args.chunks_exact(2).any(|pair| range_dims(&pair[0]) != shape) {
-        return Err(ErrKind::Value);
-    }
-    Ok(pairs)
-}
-
 // ---------------------------------------------------------------- 1-based 行列参数
 
 pub(crate) fn index_arg(args: &[Arg], i: usize) -> Result<usize, ErrKind> {
@@ -2923,14 +2918,14 @@ pub(super) fn call_by_id_in(
         FuncId::Degrees => r(|| Ok(FValue::number(num(args, 0)?.to_degrees()))),
         FuncId::Radians => r(|| Ok(FValue::number(num(args, 0)?.to_radians()))),
         FuncId::Fact => r(|| {
-            let n = int_arg(args, 0)?;
-            if n < 0 {
+            let n_raw = num(args, 0)?;
+            if !n_raw.is_finite() || n_raw < 0.0 || n_raw >= 171.0 {
                 return Err(ErrKind::Num);
             }
+            let n = n_raw.trunc() as u64;
             let mut v = 1.0f64;
             for i in 2..=n {
                 v *= i as f64;
-                // 171! 起溢出；不提前退出时，误填手机号之类的大数会空转数十亿次。
                 if v.is_infinite() {
                     return Err(ErrKind::Num);
                 }
@@ -2988,18 +2983,26 @@ pub(super) fn call_by_id_in(
             Ok(FValue::number(if has_zero { 0.0 } else { l as f64 }))
         }),
         FuncId::Combin => r(|| {
-            let n = int_arg(args, 0)?;
-            let k = int_arg(args, 1)?;
-            if n < 0 || k < 0 || k > n {
+            let n_raw = num(args, 0)?;
+            let k_raw = num(args, 1)?;
+            if !n_raw.is_finite() || !k_raw.is_finite() || n_raw < 0.0 || k_raw < 0.0 {
                 return Err(ErrKind::Num);
             }
-            // C(n,k)=C(n,n-k)。取较小一侧后逐项递增，溢出前最多约千步，也避免中间值先溢出。
+            let n = n_raw.trunc();
+            let k = k_raw.trunc();
+            if k > n {
+                return Err(ErrKind::Num);
+            }
+            // C(n,k)=C(n,n-k)。在 f64 域内按较小一侧累乘，避免大数截断到 i64::MAX，且在超过 ~515 项前必然溢出退出。
+            let m = k.min(n - k);
             let mut v = 1.0f64;
-            for i in 0..k.min(n - k) {
-                v = v * (n - i) as f64 / (i + 1) as f64;
-                if v.is_infinite() {
+            let mut i = 0.0f64;
+            while i < m {
+                v = v * (n - i) / (i + 1.0);
+                if !v.is_finite() {
                     return Err(ErrKind::Num);
                 }
+                i += 1.0;
             }
             Ok(FValue::number(v))
         }),
@@ -3070,12 +3073,12 @@ pub(super) fn call_by_id_in(
         }),
         FuncId::Rand => FValue::number(rand_f64()),
         FuncId::RandBetween => r(|| {
-            let a = int_arg(args, 0)?;
-            let b = int_arg(args, 1)?;
+            let a = checked_i64_trunc(num(args, 0)?)?;
+            let b = checked_i64_trunc(num(args, 1)?)?;
             if a > b {
                 return Err(ErrKind::Num);
             }
-            let span = (b - a + 1) as f64;
+            let span = (b as f64 - a as f64) + 1.0;
             Ok(FValue::number((a as f64 + (rand_f64() * span).floor()).min(b as f64)))
         }),
         FuncId::SumSq => r(|| Ok(FValue::number(numbers(args, 0)?.iter().map(|x| x * x).sum()))),
@@ -3764,13 +3767,10 @@ pub(super) fn call_by_id_in(
             v.sort_by(|a, b| a.total_cmp(b));
             lift_broadcast(&[q_arg], |vals| {
                 let q_f = vals[0].to_number()?;
-                if !q_f.is_finite() {
+                if !q_f.is_finite() || !(0.0..=4.0).contains(&q_f) || v.is_empty() {
                     return Err(ErrKind::Num);
                 }
                 let q = q_f.trunc() as i64;
-                if !(0..=4).contains(&q) || v.is_empty() {
-                    return Err(ErrKind::Num);
-                }
                 Ok(FValue::number(percentile(&v, q as f64 / 4.0)))
             })
         }),
@@ -4922,12 +4922,13 @@ pub(super) fn call_by_id_in(
         FuncId::Today => FValue::number(ctx.now_serial().floor()),
         FuncId::Now => FValue::number(ctx.now_serial()),
         FuncId::Date => r(|| {
-            let y_raw = int_arg(args, 0)?;
-            let m = int_arg(args, 1)?;
-            let d = int_arg(args, 2)?;
-            if !(0..10_000).contains(&y_raw) {
+            let y_f = num(args, 0)?;
+            if !y_f.is_finite() || !(0.0..10_000.0).contains(&y_f) {
                 return Err(ErrKind::Num);
             }
+            let y_raw = y_f.trunc() as i64;
+            let m = checked_i64_trunc(num(args, 1)?)?;
+            let d = checked_i64_trunc(num(args, 2)?)?;
             let y = if y_raw < 1900 { y_raw + 1900 } else { y_raw };
             // 允许月份、日期溢出（Excel 行为）
             let y2 = y.checked_add((m - 1).div_euclid(12)).ok_or(ErrKind::Num)?;
@@ -4946,9 +4947,9 @@ pub(super) fn call_by_id_in(
             Ok(FValue::number(serial))
         }),
         FuncId::Time => r(|| {
-            let h = int_arg(args, 0)?;
-            let m = int_arg(args, 1)?;
-            let s = int_arg(args, 2)?;
+            let h = checked_i64_trunc(num(args, 0)?)?;
+            let m = checked_i64_trunc(num(args, 1)?)?;
+            let s = checked_i64_trunc(num(args, 2)?)?;
             let total = h
                 .checked_mul(3600)
                 .and_then(|v| v.checked_add(m.checked_mul(60)?))
@@ -5011,10 +5012,15 @@ pub(super) fn call_by_id_in(
         }),
         FuncId::EDate => r(|| {
             let serial = date_arg(ctx.date_system, args, 0)?;
-            let months = int_arg(args, 1)?;
+            let months = checked_i64_trunc(num(args, 1)?)?;
             let (y, m, d) = serial_to_date_in(ctx.date_system, serial).ok_or(ErrKind::Num)?;
-            let total = y as i64 * 12 + (m as i64 - 1) + months;
-            let (y2, m2) = (total.div_euclid(12) as i32, (total.rem_euclid(12) + 1) as u32);
+            let base = (y as i64)
+                .checked_mul(12)
+                .and_then(|v| v.checked_add(m as i64 - 1))
+                .ok_or(ErrKind::Num)?;
+            let total = base.checked_add(months).ok_or(ErrKind::Num)?;
+            let y2 = i32::try_from(total.div_euclid(12)).map_err(|_| ErrKind::Num)?;
+            let m2 = (total.rem_euclid(12) + 1) as u32;
             if !ctx.date_system.is_1904() && y2 < 1900 {
                 return Err(ErrKind::Num);
             }
@@ -5035,10 +5041,15 @@ pub(super) fn call_by_id_in(
         }),
         FuncId::EOMonth => r(|| {
             let serial = date_arg(ctx.date_system, args, 0)?;
-            let months = int_arg(args, 1)?;
+            let months = checked_i64_trunc(num(args, 1)?)?;
             let (y, m, _) = serial_to_date_in(ctx.date_system, serial).ok_or(ErrKind::Num)?;
-            let total = y as i64 * 12 + (m as i64 - 1) + months;
-            let (y2, m2) = (total.div_euclid(12) as i32, (total.rem_euclid(12) + 1) as u32);
+            let base = (y as i64)
+                .checked_mul(12)
+                .and_then(|v| v.checked_add(m as i64 - 1))
+                .ok_or(ErrKind::Num)?;
+            let total = base.checked_add(months).ok_or(ErrKind::Num)?;
+            let y2 = i32::try_from(total.div_euclid(12)).map_err(|_| ErrKind::Num)?;
+            let m2 = (total.rem_euclid(12) + 1) as u32;
             if !ctx.date_system.is_1904() && y2 < 1900 {
                 return Err(ErrKind::Num);
             }
@@ -5173,7 +5184,11 @@ pub(super) fn call_by_id_in(
         FuncId::YearFrac => r(|| {
             let start = date_arg(ctx.date_system, args, 0)?.floor();
             let end = date_arg(ctx.date_system, args, 1)?.floor();
-            let basis = opt_num(args, 2, 0.0)?.trunc() as i32;
+            let basis_raw = opt_num(args, 2, 0.0)?;
+            if !basis_raw.is_finite() || basis_raw < 0.0 || basis_raw.trunc() > 4.0 {
+                return Err(ErrKind::Num);
+            }
+            let basis = basis_raw.trunc() as i32;
             year_fraction_in(ctx.date_system, start.min(end), start.max(end), basis).map(FValue::number)
         }),
 

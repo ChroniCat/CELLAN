@@ -96,6 +96,12 @@ impl PivotMoreSortDialog {
         self.manual_items_rev = self.manual_items_rev.wrapping_add(1);
     }
 
+    pub(super) fn sort_manual_items_az(&mut self) {
+        sort_manual_items_az(&mut self.manual_items, self.use_custom_lists);
+        self.selected_manual_idx = None;
+        self.mark_manual_items_dirty();
+    }
+
     /// Returns `true` when a non-empty search query is active and `self.filtered_indices`
     /// holds the cached matching item indices into `self.manual_items`.
     fn ensure_filtered_indices(&mut self) -> bool {
@@ -210,21 +216,279 @@ fn quote_gpd_str(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
-fn axis_row_field_for_label_col(model: &PivotTableModel, rel_c: usize, path_len: usize) -> Option<usize> {
+fn format_pivot_item_default_caption(
+    ds: sheetcore::model::DateSystem,
+    group: &GroupBy,
+    raw_key: &str,
+) -> String {
+    if *group == GroupBy::None
+        && let Some(serial) = member_date(raw_key)
+        && let Some(label) = sheetcore::pivot_engine::format_date_serial_label_in(serial, ds)
+    {
+        return label;
+    }
+    member_caption(raw_key).into_owned()
+}
+
+fn format_exact_gpd_number(n: f64) -> String {
+    let n = if n == 0.0 { 0.0 } else { n };
+    let short = sheetcore::model::format_number(n);
+    if short.parse::<f64>().ok().is_some_and(|p| p == n) {
+        short
+    } else {
+        format!("{n}")
+    }
+}
+
+fn gpd_item_expr(
+    raw_key: &str,
+    group: &GroupBy,
+    custom_caption: Option<&str>,
+    ds: sheetcore::model::DateSystem,
+) -> Option<String> {
+    if let Some(custom) = custom_caption.filter(|s| !s.is_empty()) {
+        return Some(quote_gpd_str(custom));
+    }
+    if *group != GroupBy::None {
+        return Some(quote_gpd_str(member_caption(raw_key).as_ref()));
+    }
+    if let Some(rest) = raw_key.strip_prefix("\u{e000}pt:") {
+        let (&tag, payload) = rest.as_bytes().split_first().map(|(b, _)| (b, &rest[1..]))?;
+        return match tag {
+            b'd' => {
+                let serial = payload.parse::<f64>().ok()?;
+                if !serial.is_finite() {
+                    return None;
+                }
+                if serial.fract() == 0.0 {
+                    if let Some((y, m, d)) = sheetcore::formula::serial_to_date_in(ds, serial)
+                        && sheetcore::formula::date_to_serial_in(ds, y, m, d) == Some(serial)
+                    {
+                        return Some(format!("DATE({y},{m},{d})"));
+                    }
+                    return Some(format_exact_gpd_number(serial));
+                }
+                let day_s = serial.floor();
+                let total_secs = ((serial - day_s) * 86_400.0).round() as u32;
+                if total_secs > 0
+                    && total_secs < 86_400
+                    && let Some((y, m, d)) = sheetcore::formula::serial_to_date_in(ds, day_s)
+                    && sheetcore::formula::date_to_serial_in(ds, y, m, d) == Some(day_s)
+                    && day_s + (f64::from(total_secs) / 86_400.0) == serial
+                {
+                    let hh = total_secs / 3600;
+                    let mm = (total_secs % 3600) / 60;
+                    let ss = total_secs % 60;
+                    return Some(format!("DATE({y},{m},{d})+TIME({hh},{mm},{ss})"));
+                }
+                Some(format_exact_gpd_number(serial))
+            }
+            b'g' | b'n' => {
+                let n = payload.parse::<f64>().ok()?;
+                n.is_finite().then(|| format_exact_gpd_number(n))
+            }
+            b'b' => match payload {
+                "TRUE" => Some("TRUE".into()),
+                "FALSE" => Some("FALSE".into()),
+                _ => None,
+            },
+            b'm' => Some("\"\"".into()),
+            // Error values propagate if passed bare and collide with text if quoted;
+            // empty text `""` and literal `"(空白)"` are collapsed to `Value::Empty` by
+            // `GETPIVOTDATA`, so fall back to direct cell reference instead of `#REF!`/wrong row.
+            b'e' => None,
+            b's' if payload.is_empty() || payload == "(空白)" => None,
+            b's' => Some(quote_gpd_str(payload)),
+            _ => Some(quote_gpd_str(member_caption(raw_key).as_ref())),
+        };
+    }
+    Some(quote_gpd_str(raw_key))
+}
+
+fn path_matches_saved(actual: &[String], saved: &[String]) -> bool {
+    actual.len() == saved.len()
+        && actual
+            .iter()
+            .zip(saved)
+            .all(|(a, s)| member_matches(a, s))
+}
+
+fn axis_path_is_collapsed(
+    model: &PivotTableModel,
+    is_row: bool,
+    field_idx: usize,
+    path: &[String],
+) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let (paths, exts) = if is_row {
+        (&model.options.collapsed_rows, &model.options.row_ext)
+    } else {
+        (&model.options.collapsed_cols, &model.options.col_ext)
+    };
+    if paths.iter().any(|saved| path_matches_saved(path, saved)) {
+        return true;
+    }
+    if path.len() == field_idx + 1
+        && let Some(actual) = path.get(field_idx)
+        && exts
+            .get(field_idx)
+            .is_some_and(|e| e.collapsed_items.iter().any(|saved| member_matches(actual, saved)))
+    {
+        return true;
+    }
+    false
+}
+
+fn ungrouped_manual_key(raw_key: &str) -> String {
+    let cap = member_caption(raw_key);
+    if cap.is_empty() {
+        "(空白)".to_owned()
+    } else if cap.starts_with("\u{e000}pt:") {
+        format!("\u{e000}pt:s{cap}")
+    } else {
+        cap.into_owned()
+    }
+}
+
+fn dedup_preserve_order<T: Eq + std::hash::Hash + Clone>(items: Vec<T>) -> Vec<T> {
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if seen.insert(item.clone()) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn pivot_member_class(key: &str) -> u8 {
+    if let Some(rest) = key.strip_prefix("\u{e000}pt:") {
+        match rest.as_bytes().first() {
+            Some(b'n' | b'g') => 0,
+            Some(b'd') => 1,
+            Some(b'b') => 3,
+            Some(b'e') => 4,
+            Some(b'm') => 5,
+            _ => 2,
+        }
+    } else {
+        2
+    }
+}
+
+pub(super) fn sort_manual_items_az(items: &mut [(String, String)], use_custom_lists: bool) {
+    struct SortEntry {
+        idx: usize,
+        class: u8,
+        num: Option<f64>,
+        limit: u8,
+        bucket: Option<(u8, f64)>,
+        caption: sheetcore::pivot_engine::PivotCaptionSortKey,
+    }
+    let mut entries: Vec<SortEntry> = items
+        .iter()
+        .enumerate()
+        .map(|(idx, (key, label))| {
+            let class = pivot_member_class(key);
+            let num = sheetcore::pivot::member_number(key);
+            let bucket = if num.is_none() {
+                sheetcore::pivot::bucket_sort_key(key)
+            } else {
+                None
+            };
+            let limit = if num.is_none() {
+                sheetcore::pivot::date_limit_rank(key)
+            } else {
+                1
+            };
+            let caption =
+                sheetcore::pivot_engine::pivot_caption_sort_key(label, use_custom_lists);
+            SortEntry {
+                idx,
+                class,
+                num,
+                limit,
+                bucket,
+                caption,
+            }
+        })
+        .collect();
+    entries.sort_unstable_by(|a, b| {
+        a.class
+            .cmp(&b.class)
+            .then_with(|| match (a.num, b.num) {
+                (Some(x), Some(y)) => x.total_cmp(&y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.limit.cmp(&b.limit).then_with(|| match (a.bucket, b.bucket) {
+                    (Some((ga, xa)), Some((gb, xb))) => ga.cmp(&gb).then_with(|| xa.total_cmp(&xb)),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => a.caption.cmp(&b.caption),
+                }),
+            })
+            .then_with(|| items[a.idx].0.cmp(&items[b.idx].0))
+    });
+    let reordered: Vec<(String, String)> =
+        entries.into_iter().map(|e| items[e.idx].clone()).collect();
+    items.clone_from_slice(&reordered);
+}
+
+fn is_valid_pivot_date_serial(ds: sheetcore::model::DateSystem, n: f64) -> bool {
+    n.is_finite()
+        && (ds.is_1904() || n >= 1.0)
+        && sheetcore::formula::serial_to_date_in(ds, n).is_some()
+}
+
+fn axis_row_field_for_label_col(
+    model: &PivotTableModel,
+    rel_r: usize,
+    rel_c: usize,
+    rk: PivotRowKind,
+    path_len: usize,
+) -> Option<usize> {
     if model.spec.rows.is_empty() {
         return None;
     }
-    if model.options.report_layout == ReportLayout::Compact {
-        return Some(path_len.saturating_sub(1).min(model.spec.rows.len() - 1));
-    }
     let total_vals = model.spec.values.len() + model.options.calc_fields.len();
     let values_on_rows = total_vals >= 2 && model.options.values_axis == ValuesAxis::Row;
+    let vp = model
+        .options
+        .values_pos
+        .unwrap_or(model.spec.rows.len())
+        .min(model.spec.rows.len());
+    if model.options.report_layout == ReportLayout::Compact {
+        if values_on_rows {
+            if vp >= model.spec.rows.len() {
+                if rk == PivotRowKind::Detail
+                    && model
+                        .last_meta
+                        .row_value_idx
+                        .get(rel_r)
+                        .copied()
+                        .flatten()
+                        .is_some()
+                {
+                    return None;
+                }
+            } else if rk == PivotRowKind::GroupHeader(vp)
+                && path_len == vp
+                && model
+                    .last_meta
+                    .row_value_idx
+                    .get(rel_r)
+                    .copied()
+                    .flatten()
+                    .is_none()
+            {
+                return None;
+            }
+        }
+        return Some(path_len.saturating_sub(1).min(model.spec.rows.len() - 1));
+    }
     if values_on_rows {
-        let vp = model
-            .options
-            .values_pos
-            .unwrap_or(model.spec.rows.len())
-            .min(model.spec.rows.len());
         if rel_c == vp {
             return None;
         }
@@ -361,6 +625,36 @@ impl SheetApp {
                     val_idx: meta.col_value_idx.get(rel_c).copied().flatten(),
                 };
             }
+            let total_vals = model.spec.values.len() + model.options.calc_fields.len();
+            let values_on_rows = total_vals >= 2 && model.options.values_axis == ValuesAxis::Row;
+            // 2.5) 列小计表头（排除在列项 AxisLabel 与值标题之外，防止 F2 改写成员名或误判可折叠）
+            if rel_c >= meta.row_label_cols as usize
+                && meta.col_is_subtotal.get(rel_c).copied().unwrap_or(false)
+            {
+                if !values_on_rows && total_vals > 1 && hr == 0 {
+                    let cell_txt = sheetcore::style::format_cell_display(
+                        self.wb.sheet(model.target_sheet),
+                        &self.wb.styles,
+                        self.wb.date_system,
+                        r,
+                        c,
+                    );
+                    if !cell_txt.is_empty() && cell_txt == model.options.data_caption {
+                        return PivotCellContext::Header {
+                            is_row: None,
+                            field_idx: None,
+                            val_idx: None,
+                            is_data_caption: true,
+                        };
+                    }
+                }
+                return PivotCellContext::Header {
+                    is_row: None,
+                    field_idx: None,
+                    val_idx: None,
+                    is_data_caption: false,
+                };
+            }
             // 3) 列项标签单元格（可折叠/排序/筛选/重命名）
             if rel_c >= meta.row_label_cols as usize
                 && let Some(fi) = axis_col_field_for_header_row(model, hr)
@@ -375,7 +669,7 @@ impl SheetApp {
                     .find(|b| !b.is_row && b.path == path);
                 let collapsible = cb.is_some() || fi + 1 < model.spec.cols.len();
                 let collapsed = cb.is_some_and(|b| b.collapsed)
-                    || model.options.collapsed_cols.contains(&path);
+                    || axis_path_is_collapsed(model, false, fi, &path);
                 return PivotCellContext::AxisLabel {
                     is_row: false,
                     field_idx: fi,
@@ -386,8 +680,6 @@ impl SheetApp {
                 };
             }
             // 4) 行区“值”虚拟列头
-            let total_vals = model.spec.values.len() + model.options.calc_fields.len();
-            let values_on_rows = total_vals >= 2 && model.options.values_axis == ValuesAxis::Row;
             if values_on_rows
                 && rel_c < meta.row_label_cols as usize
                 && model.options.report_layout != ReportLayout::Compact
@@ -407,18 +699,22 @@ impl SheetApp {
                 }
             }
             // 5) 值字段标题格
-            let cell_txt = self.wb.sheet(model.target_sheet).value(r, c).display();
-            if !values_on_rows
-                && total_vals > 1
-                && !cell_txt.is_empty()
-                && cell_txt == model.options.data_caption
-            {
-                return PivotCellContext::Header {
-                    is_row: None,
-                    field_idx: None,
-                    val_idx: None,
-                    is_data_caption: true,
-                };
+            if !values_on_rows && total_vals > 1 {
+                let cell_txt = sheetcore::style::format_cell_display(
+                    self.wb.sheet(model.target_sheet),
+                    &self.wb.styles,
+                    self.wb.date_system,
+                    r,
+                    c,
+                );
+                if !cell_txt.is_empty() && cell_txt == model.options.data_caption {
+                    return PivotCellContext::Header {
+                        is_row: None,
+                        field_idx: None,
+                        val_idx: None,
+                        is_data_caption: true,
+                    };
+                }
             }
             if let Some(vi) = meta.col_value_idx.get(rel_c).copied().flatten() {
                 return PivotCellContext::Header {
@@ -445,6 +741,11 @@ impl SheetApp {
             };
         }
 
+        // 空分隔行不是可编辑/可折叠标签也不是数据值格
+        if rk == PivotRowKind::Blank {
+            return PivotCellContext::EmptyPlaceholder;
+        }
+
         // 数据区（Detail / Subtotal / GroupHeader / GrandTotal / CalcItem）
         let is_grand_row = rk == PivotRowKind::GrandTotal;
         let is_grand_col =
@@ -462,7 +763,7 @@ impl SheetApp {
                 .get(rel_r)
                 .and_then(|o| o.clone())
                 .unwrap_or_default();
-            if let Some(fi) = axis_row_field_for_label_col(model, rel_c, rp.len()) {
+            if let Some(fi) = axis_row_field_for_label_col(model, rel_r, rel_c, rk, rp.len()) {
                 let effective_fi = match rk {
                     PivotRowKind::Subtotal(d) | PivotRowKind::GroupHeader(d)
                         if model.options.report_layout == ReportLayout::Compact =>
@@ -476,6 +777,7 @@ impl SheetApp {
                 } else {
                     rp.clone()
                 };
+                let has_exact_depth = path.len() == effective_fi + 1;
                 let item_key = path.get(effective_fi).cloned();
                 let cb = meta
                     .collapse_buttons
@@ -484,12 +786,12 @@ impl SheetApp {
                     .or_else(|| {
                         meta.collapse_buttons
                             .iter()
-                            .find(|b| b.is_row && !path.is_empty() && b.path == path)
+                            .find(|b| b.is_row && has_exact_depth && b.path == path)
                     });
                 let collapsible = cb.is_some()
-                    || (!path.is_empty() && effective_fi + 1 < model.spec.rows.len());
+                    || (has_exact_depth && effective_fi + 1 < model.spec.rows.len());
                 let collapsed = cb.is_some_and(|b| b.collapsed)
-                    || (!path.is_empty() && model.options.collapsed_rows.contains(&path));
+                    || (has_exact_depth && axis_path_is_collapsed(model, true, effective_fi, &path));
                 return PivotCellContext::AxisLabel {
                     is_row: true,
                     field_idx: effective_fi,
@@ -499,8 +801,21 @@ impl SheetApp {
                     collapsed,
                 };
             }
-            // Values-on-rows 的「值」标签列（如 "求和项:金额"）
-            if let Some(vi) = meta.row_value_idx.get(rel_r).copied().flatten() {
+            // Values-on-rows 的「值」标签列（如 "求和项:金额"），含位于行区前/中段的 GroupHeader(vp)
+            let row_vi = meta.row_value_idx.get(rel_r).copied().flatten().or_else(|| {
+                let total_vals = model.spec.values.len() + model.options.calc_fields.len();
+                let values_on_rows =
+                    total_vals >= 2 && model.options.values_axis == ValuesAxis::Row;
+                let vp = model
+                    .options
+                    .values_pos
+                    .unwrap_or(model.spec.rows.len())
+                    .min(model.spec.rows.len());
+                (values_on_rows && rk == PivotRowKind::GroupHeader(vp) && rp.len() == vp)
+                    .then(|| meta.row_value_idx.get(rel_r + 1).copied().flatten())
+                    .flatten()
+            });
+            if let Some(vi) = row_vi {
                 return PivotCellContext::Header {
                     is_row: None,
                     field_idx: None,
@@ -537,6 +852,7 @@ impl SheetApp {
         }
         // 右键菜单每帧都会走到这里：使用 column_typed_slices 按页扫描，并同时限制
         // 「已检查非空格」与「已检查数值格」上限，确保 50 万行文本列 O(1) 返回。
+        let ds = self.wb.date_system;
         let mut checked = 0usize;
         let mut seen = 0usize;
         let mut date_hits = 0usize;
@@ -548,7 +864,7 @@ impl SheetApp {
                     start: slice_start,
                     values,
                 } => {
-                    for (off, _) in values.iter().enumerate() {
+                    for (off, &n) in values.iter().enumerate() {
                         let r_off = slice_start + off;
                         if (present[r_off / 64] & (1u64 << (r_off % 64))) == 0 {
                             continue;
@@ -557,7 +873,7 @@ impl SheetApp {
                         num_hits += 1;
                         let row = base_row + off as u32;
                         let fmt = &self.wb.styles.get(sh.style_of(row, col)).format;
-                        if sheetcore::style::is_date_format(fmt) {
+                        if sheetcore::style::is_calendar_format(fmt) && is_valid_pivot_date_serial(ds, n) {
                             date_hits += 1;
                         }
                         checked += 1;
@@ -572,11 +888,11 @@ impl SheetApp {
                             continue;
                         }
                         seen += 1;
-                        if matches!(v, Value::Number(_)) {
+                        if let Value::Number(n) = v {
                             num_hits += 1;
                             let row = base_row + off as u32;
                             let fmt = &self.wb.styles.get(sh.style_of(row, col)).format;
-                            if sheetcore::style::is_date_format(fmt) {
+                            if sheetcore::style::is_calendar_format(fmt) && is_valid_pivot_date_serial(ds, *n) {
                                 date_hits += 1;
                             }
                             checked += 1;
@@ -595,11 +911,11 @@ impl SheetApp {
                             continue;
                         }
                         seen += 1;
-                        if matches!(cell.value, Value::Number(_)) {
+                        if let Value::Number(n) = cell.value {
                             num_hits += 1;
                             let row = base_row + off as u32;
                             let fmt = &self.wb.styles.get(sh.style_of(row, col)).format;
-                            if sheetcore::style::is_date_format(fmt) {
+                            if sheetcore::style::is_calendar_format(fmt) && is_valid_pivot_date_serial(ds, n) {
                                 date_hits += 1;
                             }
                             checked += 1;
@@ -1263,8 +1579,15 @@ impl SheetApp {
                     .as_deref()
                     .map(|k| {
                         ext.and_then(|e| e.item_captions.get(k))
+                            .filter(|s| !s.is_empty())
                             .cloned()
-                            .unwrap_or_else(|| member_caption(k).into_owned())
+                            .unwrap_or_else(|| {
+                                format_pivot_item_default_caption(
+                                    self.wb.date_system,
+                                    axis_field.map_or(&GroupBy::None, |f| &f.group),
+                                    k,
+                                )
+                            })
                     })
                     .unwrap_or_else(|| tr("当前项", "Item").into());
                 let short_item: String = item_disp.chars().take(12).collect();
@@ -2335,20 +2658,18 @@ impl SheetApp {
             return;
         }
         if !path.is_empty() {
-            let cur = &self.wb.pivots[pidx];
-            let (cur_exts, cur_paths) = if is_row {
-                (&cur.options.row_ext, &cur.options.collapsed_rows)
-            } else {
-                (&cur.options.col_ext, &cur.options.collapsed_cols)
-            };
-            let in_paths = cur_paths.contains(&path);
-            let in_items = path.last().is_some_and(|last| {
-                cur_exts
-                    .get(field_idx)
-                    .is_some_and(|e| e.collapsed_items.iter().any(|k| member_matches(k, last)))
-            });
-            let currently_collapsed = in_paths || in_items;
+            let currently_collapsed =
+                axis_path_is_collapsed(&self.wb.pivots[pidx], is_row, field_idx, &path);
             if collapse == currently_collapsed {
+                return;
+            }
+            let ext_len = if is_row {
+                self.wb.pivots[pidx].options.row_ext.len()
+            } else {
+                self.wb.pivots[pidx].options.col_ext.len()
+            };
+            if path.len() == field_idx + 1 && ext_len > field_idx {
+                self.toggle_pivot_collapse(pid, is_row, path);
                 return;
             }
             self.capture_pivot_undo_before();
@@ -2360,15 +2681,15 @@ impl SheetApp {
                 (&mut model.options.col_ext, &mut model.options.collapsed_cols)
             };
             if collapse {
-                if !paths.contains(&path) {
+                if !paths.iter().any(|saved| path_matches_saved(&path, saved)) {
                     paths.push(path);
                 }
             } else {
-                paths.retain(|p| p != &path);
+                paths.retain(|saved| !path_matches_saved(&path, saved));
                 if let Some(last) = path.last() {
                     exts[field_idx]
                         .collapsed_items
-                        .retain(|k| !member_matches(k, last));
+                        .retain(|saved| !member_matches(last, saved));
                 }
             }
             self.recompute_pivot_by_id(pid, if collapse { "折叠项" } else { "展开项" }, true);
@@ -2545,11 +2866,17 @@ impl SheetApp {
                 let fkind = self
                     .source_sheet_index_of(&model)
                     .map(|si| {
-                        profile_source_fields(&self.wb.sheets[si], &self.wb.styles, model.spec.source)
-                            .into_iter()
-                            .find(|p| p.col == field.col)
-                            .map(|p| p.kind)
-                            .unwrap_or(FieldKind::Text)
+                        sheetcore::formula::with_date_system(self.wb.date_system, || {
+                            profile_source_fields(
+                                &self.wb.sheets[si],
+                                &self.wb.styles,
+                                model.spec.source,
+                            )
+                        })
+                        .into_iter()
+                        .find(|p| p.col == field.col)
+                        .map(|p| p.kind)
+                        .unwrap_or(FieldKind::Text)
                     })
                     .unwrap_or(FieldKind::Text);
                 let selected = super::grid_filter::selected_member_keys(&items, &ext.hidden_items, false);
@@ -2669,10 +2996,9 @@ impl SheetApp {
         let manual_items: Vec<(String, String)> = ordered_keys
             .into_iter()
             .map(|k| {
-                let lbl = label_by_key
-                    .get(&k)
-                    .cloned()
-                    .unwrap_or_else(|| member_caption(&k).into_owned());
+                let lbl = label_by_key.get(&k).cloned().unwrap_or_else(|| {
+                    format_pivot_item_default_caption(self.wb.date_system, &axis_field.group, &k)
+                });
                 (k, lbl)
             })
             .collect();
@@ -2894,14 +3220,7 @@ impl SheetApp {
                                             ))
                                             .clicked()
                                             {
-                                                let use_cl = dlg.use_custom_lists;
-                                                dlg.manual_items.sort_by_cached_key(|(_, label)| {
-                                                    sheetcore::pivot_engine::pivot_caption_sort_key(
-                                                        label, use_cl,
-                                                    )
-                                                });
-                                                dlg.selected_manual_idx = None;
-                                                dlg.mark_manual_items_dirty();
+                                                dlg.sort_manual_items_az();
                                             }
                                             if ui_kit::compact_button(
                                                 ui,
@@ -3239,6 +3558,9 @@ impl SheetApp {
         };
         let picked = self.selected_axis_item_keys(pidx, is_row, fi);
         if picked.len() >= 2 {
+            if self.pivot_fields_edit_blocked(pidx) {
+                return;
+            }
             // 选中 >= 2 个同字段项 -> 直接手动创建分组（数据分组1、数据分组2…）
             let model = &self.wb.pivots[pidx];
             let pid = model.id;
@@ -3247,6 +3569,8 @@ impl SheetApp {
             } else {
                 &model.spec.cols[fi]
             };
+            let was_none = matches!(field.group, GroupBy::None);
+            let was_manual = matches!(field.group, GroupBy::Manual(_));
             let mut map = match &field.group {
                 GroupBy::Manual(existing) => (**existing).clone(),
                 _ => BTreeMap::new(),
@@ -3260,6 +3584,7 @@ impl SheetApp {
                 }
                 g_idx += 1;
             };
+            let picked_set: HashSet<String> = picked.iter().cloned().collect();
             for k in &picked {
                 // 若 k 本身已是某个已有组名，将该组下全部成员合并进新组
                 let members: Vec<String> = map
@@ -3275,12 +3600,101 @@ impl SheetApp {
                 }
             }
             self.capture_pivot_undo_before();
-            let target_field = if is_row {
-                &mut self.wb.pivots[pidx].spec.rows[fi]
+            self.wb.pivots[pidx].ensure_ext_synced();
+            let model = &mut self.wb.pivots[pidx];
+            let (target_field, ext, collapsed_paths) = if is_row {
+                (
+                    &mut model.spec.rows[fi],
+                    &mut model.options.row_ext[fi],
+                    &mut model.options.collapsed_rows,
+                )
             } else {
-                &mut self.wb.pivots[pidx].spec.cols[fi]
+                (
+                    &mut model.spec.cols[fi],
+                    &mut model.options.col_ext[fi],
+                    &mut model.options.collapsed_cols,
+                )
             };
-            target_field.group = GroupBy::Manual(Arc::new(map));
+            target_field.group = GroupBy::Manual(Arc::new(map.clone()));
+            if was_none {
+                // Under `GroupBy::Manual`, ungrouped items lose their `\u{e000}pt:` type tags.
+                // Migrate hidden_items / manual_order / collapsed state so previously hidden
+                // numeric/date/bool/blank items stay hidden and never silently reappear.
+                let migrated_hidden: Vec<String> = ext
+                    .hidden_items
+                    .iter()
+                    .filter(|k| !picked_set.contains(k.as_str()))
+                    .map(|k| ungrouped_manual_key(k))
+                    .collect();
+                ext.hidden_items = dedup_preserve_order(migrated_hidden);
+
+                let migrated_order: Vec<String> = ext
+                    .manual_order
+                    .iter()
+                    .map(|k| {
+                        if picked_set.contains(k.as_str()) {
+                            group_name.clone()
+                        } else {
+                            ungrouped_manual_key(k)
+                        }
+                    })
+                    .collect();
+                ext.manual_order = dedup_preserve_order(migrated_order);
+
+                let migrated_collapsed: Vec<String> = ext
+                    .collapsed_items
+                    .iter()
+                    .filter(|k| !picked_set.contains(k.as_str()))
+                    .map(|k| ungrouped_manual_key(k))
+                    .collect();
+                ext.collapsed_items = dedup_preserve_order(migrated_collapsed);
+
+                let old_caps = std::mem::take(&mut ext.item_captions);
+                for (k, v) in old_caps {
+                    if !picked_set.contains(&k) {
+                        ext.item_captions
+                            .entry(ungrouped_manual_key(&k))
+                            .or_insert(v);
+                    }
+                }
+
+                let mut migrated_paths = Vec::with_capacity(collapsed_paths.len());
+                for mut p in collapsed_paths.drain(..) {
+                    if let Some(seg) = p.get_mut(fi) {
+                        if picked_set.contains(seg.as_str()) {
+                            continue;
+                        }
+                        *seg = ungrouped_manual_key(seg);
+                    }
+                    migrated_paths.push(p);
+                }
+                *collapsed_paths = dedup_preserve_order(migrated_paths);
+            } else if was_manual {
+                let migrated_order: Vec<String> = ext
+                    .manual_order
+                    .iter()
+                    .map(|k| {
+                        if picked_set.contains(k.as_str()) {
+                            group_name.clone()
+                        } else {
+                            k.clone()
+                        }
+                    })
+                    .collect();
+                ext.manual_order = dedup_preserve_order(migrated_order);
+                ext.collapsed_items
+                    .retain(|k| !picked_set.contains(k.as_str()));
+                collapsed_paths.retain(|p| {
+                    p.get(fi)
+                        .is_none_or(|seg| !picked_set.contains(seg.as_str()))
+                });
+            } else {
+                ext.hidden_items.clear();
+                ext.manual_order.clear();
+                ext.collapsed_items.clear();
+                ext.item_captions.clear();
+                collapsed_paths.retain(|p| p.len() <= fi);
+            }
             self.recompute_pivot_by_id(pid, &format!("创建手动分组「{group_name}」"), true);
             return;
         }
@@ -3311,9 +3725,12 @@ impl SheetApp {
             return;
         };
         let src_sh = &self.wb.sheets[src_si];
-        let profile = profile_source_fields(src_sh, &self.wb.styles, model.spec.source)
-            .into_iter()
-            .find(|p| p.col == field.col);
+        let ds = self.wb.date_system;
+        let profile = sheetcore::formula::with_date_system(ds, || {
+            profile_source_fields(src_sh, &self.wb.styles, model.spec.source)
+        })
+        .into_iter()
+        .find(|p| p.col == field.col);
         let kind = profile.as_ref().map(|p| p.kind).unwrap_or(FieldKind::Text);
         let axes = if is_row { &model.spec.rows } else { &model.spec.cols };
 
@@ -3324,81 +3741,85 @@ impl SheetApp {
                 let mut max_d: Option<f64> = None;
                 let (r1, _, r2, _) = model.spec.source;
                 let start = r1.saturating_add(1);
-                let ds = self.wb.date_system;
                 let mut record_serial = |s: f64| {
                     min_d = Some(min_d.map_or(s, |a| a.min(s)));
                     max_d = Some(max_d.map_or(s, |a| a.max(s)));
                 };
                 if start <= r2 {
-                    for (_base_row, slice) in src_sh.column_typed_slices(start, r2, field.col) {
-                        match slice {
-                            sheetcore::store::ColSlice::Numbers {
-                                present,
-                                start: slice_start,
-                                values,
-                            } => {
-                                if sheetcore::store::ColSlice::numbers_all_present(
-                                    &present,
-                                    slice_start,
-                                    values.len(),
-                                ) {
-                                    for &n in values {
-                                        if n.is_finite() && (1.0..2_958_466.0).contains(&n) {
-                                            record_serial(n);
+                    sheetcore::formula::with_date_system(ds, || {
+                        for (_base_row, slice) in src_sh.column_typed_slices(start, r2, field.col) {
+                            match slice {
+                                sheetcore::store::ColSlice::Numbers {
+                                    present,
+                                    start: slice_start,
+                                    values,
+                                } => {
+                                    if sheetcore::store::ColSlice::numbers_all_present(
+                                        &present,
+                                        slice_start,
+                                        values.len(),
+                                    ) {
+                                        for &n in values {
+                                            if is_valid_pivot_date_serial(ds, n) {
+                                                record_serial(n);
+                                            }
                                         }
-                                    }
-                                } else {
-                                    for (off, &n) in values.iter().enumerate() {
-                                        let r_off = slice_start + off;
-                                        if (present[r_off / 64] & (1u64 << (r_off % 64))) != 0
-                                            && n.is_finite()
-                                            && (1.0..2_958_466.0).contains(&n)
-                                        {
-                                            record_serial(n);
+                                    } else {
+                                        for (off, &n) in values.iter().enumerate() {
+                                            let r_off = slice_start + off;
+                                            if (present[r_off / 64] & (1u64 << (r_off % 64))) != 0
+                                                && is_valid_pivot_date_serial(ds, n)
+                                            {
+                                                record_serial(n);
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            sheetcore::store::ColSlice::Values(vals) => {
-                                for v in vals {
-                                    let serial = match v {
-                                        Value::Empty => None,
-                                        Value::Number(n)
-                                            if n.is_finite() && (1.0..2_958_466.0).contains(n) =>
-                                        {
-                                            Some(*n)
+                                sheetcore::store::ColSlice::Values(vals) => {
+                                    for v in vals {
+                                        let serial = match v {
+                                            Value::Empty => None,
+                                            Value::Number(n)
+                                                if is_valid_pivot_date_serial(ds, *n) =>
+                                            {
+                                                Some(*n)
+                                            }
+                                            other => sheetcore::pivot::parse_date_ymd(other)
+                                                .and_then(|(y, m, d)| {
+                                                    sheetcore::formula::date_to_serial_in(
+                                                        ds, y, m, d,
+                                                    )
+                                                }),
+                                        };
+                                        if let Some(s) = serial {
+                                            record_serial(s);
                                         }
-                                        other => sheetcore::pivot::parse_date_ymd(other)
-                                            .and_then(|(y, m, d)| {
-                                                sheetcore::formula::date_to_serial_in(ds, y, m, d)
-                                            }),
-                                    };
-                                    if let Some(s) = serial {
-                                        record_serial(s);
                                     }
                                 }
-                            }
-                            sheetcore::store::ColSlice::Mixed(cells) => {
-                                for c in cells {
-                                    let serial = match &c.value {
-                                        Value::Empty => None,
-                                        Value::Number(n)
-                                            if n.is_finite() && (1.0..2_958_466.0).contains(n) =>
-                                        {
-                                            Some(*n)
+                                sheetcore::store::ColSlice::Mixed(cells) => {
+                                    for c in cells {
+                                        let serial = match &c.value {
+                                            Value::Empty => None,
+                                            Value::Number(n)
+                                                if is_valid_pivot_date_serial(ds, *n) =>
+                                            {
+                                                Some(*n)
+                                            }
+                                            other => sheetcore::pivot::parse_date_ymd(other)
+                                                .and_then(|(y, m, d)| {
+                                                    sheetcore::formula::date_to_serial_in(
+                                                        ds, y, m, d,
+                                                    )
+                                                }),
+                                        };
+                                        if let Some(s) = serial {
+                                            record_serial(s);
                                         }
-                                        other => sheetcore::pivot::parse_date_ymd(other)
-                                            .and_then(|(y, m, d)| {
-                                                sheetcore::formula::date_to_serial_in(ds, y, m, d)
-                                            }),
-                                    };
-                                    if let Some(s) = serial {
-                                        record_serial(s);
                                     }
                                 }
                             }
                         }
-                    }
+                    });
                 }
                 let mut seconds = false;
                 let mut minutes = false;
@@ -3802,132 +4223,135 @@ impl SheetApp {
             return;
         }
         if apply {
-            match &mut dlg {
-                PivotGroupDialog::Date {
-                    pivot_id,
-                    is_row,
-                    field_idx,
-                    col,
-                    start_text,
-                    end_text,
-                    auto_start,
-                    auto_end,
-                    seconds,
-                    minutes,
-                    hours,
-                    days,
-                    months,
-                    quarters,
-                    years,
-                    day_step,
-                    error_msg,
-                } => {
-                    let only_days = *days
-                        && !(*years || *quarters || *months || *hours || *minutes || *seconds);
-                    let mut chosen: Vec<GroupBy> = Vec::new();
-                    if only_days && *day_step > 1 {
-                        let start = if *auto_start {
-                            sheetcore::pivot_field_filter::date::parse_input(
-                                self.wb.date_system,
-                                start_text,
-                            )
-                            .unwrap_or(0.0)
-                        } else {
-                            let Some(s) = sheetcore::pivot_field_filter::date::parse_input(
-                                self.wb.date_system,
-                                start_text,
-                            ) else {
-                                *error_msg = Some(
-                                    crate::i18n::pick(
-                                        "起始日期格式无效（示例：2025-01-01）",
-                                        "Invalid start date format (e.g. 2025-01-01)",
-                                    )
-                                    .into(),
-                                );
-                                self.pivot_ui.group_dialog = Some(dlg);
-                                return;
-                            };
-                            s
-                        };
-                        let end = if *auto_end {
-                            sheetcore::pivot_field_filter::date::parse_input(
-                                self.wb.date_system,
-                                end_text,
-                            )
-                            .unwrap_or(0.0)
-                        } else {
-                            let Some(e) = sheetcore::pivot_field_filter::date::parse_input(
-                                self.wb.date_system,
-                                end_text,
-                            ) else {
-                                *error_msg = Some(
-                                    crate::i18n::pick(
-                                        "终止日期格式无效（示例：2025-12-31）",
-                                        "Invalid end date format (e.g. 2025-12-31)",
-                                    )
-                                    .into(),
-                                );
-                                self.pivot_ui.group_dialog = Some(dlg);
-                                return;
-                            };
-                            e
-                        };
-                        chosen.push(GroupBy::DayInterval {
-                            start,
-                            end,
-                            step_days: (*day_step).clamp(1, 365),
-                            auto_start: *auto_start,
-                            auto_end: *auto_end,
-                        });
+            self.pivot_ui.group_dialog = self.apply_pivot_group_dialog(dlg);
+            return;
+        }
+        self.pivot_ui.group_dialog = Some(dlg);
+    }
+
+    pub(super) fn apply_pivot_group_dialog(
+        &mut self,
+        mut dlg: PivotGroupDialog,
+    ) -> Option<PivotGroupDialog> {
+        match &mut dlg {
+            PivotGroupDialog::Date {
+                pivot_id,
+                is_row,
+                field_idx,
+                col,
+                start_text,
+                end_text,
+                auto_start,
+                auto_end,
+                seconds,
+                minutes,
+                hours,
+                days,
+                months,
+                quarters,
+                years,
+                day_step,
+                error_msg,
+            } => {
+                *error_msg = None;
+                let only_days = *days
+                    && !(*years || *quarters || *months || *hours || *minutes || *seconds);
+                let mut chosen: Vec<GroupBy> = Vec::new();
+                if only_days && *day_step > 1 {
+                    let start = if *auto_start {
+                        sheetcore::pivot_field_filter::date::parse_input(
+                            self.wb.date_system,
+                            start_text,
+                        )
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0)
                     } else {
-                        if *years {
-                            chosen.push(GroupBy::Year);
-                        }
-                        if *quarters {
-                            chosen.push(if *years {
-                                GroupBy::QuarterOfYear
-                            } else {
-                                GroupBy::Quarter
-                            });
-                        }
-                        if *months {
-                            chosen.push(if *years || *quarters {
-                                GroupBy::MonthOfYear
-                            } else {
-                                GroupBy::Month
-                            });
-                        }
-                        if *days {
-                            chosen.push(GroupBy::Day);
-                        }
-                        if *hours {
-                            chosen.push(GroupBy::Hours);
-                        }
-                        if *minutes {
-                            chosen.push(GroupBy::Minutes);
-                        }
-                        if *seconds {
-                            chosen.push(GroupBy::Seconds);
-                        }
-                        if !*auto_start || !*auto_end {
-                            let edge = |auto: bool, text: &str| {
-                                if auto { Ok(None) } else {
-                                    sheetcore::pivot_field_filter::date::parse_input(self.wb.date_system, text)
-                                        .map(Some).ok_or(())
-                                }
-                            };
-                            let (Ok(start), Ok(end)) = (edge(*auto_start, start_text), edge(*auto_end, end_text)) else {
-                                *error_msg = Some(crate::i18n::pick(
-                                    "起止日期格式无效（示例：2025-12-31）",
-                                    "Invalid start or end date (e.g. 2025-12-31)",
-                                ).into());
-                                self.pivot_ui.group_dialog = Some(dlg);
-                                return;
-                            };
-                            for part in &mut chosen {
-                                *part = GroupBy::DateBounds { part: Box::new(part.clone()), start, end };
-                            }
-                        }
+                        let Some(s) = sheetcore::pivot_field_filter::date::parse_input(
+                            self.wb.date_system,
+                            start_text,
+                        )
+                        .filter(|v| v.is_finite()) else {
+                            *error_msg = Some(
+                                crate::i18n::pick(
+                                    "起始日期格式无效（示例：2025-01-01）",
+                                    "Invalid start date format (e.g. 2025-01-01)",
+                                )
+                                .into(),
+                            );
+                            return Some(dlg);
+                        };
+                        s
+                    };
+                    let end = if *auto_end {
+                        sheetcore::pivot_field_filter::date::parse_input(
+                            self.wb.date_system,
+                            end_text,
+                        )
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(start)
+                    } else {
+                        let Some(e) = sheetcore::pivot_field_filter::date::parse_input(
+                            self.wb.date_system,
+                            end_text,
+                        )
+                        .filter(|v| v.is_finite()) else {
+                            *error_msg = Some(
+                                crate::i18n::pick(
+                                    "终止日期格式无效（示例：2025-12-31）",
+                                    "Invalid end date format (e.g. 2025-12-31)",
+                                )
+                                .into(),
+                            );
+                            return Some(dlg);
+                        };
+                        e
+                    };
+                    if !*auto_start && !*auto_end && end < start {
+                        *error_msg = Some(
+                            crate::i18n::pick(
+                                "终止日期不能早于起始日期",
+                                "Ending date cannot be earlier than starting date",
+                            )
+                            .into(),
+                        );
+                        return Some(dlg);
+                    }
+                    chosen.push(GroupBy::DayInterval {
+                        start,
+                        end,
+                        step_days: (*day_step).clamp(1, 365),
+                        auto_start: *auto_start,
+                        auto_end: *auto_end,
+                    });
+                } else {
+                    if *years {
+                        chosen.push(GroupBy::Year);
+                    }
+                    if *quarters {
+                        chosen.push(if *years {
+                            GroupBy::QuarterOfYear
+                        } else {
+                            GroupBy::Quarter
+                        });
+                    }
+                    if *months {
+                        chosen.push(if *years || *quarters {
+                            GroupBy::MonthOfYear
+                        } else {
+                            GroupBy::Month
+                        });
+                    }
+                    if *days {
+                        chosen.push(GroupBy::Day);
+                    }
+                    if *hours {
+                        chosen.push(GroupBy::Hours);
+                    }
+                    if *minutes {
+                        chosen.push(GroupBy::Minutes);
+                    }
+                    if *seconds {
+                        chosen.push(GroupBy::Seconds);
                     }
                     if chosen.is_empty() {
                         *error_msg = Some(
@@ -3937,146 +4361,285 @@ impl SheetApp {
                             )
                             .into(),
                         );
-                        self.pivot_ui.group_dialog = Some(dlg);
-                        return;
+                        return Some(dlg);
                     }
-                    let pid = *pivot_id;
-                    let ir = *is_row;
-                    let fi = *field_idx;
-                    let col = *col;
-                    self.pivot_ui.group_dialog = None;
-                    if let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pid) {
-                        self.capture_pivot_undo_before();
-                        self.wb.pivots[pidx].ensure_ext_synced();
-                        let model = &mut self.wb.pivots[pidx];
-                        let (axes, exts) = if ir {
-                            (&mut model.spec.rows, &mut model.options.row_ext)
-                        } else {
-                            (&mut model.spec.cols, &mut model.options.col_ext)
-                        };
-                        let first_idx = axes.iter().position(|f| f.col == col).unwrap_or(fi);
-                        let mut new_axes = Vec::new();
-                        let mut new_exts = Vec::new();
-                        let mut inserted = false;
-                        for (i, (af, ext)) in axes.drain(..).zip(exts.drain(..)).enumerate() {
-                            if af.col == col {
-                                if !inserted && i >= first_idx {
-                                    for g in &chosen {
-                                        new_axes.push(AxisField {
-                                            col,
-                                            group: g.clone(),
-                                        });
-                                        new_exts.push(AxisFieldExt::default());
-                                    }
-                                    inserted = true;
-                                }
+                    if !*auto_start || !*auto_end {
+                        let edge = |auto: bool, text: &str| {
+                            if auto {
+                                Ok(None)
                             } else {
-                                new_axes.push(af);
-                                new_exts.push(ext);
+                                sheetcore::pivot_field_filter::date::parse_input(
+                                    self.wb.date_system,
+                                    text,
+                                )
+                                .filter(|v| v.is_finite())
+                                .map(Some)
+                                .ok_or(())
                             }
+                        };
+                        let (Ok(start), Ok(end)) =
+                            (edge(*auto_start, start_text), edge(*auto_end, end_text))
+                        else {
+                            *error_msg = Some(
+                                crate::i18n::pick(
+                                    "起止日期格式无效（示例：2025-12-31）",
+                                    "Invalid start or end date (e.g. 2025-12-31)",
+                                )
+                                .into(),
+                            );
+                            return Some(dlg);
+                        };
+                        if let (Some(s), Some(e)) = (start, end)
+                            && e < s
+                        {
+                            *error_msg = Some(
+                                crate::i18n::pick(
+                                    "终止日期不能早于起始日期",
+                                    "Ending date cannot be earlier than starting date",
+                                )
+                                .into(),
+                            );
+                            return Some(dlg);
                         }
-                        *axes = new_axes;
-                        *exts = new_exts;
-                        if ir {
-                            self.wb.pivots[pidx].options.collapsed_rows.clear();
-                        } else {
-                            self.wb.pivots[pidx].options.collapsed_cols.clear();
+                        for part in &mut chosen {
+                            *part = GroupBy::DateBounds {
+                                part: Box::new(part.clone()),
+                                start,
+                                end,
+                            };
                         }
-                        self.recompute_pivot_by_id(
-                            pid,
-                            crate::i18n::pick("应用日期/时间分组", "Apply Date/Time Grouping"),
-                            true,
-                        );
                     }
-                    return;
                 }
-                PivotGroupDialog::Numeric {
-                    pivot_id,
-                    is_row,
-                    field_idx,
-                    start_text,
-                    end_text,
-                    step_text,
-                    auto_start,
-                    auto_end,
-                    error_msg,
-                    ..
-                } => {
-                    let Ok(step) = step_text.trim().parse::<f64>() else {
-                        *error_msg = Some(
-                            crate::i18n::pick(
-                                "步长必须是有效正数",
-                                "Interval must be a valid positive number",
-                            )
-                            .into(),
-                        );
-                        self.pivot_ui.group_dialog = Some(dlg);
-                        return;
-                    };
-                    if !step.is_finite() || step <= 0.0 {
-                        *error_msg = Some(
-                            crate::i18n::pick(
-                                "步长必须大于 0",
-                                "Interval must be greater than 0",
-                            )
-                            .into(),
-                        );
-                        self.pivot_ui.group_dialog = Some(dlg);
-                        return;
+                if chosen.is_empty() {
+                    *error_msg = Some(
+                        crate::i18n::pick(
+                            "请至少勾选一个分组粒度",
+                            "Select at least one grouping level",
+                        )
+                        .into(),
+                    );
+                    return Some(dlg);
+                }
+                let pid = *pivot_id;
+                let ir = *is_row;
+                let _fi = *field_idx;
+                let col = *col;
+                if let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pid) {
+                    if self.pivot_fields_edit_blocked(pidx) {
+                        return None;
                     }
-                    let start = start_text.trim().parse::<f64>().unwrap_or(0.0);
-                    let end = end_text.trim().parse::<f64>().unwrap_or(start + step);
-                    if !*auto_start && !*auto_end && end < start {
-                        *error_msg = Some(
-                            crate::i18n::pick(
-                                "终止值不能小于起始值",
-                                "Ending value cannot be less than starting value",
-                            )
-                            .into(),
-                        );
-                        self.pivot_ui.group_dialog = Some(dlg);
-                        return;
-                    }
-                    let pid = *pivot_id;
-                    let ir = *is_row;
-                    let fi = *field_idx;
-                    let grp = GroupBy::BoundedBucket {
-                        start,
-                        end,
-                        step,
-                        auto_start: *auto_start,
-                        auto_end: *auto_end,
+                    let first_idx = {
+                        let axes = if ir {
+                            &self.wb.pivots[pidx].spec.rows
+                        } else {
+                            &self.wb.pivots[pidx].spec.cols
+                        };
+                        axes.iter().position(|f| f.col == col)
                     };
-                    self.pivot_ui.group_dialog = None;
-                    if let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pid) {
-                        self.capture_pivot_undo_before();
-                        self.wb.pivots[pidx].ensure_ext_synced();
-                        if ir {
-                            if let Some(f) = self.wb.pivots[pidx].spec.rows.get_mut(fi) {
-                                f.group = grp;
-                            }
-                            if let Some(e) = self.wb.pivots[pidx].options.row_ext.get_mut(fi) {
-                                e.hidden_items.clear();
+                    let Some(first_idx) = first_idx else {
+                        self.status = crate::i18n::pick(
+                            "目标分组字段已移除，请重新打开分组对话框",
+                            "Target field was removed; please reopen the Grouping dialog",
+                        )
+                        .into();
+                        return None;
+                    };
+                    self.capture_pivot_undo_before();
+                    self.wb.pivots[pidx].ensure_ext_synced();
+                    let model = &mut self.wb.pivots[pidx];
+                    let (axes, exts) = if ir {
+                        (&mut model.spec.rows, &mut model.options.row_ext)
+                    } else {
+                        (&mut model.spec.cols, &mut model.options.col_ext)
+                    };
+                    let mut new_axes = Vec::new();
+                    let mut new_exts = Vec::new();
+                    let mut inserted = false;
+                    for (i, (af, ext)) in axes.drain(..).zip(exts.drain(..)).enumerate() {
+                        if af.col == col {
+                            if !inserted && i >= first_idx {
+                                for g in &chosen {
+                                    new_axes.push(AxisField {
+                                        col,
+                                        group: g.clone(),
+                                    });
+                                    new_exts.push(AxisFieldExt::default());
+                                }
+                                inserted = true;
                             }
                         } else {
-                            if let Some(f) = self.wb.pivots[pidx].spec.cols.get_mut(fi) {
-                                f.group = grp;
-                            }
-                            if let Some(e) = self.wb.pivots[pidx].options.col_ext.get_mut(fi) {
-                                e.hidden_items.clear();
-                            }
+                            new_axes.push(af);
+                            new_exts.push(ext);
                         }
-                        self.recompute_pivot_by_id(
-                            pid,
-                            crate::i18n::pick("应用数值区间分组", "Apply Numeric Grouping"),
-                            true,
-                        );
                     }
-                    return;
+                    *axes = new_axes;
+                    *exts = new_exts;
+                    if ir {
+                        self.wb.pivots[pidx].options.collapsed_rows.clear();
+                    } else {
+                        self.wb.pivots[pidx].options.collapsed_cols.clear();
+                    }
+                    self.recompute_pivot_by_id(
+                        pid,
+                        crate::i18n::pick("应用日期/时间分组", "Apply Date/Time Grouping"),
+                        true,
+                    );
                 }
+                None
+            }
+            PivotGroupDialog::Numeric {
+                pivot_id,
+                is_row,
+                field_idx,
+                col,
+                start_text,
+                end_text,
+                step_text,
+                auto_start,
+                auto_end,
+                error_msg,
+            } => {
+                *error_msg = None;
+                let Ok(step) = step_text.trim().parse::<f64>() else {
+                    *error_msg = Some(
+                        crate::i18n::pick(
+                            "步长必须是有效正数",
+                            "Interval must be a valid positive number",
+                        )
+                        .into(),
+                    );
+                    return Some(dlg);
+                };
+                if !step.is_finite() || step <= 0.0 {
+                    *error_msg = Some(
+                        crate::i18n::pick(
+                            "步长必须大于 0",
+                            "Interval must be greater than 0",
+                        )
+                        .into(),
+                    );
+                    return Some(dlg);
+                }
+                let start = if *auto_start {
+                    start_text
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0)
+                } else {
+                    match start_text.trim().parse::<f64>() {
+                        Ok(v) if v.is_finite() => v,
+                        _ => {
+                            *error_msg = Some(
+                                crate::i18n::pick(
+                                    "起始值必须是有效有限数字",
+                                    "Starting value must be a valid finite number",
+                                )
+                                .into(),
+                            );
+                            return Some(dlg);
+                        }
+                    }
+                };
+                let end = if *auto_end {
+                    end_text
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .unwrap_or_else(|| {
+                            if (start + step).is_finite() {
+                                start + step
+                            } else {
+                                start
+                            }
+                        })
+                } else {
+                    match end_text.trim().parse::<f64>() {
+                        Ok(v) if v.is_finite() => v,
+                        _ => {
+                            *error_msg = Some(
+                                crate::i18n::pick(
+                                    "终止值必须是有效有限数字",
+                                    "Ending value must be a valid finite number",
+                                )
+                                .into(),
+                            );
+                            return Some(dlg);
+                        }
+                    }
+                };
+                if !*auto_start && !*auto_end && end < start {
+                    *error_msg = Some(
+                        crate::i18n::pick(
+                            "终止值不能小于起始值",
+                            "Ending value cannot be less than starting value",
+                        )
+                        .into(),
+                    );
+                    return Some(dlg);
+                }
+                let pid = *pivot_id;
+                let ir = *is_row;
+                let fi = *field_idx;
+                let target_col = *col;
+                let grp = GroupBy::BoundedBucket {
+                    start,
+                    end,
+                    step,
+                    auto_start: *auto_start,
+                    auto_end: *auto_end,
+                };
+                if let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pid) {
+                    if self.pivot_fields_edit_blocked(pidx) {
+                        return None;
+                    }
+                    let target_fi = {
+                        let axes = if ir {
+                            &self.wb.pivots[pidx].spec.rows
+                        } else {
+                            &self.wb.pivots[pidx].spec.cols
+                        };
+                        axes.get(fi)
+                            .filter(|f| f.col == target_col)
+                            .map(|_| fi)
+                            .or_else(|| axes.iter().position(|f| f.col == target_col))
+                    };
+                    let Some(target_fi) = target_fi else {
+                        self.status = crate::i18n::pick(
+                            "目标分组字段已移除，请重新打开分组对话框",
+                            "Target field was removed; please reopen the Grouping dialog",
+                        )
+                        .into();
+                        return None;
+                    };
+                    self.capture_pivot_undo_before();
+                    self.wb.pivots[pidx].ensure_ext_synced();
+                    if ir {
+                        if let Some(f) = self.wb.pivots[pidx].spec.rows.get_mut(target_fi) {
+                            f.group = grp;
+                        }
+                        if let Some(e) = self.wb.pivots[pidx].options.row_ext.get_mut(target_fi) {
+                            e.hidden_items.clear();
+                        }
+                    } else {
+                        if let Some(f) = self.wb.pivots[pidx].spec.cols.get_mut(target_fi) {
+                            f.group = grp;
+                        }
+                        if let Some(e) = self.wb.pivots[pidx].options.col_ext.get_mut(target_fi) {
+                            e.hidden_items.clear();
+                        }
+                    }
+                    self.recompute_pivot_by_id(
+                        pid,
+                        crate::i18n::pick("应用数值区间分组", "Apply Numeric Grouping"),
+                        true,
+                    );
+                }
+                None
             }
         }
-        self.pivot_ui.group_dialog = Some(dlg);
     }
 
     // =========================================================================
@@ -4188,7 +4751,7 @@ impl SheetApp {
         let anchor_ref = self.qualify_ref(&anchor_cell);
         let mut args = vec![quote_gpd_str(&data_caption), anchor_ref];
 
-        let mut push_axis_pairs = |is_row: bool, path: &[String]| {
+        let mut push_axis_pairs = |is_row: bool, path: &[String]| -> Option<()> {
             let fields = if is_row {
                 &model.spec.rows
             } else {
@@ -4202,37 +4765,24 @@ impl SheetApp {
             for (depth, raw_key) in path.iter().enumerate() {
                 let Some(f) = fields.get(depth) else { break };
                 let fname = self.pivot_axis_field_display_name(model, is_row, depth);
-                args.push(quote_gpd_str(&fname));
-                if let Some(custom) = exts
+                let custom = exts
                     .get(depth)
                     .and_then(|e| e.item_captions.get(raw_key))
-                    .filter(|s| !s.is_empty())
-                {
-                    args.push(quote_gpd_str(custom));
-                } else if f.group == GroupBy::None
-                    && let Some(serial) = member_date(raw_key)
-                    && let Some((y, m, d)) =
-                        sheetcore::formula::serial_to_date_in(self.wb.date_system, serial)
-                {
-                    args.push(format!("DATE({y},{m},{d})"));
-                } else if f.group == GroupBy::None
-                    && let Some(n) = sheetcore::pivot::member_number(raw_key)
-                {
-                    args.push(sheetcore::model::format_number(n));
-                } else {
-                    let cap = member_caption(raw_key);
-                    args.push(quote_gpd_str(if cap == "(空白)" { "" } else { cap.as_ref() }));
-                }
+                    .map(String::as_str);
+                let expr = gpd_item_expr(raw_key, &f.group, custom, self.wb.date_system)?;
+                args.push(quote_gpd_str(&fname));
+                args.push(expr);
             }
+            Some(())
         };
 
         if let Some(rp) = meta.row_paths_by_grid_row.get(rel_r).and_then(|o| o.as_ref()) {
-            push_axis_pairs(true, rp);
+            push_axis_pairs(true, rp)?;
         }
         if !meta.col_is_grand_total.get(rel_c).copied().unwrap_or(false)
             && let Some(cp) = meta.col_paths_by_grid_col.get(rel_c).and_then(|o| o.as_ref())
         {
-            push_axis_pairs(false, cp);
+            push_axis_pairs(false, cp)?;
         }
         Some(format!("GETPIVOTDATA({})", args.join(",")))
     }
@@ -4282,13 +4832,46 @@ impl SheetApp {
                 is_row,
                 field_idx,
                 item_key: Some(item_key),
+                collapsed,
                 ..
             } => {
-                // 不对纯小计汇总标题行触发 item 重命名
+                // 不对纯小计汇总标题行（如 "East 汇总"）/列小计或空分隔行触发 item 重命名；
+                // 但已折叠分组行及顶部小计组头行直接展示项本身名称，仍允许原地重命名。
                 let rel_r = (r - model.last_meta.anchor.0) as usize;
+                let rel_c = (c - model.last_meta.anchor.1) as usize;
                 let rk = model.last_meta.row_kinds.get(rel_r).copied();
-                if matches!(rk, Some(PivotRowKind::Subtotal(_))) {
+                if rk == Some(PivotRowKind::Blank)
+                    || (!is_row
+                        && model
+                            .last_meta
+                            .col_is_subtotal
+                            .get(rel_c)
+                            .copied()
+                            .unwrap_or(false))
+                {
                     return None;
+                }
+                if let Some(PivotRowKind::Subtotal(d)) = rk {
+                    let top_auto_subtotal = model.options.report_layout != ReportLayout::Tabular
+                        && model.options.subtotal_pos == SubtotalPos::Top
+                        && model
+                            .options
+                            .row_ext
+                            .get(d)
+                            .is_none_or(|e| e.effective_subtotal_mode().custom_aggs().is_none());
+                    let is_item_header_row = is_row
+                        && field_idx == d
+                        && (collapsed || top_auto_subtotal)
+                        && model
+                            .last_meta
+                            .row_value_idx
+                            .get(rel_r)
+                            .copied()
+                            .flatten()
+                            .is_none_or(|vi| vi == 0);
+                    if !is_item_header_row {
+                        return None;
+                    }
                 }
                 Some(PivotRenameTarget::AxisItem {
                     pid,
@@ -4328,8 +4911,59 @@ impl SheetApp {
         let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pid) else {
             return false;
         };
+        if self.pivot_fields_edit_blocked(pidx) {
+            return false;
+        }
+        // Strict no-op guard for unchanged AxisItem rename (e.g. F2+Enter on date/manual items).
+        if let PivotRenameTarget::AxisItem {
+            is_row,
+            field_idx,
+            ref item_key,
+            ..
+        } = target
+        {
+            let model = &self.wb.pivots[pidx];
+            let field = if is_row {
+                model.spec.rows.get(field_idx)
+            } else {
+                model.spec.cols.get(field_idx)
+            };
+            let ext = if is_row {
+                model.options.row_ext.get(field_idx)
+            } else {
+                model.options.col_ext.get(field_idx)
+            };
+            let Some(field) = field else {
+                return false;
+            };
+            let raw_old = member_caption(item_key);
+            let is_manual_group = matches!(
+                &field.group,
+                GroupBy::Manual(existing) if existing.values().any(|g| g == item_key || g == raw_old.as_ref())
+            );
+            if is_manual_group {
+                if raw_old.as_ref() == trimmed {
+                    return true;
+                }
+            } else {
+                let default_caption = format_pivot_item_default_caption(
+                    self.wb.date_system,
+                    &field.group,
+                    item_key,
+                );
+                let cur_custom = ext
+                    .and_then(|e| e.item_captions.get(item_key))
+                    .map(String::as_str);
+                if (default_caption == trimmed && cur_custom.is_none())
+                    || cur_custom == Some(trimmed)
+                {
+                    return true;
+                }
+            }
+        }
         self.capture_pivot_undo_before();
         self.wb.pivots[pidx].ensure_ext_synced();
+        let ds = self.wb.date_system;
         let label = match target {
             PivotRenameTarget::ValueCaption { val_idx, .. } => {
                 if let Some(vf) = self.wb.pivots[pidx].spec.values.get_mut(val_idx) {
@@ -4356,28 +4990,85 @@ impl SheetApp {
                 item_key,
                 ..
             } => {
-                let field = if is_row {
-                    &mut self.wb.pivots[pidx].spec.rows[field_idx]
+                let model = &mut self.wb.pivots[pidx];
+                let (field, ext, collapsed_paths) = if is_row {
+                    (
+                        &mut model.spec.rows[field_idx],
+                        &mut model.options.row_ext[field_idx],
+                        &mut model.options.collapsed_rows,
+                    )
                 } else {
-                    &mut self.wb.pivots[pidx].spec.cols[field_idx]
+                    (
+                        &mut model.spec.cols[field_idx],
+                        &mut model.options.col_ext[field_idx],
+                        &mut model.options.collapsed_cols,
+                    )
                 };
+                let raw_old = member_caption(&item_key).into_owned();
                 if let GroupBy::Manual(existing) = &field.group
-                    && existing.values().any(|g| g == &item_key)
+                    && existing.values().any(|g| g == &item_key || g == &raw_old)
                 {
                     let mut map = (**existing).clone();
                     for v in map.values_mut() {
-                        if v == &item_key {
+                        if v == &item_key || v == &raw_old {
                             *v = trimmed.to_owned();
                         }
                     }
                     field.group = GroupBy::Manual(Arc::new(map));
-                } else {
-                    let ext = if is_row {
-                        &mut self.wb.pivots[pidx].options.row_ext[field_idx]
+                    let new_key = if trimmed.starts_with("\u{e000}pt:") {
+                        format!("\u{e000}pt:s{trimmed}")
                     } else {
-                        &mut self.wb.pivots[pidx].options.col_ext[field_idx]
+                        trimmed.to_owned()
                     };
-                    if member_caption(&item_key) == trimmed {
+                    let renamed_order: Vec<String> = ext
+                        .manual_order
+                        .iter()
+                        .map(|k| {
+                            if k == &item_key || member_matches(&item_key, k) {
+                                new_key.clone()
+                            } else {
+                                k.clone()
+                            }
+                        })
+                        .collect();
+                    ext.manual_order = dedup_preserve_order(renamed_order);
+                    let renamed_collapsed: Vec<String> = ext
+                        .collapsed_items
+                        .iter()
+                        .map(|k| {
+                            if k == &item_key || member_matches(&item_key, k) {
+                                new_key.clone()
+                            } else {
+                                k.clone()
+                            }
+                        })
+                        .collect();
+                    ext.collapsed_items = dedup_preserve_order(renamed_collapsed);
+                    let renamed_hidden: Vec<String> = ext
+                        .hidden_items
+                        .iter()
+                        .map(|k| {
+                            if k == &item_key || member_matches(&item_key, k) {
+                                new_key.clone()
+                            } else {
+                                k.clone()
+                            }
+                        })
+                        .collect();
+                    ext.hidden_items = dedup_preserve_order(renamed_hidden);
+                    ext.item_captions.remove(&item_key);
+                    for path in collapsed_paths.iter_mut() {
+                        if let Some(seg) = path.get_mut(field_idx)
+                            && (seg == &item_key || member_matches(&item_key, seg))
+                        {
+                            *seg = new_key.clone();
+                        }
+                    }
+                    *collapsed_paths = dedup_preserve_order(std::mem::take(collapsed_paths));
+                } else {
+                    let default_caption =
+                        format_pivot_item_default_caption(ds, &field.group, &item_key);
+                    if default_caption == trimmed {
                         ext.item_captions.remove(&item_key);
                     } else {
                         ext.item_captions.insert(item_key, trimmed.to_owned());
@@ -4440,13 +5131,8 @@ impl SheetApp {
             })
             .unwrap_or_else(|| "值".into());
         let sh = self.wb.sheet(model.target_sheet);
-        let val = sh.value(r, c);
-        let fmt = &self.wb.styles.get(sh.style_of(r, c)).format;
-        let val_str = if !fmt.is_empty() && matches!(val, Value::Number(_)) {
-            sheetcore::style::format_value(&val, fmt)
-        } else {
-            val.display()
-        };
+        let ds = self.wb.date_system;
+        let val_str = sheetcore::style::format_cell_display(sh, &self.wb.styles, ds, r, c);
         let mut lines = vec![format!("{vname}: {val_str}")];
         if let Some(rp) = meta.row_paths_by_grid_row.get(rel_r).and_then(|o| o.as_ref())
             && !rp.is_empty()
@@ -4456,13 +5142,19 @@ impl SheetApp {
                 .enumerate()
                 .map(|(d, k)| {
                     let fnm = self.pivot_axis_field_display_name(model, true, d);
+                    let group = model
+                        .spec
+                        .rows
+                        .get(d)
+                        .map_or(&GroupBy::None, |f| &f.group);
                     let cap = model
                         .options
                         .row_ext
                         .get(d)
                         .and_then(|e| e.item_captions.get(k))
+                        .filter(|s| !s.is_empty())
                         .cloned()
-                        .unwrap_or_else(|| member_caption(k).into_owned());
+                        .unwrap_or_else(|| format_pivot_item_default_caption(ds, group, k));
                     format!("{fnm}: {cap}")
                 })
                 .collect();
@@ -4476,13 +5168,19 @@ impl SheetApp {
                 .enumerate()
                 .map(|(d, k)| {
                     let fnm = self.pivot_axis_field_display_name(model, false, d);
+                    let group = model
+                        .spec
+                        .cols
+                        .get(d)
+                        .map_or(&GroupBy::None, |f| &f.group);
                     let cap = model
                         .options
                         .col_ext
                         .get(d)
                         .and_then(|e| e.item_captions.get(k))
+                        .filter(|s| !s.is_empty())
                         .cloned()
-                        .unwrap_or_else(|| member_caption(k).into_owned());
+                        .unwrap_or_else(|| format_pivot_item_default_caption(ds, group, k));
                     format!("{fnm}: {cap}")
                 })
                 .collect();
@@ -4674,5 +5372,1082 @@ mod perf_budget_tests {
         );
         assert!(!app.axis_field_looks_like_date(&model, 0, &GroupBy::None));
         assert!(app.axis_field_looks_like_date(&model, 1, &GroupBy::None));
+    }
+
+    fn make_pivot_app(
+        tag: &str,
+        headers: &[&str],
+        rows_data: &[Vec<(Value, Option<&str>)>],
+        rows: Vec<AxisField>,
+        cols: Vec<AxisField>,
+        values: Vec<sheetcore::pivot_multi::ValueField>,
+        layout: ReportLayout,
+    ) -> (TestEnv, Box<SheetApp>, u64) {
+        let env = TestEnv::new(tag);
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].name = "Data".into();
+        for (c, h) in headers.iter().enumerate() {
+            app.wb.sheets[0].set(
+                0,
+                c as u32,
+                sheetcore::model::Cell {
+                    value: Value::text(*h),
+                    formula: None,
+                },
+            );
+        }
+        for (ri, row) in rows_data.iter().enumerate() {
+            let r = ri as u32 + 1;
+            for (ci, (val, fmt)) in row.iter().enumerate() {
+                app.wb.sheets[0].set(
+                    r,
+                    ci as u32,
+                    sheetcore::model::Cell {
+                        value: val.clone(),
+                        formula: None,
+                    },
+                );
+                if let Some(f) = fmt {
+                    let sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+                        format: (*f).to_owned(),
+                        ..Default::default()
+                    });
+                    app.wb.sheets[0].set_style(r, ci as u32, sid);
+                }
+            }
+        }
+        let src_id = app.wb.sheets[0].identity;
+        let max_r = rows_data.len() as u32;
+        let max_c = headers.len().saturating_sub(1) as u32;
+        let mut model = PivotTableModel::new(
+            "Pivot".into(),
+            "Data".into(),
+            Some(src_id),
+            1,
+            (0, 0),
+            sheetcore::pivot_multi::PivotSpec2 {
+                source: (0, 0, max_r, max_c),
+                rows,
+                cols,
+                values,
+                filters: vec![],
+                layout: Default::default(),
+            },
+        );
+        model.options.report_layout = layout;
+        model.ensure_ext_synced();
+        let pid = model.id;
+        app.wb.sheets.push(sheetcore::model::Sheet::new("Report"));
+        app.wb.pivots.push(model);
+        app.load_sheet_view(1);
+        app.recompute_pivot_by_id(pid, "init", false);
+        (env, app, pid)
+    }
+
+    #[test]
+    fn ocr_pivot_ui_h15_compact_values_on_rows_header_rename_and_remove() {
+        use sheetcore::pivot_multi::ValueField;
+        let (_env, mut app, pid) = make_pivot_app(
+            "ocr-pivot-ui-h15-compact-values-rows",
+            &["Region", "Sales", "Cost"],
+            &[
+                vec![
+                    (Value::text("East"), None),
+                    (Value::Number(100.0), None),
+                    (Value::Number(40.0), None),
+                ],
+                vec![
+                    (Value::text("West"), None),
+                    (Value::Number(200.0), None),
+                    (Value::Number(80.0), None),
+                ],
+            ],
+            vec![AxisField::plain(0)],
+            vec![],
+            vec![
+                ValueField {
+                    col: 1,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                },
+                ValueField {
+                    col: 2,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                },
+            ],
+            ReportLayout::Compact,
+        );
+        app.wb.pivots[0].options.values_axis = ValuesAxis::Row;
+        app.recompute_pivot_by_id(pid, "values_on_rows", false);
+
+        // Locate the "求和项:Sales" detail row label and the "East" group header row in column 0
+        let (sales_r, east_r) = {
+            let p = &app.wb.pivots[0];
+            let sh = app.wb.sheet(p.target_sheet);
+            let mut s_r = None;
+            let mut e_r = None;
+            for (rel_r, rk) in p.last_meta.row_kinds.iter().enumerate() {
+                let r = p.anchor.0 + rel_r as u32;
+                let txt = sh.value(r, p.anchor.1).display();
+                if *rk == PivotRowKind::Detail && txt.contains("Sales") && s_r.is_none() {
+                    s_r = Some(r);
+                }
+                if matches!(rk, PivotRowKind::GroupHeader(_)) && txt == "East" && e_r.is_none() {
+                    e_r = Some(r);
+                }
+            }
+            (s_r.expect("Sales value row"), e_r.expect("East header row"))
+        };
+
+        // 1) "East" group header is still an AxisLabel; "求和项:Sales" MUST be Header { val_idx: Some(0) }
+        assert!(matches!(
+            app.pivot_cell_context_at(0, east_r, 0),
+            PivotCellContext::AxisLabel { is_row: true, field_idx: 0, item_key: Some(ref k), .. } if k == "East"
+        ));
+        assert!(matches!(
+            app.pivot_cell_context_at(0, sales_r, 0),
+            PivotCellContext::Header {
+                is_row: None,
+                field_idx: None,
+                val_idx: Some(0),
+                is_data_caption: false,
+            }
+        ));
+
+        // 2) Inline rename on "求和项:Sales" renames the VALUE field, NOT row item "East"
+        let target = app
+            .pivot_inline_rename_target(1, sales_r, 0)
+            .expect("value caption rename target");
+        assert!(matches!(target, PivotRenameTarget::ValueCaption { val_idx: 0, .. }));
+        assert!(app.commit_pivot_inline_rename(target, "Revenue"));
+        assert_eq!(app.wb.pivots[0].spec.values[0].label.as_deref(), Some("Revenue"));
+        assert!(
+            app.wb.pivots[0].options.row_ext[0].item_captions.is_empty(),
+            "renaming value caption must never mutate row_ext item_captions"
+        );
+
+        // 3) values_pos = Some(0) ([Σ Values, Region] in Compact): value group header is Header { val_idx },
+        //    while leaf row item "East" stays AxisLabel!
+        app.wb.pivots[0].options.values_pos = Some(0);
+        app.recompute_pivot_by_id(pid, "values_pos_0", false);
+        let (rev_hdr_r, leaf_east_r) = {
+            let p = &app.wb.pivots[0];
+            let sh = app.wb.sheet(p.target_sheet);
+            let mut rv = None;
+            let mut ef = None;
+            for (rel_r, rk) in p.last_meta.row_kinds.iter().enumerate() {
+                let r = p.anchor.0 + rel_r as u32;
+                let txt = sh.value(r, p.anchor.1).display();
+                if matches!(rk, PivotRowKind::GroupHeader(0)) && txt == "Revenue" && rv.is_none() {
+                    rv = Some(r);
+                }
+                if *rk == PivotRowKind::Detail && txt == "East" && ef.is_none() {
+                    ef = Some(r);
+                }
+            }
+            (rv.expect("Revenue group header"), ef.expect("East leaf row"))
+        };
+        assert!(matches!(
+            app.pivot_cell_context_at(0, rev_hdr_r, 0),
+            PivotCellContext::Header { val_idx: Some(0), .. }
+        ));
+        assert!(matches!(
+            app.pivot_cell_context_at(0, leaf_east_r, 0),
+            PivotCellContext::AxisLabel { is_row: true, field_idx: 0, item_key: Some(ref k), .. } if k == "East"
+        ));
+
+        // 4) Removing active field on "Revenue" removes the VALUE field, NOT the Region row field!
+        app.wb.pivots[0].options.values_pos = None;
+        app.recompute_pivot_by_id(pid, "restore_values_pos", false);
+        app.sel = (sales_r, 0);
+        app.sel_end = (sales_r, 0);
+        app.pivot_remove_active_field();
+        assert_eq!(app.wb.pivots[0].spec.rows.len(), 1, "Region row field must survive");
+        assert_eq!(app.wb.pivots[0].spec.values.len(), 1, "Sales value field should be removed");
+        assert_eq!(app.wb.pivots[0].spec.values[0].col, 2, "Cost value field should remain");
+    }
+
+    #[test]
+    fn ocr_pivot_ui_h17_getpivotdata_datetime_bool_error_and_blank_text() {
+        use sheetcore::formula::{ErrKind, eval_formula};
+        use sheetcore::model::DateSystem;
+        use sheetcore::pivot_multi::ValueField;
+
+        let day = sheetcore::formula::date_to_serial_in(DateSystem::D1900, 2024, 3, 15).unwrap();
+        let dt_1430 = day + (14.0 * 3600.0 + 30.0 * 60.0) / 86_400.0;
+        let dt_subsec = day + (14.0 * 3600.0 + 30.0 * 60.0 + 0.5) / 86_400.0;
+
+        // 1) Date-time fractions (exact 00:00, 14:30:00, and sub-second 14:30:00.5)
+        {
+            let (_env, mut app, _pid) = make_pivot_app(
+                "ocr-pivot-ui-h17-datetime",
+                &["When", "Amt"],
+                &[
+                    vec![(Value::Number(day), Some("yyyy-mm-dd hh:mm:ss")), (Value::Number(10.0), None)],
+                    vec![(Value::Number(dt_1430), Some("yyyy-mm-dd hh:mm:ss")), (Value::Number(25.0), None)],
+                    vec![(Value::Number(dt_subsec), Some("yyyy-mm-dd hh:mm:ss")), (Value::Number(77.0), None)],
+                ],
+                vec![AxisField::plain(0)],
+                vec![],
+                vec![ValueField {
+                    col: 1,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                }],
+                ReportLayout::Tabular,
+            );
+            app.app.prefs.generate_getpivotdata = true;
+            let p = &app.wb.pivots[0];
+            let mut found = 0usize;
+            for (rel_r, rk) in p.last_meta.row_kinds.iter().enumerate() {
+                if *rk != PivotRowKind::Detail {
+                    continue;
+                }
+                let r = p.anchor.0 + rel_r as u32;
+                let c = p.anchor.1 + p.last_meta.row_label_cols;
+                let expected = app.wb.sheet(1).value(r, c);
+                let gpd = app
+                    .build_getpivotdata_formula_at(r, c)
+                    .expect("datetime GETPIVOTDATA must succeed");
+                if expected == Value::Number(25.0) {
+                    assert!(
+                        gpd.contains("DATE(2024,3,15)+TIME(14,30,0)"),
+                        "14:30 datetime should preserve time via DATE+TIME, got {gpd}"
+                    );
+                }
+                let got = eval_formula(&app.wb, 1, &format!("={gpd}"));
+                assert_eq!(
+                    sheetcore::formula::from_fvalue(&got),
+                    expected,
+                    "formula ={gpd} must evaluate to {expected:?}, got {got:?}"
+                );
+                found += 1;
+            }
+            assert_eq!(found, 3);
+        }
+
+        // 2) Booleans vs text "TRUE", Empty vs "" vs "(空白)", and Error items
+        {
+            let (_env, mut app, _pid) = make_pivot_app(
+                "ocr-pivot-ui-h17-mixed-types",
+                &["Key", "Amt"],
+                &[
+                    vec![(Value::Bool(true), None), (Value::Number(11.0), None)],
+                    vec![(Value::Bool(false), None), (Value::Number(22.0), None)],
+                    vec![(Value::text("TRUE"), None), (Value::Number(33.0), None)],
+                    vec![(Value::Empty, None), (Value::Number(44.0), None)],
+                    vec![(Value::text(""), None), (Value::Number(55.0), None)],
+                    vec![(Value::text("(空白)"), None), (Value::Number(66.0), None)],
+                    vec![(Value::Error(ErrKind::Div0), None), (Value::Number(77.0), None)],
+                ],
+                vec![AxisField::plain(0)],
+                vec![],
+                vec![ValueField {
+                    col: 1,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                }],
+                ReportLayout::Tabular,
+            );
+            app.app.prefs.generate_getpivotdata = true;
+            let p = &app.wb.pivots[0];
+            for (rel_r, rk) in p.last_meta.row_kinds.iter().enumerate() {
+                if *rk != PivotRowKind::Detail {
+                    continue;
+                }
+                let r = p.anchor.0 + rel_r as u32;
+                let c = p.anchor.1 + p.last_meta.row_label_cols;
+                let key = &p.last_meta.row_paths_by_grid_row[rel_r].as_ref().unwrap()[0];
+                let expected = app.wb.sheet(1).value(r, c);
+                let gpd = app.build_getpivotdata_formula_at(r, c);
+                match key.as_str() {
+                    "\u{e000}pt:bTRUE" => {
+                        let f = gpd.expect("TRUE bool should build GETPIVOTDATA");
+                        assert!(f.ends_with(",TRUE)"), "expected bare TRUE, got {f}");
+                        assert_eq!(sheetcore::formula::from_fvalue(&eval_formula(&app.wb, 1, &format!("={f}"))), expected);
+                    }
+                    "\u{e000}pt:bFALSE" => {
+                        let f = gpd.expect("FALSE bool should build GETPIVOTDATA");
+                        assert!(f.ends_with(",FALSE)"), "expected bare FALSE, got {f}");
+                        assert_eq!(sheetcore::formula::from_fvalue(&eval_formula(&app.wb, 1, &format!("={f}"))), expected);
+                    }
+                    "\u{e000}pt:sTRUE" => {
+                        let f = gpd.expect("text \"TRUE\" should build GETPIVOTDATA");
+                        assert!(f.ends_with(",\"TRUE\")"), "expected quoted \"TRUE\", got {f}");
+                        assert_eq!(sheetcore::formula::from_fvalue(&eval_formula(&app.wb, 1, &format!("={f}"))), expected);
+                    }
+                    "\u{e000}pt:m" => {
+                        let f = gpd.expect("Value::Empty should build GETPIVOTDATA");
+                        assert!(f.ends_with(",\"\")"), "expected empty string for Empty, got {f}");
+                        assert_eq!(sheetcore::formula::from_fvalue(&eval_formula(&app.wb, 1, &format!("={f}"))), expected);
+                    }
+                    "\u{e000}pt:s" | "\u{e000}pt:s(空白)" | "\u{e000}pt:e#DIV/0!" => {
+                        assert!(
+                            gpd.is_none(),
+                            "unaddressable key {key:?} must return None so formula-pick falls back to cell ref instead of #REF!/wrong row, got {gpd:?}"
+                        );
+                    }
+                    other => panic!("unexpected key {other:?}"),
+                }
+            }
+        }
+
+        // 3) 1904 mode serial 0.0 (1904-01-01) and 0.5 (1904-01-01 12:00:00)
+        {
+            let (_env, mut app, pid) = make_pivot_app(
+                "ocr-pivot-ui-h17-1904-zero",
+                &["Date", "Amt"],
+                &[
+                    vec![(Value::Number(0.0), Some("yyyy-mm-dd hh:mm")), (Value::Number(100.0), None)],
+                    vec![(Value::Number(0.5), Some("yyyy-mm-dd hh:mm")), (Value::Number(250.0), None)],
+                ],
+                vec![AxisField::plain(0)],
+                vec![],
+                vec![ValueField {
+                    col: 1,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                }],
+                ReportLayout::Tabular,
+            );
+            app.wb.date_system = DateSystem::D1904;
+            app.recompute_pivot_by_id(pid, "recompute_1904", false);
+            app.app.prefs.generate_getpivotdata = true;
+            let p = &app.wb.pivots[0];
+            for (rel_r, rk) in p.last_meta.row_kinds.iter().enumerate() {
+                if *rk != PivotRowKind::Detail {
+                    continue;
+                }
+                let r = p.anchor.0 + rel_r as u32;
+                let c = p.anchor.1 + p.last_meta.row_label_cols;
+                let expected = app.wb.sheet(1).value(r, c);
+                let gpd = app.build_getpivotdata_formula_at(r, c).expect("1904 GETPIVOTDATA");
+                let got = eval_formula(&app.wb, 1, &format!("={gpd}"));
+                assert_eq!(sheetcore::formula::from_fvalue(&got), expected, "={gpd}");
+            }
+        }
+    }
+
+    #[test]
+    fn ocr_pivot_ui_h18_manual_group_migrates_typed_hidden_items() {
+        use sheetcore::pivot_multi::ValueField;
+        let (_env, mut app, pid) = make_pivot_app(
+            "ocr-pivot-ui-h18-manual-group-hidden",
+            &["Code", "Amt"],
+            &[
+                vec![(Value::Number(10.0), None), (Value::Number(100.0), None)],
+                vec![(Value::Number(20.0), None), (Value::Number(100.0), None)],
+                vec![(Value::Number(30.0), None), (Value::Number(100.0), None)],
+                vec![(Value::Number(40.0), None), (Value::Number(100.0), None)],
+                vec![(Value::Bool(false), None), (Value::Number(100.0), None)],
+                vec![(Value::Empty, None), (Value::Number(100.0), None)],
+            ],
+            vec![AxisField::plain(0)],
+            vec![],
+            vec![ValueField {
+                col: 1,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            ReportLayout::Tabular,
+        );
+        // Hide 40, FALSE, and Empty under GroupBy::None using typed keys -> visible total = 300
+        app.wb.pivots[0].options.row_ext[0].hidden_items = vec![
+            sheetcore::pivot::member_key(&Value::Number(40.0), &GroupBy::None),
+            sheetcore::pivot::member_key(&Value::Bool(false), &GroupBy::None),
+            sheetcore::pivot::member_key(&Value::Empty, &GroupBy::None),
+        ];
+        app.recompute_pivot_by_id(pid, "hide_typed", false);
+        let grand_total = |app: &SheetApp| -> Value {
+            let p = &app.wb.pivots[0];
+            app.wb.sheet(1).value(p.rect.2, p.rect.3)
+        };
+        assert_eq!(grand_total(&app), Value::Number(300.0));
+
+        // Select the first two visible items (10 and 20) and create a manual group
+        let first_data_r = app.wb.pivots[0].anchor.0 + app.wb.pivots[0].last_meta.header_rows;
+        app.sel = (first_data_r, 0);
+        app.sel_end = (first_data_r + 1, 0);
+        app.pivot_group_selection();
+
+        assert!(matches!(app.wb.pivots[0].spec.rows[0].group, GroupBy::Manual(_)));
+        assert_eq!(
+            app.wb.pivots[0].options.row_ext[0].hidden_items,
+            vec!["40".to_owned(), "FALSE".to_owned(), "(空白)".to_owned()],
+            "typed hidden_items must migrate to untagged manual keys"
+        );
+        assert_eq!(
+            grand_total(&app),
+            Value::Number(300.0),
+            "previously hidden 40/FALSE/(空白) must stay hidden after manual grouping"
+        );
+
+        // Undo restores GroupBy::None and original typed hidden_items
+        app.do_undo(false);
+        assert_eq!(app.wb.pivots[0].spec.rows[0].group, GroupBy::None);
+        assert_eq!(grand_total(&app), Value::Number(300.0));
+    }
+
+    #[test]
+    fn ocr_pivot_ui_h19_collapse_without_drill_buttons_and_legacy_numeric_keys() {
+        use sheetcore::pivot_multi::ValueField;
+        let (_env, mut app, pid) = make_pivot_app(
+            "ocr-pivot-ui-h19-collapse-no-drill",
+            &["NumGrp", "Item", "Year", "Qtr", "Amt"],
+            &[
+                vec![
+                    (Value::Number(100.0), None),
+                    (Value::text("A"), None),
+                    (Value::text("2024"), None),
+                    (Value::text("Q1"), None),
+                    (Value::Number(10.0), None),
+                ],
+                vec![
+                    (Value::Number(100.0), None),
+                    (Value::text("B"), None),
+                    (Value::text("2024"), None),
+                    (Value::text("Q2"), None),
+                    (Value::Number(20.0), None),
+                ],
+                vec![
+                    (Value::Number(200.0), None),
+                    (Value::text("C"), None),
+                    (Value::text("2025"), None),
+                    (Value::text("Q1"), None),
+                    (Value::Number(30.0), None),
+                ],
+            ],
+            vec![AxisField::plain(0), AxisField::plain(1)],
+            vec![AxisField::plain(2), AxisField::plain(3)],
+            vec![ValueField {
+                col: 4,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            ReportLayout::Tabular,
+        );
+        // Disable +/- drill buttons AND collapse via legacy untagged key "100" / "2024" in collapsed_items
+        app.wb.pivots[0].options.show_drill = false;
+        app.wb.pivots[0].options.row_ext[0].collapsed_items = vec!["100".into()];
+        app.wb.pivots[0].options.col_ext[0].collapsed_items = vec!["2024".into()];
+        app.recompute_pivot_by_id(pid, "collapse_no_drill", false);
+        assert!(app.wb.pivots[0].last_meta.collapse_buttons.is_empty());
+
+        // Find the row for NumGrp=100 and the col header for Year=2024
+        let row_100 = {
+            let p = &app.wb.pivots[0];
+            p.last_meta
+                .row_paths_by_grid_row
+                .iter()
+                .enumerate()
+                .find_map(|(rel_r, rp)| {
+                    rp.as_ref()
+                        .filter(|path| path.first().is_some_and(|k| member_matches(k, "100")))
+                        .map(|_| p.anchor.0 + rel_r as u32)
+                })
+                .expect("row 100")
+        };
+        let (col_2024_r, col_2024_c) = {
+            let p = &app.wb.pivots[0];
+            let hr = p.anchor.0 + p.last_meta.page_filter_rows + 1;
+            let c = p
+                .last_meta
+                .col_paths_by_grid_col
+                .iter()
+                .enumerate()
+                .find_map(|(rel_c, cp)| {
+                    cp.as_ref()
+                        .filter(|path| path.first().is_some_and(|k| member_matches(k, "2024")))
+                        .map(|_| p.anchor.1 + rel_c as u32)
+                })
+                .expect("col 2024");
+            (hr, c)
+        };
+
+        // Context MUST report collapsed == true for BOTH row and col even with show_drill == false
+        assert!(matches!(
+            app.pivot_cell_context_at(0, row_100, 0),
+            PivotCellContext::AxisLabel { is_row: true, collapsible: true, collapsed: true, .. }
+        ));
+        assert!(matches!(
+            app.pivot_cell_context_at(0, col_2024_r, col_2024_c),
+            PivotCellContext::AxisLabel { is_row: false, collapsible: true, collapsed: true, .. }
+        ));
+
+        // Expanding row 100 via pivot_expand_or_collapse_at_sel MUST clear legacy "100"
+        app.sel = (row_100, 0);
+        app.sel_end = (row_100, 0);
+        app.pivot_expand_or_collapse_at_sel(false, false);
+        assert!(
+            app.wb.pivots[0].options.row_ext[0].collapsed_items.is_empty(),
+            "legacy numeric key '100' must be removed on expand"
+        );
+        assert!(matches!(
+            app.pivot_cell_context_at(0, row_100, 0),
+            PivotCellContext::AxisLabel { is_row: true, collapsed: false, .. }
+        ));
+
+        // Expanding col 2024 via pivot_expand_or_collapse_at_sel MUST also work without drill buttons
+        app.sel = (col_2024_r, col_2024_c);
+        app.sel_end = (col_2024_r, col_2024_c);
+        app.pivot_expand_or_collapse_at_sel(false, false);
+        assert!(app.wb.pivots[0].options.col_ext[0].collapsed_items.is_empty());
+    }
+
+    #[test]
+    fn ocr_pivot_ui_m11_group_dialog_validation_stale_index_and_1904_zero() {
+        use sheetcore::model::DateSystem;
+        use sheetcore::pivot_multi::ValueField;
+
+        // 1) Date grouping rejects start > end for both DayInterval and DateBounds, and 1904 scan includes 0.0
+        {
+            let (_env, mut app, pid) = make_pivot_app(
+                "ocr-pivot-ui-m11-date-1904",
+                &["Date", "Amt"],
+                &[
+                    vec![(Value::Number(0.0), Some("yyyy-mm-dd")), (Value::Number(10.0), None)],
+                    vec![(Value::Number(30.0), Some("yyyy-mm-dd")), (Value::Number(20.0), None)],
+                ],
+                vec![AxisField::plain(0)],
+                vec![],
+                vec![ValueField {
+                    col: 1,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                }],
+                ReportLayout::Tabular,
+            );
+            app.wb.date_system = DateSystem::D1904;
+            app.recompute_pivot_by_id(pid, "recompute_1904", false);
+            let data_r = app.wb.pivots[0].anchor.0 + app.wb.pivots[0].last_meta.header_rows;
+            app.sel = (data_r, 0);
+            app.sel_end = (data_r, 0);
+            app.pivot_open_group_dialog();
+            let dlg = app
+                .pivot_ui
+                .group_dialog
+                .take()
+                .expect("date group dialog must open for 1904 serial 0.0");
+            match dlg {
+                PivotGroupDialog::Date {
+                    ref start_text,
+                    ref end_text,
+                    ..
+                } => {
+                    assert_eq!(start_text, "1904-01-01", "1904 min scan must include serial 0.0");
+                    assert_eq!(end_text, "1904-01-31");
+                }
+                other => panic!("expected Date dialog, got {other:?}"),
+            }
+
+            // DayInterval with start > end must be rejected
+            let bad_interval = PivotGroupDialog::Date {
+                pivot_id: pid,
+                is_row: true,
+                field_idx: 0,
+                col: 0,
+                start_text: "2025-12-31".into(),
+                end_text: "2025-01-01".into(),
+                auto_start: false,
+                auto_end: false,
+                seconds: false,
+                minutes: false,
+                hours: false,
+                days: true,
+                months: false,
+                quarters: false,
+                years: false,
+                day_step: 7,
+                error_msg: None,
+            };
+            let ret = app.apply_pivot_group_dialog(bad_interval);
+            assert!(
+                matches!(ret, Some(PivotGroupDialog::Date { error_msg: Some(_), .. })),
+                "DayInterval start > end must be rejected"
+            );
+            assert_eq!(app.wb.pivots[0].spec.rows[0].group, GroupBy::None);
+
+            // DateBounds with start > end must be rejected
+            let bad_bounds = PivotGroupDialog::Date {
+                pivot_id: pid,
+                is_row: true,
+                field_idx: 0,
+                col: 0,
+                start_text: "2025-12-31".into(),
+                end_text: "2025-01-01".into(),
+                auto_start: false,
+                auto_end: false,
+                seconds: false,
+                minutes: false,
+                hours: false,
+                days: false,
+                months: true,
+                quarters: false,
+                years: true,
+                day_step: 7,
+                error_msg: None,
+            };
+            let ret = app.apply_pivot_group_dialog(bad_bounds);
+            assert!(
+                matches!(ret, Some(PivotGroupDialog::Date { error_msg: Some(_), .. })),
+                "DateBounds start > end must be rejected"
+            );
+            assert_eq!(app.wb.pivots[0].spec.rows[0].group, GroupBy::None);
+        }
+
+        // 2) Numeric grouping rejects invalid/NaN/Inf bounds AND resolves by (is_row, col) when field_idx is stale
+        {
+            let (_env, mut app, pid) = make_pivot_app(
+                "ocr-pivot-ui-m11-numeric-stale",
+                &["Dept", "Score", "Amt"],
+                &[
+                    vec![(Value::text("A"), None), (Value::Number(10.0), None), (Value::Number(1.0), None)],
+                    vec![(Value::text("B"), None), (Value::Number(50.0), None), (Value::Number(2.0), None)],
+                ],
+                vec![AxisField::plain(0), AxisField::plain(1)],
+                vec![],
+                vec![ValueField {
+                    col: 2,
+                    agg: Agg::Sum,
+                    label: None,
+                    show_as: ShowAs::Normal,
+                    base: None,
+                }],
+                ReportLayout::Tabular,
+            );
+            for (bad_s, bad_e) in [("abc", "100"), ("NaN", "100"), ("inf", "100"), ("0", "NaN"), ("0", "-inf"), ("0", "xyz")] {
+                let dlg = PivotGroupDialog::Numeric {
+                    pivot_id: pid,
+                    is_row: true,
+                    field_idx: 1,
+                    col: 1,
+                    start_text: bad_s.into(),
+                    end_text: bad_e.into(),
+                    step_text: "10".into(),
+                    auto_start: false,
+                    auto_end: false,
+                    error_msg: None,
+                };
+                let ret = app.apply_pivot_group_dialog(dlg);
+                assert!(
+                    matches!(ret, Some(PivotGroupDialog::Numeric { error_msg: Some(_), .. })),
+                    "invalid numeric bounds ({bad_s}, {bad_e}) must be rejected"
+                );
+                assert_eq!(app.wb.pivots[0].spec.rows[1].group, GroupBy::None);
+            }
+
+            // Simulate field reordering/deletion while non-modal dialog is open:
+            // Dialog recorded field_idx = 1, col = 1; now remove col 0 so col 1 shifts to index 0!
+            app.wb.pivots[0].spec.rows.remove(0);
+            app.wb.pivots[0].options.row_ext.remove(0);
+            let stale_dlg = PivotGroupDialog::Numeric {
+                pivot_id: pid,
+                is_row: true,
+                field_idx: 1, // stale!
+                col: 1,
+                start_text: "0".into(),
+                end_text: "100".into(),
+                step_text: "20".into(),
+                auto_start: false,
+                auto_end: false,
+                error_msg: None,
+            };
+            assert!(app.apply_pivot_group_dialog(stale_dlg).is_none());
+            assert!(
+                matches!(
+                    app.wb.pivots[0].spec.rows[0].group,
+                    GroupBy::BoundedBucket { start: 0.0, end: 100.0, step: 20.0, .. }
+                ),
+                "numeric group must resolve by (is_row, col) when field_idx shifts"
+            );
+        }
+    }
+
+    #[test]
+    fn ocr_pivot_ui_m12_col_subtotal_header_and_blank_row_excluded_from_axis_label() {
+        use sheetcore::pivot_multi::ValueField;
+        let (_env, mut app, pid) = make_pivot_app(
+            "ocr-pivot-ui-m12-subtotal-blank",
+            &["Region", "Prod", "Year", "Qtr", "Amt"],
+            &[
+                vec![
+                    (Value::text("East"), None),
+                    (Value::text("Tea"), None),
+                    (Value::text("2024"), None),
+                    (Value::text("Q1"), None),
+                    (Value::Number(10.0), None),
+                ],
+                vec![
+                    (Value::text("East"), None),
+                    (Value::text("Coffee"), None),
+                    (Value::text("2024"), None),
+                    (Value::text("Q2"), None),
+                    (Value::Number(20.0), None),
+                ],
+                vec![
+                    (Value::text("West"), None),
+                    (Value::text("Tea"), None),
+                    (Value::text("2025"), None),
+                    (Value::text("Q1"), None),
+                    (Value::Number(30.0), None),
+                ],
+            ],
+            vec![AxisField::plain(0), AxisField::plain(1)],
+            vec![AxisField::plain(2), AxisField::plain(3)],
+            vec![ValueField {
+                col: 4,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            ReportLayout::Tabular,
+        );
+        app.wb.pivots[0].options.row_ext[0].blank_line = true;
+        app.recompute_pivot_by_id(pid, "blank_and_col_subtotal", false);
+
+        let (sub_c, blank_r) = {
+            let p = &app.wb.pivots[0];
+            let sub_c = p
+                .last_meta
+                .col_is_subtotal
+                .iter()
+                .position(|&b| b)
+                .expect("expected column subtotal");
+            let blank_r = p
+                .last_meta
+                .row_kinds
+                .iter()
+                .position(|&rk| rk == PivotRowKind::Blank)
+                .expect("expected blank separator row");
+            (p.anchor.1 + sub_c as u32, p.anchor.0 + blank_r as u32)
+        };
+        let col_hdr_r = app.wb.pivots[0].anchor.0 + app.wb.pivots[0].last_meta.page_filter_rows + 1;
+
+        // 1) Column subtotal header ("2024 汇总") must NOT be AxisLabel and NOT be ValueCaption
+        assert!(matches!(
+            app.pivot_cell_context_at(0, col_hdr_r, sub_c),
+            PivotCellContext::Header {
+                is_row: None,
+                field_idx: None,
+                val_idx: None,
+                is_data_caption: false,
+            }
+        ));
+        assert!(app.pivot_inline_rename_target(1, col_hdr_r, sub_c).is_none());
+        assert!(!app.try_toggle_pivot_label_collapse_at(col_hdr_r, sub_c));
+
+        // 2) Blank separator row cells must be EmptyPlaceholder (not AxisLabel or ValueCell)
+        assert!(matches!(
+            app.pivot_cell_context_at(0, blank_r, 0),
+            PivotCellContext::EmptyPlaceholder
+        ));
+        assert!(matches!(
+            app.pivot_cell_context_at(0, blank_r, sub_c),
+            PivotCellContext::EmptyPlaceholder
+        ));
+        assert!(app.pivot_inline_rename_target(1, blank_r, 0).is_none());
+        assert!(!app.try_toggle_pivot_label_collapse_at(blank_r, 0));
+
+        // 3) Trailing row subtotal ("East 汇总") must still refuse inline rename
+        let trail_sub_r = {
+            let p = &app.wb.pivots[0];
+            let sh = app.wb.sheet(p.target_sheet);
+            p.last_meta
+                .row_kinds
+                .iter()
+                .enumerate()
+                .find_map(|(rel_r, rk)| {
+                    matches!(rk, PivotRowKind::Subtotal(0))
+                        .then(|| p.anchor.0 + rel_r as u32)
+                        .filter(|&r| sh.value(r, 0).display().contains("汇总"))
+                })
+                .expect("trailing row subtotal")
+        };
+        assert!(app.pivot_inline_rename_target(1, trail_sub_r, 0).is_none());
+    }
+
+    #[test]
+    fn ocr_pivot_ui_m13_1904_tooltip_move_menu_and_date_inline_rename_noop() {
+        use sheetcore::model::DateSystem;
+        use sheetcore::pivot_multi::ValueField;
+
+        let serial_2024_1904 =
+            sheetcore::formula::date_to_serial_in(DateSystem::D1904, 2024, 1, 1).unwrap();
+        let (_env, mut app, pid) = make_pivot_app(
+            "ocr-pivot-ui-m13-1904-tooltip-rename",
+            &["OrderDate", "ShipDate"],
+            &[
+                vec![
+                    (Value::Number(0.0), Some("yyyy-mm-dd")),
+                    (Value::Number(366.0), Some("yyyy-mm-dd")),
+                ],
+                vec![
+                    (Value::Number(serial_2024_1904), Some("yyyy-mm-dd")),
+                    (Value::Number(serial_2024_1904 + 10.0), Some("yyyy-mm-dd")),
+                ],
+            ],
+            vec![AxisField::plain(0)],
+            vec![],
+            vec![ValueField {
+                col: 1,
+                agg: Agg::Max,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            ReportLayout::Tabular,
+        );
+        app.wb.date_system = DateSystem::D1904;
+        app.wb.pivots[0].options.val_ext[0].num_format = Some("yyyy-mm-dd".into());
+        app.wb.pivots[0].options.show_tooltips = true;
+        app.recompute_pivot_by_id(pid, "recompute_1904", false);
+
+        let data_r0 = app.wb.pivots[0].anchor.0 + app.wb.pivots[0].last_meta.header_rows;
+        let data_r1 = data_r0 + 1;
+        let val_c = app.wb.pivots[0].anchor.1 + app.wb.pivots[0].last_meta.row_label_cols;
+
+        // 1) Hover tooltip uses 1904 DateSystem for BOTH value cell (366 -> 1905-01-01, NOT 1901-01-01)
+        //    AND row date label (1904/1/1 & 2024/1/1, NOT raw serial 0 / 43830)
+        let tip0 = app
+            .pivot_hover_tooltip_text(&app.wb.pivots[0], data_r0, val_c)
+            .expect("tooltip row 0");
+        assert!(tip0.contains("1905-01-01"), "1904 value 366 should format as 1905-01-01, got:\n{tip0}");
+        assert!(tip0.contains("1904/1/1"), "1904 row date 0 should format as 1904/1/1, got:\n{tip0}");
+        let tip1 = app
+            .pivot_hover_tooltip_text(&app.wb.pivots[0], data_r1, val_c)
+            .expect("tooltip row 1");
+        assert!(tip1.contains("2024/1/1"), "1904 row date should format as 2024/1/1, got:\n{tip1}");
+        assert!(
+            !tip1.contains(&format!("{}", serial_2024_1904 as i64)),
+            "tooltip must not leak raw serial number:\n{tip1}"
+        );
+
+        // 2) Right-click Move submenu displays formatted date "2024/1/1", NOT raw serial "43830"
+        app.sel = (data_r1, 0);
+        app.sel_end = (data_r1, 0);
+        let menu = app.pivot_ctx_menu_rows();
+        let move_row = menu
+            .iter()
+            .find(|r| r.label == "移动" || r.label == "Move")
+            .expect("Move submenu");
+        assert!(
+            move_row.children.iter().any(|c| c.label.contains("2024/1/1")),
+            "Move menu must display formatted date 2024/1/1, got: {:?}",
+            move_row.children.iter().map(|c| &c.label).collect::<Vec<_>>()
+        );
+        assert!(
+            move_row
+                .children
+                .iter()
+                .all(|c| !c.label.contains(&format!("{}", serial_2024_1904 as i64))),
+            "Move menu must not leak raw serial number"
+        );
+
+        // 3) Unchanged F2+Enter on date item ("2024/1/1") MUST be a strict no-op (no item_captions, no undo)
+        let depth = app.undo.depth();
+        let target = app
+            .pivot_inline_rename_target(1, data_r1, 0)
+            .expect("date item rename target");
+        assert!(app.commit_pivot_inline_rename(target, "2024/1/1"));
+        assert!(
+            app.wb.pivots[0].options.row_ext[0].item_captions.is_empty(),
+            "unchanged F2+Enter on date item must NOT pollute item_captions"
+        );
+        assert_eq!(app.undo.depth(), depth, "unchanged date rename must be a no-op");
+        app.app.prefs.generate_getpivotdata = true;
+        let gpd = app
+            .build_getpivotdata_formula_at(data_r1, val_c)
+            .expect("GETPIVOTDATA after noop rename");
+        assert!(gpd.contains("DATE(2024,1,1)"), "GETPIVOTDATA must keep DATE(2024,1,1), got {gpd}");
+    }
+
+    #[test]
+    fn ocr_pivot_ui_l1_time_only_column_not_detected_as_calendar_date() {
+        use sheetcore::pivot_multi::ValueField;
+        let (_env, mut app, _pid) = make_pivot_app(
+            "ocr-pivot-ui-l1-time-only-not-date",
+            &["PureTime", "Elapsed", "CalendarDate", "MagentaNum", "Amt"],
+            &[
+                vec![
+                    (Value::Number(0.5), Some("hh:mm:ss")),
+                    (Value::Number(1.25), Some("[h]:mm:ss")),
+                    (Value::Number(45292.0), Some("yyyy-mm-dd")),
+                    (Value::Number(100.0), Some("[Magenta]0.00")),
+                    (Value::Number(10.0), None),
+                ],
+                vec![
+                    (Value::Number(0.75), Some("hh:mm:ss")),
+                    (Value::Number(2.5), Some("[h]:mm:ss")),
+                    (Value::Number(45293.0), Some("yyyy-mm-dd")),
+                    (Value::Number(200.0), Some("[Magenta]0.00")),
+                    (Value::Number(20.0), None),
+                ],
+            ],
+            vec![AxisField::plain(0), AxisField::plain(1), AxisField::plain(2), AxisField::plain(3)],
+            vec![],
+            vec![ValueField {
+                col: 4,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            ReportLayout::Tabular,
+        );
+        let model = &app.wb.pivots[0];
+        assert!(!app.axis_field_looks_like_date(model, 0, &GroupBy::None), "hh:mm:ss is not calendar date");
+        assert!(!app.axis_field_looks_like_date(model, 1, &GroupBy::None), "[h]:mm:ss is not calendar date");
+        assert!(app.axis_field_looks_like_date(model, 2, &GroupBy::None), "yyyy-mm-dd is calendar date");
+        assert!(!app.axis_field_looks_like_date(model, 3, &GroupBy::None), "[Magenta]0.00 is not calendar date");
+
+        // Context menu on pure-time column (col 0) must NOT show "日期筛选…"
+        let data_r = app.wb.pivots[0].anchor.0 + app.wb.pivots[0].last_meta.header_rows;
+        app.sel = (data_r, 0);
+        app.sel_end = (data_r, 0);
+        let menu = app.pivot_ctx_menu_rows();
+        let filter_row = menu
+            .iter()
+            .find(|r| r.label == "筛选" || r.label == "Filter")
+            .expect("Filter submenu");
+        assert!(
+            filter_row
+                .children
+                .iter()
+                .all(|c| c.label != "日期筛选…" && c.label != "Date Filters…"),
+            "pure-time column must not offer Date Filters"
+        );
+    }
+
+    #[test]
+    fn ocr_pivot_ui_l2_more_sort_az_uses_typed_numeric_date_and_bucket_order() {
+        let mut num_items = vec![
+            (sheetcore::pivot::member_key(&Value::Number(10.0), &GroupBy::None), "10".into()),
+            (sheetcore::pivot::member_key(&Value::Number(2.0), &GroupBy::None), "2".into()),
+            (sheetcore::pivot::member_key(&Value::Number(-5.0), &GroupBy::None), "-5".into()),
+            (sheetcore::pivot::member_key(&Value::Number(100.0), &GroupBy::None), "100".into()),
+        ];
+        sort_manual_items_az(&mut num_items, true);
+        let num_labels: Vec<&str> = num_items.iter().map(|(_, l)| l.as_str()).collect();
+        assert_eq!(num_labels, vec!["-5", "2", "10", "100"]);
+
+        let mut date_items = vec![
+            (sheetcore::pivot::typed_member_key(&Value::Number(45301.0), &GroupBy::None, true), "2024/1/10".into()),
+            (sheetcore::pivot::typed_member_key(&Value::Number(45293.0), &GroupBy::None, true), "2024/1/2".into()),
+            (sheetcore::pivot::typed_member_key(&Value::Number(45291.0), &GroupBy::None, true), "2023/12/31".into()),
+        ];
+        sort_manual_items_az(&mut date_items, true);
+        let date_labels: Vec<&str> = date_items.iter().map(|(_, l)| l.as_str()).collect();
+        assert_eq!(date_labels, vec!["2023/12/31", "2024/1/2", "2024/1/10"]);
+
+        // Mixed bucket + non-bucket text must obey strict total weak ordering without panic
+        let mut bucket_items = vec![
+            ("100~110".into(), "100~110".into()),
+            ("15abc".into(), "15abc".into()),
+            ("20~30".into(), "20~30".into()),
+            (">200".into(), ">200".into()),
+            ("<10".into(), "<10".into()),
+        ];
+        sort_manual_items_az(&mut bucket_items, true);
+        let bucket_labels: Vec<&str> = bucket_items.iter().map(|(_, l)| l.as_str()).collect();
+        assert_eq!(bucket_labels, vec!["<10", "20~30", "100~110", ">200", "15abc"]);
+    }
+
+    #[test]
+    fn ocr_pivot_ui_l3_manual_group_rename_syncs_order_and_collapse_state() {
+        use sheetcore::pivot_multi::ValueField;
+        let (_env, mut app, pid) = make_pivot_app(
+            "ocr-pivot-ui-l3-manual-rename-sync",
+            &["Region", "Prod", "Amt"],
+            &[
+                vec![(Value::text("East"), None), (Value::text("Tea"), None), (Value::Number(10.0), None)],
+                vec![(Value::text("North"), None), (Value::text("Coffee"), None), (Value::Number(20.0), None)],
+                vec![(Value::text("South"), None), (Value::text("Tea"), None), (Value::Number(30.0), None)],
+                vec![(Value::text("West"), None), (Value::text("Tea"), None), (Value::Number(40.0), None)],
+            ],
+            vec![AxisField::plain(0), AxisField::plain(1)],
+            vec![],
+            vec![ValueField {
+                col: 2,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            ReportLayout::Tabular,
+        );
+        let mut grp = BTreeMap::new();
+        grp.insert("East".to_owned(), "数据分组1".to_owned());
+        grp.insert("North".to_owned(), "数据分组1".to_owned());
+        app.wb.pivots[0].spec.rows[0].group = GroupBy::Manual(Arc::new(grp));
+        app.wb.pivots[0].options.row_ext[0].sort = FieldSortMode::Manual;
+        app.wb.pivots[0].options.row_ext[0].manual_order =
+            vec!["South".into(), "数据分组1".into(), "West".into()];
+        app.wb.pivots[0].options.row_ext[0].collapsed_items = vec!["数据分组1".into()];
+        app.wb.pivots[0].options.collapsed_rows = vec![
+            vec!["数据分组1".into()],
+            vec!["数据分组1".into(), "Tea".into()],
+        ];
+        app.recompute_pivot_by_id(pid, "setup_manual_group", false);
+
+        // Locate "数据分组1" row in column 0
+        let grp_r = {
+            let p = &app.wb.pivots[0];
+            let sh = app.wb.sheet(p.target_sheet);
+            (p.rect.0..=p.rect.2)
+                .find(|&r| sh.value(r, 0) == Value::text("数据分组1"))
+                .expect("manual group row")
+        };
+        let target = app
+            .pivot_inline_rename_target(1, grp_r, 0)
+            .expect("manual group rename target");
+        assert!(app.commit_pivot_inline_rename(target, "核心大区"));
+
+        let p = &app.wb.pivots[0];
+        assert_eq!(
+            p.options.row_ext[0].manual_order,
+            vec!["South".to_owned(), "核心大区".to_owned(), "West".to_owned()]
+        );
+        assert_eq!(
+            p.options.row_ext[0].collapsed_items,
+            vec!["核心大区".to_owned()]
+        );
+        assert_eq!(
+            p.options.collapsed_rows,
+            vec![
+                vec!["核心大区".to_owned()],
+                vec!["核心大区".to_owned(), "Tea".to_owned()],
+            ]
+        );
+        // Verify visual order still places "核心大区" between "South" and "West" and stays collapsed
+        let sh = app.wb.sheet(p.target_sheet);
+        let row_regions: Vec<String> = p
+            .last_meta
+            .row_kinds
+            .iter()
+            .enumerate()
+            .filter(|&(_, rk)| matches!(rk, PivotRowKind::Detail | PivotRowKind::Subtotal(_)))
+            .map(|(rel_r, _)| sh.value(p.anchor.0 + rel_r as u32, 0).display())
+            .filter(|s| !s.is_empty() && !s.ends_with("汇总"))
+            .collect();
+        assert_eq!(row_regions, vec!["South", "核心大区", "West"]);
     }
 }

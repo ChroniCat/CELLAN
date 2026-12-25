@@ -7,7 +7,7 @@ use crate::theme;
 use crate::ui_icons::{self, Icon};
 use crate::ui_kit;
 use eframe::egui::{self, Align2, FontId, Pos2, Rect, Sense, Stroke, Vec2};
-use sheetcore::model::{DateSystem, Value};
+use sheetcore::model::DateSystem;
 use sheetcore::pivot_engine::{DistinctFieldItem, FieldSortMode, TopNFilter, TopNKind, TopNMode};
 use sheetcore::pivot_field_filter::{
     OPERATORS, PivotPredicate,
@@ -1011,7 +1011,7 @@ pub(super) fn draw_rule_dialog(
                             egui::RichText::new(match *mode {
                                 TopNMode::Items => pick("请输入大于等于 1 的正整数", "Enter a positive integer (≥ 1)"),
                                 TopNMode::Percent => pick("请输入 0 至 100 之间的百分比数值", "Enter a percentage between 0 and 100"),
-                                TopNMode::Sum => pick("请输入非负的目标汇总值", "Enter a non-negative sum threshold"),
+                                TopNMode::Sum => pick("请输入有效的目标汇总值", "Enter a valid numeric sum threshold"),
                             })
                             .size(11.0)
                             .color(pal.err_fg),
@@ -1203,7 +1203,10 @@ pub(super) fn draw_rule_dialog(
                             .iter()
                             .filter(|it| {
                                 sheetcore::pivot::member_date(&it.key)
-                                    .is_some_and(|n| date_filter_matches_serial(df, n))
+                                    .is_some_and(|n| {
+                                        sheetcore::formula::serial_to_date_in(sys, n).is_some()
+                                            && date_filter_matches_serial(df, n)
+                                    })
                             })
                             .count();
                         let col = if matched_n == 0 {
@@ -1260,13 +1263,12 @@ fn date_filter_matches_serial(df: DateFilter, n: f64) -> bool {
 }
 
 /// Evaluate whether a `DistinctFieldItem` is a valid date serial for date hierarchy tree building.
+/// Matches `DateFilter` / `pivot_engine` semantics: only date-formatted serial keys (`\u{e000}pt:d...`)
+/// with a valid calendar date in `sys` belong in the date tree; plain numbers and text stay flat.
 pub(super) fn item_date_ymd(it: &DistinctFieldItem, sys: DateSystem) -> Option<(i32, u32, u32)> {
-    sheetcore::formula::with_date_system(sys, || {
-        let val = sheetcore::pivot::member_number(&it.key)
-            .map(Value::Number)
-            .unwrap_or_else(|| {
-                Value::Text(sheetcore::pivot::member_caption(&it.key).as_ref().into())
-            });
-        sheetcore::pivot::parse_date_ymd(&val)
-    })
+    let serial = sheetcore::pivot::member_date(&it.key)?;
+    if !sys.is_1904() && serial < 1.0 {
+        return None;
+    }
+    sheetcore::formula::serial_to_date_in(sys, serial)
 }

@@ -10,7 +10,7 @@
 
 use crate::formula::functions::{date_to_serial_in, serial_to_date_in};
 use crate::model::{intern_short_str, with_formatted_number, DateSystem, Value};
-use crate::style::{is_date_format, is_percent_format};
+use crate::style::{active_numeric_section_kind, is_calendar_format, strip_literals, ActiveSectionKind};
 
 /// 单元格手动输入的解析结果。
 #[derive(Clone, Debug, PartialEq)]
@@ -187,14 +187,20 @@ pub fn parse_cell_input_with_year(
 
     // 3) 纯数字（排除 inf / nan 等 Rust f64 特殊字面量）
     if let Some(n) = parse_strict_plain_f64(t) {
-        if is_percent_format(existing_format) {
+        if active_numeric_section_kind(existing_format, n) == ActiveSectionKind::Percent {
             return ParsedInput::plain(Value::Number(n / 100.0));
         }
         return ParsedInput::plain(Value::Number(n));
     }
 
     // 4) 会计括号负数、百分比、货币金额、千分位数值
-    if let Some(parsed) = parse_formatted_amount(t) {
+    if let Some((parsed, scale_in_percent_cell)) = parse_formatted_amount_tagged(t) {
+        if scale_in_percent_cell
+            && let Value::Number(n) = parsed.value
+            && active_numeric_section_kind(existing_format, n) == ActiveSectionKind::Percent
+        {
+            return ParsedInput::plain(Value::Number(n / 100.0));
+        }
         return parsed;
     }
 
@@ -227,10 +233,16 @@ fn parse_bool(t: &str) -> Option<Value> {
 /// - 货币金额（`¥1,000`、`$1,000.50`、`-$500`、`¥-100`）；
 /// - 千分位数值（`1,234`、`-1,234,567.89`）。
 fn parse_formatted_amount(t: &str) -> Option<ParsedInput> {
-    parse_paren_negative(t)
-        .or_else(|| parse_percent(t))
-        .or_else(|| parse_currency(t))
-        .or_else(|| parse_grouped_number(t))
+    parse_formatted_amount_tagged(t).map(|(p, _)| p)
+}
+
+/// 同 `parse_formatted_amount`，额外标明是否属于不含 `%`/货币符号的纯数值写法
+/// （千分位或纯括号负数），供手动输入到百分比格式格时按 Excel 规则 `/ 100.0`。
+fn parse_formatted_amount_tagged(t: &str) -> Option<(ParsedInput, bool)> {
+    parse_paren_negative_tagged(t)
+        .or_else(|| parse_percent(t).map(|p| (p, false)))
+        .or_else(|| parse_currency(t).map(|p| (p, false)))
+        .or_else(|| parse_grouped_number(t).map(|p| (p, true)))
 }
 
 fn current_local_year() -> i32 {
@@ -252,7 +264,8 @@ fn current_local_year() -> i32 {
 }
 
 /// 解析会计括号负数：`(1,000.50)`、`(¥500)`、`¥(500)`、`($1,200.00)`、`(HK$500)`、`USD (500)`、`(15%)`。
-fn parse_paren_negative(t: &str) -> Option<ParsedInput> {
+/// 第二个返回值在输入不含 `%` 与货币符号（如 `(15)`、`(1,200.50)`）时为 `true`。
+fn parse_paren_negative_tagged(t: &str) -> Option<(ParsedInput, bool)> {
     // 支持货币符在括号外：¥(1,000.50) / $(500) / HK$(1,000) / USD (500)
     let mut outer_sym: Option<String> = None;
     let body = if let Some(inner) = t.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
@@ -267,17 +280,40 @@ fn parse_paren_negative(t: &str) -> Option<ParsedInput> {
     if body.is_empty() || body.starts_with('-') || body.starts_with('+') {
         return None;
     }
-    // 括号内百分比：(15%)
+    // 括号内百分比：(15%) / (1E-11%)
     if outer_sym.is_none() {
         if let Some(pct_body) = body.strip_suffix('%') {
-            let (val, _, decimals) = parse_decimal_with_optional_commas(pct_body.trim())?;
-            let dec = format_decimals_suffix(decimals, 4);
-            let fmt = format!("0{dec}%;(0{dec}%)");
-            return Some(ParsedInput {
-                value: Value::Number(-val / 100.0),
-                auto_format: Some(fmt),
-                quote_prefix: false,
-            });
+            let pct_body = pct_body.trim();
+            if let Some((val, _, decimals)) = parse_decimal_with_optional_commas(pct_body) {
+                let dec = format_decimals_suffix(decimals, 4);
+                let fmt = format!("0{dec}%;(0{dec}%)");
+                return Some((
+                    ParsedInput {
+                        value: Value::Number(-val / 100.0),
+                        auto_format: Some(fmt),
+                        quote_prefix: false,
+                    },
+                    false,
+                ));
+            }
+            if pct_body.contains(['e', 'E'])
+                && !pct_body.starts_with(['+', '-'])
+                && !is_leading_zero_code(pct_body)
+                && let Some(val) = parse_strict_plain_f64(pct_body)
+            {
+                let out = -val / 100.0;
+                if out.is_finite() {
+                    return Some((
+                        ParsedInput {
+                            value: Value::Number(out),
+                            auto_format: Some("0.00%;(0.00%)".to_string()),
+                            quote_prefix: false,
+                        },
+                        false,
+                    ));
+                }
+            }
+            return None;
         }
     }
     // 括号内或括号外带货币符：(¥1,000.50) / ¥(1,000.50) / (HK$500) / (USD 500)
@@ -293,6 +329,7 @@ fn parse_paren_negative(t: &str) -> Option<ParsedInput> {
     }
     let (val, has_comma, decimals) = parse_decimal_with_optional_commas(num_part)?;
     let dec = format_decimals_suffix(decimals, 4);
+    let has_currency = sym.is_some();
     let fmt = if let Some(s) = sym {
         format!("{s}#,##0{dec};({s}#,##0{dec})")
     } else if has_comma {
@@ -300,11 +337,14 @@ fn parse_paren_negative(t: &str) -> Option<ParsedInput> {
     } else {
         format!("0{dec};(0{dec})")
     };
-    Some(ParsedInput {
-        value: Value::Number(-val),
-        auto_format: Some(fmt),
-        quote_prefix: false,
-    })
+    Some((
+        ParsedInput {
+            value: Value::Number(-val),
+            auto_format: Some(fmt),
+            quote_prefix: false,
+        },
+        !has_currency,
+    ))
 }
 
 /// 解析带分数：`1 1/2`、`0 3/4`、`-2 3/8`（Excel 标准输入格式）。
@@ -673,29 +713,44 @@ fn parse_percent(t: &str) -> Option<ParsedInput> {
     if body.is_empty() {
         return None;
     }
-    let (val, _, decimals) = parse_decimal_with_optional_commas(body)?;
-    let fmt = format!("0{}%", format_decimals_suffix(decimals, 4));
-    Some(ParsedInput {
-        value: Value::Number(val / 100.0),
-        auto_format: Some(fmt),
-        quote_prefix: false,
-    })
+    if let Some((val, _, decimals)) = parse_decimal_with_optional_commas(body) {
+        let fmt = format!("0{}%", format_decimals_suffix(decimals, 4));
+        return Some(ParsedInput {
+            value: Value::Number(val / 100.0),
+            auto_format: Some(fmt),
+            quote_prefix: false,
+        });
+    }
+    if body.contains(['e', 'E'])
+        && !is_leading_zero_code(body)
+        && let Some(val) = parse_strict_plain_f64(body)
+    {
+        let out = val / 100.0;
+        if out.is_finite() {
+            return Some(ParsedInput {
+                value: Value::Number(out),
+                auto_format: Some("0.00%".to_string()),
+                quote_prefix: false,
+            });
+        }
+    }
+    None
 }
 
 fn parse_currency(t: &str) -> Option<ParsedInput> {
-    let (leading_neg, rest) = if let Some(r) = t.strip_prefix('-') {
-        (true, r.trim_start())
+    let (has_leading_sign, leading_neg, rest) = if let Some(r) = t.strip_prefix('-') {
+        (true, true, r.trim_start())
     } else if let Some(r) = t.strip_prefix('+') {
-        (false, r.trim_start())
+        (true, false, r.trim_start())
     } else {
-        (false, t)
+        (false, false, t)
     };
     let (sym, after_sym) = crate::currency::strip_currency_input_prefix(rest)?;
     let num_part = after_sym.trim();
     if num_part.is_empty() {
         return None;
     }
-    if leading_neg && (num_part.starts_with('-') || num_part.starts_with('+')) {
+    if has_leading_sign && (num_part.starts_with('-') || num_part.starts_with('+')) {
         return None;
     }
     let (mut val, _, decimals) = parse_decimal_with_optional_commas(num_part)?;
@@ -726,9 +781,14 @@ fn parse_grouped_number(t: &str) -> Option<ParsedInput> {
     })
 }
 
-fn is_valid_ymd(y: i32, m: u32, d: u32) -> bool {
-    if !(1900..=9999).contains(&y) || !(1..=12).contains(&m) || d == 0 {
+fn is_valid_ymd(sys: DateSystem, y: i32, m: u32, d: u32) -> bool {
+    let min_y = if sys.is_1904() { 1904 } else { 1900 };
+    if !(min_y..=9999).contains(&y) || !(1..=12).contains(&m) || d == 0 {
         return false;
+    }
+    // Excel 1900 date system includes the historical 1900-02-29 serial (60.0).
+    if !sys.is_1904() && y == 1900 && m == 2 && d == 29 {
+        return true;
     }
     let max_d = match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -745,9 +805,10 @@ fn is_valid_ymd(y: i32, m: u32, d: u32) -> bool {
     d <= max_d
 }
 
-/// 解析时间段：`H:M` / `H:MM` / `H:MM:SS` / `H:M:S`。
-/// 当 `allow_elapsed = true` 时，允许小时 `>= 24`（如 `25:00`、`100:30:15`），返回 `(时间值, has_sec, is_elapsed)`。
-fn parse_time_part(s: &str, allow_elapsed: bool) -> Option<(f64, bool, bool)> {
+/// 解析时间段：`H:M` / `H:MM` / `H:MM:SS` / `H:M:S` / `H:MM:SS.fff`。
+/// 当 `allow_elapsed = true` 时，允许小时 `>= 24`（如 `25:00`、`100:30:15`），
+/// 返回 `(时间值, has_sec, is_elapsed, frac_digits)`。
+fn parse_time_part(s: &str, allow_elapsed: bool) -> Option<(f64, bool, bool, u8)> {
     let s = s.trim();
     let mut parts = s.split(':');
     let h_str = parts.next()?;
@@ -771,25 +832,46 @@ fn parse_time_part(s: &str, allow_elapsed: bool) -> Option<(f64, bool, bool)> {
     if (!allow_elapsed && h >= 24) || m >= 60 {
         return None;
     }
-    let (sec, has_sec) = match s_opt {
+    let (sec, frac_sec, has_sec, frac_digits) = match s_opt {
         Some(ss) => {
-            if ss.is_empty() || ss.len() > 2 || !ss.bytes().all(|b| b.is_ascii_digit()) {
+            let (sec_str, frac_part) = match ss.split_once('.') {
+                Some((i, f)) => (i, Some(f)),
+                None => (ss, None),
+            };
+            if sec_str.is_empty()
+                || sec_str.len() > 2
+                || !sec_str.bytes().all(|b| b.is_ascii_digit())
+            {
                 return None;
             }
-            let v: u32 = ss.parse().ok()?;
+            let v: u32 = sec_str.parse().ok()?;
             if v >= 60 {
                 return None;
             }
-            (v, true)
+            let (fsec, fdig) = match frac_part {
+                Some(fp) => {
+                    if fp.is_empty()
+                        || fp.len() > 9
+                        || !fp.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        return None;
+                    }
+                    let fv: u64 = fp.parse().ok()?;
+                    let denom = 10f64.powi(fp.len() as i32);
+                    (fv as f64 / denom, fp.len().min(3) as u8)
+                }
+                None => (0.0, 0),
+            };
+            (v, fsec, true, fdig)
         }
-        None => (0, false),
+        None => (0, 0.0, false, 0),
     };
-    let total_secs = (h as u64) * 3600 + (m as u64) * 60 + (sec as u64);
-    let frac = total_secs as f64 / 86_400.0;
-    Some((frac, has_sec, h >= 24))
+    let total_secs = ((h as u64) * 3600 + (m as u64) * 60 + (sec as u64)) as f64 + frac_sec;
+    let frac = total_secs / 86_400.0;
+    Some((frac, has_sec, h >= 24, frac_digits))
 }
 
-fn parse_ymd_sep(s: &str, sep: char) -> Option<(i32, u32, u32)> {
+fn parse_ymd_sep(sys: DateSystem, s: &str, sep: char) -> Option<(i32, u32, u32)> {
     let mut parts = s.split(sep);
     let ys = parts.next()?;
     let ms = parts.next()?;
@@ -811,11 +893,11 @@ fn parse_ymd_sep(s: &str, sep: char) -> Option<(i32, u32, u32)> {
     let y: i32 = ys.parse().ok()?;
     let m: u32 = ms.parse().ok()?;
     let d: u32 = ds.parse().ok()?;
-    is_valid_ymd(y, m, d).then_some((y, m, d))
+    is_valid_ymd(sys, y, m, d).then_some((y, m, d))
 }
 
 /// 解析年月：`2026-11` / `2026/11` -> `(2026, 11, 1)`。
-fn parse_ym_sep(s: &str, sep: char) -> Option<(i32, u32, u32)> {
+fn parse_ym_sep(sys: DateSystem, s: &str, sep: char) -> Option<(i32, u32, u32)> {
     let (ys, ms) = s.split_once(sep)?;
     if ms.contains(sep) {
         return None;
@@ -830,11 +912,11 @@ fn parse_ym_sep(s: &str, sep: char) -> Option<(i32, u32, u32)> {
     }
     let y: i32 = ys.parse().ok()?;
     let m: u32 = ms.parse().ok()?;
-    is_valid_ymd(y, m, 1).then_some((y, m, 1))
+    is_valid_ymd(sys, y, m, 1).then_some((y, m, 1))
 }
 
 /// 解析月日简写：`11/25` / `11-25` -> `(default_year, 11, 25)`。
-fn parse_md_sep(s: &str, sep: char, default_year: i32) -> Option<(i32, u32, u32)> {
+fn parse_md_sep(sys: DateSystem, s: &str, sep: char, default_year: i32) -> Option<(i32, u32, u32)> {
     let (ms, ds) = s.split_once(sep)?;
     if ds.contains(sep) {
         return None;
@@ -850,10 +932,10 @@ fn parse_md_sep(s: &str, sep: char, default_year: i32) -> Option<(i32, u32, u32)
     }
     let m: u32 = ms.parse().ok()?;
     let d: u32 = ds.parse().ok()?;
-    is_valid_ymd(default_year, m, d).then_some((default_year, m, d))
+    is_valid_ymd(sys, default_year, m, d).then_some((default_year, m, d))
 }
 
-fn parse_cn_ymd(s: &str) -> Option<(i32, u32, u32)> {
+fn parse_cn_ymd(sys: DateSystem, s: &str) -> Option<(i32, u32, u32)> {
     let (ys, rest) = s.split_once('年')?;
     let (ms, rest) = rest.split_once('月')?;
     let ds = rest.strip_suffix('日').or_else(|| rest.strip_suffix('号'))?;
@@ -871,11 +953,11 @@ fn parse_cn_ymd(s: &str) -> Option<(i32, u32, u32)> {
     let y: i32 = ys.parse().ok()?;
     let m: u32 = ms.parse().ok()?;
     let d: u32 = ds.parse().ok()?;
-    is_valid_ymd(y, m, d).then_some((y, m, d))
+    is_valid_ymd(sys, y, m, d).then_some((y, m, d))
 }
 
 /// 解析中文年月：`2026年11月` -> `(2026, 11, 1)`。
-fn parse_cn_ym(s: &str) -> Option<(i32, u32, u32)> {
+fn parse_cn_ym(sys: DateSystem, s: &str) -> Option<(i32, u32, u32)> {
     let (ys, rest) = s.split_once('年')?;
     let ms = rest.strip_suffix('月')?;
     if ys.len() != 4
@@ -888,11 +970,11 @@ fn parse_cn_ym(s: &str) -> Option<(i32, u32, u32)> {
     }
     let y: i32 = ys.parse().ok()?;
     let m: u32 = ms.parse().ok()?;
-    is_valid_ymd(y, m, 1).then_some((y, m, 1))
+    is_valid_ymd(sys, y, m, 1).then_some((y, m, 1))
 }
 
 /// 解析中文月日简写：`11月25日` / `11月25号` -> `(default_year, 11, 25)`。
-fn parse_cn_md(s: &str, default_year: i32) -> Option<(i32, u32, u32)> {
+fn parse_cn_md(sys: DateSystem, s: &str, default_year: i32) -> Option<(i32, u32, u32)> {
     if s.contains('年') {
         return None;
     }
@@ -909,7 +991,7 @@ fn parse_cn_md(s: &str, default_year: i32) -> Option<(i32, u32, u32)> {
     }
     let m: u32 = ms.parse().ok()?;
     let d: u32 = ds.parse().ok()?;
-    is_valid_ymd(default_year, m, d).then_some((default_year, m, d))
+    is_valid_ymd(sys, default_year, m, d).then_some((default_year, m, d))
 }
 
 /// `default_year` 为 `None` 时只认写明年份的日期和 `H:MM` 形式的时间。
@@ -918,22 +1000,34 @@ fn parse_date_or_time(
     sys: DateSystem,
     default_year: Option<i32>,
 ) -> Option<ParsedInput> {
-    // 1) 纯时间 H:M / H:MM / H:MM:SS / 累计时间 25:00 / 100:30:15
+    // 1) 纯时间 H:M / H:MM / H:MM:SS / H:MM:SS.fff / 累计时间 25:00 / 100:30:15
     if t.contains(':') && !t.contains('/') && !t.contains('-') && !t.contains('年') && !t.contains('月') && !t.contains(' ') {
         // `3:2` 在外来文字里多半是比分或比例
-        if default_year.is_none() && t.split(':').skip(1).any(|part| part.trim().len() != 2) {
+        if default_year.is_none()
+            && t.split(':').enumerate().skip(1).any(|(idx, part)| {
+                let p = part.trim();
+                let int_part = if idx == 2 {
+                    p.split('.').next().unwrap_or(p)
+                } else {
+                    p
+                };
+                int_part.len() != 2
+            })
+        {
             return None;
         }
-        let (frac, has_sec, is_elapsed) = parse_time_part(t, true)?;
-        let fmt = match (is_elapsed, has_sec) {
-            (true, true) => "[h]:mm:ss",
-            (true, false) => "[h]:mm",
-            (false, true) => "hh:mm:ss",
-            (false, false) => "hh:mm",
+        let (frac, has_sec, is_elapsed, frac_digits) = parse_time_part(t, true)?;
+        let fmt = match (is_elapsed, has_sec, frac_digits) {
+            (true, true, d) if d > 0 => format!("[h]:mm:ss.{}", "0".repeat(d as usize)),
+            (true, true, _) => "[h]:mm:ss".to_string(),
+            (true, false, _) => "[h]:mm".to_string(),
+            (false, true, d) if d > 0 => format!("hh:mm:ss.{}", "0".repeat(d as usize)),
+            (false, true, _) => "hh:mm:ss".to_string(),
+            (false, false, _) => "hh:mm".to_string(),
         };
         return Some(ParsedInput {
             value: Value::Number(frac),
-            auto_format: Some(fmt.to_string()),
+            auto_format: Some(fmt),
             quote_prefix: false,
         });
     }
@@ -947,29 +1041,32 @@ fn parse_date_or_time(
         (t, None)
     };
 
-    let (ymd, base_fmt) = if let Some(ymd) = parse_ymd_sep(date_part, '/') {
+    let (ymd, base_fmt) = if let Some(ymd) = parse_ymd_sep(sys, date_part, '/') {
         (ymd, "yyyy/mm/dd")
-    } else if let Some(ymd) = parse_ymd_sep(date_part, '-') {
+    } else if let Some(ymd) = parse_ymd_sep(sys, date_part, '-') {
         (ymd, "yyyy-mm-dd")
-    } else if let Some(ymd) = parse_cn_ymd(date_part) {
+    } else if let Some(ymd) = parse_cn_ymd(sys, date_part) {
         (ymd, "yyyy\"年\"m\"月\"d\"日\"")
-    } else if let Some(ymd) = parse_ym_sep(date_part, '-') {
+    } else if let Some(ymd) = parse_ym_sep(sys, date_part, '-') {
         (ymd, "yyyy-mm")
-    } else if let Some(ymd) = parse_ym_sep(date_part, '/') {
+    } else if let Some(ymd) = parse_ym_sep(sys, date_part, '/') {
         (ymd, "yyyy/mm")
-    } else if let Some(ymd) = parse_cn_ym(date_part) {
+    } else if let Some(ymd) = parse_cn_ym(sys, date_part) {
         (ymd, "yyyy\"年\"m\"月\"")
-    } else if let Some(ymd) = default_year.and_then(|y| parse_md_sep(date_part, '/', y)) {
+    } else if let Some(ymd) = default_year.and_then(|y| parse_md_sep(sys, date_part, '/', y)) {
         (ymd, "m/d")
-    } else if let Some(ymd) = default_year.and_then(|y| parse_md_sep(date_part, '-', y)) {
+    } else if let Some(ymd) = default_year.and_then(|y| parse_md_sep(sys, date_part, '-', y)) {
         (ymd, "m-d")
-    } else if let Some(ymd) = default_year.and_then(|y| parse_cn_md(date_part, y)) {
+    } else if let Some(ymd) = default_year.and_then(|y| parse_cn_md(sys, date_part, y)) {
         (ymd, "m\"月\"d\"日\"")
     } else {
         return None;
     };
 
     let serial = date_to_serial_in(sys, ymd.0, ymd.1, ymd.2)?;
+    if !serial.is_finite() || serial < 0.0 {
+        return None;
+    }
     if let Some(tm) = time_part {
         if tm.is_empty() {
             return Some(ParsedInput {
@@ -978,8 +1075,10 @@ fn parse_date_or_time(
                 quote_prefix: false,
             });
         }
-        let (frac, has_sec, _) = parse_time_part(tm, false)?;
-        let fmt = if has_sec {
+        let (frac, has_sec, _, frac_digits) = parse_time_part(tm, false)?;
+        let fmt = if has_sec && frac_digits > 0 {
+            format!("{base_fmt} hh:mm:ss.{}", "0".repeat(frac_digits as usize))
+        } else if has_sec {
             format!("{base_fmt} hh:mm:ss")
         } else {
             format!("{base_fmt} hh:mm")
@@ -1027,58 +1126,110 @@ pub fn format_cell_for_edit(
 
     let trimmed = fmt.trim();
     if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("general") {
-        if is_date_format(trimmed) && n >= 0.0 {
-            if let Some(s) = format_serial_for_edit(sys, n, trimmed) {
-                return s;
+        match active_numeric_section_kind(trimmed, n) {
+            ActiveSectionKind::Date(active_sec) if n >= 0.0 => {
+                if let Some(s) = format_serial_for_edit(sys, n, &active_sec) {
+                    return s;
+                }
             }
-        } else if is_percent_format(trimmed) {
-            let pct = n * 100.0;
-            return with_formatted_number(pct, |s| format!("{s}%"));
+            ActiveSectionKind::Percent => {
+                let pct = n * 100.0;
+                if pct.is_finite() {
+                    return with_formatted_number(pct, |s| format!("{s}%"));
+                }
+            }
+            _ => {}
         }
     }
 
     value.display()
 }
 
+fn format_ms_suffix(ms: i64) -> String {
+    if ms <= 0 {
+        return String::new();
+    }
+    let raw = format!(".{ms:03}");
+    raw.trim_end_matches('0').to_string()
+}
+
+fn strip_brackets_for_sep(fmt: &str) -> String {
+    let mut out = String::with_capacity(fmt.len());
+    let mut it = fmt.chars();
+    let mut in_quote = false;
+    while let Some(c) = it.next() {
+        if c == '"' {
+            in_quote = !in_quote;
+            out.push(c);
+        } else if !in_quote && c == '[' {
+            for c2 in it.by_ref() {
+                if c2 == ']' {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn format_serial_for_edit(sys: DateSystem, serial: f64, fmt: &str) -> Option<String> {
-    let total_secs = (serial * 86_400.0).round() as i64;
-    if total_secs < 0 {
+    let max_day: i64 = if sys.is_1904() { 2_957_003 } else { 2_958_465 };
+    if !serial.is_finite() || serial < 0.0 || serial.floor() > max_day as f64 {
         return None;
     }
-    let low = fmt.to_ascii_lowercase();
+    let total_ms = (serial * 86_400_000.0).round() as i64;
+    if total_ms < 0 {
+        return None;
+    }
+    let total_secs = total_ms / 1000;
+    let ms = total_ms % 1000;
+    let tokens_low = strip_literals(fmt).to_ascii_lowercase();
+    let ms_sfx = format_ms_suffix(ms);
+
     // 累计时间格式（[h]:mm / [hh]:mm:ss）保留总小时数而非转成 1900-01-01 日期
-    if low.contains("[h") {
+    if tokens_low.contains("[h") {
         let th = total_secs / 3600;
         let m = (total_secs % 3600) / 60;
         let s = total_secs % 60;
-        return if s == 0 && !low.contains('s') {
+        return if ms == 0 && s == 0 && !tokens_low.contains('s') {
             Some(format!("{th}:{m:02}"))
         } else {
-            Some(format!("{th}:{m:02}:{s:02}"))
+            Some(format!("{th}:{m:02}:{s:02}{ms_sfx}"))
         };
     }
+
     let day = total_secs / 86_400;
+    if day > max_day {
+        return None;
+    }
     let rem = total_secs % 86_400;
     let h = rem / 3600;
     let m = (rem % 3600) / 60;
     let s = rem % 60;
 
-    if day == 0 {
-        return if s == 0 && !low.contains('s') {
+    if day == 0 && (!sys.is_1904() || !is_calendar_format(fmt)) {
+        return if ms == 0 && s == 0 && !tokens_low.contains('s') {
             Some(format!("{h:02}:{m:02}"))
         } else {
-            Some(format!("{h:02}:{m:02}:{s:02}"))
+            Some(format!("{h:02}:{m:02}:{s:02}{ms_sfx}"))
         };
     }
 
     let (y, mo, d) = serial_to_date_in(sys, day as f64)?;
-    let sep = if fmt.contains('-') && !fmt.contains('/') { '-' } else { '/' };
-    if rem == 0 {
+    let no_brackets = strip_brackets_for_sep(fmt);
+    let sep = if no_brackets.contains('-') && !no_brackets.contains('/') {
+        '-'
+    } else {
+        '/'
+    };
+    if rem == 0 && ms == 0 {
         Some(format!("{y:04}{sep}{mo:02}{sep}{d:02}"))
-    } else if s == 0 && !low.contains('s') {
+    } else if ms == 0 && s == 0 && !tokens_low.contains('s') {
         Some(format!("{y:04}{sep}{mo:02}{sep}{d:02} {h:02}:{m:02}"))
     } else {
-        Some(format!("{y:04}{sep}{mo:02}{sep}{d:02} {h:02}:{m:02}:{s:02}"))
+        Some(format!("{y:04}{sep}{mo:02}{sep}{d:02} {h:02}:{m:02}:{s:02}{ms_sfx}"))
     }
 }
 

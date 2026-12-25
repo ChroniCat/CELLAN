@@ -48,6 +48,106 @@ fn parse_error_kind(s: &str) -> Option<ErrKind> {
     ErrKind::from_text(s)
 }
 
+/// Normalize error kinds that share identical Excel error text (`ErrKind::Circular` displays
+/// as `#REF!` and matches `"#REF!"` in scalar `Crit::matches`).
+#[inline]
+pub(super) fn canonical_criteria_err(e: ErrKind) -> ErrKind {
+    match e {
+        ErrKind::Circular => ErrKind::Ref,
+        other => other,
+    }
+}
+
+#[inline]
+pub(super) fn typed_dict_error_count(dict: &TypedTextDict, err: ErrKind) -> usize {
+    if matches!(err, ErrKind::Ref | ErrKind::Circular) {
+        dict.get(&CondKey::Error(ErrKind::Ref)).map_or(0, |v| v.len())
+            + dict
+                .get(&CondKey::Error(ErrKind::Circular))
+                .map_or(0, |v| v.len())
+    } else {
+        dict.get(&CondKey::Error(err)).map_or(0, |v| v.len())
+    }
+}
+
+#[inline]
+pub(super) fn typed_dict_error_count_up_to(
+    dict: &TypedTextDict,
+    err: ErrKind,
+    max_off: u32,
+) -> usize {
+    let count_one = |k: ErrKind| {
+        dict.get(&CondKey::Error(k))
+            .map_or(0, |rows| rows.partition_point(|&ro| ro <= max_off))
+    };
+    if matches!(err, ErrKind::Ref | ErrKind::Circular) {
+        count_one(ErrKind::Ref) + count_one(ErrKind::Circular)
+    } else {
+        count_one(err)
+    }
+}
+
+pub(super) fn typed_dict_error_rows_merged(
+    dict: &TypedTextDict,
+    err: ErrKind,
+    max_row: usize,
+) -> Vec<u32> {
+    if matches!(err, ErrKind::Ref | ErrKind::Circular) {
+        let a = dict.get(&CondKey::Error(ErrKind::Ref)).map(|v| {
+            let end = v.partition_point(|&r| (r as usize) < max_row);
+            &v[..end]
+        });
+        let b = dict.get(&CondKey::Error(ErrKind::Circular)).map(|v| {
+            let end = v.partition_point(|&r| (r as usize) < max_row);
+            &v[..end]
+        });
+        match (a, b) {
+            (None, None) => Vec::new(),
+            (Some(x), None) | (None, Some(x)) => x.to_vec(),
+            (Some(x), Some(y)) => {
+                let mut out = Vec::with_capacity(x.len() + y.len());
+                let (mut i, mut j) = (0, 0);
+                while i < x.len() && j < y.len() {
+                    if x[i] <= y[j] {
+                        out.push(x[i]);
+                        i += 1;
+                    } else {
+                        out.push(y[j]);
+                        j += 1;
+                    }
+                }
+                out.extend_from_slice(&x[i..]);
+                out.extend_from_slice(&y[j..]);
+                out
+            }
+        }
+    } else {
+        let Some(list) = dict.get(&CondKey::Error(err)) else {
+            return Vec::new();
+        };
+        let end = list.partition_point(|&r| (r as usize) < max_row);
+        list[..end].to_vec()
+    }
+}
+
+#[inline]
+pub(super) fn typed_dict_for_each_error_slice(
+    dict: &TypedTextDict,
+    err: ErrKind,
+    mut f: impl FnMut(&[u32]),
+) {
+    if matches!(err, ErrKind::Ref | ErrKind::Circular) {
+        if let Some(rows) = dict.get(&CondKey::Error(ErrKind::Ref)) {
+            f(rows.as_slice());
+        }
+        if let Some(rows) = dict.get(&CondKey::Error(ErrKind::Circular)) {
+            f(rows.as_slice());
+        }
+    } else if let Some(rows) = dict.get(&CondKey::Error(err)) {
+        f(rows.as_slice());
+    }
+}
+
 /// Returns true iff `pat` activates Excel `COUNTIF`/`SUMIF`/`*IFS` wildcard mode (`*` or `?` present).
 /// Per Excel 16 (`P1-15`), `COUNTIF("A~B")` is literal `"A~B"`, whereas `COUNTIF("A~B*")` enters
 /// wildcard mode where `~` escapes any following char (`"AB*"`).
@@ -251,11 +351,14 @@ impl CondCrit {
                 _ => *op == "<>",
             },
             CondCritKind::ExactError { op, err } => match v {
-                FValue::Error(e) => match *op {
-                    "=" => *e == *err,
-                    "<>" => *e != *err,
-                    _ => false,
-                },
+                FValue::Error(e) => {
+                    let eq = *e == *err || e.text() == err.text();
+                    match *op {
+                        "=" => eq,
+                        "<>" => !eq,
+                        _ => false,
+                    }
+                }
                 _ => *op == "<>",
             },
             CondCritKind::Text { op, lower, wild } => match v {
@@ -508,21 +611,14 @@ pub(crate) fn extract_wildcard_anchors(pat: &str) -> (String, String) {
     while let Some(ch) = chars.next() {
         match ch {
             '~' => {
-                let lit = match chars.next() {
-                    Some(c @ ('*' | '?' | '~')) => c,
-                    Some(other) => {
-                        if !hit_wild {
-                            prefix.push('~');
-                        }
-                        cur_sub.push('~');
-                        other
+                // Excel 16 wildcard rule (matching `functions::wildcard_match_ci`):
+                // `~` escapes any following character and a trailing lone `~` is ignored.
+                if let Some(lit) = chars.next() {
+                    if !hit_wild {
+                        prefix.push(lit);
                     }
-                    None => '~',
-                };
-                if !hit_wild {
-                    prefix.push(lit);
+                    cur_sub.push(lit);
                 }
-                cur_sub.push(lit);
             }
             '*' | '?' => {
                 hit_wild = true;
@@ -1357,11 +1453,11 @@ impl MinMaxOrdered {
 }
 
 const BLOCK_ROWS: usize = 256;
-const FLOAT_SORTED_ABS_LIMIT: f64 = 1e13;
+pub(super) const FLOAT_SORTED_ABS_LIMIT: f64 = 1e13;
 
 /// Error-free Knuth TwoSum (`a + b = s + e` with `|e| <= 0.5 ulp(s)`).
 #[inline]
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
+pub(super) fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let s = a + b;
     let v = s - a;
     let e = (a - (s - v)) + (b - v);
@@ -1369,19 +1465,19 @@ fn two_sum(a: f64, b: f64) -> (f64, f64) {
 }
 
 #[inline]
-fn dd_add_f64(hi: f64, lo: f64, x: f64) -> (f64, f64) {
+pub(super) fn dd_add_f64(hi: f64, lo: f64, x: f64) -> (f64, f64) {
     let (s, e) = two_sum(hi, x);
     two_sum(s, lo + e)
 }
 
 #[inline]
-fn dd_add(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+pub(super) fn dd_add(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
     let (s, e) = two_sum(a.0, b.0);
     two_sum(s, a.1 + b.1 + e)
 }
 
 #[inline]
-fn dd_sub(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+pub(super) fn dd_sub(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
     dd_add(a, (-b.0, -b.1))
 }
 
@@ -1395,10 +1491,11 @@ struct SortedFloat {
     present_bits: Arc<Vec<u64>>,
     block_hi: Vec<f64>,
     block_lo: Vec<f64>,
-    block_abs: Vec<f64>,
+    block_nz: Vec<u32>,
     block_cnt: Vec<u32>,
     total: (f64, f64),
     total_abs: f64,
+    total_nz: u32,
     total_cnt: u32,
 }
 
@@ -1409,28 +1506,28 @@ impl SortedFloat {
         from_block: usize,
         b_hi: &mut Vec<f64>,
         b_lo: &mut Vec<f64>,
-        b_abs: &mut Vec<f64>,
+        b_nz: &mut Vec<u32>,
         b_cnt: &mut Vec<u32>,
     ) {
         let m = weights.len();
         let num_blocks = m.div_ceil(SORTED_BLOCK);
         b_hi.resize(num_blocks + 1, 0.0);
         b_lo.resize(num_blocks + 1, 0.0);
-        b_abs.resize(num_blocks + 1, 0.0);
+        b_nz.resize(num_blocks + 1, 0);
         b_cnt.resize(num_blocks + 1, 0);
         let start_b = from_block.min(num_blocks);
         let mut run = (b_hi[start_b], b_lo[start_b]);
-        let mut run_abs = b_abs[start_b];
+        let mut run_nz = b_nz[start_b];
         let mut run_cnt = b_cnt[start_b];
         for b in start_b..num_blocks {
             let s = b * SORTED_BLOCK;
             let e = (s + SORTED_BLOCK).min(m);
             let mut bsum = (0.0f64, 0.0f64);
-            let mut babs = 0.0f64;
+            let mut bnz = 0u32;
             for &w in &weights[s..e] {
                 if w != 0.0 {
                     bsum = dd_add_f64(bsum.0, bsum.1, w);
-                    babs += w.abs();
+                    bnz += 1;
                 }
             }
             let sw = b * (SORTED_BLOCK / 64);
@@ -1444,11 +1541,11 @@ impl SortedFloat {
                 bcnt += (present_bits[ew] & ((1u64 << rem) - 1)).count_ones();
             }
             run = dd_add(run, bsum);
-            run_abs += babs;
+            run_nz += bnz;
             run_cnt += bcnt;
             b_hi[b + 1] = run.0;
             b_lo[b + 1] = run.1;
-            b_abs[b + 1] = run_abs;
+            b_nz[b + 1] = run_nz;
             b_cnt[b + 1] = run_cnt;
         }
     }
@@ -1458,6 +1555,7 @@ impl SortedFloat {
         let mut rows: Vec<(f64, f64, u8)> = Vec::with_capacity(n);
         let mut total = (0.0f64, 0.0f64);
         let mut total_abs = 0.0f64;
+        let mut total_nz = 0u32;
         let mut total_cnt = 0u32;
         for i in 0..n {
             let (amount, has_num) = match amounts[i] {
@@ -1476,6 +1574,9 @@ impl SortedFloat {
             };
             if has_num != 0 {
                 total = dd_add_f64(total.0, total.1, amount);
+                if amount != 0.0 {
+                    total_nz += 1;
+                }
                 total_cnt += 1;
             }
             match &keys[i] {
@@ -1505,19 +1606,20 @@ impl SortedFloat {
         }
         let mut b_hi = Vec::new();
         let mut b_lo = Vec::new();
-        let mut b_abs = Vec::new();
+        let mut b_nz = Vec::new();
         let mut b_cnt = Vec::new();
-        Self::compute_block_prefixes(&weights, &present_bits, 0, &mut b_hi, &mut b_lo, &mut b_abs, &mut b_cnt);
+        Self::compute_block_prefixes(&weights, &present_bits, 0, &mut b_hi, &mut b_lo, &mut b_nz, &mut b_cnt);
         Some(Self {
             keys: Arc::new(sorted_keys),
             weights: Arc::new(weights),
             present_bits: Arc::new(present_bits),
             block_hi: b_hi,
             block_lo: b_lo,
-            block_abs: b_abs,
+            block_nz: b_nz,
             block_cnt: b_cnt,
             total,
             total_abs,
+            total_nz,
             total_cnt,
         })
     }
@@ -1535,6 +1637,7 @@ impl SortedFloat {
         let n = cond.len.min(vals.len);
         let mut total = (0.0f64, 0.0f64);
         let mut total_abs = 0.0f64;
+        let mut total_nz = 0u32;
         let mut total_cnt = 0u32;
         for row in 0..n {
             if let Some(x) = vals.strict_number_opt_at(row) {
@@ -1543,6 +1646,9 @@ impl SortedFloat {
                     return None;
                 }
                 total = dd_add_f64(total.0, total.1, x);
+                if x != 0.0 {
+                    total_nz += 1;
+                }
                 total_cnt += 1;
             }
         }
@@ -1577,19 +1683,20 @@ impl SortedFloat {
         }
         let mut b_hi = Vec::new();
         let mut b_lo = Vec::new();
-        let mut b_abs = Vec::new();
+        let mut b_nz = Vec::new();
         let mut b_cnt = Vec::new();
-        Self::compute_block_prefixes(&weights, &present_bits, 0, &mut b_hi, &mut b_lo, &mut b_abs, &mut b_cnt);
+        Self::compute_block_prefixes(&weights, &present_bits, 0, &mut b_hi, &mut b_lo, &mut b_nz, &mut b_cnt);
         Some(Self {
             keys: Arc::new(sorted_keys),
             weights: Arc::new(weights),
             present_bits: Arc::new(present_bits),
             block_hi: b_hi,
             block_lo: b_lo,
-            block_abs: b_abs,
+            block_nz: b_nz,
             block_cnt: b_cnt,
             total,
             total_abs,
+            total_nz,
             total_cnt,
         })
     }
@@ -1619,10 +1726,11 @@ impl SortedFloat {
         let mut bits_arc = self.present_bits.clone();
         let mut b_hi = self.block_hi.clone();
         let mut b_lo = self.block_lo.clone();
-        let mut b_abs = self.block_abs.clone();
+        let mut b_nz = self.block_nz.clone();
         let mut b_cnt = self.block_cnt.clone();
         let mut total = self.total;
         let mut total_abs = self.total_abs;
+        let mut total_nz = self.total_nz;
         let mut total_cnt = self.total_cnt;
         let mut min_dirty_pos = usize::MAX;
         let mut any_row_diff = false;
@@ -1651,6 +1759,11 @@ impl SortedFloat {
                 if total_abs > FLOAT_SORTED_ABS_LIMIT {
                     return None;
                 }
+                let old_nz = old_has && old_w != 0.0;
+                let new_nz = new_has && new_w != 0.0;
+                total_nz = total_nz
+                    .wrapping_add(u32::from(new_nz))
+                    .wrapping_sub(u32::from(old_nz));
                 total_cnt = total_cnt
                     .wrapping_add(u32::from(new_has))
                     .wrapping_sub(u32::from(old_has));
@@ -1672,6 +1785,9 @@ impl SortedFloat {
                 }
             }
         }
+        if total_nz > 0 && total_abs == 0.0 {
+            return None;
+        }
         if any_row_diff {
             Self::compute_block_prefixes(
                 &weights_arc,
@@ -1679,7 +1795,7 @@ impl SortedFloat {
                 min_dirty_pos / SORTED_BLOCK,
                 &mut b_hi,
                 &mut b_lo,
-                &mut b_abs,
+                &mut b_nz,
                 &mut b_cnt,
             );
         }
@@ -1689,26 +1805,27 @@ impl SortedFloat {
             present_bits: bits_arc,
             block_hi: b_hi,
             block_lo: b_lo,
-            block_abs: b_abs,
+            block_nz: b_nz,
             block_cnt: b_cnt,
             total,
             total_abs,
+            total_nz,
             total_cnt,
         })
     }
 
     #[inline]
-    fn sum_and_abs_at(&self, pos: usize) -> ((f64, f64), f64) {
+    fn sum_and_nz_at(&self, pos: usize) -> ((f64, f64), u32) {
         let blk = pos / SORTED_BLOCK;
         let mut s = (self.block_hi[blk], self.block_lo[blk]);
-        let mut a = self.block_abs[blk];
+        let mut nz = self.block_nz[blk];
         for &w in &self.weights[blk * SORTED_BLOCK..pos] {
             if w != 0.0 {
                 s = dd_add_f64(s.0, s.1, w);
-                a += w.abs();
+                nz += 1;
             }
         }
-        (s, a)
+        (s, nz)
     }
 
     #[inline]
@@ -1729,53 +1846,58 @@ impl SortedFloat {
 
     fn query_fn(&self, function: u8, op: &str, n: f64) -> Option<FValue> {
         let m = self.keys.len();
-        let (numeric_sum, numeric_abs) = self.sum_and_abs_at(m);
+        let (numeric_sum, numeric_nz) = self.sum_and_nz_at(m);
         let numeric_cnt = self.cnt_at(m);
-        let (dd_sum, range_abs, cnt) = match op {
+        let (dd_sum, range_nz, cnt) = match op {
             "<" => {
                 let p = self.keys.partition_point(|x| *x < n);
-                let (s, a) = self.sum_and_abs_at(p);
-                (s, a, self.cnt_at(p))
+                let (s, nz) = self.sum_and_nz_at(p);
+                (s, nz, self.cnt_at(p))
             }
             "<=" => {
                 let p = self.keys.partition_point(|x| *x <= n);
-                let (s, a) = self.sum_and_abs_at(p);
-                (s, a, self.cnt_at(p))
+                let (s, nz) = self.sum_and_nz_at(p);
+                (s, nz, self.cnt_at(p))
             }
             ">" => {
                 let p = self.keys.partition_point(|x| *x <= n);
-                let (s, a) = self.sum_and_abs_at(p);
-                (dd_sub(numeric_sum, s), (numeric_abs - a).max(0.0), numeric_cnt - self.cnt_at(p))
+                let (s, nz) = self.sum_and_nz_at(p);
+                (dd_sub(numeric_sum, s), numeric_nz - nz, numeric_cnt - self.cnt_at(p))
             }
             ">=" => {
                 let p = self.keys.partition_point(|x| *x < n);
-                let (s, a) = self.sum_and_abs_at(p);
-                (dd_sub(numeric_sum, s), (numeric_abs - a).max(0.0), numeric_cnt - self.cnt_at(p))
+                let (s, nz) = self.sum_and_nz_at(p);
+                (dd_sub(numeric_sum, s), numeric_nz - nz, numeric_cnt - self.cnt_at(p))
             }
             "<>" => {
                 let lo = self.keys.partition_point(|x| *x < n);
                 let hi = self.keys.partition_point(|x| *x <= n);
-                let (s_lo, a_lo) = self.sum_and_abs_at(lo);
-                let (s_hi, a_hi) = self.sum_and_abs_at(hi);
+                let (s_lo, nz_lo) = self.sum_and_nz_at(lo);
+                let (s_hi, nz_hi) = self.sum_and_nz_at(hi);
                 let eq_sum = dd_sub(s_hi, s_lo);
-                let eq_abs = (a_hi - a_lo).max(0.0);
                 (
                     dd_sub(self.total, eq_sum),
-                    (self.total_abs - eq_abs).max(0.0),
+                    self.total_nz - (nz_hi - nz_lo),
                     self.total_cnt - (self.cnt_at(hi) - self.cnt_at(lo)),
                 )
             }
             _ => return None,
         };
-        let res = dd_sum.0 + dd_sum.1;
-        if !res.is_finite() {
-            return None;
-        }
-        // Cancellation guard: double-double has ~1e-24 * total_abs worst-case error; reject only
-        // if extreme cancellation could leave less than 15 significant digits of precision.
-        if range_abs > 0.0 && self.total_abs > res.abs() * 1e9 && res.abs() > 0.0 {
-            return None;
-        }
+        let res = if range_nz == 0 {
+            0.0
+        } else {
+            let r = dd_sum.0 + dd_sum.1;
+            if !r.is_finite() {
+                return None;
+            }
+            // Cancellation guard: double-double has ~1e-24 * total_abs worst-case error; reject if
+            // extreme cancellation (including complete cancellation / sub-ULP absorption to 0.0
+            // when non-zero rows matched) could leave less than 15 significant digits.
+            if self.total_abs > r.abs() * 1e9 {
+                return None;
+            }
+            r
+        };
         Some(match function {
             2 | 3 => {
                 if cnt == 0 {
@@ -1796,8 +1918,8 @@ impl SortedFloat {
             });
         }
         let m = self.keys.len();
-        let (mut dd_sum, mut range_abs, mut cnt) = if interval.is_unbounded_neq_only() {
-            (self.total, self.total_abs, self.total_cnt)
+        let (p_lo, p_hi, mut dd_sum, mut range_nz, mut cnt) = if interval.is_unbounded_neq_only() {
+            (0usize, m, self.total, self.total_nz, self.total_cnt)
         } else {
             let p_lo = match interval.lo {
                 None => 0,
@@ -1815,32 +1937,39 @@ impl SortedFloat {
                     _ => FValue::number(0.0),
                 });
             }
-            let (s_lo, a_lo) = self.sum_and_abs_at(p_lo);
-            let (s_hi, a_hi) = self.sum_and_abs_at(p_hi);
+            let (s_lo, nz_lo) = self.sum_and_nz_at(p_lo);
+            let (s_hi, nz_hi) = self.sum_and_nz_at(p_hi);
             (
+                p_lo,
+                p_hi,
                 dd_sub(s_hi, s_lo),
-                (a_hi - a_lo).max(0.0),
+                nz_hi - nz_lo,
                 self.cnt_at(p_hi) - self.cnt_at(p_lo),
             )
         };
         for &ex in &interval.neq[..interval.neq_len as usize] {
-            let lo = self.keys.partition_point(|x| *x < ex);
-            let hi = self.keys.partition_point(|x| *x <= ex);
+            let lo = self.keys.partition_point(|x| *x < ex).max(p_lo);
+            let hi = self.keys.partition_point(|x| *x <= ex).min(p_hi);
             if hi > lo {
-                let (s_lo, a_lo) = self.sum_and_abs_at(lo);
-                let (s_hi, a_hi) = self.sum_and_abs_at(hi);
+                let (s_lo, nz_lo) = self.sum_and_nz_at(lo);
+                let (s_hi, nz_hi) = self.sum_and_nz_at(hi);
                 dd_sum = dd_sub(dd_sum, dd_sub(s_hi, s_lo));
-                range_abs = (range_abs - (a_hi - a_lo).max(0.0)).max(0.0);
+                range_nz -= nz_hi - nz_lo;
                 cnt -= self.cnt_at(hi) - self.cnt_at(lo);
             }
         }
-        let res = dd_sum.0 + dd_sum.1;
-        if !res.is_finite() {
-            return None;
-        }
-        if range_abs > 0.0 && self.total_abs > res.abs() * 1e9 && res.abs() > 0.0 {
-            return None;
-        }
+        let res = if range_nz == 0 {
+            0.0
+        } else {
+            let r = dd_sum.0 + dd_sum.1;
+            if !r.is_finite() {
+                return None;
+            }
+            if self.total_abs > r.abs() * 1e9 {
+                return None;
+            }
+            r
+        };
         Some(match function {
             2 | 3 => {
                 if cnt == 0 {
@@ -2503,10 +2632,13 @@ impl BuiltOrdered {
 struct GroupedOrderedSlice {
     start: u32,
     len: u32,
-    non_num_sum: f64,
+    non_num_sum: (f64, f64),
+    non_num_nz: u32,
     non_num_cnt: u32,
     non_num_min: f64,
     non_num_max: f64,
+    total_abs: f64,
+    sum_valid: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2516,6 +2648,7 @@ pub(crate) struct BuiltGroupedOrdered {
     vals: Vec<f64>,
     prefix_hi: Vec<f64>,
     prefix_lo: Vec<f64>,
+    prefix_nz: Vec<u32>,
     prefix_cnt: Vec<u32>,
     has_val_col: bool,
 }
@@ -2597,7 +2730,8 @@ impl BuiltGroupedOrdered {
 
         let empty_arc: Arc<str> = "".into();
         let mut group_ids: FxHashMap<Box<[u8]>, u32> = FxHashMap::default();
-        let mut group_meta: Vec<(Box<[u8]>, u32, f64, u32, f64, f64)> = Vec::new();
+        // (key, len, nn_dd_sum, nn_abs, nn_nz, nn_cnt, nn_min, nn_max)
+        let mut group_meta: Vec<(Box<[u8]>, u32, (f64, f64), f64, u32, u32, f64, f64)> = Vec::new();
         let mut text_keys: FxHashMap<Arc<str>, Box<[u8]>> = FxHashMap::default();
         let mut key_buf = Vec::with_capacity(exact_cols.len() * 16);
         let mut raw_entries: Vec<(u32, f64, f64)> = Vec::with_capacity(rows.min(65_536));
@@ -2638,7 +2772,16 @@ impl BuiltGroupedOrdered {
                 let id = group_meta.len() as u32;
                 let boxed: Box<[u8]> = key_buf.as_slice().into();
                 group_ids.insert(boxed.clone(), id);
-                group_meta.push((boxed, 0, 0.0, 0, f64::INFINITY, f64::NEG_INFINITY));
+                group_meta.push((
+                    boxed,
+                    0,
+                    (0.0, 0.0),
+                    0.0,
+                    0,
+                    0,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                ));
                 id
             };
             let v_f64 = match val_col {
@@ -2651,10 +2794,18 @@ impl BuiltGroupedOrdered {
             } else {
                 let meta = &mut group_meta[gid as usize];
                 if !v_f64.is_nan() {
-                    meta.2 += v_f64;
-                    meta.3 += 1;
-                    meta.4 = meta.4.min(v_f64);
-                    meta.5 = meta.5.max(v_f64);
+                    if v_f64.is_finite() {
+                        meta.2 = dd_add_f64(meta.2.0, meta.2.1, v_f64);
+                    } else {
+                        meta.2 = (f64::NAN, f64::NAN);
+                    }
+                    meta.3 += v_f64.abs();
+                    if v_f64 != 0.0 {
+                        meta.4 += 1;
+                    }
+                    meta.5 += 1;
+                    meta.6 = meta.6.min(v_f64);
+                    meta.7 = meta.7.max(v_f64);
                 }
             }
         }
@@ -2674,19 +2825,25 @@ impl BuiltGroupedOrdered {
             scattered[pos] = (k, v);
         }
 
+        let has_val_col = val_col.is_some();
         let mut keys = Vec::with_capacity(total);
-        let mut vals = if val_col.is_some() {
+        let mut vals = if has_val_col {
             Vec::with_capacity(total)
         } else {
             Vec::new()
         };
         let mut prefix_hi = Vec::with_capacity(total);
         let mut prefix_lo = Vec::with_capacity(total);
+        let mut prefix_nz = if has_val_col {
+            Vec::with_capacity(total)
+        } else {
+            Vec::new()
+        };
         let mut prefix_cnt = Vec::with_capacity(total);
         let mut groups: FxHashMap<Box<[u8]>, GroupedOrderedSlice> =
             FxHashMap::with_capacity_and_hasher(group_meta.len(), super::fxhash::FxBuildHasher);
 
-        for (gid, (gkey, glen, nn_sum, nn_cnt, nn_min, nn_max)) in
+        for (gid, (gkey, glen, nn_sum, nn_abs, nn_nz, nn_cnt, nn_min, nn_max)) in
             group_meta.into_iter().enumerate()
         {
             let s = starts[gid] as usize;
@@ -2694,19 +2851,53 @@ impl BuiltGroupedOrdered {
             let slice = &mut scattered[s..s + len];
             slice.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             let mut acc = (0.0f64, 0.0f64);
+            let mut abs_run = 0.0f64;
+            let mut nz_run = 0u32;
             let mut cnt = 0u32;
+            let mut sum_valid = true;
             for &(k, v) in slice.iter() {
                 keys.push(k);
-                if val_col.is_some() {
+                if has_val_col {
                     vals.push(v);
                 }
                 if !v.is_nan() {
-                    acc = dd_add_f64(acc.0, acc.1, v);
+                    if has_val_col {
+                        if v != 0.0 {
+                            nz_run += 1;
+                        }
+                        abs_run += v.abs();
+                        if !v.is_finite()
+                            || !abs_run.is_finite()
+                            || abs_run > FLOAT_SORTED_ABS_LIMIT
+                        {
+                            sum_valid = false;
+                        }
+                        if sum_valid {
+                            acc = dd_add_f64(acc.0, acc.1, v);
+                            if !acc.0.is_finite() || !acc.1.is_finite() {
+                                sum_valid = false;
+                            }
+                        }
+                    } else {
+                        acc = dd_add_f64(acc.0, acc.1, v);
+                    }
                     cnt += 1;
                 }
                 prefix_hi.push(acc.0);
                 prefix_lo.push(acc.1);
+                if has_val_col {
+                    prefix_nz.push(nz_run);
+                }
                 prefix_cnt.push(cnt);
+            }
+            let total_abs = abs_run + nn_abs;
+            if has_val_col
+                && (!total_abs.is_finite()
+                    || total_abs > FLOAT_SORTED_ABS_LIMIT
+                    || !nn_sum.0.is_finite()
+                    || !nn_sum.1.is_finite())
+            {
+                sum_valid = false;
             }
             groups.insert(
                 gkey,
@@ -2714,9 +2905,12 @@ impl BuiltGroupedOrdered {
                     start: starts[gid],
                     len: glen,
                     non_num_sum: nn_sum,
+                    non_num_nz: nn_nz,
                     non_num_cnt: nn_cnt,
                     non_num_min: nn_min,
                     non_num_max: nn_max,
+                    total_abs,
+                    sum_valid,
                 },
             );
         }
@@ -2727,18 +2921,28 @@ impl BuiltGroupedOrdered {
             vals,
             prefix_hi,
             prefix_lo,
+            prefix_nz,
             prefix_cnt,
-            has_val_col: val_col.is_some(),
+            has_val_col,
         })
     }
 
     #[inline]
-    fn prefix_sum_at(&self, start: usize, pos: usize) -> ((f64, f64), u32) {
+    fn prefix_sum_at(&self, start: usize, pos: usize) -> ((f64, f64), u32, u32) {
         if pos == 0 {
-            ((0.0, 0.0), 0)
+            ((0.0, 0.0), 0, 0)
         } else {
             let idx = start + pos - 1;
-            ((self.prefix_hi[idx], self.prefix_lo[idx]), self.prefix_cnt[idx])
+            let nz = if self.has_val_col {
+                self.prefix_nz[idx]
+            } else {
+                0
+            };
+            (
+                (self.prefix_hi[idx], self.prefix_lo[idx]),
+                nz,
+                self.prefix_cnt[idx],
+            )
         }
     }
 
@@ -2825,10 +3029,16 @@ impl BuiltGroupedOrdered {
             return Some(FValue::number(if best.is_infinite() { 0.0 } else { best }));
         }
 
-        let (mut dd_sum, mut cnt) = if interval.is_unbounded_neq_only() {
-            let (s_all, c_all) = self.prefix_sum_at(start, len);
+        if self.has_val_col && function != 1 && !sl.sum_valid {
+            return None;
+        }
+        let (p_lo, p_hi, mut dd_sum, mut range_nz, mut cnt) = if interval.is_unbounded_neq_only() {
+            let (s_all, nz_all, c_all) = self.prefix_sum_at(start, len);
             (
-                dd_add_f64(s_all.0, s_all.1, sl.non_num_sum),
+                0usize,
+                len,
+                dd_add(s_all, sl.non_num_sum),
+                nz_all + sl.non_num_nz,
                 c_all + sl.non_num_cnt,
             )
         } else {
@@ -2845,21 +3055,41 @@ impl BuiltGroupedOrdered {
             if p_lo >= p_hi {
                 return Some(empty_res());
             }
-            let (s_lo, c_lo) = self.prefix_sum_at(start, p_lo);
-            let (s_hi, c_hi) = self.prefix_sum_at(start, p_hi);
-            (dd_sub(s_hi, s_lo), c_hi - c_lo)
+            let (s_lo, nz_lo, c_lo) = self.prefix_sum_at(start, p_lo);
+            let (s_hi, nz_hi, c_hi) = self.prefix_sum_at(start, p_hi);
+            (
+                p_lo,
+                p_hi,
+                dd_sub(s_hi, s_lo),
+                nz_hi - nz_lo,
+                c_hi - c_lo,
+            )
         };
         for &ex in &interval.neq[..interval.neq_len as usize] {
-            let lo = ks.partition_point(|x| *x < ex);
-            let hi = ks.partition_point(|x| *x <= ex);
+            let lo = ks.partition_point(|x| *x < ex).max(p_lo);
+            let hi = ks.partition_point(|x| *x <= ex).min(p_hi);
             if hi > lo {
-                let (s_lo, c_lo) = self.prefix_sum_at(start, lo);
-                let (s_hi, c_hi) = self.prefix_sum_at(start, hi);
+                let (s_lo, nz_lo, c_lo) = self.prefix_sum_at(start, lo);
+                let (s_hi, nz_hi, c_hi) = self.prefix_sum_at(start, hi);
                 dd_sum = dd_sub(dd_sum, dd_sub(s_hi, s_lo));
+                range_nz -= nz_hi - nz_lo;
                 cnt -= c_hi - c_lo;
             }
         }
-        let res = dd_sum.0 + dd_sum.1;
+        let res = if function != 1 && self.has_val_col && range_nz == 0 {
+            0.0
+        } else {
+            let r = dd_sum.0 + dd_sum.1;
+            if function != 1 {
+                if !r.is_finite() {
+                    return None;
+                }
+                if self.has_val_col && sl.total_abs > r.abs() * 1e9 {
+                    return None;
+                }
+            }
+            r
+        };
         Some(match function {
             1 => FValue::number(cnt as f64),
             2 | 3 => {
@@ -3195,7 +3425,10 @@ impl CondCritCacheKey {
                 }
             }
             CondCritKind::ExactBool { op, val } => Self::ExactBool { op, val: *val },
-            CondCritKind::ExactError { op, err } => Self::ExactError { op, err: *err },
+            CondCritKind::ExactError { op, err } => Self::ExactError {
+                op,
+                err: canonical_criteria_err(*err),
+            },
             CondCritKind::Text { op, lower, wild } => Self::Text {
                 op,
                 lower: lower.clone(),
@@ -3556,7 +3789,7 @@ impl ColumnIndex {
             }
             CondCritKind::ExactError { op: "=", err } => {
                 let dict = self.typed_text.as_ref()?;
-                Some(dict.get(&CondKey::Error(*err)).map_or(0, |v| v.len()))
+                Some(typed_dict_error_count(dict, *err))
             }
             CondCritKind::Text {
                 op: "=",
@@ -3639,11 +3872,7 @@ impl ColumnIndex {
             }
             CondCritKind::ExactError { op: "=", err } => {
                 let dict = self.typed_text.as_ref()?;
-                let Some(list) = dict.get(&CondKey::Error(*err)) else {
-                    return Some(Vec::new());
-                };
-                let end = list.partition_point(|&r| (r as usize) < max_row);
-                Some(list[..end].to_vec())
+                Some(typed_dict_error_rows_merged(dict, *err, max_row))
             }
             CondCritKind::Text {
                 op: "=",
@@ -3846,7 +4075,7 @@ impl ColumnIndex {
         };
         let mut set = |row: u32| bits[row as usize / 64] |= 1u64 << (row & 63);
         for (page, &base) in sc.pages.iter().zip(sc.page_offsets.iter()) {
-            if !page.has_non_num {
+            if !page.has_non_num && !page.has_coerced_non_strict {
                 continue;
             }
             let rows = page.rows_in_page as usize;
@@ -4034,11 +4263,11 @@ impl ColumnIndex {
                 let Some(dict) = &self.typed_text else {
                     return false;
                 };
-                if let Some(rows) = dict.get(&CondKey::Error(*err)) {
-                    for &row in rows.iter() {
+                typed_dict_for_each_error_slice(dict, *err, |rows| {
+                    for &row in rows {
                         set(row);
                     }
-                }
+                });
                 if *op == "<>" {
                     for word in bits {
                         *word = !*word;

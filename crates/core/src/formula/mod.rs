@@ -1455,6 +1455,50 @@ fn cycle_hit_count() -> u64 {
     CYCLE_HITS.with(std::cell::Cell::get)
 }
 
+pub(super) fn take_worker_cycle_tls() -> (
+    HashSet<(usize, u32, u32)>,
+    HashSet<(usize, u32, u32)>,
+    u64,
+) {
+    let cells = CYCLE_CELLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let heads = CYCLE_HEADS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let hits = CYCLE_HITS.with(|h| h.replace(0));
+    (cells, heads, hits)
+}
+
+pub(super) fn restore_worker_cycle_tls(
+    prev: (
+        HashSet<(usize, u32, u32)>,
+        HashSet<(usize, u32, u32)>,
+        u64,
+    ),
+) -> (
+    HashSet<(usize, u32, u32)>,
+    HashSet<(usize, u32, u32)>,
+    u64,
+) {
+    let cells = CYCLE_CELLS.with(|c| std::mem::replace(&mut *c.borrow_mut(), prev.0));
+    let heads = CYCLE_HEADS.with(|c| std::mem::replace(&mut *c.borrow_mut(), prev.1));
+    let hits = CYCLE_HITS.with(|h| h.replace(prev.2));
+    (cells, heads, hits)
+}
+
+pub(super) fn merge_worker_cycle_state(
+    cells: HashSet<(usize, u32, u32)>,
+    heads: HashSet<(usize, u32, u32)>,
+    hits: u64,
+) {
+    if !cells.is_empty() {
+        CYCLE_CELLS.with(|c| c.borrow_mut().extend(cells));
+    }
+    if !heads.is_empty() {
+        CYCLE_HEADS.with(|c| c.borrow_mut().extend(heads));
+    }
+    if hits > 0 {
+        CYCLE_HITS.with(|h| h.set(h.get().wrapping_add(hits)));
+    }
+}
+
 /// The thread-local cycle set carries no workbook identity: reset it at every recalc entry
 /// so stale keys from another (larger) workbook can never leak or index past `wb.sheets`.
 fn reset_cycle_cells() {
@@ -1815,13 +1859,13 @@ impl CritCacheKey {
             FValue::Empty => Self::Empty,
             FValue::Number(n) => Self::Num((if *n == 0.0 { 0.0 } else { *n }).to_bits()),
             FValue::Bool(b) => Self::Bool(*b),
-            FValue::Error(e) => Self::Err(*e),
+            FValue::Error(e) => Self::Err(conditional_index::canonical_criteria_err(*e)),
             FValue::Text(s) => Self::Text(s.clone()),
             FValue::Array(_) => match v.scalar() {
                 FValue::Empty => Self::Empty,
                 FValue::Number(n) => Self::Num((if n == 0.0 { 0.0 } else { n }).to_bits()),
                 FValue::Bool(b) => Self::Bool(b),
-                FValue::Error(e) => Self::Err(e),
+                FValue::Error(e) => Self::Err(conditional_index::canonical_criteria_err(e)),
                 FValue::Text(s) => Self::Text(s),
                 FValue::Array(_) | FValue::Lambda(_) => Self::Other,
             },
@@ -9109,7 +9153,7 @@ impl<'a> Calc<'a> {
                                         match functions::range_get(a, r, c) {
                                             FValue::Number(n) => p *= n,
                                             FValue::Error(e) => return Err(e),
-                                            _ => p = 0.0,
+                                            _ => p *= 0.0,
                                         }
                                     }
                                     Ok(p)
@@ -12863,7 +12907,51 @@ impl<'a> Calc<'a> {
                 if let Some((_, _, e)) = earliest_err {
                     return Some(FValue::Error(e));
                 }
-                continue;
+                // If >=2 columns precede the first missing column on this page, check whether
+                // their product could overflow to `Inf` (`Inf * 0.0 = NaN -> #NUM!`).
+                let first_none = page_slabs.iter().position(Option::is_none).unwrap_or(0);
+                let safe_to_skip = if first_none < 2 {
+                    true
+                } else {
+                    let safe_bound = match first_none {
+                        2 => 1e150,
+                        3 => 1e100,
+                        4 => 1e75,
+                        5..=10 => 1e30,
+                        _ => 0.0,
+                    };
+                    safe_bound > 0.0
+                        && page_slabs[..first_none].iter().all(|s_opt| match s_opt {
+                            Some(crate::store::ColSlab::Numbers(ns)) => {
+                                let mut ok = true;
+                                ns.for_each_occupied_in(s_off, e_off, |_, v| {
+                                    if !(v.abs() <= safe_bound) {
+                                        ok = false;
+                                    }
+                                });
+                                ok
+                            }
+                            Some(crate::store::ColSlab::Values(vs)) => {
+                                if vs.dict_text().is_some() {
+                                    true
+                                } else if let Some(ex) = vs.numeric_with_exceptions() {
+                                    let mut ok = true;
+                                    ex.nums.for_each_occupied_in(s_off, e_off, |_, v| {
+                                        if !(v.abs() <= safe_bound) {
+                                            ok = false;
+                                        }
+                                    });
+                                    ok
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        })
+                };
+                if safe_to_skip {
+                    continue;
+                }
             }
 
             if all_numeric_body {
@@ -12935,28 +13023,59 @@ impl<'a> Calc<'a> {
                             }
                         }
                     } else {
-                        let start_w = lo >> 6;
-                        let end_w = (hi - 1) >> 6;
-                        for w in start_w..=end_w {
-                            let mut mask = !0u64;
-                            if w == start_w {
-                                mask &= !0u64 << (lo & 63);
-                            }
-                            if w == end_w && ((hi - 1) & 63) < 63 {
-                                mask &= (1u64 << (((hi - 1) & 63) + 1)) - 1;
-                            }
-                            for ns in &num_slabs {
-                                mask &= ns.present[w];
-                            }
-                            while mask != 0 {
-                                let tz = mask.trailing_zeros() as usize;
-                                mask &= mask - 1;
-                                let ro = (w << 6) + tz;
-                                let mut prod = num_slabs[0].get_present(ro);
-                                for ns in &num_slabs[1..] {
-                                    prod *= ns.get_present(ro);
+                        let safe_sparse = if num_slabs.len() < 3 {
+                            true
+                        } else {
+                            let safe_bound = match num_slabs.len() - 1 {
+                                2 => 1e150,
+                                3 => 1e100,
+                                4 => 1e75,
+                                5..=10 => 1e30,
+                                _ => 0.0,
+                            };
+                            safe_bound > 0.0
+                                && num_slabs[..num_slabs.len() - 1].iter().all(|ns| {
+                                    let mut ok = true;
+                                    ns.for_each_occupied_in(lo, hi, |_, v| {
+                                        if !(v.abs() <= safe_bound) {
+                                            ok = false;
+                                        }
+                                    });
+                                    ok
+                                })
+                        };
+                        if !safe_sparse {
+                            for ro in lo..hi {
+                                let mut prod = 1.0f64;
+                                for ns in &num_slabs {
+                                    prod *= ns.get(ro as u32).unwrap_or(0.0);
                                 }
                                 *total += prod;
+                            }
+                        } else {
+                            let start_w = lo >> 6;
+                            let end_w = (hi - 1) >> 6;
+                            for w in start_w..=end_w {
+                                let mut mask = !0u64;
+                                if w == start_w {
+                                    mask &= !0u64 << (lo & 63);
+                                }
+                                if w == end_w && ((hi - 1) & 63) < 63 {
+                                    mask &= (1u64 << (((hi - 1) & 63) + 1)) - 1;
+                                }
+                                for ns in &num_slabs {
+                                    mask &= ns.present[w];
+                                }
+                                while mask != 0 {
+                                    let tz = mask.trailing_zeros() as usize;
+                                    mask &= mask - 1;
+                                    let ro = (w << 6) + tz;
+                                    let mut prod = num_slabs[0].get_present(ro);
+                                    for ns in &num_slabs[1..] {
+                                        prod *= ns.get_present(ro);
+                                    }
+                                    *total += prod;
+                                }
                             }
                         }
                     }
@@ -12983,7 +13102,7 @@ impl<'a> Calc<'a> {
                         let mut prod = 1.0f64;
                         for (&(si2, _, _, col), &slab_opt) in cols_spec.iter().zip(&page_slabs) {
                             let Some(slab) = slab_opt else {
-                                prod = 0.0;
+                                prod *= 0.0;
                                 continue;
                             };
                             let v_num = match slab {
@@ -13044,7 +13163,7 @@ impl<'a> Calc<'a> {
                 let mut prod = 1.0f64;
                 for (&(si2, _, _, col), &slab_opt) in cols_spec.iter().zip(&page_slabs) {
                     let Some(slab) = slab_opt else {
-                        prod = 0.0;
+                        prod *= 0.0;
                         continue;
                     };
                     let v_num = match slab {
@@ -14328,9 +14447,7 @@ impl<'a> Calc<'a> {
                         return Some(FValue::number(0.0));
                     }
                     let dict = cond_sc.typed_dict()?;
-                    let n = dict
-                        .get(&lookup_cache::CondKey::Error(*err))
-                        .map_or(0, |rows| rows.partition_point(|&ro| ro <= max_off));
+                    let n = conditional_index::typed_dict_error_count_up_to(&dict, *err, max_off);
                     Some(FValue::number(n as f64))
                 }
                 _ => None,
@@ -14441,6 +14558,26 @@ impl<'a> Calc<'a> {
                 return Some(FValue::number(0.0));
             }
             if let Some(dict) = cond_sc.typed_dict() {
+                if let lookup_cache::CondKey::Error(err) = ck {
+                    let merged =
+                        conditional_index::typed_dict_error_rows_merged(&dict, err, usize::MAX);
+                    if merged.is_empty() {
+                        return Some(FValue::number(0.0));
+                    }
+                    let cnt = merged.partition_point(|&ro| ro <= max_off);
+                    return Some(eval_rows_prefix_sum(
+                        self,
+                        &cond_sc,
+                        &val_sc,
+                        full_cond_gk,
+                        full_val_gk,
+                        crit_key,
+                        merged.len(),
+                        cnt,
+                        |i| merged[i],
+                        false,
+                    ));
+                }
                 let rows = match &ck {
                     lookup_cache::CondKey::Text(text) => cond_sc.collated_text_rows()?.get(text),
                     _ => dict.get(&ck).map(std::sync::Arc::as_ref),
@@ -15738,6 +15875,15 @@ impl<'a> Calc<'a> {
                 return Some(FValue::number(0.0));
             }
             if let Some(dict) = cond_sc.typed_dict() {
+                if let lookup_cache::CondKey::Error(err) = ck {
+                    let merged =
+                        conditional_index::typed_dict_error_rows_merged(&dict, err, usize::MAX);
+                    let mut sum = 0.0f64;
+                    for &row_off in &merged {
+                        sum += val_sc.strict_number_at(row_off as usize);
+                    }
+                    return Some(FValue::number(sum));
+                }
                 let rows = match &ck {
                     lookup_cache::CondKey::Text(text) => cond_sc.collated_text_rows()?.get(text),
                     _ => dict.get(&ck).map(std::sync::Arc::as_ref),
@@ -15775,16 +15921,38 @@ impl<'a> Calc<'a> {
                 } else {
                     &sorted[..]
                 };
+                const EXACT_INT_MAX: f64 = (1u64 << 53) as f64;
                 let mut sum = 0.0f64;
+                let mut abs_sum = 0.0f64;
+                let mut all_exact_int = true;
+                let mut matched_keys = 0usize;
                 for (s, rows) in slice {
                     if !best_sub.is_empty() && !s.contains(best_sub.as_str()) {
                         continue;
                     }
                     if functions::wildcard_match_ci(lower, s) {
+                        matched_keys += 1;
                         for &row_off in rows.iter() {
-                            sum += val_sc.strict_number_at(row_off as usize);
+                            let v = val_sc.strict_number_at(row_off as usize);
+                            sum += v;
+                            abs_sum += v.abs();
+                            if all_exact_int && (v.fract() != 0.0 || abs_sum > EXACT_INT_MAX) {
+                                all_exact_int = false;
+                            }
                         }
                     }
+                }
+                // Dictionary-order summation across multiple keys can drift from source-row order
+                // under large magnitudes or cancellation (e.g. `[1e16, 1, -1e16]` -> 0 vs 1):
+                // fall back cleanly to source-row-order evaluation when non-associative.
+                if matched_keys > 1
+                    && !all_exact_int
+                    && (!sum.is_finite()
+                        || !abs_sum.is_finite()
+                        || abs_sum > conditional_index::FLOAT_SORTED_ABS_LIMIT
+                        || (abs_sum > 0.0 && abs_sum > sum.abs() * 1e6))
+                {
+                    return None;
                 }
                 return Some(FValue::number(sum));
             }
@@ -15924,7 +16092,7 @@ impl<'a> Calc<'a> {
                     return Some(FValue::number(0.0));
                 }
                 let dict = cond_sc.typed_dict()?;
-                let n = dict.get(&lookup_cache::CondKey::Error(*err)).map_or(0, |v| v.len());
+                let n = conditional_index::typed_dict_error_count(&dict, *err);
                 Some(FValue::number(n as f64))
             }
             _ => None,
@@ -20733,7 +20901,58 @@ impl<'a> Calc<'a> {
     fn call_generic_id(&mut self, id: FuncId, name: &str, nodes: &[Node], si: usize) -> FValue {
         if matches!(id, FuncId::SumIfs | FuncId::CountIfs | FuncId::AverageIfs | FuncId::MinIfs | FuncId::MaxIfs) {
             return match self.mixed_ifs_args(id, nodes, si) {
-                Ok(args) => functions::call_id_in(self.ctx, id, name, &args),
+                Ok((args, skipped)) => {
+                    let mut res = functions::call_id_in(self.ctx, id, name, &args);
+                    if id == FuncId::CountIfs && skipped > 0 {
+                        let crit_vals: Vec<FValue> = args
+                            .iter()
+                            .skip(1)
+                            .step_by(2)
+                            .map(|a| match a {
+                                Arg::Val(v) => v.clone(),
+                                Arg::Range { values, rows, cols } => {
+                                    if *rows == 1 && *cols == 1 {
+                                        values.first().cloned().unwrap_or(FValue::Empty)
+                                    } else {
+                                        FValue::Array(std::sync::Arc::new(
+                                            value::Array::from_shared(*rows, *cols, values.clone()),
+                                        ))
+                                    }
+                                }
+                            })
+                            .collect();
+                        match conditional_index::broadcast_criteria_tuples(&crit_vals) {
+                            Ok(Some((_, _, tuples))) => {
+                                if let FValue::Array(ref arr) = res {
+                                    let mut data = arr.data.as_ref().clone();
+                                    for (slot, tup) in data.iter_mut().zip(&tuples) {
+                                        if let (FValue::Number(n), Some(cs)) = (slot, tup)
+                                            && cs
+                                                .iter()
+                                                .all(conditional_index::CondCrit::matches_empty)
+                                        {
+                                            *n += skipped as f64;
+                                        }
+                                    }
+                                    res = FValue::Array(std::sync::Arc::new(value::Array::new(
+                                        arr.rows, arr.cols, data,
+                                    )));
+                                }
+                            }
+                            Ok(None) => {
+                                if let FValue::Number(n) = res
+                                    && crit_vals.iter().all(|v| {
+                                        conditional_index::CondCrit::from_fvalue(v).matches_empty()
+                                    })
+                                {
+                                    res = FValue::number(n + skipped as f64);
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    res
+                }
                 Err(e) => FValue::Error(e),
             };
         }
@@ -22160,29 +22379,9 @@ impl<'a> Calc<'a> {
         if self.aborted {
             return Some(FValue::Error(ErrKind::Value));
         }
-        let (vals_in, times_in) = match t_arg {
-            Some(ta) => {
-                if v_arg.slice().len() != ta.slice().len() {
-                    return Some(FValue::Error(ErrKind::Na));
-                }
-                let v = match v_arg.numbers() {
-                    Ok(v) => v,
-                    Err(e) => return Some(FValue::Error(e)),
-                };
-                let t = match ta.numbers() {
-                    Ok(t) => t,
-                    Err(e) => return Some(FValue::Error(e)),
-                };
-                (v, t)
-            }
-            None => {
-                let v = match v_arg.numbers() {
-                    Ok(v) => v,
-                    Err(e) => return Some(FValue::Error(e)),
-                };
-                let t: Vec<f64> = (1..=v.len()).map(|i| i as f64).collect();
-                (v, t)
-            }
+        let (vals_in, times_in) = match extra::extract_ets_series(&v_arg, t_arg.as_ref()) {
+            Ok(pair) => pair,
+            Err(e) => return Some(FValue::Error(e)),
         };
 
         let shared_ref = self.shared;
@@ -22920,7 +23119,10 @@ fn crit_cache_key(v: &FValue) -> String {
         }
         FValue::Bool(true) => "\x00B:1".to_string(),
         FValue::Bool(false) => "\x00B:0".to_string(),
-        FValue::Error(e) => format!("\x00X:{}", e.text()),
+        FValue::Error(e) => format!(
+            "\x00X:{}",
+            conditional_index::canonical_criteria_err(*e).text()
+        ),
         FValue::Text(s) => format!("\x00T:{s}"),
         _ => "\x00O".to_string(),
     }

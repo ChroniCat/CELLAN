@@ -739,6 +739,38 @@ fn resolve_sheet_idx(
     }
 }
 
+/// Returns true if `node` calls 1-arg / omitted-reference `CELL("contents")` / `CELL("type")`
+/// (or a dynamic 1-arg `CELL(expr)`), which reads the evaluating cell itself and forms a self-cycle.
+fn has_self_reading_cell_call(node: &super::Node) -> bool {
+    use super::{FuncId, Node};
+    match node {
+        Node::Func(name, args) => {
+            if name.id() == FuncId::Cell
+                && args.get(1).is_none_or(|a| matches!(a, Node::Empty))
+            {
+                let safe_static = matches!(
+                    args.first(),
+                    Some(Node::Text(kind))
+                        if !kind.eq_ignore_ascii_case("contents")
+                            && !kind.eq_ignore_ascii_case("type")
+                );
+                if !safe_static {
+                    return true;
+                }
+            }
+            args.iter().any(has_self_reading_cell_call)
+        }
+        Node::Unary(_, inner) | Node::Percent(inner) | Node::Implicit(inner) => {
+            has_self_reading_cell_call(inner)
+        }
+        Node::Binary(_, l, r) | Node::DynRange(l, r) | Node::Intersect(l, r) => {
+            has_self_reading_cell_call(l) || has_self_reading_cell_call(r)
+        }
+        Node::Union(items) => items.iter().any(has_self_reading_cell_call),
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_slot_prerequisites(
     wb: &Workbook,
@@ -796,6 +828,11 @@ fn collect_slot_prerequisites(
                     if (flags & compiled::TEMPLATE_FLAG_NONDET_VOLATILE) != 0 {
                         return FastPlan::Reject;
                     }
+                    if (flags & compiled::TEMPLATE_FLAG_READS_ENV) != 0
+                        && has_self_reading_cell_call(node)
+                    {
+                        return FastPlan::Reject;
+                    }
                     let mut seen_pts: [CellKey; 4] = [(0, 0, 0); 4];
                     let mut seen_pts_len = 0usize;
                     for span in spans.iter() {
@@ -843,7 +880,12 @@ fn collect_slot_prerequisites(
                     }
                     FastPlan::Done
                 }
-                compiled::TemplateRefSummary::Complex => FastPlan::Fallback,
+                compiled::TemplateRefSummary::Complex => {
+                    if has_self_reading_cell_call(node) {
+                        return FastPlan::Reject;
+                    }
+                    FastPlan::Fallback
+                }
             }
         });
         match fast {
@@ -861,11 +903,11 @@ fn collect_slot_prerequisites(
             Ok(FastPlan::Reject) => return false,
             Ok(FastPlan::Fallback) => {}
         }
-    } else if !lambda_names.is_empty()
-        && compiled::with_shifted_ref(formula_ref, row, col, |node, _, _| {
-            uses_named_lambda(node, lambda_names)
-        })
-        .unwrap_or(true)
+    } else if compiled::with_shifted_ref(formula_ref, row, col, |node, _, _| {
+        (!lambda_names.is_empty() && uses_named_lambda(node, lambda_names))
+            || has_self_reading_cell_call(node)
+    })
+    .unwrap_or(true)
     {
         return false;
     }
@@ -875,7 +917,7 @@ fn collect_slot_prerequisites(
         wb,
         sheet_index,
         name_index,
-        may_use_table_ref,
+        has_tables,
         key,
         formula_ref,
         |area| {
@@ -1547,6 +1589,103 @@ struct DagQueue {
     heavy: Vec<usize>,
     ready: Vec<usize>,
     active: usize,
+    aborted: bool,
+}
+
+/// RAII guard ensuring a panicking worker always decrements `DagQueue::active`, marks the queue
+/// aborted, and wakes all waiting workers so the persistent formula pool can never deadlock.
+struct ActiveGuard<'a> {
+    queue_mu: &'a Mutex<DagQueue>,
+    queue_cv: &'a Condvar,
+    aborted_flag: &'a AtomicBool,
+    is_active: bool,
+}
+
+impl ActiveGuard<'_> {
+    #[inline]
+    fn deactivate(&mut self, q: &mut DagQueue) {
+        if self.is_active {
+            q.active -= 1;
+            self.is_active = false;
+        }
+    }
+
+    #[inline]
+    fn activate(&mut self, q: &mut DagQueue) {
+        if !self.is_active {
+            q.active += 1;
+            self.is_active = true;
+        }
+    }
+}
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        if self.is_active || std::thread::panicking() {
+            if std::thread::panicking() {
+                self.aborted_flag.store(true, Ordering::Release);
+            }
+            let mut q = self.queue_mu.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_active {
+                q.active -= 1;
+                self.is_active = false;
+            }
+            if std::thread::panicking() {
+                q.aborted = true;
+            }
+            self.queue_cv.notify_all();
+        }
+    }
+}
+
+/// RAII guard propagating `ctx.now_snapshot` into each pool worker and restoring the previous
+/// thread-local snapshot on normal exit or unwind.
+struct NowSnapshotGuard(Option<f64>);
+
+impl NowSnapshotGuard {
+    #[inline]
+    fn enter(val: Option<f64>) -> Self {
+        let prev = super::functions::now_snapshot();
+        super::functions::set_now_snapshot(val);
+        Self(prev)
+    }
+}
+
+impl Drop for NowSnapshotGuard {
+    fn drop(&mut self) {
+        super::functions::set_now_snapshot(self.0);
+    }
+}
+
+/// RAII guard isolating each worker's thread-local cycle state and merging any newly encountered
+/// cycle cells/heads/hits back into the caller thread after `pool::run_parallel` finishes.
+struct WorkerCycleGuard<'a> {
+    merged: &'a Mutex<(HashSet<CellKey>, HashSet<CellKey>, u64)>,
+    prev: Option<(HashSet<CellKey>, HashSet<CellKey>, u64)>,
+}
+
+impl<'a> WorkerCycleGuard<'a> {
+    #[inline]
+    fn enter(merged: &'a Mutex<(HashSet<CellKey>, HashSet<CellKey>, u64)>) -> Self {
+        Self {
+            merged,
+            prev: Some(super::take_worker_cycle_tls()),
+        }
+    }
+}
+
+impl Drop for WorkerCycleGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            let (cells, heads, hits) = super::restore_worker_cycle_tls(prev);
+            if hits > 0 || !cells.is_empty() || !heads.is_empty() {
+                let mut guard = self.merged.lock().unwrap_or_else(|e| e.into_inner());
+                guard.0.extend(cells);
+                guard.1.extend(heads);
+                guard.2 = guard.2.wrapping_add(hits);
+            }
+        }
+    }
 }
 
 /// Cheap O(1) 32-sample pre-screen for dirty batches: avoids spending 3+ ms building
@@ -1569,13 +1708,21 @@ fn dirty_batch_has_parallel_work(wb: &Workbook, keys: &[CellKey]) -> bool {
         let key = keys[idx];
         let (si, row, col) = key;
         if let Some(formula_ref) = wb.sheets.get(si).and_then(|s| s.formula_ref_of(row, col)) {
-            let may_use_table_ref = has_tables && formula_ref.has_bracket();
+            if compiled::with_shifted_ref(formula_ref, row, col, |node, _, _| {
+                has_self_reading_cell_call(node)
+            })
+            .unwrap_or(false)
+            {
+                sampled += 1;
+                idx += step;
+                continue;
+            }
             let mut self_loop = false;
             let ok = deps::visit_parallel_inputs_ref(
                 wb,
                 sheet_ix_ref,
                 name_ix_ref,
-                may_use_table_ref,
+                has_tables,
                 key,
                 formula_ref,
                 |area| {
@@ -1672,8 +1819,12 @@ fn evaluate_with_workers<'a>(
         heavy: Vec::new(),
         ready: plan.ready,
         active: 0,
+        aborted: false,
     });
     let queue_cv = Condvar::new();
+    let aborted_flag = AtomicBool::new(false);
+    let merged_cycles: Mutex<(HashSet<CellKey>, HashSet<CellKey>, u64)> =
+        Mutex::new((HashSet::new(), HashSet::new(), 0));
 
     // Limit thread count sensibly for smaller batches while still allowing full parallelism on chains
     let effective_workers = workers.min(pending.max(1));
@@ -1686,6 +1837,14 @@ fn evaluate_with_workers<'a>(
     let sheet_ix = sheet_ix_owned.as_deref();
 
     pool::run_parallel(effective_workers, |_| {
+        let mut active_guard = ActiveGuard {
+            queue_mu: &queue_mu,
+            queue_cv: &queue_cv,
+            aborted_flag: &aborted_flag,
+            is_active: false,
+        };
+        let _cycle_guard = WorkerCycleGuard::enter(&merged_cycles);
+        let _now_guard = NowSnapshotGuard::enter(ctx.now_snapshot);
         super::functions::with_date_system(ctx.date_system, || {
         let mut calc = Calc::new_worker(wb, ctx, scope, Some(shared_ref));
         calc.fast_scope = fast_scope_ref;
@@ -1698,7 +1857,6 @@ fn evaluate_with_workers<'a>(
         let mut local_work: Vec<usize> = Vec::with_capacity(WORK_CHUNK);
         let mut newly_ready: Vec<usize> = Vec::new();
         let mut newly_heavy: Vec<usize> = Vec::new();
-        let mut is_active = false;
         let mut local_done = 0usize;
 
         loop {
@@ -1712,12 +1870,10 @@ fn evaluate_with_workers<'a>(
                     }
                     local_done = 0;
                 }
-                let mut q = queue_mu.lock().unwrap();
-                if is_active {
-                    q.active -= 1;
-                }
+                let mut q = queue_mu.lock().unwrap_or_else(|e| e.into_inner());
+                active_guard.deactivate(&mut q);
                 loop {
-                    if cancelled(cancel) {
+                    if cancelled(cancel) || q.aborted || aborted_flag.load(Ordering::Acquire) {
                         queue_cv.notify_all();
                         return;
                     }
@@ -1725,16 +1881,14 @@ fn evaluate_with_workers<'a>(
                         let take = (q.heavy.len() / effective_workers).clamp(1, 8);
                         let split = q.heavy.len() - take;
                         local_work.extend(q.heavy.drain(split..));
-                        q.active += 1;
-                        is_active = true;
+                        active_guard.activate(&mut q);
                         break;
                     }
                     if !q.ready.is_empty() {
                         let take = (q.ready.len() / effective_workers).clamp(1, WORK_CHUNK);
                         let split = q.ready.len() - take;
                         local_work.extend(q.ready.drain(split..));
-                        q.active += 1;
-                        is_active = true;
+                        active_guard.activate(&mut q);
                         break;
                     }
                     if q.active == 0 {
@@ -1742,17 +1896,15 @@ fn evaluate_with_workers<'a>(
                         return;
                     }
                     waiting_workers.fetch_add(1, Ordering::Relaxed);
-                    q = queue_cv.wait(q).unwrap();
+                    q = queue_cv.wait(q).unwrap_or_else(|e| e.into_inner());
                     waiting_workers.fetch_sub(1, Ordering::Relaxed);
                 }
                 local_work.pop().unwrap()
             };
 
-            if cancelled(cancel) {
-                let mut q = queue_mu.lock().unwrap();
-                if is_active {
-                    q.active -= 1;
-                }
+            if cancelled(cancel) || aborted_flag.load(Ordering::Acquire) {
+                let mut q = queue_mu.lock().unwrap_or_else(|e| e.into_inner());
+                active_guard.deactivate(&mut q);
                 queue_cv.notify_all();
                 return;
             }
@@ -1937,7 +2089,7 @@ fn evaluate_with_workers<'a>(
                         local_work.push(first);
                     }
                     if !newly_ready.is_empty() {
-                        let mut q = queue_mu.lock().unwrap();
+                        let mut q = queue_mu.lock().unwrap_or_else(|e| e.into_inner());
                         let pushed = newly_ready.len();
                         q.ready.extend_from_slice(&newly_ready);
                         if pushed == 1 {
@@ -1957,7 +2109,7 @@ fn evaluate_with_workers<'a>(
                 }
                 let pushed = newly_heavy.len() + newly_ready.len();
                 if pushed > 0 {
-                    let mut q = queue_mu.lock().unwrap();
+                    let mut q = queue_mu.lock().unwrap_or_else(|e| e.into_inner());
                     q.heavy.extend_from_slice(&newly_heavy);
                     q.ready.extend_from_slice(&newly_ready);
                     if pushed == 1 {
@@ -1970,6 +2122,13 @@ fn evaluate_with_workers<'a>(
         }
         });
     });
+
+    let (w_cells, w_heads, w_hits) = merged_cycles
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
+    if w_hits > 0 || !w_cells.is_empty() || !w_heads.is_empty() {
+        super::merge_worker_cycle_state(w_cells, w_heads, w_hits);
+    }
 
     let completed = completed_total.load(Ordering::Relaxed);
     if let Some(d) = done {
@@ -2917,5 +3076,119 @@ mod tests {
             wb_shared.sheet(0).value(m - 1, 1),
             Value::Number(expected_sum + (m - 1) as f64)
         );
+    }
+
+    #[test]
+    fn ocr_m17_active_guard_panic_does_not_deadlock_pool() {
+        let queue_mu = Mutex::new(DagQueue {
+            heavy: Vec::new(),
+            ready: vec![0, 1],
+            active: 0,
+            aborted: false,
+        });
+        let queue_cv = Condvar::new();
+        let aborted_flag = AtomicBool::new(false);
+        let workers = pool::max_workers().clamp(2, 4);
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool::run_parallel(workers, |tid| {
+                let mut active_guard = ActiveGuard {
+                    queue_mu: &queue_mu,
+                    queue_cv: &queue_cv,
+                    aborted_flag: &aborted_flag,
+                    is_active: false,
+                };
+                let slot = {
+                    let mut q = queue_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if q.aborted || aborted_flag.load(Ordering::Acquire) {
+                            queue_cv.notify_all();
+                            return;
+                        }
+                        if let Some(s) = q.ready.pop() {
+                            active_guard.activate(&mut q);
+                            break s;
+                        }
+                        if q.active == 0 {
+                            queue_cv.notify_all();
+                            return;
+                        }
+                        q = queue_cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                if slot == 1 {
+                    panic!("simulated worker panic while active (tid={tid})");
+                }
+                // Wait briefly so sibling panic happens while this worker is parked on queue_cv.
+                let mut q = queue_mu.lock().unwrap_or_else(|e| e.into_inner());
+                active_guard.deactivate(&mut q);
+                while !q.aborted && q.active > 0 {
+                    q = queue_cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+                queue_cv.notify_all();
+            });
+        }));
+
+        assert!(res.is_err(), "simulated worker panic must propagate cleanly");
+        assert!(aborted_flag.load(Ordering::Acquire));
+        let q = queue_mu.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(q.active, 0, "ActiveGuard must decrement q.active on unwind");
+        assert!(q.aborted, "ActiveGuard must mark queue aborted on unwind");
+        drop(q);
+
+        // Verify the persistent pool remains completely healthy after a worker panic.
+        let ran = AtomicUsize::new(0);
+        pool::run_parallel(workers, |_| {
+            ran.fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(ran.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[test]
+    fn ocr_now_snapshot_propagates_to_pool_workers() {
+        let sentinel = 45678.25f64;
+        let mut wb = Workbook::new_blank();
+        let n = 1_200u32;
+        {
+            let sh = wb.sheet_mut(0);
+            for r in 0..n {
+                sh.set(r, 0, Cell { value: Value::Number((r + 1) as f64), formula: None });
+                let expr = if r % 2 == 0 {
+                    format!("=IF(A{}>0,NOW(),0)", r + 1)
+                } else {
+                    format!("=IF(A{}>0,TODAY(),0)", r + 1)
+                };
+                set_formula(sh, r, 1, &expr, FValue::Empty);
+            }
+        }
+        let keys: Vec<CellKey> = (0..n).map(|r| (0, r, 1)).collect();
+        let mut ctx = EvalCtx::for_workbook(wb.date_system);
+        ctx.now_snapshot = Some(sentinel);
+        let shared = SharedCalcCaches::default();
+        let batch = evaluate_with_workers(
+            &wb,
+            &keys,
+            None,
+            None,
+            Some(&shared),
+            ctx,
+            None,
+            None,
+            pool::max_workers().max(2),
+        )
+        .expect("parallel batch should run on 1200 NOW()/TODAY() cells");
+        assert!(batch.pending.is_empty());
+        for (_, r, _, v) in &batch.values {
+            let expected = if r % 2 == 0 {
+                sentinel
+            } else {
+                sentinel.floor()
+            };
+            assert_eq!(
+                *v,
+                FValue::Number(expected),
+                "worker must observe propagated ctx.now_snapshot={sentinel} at row {r}"
+            );
+        }
     }
 }

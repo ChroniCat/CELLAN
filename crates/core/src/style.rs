@@ -1588,6 +1588,8 @@ enum SectionKind {
         prefix: String,
         suffix: String,
         int_slots: usize,
+        min_int: usize,
+        variable_int: bool,
         dec_slots: Vec<char>,
         exp_digits: usize,
         plus: bool,
@@ -1638,7 +1640,7 @@ impl FormatSection {
         let trimmed = raw.trim();
         let dbnum = crate::dbnum::detect_dbnum(trimmed);
         let cleaned_for_neg = strip_brackets(trimmed);
-        let has_neg_marker = cleaned_for_neg.contains('-') || cleaned_for_neg.contains('(');
+        let has_neg_marker = section_has_neg_marker(trimmed);
         let kind = if raw.is_empty() {
             SectionKind::Hidden
         } else if is_date_format(trimmed) {
@@ -1670,7 +1672,7 @@ impl FormatSection {
                 let before = &sec[..epos];
                 let after = &sec[epos + 1..];
                 if after.starts_with('+') || after.starts_with('-') {
-                    let (prefix, int_slots, dec_slots, scale_commas) =
+                    let (prefix, int_slots, min_int, variable_int, dec_slots, scale_commas) =
                         if let Some((ns, ne)) = find_numeric_pattern_span(before) {
                             let pat = &before[ns..ne];
                             let pat_trim = pat.trim_end_matches(',');
@@ -1683,15 +1685,20 @@ impl FormatSection {
                                 .filter(|c| matches!(c, '0' | '#' | '?'))
                                 .count()
                                 .max(1);
+                            let min_i = int_trim.chars().filter(|c| *c == '0').count();
+                            let var_i = islots > 1
+                                && int_trim.chars().any(|c| matches!(c, '#' | '?'));
                             let dslots: Vec<char> = dec_p
                                 .chars()
                                 .filter(|c| matches!(c, '0' | '#' | '?'))
                                 .collect();
-                            (render_literals(&before[..ns]), islots, dslots, sc)
+                            (render_literals(&before[..ns]), islots, min_i, var_i, dslots, sc)
                         } else {
                             (
                                 String::new(),
                                 1,
+                                1,
+                                false,
                                 vec!['0'; decimals_in(before)],
                                 0,
                             )
@@ -1712,6 +1719,8 @@ impl FormatSection {
                         prefix,
                         suffix,
                         int_slots,
+                        min_int,
+                        variable_int,
                         dec_slots,
                         exp_digits: exp_digits.max(1),
                         plus: after.starts_with('+'),
@@ -1896,6 +1905,100 @@ fn count_unquoted(sec: &str, needle: char) -> usize {
     n
 }
 
+fn find_unquoted_char(sec: &str, needle: char) -> Option<usize> {
+    let mut it = sec.char_indices().peekable();
+    while let Some((idx, c)) = it.next() {
+        match c {
+            '"' => {
+                for (_, c2) in it.by_ref() {
+                    if c2 == '"' {
+                        break;
+                    }
+                }
+            }
+            '\\' | '!' | '_' | '*' => {
+                let _ = it.next();
+            }
+            '[' => {
+                for (_, c2) in it.by_ref() {
+                    if c2 == ']' {
+                        break;
+                    }
+                }
+            }
+            x if x == needle => return Some(idx),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn section_has_neg_marker(sec: &str) -> bool {
+    let mut it = sec.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '"' => {
+                for c2 in it.by_ref() {
+                    if c2 == '"' {
+                        break;
+                    }
+                }
+            }
+            '\\' | '!' | '_' | '*' => {
+                let _ = it.next();
+            }
+            '[' => {
+                for c2 in it.by_ref() {
+                    if c2 == ']' {
+                        break;
+                    }
+                }
+            }
+            'E' | 'e' => {
+                if matches!(it.peek(), Some(&('-' | '+'))) {
+                    let _ = it.next();
+                }
+            }
+            '-' | '(' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn section_has_unquoted_minus(sec: &str) -> bool {
+    let mut it = sec.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '"' => {
+                for c2 in it.by_ref() {
+                    if c2 == '"' {
+                        break;
+                    }
+                }
+            }
+            '\\' | '!' | '_' | '*' => {
+                let _ = it.next();
+            }
+            '[' => {
+                for c2 in it.by_ref() {
+                    if c2 == ']' {
+                        break;
+                    }
+                }
+            }
+            'E' | 'e' => {
+                if matches!(it.peek(), Some(&('-' | '+'))) {
+                    let _ = it.next();
+                }
+            }
+            '-' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn section_cond(sec: &str) -> Option<SectionCond> {
     let mut chars = sec.chars().peekable();
     while let Some(c) = chars.next() {
@@ -1907,7 +2010,7 @@ fn section_cond(sec: &str) -> Option<SectionCond> {
                     }
                 }
             }
-            '\\' | '!' => {
+            '\\' | '!' | '_' | '*' => {
                 let _ = chars.next();
             }
             '[' => {
@@ -1952,11 +2055,13 @@ fn select_numeric_section(sections: &[FormatSection], n: f64) -> Option<(&Format
     if num_secs.iter().any(|s| s.cond.is_some()) {
         for s in num_secs {
             if s.cond.map_or(true, |c| c.matches(n)) {
-                let neg_cond_handles_sign = matches!(
-                    s.cond,
-                    Some(SectionCond { op: CondOp::Lt | CondOp::Le, val }) if val <= 0.0
-                ) && s.has_neg_marker;
-                let need_minus = n < 0.0 && s.renders_number() && !neg_cond_handles_sign;
+                let handles_sign = s.has_neg_marker
+                    && (s.cond.is_none()
+                        || matches!(
+                            s.cond,
+                            Some(SectionCond { op: CondOp::Lt | CondOp::Le | CondOp::Eq, val }) if val <= 0.0
+                        ));
+                let need_minus = n < 0.0 && s.renders_number() && !handles_sign;
                 return Some((s, n.abs(), need_minus));
             }
         }
@@ -2519,12 +2624,23 @@ pub(crate) fn displayed_precision(n: f64, fmt: &str) -> f64 {
             if count_unquoted(&raw, '/') == 0 || count_unquoted(&raw, '?') == 0 {
                 return n;
             }
-            let Some((_, denominator)) = raw.split_once('/') else { return n };
-            let end = denominator.find(|c: char| !c.is_ascii_digit() && !matches!(c, '?' | '#'))
+            let Some(slash) = find_unquoted_char(&raw, '/') else { return n };
+            let denominator = raw[slash + 1..].trim_start_matches(' ');
+            let end = denominator
+                .find(|c: char| !c.is_ascii_digit() && !matches!(c, '?' | '#'))
                 .unwrap_or(denominator.len());
             if end == 0 { return n; }
             let (num, den) = fraction_parts(n.abs().fract(), &denominator[..end]);
-            return crate::formula::functions::round_sig15(n.abs().trunc() + f64::from(num) / f64::from(den)).copysign(n);
+            let mag = n.abs().trunc() + (num as f64) / (den as f64);
+            if mag == 0.0 {
+                return 0.0;
+            }
+            let total = mag.copysign(n);
+            return if total.is_finite() {
+                crate::formula::functions::round_sig15(total)
+            } else {
+                n
+            };
         }
         // Calendar/time displays, text, and General retain their underlying numeric values.
         _ => return n,
@@ -2637,7 +2753,7 @@ fn format_value_sections(
         Value::Number(n) => {
             let Some((sec, val, need_minus)) = select_numeric_section(sections, *n) else {
                 return Ok(if text_fn_mode {
-                    general_number(*n)
+                    text_general_number(*n)
                 } else {
                     general_display(*n, general_cap.unwrap_or(11))
                 });
@@ -2647,7 +2763,7 @@ fn format_value_sections(
                 && !sec.renders_number()
             {
                 return Ok(if text_fn_mode {
-                    general_number(*n)
+                    text_general_number(*n)
                 } else {
                     general_display(*n, general_cap.unwrap_or(11))
                 });
@@ -2656,11 +2772,11 @@ fn format_value_sections(
             let mut out = match &sec.kind {
                 SectionKind::Hidden => String::new(),
                 SectionKind::General => {
+                    let signed = if need_minus { -val } else { val };
+                    need_minus = false;
                     if text_fn_mode {
-                        general_number(val)
+                        text_general_number(signed)
                     } else {
-                        let signed = if need_minus { -val } else { val };
-                        need_minus = false;
                         general_display(signed, general_cap.unwrap_or(11))
                     }
                 }
@@ -2684,7 +2800,7 @@ fn format_value_sections(
                     } else if text_fn_mode {
                         return Err(());
                     } else {
-                        render_section_non_date(val, &sec.raw, sec.dbnum)
+                        return Ok("###".to_string());
                     }
                 }
                 SectionKind::DbNum {
@@ -2692,8 +2808,16 @@ fn format_value_sections(
                     prefix,
                     suffix,
                 } => {
-                    let body = crate::dbnum::format_dbnum(val, *kind, &sec.raw)
-                        .unwrap_or_else(|| render_section_numeric(val, &sec.raw));
+                    let eff_val = if matches!(kind, crate::dbnum::DbNumKind::Upper { rmb: true }) {
+                        let use_rmb_neg = need_minus
+                            || (*n < 0.0 && section_has_unquoted_minus(&sec.raw));
+                        need_minus = false;
+                        if use_rmb_neg { -val } else { val }
+                    } else {
+                        val
+                    };
+                    let body = crate::dbnum::format_dbnum(eff_val, *kind, &sec.raw)
+                        .unwrap_or_else(|| render_section_numeric(val, &sec.raw).0);
                     if prefix.is_empty() && suffix.is_empty() {
                         body
                     } else {
@@ -2709,6 +2833,8 @@ fn format_value_sections(
                     prefix,
                     suffix,
                     int_slots,
+                    min_int,
+                    variable_int,
                     dec_slots,
                     exp_digits,
                     plus,
@@ -2719,6 +2845,8 @@ fn format_value_sections(
                         prefix,
                         suffix,
                         *int_slots,
+                        *min_int,
+                        *variable_int,
                         dec_slots,
                         *exp_digits,
                         *plus,
@@ -2749,7 +2877,10 @@ fn format_value_sections(
                     }
                 }
                 SectionKind::Fallback => {
-                    let s = render_section_numeric(val, &sec.raw);
+                    let (s, rounds_to_zero) = render_section_numeric(val, &sec.raw);
+                    if need_minus && rounds_to_zero {
+                        need_minus = false;
+                    }
                     match sec.dbnum {
                         Some(kind) => crate::dbnum::map_digits_for_number(&s, kind),
                         None => s,
@@ -2854,21 +2985,49 @@ fn format_accounting_split_sections(
     use crate::model::Value;
     match v {
         Value::Number(n) => {
-            let (sec, val, need_minus) = select_numeric_section(sections, *n)?;
+            let (sec, val, mut need_minus) = select_numeric_section(sections, *n)?;
+            if matches!(sec.kind, SectionKind::Fallback)
+                && has_unquoted_at(&sec.raw)
+                && !sec.renders_number()
+            {
+                return None;
+            }
             let (rep, compiled) = sec.accounting_split.as_ref()?;
             let mut rendered = match &compiled.kind {
                 SectionKind::Hidden => String::new(),
-                SectionKind::General => general_number(val),
-                SectionKind::Date(date) => date
-                    .render(sys, val)
-                    .unwrap_or_else(|| render_section_non_date(val, &compiled.raw, compiled.dbnum)),
+                SectionKind::General => {
+                    let signed = if need_minus { -val } else { val };
+                    need_minus = false;
+                    general_display(signed, 11)
+                }
+                SectionKind::Date(date) => {
+                    if !sys.is_1904() && *n < 0.0 {
+                        return None;
+                    }
+                    let s = date.render(sys, val)?;
+                    if s == "###" {
+                        return None;
+                    }
+                    match compiled.dbnum {
+                        Some(kind) => crate::dbnum::map_digits_for_date(&s, kind),
+                        None => s,
+                    }
+                }
                 SectionKind::DbNum {
                     kind,
                     prefix,
                     suffix,
                 } => {
-                    let body = crate::dbnum::format_dbnum(val, *kind, &compiled.raw)
-                        .unwrap_or_else(|| render_section_numeric(val, &compiled.raw));
+                    let eff_val = if matches!(kind, crate::dbnum::DbNumKind::Upper { rmb: true }) {
+                        let use_rmb_neg = need_minus
+                            || (*n < 0.0 && section_has_unquoted_minus(&sec.raw));
+                        need_minus = false;
+                        if use_rmb_neg { -val } else { val }
+                    } else {
+                        val
+                    };
+                    let body = crate::dbnum::format_dbnum(eff_val, *kind, &compiled.raw)
+                        .unwrap_or_else(|| render_section_numeric(val, &compiled.raw).0);
                     if prefix.is_empty() && suffix.is_empty() {
                         body
                     } else {
@@ -2884,6 +3043,8 @@ fn format_accounting_split_sections(
                     prefix,
                     suffix,
                     int_slots,
+                    min_int,
+                    variable_int,
                     dec_slots,
                     exp_digits,
                     plus,
@@ -2894,6 +3055,8 @@ fn format_accounting_split_sections(
                         prefix,
                         suffix,
                         *int_slots,
+                        *min_int,
+                        *variable_int,
                         dec_slots,
                         *exp_digits,
                         *plus,
@@ -2904,6 +3067,9 @@ fn format_accounting_split_sections(
                     }
                 }
                 SectionKind::Mask(mask) => {
+                    if need_minus && mask.rounds_to_zero(val) {
+                        need_minus = false;
+                    }
                     let s = mask.render(val);
                     match compiled.dbnum {
                         Some(kind) => crate::dbnum::map_digits_for_number(&s, kind),
@@ -2911,6 +3077,9 @@ fn format_accounting_split_sections(
                     }
                 }
                 SectionKind::Number(pattern) => {
+                    if need_minus && pattern.rounded_abs(val) == 0.0 {
+                        need_minus = false;
+                    }
                     let s = pattern.render(val);
                     match compiled.dbnum {
                         Some(kind) => crate::dbnum::map_digits_for_number(&s, kind),
@@ -2918,7 +3087,10 @@ fn format_accounting_split_sections(
                     }
                 }
                 SectionKind::Fallback => {
-                    let s = render_section_numeric(val, &compiled.raw);
+                    let (s, rounds_to_zero) = render_section_numeric(val, &compiled.raw);
+                    if need_minus && rounds_to_zero {
+                        need_minus = false;
+                    }
                     match compiled.dbnum {
                         Some(kind) => crate::dbnum::map_digits_for_number(&s, kind),
                         None => s,
@@ -2928,7 +3100,7 @@ fn format_accounting_split_sections(
             if rendered == "###" {
                 return None;
             }
-            if need_minus {
+            if need_minus && !rendered.is_empty() {
                 if matches!(compiled.dbnum, Some(crate::dbnum::DbNumKind::Upper { rmb: true })) {
                     if !rendered.starts_with('负') {
                         rendered.insert(0, '负');
@@ -2943,7 +3115,7 @@ fn format_accounting_split_sections(
         Value::Text(t) => {
             let sec = if sections.len() >= 4 {
                 &sections[3]
-            } else if sections[0].raw.contains('@') {
+            } else if has_unquoted_at(&sections[0].raw) {
                 &sections[0]
             } else {
                 return None;
@@ -2996,11 +3168,7 @@ pub(crate) fn format_display_parts(
     let eff_fmt = localized.as_deref().unwrap_or(fmt);
     let sections = format_sections(eff_fmt);
     let color = if fmt.contains('[') {
-        match v {
-            Value::Number(n) => select_numeric_section(&sections, *n).and_then(|(s, _, _)| s.color),
-            Value::Text(_) if sections.len() >= 4 => sections[3].color,
-            _ => sections.first().and_then(|s| s.color),
-        }
+        section_color_for_value(v, &sections)
     } else {
         None
     };
@@ -3019,16 +3187,62 @@ pub(crate) fn format_display_parts(
     (text, color, accounting)
 }
 
+fn section_color_for_value(
+    v: &crate::model::Value,
+    sections: &[FormatSection],
+) -> Option<[u8; 3]> {
+    use crate::model::Value;
+    match v {
+        Value::Number(n) => select_numeric_section(sections, *n).and_then(|(s, _, _)| s.color),
+        Value::Text(_) => {
+            if sections.len() >= 4 {
+                sections[3].color
+            } else if sections.first().is_some_and(|s| has_unquoted_at(&s.raw)) {
+                sections[0].color
+            } else {
+                None
+            }
+        }
+        Value::Bool(_) | Value::Error(_) | Value::Empty => None,
+    }
+}
+
+/// Active section classification for a numeric value, used by `input_parse` so multi-section
+/// formats inspect only the section that actually applies to `n`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveSectionKind {
+    Other,
+    Date(String),
+    Percent,
+}
+
+pub(crate) fn active_numeric_section_kind(fmt: &str, n: f64) -> ActiveSectionKind {
+    let trimmed = fmt.trim();
+    if trimmed.is_empty() || is_general_format_code(trimmed) {
+        return ActiveSectionKind::Other;
+    }
+    let sections = format_sections(trimmed);
+    let Some((sec, _, _)) = select_numeric_section(&sections, n) else {
+        return ActiveSectionKind::Other;
+    };
+    match &sec.kind {
+        SectionKind::Date(_) => ActiveSectionKind::Date(sec.raw.clone()),
+        SectionKind::Hidden | SectionKind::General => ActiveSectionKind::Other,
+        _ => {
+            if is_percent_format(&sec.raw) {
+                ActiveSectionKind::Percent
+            } else {
+                ActiveSectionKind::Other
+            }
+        }
+    }
+}
+
 /// 格式代码里指定的文字颜色（[Red] / [Color3] 这类）；没有就返回 None
 pub fn format_color(v: &crate::model::Value, fmt: &str) -> Option<[u8; 3]> {
-    use crate::model::Value;
     if !fmt.contains('[') { return None; }
     let sections = format_sections(fmt);
-    match v {
-        Value::Number(n) => select_numeric_section(&sections, *n).and_then(|(s, _, _)| s.color),
-        Value::Text(_) if sections.len() >= 4 => sections[3].color,
-        _ => sections.first().and_then(|s| s.color),
-    }
+    section_color_for_value(v, &sections)
 }
 
 fn section_color(sec: &str) -> Option<[u8; 3]> {
@@ -3042,7 +3256,7 @@ fn section_color(sec: &str) -> Option<[u8; 3]> {
             }
             continue;
         }
-        if c == '\\' || c == '!' {
+        if c == '\\' || c == '!' || c == '_' || c == '*' {
             let _ = chars.next();
             continue;
         }
@@ -3090,11 +3304,11 @@ fn split_sections(fmt: &str) -> Vec<String> {
     let mut in_bracket = false;
     while let Some(c) = chars.next() {
         match c {
-            '"' => {
+            '"' if !in_bracket => {
                 in_quote = !in_quote;
                 cur.push(c);
             }
-            '\\' | '!' => {
+            '\\' | '!' | '_' | '*' if !in_quote && !in_bracket => {
                 cur.push(c);
                 if let Some(n) = chars.next() {
                     cur.push(n);
@@ -3173,7 +3387,7 @@ fn strip_brackets(s: &str) -> String {
         if c == '"' {
             in_quote = !in_quote;
             out.push(c);
-        } else if !in_quote && (c == '\\' || c == '!') {
+        } else if !in_quote && matches!(c, '\\' | '!' | '_' | '*') {
             out.push(c);
             if let Some(c2) = chars.next() {
                 out.push(c2);
@@ -3207,32 +3421,18 @@ fn strip_brackets(s: &str) -> String {
     out
 }
 
-fn render_section_non_date(
-    val: f64,
-    sec: &str,
-    dbnum: Option<crate::dbnum::DbNumKind>,
-) -> String {
-    let raw = sec.trim();
-    if let Some(kind) = dbnum
-        && let Some(s) = crate::dbnum::format_dbnum(val, kind, raw)
-    {
-        return s;
-    }
-    render_section_numeric(val, raw)
-}
-
-fn render_section_numeric(val: f64, raw: &str) -> String {
+fn render_section_numeric(val: f64, raw: &str) -> (String, bool) {
     if raw.is_empty() {
-        return String::new();
+        return (String::new(), false);
     }
     let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("general") {
-        return general_number(val);
+    if is_general_format_code(trimmed) {
+        return (general_display(val, 11), val == 0.0);
     }
     let cleaned = strip_brackets(raw);
     let sec = cleaned.trim();
-    if sec.eq_ignore_ascii_case("general") {
-        return general_number(val);
+    if is_general_format_code(sec) {
+        return (general_display(val, 11), val == 0.0);
     }
     // 百分比 / 千分比：值先放大，% 号作为字面量保留在原位
     let mut v = val;
@@ -3246,7 +3446,7 @@ fn render_section_numeric(val: f64, raw: &str) -> String {
         let before = &sec[..epos];
         let after = &sec[epos + 1..];
         if after.starts_with('+') || after.starts_with('-') {
-            let (prefix, int_slots, dec_slots, scale_commas) =
+            let (prefix, int_slots, min_int, variable_int, dec_slots, scale_commas) =
                 if let Some((ns, ne)) = find_numeric_pattern_span(before) {
                     let pat = &before[ns..ne];
                     let pat_trim = pat.trim_end_matches(',');
@@ -3259,13 +3459,15 @@ fn render_section_numeric(val: f64, raw: &str) -> String {
                         .filter(|c| matches!(c, '0' | '#' | '?'))
                         .count()
                         .max(1);
+                    let min_i = int_trim.chars().filter(|c| *c == '0').count();
+                    let var_i = islots > 1 && int_trim.chars().any(|c| matches!(c, '#' | '?'));
                     let dslots: Vec<char> = dec_p
                         .chars()
                         .filter(|c| matches!(c, '0' | '#' | '?'))
                         .collect();
-                    (render_literals(&before[..ns]), islots, dslots, sc)
+                    (render_literals(&before[..ns]), islots, min_i, var_i, dslots, sc)
                 } else {
-                    (String::new(), 1, vec!['0'; decimals_in(before)], 0)
+                    (String::new(), 1, 1, false, vec!['0'; decimals_in(before)], 0)
                 };
             let after_sign = &after[1..];
             let mut exp_digits = 0usize;
@@ -3279,39 +3481,50 @@ fn render_section_numeric(val: f64, raw: &str) -> String {
                 }
             }
             let suffix = render_literals(&after[exp_end..]);
-            return render_scientific_full(
-                v / 1000f64.powi(scale_commas),
-                &prefix,
-                &suffix,
-                int_slots,
-                &dec_slots,
-                exp_digits.max(1),
-                after.starts_with('+'),
+            return (
+                render_scientific_full(
+                    v / 1000f64.powi(scale_commas),
+                    &prefix,
+                    &suffix,
+                    int_slots,
+                    min_int,
+                    variable_int,
+                    &dec_slots,
+                    exp_digits.max(1),
+                    after.starts_with('+'),
+                ),
+                v == 0.0,
             );
         }
     }
 
     // 分数
     if count_unquoted(sec, '/') > 0 && count_unquoted(sec, '?') > 0 {
-        if let Some(f) = render_fraction(v, sec) {
-            return f;
+        if let Some((f, rounds_to_zero)) = render_fraction(v, sec) {
+            return (f, rounds_to_zero);
         }
     }
 
     let base_scale = 100f64.powi(pct) * 1000f64.powi(permille);
     if let Some(mask) = MaskSection::from_pattern(sec, base_scale) {
-        mask.render(val)
+        (mask.render(val), mask.rounds_to_zero(val))
     } else if let Some(pattern) = NumberSection::from_numeric_pattern(sec) {
-        pattern.render(val)
+        (pattern.render(val), pattern.rounded_abs(val) == 0.0)
     } else {
-        render_literals(&cleaned)
+        (render_literals(&cleaned), false)
     }
 }
 
 /// General in TEXT uses an eleven-character numeric body regardless of cell width.
 fn text_general_number(v: f64) -> String {
+    if !v.is_finite() {
+        return v.to_string();
+    }
     let n = v.abs();
-    let mut body = if n > 0.0 && n < 0.0001 {
+    if n == 0.0 {
+        return "0".to_owned();
+    }
+    let mut body = if n < 0.0001 {
         let fixed = trim_zeros(format!("{n:.9}"));
         if fixed.parse::<f64>().ok() == Some(n) {
             fixed
@@ -3329,26 +3542,31 @@ fn text_general_number(v: f64) -> String {
             body
         }
     };
-    if v < 0.0 {
+    if v < 0.0 && body != "0" {
         body.insert(0, '-');
     }
     body
 }
 
-fn general_number(v: f64) -> String {
-    if v == v.trunc() && v.abs() < 1e15 {
-        format!("{}", v as i64)
+#[inline]
+fn div_pow10(v: f64, exp: i32) -> f64 {
+    if exp < -300 {
+        (v * 1e300) / 10f64.powi(exp + 300)
+    } else if exp > 300 {
+        (v / 1e300) / 10f64.powi(exp - 300)
     } else {
-        let s = format!("{}", v);
-        s
+        v / 10f64.powi(exp)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_scientific_full(
     val: f64,
     prefix: &str,
     suffix: &str,
     int_slots: usize,
+    min_int: usize,
+    variable_int: bool,
     dec_slots: &[char],
     exp_digits: usize,
     plus: bool,
@@ -3357,45 +3575,76 @@ fn render_scientific_full(
     let dec = dec_slots.len();
     let neg = val < 0.0;
     let abs_v = val.abs();
-    let engineering = int_slots >= 3;
+    let k = int_slots.clamp(1, 15);
     let (m, exp) = if abs_v == 0.0 || !abs_v.is_finite() {
         (0.0, 0i32)
-    } else if engineering {
-        let mut exp = (abs_v.log10().floor() as i32).div_euclid(3) * 3;
-        let mut m = abs_v / 10f64.powi(exp);
-        if dec <= 15 {
-            let factor = 10f64.powi(dec as i32);
-            let rounded = (m * factor + 1e-12).round() / factor;
-            if rounded >= 1000.0 {
-                m = rounded / 1000.0;
-                exp += 3;
-            } else {
-                m = rounded;
-            }
-        }
-        (m, exp)
     } else {
-        let mut exp = abs_v.log10().floor() as i32;
-        let mut m = abs_v / 10f64.powi(exp);
-        if m >= 10.0 {
-            m /= 10.0;
-            exp += 1;
-        }
-        if m < 1.0 {
-            m *= 10.0;
-            exp -= 1;
-        }
-        if dec <= 15 {
-            let factor = 10f64.powi(dec as i32);
-            let rounded = (m * factor + 1e-12).round() / factor;
-            if rounded >= 10.0 {
-                m = rounded / 10.0;
-                exp += 1;
-            } else {
-                m = rounded;
+        let mut sci_buf = StackFmt::<48>::new();
+        let _ = write!(sci_buf, "{abs_v:.14e}");
+        let raw_exp: i32 = sci_buf
+            .as_str()
+            .split_once('e')
+            .and_then(|(_, e)| e.parse().ok())
+            .unwrap_or_else(|| abs_v.log10().floor() as i32);
+        if variable_int {
+            let step = k as i32;
+            let hi = 10f64.powi(step);
+            let mut exp = raw_exp.div_euclid(step) * step;
+            let mut m = div_pow10(abs_v, exp);
+            while m >= hi {
+                m /= hi;
+                exp += step;
             }
+            while m < 1.0 && m > 0.0 {
+                m *= hi;
+                exp -= step;
+            }
+            if dec <= 15 {
+                let factor = 10f64.powi(dec as i32);
+                let scaled = m * factor;
+                let rounded = if scaled.is_finite() && scaled < 1e15 {
+                    crate::formula::functions::round_sig15(scaled).round() / factor
+                } else {
+                    m
+                };
+                if rounded >= hi {
+                    m = rounded / hi;
+                    exp += step;
+                } else {
+                    m = rounded;
+                }
+            }
+            (m, exp)
+        } else {
+            let lo = 10f64.powi((k - 1) as i32);
+            let hi = 10f64.powi(k as i32);
+            let mut exp = raw_exp - (k as i32 - 1);
+            let mut m = div_pow10(abs_v, exp);
+            while m >= hi {
+                m /= 10.0;
+                exp += 1;
+            }
+            while m < lo && m > 0.0 {
+                m *= 10.0;
+                exp -= 1;
+            }
+            if dec <= 15 {
+                let factor = 10f64.powi(dec as i32);
+                let scaled = m * factor;
+                let rounded = if scaled.is_finite() && scaled < 1e15 {
+                    crate::formula::functions::round_sig15(scaled).round() / factor
+                } else {
+                    m
+                };
+                if rounded >= hi {
+                    m = rounded / 10.0;
+                    exp += 1;
+                } else {
+                    m = rounded;
+                }
+            }
+            (m, exp)
         }
-        (m, exp)
     };
     let sign = if exp < 0 {
         "-"
@@ -3406,11 +3655,16 @@ fn render_scientific_full(
     };
     let raw = format!("{:.*}", dec, m);
     let (int_p, frac_p) = raw.split_once('.').unwrap_or((&raw, ""));
-    let mut out = String::with_capacity(prefix.len() + suffix.len() + raw.len() + exp_digits + 6);
-    if neg {
+    let zero_pad = min_int.saturating_sub(int_p.len());
+    let mut out =
+        String::with_capacity(prefix.len() + suffix.len() + raw.len() + zero_pad + exp_digits + 6);
+    if neg && m != 0.0 {
         out.push('-');
     }
     out.push_str(prefix);
+    for _ in 0..zero_pad {
+        out.push('0');
+    }
     out.push_str(int_p);
     if !frac_p.is_empty() {
         append_formatted_frac(&mut out, frac_p, dec_slots);
@@ -3420,28 +3674,31 @@ fn render_scientific_full(
     out
 }
 
-fn fraction_parts(rest: f64, den_pat: &str) -> (u32, u32) {
-    let fixed: Option<u32> = {
+fn fraction_parts(rest: f64, den_pat: &str) -> (u64, u64) {
+    let fixed: Option<u64> = {
         let d: String = den_pat.chars().filter(|c| c.is_ascii_digit()).collect();
-        (!d.is_empty()).then(|| d.parse::<u32>().ok()).flatten().filter(|&v| v > 0)
+        (!d.is_empty())
+            .then(|| d.parse::<u64>().ok())
+            .flatten()
+            .filter(|&v| v > 0)
     };
     if let Some(d) = fixed {
-        ((rest * d as f64).round() as u32, d)
+        ((rest * d as f64).round().max(0.0) as u64, d)
     } else {
         let n = den_pat
             .chars()
             .filter(|c| matches!(c, '?' | '#' | '0'))
             .count()
             .max(1) as u32;
-        let max = 10u32.pow(n.min(4)).saturating_sub(1).max(9);
-        let (mut best_n, mut best_d) = (0u32, 1u32);
+        let max = 10u64.pow(n.min(4)).saturating_sub(1).max(9);
+        let (mut best_n, mut best_d) = (0u64, 1u64);
         let mut best = f64::MAX;
         for d in 1..=max {
             let cand = (rest * d as f64).round();
             let err = (rest - cand / d as f64).abs();
             if err < best {
                 best = err;
-                best_n = cand as u32;
+                best_n = cand.max(0.0) as u64;
                 best_d = d;
             }
             if err < 1e-12 {
@@ -3452,52 +3709,117 @@ fn fraction_parts(rest: f64, den_pat: &str) -> (u32, u32) {
     }
 }
 
-fn render_fraction(val: f64, sec: &str) -> Option<String> {
-    let slash = sec.find('/')?;
+fn format_nonneg_int_f64(int_part: f64, grouped: bool) -> String {
+    let s = if int_part <= 9_007_199_254_740_992.0 {
+        (int_part as u64).to_string()
+    } else {
+        fixed_excel_digits(int_part, 0)
+    };
+    if grouped {
+        let mut out = String::with_capacity(s.len() + s.len() / 3);
+        push_grouped_ascii(&mut out, &s);
+        out
+    } else {
+        s
+    }
+}
+
+fn render_fraction(val: f64, sec: &str) -> Option<(String, bool)> {
+    let slash = find_unquoted_char(sec, '/')?;
     let left_all = &sec[..slash];
     let right_all = &sec[slash + 1..];
 
-    // 解析分子和整数段：在 slash 左侧定位分子占位符，其左若以空格分隔且存在数字占位符则为带分数
-    let mut num_start = left_all.len();
-    for (idx, ch) in left_all.char_indices().rev() {
+    // Collect unquoted character positions in `left_all` so quoted literals (e.g. `"B/."` or `"100 bar"`)
+    // are never mistaken for numerator/integer placeholders or separating spaces.
+    let mut unquoted_left: Vec<(usize, char)> = Vec::new();
+    {
+        let mut it = left_all.char_indices().peekable();
+        while let Some((idx, c)) = it.next() {
+            match c {
+                '"' => {
+                    for (_, c2) in it.by_ref() {
+                        if c2 == '"' {
+                            break;
+                        }
+                    }
+                }
+                '\\' | '!' | '_' | '*' => {
+                    let _ = it.next();
+                }
+                '[' => {
+                    for (_, c2) in it.by_ref() {
+                        if c2 == ']' {
+                            break;
+                        }
+                    }
+                }
+                _ => unquoted_left.push((idx, c)),
+            }
+        }
+    }
+
+    // Locate the rightmost unquoted numerator placeholder run (`?`/`#`/`0`).
+    let mut num_pos_end = None;
+    let mut num_pos_start = None;
+    for (ui, &(_, ch)) in unquoted_left.iter().enumerate().rev() {
         if matches!(ch, '?' | '#' | '0') {
-            num_start = idx;
-        } else if num_start < left_all.len() {
+            if num_pos_end.is_none() {
+                num_pos_end = Some(ui);
+            }
+            num_pos_start = Some(ui);
+        } else if num_pos_end.is_some() {
             break;
         }
     }
-    if num_start == left_all.len() {
-        return None;
-    }
-    let num_pat = &left_all[num_start..];
-    let before_num = &left_all[..num_start];
-    let (prefix_raw, int_pat, mixed) = if let Some(sp) = before_num.rfind(' ') {
-        let candidate = &before_num[..sp];
-        let mut int_start = candidate.len();
-        for (idx, ch) in candidate.char_indices().rev() {
+    let num_ui_start = num_pos_start?;
+    let num_ui_end = num_pos_end?;
+    let num_start = unquoted_left[num_ui_start].0;
+    let num_end = unquoted_left[num_ui_end].0 + unquoted_left[num_ui_end].1.len_utf8();
+    let num_pat = &left_all[num_start..num_end];
+
+    // Check if an unquoted space precedes the numerator run and separates an unquoted integer placeholder run.
+    let mut int_pat = "";
+    let mut mixed = false;
+    let mut prefix_end = num_start;
+    if let Some(sp_ui) = unquoted_left[..num_ui_start]
+        .iter()
+        .rposition(|&(_, ch)| ch == ' ')
+    {
+        let mut int_ui_end = None;
+        let mut int_ui_start = None;
+        for (ui, &(_, ch)) in unquoted_left[..sp_ui].iter().enumerate().rev() {
             if matches!(ch, '?' | '#' | '0' | ',') {
-                int_start = idx;
-            } else if int_start < candidate.len() {
+                if int_ui_end.is_none() {
+                    int_ui_end = Some(ui);
+                }
+                int_ui_start = Some(ui);
+            } else if int_ui_end.is_some() {
                 break;
             }
         }
-        if int_start < candidate.len() {
-            (&candidate[..int_start], &candidate[int_start..], true)
-        } else {
-            (before_num, "", false)
+        if let (Some(is), Some(ie)) = (int_ui_start, int_ui_end) {
+            let ist = unquoted_left[is].0;
+            let ien = unquoted_left[ie].0 + unquoted_left[ie].1.len_utf8();
+            int_pat = &left_all[ist..ien];
+            prefix_end = ist;
+            mixed = true;
         }
-    } else {
-        (before_num, "", false)
-    };
+    }
+    let prefix_raw = &left_all[..prefix_end];
 
     // 解析分母段和后续字面量
     let mut den_end = 0usize;
     for (idx, ch) in right_all.char_indices() {
         if ch.is_ascii_digit() || matches!(ch, '?' | '#') {
             den_end = idx + ch.len_utf8();
-        } else if den_end > 0 {
+        } else if den_end == 0 && ch == ' ' {
+            continue;
+        } else {
             break;
         }
+    }
+    if den_end == 0 {
+        return None;
     }
     let den_pat = &right_all[..den_end];
     let suffix_raw = &right_all[den_end..];
@@ -3505,6 +3827,9 @@ fn render_fraction(val: f64, sec: &str) -> Option<String> {
     let suffix = render_literals(suffix_raw);
 
     let a = val.abs();
+    if !a.is_finite() {
+        return Some((val.to_string(), false));
+    }
     let (mut int_part, rest) = (a.trunc(), a.fract());
     let (mut num, den) = fraction_parts(rest, den_pat);
 
@@ -3514,22 +3839,25 @@ fn render_fraction(val: f64, sec: &str) -> Option<String> {
         num %= den;
     }
 
+    let rounds_to_zero = int_part == 0.0 && num == 0;
     let num_q = num_pat.chars().filter(|c| *c == '?').count();
     let den_q = den_pat.chars().filter(|c| *c == '?').count();
     let int_has_zero = int_pat.contains('0');
+    let int_grouped = int_pat.contains(',');
 
     let mut out = String::new();
-    if val < 0.0 {
+    if val < 0.0 && !rounds_to_zero {
         out.push('-');
     }
     out.push_str(&prefix);
     if mixed {
         if num == 0 {
-            out.push_str(&format!("{}", int_part as i64));
+            out.push_str(&format_nonneg_int_f64(int_part, int_grouped));
         } else {
             let show_int = int_part != 0.0 || int_has_zero;
             if show_int {
-                out.push_str(&format!("{} ", int_part as i64));
+                out.push_str(&format_nonneg_int_f64(int_part, int_grouped));
+                out.push(' ');
             }
             let ns = num.to_string();
             let ds = den.to_string();
@@ -3543,26 +3871,36 @@ fn render_fraction(val: f64, sec: &str) -> Option<String> {
                 out.push(' ');
             }
         }
+    } else if rounds_to_zero {
+        out.push('0');
     } else {
-        num += (int_part as u32) * den;
-        if num == 0 {
-            out.push('0');
+        let ns = if int_part <= (u128::MAX / 2) as f64
+            && let Some(total_num) = (int_part as u128)
+                .checked_mul(den as u128)
+                .and_then(|p| p.checked_add(num as u128))
+        {
+            total_num.to_string()
         } else {
-            let ns = num.to_string();
-            let ds = den.to_string();
-            for _ in 0..num_q.saturating_sub(ns.len()) {
-                out.push(' ');
+            let total_f = int_part * (den as f64) + (num as f64);
+            if total_f.is_finite() {
+                fixed_excel_digits(total_f, 0)
+            } else {
+                return Some((general_display(val, 11), false));
             }
-            out.push_str(&ns);
-            out.push('/');
-            out.push_str(&ds);
-            for _ in 0..den_q.saturating_sub(ds.len()) {
-                out.push(' ');
-            }
+        };
+        let ds = den.to_string();
+        for _ in 0..num_q.saturating_sub(ns.len()) {
+            out.push(' ');
+        }
+        out.push_str(&ns);
+        out.push('/');
+        out.push_str(&ds);
+        for _ in 0..den_q.saturating_sub(ds.len()) {
+            out.push(' ');
         }
     }
     out.push_str(&suffix);
-    Some(out)
+    Some((out, rounds_to_zero))
 }
 
 fn render_literals(s: &str) -> String {
@@ -3618,22 +3956,30 @@ fn decimals_in(fmt: &str) -> usize {
         .count()
 }
 
+#[inline]
+fn is_elapsed_bracket_inner(inner: &str) -> bool {
+    !inner.is_empty()
+        && (inner.bytes().all(|b| b.eq_ignore_ascii_case(&b'h'))
+            || inner.bytes().all(|b| b.eq_ignore_ascii_case(&b'm'))
+            || inner.bytes().all(|b| b.eq_ignore_ascii_case(&b's')))
+}
+
 fn has_elapsed_bracket(lower: &str) -> bool {
     let mut rest = lower;
     while let Some(open) = rest.find('[') {
         rest = &rest[open + 1..];
         let Some(close) = rest.find(']') else { break };
-        let inner = &rest[..close];
-        if !inner.is_empty()
-            && (inner.bytes().all(|b| b == b'h')
-                || inner.bytes().all(|b| b == b'm')
-                || inner.bytes().all(|b| b == b's'))
-        {
+        if is_elapsed_bracket_inner(&rest[..close]) {
             return true;
         }
         rest = &rest[close + 1..];
     }
     false
+}
+
+pub(crate) fn is_elapsed_time_format(fmt: &str) -> bool {
+    let tokens = strip_literals(fmt).to_ascii_lowercase();
+    has_elapsed_bracket(&tokens)
 }
 
 pub fn is_date_format(fmt: &str) -> bool {
@@ -3652,7 +3998,7 @@ pub fn is_date_format(fmt: &str) -> bool {
         || (!has_num_placeholder && (f.contains('m') || f.contains('h') || f.contains('s')))
 }
 
-pub(crate) fn is_calendar_format(fmt: &str) -> bool {
+pub fn is_calendar_format(fmt: &str) -> bool {
     let tokens = strip_literals(fmt).to_ascii_lowercase();
     !has_elapsed_bracket(&tokens) && (tokens.contains(['y', 'd']) || tokens.contains("aaa")
         || (tokens.contains('m') && !tokens.contains(['h', 's', ':', '0', '#'])))
@@ -3663,7 +4009,7 @@ pub fn is_percent_format(fmt: &str) -> bool {
 }
 
 /// 去掉引号/转义里的字面量，只留下格式令牌
-fn strip_literals(fmt: &str) -> String {
+pub(crate) fn strip_literals(fmt: &str) -> String {
     let mut out = String::new();
     let mut chars = fmt.chars().peekable();
     while let Some(c) = chars.next() {
@@ -3686,13 +4032,7 @@ fn strip_literals(fmt: &str) -> String {
                     }
                     buf.push(c2);
                 }
-                if buf.starts_with('h')
-                    || buf.starts_with('H')
-                    || buf.starts_with('m')
-                    || buf.starts_with('M')
-                    || buf.starts_with('s')
-                    || buf.starts_with('S')
-                {
+                if is_elapsed_bracket_inner(&buf) {
                     out.push('[');
                     out.push_str(&buf);
                     out.push(']');

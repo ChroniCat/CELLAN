@@ -28,5 +28,7 @@ mod pivot_report_design;
 mod pivot_save_lifecycle;
 #[path = "pivot_structure.rs"]
 mod pivot_structure;
+#[path = "ocr_pivot_core_fixes.rs"]
+mod ocr_pivot_core_fixes;
 #[path = "pivot_wps_layout.rs"]
 mod pivot_wps_layout;

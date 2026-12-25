@@ -876,7 +876,16 @@ pub(crate) fn parse_excel_criteria_number(s: &str) -> Option<f64> {
 #[inline]
 pub(crate) fn text_could_be_formatted_criteria_number(s: &str) -> bool {
     let t = s.trim();
-    if t.is_empty() || !t.bytes().any(|b| b.is_ascii_digit()) {
+    if t.is_empty() {
+        return false;
+    }
+    let has_digit = if t.is_ascii() {
+        t.bytes().any(|b| b.is_ascii_digit())
+    } else {
+        t.chars()
+            .any(|c| c.is_ascii_digit() || ('０'..='９').contains(&c))
+    };
+    if !has_digit {
         return false;
     }
     if parse_excel_formatted_number(t).is_some() {
