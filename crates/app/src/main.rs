@@ -18201,6 +18201,16 @@ impl eframe::App for SheetApp {
         frame_pipeline::run_frame(self, ctx, _frame.info().cpu_usage);
         self.sync_host_overlay_fingerprints();
     }
+
+    #[cfg(feature = "glow")]
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        win_chrome::uninstall_snap_layouts();
+    }
+
+    #[cfg(not(feature = "glow"))]
+    fn on_exit(&mut self) {
+        win_chrome::uninstall_snap_layouts();
+    }
 }
 
 impl frame_pipeline::FramePipelineHost for SheetApp {

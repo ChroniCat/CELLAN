@@ -9,6 +9,7 @@ use std::{
     num::NonZeroU32,
     sync::Arc,
     task::{Context as TaskContext, Poll, RawWaker, RawWakerVTable, Waker},
+    time::Duration,
 };
 
 struct SurfaceState {
@@ -17,6 +18,186 @@ struct SurfaceState {
     width: u32,
     height: u32,
     configured: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurfaceErrorRoute {
+    /// Minimized or 0x0 viewport: skip frame silently without notifying root error handlers.
+    SkipMinimized,
+    /// Root viewport: delegate to `WgpuConfiguration::on_surface_error`.
+    RootCallback,
+    /// Non-root viewport: recover independently with per-viewport backoff and window state.
+    SecondaryViewport,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewportBackoffDecision {
+    Attempt { attempt: u32, cooldown: Duration },
+    Cooldown { wait: Duration, streak: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SecondaryRecoveryPlan {
+    recreate: bool,
+    repaint_delay: Option<Duration>,
+}
+
+impl SecondaryRecoveryPlan {
+    const NONE: Self = Self {
+        recreate: false,
+        repaint_delay: None,
+    };
+}
+
+#[derive(Debug, Default)]
+struct ViewportSurfaceBackoff {
+    streak: u32,
+    healthy_presents: u8,
+    last_attempt: Option<web_time::Instant>,
+    last_diag_log: Option<web_time::Instant>,
+}
+
+impl ViewportSurfaceBackoff {
+    const MAX_COOLDOWN: Duration = Duration::from_secs(3);
+    /// Strictly greater than `MAX_COOLDOWN` so steady-state 3s retries never reset `streak` to 0.
+    const QUIET_RESET: Duration = Duration::from_secs(10);
+    const DIAG_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
+    fn poll(&mut self, now: web_time::Instant) -> ViewportBackoffDecision {
+        self.healthy_presents = 0;
+        if let Some(last) = self.last_attempt {
+            if now.saturating_duration_since(last) >= Self::QUIET_RESET {
+                self.streak = 0;
+            }
+        }
+        let cooldown = match self.streak {
+            0 | 1 => Duration::ZERO,
+            2 => Duration::from_millis(150),
+            3 => Duration::from_millis(500),
+            4 => Duration::from_millis(1500),
+            _ => Self::MAX_COOLDOWN,
+        };
+        if self.streak >= 2 {
+            if let Some(last) = self.last_attempt {
+                let elapsed = now.saturating_duration_since(last);
+                if elapsed < cooldown {
+                    return ViewportBackoffDecision::Cooldown {
+                        wait: cooldown.saturating_sub(elapsed),
+                        streak: self.streak,
+                    };
+                }
+            }
+        }
+        let attempt = self.streak;
+        self.streak = self.streak.saturating_add(1);
+        self.last_attempt = Some(now);
+        ViewportBackoffDecision::Attempt { attempt, cooldown }
+    }
+
+    fn note_present_ok(&mut self) {
+        if self.streak == 0 {
+            return;
+        }
+        self.healthy_presents = self.healthy_presents.saturating_add(1);
+        if self.healthy_presents >= 2 {
+            self.reset();
+        }
+    }
+
+    fn reset(&mut self) {
+        self.streak = 0;
+        self.healthy_presents = 0;
+        self.last_attempt = None;
+    }
+
+    fn should_log_diag(&mut self, now: web_time::Instant) -> bool {
+        if let Some(prev) = self.last_diag_log {
+            if now.saturating_duration_since(prev) < Self::DIAG_LOG_INTERVAL {
+                return false;
+            }
+        }
+        self.last_diag_log = Some(now);
+        true
+    }
+}
+
+const _: () = assert!(
+    ViewportSurfaceBackoff::QUIET_RESET.as_millis()
+        > ViewportSurfaceBackoff::MAX_COOLDOWN.as_millis()
+);
+
+fn is_minimized_viewport_state(is_minimized: Option<bool>, live_size: Option<(u32, u32)>) -> bool {
+    is_minimized == Some(true) || matches!(live_size, Some((0, _) | (_, 0)))
+}
+
+fn classify_surface_error_route(viewport_id: ViewportId, is_minimized: bool) -> SurfaceErrorRoute {
+    if is_minimized {
+        SurfaceErrorRoute::SkipMinimized
+    } else if viewport_id == ViewportId::ROOT {
+        SurfaceErrorRoute::RootCallback
+    } else {
+        SurfaceErrorRoute::SecondaryViewport
+    }
+}
+
+fn should_invoke_root_present_callback(viewport_id: ViewportId) -> bool {
+    viewport_id == ViewportId::ROOT
+}
+
+fn decide_secondary_viewport_recovery(
+    err: &wgpu::SurfaceError,
+    is_presentable: bool,
+    decision: ViewportBackoffDecision,
+) -> SecondaryRecoveryPlan {
+    if !is_presentable || matches!(err, wgpu::SurfaceError::OutOfMemory) {
+        return SecondaryRecoveryPlan::NONE;
+    }
+    let attempt = match decision {
+        ViewportBackoffDecision::Cooldown { wait, streak } => {
+            if matches!(err, wgpu::SurfaceError::Other) && streak >= 4 {
+                return SecondaryRecoveryPlan::NONE;
+            }
+            return SecondaryRecoveryPlan {
+                recreate: false,
+                repaint_delay: Some(wait.max(Duration::from_millis(16))),
+            };
+        }
+        ViewportBackoffDecision::Attempt { attempt, .. } => attempt,
+    };
+    match err {
+        wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost => SecondaryRecoveryPlan {
+            recreate: true,
+            repaint_delay: Some(Duration::ZERO),
+        },
+        wgpu::SurfaceError::Timeout => {
+            if attempt == 0 {
+                SecondaryRecoveryPlan {
+                    recreate: false,
+                    repaint_delay: Some(Duration::from_millis(100)),
+                }
+            } else {
+                SecondaryRecoveryPlan {
+                    recreate: true,
+                    repaint_delay: Some(Duration::ZERO),
+                }
+            }
+        }
+        wgpu::SurfaceError::Other => {
+            if attempt < 4 {
+                SecondaryRecoveryPlan {
+                    recreate: true,
+                    repaint_delay: Some(if attempt == 0 {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_millis(150)
+                    }),
+                }
+            } else {
+                SecondaryRecoveryPlan::NONE
+            }
+        }
+        wgpu::SurfaceError::OutOfMemory => SecondaryRecoveryPlan::NONE,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +266,7 @@ pub struct Painter {
     surfaces: ViewportIdMap<SurfaceState>,
     windows: ViewportIdMap<Arc<winit::window::Window>>,
     surface_error_streak: ViewportIdMap<u32>,
+    viewport_backoff: ViewportIdMap<ViewportSurfaceBackoff>,
     capture_tx: CaptureSender,
     capture_rx: CaptureReceiver,
 }
@@ -129,6 +311,7 @@ impl Painter {
             surfaces: Default::default(),
             windows: Default::default(),
             surface_error_streak: Default::default(),
+            viewport_backoff: Default::default(),
             msaa_texture_view: Default::default(),
 
             capture_tx,
@@ -266,11 +449,22 @@ impl Painter {
                     Err(err) => return Err(err.into()),
                 }
             }
-        } else {
-            log::warn!("No window - clearing all surfaces");
+        } else if viewport_id == ViewportId::ROOT {
+            log::warn!("No root window - clearing all surfaces");
+            self.depth_texture_view.clear();
+            self.msaa_texture_view.clear();
             self.surfaces.clear();
             self.windows.clear();
             self.surface_error_streak.clear();
+            self.viewport_backoff.clear();
+        } else {
+            log::debug!("Clearing surface for viewport {viewport_id:?}");
+            self.depth_texture_view.remove(&viewport_id);
+            self.msaa_texture_view.remove(&viewport_id);
+            self.surfaces.remove(&viewport_id);
+            self.windows.remove(&viewport_id);
+            self.surface_error_streak.remove(&viewport_id);
+            self.viewport_backoff.remove(&viewport_id);
         }
         Ok(())
     }
@@ -297,11 +491,22 @@ impl Painter {
                 };
                 self.add_surface(surface, viewport_id, size).await?;
             }
-        } else {
-            log::warn!("No window - clearing all surfaces");
+        } else if viewport_id == ViewportId::ROOT {
+            log::warn!("No root window - clearing all surfaces");
+            self.depth_texture_view.clear();
+            self.msaa_texture_view.clear();
             self.surfaces.clear();
             self.windows.clear();
             self.surface_error_streak.clear();
+            self.viewport_backoff.clear();
+        } else {
+            log::debug!("Clearing surface for viewport {viewport_id:?}");
+            self.depth_texture_view.remove(&viewport_id);
+            self.msaa_texture_view.remove(&viewport_id);
+            self.surfaces.remove(&viewport_id);
+            self.windows.remove(&viewport_id);
+            self.surface_error_streak.remove(&viewport_id);
+            self.viewport_backoff.remove(&viewport_id);
         }
         Ok(())
     }
@@ -466,6 +671,63 @@ impl Painter {
         }
     }
 
+    fn is_viewport_minimized(&self, viewport_id: ViewportId) -> bool {
+        if let Some(window) = self.windows.get(&viewport_id) {
+            let size = window.inner_size();
+            is_minimized_viewport_state(window.is_minimized(), Some((size.width, size.height)))
+        } else {
+            is_minimized_viewport_state(None, self.live_viewport_size(viewport_id))
+        }
+    }
+
+    fn handle_surface_error(&mut self, viewport_id: ViewportId, err: &wgpu::SurfaceError) {
+        let is_minimized = self.is_viewport_minimized(viewport_id);
+        match classify_surface_error_route(viewport_id, is_minimized) {
+            SurfaceErrorRoute::SkipMinimized => {}
+            SurfaceErrorRoute::RootCallback => {
+                if matches!(
+                    (*self.configuration.on_surface_error)(err.clone()),
+                    SurfaceErrorAction::RecreateSurface
+                ) {
+                    self.recover_viewport_surface(viewport_id, err);
+                }
+            }
+            SurfaceErrorRoute::SecondaryViewport => {
+                let now = web_time::Instant::now();
+                let (decision, should_log) = if matches!(err, wgpu::SurfaceError::OutOfMemory) {
+                    (
+                        ViewportBackoffDecision::Attempt {
+                            attempt: 0,
+                            cooldown: Duration::ZERO,
+                        },
+                        true,
+                    )
+                } else {
+                    let backoff = self.viewport_backoff.entry(viewport_id).or_default();
+                    let decision = backoff.poll(now);
+                    let should_log = backoff.should_log_diag(now);
+                    (decision, should_log)
+                };
+                let plan = decide_secondary_viewport_recovery(err, !is_minimized, decision);
+                if should_log {
+                    log::warn!(
+                        "Secondary viewport {viewport_id:?} surface error {err:?} (decision={decision:?}, plan={plan:?})"
+                    );
+                }
+                if plan.recreate {
+                    self.recover_viewport_surface(viewport_id, err);
+                }
+                if let Some(delay) = plan.repaint_delay {
+                    if delay.is_zero() {
+                        self.context.request_repaint_of(viewport_id);
+                    } else {
+                        self.context.request_repaint_after_for(delay, viewport_id);
+                    }
+                }
+            }
+        }
+    }
+
     fn reconfigure_for_live_size(&mut self, viewport_id: ViewportId) -> bool {
         let Some((live_w, live_h)) = self.live_viewport_size(viewport_id) else {
             return false;
@@ -498,6 +760,9 @@ impl Painter {
         let Some(window) = self.windows.get(&viewport_id).cloned() else {
             return self.reconfigure_for_live_size(viewport_id);
         };
+        if window.is_minimized() == Some(true) {
+            return false;
+        }
         let size = window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
             return false;
@@ -537,13 +802,13 @@ impl Painter {
     }
 
     fn recover_viewport_surface(&mut self, viewport_id: ViewportId, err: &wgpu::SurfaceError) {
+        if self.is_viewport_minimized(viewport_id) {
+            return;
+        }
         let streak = self.surface_error_streak.entry(viewport_id).or_insert(0);
         *streak = streak.saturating_add(1);
         let consecutive = *streak;
 
-        if matches!(self.live_viewport_size(viewport_id), Some((0, _) | (_, 0))) {
-            return;
-        }
         if !self.surfaces.contains_key(&viewport_id) {
             let _ = self.recreate_surface_from_window(viewport_id);
             return;
@@ -568,18 +833,21 @@ impl Painter {
     ) {
         profiling::function_scope!();
 
-        if self.surfaces.contains_key(&viewport_id) {
-            if !self.resize_and_generate_depth_texture_view_and_msaa_view(
+        let configured = if self.surfaces.contains_key(&viewport_id) {
+            self.resize_and_generate_depth_texture_view_and_msaa_view(
                 viewport_id,
                 width_in_pixels,
                 height_in_pixels,
-            ) {
-                let _ = self.recreate_surface_from_window(viewport_id);
-            }
+            ) || self.recreate_surface_from_window(viewport_id)
         } else if self.windows.contains_key(&viewport_id) {
-            let _ = self.recreate_surface_from_window(viewport_id);
+            self.recreate_surface_from_window(viewport_id)
         } else {
             log::warn!("Ignoring window resize notification with no surface created via Painter::set_window()");
+            false
+        };
+        if configured {
+            self.surface_error_streak.remove(&viewport_id);
+            self.viewport_backoff.remove(&viewport_id);
         }
     }
 
@@ -607,39 +875,37 @@ impl Painter {
             return vsync_sec;
         }
 
-        if !self.surfaces.contains_key(&viewport_id) {
-            if self.windows.contains_key(&viewport_id) {
-                Self::flush_textures_without_present(
-                    self.render_state.as_ref().unwrap(),
-                    textures_delta,
-                );
-                let err = wgpu::SurfaceError::Lost;
-                if matches!(
-                    (*self.configuration.on_surface_error)(err.clone()),
-                    SurfaceErrorAction::RecreateSurface
-                ) {
-                    self.recover_viewport_surface(viewport_id, &err);
-                }
+        // Guard against minimized / 0x0 viewports before any surface error reporting so
+        // minimized secondary viewports never spam root's `on_surface_error`, and never
+        // call `get_current_texture` on an iconic / 0x0 surface.
+        if self.is_viewport_minimized(viewport_id) {
+            if let Some(render_state) = self.render_state.as_ref() {
+                Self::flush_textures_without_present(render_state, textures_delta);
             }
             return vsync_sec;
         }
 
-        // Guard against minimized / 0x0 surfaces (never call `get_current_texture` on an
-        // unconfigured 0x0 surface; if the window just restored to non-zero, sync it first).
-        if let Some((live_w, live_h)) = self.live_viewport_size(viewport_id) {
-            if live_w == 0 || live_h == 0 {
-                Self::flush_textures_without_present(
-                    self.render_state.as_ref().unwrap(),
-                    textures_delta,
-                );
-                let _ = (*self.configuration.on_surface_error)(wgpu::SurfaceError::Outdated);
-                return vsync_sec;
-            }
-            let cur = self.surfaces.get(&viewport_id).unwrap();
-            if cur.width == 0 || cur.height == 0 {
-                if !self.reconfigure_for_live_size(viewport_id) {
-                    let _ = self.recreate_surface_from_window(viewport_id);
+        if !self.surfaces.contains_key(&viewport_id) {
+            if self.windows.contains_key(&viewport_id) {
+                if let Some(render_state) = self.render_state.as_ref() {
+                    Self::flush_textures_without_present(render_state, textures_delta);
                 }
+                self.handle_surface_error(viewport_id, &wgpu::SurfaceError::Lost);
+            }
+            return vsync_sec;
+        }
+
+        // If the window just restored to non-zero (or a secondary viewport drifted in size),
+        // resync the swapchain before acquiring a frame.
+        if let Some((live_w, live_h)) = self.live_viewport_size(viewport_id) {
+            let needs_live_sync = self.surfaces.get(&viewport_id).is_some_and(|cur| {
+                cur.width == 0
+                    || cur.height == 0
+                    || (viewport_id != ViewportId::ROOT
+                        && (cur.width != live_w || cur.height != live_h))
+            });
+            if needs_live_sync && !self.reconfigure_for_live_size(viewport_id) {
+                let _ = self.recreate_surface_from_window(viewport_id);
             }
         }
 
@@ -648,17 +914,10 @@ impl Painter {
             None => true,
         };
         if unconfigured_or_empty {
-            Self::flush_textures_without_present(
-                self.render_state.as_ref().unwrap(),
-                textures_delta,
-            );
-            let err = wgpu::SurfaceError::Other;
-            if matches!(
-                (*self.configuration.on_surface_error)(err.clone()),
-                SurfaceErrorAction::RecreateSurface
-            ) {
-                self.recover_viewport_surface(viewport_id, &err);
+            if let Some(render_state) = self.render_state.as_ref() {
+                Self::flush_textures_without_present(render_state, textures_delta);
             }
+            self.handle_surface_error(viewport_id, &wgpu::SurfaceError::Other);
             return vsync_sec;
         }
 
@@ -720,12 +979,7 @@ impl Painter {
                         renderer.free_texture(id);
                     }
                 }
-                match (*self.configuration.on_surface_error)(err.clone()) {
-                    SurfaceErrorAction::RecreateSurface => {
-                        self.recover_viewport_surface(viewport_id, &err);
-                    }
-                    SurfaceErrorAction::SkipFrame => {}
-                }
+                self.handle_surface_error(viewport_id, &err);
                 return vsync_sec;
             }
         };
@@ -852,8 +1106,12 @@ impl Painter {
         }
 
         self.surface_error_streak.remove(&viewport_id);
-        if let Some(cb) = &self.configuration.on_surface_present {
-            cb();
+        if should_invoke_root_present_callback(viewport_id) {
+            if let Some(cb) = &self.configuration.on_surface_present {
+                cb();
+            }
+        } else if let Some(backoff) = self.viewport_backoff.get_mut(&viewport_id) {
+            backoff.note_present_ok();
         }
         if suboptimal && !self.reconfigure_for_live_size(viewport_id) {
             let _ = self.recreate_surface_from_window(viewport_id);
@@ -881,15 +1139,29 @@ impl Painter {
         self.windows.retain(|id, _| active_viewports.contains(id));
         self.surface_error_streak
             .retain(|id, _| active_viewports.contains(id));
+        self.viewport_backoff
+            .retain(|id, _| active_viewports.contains(id));
         self.depth_texture_view
             .retain(|id, _| active_viewports.contains(id));
         self.msaa_texture_view
             .retain(|id, _| active_viewports.contains(id));
     }
 
-    #[allow(clippy::needless_pass_by_ref_mut, clippy::unused_self)]
+    /// Releases all per-viewport GPU surfaces and retained `Arc<winit::window::Window>` handles.
+    ///
+    /// In `eframe`, `SharedState::viewports` drops before `SharedState::painter`, and within each
+    /// `Viewport` the `window` drops before `egui_winit` (which owns `accesskit_windows`'s
+    /// `SubclassingAdapter`). Clearing `surfaces` and `windows` here ensures `Viewport::window`
+    /// holds the final `Arc<Window>` and invokes `DestroyWindow(hwnd)` while `wgpu::Surface` is
+    /// already gone and before `accesskit_windows` tears down its `GWLP_WNDPROC` subclass.
     pub fn destroy(&mut self) {
-        // TODO(emilk): something here?
+        self.screen_capture_state = None;
+        self.depth_texture_view.clear();
+        self.msaa_texture_view.clear();
+        self.surfaces.clear();
+        self.windows.clear();
+        self.surface_error_streak.clear();
+        self.viewport_backoff.clear();
     }
 }
 
@@ -936,5 +1208,183 @@ mod recovery_tests {
             Some(Some(42u32))
         );
         assert_eq!(poll_ready_once(std::future::pending::<u32>()), None);
+    }
+
+    #[test]
+    fn minimized_viewport_detection_covers_zero_size_and_iconic_flag() {
+        assert!(is_minimized_viewport_state(Some(true), Some((160, 28))));
+        assert!(is_minimized_viewport_state(Some(false), Some((0, 0))));
+        assert!(is_minimized_viewport_state(Some(false), Some((800, 0))));
+        assert!(is_minimized_viewport_state(Some(false), Some((0, 600))));
+        assert!(is_minimized_viewport_state(None, Some((0, 0))));
+        assert!(!is_minimized_viewport_state(Some(false), Some((800, 600))));
+        assert!(!is_minimized_viewport_state(None, Some((1280, 720))));
+        assert!(!is_minimized_viewport_state(None, None));
+    }
+
+    #[test]
+    fn surface_error_routing_isolates_root_secondary_and_minimized_viewports() {
+        let secondary = ViewportId::from_hash_of("secondary_compare_window");
+        // Minimized viewports (root or secondary) never invoke root's on_surface_error callback.
+        assert_eq!(
+            classify_surface_error_route(ViewportId::ROOT, true),
+            SurfaceErrorRoute::SkipMinimized
+        );
+        assert_eq!(
+            classify_surface_error_route(secondary, true),
+            SurfaceErrorRoute::SkipMinimized
+        );
+        // Visible root uses root callback; visible secondary recovers independently.
+        assert_eq!(
+            classify_surface_error_route(ViewportId::ROOT, false),
+            SurfaceErrorRoute::RootCallback
+        );
+        assert_eq!(
+            classify_surface_error_route(secondary, false),
+            SurfaceErrorRoute::SecondaryViewport
+        );
+        // Only root presents reset root's backoff via on_surface_present.
+        assert!(should_invoke_root_present_callback(ViewportId::ROOT));
+        assert!(!should_invoke_root_present_callback(secondary));
+    }
+
+    #[test]
+    fn secondary_viewport_recovery_recovers_when_visible_and_respects_backoff() {
+        let attempt0 = ViewportBackoffDecision::Attempt {
+            attempt: 0,
+            cooldown: Duration::ZERO,
+        };
+        let attempt1 = ViewportBackoffDecision::Attempt {
+            attempt: 1,
+            cooldown: Duration::ZERO,
+        };
+        let attempt4 = ViewportBackoffDecision::Attempt {
+            attempt: 4,
+            cooldown: Duration::from_millis(1500),
+        };
+
+        // Visible secondary viewport must still recover even when root is minimized.
+        for err in [wgpu::SurfaceError::Outdated, wgpu::SurfaceError::Lost] {
+            let plan = decide_secondary_viewport_recovery(&err, true, attempt0);
+            assert!(plan.recreate);
+            assert_eq!(plan.repaint_delay, Some(Duration::ZERO));
+        }
+
+        // Timeout escalates from gentle 100ms skip on attempt 0 to recreate on attempt >= 1.
+        let t0 = decide_secondary_viewport_recovery(&wgpu::SurfaceError::Timeout, true, attempt0);
+        assert!(!t0.recreate);
+        assert_eq!(t0.repaint_delay, Some(Duration::from_millis(100)));
+        let t1 = decide_secondary_viewport_recovery(&wgpu::SurfaceError::Timeout, true, attempt1);
+        assert!(t1.recreate);
+        assert_eq!(t1.repaint_delay, Some(Duration::ZERO));
+
+        // Other is bounded at 4 attempts; OutOfMemory and non-presentable never spin.
+        let other0 = decide_secondary_viewport_recovery(&wgpu::SurfaceError::Other, true, attempt0);
+        assert!(other0.recreate);
+        assert_eq!(
+            decide_secondary_viewport_recovery(&wgpu::SurfaceError::Other, true, attempt4),
+            SecondaryRecoveryPlan::NONE
+        );
+        assert_eq!(
+            decide_secondary_viewport_recovery(&wgpu::SurfaceError::OutOfMemory, true, attempt0),
+            SecondaryRecoveryPlan::NONE
+        );
+        assert_eq!(
+            decide_secondary_viewport_recovery(&wgpu::SurfaceError::Outdated, false, attempt0),
+            SecondaryRecoveryPlan::NONE
+        );
+
+        // Cooldown schedules repaint without immediate recreation.
+        let cd = decide_secondary_viewport_recovery(
+            &wgpu::SurfaceError::Outdated,
+            true,
+            ViewportBackoffDecision::Cooldown {
+                wait: Duration::from_millis(5),
+                streak: 2,
+            },
+        );
+        assert!(!cd.recreate);
+        assert_eq!(cd.repaint_delay, Some(Duration::from_millis(16)));
+    }
+
+    #[test]
+    fn secondary_viewport_backoff_steady_state_3s_poll_never_resets_streak() {
+        let mut backoff = ViewportSurfaceBackoff::default();
+        let mut now = web_time::Instant::now();
+        assert_eq!(
+            backoff.poll(now),
+            ViewportBackoffDecision::Attempt {
+                attempt: 0,
+                cooldown: Duration::ZERO,
+            }
+        );
+        assert_eq!(
+            backoff.poll(now),
+            ViewportBackoffDecision::Attempt {
+                attempt: 1,
+                cooldown: Duration::ZERO,
+            }
+        );
+        now += Duration::from_millis(150);
+        assert_eq!(
+            backoff.poll(now),
+            ViewportBackoffDecision::Attempt {
+                attempt: 2,
+                cooldown: Duration::from_millis(150),
+            }
+        );
+        now += Duration::from_millis(500);
+        assert_eq!(
+            backoff.poll(now),
+            ViewportBackoffDecision::Attempt {
+                attempt: 3,
+                cooldown: Duration::from_millis(500),
+            }
+        );
+        now += Duration::from_millis(1500);
+        assert_eq!(
+            backoff.poll(now),
+            ViewportBackoffDecision::Attempt {
+                attempt: 4,
+                cooldown: Duration::from_millis(1500),
+            }
+        );
+        // Steady-state 3s and 3.5s polls must NEVER reset streak back to 0.
+        for expected_attempt in 5u32..9 {
+            now += Duration::from_secs(3);
+            assert_eq!(
+                backoff.poll(now),
+                ViewportBackoffDecision::Attempt {
+                    attempt: expected_attempt,
+                    cooldown: Duration::from_secs(3),
+                }
+            );
+        }
+        // Only a true quiet window (>= 10s) or 2 consecutive healthy presents resets streak.
+        now += Duration::from_secs(10);
+        assert_eq!(
+            backoff.poll(now),
+            ViewportBackoffDecision::Attempt {
+                attempt: 0,
+                cooldown: Duration::ZERO,
+            }
+        );
+        backoff.note_present_ok();
+        assert_eq!(
+            backoff.poll(now),
+            ViewportBackoffDecision::Attempt {
+                attempt: 1,
+                cooldown: Duration::ZERO,
+            }
+        );
+        backoff.note_present_ok();
+        backoff.note_present_ok();
+        assert_eq!(
+            backoff.poll(now),
+            ViewportBackoffDecision::Attempt {
+                attempt: 0,
+                cooldown: Duration::ZERO,
+            }
+        );
     }
 }

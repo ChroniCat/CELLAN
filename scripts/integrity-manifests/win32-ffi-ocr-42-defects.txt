@@ -1,0 +1,52 @@
+# Win32 FFI / unsafe boundary & desktop integration OCR 42-defect remediation suite (C1-C2, H1-H12, M1-M18, L1-L10; 46 required regressions).
+# --- Slice 1: Office COM lifecycle/ABI & PCRE2 heapframes TLS cap (H1, M3-M4, M8, L2-L4) ---
+core-lib office_compat::com_win::tests::win32_abi_layouts_match_x64_windows
+core-lib office_compat::com_win::tests::var_as_bool_masks_16bit_and_32bit_dirty_upper_union_bytes
+core-lib office_compat::com_win::tests::snapshot_processes_errors_on_first_or_next_failure_and_detects_wps
+core-lib office_compat::com_win::tests::transient_rpc_retry_backoff_cancellation_and_com_obj_reinvocation
+core-lib office_compat::com_win::tests::activate_private_office_routes_errors_to_fallback_and_preserves_cancel_fatal
+core-lib office_compat::com_win::tests::owned_session_drop_releases_app_and_waits_before_closing_job_slot
+core-lib formula::extra::regex::tests::interpreter_bloated_heapframes_is_not_pinned_in_tls
+# --- Slice 2: XMLSS core parser/writer safety, R1C1, DateTime & span compression (H8-H12, M9-M12, M14-M15, M17-M18, L8-L10) ---
+core-lib clipboard_xmlss::columns::tests::h12_escape_xmlss_into_strips_illegal_xml_chars_and_preserves_whitespace_refs
+core-lib clipboard_xmlss::columns::tests::xmlss_border_style_matches_ooxml_border_codes
+core-lib clipboard_xmlss::columns::tests::m17_sparse_column_xmlss_emits_datetime_for_date_formatted_numbers
+core-lib clipboard_xmlss::columns::tests::m18_sparse_column_xmlss_compresses_million_row_styles_into_compact_spans
+core-lib clipboard_xmlss::tests::h8_hex_rgb_rejects_six_byte_non_ascii_without_panicking
+core-lib clipboard_xmlss::tests::h9_m10_r1c1_single_whole_row_col_overflow_and_zero_index
+core-lib clipboard_xmlss::tests::h10_comment_data_never_overwrites_cell_value_in_dense_or_sparse
+core-lib clipboard_xmlss::tests::h11_truncated_xmlss_rejected_by_all_parsers
+core-lib clipboard_xmlss::tests::m9_serial_to_iso_d1900_time_only_roundtrips_cleanly
+core-lib clipboard_xmlss::tests::m11_dense_parse_handles_mergedown_mergeacross_and_col_row_styles
+core-lib clipboard_xmlss::tests::m12_cdata_inside_data_is_preserved_in_all_parsers
+core-lib clipboard_xmlss::tests::m14_normalize_num_format_covers_builtin_xmlss_names
+core-lib clipboard_xmlss::tests::m15_style_guards_non_finite_size_and_diagonal_only_borders
+core-lib clipboard_xmlss::tests::l8_apply_borrowed_sparse_applies_full_style_filters_nan_and_guards_merges
+core-lib clipboard_xmlss::tests::l9_style_parent_inheritance_and_cycle_guard_across_all_parsers
+core-lib clipboard_xmlss::tests::l10_fast_comment_skipper_handles_gt_in_attrs_xml_comments_and_cdata
+# --- Slice 3: Win32 chrome comctl32 subclassing, HTMAXBUTTON, printers, backoff & RDP Mica (C1, H2-H3, M1-M2, L1) ---
+app-bin win_chrome::surface_recovery_tests::surface_recovery_backoff_steady_state_3s_poll_never_resets_streak
+app-bin win_chrome::surface_recovery_tests::printer_enum_parser_validates_bounds_alignment_and_retries_insufficient_buffer
+app-bin win_chrome::surface_recovery_tests::snap_subclass_out_of_order_teardown_preserves_accesskit_like_wndproc_and_cleans_state
+app-bin win_chrome::surface_recovery_tests::maximize_button_nc_state_requests_repaint_tracks_leave_and_clears_on_exit_deactivate_destroy
+app-bin win_chrome::surface_recovery_tests::wts_remote_and_console_connect_mark_mica_resync_and_request_repaint
+# --- Slice 4: Delayed clipboard ownership, CF_HTML/CSS, XMLSS export & exit timer safety (C2, H4-H6, H12, M5-M6, M13, M16-M18, L5) ---
+app-bin clipboard::c2_delayed_seq_tests::c2_delayed_cut_survives_os_sequence_increment_from_renderformat
+app-bin clipboard::c2_delayed_seq_tests::c2_delayed_copy_preserves_metadata_paste_special_and_visible_paste_after_seq_increment
+app-bin clipboard::office::tests::m13_materialize_rich_clipboard_matrix_maps_valign_for_sparse_and_block
+app-bin clipboard::office::tests::m17_sparse_xmlss_rebases_date_formatted_numbers_across_1900_and_1904
+app-bin office_clipboard::audit_regression_tests::h4_cf_html_appends_nul_preserving_end_html_and_alloc_global_zero_initializes
+app-bin office_clipboard::audit_regression_tests::h5_cf_html_preserves_head_styles_and_parses_classes_after_decimals
+app-bin office_clipboard::audit_regression_tests::h12_build_xmlss_rows_escapes_controls_whitespace_and_strips_illegal_xml_chars
+app-bin office_clipboard::audit_regression_tests::m5_retry_open_loop_retries_with_exact_attempt_and_wait_counts
+app-bin office_clipboard::audit_regression_tests::m16_build_xmlss_rows_maps_all_border_styles_via_core_truth_source
+app-bin office_clipboard::audit_regression_tests::m17_build_xmlss_rows_exports_chinese_dot_time_dates_date1904_and_non_finite_error
+app-bin office_clipboard::audit_regression_tests::m18_build_xmlss_rows_million_row_style_span_emits_compact_runs_without_expanding
+app-bin office_clipboard::delayed::tests::m6_cropped_used_bounds_and_clipboard_text_cap_all_large_selections
+app-bin office_clipboard::delayed::tests::l5_delayed_exit_loop_prevents_double_destroy_and_handles_set_timer_failure
+# --- Slice 5: Native GDI printing chunked ExtTextOutW, rotated limits, coordinate clamping & DIB guards (H7, M7, L6-L7) ---
+app-bin native_print::tests::utf16_gdi_chunks_handles_boundaries_surrogates_and_32767_limit
+app-bin native_print::tests::gdi_coord_conversion_saturates_and_clamps_extreme_values
+app-bin native_print::tests::gdi_raster_renders_32767_char_text_and_long_watermark_and_restores_text_align
+app-bin native_print::tests::gdi_raster_survives_extreme_emu_coordinates_without_panic
+app-bin native_print::tests::dib_band_validates_dimensions_and_gdi_handle_sentinel

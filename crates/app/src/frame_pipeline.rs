@@ -2130,12 +2130,19 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
         let resolved_theme = pref_theme.resolve();
         let paper_in_dark = st.app.prefs.paper_canvas_in_dark;
         let mica_pref = st.app.prefs.mica_backdrop;
+        let mica_supported = win_chrome::supports_win11_mica();
+        let mica_resync = win_chrome::take_mica_resync_needed();
         let theme_accent_key =
             (u8::from(paper_in_dark) << 7) | ((pref_accent as u8) << 4) | (resolved_theme as u8);
         let prev_mica_applied =
-            ctx.data(|d| d.get_temp::<bool>(egui::Id::new("cellan_mica_applied")));
+            ctx.data(|d| d.get_temp::<(bool, bool)>(egui::Id::new("cellan_mica_applied")));
         let need_theme_sync = st.app.theme_applied != Some(theme_accent_key);
-        let need_mica_sync = prev_mica_applied != Some(mica_pref);
+        let need_mica_sync = win_chrome::should_resync_mica_state(
+            prev_mica_applied,
+            mica_pref,
+            mica_supported,
+            mica_resync,
+        );
         if need_theme_sync {
             let prev_key = st.app.theme_applied;
             theme::apply_app_theme_and_accent(ctx, resolved_theme, pref_accent);
@@ -2200,13 +2207,18 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
                     backdrop,
                 );
             }
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new("cellan_mica_applied"), mica_pref));
-            if let Some(old_mica) = prev_mica_applied
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    egui::Id::new("cellan_mica_applied"),
+                    (mica_pref, mica_supported),
+                )
+            });
+            if let Some((old_mica, _old_supported)) = prev_mica_applied
                 && old_mica != mica_pref
             {
                 let lbl = if !mica_pref {
                     crate::i18n::pick("Win11 云母材质：已关闭", "Win11 Mica: Off")
-                } else if !win_chrome::supports_win11_mica() {
+                } else if !mica_supported {
                     crate::i18n::pick(
                         "Win11 云母材质：当前环境不支持（已回退不透明）",
                         "Win11 Mica: Unavailable (opaque fallback)",

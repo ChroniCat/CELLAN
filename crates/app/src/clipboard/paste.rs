@@ -304,8 +304,10 @@ impl SheetApp {
         let (text, use_internal) = if ready_tsv.is_some() {
             (None, false)
         } else {
+            let deferred_current = self.deferred_clip_current();
             let seq_now = current_os_clipboard_seq();
-            let seq_changed = self.clipboard_seq_changed_now(seq_now);
+            let seq_changed = deferred_current != Some(true)
+                && self.clipboard_seq_changed_now(seq_now);
             let cross_doc_eager = self.is_cross_doc_eager_clip();
             let seq_unchanged = !cross_doc_eager
                 && self.clipboard.clip.is_some()
@@ -314,13 +316,19 @@ impl SheetApp {
             // Fast path for external rich clipboard (Excel/WPS XMLSS or HTML): when clipboard sequence
             // changed since our copy (or no internal clip / deferred owner lost / cross-tab eager clip),
             // read rich Office table BEFORE decoding megabytes of unused CF_UNICODETEXT TSV!
-            let definitely_external = seq_changed
-                || cross_doc_eager
-                || self
-                    .clipboard
-                    .clip
-                    .as_ref()
-                    .is_none_or(|c| c.deferred.is_some() && self.deferred_clip_current() == Some(false));
+            // When `deferred_current == Some(true)`, CELLAN is the authoritative OS clipboard owner
+            // even if delayed `WM_RENDERFORMAT` incremented `GetClipboardSequenceNumber()`.
+            let definitely_external = if deferred_current == Some(true) {
+                false
+            } else {
+                seq_changed
+                    || cross_doc_eager
+                    || self
+                        .clipboard
+                        .clip
+                        .as_ref()
+                        .is_none_or(|c| c.deferred.is_some() && deferred_current == Some(false))
+            };
             if definitely_external
                 && (!values_only || office_clipboard::has_xml_spreadsheet())
                 && text.is_none()
@@ -2344,13 +2352,18 @@ impl SheetApp {
         let mut skip_html = false;
         if office_clipboard::has_xml_spreadsheet() {
             if let Some(raw) = office_clipboard::read_raw_xmlss() {
+                let target_date_system = self.wb.date_system;
                 if allow_bg && raw.len() > BG_XMLSS_PARSE_THRESHOLD_BYTES {
                     let mb = raw.len() as f64 / (1024.0 * 1024.0);
                     let tx = self.begin_background_paste_payload(values_only, None);
                     self.status = format!("正在后台解析剪贴板数据（{mb:.1} MB）…");
                     crate::bg_gate::spawn_named("cellan-clipboard-paste", move || {
                         let res = match office_clipboard::parse_raw_xmlss_checked(&raw, values_only) {
-                            office_clipboard::XmlssRawParse::Sparse(sparse) => {
+                            office_clipboard::XmlssRawParse::Sparse(mut sparse) => {
+                                super::office::rebase_sparse_block_dates(
+                                    &mut sparse,
+                                    target_date_system,
+                                );
                                 Ok(super::sparse::BackgroundPastePayload::Xmlss(sparse))
                             }
                             office_clipboard::XmlssRawParse::Block(block) if !values_only => {
@@ -2363,7 +2376,8 @@ impl SheetApp {
                     return true;
                 }
                 match office_clipboard::parse_raw_xmlss_checked(&raw, values_only) {
-                    office_clipboard::XmlssRawParse::Sparse(sparse) => {
+                    office_clipboard::XmlssRawParse::Sparse(mut sparse) => {
+                        super::office::rebase_sparse_block_dates(&mut sparse, target_date_system);
                         if self.paste_sparse_xmlss_ext(&sparse, values_only) {
                             return true;
                         }
@@ -2445,8 +2459,10 @@ impl SheetApp {
             "粘贴内容过大（单次最多支持 50 万个单元格）"
         };
 
-        let os_seq_changed =
-            allow_os_rich && self.clipboard_seq_changed_now(current_os_clipboard_seq());
+        let deferred_current = self.deferred_clip_current();
+        let os_seq_changed = allow_os_rich
+            && deferred_current != Some(true)
+            && self.clipboard_seq_changed_now(current_os_clipboard_seq());
         let use_internal = ext_rich.is_none()
             && !os_seq_changed
             && self.internal_clip_for(ext_text.as_deref(), true).is_some();
@@ -3553,10 +3569,11 @@ impl SheetApp {
         if self.is_cross_doc_clip() {
             return None;
         }
-        if self.deferred_clip_current() == Some(false) {
-            return None;
-        }
-        if self.clipboard_seq_changed_now(current_os_clipboard_seq()) {
+        if let Some(current) = self.deferred_clip_current() {
+            if !current {
+                return None;
+            }
+        } else if self.clipboard_seq_changed_now(current_os_clipboard_seq()) {
             return None;
         }
         let (sr1, sc1, sr2, sc2) = clip.rect;

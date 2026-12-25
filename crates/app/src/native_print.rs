@@ -114,6 +114,142 @@ pub fn enumerate_printers() -> (Vec<String>, Option<String>) {
     (list, def_opt)
 }
 
+/// Windows GDI `ExtTextOutW` 的硬性单次字符上限（UTF-16 码元数）。
+/// 超过 8,192 时 GDI 直接返回 FALSE 并静默跳过整段绘制。
+#[cfg(any(windows, test))]
+const GDI_EXT_TEXT_OUT_MAX_CHARS: usize = 8192;
+
+/// Windows NT GDI 内部坐标采用 28.4 定点数（合法整数区间约 ±134,217,727）。
+/// 将设备坐标夹紧到 `[-100_000_000, 100_000_000]`，既保留超高 DPI 大幅面与长文本定位精度，
+/// 又保证所有邻近加减（如 `right - left`、`gy ± approx_h`）在 Debug/Release 下均不溢出或回绕。
+#[cfg(any(windows, test))]
+const GDI_COORD_MIN: i32 = -100_000_000;
+#[cfg(any(windows, test))]
+const GDI_COORD_MAX: i32 = 100_000_000;
+
+/// GDI 字体像素高度与几何画笔宽度防御上限，避免极端异常 `.xlsx` 字号/线宽导致光栅化器内存暴涨。
+#[cfg(windows)]
+const GDI_MAX_FONT_HEIGHT_PX: i32 = 32_767;
+#[cfg(windows)]
+const GDI_MAX_PEN_WIDTH_PX: i32 = 4096;
+
+/// 零分配 UTF-16 分块迭代器：每块至多 `max_units`（默认 8,192）个 UTF-16 码元，
+/// 并在切点落在高代理项（`0xD800..=0xDBFF`）时回退 1 码元以保持代理对完整。
+#[cfg(any(windows, test))]
+struct Utf16GdiChunks<'a> {
+    rest: &'a [u16],
+    max_units: usize,
+}
+
+#[cfg(any(windows, test))]
+impl<'a> Iterator for Utf16GdiChunks<'a> {
+    type Item = &'a [u16];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let limit = self.max_units.max(1);
+        if self.rest.len() <= limit {
+            let chunk = self.rest;
+            self.rest = &[];
+            return Some(chunk);
+        }
+        let mut end = limit;
+        if end > 1 && (0xD800..=0xDBFF).contains(&self.rest[end - 1]) {
+            end -= 1;
+        }
+        let (head, tail) = self.rest.split_at(end);
+        self.rest = tail;
+        Some(head)
+    }
+}
+
+#[cfg(any(windows, test))]
+#[inline]
+fn utf16_gdi_chunks_with_limit(wide: &[u16], max_units: usize) -> Utf16GdiChunks<'_> {
+    Utf16GdiChunks {
+        rest: wide,
+        max_units,
+    }
+}
+
+#[cfg(test)]
+#[inline]
+fn utf16_gdi_chunks(wide: &[u16]) -> Utf16GdiChunks<'_> {
+    utf16_gdi_chunks_with_limit(wide, GDI_EXT_TEXT_OUT_MAX_CHARS)
+}
+
+/// 计算单次 `ExtTextOutW` 调用允许的最大 UTF-16 码元数：
+/// - 水平文本（`esc == 0`）受 GDI 硬上限 8,192 制约；
+/// - 旋转文本（`esc != 0`）还受 GDI 旋转字形光栅化器 ~65,536 px 单次总进距限制
+///   （超限时 `ExtTextOutW` 返回 FALSE 不绘制像素，但开启 `TA_UPDATECP` 仍会推进当前点导致后续块偏出画布），
+///   因此按字体像素高度动态收紧块上限至 `32,768 / |h_px|` 并保底 `>= 2` 以保持 UTF-16 代理对完整。
+#[cfg(any(windows, test))]
+#[inline]
+fn gdi_ext_text_out_chunk_limit(h_px: i32, esc: i32) -> usize {
+    if esc == 0 {
+        return GDI_EXT_TEXT_OUT_MAX_CHARS;
+    }
+    let abs_h = h_px.unsigned_abs().max(1) as usize;
+    (32_768usize / abs_h).clamp(2, GDI_EXT_TEXT_OUT_MAX_CHARS)
+}
+
+#[cfg(any(windows, test))]
+#[inline]
+fn clamp_gdi_coord(v: i32) -> i32 {
+    v.clamp(GDI_COORD_MIN, GDI_COORD_MAX)
+}
+
+#[cfg(any(windows, test))]
+#[inline]
+fn scaled_pt_to_gdi_coord(scaled: f32, off: i32) -> i32 {
+    if scaled.is_nan() {
+        return 0;
+    }
+    let rounded = scaled.round();
+    if !rounded.is_finite() || rounded.abs() >= 2_147_483_520.0 {
+        let shifted = f64::from(rounded) - f64::from(off);
+        return shifted.clamp(f64::from(GDI_COORD_MIN), f64::from(GDI_COORD_MAX)) as i32;
+    }
+    clamp_gdi_coord((rounded as i32).saturating_sub(off))
+}
+
+#[cfg(any(windows, test))]
+#[inline]
+fn pt_to_gdi_x(x_pt: f32, sx: f32, off_x: i32) -> i32 {
+    scaled_pt_to_gdi_coord(x_pt * sx, off_x)
+}
+
+#[cfg(any(windows, test))]
+#[inline]
+fn pt_to_gdi_y(y_pt: f32, ph_pt: f32, sy: f32, off_y: i32) -> i32 {
+    scaled_pt_to_gdi_coord((ph_pt - y_pt) * sy, off_y)
+}
+
+#[cfg(any(windows, test))]
+#[inline]
+fn band_visible_y(band_h_px: Option<i32>, y_top: i32, y_bot: i32, margin: i32) -> bool {
+    match band_h_px {
+        Some(bh) => {
+            let m = margin.max(0);
+            y_bot >= m.saturating_neg() && y_top <= bh.saturating_add(m)
+        }
+        None => true,
+    }
+}
+
+#[cfg(any(windows, test))]
+#[inline]
+fn line_band_pad(lw: f32, sy: f32) -> i32 {
+    let scaled = lw.max(0.0) * sy.max(0.0);
+    if scaled.is_nan() {
+        4
+    } else {
+        (scaled.ceil() as i32).saturating_add(4)
+    }
+}
+
 #[cfg(windows)]
 mod win_gdi {
     use super::*;
@@ -162,9 +298,11 @@ mod win_gdi {
     pub const PHYSICALHEIGHT: i32 = 111;
 
     pub const TRANSPARENT: i32 = 1;
+    pub const TA_UPDATECP: u32 = 0x0001;
     pub const TA_LEFT: u32 = 0;
     pub const TA_CENTER: u32 = 6;
     pub const TA_BASELINE: u32 = 24;
+    pub const HGDI_ERROR: HGDIOBJ = (-1isize) as HGDIOBJ;
     pub const PS_SOLID: i32 = 0;
     pub const PS_GEOMETRIC: u32 = 0x0001_0000;
     pub const PS_USERSTYLE: u32 = 7;
@@ -553,8 +691,63 @@ mod win_gdi {
         }
     }
 
+    #[inline]
+    pub fn is_valid_gdi_obj(h: HGDIOBJ) -> bool {
+        !h.is_null() && h != HGDI_ERROR
+    }
+
+    /// 分段输出宽字符串到 GDI 设备上下文：
+    /// - 水平文本单次上限 8,192 个 UTF-16 码元，旋转文本按字体像素高度动态收紧单块上限以避开
+    ///   GDI 旋转光栅化器 ~65,536 px 进距阈值；
+    /// - 未超单块上限时直接单次调用 `ExtTextOutW`（零额外开销）；
+    /// - 超过单块上限时按不拆断 UTF-16 代理对切块，先 `MoveToEx` 并临时开启 `TA_UPDATECP`
+    ///   让 GDI 沿文本基线（含任意旋转角度）连续推进当前位置，绘毕无条件恢复 `TA_LEFT | TA_BASELINE`。
+    pub unsafe fn ext_text_out_chunked(
+        hdc: HDC,
+        gx: i32,
+        gy: i32,
+        h_px: i32,
+        esc: i32,
+        wide: &[u16],
+    ) {
+        if wide.is_empty() {
+            return;
+        }
+        let max_units = gdi_ext_text_out_chunk_limit(h_px, esc);
+        unsafe {
+            if wide.len() <= max_units {
+                ExtTextOutW(
+                    hdc,
+                    gx,
+                    gy,
+                    0,
+                    null(),
+                    wide.as_ptr(),
+                    wide.len() as u32,
+                    null(),
+                );
+                return;
+            }
+            MoveToEx(hdc, gx, gy, null_mut());
+            SetTextAlign(hdc, TA_LEFT | TA_BASELINE | TA_UPDATECP);
+            for chunk in utf16_gdi_chunks_with_limit(wide, max_units) {
+                ExtTextOutW(
+                    hdc,
+                    0,
+                    0,
+                    0,
+                    null(),
+                    chunk.as_ptr(),
+                    chunk.len() as u32,
+                    null(),
+                );
+            }
+            SetTextAlign(hdc, TA_LEFT | TA_BASELINE);
+        }
+    }
+
     fn make_pen(width_px: i32, color: [u8; 3], dash_pt: &[f32], scale_x: f32) -> HPEN {
-        let w = width_px.max(1);
+        let w = width_px.clamp(1, GDI_MAX_PEN_WIDTH_PX);
         let cref = colorref(color);
         unsafe {
             if dash_pt.is_empty() {
@@ -562,7 +755,15 @@ mod win_gdi {
             } else {
                 let mut pattern: Vec<u32> = dash_pt
                     .iter()
-                    .map(|&d| (d * scale_x).round().max(1.0) as u32)
+                    .take(16)
+                    .map(|&d| {
+                        let v = d * scale_x;
+                        if v.is_finite() {
+                            v.round().clamp(1.0, GDI_MAX_PEN_WIDTH_PX as f32) as u32
+                        } else {
+                            1
+                        }
+                    })
                     .collect();
                 if pattern.len() == 1 {
                     pattern.push(pattern[0]);
@@ -640,13 +841,10 @@ mod win_gdi {
     ) {
         let sx = dpi_x / 72.0;
         let sy = dpi_y / 72.0;
-        let to_x = |x_pt: f32| -> i32 { (x_pt * sx).round() as i32 - off_x };
-        let to_y = |y_pt: f32| -> i32 { ((ph_pt - y_pt) * sy).round() as i32 - off_y };
+        let to_x = |x_pt: f32| -> i32 { pt_to_gdi_x(x_pt, sx, off_x) };
+        let to_y = |y_pt: f32| -> i32 { pt_to_gdi_y(y_pt, ph_pt, sy, off_y) };
         let band_visible = |y_top: i32, y_bot: i32, margin: i32| -> bool {
-            match band_h_px {
-                Some(bh) => y_bot >= -margin && y_top <= bh + margin,
-                None => true,
-            }
+            band_visible_y(band_h_px, y_top, y_bot, margin)
         };
         let bg_rgb = bg_fill.unwrap_or([255, 255, 255]);
         // Some drivers return COLOR from DocumentProperties even when monochrome
@@ -660,15 +858,23 @@ mod win_gdi {
 
         unsafe {
             if let Some(bg_col) = bg_fill {
-                let bg = CreateSolidBrush(self::colorref(bg_col));
                 let r = RectI {
                     left: 0,
                     top: 0,
-                    right: band_w_px.unwrap_or_else(|| (pw_pt * sx).round() as i32),
-                    bottom: band_h_px.unwrap_or_else(|| (ph_pt * sy).round() as i32),
+                    right: band_w_px
+                        .map(clamp_gdi_coord)
+                        .unwrap_or_else(|| pt_to_gdi_x(pw_pt, sx, 0))
+                        .max(0),
+                    bottom: band_h_px
+                        .map(clamp_gdi_coord)
+                        .unwrap_or_else(|| pt_to_gdi_x(ph_pt, sy, 0))
+                        .max(0),
                 };
-                FillRect(hdc, &r, bg);
-                DeleteObject(bg);
+                let bg = CreateSolidBrush(self::colorref(bg_col));
+                if !bg.is_null() {
+                    FillRect(hdc, &r, bg);
+                    DeleteObject(bg);
+                }
             }
             SetBkMode(hdc, TRANSPARENT);
             let face_w = to_wide("Microsoft YaHei UI");
@@ -684,8 +890,10 @@ mod win_gdi {
                     };
                     if r.right > r.left && r.bottom > r.top && band_visible(r.top, r.bottom, 2) {
                         let br = CreateSolidBrush(colorref(rgb));
-                        FillRect(hdc, &r, br);
-                        DeleteObject(br);
+                        if !br.is_null() {
+                            FillRect(hdc, &r, br);
+                            DeleteObject(br);
+                        }
                     }
                 }
 
@@ -699,8 +907,10 @@ mod win_gdi {
                     };
                     if r.right > r.left && r.bottom > r.top && band_visible(r.top, r.bottom, 2) {
                         let br = CreateSolidBrush(colorref(blend_over_bg(rgb, alpha, bg_rgb)));
-                        FillRect(hdc, &r, br);
-                        DeleteObject(br);
+                        if !br.is_null() {
+                            FillRect(hdc, &r, br);
+                            DeleteObject(br);
+                        }
                     }
                 }
 
@@ -710,6 +920,9 @@ mod win_gdi {
                     if pts.len() < 3 {
                         continue;
                     }
+                    let Ok(cpt) = i32::try_from(pts.len()) else {
+                        continue;
+                    };
                     let mut min_y = i32::MAX;
                     let mut max_y = i32::MIN;
                     let gpts: Vec<PointI> = pts
@@ -725,12 +938,18 @@ mod win_gdi {
                         continue;
                     }
                     let br = CreateSolidBrush(colorref(*rgb));
-                    let old_br = SelectObject(hdc, br);
-                    let old_pen = SelectObject(hdc, null_pen);
-                    Polygon(hdc, gpts.as_ptr(), gpts.len() as i32);
-                    SelectObject(hdc, old_pen);
-                    SelectObject(hdc, old_br);
-                    DeleteObject(br);
+                    if !br.is_null() {
+                        let old_br = SelectObject(hdc, br);
+                        if is_valid_gdi_obj(old_br) {
+                            let old_pen = SelectObject(hdc, null_pen);
+                            if is_valid_gdi_obj(old_pen) {
+                                Polygon(hdc, gpts.as_ptr(), cpt);
+                                SelectObject(hdc, old_pen);
+                            }
+                            SelectObject(hdc, old_br);
+                        }
+                        DeleteObject(br);
+                    }
                 }
 
                 // 4. 嵌入图片（PNG 全色型/JPEG/BMP/GIF → 裁剪/旋转 → 32 位 BGRA DIB → HALFTONE StretchDIBits）
@@ -757,19 +976,21 @@ mod win_gdi {
                     };
                     let dx = to_x(rx);
                     let dy = to_y(ry + rh);
-                    let dw = (to_x(rx + rw) - dx).max(1);
-                    let dh = (to_y(ry) - dy).max(1);
-                    if !band_visible(dy, dy + dh, 4) {
+                    let dw = to_x(rx + rw).saturating_sub(dx).max(1);
+                    let dh = to_y(ry).saturating_sub(dy).max(1);
+                    if !band_visible(dy, dy.saturating_add(dh), 4) {
                         continue;
                     }
                     if let Ok(mut img) = image::load_from_memory(bytes) {
                         if crop.iter().any(|&v| v > 1e-4) {
                             let (ow, oh) = (img.width(), img.height());
                             if ow > 0 && oh > 0 {
-                                let u0 = crop[0].clamp(0.0, 0.9);
-                                let v0 = crop[1].clamp(0.0, 0.9);
-                                let u1 = (1.0 - crop[2]).clamp((u0 + 0.02).min(1.0), 1.0);
-                                let v1 = (1.0 - crop[3]).clamp((v0 + 0.02).min(1.0), 1.0);
+                                let u0 = if crop[0].is_finite() { crop[0].clamp(0.0, 0.9) } else { 0.0 };
+                                let v0 = if crop[1].is_finite() { crop[1].clamp(0.0, 0.9) } else { 0.0 };
+                                let c2 = if crop[2].is_finite() { crop[2] } else { 0.0 };
+                                let c3 = if crop[3].is_finite() { crop[3] } else { 0.0 };
+                                let u1 = (1.0 - c2).clamp((u0 + 0.02).min(1.0), 1.0);
+                                let v1 = (1.0 - c3).clamp((v0 + 0.02).min(1.0), 1.0);
                                 let x0 = ((u0 * ow as f32).round() as u32).min(ow.saturating_sub(1));
                                 let x1 = ((u1 * ow as f32).round() as u32).clamp(x0 + 1, ow);
                                 let y0 = ((v0 * oh as f32).round() as u32).min(oh.saturating_sub(1));
@@ -790,7 +1011,22 @@ mod win_gdi {
                         if iw == 0 || ih == 0 {
                             continue;
                         }
-                        let mut bgra = Vec::with_capacity((iw * ih * 4) as usize);
+                        let (Ok(iw_i32), Ok(ih_i32)) = (i32::try_from(iw), i32::try_from(ih)) else {
+                            continue;
+                        };
+                        let Some(neg_ih_i32) = ih_i32.checked_neg() else {
+                            continue;
+                        };
+                        let Some(bgra_len) = (iw as usize)
+                            .checked_mul(ih as usize)
+                            .and_then(|n| n.checked_mul(4))
+                        else {
+                            continue;
+                        };
+                        let mut bgra = Vec::new();
+                        if bgra.try_reserve_exact(bgra_len).is_err() {
+                            continue;
+                        }
                         for p in rgba.pixels() {
                             let a = p[3] as f32 / 255.0;
                             let [r, g, b] = device_rgb(blend_over_bg([p[0], p[1], p[2]], a, bg_rgb));
@@ -799,8 +1035,8 @@ mod win_gdi {
                         let bmi = BitmapInfo {
                             bmi_header: BitmapInfoHeader {
                                 bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                                bi_width: iw as i32,
-                                bi_height: -(ih as i32), // top-down DIB
+                                bi_width: iw_i32,
+                                bi_height: neg_ih_i32, // top-down DIB
                                 bi_planes: 1,
                                 bi_bit_count: 32,
                                 bi_compression: BI_RGB,
@@ -820,8 +1056,8 @@ mod win_gdi {
                             dh,
                             0,
                             0,
-                            iw as i32,
-                            ih as i32,
+                            iw_i32,
+                            ih_i32,
                             bgra.as_ptr() as *const c_void,
                             &bmi,
                             DIB_RGB_COLORS,
@@ -834,32 +1070,44 @@ mod win_gdi {
                 for &(x1, y1, x2, y2, lw, rgb) in &out.lines {
                     let gy1 = to_y(y1);
                     let gy2 = to_y(y2);
-                    let pad = (lw * sy).ceil() as i32 + 4;
+                    let pad = line_band_pad(lw, sy);
                     if !band_visible(gy1.min(gy2), gy1.max(gy2), pad) {
                         continue;
                     }
+                    let gx1 = to_x(x1);
+                    let gx2 = to_x(x2);
                     let pen = make_pen((lw * sx).round() as i32, device_rgb(rgb), &[], sx);
-                    let old = SelectObject(hdc, pen);
-                    MoveToEx(hdc, to_x(x1), gy1, null_mut());
-                    LineTo(hdc, to_x(x2), gy2);
-                    SelectObject(hdc, old);
-                    DeleteObject(pen);
+                    if !pen.is_null() {
+                        let old = SelectObject(hdc, pen);
+                        if is_valid_gdi_obj(old) {
+                            MoveToEx(hdc, gx1, gy1, null_mut());
+                            LineTo(hdc, gx2, gy2);
+                            SelectObject(hdc, old);
+                        }
+                        DeleteObject(pen);
+                    }
                 }
 
                 // 6. 虚线 / 点线 / 点划线边框与参考线
                 for sl in &out.styled_lines {
                     let gy1 = to_y(sl.y1);
                     let gy2 = to_y(sl.y2);
-                    let pad = (sl.width * sy).ceil() as i32 + 4;
+                    let pad = line_band_pad(sl.width, sy);
                     if !band_visible(gy1.min(gy2), gy1.max(gy2), pad) {
                         continue;
                     }
+                    let gx1 = to_x(sl.x1);
+                    let gx2 = to_x(sl.x2);
                     let pen = make_pen((sl.width * sx).round() as i32, device_rgb(sl.color), &sl.dash, sx);
-                    let old = SelectObject(hdc, pen);
-                    MoveToEx(hdc, to_x(sl.x1), gy1, null_mut());
-                    LineTo(hdc, to_x(sl.x2), gy2);
-                    SelectObject(hdc, old);
-                    DeleteObject(pen);
+                    if !pen.is_null() {
+                        let old = SelectObject(hdc, pen);
+                        if is_valid_gdi_obj(old) {
+                            MoveToEx(hdc, gx1, gy1, null_mut());
+                            LineTo(hdc, gx2, gy2);
+                            SelectObject(hdc, old);
+                        }
+                        DeleteObject(pen);
+                    }
                 }
 
                 // 7. 描边折线（折线图、散点连线、迷你图趋势线）
@@ -867,6 +1115,9 @@ mod win_gdi {
                     if sp.pts.len() < 2 {
                         continue;
                     }
+                    let Ok(cpt) = i32::try_from(sp.pts.len()) else {
+                        continue;
+                    };
                     let mut min_y = i32::MAX;
                     let mut max_y = i32::MIN;
                     let gpts: Vec<PointI> = sp
@@ -879,15 +1130,19 @@ mod win_gdi {
                             PointI { x: to_x(px), y: gy }
                         })
                         .collect();
-                    let pad = (sp.width * sy).ceil() as i32 + 4;
+                    let pad = line_band_pad(sp.width, sy);
                     if !band_visible(min_y, max_y, pad) {
                         continue;
                     }
                     let pen = make_pen((sp.width * sx).round() as i32, device_rgb(sp.color), &sp.dash, sx);
-                    let old = SelectObject(hdc, pen);
-                    Polyline(hdc, gpts.as_ptr(), gpts.len() as i32);
-                    SelectObject(hdc, old);
-                    DeleteObject(pen);
+                    if !pen.is_null() {
+                        let old = SelectObject(hdc, pen);
+                        if is_valid_gdi_obj(old) {
+                            Polyline(hdc, gpts.as_ptr(), cpt);
+                            SelectObject(hdc, old);
+                        }
+                        DeleteObject(pen);
+                    }
                 }
 
                 // 8. 硬件矢量文字（含精准裁剪、旋转角度、粗体/斜体/单双下划线/删除线）
@@ -896,23 +1151,41 @@ mod win_gdi {
                     if t.text.is_empty() {
                         continue;
                     }
+                    let gx = to_x(t.x);
                     let gy = to_y(t.baseline);
-                    let approx_h = ((t.size * sy).ceil() as i32).max(16);
-                    if let Some([_, cy, _, ch]) = t.clip {
-                        let ctop = to_y(cy + ch);
-                        let cbot = to_y(cy);
-                        if !band_visible(ctop, cbot, 4) {
+                    let approx_h =
+                        ((t.size.max(0.0) * sy.max(0.0)).ceil() as i32).clamp(16, GDI_MAX_FONT_HEIGHT_PX);
+                    let clip_rect = t
+                        .clip
+                        .map(|[cx, cy, cw, ch]| (to_x(cx), to_y(cy + ch), to_x(cx + cw), to_y(cy)));
+                    if let Some((_, ctop, _, cbot)) = clip_rect {
+                        if !band_visible(ctop.min(cbot), ctop.max(cbot), 4) {
                             continue;
                         }
-                    } else if t.rotation.abs() <= 0.5 && !band_visible(gy - approx_h * 2, gy + approx_h, 8) {
+                    } else if t.rotation.abs() <= 0.5
+                        && !band_visible(
+                            gy.saturating_sub(approx_h.saturating_mul(2)),
+                            gy.saturating_add(approx_h),
+                            8,
+                        )
+                    {
                         continue;
                     }
-                    let saved = if t.clip.is_some() { SaveDC(hdc) } else { 0 };
-                    if let Some([cx, cy, cw, ch]) = t.clip {
-                        IntersectClipRect(hdc, to_x(cx), to_y(cy + ch), to_x(cx + cw), to_y(cy));
+                    let h_px = -((t.size.max(0.0) * sy.max(0.0)).round() as i32)
+                        .clamp(1, GDI_MAX_FONT_HEIGHT_PX);
+                    let esc = if t.rotation.is_finite() {
+                        (t.rotation * 10.0).round() as i32
+                    } else {
+                        0
+                    };
+                    let text_color = colorref(t.color);
+                    let wide: Vec<u16> = t.text.encode_utf16().collect();
+                    let saved = if clip_rect.is_some() { SaveDC(hdc) } else { 0 };
+                    if saved > 0
+                        && let Some((cl, ct, cr, cb)) = clip_rect
+                    {
+                        IntersectClipRect(hdc, cl, ct, cr, cb);
                     }
-                    let h_px = -((t.size * sy).round() as i32).max(1);
-                    let esc = (t.rotation * 10.0).round() as i32;
                     let font = CreateFontW(
                         h_px,
                         0,
@@ -931,22 +1204,15 @@ mod win_gdi {
                         DEFAULT_PITCH | FF_SWISS,
                         face_w.as_ptr(),
                     );
-                    let old_font = SelectObject(hdc, font);
-                    SetTextColor(hdc, colorref(t.color));
-                    let wide: Vec<u16> = t.text.encode_utf16().collect();
-                    let gx = to_x(t.x);
-                    ExtTextOutW(
-                        hdc,
-                        gx,
-                        gy,
-                        0,
-                        null(),
-                        wide.as_ptr(),
-                        wide.len() as u32,
-                        null(),
-                    );
-                    SelectObject(hdc, old_font);
-                    DeleteObject(font);
+                    if !font.is_null() {
+                        let old_font = SelectObject(hdc, font);
+                        if is_valid_gdi_obj(old_font) {
+                            SetTextColor(hdc, text_color);
+                            ext_text_out_chunked(hdc, gx, gy, h_px, esc, &wide);
+                            SelectObject(hdc, old_font);
+                        }
+                        DeleteObject(font);
+                    }
                     if saved > 0 {
                         RestoreDC(hdc, saved);
                     }
@@ -957,8 +1223,20 @@ mod win_gdi {
             if (draw_watermarks || only_watermarks) && !out.watermarks.is_empty() {
                 SetTextAlign(hdc, TA_LEFT | TA_BASELINE);
                 for wm in &out.watermarks {
-                    let h_px = -((wm.size * sy).round() as i32).max(2);
-                    let esc = (wm.angle_deg * 10.0).round() as i32;
+                    if wm.text.is_empty() {
+                        continue;
+                    }
+                    let gx = to_x(wm.x);
+                    let gy = to_y(wm.y);
+                    let h_px = -((wm.size.max(0.0) * sy.max(0.0)).round() as i32)
+                        .clamp(2, GDI_MAX_FONT_HEIGHT_PX);
+                    let esc = if wm.angle_deg.is_finite() {
+                        (wm.angle_deg * 10.0).round() as i32
+                    } else {
+                        0
+                    };
+                    let wm_color = colorref(blend_over_bg(wm.color, wm.opacity, bg_rgb));
+                    let wide: Vec<u16> = wm.text.encode_utf16().collect();
                     let font = CreateFontW(
                         h_px,
                         0,
@@ -975,21 +1253,15 @@ mod win_gdi {
                         DEFAULT_PITCH | FF_SWISS,
                         face_w.as_ptr(),
                     );
-                    let old_font = SelectObject(hdc, font);
-                    SetTextColor(hdc, colorref(blend_over_bg(wm.color, wm.opacity, bg_rgb)));
-                    let wide: Vec<u16> = wm.text.encode_utf16().collect();
-                    ExtTextOutW(
-                        hdc,
-                        to_x(wm.x),
-                        to_y(wm.y),
-                        0,
-                        null(),
-                        wide.as_ptr(),
-                        wide.len() as u32,
-                        null(),
-                    );
-                    SelectObject(hdc, old_font);
-                    DeleteObject(font);
+                    if !font.is_null() {
+                        let old_font = SelectObject(hdc, font);
+                        if is_valid_gdi_obj(old_font) {
+                            SetTextColor(hdc, wm_color);
+                            ext_text_out_chunked(hdc, gx, gy, h_px, esc, &wide);
+                            SelectObject(hdc, old_font);
+                        }
+                        DeleteObject(font);
+                    }
                 }
             }
         }
@@ -1274,7 +1546,7 @@ pub struct RasterOptions {
 
 /// 计算指定 pt 尺寸与 DPI 对应的最终像素尺寸 `(width_px, height_px)`。
 pub fn raster_pixel_dims(width_pt: f32, height_pt: f32, dpi: f32) -> (u32, u32) {
-    let dpi = dpi.clamp(12.0, 600.0);
+    let dpi = if dpi.is_finite() { dpi.clamp(12.0, 600.0) } else { 96.0 };
     let px_w = ((f64::from(width_pt.max(1.0)) * f64::from(dpi) / 72.0).round() as u64)
         .clamp(16, u64::from(u32::MAX)) as u32;
     let px_h = ((f64::from(height_pt.max(1.0)) * f64::from(dpi) / 72.0).round() as u64)
@@ -1350,6 +1622,15 @@ impl DibBand {
         use std::ptr::null_mut;
         use win_gdi::*;
 
+        let bi_width = i32::try_from(width)
+            .ok()
+            .filter(|&w| w > 0)
+            .with_context(|| format!("离屏 DIB 位图宽度无效（{width}×{height}）"))?;
+        let bi_height = i32::try_from(height)
+            .ok()
+            .and_then(|h| (h > 0).then(|| h.checked_neg()).flatten())
+            .with_context(|| format!("离屏 DIB 位图高度无效（{width}×{height}）"))?;
+
         unsafe {
             let hdc = CreateCompatibleDC(null_mut());
             if hdc.is_null() {
@@ -1358,8 +1639,8 @@ impl DibBand {
             let bmi = BitmapInfo {
                 bmi_header: BitmapInfoHeader {
                     bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                    bi_width: width as i32,
-                    bi_height: -(height as i32), // top-down
+                    bi_width,
+                    bi_height, // top-down
                     bi_planes: 1,
                     bi_bit_count: 32,
                     bi_compression: BI_RGB,
@@ -1374,10 +1655,18 @@ impl DibBand {
             let mut bits: *mut c_void = null_mut();
             let hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             if hbmp.is_null() || bits.is_null() {
+                if !hbmp.is_null() {
+                    DeleteObject(hbmp);
+                }
                 DeleteDC(hdc);
                 anyhow::bail!("无法分配离屏 DIB 位图（{width}×{height}）");
             }
             let old = SelectObject(hdc, hbmp);
+            if !is_valid_gdi_obj(old) {
+                DeleteObject(hbmp);
+                DeleteDC(hdc);
+                anyhow::bail!("无法将离屏 DIB 位图选入 GDI 上下文（{width}×{height}）");
+            }
             Ok(Self {
                 hdc,
                 hbmp,
@@ -1424,7 +1713,7 @@ fn rasterize_out_banded_raw(
 ) -> Result<(u32, u32, Vec<u8>)> {
     use std::sync::atomic::Ordering;
 
-    let dpi = dpi.clamp(12.0, 600.0);
+    let dpi = if dpi.is_finite() { dpi.clamp(12.0, 600.0) } else { 96.0 };
     let (px_w, px_h) = raster_pixel_dims(width_pt, height_pt, dpi);
     let bpp: usize = if transparent_bg || want_rgba { 4 } else { 3 };
     let total_bytes = (px_w as usize)
@@ -1453,11 +1742,11 @@ fn rasterize_out_banded_raw(
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 anyhow::bail!(RASTER_CANCELLED_ERR);
             }
-            let y0 = (band_idx as u32) * band_max_h;
+            let y0 = (band_idx as u32).saturating_mul(band_max_h);
             let cur_h = (px_h - y0).min(band_max_h);
-            let px_w_i32 = px_w as i32;
-            let cur_h_i32 = cur_h as i32;
-            let off_y = y0 as i32;
+            let px_w_i32 = i32::try_from(px_w).context("图像宽度超出 GDI 坐标上限")?;
+            let cur_h_i32 = i32::try_from(cur_h).context("图像分带高度超出 GDI 坐标上限")?;
+            let off_y = i32::try_from(y0).context("图像分带偏移超出 GDI 坐标上限")?;
 
             if transparent_bg {
                 let black = black_band.as_ref().expect("black band allocated");
@@ -1903,5 +2192,417 @@ for page, colour in zip(book.pages, [True, False, True], strict=True):
             0,
             "streaming GDI print must validate printer/DEVMODE before pulling any Out page"
         );
+    }
+
+    #[test]
+    fn utf16_gdi_chunks_handles_boundaries_surrogates_and_32767_limit() {
+        // 空串与短串
+        assert!(utf16_gdi_chunks(&[]).next().is_none());
+        let short: Vec<u16> = "hello".encode_utf16().collect();
+        let short_chunks: Vec<&[u16]> = utf16_gdi_chunks(&short).collect();
+        assert_eq!(short_chunks, vec![short.as_slice()]);
+
+        // 恰好 8,192 码元：单块零切分
+        let exact_8192: Vec<u16> = "A".repeat(8192).encode_utf16().collect();
+        let exact_chunks: Vec<&[u16]> = utf16_gdi_chunks(&exact_8192).collect();
+        assert_eq!(exact_chunks.len(), 1);
+        assert_eq!(exact_chunks[0].len(), 8192);
+
+        // 8,193 码元：切成 8192 + 1
+        let over_by_one: Vec<u16> = "B".repeat(8193).encode_utf16().collect();
+        let over_chunks: Vec<usize> = utf16_gdi_chunks(&over_by_one).map(<[u16]>::len).collect();
+        assert_eq!(over_chunks, vec![8192, 1]);
+
+        // 代理对跨 8191..8192 边界：必须回退至 8191 保持高/低代理完整
+        let straddle_src = format!("{}😀tail", "a".repeat(8191));
+        let straddle_w: Vec<u16> = straddle_src.encode_utf16().collect();
+        assert_eq!(straddle_w.len(), 8191 + 2 + 4);
+        assert!((0xD800..=0xDBFF).contains(&straddle_w[8191]));
+        let straddle_chunks: Vec<&[u16]> = utf16_gdi_chunks(&straddle_w).collect();
+        assert_eq!(
+            straddle_chunks.iter().map(|c| c.len()).collect::<Vec<_>>(),
+            vec![8191, 6]
+        );
+        let rejoined: String = straddle_chunks
+            .iter()
+            .map(|c| {
+                assert!(c.len() <= GDI_EXT_TEXT_OUT_MAX_CHARS);
+                String::from_utf16(c).expect("chunk must not split UTF-16 surrogate pair")
+            })
+            .collect();
+        assert_eq!(rejoined, straddle_src);
+
+        // 代理对恰好结束于 8190..8191：不应多余回退，首块完整取 8192
+        let aligned_src = format!("{}😀x", "a".repeat(8190));
+        let aligned_w: Vec<u16> = aligned_src.encode_utf16().collect();
+        let aligned_chunks: Vec<&[u16]> = utf16_gdi_chunks(&aligned_w).collect();
+        assert_eq!(
+            aligned_chunks.iter().map(|c| c.len()).collect::<Vec<_>>(),
+            vec![8192, 1]
+        );
+        let aligned_rejoined: String = aligned_chunks
+            .iter()
+            .map(|c| String::from_utf16(c).expect("aligned surrogate chunk valid"))
+            .collect();
+        assert_eq!(aligned_rejoined, aligned_src);
+
+        // 连续多次跨界代理对
+        let multi_src = format!(
+            "{}😀{}🚀{}🎉end",
+            "a".repeat(8191),
+            "b".repeat(8189),
+            "c".repeat(8189)
+        );
+        let multi_w: Vec<u16> = multi_src.encode_utf16().collect();
+        let multi_chunks: Vec<&[u16]> = utf16_gdi_chunks(&multi_w).collect();
+        assert_eq!(
+            multi_chunks.iter().map(|c| c.len()).collect::<Vec<_>>(),
+            vec![8191, 8191, 8191, 5]
+        );
+        let multi_rejoined: String = multi_chunks
+            .iter()
+            .map(|c| String::from_utf16(c).expect("multi-boundary surrogate chunk valid"))
+            .collect();
+        assert_eq!(multi_rejoined, multi_src);
+
+        // Excel 单格上限 32,767 ASCII 与含代理对 32,767 码元
+        let max_ascii: Vec<u16> = "X".repeat(32_767).encode_utf16().collect();
+        let max_ascii_lens: Vec<usize> = utf16_gdi_chunks(&max_ascii).map(<[u16]>::len).collect();
+        assert_eq!(max_ascii_lens, vec![8192, 8192, 8192, 8191]);
+        assert_eq!(max_ascii_lens.iter().sum::<usize>(), 32_767);
+
+        let max_emoji_src = format!("a{}", "😀".repeat(16_383));
+        let max_emoji_w: Vec<u16> = max_emoji_src.encode_utf16().collect();
+        assert_eq!(max_emoji_w.len(), 32_767);
+        let max_emoji_chunks: Vec<&[u16]> = utf16_gdi_chunks(&max_emoji_w).collect();
+        assert_eq!(
+            max_emoji_chunks.iter().map(|c| c.len()).collect::<Vec<_>>(),
+            vec![8191, 8192, 8192, 8192]
+        );
+        let max_emoji_rejoined: String = max_emoji_chunks
+            .iter()
+            .map(|c| String::from_utf16(c).expect("32767 emoji chunk valid"))
+            .collect();
+        assert_eq!(max_emoji_rejoined, max_emoji_src);
+
+        // 畸形孤立高代理与最小块上限=1：保证严格前进不死循环
+        let mut lone_high = vec![0x0041u16; 8191];
+        lone_high.push(0xD800);
+        lone_high.push(0x0042);
+        let lone_chunks: Vec<&[u16]> = utf16_gdi_chunks(&lone_high).collect();
+        assert_eq!(
+            lone_chunks.iter().map(|c| c.len()).collect::<Vec<_>>(),
+            vec![8191, 2]
+        );
+        let flat: Vec<u16> = lone_chunks.into_iter().flatten().copied().collect();
+        assert_eq!(flat, lone_high);
+
+        let tiny = Utf16GdiChunks {
+            rest: &[0xD83D, 0xDE00],
+            max_units: 1,
+        };
+        assert_eq!(tiny.map(<[u16]>::len).collect::<Vec<_>>(), vec![1, 1]);
+
+        // 水平与旋转文本动态分块上限（避开 GDI 旋转字形 ~65,536 px 进距限制）
+        assert_eq!(gdi_ext_text_out_chunk_limit(-16, 0), GDI_EXT_TEXT_OUT_MAX_CHARS);
+        assert_eq!(gdi_ext_text_out_chunk_limit(-200, 0), GDI_EXT_TEXT_OUT_MAX_CHARS);
+        assert_eq!(gdi_ext_text_out_chunk_limit(-1, 250), GDI_EXT_TEXT_OUT_MAX_CHARS);
+        assert_eq!(gdi_ext_text_out_chunk_limit(0, 250), GDI_EXT_TEXT_OUT_MAX_CHARS);
+        assert_eq!(gdi_ext_text_out_chunk_limit(-16, 250), 2048);
+        assert_eq!(gdi_ext_text_out_chunk_limit(-64, 250), 512);
+        assert_eq!(gdi_ext_text_out_chunk_limit(-200, 250), 163);
+        assert_eq!(gdi_ext_text_out_chunk_limit(-350, -450), 93);
+        assert_eq!(gdi_ext_text_out_chunk_limit(-2000, 350), 16);
+        assert_eq!(gdi_ext_text_out_chunk_limit(-32_767, 250), 2);
+        assert_eq!(gdi_ext_text_out_chunk_limit(i32::MIN, 250), 2);
+
+        // 旋转收紧分块上限下同样不拆断代理对（h=-64 -> max_units=512，边界 511..512 处放代理对）
+        let rot_limit = gdi_ext_text_out_chunk_limit(-64, 250);
+        let rot_src = format!("{}😀rest", "w".repeat(rot_limit - 1));
+        let rot_w: Vec<u16> = rot_src.encode_utf16().collect();
+        let rot_chunks: Vec<&[u16]> = utf16_gdi_chunks_with_limit(&rot_w, rot_limit).collect();
+        assert_eq!(
+            rot_chunks.iter().map(|c| c.len()).collect::<Vec<_>>(),
+            vec![rot_limit - 1, 6]
+        );
+        let rot_rejoined: String = rot_chunks
+            .iter()
+            .map(|c| String::from_utf16(c).expect("rotated chunk must keep surrogate pair intact"))
+            .collect();
+        assert_eq!(rot_rejoined, rot_src);
+    }
+
+    #[test]
+    fn gdi_coord_conversion_saturates_and_clamps_extreme_values() {
+        let sx = 300.0_f32 / 72.0;
+        let sy = 300.0_f32 / 72.0;
+        let ph = 841.89_f32;
+
+        // 常规坐标精确映射
+        assert_eq!(pt_to_gdi_x(72.0, sx, 0), 300);
+        assert_eq!(pt_to_gdi_x(72.0, sx, 15), 285);
+        assert_eq!(pt_to_gdi_y(72.0, 842.0, 1.0, 20), 750);
+
+        // 极端正向/负向/NaN 坐标配合非零与极值偏移，永不 panic/回绕，始终位于 NT GDI 28 位安全区间
+        for &off in &[0, 128, -128, 2048, i32::MAX, i32::MIN] {
+            assert_eq!(pt_to_gdi_x(f32::MAX, sx, off), GDI_COORD_MAX);
+            assert_eq!(pt_to_gdi_x(1e15, sx, off), GDI_COORD_MAX);
+            assert_eq!(pt_to_gdi_x(f32::INFINITY, sx, off), GDI_COORD_MAX);
+            assert_eq!(pt_to_gdi_x(-1e15, sx, off), GDI_COORD_MIN);
+            assert_eq!(pt_to_gdi_x(f32::MIN, sx, off), GDI_COORD_MIN);
+            assert_eq!(pt_to_gdi_x(f32::NEG_INFINITY, sx, off), GDI_COORD_MIN);
+            assert_eq!(pt_to_gdi_x(f32::NAN, sx, off), 0);
+
+            // Y 轴反向（ph_pt - y_pt）
+            assert_eq!(pt_to_gdi_y(f32::MAX, ph, sy, off), GDI_COORD_MIN);
+            assert_eq!(pt_to_gdi_y(1e15, ph, sy, off), GDI_COORD_MIN);
+            assert_eq!(pt_to_gdi_y(f32::INFINITY, ph, sy, off), GDI_COORD_MIN);
+            assert_eq!(pt_to_gdi_y(-1e15, ph, sy, off), GDI_COORD_MAX);
+            assert_eq!(pt_to_gdi_y(f32::MIN, ph, sy, off), GDI_COORD_MAX);
+            assert_eq!(pt_to_gdi_y(f32::NEG_INFINITY, ph, sy, off), GDI_COORD_MAX);
+            assert_eq!(pt_to_gdi_y(f32::NAN, ph, sy, off), 0);
+        }
+
+        // 零坐标搭配极值偏移（i32::MIN / i32::MAX）经 saturating_sub 后正确夹紧
+        assert_eq!(pt_to_gdi_x(0.0, sx, i32::MIN), GDI_COORD_MAX);
+        assert_eq!(pt_to_gdi_x(0.0, sx, i32::MAX), GDI_COORD_MIN);
+        assert_eq!(pt_to_gdi_y(ph, ph, sy, i32::MIN), GDI_COORD_MAX);
+        assert_eq!(pt_to_gdi_y(ph, ph, sy, i32::MAX), GDI_COORD_MIN);
+
+        // band_visible_y 与 line_band_pad 饱和算术边界
+        assert!(band_visible_y(None, i32::MIN, i32::MAX, i32::MAX));
+        assert!(band_visible_y(Some(2048), 0, 100, 4));
+        assert!(!band_visible_y(Some(2048), -100, -10, 4));
+        assert!(!band_visible_y(Some(2048), 2060, 2100, 4));
+        assert!(band_visible_y(Some(2048), -100, 100, i32::MAX));
+        assert!(band_visible_y(Some(2048), 10, 20, i32::MIN));
+        assert!(band_visible_y(Some(i32::MAX), 0, 10, 4));
+
+        assert_eq!(line_band_pad(1.0, 1.0), 5);
+        assert_eq!(line_band_pad(0.0, sy), 4);
+        assert_eq!(line_band_pad(-5.0, sy), 4);
+        assert_eq!(line_band_pad(f32::NAN, sy), 4);
+        assert_eq!(line_band_pad(f32::INFINITY, 0.0), 4);
+        assert_eq!(line_band_pad(f32::MAX, sy), i32::MAX);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gdi_raster_renders_32767_char_text_and_long_watermark_and_restores_text_align() {
+        let mut out = Out::default();
+        let mut long_op = sheetcore::print::TextOp::simple(
+            12.0,
+            100.0,
+            12.0,
+            "A".repeat(32_767),
+            [0, 0, 0],
+            false,
+            false,
+            0.0,
+        );
+        long_op.clip = Some([10.0, 90.0, 280.0, 36.0]);
+        out.texts.push(long_op);
+        // 紧随超长文本后的短文本位于完全独立的 Y 区间且无裁剪：
+        // 若 TA_UPDATECP 未恢复或 SaveDC/RestoreDC 失衡，此条短文本会被推到屏幕外或被裁剪掉。
+        out.texts.push(sheetcore::print::TextOp::simple(
+            12.0,
+            24.0,
+            14.0,
+            "FOLLOWUP".into(),
+            [0, 0, 0],
+            true,
+            false,
+            0.0,
+        ));
+
+        let png = render_out_to_png_bytes(300.0, 140.0, 72, &out).expect("render 32767-char text");
+        let img = image::load_from_memory(&png).expect("decode png").to_rgb8();
+
+        let mut long_dark = 0usize;
+        for y in 14..50 {
+            for x in 10..290 {
+                let p = img.get_pixel(x, y);
+                if p[0] < 200 || p[1] < 200 || p[2] < 200 {
+                    long_dark += 1;
+                }
+            }
+        }
+        assert!(
+            long_dark > 50,
+            "32,767-char cell text must render visible pixels via chunked ExtTextOutW, got {long_dark}"
+        );
+
+        let mut followup_dark = 0usize;
+        for y in 95..128 {
+            for x in 10..160 {
+                let p = img.get_pixel(x, y);
+                if p[0] < 200 || p[1] < 200 || p[2] < 200 {
+                    followup_dark += 1;
+                }
+            }
+        }
+        assert!(
+            followup_dark > 20,
+            "subsequent text after chunked ExtTextOutW must render at its own (gx, gy), got {followup_dark}"
+        );
+
+        // 超长旋转水印同样不得因 >8,192 码元被 GDI 静默丢弃
+        let mut wm_out = Out::default();
+        wm_out.watermarks.push(sheetcore::print::WatermarkOp {
+            x: 20.0,
+            y: 30.0,
+            size: 16.0,
+            text: "W".repeat(9_000),
+            color: [20, 20, 20],
+            angle_deg: 25.0,
+            opacity: 0.8,
+        });
+        let wm_png = render_out_to_png_bytes(300.0, 140.0, 72, &wm_out).expect("render long watermark");
+        let wm_img = image::load_from_memory(&wm_png).expect("decode wm png").to_rgb8();
+        let wm_dark = wm_img
+            .pixels()
+            .filter(|p| p[0] < 240 || p[1] < 240 || p[2] < 240)
+            .count();
+        assert!(
+            wm_dark > 50,
+            "rotated >8,192-char watermark must render visible pixels, got {wm_dark}"
+        );
+
+        // 300 DPI 下大号旋转单元格文本（h_px = -64, esc = 250, 2,500 字符 > 1,024 旋转阈值）
+        let mut rot_out = Out::default();
+        rot_out.texts.push(sheetcore::print::TextOp::simple(
+            10.0,
+            15.0,
+            15.36,
+            "W".repeat(2_500),
+            [0, 0, 0],
+            false,
+            false,
+            25.0,
+        ));
+        let rot_png = render_out_to_png_bytes(100.0, 60.0, 300, &rot_out)
+            .expect("render 300dpi rotated long text");
+        let rot_img = image::load_from_memory(&rot_png)
+            .expect("decode 300dpi rotated png")
+            .to_rgb8();
+        let rot_dark = rot_img
+            .pixels()
+            .filter(|p| p[0] < 200 || p[1] < 200 || p[2] < 200)
+            .count();
+        assert!(
+            rot_dark > 500,
+            "300 DPI rotated text (h=-64, 2,500 chars) must render visible pixels via dynamic chunking, got {rot_dark}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gdi_raster_survives_extreme_emu_coordinates_without_panic() {
+        // 1) 页面外极端 EMU / NaN 图元不得引发溢出/panic，也不得污染或错误裁剪正常可见区域
+        let mut out = Out::default();
+        out.rects.push((f32::MAX, 10.0, 20.0, 20.0, [255, 0, 0]));
+        out.rects.push((-1e15, -1e15, 20.0, 20.0, [255, 0, 0]));
+        out.rects.push((f32::NAN, f32::NAN, 20.0, 20.0, [255, 0, 0]));
+        out.alpha_rects
+            .push((1e15, f32::MAX, 50.0, 50.0, [0, 255, 0], 0.5));
+        out.polys.push((
+            vec![(f32::MAX, -1e15), (-1e15, -1e15), (0.0, -2e15)],
+            [100, 100, 100],
+        ));
+        out.images.push((
+            f32::MAX,
+            -1e15,
+            f32::MAX,
+            f32::MAX,
+            "extreme.png".into(),
+            sheetcore::print::SharedImageBytes(std::sync::Arc::new(Vec::new())),
+            "png".into(),
+        ));
+        out.lines
+            .push((-1e15, f32::MAX, f32::MAX, f32::MAX, f32::MAX, [0, 0, 0]));
+        out.styled_lines.push(sheetcore::print::StyledLine {
+            x1: -1e15,
+            y1: -1e15,
+            x2: f32::MAX,
+            y2: -1e15,
+            width: f32::MAX,
+            color: [0, 0, 0],
+            dash: vec![f32::MAX; 24],
+        });
+        out.stroke_polys.push(sheetcore::print::StrokePoly {
+            pts: vec![(-1e15, -1e15), (f32::MAX, -1e15)],
+            width: f32::INFINITY,
+            color: [0, 0, 0],
+            dash: vec![f32::NAN],
+        });
+        let mut bad_text = sheetcore::print::TextOp::simple(
+            -1e15,
+            -1e15,
+            f32::MAX,
+            "extreme".into(),
+            [0, 0, 0],
+            false,
+            false,
+            f32::NAN,
+        );
+        bad_text.clip = Some([f32::MAX, -1e15, f32::NAN, f32::MAX]);
+        out.texts.push(bad_text);
+        out.watermarks.push(sheetcore::print::WatermarkOp {
+            x: f32::MAX,
+            y: -1e15,
+            size: f32::MAX,
+            text: "EXTREME".into(),
+            color: [120, 120, 120],
+            angle_deg: f32::INFINITY,
+            opacity: 0.3,
+        });
+        // 正常可见蓝色矩形用于确认极端图元不会破坏后续正常绘制
+        out.rects.push((20.0, 20.0, 60.0, 40.0, [20, 80, 200]));
+
+        let png = render_out_to_png_bytes(200.0, 120.0, 72, &out).expect("render extreme coords");
+        let img = image::load_from_memory(&png).expect("decode png").to_rgb8();
+        assert_eq!(img.get_pixel(50, 80).0, [20, 80, 200]);
+
+        // 2) 横跨画布的对角极值/NaN 线与多边形同样不得触发溢出或 GDI 异常
+        let mut crossing = Out::default();
+        crossing.polys.push((
+            vec![(f32::MAX, -1e15), (-1e15, f32::MAX), (f32::NAN, 0.0)],
+            [100, 100, 100],
+        ));
+        crossing
+            .lines
+            .push((-1e15, f32::MAX, f32::MAX, -1e15, f32::MAX, [0, 0, 0]));
+        crossing.styled_lines.push(sheetcore::print::StyledLine {
+            x1: f32::NAN,
+            y1: -1e15,
+            x2: f32::MAX,
+            y2: f32::INFINITY,
+            width: f32::MAX,
+            color: [0, 0, 0],
+            dash: vec![f32::MAX; 24],
+        });
+        let crossing_png =
+            render_out_to_png_bytes(200.0, 120.0, 72, &crossing).expect("render crossing extremes");
+        assert!(crossing_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dib_band_validates_dimensions_and_gdi_handle_sentinel() {
+        assert!(!win_gdi::is_valid_gdi_obj(std::ptr::null_mut()));
+        assert!(!win_gdi::is_valid_gdi_obj(win_gdi::HGDI_ERROR));
+        assert!(win_gdi::is_valid_gdi_obj(1usize as win_gdi::HGDIOBJ));
+
+        assert!(DibBand::new(0, 16).is_err());
+        assert!(DibBand::new(16, 0).is_err());
+        assert!(DibBand::new(u32::MAX, 16).is_err());
+        assert!(DibBand::new(16, (i32::MAX as u32) + 1).is_err());
+
+        let band = DibBand::new(32, 24).expect("valid 32x24 DIB band");
+        assert!(!band.hdc.is_null());
+        assert!(!band.hbmp.is_null());
+        assert!(!band.bits.is_null());
+        assert!(win_gdi::is_valid_gdi_obj(band.old));
+        assert_eq!(band.bytes(24).len(), 32 * 24 * 4);
     }
 }

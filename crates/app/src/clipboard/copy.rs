@@ -736,7 +736,10 @@ impl SheetApp {
             } else { None };
             self.retire_previous_clipboard();
             if owner.is_some() {
-                self.clipboard.clip_seq = current_os_clipboard_seq();
+                // Delayed clipboard rendering increments Win32 `GetClipboardSequenceNumber()`
+                // on `WM_RENDERFORMAT` while CELLAN remains the clipboard owner; rely on
+                // `deferred_clip_current()` (`GetClipboardOwner()`) instead of a pre-render seq.
+                self.clipboard.clip_seq = None;
                 self.clipboard.clip_seq_pending_sync = false;
             } else {
                 self.clipboard.clip_seq = None;
