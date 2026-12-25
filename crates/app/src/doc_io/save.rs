@@ -1064,11 +1064,7 @@ fn save_after_media<H: DocIoHost>(
     let deps_for_save = host.fresh_deps_for_worker();
     let revision_barrier = host.revision_barrier();
     let (c, a) = host.io_mut();
-    if c.doc.collab.media.has_pending()
-        || c.doc.collab.media.failed_count() > 0
-        || !unhydrated_remote_picture_parts(c.wb).is_empty()
-        || c.doc.collab.media.has_unhydrated_remote_dispimg(c.wb)
-    {
+    if has_unhydrated_remote_media(c.wb, &c.doc.collab.media) {
         *c.status = "仍有远端图片未同步完成或拉取失败，已取消自动另存".into();
         return;
     }
@@ -1426,6 +1422,18 @@ pub(crate) fn unhydrated_remote_picture_parts(wb: &Workbook) -> Vec<String> {
             !tail.eq_ignore_ascii_case("NULL")
         })
         .collect()
+}
+
+/// Returns `true` when remote collaboration pictures or `DISPIMG` cell images are still
+/// pending, failed to download, or missing local bytes on this workbook.
+pub(crate) fn has_unhydrated_remote_media(
+    wb: &Workbook,
+    media: &crate::collab_media::GuestMediaState,
+) -> bool {
+    media.has_pending()
+        || media.failed_count() > 0
+        || !unhydrated_remote_picture_parts(wb).is_empty()
+        || media.has_unhydrated_remote_dispimg(wb)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1877,6 +1885,8 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         // A room hosts a particular file. Future saves of this
                         // copy must never acknowledge a write to the old path.
                         leave_source = previous_host_path;
+                        c.doc.collab.delegated_save_pending = None;
+                        c.tasks.queued_save_requesters.clear();
                         clear_collab_join_notices = true;
                         *a.recent_cache = None;
                         let uid = *c.doc_uid;
@@ -2016,10 +2026,16 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                 }
                 Err(error) => {
                     let detail = format_save_error_detail(c.wb, error);
-                    if !save_requesters.is_empty()
+                    let mut all_requesters = save_requesters;
+                    for site in std::mem::take(&mut c.tasks.queued_save_requesters) {
+                        if !all_requesters.contains(&site) {
+                            all_requesters.push(site);
+                        }
+                    }
+                    if !all_requesters.is_empty()
                         && let Some(net) = c.net.as_ref().filter(|n| n.hosting)
                     {
-                        for site in save_requesters {
+                        for site in all_requesters {
                             net.reject_save_request(site, format!("主持人保存失败：{detail}"));
                         }
                     }
@@ -2112,6 +2128,8 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             if let Some(source) = previous_host_path.as_deref() {
                                 H::stop_parked_doc_session_at(doc, Some(source));
                             }
+                            doc.state.collab.delegated_save_pending = None;
+                            doc.core.tasks.queued_save_requesters.clear();
                             doc.state.load.clear_notice_tag("collab_fw_blocked");
                             doc.state.load.clear_notice_tag("collab_join_blocked_dirty");
                             doc.state.load.clear_notice_tag("collab_join_denied");
@@ -2265,10 +2283,16 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                     }
                     Err(error) => {
                         let detail = format_save_error_detail(&doc.core.wb, error);
-                        if !save_requesters.is_empty()
+                        let mut all_requesters = save_requesters;
+                        for site in std::mem::take(&mut doc.core.tasks.queued_save_requesters) {
+                            if !all_requesters.contains(&site) {
+                                all_requesters.push(site);
+                            }
+                        }
+                        if !all_requesters.is_empty()
                             && let Some(net) = doc.core.net.as_ref().filter(|n| n.hosting)
                         {
-                            for site in save_requesters {
+                            for site in all_requesters {
                                 net.reject_save_request(site, format!("主持人保存失败：{detail}"));
                             }
                         }
@@ -2715,6 +2739,7 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
     let mut large_running = false;
     let mut other_saving = false;
     let mut host_writes_pending = false;
+    let mut media_hydration_pending = false;
     for index in 0..tab_count {
         let active = {
             let (c, a) = host.io_mut();
@@ -2724,8 +2749,8 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                 TabSlot::Parked(doc) => &doc.core.tasks,
             };
             large_running |= tasks.large_autosave_running;
-            other_saving |= tasks.saving.is_some() || tasks.save_after_recalc;
-            let (uid, enabled) = match &c.workspace.tabs[index] {
+            other_saving |= tasks.saving.is_some() || (active && tasks.save_after_recalc);
+            let (uid, enabled, media_blocked, media_downloading) = match &c.workspace.tabs[index] {
                 TabSlot::Active => {
                     let enabled = a.autosave || c.tasks.manual_save_queued;
                     let allowed = match &*c.net {
@@ -2760,7 +2785,12 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                             }
                         }
                     };
-                    (*c.doc_uid, allowed)
+                    (
+                        *c.doc_uid,
+                        allowed,
+                        has_unhydrated_remote_media(c.wb, &c.doc.collab.media),
+                        c.doc.collab.media.has_pending(),
+                    )
                 }
                 TabSlot::Parked(doc) => {
                     if doc.state.calc.parked_pivot.is_some() { continue; }
@@ -2808,7 +2838,12 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                             }
                         }
                     };
-                    (doc.core.doc_uid, allowed)
+                    (
+                        doc.core.doc_uid,
+                        allowed,
+                        has_unhydrated_remote_media(&doc.core.wb, &doc.state.collab.media),
+                        doc.state.collab.media.has_pending(),
+                    )
                 }
             };
             let is_closing = c.workspace.save_all_before_exit
@@ -2817,6 +2852,10 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
             // A deferred Ctrl+S already owns this document's next save.
             let deferred_manual = active && c.tasks.save_after_recalc;
             if !enabled || is_closing || deferred_manual || (active && pivot_running) {
+                continue;
+            }
+            if media_blocked {
+                media_hydration_pending |= media_downloading;
                 continue;
             }
             let last_typing = a.last_typing_input;
@@ -2907,6 +2946,8 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
 
     if host_writes_pending && let Some(ctx) = ctx {
         ctx.request_repaint_after(Duration::from_millis(16));
+    } else if media_hydration_pending && let Some(ctx) = ctx {
+        ctx.request_repaint_after(Duration::from_millis(200));
     }
 
     for (index, active) in ready {
@@ -2927,7 +2968,7 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
         let (c, a) = host.io_mut();
         let my_name = a.my_name.to_string();
         let mut kp_cache = a.audit_keypair.clone();
-        let (wb, tasks, diagnostic, generation, deps) = match &mut c.workspace.tabs[index] {
+        let (wb, tasks, net, diagnostic, generation, deps) = match &mut c.workspace.tabs[index] {
             TabSlot::Active => {
                 H::sync_audit_undo_steps(
                     c.wb,
@@ -2951,6 +2992,7 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                 (
                     &mut *c.wb,
                     &mut *c.tasks,
+                    c.net.as_ref(),
                     c.doc.load.load_diag.as_ref(),
                     *c.doc_gen,
                     active_deps_for_save,
@@ -2980,6 +3022,7 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                 (
                     &mut doc.core.wb,
                     &mut doc.core.tasks,
+                    doc.core.net.as_ref(),
                     doc.state.load.load_diag.as_ref(),
                     doc.core.doc_gen,
                     parked_deps,
@@ -3012,6 +3055,14 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
             }
             Err(error) => {
                 tasks.manual_save_queued = false;
+                let rejected = std::mem::take(&mut tasks.queued_save_requesters);
+                if !rejected.is_empty()
+                    && let Some(host_net) = net.filter(|n| n.hosting)
+                {
+                    for site in rejected {
+                        host_net.reject_save_request(site, format!("主持人保存失败：{error}"));
+                    }
+                }
                 let delay = std::time::Duration::from_secs(12);
                 tasks.autosave_retry_at = Some(std::time::Instant::now() + delay);
                 *c.status = error;
@@ -3237,10 +3288,16 @@ pub(crate) fn advance_save_and_exit<H: DocIoHost>(host: &mut H, ctx: &egui::Cont
         tabs::drain_batch_close_queue(host);
     }
     let (c, _) = host.io_mut();
+    let has_queued_manual = c.tasks.manual_save_queued
+        || c.workspace
+            .tabs
+            .iter()
+            .any(|t| matches!(t, TabSlot::Parked(doc) if doc.core.tasks.manual_save_queued));
     if c.workspace.save_all_before_exit
         || !c.workspace.pending_tab_closes.is_empty()
         || !c.workspace.batch_close_queue.is_empty()
         || c.tasks.save_after_recalc
+        || has_queued_manual
     {
         ctx.request_repaint_after(std::time::Duration::from_millis(60));
     }
@@ -3368,7 +3425,11 @@ pub(crate) fn save_all_open_tabs<H: DocIoHost>(host: &mut H) {
         }
         save_committed(host, false, None);
         let (c, _) = host.io_ref();
-        if c.tasks.saving.is_some() || c.tasks.save_after_recalc || !c.wb.dirty {
+        if c.tasks.saving.is_some()
+            || c.tasks.save_after_recalc
+            || c.tasks.manual_save_queued
+            || !c.wb.dirty
+        {
             started += 1;
         }
     }
@@ -3650,6 +3711,26 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
             return;
         }
         PreAction::Proceed { uid, original } => {
+            let media_blocked = {
+                let (c, _) = host.io_ref();
+                match &c.workspace.tabs[idx] {
+                    TabSlot::Active => has_unhydrated_remote_media(c.wb, &c.doc.collab.media),
+                    TabSlot::Parked(doc) => {
+                        has_unhydrated_remote_media(&doc.core.wb, &doc.state.collab.media)
+                    }
+                }
+            };
+            if media_blocked {
+                pause_close(
+                    host,
+                    uid,
+                    Some(
+                        "仍有远端图片或单元格图片尚未同步完成或拉取失败，已暂停关闭保存以避免丢失图片；请等待同步完成后重试或重新连接协作。"
+                            .into(),
+                    ),
+                );
+                return;
+            }
             if idx == active_tab && active_calculation_in_flight(host) {
                 // Let the running calculation land first; `advance_save_and_exit` retries every
                 // frame (60 ms) and the save then writes the adopted results without recalculating.
@@ -3797,5 +3878,331 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
     };
     if let Err(error) = result {
         pause_close(host, uid, Some(error));
+    }
+}
+
+#[cfg(test)]
+mod save_ocr_h15_m17_tests {
+    use super::*;
+    use crate::SheetApp;
+    use sheetcore::model::{Cell, Value};
+
+    fn make_saved_xlsx(path: &Path, val: f64, formula: Option<&str>) {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(val),
+                formula: None,
+            },
+        );
+        if let Some(f) = formula {
+            wb.sheets[0].set(
+                0,
+                1,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some(f.into()),
+                },
+            );
+        }
+        sheetcore::xlsx::save_atomic(path, &wb).unwrap();
+    }
+
+    fn wait_for_tab_saves_done(app: &mut SheetApp, ctx: &egui::Context, timeout_secs: u64) {
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        while Instant::now() < deadline {
+            app.poll_parked_pivot_refreshes(ctx);
+            tick_autosave(app, Some(ctx));
+            poll_save(app);
+            let any_pending = app.tasks.saving.is_some()
+                || app.tasks.manual_save_queued
+                || app.tasks.save_after_recalc
+                || app.workspace.tabs.iter().any(|t| match t {
+                    TabSlot::Active => false,
+                    TabSlot::Parked(doc) => {
+                        doc.core.tasks.saving.is_some()
+                            || doc.core.tasks.manual_save_queued
+                            || doc.core.tasks.save_after_recalc
+                            || doc
+                                .state
+                                .calc
+                                .parked_pivot
+                                .as_ref()
+                                .is_some_and(|p| p.has_pending_save())
+                    }
+                });
+            if !any_pending {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn h15_switch_tab_converts_save_after_recalc_to_manual_queue_and_completes_while_parked() {
+        let env = crate::test_env::TestEnv::new("save-ocr-h15-switch-tab");
+        let p0 = env.path("book0.xlsx");
+        let p1 = env.path("book1.xlsx");
+        make_saved_xlsx(&p0, 10.0, Some("=A1*2"));
+        make_saved_xlsx(&p1, 20.0, None);
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.app.autosave = false;
+        app.doc.collab.auto_share = false;
+        app.workspace.has_open_workbook = true;
+        app.wb = sheetcore::xlsx::load(&p0).unwrap();
+        let tab0_uid = app.doc_uid;
+
+        app.open_in_new_tab(PathBuf::new());
+        app.doc.collab.auto_share = false;
+        app.wb = sheetcore::xlsx::load(&p1).unwrap();
+        // Switch back to tab 0 so tab 0 is active.
+        tabs::switch_tab(&mut *app, 0);
+        assert_eq!(app.doc_uid, tab0_uid);
+
+        // Edit tab 0 and simulate an in-flight background recalc so Ctrl+S defers to `save_after_recalc`.
+        app.wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(42.0),
+                formula: None,
+            },
+        );
+        app.wb.dirty = true;
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.doc.calc.bg_recalc_rx = Some(rx);
+        assert!(active_calculation_in_flight(&*app));
+
+        save_committed(&mut *app, false, None);
+        assert!(app.tasks.save_after_recalc, "Ctrl+S during bg recalc must set save_after_recalc");
+        assert!(app.tasks.saving.is_none());
+
+        // Switching to tab 1 cancels tab 0's bg recalc and MUST never strand `save_after_recalc == true`
+        // on the parked tab; it hands off to parked background dispatch so the manual save completes.
+        tabs::switch_tab(&mut *app, 1);
+        let TabSlot::Parked(parked0) = &app.workspace.tabs[0] else {
+            panic!("tab 0 must be parked after switching to tab 1");
+        };
+        assert!(
+            !parked0.core.tasks.save_after_recalc,
+            "H15: parked tab must never retain save_after_recalc == true"
+        );
+        assert!(
+            parked0.core.tasks.manual_save_queued
+                || parked0
+                    .state
+                    .calc
+                    .parked_pivot
+                    .as_ref()
+                    .is_some_and(|p| p.has_pending_save()),
+            "H15: parked tab must hand off save_after_recalc to parked save dispatch"
+        );
+
+        // Even with autosave=false, background polling dispatches and completes tab 0's save while parked.
+        wait_for_tab_saves_done(&mut *app, &ctx, 15);
+        let TabSlot::Parked(parked0) = &app.workspace.tabs[0] else {
+            panic!("tab 0 must remain parked");
+        };
+        assert!(!parked0.core.wb.dirty, "H15: parked tab must finish saving");
+        assert!(!parked0.core.tasks.save_after_recalc);
+        assert!(!parked0.core.tasks.manual_save_queued);
+        assert!(parked0.state.calc.parked_pivot.is_none());
+        assert!(
+            tabs::can_rename_tab(&*app, tab0_uid).is_ok(),
+            "H15: parked tab rename must be unblocked once save finishes"
+        );
+        let reloaded = sheetcore::xlsx::load(&p0).unwrap();
+        assert_eq!(reloaded.sheet(0).value(0, 0), Value::Number(42.0));
+
+        // Also verify direct `manual_save_queued` dispatch on a parked tab with `autosave = false`.
+        if let TabSlot::Parked(parked0) = &mut app.workspace.tabs[0] {
+            parked0.core.wb.sheets[0].set(
+                0,
+                0,
+                Cell {
+                    value: Value::Number(84.0),
+                    formula: None,
+                },
+            );
+            parked0.core.wb.dirty = true;
+            parked0.core.tasks.manual_save_queued = true;
+        }
+        wait_for_tab_saves_done(&mut *app, &ctx, 15);
+        assert_eq!(
+            sheetcore::xlsx::load(&p0).unwrap().sheet(0).value(0, 0),
+            Value::Number(84.0)
+        );
+    }
+
+    #[test]
+    fn h15_save_all_open_tabs_does_not_strand_parked_recalc_tab() {
+        let env = crate::test_env::TestEnv::new("save-ocr-h15-save-all");
+        let p0 = env.path("clean_active.xlsx");
+        let p1 = env.path("dirty_parked_recalc.xlsx");
+        make_saved_xlsx(&p0, 1.0, None);
+        make_saved_xlsx(&p1, 5.0, Some("=A1+100"));
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.app.autosave = false;
+        app.doc.collab.auto_share = false;
+        app.workspace.has_open_workbook = true;
+        app.wb = sheetcore::xlsx::load(&p0).unwrap();
+        let orig_uid = app.doc_uid;
+
+        app.open_in_new_tab(PathBuf::new());
+        app.doc.collab.auto_share = false;
+        app.wb = sheetcore::xlsx::load(&p1).unwrap();
+        let tab1_uid = app.doc_uid;
+        app.wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(77.0),
+                formula: None,
+            },
+        );
+        app.wb.dirty = true;
+        app.tasks.needs_full = true;
+
+        // Park tab 1 and make tab 0 active (clean).
+        tabs::switch_tab(&mut *app, 0);
+        assert_eq!(app.doc_uid, orig_uid);
+
+        save_all_open_tabs(&mut *app);
+        assert_eq!(app.doc_uid, orig_uid, "save_all_open_tabs must restore original active tab");
+        assert!(
+            app.status.contains('1'),
+            "save_all_open_tabs must accurately report 1 started workbook: {}",
+            app.status
+        );
+
+        let TabSlot::Parked(parked1) = &app.workspace.tabs[1] else {
+            panic!("tab 1 must be parked");
+        };
+        assert!(
+            !parked1.core.tasks.save_after_recalc,
+            "H15: save_all_open_tabs must not strand parked tab in save_after_recalc == true"
+        );
+        assert!(
+            parked1.core.tasks.saving.is_some()
+                || parked1.core.tasks.manual_save_queued
+                || parked1
+                    .state
+                    .calc
+                    .parked_pivot
+                    .as_ref()
+                    .is_some_and(|p| p.has_pending_save())
+                || !parked1.core.wb.dirty,
+            "H15: parked tab must either be saving or queued for immediate background dispatch"
+        );
+
+        wait_for_tab_saves_done(&mut *app, &ctx, 15);
+        let TabSlot::Parked(parked1) = &app.workspace.tabs[1] else {
+            panic!("tab 1 must remain parked");
+        };
+        assert!(!parked1.core.wb.dirty, "H15: parked tab 1 must complete saving");
+        assert!(
+            tabs::can_rename_tab(&*app, tab1_uid).is_ok(),
+            "H15: parked tab 1 must be renamable after save completes"
+        );
+        let reloaded = sheetcore::xlsx::load(&p1).unwrap();
+        assert_eq!(reloaded.sheet(0).value(0, 0), Value::Number(77.0));
+        assert_eq!(reloaded.sheet(0).value(0, 1), Value::Number(177.0));
+    }
+
+    #[test]
+    fn m17_autosave_and_close_save_guard_unhydrated_remote_dispimg_and_pending_media() {
+        let env = crate::test_env::TestEnv::new("save-ocr-m17-media-guards");
+        let local_copy = env.path("guest_local_copy.xlsx");
+        make_saved_xlsx(&local_copy, 100.0, None);
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.app.autosave = true;
+        app.doc.collab.auto_share = false;
+        app.workspace.has_open_workbook = true;
+        app.wb = sheetcore::xlsx::load(&local_copy).unwrap();
+        let uid = app.doc_uid;
+
+        // Place a remote DISPIMG formula without local bytes and register it as unhydrated.
+        app.wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some(r#"=DISPIMG("ID_M17_MISSING",1)"#.into()),
+            },
+        );
+        app.wb.dirty = true;
+        app.tasks.manual_save_queued = true;
+        app.doc.collab.media.reset_from_manifest(
+            9,
+            true,
+            Vec::new(),
+            vec![crate::collab_media::PendingCellImageMeta {
+                id: "ID_M17_MISSING".into(),
+                ext: "png".into(),
+                alt: "missing".into(),
+                width: 16,
+                height: 16,
+                sha256: [0xAB; 32],
+                byte_len: 64,
+                needs_fetch: true,
+            }],
+            false,
+        );
+        assert!(has_unhydrated_remote_media(&app.wb, &app.doc.collab.media));
+
+        // 1) tick_autosave MUST defer (must not overwrite disk with broken cell image).
+        tick_autosave(&mut *app, Some(&ctx));
+        assert!(
+            app.tasks.saving.is_none(),
+            "M17: tick_autosave must not dispatch save while remote DISPIMG/media is pending"
+        );
+        assert_eq!(
+            sheetcore::xlsx::load(&local_copy).unwrap().sheet(0).value(0, 0),
+            Value::Number(100.0)
+        );
+
+        // 2) Even after clearing pending queue (simulating detached guest retaining unhydrated DISPIMG),
+        //    both tick_autosave and save_closing_document must still block.
+        app.doc.collab.media.clear_keeping_unhydrated_remote_dispimg();
+        assert!(!app.doc.collab.media.has_pending());
+        assert!(app.doc.collab.media.has_unhydrated_remote_dispimg(&app.wb));
+
+        tick_autosave(&mut *app, None);
+        assert!(
+            app.tasks.saving.is_none(),
+            "M17: tick_autosave must defer when detached guest still has unhydrated remote DISPIMG"
+        );
+
+        app.workspace.pending_tab_closes.push(uid);
+        save_closing_document(&mut *app, 0, false);
+        assert!(
+            app.tasks.saving.is_none(),
+            "M17: save_closing_document must not save broken remote DISPIMG"
+        );
+        assert_eq!(
+            app.workspace.tab_close_confirm,
+            Some(uid),
+            "M17: save_closing_document must pause close on unhydrated remote DISPIMG"
+        );
+        assert!(
+            app.workspace
+                .close_save_error
+                .as_deref()
+                .is_some_and(|m| m.contains("图片")),
+            "M17: close_save_error must explain missing images, got {:?}",
+            app.workspace.close_save_error
+        );
+        assert_eq!(
+            sheetcore::xlsx::load(&local_copy).unwrap().sheet(0).value(0, 0),
+            Value::Number(100.0)
+        );
     }
 }

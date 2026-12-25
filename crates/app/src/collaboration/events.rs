@@ -2665,6 +2665,7 @@ impl SheetApp {
                     self.doc.collab.my_lock = None;
                     self.doc.collab.requested_lock = None;
                     self.doc.collab.pending_edit = None;
+                    self.doc.collab.delegated_save_pending = None;
                     self.doc.collab.room_lost = false;
                     self.doc.collab.joined_doc = false;
                     // SnapshotEnd advances the generation later. A queued F9 receipt
@@ -4001,11 +4002,13 @@ impl SheetApp {
                                             .into(),
                                     );
                                 }
-                            } else {
-                                self.tasks.manual_save_queued |= self.wb.dirty;
-                                if !self.tasks.pending_save_requesters.contains(&site) {
-                                    self.tasks.pending_save_requesters.push(site);
+                            } else if self.wb.dirty {
+                                self.tasks.manual_save_queued = true;
+                                if !self.tasks.queued_save_requesters.contains(&site) {
+                                    self.tasks.queued_save_requesters.push(site);
                                 }
+                            } else if !self.tasks.pending_save_requesters.contains(&site) {
+                                self.tasks.pending_save_requesters.push(site);
                             }
                         } else if self.wb.dirty {
                             if self.wb.document_signature_source.is_some() {
@@ -4068,8 +4071,19 @@ impl SheetApp {
                                     }
                                 }
                                 Err(msg) => {
+                                    let mut rejected = vec![site];
+                                    for queued in std::mem::take(&mut self.tasks.queued_save_requesters) {
+                                        if !rejected.contains(&queued) {
+                                            rejected.push(queued);
+                                        }
+                                    }
                                     if let Some(net) = self.net.as_ref() {
-                                        net.reject_save_request(site, format!("主持人保存失败：{msg}"));
+                                        for req_site in rejected {
+                                            net.reject_save_request(
+                                                req_site,
+                                                format!("主持人保存失败：{msg}"),
+                                            );
+                                        }
                                     }
                                     self.status = msg;
                                 }
@@ -4091,7 +4105,16 @@ impl SheetApp {
                     }
                 }
                 net::NetEvent::SaveRejected { reason } => {
-                    self.doc.collab.delegated_save_pending = None;
+                    let pending_uid = self
+                        .doc
+                        .collab
+                        .delegated_save_pending
+                        .take()
+                        .map(|(u, _)| u)
+                        .unwrap_or(self.doc_uid);
+                    if self.closing_document(pending_uid) {
+                        self.pause_close(pending_uid, Some(reason.clone()));
+                    }
                     self.set_status_warn(reason);
                 }
                 net::NetEvent::AuditModeRequested { site, name, strict } => {
@@ -7552,6 +7575,304 @@ mod ocr_media_collab_tests {
             "guest Save-As finishes without lockout",
             |_, g| g.tasks.saving.is_none() && save_path.exists(),
         );
+
+        guest.leave_session();
+        host.leave_session();
+    }
+}
+
+#[cfg(test)]
+mod save_ocr_h16_m16_tests {
+    use super::*;
+    use eframe::egui;
+    use sheetcore::model::{Cell, Value};
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    fn connect_host_and_guest(
+        env: &crate::test_env::TestEnv,
+        ctx: &egui::Context,
+        shared_path: Option<&std::path::Path>,
+    ) -> (Box<SheetApp>, Box<SheetApp>) {
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let mut host = SheetApp::new_with_context(ctx, None);
+        let mut guest = SheetApp::new_with_context(ctx, None);
+        host.workspace.has_open_workbook = true;
+        guest.workspace.has_open_workbook = true;
+        host.app.autosave = false;
+        guest.app.autosave = false;
+        host.doc.collab.auto_share = false;
+        guest.doc.collab.auto_share = false;
+        if let Some(p) = shared_path {
+            host.wb = sheetcore::xlsx::load(p).unwrap();
+            guest.wb = sheetcore::xlsx::load(p).unwrap();
+        }
+        host.start_host();
+        let (addr, secret) = host.active_share_addr_and_secret();
+        let addr = addr.expect("host addr");
+        guest.dialogs.collab_chart_app.join_addr =
+            crate::session_lock::format_share_link(&addr, &secret);
+        guest.join_shared();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            host.poll_net();
+            guest.poll_net();
+            if guest.doc.collab.joined_doc
+                && !guest.doc.collab.in_snapshot
+                && guest.net.as_ref().is_some_and(|n| n.is_live())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(guest.doc.collab.joined_doc, "guest must join room");
+        (host, guest)
+    }
+
+    #[test]
+    fn h16_save_rejected_pauses_closing_guest_without_retry_storm() {
+        let env = crate::test_env::TestEnv::new("save-ocr-h16-save-rejected");
+        let shared = env.path("shared_h16.xlsx");
+        let mut init_wb = sheetcore::Workbook::new_blank();
+        init_wb.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        sheetcore::xlsx::save_atomic(&shared, &init_wb).unwrap();
+
+        let ctx = egui::Context::default();
+        let (mut host, mut guest) = connect_host_and_guest(&env, &ctx, Some(&shared));
+        let guest_uid = guest.doc_uid;
+        guest.wb.dirty = true;
+        guest.workspace.pending_tab_closes.push(guest_uid);
+        guest.doc.collab.delegated_save_pending = Some((guest_uid, Instant::now()));
+
+        // Deliver SaveRejected to closing guest.
+        guest.net.as_ref().unwrap().inject_event_for_test(
+            net::NetEvent::SaveRejected {
+                reason: "主持人已取消签名保存".into(),
+            },
+        );
+        guest.poll_net();
+
+        assert!(guest.doc.collab.delegated_save_pending.is_none());
+        assert_eq!(
+            guest.workspace.tab_close_confirm,
+            Some(guest_uid),
+            "H16: SaveRejected while closing must pause close on the guest tab"
+        );
+        assert!(
+            guest.workspace.pending_tab_closes.is_empty(),
+            "H16: pending_tab_closes must be cleared by pause_close"
+        );
+        assert_eq!(
+            guest.workspace.close_save_error.as_deref(),
+            Some("主持人已取消签名保存")
+        );
+
+        // Stepping advance_save_and_exit repeatedly must NOT re-issue delegated SaveReq.
+        for _ in 0..5 {
+            crate::doc_io::save::advance_save_and_exit(&mut *guest, &ctx);
+            assert!(
+                guest.doc.collab.delegated_save_pending.is_none(),
+                "H16: advance_save_and_exit must not retry SaveReq after pause_close"
+            );
+        }
+
+        // Also verify whole-window exit (`save_all_before_exit`) pauses cleanly.
+        guest.workspace.tab_close_confirm = None;
+        guest.workspace.close_save_error = None;
+        guest.workspace.save_all_before_exit = true;
+        guest.doc.collab.delegated_save_pending = Some((guest_uid, Instant::now()));
+        guest.net.as_ref().unwrap().inject_event_for_test(
+            net::NetEvent::SaveRejected {
+                reason: "主持人文件被占用".into(),
+            },
+        );
+        guest.poll_net();
+        assert!(!guest.workspace.save_all_before_exit);
+        assert!(guest.workspace.resume_exit_after_close_choice);
+        assert_eq!(guest.workspace.tab_close_confirm, Some(guest_uid));
+
+        guest.leave_session();
+        host.leave_session();
+    }
+
+    #[test]
+    fn m16_session_transitions_clear_delegated_save_pending() {
+        let env = crate::test_env::TestEnv::new("save-ocr-m16-delegated-clear");
+        let p_orig = env.path("orig.xlsx");
+        let p_copy = env.path("saved_copy.xlsx");
+        let wb0 = sheetcore::Workbook::new_blank();
+        sheetcore::xlsx::save_atomic(&p_orig, &wb0).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.doc.collab.auto_share = false;
+        app.workspace.has_open_workbook = true;
+        app.wb = sheetcore::xlsx::load(&p_orig).unwrap();
+        let uid = app.doc_uid;
+
+        // 1) exit_collab_session_at (no-net LeaveRoom path)
+        app.doc.collab.delegated_save_pending = Some((uid, Instant::now()));
+        app.leave_session();
+        assert!(app.doc.collab.delegated_save_pending.is_none());
+        assert!(crate::doc_io::tabs::can_rename_tab(&*app, uid).is_ok());
+
+        // 2) handle_protocol_mismatch_rejection
+        app.doc.collab.delegated_save_pending = Some((uid, Instant::now()));
+        app.handle_protocol_mismatch_rejection("协议不兼容".into());
+        assert!(app.doc.collab.delegated_save_pending.is_none());
+
+        // 3) finish_guest_promotion
+        app.doc.collab.delegated_save_pending = Some((uid, Instant::now()));
+        app.finish_guest_promotion();
+        assert!(app.doc.collab.delegated_save_pending.is_none());
+
+        // 4) exit_parked_collab_session
+        app.open_in_new_tab(PathBuf::new());
+        if let crate::doc_session::TabSlot::Parked(doc) = &mut app.workspace.tabs[0] {
+            doc.state.collab.delegated_save_pending = Some((uid, Instant::now()));
+            SheetApp::exit_parked_collab_session(
+                doc,
+                crate::collab_outbox::SessionExitReason::CloseBackgroundTab,
+                None,
+                Duration::from_millis(50),
+            );
+            assert!(doc.state.collab.delegated_save_pending.is_none());
+        } else {
+            panic!("tab 0 must be parked");
+        }
+        crate::doc_io::tabs::switch_tab(&mut *app, 0);
+
+        // 5) NetEvent::Welcome on live connection clears stale delegated_save_pending
+        let (mut host, mut guest) = connect_host_and_guest(&env, &ctx, Some(&p_orig));
+        guest.doc.collab.delegated_save_pending = Some((guest.doc_uid, Instant::now()));
+        guest.net.as_ref().unwrap().inject_event_for_test(net::NetEvent::Welcome {
+            room_id: "reconnected-room".into(),
+            peers: Vec::new(),
+            delta_sync: false,
+            clock: 1,
+        });
+        guest.poll_net();
+        assert!(guest.doc.collab.delegated_save_pending.is_none());
+
+        // 6) Save As to a new path clears delegated_save_pending upon poll_save
+        app.doc.collab.delegated_save_pending = Some((app.doc_uid, Instant::now()));
+        let target = sheetcore::xlsx::SaveTarget::new_file(&p_copy).unwrap();
+        crate::doc_io::save::start_document_save_to(
+            &mut app.wb,
+            &mut app.tasks,
+            None,
+            true,
+            &[],
+            None,
+            app.doc_gen,
+            None,
+            Some(target),
+            None,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.tasks.saving.is_some() && Instant::now() < deadline {
+            crate::doc_io::save::poll_save(&mut *app);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.tasks.saving.is_none());
+        assert!(
+            app.doc.collab.delegated_save_pending.is_none(),
+            "M16: Save As path change must clear delegated_save_pending"
+        );
+
+        guest.leave_session();
+        host.leave_session();
+    }
+
+    #[test]
+    fn m16_queued_save_requesters_promoted_on_followup_and_rejected_on_failure() {
+        let env = crate::test_env::TestEnv::new("save-ocr-m16-queued-requesters");
+        let shared = env.path("shared_m16.xlsx");
+        let wb0 = sheetcore::Workbook::new_blank();
+        sheetcore::xlsx::save_atomic(&shared, &wb0).unwrap();
+
+        let ctx = egui::Context::default();
+        let (mut host, mut guest) = connect_host_and_guest(&env, &ctx, Some(&shared));
+        let guest_site = guest.net.as_ref().unwrap().site;
+
+        // Simulate save #1 already in flight on host while newer dirty edits exist.
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        host.tasks.saving = Some(crate::document_tasks::PendingSave {
+            target: shared.clone(),
+            rx: rx1,
+            quiet: true,
+            used_dirty_graph: false,
+            host: None,
+            original: None,
+            adopted_encryption: None,
+        });
+        host.wb.dirty = true;
+        guest.doc.collab.delegated_save_pending = Some((guest.doc_uid, Instant::now()));
+
+        // Guest SaveReq arrives while save #1 is in flight + wb.dirty == true.
+        host.net.as_ref().unwrap().inject_event_for_test(
+            net::NetEvent::SaveRequested {
+                site: guest_site,
+                name: "Guest".into(),
+            },
+        );
+        host.poll_net();
+
+        assert!(host.tasks.manual_save_queued);
+        assert!(
+            host.tasks.pending_save_requesters.is_empty(),
+            "M16: follow-up requester must not be placed into save #1's pending_save_requesters"
+        );
+        assert_eq!(host.tasks.queued_save_requesters, vec![guest_site]);
+
+        // Save #1 finishes cleanly -> pending_save_requesters taken, queued_save_requesters survives!
+        drop(tx1);
+        // Simulate Ok completion by directly completing saving=None (keeping queued_save_requesters).
+        host.tasks.saving = None;
+        assert_eq!(host.tasks.queued_save_requesters, vec![guest_site]);
+
+        // Now force follow-up dispatch via tick_autosave to fail synchronously by placing the same
+        // path in another open tab (`other_paths` conflict -> start_document_save returns Err).
+        host.open_in_new_tab(PathBuf::new());
+        host.wb.path = Some(shared.clone());
+        crate::doc_io::tabs::switch_tab(&mut *host, 0);
+        assert_eq!(host.tasks.queued_save_requesters, vec![guest_site]);
+
+        crate::doc_io::save::tick_autosave(&mut *host, None);
+        assert!(
+            host.tasks.queued_save_requesters.is_empty(),
+            "M16: failed follow-up dispatch must drain queued_save_requesters"
+        );
+
+        // Guest MUST receive SaveRejected over the live room instead of hanging forever!
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && guest.doc.collab.delegated_save_pending.is_some() {
+            host.poll_net();
+            guest.poll_net();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            guest.doc.collab.delegated_save_pending.is_none(),
+            "M16: guest must receive SaveRejected when follow-up save dispatch returns Err"
+        );
+
+        // Also verify same-path `start_save_bound` promotes `queued_save_requesters` into `pending_save_requesters`.
+        host.force_close_tab(1);
+        host.tasks.queued_save_requesters = vec![guest_site];
+        host.wb.dirty = true;
+        host.tasks.start_save(&mut host.wb, shared.clone());
+        assert!(host.tasks.queued_save_requesters.is_empty());
+        assert_eq!(
+            host.tasks.pending_save_requesters,
+            vec![guest_site],
+            "M16: start_save_bound on same path must promote queued_save_requesters"
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while host.tasks.saving.is_some() && Instant::now() < deadline {
+            crate::doc_io::save::poll_save(&mut *host);
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         guest.leave_session();
         host.leave_session();

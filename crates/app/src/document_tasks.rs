@@ -565,6 +565,9 @@ pub(crate) struct DocumentTasks {
     /// Guest `site` IDs waiting on the currently in-flight `saving` task so async failure
     /// sends `Msg::SaveRejected` instead of leaving guests stuck in `delegated_save_pending`.
     pub pending_save_requesters: Vec<u32>,
+    /// Guest `site` IDs queued for the follow-up save (`manual_save_queued`) when a `SaveReq`
+    /// arrives for newer dirty edits while another save is already in flight on the host.
+    pub queued_save_requesters: Vec<u32>,
     /// Most recent `(undo_id, changed_cells)` already attributed by `commit_cow_batch_tx`,
     /// reused by an immediately following `record_cow_batch_revision_and_audit` to avoid rescanning.
     pub(crate) last_cow_audit_undo: Option<(u64, usize)>,
@@ -2259,6 +2262,17 @@ impl DocumentTasks {
             && !path_changed_with_env;
         let used_dirty_graph = deps.is_some() && use_graph;
         self.pending_save_requesters.clear();
+        if wb
+            .path
+            .as_deref()
+            .is_some_and(|p| crate::single_instance::same_path_text(p, &target))
+        {
+            for site in self.queued_save_requesters.drain(..) {
+                if !self.pending_save_requesters.contains(&site) {
+                    self.pending_save_requesters.push(site);
+                }
+            }
+        }
         self.saving = Some(PendingSave {
             target: target.clone(),
             rx,

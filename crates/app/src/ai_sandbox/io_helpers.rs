@@ -1931,6 +1931,12 @@ pub fn export_filtered_xlsx_file_cancelable<'a>(
             format!("header_rows must be between 0 and {MAX_FILTERED_HEADER_ROWS}"),
         ));
     }
+    if src_wb.lacks_local_open_password() {
+        return Err(guard_err(
+            HostExcType::PermissionError,
+            "原协作工作簿设有打开密码且本机不持有该密码，已禁止明文导出；请先另存为带密码的本地副本后再导出",
+        ));
+    }
 
     // Build ordered, deduplicated list of 0-based source rows and src->dst lookup map.
     let est_cap = (header_rows as usize)
@@ -1984,6 +1990,12 @@ pub fn export_filtered_xlsx_file_cancelable<'a>(
     out_wb.date_system = src_wb.date_system;
     out_wb.compatibility_version = src_wb.compatibility_version;
     out_wb.precision_as_displayed = src_wb.precision_as_displayed;
+    out_wb.encryption = src_wb
+        .encryption
+        .as_ref()
+        .filter(|e| !e.is_default())
+        .or_else(|| src_wb.source_encryption.as_ref().filter(|e| !e.is_default()))
+        .cloned();
     out_wb.sheets.clear();
 
     let mut projected = sheetcore::model::FilteredSheetBuilder::new(src_sh, &kept_rows, header_rows);
@@ -2690,5 +2702,104 @@ mod perf_tests {
         drop(guard);
         assert!(!file_path.exists(), "TempFileGuard must delete scratch file on drop");
         assert!(!parent.exists(), "TempFileGuard must delete private scratch dir on drop");
+    }
+}
+
+#[cfg(test)]
+mod save_ocr_h20_tests {
+    use super::*;
+    use crate::ai_sandbox::fs_guard::{CreateOnlyOutputDir, OutputDirSpec};
+    use crate::ai_sandbox::host_ops::WorkbookBridge;
+    use sheetcore::crypto::EncryptionSettings;
+    use sheetcore::model::{Cell, Value, Workbook};
+
+    #[test]
+    fn h20_capture_and_filtered_export_preserve_encryption_and_refuse_missing_host_password() {
+        let env = crate::test_env::TestEnv::new("save-ocr-h20-ai-export-crypto");
+        let out_dir = env.path("ai_out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let mut out_guard = CreateOnlyOutputDir::new(OutputDirSpec::new_lazy(out_dir.clone()))
+            .unwrap();
+
+        let mut live = Workbook::new_blank();
+        live.sheets[0].set(0, 0, Cell { value: Value::Text("机密薪酬".into()), formula: None });
+        live.sheets[0].set(1, 0, Cell { value: Value::Number(99_999.0), formula: None });
+
+        // Case A: `encryption` set on live workbook -> captured and inherited onto exported `.xlsx`.
+        live.encryption = Some(EncryptionSettings::new("fin-pw-2026"));
+        let calc_snap = sheetcore::sync::calc_snapshot_workbook(&live);
+        assert!(calc_snap.encryption.is_none(), "precondition: calc_snapshot drops encryption");
+        let captured_a = WorkbookBridge::capture_workbook(&calc_snap, &live);
+        assert!(captured_a.has_open_password());
+        export_filtered_xlsx_file_cancelable(
+            &mut out_guard,
+            &captured_a,
+            0,
+            std::iter::empty(),
+            "enc_a.xlsx",
+            &[1, 2],
+            1,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let out_a = out_dir.join("enc_a.xlsx");
+        assert!(
+            sheetcore::crypto::is_encrypted(&out_a),
+            "H20: exported filtered xlsx must inherit open password encryption"
+        );
+        assert!(sheetcore::xlsx::load(&out_a).is_err(), "plaintext load must fail");
+        let dec_a = sheetcore::xlsx::load_with_password(&out_a, "fin-pw-2026").unwrap();
+        assert_eq!(dec_a.sheet(0).value(1, 0), Value::Number(99_999.0));
+
+        // Case B: only `source_encryption` present -> inherited onto exported `.xlsx`.
+        live.encryption = None;
+        live.source_encryption = Some(EncryptionSettings::new("src-pw-2026"));
+        let captured_b = WorkbookBridge::capture_workbook(&calc_snap, &live);
+        assert!(captured_b.source_encryption.is_some());
+        export_filtered_xlsx_file_cancelable(
+            &mut out_guard,
+            &captured_b,
+            0,
+            std::iter::empty(),
+            "enc_b.xlsx",
+            &[1, 2],
+            1,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let out_b = out_dir.join("enc_b.xlsx");
+        assert!(sheetcore::crypto::is_encrypted(&out_b));
+        let dec_b = sheetcore::xlsx::load_with_password(&out_b, "src-pw-2026").unwrap();
+        assert_eq!(dec_b.sheet(0).value(1, 0), Value::Number(99_999.0));
+
+        // Case C: collab guest lacking local open password (`host_has_open_password = true, encryption = None`)
+        // must refuse silent plaintext export with PermissionError and write nothing.
+        live.encryption = None;
+        live.source_encryption = None;
+        live.host_has_open_password = true;
+        let captured_c = WorkbookBridge::capture_workbook(&calc_snap, &live);
+        assert!(captured_c.lacks_local_open_password());
+        let err = export_filtered_xlsx_file_cancelable(
+            &mut out_guard,
+            &captured_c,
+            0,
+            std::iter::empty(),
+            "must_not_leak.xlsx",
+            &[1, 2],
+            1,
+            false,
+            false,
+            None,
+            None,
+        )
+        .expect_err("H20: guest lacking host open password must be refused");
+        assert_eq!(err.exc_type, HostExcType::PermissionError);
+        assert!(!out_dir.join("must_not_leak.xlsx").exists());
     }
 }

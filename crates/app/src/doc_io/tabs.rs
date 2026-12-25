@@ -1150,6 +1150,16 @@ pub(crate) fn park_current_inner(host: &mut impl DocIoHost, preserve_edit: bool)
     };
     let (c, _) = host.io_mut();
     c.workspace.doc_tab_rename = None;
+    // Background recalc on the outgoing tab was just cancelled (`cancel_bg_recalc_on_switch`),
+    // and `resume_save_after_calculation` only polls the active tab. Convert a pending
+    // `save_after_recalc` into `manual_save_queued` so the parked tab's manual save still
+    // dispatches cleanly in the background without stranding tab rename or autosave pacing.
+    if c.tasks.save_after_recalc {
+        c.tasks.save_after_recalc = false;
+        if c.wb.dirty {
+            c.tasks.manual_save_queued = true;
+        }
+    }
     let title = crate::collab_session::doc_title_with_remote(
         c.wb,
         c.tasks.open_path.as_ref(),
