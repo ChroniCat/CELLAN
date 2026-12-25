@@ -779,6 +779,8 @@ pub(crate) struct CellCtxMenuInput {
     pub(crate) cell_image_kind: CellImageCtxKind,
     pub(crate) can_edit_objects: bool,
     pub(crate) in_collab: bool,
+    /// Whether a cell can give up its picture: not while the room has an older client.
+    pub(crate) can_float_cells: bool,
     pub(crate) room_lost: bool,
 }
 
@@ -850,7 +852,7 @@ pub(crate) fn build_cell_ctx_menu_rows(
             CtxAct::FloatCellImage => {
                 !input.blocked
                     && input.can_edit_objects
-                    && !input.in_collab
+                    && input.can_float_cells
                     && !input.room_lost
                     && input.cell_image_kind == CellImageCtxKind::LocalDirect
             }
@@ -938,36 +940,32 @@ pub(crate) fn build_cell_ctx_menu_rows(
             p("双击", "Dbl-click"),
             CtxAct::PreviewCellImage,
         )];
-        match input.cell_image_kind {
-            CellImageCtxKind::LocalDirect if !input.in_collab => {
-                img_rows.push(CtxRow::item(
-                    p("转为浮动图片", "Float Over Cells"),
-                    Some(Icon::Image),
-                    "",
-                    CtxAct::FloatCellImage,
-                ));
-                img_rows.push(CtxRow::item(
-                    p("另存为图片…", "Save Image As…"),
-                    Some(Icon::SaveAs),
-                    "",
-                    CtxAct::SaveCellImageAs,
-                ));
-            }
-            CellImageCtxKind::LocalDirect | CellImageCtxKind::FormulaOrRemoteReady => {
+        let direct = input.cell_image_kind == CellImageCtxKind::LocalDirect;
+        if direct && input.can_float_cells {
+            img_rows.push(CtxRow::item(
+                p("转为浮动图片", "Float Over Cells"),
+                Some(Icon::Image),
+                "",
+                CtxAct::FloatCellImage,
+            ));
+        }
+        if direct || input.cell_image_kind == CellImageCtxKind::FormulaOrRemoteReady {
+            // In a room it stays within reach: a guest cannot see whether other guests are too old
+            // for the entry above.
+            if !direct || input.in_collab {
                 img_rows.push(CtxRow::item(
                     p("提取为浮动图片（保留原格）", "Extract as Floating Picture"),
                     Some(Icon::Image),
                     "",
                     CtxAct::ExtractCellImageToFloating,
                 ));
-                img_rows.push(CtxRow::item(
-                    p("另存为图片…", "Save Image As…"),
-                    Some(Icon::SaveAs),
-                    "",
-                    CtxAct::SaveCellImageAs,
-                ));
             }
-            CellImageCtxKind::RemoteOrPending | CellImageCtxKind::None => {}
+            img_rows.push(CtxRow::item(
+                p("另存为图片…", "Save Image As…"),
+                Some(Icon::SaveAs),
+                "",
+                CtxAct::SaveCellImageAs,
+            ));
         }
         img_rows.push(CtxRow::item(
             p("图片批处理…", "Batch Image Tools…"),
@@ -2826,6 +2824,7 @@ mod tests {
             cell_image_kind: CellImageCtxKind::None,
             can_edit_objects: true,
             in_collab: false,
+            can_float_cells: true,
             room_lost: false,
         }
     }

@@ -26,6 +26,7 @@ pub mod atomic_file;
 pub mod backup;
 pub mod pic;
 pub mod pic_write;
+pub mod picture_origin;
 pub mod sparse;
 pub mod table;
 pub mod data_tools;

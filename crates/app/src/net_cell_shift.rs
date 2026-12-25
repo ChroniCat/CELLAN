@@ -70,6 +70,8 @@ pub(super) type RoomTxPending = Arc<Mutex<Option<(u64, CellShiftPhase, Arc<RoomT
 
 pub(crate) const BAND_DELETE_NEEDS_UPGRADE: &str =
     "房间中有旧版本客户端，请所有成员升级后再一次删除多段单元格";
+pub(crate) const CELL_FLOAT_NEEDS_UPGRADE: &str =
+    "房间中有旧版本客户端，请改用「提取为浮动图片（保留原格）」，或等所有成员升级后再转换";
 pub(crate) const PASTE_ARRAYS_LINKS_NEEDS_UPGRADE: &str =
     "房间中有旧版本客户端，请所有成员升级后再覆盖数组公式、断开外部链接或新增带打印设置的工作表";
 pub(crate) const MOVED_RULES_NEED_UPGRADE: &str =
@@ -2172,6 +2174,9 @@ impl CellShiftHost {
                 "房间中有旧版本客户端，请所有成员升级客户端后再使用或修改图表筛选".into(),
             );
         }
+        if patch.needs_cell_float() && !roster.all_peers_have_cap(|c| c.supports_cell_float()) {
+            return Err(CELL_FLOAT_NEEDS_UPGRADE.into());
+        }
         if patch.needs_table_image_sync() && !roster.all_peers_have_cap(|c| c.supports_table_image_bundle()) {
             return Err("房间中有旧版本客户端，请所有成员升级后再同步表格和单元格图片".into());
         }
@@ -2273,24 +2278,23 @@ impl CellShiftHost {
                 Ok(())
             }
             RoomTxPatch::CanvasObjects(co) => {
-                if let Some((sheet, row, col)) = co.embed_cell_coord() {
-                    let locks = lock_unpoison(&self.locks);
-                    let now = self.t0.elapsed().as_millis() as u64;
+                let locks = lock_unpoison(&self.locks);
+                let now = self.t0.elapsed().as_millis() as u64;
+                for (sheet, row, col) in co.cell_coords() {
                     if let Some(holder) = locks.holder_other(sheet, row, col, site, now) {
                         return Err(format!(
-                            "{} 正在编辑 {}，无法将图片嵌入单元格",
+                            "{} 正在编辑 {}，无法{}",
                             holder.name,
-                            sheetcore::cell_name(row, col)
+                            sheetcore::cell_name(row, col),
+                            co.label()
                         ));
                     }
-                    if phase != CellShiftPhase::Forward {
-                        let state = lock_unpoison(&self.state);
-                        if state
+                    if phase != CellShiftPhase::Forward
+                        && lock_unpoison(&self.state)
                             .get(&(sheet, row, col))
                             .is_none_or(|op| op.site != site)
-                        {
-                            return Err("嵌入目标单元格已由其他成员更改，已保留历史记录".into());
-                        }
+                    {
+                        return Err("图片所在单元格已由其他成员更改，已保留历史记录".into());
                     }
                 }
                 Ok(())
@@ -3174,17 +3178,16 @@ impl CellShiftHost {
                     if first_ts.saturating_add(op_count as u64) > sheetcore::sync::MAX_LOGICAL_TS {
                         return Err("协作时钟超出范围".into());
                     }
-                    if let Some(op) = co.embed_cell_op(forward, site, first_ts) {
-                        wm.record_ops(std::iter::once(&op));
-                        update_host_shared_ops(
-                            &self.state,
-                            &self.delta,
-                            &self.formula_keys,
-                            &self.clock,
-                            std::iter::once(Arc::new(op)),
-                        );
-                        self.clock.fetch_max(first_ts, Ordering::AcqRel);
-                    }
+                    let ops = co.cell_ops(forward, site, first_ts);
+                    wm.record_ops(ops.iter());
+                    update_host_shared_ops(
+                        &self.state,
+                        &self.delta,
+                        &self.formula_keys,
+                        &self.clock,
+                        ops.into_iter().map(Arc::new),
+                    );
+                    self.clock.fetch_max(first_ts + op_count as u64 - 1, Ordering::AcqRel);
                 }
                 (wm.bump(), false)
             }
@@ -5168,6 +5171,9 @@ impl Net {
             return Err(
                 "协作宿主或房间成员版本较旧，请所有成员升级客户端后再使用图表筛选".into(),
             );
+        }
+        if patch.needs_cell_float() && !self.supports_cell_float() {
+            return Err(CELL_FLOAT_NEEDS_UPGRADE.into());
         }
         if patch.needs_inserted_border_sync() && !self.supports_inserted_borders() {
             return Err("当前协作版本不支持同步插入边框，请重新连接".into());

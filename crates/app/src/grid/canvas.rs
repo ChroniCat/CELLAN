@@ -293,7 +293,7 @@ fn picture_uv_bounds(crop: [f32; 4]) -> (f32, f32, f32, f32) {
     (u0, v0, u1, v1)
 }
 
-fn build_picture_mesh(
+pub(crate) fn build_picture_mesh(
     tex_id: egui::TextureId,
     rect: Rect,
     crop: [f32; 4],

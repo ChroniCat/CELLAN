@@ -353,7 +353,7 @@ fn floating_to_embedded_and_back_atomic_undo_redo_and_lazy_xlsx_roundtrip() {
     let plan = plan_floating_to_embedded(&app.wb, 0, &[], &[], &opts_f2e);
     assert_eq!(plan.ready_count, 2);
     let stamp = SheetCommitStamp::capture(app.doc_uid, app.workspace.wb_epoch, &app.wb, 0).unwrap();
-    let prepared = spawn_convert_prepare_job(&app.wb, stamp, &plan, opts_f2e)
+    let prepared = spawn_convert_prepare_job(&app.wb, stamp, &plan, opts_f2e, false)
         .wait()
         .unwrap();
     app.commit_prepared_convert_images(prepared).unwrap();
@@ -391,7 +391,7 @@ fn floating_to_embedded_and_back_atomic_undo_redo_and_lazy_xlsx_roundtrip() {
     assert_eq!(plan2.ready_count, 2);
     let stamp2 =
         SheetCommitStamp::capture(app.doc_uid, app.workspace.wb_epoch, &app.wb, 0).unwrap();
-    let prepared2 = spawn_convert_prepare_job(&app.wb, stamp2, &plan2, opts_e2f)
+    let prepared2 = spawn_convert_prepare_job(&app.wb, stamp2, &plan2, opts_e2f, false)
         .wait()
         .unwrap();
     app.commit_prepared_convert_images(prepared2).unwrap();
@@ -564,7 +564,7 @@ fn collab_embedded_batch_syncs_and_multi_convert_rejects_cleanly() {
     assert!(guest.wb.sheet(0).formula_of(1, 1).unwrap().contains("DISPIMG"));
     assert!(guest.wb.sheet(0).formula_of(2, 1).unwrap().contains("DISPIMG"));
 
-    // 2. Embedded -> Floating with clear_source_cell=true cleanly pre-rejects in collab (Choice B M10)
+    // 2. Embedded -> Floating with clear_source_cell=true empties all cells in one undoable step.
     let opts_e2f_clear = ConvertOptions {
         direction: ConvertDirection::EmbeddedToFloating,
         embedded_scope: EmbeddedConvertScope::EntireSheet,
@@ -574,11 +574,30 @@ fn collab_embedded_batch_syncs_and_multi_convert_rejects_cleanly() {
     let plan_clear = plan_embedded_to_floating(&host.wb, 0, &[], &opts_e2f_clear);
     let stamp_clear =
         SheetCommitStamp::capture(host.doc_uid, host.workspace.wb_epoch, &host.wb, 0).unwrap();
-    let prep_clear = spawn_convert_prepare_job(&host.wb, stamp_clear, &plan_clear, opts_e2f_clear)
+    let prep_clear = spawn_convert_prepare_job(&host.wb, stamp_clear, &plan_clear, opts_e2f_clear, true)
         .wait()
         .unwrap();
-    assert!(host.commit_prepared_convert_images(prep_clear).is_err());
-    assert!(host.wb.sheet(0).pictures.is_empty());
+    let gallery = host.wb.cell_images.clone();
+    host.commit_prepared_convert_images(prep_clear).unwrap();
+    until(&mut host, &mut guest, |h, g| {
+        [h, g].iter().all(|a| {
+            let sh = a.wb.sheet(0);
+            sh.pictures.len() == 2
+                && sh.formula_of(1, 1).is_none()
+                && sh.formula_of(2, 1).is_none()
+                && a.wb.cell_images.is_empty()
+        })
+    });
+    assert!(host.apply_undo(false), "{}", host.status);
+    until(&mut host, &mut guest, |h, g| {
+        [h, g].iter().all(|a| {
+            let sh = a.wb.sheet(0);
+            sh.pictures.is_empty()
+                && sh.formula_of(1, 1).is_some()
+                && sh.formula_of(2, 1).is_some()
+                && a.wb.cell_images == gallery
+        })
+    });
 
     // 3. Embedded -> Floating with keep_source (clear_source_cell=false) syncs via Gen 5 CanvasObjectsPatch!
     let opts_e2f_keep = ConvertOptions {
@@ -590,7 +609,7 @@ fn collab_embedded_batch_syncs_and_multi_convert_rejects_cleanly() {
     let plan_keep = plan_embedded_to_floating(&host.wb, 0, &[], &opts_e2f_keep);
     let stamp_keep =
         SheetCommitStamp::capture(host.doc_uid, host.workspace.wb_epoch, &host.wb, 0).unwrap();
-    let prep_keep = spawn_convert_prepare_job(&host.wb, stamp_keep, &plan_keep, opts_e2f_keep)
+    let prep_keep = spawn_convert_prepare_job(&host.wb, stamp_keep, &plan_keep, opts_e2f_keep, true)
         .wait()
         .unwrap();
     host.commit_prepared_convert_images(prep_keep).unwrap();
@@ -642,6 +661,7 @@ fn batch_image_dialog_headless_ui_smoke_and_doc_switch_closes_cleanly() {
         selected_pics: &[],
         finish_pending_calc: false,
         in_collab: false,
+        can_float_cells: true,
         room_lost: false,
     };
     let dlg = BatchImageToolsDialog::new(BatchImageTab::MatchInsert, &view);
@@ -674,6 +694,7 @@ fn convert_plan_follows_pictures_moved_by_someone_else() {
             selected_pics: &[],
             finish_pending_calc: false,
             in_collab: false,
+            can_float_cells: true,
             room_lost: false,
         }
     }
@@ -948,4 +969,46 @@ fn offline_multi_file_insert_cell_images_is_single_undo_and_atomic_on_block() {
             "M12: failed batch must not leave partial cell at ({r}, 2)"
         );
     }
+}
+
+#[test]
+fn embedding_with_transforms_keeps_the_mirror_image() {
+    let _env = TestEnv::new("img-batch-embed-flip");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    // Red left half, blue right half.
+    let img = image::RgbaImage::from_fn(8, 4, |x, _| image::Rgba(if x < 4 { [255, 0, 0, 255] } else { [0, 0, 255, 255] }));
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    // Mirrored, then turned a quarter clockwise: blue ends up on top.
+    for (row, flip_h, rot_deg) in [(1, true, 0.0), (4, false, 90.0), (7, true, 90.0)] {
+        app.wb.sheet_mut(0).pictures.push(Picture {
+            rect: (row, 1, row + 1, 2),
+            part: sheetcore::pic_write::memory_part(&png, "png"),
+            data: Some(Arc::new(png.clone())),
+            ext: "png".into(),
+            name: format!("图{row}"),
+            flip_h,
+            rot_deg,
+            ..Default::default()
+        });
+    }
+    let opts = ConvertOptions {
+        direction: ConvertDirection::FloatingToEmbedded,
+        floating_scope: FloatingConvertScope::EntireSheet,
+        anchor_policy: AnchorPolicy::TopLeft,
+        bake_transform: true,
+        ..Default::default()
+    };
+    let plan = plan_floating_to_embedded(&app.wb, 0, &[], &[], &opts);
+    let stamp = SheetCommitStamp::capture(app.doc_uid, app.workspace.wb_epoch, &app.wb, 0).unwrap();
+    let prepared = spawn_convert_prepare_job(&app.wb, stamp, &plan, opts, false).wait().unwrap();
+    app.commit_prepared_convert_images(prepared).unwrap();
+    let first_pixel = |name: &str| {
+        let asset = app.wb.cell_images.values().find(|a| a.alt.contains(name)).unwrap();
+        image::load_from_memory(&asset.data).unwrap().to_rgba8().get_pixel(0, 0).0
+    };
+    let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+    assert_eq!([first_pixel("图1"), first_pixel("图4"), first_pixel("图7")], [blue, red, blue]);
 }

@@ -166,6 +166,7 @@ impl RawPeerConn {
             axis_structural_version: 0,
             row_height_wire_version: 0,
             chart_filter_version: 0,
+            cell_float_version: 0,
             base_hash: String::new(),
             cell_shifts: true,
             room_tx: true,

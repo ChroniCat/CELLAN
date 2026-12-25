@@ -1,13 +1,17 @@
 pub(crate) mod batch_ui;
+mod float_embed;
 pub(crate) mod viewer;
 pub(crate) mod worker;
 #[cfg(test)]
 mod batch_tests;
 #[cfg(test)]
+mod float_embed_tests;
+#[cfg(test)]
 mod viewer_tests;
 
+pub(crate) use float_embed::ORIGINAL_NOT_KEPT;
 use crate::{ImgCache, ImgTexState, SheetApp};
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use sheetcore::cell_images::{CellImage, ImageSpec};
 use std::{
@@ -70,6 +74,7 @@ pub(crate) fn save_single_image_to_path(
     dest: &std::path::Path,
 ) -> Result<()> {
     ensure!(!bytes.is_empty(), "图片数据为空，无法保存");
+    let bytes = &*sheetcore::picture_origin::strip(bytes);
     let dir = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -276,7 +281,7 @@ fn image_header(data: &[u8]) -> Result<(&'static str, u32, u32)> {
         Some(image::ImageFormat::WebP) => "webp",
         _ => anyhow::bail!("不支持的图像格式"),
     };
-    let (width, height) = reader.into_dimensions()?;
+    let (width, height) = crate::image_cache::oriented_dimensions(data).context("无法读取图片尺寸")?;
     ensure!(
         width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 64 * 1024 * 1024,
         "图片像素数过大"
@@ -339,12 +344,16 @@ fn decode_ico_embedded_png(data: &[u8]) -> Option<image::DynamicImage> {
     image::load_from_memory_with_format(png_slice, image::ImageFormat::Png).ok()
 }
 
+/// Decodes to upright pixels, because an encoded copy no longer carries the EXIF orientation.
 pub(crate) fn decode_image_for_transcode(
     data: &[u8],
     format: Option<image::ImageFormat>,
 ) -> Result<image::DynamicImage> {
     match image::load_from_memory(data) {
-        Ok(img) => Ok(img),
+        Ok(mut img) => {
+            img.apply_orientation(crate::image_cache::image_orientation(data));
+            Ok(img)
+        }
         Err(err) => {
             if format == Some(image::ImageFormat::Ico)
                 && let Some(img) = decode_ico_embedded_png(data)
@@ -354,6 +363,28 @@ pub(crate) fn decode_image_for_transcode(
             Err(err.into())
         }
     }
+}
+
+/// The display size of a cell picture, for its upright pixels. `shown` is their size when it is
+/// already known. Files written before photos were turned upright keep the size of the photo
+/// lying on its side, so a JPEG whose proportions are exactly swapped is turned as well.
+fn upright_size(asset: &CellImage, shown: Option<[usize; 2]>) -> (u32, u32) {
+    let (w, h) = (asset.width.max(1), asset.height.max(1));
+    if !matches!(asset.ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg") {
+        return (w, h);
+    }
+    let shown = shown
+        .map(|[w, h]| (w as f32, h as f32))
+        .or_else(|| crate::image_cache::oriented_dimensions(&asset.data).map(|(w, h)| (w as f32, h as f32)));
+    let Some((sw, sh)) = shown.filter(|&(sw, sh)| sw > 0.0 && sh > 0.0) else { return (w, h) };
+    let near = |a: f32, b: f32| (a / b - 1.0).abs() < 0.03;
+    let (stored, upright) = (w as f32 / h as f32, sw / sh);
+    // The size of a stretched picture may also be a swapped one, but it is not that of the file.
+    let lying = || {
+        sheetcore::pic_write::image_size(&asset.data)
+            .is_some_and(|(w, h)| near(w as f32 / h.max(1) as f32, stored))
+    };
+    if near(stored, 1.0 / upright) && !near(stored, upright) && lying() { (h, w) } else { (w, h) }
 }
 
 pub(super) fn make_asset(data: Vec<u8>, alt: String) -> Result<CellImage> {
@@ -389,6 +420,18 @@ pub(super) fn make_asset(data: Vec<u8>, alt: String) -> Result<CellImage> {
         height,
         alt,
     })
+}
+
+/// The cell picture for a floating one, and whether its original had to be left out.
+pub(super) fn embed_floating(
+    raw: &[u8],
+    origin: &sheetcore::picture_origin::PictureOrigin,
+    alt: String,
+    in_room: bool,
+) -> Result<(CellImage, bool)> {
+    let limit = if in_room { sheetcore::canvas_sync::MAX_CANVAS_PICTURE_BYTES } else { LIMIT };
+    let embedded = float_embed::embed(raw, origin, alt, true, limit)?;
+    Ok((embedded.asset, embedded.original_lost))
 }
 
 pub(super) fn allocate_cell_image_id(wb: &sheetcore::Workbook, asset: &CellImage) -> String {
@@ -749,29 +792,28 @@ impl SheetApp {
         let Some(asset) = asset else {
             return;
         };
-        let size = Vec2::new(asset.width as f32, asset.height as f32);
         let fit = rect.shrink(1.0);
         if !fit.is_positive() {
             return;
         }
-        let draw_size = match spec.size {
-            1 => fit.size(),
-            2 => size * self.doc.view.zoom,
-            3 => {
-                let w = spec
-                    .width
-                    .unwrap_or_else(|| spec.height.unwrap_or(size.y) * size.x / size.y);
-                let h = spec.height.unwrap_or(w * size.y / size.x);
-                Vec2::new(w, h) * self.doc.view.zoom
+        let zoom = self.doc.view.zoom;
+        let draw_size = |(w, h): (u32, u32)| {
+            let size = Vec2::new(w as f32, h as f32);
+            match spec.size {
+                1 => fit.size(),
+                2 => size * zoom,
+                3 => {
+                    let w = spec
+                        .width
+                        .unwrap_or_else(|| spec.height.unwrap_or(size.y) * size.x / size.y);
+                    let h = spec.height.unwrap_or(w * size.y / size.x);
+                    Vec2::new(w, h) * zoom
+                }
+                _ => size * (fit.width() / size.x).min(fit.height() / size.y),
             }
-            _ => size * (fit.width() / size.x).min(fit.height() / size.y),
         };
-        let target = if spec.size < 2 {
-            Rect::from_center_size(fit.center(), draw_size)
-        } else {
-            Rect::from_min_size(fit.min, draw_size)
-        };
-        let dim = ImgCache::bucket_dim(draw_size.x.max(draw_size.y) * ctx.pixels_per_point());
+        let expected = draw_size((asset.width, asset.height));
+        let dim = ImgCache::bucket_dim(expected.x.max(expected.y) * ctx.pixels_per_point());
         let key = format!(
             "cellimage/{}/{}/{}@{dim}",
             self.doc_uid,
@@ -779,6 +821,12 @@ impl SheetApp {
             Arc::as_ptr(&asset.data) as usize
         );
         if let ImgTexState::Ready(tex) = self.mem_texture_state(&key, &asset.data, dim, dump, ctx) {
+            let draw_size = draw_size(upright_size(&asset, Some(tex.size())));
+            let target = if spec.size < 2 {
+                Rect::from_center_size(fit.center(), draw_size)
+            } else {
+                Rect::from_min_size(fit.min, draw_size)
+            };
             painter.rect_filled(fit, 0., bg);
             painter.image(
                 tex.id(),
@@ -806,6 +854,7 @@ impl SheetApp {
             selected_pics: &selected_pics,
             finish_pending_calc: self.wb.calc_pending && !self.wb.calc_manual,
             in_collab: self.net.is_some(),
+            can_float_cells: self.can_float_cell_images(),
             room_lost: self.doc.collab.room_lost,
         };
         if let Some(dlg) = self.dialogs.data.batch_image_tools.as_mut()
@@ -847,6 +896,7 @@ impl SheetApp {
                 selected_pics: &selected_pics,
                 finish_pending_calc: self.wb.calc_pending && !self.wb.calc_manual,
                 in_collab: self.net.is_some(),
+                can_float_cells: self.can_float_cell_images(),
                 room_lost: self.doc.collab.room_lost,
             };
             dlg.show(ctx, &view)
@@ -1037,27 +1087,13 @@ impl SheetApp {
         }
 
         if prepared.direction == sheetcore::image_batch::ConvertDirection::EmbeddedToFloating {
-            if self.net.is_some() && prepared.clear_source_cell {
-                return Err(
-                    "协作模式下清除原单元格的嵌图转浮图请先退出协作，或改选「保留原格内嵌图」"
-                        .into(),
-                );
-            }
             if prepared.appended_pictures.is_empty() {
                 return Err("没有可转换的图片".into());
             }
-            let mut after_pics = self.wb.sheet(sheet).pictures.clone();
-            after_pics.extend(std::mem::take(&mut prepared.appended_pictures));
+            let added = std::mem::take(&mut prepared.appended_pictures);
             if self.net.is_some() {
-                let patch = sheetcore::canvas_sync::CanvasObjectsPatch::prepare_pictures(
-                    &self.wb,
-                    sheet,
-                    &after_pics,
-                    Vec::new(),
-                    &prepared.intent.label,
-                )
-                .map_err(|e| e.message())?;
-                self.submit_canvas_objects_in_room(patch)?;
+                let emptied = prepared.clear_source_cell.then_some(&coords);
+                self.submit_floated_in_room(sheet, emptied, added, &prepared.intent.label)?;
                 let msg = format!(
                     "已提交协作生成 {} 张浮动图片，等待主持人确认…",
                     prepared.converted_count
@@ -1065,6 +1101,8 @@ impl SheetApp {
                 self.status = msg.clone();
                 return Ok(msg);
             }
+            let mut after_pics = self.wb.sheet(sheet).pictures.clone();
+            after_pics.extend(added);
             prepared.intent.pictures_after = Some((after_pics, Vec::new()));
         } else if self.net.is_some() {
             if prepared.converted_count == 1
@@ -1082,7 +1120,10 @@ impl SheetApp {
                     )
                     .map_err(|e| e.message())?;
                 self.submit_canvas_objects_in_room(patch)?;
-                let msg = "已提交协作浮图转嵌图，等待主持人确认…".to_owned();
+                let mut msg = "已提交协作浮图转嵌图，等待主持人确认…".to_owned();
+                if prepared.originals_lost > 0 {
+                    msg = format!("{msg}（{}）", float_embed::ORIGINAL_NOT_KEPT);
+                }
                 self.status = msg.clone();
                 return Ok(msg);
             }
@@ -1106,7 +1147,11 @@ impl SheetApp {
         self.dialogs.collab_chart_app.pic_crop_dlg = None;
         let msg = match dir {
             sheetcore::image_batch::ConvertDirection::FloatingToEmbedded => {
-                format!("已将 {count} 张浮动图片转为单元格内嵌图片（单步可撤销）")
+                let lost = match prepared.originals_lost {
+                    0 => String::new(),
+                    n => format!("；其中 {n} 张{}", float_embed::ORIGINAL_NOT_KEPT),
+                };
+                format!("已将 {count} 张浮动图片转为单元格内嵌图片（单步可撤销）{lost}")
             }
             sheetcore::image_batch::ConvertDirection::EmbeddedToFloating => {
                 format!("已将 {count} 张单元格内嵌图片转为浮动图片（单步可撤销）")
@@ -1256,6 +1301,32 @@ impl SheetApp {
         )));
     }
 
+    /// Whether cell pictures can become floating ones and empty their cells here: always offline,
+    /// in a room once no member is too old for it.
+    pub(crate) fn can_float_cell_images(&self) -> bool {
+        self.net.as_ref().is_none_or(crate::net::Net::supports_cell_float)
+    }
+
+    /// Adds floating pictures through the room, emptying the cells they come from if there are any.
+    fn submit_floated_in_room(
+        &mut self,
+        sheet: usize,
+        emptied: Option<&Vec<(u32, u32)>>,
+        added: Vec<sheetcore::pic::Picture>,
+        label: &str,
+    ) -> std::result::Result<u64, String> {
+        use sheetcore::canvas_sync::CanvasObjectsPatch;
+        let patch = match emptied {
+            Some(cells) => CanvasObjectsPatch::prepare_float_cell_pictures(&self.wb, sheet, cells, added, label),
+            None => {
+                let mut after = self.wb.sheet(sheet).pictures.clone();
+                after.extend(added);
+                CanvasObjectsPatch::prepare_pictures(&self.wb, sheet, &after, Vec::new(), label)
+            }
+        };
+        self.submit_canvas_objects_in_room(patch.map_err(|e| e.message())?)
+    }
+
     /// Convert one or more embedded cell images on `sheet` into floating worksheet pictures.
     ///
     /// - Offline (`clear_source = true`): atomic single-step `TxIntent::ImageBatch` via
@@ -1263,7 +1334,8 @@ impl SheetApp {
     ///   adds floating picture, full single-step Undo/Redo).
     /// - Offline (`clear_source = false`): adds floating picture copy while keeping source cell/formula.
     /// - Live collaboration (`clear_source = false`): atomic Gen 5 `CanvasObjectsPatch::prepare_pictures`.
-    /// - Live collaboration (`clear_source = true`): explicitly rejected with zero mutation (M10).
+    /// - Live collaboration (`clear_source = true`): `CanvasObjectsPatch::prepare_float_cell_pictures`, one
+    ///   transaction for the pictures and their cells. Refused while a member's client is too old for it.
     pub(crate) fn cell_image_to_floating(
         &mut self,
         sheet: usize,
@@ -1282,11 +1354,6 @@ impl SheetApp {
         }
         if self.doc.collab.room_lost {
             let msg = format!("协作连接已断开，请重连后再{label}");
-            self.status = msg.clone();
-            return Err(msg);
-        }
-        if self.net.is_some() && clear_source {
-            let msg = "协作模式下清除原单元格的「转为浮动图片」需先退出协作，或改用「提取为浮动图片（保留原格）」".to_owned();
             self.status = msg.clone();
             return Err(msg);
         }
@@ -1377,74 +1444,26 @@ impl SheetApp {
             return Err(self.status.clone());
         }
 
-        // Prepare floating pictures (zero-copy Arc share for PNG/JPEG/GIF/BMP; transcode others).
         let mut new_pics: Vec<sheetcore::pic::Picture> = Vec::with_capacity(items.len());
         let mut cell_writes: Vec<sheetcore::tx::CellWrite> = Vec::new();
         let mut retire_ids: Vec<String> = Vec::new();
-        {
-            let sh = self.wb.sheet(sheet);
-            for item in &items {
-                let low_ext = item.asset.ext.to_ascii_lowercase();
-                let (arc_bytes, out_ext, w, h) =
-                    if matches!(low_ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp") {
-                        let ext_norm = if low_ext == "jpg" {
-                            "jpeg".to_owned()
-                        } else {
-                            low_ext
-                        };
-                        (
-                            item.asset.data.clone(),
-                            ext_norm,
-                            item.asset.width.max(1),
-                            item.asset.height.max(1),
-                        )
-                    } else {
-                        let (bytes, ext, w, h) =
-                            worker::prepare_image_bytes(item.asset.data.as_ref().clone(), None, true)
-                                .map_err(|e| format!("转换图片格式失败：{e}"))?;
-                        (Arc::new(bytes), ext, w, h)
-                    };
-                let (rect, off) = sheetcore::image_batch::fit_picture_to_cell_anchor(
-                    sh,
+        for item in &items {
+            let pic = float_embed::float(self.wb.sheet(sheet), item.coord, &item.asset, false);
+            new_pics.push(pic.map_err(|e| {
+                self.status = format!("{e:#}");
+                self.status.clone()
+            })?);
+            if clear_source {
+                cell_writes.push(sheetcore::tx::CellWrite::cell(
                     item.coord.0,
                     item.coord.1,
-                    w,
-                    h,
-                    false,
-                );
-                let part = sheetcore::pic_write::memory_part(&arc_bytes, &out_ext);
-                let name = if item.asset.alt.trim().is_empty() {
-                    format!("图片_{}", crate::cell_name(item.coord.0, item.coord.1))
-                } else {
-                    item.asset.alt.clone()
-                };
-                new_pics.push(sheetcore::pic::Picture {
-                    rect,
-                    off,
-                    part,
-                    data: Some(arc_bytes),
-                    ext: out_ext,
-                    name,
-                    ..Default::default()
-                });
-                if clear_source {
-                    cell_writes.push(sheetcore::tx::CellWrite::cell(
-                        item.coord.0,
-                        item.coord.1,
-                        sheetcore::model::Cell::default(),
-                    ));
-                    if let Some(id) = &item.retire_id {
-                        retire_ids.push(id.clone());
-                    }
-                }
+                    sheetcore::model::Cell::default(),
+                ));
+                retire_ids.extend(item.retire_id.clone());
             }
         }
 
         let count = new_pics.len();
-        let mut after_pics = self.wb.sheet(sheet).pictures.clone();
-        let first_new_pic_idx = after_pics.len();
-        after_pics.extend(new_pics);
-
         let tx_label = if count == 1 {
             label.to_owned()
         } else if clear_source {
@@ -1454,33 +1473,15 @@ impl SheetApp {
         };
 
         if self.net.is_some() {
-            let patch = sheetcore::canvas_sync::CanvasObjectsPatch::prepare_pictures(
-                &self.wb,
-                sheet,
-                &after_pics,
-                Vec::new(),
-                &tx_label,
-            )
-            .map_err(|e| {
-                let m = e.message();
-                self.status = m.clone();
-                m
-            })?;
-            self.submit_canvas_objects_in_room(patch).map_err(|e| {
-                self.status = e.clone();
-                e
-            })?;
-            self.status = if count == 1 {
-                format!(
-                    "已提交协作提取 {} 的浮动图片，等待主持人确认…",
-                    crate::cell_name(items[0].coord.0, items[0].coord.1)
-                )
-            } else {
-                format!("已提交协作提取 {count} 张浮动图片，等待主持人确认…")
-            };
+            self.submit_floated_in_room(sheet, clear_source.then_some(&preflight_coords), new_pics, &tx_label)
+                .inspect_err(|e| self.status = e.clone())?;
+            self.status = format!("已提交协作{tx_label}，等待主持人确认…");
             return Ok(count);
         }
 
+        let mut after_pics = self.wb.sheet(sheet).pictures.clone();
+        let first_new_pic_idx = after_pics.len();
+        after_pics.extend(new_pics);
         let focus = (sheet, items[0].coord.0, items[0].coord.1);
         let intent = sheetcore::image_batch::ImageBatchIntent {
             sheet,
@@ -1816,7 +1817,7 @@ impl SheetApp {
             .protection
             .as_ref()
             .is_none_or(|p| !p.sheet || p.can(sheetcore::protection::ProtOp::EditObjects));
-        let in_collab = self.net.is_some();
+        let can_move = self.can_float_cell_images();
         let room_lost = self.doc.collab.room_lost;
 
         let mut copy_save_payload: Option<(Vec<u8>, String, String)> = None;
@@ -1840,7 +1841,7 @@ impl SheetApp {
                             let media = match self.mem_texture_state(&key, &asset.data, dim, false, ctx) {
                                 ImgTexState::Ready(tex) => viewer::ImageViewerMedia::Ready {
                                     texture_id: tex.id(),
-                                    natural_size: (asset.width.max(1), asset.height.max(1)),
+                                    natural_size: upright_size(&asset, Some(tex.size())),
                                 },
                                 ImgTexState::Loading => {
                                     ctx.request_repaint_after(std::time::Duration::from_millis(30));
@@ -1863,9 +1864,10 @@ impl SheetApp {
                             } else {
                                 asset.alt.clone()
                             };
-                            copy_save_payload = Some((asset.data.as_ref().clone(), asset.ext.clone(), stem));
+                            let file = sheetcore::picture_origin::strip(&asset.data).into_owned();
+                            let byte_len = Some(file.len());
+                            copy_save_payload = Some((file, asset.ext.clone(), stem));
                             let cell_blocked = sheetcore::image_batch::cell_write_blocked_reason(&self.wb, sheet, row, col);
-                            let can_move = !in_collab;
                             let float_disabled_reason = if room_lost {
                                 Some(crate::i18n::pick("协作连接已断开，请重连后再操作", "Disconnected from room").into())
                             } else if !obj_allowed {
@@ -1879,10 +1881,11 @@ impl SheetApp {
                                 title,
                                 badge_label: badge,
                                 ext: asset.ext.clone(),
-                                byte_len: Some(asset.data.len()),
-                                natural_size: Some((asset.width.max(1), asset.height.max(1))),
+                                byte_len,
+                                natural_size: Some(media.natural_size().unwrap_or((asset.width.max(1), asset.height.max(1)))),
                                 crop: [0.0; 4],
                                 base_rot_deg: 0.0,
+                                flip: [false; 2],
                                 media,
                                 can_move_to_floating: can_move,
                                 can_extract_to_floating: !can_move,
@@ -1904,7 +1907,7 @@ impl SheetApp {
                             let media = match self.mem_texture_state(&key, &asset.data, dim, false, ctx) {
                                 ImgTexState::Ready(tex) => viewer::ImageViewerMedia::Ready {
                                     texture_id: tex.id(),
-                                    natural_size: (asset.width.max(1), asset.height.max(1)),
+                                    natural_size: upright_size(&asset, Some(tex.size())),
                                 },
                                 ImgTexState::Loading => {
                                     ctx.request_repaint_after(std::time::Duration::from_millis(30));
@@ -1927,7 +1930,9 @@ impl SheetApp {
                             } else {
                                 asset.alt.clone()
                             };
-                            copy_save_payload = Some((asset.data.as_ref().clone(), asset.ext.clone(), stem));
+                            let file = sheetcore::picture_origin::strip(&asset.data).into_owned();
+                            let byte_len = Some(file.len());
+                            copy_save_payload = Some((file, asset.ext.clone(), stem));
                             let float_disabled_reason = if room_lost {
                                 Some(crate::i18n::pick("协作连接已断开，请重连后再操作", "Disconnected from room").into())
                             } else if !obj_allowed {
@@ -1943,10 +1948,11 @@ impl SheetApp {
                                     format!("单元格 {coord_lbl} · 公式图片")
                                 },
                                 ext: asset.ext.clone(),
-                                byte_len: Some(asset.data.len()),
-                                natural_size: Some((asset.width.max(1), asset.height.max(1))),
+                                byte_len,
+                                natural_size: Some(media.natural_size().unwrap_or((asset.width.max(1), asset.height.max(1)))),
                                 crop: [0.0; 4],
                                 base_rot_deg: 0.0,
+                                flip: [false; 2],
                                 media,
                                 can_move_to_floating: false,
                                 can_extract_to_floating: true,
@@ -1981,7 +1987,7 @@ impl SheetApp {
                                     let media = match self.mem_texture_state(&key, &asset.data, dim, false, ctx) {
                                         ImgTexState::Ready(tex) => viewer::ImageViewerMedia::Ready {
                                             texture_id: tex.id(),
-                                            natural_size: (asset.width.max(1), asset.height.max(1)),
+                                            natural_size: upright_size(&asset, Some(tex.size())),
                                         },
                                         ImgTexState::Loading => {
                                             ctx.request_repaint_after(std::time::Duration::from_millis(30));
@@ -1999,7 +2005,9 @@ impl SheetApp {
                                     } else {
                                         alt
                                     };
-                                    copy_save_payload = Some((asset.data.as_ref().clone(), asset.ext.clone(), stem));
+                                    let file = sheetcore::picture_origin::strip(&asset.data).into_owned();
+                                    let byte_len = Some(file.len());
+                                    copy_save_payload = Some((file, asset.ext.clone(), stem));
                                     let float_disabled_reason = if room_lost {
                                         Some(crate::i18n::pick("协作连接已断开", "Disconnected").into())
                                     } else if !obj_allowed {
@@ -2011,10 +2019,11 @@ impl SheetApp {
                                         title,
                                         badge_label: badge,
                                         ext: asset.ext.clone(),
-                                        byte_len: Some(asset.data.len()),
-                                        natural_size: Some((asset.width.max(1), asset.height.max(1))),
+                                        byte_len,
+                                        natural_size: Some(media.natural_size().unwrap_or((asset.width.max(1), asset.height.max(1)))),
                                         crop: [0.0; 4],
                                         base_rot_deg: 0.0,
+                                        flip: [false; 2],
                                         media,
                                         can_move_to_floating: false,
                                         can_extract_to_floating: true,
@@ -2036,6 +2045,7 @@ impl SheetApp {
                                         natural_size: None,
                                         crop: [0.0; 4],
                                         base_rot_deg: 0.0,
+                                        flip: [false; 2],
                                         media: viewer::ImageViewerMedia::Loading {
                                             message: crate::i18n::pick("正在从 HTTPS 加载图片…", "Downloading HTTPS image…").into(),
                                         },
@@ -2057,6 +2067,7 @@ impl SheetApp {
                                     natural_size: None,
                                     crop: [0.0; 4],
                                     base_rot_deg: 0.0,
+                                    flip: [false; 2],
                                     media: viewer::ImageViewerMedia::RemoteBlocked { url },
                                     can_move_to_floating: false,
                                     can_extract_to_floating: false,
@@ -2075,6 +2086,7 @@ impl SheetApp {
                                     natural_size: None,
                                     crop: [0.0; 4],
                                     base_rot_deg: 0.0,
+                                    flip: [false; 2],
                                     media: viewer::ImageViewerMedia::Error {
                                         title: format!("{} ({code})", crate::i18n::pick("远程图片加载失败", "Remote Image Failed")),
                                         detail: url,
@@ -2101,6 +2113,7 @@ impl SheetApp {
                                 natural_size: None,
                                 crop: [0.0; 4],
                                 base_rot_deg: 0.0,
+                                flip: [false; 2],
                                 media: if syncing {
                                     ctx.request_repaint_after(std::time::Duration::from_millis(80));
                                     viewer::ImageViewerMedia::Loading {
@@ -2131,6 +2144,7 @@ impl SheetApp {
                         natural_size: None,
                         crop: [0.0; 4],
                         base_rot_deg: 0.0,
+                        flip: [false; 2],
                         media: viewer::ImageViewerMedia::Error {
                             title: crate::i18n::pick("该单元格已不含图片", "Cell No Longer Contains an Image").into(),
                             detail: crate::i18n::pick("单元格内容可能已被修改或删除。", "The cell content may have changed.").into(),
@@ -2178,13 +2192,11 @@ impl SheetApp {
                 };
 
                 let mut byte_len = pic.data.as_ref().map(|d| d.len());
-                let mut header_dims = pic.data.as_ref().and_then(|d| {
-                    image::ImageReader::new(std::io::Cursor::new(d.as_slice()))
-                        .with_guessed_format()
-                        .ok()
-                        .and_then(|r| r.into_dimensions().ok())
-                        .filter(|&(w, h)| w > 0 && h > 0)
-                });
+                let mut header_dims = pic
+                    .data
+                    .as_ref()
+                    .and_then(|d| crate::image_cache::oriented_dimensions(d))
+                    .filter(|&(w, h)| w > 0 && h > 0);
                 let media = if pic.data.is_none() {
                     match self.doc.collab.media.part_state(&pic.part) {
                         crate::collab_media::RemotePartState::Loading(sha) => {
@@ -2296,6 +2308,7 @@ impl SheetApp {
                     natural_size: header_dims,
                     crop: pic.crop,
                     base_rot_deg: pic.rot_deg,
+                    flip: [pic.flip_h, pic.flip_v],
                     media,
                     can_move_to_floating: false,
                     can_extract_to_floating: false,

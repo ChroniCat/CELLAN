@@ -58,6 +58,8 @@ pub(crate) struct BatchImageView<'a> {
     pub(crate) selected_pics: &'a [usize],
     pub(crate) finish_pending_calc: bool,
     pub(crate) in_collab: bool,
+    /// Whether cells can give up their pictures: not while the room has an older client.
+    pub(crate) can_float_cells: bool,
     pub(crate) room_lost: bool,
 }
 
@@ -1236,7 +1238,7 @@ impl BatchImageToolsDialog {
                         ui_kit::checkbox(
                             ui,
                             &mut self.convert_opts.bake_transform,
-                            pick("保留原浮图的裁剪与旋转效果", "Bake existing crop & rotation"),
+                            pick("保留原浮图的裁剪、旋转与翻转效果", "Keep crop, rotation and flips"),
                         );
                     });
                 }
@@ -1275,7 +1277,7 @@ impl BatchImageToolsDialog {
                             ui_kit::checkbox(
                                 ui,
                                 &mut self.convert_opts.fit_to_cell_bounds,
-                                pick("等比贴合单元格边界", "Fit to cell bounds"),
+                                pick("等比贴合单元格边界（不用原来的大小）", "Fit to cell bounds, not the original size"),
                             );
                         });
                     });
@@ -1295,10 +1297,12 @@ impl BatchImageToolsDialog {
                     "协作模式下暂仅支持单张浮图嵌入单元格；批量互转请先退出协作后再执行，以确保协作成员一致。",
                     "Batch multi-picture Floating→Cell conversion is disabled in live collaboration; convert 1 picture or leave the room first.",
                 )),
-                ConvertDirection::EmbeddedToFloating if self.convert_opts.clear_source_cell => {
+                ConvertDirection::EmbeddedToFloating
+                    if self.convert_opts.clear_source_cell && !view.can_float_cells =>
+                {
                     Some(pick(
-                        "协作模式下「嵌图转浮图」请切换为「保留原格内嵌图」，或退出协作后再执行清除原格转换。",
-                        "In live collaboration, choose 'Keep Source Cell' for Cell→Floating or leave the room before clearing source cells.",
+                        "房间中有旧版本客户端，请选「保留原格内嵌图」，或等所有成员升级后再转换。",
+                        "The room has an older client. Choose 'Keep Source Cell', or convert after everyone has updated.",
                     ))
                 }
                 _ => None,
@@ -1511,6 +1515,7 @@ impl BatchImageToolsDialog {
                     stamp,
                     plan,
                     self.convert_opts.clone(),
+                    view.in_collab,
                 ));
             }
         }

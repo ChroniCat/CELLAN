@@ -22,7 +22,7 @@ mod net_cursor;
 #[path = "net_snapshot_cache.rs"]
 mod net_snapshot_cache;
 pub(crate) use cell_shift::{
-    BAND_DELETE_NEEDS_UPGRADE, MOVED_RULES_NEED_UPGRADE, PASTE_ARRAYS_LINKS_NEEDS_UPGRADE, ROOM_EDIT_RACED, cell_shift_ops,
+    BAND_DELETE_NEEDS_UPGRADE, CELL_FLOAT_NEEDS_UPGRADE, MOVED_RULES_NEED_UPGRADE, PASTE_ARRAYS_LINKS_NEEDS_UPGRADE, ROOM_EDIT_RACED, cell_shift_ops,
     paste_cell_ops, pivot_sync_ops,
 };
 use cell_shift::{
@@ -5261,6 +5261,7 @@ pub struct Net {
     inserted_borders_cap: Arc<AtomicBool>,
     row_height_auto_cap: Arc<AtomicBool>,
     chart_filter_sync_cap: Arc<AtomicBool>,
+    cell_float_cap: Arc<AtomicBool>,
     validation_sync_cap: Arc<AtomicBool>,
     table_filter_cap: Arc<AtomicBool>,
     media_channel_cap: Arc<AtomicBool>,
@@ -10618,6 +10619,17 @@ impl Net {
             self.chart_filter_sync_cap.load(Ordering::Acquire)
         }
     }
+    /// Whether every member can turn cell pictures into floating ones and empty their cells. A
+    /// guest only knows about itself and the host, which has the last word.
+    pub(crate) fn supports_cell_float(&self) -> bool {
+        if self.hosting {
+            self.shift_host.as_ref().is_some_and(|host| {
+                lock_unpoison(&host.roster).all_peers_have_cap(|c| c.supports_cell_float())
+            })
+        } else {
+            self.cell_float_cap.load(Ordering::Acquire)
+        }
+    }
     pub(crate) fn supports_dynamic_array_tx(&self) -> bool {
         if self.hosting {
             self.shift_host.as_ref().is_some_and(|host| {
@@ -14621,6 +14633,7 @@ fn host_initialized(
                                 axis_structural_version,
                                 row_height_wire_version,
                                 chart_filter_version,
+                                cell_float_version,
                                 base_hash: client_hash,
                                 cell_shifts,
                                 room_tx,
@@ -14676,6 +14689,7 @@ fn host_initialized(
                                     axis_structural_version,
                                     row_height_wire_version,
                                     chart_filter_version,
+                                    cell_float_version,
                                     reorder_tx,
                                     cell_shifts,
                                     sort_permutation,
@@ -14883,6 +14897,7 @@ fn host_initialized(
                                         axis_structural_version: caps.axis_structural_version,
                                         row_height_wire_version: caps.row_height_wire_version,
                                         chart_filter_version: caps.chart_filter_version,
+                                        cell_float_version: caps.cell_float_version,
                                         delta_sync: is_delta,
                                         clock: host_clock,
                                         batch_ops: true,
@@ -15533,6 +15548,7 @@ fn host_initialized(
                                     axis_structural_version: caps.axis_structural_version,
                                     row_height_wire_version: caps.row_height_wire_version,
                                     chart_filter_version: caps.chart_filter_version,
+                                    cell_float_version: caps.cell_float_version,
                                     base_hash: String::new(),
                                     cell_shifts: caps.cell_shifts,
                                     room_tx: caps.room_tx,
@@ -17187,6 +17203,7 @@ fn host_initialized(
         inserted_borders_cap: Arc::new(AtomicBool::new(true)),
         row_height_auto_cap: Arc::new(AtomicBool::new(true)),
         chart_filter_sync_cap: Arc::new(AtomicBool::new(true)),
+        cell_float_cap: Arc::new(AtomicBool::new(true)),
         validation_sync_cap: Arc::new(AtomicBool::new(true)),
         table_filter_cap: Arc::new(AtomicBool::new(true)),
         media_channel_cap: Arc::new(AtomicBool::new(true)),
@@ -17817,6 +17834,8 @@ fn join_session(
     let row_height_auto_cap_reader = row_height_auto_cap.clone();
     let chart_filter_sync_cap = Arc::new(AtomicBool::new(false));
     let chart_filter_sync_cap_reader = chart_filter_sync_cap.clone();
+    let cell_float_cap = Arc::new(AtomicBool::new(false));
+    let cell_float_cap_reader = cell_float_cap.clone();
     let validation_sync_cap_reader = validation_sync_cap.clone();
     let table_filter_cap = Arc::new(AtomicBool::new(false));
     let table_filter_cap_reader = table_filter_cap.clone();
@@ -18567,6 +18586,7 @@ fn join_session(
                                 axis_structural_version: sheetcore::sync::AXIS_STRUCTURAL_VERSION,
                                 row_height_wire_version: sheetcore::sync::ROW_HEIGHT_WIRE_VERSION,
                                 chart_filter_version: sheetcore::sync::CHART_FILTER_WIRE_VERSION,
+                                cell_float_version: sheetcore::sync::CELL_FLOAT_WIRE_VERSION,
                                 cell_shifts: true,
                                 room_tx: true,
                                 full_tx_overlay: true,
@@ -18619,6 +18639,7 @@ fn join_session(
                             axis_structural_version,
                             row_height_wire_version,
                             chart_filter_version,
+                            cell_float_version,
                             delta_sync,
                             clock,
                             batch_ops,
@@ -18670,6 +18691,7 @@ fn join_session(
                                 axis_structural_version,
                                 row_height_wire_version,
                                 chart_filter_version,
+                                cell_float_version,
                                 reorder_tx,
                                 cell_shifts,
                                 sort_permutation,
@@ -18789,6 +18811,7 @@ fn join_session(
                             inserted_borders_cap_reader.store(caps.supports_inserted_borders(), Ordering::Release);
                             row_height_auto_cap_reader.store(caps.supports_auto_row_heights(), Ordering::Release);
                             chart_filter_sync_cap_reader.store(caps.supports_chart_filter_sync(), Ordering::Release);
+                            cell_float_cap_reader.store(caps.supports_cell_float(), Ordering::Release);
                             validation_sync_cap_reader.store(caps.validation_sync, Ordering::Release);
                             table_filter_cap_reader.store(caps.supports_table_filter_bundle(), Ordering::Release);
                             media_channel_cap_reader.store(caps.supports_media_channel(), Ordering::Release);
@@ -19079,6 +19102,7 @@ fn join_session(
                         Msg::RoomTxCommitted { site, id, phase, first_ts, seq, patch } => {
                             if patch.needs_inserted_border_sync() && !inserted_borders_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_chart_filter_sync() && !chart_filter_sync_cap_reader.load(Ordering::Acquire) { break; }
+                            if patch.needs_cell_float() && !cell_float_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_dynamic_array_sync() && !dynamic_array_tx { break; }
                             if patch.needs_arrays_links_gen13() && !paste_arrays_links { break; }
                             if in_initial_snapshot || !room_tx_cap_reader.load(Ordering::Acquire) || (patch.needs_table_image_sync() && !table_image_sync_cap_reader.load(Ordering::Acquire)) || (patch.needs_validation_sync() && !validation_sync_cap_reader.load(Ordering::Acquire)) || (matches!(*patch,RoomTxPatch::ConditionalPaste(_)) && !conditional_paste_cap_reader.load(Ordering::Acquire)) { break; }
@@ -19103,6 +19127,7 @@ fn join_session(
                         Msg::RoomTxReceipt { site: author, id, phase, first_ts, seq, patch } => {
                             if patch.needs_inserted_border_sync() && !inserted_borders_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_chart_filter_sync() && !chart_filter_sync_cap_reader.load(Ordering::Acquire) { break; }
+                            if patch.needs_cell_float() && !cell_float_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_dynamic_array_sync() && !dynamic_array_tx { break; }
                             if patch.needs_arrays_links_gen13() && !paste_arrays_links { break; }
                             if !in_initial_snapshot || author != site { break; }
@@ -19833,7 +19858,7 @@ fn join_session(
         structural_ack,
         palette_styles_cap,
         thread_changes_cap,
-        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, table_image_sync_cap, pivot_sync_cap, validation_sync_cap, inserted_borders_cap, row_height_auto_cap, chart_filter_sync_cap, table_filter_cap, media_channel_cap, protocol_negotiation, protocol_upgrade_notice, shift_host: None, shift_pending, room_tx_pending, force_full,
+        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, table_image_sync_cap, pivot_sync_cap, validation_sync_cap, inserted_borders_cap, row_height_auto_cap, chart_filter_sync_cap, cell_float_cap, table_filter_cap, media_channel_cap, protocol_negotiation, protocol_upgrade_notice, shift_host: None, shift_pending, room_tx_pending, force_full,
         connection_generation,
         handle_id: NEXT_NET_HANDLE_ID.fetch_add(1, Ordering::Relaxed),
         write_deny_count,
@@ -20429,6 +20454,7 @@ mod integrity_tests {
             axis_structural_version: 0,
             row_height_wire_version: 0,
             chart_filter_version: 0,
+            cell_float_version: 0,
             base_hash: String::new(),
             cell_shifts: true,
             room_tx: false,
@@ -21721,6 +21747,7 @@ mod integrity_tests {
             axis_structural_version: 0,
             row_height_wire_version: 0,
             chart_filter_version: 0,
+            cell_float_version: 0,
             base_hash: String::new(),
             cell_shifts: true,
             room_tx: false,
@@ -23871,6 +23898,7 @@ mod integrity_tests {
                     axis_structural_version: 0,
                     row_height_wire_version: 0,
                     chart_filter_version: 0,
+                    cell_float_version: 0,
                     delta_sync: false,
                     clock: 1,
                     batch_ops: true,
@@ -24077,6 +24105,7 @@ mod integrity_tests {
                     axis_structural_version: 0,
                     row_height_wire_version: 0,
                     chart_filter_version: 0,
+                    cell_float_version: 0,
                     delta_sync: false,
                     batch_ops: true,
                     cell_shifts: true,
@@ -25501,6 +25530,7 @@ mod integrity_tests {
                 axis_structural_version: 0,
                 row_height_wire_version: 0,
                 chart_filter_version: 0,
+                cell_float_version: 0,
                 base_hash: String::new(),
                 cell_shifts: true,
                 room_tx: true,
@@ -26844,6 +26874,7 @@ mod integrity_tests {
                 axis_structural_version: 0,
                 row_height_wire_version: 0,
                 chart_filter_version: 0,
+                cell_float_version: 0,
                 delta_sync: false,
                 clock: 1,
                 batch_ops: true,
@@ -27632,6 +27663,7 @@ mod perf_regression_tests {
             axis_structural_version: 0,
             row_height_wire_version: 0,
             chart_filter_version: 0,
+            cell_float_version: 0,
             base_hash: String::new(),
             cell_shifts: true,
             room_tx: true,

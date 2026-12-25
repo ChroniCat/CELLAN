@@ -564,6 +564,7 @@ fn phase7_f2_rejects_unknown_future_overlay_format_version() {
             axis_structural_version: 0,
             row_height_wire_version: 0,
             chart_filter_version: 0,
+            cell_float_version: 0,
             delta_sync: false,
             clock: 1,
             batch_ops: true,

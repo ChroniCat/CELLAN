@@ -590,11 +590,28 @@ fn embedded_cell_image_to_floating_live_tcp_collab_contract() {
         );
     });
 
-    // 1) clear_source=true is cleanly rejected in live collab with zero mutation on both peers.
-    assert!(guest.cell_image_to_floating(0, &[(1, 1)], true).is_err());
-    assert!(host.wb.sheet(0).pictures.is_empty());
-    assert!(guest.wb.sheet(0).pictures.is_empty());
-    assert!(guest.wb.sheet(0).formula_of(1, 1).unwrap().contains("DISPIMG"));
+    // 1) clear_source=true moves the picture out of its cell on both peers, and undo puts it back.
+    guest.sel = (1, 1);
+    guest.sel_end = (1, 1);
+    let rows = guest.cell_ctx_menu_rows();
+    assert!(find_ctx_row(&rows, CtxAct::FloatCellImage).unwrap().enabled);
+    assert!(find_ctx_row(&rows, CtxAct::ExtractCellImageToFloating).unwrap().enabled);
+    assert_eq!(guest.cell_image_to_floating(0, &[(1, 1)], true).unwrap(), 1);
+    until(&mut host, &mut guest, |h, g| {
+        [h, g].iter().all(|a| {
+            a.wb.sheet(0).pictures.len() == 1
+                && a.wb.sheet(0).formula_of(1, 1).is_none()
+                && a.wb.cell_images.is_empty()
+        })
+    });
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    until(&mut host, &mut guest, |h, g| {
+        [h, g].iter().all(|a| {
+            a.wb.sheet(0).pictures.is_empty()
+                && a.wb.sheet(0).formula_of(1, 1).is_some()
+                && a.wb.cell_images.get(&id) == Some(&asset)
+        })
+    });
 
     // 2) clear_source=false (extract floating copy) commits atomically via Gen 5 CanvasObjectsPatch!
     assert_eq!(guest.cell_image_to_floating(0, &[(1, 1)], false).unwrap(), 1);
@@ -738,4 +755,121 @@ fn cell_and_floating_picture_context_menus_reconciliation_and_single_save_copy()
     app.clear_canvas_focus_on_sheet_switch();
     assert!(app.dialogs.data.image_viewer.is_none());
     assert!(app.interaction.pic_ctx_menu.is_none());
+}
+
+/// The picture is far below the window, so the only textured mesh is the viewer's own.
+#[test]
+fn viewer_mirrors_flipped_pictures_like_the_sheet_does() {
+    let _env = TestEnv::new("img-viewer-flip");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    let png = make_png(40, 30, [30, 140, 220, 255]);
+    app.wb.sheet_mut(0).pictures.push(Picture {
+        rect: (400, 1, 405, 3),
+        part: sheetcore::pic_write::memory_part(&png, "png"),
+        data: Some(Arc::new(png)),
+        ext: "png".into(),
+        name: "翻转图".into(),
+        crop: [0.25, 0.0, 0.0, 0.0],
+        flip_h: true,
+        ..Default::default()
+    });
+    app.open_image_viewer_for_floating(0, 0, 0);
+
+    let mut time = 1.0;
+    let mut frame = |app: &mut SheetApp| {
+        time += 0.05;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut host = eframe::Frame::_new_kittest();
+        let out = ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut host));
+        out.shapes.into_iter().find_map(|s| match s.shape {
+            egui::Shape::Mesh(m) if m.vertices.len() == 4 && m.texture_id != egui::TextureId::default() => {
+                Some(m.vertices.iter().map(|v| v.uv).collect::<Vec<_>>())
+            }
+            _ => None,
+        })
+    };
+    let start = std::time::Instant::now();
+    let uv = loop {
+        if let Some(uv) = frame(&mut app) {
+            break uv;
+        }
+        assert!(start.elapsed().as_secs() < 20, "the viewer never showed the picture");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let corners = [Pos2::new(1.0, 0.0), Pos2::new(0.25, 0.0), Pos2::new(0.25, 1.0), Pos2::new(1.0, 1.0)];
+    assert_eq!(uv, corners, "left and right are swapped, the crop stays on the source's left");
+
+    // "Original" shows the untouched file.
+    app.dialogs.data.image_viewer.as_mut().unwrap().show_raw_uncropped = true;
+    let whole = [Pos2::new(0.0, 0.0), Pos2::new(1.0, 0.0), Pos2::new(0.0, 1.0), Pos2::new(1.0, 1.0)];
+    assert_eq!(frame(&mut app).unwrap(), whole, "no transform left to draw");
+}
+
+/// A phone stores a portrait photo lying on its side, with a note to turn it.
+#[test]
+fn portrait_photos_keep_their_proportions_in_cells_and_as_floating_pictures() {
+    let _env = TestEnv::new("img-cell-portrait-photo");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    for i in 0..2 {
+        app.wb.sheet_mut(0).cols.set(i, 200.0);
+    }
+    app.wb.sheet_mut(0).rows.set(0, 200.0);
+
+    let photo = crate::image_cache::make_exif_jpeg_for_test(40, 20, 6);
+    assert_eq!(super::decode_image_for_transcode(&photo, None).unwrap().width(), 20);
+    let new = make_asset(photo, "新".into()).unwrap();
+    assert_eq!((new.width, new.height), (20, 40));
+    // Earlier versions wrote the size of the photo on its side.
+    let mut old = make_asset(crate::image_cache::make_exif_jpeg_for_test(80, 40, 6), "旧".into()).unwrap();
+    (old.width, old.height) = (80, 40);
+    app.insert_cell_image_at((0, 0), new).unwrap();
+    app.insert_cell_image_at((0, 1), old).unwrap();
+
+    let start = std::time::Instant::now();
+    let mut time = 1.0;
+    let shown = loop {
+        time += 0.05;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut host = eframe::Frame::_new_kittest();
+        let out = ctx.run(input, |ctx| eframe::App::update(&mut *app, ctx, &mut host));
+        let pictures: Vec<Rect> = out
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => Some(m.calc_bounds()),
+                _ => None,
+            })
+            .collect();
+        let at = |col| pictures.iter().find(|r| r.contains(cell_center_screen(&app, 0, col))).copied();
+        if let (Some(new), Some(old)) = (at(0), at(1)) {
+            break [new, old];
+        }
+        assert!(start.elapsed().as_secs() < 20, "the cells never showed both photos");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    for r in shown {
+        assert!((r.height() / r.width() - 2.0).abs() < 0.02, "{r:?}");
+    }
+
+    assert_eq!(app.cell_image_to_floating(0, &[(0, 1)], true).unwrap(), 1);
+    let sheet = app.wb.sheet(0);
+    let pic = &sheet.pictures[0];
+    let px = |emu: i64| emu as f32 / 9525.0;
+    let w = sheet.cols.pos(pic.rect.3) + px(pic.off[2]) - sheet.cols.pos(pic.rect.1) - px(pic.off[0]);
+    let h = sheet.rows.pos(pic.rect.2) + px(pic.off[3]) - sheet.rows.pos(pic.rect.0) - px(pic.off[1]);
+    assert!((h / w - 2.0).abs() < 0.05, "{w} x {h}");
 }

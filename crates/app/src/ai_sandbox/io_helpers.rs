@@ -2449,7 +2449,7 @@ fn find_sheet_image_bytes(
         && !spec.remote
         && let Some(asset) = wb.cell_images.get(&spec.source)
     {
-        return Ok(Arc::clone(&asset.data));
+        return Ok(sheetcore::picture_origin::strip_shared(&asset.data));
     }
 
     Err(guard_err(

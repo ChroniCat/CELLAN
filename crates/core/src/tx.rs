@@ -5819,7 +5819,8 @@ impl WorkbookTx {
         if !patch.apply_committed(wb, forward) {
             return Err(TxError::CollabRejected);
         }
-        let embed_coord = patch.embed_cell_coord();
+        let cells = patch.cell_coords();
+        let invalidate_deps = !cells.is_empty();
         Ok(TxCommit {
             label,
             focus,
@@ -5832,11 +5833,8 @@ impl WorkbookTx {
             changes: TxChangeSet::default(),
             collab_sync: TxCollabSync::default(),
             effects: TxEffects {
-                recalc: match embed_coord {
-                    Some(coord) => RecalcScope::Cells(vec![coord]),
-                    None => RecalcScope::None,
-                },
-                invalidate_deps: embed_coord.is_some(),
+                recalc: if invalidate_deps { RecalcScope::Cells(cells) } else { RecalcScope::None },
+                invalidate_deps,
                 invalidate_render_caches: true,
                 coord_changed: false,
                 structural: false,

@@ -1853,6 +1853,8 @@ pub const fn remap_sheet_index_reorder(sheet: usize, from: usize, to: usize) -> 
 ///   Gen 10 端按旧规则重放并忽略新字段，两边会静默分歧，所以入房时直接要求升级。
 /// - Gen 13（`N`）：粘贴补丁携带被整体替换的数组公式区域，以及断开的外部链接。旧端会忽略这两项而静默
 ///   分歧，所以房间内还有 Gen 12 成员时整笔拒绝。主持人也从这一代起接受受保护表上只跟随剪切的规则文本。
+///   `cell_float_version` 独立协商单元格图片转为浮动图片并清空原格。v2.17.3 及更早的 Gen 13 未声明该字段，
+///   会忽略清空部分，所以房间内有这类成员时整笔拒绝。
 pub const PROTOCOL_GEN_CURRENT: u16 = 13;
 
 /// 最低允许互操作的协作协议代际（严格维持 `N - 1` 互操作窗口）。
@@ -1905,6 +1907,12 @@ pub const ROW_HEIGHT_WIRE_VERSION: u16 = 1;
 pub const PROTOCOL_GEN_CHART_FILTER: u16 = 10;
 pub const CHART_FILTER_WIRE_VERSION: u16 = 1;
 
+/// Gen 13 peers explicitly negotiate `CanvasObjectsPatch::cell_release`, which turns cell pictures
+/// into floating ones and empties their cells. Missing version (0) means an earlier Gen 13 or a
+/// Gen 12 peer, which would add the pictures but leave the cells filled.
+pub const PROTOCOL_GEN_CELL_FLOAT: u16 = 13;
+pub const CELL_FLOAT_WIRE_VERSION: u16 = 1;
+
 const fn negotiated_axis_version(generation: u16, version: u16) -> u16 {
     if generation >= PROTOCOL_GEN_BORDER_INSERT && version >= 1 { AXIS_STRUCTURAL_VERSION } else { 0 }
 }
@@ -1920,6 +1928,14 @@ const fn negotiated_row_height_wire_version(generation: u16, version: u16) -> u1
 const fn negotiated_chart_filter_version(generation: u16, version: u16) -> u16 {
     if generation >= PROTOCOL_GEN_CHART_FILTER && version >= 1 {
         CHART_FILTER_WIRE_VERSION
+    } else {
+        0
+    }
+}
+
+const fn negotiated_cell_float_version(generation: u16, version: u16) -> u16 {
+    if generation >= PROTOCOL_GEN_CELL_FLOAT && version >= 1 {
+        CELL_FLOAT_WIRE_VERSION
     } else {
         0
     }
@@ -2276,6 +2292,7 @@ pub struct ProtocolCapabilities {
     pub axis_structural_version: u16,
     pub row_height_wire_version: u16,
     pub chart_filter_version: u16,
+    pub cell_float_version: u16,
     // --- Baseline capabilities (guaranteed true in Gen 3+) ---
     pub reorder_tx: bool,
     pub cell_shifts: bool,
@@ -2307,6 +2324,7 @@ impl ProtocolCapabilities {
             axis_structural_version: AXIS_STRUCTURAL_VERSION,
             row_height_wire_version: ROW_HEIGHT_WIRE_VERSION,
             chart_filter_version: CHART_FILTER_WIRE_VERSION,
+            cell_float_version: CELL_FLOAT_WIRE_VERSION,
             reorder_tx: true,
             cell_shifts: true,
             sort_permutation: true,
@@ -2334,6 +2352,7 @@ impl ProtocolCapabilities {
         axis_structural_version: u16,
         row_height_wire_version: u16,
         chart_filter_version: u16,
+        cell_float_version: u16,
         reorder_tx: bool,
         cell_shifts: bool,
         sort_permutation: bool,
@@ -2361,6 +2380,7 @@ impl ProtocolCapabilities {
                     row_height_wire_version,
                 ),
                 chart_filter_version: negotiated_chart_filter_version(eff_gen, chart_filter_version),
+                cell_float_version: negotiated_cell_float_version(eff_gen, cell_float_version),
                 ..Self::current_with_transport(binary_v3, compact)
             }
         } else {
@@ -2373,6 +2393,7 @@ impl ProtocolCapabilities {
                     row_height_wire_version,
                 ),
                 chart_filter_version: negotiated_chart_filter_version(eff_gen, chart_filter_version),
+                cell_float_version: negotiated_cell_float_version(eff_gen, cell_float_version),
                 reorder_tx: reorder_tx || eff_gen >= PROTOCOL_GEN_MIN_SUPPORTED,
                 cell_shifts,
                 sort_permutation,
@@ -2401,6 +2422,7 @@ impl ProtocolCapabilities {
         axis_structural_version: u16,
         row_height_wire_version: u16,
         chart_filter_version: u16,
+        cell_float_version: u16,
         reorder_tx: bool,
         cell_shifts: bool,
         sort_permutation: bool,
@@ -2430,6 +2452,7 @@ impl ProtocolCapabilities {
                     row_height_wire_version,
                 ),
                 chart_filter_version: negotiated_chart_filter_version(eff_gen, chart_filter_version),
+                cell_float_version: negotiated_cell_float_version(eff_gen, cell_float_version),
                 ..Self::current_with_transport(binary_v3, compact)
             }
         } else {
@@ -2442,6 +2465,7 @@ impl ProtocolCapabilities {
                     row_height_wire_version,
                 ),
                 chart_filter_version: negotiated_chart_filter_version(eff_gen, chart_filter_version),
+                cell_float_version: negotiated_cell_float_version(eff_gen, cell_float_version),
                 reorder_tx: reorder_tx || eff_gen >= PROTOCOL_GEN_MIN_SUPPORTED,
                 cell_shifts,
                 sort_permutation,
@@ -2561,6 +2585,11 @@ impl ProtocolCapabilities {
     #[inline]
     pub const fn supports_chart_filter_sync(&self) -> bool {
         self.protocol_gen >= PROTOCOL_GEN_CHART_FILTER && self.chart_filter_version >= 1
+    }
+
+    #[inline]
+    pub const fn supports_cell_float(&self) -> bool {
+        self.protocol_gen >= PROTOCOL_GEN_CELL_FLOAT && self.cell_float_version >= 1
     }
 
     pub const fn supports_axis_spans(&self) -> bool {
@@ -2778,6 +2807,8 @@ pub enum Msg {
         row_height_wire_version: u16,
         #[serde(default, skip_serializing_if = "is_legacy_wire_version")]
         chart_filter_version: u16,
+        #[serde(default, skip_serializing_if = "is_legacy_wire_version")]
+        cell_float_version: u16,
         // === Baseline wire-compat flags（当前代际由协议保证，N-1 按实际宣告协商） ===
         // Older peers cannot replay defined-name changes in cell-shift history.
         #[serde(default, rename = "cell_shifts_v2")]
@@ -2839,6 +2870,8 @@ pub enum Msg {
         row_height_wire_version: u16,
         #[serde(default, skip_serializing_if = "is_legacy_wire_version")]
         chart_filter_version: u16,
+        #[serde(default, skip_serializing_if = "is_legacy_wire_version")]
+        cell_float_version: u16,
         #[serde(default)]
         delta_sync: bool,
         #[serde(default)]
@@ -3555,6 +3588,7 @@ impl Msg {
                 axis_structural_version,
                 row_height_wire_version,
                 chart_filter_version,
+                cell_float_version,
                 reorder_tx,
                 cell_shifts,
                 sort_permutation,
@@ -3576,6 +3610,7 @@ impl Msg {
                 axis_structural_version,
                 row_height_wire_version,
                 chart_filter_version,
+                cell_float_version,
                 reorder_tx,
                 cell_shifts,
                 sort_permutation,
@@ -3597,6 +3632,7 @@ impl Msg {
                 axis_structural_version,
                 row_height_wire_version,
                 chart_filter_version,
+                cell_float_version,
                 reorder_tx,
                 cell_shifts,
                 sort_permutation,
@@ -3620,6 +3656,7 @@ impl Msg {
                 axis_structural_version,
                 row_height_wire_version,
                 chart_filter_version,
+                cell_float_version,
                 reorder_tx,
                 cell_shifts,
                 sort_permutation,
@@ -10649,6 +10686,42 @@ mod tests {
                     serde_json::to_value(&msg)
                         .unwrap()
                         .get("chart_filter_version")
+                        .is_some(),
+                    offered.is_some_and(|v| v > 0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cell_float_version_requires_explicit_gen13_offer_on_both_handshake_messages() {
+        for kind in ["Hello", "Welcome"] {
+            for (generation, offered, supported) in [
+                (12, Some(1), false),
+                (13, None, false),
+                (13, Some(0), false),
+                (13, Some(1), true),
+                (13, Some(3), true),
+            ] {
+                let mut wire = serde_json::json!({
+                    "t": kind, "site": 2, "doc": "sheet", "name": "peer", "proof": "proof",
+                    "peers": [], "protocol_gen": generation, "style_wire_version": 1,
+                });
+                if let Some(version) = offered {
+                    wire["cell_float_version"] = version.into();
+                }
+                let msg: Msg = serde_json::from_value(wire).unwrap();
+                let caps = msg.effective_capabilities().unwrap();
+                assert_eq!(
+                    caps.supports_cell_float(),
+                    supported,
+                    "{kind} gen={generation} offered={offered:?}"
+                );
+                assert_eq!(caps.cell_float_version, u16::from(supported));
+                assert_eq!(
+                    serde_json::to_value(&msg)
+                        .unwrap()
+                        .get("cell_float_version")
                         .is_some(),
                     offered.is_some_and(|v| v > 0)
                 );

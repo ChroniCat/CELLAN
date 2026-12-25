@@ -15966,6 +15966,7 @@ impl SheetApp {
             cell_image_kind: self.cell_image_ctx_kind_at_sel(),
             can_edit_objects: !doc_blocked && self.prot_can(sheetcore::protection::ProtOp::EditObjects),
             in_collab: self.net.is_some(),
+            can_float_cells: self.can_float_cell_images(),
             room_lost: self.doc.collab.room_lost,
         };
         let native_rows = is_native_pivot.then(|| self.pivot_ctx_menu_rows());

@@ -2574,6 +2574,11 @@ impl RoomTxPatch {
         }
     }
 
+    /// True when cells give up their pictures, gated on `cell_float_version >= 1`.
+    pub fn needs_cell_float(&self) -> bool {
+        matches!(self, Self::CanvasObjects(p) if p.cell_release.is_some())
+    }
+
     /// True for Gen 6 peer-equality transaction patches (`Table`, `DeleteRowIntervals`,
     /// `AxisStructural`, `Subtotal`), gated on Protocol Gen 6 (`PROTOCOL_GEN_PEER_EQ_META`).
     pub fn needs_peer_eq_gen6(&self) -> bool {

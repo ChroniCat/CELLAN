@@ -90,6 +90,43 @@ fn join_invite_guest(
     guest
 }
 
+/// Joins as a client of this protocol generation that does not know the optional versions added
+/// since (`chart_filter_version`, `cell_float_version`), and returns the host's answer.
+fn join_as_older_client(addr: &str, pw: &str, doc: &str, site: u32) -> (std::net::TcpStream, serde_json::Value) {
+    let stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut w = stream.try_clone().unwrap();
+    let mut r = BufReader::new(stream.try_clone().unwrap());
+    let mut ch_line = String::new();
+    r.read_line(&mut ch_line).unwrap();
+    let ch: serde_json::Value = serde_json::from_str(ch_line.trim()).unwrap();
+    let salt = sheetcore::wire::b64_decode(ch["salt"].as_str().unwrap()).unwrap();
+    let room_salt = sheetcore::wire::b64_decode(ch["room_salt"].as_str().unwrap()).unwrap();
+    let rk = sheetcore::wire::RoomKey::derive(pw, &room_salt);
+    let mut sess = sheetcore::wire::Session::client_side(&rk, &salt);
+    let hello = json!({
+        "t": "Hello", "site": site, "name": format!("Older-{site}"), "doc": doc,
+        "proof": rk.proof(ch["nonce"].as_u64().unwrap()), "auth": format!("older-{site}"),
+        "protocol_gen": sheetcore::sync::PROTOCOL_GEN_CURRENT,
+        "min_protocol_gen": sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+        "style_wire_version": sheetcore::sync::STYLE_WIRE_VERSION,
+        "axis_structural_version": sheetcore::sync::AXIS_STRUCTURAL_VERSION,
+        "base_hash": "", "reorder_tx": true, "cell_shifts_v2": true, "room_tx": true,
+        "full_tx_overlay": true, "conditional_paste": true, "table_image_sync": true,
+        "overlay_unicode_labels": true, "pivot_sync": true, "validation_sync": true,
+        "table_filter_sync": true, "sort_permutation": true, "palette_styles": true,
+        "binary_v3": false, "compact_v3": false
+    });
+    let mut sealed = sess.seal(&hello.to_string());
+    sealed.push('\n');
+    w.write_all(sealed.as_bytes()).unwrap();
+    w.flush().unwrap();
+    let mut resp_line = String::new();
+    r.read_line(&mut resp_line).unwrap();
+    let resp = serde_json::from_str(&sess.open(resp_line.trim()).unwrap()).unwrap();
+    (stream, resp)
+}
+
 fn poll_until(
     apps: &mut [&mut SheetApp],
     desc: &str,
@@ -1449,6 +1486,133 @@ fn collab_canvas_chart_filter_sync_undo_redo_and_xlsx_roundtrip() {
     host.leave_session();
 }
 
+/// Cell pictures move onto the sheet and leave their cells only when every member can follow.
+#[test]
+fn collab_cell_pictures_float_with_older_clients_around_and_for_late_joiners() {
+    use crate::ctx_menu_ops::CtxAct;
+    let env = crate::test_env::TestEnv::new("collab-cell-float-cap-gate");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let path = env.path("cell_float.xlsx");
+    let mut wb = make_chart_workbook();
+    let image = CellImage {
+        data: Arc::new(PNG_1X1.to_vec()),
+        width: 1,
+        height: 1,
+        ext: "png".into(),
+        alt: "发票".into(),
+    };
+    for (row, id) in [(1, "ID_ONE"), (2, "ID_TWO")] {
+        wb.cell_images.insert(id.into(), image.clone());
+        let formula = Some(format!("=_xlfn.DISPIMG(\"{id}\",1)").into());
+        wb.sheet_mut(0).set(row, 3, Cell { value: Value::Empty, formula });
+    }
+    sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+    let mut host = make_app_with_wb(sheetcore::xlsx::load(&path).unwrap(), "Host");
+    host.start_host();
+    let info = session_lock::read(&path).expect("host lock card");
+    let mut guest = make_app_with_wb(sheetcore::xlsx::load(&path).unwrap(), "Guest");
+    guest.join_lock(&info);
+    for app in [&mut host, &mut guest] {
+        app.sel = (1, 3);
+        app.sel_end = (1, 3);
+    }
+    let offers = |app: &SheetApp| {
+        let rows = app.cell_ctx_menu_rows();
+        [CtxAct::FloatCellImage, CtxAct::ExtractCellImageToFloating]
+            .map(|act| rows.iter().any(|r| r.act == Some(act) && r.enabled))
+    };
+    poll_until(&mut [&mut host, &mut guest], "both offer to float the picture", |p| {
+        p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot && p.iter().all(|a| offers(a) == [true; 2])
+    });
+    let join_older = |host: &mut SheetApp, guest: &mut SheetApp, site: u32| {
+        let (addr, pw) = (info.host.clone(), info.secret.clone());
+        let joining = std::thread::spawn(move || join_as_older_client(&addr, &pw, "cell_float.xlsx", site));
+        poll_until(&mut [host, guest], "an older client joins", |_| joining.is_finished());
+        let (stream, welcome) = joining.join().unwrap();
+        assert_eq!(welcome["t"], "Welcome", "{welcome}");
+        assert!(welcome.get("cell_float_version").is_none(), "{welcome}");
+        poll_until(&mut [host, guest], "the host notices", |p| !p[0].can_float_cell_images());
+        stream
+    };
+    let floating = |app: &SheetApp| {
+        let sh = app.wb.sheet(0);
+        (sh.pictures.len(), [1, 2].map(|row| sh.formula_of(row, 3).is_some()))
+    };
+
+    // 1. With an older client around, only the copy that keeps the cell is possible.
+    let older = join_older(&mut host, &mut guest, 30);
+    assert_eq!(offers(&host), [false, true]);
+    let refused = host.cell_image_to_floating(0, &[(1, 3)], true).unwrap_err();
+    assert!(refused.contains("旧版本") && refused.contains("提取为浮动图片"), "{refused}");
+    guest.cell_image_to_floating(0, &[(1, 3)], true).unwrap();
+    poll_until(&mut [&mut host, &mut guest], "the host refuses the guest too", |p| {
+        !p[1].net.as_ref().unwrap().pending_structure() && p[1].status.contains("旧版本")
+    });
+    for app in [&host, &guest] {
+        assert_eq!((floating(app), app.wb.cell_images.len()), ((0, [true; 2]), 2));
+    }
+    guest.cell_image_to_floating(0, &[(1, 3)], false).unwrap();
+    poll_until(&mut [&mut host, &mut guest], "the copy arrives", |p| p.iter().all(|a| floating(a) == (1, [true; 2])));
+
+    // 2. Everybody up to date: the picture moves.
+    drop(older);
+    poll_until(&mut [&mut host, &mut guest], "the older client left", |p| p[0].can_float_cell_images());
+    assert_eq!(offers(&host), [true; 2]);
+    guest.cell_image_to_floating(0, &[(1, 3)], true).unwrap();
+    poll_until(&mut [&mut host, &mut guest], "the picture moves", |p| {
+        p.iter().all(|a| floating(a) == (2, [false, true]) && a.wb.cell_images.len() == 1)
+    });
+
+    // 3. An older client may still join. Undo waits until it is gone.
+    let older = join_older(&mut host, &mut guest, 31);
+    guest.apply_undo(false);
+    poll_until(&mut [&mut host, &mut guest], "the host refuses to undo", |p| {
+        !p[1].net.as_ref().unwrap().pending_structure() && p[1].status.contains("旧版本")
+    });
+    assert_eq!([floating(&host), floating(&guest)], [(2, [false, true]); 2]);
+    drop(older);
+    poll_until(&mut [&mut host, &mut guest], "the older client left", |p| p[0].can_float_cell_images());
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    poll_until(&mut [&mut host, &mut guest], "undo", |p| {
+        p.iter().all(|a| floating(a) == (1, [true; 2]) && a.wb.cell_images.len() == 2)
+    });
+    assert!(guest.apply_undo(true), "{}", guest.status);
+    poll_until(&mut [&mut host, &mut guest], "redo", |p| p.iter().all(|a| floating(a) == (2, [false, true])));
+
+    // 4. Members who come later see the same, from their own file or from an invitation.
+    let mut late = make_app_with_wb(sheetcore::xlsx::load(&path).unwrap(), "Late");
+    late.join_lock(&info);
+    let mut invited = join_invite_guest(41, "Invited", &info.host, &info.secret, "cell_float.xlsx");
+    poll_until(&mut [&mut host, &mut guest, &mut late, &mut invited], "late members catch up", |p| {
+        p.iter().all(|a| {
+            let bytes = |p: &Picture| p.data.as_ref().is_some_and(|d| ***d == *PNG_1X1);
+            floating(a) == (2, [false, true]) && (a.wb.path.is_some() || a.wb.sheet(0).pictures.iter().all(bytes))
+        })
+    });
+    invited.leave_session();
+    late.leave_session();
+
+    // 5. A member who opened the file after a save has the formulas in the file's spelling.
+    host.pic_embed_in_cell(0);
+    poll_until(&mut [&mut host, &mut guest], "a picture goes back into its cell", |p| {
+        p.iter().all(|a| floating(a) == (1, [true; 2]))
+    });
+    host.save(false);
+    poll_until(&mut [&mut host, &mut guest], "saved", |p| !p[0].wb.dirty && !p[1].wb.dirty);
+    let mut later = make_app_with_wb(sheetcore::xlsx::load(&path).unwrap(), "Later");
+    later.join_lock(&info);
+    poll_until(&mut [&mut host, &mut guest, &mut later], "a member with the saved file joins", |p| {
+        p[2].doc.collab.joined_doc && !p[2].doc.collab.in_snapshot
+    });
+    later.cell_image_to_floating(0, &[(1, 3)], true).unwrap();
+    poll_until(&mut [&mut host, &mut guest, &mut later], "it moves the picture out again", |p| {
+        p.iter().all(|a| floating(a) == (2, [false, true]))
+    });
+    for app in [&mut later, &mut guest, &mut host] {
+        app.leave_session();
+    }
+}
+
 #[test]
 fn collab_chart_filter_capability_gate_blocks_mixed_version_and_late_legacy_join() {
     let env = crate::test_env::TestEnv::new("collab-chart-filter-cap-gate");
@@ -1485,43 +1649,9 @@ fn collab_chart_filter_capability_gate_blocks_mixed_version_and_late_legacy_join
             && p[1].net.as_ref().unwrap().supports_chart_filter_sync()
     });
 
-    let addr = info.host.clone();
-    let pw = info.secret.clone();
-    let handshake_legacy_gen10 = move |site: u32| -> (std::net::TcpStream, serde_json::Value) {
-        let stream = std::net::TcpStream::connect(&addr).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut w = stream.try_clone().unwrap();
-        let mut r = BufReader::new(stream.try_clone().unwrap());
-        let mut ch_line = String::new();
-        r.read_line(&mut ch_line).unwrap();
-        let ch: serde_json::Value = serde_json::from_str(ch_line.trim()).unwrap();
-        let salt = sheetcore::wire::b64_decode(ch["salt"].as_str().unwrap()).unwrap();
-        let room_salt = sheetcore::wire::b64_decode(ch["room_salt"].as_str().unwrap()).unwrap();
-        let rk = sheetcore::wire::RoomKey::derive(&pw, &room_salt);
-        let mut sess = sheetcore::wire::Session::client_side(&rk, &salt);
-        // Gen 10 peer WITHOUT chart_filter_version (legacy peer that would silently strip chart filters).
-        let hello = json!({
-            "t": "Hello", "site": site, "name": format!("LegacyGen10-{site}"), "doc": "chart_filter_gate.xlsx",
-            "proof": rk.proof(ch["nonce"].as_u64().unwrap()), "auth": format!("lg10-{site}"),
-            "protocol_gen": sheetcore::sync::PROTOCOL_GEN_CURRENT,
-            "min_protocol_gen": sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
-            "style_wire_version": sheetcore::sync::STYLE_WIRE_VERSION,
-            "axis_structural_version": sheetcore::sync::AXIS_STRUCTURAL_VERSION,
-            "base_hash": "", "reorder_tx": true, "cell_shifts_v2": true, "room_tx": true,
-            "full_tx_overlay": true, "conditional_paste": true, "table_image_sync": true,
-            "overlay_unicode_labels": true, "pivot_sync": true, "validation_sync": true,
-            "table_filter_sync": true, "sort_permutation": true, "palette_styles": true,
-            "binary_v3": false, "compact_v3": false
-        });
-        let mut sealed = sess.seal(&hello.to_string());
-        sealed.push('\n');
-        w.write_all(sealed.as_bytes()).unwrap();
-        w.flush().unwrap();
-        let mut resp_line = String::new();
-        r.read_line(&mut resp_line).unwrap();
-        let resp: serde_json::Value =
-            serde_json::from_str(&sess.open(resp_line.trim()).unwrap()).unwrap();
-        (stream, resp)
+    let handshake_legacy_gen10 = {
+        let (addr, pw) = (info.host.clone(), info.secret.clone());
+        move |site: u32| join_as_older_client(&addr, &pw, "chart_filter_gate.xlsx", site)
     };
 
     // 1. Legacy Gen 10 peer joins an unfiltered room cleanly and drops room-wide chart_filter_sync.

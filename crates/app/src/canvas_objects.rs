@@ -93,12 +93,8 @@ fn load_floating_image_payload(p: &std::path::Path) -> Result<LoadedFloatingImag
         image::ImageFormat::Bmp => (bytes, "bmp".to_string()),
         // Excel 旧版 drawing 对 WebP/TIFF/ICO 支持不稳定，转为 PNG 以保证跨 Excel/WPS 100% 兼容
         image::ImageFormat::WebP | image::ImageFormat::Tiff | image::ImageFormat::Ico => {
-            let mut decoded = crate::cell_images::decode_image_for_transcode(&bytes, Some(format))
+            let decoded = crate::cell_images::decode_image_for_transcode(&bytes, Some(format))
                 .map_err(|_| "这张图无法解码（文件可能损坏）".to_string())?;
-            let orientation = crate::image_cache::image_orientation(&bytes);
-            if orientation != image::metadata::Orientation::NoTransforms {
-                decoded.apply_orientation(orientation);
-            }
             let mut png = std::io::Cursor::new(Vec::new());
             decoded
                 .write_to(&mut png, image::ImageFormat::Png)
@@ -1059,13 +1055,15 @@ impl SheetApp {
         } else {
             pic.name.clone()
         };
-        let asset = match crate::cell_images::make_asset(raw, alt) {
-            Ok(a) => a,
-            Err(e) => {
-                self.status = e.to_string();
-                return;
-            }
-        };
+        let origin = sheetcore::picture_origin::PictureOrigin::of(self.wb.sheet(self.sheet_idx), &pic, anchor);
+        let (asset, original_lost) =
+            match crate::cell_images::embed_floating(&raw, &origin, alt, self.net.is_some()) {
+                Ok(embedded) => embedded,
+                Err(e) => {
+                    self.status = format!("{e:#}");
+                    return;
+                }
+            };
 
         if self.net.is_some() {
             let id = crate::cell_images::allocate_cell_image_id(&self.wb, &asset);
@@ -1081,6 +1079,8 @@ impl SheetApp {
                 Ok(patch) => {
                     if let Err(err) = self.submit_canvas_objects_in_room(patch) {
                         self.set_status_warn(err);
+                    } else if original_lost {
+                        self.set_status_warn(crate::cell_images::ORIGINAL_NOT_KEPT);
                     }
                 }
                 Err(err) => self.set_status_warn(err.message()),
@@ -1196,6 +1196,9 @@ impl SheetApp {
             "已将图片嵌入单元格 {}（双击查看大图，右键可转为浮动图片）",
             cell_name(anchor.0, anchor.1)
         );
+        if original_lost {
+            self.status = format!("{}；{}", self.status, crate::cell_images::ORIGINAL_NOT_KEPT);
+        }
     }
 
     /// 复制指定索引的浮动图片到内部对象剪贴板（保留旋转与裁剪，且同时写入系统图片剪贴板）。

@@ -25,6 +25,7 @@ mod editor;
 pub(crate) use editor::dv_search_id;
 mod overlays;
 mod canvas;
+pub(crate) use canvas::build_picture_mesh;
 use geometry::{hit_ref_quad_border, GridViewport, SelectionHitZones, GRID_DRAG_SELECT_DEADZONE_PX};
 pub(crate) use geometry::{
     CellMoveDrag, CellRect, normalize_cell_rect, rect_contains_cell, rect_fully_covered_by,

@@ -2083,7 +2083,7 @@ fn draw_cell<'a>(
         let bytes = if state.skip_image_bytes.is_some_and(|f| f(&name)) {
             empty_image_bytes()
         } else {
-            SharedImageBytes::from_arc(std::sync::Arc::clone(&asset.data))
+            SharedImageBytes::from_arc(crate::picture_origin::strip_shared(&asset.data))
         };
         out.images.push((
             x + (cw - iw) / 2.,

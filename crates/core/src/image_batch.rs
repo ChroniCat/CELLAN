@@ -918,7 +918,8 @@ impl Default for ConvertOptions {
             conflict_policy: ConflictPolicy::SkipNonEmpty,
             bake_transform: true,
             clear_source_cell: true,
-            fit_to_cell_bounds: true,
+            // Off, because the picture would not get its size back.
+            fit_to_cell_bounds: false,
         }
     }
 }

@@ -16,6 +16,7 @@ use eframe::egui;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::{ExtendedColorType, GenericImageView, ImageEncoder};
+use sheetcore::picture_origin;
 use sheetcore::pic::MediaDigest;
 use sheetcore::workbook_slim::{
     analyze_workbook_with_disk, build_slim_intent, is_compressible_image_ext,
@@ -203,6 +204,33 @@ pub(crate) fn compress_single_image_bytes(
     Some((encoded, new_ext, nw, nh))
 }
 
+/// [`compress_single_image_bytes`] for a cell picture, which may carry the floating picture it was
+/// made from. Both are made smaller, so that it can still float again with its settings.
+pub(crate) fn compress_cell_image_bytes(
+    file: &[u8],
+    ext: &str,
+    max_dim: u32,
+    jpeg_quality: u8,
+    size: Option<(u32, u32)>,
+) -> Option<(Vec<u8>, String, u32, u32)> {
+    let Some(kept) = picture_origin::read(file) else {
+        return compress_single_image_bytes(file, ext, max_dim, jpeg_quality);
+    };
+    let compress = |bytes: &[u8], ext: &str| {
+        compress_single_image_bytes(bytes, ext, max_dim, jpeg_quality)
+            .map_or_else(|| (bytes.to_vec(), ext.to_owned()), |(bytes, ext, ..)| (bytes, ext))
+    };
+    let (shown, shown_ext) = compress(&picture_origin::strip(file), ext);
+    let original = kept.ext.map(|ext| compress(&kept.bytes, &ext));
+    let original = original.as_ref().map(|(bytes, ext)| {
+        (bytes.as_slice(), if ext == "jpg" { "jpeg" } else { ext.as_str() })
+    });
+    let out = picture_origin::attach(&shown, &kept.origin, original)?;
+    // The size to show it with, which can have other proportions than the pixels.
+    let (w, h) = size?;
+    (out.len() < file.len()).then_some((out, shown_ext, w, h))
+}
+
 /// 启动后台工作簿瘦身深度扫描线程。
 pub(crate) fn spawn_scan_job(
     doc_uid: u64,
@@ -386,8 +414,15 @@ pub(crate) fn build_apply_plan_sync(
 
             if want_compress && item.compressible_format {
                 let cached = compress_cache.entry(orig_digest).or_insert_with(|| {
-                    compress_single_image_bytes(&orig_bytes, &orig_ext, max_dim, jpeg_q)
-                        .map(|(b, e, w, h)| (Arc::new(b), e, w, h))
+                    let compressed = match &item.kind {
+                        MediaRefKind::CellImage { .. } => compress_cell_image_bytes(
+                            &orig_bytes, &orig_ext, max_dim, jpeg_q, orig_dims,
+                        ),
+                        MediaRefKind::Floating { .. } => {
+                            compress_single_image_bytes(&orig_bytes, &orig_ext, max_dim, jpeg_q)
+                        }
+                    };
+                    compressed.map(|(b, e, w, h)| (Arc::new(b), e, w, h))
                 });
                 if let Some((cb, ce, cw, ch)) = cached {
                     new_bytes = Arc::clone(cb);

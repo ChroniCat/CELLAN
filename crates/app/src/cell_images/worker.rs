@@ -24,8 +24,11 @@ use sheetcore::image_batch::{
 };
 use sheetcore::model::{Cell, Value, Workbook};
 use sheetcore::pic::Picture;
+use sheetcore::picture_origin::{self, PictureOrigin};
 use sheetcore::tx::CellWrite;
 use sheetcore::undo::RowHeightChange;
+
+use super::float_embed::{Embedded, embed, float};
 
 /// Polling cadence while a background scan/decode/export worker is running.
 pub(crate) const WORKER_POLL: Duration = Duration::from_millis(50);
@@ -262,7 +265,7 @@ impl SheetCommitStamp {
 // Image Decode / Downscale / Transform / Format Conversion Helpers
 // ============================================================================
 
-fn probe_image_bytes(bytes: &[u8]) -> Result<(image::ImageFormat, &'static str, u32, u32)> {
+pub(super) fn probe_image_bytes(bytes: &[u8]) -> Result<(image::ImageFormat, &'static str, u32, u32)> {
     ensure!(
         !bytes.is_empty() && bytes.len() as u64 <= MAX_SINGLE_IMAGE_BYTES,
         "图片大小超过 32 MiB 或为空"
@@ -281,7 +284,7 @@ fn probe_image_bytes(bytes: &[u8]) -> Result<(image::ImageFormat, &'static str, 
         image::ImageFormat::Ico => "ico",
         _ => bail!("不支持的图片格式"),
     };
-    let (w, h) = reader.into_dimensions().context("无法读取图片尺寸")?;
+    let (w, h) = crate::image_cache::oriented_dimensions(bytes).context("无法读取图片尺寸")?;
     ensure!(
         w > 0 && h > 0 && u64::from(w).saturating_mul(u64::from(h)) <= MAX_IMAGE_PIXELS,
         "图片像素尺寸超出安全上限（{w}×{h}）"
@@ -375,49 +378,6 @@ pub(super) fn prepare_image_bytes(
         encoded.len() as u64 <= MAX_SINGLE_IMAGE_BYTES,
         "处理后的图片仍超过 32 MiB"
     );
-    Ok((encoded, out_ext.to_owned(), nw.max(1), nh.max(1)))
-}
-
-/// Apply optional crop `[l, t, r, b]` and 90°/180°/270° rotation when baking a floating
-/// picture into a `DISPIMG` cell image (which has no OOXML `srcRect`/`rot` attributes).
-fn bake_floating_transform(
-    raw: Vec<u8>,
-    crop: [f32; 4],
-    rot_deg: f32,
-) -> Result<(Vec<u8>, String, u32, u32)> {
-    let has_crop = crop.iter().any(|&v| v > 1e-4);
-    let norm_rot = rot_deg.rem_euclid(360.0);
-    let quarter_turns = ((norm_rot / 90.0).round() as i32).rem_euclid(4);
-    let has_rot = norm_rot > 0.5 && norm_rot < 359.5;
-    if !has_crop && !has_rot {
-        return prepare_image_bytes(raw, None, true);
-    }
-
-    let (format, _, _, _) = probe_image_bytes(&raw)?;
-    let mut img = super::decode_image_for_transcode(&raw, Some(format)).context("图片解码失败")?;
-    if has_crop {
-        let (w, h) = img.dimensions();
-        let u0 = crop[0].clamp(0.0, 0.9);
-        let v0 = crop[1].clamp(0.0, 0.9);
-        let u1 = (1.0 - crop[2]).clamp((u0 + 0.02).min(1.0), 1.0);
-        let v1 = (1.0 - crop[3]).clamp((v0 + 0.02).min(1.0), 1.0);
-        let x0 = ((u0 * w as f32).round() as u32).min(w.saturating_sub(1));
-        let y0 = ((v0 * h as f32).round() as u32).min(h.saturating_sub(1));
-        let cw = (((u1 * w as f32).round() as u32).clamp(x0 + 1, w)) - x0;
-        let ch = (((v1 * h as f32).round() as u32).clamp(y0 + 1, h)) - y0;
-        img = img.crop_imm(x0, y0, cw.max(1), ch.max(1));
-    }
-    if has_rot {
-        img = match quarter_turns {
-            1 => img.rotate90(),
-            2 => img.rotate180(),
-            3 => img.rotate270(),
-            _ => img,
-        };
-    }
-    let (nw, nh) = img.dimensions();
-    let prefer_jpeg = format == image::ImageFormat::Jpeg && !img.color().has_alpha();
-    let (encoded, out_ext) = encode_dynamic_image(&img, prefer_jpeg, 90)?;
     Ok((encoded, out_ext.to_owned(), nw.max(1), nh.max(1)))
 }
 
@@ -679,6 +639,8 @@ pub(crate) struct PreparedConvertCommit {
     pub(crate) appended_pictures: Vec<Picture>,
     pub(crate) converted_count: usize,
     pub(crate) single_collab_embed: Option<SingleCollabEmbed>,
+    /// Pictures embedded without the file their crop and rotation were applied to.
+    pub(crate) originals_lost: usize,
     pub(crate) failed_items: Vec<(String, String)>,
 }
 
@@ -686,12 +648,14 @@ pub(crate) struct PreparedConvertCommit {
 ///
 /// Opens `Workbook::open_media_zip_source()` AT MOST ONCE for lazy disk-backed pictures,
 /// hydrates removed pictures into `hydrated_before_pictures` so `Convert -> Save -> Undo -> Resave`
-/// is 100% lossless, and optionally bakes crop/rot transforms.
+/// is 100% lossless, and optionally draws crop, rotation and flips in. `in_room` keeps the cell
+/// picture within what a room can send.
 pub(crate) fn spawn_convert_prepare_job(
     wb: &Workbook,
     stamp: SheetCommitStamp,
     plan: &ConvertPlan,
     opts: ConvertOptions,
+    in_room: bool,
 ) -> BgJob<PreparedConvertCommit> {
     let ready_items: Vec<_> = plan
         .items
@@ -722,6 +686,12 @@ pub(crate) fn spawn_convert_prepare_job(
                     .map(|(k, v)| (k.clone(), v.data.clone()))
                     .collect();
                 let mut single_embed_candidate: Option<SingleCollabEmbed> = None;
+                let limit = if in_room {
+                    sheetcore::canvas_sync::MAX_CANVAS_PICTURE_BYTES
+                } else {
+                    MAX_SINGLE_IMAGE_BYTES as usize
+                };
+                let mut originals_lost = 0;
 
                 for item in &ready_items {
                     ensure!(!ctl.is_cancelled(), "已取消图片转换");
@@ -751,20 +721,12 @@ pub(crate) fn spawn_convert_prepare_job(
                     {
                         before_slot.data = Some(Arc::new(raw.clone()));
                     }
-                    let prepared = if opts.bake_transform {
-                        bake_floating_transform(raw, pic.crop, pic.rot_deg)
-                    } else {
-                        prepare_image_bytes(raw, None, true)
-                    };
-                    match prepared {
-                        Ok((bytes, ext, w, h)) => {
-                            let asset = CellImage {
-                                data: Arc::new(bytes),
-                                ext,
-                                alt: item.label.clone(),
-                                width: w,
-                                height: h,
-                            };
+                    let origin = PictureOrigin::of(sh, pic, item.cell_coord);
+                    let embedded =
+                        embed(&raw, &origin, item.label.clone(), opts.bake_transform, limit);
+                    match embedded {
+                        Ok(Embedded { asset, original_lost }) => {
+                            originals_lost += usize::from(original_lost);
                             let id = allocate_unique_batch_id(&snapshot, &mut local_ids, &asset);
                             let formula = format!("_xlfn.DISPIMG(\"{id}\",1)");
                             cell_writes.push(CellWrite::cell(
@@ -854,6 +816,7 @@ pub(crate) fn spawn_convert_prepare_job(
                     appended_pictures: Vec::new(),
                     converted_count,
                     single_collab_embed: single_embed_candidate,
+                    originals_lost,
                     failed_items,
                 })
             }
@@ -873,56 +836,14 @@ pub(crate) fn spawn_convert_prepare_job(
                         ctl.step();
                         continue;
                     };
-                    // Convert WebP/TIFF/ICO to PNG for Excel floating drawing compatibility;
-                    // for PNG/JPEG/GIF/BMP share the exact `Arc<Vec<u8>>` zero-copy!
-                    let low_ext = asset.ext.to_ascii_lowercase();
-                    let (arc_bytes, out_ext, w, h) =
-                        if matches!(low_ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp") {
-                            let ext_norm = if low_ext == "jpg" {
-                                "jpeg".to_owned()
-                            } else {
-                                low_ext
-                            };
-                            (
-                                asset.data.clone(),
-                                ext_norm,
-                                asset.width.max(1),
-                                asset.height.max(1),
-                            )
-                        } else {
-                            match prepare_image_bytes(asset.data.as_ref().clone(), None, true) {
-                                Ok((bytes, ext, w, h)) => (Arc::new(bytes), ext, w, h),
-                                Err(e) => {
-                                    failed_items.push((item.label.clone(), format!("{e:#}")));
-                                    ctl.step();
-                                    continue;
-                                }
-                            }
-                        };
-
-                    let (rect, off) = fit_picture_to_cell_anchor(
-                        sh,
-                        item.cell_coord.0,
-                        item.cell_coord.1,
-                        w,
-                        h,
-                        opts.fit_to_cell_bounds,
-                    );
-                    let part = sheetcore::pic_write::memory_part(&arc_bytes, &out_ext);
-                    let name = if asset.alt.trim().is_empty() {
-                        format!("图片_{}", sheetcore::model::cell_name(item.cell_coord.0, item.cell_coord.1))
-                    } else {
-                        asset.alt.clone()
-                    };
-                    new_pics.push(Picture {
-                        rect,
-                        off,
-                        part,
-                        data: Some(arc_bytes),
-                        ext: out_ext,
-                        name,
-                        ..Default::default()
-                    });
+                    match float(sh, item.cell_coord, asset, opts.fit_to_cell_bounds) {
+                        Ok(pic) => new_pics.push(pic),
+                        Err(e) => {
+                            failed_items.push((item.label.clone(), format!("{e:#}")));
+                            ctl.step();
+                            continue;
+                        }
+                    }
                     if opts.clear_source_cell {
                         cell_writes.push(CellWrite::cell(
                             item.cell_coord.0,
@@ -970,6 +891,7 @@ pub(crate) fn spawn_convert_prepare_job(
                     appended_pictures: new_pics,
                     converted_count,
                     single_collab_embed: None,
+                    originals_lost: 0,
                     failed_items,
                 })
             }
@@ -1204,6 +1126,7 @@ pub(crate) fn spawn_export_run_job(
                 continue;
             };
 
+            let raw = picture_origin::strip(&raw).into_owned();
             let encoded_res: Result<Vec<u8>> = match opts.format {
                 ExportFormat::Original => Ok(raw),
                 ExportFormat::Png => {

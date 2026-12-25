@@ -2659,6 +2659,9 @@ impl SheetApp {
                 "协作主持人或房间成员版本较旧，请所有成员升级客户端后再使用图表筛选".into(),
             );
         }
+        if patch.needs_cell_float() && !net.supports_cell_float() {
+            return Err(crate::net::CELL_FLOAT_NEEDS_UPGRADE.into());
+        }
         if patch.needs_peer_eq_gen6() && !net.supports_peer_eq_meta() {
             return Err(format!(
                 "协作主持人或房间成员版本较旧，请所有成员升级客户端后再执行{}",
@@ -3364,12 +3367,7 @@ impl SheetApp {
                         return Err("工作表已受保护，不允许编辑对象".into());
                     }
                 }
-                if let Some(embed) = &co.cell_embed {
-                    if let Err(reason) = embed.cell_write_allowed(&self.wb) {
-                        return Err(reason.into());
-                    }
-                }
-                Ok(())
+                co.check_cells_writable(&self.wb).map_err(Into::into)
             }
             RoomTxPatch::Table(tp) => tp.check_protection_and_conflicts(&self.wb, forward),
             RoomTxPatch::DeleteRowIntervals(_) => Ok(()),
@@ -3672,32 +3670,26 @@ impl SheetApp {
                         return Err("工作表已受保护，不允许编辑对象".into());
                     }
                 }
-                if let Some(embed) = &co.cell_embed {
-                    if let Err(reason) = embed.cell_write_allowed(&self.wb) {
-                        return Err(reason.into());
-                    }
-                    if !self.wb.cell_images.contains_key(&embed.image_id) {
-                        crate::cell_images::check_shared_asset(&embed.image_asset)
-                            .map_err(|e| e.to_string())?;
-                    }
-                    if self
-                        .doc
-                        .collab
-                        .locks
-                        .is_locked_by_other(embed.sheet, embed.row, embed.col, site)
-                    {
-                        return Err("目标单元格正由其他成员编辑，无法将图片嵌入单元格".into());
+                co.check_cells_writable(&self.wb)?;
+                if let Some(embed) = &co.cell_embed
+                    && !self.wb.cell_images.contains_key(&embed.image_id)
+                {
+                    crate::cell_images::check_shared_asset(&embed.image_asset).map_err(|e| e.to_string())?;
+                }
+                let collab = &self.doc.collab;
+                for (sheet, row, col) in co.cell_coords() {
+                    if collab.locks.is_locked_by_other(sheet, row, col, site) {
+                        return Err(format!(
+                            "{} 正由其他成员编辑，无法{}",
+                            sheetcore::cell_name(row, col),
+                            co.label()
+                        ));
                     }
                     if !matches!(phase, CellShiftPhase::Forward)
-                        && self
-                            .doc
-                            .collab
-                            .peer
-                            .as_ref()
-                            .and_then(|peer| peer.cells.get(&(embed.sheet, embed.row, embed.col)))
-                            .is_some_and(|op| op.site != site)
+                        && let Some(op) = collab.peer.as_ref().and_then(|p| p.cells.get(&(sheet, row, col)))
+                        && op.site != site
                     {
-                        return Err("嵌入目标单元格已由其他成员修改，已保留历史记录".into());
+                        return Err("图片所在单元格已由其他成员修改，已保留历史记录".into());
                     }
                 }
                 if !co.matches(&self.wb, forward) {
@@ -4428,10 +4420,10 @@ impl SheetApp {
                     self.resync_room_cell_shift();
                     return false;
                 }
-                if let Some(op) = co.embed_cell_op(forward, site, first_ts)
-                    && let Some(peer) = self.doc.collab.peer.as_mut()
-                {
-                    let _ = peer.apply(op);
+                if let Some(peer) = self.doc.collab.peer.as_mut() {
+                    for op in co.cell_ops(forward, site, first_ts) {
+                        let _ = peer.apply(op);
+                    }
                 }
                 self.record_post_structural_coverage(pre_cov);
                 self.reconcile_canvas_ui_after_remote_mutation(ui_guard, Some(co), forward, local);

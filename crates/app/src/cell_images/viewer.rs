@@ -77,6 +77,15 @@ pub(crate) enum ImageViewerMedia {
     Error { title: String, detail: String },
 }
 
+impl ImageViewerMedia {
+    pub(crate) fn natural_size(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::Ready { natural_size, .. } => Some(*natural_size),
+            _ => None,
+        }
+    }
+}
+
 /// Read-only metadata & permission snapshot passed by the host each frame.
 pub(crate) struct ImageViewerView {
     pub(crate) title: String,
@@ -86,6 +95,8 @@ pub(crate) struct ImageViewerView {
     pub(crate) natural_size: Option<(u32, u32)>,
     pub(crate) crop: [f32; 4],
     pub(crate) base_rot_deg: f32,
+    /// Mirrored horizontally / vertically, before the rotation.
+    pub(crate) flip: [bool; 2],
     pub(crate) media: ImageViewerMedia,
     /// True when viewing a local direct `DISPIMG` cell image that can be moved to floating.
     pub(crate) can_move_to_floating: bool,
@@ -305,8 +316,10 @@ impl ImageViewerModal {
         }
 
         // Compute effective crop/rotation and natural dimensions for zoom math.
-        let has_pic_transform =
-            view.crop.iter().any(|&v| v > 1e-4) || view.base_rot_deg.rem_euclid(360.0).abs() > 0.5;
+        let has_pic_transform = view.crop.iter().any(|&v| v > 1e-4)
+            || view.base_rot_deg.rem_euclid(360.0).abs() > 0.5
+            || view.flip != [false; 2];
+        let [flip_h, flip_v] = if self.show_raw_uncropped { [false; 2] } else { view.flip };
         let active_crop = if self.show_raw_uncropped {
             [0.0; 4]
         } else {
@@ -517,40 +530,15 @@ impl ImageViewerModal {
                                 paint_checkerboard(&cp, bbox_rect, pal);
                             }
 
-                            if active_rot_deg.abs() > 0.01 {
-                                let (sin_r, cos_r) = active_rot_deg.to_radians().sin_cos();
-                                let rot = |pt: Pos2| -> Pos2 {
-                                    let dx = pt.x - center.x;
-                                    let dy = pt.y - center.y;
-                                    Pos2::new(
-                                        center.x + dx * cos_r - dy * sin_r,
-                                        center.y + dx * sin_r + dy * cos_r,
-                                    )
-                                };
-                                let mut mesh = egui::Mesh::with_texture(*texture_id);
-                                mesh.vertices.push(egui::epaint::Vertex {
-                                    pos: rot(img_rect.left_top()),
-                                    uv: uv.left_top(),
-                                    color: Color32::WHITE,
-                                });
-                                mesh.vertices.push(egui::epaint::Vertex {
-                                    pos: rot(img_rect.right_top()),
-                                    uv: uv.right_top(),
-                                    color: Color32::WHITE,
-                                });
-                                mesh.vertices.push(egui::epaint::Vertex {
-                                    pos: rot(img_rect.right_bottom()),
-                                    uv: uv.right_bottom(),
-                                    color: Color32::WHITE,
-                                });
-                                mesh.vertices.push(egui::epaint::Vertex {
-                                    pos: rot(img_rect.left_bottom()),
-                                    uv: uv.left_bottom(),
-                                    color: Color32::WHITE,
-                                });
-                                mesh.add_triangle(0, 1, 2);
-                                mesh.add_triangle(0, 2, 3);
-                                cp.add(egui::Shape::mesh(mesh));
+                            if active_rot_deg.abs() > 0.01 || flip_h || flip_v {
+                                cp.add(egui::Shape::mesh(crate::grid::build_picture_mesh(
+                                    *texture_id,
+                                    img_rect,
+                                    active_crop,
+                                    active_rot_deg,
+                                    flip_h,
+                                    flip_v,
+                                )));
                             } else {
                                 cp.image(*texture_id, img_rect, uv, Color32::WHITE);
                                 cp.rect_stroke(

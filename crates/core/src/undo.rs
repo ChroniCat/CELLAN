@@ -4119,6 +4119,7 @@ fn estimate_canvas_objects_patch_bytes(p: &crate::tx::CanvasObjectsPatch) -> usi
         + sheets_bytes
         + assets_bytes
         + embed_bytes
+        + p.cell_release.as_ref().map_or(0, crate::canvas_sync::CanvasCellRelease::estimated_bytes)
 }
 
 pub(crate) fn estimate_table_patch_bytes(p: &crate::tx::TablePatch) -> usize {
@@ -12797,7 +12798,9 @@ impl UndoStack {
             crate::tx::TxPatch::DefinedNames(p) => (p.target_sheet(), 0, 0),
             crate::tx::TxPatch::SheetTab(p) => (p.target_sheet(), 0, 0),
             crate::tx::TxPatch::CanvasObjects(p) => p
-                .embed_cell_coord()
+                .cell_coords()
+                .first()
+                .copied()
                 .unwrap_or((p.target_sheet(), 0, 0)),
             crate::tx::TxPatch::Table(p) => (p.target_sheet(), p.affected_range.0, p.affected_range.1),
             crate::tx::TxPatch::DeleteRowIntervals(p) => (p.target_sheet(), p.min_start_row(), 0),
@@ -12910,13 +12913,13 @@ impl UndoStack {
                             .is_some_and(|op| op.site != site)
                     });
                 } else if let Some(co) = patch.as_canvas_objects()
-                    && let Some(coord) = co.embed_cell_coord()
+                    && let coords = co.cell_coords()
+                    && !coords.is_empty()
                 {
                     let site = action.by_site;
-                    *ownership_conflict = peer
-                        .cells
-                        .get(&coord)
-                        .is_some_and(|op| op.site != site);
+                    *ownership_conflict = coords
+                        .iter()
+                        .any(|coord| peer.cells.get(coord).is_some_and(|op| op.site != site));
                 } else if let Some(tb) = patch.as_table() {
                     let site = action.by_site;
                     *ownership_conflict = tb.cells().iter().any(|c| {

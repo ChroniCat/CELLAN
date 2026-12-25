@@ -1927,6 +1927,34 @@ fn infer_picture_survivors(
 // 4. Atomic Floating Picture -> Cell Image Embed (`_xlfn.DISPIMG`)
 // ---------------------------------------------------------------------------
 
+/// Whether a picture may go into or out of this cell on its own.
+fn image_cell_writable(wb: &Workbook, sheet: usize, r: u32, c: u32) -> Result<(), &'static str> {
+    let sh = wb.sheets.get(sheet).ok_or("目标工作表不存在")?;
+    if sh.protection.is_some() {
+        let unlocked_by_range = sh
+            .protected_ranges
+            .iter()
+            .any(|pr| pr.contains(r, c) && !pr.has_password());
+        if !unlocked_by_range && wb.styles.get(sh.style_of(r, c)).locked {
+            return Err("工作表已受保护，目标单元格处于锁定状态");
+        }
+    }
+    if sh.merges.at(r, c).is_some_and(|(r1, c1, _, _)| (r1, c1) != (r, c)) {
+        return Err("目标单元格不是合并单元格的左上角，不能放入或取出图片");
+    }
+    if sh.spilled.contains(&CellRef::new(r, c)) {
+        return Err("目标单元格位于动态数组溢出区域，不能放入或取出图片");
+    }
+    let within = |(r1, c1, r2, c2): (u32, u32, u32, u32)| (r1..=r2).contains(&r) && (c1..=c2).contains(&c);
+    if sh.arrays.iter().any(|(_, rect)| within(*rect)) {
+        return Err("目标单元格位于数组公式区域，不能放入或取出图片");
+    }
+    if wb.pivots.iter().any(|p| p.target_sheet == sheet && within(p.rect)) {
+        return Err("目标单元格位于数据透视表区域，不能放入或取出图片");
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CanvasCellEmbed {
     pub sheet: usize,
@@ -1959,47 +1987,6 @@ impl CanvasCellEmbed {
                 .is_none_or(valid_rich_runs)
             && crate::cell_images::valid_asset(&self.image_id, &self.image_asset)
             && self.image_asset.data.len() <= MAX_CANVAS_PICTURE_BYTES
-    }
-
-    pub fn cell_write_allowed(&self, wb: &Workbook) -> Result<(), &'static str> {
-        let Some(sh) = wb.sheets.get(self.sheet) else {
-            return Err("目标工作表不存在");
-        };
-        let (r, c) = (self.row, self.col);
-        if sh.protection.is_some() {
-            let unlocked_by_range = sh
-                .protected_ranges
-                .iter()
-                .any(|pr| pr.contains(r, c) && !pr.has_password());
-            if !unlocked_by_range && wb.styles.get(sh.style_of(r, c)).locked {
-                return Err("工作表已受保护，目标单元格处于锁定状态");
-            }
-        }
-        if sh
-            .merges
-            .at(r, c)
-            .is_some_and(|(r1, c1, _, _)| (r1, c1) != (r, c))
-        {
-            return Err("不能将图片直接嵌入合并单元格的非左上角位置");
-        }
-        if sh.spilled.contains(&CellRef::new(r, c)) {
-            return Err("目标单元格位于动态数组溢出区域，无法嵌入图片");
-        }
-        if sh.arrays.iter().any(|(_, (r1, c1, r2, c2))| {
-            r >= *r1 && r <= *r2 && c >= *c1 && c <= *c2
-        }) {
-            return Err("目标单元格位于数组公式区域，无法嵌入图片");
-        }
-        if wb.pivots.iter().any(|p| {
-            p.target_sheet == self.sheet
-                && r >= p.rect.0
-                && r <= p.rect.2
-                && c >= p.rect.1
-                && c <= p.rect.3
-        }) {
-            return Err("目标单元格位于数据透视表区域，无法嵌入图片");
-        }
-        Ok(())
     }
 
     pub fn matches_cell(&self, wb: &Workbook, forward: bool) -> bool {
@@ -2074,6 +2061,154 @@ impl CanvasCellEmbed {
             ts,
             site,
         }
+    }
+}
+
+/// Most cells one transaction may empty. The size of their pictures usually sets the limit.
+pub const MAX_CANVAS_RELEASED_CELLS: usize = 256;
+
+/// A cell emptied by [`CanvasCellRelease`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReleasedCell {
+    pub row: u32,
+    pub col: u32,
+    pub before: ShiftValue,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub before_dynamic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_rich: Option<Vec<RichRun>>,
+    pub image_id: String,
+}
+
+/// The way back from [`CanvasCellEmbed`]: cells give up their pictures, which the same transaction
+/// adds to the sheet as floating ones. Needs `cell_float_version >= 1` in the whole room.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CanvasCellRelease {
+    pub sheet: usize,
+    pub cells: Vec<ReleasedCell>,
+    /// The pictures of these cells, so that every peer can undo.
+    pub images: crate::cell_images::Assets,
+}
+
+impl CanvasCellRelease {
+    fn read(wb: &Workbook, sheet: usize, coords: &[(u32, u32)]) -> Result<Self, CanvasPatchError> {
+        use CanvasPatchError::{CellWriteBlocked, InvalidPayload};
+        let sh = wb.sheets.get(sheet).ok_or(CanvasPatchError::InvalidSheet)?;
+        if coords.len() > MAX_CANVAS_RELEASED_CELLS {
+            return Err(InvalidPayload("一次最多转换 256 张单元格图片"));
+        }
+        let mut out = Self { sheet, cells: Vec::new(), images: Default::default() };
+        for &(row, col) in coords {
+            image_cell_writable(wb, sheet, row, col).map_err(CellWriteBlocked)?;
+            let before = ShiftValue::read(sh, row, col);
+            let formula = before.formula.as_deref().filter(|f| crate::cell_images::is_direct_image_formula(f));
+            let image = formula
+                .and_then(|f| crate::cell_images::resolve(wb, sheet, row, col, f))
+                .filter(|image| !image.remote)
+                .ok_or(InvalidPayload("单元格里没有内嵌图片"))?;
+            let asset = wb.cell_images.get(&image.source).ok_or(InvalidPayload("单元格图片数据尚未就绪"))?;
+            if asset.data.len() > MAX_CANVAS_PICTURE_BYTES {
+                return Err(CanvasPatchError::PictureTooLarge {
+                    max_bytes: MAX_CANVAS_PICTURE_BYTES,
+                    actual_bytes: asset.data.len(),
+                });
+            }
+            out.images.insert(image.source.clone(), asset.clone());
+            out.cells.push(ReleasedCell {
+                row,
+                col,
+                before,
+                before_dynamic: sh.is_declared_dynamic_formula(row, col),
+                before_rich: sh.rich.get(&(row, col)).cloned(),
+                image_id: image.source,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn wire_valid(&self) -> bool {
+        let mut coords = HashSet::new();
+        let ids: HashSet<&String> = self.cells.iter().map(|c| &c.image_id).collect();
+        self.sheet < MAX_SHEET_INDEX
+            && (1..=MAX_CANVAS_RELEASED_CELLS).contains(&self.cells.len())
+            && self.cells.iter().all(|c| {
+                c.row < MAX_ROWS
+                    && c.col < MAX_COLS
+                    && coords.insert((c.row, c.col))
+                    && valid_shift_value(&c.before)
+                    && c.before.formula.as_deref().is_some_and(crate::cell_images::is_direct_image_formula)
+                    && c.before_rich.as_deref().is_none_or(valid_rich_runs)
+            })
+            && ids.len() == self.images.len()
+            && self.images.iter().all(|(id, image)| {
+                ids.contains(id)
+                    && crate::cell_images::valid_asset(id, image)
+                    && image.data.len() <= MAX_CANVAS_PICTURE_BYTES
+            })
+    }
+
+    fn matches_cells(&self, wb: &Workbook, forward: bool) -> bool {
+        // A member who opened the saved file has the same formula in the file's spelling.
+        fn formula(v: &ShiftValue) -> Option<&str> {
+            let f = v.formula.as_deref()?.trim_start_matches('=');
+            Some(f.strip_prefix("_xlfn.").unwrap_or(f))
+        }
+        wb.sheets.get(self.sheet).is_some_and(|sh| {
+            self.cells.iter().all(|c| {
+                let now = ShiftValue::read(sh, c.row, c.col);
+                let rich = sh.rich.get(&(c.row, c.col));
+                if forward {
+                    formula(&now).is_some() && formula(&now) == formula(&c.before) && rich == c.before_rich.as_ref()
+                } else {
+                    now == ShiftValue { value: ValueWire::Empty, formula: None } && rich.is_none()
+                }
+            })
+        })
+    }
+
+    fn apply_committed(&self, wb: &mut Workbook, forward: bool) {
+        if !forward {
+            for (id, image) in &self.images {
+                wb.retired_cell_images.remove(id);
+                wb.cell_images.insert(id.clone(), image.clone());
+                wb.cell_image_catalog.insert(id.clone());
+            }
+        }
+        let sh = &mut wb.sheets[self.sheet];
+        for c in &self.cells {
+            let mut cell = Cell::default();
+            let mut rich = None;
+            if !forward {
+                cell = c.before.to_cell();
+                cell.value = Value::Text(self.images[&c.image_id].alt.clone().into());
+                rich = c.before_rich.clone();
+            }
+            sh.set_with_dynamic_declaration(c.row, c.col, cell, !forward && c.before_dynamic);
+            sh.rich_dirty |= match rich {
+                Some(runs) => {
+                    sh.rich.insert((c.row, c.col), runs);
+                    true
+                }
+                None => sh.rich.remove(&(c.row, c.col)).is_some(),
+            };
+        }
+        if forward {
+            // Other cells may show the same picture.
+            crate::cell_images::undo_image_additions(wb, self.images.keys().cloned());
+        }
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let cells = self.cells.iter().map(|c| {
+            std::mem::size_of::<ReleasedCell>()
+                + c.before.estimated_bytes()
+                + crate::undo::estimate_rich_runs_opt_bytes(&c.before_rich)
+                + c.image_id.len()
+        });
+        let images = self.images.iter().map(|(id, image)| {
+            std::mem::size_of::<CellImage>() + id.len() + image.data.len() + image.alt.len() + image.ext.len()
+        });
+        cells.sum::<usize>() + images.sum::<usize>()
     }
 }
 
@@ -2154,6 +2289,9 @@ pub struct CanvasObjectsPatch {
     /// floating picture in `canvas_sheets`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell_embed: Option<CanvasCellEmbed>,
+    /// Cells emptied because their pictures become floating ones in `canvas_sheets`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_release: Option<CanvasCellRelease>,
 }
 
 impl CanvasObjectsPatch {
@@ -2181,6 +2319,7 @@ impl CanvasObjectsPatch {
             }],
             picture_assets: BTreeMap::new(),
             cell_embed: None,
+            cell_release: None,
         };
         if !patch.wire_valid() {
             return Err(CanvasPatchError::InvalidPayload("形状数据超限或格式无效"));
@@ -2218,6 +2357,7 @@ impl CanvasObjectsPatch {
             }],
             picture_assets: BTreeMap::new(),
             cell_embed: None,
+            cell_release: None,
         };
         if !patch.wire_valid() {
             return Err(CanvasPatchError::InvalidPayload("图表数据超限或格式无效"));
@@ -2307,6 +2447,7 @@ impl CanvasObjectsPatch {
             ],
             picture_assets: BTreeMap::new(),
             cell_embed: None,
+            cell_release: None,
         };
         if !patch.wire_valid() {
             return Err(CanvasPatchError::InvalidPayload("移动图表载荷超限或格式无效"));
@@ -2386,6 +2527,7 @@ impl CanvasObjectsPatch {
             canvas_sheets,
             picture_assets,
             cell_embed: None,
+            cell_release: None,
         };
         if !patch.wire_valid() {
             return Err(CanvasPatchError::InvalidPayload("图片数据超限或格式无效"));
@@ -2435,6 +2577,7 @@ impl CanvasObjectsPatch {
             }],
             picture_assets,
             cell_embed: None,
+            cell_release: None,
         };
         if !patch.wire_valid() {
             return Err(CanvasPatchError::InvalidPayload("画布对象数据超限或格式无效"));
@@ -2493,6 +2636,7 @@ impl CanvasObjectsPatch {
             }],
             picture_assets,
             cell_embed: None,
+            cell_release: None,
         };
         if !patch.wire_valid() {
             return Err(CanvasPatchError::InvalidPayload("画布对象数据超限或格式无效"));
@@ -2547,9 +2691,7 @@ impl CanvasObjectsPatch {
             image_id,
             image_asset,
         };
-        if let Err(reason) = embed.cell_write_allowed(wb) {
-            return Err(CanvasPatchError::CellWriteBlocked(reason));
-        }
+        image_cell_writable(wb, sheet, row, col).map_err(CanvasPatchError::CellWriteBlocked)?;
 
         let mut after_pics = sh.pictures.clone();
         after_pics.remove(pic_index);
@@ -2589,9 +2731,57 @@ impl CanvasObjectsPatch {
             }],
             picture_assets,
             cell_embed: Some(embed),
+            cell_release: None,
         };
         if !patch.wire_valid() {
             return Err(CanvasPatchError::InvalidPayload("图片嵌入单元格载荷无效"));
+        }
+        Ok(patch)
+    }
+
+    /// Prepare the way back: the pictures of `coords` leave their cells and `added` joins the
+    /// sheet's floating pictures, in one transaction.
+    pub fn prepare_float_cell_pictures(
+        wb: &Workbook,
+        sheet: usize,
+        coords: &[(u32, u32)],
+        added: Vec<Picture>,
+        label: impl Into<String>,
+    ) -> Result<Self, CanvasPatchError> {
+        let sh = wb.sheets.get(sheet).ok_or(CanvasPatchError::InvalidSheet)?;
+        if !sheet_allows_object_edit(sh) {
+            return Err(CanvasPatchError::ProtectedSheet);
+        }
+        let release = CanvasCellRelease::read(wb, sheet, coords)?;
+        let mut after = sh.pictures.clone();
+        after.extend(added);
+        let mut diff = CanvasPictureDiff::from_slices(&sh.pictures, &after, Vec::new())
+            .ok_or(CanvasPatchError::NoChange)?;
+        let mut picture_assets = BTreeMap::new();
+        let mut total_raw_bytes = release.images.values().map(|image| image.data.len()).sum();
+        collect_picture_assets_for_diff(
+            wb,
+            &sh.pictures,
+            &after,
+            &mut diff,
+            &mut picture_assets,
+            &mut total_raw_bytes,
+        )?;
+        let patch = Self {
+            label: sanitize_label(label.into(), "单元格图片转为浮动图片"),
+            sheet_names: vec![(sheet, sh.name.clone())],
+            canvas_sheets: vec![CanvasSheetPatch {
+                sheet,
+                textboxes: None,
+                charts: None,
+                pictures: Some(diff),
+            }],
+            picture_assets,
+            cell_embed: None,
+            cell_release: Some(release),
+        };
+        if !patch.wire_valid() {
+            return Err(CanvasPatchError::InvalidPayload("单元格图片转为浮动图片的数据超限或无效"));
         }
         Ok(patch)
     }
@@ -2605,7 +2795,7 @@ impl CanvasObjectsPatch {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.canvas_sheets.is_empty() && self.cell_embed.is_none()
+        self.canvas_sheets.is_empty() && self.cell_embed.is_none() && self.cell_release.is_none()
     }
 
     pub fn target_sheet(&self) -> usize {
@@ -2625,15 +2815,46 @@ impl CanvasObjectsPatch {
     }
 
     pub fn cell_op_count_for_phase(&self, _forward: bool) -> usize {
-        usize::from(self.cell_embed.is_some())
+        self.cell_coords().len()
     }
 
-    pub fn embed_cell_coord(&self) -> Option<(usize, u32, u32)> {
-        self.cell_embed.as_ref().map(|e| (e.sheet, e.row, e.col))
+    /// Cells written together with the objects.
+    pub fn cell_coords(&self) -> Vec<(usize, u32, u32)> {
+        let embed = self.cell_embed.iter().map(|e| (e.sheet, e.row, e.col));
+        let release = self.cell_release.iter().flat_map(|r| r.cells.iter().map(|c| (r.sheet, c.row, c.col)));
+        embed.chain(release).collect()
     }
 
-    pub fn embed_cell_op(&self, forward: bool, site: u32, ts: u64) -> Option<Op> {
-        self.cell_embed.as_ref().map(|e| e.to_op(forward, site, ts))
+    /// The writes to these cells for last-writer-wins accounting, with timestamps from `first_ts`.
+    pub fn cell_ops(&self, forward: bool, site: u32, first_ts: u64) -> Vec<Op> {
+        if let Some(embed) = &self.cell_embed {
+            return vec![embed.to_op(forward, site, first_ts)];
+        }
+        let Some(release) = &self.cell_release else {
+            return Vec::new();
+        };
+        let op = |(ts, c): (u64, &ReleasedCell)| Op {
+            sheet: release.sheet,
+            row: c.row,
+            col: c.col,
+            value: ValueWire::Empty,
+            formula: c.before.formula.as_deref().filter(|_| !forward).map(Into::into),
+            ts,
+            site,
+        };
+        (first_ts..).zip(&release.cells).map(op).collect()
+    }
+
+    /// Protection and layout of the cells this patch writes to.
+    pub fn check_cells_writable(&self, wb: &Workbook) -> Result<(), &'static str> {
+        self.cell_coords().into_iter().try_for_each(|(sheet, row, col)| image_cell_writable(wb, sheet, row, col))
+    }
+
+    /// Raw bytes of the cell pictures carried along.
+    fn cell_image_bytes(&self) -> usize {
+        let embed = self.cell_embed.iter().map(|e| &e.image_asset);
+        let release = self.cell_release.iter().flat_map(|r| r.images.values());
+        embed.chain(release).map(|image| image.data.len()).sum()
     }
 
     pub fn uses_chart_filter(&self) -> bool {
@@ -2723,6 +2944,16 @@ impl CanvasObjectsPatch {
                 }
             }
             return Some(CanvasPostCommitFocus::Clear { sheet: embed.sheet });
+        }
+        if let Some(CanvasCellRelease { sheet, cells, .. }) = &self.cell_release {
+            let sheet = *sheet;
+            if !forward {
+                let ReleasedCell { row, col, .. } = cells[0];
+                return Some(CanvasPostCommitFocus::GridCell { sheet, row, col });
+            }
+            if cells.len() > 1 {
+                return Some(CanvasPostCommitFocus::Clear { sheet });
+            }
         }
 
         let sp = self.canvas_sheets.first()?;
@@ -2864,12 +3095,24 @@ impl CanvasObjectsPatch {
         {
             return false;
         }
+        // Cells only give up pictures that the same patch puts on their sheet.
+        if let Some(release) = &self.cell_release
+            && (self.cell_embed.is_some()
+                || !release.wire_valid()
+                || !self.canvas_sheets.iter().any(|s| {
+                    let added = |d: &CanvasPictureDiff| d.survivor_map.iter().filter(|b| b.is_none()).count();
+                    s.sheet == release.sheet
+                        && s.pictures.as_ref().is_some_and(|d| added(d) == release.cells.len())
+                }))
+        {
+            return false;
+        }
         // Validate picture_assets sizes, base64 encoding, and cumulative raw byte budget.
         let mut total_b64 = 0usize;
-        let mut total_raw = self
-            .cell_embed
-            .as_ref()
-            .map_or(0, |e| e.image_asset.data.len());
+        let mut total_raw = self.cell_image_bytes();
+        if total_raw > MAX_CANVAS_TX_PICTURE_BYTES {
+            return false;
+        }
         for (part, b64) in &self.picture_assets {
             if part.is_empty()
                 || part.len() > MAX_SHORT_TEXT
@@ -2923,10 +3166,7 @@ impl CanvasObjectsPatch {
             return None;
         }
         let mut out = self.clone();
-        let mut current_raw_bytes: usize = out
-            .cell_embed
-            .as_ref()
-            .map_or(0, |e| e.image_asset.data.len());
+        let mut current_raw_bytes = out.cell_image_bytes();
         for b64 in out.picture_assets.values() {
             current_raw_bytes = current_raw_bytes
                 .saturating_add(base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()).ok()?.len());
@@ -3010,11 +3250,18 @@ impl CanvasObjectsPatch {
             }
         }
         if let Some(embed) = &self.cell_embed {
-            if embed.cell_write_allowed(wb).is_err() || !embed.matches_cell(wb, forward) {
+            if !embed.matches_cell(wb, forward) {
                 return false;
             }
         }
-        true
+        if let Some(release) = &self.cell_release {
+            // An undo brings back exactly what the cells showed.
+            let same = |(id, image): (&String, &CellImage)| wb.cell_images.get(id) == Some(image);
+            if !release.matches_cells(wb, forward) || (forward && !release.images.iter().all(same)) {
+                return false;
+            }
+        }
+        self.check_cells_writable(wb).is_ok()
     }
 
     /// Replica CAS match check when applying an already host-committed transaction.
@@ -3035,7 +3282,7 @@ impl CanvasObjectsPatch {
         {
             return false;
         }
-        true
+        self.cell_release.as_ref().is_none_or(|release| release.matches_cells(wb, forward))
     }
 
     /// CAS-checked local apply (`matches` + `apply_committed`).
@@ -3070,6 +3317,9 @@ impl CanvasObjectsPatch {
         }
         if let Some(embed) = &self.cell_embed {
             embed.apply_committed(wb, forward);
+        }
+        if let Some(release) = &self.cell_release {
+            release.apply_committed(wb, forward);
         }
         wb.dirty = true;
         true
@@ -3810,7 +4060,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(patch.cell_op_count_for_phase(true), 1);
-        assert_eq!(patch.embed_cell_coord(), Some((0, 3, 2)));
+        assert_eq!(patch.cell_coords(), [(0, 3, 2)]);
         assert_eq!(
             patch.post_commit_focus(true),
             Some(CanvasPostCommitFocus::GridCell {
@@ -3823,7 +4073,7 @@ mod tests {
             patch.post_commit_focus(false),
             Some(CanvasPostCommitFocus::Picture { sheet: 0, index: 0 })
         );
-        let op = patch.embed_cell_op(true, 2, 55).unwrap();
+        let op = &patch.cell_ops(true, 2, 55)[0];
         assert_eq!((op.sheet, op.row, op.col, op.site, op.ts), (0, 3, 2, 2, 55));
 
         // Execute through WorkbookTx and verify recalc scope & state.
@@ -3892,6 +4142,144 @@ mod tests {
         assert!(patch.apply(&mut host, false));
         assert!(!host.cell_images.contains_key("ID_LOGO"));
         assert!(host.retired_cell_images.contains("ID_LOGO"));
+    }
+
+    #[test]
+    fn cell_pictures_float_and_leave_their_cells_in_one_step() {
+        let image = |tag: u8| {
+            let mut png = sample_png_bytes();
+            png.push(tag);
+            CellImage { data: Arc::new(png), ext: "png".into(), alt: format!("图{tag}"), width: 1, height: 1 }
+        };
+        let floating = |row: u32, image: &CellImage| Picture {
+            rect: (row, 1, row + 1, 2),
+            part: crate::pic_write::memory_part(&image.data, "png"),
+            data: Some(image.data.clone()),
+            ext: "png".into(),
+            name: image.alt.clone(),
+            rot_deg: 30.0,
+            ..Picture::default()
+        };
+        let mut host = Workbook::new_blank();
+        let (a, b) = (image(1), image(2));
+        host.cell_images.insert("ID_A".into(), a.clone());
+        host.cell_images.insert("ID_B".into(), b.clone());
+        // Two cells show the same picture, and the last cell stays as it is.
+        for (row, id) in [(1, "ID_A"), (2, "ID_A"), (3, "ID_B"), (4, "ID_B")] {
+            let formula = Some(format!("=_xlfn.DISPIMG(\"{id}\",1)").into());
+            host.sheets[0].set(row, 1, Cell { value: Value::Empty, formula });
+        }
+        host.sheets[0].set(5, 1, Cell { value: Value::Empty, formula: Some("=IF(TRUE,B2)".into()) });
+        let coords = [(1, 1), (2, 1), (3, 1)];
+        let added = vec![floating(1, &a), floating(2, &a), floating(3, &b)];
+        let prepare = |wb: &Workbook, coords: &[(u32, u32)], added: &[Picture]| {
+            CanvasObjectsPatch::prepare_float_cell_pictures(wb, 0, coords, added.to_vec(), "")
+        };
+        let patch = prepare(&host, &coords, &added).unwrap();
+        assert_eq!(patch.label(), "单元格图片转为浮动图片");
+        assert!(RoomTxPatch::CanvasObjects(patch.clone()).needs_cell_float());
+
+        // Nothing is prepared for cells without a picture of their own, or for protected ones.
+        for coord in [(5, 1), (9, 9)] {
+            assert!(matches!(
+                prepare(&host, &[coord], &added[..1]),
+                Err(CanvasPatchError::InvalidPayload(_))
+            ));
+        }
+        let mut locked = host.clone();
+        let mut prot = SheetProtection::default();
+        prot.perms.edit_objects = true;
+        locked.sheets[0].protection = Some(prot.clone());
+        assert!(matches!(prepare(&locked, &coords, &added), Err(CanvasPatchError::CellWriteBlocked(_))));
+        assert!(!patch.matches(&locked, true));
+        prot.perms.edit_objects = false;
+        locked.sheets[0].protection = Some(prot);
+        assert!(matches!(prepare(&locked, &coords, &added), Err(CanvasPatchError::ProtectedSheet)));
+
+        // A request that does not hold together is refused as a whole.
+        let broken = |change: fn(&mut CanvasObjectsPatch)| {
+            let mut patch = patch.clone();
+            change(&mut patch);
+            assert!(!patch.wire_valid() && !patch.clone().apply(&mut host.clone(), true));
+        };
+        broken(|p| p.cell_release.as_mut().unwrap().cells[1].row = 1);
+        broken(|p| p.cell_release.as_mut().unwrap().cells.truncate(1));
+        broken(|p| drop(p.cell_release.as_mut().unwrap().images.remove("ID_B")));
+        broken(|p| p.cell_release.as_mut().unwrap().cells[0].before.formula = Some("=SUM(1)".into()));
+        broken(|p| p.cell_release.as_mut().unwrap().sheet = 1);
+        broken(|p| {
+            let big = Arc::new(vec![0; MAX_CANVAS_PICTURE_BYTES + 1]);
+            p.cell_release.as_mut().unwrap().images.get_mut("ID_A").unwrap().data = big;
+        });
+
+        // The wire keeps everything, and every peer ends up the same.
+        let wire: CanvasObjectsPatch = serde_json::from_str(&serde_json::to_string(&patch).unwrap()).unwrap();
+        assert_eq!(wire, patch);
+        assert_eq!(wire.canonical_forward(&host).unwrap(), patch);
+        let before = host.clone();
+        let mut guest = host.clone();
+        // As a guest has it who opened the file after the host inserted the picture.
+        let formula = Some("_xlfn.DISPIMG(\"ID_A\",1)".into());
+        guest.sheets[0].set(1, 1, Cell { value: Value::Empty, formula });
+        assert!(wire.matches_replica(&guest, true) && wire.apply_committed(&mut guest, true));
+        let commit = WorkbookTx::execute(
+            &mut host,
+            TxIntent::from_canvas_objects(Arc::new(patch.clone()), true),
+            (0, 0, 0),
+        )
+        .unwrap();
+        let written: Vec<_> = coords.iter().map(|&(r, c)| (0, r, c)).collect();
+        assert_eq!(commit.effects.recalc, RecalcScope::Cells(written.clone()));
+        assert!(commit.effects.invalidate_deps);
+        for wb in [&host, &guest] {
+            let sh = &wb.sheets[0];
+            assert_eq!(sh.pictures.len(), 3);
+            assert!(sh.pictures.iter().all(|p| p.rot_deg == 30.0 && p.data.is_some()));
+            assert!(coords.iter().all(|&(r, c)| sh.get(r, c).is_none_or(|cell| cell.formula.is_none())));
+            assert!(sh.formula_of(4, 1).is_some());
+            assert_eq!(wb.cell_images.keys().collect::<Vec<_>>(), ["ID_B"], "still shown by the last cell");
+            assert!(wb.retired_cell_images.contains("ID_A"));
+        }
+
+        // One write per cell for last-writer-wins, in both directions.
+        assert_eq!(patch.cell_op_count_for_phase(true), 3);
+        let ops = patch.cell_ops(true, 2, 55);
+        assert!(ops.iter().all(|op| op.formula.is_none() && op.value == ValueWire::Empty && op.site == 2));
+        assert_eq!(ops.iter().map(|op| (op.sheet, op.row, op.col)).collect::<Vec<_>>(), written);
+        let undo_ops = patch.cell_ops(false, 2, 70);
+        assert_eq!(undo_ops.iter().map(|op| op.ts).collect::<Vec<_>>(), [70, 71, 72]);
+        assert!(undo_ops.iter().all(|op| op.formula.as_deref().unwrap().contains("DISPIMG")));
+        assert_eq!(patch.post_commit_focus(true), Some(CanvasPostCommitFocus::Clear { sheet: 0 }));
+        let cell = CanvasPostCommitFocus::GridCell { sheet: 0, row: 1, col: 1 };
+        assert_eq!(patch.post_commit_focus(false), Some(cell));
+        let one = prepare(&before, &coords[..1], &added[..1]).unwrap();
+        let picture = CanvasPostCommitFocus::Picture { sheet: 0, index: 0 };
+        assert_eq!(one.post_commit_focus(true), Some(picture));
+
+        // No undo over what somebody has written since, nor over a cell that was never emptied.
+        host.sheets[0].set(2, 1, Cell { value: Value::text("新内容"), formula: None });
+        assert!(!patch.apply(&mut host, false) && !patch.apply(&mut host, true));
+        assert_eq!((host.sheets[0].pictures.len(), host.sheets[0].value(2, 1)), (3, Value::text("新内容")));
+        let mut undo = UndoStack::new();
+        undo.push_room_tx_patch(7, Arc::new(TxPatch::from_canvas_objects(patch.clone())), &guest);
+        assert!(undo.room_shift_history_matches(&guest, false, true));
+        let mut peer = Peer::new(1);
+        peer.cells.insert((0, 3, 1), Arc::new(Op { site: 9, ..patch.cell_ops(true, 2, 99)[2].clone() }));
+        undo.preserve_room_shift_ownership(&peer);
+        assert!(!undo.room_shift_history_matches(&guest, false, true));
+
+        assert!(patch.apply(&mut guest, false));
+        assert_eq!(guest.cell_images, before.cell_images);
+        assert!(guest.sheets[0].pictures.is_empty() && guest.retired_cell_images.is_empty());
+        for row in 1..=4u32 {
+            assert_eq!(guest.sheets[0].formula_of(row, 1), before.sheets[0].formula_of(row, 1));
+        }
+        assert!(patch.apply(&mut guest, true));
+        assert_eq!(guest.sheets[0].pictures.len(), 3);
+        // A picture replaced in the gallery meanwhile is not the one that was asked for.
+        let mut replaced = before.clone();
+        replaced.cell_images.insert("ID_A".into(), b);
+        assert!(!patch.matches(&replaced, true));
     }
 
     #[test]
