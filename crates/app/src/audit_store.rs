@@ -1929,81 +1929,10 @@ pub fn load_archives(log: &AuditLog, limited: bool) -> LoadedArchives {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let seq = AUDIT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let fname = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "store".into());
-    let tmp = parent.join(format!(".{fname}.tmp-{}-{seq}", std::process::id()));
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
     }
-
-    #[cfg(windows)]
-    let replace_res: std::io::Result<()> = {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
-        let src_w: Vec<u16> = tmp
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let dst_w: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        const BACKOFF_MS: [u64; 8] = [5, 10, 20, 40, 80, 100, 150, 200];
-        let mut last_err = None;
-        for (attempt, &delay_ms) in std::iter::once(&0u64).chain(BACKOFF_MS.iter()).enumerate() {
-            if attempt > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            }
-            let ok = unsafe {
-                MoveFileExW(
-                    src_w.as_ptr(),
-                    dst_w.as_ptr(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                ) != 0
-            };
-            if ok {
-                last_err = None;
-                break;
-            }
-            let err = std::io::Error::last_os_error();
-            let retryable = matches!(err.raw_os_error(), Some(5 | 32 | 33));
-            last_err = Some(err);
-            if !retryable {
-                break;
-            }
-        }
-        match last_err {
-            None => Ok(()),
-            Some(err) => Err(err),
-        }
-    };
-
-    #[cfg(not(windows))]
-    let replace_res: std::io::Result<()> = std::fs::rename(&tmp, path);
-
-    if let Err(err) = replace_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("原子写入 {} 失败", path.display()));
-    }
-    Ok(())
+    sheetcore::atomic_file::write_retrying(path, bytes).with_context(|| format!("原子写入 {} 失败", path.display()))
 }
 
 #[cfg(test)]

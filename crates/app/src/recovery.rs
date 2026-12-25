@@ -268,32 +268,6 @@ fn draft_owner_alive(entry: &RecoveryEntry) -> bool {
     false
 }
 
-fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
-        let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        let dst_w: Vec<u16> = dest.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        let ok = unsafe {
-            MoveFileExW(
-                src_w.as_ptr(),
-                dst_w.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if ok != 0 {
-            return Ok(());
-        }
-        return Err(std::io::Error::last_os_error());
-    }
-    #[cfg(not(windows))]
-    {
-        std::fs::rename(tmp, dest)
-    }
-}
 
 const MAX_CACHED_BASELINES: usize = 8;
 
@@ -545,7 +519,7 @@ pub fn write_recovery_snapshot(entry: &RecoveryEntry, wb: &Workbook) -> anyhow::
             let nonce = getrandom::u64().map_err(|err| anyhow::anyhow!("{err}"))?;
             let draft = dir.join(format!("{}.draft-{nonce:016x}.{}", e.token, e.ext));
             sheetcore::xlsx::save_internal_snapshot(&draft, book)?;
-            if let Err(error) = replace_file_atomic(&draft, &snap) {
+            if let Err(error) = sheetcore::atomic_file::replace(&draft, &snap) {
                 let _ = std::fs::remove_file(draft);
                 return Err(error.into());
             }
@@ -684,7 +658,7 @@ fn write_recovery_checkpoint_owned(
             };
             let (_receipt, saved_wb) =
                 sheetcore::xlsx::save_autosave_snapshot_to_target_recoverable(&target, book)?;
-            if let Err(error) = replace_file_atomic(&draft, &target_snap) {
+            if let Err(error) = sheetcore::atomic_file::replace(&draft, &target_snap) {
                 let _ = std::fs::remove_file(draft);
                 return Err((error.into(), saved_wb));
             }
@@ -794,7 +768,7 @@ fn write_metadata_text(path: &Path, text: &str) -> anyhow::Result<()> {
     file.write_all(text.as_bytes())?;
     file.sync_all()?;
     drop(file);
-    replace_file_atomic(&tmp, path)?;
+    sheetcore::atomic_file::replace(&tmp, path)?;
     Ok(())
 }
 

@@ -394,7 +394,6 @@ pub struct RecentEntry {
 }
 
 static RECENT_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static RECENT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn store() -> PathBuf {
     crate::debug_flags::app_dir().join("recent.txt")
@@ -613,7 +612,7 @@ pub(crate) fn relink(old: &Path, new: &Path) -> std::io::Result<bool> {
         return Err(ErrorKind::InvalidInput.into());
     }
     list[pos].path = new.to_owned();
-    replace_entries(&path, &serialize_entries(&list))?;
+    sheetcore::atomic_file::write(&path, serialize_entries(&list).as_bytes())?;
     Ok(true)
 }
 
@@ -873,52 +872,12 @@ fn save_entries(list: &[RecentEntry]) {
         let _ = std::fs::create_dir_all(parent);
     }
     let body = serialize_entries(list);
-    if replace_entries(&path, &body).is_err() {
+    if sheetcore::atomic_file::write(&path, body.as_bytes()).is_err() {
         // 保留旧入口的尽力写入策略。重新定位要求原子替换成功才确认变更。
         let _ = std::fs::write(&path, &body);
     }
 }
 
-fn replace_entries(path: &Path, body: &str) -> std::io::Result<()> {
-    let seq = RECENT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
-    let result = std::fs::write(&tmp, body).and_then(|()| {
-        if let Err(err) = std::fs::rename(&tmp, path) {
-            let replaced = {
-                #[cfg(windows)]
-                {
-                    use std::os::windows::ffi::OsStrExt;
-                    use windows_sys::Win32::Storage::FileSystem::{
-                        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-                    };
-                    let src_w: Vec<u16> =
-                        tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-                    let dst_w: Vec<u16> =
-                        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-                    unsafe {
-                        MoveFileExW(
-                            src_w.as_ptr(),
-                            dst_w.as_ptr(),
-                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                        ) != 0
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    false
-                }
-            };
-            if !replaced {
-                return Err(err);
-            }
-        }
-        Ok(())
-    });
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
-}
 
 #[cfg(test)]
 mod tests {

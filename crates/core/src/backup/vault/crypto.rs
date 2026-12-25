@@ -251,39 +251,8 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Atomically replace `dest` with `tmp` (which must already be synced and closed).
-pub(crate) fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
-        }
-        let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain([0]).collect();
-        let dst_w: Vec<u16> = dest.as_os_str().encode_wide().chain([0]).collect();
-        let ok = unsafe {
-            MoveFileExW(
-                src_w.as_ptr(),
-                dst_w.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if ok != 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(tmp, dest)
-    }
-}
 
-/// Write `bytes` to a same-directory temp file, fsync, and atomically replace `dest`.
+/// Replace `dest` through a temp file whose name starts with `prefix`, so vault sweeps can find leftovers.
 pub(crate) fn write_file_atomic_replace(
     dir: &Path,
     prefix: &str,
@@ -291,16 +260,7 @@ pub(crate) fn write_file_atomic_replace(
     bytes: &[u8],
 ) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
-    let mut tmp = tempfile::Builder::new().prefix(prefix).tempfile_in(dir)?;
-    tmp.write_all(bytes)?;
-    tmp.as_file().sync_all()?;
-    let tmp_path = tmp.into_temp_path();
-    if let Err(e) = replace_file_atomic(&tmp_path, dest) {
-        return Err(e);
-    }
-    // `tmp_path` has been moved to `dest`; disable auto-delete on Drop.
-    let _ = tmp_path.keep();
-    Ok(())
+    crate::atomic_file::write_with_prefix(dest, prefix, bytes)
 }
 
 /// Open or create a lock file for OS-level shared/exclusive locking.

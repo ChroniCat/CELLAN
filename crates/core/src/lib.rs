@@ -22,6 +22,7 @@ pub mod collate;
 pub mod cfb;
 pub mod vba_src;
 pub mod arr;
+pub mod atomic_file;
 pub mod backup;
 pub mod pic;
 pub mod pic_write;
