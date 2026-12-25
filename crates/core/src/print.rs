@@ -1205,6 +1205,15 @@ impl PartialEq<[u8]> for SharedImageBytes {
     }
 }
 
+/// 与 `Out::images` 一一对应的图片裁剪、旋转与翻转参数。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PrintImageTransform {
+    pub crop: [f32; 4],
+    pub rot_deg: f32,
+    pub flip_h: bool,
+    pub flip_v: bool,
+}
+
 /// 页面绘制指令（预览、PDF 与原生 GDI 硬件打印 100% 共用）
 #[derive(Default)]
 pub struct Out {
@@ -1215,8 +1224,8 @@ pub struct Out {
     pub texts: Vec<TextOp>,
     /// 图片：(x, y, w, h, 名字, 原始字节共享引用, 扩展名)
     pub images: Vec<(f32, f32, f32, f32, String, SharedImageBytes, String)>,
-    /// 与 `images` 一一对应的裁剪比例 `[l, t, r, b]` 与顺时针旋转角度（度）
-    pub image_transforms: Vec<([f32; 4], f32)>,
+    /// 与 `images` 一一对应的裁剪比例 `[l, t, r, b]`、顺时针旋转角度（度）与水平/垂直翻转
+    pub image_transforms: Vec<PrintImageTransform>,
     /// 填充多边形（饼图扇区、面积图、填充雷达、条件格式图标形状）
     pub polys: Vec<(Vec<(f32, f32)>, [u8; 3])>,
     /// 描边折线（折线图、散点连线、迷你图折线）
@@ -2094,7 +2103,7 @@ fn draw_cell<'a>(
             bytes,
             asset.ext.clone(),
         ));
-        out.image_transforms.push(([0.; 4], 0.));
+        out.image_transforms.push(PrintImageTransform::default());
         view.text.clear();
     }
 
@@ -4867,7 +4876,12 @@ fn draw_objects(
             let Some(bytes) = bytes else { continue };
             let (x, y, w, h) = picture_rect_in_page(sheet, span, pic, sx, sy, px);
             out.images.push((x, y, w, h, name, bytes, pic.ext.clone()));
-            out.image_transforms.push((pic.crop, pic.rot_deg));
+            out.image_transforms.push(PrintImageTransform {
+                crop: pic.crop,
+                rot_deg: pic.rot_deg,
+                flip_h: pic.flip_h,
+                flip_v: pic.flip_v,
+            });
         }
 
         let ch_start = state
@@ -5991,23 +6005,28 @@ fn emit_out_to_pdf_page(doc: &mut Doc, out: Out) {
             .poly_styled(&sp.pts, sp.width, sp.color, &sp.dash, false, 1.0);
     }
     for (idx, (x, y, w, h, name, bytes, ext)) in out.images.into_iter().enumerate() {
-        let (crop, rot_deg) = out
+        let PrintImageTransform {
+            crop,
+            rot_deg,
+            flip_h,
+            flip_v,
+        } = out
             .image_transforms
             .get(idx)
             .copied()
-            .unwrap_or(([0.0; 4], 0.0));
+            .unwrap_or_default();
         let has_crop = crop.iter().any(|&v| v > 1e-4);
         if let Some(baked_crop) = doc.image_baked_crop(&name) {
             let pdf_crop = (has_crop && !baked_crop).then_some(crop);
             doc.page_mut()
-                .image_transformed(&name, x, y, w, h, pdf_crop, rot_deg);
+                .image_transformed(&name, x, y, w, h, pdf_crop, rot_deg, flip_h, flip_v);
         } else if let Some((img, baked_crop)) =
             crate::image_embed::make_with_crop(&name, &ext, &bytes, crop)
         {
             let pdf_crop = (has_crop && !baked_crop).then_some(crop);
             let name = doc.add_image_with_baked_crop(img, baked_crop);
             doc.page_mut()
-                .image_transformed(&name, x, y, w, h, pdf_crop, rot_deg);
+                .image_transformed(&name, x, y, w, h, pdf_crop, rot_deg, flip_h, flip_v);
         }
     }
     for t in out.texts {

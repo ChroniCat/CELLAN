@@ -220,7 +220,12 @@ fn completed(
         }
     }
 
-    let same_names = old.is_some_and(|(o, _)| o.table.name == table.name && o.table.columns == table.columns);
+    let saved_display = root.attribute("displayName").unwrap_or_default();
+    let same_names = old.is_some_and(|(o, _)| {
+        o.table.name == table.name
+            && o.table.display == saved_display
+            && o.table.columns == table.columns
+    });
     for (i, column) in columns.children().filter(|n| n.is_element()).enumerate() {
         let old_column = old.and_then(|(old, old_root)| {
             let id = column.attribute("id")?;

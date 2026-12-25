@@ -141,6 +141,7 @@ impl Drop for SlimApplyHandle {
 ///
 /// 安全规则：
 /// - 跳过 GIF/SVG/EMF/WMF 等不可安全位图压缩格式；
+/// - 解码后先按 EXIF Orientation 旋正像素，避免重新编码剥离 EXIF 后照片倒转或宽高颠倒；
 /// - 检测真实像素 Alpha 通道：含透明/半透明像素时强制保留 PNG (`CompressionType::Best`)，
 ///   全不透明图片转为指定质量 JPEG（`50..=95`）；
 /// - 仅在最长边超出 `max_dim` 时按比例 Lanczos3 缩放到 `max_dim`；
@@ -151,10 +152,21 @@ pub(crate) fn compress_single_image_bytes(
     max_dim: u32,
     jpeg_quality: u8,
 ) -> Option<(Vec<u8>, String, u32, u32)> {
+    use image::ImageDecoder as _;
+    use image::metadata::Orientation;
+
     if orig.is_empty() || !is_compressible_image_ext(orig_ext, Some(orig)) {
         return None;
     }
-    let img = image::load_from_memory(orig).ok()?;
+    let reader = image::ImageReader::new(std::io::Cursor::new(orig))
+        .with_guessed_format()
+        .ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+    if orientation != Orientation::NoTransforms {
+        img.apply_orientation(orientation);
+    }
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
         return None;

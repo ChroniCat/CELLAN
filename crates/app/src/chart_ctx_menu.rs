@@ -222,14 +222,27 @@ fn templates_file_path() -> Option<PathBuf> {
     Some(base.join("CELLAN").join("chart-templates.json"))
 }
 
-pub(crate) fn load_chart_templates() -> Vec<ChartTemplate> {
+fn load_chart_templates_result() -> Result<Vec<ChartTemplate>, String> {
     let Some(path) = templates_file_path() else {
-        return Vec::new();
+        return Err(pick("无法确定模板存储目录", "Unable to locate template directory").into());
     };
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    serde_json::from_str::<Vec<ChartTemplate>>(&raw).unwrap_or_default()
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str::<Vec<ChartTemplate>>(&raw).map_err(|e| {
+            format!(
+                "{}: {e}",
+                pick(
+                    "图表模板文件已损坏，已中止写入以防覆盖旧模板",
+                    "Chart template file is corrupted; write aborted to protect existing templates",
+                )
+            )
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(format!("{err}")),
+    }
+}
+
+pub(crate) fn load_chart_templates() -> Vec<ChartTemplate> {
+    load_chart_templates_result().unwrap_or_default()
 }
 
 fn save_chart_templates_vec(list: &[ChartTemplate]) -> Result<(), String> {
@@ -240,13 +253,7 @@ fn save_chart_templates_vec(list: &[ChartTemplate]) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("{e}"))?;
     }
     let json = serde_json::to_string_pretty(list).map_err(|e| format!("{e}"))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| format!("{e}"))?;
-    if std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&path);
-        std::fs::rename(&tmp, &path).map_err(|e| format!("{e}"))?;
-    }
-    Ok(())
+    sheetcore::atomic_file::write_retrying(&path, json.as_bytes()).map_err(|e| format!("{e}"))
 }
 
 pub(crate) fn save_chart_template(tpl: ChartTemplate) -> Result<Vec<ChartTemplate>, String> {
@@ -258,7 +265,7 @@ pub(crate) fn save_chart_template(tpl: ChartTemplate) -> Result<Vec<ChartTemplat
         )
         .into());
     }
-    let mut list = load_chart_templates();
+    let mut list = load_chart_templates_result()?;
     let mut tpl = tpl;
     tpl.name = trimmed.clone();
     if let Some(existing) = list.iter_mut().find(|t| t.name.eq_ignore_ascii_case(&trimmed)) {
@@ -278,7 +285,7 @@ pub(crate) fn save_chart_template(tpl: ChartTemplate) -> Result<Vec<ChartTemplat
 }
 
 pub(crate) fn delete_chart_template(name: &str) -> Result<Vec<ChartTemplate>, String> {
-    let mut list = load_chart_templates();
+    let mut list = load_chart_templates_result()?;
     list.retain(|t| !t.name.eq_ignore_ascii_case(name));
     save_chart_templates_vec(&list)?;
     Ok(list)
@@ -2407,5 +2414,84 @@ pub(crate) fn draw_save_template_modal(
         SaveTemplateModalOutcome::Cancel
     } else {
         SaveTemplateModalOutcome::KeepOpen
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_env::TestEnv;
+
+    fn sample_template(name: &str) -> ChartTemplate {
+        let ch = sheetcore::charts::Chart::default();
+        ChartTemplate::from_chart(name.into(), &ch, false)
+    }
+
+    #[test]
+    fn chart_templates_atomic_save_keeps_existing_on_lock_or_corruption_and_leaves_no_tmp() {
+        let _env = TestEnv::new("chart-templates-atomic");
+        let path = templates_file_path().expect("templates file path");
+        let dir = path.parent().expect("templates dir");
+
+        let list1 = save_chart_template(sample_template("模板A")).expect("save A");
+        assert_eq!(list1.len(), 1);
+        let list2 = save_chart_template(sample_template("模板B")).expect("save B");
+        assert_eq!(list2.len(), 2);
+        let names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, vec!["chart-templates.json"], "no leftover tmp files");
+        let before_bytes = std::fs::read(&path).unwrap();
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Hold the target without delete-sharing so replacement fails after retries;
+            // the original file must stay intact (never removed before rename) and no tmp left.
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1) // FILE_SHARE_READ only (blocks rename/delete)
+                .open(&path)
+                .unwrap();
+            let err = save_chart_template(sample_template("模板C"));
+            assert!(err.is_err(), "locked chart-templates.json must fail cleanly");
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                before_bytes,
+                "failed save must never delete or corrupt existing chart templates"
+            );
+            let names_after_fail: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(names_after_fail, vec!["chart-templates.json"]);
+            drop(held);
+
+            // Brief transient lock (~60ms) succeeds via `atomic_file::write_retrying`.
+            let held_brief = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&path)
+                .unwrap();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                drop(held_brief);
+            });
+            let list3 = save_chart_template(sample_template("模板C")).expect("retry succeeds");
+            release.join().unwrap();
+            assert_eq!(list3.len(), 3);
+        }
+
+        // Corrupted JSON must NOT be silently treated as empty and overwritten on save/delete.
+        std::fs::write(&path, b"{broken").unwrap();
+        assert!(load_chart_templates().is_empty(), "UI read gracefully returns empty");
+        assert!(save_chart_template(sample_template("模板D")).is_err());
+        assert!(delete_chart_template("模板A").is_err());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"{broken",
+            "corrupted file must remain untouched rather than being wiped"
+        );
     }
 }

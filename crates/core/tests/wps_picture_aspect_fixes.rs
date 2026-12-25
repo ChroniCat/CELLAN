@@ -947,3 +947,122 @@ fn set_bounds_px_preserves_placement_variant() {
     );
     assert_eq!(p_abs.rect, (1, 1, 3, 3));
 }
+
+fn minimal_jpeg_bytes(w: u16, h: u16) -> Vec<u8> {
+    // Minimal JPEG header containing SOI + SOF0(w x h, 3 components) + EOI,
+    // which `image_embed::make` passes through as DCTDecode (`baked_crop = false`).
+    let mut b = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
+    b.extend_from_slice(&h.to_be_bytes());
+    b.extend_from_slice(&w.to_be_bytes());
+    b.push(3); // 3 color components
+    for id in 1..=3u8 {
+        b.extend_from_slice(&[id, 0x11, 0x00]);
+    }
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    b
+}
+
+#[test]
+fn floating_picture_flip_propagates_to_print_ops_and_pdf_matrix() {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, Cell { value: Value::Text("FlipTest".into()), formula: None });
+
+    let jpg = Arc::new(minimal_jpeg_bytes(16, 12));
+    wb.sheets[0].pictures.push(Picture {
+        rect: (1, 0, 3, 2),
+        part: "xl/media/flip_h.png".into(),
+        data: Some(Arc::new(PNG_1X1.to_vec())),
+        ext: "png".into(),
+        name: "FlipH".into(),
+        flip_h: true,
+        flip_v: false,
+        ..Default::default()
+    });
+    wb.sheets[0].pictures.push(Picture {
+        rect: (4, 0, 6, 2),
+        part: "xl/media/flip_v.png".into(),
+        data: Some(Arc::new(PNG_1X1.to_vec())),
+        ext: "png".into(),
+        name: "FlipV".into(),
+        flip_h: false,
+        flip_v: true,
+        ..Default::default()
+    });
+    wb.sheets[0].pictures.push(Picture {
+        rect: (7, 0, 9, 2),
+        part: "xl/media/flip_crop_rot.jpg".into(),
+        data: Some(jpg),
+        ext: "jpg".into(),
+        name: "FlipCropRot".into(),
+        rot_deg: 90.0,
+        flip_h: true,
+        flip_v: true,
+        crop: [0.2, 0.1, 0.3, 0.2],
+        ..Default::default()
+    });
+
+    let layout = paginate(&wb.sheets[0], &wb.sheets[0].page);
+    let out = page_ops_with(&wb, 0, &layout, 0, None);
+    assert_eq!(out.images.len(), 3);
+    assert_eq!(out.image_transforms.len(), 3);
+    assert!(out.image_transforms[0].flip_h && !out.image_transforms[0].flip_v);
+    assert!(!out.image_transforms[1].flip_h && out.image_transforms[1].flip_v);
+    assert!(out.image_transforms[2].flip_h && out.image_transforms[2].flip_v);
+    assert!((out.image_transforms[2].rot_deg - 90.0).abs() < 0.01);
+
+    // Verify exact PDF cm matrices emitted by `Page::image_transformed` for flipH, flipV,
+    // and combined crop + flipH + flipV + 90-deg CW rotation.
+    let mut page = sheetcore::pdf::Page::new(595.0, 842.0);
+    page.image_transformed("ImH", 10.0, 20.0, 100.0, 50.0, None, 0.0, true, false);
+    page.image_transformed("ImV", 10.0, 20.0, 100.0, 50.0, None, 0.0, false, true);
+    page.image_transformed(
+        "ImCropRot",
+        10.0,
+        20.0,
+        100.0,
+        70.0,
+        Some([0.2, 0.1, 0.3, 0.2]),
+        90.0,
+        true,
+        true,
+    );
+    assert!(
+        page.ops.contains("q -100.0000 0.0000 0.0000 50.0000 110.00 20.00 cm /ImH Do Q"),
+        "flip_h must mirror X in PDF cm matrix: {}",
+        page.ops
+    );
+    assert!(
+        page.ops.contains("q 100.0000 0.0000 0.0000 -50.0000 10.00 70.00 cm /ImV Do Q"),
+        "flip_v must mirror Y in PDF cm matrix: {}",
+        page.ops
+    );
+    // For crop [0.2, 0.1, 0.3, 0.2]: u0=0.2, u1=0.7 -> full_w=200, ox=0.7*200=140;
+    // v0=0.1, v1=0.8 -> full_h=100, oy=(1-0.1)*100=90. Both scales must be negative.
+    assert!(
+        page.ops.contains("0 0 100.00 70.00 re W n -200.00 0 0 -100.00 140.00 90.00 cm /ImCropRot Do Q"),
+        "cropped JPEG + flip_h + flip_v + rot90 must emit negative inner scales: {}",
+        page.ops
+    );
+
+    // End-to-end PDF export through `print::export_pdf` must emit flipped cm matrices for all 3 pictures.
+    let dir = tempfile::tempdir().unwrap();
+    let pdf_path = dir.path().join("flipped.pdf");
+    let font = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/fonts/subset/NotoSansSC-Regular.subset.ttf");
+    sheetcore::print::export_pdf(&wb, 0, &pdf_path, &font).expect("export pdf with flipped pictures");
+    let pdf_bytes = std::fs::read(&pdf_path).unwrap();
+    let pdf_text = String::from_utf8_lossy(&pdf_bytes);
+    assert!(pdf_text.contains("/Subtype /Image"));
+    assert!(
+        pdf_text.lines().any(|l| l.starts_with("q -") && l.contains(" 0.0000 0.0000 ") && l.contains(" cm /Im") && l.ends_with(" Do Q")),
+        "exported PDF must contain flip_h cm matrix"
+    );
+    assert!(
+        pdf_text.lines().any(|l| l.starts_with("q ") && l.contains(" 0.0000 0.0000 -") && l.contains(" cm /Im") && l.ends_with(" Do Q")),
+        "exported PDF must contain flip_v cm matrix"
+    );
+    assert!(
+        pdf_text.lines().any(|l| l.contains(" re W n -") && l.contains(" 0 0 -") && l.contains(" cm /Im") && l.ends_with(" Do Q")),
+        "exported PDF must contain cropped+flipped+rotated JPEG cm matrix"
+    );
+}

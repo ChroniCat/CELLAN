@@ -535,3 +535,139 @@ fn wb_slimmer_dialog_headless_ui_smoke_light_and_high_contrast() {
     }
     crate::theme::set_current_theme(AppTheme::Light);
 }
+
+fn make_textured_exif_jpeg(w: u32, h: u32, orientation: u8) -> Vec<u8> {
+    let mut img = image::RgbImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let n = ((x.wrapping_mul(73) ^ y.wrapping_mul(151)) & 0x3F) as u8;
+            // Raw top-left quadrant is clearly red-tinted; all others are clearly blue-tinted.
+            let px = if x < w / 2 && y < h / 2 {
+                image::Rgb([235u8.saturating_sub(n / 2), 20 + n / 3, 20 + n / 3])
+            } else {
+                image::Rgb([20 + n / 3, 55 + n / 3, 235u8.saturating_sub(n / 2)])
+            };
+            img.put_pixel(x, y, px);
+        }
+    }
+    let mut jpeg = Vec::new();
+    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95);
+    enc.write_image(img.as_raw(), w, h, ExtendedColorType::Rgb8)
+        .expect("encode high-quality textured jpeg");
+    assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+
+    // Minimal little-endian EXIF APP1 segment with Orientation tag (0x0112).
+    let mut app1 = Vec::with_capacity(36);
+    app1.extend_from_slice(&[0xFF, 0xE1]);
+    app1.extend_from_slice(&(34u16).to_be_bytes());
+    app1.extend_from_slice(b"Exif\0\0");
+    app1.extend_from_slice(b"II");
+    app1.extend_from_slice(&42u16.to_le_bytes());
+    app1.extend_from_slice(&8u32.to_le_bytes());
+    app1.extend_from_slice(&1u16.to_le_bytes());
+    app1.extend_from_slice(&0x0112u16.to_le_bytes());
+    app1.extend_from_slice(&3u16.to_le_bytes());
+    app1.extend_from_slice(&1u32.to_le_bytes());
+    app1.extend_from_slice(&[orientation, 0, 0, 0]);
+    app1.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut out = Vec::with_capacity(jpeg.len() + app1.len());
+    out.extend_from_slice(&jpeg[..2]);
+    out.extend_from_slice(&app1);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+#[test]
+fn wb_slimmer_compress_applies_exif_orientation_for_floating_and_cell_images() {
+    let env = TestEnv::new("wb_slimmer_exif_orientation");
+
+    // Raw 1200x600 landscape JPEG tagged EXIF Orientation=6 (90° CW -> upright 600x1200 portrait).
+    let exif_jpg = make_textured_exif_jpeg(1200, 600, 6);
+    assert_eq!(crate::image_cache::oriented_dimensions(&exif_jpg), Some((600, 1200)));
+
+    // 1. Direct bitmap compression bakes Orientation=6 into upright 480x960 portrait pixels.
+    let (out_bytes, out_ext, nw, nh) =
+        compress_single_image_bytes(&exif_jpg, "jpg", 960, 75).expect("exif photo must shrink");
+    assert_eq!(out_ext, "jpg");
+    assert_eq!((nw, nh), (480, 960), "upright dimensions must be portrait 480x960");
+    assert_eq!(
+        crate::image_cache::image_orientation(&out_bytes),
+        image::metadata::Orientation::NoTransforms
+    );
+    let dec = image::load_from_memory(&out_bytes).expect("decode slimmed jpeg").to_rgb8();
+    assert_eq!(dec.dimensions(), (480, 960));
+    // Raw top-left red quadrant rotated 90° CW must land in upright top-right quadrant.
+    let top_right = dec.get_pixel(360, 120);
+    let top_left = dec.get_pixel(120, 120);
+    assert!(
+        top_right[0] > 150 && top_right[2] < 100,
+        "expected upright top-right pixel red, got {top_right:?}"
+    );
+    assert!(
+        top_left[2] > 150 && top_left[0] < 100,
+        "expected upright top-left pixel blue, got {top_left:?}"
+    );
+
+    // 2. Cell image carrying `picture_origin` with an EXIF-oriented original also keeps upright pixels.
+    let origin = sheetcore::picture_origin::PictureOrigin::of(
+        &Sheet::new("Sheet1"),
+        &Picture::default(),
+        (0, 0),
+    );
+    let shown_bytes = make_gradient_png(1200, 600, false);
+    let wrapped = sheetcore::picture_origin::attach(&shown_bytes, &origin, Some((&exif_jpg, "jpeg")))
+        .expect("attach picture origin");
+    let (ci_out, _, _, _) = super::worker::compress_cell_image_bytes(
+        &wrapped,
+        "png",
+        960,
+        75,
+        Some((600, 1200)),
+    )
+    .expect("wrapped cell image must shrink");
+    let kept = sheetcore::picture_origin::read(&ci_out).expect("origin preserved after slim");
+    let orig_dec = image::load_from_memory(&kept.bytes).expect("decode kept original").to_rgb8();
+    assert_eq!(orig_dec.dimensions(), (480, 960), "kept floating original must remain upright portrait");
+    let orig_tr = orig_dec.get_pixel(360, 120);
+    let orig_tl = orig_dec.get_pixel(120, 120);
+    assert!(orig_tr[0] > 150 && orig_tr[2] < 100, "kept original top-right red: {orig_tr:?}");
+    assert!(orig_tl[2] > 150 && orig_tl[0] < 100, "kept original top-left blue: {orig_tl:?}");
+
+    // 3. End-to-end workbook slimming + save + reload preserves upright portrait pixels.
+    let xlsx_path = env.path("exif_slim.xlsx");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheet_mut(0).pictures.push(Picture {
+        rect: (0, 0, 8, 4),
+        part: "xl/media/photo1.jpeg".into(),
+        data: Some(Arc::new(exif_jpg.clone())),
+        ext: "jpeg".into(),
+        name: "竖拍照片".into(),
+        ..Picture::default()
+    });
+    app.wb.sheet_mut(0).pictures_dirty = true;
+    let analysis = analyze_workbook_with_disk(&app.wb);
+    let opts = SlimOptions {
+        image_preset: ImageQualityPreset::Screen960,
+        jpeg_quality: 75,
+        auto_backup: false,
+        ..SlimOptions::default()
+    };
+    let plan = build_apply_plan_sync(&app.wb, &analysis, &opts, None, None).expect("build exif plan");
+    let summary = app
+        .execute_workbook_slim_tx(plan.intent, app.doc_uid, app.workspace.wb_epoch)
+        .expect("commit exif slim");
+    assert_eq!(summary.images_compressed, 1);
+    sheetcore::xlsx::save_atomic(&xlsx_path, &app.wb).expect("save slimmed exif xlsx");
+    let reopened = sheetcore::xlsx::load(&xlsx_path).expect("reload slimmed exif xlsx");
+    let saved_bytes = reopened
+        .read_picture_bytes(&reopened.sheets[0].pictures[0])
+        .expect("read saved photo bytes");
+    let saved_img = image::load_from_memory(&saved_bytes).expect("decode saved photo").to_rgb8();
+    assert_eq!(saved_img.dimensions(), (480, 960));
+    let saved_tr = saved_img.get_pixel(360, 120);
+    let saved_tl = saved_img.get_pixel(120, 120);
+    assert!(saved_tr[0] > 150 && saved_tr[2] < 100, "reloaded top-right red: {saved_tr:?}");
+    assert!(saved_tl[2] > 150 && saved_tl[0] < 100, "reloaded top-left blue: {saved_tl:?}");
+}

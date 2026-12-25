@@ -440,31 +440,297 @@ fn looks_like_a1_cell_name(s: &str) -> bool {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FormulaNames {
     pub tables: Vec<String>,
+    /// Case-insensitive alias -> saved OOXML `displayName` for tables whose
+    /// in-memory `name` or `display` differs from the sanitized `displayName`
+    /// written to `xl/tables/tableN.xml` (e.g. `T1` -> `T1_`, `R1C1` -> `R1C1_`,
+    /// or `T1` -> `T1__` when `T1_` is already used by another table).
+    pub table_rewrites: Vec<(String, String)>,
     defined_reducers: std::collections::HashSet<String>,
 }
 
-pub(crate) fn collect_formula_names(wb: &crate::model::Workbook) -> FormulaNames {
+impl FormulaNames {
+    pub(crate) fn resolve_table_display(&self, alias: &str) -> Option<&str> {
+        self.table_rewrites
+            .iter()
+            .find(|(from, _)| from.eq_ignore_ascii_case(alias))
+            .map(|(_, to)| to.as_str())
+    }
+}
+
+pub(crate) fn formula_names_for_tables<'a>(
+    tables: impl IntoIterator<Item = &'a crate::table::Table>,
+) -> FormulaNames {
+    let table_list: Vec<&crate::table::Table> = tables.into_iter().collect();
+    let mut used_displays: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for t in &table_list {
+        let raw_display = if t.display.is_empty() { t.name.as_str() } else { t.display.as_str() };
+        if !raw_display.is_empty() && !crate::table::looks_like_cell_ref(raw_display) {
+            used_displays.insert(raw_display.to_lowercase());
+        }
+    }
+
+    let mut resolved_tables: Vec<(&crate::table::Table, String)> = Vec::with_capacity(table_list.len());
+    for t in table_list {
+        let raw_display = if t.display.is_empty() { t.name.as_str() } else { t.display.as_str() };
+        let resolved = if !raw_display.is_empty() && crate::table::looks_like_cell_ref(raw_display) {
+            let mut cand = format!("{raw_display}_");
+            while used_displays.contains(&cand.to_lowercase()) {
+                cand.push('_');
+            }
+            used_displays.insert(cand.to_lowercase());
+            cand
+        } else {
+            raw_display.to_string()
+        };
+        resolved_tables.push((t, resolved));
+    }
+
+    let all_resolved_lower: std::collections::HashSet<String> = resolved_tables
+        .iter()
+        .filter(|(_, resolved)| !resolved.is_empty())
+        .map(|(_, resolved)| resolved.to_lowercase())
+        .collect();
+
     let mut out = Vec::new();
-    for s in &wb.sheets {
-        for t in &s.tables {
-            for raw in [t.name.as_str(), t.display.as_str()] {
-                if !raw.is_empty()
-                    && !looks_like_a1_cell_name(raw)
-                    && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(raw))
-                {
-                    out.push(raw.to_string());
-                }
+    let mut table_rewrites: Vec<(String, String)> = Vec::new();
+    for (t, resolved) in &resolved_tables {
+        if !resolved.is_empty()
+            && !looks_like_a1_cell_name(resolved)
+            && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(resolved))
+        {
+            out.push(resolved.clone());
+        }
+        for alias in [t.display.as_str(), t.name.as_str()] {
+            if alias.is_empty() || resolved.is_empty() || alias.eq_ignore_ascii_case(resolved) {
+                continue;
+            }
+            if all_resolved_lower.contains(&alias.to_lowercase()) {
+                continue;
+            }
+            if !table_rewrites
+                .iter()
+                .any(|(from, _)| from.eq_ignore_ascii_case(alias))
+            {
+                table_rewrites.push((alias.to_string(), resolved.clone()));
+            }
+            if !looks_like_a1_cell_name(alias)
+                && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(alias))
+            {
+                out.push(alias.to_string());
             }
         }
     }
+
+    FormulaNames {
+        tables: out,
+        table_rewrites,
+        defined_reducers: std::collections::HashSet::new(),
+    }
+}
+
+pub(crate) fn collect_formula_names(wb: &crate::model::Workbook) -> FormulaNames {
+    let mut names = formula_names_for_tables(wb.sheets.iter().flat_map(|s| s.tables.iter()));
     // Keep unqualified references when this workbook defines the same name.
     // Scope is resolved on the calling sheet; writing a built-in qualifier
     // would discard the binding both here and after moving the formula.
-    let defined_reducers = wb.defined_names().iter()
+    names.defined_reducers = wb.defined_names().iter()
         .map(|(name, _, _)| name.to_ascii_uppercase())
         .filter(|name| is_group_reducer(name))
         .collect();
-    FormulaNames { tables: out, defined_reducers }
+    names
+}
+
+/// Returns `true` when `raw` (with or without leading `=`) contains a structured or bare
+/// reference to a table alias that must be rewritten to its sanitized OOXML `displayName`.
+pub(crate) fn formula_needs_table_rewrite(raw: &str, formula_names: &FormulaNames) -> bool {
+    if formula_names.table_rewrites.is_empty() {
+        return false;
+    }
+    let text = raw.strip_prefix('=').unwrap_or(raw);
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    #[inline]
+    fn is_id_start(b: u8) -> bool {
+        b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
+    }
+    #[inline]
+    fn is_id_char(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b >= 0x80
+    }
+    let mut quote = 0u8;
+    let mut bracket = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == quote {
+                if bytes.get(i + 1) == Some(&quote) {
+                    i += 2;
+                    continue;
+                }
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if bracket > 0 {
+            if b == b'\'' {
+                i += 1;
+                if i < len {
+                    i += text[i..].chars().next().map_or(1, char::len_utf8);
+                }
+                continue;
+            }
+            match b {
+                b'[' => bracket += 1,
+                b']' => bracket -= 1,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = b;
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            bracket += 1;
+            i += 1;
+            continue;
+        }
+        if is_id_start(b) {
+            let at_boundary = i == 0 || !(is_id_char(bytes[i - 1]) || bytes[i - 1] == b'$');
+            if at_boundary {
+                let mut j = i + 1;
+                while j < len && is_id_char(bytes[j]) {
+                    j += 1;
+                }
+                let mut k = j;
+                while k < len && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                let is_call = k < len && bytes[k] == b'(';
+                let ident = &text[i..j];
+                let before_sheet_bang = bytes.get(j) == Some(&b'!');
+                let after_sheet_bang = i > 0 && bytes[i - 1] == b'!';
+                let after_ext_bracket = i > 0 && bytes[i - 1] == b']';
+                let already_xl = ident.len() >= 3
+                    && ident.as_bytes()[..3].eq_ignore_ascii_case(b"_XL");
+                if !is_call
+                    && !already_xl
+                    && !before_sheet_bang
+                    && !after_sheet_bang
+                    && !after_ext_bracket
+                    && formula_names.resolve_table_display(ident).is_some()
+                {
+                    if bytes.get(j) == Some(&b'[') {
+                        return true;
+                    }
+                    let has_brackets = k < len && bytes[k] == b'[';
+                    let in_col_range =
+                        bytes.get(j) == Some(&b':') || (i > 0 && bytes[i - 1] == b':');
+                    if !has_brackets
+                        && !in_col_range
+                        && formula_names.tables.iter().any(|t| t.eq_ignore_ascii_case(ident))
+                    {
+                        return true;
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+pub(crate) fn sheet_cells_need_table_rewrite(
+    sheet: &crate::model::Sheet,
+    formula_names: &FormulaNames,
+) -> bool {
+    if formula_names.table_rewrites.is_empty() {
+        return false;
+    }
+    sheet
+        .formula_cells()
+        .any(|(_, view)| view.formula().is_some_and(|f| formula_needs_table_rewrite(f, formula_names)))
+}
+
+pub(crate) fn sheet_cf_needs_table_rewrite(
+    sheet: &crate::model::Sheet,
+    formula_names: &FormulaNames,
+) -> bool {
+    if formula_names.table_rewrites.is_empty() {
+        return false;
+    }
+    sheet.cf.blocks.iter().any(|blk| {
+        blk.rules.iter().any(|rule| match &rule.kind {
+            crate::cf::CfKind::Expr { formula, .. } => {
+                formula_needs_table_rewrite(formula, formula_names)
+            }
+            crate::cf::CfKind::CellIs { a, b, .. } => {
+                formula_needs_table_rewrite(a, formula_names)
+                    || formula_needs_table_rewrite(b, formula_names)
+            }
+            crate::cf::CfKind::Scale { points } => points.iter().any(|(c, _)| {
+                c.kind == crate::cf::CfvoKind::Formula
+                    && formula_needs_table_rewrite(&c.formula, formula_names)
+            }),
+            crate::cf::CfKind::Bar { min, max, .. } => {
+                (min.kind == crate::cf::CfvoKind::Formula
+                    && formula_needs_table_rewrite(&min.formula, formula_names))
+                    || (max.kind == crate::cf::CfvoKind::Formula
+                        && formula_needs_table_rewrite(&max.formula, formula_names))
+            }
+            crate::cf::CfKind::IconSet { thresholds, .. } => thresholds.iter().any(|c| {
+                c.kind == crate::cf::CfvoKind::Formula
+                    && formula_needs_table_rewrite(&c.formula, formula_names)
+            }),
+            _ => false,
+        })
+    })
+}
+
+pub(crate) fn sheet_dv_needs_table_rewrite(
+    sheet: &crate::model::Sheet,
+    formula_names: &FormulaNames,
+) -> bool {
+    if formula_names.table_rewrites.is_empty() {
+        return false;
+    }
+    sheet.dv.iter().any(|dv| {
+        formula_needs_table_rewrite(&dv.f1, formula_names)
+            || formula_needs_table_rewrite(&dv.f2, formula_names)
+    })
+}
+
+pub(crate) fn workbook_names_need_table_rewrite(
+    wb: &crate::model::Workbook,
+    formula_names: &FormulaNames,
+) -> bool {
+    if formula_names.table_rewrites.is_empty() {
+        return false;
+    }
+    wb.names
+        .iter()
+        .any(|(_, _, f)| formula_needs_table_rewrite(f, formula_names))
+}
+
+pub(crate) fn workbook_has_rewritten_table_formulas(
+    wb: &crate::model::Workbook,
+    formula_names: &FormulaNames,
+) -> bool {
+    if formula_names.table_rewrites.is_empty() {
+        return false;
+    }
+    workbook_names_need_table_rewrite(wb, formula_names)
+        || wb.sheets.iter().any(|s| {
+            sheet_cells_need_table_rewrite(s, formula_names)
+                || sheet_cf_needs_table_rewrite(s, formula_names)
+                || sheet_dv_needs_table_rewrite(s, formula_names)
+        })
 }
 
 fn spill_ref_start(text: &str, hash: usize, last_squote: Option<(usize, usize)>) -> Option<usize> {
@@ -861,12 +1127,14 @@ pub(crate) fn add_fn_prefixes_with_names_cow<'a>(
         b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b >= 0x80
     }
 
-    enum FastEdit {
+    enum FastEdit<'b> {
         Prefix(usize, &'static str),
         TableSuffix(usize),
+        Replace(usize, usize, &'b str),
+        ReplaceWithBrackets(usize, usize, &'b str),
     }
 
-    let mut edits: Vec<FastEdit> = Vec::new();
+    let mut edits: Vec<FastEdit<'_>> = Vec::new();
     let mut quote: u8 = 0;
     let mut bracket: usize = 0;
     let mut i = 0usize;
@@ -949,22 +1217,31 @@ pub(crate) fn add_fn_prefixes_with_names_cow<'a>(
                             }
                         }
                     }
-                } else if !formula_names.tables.is_empty() {
+                } else if !formula_names.tables.is_empty() || !formula_names.table_rewrites.is_empty() {
+                    let has_adjacent_bracket = bytes.get(j) == Some(&b'[');
                     let has_brackets = k < len && bytes[k] == b'[';
                     let before_sheet_bang = bytes.get(j) == Some(&b'!');
                     let after_sheet_bang = i > 0 && bytes[i - 1] == b'!';
+                    let after_ext_bracket = i > 0 && bytes[i - 1] == b']';
                     let in_col_range =
                         bytes.get(j) == Some(&b':') || (i > 0 && bytes[i - 1] == b':');
                     let already_xl = ident.len() >= 3
                         && ident.as_bytes()[..3].eq_ignore_ascii_case(b"_XL");
-                    if !already_xl
-                        && !has_brackets
-                        && !before_sheet_bang
-                        && !after_sheet_bang
-                        && !in_col_range
-                        && formula_names.tables.iter().any(|t| t.eq_ignore_ascii_case(ident))
-                    {
-                        edits.push(FastEdit::TableSuffix(j));
+                    if !already_xl && !before_sheet_bang && !after_sheet_bang && !after_ext_bracket {
+                        if has_adjacent_bracket {
+                            if let Some(target) = formula_names.resolve_table_display(ident) {
+                                edits.push(FastEdit::Replace(i, j, target));
+                            }
+                        } else if !has_brackets
+                            && !in_col_range
+                            && formula_names.tables.iter().any(|t| t.eq_ignore_ascii_case(ident))
+                        {
+                            if let Some(target) = formula_names.resolve_table_display(ident) {
+                                edits.push(FastEdit::ReplaceWithBrackets(i, j, target));
+                            } else {
+                                edits.push(FastEdit::TableSuffix(j));
+                            }
+                        }
                     }
                 }
                 i = j;
@@ -983,6 +1260,8 @@ pub(crate) fn add_fn_prefixes_with_names_cow<'a>(
         .map(|e| match e {
             FastEdit::Prefix(_, p) => p.len(),
             FastEdit::TableSuffix(_) => 2,
+            FastEdit::Replace(s, e, t) => t.len().saturating_sub(e - s),
+            FastEdit::ReplaceWithBrackets(s, e, t) => (t.len() + 2).saturating_sub(e - s),
         })
         .sum();
     let mut out = String::with_capacity(text.len() + extra);
@@ -998,6 +1277,17 @@ pub(crate) fn add_fn_prefixes_with_names_cow<'a>(
                 out.push_str(&text[copied..pos]);
                 out.push_str("[]");
                 copied = pos;
+            }
+            FastEdit::Replace(start, end, target) => {
+                out.push_str(&text[copied..start]);
+                out.push_str(target);
+                copied = end;
+            }
+            FastEdit::ReplaceWithBrackets(start, end, target) => {
+                out.push_str(&text[copied..start]);
+                out.push_str(target);
+                out.push_str("[]");
+                copied = end;
             }
         }
     }
@@ -1129,10 +1419,12 @@ fn qualify_formula(text: &str, formula_names: &crate::FormulaNames, qualify_redu
             let upper = name.to_ascii_uppercase();
             let k = next_non_space(j);
             let is_call = k < chars.len() && chars[k] == '(';
+            let has_adjacent_bracket = chars.get(j) == Some(&'[');
             let has_brackets = k < chars.len() && chars[k] == '[';
             // `Sheet!A1` 的表名、`Sheet1!x` 的工作表作用域名称、`A:C` 整列引用里的列字母都不是参数名
             let before_sheet_bang = chars.get(j) == Some(&'!');
             let after_sheet_bang = i > 0 && chars[i - 1] == '!';
+            let after_ext_bracket = i > 0 && chars[i - 1] == ']';
             let in_col_range = chars.get(j) == Some(&':') || (i > 0 && chars[i - 1] == ':');
             let matched_param = if !has_brackets && !before_sheet_bang && !after_sheet_bang && !in_col_range {
                 params
@@ -1155,6 +1447,7 @@ fn qualify_formula(text: &str, formula_names: &crate::FormulaNames, qualify_redu
                 }
                 None => false,
             };
+            let mut emitted_name: Option<&str> = None;
             let mut qualify_bare_table = false;
             if protected_optionals.contains(&i) {
                 let name = &name["_xlop._xlpm.".len()..];
@@ -1179,17 +1472,27 @@ fn qualify_formula(text: &str, formula_names: &crate::FormulaNames, qualify_redu
                 out.push_str("_xlfn._xlws.");
             } else if is_call && XLFN_FUNCTIONS.binary_search(&upper.as_str()).is_ok() {
                 out.push_str("_xlfn.");
+            } else if has_adjacent_bracket
+                && !is_call
+                && !before_sheet_bang
+                && !after_sheet_bang
+                && !after_ext_bracket
+                && let Some(target) = formula_names.resolve_table_display(&name)
+            {
+                emitted_name = Some(target);
             } else if !formula_names.tables.is_empty()
                 && !is_call
                 && !has_brackets
                 && !before_sheet_bang
                 && !after_sheet_bang
+                && !after_ext_bracket
                 && !in_col_range
                 && formula_names.tables.iter().any(|t| t.eq_ignore_ascii_case(&name))
             {
+                emitted_name = formula_names.resolve_table_display(&name);
                 qualify_bare_table = true;
             }
-            out.push_str(&name);
+            out.push_str(emitted_name.unwrap_or(&name));
             if qualify_bare_table {
                 out.push_str("[]");
             }

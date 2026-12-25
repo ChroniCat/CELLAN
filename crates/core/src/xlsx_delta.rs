@@ -4025,6 +4025,9 @@ where
     let sst = signature(&mut zip, "xl/sharedStrings.xml");
     let style_part = signature(&mut zip, "xl/styles.xml");
     let formula_names = crate::collect_formula_names(wb);
+    if crate::workbook_has_rewritten_table_formulas(wb, &formula_names) {
+        return Ok(DeltaSummary::default());
+    }
     let style_xml = std::cell::OnceCell::new();
     let dynamic = std::cell::OnceCell::new();
     let mut base_targets: Option<HashMap<String, String>> = None;

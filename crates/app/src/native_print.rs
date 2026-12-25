@@ -733,14 +733,19 @@ mod win_gdi {
                     DeleteObject(br);
                 }
 
-                // 4. 嵌入图片（PNG 全色型/JPEG/BMP/GIF → 裁剪/旋转 → 32 位 BGRA DIB → HALFTONE StretchDIBits）
+                // 4. 嵌入图片（PNG 全色型/JPEG/BMP/GIF → 裁剪/翻转/旋转 → 32 位 BGRA DIB → HALFTONE StretchDIBits）
                 SetStretchBltMode(hdc, HALFTONE);
                 for (idx, (x, y, w, h, _name, bytes, _ext)) in out.images.iter().enumerate() {
-                    let (crop, rot_deg) = out
+                    let sheetcore::print::PrintImageTransform {
+                        crop,
+                        rot_deg,
+                        flip_h,
+                        flip_v,
+                    } = out
                         .image_transforms
                         .get(idx)
                         .copied()
-                        .unwrap_or(([0.0; 4], 0.0));
+                        .unwrap_or_default();
                     let rot = rot_deg.rem_euclid(360.0);
                     let mut rot_quarter = ((rot / 90.0).round() as i32).rem_euclid(4);
                     let near_ortho = (rot - (rot_quarter as f32 * 90.0)).abs() <= 0.5
@@ -776,6 +781,12 @@ mod win_gdi {
                                 let y1 = ((v1 * oh as f32).round() as u32).clamp(y0 + 1, oh);
                                 img = img.crop_imm(x0, y0, x1 - x0, y1 - y0);
                             }
+                        }
+                        if flip_h {
+                            img = img.fliph();
+                        }
+                        if flip_v {
+                            img = img.flipv();
                         }
                         if near_ortho {
                             img = match rot_quarter {
@@ -1903,5 +1914,68 @@ for page, colour in zip(book.pages, [True, False, True], strict=True):
             0,
             "streaming GDI print must validate printer/DEVMODE before pulling any Out page"
         );
+    }
+
+    #[test]
+    fn render_out_to_png_applies_floating_picture_flip_before_rotation() {
+        // 40x40 4-quadrant PNG: TL=Red, TR=Green, BL=Blue, BR=Yellow.
+        let mut src = image::RgbImage::new(40, 40);
+        for y in 0..40 {
+            for x in 0..40 {
+                let px = match (x < 20, y < 20) {
+                    (true, true) => image::Rgb([240, 20, 20]),
+                    (false, true) => image::Rgb([20, 220, 20]),
+                    (true, false) => image::Rgb([20, 60, 240]),
+                    (false, false) => image::Rgb([240, 220, 20]),
+                };
+                src.put_pixel(x, y, px);
+            }
+        }
+        let mut png_cur = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(src)
+            .write_to(&mut png_cur, image::ImageFormat::Png)
+            .unwrap();
+        let png_bytes = sheetcore::print::SharedImageBytes::from_arc(std::sync::Arc::new(
+            png_cur.into_inner(),
+        ));
+
+        let render_quadrants = |xform: sheetcore::print::PrintImageTransform| {
+            let mut out = Out::default();
+            out.images.push((0.0, 0.0, 100.0, 100.0, "quad".into(), png_bytes.clone(), "png".into()));
+            out.image_transforms.push(xform);
+            let rendered = render_out_to_png_bytes(100.0, 100.0, 72, &out).expect("render png");
+            let img = image::load_from_memory(&rendered).expect("decode rendered").to_rgb8();
+            let (w, h) = img.dimensions();
+            let sample = |fx: f32, fy: f32| *img.get_pixel((w as f32 * fx) as u32, (h as f32 * fy) as u32);
+            (sample(0.25, 0.25), sample(0.75, 0.25), sample(0.25, 0.75), sample(0.75, 0.75))
+        };
+        let is_red = |p: image::Rgb<u8>| p[0] > 180 && p[1] < 80 && p[2] < 80;
+        let is_green = |p: image::Rgb<u8>| p[1] > 170 && p[0] < 80 && p[2] < 80;
+        let is_blue = |p: image::Rgb<u8>| p[2] > 180 && p[0] < 80 && p[1] < 110;
+        let is_yellow = |p: image::Rgb<u8>| p[0] > 180 && p[1] > 170 && p[2] < 80;
+
+        // 1. Horizontal flip: TL=Green, TR=Red, BL=Yellow, BR=Blue.
+        let (tl, tr, bl, br) = render_quadrants(sheetcore::print::PrintImageTransform {
+            flip_h: true,
+            ..Default::default()
+        });
+        assert!(is_green(tl) && is_red(tr) && is_yellow(bl) && is_blue(br), "flip_h: {tl:?} {tr:?} {bl:?} {br:?}");
+
+        // 2. Vertical flip: TL=Blue, TR=Yellow, BL=Red, BR=Green.
+        let (tl, tr, bl, br) = render_quadrants(sheetcore::print::PrintImageTransform {
+            flip_v: true,
+            ..Default::default()
+        });
+        assert!(is_blue(tl) && is_yellow(tr) && is_red(bl) && is_green(br), "flip_v: {tl:?} {tr:?} {bl:?} {br:?}");
+
+        // 3. flip_h BEFORE 90° CW rotation (matches OOXML & canvas):
+        //    after flip_h: TL=Green, TR=Red, BL=Yellow, BR=Blue
+        //    after 90° CW: TL=Yellow, TR=Green, BR=Red, BL=Blue.
+        let (tl, tr, bl, br) = render_quadrants(sheetcore::print::PrintImageTransform {
+            rot_deg: 90.0,
+            flip_h: true,
+            ..Default::default()
+        });
+        assert!(is_yellow(tl) && is_green(tr) && is_blue(bl) && is_red(br), "flip_h+rot90: {tl:?} {tr:?} {bl:?} {br:?}");
     }
 }

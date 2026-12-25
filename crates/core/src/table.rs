@@ -142,7 +142,7 @@ fn col_label(mut c: u32) -> String {
 }
 
 /// 表格 displayName 不能是单元格引用（A1 或 R1C1 形式）。
-fn looks_like_cell_ref(s: &str) -> bool {
+pub(crate) fn looks_like_cell_ref(s: &str) -> bool {
     let b = s.as_bytes();
     if b.is_empty() || b.len() > 12 {
         return false;
@@ -420,16 +420,8 @@ impl Table {
 
 /// 生成 tableN.xml
 pub fn table_xml(t: &Table, id: u32) -> String {
-    let mut self_names = Vec::new();
-    for raw in [t.name.as_str(), t.display.as_str()] {
-        if !raw.is_empty()
-            && !looks_like_cell_ref(raw)
-            && !self_names.iter().any(|x: &String| x.eq_ignore_ascii_case(raw))
-        {
-            self_names.push(raw.to_string());
-        }
-    }
-    table_xml_with_tables(t, id, &crate::FormulaNames { tables: self_names, ..Default::default() })
+    let formula_names = crate::formula_names_for_tables(std::iter::once(t));
+    table_xml_with_tables(t, id, &formula_names)
 }
 
 pub(crate) fn table_xml_with_tables(t: &Table, id: u32, formula_names: &crate::FormulaNames) -> String {
@@ -469,13 +461,18 @@ pub(crate) fn table_xml_with_tables(t: &Table, id: u32, formula_names: &crate::F
     let count = t.columns.len();
     // Excel 拒绝把单元格引用当表格 displayName（T1、A1 这类）：
     // 用 name="T1" displayName="T1" 写出来的包 Excel 直接判损坏，
-    // 必须像 Excel 自己那样退化成 "T1_"。
+    // 必须像 Excel 自己那样退化成 "T1_"，并与所有公式里的结构化引用改写保持同一映射。
     let raw_display = if t.display.is_empty() { t.name.clone() } else { t.display.clone() };
-    let display_fixed = if looks_like_cell_ref(&raw_display) {
-        format!("{raw_display}_")
-    } else {
-        raw_display
-    };
+    let display_fixed = formula_names
+        .resolve_table_display(&raw_display)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if looks_like_cell_ref(&raw_display) {
+                format!("{raw_display}_")
+            } else {
+                raw_display
+            }
+        });
     let style_name = if t.style_name.is_empty() { "TableStyleMedium2" } else { t.style_name.as_str() };
     let filter_xml = t.filter.as_deref()
         .filter(|f| t.filter_range() == Some(f.range))
@@ -502,18 +499,8 @@ showRowStripes=\"1\" showColumnStripes=\"0\"/></table>",
 
 /// 把表格对象写进文件（追加部件 + 工作表 tableParts + 关系 + Content_Types）
 pub fn attach(path: &Path, sheet_name: &str, tables: &[Table]) -> anyhow::Result<()> {
-    let mut names = Vec::new();
-    for t in tables {
-        for raw in [t.name.as_str(), t.display.as_str()] {
-            if !raw.is_empty()
-                && !looks_like_cell_ref(raw)
-                && !names.iter().any(|x: &String| x.eq_ignore_ascii_case(raw))
-            {
-                names.push(raw.to_string());
-            }
-        }
-    }
-    attach_with_tables(path, sheet_name, tables, &crate::FormulaNames { tables: names, ..Default::default() }, None)
+    let formula_names = crate::formula_names_for_tables(tables.iter());
+    attach_with_tables(path, sheet_name, tables, &formula_names, None)
 }
 
 pub(crate) fn attach_with_tables(

@@ -417,13 +417,18 @@ pub(crate) fn paint_out_on_egui(
         p.add(egui::Shape::mesh(mesh));
     }
 
-    // 4. 真实图片（按内容指纹有界 LRU 缓存 TextureHandle + 解码图像，完整还原裁剪比例与顺时针旋转角度）
+    // 4. 真实图片（按内容指纹有界 LRU 缓存 TextureHandle + 解码图像，完整还原裁剪比例、翻转与顺时针旋转角度）
     for (idx, (x, y, w, h, name, bytes, _ext)) in ops.images.iter().enumerate() {
-        let (crop, rot_deg) = ops
+        let sheetcore::print::PrintImageTransform {
+            crop,
+            rot_deg,
+            flip_h,
+            flip_v,
+        } = ops
             .image_transforms
             .get(idx)
             .copied()
-            .unwrap_or(([0.0; 4], 0.0));
+            .unwrap_or_default();
         let key = format!("print_img:{name}:{}", bytes.len());
         let dest = Rect::from_min_max(to_xy(*x, *y + *h), to_xy(*x + *w, *y));
         if let Some(tex) = textures.get_or_load(ctx, &key, bytes) {
@@ -431,26 +436,35 @@ pub(crate) fn paint_out_on_egui(
             let v0 = crop[1].clamp(0.0, 0.9);
             let u1 = (1.0 - crop[2]).clamp((u0 + 0.02).min(1.0), 1.0);
             let v1 = (1.0 - crop[3]).clamp((v0 + 0.02).min(1.0), 1.0);
-            let uv = Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1));
+            let (ua, ub) = if flip_h { (u1, u0) } else { (u0, u1) };
+            let (va, vb) = if flip_v { (v1, v0) } else { (v0, v1) };
             let rot = rot_deg.rem_euclid(360.0);
-            if rot > 0.01 && (360.0 - rot) > 0.01 {
-                let rad = rot.to_radians();
-                let (sin_a, cos_a) = rad.sin_cos();
+            let has_rot = rot > 0.01 && (360.0 - rot) > 0.01;
+            if flip_h || flip_v || has_rot {
+                let (sin_a, cos_a) = if has_rot {
+                    rot.to_radians().sin_cos()
+                } else {
+                    (0.0, 1.0)
+                };
                 let c = dest.center();
                 let rot_pt = |pt: Pos2| -> Pos2 {
+                    if !has_rot {
+                        return pt;
+                    }
                     let dx = pt.x - c.x;
                     let dy = pt.y - c.y;
                     Pos2::new(c.x + dx * cos_a - dy * sin_a, c.y + dx * sin_a + dy * cos_a)
                 };
                 let mut mesh = egui::Mesh::with_texture(tex.id());
-                mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(dest.left_top()), uv: uv.left_top(), color: Color32::WHITE });
-                mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(dest.right_top()), uv: uv.right_top(), color: Color32::WHITE });
-                mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(dest.right_bottom()), uv: uv.right_bottom(), color: Color32::WHITE });
-                mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(dest.left_bottom()), uv: uv.left_bottom(), color: Color32::WHITE });
+                mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(dest.left_top()), uv: Pos2::new(ua, va), color: Color32::WHITE });
+                mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(dest.right_top()), uv: Pos2::new(ub, va), color: Color32::WHITE });
+                mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(dest.right_bottom()), uv: Pos2::new(ub, vb), color: Color32::WHITE });
+                mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(dest.left_bottom()), uv: Pos2::new(ua, vb), color: Color32::WHITE });
                 mesh.add_triangle(0, 1, 2);
                 mesh.add_triangle(0, 2, 3);
                 p.add(egui::Shape::mesh(mesh));
             } else {
+                let uv = Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1));
                 p.image(tex.id(), dest, uv, Color32::WHITE);
             }
         } else {
