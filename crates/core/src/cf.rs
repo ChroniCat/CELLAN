@@ -4177,11 +4177,14 @@ fn attr_val(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> 
     e.attributes()
         .flatten()
         .find(|a| a.key.as_ref().ends_with(key))
-        .map(|a| a.value.to_string())
+        .map(|a| crate::model::xml_unescape(a.value.as_ref()))
 }
 
 fn hex_rgb(s: &str) -> Option<[u8; 3]> {
     let s = s.trim().trim_start_matches('#');
+    if !s.is_ascii() {
+        return None;
+    }
     let s = if s.len() == 8 { &s[2..] } else { s };
     if s.len() != 6 {
         return None;
@@ -4883,6 +4886,36 @@ mod parse_tests {
         assert_eq!(d[0].fill, Some([255, 199, 206]));
         assert!(d[1].bold);
         assert_eq!(d[1].fill, Some([198, 239, 206]));
+    }
+
+    #[test]
+    fn h11_parse_dxfs_unescapes_format_code_and_hardens_hex_rgb() {
+        let styles = r#"<styleSheet><dxfs count="1"><dxf><numFmt numFmtId="164" formatCode="&quot;¥&quot;#,##0.00;0.00&quot;万元&quot;"/><font><name val="A&amp;B Sans"/></font></dxf></dxfs></styleSheet>"#;
+        let dxfs = parse_dxfs(styles);
+        assert_eq!(dxfs.len(), 1);
+        assert_eq!(
+            dxfs[0].num_fmt.as_deref(),
+            Some("\"¥\"#,##0.00;0.00\"万元\"")
+        );
+        assert_eq!(dxfs[0].font.as_deref(), Some("A&B Sans"));
+
+        // Saving via patch::dxf_xml must NOT double-escape &quot; into &amp;quot;.
+        let emitted = crate::patch::dxf_xml(&dxfs[0]);
+        assert!(
+            emitted.contains(r#"formatCode="&quot;¥&quot;#,##0.00;0.00&quot;万元&quot;""#),
+            "emitted={emitted}"
+        );
+        assert!(!emitted.contains("&amp;quot;"), "double-escaped dxf: {emitted}");
+        let reparsed = parse_dxfs(&format!("<styleSheet><dxfs count=\"1\">{emitted}</dxfs></styleSheet>"));
+        assert_eq!(reparsed[0].num_fmt, dxfs[0].num_fmt);
+        assert_eq!(reparsed[0].font, dxfs[0].font);
+
+        // Malformed multi-byte UTF-8 rgb strings (including 6-byte and 8-byte inputs) must not panic.
+        assert_eq!(hex_rgb("红绿AA"), None);
+        assert_eq!(hex_rgb("红绿"), None);
+        assert_eq!(hex_rgb("#中文"), None);
+        assert_eq!(hex_rgb("FF1A2B3C"), Some([0x1A, 0x2B, 0x3C]));
+        assert_eq!(hex_rgb("#1A2B3C"), Some([0x1A, 0x2B, 0x3C]));
     }
 }
 

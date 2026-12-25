@@ -1641,9 +1641,124 @@ mod tests {
         assert!(crate::xlsx::read_part(&path2, "xl/threadedComments/threadedComment2.xml").is_some());
         assert!(crate::xlsx::read_part(&path2, "xl/threadedComments/threadedComment3.xml").is_some());
     }
+
+    #[test]
+    fn h9_write_and_clear_notes_preserve_non_note_vml_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h9_vml_controls.xlsx");
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].name = "FormSheet".into();
+        wb.sheets.push(crate::model::Sheet::new("NotesOnly"));
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+
+        // Seed FormSheet with an existing VML drawing containing a Checkbox form control + `<legacyDrawing>` + `<controls>`.
+        let form_vml = concat!(
+            r#"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel">"#,
+            r#"<o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="1"/></o:shapelayout>"#,
+            r#"<v:shapetype id="_x0000_t201" coordsize="21600,21600" o:spt="201" path="m,l,21600r21600,l21600,xe"><v:stroke joinstyle="miter"/></v:shapetype>"#,
+            r##"<v:shape id="_x0000_s1025" type="#_x0000_t201" style="position:absolute;z-index:3"><x:ClientData ObjectType="Checkbox"><x:Checked>1</x:Checked></x:ClientData></v:shape>"##,
+            r#"</xml>"#,
+        );
+        let sheet1_rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing" Target="../drawings/vmlDrawing1.vml"/>"#,
+            r#"</Relationships>"#,
+        );
+        let orig_sheet1 = String::from_utf8(crate::fixups::read_part_file(&path, "xl/worksheets/sheet1.xml").unwrap()).unwrap();
+        let sheet1_with_ctrl = orig_sheet1.replacen(
+            "</worksheet>",
+            r#"<legacyDrawing xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId1"/><controls><control shapeId="1025" name="Check Box 1"/></controls></worksheet>"#,
+            1,
+        );
+        crate::fixups::write_parts(
+            &path,
+            &[
+                ("xl/drawings/vmlDrawing1.vml".into(), form_vml.as_bytes().to_vec()),
+                ("xl/worksheets/_rels/sheet1.xml.rels".into(), sheet1_rels.as_bytes().to_vec()),
+                ("xl/worksheets/sheet1.xml".into(), sheet1_with_ctrl.into_bytes()),
+            ],
+        )
+        .unwrap();
+
+        // 1) Adding notes must preserve the Checkbox shape + shapetype and shift Note shapeIds past 1025.
+        let mut notes_map = HashMap::new();
+        notes_map.insert(
+            crate::model::CellRef::new(0, 0),
+            Note { r: 0, c: 0, author: "审计".into(), text: "批注A1".into() },
+        );
+        notes_map.insert(
+            crate::model::CellRef::new(1, 1),
+            Note { r: 1, c: 1, author: "审计".into(), text: "批注B2".into() },
+        );
+        write_sheet_notes(&path, "FormSheet", &notes_map).unwrap();
+
+        let vml_after_write =
+            String::from_utf8(crate::fixups::read_part_file(&path, "xl/drawings/vmlDrawing1.vml").unwrap()).unwrap();
+        let doc = roxmltree::Document::parse(&vml_after_write).expect("merged VML must be valid XML");
+        assert!(vml_after_write.contains(r#"id="_x0000_t201""#), "control shapetype lost: {vml_after_write}");
+        assert!(vml_after_write.contains(r#"ObjectType="Checkbox""#), "Checkbox control lost: {vml_after_write}");
+        assert!(vml_after_write.contains(r#"id="_x0000_s1025""#), "Checkbox shapeId lost: {vml_after_write}");
+        assert!(vml_after_write.contains(r#"id="_x0000_s1026""#), "first Note must shift past 1025: {vml_after_write}");
+        assert!(vml_after_write.contains(r#"id="_x0000_s1027""#), "second Note must shift past 1026: {vml_after_write}");
+        assert!(vml_after_write.contains("z-index:4"), "Note z-index must shift past 3: {vml_after_write}");
+        assert_eq!(
+            doc.descendants()
+                .filter(|n| n.is_element() && n.tag_name().name() == "shapetype" && n.attribute("id") == Some("_x0000_t202"))
+                .count(),
+            1
+        );
+
+        // 2) Rewriting notes must not duplicate `_x0000_t202` or inflate Note shapeIds.
+        notes_map.remove(&crate::model::CellRef::new(1, 1));
+        write_sheet_notes(&path, "FormSheet", &notes_map).unwrap();
+        let vml_after_edit =
+            String::from_utf8(crate::fixups::read_part_file(&path, "xl/drawings/vmlDrawing1.vml").unwrap()).unwrap();
+        let doc_edit = roxmltree::Document::parse(&vml_after_edit).unwrap();
+        assert_eq!(
+            doc_edit
+                .descendants()
+                .filter(|n| n.is_element() && n.tag_name().name() == "shapetype" && n.attribute("id") == Some("_x0000_t202"))
+                .count(),
+            1
+        );
+        assert!(vml_after_edit.contains(r#"ObjectType="Checkbox""#));
+        assert!(vml_after_edit.contains(r#"id="_x0000_s1026""#));
+        assert!(!vml_after_edit.contains(r#"id="_x0000_s1027""#));
+
+        // 3) Clearing all notes on FormSheet must remove comments & Note shapes, yet KEEP vmlDrawing, rel, and `<legacyDrawing>`.
+        clear_sheet_notes(&path, "FormSheet").unwrap();
+        let vml_after_clear = String::from_utf8(
+            crate::fixups::read_part_file(&path, "xl/drawings/vmlDrawing1.vml")
+                .expect("vmlDrawing with Checkbox must NOT be deleted"),
+        )
+        .unwrap();
+        roxmltree::Document::parse(&vml_after_clear).expect("rewritten VML after clear must be valid XML");
+        assert!(vml_after_clear.contains(r#"ObjectType="Checkbox""#), "{vml_after_clear}");
+        assert!(!vml_after_clear.contains(r#"ObjectType="Note""#), "Note shape must be stripped: {vml_after_clear}");
+        let rels_after_clear =
+            String::from_utf8(crate::fixups::read_part_file(&path, "xl/worksheets/_rels/sheet1.xml.rels").unwrap()).unwrap();
+        assert!(rels_after_clear.contains("/vmlDrawing"), "vmlDrawing rel must remain: {rels_after_clear}");
+        assert!(!rels_after_clear.contains("/comments"), "comments rel must be removed: {rels_after_clear}");
+        let ws_after_clear =
+            String::from_utf8(crate::fixups::read_part_file(&path, "xl/worksheets/sheet1.xml").unwrap()).unwrap();
+        assert!(ws_after_clear.contains("<legacyDrawing"), "legacyDrawing must remain for controls: {ws_after_clear}");
+
+        // 4) On a Note-only sheet, clear_sheet_notes must still remove the VML part and `<legacyDrawing>`.
+        write_sheet_notes(&path, "NotesOnly", &notes_map).unwrap();
+        assert!(crate::fixups::read_part_file(&path, "xl/drawings/vmlDrawing2.vml").is_some());
+        clear_sheet_notes(&path, "NotesOnly").unwrap();
+        assert!(crate::fixups::read_part_file(&path, "xl/drawings/vmlDrawing2.vml").is_none());
+        let ws2 = String::from_utf8(crate::fixups::read_part_file(&path, "xl/worksheets/sheet2.xml").unwrap()).unwrap();
+        assert!(!ws2.contains("<legacyDrawing"), "{ws2}");
+    }
 }
 
-/// 删掉某张表的批注部件（comments + VML）及其工作表关系。
+/// 删掉某张表的批注部件（comments + VML 批注形状）及其工作表关系。
+///
+/// 若 `vmlDrawing` 同时承载非批注图形（如传统表单控件复选框/按钮/下拉框），仅剥离
+/// `<x:ClientData ObjectType="Note">` 形状并原地重写 `vmlDrawing`，保留部件、关系与
+/// `<legacyDrawing>`，避免销毁控件并留下悬空 `<controls>` 引用。
 pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Result<()> {
     let targets = crate::patch::sheet_targets(path)?;
     let Some(part) = targets.get(sheet_name) else { return Ok(()) };
@@ -1652,67 +1767,104 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
         None => return Ok(()),
     };
     let rels_part = format!("{dir}/_rels/{file}.rels");
-    let Some(rels) = crate::fixups::read_part(path, &rels_part).and_then(|b| String::from_utf8(b).ok())
-    else {
+    let Some(raw_rels) = crate::fixups::read_part(path, &rels_part) else {
         return Ok(());
     };
-    let doc = match roxmltree::Document::parse(&rels) {
+    let Ok(rels_cow) = crate::xlsx::patch_xml_text(&raw_rels, &rels_part) else {
+        return Ok(());
+    };
+    let rels = rels_cow.as_ref();
+    let doc = match roxmltree::Document::parse(rels) {
         Ok(d) => d,
         Err(e) => anyhow::bail!("关系部件 {rels_part} 不是合法 XML：{e}"),
     };
     let mut removed: Vec<String> = Vec::new();
     let mut removed_vml_ids: Vec<String> = Vec::new();
     let mut keep_ids: Vec<String> = Vec::new();
+    let mut rewritten_vmls: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut rels_changed = false;
     for node in doc.descendants().filter(|n| n.has_tag_name("Relationship")) {
         let ty = node.attribute("Type").unwrap_or("").trim_end_matches('/');
-        if ty.ends_with("/comments") || ty.ends_with("/vmlDrawing") || ty.ends_with("/threadedComment") {
-            if ty.ends_with("/vmlDrawing") {
+        let external = node
+            .attribute("TargetMode")
+            .is_some_and(|m| m.eq_ignore_ascii_case("External"));
+        if ty.ends_with("/comments") || ty.ends_with("/threadedComment") {
+            rels_changed = true;
+            if !external {
+                if let Some(t) = node.attribute("Target") {
+                    removed.push(resolve(dir, t));
+                }
+            }
+        } else if ty.ends_with("/vmlDrawing") {
+            let vml_part = (!external)
+                .then(|| node.attribute("Target").map(|t| resolve(dir, t)))
+                .flatten();
+            let preserved = vml_part.as_deref().and_then(|vp| {
+                let raw = crate::fixups::read_part(path, vp)?;
+                let text = crate::xlsx::patch_xml_text(&raw, vp).ok()?;
+                let stripped = strip_note_shapes_from_vml(&text);
+                Some((text.into_owned(), stripped))
+            });
+            if let Some((orig_text, info)) = preserved
+                && info.has_non_note_shapes
+            {
+                if let Some(id) = node.attribute("Id") {
+                    keep_ids.push(id.to_string());
+                }
+                if info.stripped_xml != orig_text
+                    && let Some(vp) = vml_part
+                {
+                    rewritten_vmls.push((vp, info.stripped_xml.into_bytes()));
+                }
+            } else {
+                rels_changed = true;
                 if let Some(id) = node.attribute("Id") {
                     removed_vml_ids.push(id.to_string());
                 }
-            }
-            if node.attribute("TargetMode") != Some("External") {
-                if let Some(t) = node.attribute("Target") {
-                    removed.push(resolve(dir, t));
+                if let Some(vp) = vml_part {
+                    removed.push(vp);
                 }
             }
         } else if let Some(id) = node.attribute("Id") {
             keep_ids.push(id.to_string());
         }
     }
-    if removed.is_empty() && removed_vml_ids.is_empty() {
+    if !rels_changed && removed.is_empty() && removed_vml_ids.is_empty() && rewritten_vmls.is_empty() {
         return Ok(());
     }
     for p in &removed {
         let _ = crate::patch::remove_entry(path, p);
     }
-    let root = doc.root_element();
-    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
-    out.push_str("<Relationships");
-    for ns in root.namespaces() {
-        match ns.name() {
-            Some(prefix) => out.push_str(&format!(" xmlns:{}=\"{}\"", prefix, xml_escape(ns.uri()))),
-            None => out.push_str(&format!(" xmlns=\"{}\"", xml_escape(ns.uri()))),
+    let mut pending = rewritten_vmls;
+    if rels_changed {
+        let root = doc.root_element();
+        let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
+        out.push_str("<Relationships");
+        for ns in root.namespaces() {
+            match ns.name() {
+                Some(prefix) => out.push_str(&format!(" xmlns:{}=\"{}\"", prefix, xml_escape(ns.uri()))),
+                None => out.push_str(&format!(" xmlns=\"{}\"", xml_escape(ns.uri()))),
+            }
         }
-    }
-    for a in root.attributes() {
-        out.push_str(&format!(" {}=\"{}\"", a.name(), xml_escape(a.value())));
-    }
-    out.push('>');
-    for node in doc.descendants().filter(|n| n.has_tag_name("Relationship")) {
-        let Some(id) = node.attribute("Id") else { continue };
-        if !keep_ids.iter().any(|k| k == id) {
-            continue;
-        }
-        out.push_str("<Relationship");
-        for a in node.attributes() {
+        for a in root.attributes() {
             out.push_str(&format!(" {}=\"{}\"", a.name(), xml_escape(a.value())));
         }
-        out.push_str("/>");
+        out.push('>');
+        for node in doc.descendants().filter(|n| n.has_tag_name("Relationship")) {
+            let Some(id) = node.attribute("Id") else { continue };
+            if !keep_ids.iter().any(|k| k == id) {
+                continue;
+            }
+            out.push_str("<Relationship");
+            for a in node.attributes() {
+                out.push_str(&format!(" {}=\"{}\"", a.name(), xml_escape(a.value())));
+            }
+            out.push_str("/>");
+        }
+        out.push_str("</Relationships>");
+        roxmltree::Document::parse(&out).map_err(|e| anyhow::anyhow!("重建的关系 XML 非法：{e}"))?;
+        pending.push((rels_part, out.into_bytes()));
     }
-    out.push_str("</Relationships>");
-    roxmltree::Document::parse(&out).map_err(|e| anyhow::anyhow!("重建的关系 XML 非法：{e}"))?;
-    let mut pending = vec![(rels_part, out.into_bytes())];
     if !removed_vml_ids.is_empty() {
         if let Some(raw_sheet) = crate::fixups::read_part(path, part) {
             if let Ok(sheet_xml) = crate::xlsx::patch_xml_text(&raw_sheet, part) {
@@ -1723,8 +1875,12 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
             }
         }
     }
-    crate::fixups::write_parts(path, &pending)?;
-    let _ = crate::fixups::prune_content_types(path);
+    if !pending.is_empty() {
+        crate::fixups::write_parts(path, &pending)?;
+    }
+    if !removed.is_empty() {
+        let _ = crate::fixups::prune_content_types(path);
+    }
     Ok(())
 }
 
@@ -1898,31 +2054,10 @@ pub fn write_sheet_notes(
     comments_xml.push_str(&comment_list);
     comments_xml.push_str("</commentList></comments>");
 
-    // 2) VML drawing XML
-    let mut vml_xml = String::from(
-        "<xml xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\">\
-<o:shapelayout v:ext=\"edit\"><o:idmap v:ext=\"edit\" data=\"1\"/></o:shapelayout>\
-<v:shapetype id=\"_x0000_t202\" coordsize=\"21600,21600\" o:spt=\"202\" path=\"m,l,21600r21600,l21600,xe\">\
-<v:stroke joinstyle=\"miter\"/><v:path gradientshapeok=\"t\" o:connecttype=\"rect\"/>\
-</v:shapetype>",
-    );
-    for (idx, &(r, c, _)) in items.iter().enumerate() {
-        let shape_id = 1025 + idx;
-        let z = idx + 1;
-        let c1 = c.saturating_add(1);
-        let c2 = c.saturating_add(3);
-        let r2 = r.saturating_add(4);
-        vml_xml.push_str(&format!(
-            "<v:shape id=\"_x0000_s{shape_id}\" type=\"#_x0000_t202\" style=\"position:absolute;margin-left:59.25pt;margin-top:1.5pt;width:108pt;height:59.25pt;z-index:{z};visibility:hidden\" fillcolor=\"#ffffe1\" o:insetmode=\"auto\">\
-<v:fill color2=\"#ffffe1\"/><v:shadow on=\"t\" color=\"black\" obscured=\"t\"/><v:path o:connecttype=\"none\"/>\
-<v:textbox style=\"mso-direction-alt:auto\"><div style=\"text-align:left\"></div></v:textbox>\
-<x:ClientData ObjectType=\"Note\"><x:MoveWithCells/><x:SizeWithCells/>\
-<x:Anchor>{c1}, 15, {r}, 10, {c2}, 15, {r2}, 4</x:Anchor>\
-<x:AutoFill>False</x:AutoFill><x:Row>{r}</x:Row><x:Column>{c}</x:Column>\
-</x:ClientData></v:shape>"
-        ));
-    }
-    vml_xml.push_str("</xml>");
+    // 2) VML drawing XML（保留原有非批注形状/shapetype，如传统表单控件，并避让已有 shapeId/z-index）
+    let existing_vml_text = crate::fixups::read_part(path, &vml_part)
+        .and_then(|raw| crate::xlsx::patch_xml_text(&raw, &vml_part).ok().map(|c| c.into_owned()));
+    let vml_xml = build_vml_with_notes(existing_vml_text.as_deref(), &items);
 
     // 3) sheet rels XML
     let comments_rel_target = relative_path(dir, &comments_part);
@@ -2122,7 +2257,322 @@ fn set_legacy_drawing(xml: &str, rid: &str) -> String {
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    escape_note_xml(s)
+}
+
+const NOTE_VML_SHAPETYPE: &str = "<v:shapetype id=\"_x0000_t202\" coordsize=\"21600,21600\" o:spt=\"202\" path=\"m,l,21600r21600,l21600,xe\">\
+<v:stroke joinstyle=\"miter\"/><v:path gradientshapeok=\"t\" o:connecttype=\"rect\"/>\
+</v:shapetype>";
+
+struct PreservedVml {
+    stripped_xml: String,
+    has_non_note_shapes: bool,
+    has_note_shapetype: bool,
+    max_shape_id: usize,
+    max_z_index: usize,
+}
+
+fn extract_vml_shape_id(val: &str) -> Option<usize> {
+    let trimmed = val.trim();
+    for pat in ["_s", "_S"] {
+        if let Some((_, tail)) = trimmed.rsplit_once(pat)
+            && !tail.is_empty()
+            && tail.bytes().all(|b| b.is_ascii_digit())
+        {
+            return tail.parse().ok();
+        }
+    }
+    if let Some(tail) = trimmed.strip_prefix('s').or_else(|| trimmed.strip_prefix('S'))
+        && !tail.is_empty()
+        && tail.bytes().all(|b| b.is_ascii_digit())
+    {
+        return tail.parse().ok();
+    }
+    None
+}
+
+fn extract_vml_z_index(style: &str) -> Option<usize> {
+    for part in style.split(';') {
+        if let Some((k, v)) = part.split_once(':')
+            && k.trim().eq_ignore_ascii_case("z-index")
+            && let Ok(n) = v.trim().parse::<usize>()
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn is_vml_note_shape(node: roxmltree::Node<'_, '_>) -> bool {
+    node.is_element()
+        && node.tag_name().name().eq_ignore_ascii_case("shape")
+        && node.descendants().any(|d| {
+            d.is_element()
+                && d.tag_name().name().eq_ignore_ascii_case("ClientData")
+                && d.attribute("ObjectType")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("Note"))
+        })
+}
+
+fn scan_vml_ids_and_z(xml: &str, max_shape_id: &mut usize, max_z_index: &mut usize) {
+    let bytes = xml.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'_' && matches!(bytes[i + 1], b's' | b'S') && bytes[i + 2].is_ascii_digit()
+        {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if let Ok(n) = xml[i + 2..j].parse::<usize>() {
+                *max_shape_id = (*max_shape_id).max(n);
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    let lower = xml.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(pos) = rest.find("z-index") {
+        rest = &rest[pos + "z-index".len()..];
+        let trimmed = rest.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let digits: String = after_colon
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(n) = digits.parse::<usize>() {
+                *max_z_index = (*max_z_index).max(n);
+            }
+        }
+    }
+}
+
+fn strip_note_shapes_from_vml(vml: &str) -> PreservedVml {
+    if let Ok(doc) = roxmltree::Document::parse(vml) {
+        let root = doc.root_element();
+        if root.tag_name().name().eq_ignore_ascii_case("xml") {
+            let mut note_ranges = Vec::new();
+            let mut has_non_note_shapes = false;
+            let mut has_note_shapetype = false;
+            let mut max_shape_id = 0usize;
+            let mut max_z_index = 0usize;
+            for child in root.children().filter(|n| n.is_element()) {
+                if is_vml_note_shape(child) {
+                    note_ranges.push(child.range());
+                    continue;
+                }
+                let lname = child.tag_name().name();
+                if lname.eq_ignore_ascii_case("shapetype") {
+                    if child.attribute("id") == Some("_x0000_t202") {
+                        has_note_shapetype = true;
+                    }
+                } else if !lname.eq_ignore_ascii_case("shapelayout") {
+                    has_non_note_shapes = true;
+                }
+                for d in child.descendants().filter(|n| n.is_element()) {
+                    for a in d.attributes() {
+                        if a.name().eq_ignore_ascii_case("id")
+                            || a.name().eq_ignore_ascii_case("spid")
+                        {
+                            if let Some(id) = extract_vml_shape_id(a.value()) {
+                                max_shape_id = max_shape_id.max(id);
+                            }
+                        } else if a.name().eq_ignore_ascii_case("style")
+                            && let Some(z) = extract_vml_z_index(a.value())
+                        {
+                            max_z_index = max_z_index.max(z);
+                        }
+                    }
+                }
+            }
+            let mut stripped_xml = vml.to_string();
+            for range in note_ranges.into_iter().rev() {
+                stripped_xml.replace_range(range, "");
+            }
+            return PreservedVml {
+                stripped_xml,
+                has_non_note_shapes,
+                has_note_shapetype,
+                max_shape_id,
+                max_z_index,
+            };
+        }
+    }
+
+    // Fallback for real-world VML parts that contain non-strict HTML tags (e.g. `<br>` in `<v:textbox>`).
+    let mut out = String::with_capacity(vml.len());
+    let mut rest = vml;
+    let mut has_non_note_shapes = false;
+    while !rest.is_empty() {
+        let next_v = crate::patch::find_exact_open_tag(rest, "<v:shape");
+        let next_bare = crate::patch::find_exact_open_tag(rest, "<shape");
+        let chosen = match (next_v, next_bare) {
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    Some((a, "</v:shape>"))
+                } else {
+                    Some((b, "</shape>"))
+                }
+            }
+            (Some(a), None) => Some((a, "</v:shape>")),
+            (None, Some(b)) => Some((b, "</shape>")),
+            (None, None) => None,
+        };
+        let Some((pos, close_tag)) = chosen else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let Some(end) = crate::patch::xml_element_end(tail, 0, close_tag) else {
+            out.push_str(tail);
+            has_non_note_shapes = true;
+            break;
+        };
+        let block = &tail[..end];
+        let lower = block.to_ascii_lowercase();
+        let is_note = lower.contains("clientdata")
+            && (lower.contains("objecttype=\"note\"") || lower.contains("objecttype='note'"));
+        if !is_note {
+            has_non_note_shapes = true;
+            out.push_str(block);
+        }
+        rest = &tail[end..];
+    }
+    let out_lower = out.to_ascii_lowercase();
+    if !has_non_note_shapes {
+        for tag in [
+            "<v:group", "<group", "<v:rect", "<v:oval", "<v:line", "<v:roundrect", "<v:polyline",
+            "<v:arc", "<v:curve", "<v:image",
+        ] {
+            if crate::patch::find_exact_open_tag(&out_lower, tag).is_some() {
+                has_non_note_shapes = true;
+                break;
+            }
+        }
+    }
+    let has_note_shapetype =
+        out.contains("id=\"_x0000_t202\"") || out.contains("id='_x0000_t202'");
+    let mut max_shape_id = 0usize;
+    let mut max_z_index = 0usize;
+    scan_vml_ids_and_z(&out, &mut max_shape_id, &mut max_z_index);
+    PreservedVml {
+        stripped_xml: out,
+        has_non_note_shapes,
+        has_note_shapetype,
+        max_shape_id,
+        max_z_index,
+    }
+}
+
+fn ensure_vml_namespaces(xml: &str) -> String {
+    let Some(open_start) = crate::patch::find_exact_open_tag(xml, "<xml") else {
+        return xml.to_string();
+    };
+    let Some(gt_rel) = xml[open_start..].find('>') else {
+        return xml.to_string();
+    };
+    let open_end = open_start + gt_rel;
+    let self_closing = xml[open_start..open_end].trim_end().ends_with('/');
+    let insert_at = if self_closing { open_end - 1 } else { open_end };
+    let header = &xml[open_start..open_end];
+    let mut extra = String::new();
+    for (attr_prefix, decl) in [
+        ("xmlns:v=", " xmlns:v=\"urn:schemas-microsoft-com:vml\""),
+        ("xmlns:o=", " xmlns:o=\"urn:schemas-microsoft-com:office:office\""),
+        ("xmlns:x=", " xmlns:x=\"urn:schemas-microsoft-com:office:excel\""),
+    ] {
+        if !header.contains(attr_prefix) {
+            extra.push_str(decl);
+        }
+    }
+    if extra.is_empty() {
+        return xml.to_string();
+    }
+    let mut out = String::with_capacity(xml.len() + extra.len());
+    out.push_str(&xml[..insert_at]);
+    out.push_str(&extra);
+    out.push_str(&xml[insert_at..]);
+    out
+}
+
+fn build_vml_with_notes(existing_vml: Option<&str>, items: &[(u32, u32, &Note)]) -> String {
+    let preserved = existing_vml.map(strip_note_shapes_from_vml);
+    let start_shape_id = preserved
+        .as_ref()
+        .map_or(1025, |p| p.max_shape_id.max(1024).saturating_add(1));
+    let start_z = preserved
+        .as_ref()
+        .map_or(1, |p| p.max_z_index.saturating_add(1));
+
+    let mut note_shapes = String::new();
+    for (idx, &(r, c, _)) in items.iter().enumerate() {
+        let shape_id = start_shape_id.saturating_add(idx);
+        let z = start_z.saturating_add(idx);
+        let c1 = c.saturating_add(1);
+        let c2 = c.saturating_add(3);
+        let r2 = r.saturating_add(4);
+        note_shapes.push_str(&format!(
+            "<v:shape id=\"_x0000_s{shape_id}\" type=\"#_x0000_t202\" style=\"position:absolute;margin-left:59.25pt;margin-top:1.5pt;width:108pt;height:59.25pt;z-index:{z};visibility:hidden\" fillcolor=\"#ffffe1\" o:insetmode=\"auto\">\
+<v:fill color2=\"#ffffe1\"/><v:shadow on=\"t\" color=\"black\" obscured=\"t\"/><v:path o:connecttype=\"none\"/>\
+<v:textbox style=\"mso-direction-alt:auto\"><div style=\"text-align:left\"></div></v:textbox>\
+<x:ClientData ObjectType=\"Note\"><x:MoveWithCells/><x:SizeWithCells/>\
+<x:Anchor>{c1}, 15, {r}, 10, {c2}, 15, {r2}, 4</x:Anchor>\
+<x:AutoFill>False</x:AutoFill><x:Row>{r}</x:Row><x:Column>{c}</x:Column>\
+</x:ClientData></v:shape>"
+        ));
+    }
+
+    if let Some(p) = preserved
+        && (p.has_non_note_shapes || p.stripped_xml.contains("<v:shapetype") || p.stripped_xml.contains("<shapetype"))
+    {
+        let base = ensure_vml_namespaces(&p.stripped_xml);
+        let mut payload = String::new();
+        if !p.has_note_shapetype {
+            payload.push_str(NOTE_VML_SHAPETYPE);
+        }
+        payload.push_str(&note_shapes);
+        if let Some(close) = base.rfind("</xml>") {
+            let mut out = String::with_capacity(base.len() + payload.len());
+            out.push_str(&base[..close]);
+            out.push_str(&payload);
+            out.push_str(&base[close..]);
+            return out;
+        }
+        if let Ok(doc) = roxmltree::Document::parse(&base) {
+            let root = doc.root_element();
+            if root.tag_name().name().eq_ignore_ascii_case("xml") {
+                let range = root.range();
+                let raw = &base[range.clone()];
+                if raw.ends_with("/>") {
+                    let mut out = String::with_capacity(base.len() + payload.len() + 8);
+                    out.push_str(&base[..range.end - 2]);
+                    out.push('>');
+                    out.push_str(&payload);
+                    out.push_str("</xml>");
+                    out.push_str(&base[range.end..]);
+                    return out;
+                }
+                if let Some(close_rel) = raw.rfind("</") {
+                    let insert_at = range.start + close_rel;
+                    let mut out = String::with_capacity(base.len() + payload.len());
+                    out.push_str(&base[..insert_at]);
+                    out.push_str(&payload);
+                    out.push_str(&base[insert_at..]);
+                    return out;
+                }
+            }
+        }
+    }
+
+    format!(
+        "<xml xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\">\
+<o:shapelayout v:ext=\"edit\"><o:idmap v:ext=\"edit\" data=\"1\"/></o:shapelayout>\
+{NOTE_VML_SHAPETYPE}{note_shapes}</xml>"
+    )
 }
 
 fn resolve(base: &str, target: &str) -> String {

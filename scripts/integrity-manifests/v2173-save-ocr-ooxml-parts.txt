@@ -1,0 +1,18 @@
+# v2.17.3: Save OCR audit OOXML feature serializer regressions (C1, H3-parts, H7, H8, H9, H10, H11, M5, M6, M7).
+core-lib dv::wave5_dv_cache_tests::c1_parse_bound_handles_multibyte_chinese_formulas_without_panic
+core-lib xlinks::tests::h3_xlinks_escapes_xml_illegal_control_chars_and_roundtrips_xstring
+core-lib chart_write::series_reference_tests::h3_chart_esc_strips_xml_illegal_control_chars
+core-lib table::sync_tests::h3_table_xml_encodes_xstring_control_chars_and_roundtrips
+core-lib textbox::tests::h3_textbox_esc_strips_xml_illegal_control_chars
+core-lib hyperlinks::tests::h3_hyperlinks_esc_strips_xml_illegal_control_chars
+core-lib scenarios::tests::h3_scenarios_encode_xstring_control_chars_and_roundtrip
+core-lib sparkline::tests::h3_sparkline_esc_strips_xml_illegal_control_chars
+core-lib table::sync_tests::h7_attach_skips_nested_cfrule_extlst_and_sync_strips_prefixed_rels
+core-lib qtable::tests::h8_attach_csv_quotes_escapes_and_resolves_local_sheet_id
+core-lib notes::tests::h9_write_and_clear_notes_preserve_non_note_vml_controls
+core-lib pivot_parse::controls::rt_controls_tests::h10_share_keys_pivots_by_sheet_part_and_name
+core-lib cf::parse_tests::h11_parse_dxfs_unescapes_format_code_and_hardens_hex_rgb
+core-lib pic_write::tests::m5_rewrite_drawing_handles_custom_prefix_and_self_closing_wsdr
+core-lib textbox::tests::m5_rewrite_drawing_handles_custom_prefix_and_self_closing_wsdr
+core-lib pivot_xml::f10_tests::m6_sheet_cache_targets_and_add_calculated_item_xml
+core-lib external::tests::m7_visit_source_sheet_quotes_digit_and_cell_like_sheet_names

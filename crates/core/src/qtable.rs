@@ -16,10 +16,105 @@ use std::path::Path;
 use crate::fixups;
 
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' | '\n' => out.push(ch),
+            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn insert_defined_name_xml(wb_xml: &str, pfx: &str, dn: &str) -> String {
+    if let Ok(doc) = roxmltree::Document::parse(wb_xml) {
+        let root = doc.root_element();
+        if root.tag_name().name() == "workbook" {
+            if let Some(dnames) = root
+                .children()
+                .find(|n| n.is_element() && n.tag_name().name() == "definedNames")
+            {
+                let range = dnames.range();
+                let raw = &wb_xml[range.clone()];
+                if raw.ends_with("/>") {
+                    let qname = raw
+                        .strip_prefix('<')
+                        .and_then(|s| {
+                            s.split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+                                .next()
+                        })
+                        .unwrap_or("definedNames");
+                    let mut out = String::with_capacity(wb_xml.len() + dn.len() + qname.len() + 4);
+                    out.push_str(&wb_xml[..range.end - 2]);
+                    out.push('>');
+                    out.push_str(dn);
+                    out.push_str("</");
+                    out.push_str(qname);
+                    out.push('>');
+                    out.push_str(&wb_xml[range.end..]);
+                    return out;
+                }
+                if let Some(close_rel) = raw.rfind("</") {
+                    let insert_at = range.start + close_rel;
+                    let mut out = String::with_capacity(wb_xml.len() + dn.len());
+                    out.push_str(&wb_xml[..insert_at]);
+                    out.push_str(dn);
+                    out.push_str(&wb_xml[insert_at..]);
+                    return out;
+                }
+            }
+            let block = format!("<{pfx}definedNames>{dn}</{pfx}definedNames>");
+            const AFTER_DEFINED_NAMES: &[&str] = &[
+                "calcPr",
+                "oleSize",
+                "customWorkbookViews",
+                "pivotCaches",
+                "smartTagPr",
+                "smartTagTypes",
+                "webPublishing",
+                "fileRecoveryPr",
+                "webPublishObjects",
+                "extLst",
+            ];
+            if let Some(next) = root.children().find(|n| {
+                n.is_element() && AFTER_DEFINED_NAMES.contains(&n.tag_name().name())
+            }) {
+                let mut out = String::with_capacity(wb_xml.len() + block.len());
+                out.push_str(&wb_xml[..next.range().start]);
+                out.push_str(&block);
+                out.push_str(&wb_xml[next.range().start..]);
+                return out;
+            }
+            let range = root.range();
+            let raw = &wb_xml[range.clone()];
+            if let Some(close_rel) = raw.rfind("</") {
+                let insert_at = range.start + close_rel;
+                let mut out = String::with_capacity(wb_xml.len() + block.len());
+                out.push_str(&wb_xml[..insert_at]);
+                out.push_str(&block);
+                out.push_str(&wb_xml[insert_at..]);
+                return out;
+            }
+        }
+    }
+    if wb_xml.contains("<definedNames />") {
+        wb_xml.replacen("<definedNames />", &format!("<definedNames>{dn}</definedNames>"), 1)
+    } else if wb_xml.contains("<definedNames/>") {
+        wb_xml.replacen("<definedNames/>", &format!("<definedNames>{dn}</definedNames>"), 1)
+    } else if wb_xml.contains("</definedNames>") {
+        wb_xml.replacen("</definedNames>", &format!("{dn}</definedNames>"), 1)
+    } else {
+        match wb_xml.find("<calcPr") {
+            Some(i) => format!("{}<definedNames>{dn}</definedNames>{}", &wb_xml[..i], &wb_xml[i..]),
+            None => wb_xml.replacen("</workbook>", &format!("<definedNames>{dn}</definedNames></workbook>"), 1),
+        }
+    }
 }
 
 fn next_index(existing: &[String], prefix: &str, suffix: &str) -> u32 {
@@ -100,7 +195,9 @@ pub fn attach_csv(
         } else if delim == ' ' {
             "space=\"1\"".to_string()
         } else {
-            format!("comma=\"1\" customDelimiter=\"{delim}\"")
+            let mut buf = [0u8; 4];
+            let delim_str = delim.encode_utf8(&mut buf);
+            format!("comma=\"1\" customDelimiter=\"{}\"", esc(delim_str))
         },
         tf = text_fields
     );
@@ -188,22 +285,35 @@ applyAlignmentFormats=\"0\" applyWidthHeightFormats=\"0\"/>"
     };
 
     // ---- 目标区域要有一条定义名称，Excel 靠它知道刷新写哪儿
-    let wb_xml = fixups::read_part(path, "xl/workbook.xml")
-        .and_then(|b| String::from_utf8(b).ok())
-        .context("没有 workbook.xml")?;
-    let local_idx = wb_xml
-        .match_indices("<sheet ")
-        .enumerate()
-        .find_map(|(i, (pos, _))| {
-            let tail = &wb_xml[pos..];
-            let end = tail.find('>')?;
-            let tag = &tail[..end];
-            let name_at = tag.find("name=\"")?;
-            let name = &tag[name_at + 6..];
-            let name = &name[..name.find('"')?];
-            if name == sheet_name { Some(i as u32) } else { None }
-        })
-        .unwrap_or(0);
+    let wb_bytes = fixups::read_part(path, "xl/workbook.xml").context("没有 workbook.xml")?;
+    let wb_xml = crate::xlsx::patch_xml_text(&wb_bytes, "xl/workbook.xml")?.into_owned();
+    let (local_idx, wb_pfx) = if let Ok(doc) = roxmltree::Document::parse(&wb_xml) {
+        let root = doc.root_element();
+        let raw_root = &wb_xml[root.range()];
+        let qname = raw_root
+            .strip_prefix('<')
+            .and_then(|s| {
+                s.split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+                    .next()
+            })
+            .unwrap_or("workbook");
+        let pfx = qname.strip_suffix("workbook").unwrap_or("").to_string();
+        let idx = root
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "sheets")
+            .into_iter()
+            .flat_map(|sheets| {
+                sheets
+                    .children()
+                    .filter(|n| n.is_element() && n.tag_name().name() == "sheet")
+            })
+            .enumerate()
+            .find_map(|(i, n)| (n.attribute("name") == Some(sheet_name)).then_some(i as u32))
+            .unwrap_or(0);
+        (idx, pfx)
+    } else {
+        (0, String::new())
+    };
     let col_name = |mut c: u32| -> String {
         let mut out = String::new();
         loop {
@@ -217,31 +327,25 @@ applyAlignmentFormats=\"0\" applyWidthHeightFormats=\"0\"/>"
     };
     let r2 = at.0 + rows.max(1) - 1;
     let c2 = at.1 + cols.max(1) - 1;
+    let quoted_sheet = if crate::charts::needs_sheet_quotes(sheet_name) {
+        format!("'{}'", sheet_name.replace('\'', "''"))
+    } else {
+        sheet_name.to_string()
+    };
     let area = format!(
         "{}!${}${}:${}${}",
-        sheet_name.replace(' ', "_"),
+        quoted_sheet,
         col_name(at.1),
         at.0 + 1,
         col_name(c2),
         r2 + 1
     );
     let dn = format!(
-        "<definedName name=\"{}\" localSheetId=\"{local_idx}\">{}</definedName>",
+        "<{wb_pfx}definedName name=\"{}\" localSheetId=\"{local_idx}\">{}</{wb_pfx}definedName>",
         esc(&format!("ExternalData_{qt_no}")),
-        area
+        esc(&area)
     );
-    let wb_out = if wb_xml.contains("<definedNames />") {
-        wb_xml.replacen("<definedNames />", &format!("<definedNames>{dn}</definedNames>"), 1)
-    } else if wb_xml.contains("<definedNames/>") {
-        wb_xml.replacen("<definedNames/>", &format!("<definedNames>{dn}</definedNames>"), 1)
-    } else if wb_xml.contains("</definedNames>") {
-        wb_xml.replacen("</definedNames>", &format!("{dn}</definedNames>"), 1)
-    } else {
-        match wb_xml.find("<calcPr") {
-            Some(i) => format!("{}<definedNames>{dn}</definedNames>{}", &wb_xml[..i], &wb_xml[i..]),
-            None => wb_xml.replacen("</workbook>", &format!("<definedNames>{dn}</definedNames></workbook>"), 1),
-        }
-    };
+    let wb_out = insert_defined_name_xml(&wb_xml, &wb_pfx, &dn);
     fixups::write_parts(path, &[("xl/workbook.xml".to_string(), wb_out.into_bytes())])?;
 
     // ---- 一次写完
@@ -282,4 +386,63 @@ applyAlignmentFormats=\"0\" applyWidthHeightFormats=\"0\"/>"
         fixups::write_parts(path, &[("[Content_Types].xml".to_string(), out.into_bytes())])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h8_attach_csv_quotes_escapes_and_resolves_local_sheet_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qtable_h8.xlsx");
+        let csv_quote = dir.path().join("data_quote.csv");
+        let csv_amp = dir.path().join("data_amp\x0B.csv");
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].name = "首页".into();
+        wb.sheets.push(crate::model::Sheet::new("2025 销售&利润'表"));
+        wb.sheets.push(crate::model::Sheet::new("2025年报"));
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+
+        // Rewrite workbook.xml with namespace prefix `<x:workbook>` / `<x:sheet>` to verify roxmltree parsing.
+        let orig_wb = String::from_utf8(fixups::read_part_file(&path, "xl/workbook.xml").unwrap()).unwrap();
+        let prefixed_wb = orig_wb
+            .replace("<workbook ", "<x:workbook ")
+            .replace("xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"", "xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"")
+            .replace("</workbook>", "</x:workbook>")
+            .replace("<sheets>", "<x:sheets>")
+            .replace("</sheets>", "</x:sheets>")
+            .replace("<sheet ", "<x:sheet ")
+            .replace("<calcPr", "<x:calcPr");
+        fixups::write_parts(&path, &[("xl/workbook.xml".into(), prefixed_wb.into_bytes())]).unwrap();
+
+        // 1) Sheet index 1 with spaces, `&`, and `'` + customDelimiter `"`
+        attach_csv(&path, "2025 销售&利润'表", (0, 0), 4, 3, &csv_quote, true, '"').unwrap();
+        // 2) Sheet index 2 starting with digit + customDelimiter `&` + illegal control char in path
+        attach_csv(&path, "2025年报", (1, 1), 2, 2, &csv_amp, true, '&').unwrap();
+
+        let wb_xml = String::from_utf8(fixups::read_part_file(&path, "xl/workbook.xml").unwrap()).unwrap();
+        let wb_doc = roxmltree::Document::parse(&wb_xml).expect("workbook.xml must be valid XML");
+        let dnames: Vec<_> = wb_doc
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "definedName")
+            .collect();
+        assert_eq!(dnames.len(), 2, "wb_xml={wb_xml}");
+        assert_eq!(dnames[0].attribute("localSheetId"), Some("1"));
+        assert_eq!(dnames[0].text(), Some("'2025 销售&利润''表'!$A$1:$C$4"));
+        assert!(!wb_xml.contains("2025_销售"), "spaces must not be mangled into underscores: {wb_xml}");
+        assert_eq!(dnames[1].attribute("localSheetId"), Some("2"));
+        assert_eq!(dnames[1].text(), Some("'2025年报'!$B$2:$C$3"));
+
+        let conn_xml = String::from_utf8(fixups::read_part_file(&path, "xl/connections.xml").unwrap()).unwrap();
+        let conn_doc = roxmltree::Document::parse(&conn_xml).expect("connections.xml must be valid XML");
+        let text_prs: Vec<_> = conn_doc
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "textPr")
+            .collect();
+        assert_eq!(text_prs.len(), 2);
+        assert_eq!(text_prs[0].attribute("customDelimiter"), Some("\""));
+        assert_eq!(text_prs[1].attribute("customDelimiter"), Some("&"));
+        assert!(!conn_xml.contains('\x0B'), "illegal control char must be stripped from sourceFile");
+    }
 }

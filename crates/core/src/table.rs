@@ -177,10 +177,50 @@ pub fn parse_a1(s: &str) -> Option<(u32, u32, u32, u32)> {
 }
 
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    for (i, ch) in s.char_indices() {
+        if ch == '_'
+            && i + 7 <= bytes.len()
+            && bytes[i + 1] == b'x'
+            && bytes[i + 6] == b'_'
+            && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
+        {
+            out.push_str("_x005F_");
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\t' | '\n' => out.push(ch),
+            '\r' => out.push_str("_x000D_"),
+            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "_x{:04X}_", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn esc_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' | '\n' => out.push(ch),
+            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// 从一段 tableDefinition XML 里抠出字段
@@ -207,10 +247,15 @@ fn parse_table_with_filter(xml: &str) -> Option<(Table, Option<&str>)> {
     if !root.has_tag_name("table") {
         return None;
     }
-    let name = root.attribute("name").unwrap_or_default();
+    let name = crate::xlsx::decode_xstring(root.attribute("name").unwrap_or_default());
+    let display = root
+        .attribute("displayName")
+        .filter(|v| !v.is_empty())
+        .map(crate::xlsx::decode_xstring)
+        .unwrap_or_else(|| name.clone());
     let mut table = Table {
-        name: name.into(),
-        display: root.attribute("displayName").filter(|v| !v.is_empty()).unwrap_or(name).into(),
+        name: name.into_owned(),
+        display: display.into_owned(),
         range: parse_a1(root.attribute("ref")?)?,
         header_row: root.attribute("headerRowCount") != Some("0"),
         totals_row: root.attribute("totalsRowCount").is_some_and(|v| v != "0"),
@@ -223,14 +268,14 @@ fn parse_table_with_filter(xml: &str) -> Option<(Table, Option<&str>)> {
     }
     if let Some(columns) = root.children().find(|n| n.has_tag_name("tableColumns")) {
         for column in columns.children().filter(|n| n.has_tag_name("tableColumn")) {
-            let name = column.attribute("name")?;
-            table.columns.push(name.into());
+            let col_name = crate::xlsx::decode_xstring(column.attribute("name")?);
+            table.columns.push(col_name.as_ref().into());
             table.column_ids.push(column.attribute("id").and_then(|v| v.parse().ok()).unwrap_or(0));
             table.totals_fns.push(column.attribute("totalsRowFunction").unwrap_or("none").into());
             if let Some(formula) = column.children().find(|n| n.has_tag_name("calculatedColumnFormula"))
                 .and_then(|n| n.text())
             {
-                table.calculated_columns.insert(name.into(), crate::formula_from_ooxml(formula.trim_start_matches('=')));
+                table.calculated_columns.insert(col_name.into_owned(), crate::formula_from_ooxml(formula.trim_start_matches('=')));
             }
         }
     }
@@ -464,7 +509,7 @@ pub(crate) fn table_xml_with_tables(t: &Table, id: u32, formula_names: &crate::F
                     "<tableColumn id=\"{}\" name=\"{}\" totalsRowFunction=\"{}\"/>",
                     id,
                     esc(name),
-                    esc(custom_fn)
+                    esc_attr(custom_fn)
                 ));
             }
         } else {
@@ -474,7 +519,7 @@ pub(crate) fn table_xml_with_tables(t: &Table, id: u32, formula_names: &crate::F
             cols.truncate(cols.len() - 2); // Replace the empty-element terminator with the column body.
             cols.push_str("><calculatedColumnFormula>");
             let prefixed = crate::add_fn_prefixes_with_names(formula.trim_start_matches('='), formula_names);
-            cols.push_str(&esc(&prefixed));
+            cols.push_str(&esc_attr(&prefixed));
             cols.push_str("</calculatedColumnFormula></tableColumn>");
         }
     }
@@ -508,7 +553,7 @@ showRowStripes=\"1\" showColumnStripes=\"0\"/></table>",
         range = a1(t.range),
         count = count,
         cols = cols,
-        style = esc(style_name)
+        style = esc_attr(style_name)
     )
 }
 
@@ -589,6 +634,59 @@ fn collect_rels_ids_and_prefix(xml: &str) -> (std::collections::HashSet<String>,
         }
     }
     (ids, prefix)
+}
+
+fn rels_has_table_relationship(xml: &str) -> bool {
+    if let Ok(doc) = roxmltree::Document::parse(xml) {
+        return doc.descendants().any(|n| {
+            n.is_element()
+                && n.tag_name().name() == "Relationship"
+                && n.attribute("TargetMode") != Some("External")
+                && n.attribute("Type")
+                    .is_some_and(|ty| ty.trim_end_matches('/').ends_with("/table"))
+        });
+    }
+    xml.contains("/table\"") || xml.contains("/table'")
+}
+
+fn strip_table_relationships_xml(xml: &str) -> String {
+    if let Ok(doc) = roxmltree::Document::parse(xml) {
+        let mut ranges: Vec<std::ops::Range<usize>> = doc
+            .root_element()
+            .children()
+            .filter(|n| {
+                n.is_element()
+                    && n.tag_name().name() == "Relationship"
+                    && n.attribute("TargetMode") != Some("External")
+                    && n.attribute("Type")
+                        .is_some_and(|ty| ty.trim_end_matches('/').ends_with("/table"))
+            })
+            .map(|n| n.range())
+            .collect();
+        if ranges.is_empty() {
+            return xml.to_string();
+        }
+        ranges.sort_by_key(|r| r.start);
+        let mut out = xml.to_string();
+        for range in ranges.into_iter().rev() {
+            out.replace_range(range, "");
+        }
+        return out;
+    }
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(i) = crate::patch::find_exact_open_tag(rest, "<Relationship") {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let end = crate::patch::xml_element_end(tail, 0, "</Relationship>").unwrap_or(tail.len());
+        let tag = &tail[..end];
+        if !tag.contains("relationships/table") {
+            out.push_str(tag);
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn insert_relationships_xml(xml: &str, rels_add: &str) -> String {
@@ -751,14 +849,11 @@ fn attach_with_tables_inner(
                     let table_parts = format!(
                         "<{pfx}tableParts count=\"{count}\">{parts_xml}</{pfx}tableParts>"
                     );
-                    let ext_open = format!("<{pfx}extLst");
-                    let ws_close = format!("</{pfx}worksheet>");
-                    // schema 顺序：tableParts 在 extLst 之前、pageSetup 之后
-                    if let Some(rel) = xml[tail_off..].find(&ext_open) {
-                        xml.insert_str(tail_off + rel, &table_parts);
-                        return xml.into_bytes();
-                    } else if let Some(rel) = xml[tail_off..].rfind(&ws_close) {
-                        xml.insert_str(tail_off + rel, &table_parts);
+                    // schema 顺序：tableParts 在根 <worksheet> 直接子 <extLst> 之前、pageSetup 之后
+                    // 不能用子串 find("<extLst")，否则会错插进 <cfRule><extLst> 内部
+                    let insert_at = crate::patch::find_worksheet_insert_pos(&xml, pfx, &["extLst"]);
+                    if insert_at < xml.len() {
+                        xml.insert_str(insert_at, &table_parts);
                         return xml.into_bytes();
                     }
                 }
@@ -766,7 +861,7 @@ fn attach_with_tables_inner(
         }
         if name == rels_path {
             if let Ok(xml) = String::from_utf8(buf.clone()) {
-                if !xml.contains("/table\"") {
+                if !rels_has_table_relationship(&xml) {
                     return insert_relationships_xml(&xml, &rels_add).into_bytes();
                 }
             }
@@ -2869,21 +2964,7 @@ fn sync_inner(
     crate::patch::rewrite_zip_skip_where(path, &skip, |n| n == part || n == rels_path || n == "[Content_Types].xml", |name, buf| {
         if name == rels_path {
             if let Ok(xml) = String::from_utf8(buf.clone()) {
-                let mut out = String::with_capacity(xml.len());
-                let mut rest = xml.as_str();
-                while let Some(i) = crate::patch::find_exact_open_tag(rest, "<Relationship") {
-                    out.push_str(&rest[..i]);
-                    let tail = &rest[i..];
-                    let end = crate::patch::xml_element_end(tail, 0, "</Relationship>")
-                        .unwrap_or(tail.len());
-                    let tag = &tail[..end];
-                    if !tag.contains("relationships/table") {
-                        out.push_str(tag);
-                    }
-                    rest = &tail[end..];
-                }
-                out.push_str(rest);
-                return out.into_bytes();
+                return strip_table_relationships_xml(&xml).into_bytes();
             }
         }
         if name == "[Content_Types].xml" {
@@ -3034,6 +3115,142 @@ mod sync_tests {
         let back = crate::xlsx::load(&path).unwrap();
         assert_eq!(back.sheets[0].tables.len(), 1, "重新 attach 后能读回表格");
         assert_eq!(back.sheets[0].value(1, 1), Value::Number(3.0), "内容不能丢");
+    }
+
+    #[test]
+    fn h3_table_xml_encodes_xstring_control_chars_and_roundtrips() {
+        let mut t = Table {
+            name: "表\x0B\x0C_x000B_1".into(),
+            display: "表\x0B\x0C_x000B_1".into(),
+            range: (0, 0, 2, 1),
+            columns: vec!["品\x00名\x0B\r\u{FFFE}".into(), "金额_x000C_\x0C".into()],
+            header_row: true,
+            ..Default::default()
+        };
+        t.calculated_columns
+            .insert("金额_x000C_\x0C".into(), "=[@[品名]]\x0B*2".into());
+        let xml = table_xml_with_tables(&t, 1, &crate::FormulaNames::default());
+        roxmltree::Document::parse(&xml).expect("table XML must be valid XML 1.0");
+        assert!(xml.contains("_x000B_"), "{xml}");
+        assert!(xml.contains("_x000C_"), "{xml}");
+        assert!(xml.contains("_x000D_"), "{xml}");
+        assert!(xml.contains("_x005F_x000B_"), "{xml}");
+        assert!(!xml.contains('\x00') && !xml.contains('\x0B') && !xml.contains('\x0C'));
+        assert!(!xml.contains('\u{FFFE}'));
+
+        let parsed = parse_table_xml(&xml).expect("sanitized table XML must parse");
+        assert_eq!(parsed.name, t.name);
+        assert_eq!(parsed.display, t.display);
+        assert_eq!(parsed.columns, t.columns);
+    }
+
+    #[test]
+    fn h7_attach_skips_nested_cfrule_extlst_and_sync_strips_prefixed_rels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h7_table.xlsx");
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Text("产品".into()), formula: None });
+        wb.sheets[0].set(0, 1, Cell { value: Value::Text("数量".into()), formula: None });
+        wb.sheets[0].set(1, 0, Cell { value: Value::Text("笔".into()), formula: None });
+        wb.sheets[0].set(1, 1, Cell { value: Value::Number(3.0), formula: None });
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+
+        let sheet = wb.sheets[0].name.clone();
+        let part = crate::patch::sheet_targets(&path).unwrap()[&sheet].clone();
+        let rels_path = part.replace("worksheets/", "worksheets/_rels/") + ".rels";
+
+        // Inject a dataBar `<cfRule><extLst>...</extLst></cfRule>` AND a root `<extLst>` into the sheet.
+        let orig_ws = zip_text(&path, &part);
+        let cf_and_ext = concat!(
+            r#"<conditionalFormatting sqref="B2:B2"><cfRule type="dataBar" priority="1">"#,
+            r#"<dataBar><cfvo type="min"/><cfvo type="max"/><color rgb="FF638EC6"/></dataBar>"#,
+            r#"<extLst><ext uri="{B025F937-C7B1-47D3-B67F-A62EFF666E3E}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:id>{11111111-2222-3333-4444-555555555555}</x14:id></ext></extLst>"#,
+            r#"</cfRule></conditionalFormatting><extLst><ext uri="{ROOT-EXT}"/></extLst>"#,
+        );
+        let ws_with_cf = orig_ws.replacen("</worksheet>", &format!("{cf_and_ext}</worksheet>"), 1);
+        crate::fixups::write_parts(&path, &[(part.clone(), ws_with_cf.into_bytes())]).unwrap();
+
+        let t1 = Table {
+            name: "TableCF".into(),
+            display: "TableCF".into(),
+            range: (0, 0, 1, 1),
+            columns: vec!["产品".into(), "数量".into()],
+            header_row: true,
+            ..Default::default()
+        };
+        attach(&path, &sheet, std::slice::from_ref(&t1)).unwrap();
+
+        let ws_after = zip_text(&path, &part);
+        let doc = roxmltree::Document::parse(&ws_after).expect("sheet XML after attach must be valid");
+        let root_children: Vec<&str> = doc
+            .root_element()
+            .children()
+            .filter(|n| n.is_element())
+            .map(|n| n.tag_name().name())
+            .collect();
+        let tp_idx = root_children
+            .iter()
+            .position(|&n| n == "tableParts")
+            .expect("tableParts must be a direct child of <worksheet>");
+        let ext_idx = root_children
+            .iter()
+            .position(|&n| n == "extLst")
+            .expect("root extLst must remain");
+        assert!(tp_idx < ext_idx, "tableParts must precede root extLst: {root_children:?}");
+        let cf_node = doc
+            .root_element()
+            .children()
+            .find(|n| n.has_tag_name("conditionalFormatting"))
+            .unwrap();
+        assert!(
+            !cf_node.descendants().any(|n| n.tag_name().name() == "tableParts"),
+            "tableParts must NOT be spliced inside <cfRule><extLst>: {ws_after}"
+        );
+
+        // Rewrite sheet rels to use namespace prefix `<r:Relationships>/<r:Relationship>` and sync to a new table.
+        let orig_rels = zip_text(&path, &rels_path);
+        let prefixed_rels = orig_rels
+            .replace(
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+                "<r:Relationships xmlns:r=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+            )
+            .replace("<Relationship ", "<r:Relationship ")
+            .replace("</Relationships>", "</r:Relationships>");
+        crate::fixups::write_parts(&path, &[(rels_path.clone(), prefixed_rels.into_bytes())]).unwrap();
+
+        let t2 = Table {
+            name: "TableOne".into(),
+            display: "TableOne".into(),
+            range: (0, 0, 1, 1),
+            columns: vec!["产品".into(), "数量".into()],
+            header_row: true,
+            ..Default::default()
+        };
+        let t3 = Table {
+            name: "TableTwo".into(),
+            display: "TableTwo".into(),
+            range: (3, 0, 4, 1),
+            columns: vec!["A".into(), "B".into()],
+            header_row: true,
+            ..Default::default()
+        };
+        sync(&path, &sheet, &[t2, t3]).unwrap();
+
+        let rels_after = zip_text(&path, &rels_path);
+        let rels_doc = roxmltree::Document::parse(&rels_after).expect("prefixed rels must parse");
+        let table_rels: Vec<_> = rels_doc
+            .descendants()
+            .filter(|n| {
+                n.is_element()
+                    && n.tag_name().name() == "Relationship"
+                    && n.attribute("Type").is_some_and(|t| t.ends_with("/table"))
+            })
+            .collect();
+        assert_eq!(table_rels.len(), 2, "old prefixed table rel must be stripped and replaced: {rels_after}");
+        let loaded = load(&path);
+        assert_eq!(loaded[&sheet].len(), 2);
+        assert_eq!(loaded[&sheet][0].name, "TableOne");
+        assert_eq!(loaded[&sheet][1].name, "TableTwo");
     }
 }
 
