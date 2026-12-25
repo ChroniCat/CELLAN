@@ -493,6 +493,121 @@ fn unicode_str(s: &str) -> Vec<u8> {
     out
 }
 
+/// Truncate `s` on a Unicode scalar boundary so its UTF-16 encoding uses at most `max_units`
+/// code units (never splitting a surrogate pair).
+fn truncate_utf16_boundary(s: &str, max_units: usize) -> &str {
+    let mut units = 0usize;
+    let end = s
+        .char_indices()
+        .find(|&(_, ch)| {
+            let w = ch.len_utf16();
+            if units + w > max_units {
+                true
+            } else {
+                units += w;
+                false
+            }
+        })
+        .map_or(s.len(), |(at, _)| at);
+    &s[..end]
+}
+
+/// Encode an `XLUnicodeString` (`cch: u16`, `flags: u8`, char data) and enforce that the encoded
+/// bytes fit within `max_bytes` without silent truncation or `u16` length wrap.
+fn encode_xl_unicode_str_checked(s: &str, max_bytes: usize, err_msg: &str) -> Result<Vec<u8>> {
+    if s.is_ascii() {
+        let len = s.len();
+        anyhow::ensure!(len <= u16::MAX as usize && 3 + len <= max_bytes, "{err_msg}");
+        let mut out = Vec::with_capacity(3 + len);
+        push_u16(&mut out, len as u16);
+        out.push(0);
+        out.extend_from_slice(s.as_bytes());
+        Ok(out)
+    } else {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let byte_len = units.len().checked_mul(2).and_then(|n| n.checked_add(3));
+        anyhow::ensure!(
+            units.len() <= u16::MAX as usize && byte_len.is_some_and(|n| n <= max_bytes),
+            "{err_msg}"
+        );
+        let mut out = Vec::with_capacity(3 + units.len() * 2);
+        push_u16(&mut out, units.len() as u16);
+        out.push(1);
+        for u in units {
+            push_u16(&mut out, u);
+        }
+        Ok(out)
+    }
+}
+
+/// Emit an external `SUPBOOK (0x01AE)` record, splitting cleanly across `CONTINUE (0x003C)`
+/// records on `XLUnicodeString` boundaries (MS-XLS §2.4.271) when > 8224 bytes.
+fn emit_external_supbook(g: &mut Vec<u8>, b: &crate::xls_formula::BookSheets) -> Result<()> {
+    let ctab = u16::try_from(b.sheets.len()).with_context(|| {
+        format!(
+            "外部工作簿「{}」包含 {} 张工作表，超出 .xls SUPBOOK 上限 65535",
+            b.file,
+            b.sheets.len()
+        )
+    })?;
+    let file_err = format!(
+        "外部工作簿文件名「{}」过长，超出 BIFF8 SUPBOOK 记录 8224 字节上限",
+        b.file
+    );
+    let file_bytes = encode_xl_unicode_str_checked(&b.file, MAX_BIFF_BODY - 2, &file_err)?;
+    let mut cur = Vec::with_capacity(2 + file_bytes.len());
+    cur.extend_from_slice(&w16(ctab));
+    cur.extend_from_slice(&file_bytes);
+    let mut is_first = true;
+    for s in &b.sheets {
+        let sheet_err = format!(
+            "外部工作簿「{}」的工作表名「{s}」过长，超出 BIFF8 SUPBOOK 记录 8224 字节上限",
+            b.file
+        );
+        let sheet_bytes = encode_xl_unicode_str_checked(s, MAX_BIFF_BODY, &sheet_err)?;
+        if cur.len() + sheet_bytes.len() > MAX_BIFF_BODY {
+            rec(g, if is_first { SUPBOOK } else { CONTINUE }, &cur);
+            is_first = false;
+            cur.clear();
+        }
+        cur.extend_from_slice(&sheet_bytes);
+    }
+    rec(g, if is_first { SUPBOOK } else { CONTINUE }, &cur);
+    Ok(())
+}
+
+/// Emit `EXTERNSHEET (0x0017)` + `CONTINUE (0x003C)` chunks on 6-byte `XTI` boundaries
+/// (at most 1370 XTIs per record), rejecting counts that exceed `u16::MAX`.
+fn emit_externsheet(g: &mut Vec<u8>, externs: &crate::xls_formula::Externs) -> Result<()> {
+    const MAX_XTIS_PER_REC: usize = (MAX_BIFF_BODY - 2) / 6; // 1370
+    anyhow::ensure!(
+        externs.books.len() <= (u16::MAX as usize) - 3,
+        "外部工作簿数量超出 .xls SUPBOOK 上限，请另存为 .xlsx"
+    );
+    let xti_count = u16::try_from(externs.entries.len()).context(
+        "工作簿跨表引用组合超出 .xls 的 EXTERNSHEET 上限（65535），请另存为 .xlsx",
+    )?;
+    let first_take = externs.entries.len().min(MAX_XTIS_PER_REC);
+    let mut es = Vec::with_capacity(2 + first_take * 6);
+    es.extend_from_slice(&w16(xti_count));
+    for &(sup, first, last) in &externs.entries[..first_take] {
+        es.extend_from_slice(&w16(externs.resolved_supbook(sup)));
+        es.extend_from_slice(&w16(first));
+        es.extend_from_slice(&w16(last));
+    }
+    rec(g, EXTERNSHEET, &es);
+    for chunk in externs.entries[first_take..].chunks(MAX_XTIS_PER_REC) {
+        let mut ces = Vec::with_capacity(chunk.len() * 6);
+        for &(sup, first, last) in chunk {
+            ces.extend_from_slice(&w16(externs.resolved_supbook(sup)));
+            ces.extend_from_slice(&w16(first));
+            ces.extend_from_slice(&w16(last));
+        }
+        rec(g, CONTINUE, &ces);
+    }
+    Ok(())
+}
+
 /// 无损尝试把 IEEE-754 f64 编码为 4 字节 BIFF8 RK 值（仅当解码结果按位 100% 相等时命中）。
 #[inline]
 fn encode_rk(n: f64) -> Option<u32> {
@@ -1007,9 +1122,14 @@ impl Tables {
     }
 
     fn font(&mut self, st: &CellStyle, automatic_color: bool) -> u16 {
+        let raw_name = if st.font.is_empty() { "宋体" } else { st.font.as_str() };
         let key = FontKey {
-            name: if st.font.is_empty() { "宋体".into() } else { st.font.clone() },
-            size: if st.size > 0.0 { (st.size * 20.0).round().max(20.0) as u16 } else { 220 },
+            name: truncate_utf16_boundary(raw_name, 31).to_string(),
+            size: if st.size > 0.0 {
+                (st.size * 20.0).round().clamp(20.0, 8191.0) as u16
+            } else {
+                220
+            },
             bold: st.bold,
             italic: st.italic,
             strikethrough: st.strikethrough,
@@ -1187,8 +1307,10 @@ impl Tables {
 }
 
 fn font_body(f: &FontKey) -> Vec<u8> {
+    const MAX_FONT_NAME_UTF16: usize = 31;
     let mut b = Vec::new();
-    b.extend_from_slice(&f.size.to_le_bytes());
+    let height = f.size.clamp(20, 8191);
+    b.extend_from_slice(&height.to_le_bytes());
     let flags = u16::from(f.bold) | (u16::from(f.italic) << 1)
         | (u16::from(f.underline != 0) << 2) | (u16::from(f.strikethrough) << 3);
     b.extend_from_slice(&w16(flags));
@@ -1199,9 +1321,11 @@ fn font_body(f: &FontKey) -> Vec<u8> {
     b.push(crate::xls_style::FONT_FAMILY);
     b.push(crate::xls_style::FONT_CHARSET);
     b.push(0); // reserved
-    b.push(f.name.encode_utf16().count().min(255) as u8);
+    let name = truncate_utf16_boundary(&f.name, MAX_FONT_NAME_UTF16);
+    let units: Vec<u16> = name.encode_utf16().collect();
+    b.push(units.len() as u8);
     b.push(1); // UTF-16
-    for u in f.name.encode_utf16() {
+    for u in units {
         b.extend_from_slice(&u.to_le_bytes());
     }
     b
@@ -2556,7 +2680,11 @@ fn compatibility_issues(wb: &Workbook, include_reports: bool) -> Vec<String> {
     let mut has_watermark = false;
     let mut has_over_breaks = false;
     let mut over_bounds = false;
+    let mut bad_sheet_name = false;
     for sh in &wb.sheets {
+        if !(1..=31).contains(&sh.name.encode_utf16().count()) {
+            bad_sheet_name = true;
+        }
         if sh
             .used_bounds()
             .is_some_and(|(_, _, r2, c2)| r2 > u16::MAX as u32 || c2 > u8::MAX as u32)
@@ -2591,6 +2719,9 @@ fn compatibility_issues(wb: &Workbook, include_reports: bool) -> Vec<String> {
         has_watermark |= sh.page.watermark.is_active();
         has_over_breaks |= sh.page.row_breaks.iter().any(|&r| r > u16::MAX as u32)
             || sh.page.col_breaks.iter().any(|&c| c > u8::MAX as u32);
+    }
+    if bad_sheet_name {
+        warns.push("存在为空或超过 31 个 UTF-16 码元的工作表名称，将无法保存为 .xls，请缩短表名或另存为 .xlsx".into());
     }
     if over_bounds {
         warns.push("存在超出 .xls 上限（65536 行 / 256 列）的数据，将无法保存为 .xls".into());
@@ -2797,6 +2928,14 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
         bail!(".xls 最多 255 张工作表");
     }
     for sheet in &wb.sheets {
+        let name_u16_len = sheet.name.encode_utf16().count();
+        if !(1..=31).contains(&name_u16_len) {
+            bail!(
+                "工作表名称「{}」长度为 {} 个 UTF-16 码元，超出 .xls 限制（1–31），请缩短表名或另存为 .xlsx",
+                sheet.name,
+                name_u16_len
+            );
+        }
         let cells_over = sheet
             .used_bounds()
             .is_some_and(|(_, _, max_r, max_c)| max_r > u16::MAX as u32 || max_c > u8::MAX as u32);
@@ -3152,9 +3291,21 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
             prefix[globals + 4 + 12..globals + 4 + 14].copy_from_slice(&w16(tab));
         }
         if typ==0x0042 && let Some(f)=&wb.file_sharing {
-            let mut body=w16(f.read_only_recommended as u16).to_vec();
+            const MAX_FILESHARING_USER_UTF16: usize = 54;
+            let user_name = truncate_utf16_boundary(&f.user_name, MAX_FILESHARING_USER_UTF16);
+            let encoded_user = encode_xl_unicode_str_checked(
+                user_name,
+                MAX_BIFF_BODY - 4,
+                "文件共享用户名过长，超出 BIFF8 FILESHARING 记录 8224 字节上限",
+            )?;
+            let mut body = Vec::with_capacity(4 + encoded_user.len());
+            body.extend_from_slice(&w16(f.read_only_recommended as u16));
             body.extend_from_slice(&w16(f.verifier.legacy.unwrap_or(0)));
-            body.extend_from_slice(&unicode_str(&f.user_name));
+            body.extend_from_slice(&encoded_user);
+            anyhow::ensure!(
+                body.len() <= MAX_BIFF_BODY,
+                "文件共享记录超出 BIFF8 8224 字节上限"
+            );
             rec(&mut g,0x005b,&body);
         }
         if let Some(p)=&wb.protection {
@@ -3208,9 +3359,18 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
         crate::xls_style::MAX_CUSTOM_FORMATS
     );
     for (id, code) in &tables.formats {
-        let mut b = Vec::with_capacity(5 + code.len() * 2);
+        let encoded = encode_xl_unicode_str_checked(
+            code,
+            MAX_BIFF_BODY - 2,
+            "自定义数字格式过长，超出 BIFF8 FORMAT 记录 8224 字节上限",
+        )?;
+        let mut b = Vec::with_capacity(2 + encoded.len());
         b.extend_from_slice(&w16(*id));
-        push_unicode_str(&mut b, code);
+        b.extend_from_slice(&encoded);
+        anyhow::ensure!(
+            b.len() <= MAX_BIFF_BODY,
+            "自定义数字格式过长，超出 BIFF8 FORMAT 记录 8224 字节上限"
+        );
         rec(&mut g, FORMAT, &b);
     }
     for body in &tables.fonts.added {
@@ -3230,9 +3390,11 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
             crate::SheetVisibility::Hidden => 1,
             crate::SheetVisibility::VeryHidden => 2,
         }));
-        b.push(s.name.encode_utf16().count().min(31) as u8);
+        let units: Vec<u16> = s.name.encode_utf16().collect();
+        debug_assert!((1..=31).contains(&units.len()));
+        b.push(units.len() as u8);
         b.push(1);
-        for u in s.name.encode_utf16().take(31) {
+        for u in units {
             b.extend_from_slice(&u.to_le_bytes());
         }
         patch_at.push(g.len() + 4);
@@ -3255,13 +3417,7 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
         // 1.. 外部簿：ctab + 文件名 + 各表名 + EXTERNNAME + XCT/CRN 缓存
         let book_filters = (!externs.books.is_empty()).then(|| crate::xlinks::build_book_filters(wb));
         for b in &externs.books {
-            let mut sb = Vec::new();
-            sb.extend_from_slice(&w16(b.sheets.len().min(65535) as u16));
-            sb.extend_from_slice(&unicode_str(&b.file));
-            for s in &b.sheets {
-                sb.extend_from_slice(&unicode_str(s));
-            }
-            rec(&mut g, SUPBOOK, &sb);
+            emit_external_supbook(&mut g, b)?;
             let mut same_name = wb
                 .links
                 .iter()
@@ -3293,14 +3449,7 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
             rec(&mut g, SUPBOOK, &[0, 0, 1, 0, 0, 0]);
         }
 
-        let mut es = Vec::new();
-        es.extend_from_slice(&w16(externs.entries.len() as u16));
-        for (sup, first, last) in externs.entries.iter() {
-            es.extend_from_slice(&w16(externs.resolved_supbook(*sup)));
-            es.extend_from_slice(&w16(*first));
-            es.extend_from_slice(&w16(*last));
-        }
-        rec(&mut g, EXTERNSHEET, &es);
+        emit_externsheet(&mut g, &externs)?;
     }
 
     // 定义名称 + _xlfn 名（索引必须与 ptgName 一致：先用户名称，再未来函数）
@@ -4794,5 +4943,369 @@ mod tests {
         crate::xlsx::save(&path, &ok_wb).unwrap();
         over_wb.path = Some(path.clone());
         crate::xlsx::save(&path, &over_wb).expect("many colours must not block Ctrl+S");
+    }
+
+    #[test]
+    fn h13_externsheet_splits_across_continue_and_rejects_u16_overflow() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Sheet0".into();
+        for i in 1..54usize {
+            let mut sh = crate::model::Sheet::new(format!("Sheet{i}"));
+            sh.set(0, 0, crate::Cell { value: Value::Number(1.0), formula: None });
+            wb.sheets.push(sh);
+        }
+        wb.sheets[0].set(0, 0, crate::Cell { value: Value::Number(1.0), formula: None });
+
+        // 54 * 53 / 2 = 1431 distinct 3D spans (> 1370 XTI per single EXTERNSHEET record).
+        let mut row = 1u32;
+        for i in 0..54usize {
+            for j in (i + 1)..54usize {
+                wb.sheets[0].set(
+                    row,
+                    0,
+                    crate::Cell {
+                        value: Value::Number((j - i + 1) as f64),
+                        formula: Some(format!("=SUM(Sheet{i}:Sheet{j}!A1)").into()),
+                    },
+                );
+                row += 1;
+            }
+        }
+        assert_eq!(row - 1, 1431);
+
+        let stream = workbook_stream(&wb).expect("1431 XTIs must serialize cleanly via CONTINUE");
+        crate::xls_read::verify_biff8_stream(&stream).expect("verify_biff8_stream");
+
+        // Inspect raw Globals framing: EXTERNSHEET (8222B) + CONTINUE (366B), every rec <= 8224B.
+        let mut pos = 0usize;
+        let mut ext_lens = Vec::new();
+        while pos + 4 <= stream.len() {
+            let typ = u16::from_le_bytes([stream[pos], stream[pos + 1]]);
+            let len = usize::from(u16::from_le_bytes([stream[pos + 2], stream[pos + 3]]));
+            assert!(len <= MAX_BIFF_BODY, "record 0x{typ:04X} exceeded 8224 bytes: {len}");
+            pos += 4 + len;
+            if typ == EXTERNSHEET {
+                ext_lens.push(len);
+                while pos + 4 <= stream.len()
+                    && u16::from_le_bytes([stream[pos], stream[pos + 1]]) == CONTINUE
+                {
+                    let clen = usize::from(u16::from_le_bytes([stream[pos + 2], stream[pos + 3]]));
+                    assert!(clen <= MAX_BIFF_BODY);
+                    ext_lens.push(clen);
+                    pos += 4 + clen;
+                }
+            }
+            if typ == EOF {
+                break;
+            }
+        }
+        assert_eq!(ext_lens, vec![2 + 1370 * 6, (1431 - 1370) * 6]);
+
+        let loaded = crate::xls_read::try_load_biff8(Path::new("h13.xls"), &stream, false, None)
+            .expect("try_load_biff8")
+            .expect("valid BIFF8");
+        assert!(loaded.formulas_complete, "all 1431 continued EXTERNSHEET formulas must decode");
+        assert_eq!(loaded.workbook.sheets[0].formula_of(1, 0), Some("=SUM(Sheet0:Sheet1!A1)"));
+        assert_eq!(loaded.workbook.sheets[0].formula_of(1431, 0), Some("=SUM(Sheet52:Sheet53!A1)"));
+
+        // Direct overflow guard: 65536 XTIs exceeds u16::MAX and must fail explicitly.
+        let mut too_many = crate::xls_formula::Externs::default();
+        for first in 0..256u16 {
+            for last in 0..256u16 {
+                too_many.add(0, first, last);
+            }
+        }
+        assert_eq!(too_many.entries.len(), 65_536);
+        let mut out = Vec::new();
+        assert!(
+            emit_externsheet(&mut out, &too_many).is_err(),
+            "65536 XTIs must return Err instead of wrapping u16"
+        );
+    }
+
+    #[test]
+    fn h14_external_supbook_splits_across_continue_and_rejects_oversized_string() {
+        let mut wb = Workbook::new_blank();
+        let ext_sheets: Vec<String> = (0..140)
+            .map(|i| format!("预算明细工作表名称示例甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午{:03}", i))
+            .collect();
+        let first_sheet = ext_sheets[0].clone();
+        let last_sheet = ext_sheets[139].clone();
+
+        let mut cache = crate::xlinks::ExternalCache::new();
+        cache.insert((0, 0, 0), Value::Number(123.5));
+        cache.insert((139, 0, 0), Value::Number(987.25));
+        wb.links.push(crate::xlinks::ExternalBook {
+            index: 1,
+            part: String::new(),
+            target: "预算总表.xls".into(),
+            abs: None,
+            sheets: ext_sheets.clone(),
+            defined_names: Vec::new(),
+            cache,
+            refreshed: false,
+        });
+        wb.sheets[0].set(
+            0,
+            0,
+            crate::Cell {
+                value: Value::Number(123.5),
+                formula: Some(format!("='[预算总表.xls]{first_sheet}'!A1").into()),
+            },
+        );
+        wb.sheets[0].set(
+            1,
+            0,
+            crate::Cell {
+                value: Value::Number(987.25),
+                formula: Some(format!("='[预算总表.xls]{last_sheet}'!A1").into()),
+            },
+        );
+
+        let stream = workbook_stream(&wb).expect("140 CJK sheet SUPBOOK must split across CONTINUE");
+        crate::xls_read::verify_biff8_stream(&stream).expect("verify_biff8_stream");
+
+        // Confirm external SUPBOOK emitted CONTINUE chunks and every record stays <= 8224B.
+        let mut pos = 0usize;
+        let mut ext_supbook_chunks = 0usize;
+        while pos + 4 <= stream.len() {
+            let typ = u16::from_le_bytes([stream[pos], stream[pos + 1]]);
+            let len = usize::from(u16::from_le_bytes([stream[pos + 2], stream[pos + 3]]));
+            assert!(len <= MAX_BIFF_BODY, "record 0x{typ:04X} exceeded 8224 bytes: {len}");
+            let body = &stream[pos + 4..pos + 4 + len];
+            pos += 4 + len;
+            if typ == SUPBOOK && !(len == 4 && (body[2..4] == [0x01, 0x04] || body[2..4] == [0x01, 0x3A])) {
+                ext_supbook_chunks += 1;
+                while pos + 4 <= stream.len()
+                    && u16::from_le_bytes([stream[pos], stream[pos + 1]]) == CONTINUE
+                {
+                    let clen = usize::from(u16::from_le_bytes([stream[pos + 2], stream[pos + 3]]));
+                    assert!(clen <= MAX_BIFF_BODY);
+                    ext_supbook_chunks += 1;
+                    pos += 4 + clen;
+                }
+            }
+            if typ == EOF {
+                break;
+            }
+        }
+        assert!(
+            ext_supbook_chunks >= 2,
+            "140 CJK sheet names must span SUPBOOK + CONTINUE, got {ext_supbook_chunks} chunks"
+        );
+
+        let loaded = crate::xls_read::try_load_biff8(Path::new("h14.xls"), &stream, false, None)
+            .expect("try_load_biff8")
+            .expect("valid BIFF8");
+        assert!(loaded.formulas_complete);
+        let mut re = loaded.workbook;
+        assert_eq!(re.links.len(), 1);
+        assert_eq!(re.links[0].sheets.len(), 140);
+        assert_eq!(re.links[0].sheets[0], first_sheet);
+        assert_eq!(re.links[0].sheets[139], last_sheet);
+        crate::formula::recalc_all(&mut re);
+        assert_eq!(re.sheets[0].value(0, 0), Value::Number(123.5));
+        assert_eq!(re.sheets[0].value(1, 0), Value::Number(987.25));
+
+        // Oversized individual filename or sheet name must return explicit Err (never wrap u16).
+        let mut scratch = Vec::new();
+        assert!(
+            emit_external_supbook(
+                &mut scratch,
+                &crate::xls_formula::BookSheets {
+                    file: "表".repeat(4110),
+                    sheets: vec!["S1".into()],
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            emit_external_supbook(
+                &mut scratch,
+                &crate::xls_formula::BookSheets {
+                    file: "ok.xls".into(),
+                    sheets: vec!["页".repeat(4111)],
+                },
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn m8_sheet_name_utf16_limit_enforced_without_surrogate_split() {
+        // 30 ASCII + 1 emoji = 31 chars but 32 UTF-16 code units -> must be rejected up front.
+        let mut over = Workbook::new_blank();
+        over.sheets[0].name = format!("{}😀", "A".repeat(30));
+        assert_eq!(over.sheets[0].name.chars().count(), 31);
+        assert_eq!(over.sheets[0].name.encode_utf16().count(), 32);
+        assert!(
+            workbook_stream(&over).is_err(),
+            "sheet name with 32 UTF-16 code units must fail instead of splitting surrogate pair"
+        );
+        assert!(
+            compatibility_issues(&over, true)
+                .iter()
+                .any(|w| w.contains("31")),
+            "compatibility_issues must warn on >31 UTF-16 sheet name"
+        );
+
+        // Empty sheet name -> rejected.
+        let mut empty = Workbook::new_blank();
+        empty.sheets[0].name.clear();
+        assert!(workbook_stream(&empty).is_err(), "empty sheet name must fail");
+
+        // 29 ASCII + 1 emoji = 31 UTF-16 code units -> accepted and roundtrips intact.
+        let mut ok = Workbook::new_blank();
+        let valid_name = format!("{}😀", "A".repeat(29));
+        assert_eq!(valid_name.encode_utf16().count(), 31);
+        ok.sheets[0].name = valid_name.clone();
+        let stream = workbook_stream(&ok).expect("31 UTF-16 code unit name must succeed");
+        crate::xls_read::verify_biff8_stream(&stream).expect("verify_biff8_stream");
+        let re = crate::xls_read::try_load_biff8(Path::new("m8.xls"), &stream, false, None)
+            .unwrap()
+            .unwrap()
+            .workbook;
+        assert_eq!(re.sheets[0].name, valid_name);
+    }
+
+    #[test]
+    fn m9_font_name_surrogate_safe_truncation_and_height_clamping() {
+        // Direct font_body checks: surrogate boundary at 31, huge name (>255), height clamp 20..=8191.
+        let surrogate_key = FontKey {
+            name: format!("{}😀", "A".repeat(30)),
+            size: 20_000,
+            bold: false,
+            italic: false,
+            underline: 0,
+            strikethrough: false,
+            vert_align: 0,
+            color: 0,
+        };
+        let body = font_body(&surrogate_key);
+        assert_eq!(u16::from_le_bytes([body[0], body[1]]), 8191, "dyHeight must clamp to 8191");
+        assert_eq!(body[14], 30, "cch must drop surrogate pair straddling unit 31");
+        assert_eq!(body.len(), 16 + 30 * 2, "cch must strictly match emitted UTF-16 bytes");
+        let units: Vec<u16> = body[16..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(String::from_utf16(&units).expect("valid UTF-16"), "A".repeat(30));
+
+        let huge_key = FontKey {
+            name: "B".repeat(300),
+            size: 5,
+            ..surrogate_key
+        };
+        let huge_body = font_body(&huge_key);
+        assert_eq!(u16::from_le_bytes([huge_body[0], huge_body[1]]), 20, "dyHeight must clamp to 20");
+        assert_eq!(huge_body[14], 31);
+        assert_eq!(huge_body.len(), 16 + 31 * 2);
+
+        // Full workbook roundtrip through Tables::font -> workbook_stream -> xls_read.
+        let mut wb = Workbook::new_blank();
+        let sid_big = wb.styles.intern(CellStyle {
+            font: format!("{}😀", "F".repeat(30)),
+            size: 500.0,
+            ..Default::default()
+        });
+        let sid_tiny = wb.styles.intern(CellStyle {
+            font: "宋体".into(),
+            size: 0.25,
+            ..Default::default()
+        });
+        wb.sheets[0].set(0, 0, crate::Cell { value: Value::Number(1.0), formula: None });
+        wb.sheets[0].set_style(0, 0, sid_big);
+        wb.sheets[0].set(1, 0, crate::Cell { value: Value::Number(2.0), formula: None });
+        wb.sheets[0].set_style(1, 0, sid_tiny);
+
+        let stream = workbook_stream(&wb).expect("clamped font must serialize cleanly");
+        crate::xls_read::verify_biff8_stream(&stream).expect("verify_biff8_stream");
+
+        // Verify emitted FONT records in Globals carry clamped dyHeight (8191 and 20) and cch <= 31.
+        let mut pos = 0usize;
+        let mut saw_8191 = false;
+        let mut saw_20 = false;
+        while pos + 4 <= stream.len() {
+            let typ = u16::from_le_bytes([stream[pos], stream[pos + 1]]);
+            let len = usize::from(u16::from_le_bytes([stream[pos + 2], stream[pos + 3]]));
+            let body = &stream[pos + 4..pos + 4 + len];
+            pos += 4 + len;
+            if typ == FONT {
+                let height = u16::from_le_bytes([body[0], body[1]]);
+                assert!((20..=8191).contains(&height), "FONT dyHeight out of MS-XLS bounds: {height}");
+                if height == 8191 {
+                    saw_8191 = true;
+                    assert_eq!(body[14], 30);
+                    assert_eq!(body.len(), 16 + 30 * 2);
+                } else if height == 20 {
+                    saw_20 = true;
+                }
+            }
+            if typ == EOF {
+                break;
+            }
+        }
+        assert!(saw_8191 && saw_20, "expected clamped 8191 and 20 twip FONT records");
+
+        let re = crate::xls_read::try_load_biff8(Path::new("m9.xls"), &stream, false, None)
+            .unwrap()
+            .unwrap()
+            .workbook;
+        let st_big = re.styles.get(re.sheets[0].style_of(0, 0));
+        assert_eq!(st_big.font, "F".repeat(30));
+        // xls_style quantizes dyHeight/20.0 to 0.25pt: 8191/20 = 409.55 -> 409.5.
+        assert!((st_big.size - 409.5).abs() < 1e-4, "size={}", st_big.size);
+        let st_tiny = re.styles.get(re.sheets[0].style_of(1, 0));
+        assert!((st_tiny.size - 1.0).abs() < 1e-4, "size={}", st_tiny.size);
+    }
+
+    #[test]
+    fn l3_format_and_filesharing_enforce_biff8_limits() {
+        // FORMAT > 8224 bytes (4110 CJK UTF-16 units or 8220 ASCII bytes) must return explicit Err.
+        for bad_fmt in ["元".repeat(4110), "0".repeat(8220)] {
+            let mut wb = Workbook::new_blank();
+            let sid = wb.styles.intern(CellStyle {
+                format: bad_fmt,
+                ..Default::default()
+            });
+            wb.sheets[0].set(0, 0, crate::Cell { value: Value::Number(1.0), formula: None });
+            wb.sheets[0].set_style(0, 0, sid);
+            assert!(
+                workbook_stream(&wb).is_err(),
+                "oversized FORMAT record must return explicit Err"
+            );
+        }
+
+        // Exact max FORMAT lengths (4109 CJK -> 8223B, 8219 ASCII -> 8224B) pass verify_biff8_stream.
+        for ok_fmt in ["元".repeat(4109), "0".repeat(8219)] {
+            let mut wb = Workbook::new_blank();
+            let sid = wb.styles.intern(CellStyle {
+                format: ok_fmt,
+                ..Default::default()
+            });
+            wb.sheets[0].set(0, 0, crate::Cell { value: Value::Number(1.0), formula: None });
+            wb.sheets[0].set_style(0, 0, sid);
+            let stream = workbook_stream(&wb).expect("exact-max FORMAT must succeed");
+            crate::xls_read::verify_biff8_stream(&stream).expect("verify_biff8_stream");
+        }
+
+        // FILESHARING.user_name capped surrogate-safely to <= 54 UTF-16 units (MS-XLS §2.4.115).
+        for (input_user, expected_user) in [
+            (format!("{}😀", "u".repeat(53)), "u".repeat(53)),
+            ("中".repeat(5000), "中".repeat(54)),
+        ] {
+            let mut wb = Workbook::new_blank();
+            wb.file_sharing = Some(crate::file_sharing::FileSharing::new(true, input_user, None));
+            let stream = workbook_stream(&wb).expect("FILESHARING with long user_name must cap safely");
+            crate::xls_read::verify_biff8_stream(&stream).expect("verify_biff8_stream");
+            let re = crate::xls_read::try_load_biff8(Path::new("l3.xls"), &stream, false, None)
+                .unwrap()
+                .unwrap()
+                .workbook;
+            let fs = re.file_sharing.expect("FILESHARING roundtripped");
+            assert!(fs.read_only_recommended);
+            assert_eq!(fs.user_name, expected_user);
+            assert!(fs.user_name.encode_utf16().count() <= 54);
+        }
     }
 }

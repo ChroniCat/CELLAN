@@ -535,7 +535,25 @@ fn needs_autofilter12(filter: &Filter, col: u32) -> bool {
         || filter.allows.get(&col).is_some_and(|set| set.len() > 2 || set.iter().any(|v| pattern_has_wildcard(v)))
 }
 
+/// True iff an `AUTOFILTER12` column is within Excel's `MAX_TICKED` (10,000) limits and carries
+/// only valid date groups so the emitted record is accepted by Excel and `parse_autofilter12`.
+fn autofilter12_within_limits(filter: &Filter, col: u32) -> bool {
+    let val_count = filter.allows.get(&col).map_or(0, HashSet::len);
+    let date_count = filter.date_groups.get(&col).map_or(0, Vec::len);
+    let dates_ok = filter
+        .date_groups
+        .get(&col)
+        .is_none_or(|dates| dates.iter().all(date_group_ok));
+    (val_count > 0 || date_count > 0)
+        && val_count <= MAX_TICKED
+        && date_count <= MAX_TICKED
+        && dates_ok
+}
+
 fn emit_autofilter12(filter: &Filter, col: u32, emit: &mut dyn FnMut(u16, &[u8])) {
+    if !autofilter12_within_limits(filter, col) {
+        return;
+    }
     let (r1, c1, r2, c2) = filter.range;
     let header = |tag: u16| {
         let mut out = Vec::with_capacity(60);
@@ -956,7 +974,15 @@ pub(crate) fn encode_filter_database_names(wb: &Workbook, externs: &mut Externs)
 }
 
 fn encode_unicode_no_cch(s: &str, out: &mut Vec<u8>) -> u8 {
-    let units: Vec<u16> = s.encode_utf16().take(255).collect();
+    let mut units = Vec::new();
+    let mut buf = [0u16; 2];
+    for ch in s.chars() {
+        let encoded = ch.encode_utf16(&mut buf);
+        if units.len() + encoded.len() > 255 {
+            break;
+        }
+        units.extend_from_slice(encoded);
+    }
     if units.is_empty() {
         return 0;
     }
@@ -1153,12 +1179,16 @@ pub(crate) fn encode_sheet_autofilter(
 
     let mut active_cols: BTreeSet<u32> = BTreeSet::new();
     for (&col, set) in f.allows.iter() {
-        if col >= c1 && col <= c2 && !set.is_empty() {
+        if col >= c1
+            && col <= c2
+            && !set.is_empty()
+            && (!needs_autofilter12(f, col) || autofilter12_within_limits(f, col))
+        {
             active_cols.insert(col);
         }
     }
     for (&col, dates) in &f.date_groups {
-        if col >= c1 && col <= c2 && !dates.is_empty() {
+        if col >= c1 && col <= c2 && !dates.is_empty() && autofilter12_within_limits(f, col) {
             active_cols.insert(col);
         }
     }
@@ -1711,5 +1741,93 @@ mod tests {
         let decoded = decoded.unwrap();
         assert_eq!(decoded.criteria.get(&0), Some(&Criterion::between("10", "50")));
         assert!(decoded.hidden_rows(&wb.sheets[0]).is_empty());
+    }
+
+    #[test]
+    fn l4_autofilter_surrogate_safe_truncation_and_max_ticked_guard() {
+        // 1) encode_unicode_no_cch must never split a surrogate pair at the 255 UTF-16 limit.
+        let ascii_surrogate = format!("{}😀", "a".repeat(254));
+        let mut out_ascii = Vec::new();
+        let cch_ascii = encode_unicode_no_cch(&ascii_surrogate, &mut out_ascii);
+        assert_eq!(cch_ascii, 254);
+        assert_eq!(out_ascii[0], 0, "dropped emoji leaves pure compressed ASCII");
+        assert_eq!(out_ascii.len(), 1 + 254);
+
+        let cjk_surrogate = format!("{}😀", "中".repeat(254));
+        let mut out_cjk = Vec::new();
+        let cch_cjk = encode_unicode_no_cch(&cjk_surrogate, &mut out_cjk);
+        assert_eq!(cch_cjk, 254);
+        assert_eq!(out_cjk[0], 1);
+        assert_eq!(out_cjk.len(), 1 + 254 * 2);
+        let units_cjk: Vec<u16> = out_cjk[1..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(
+            String::from_utf16(&units_cjk).expect("must be valid UTF-16 without orphan surrogate"),
+            "中".repeat(254)
+        );
+
+        let exact_fit = format!("{}😀", "a".repeat(253));
+        let mut out_fit = Vec::new();
+        let cch_fit = encode_unicode_no_cch(&exact_fit, &mut out_fit);
+        assert_eq!(cch_fit, 255);
+        assert_eq!(out_fit[0], 1);
+        let units_fit: Vec<u16> = out_fit[1..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(String::from_utf16(&units_fit).expect("valid surrogate pair"), exact_fit);
+
+        // 2) Columns exceeding MAX_TICKED (10_000) must be skipped rather than emitting invalid AUTOFILTER12.
+        let over_vals: HashSet<String> = (0..=MAX_TICKED).map(|i| format!("V{i}")).collect();
+        assert_eq!(over_vals.len(), MAX_TICKED + 1);
+
+        let mut wb = Workbook::new_blank();
+        let mut f = Filter::new(0, 0, 5, 1);
+        f.allows.insert(0, over_vals.clone());
+        f.allows.insert(
+            1,
+            HashSet::from(["Alpha".into(), "Beta".into(), "Gamma".into()]),
+        );
+        wb.sheets[0].filter = Some(f.clone());
+        assert!(!can_write_sheet(&wb.sheets[0]));
+
+        // Direct emit_autofilter12 on the oversized column emits nothing.
+        let mut direct_emitted = Vec::new();
+        emit_autofilter12(&f, 0, &mut |tag, body| {
+            direct_emitted.push((tag, body.to_vec()));
+        });
+        assert!(direct_emitted.is_empty(), "oversized AUTOFILTER12 column must emit zero records");
+
+        // encode_sheet_autofilter skips col 0 cleanly and still emits col 1's valid AUTOFILTER12.
+        let mut emitted = Vec::new();
+        encode_sheet_autofilter(&wb.sheets[0], &mut |tag, body| {
+            if tag != CONTINUEFRT12 {
+                assert!(
+                    is_modeled_filter_record(tag, body),
+                    "emitted record 0x{tag:04X} must be valid and modeled"
+                );
+            }
+            emitted.push((tag, body.to_vec()));
+        });
+        let stream = wrap_sheet_records(&emitted);
+        let (decoded, all_modeled) = decode_sheet_autofilter(&stream, Some((0, 0, 5, 1)));
+        assert!(all_modeled, "emitted AutoFilter stream must decode cleanly");
+        let decoded = decoded.expect("filter present");
+        assert!(!decoded.allows.contains_key(&0), "oversized col 0 must be omitted");
+        assert_eq!(
+            decoded.allows.get(&1),
+            Some(&HashSet::from(["Alpha".into(), "Beta".into(), "Gamma".into()]))
+        );
+
+        // When the only filtered column exceeds MAX_TICKED, no FILTERMODE/AUTOFILTER/AUTOFILTER12 is emitted.
+        let mut only_over = Workbook::new_blank();
+        let mut f_only = Filter::new(0, 0, 5, 0);
+        f_only.allows.insert(0, over_vals);
+        only_over.sheets[0].filter = Some(f_only);
+        let mut tags = Vec::new();
+        encode_sheet_autofilter(&only_over.sheets[0], &mut |tag, _| tags.push(tag));
+        assert_eq!(tags, vec![AUTOFILTERINFO]);
     }
 }

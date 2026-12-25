@@ -747,11 +747,14 @@ pub fn preflight_biff_stream(stream: &[u8]) -> BiffPreflight {
                     }
                 }
                 SUPBOOK => {
-                    let is_self = body.len() == 4 && body[2..4] == [0x01, 0x04];
-                    let is_addin = body.len() == 4 && body[2..4] == [0x01, 0x3A];
-                    if !is_self && !is_addin && !crate::xls_formula::is_same_sheet_supbook(body) {
+                    let (payload, after) = assemble_continued(stream, body_start, len);
+                    let is_self = payload.len() == 4 && payload[2..4] == [0x01, 0x04];
+                    let is_addin = payload.len() == 4 && payload[2..4] == [0x01, 0x3A];
+                    if !is_self && !is_addin && !crate::xls_formula::is_same_sheet_supbook(&payload) {
                         out.has_external_links = true;
                     }
+                    i = after;
+                    continue;
                 }
                 0x0050 | 0x0051 | 0x0052 | 0x01AD | 0x01B5 | 0x0876 | 0x0801 => {
                     out.has_external_links = true;
@@ -887,6 +890,65 @@ fn read_continued_xl_unicode_string(
         input.chars(usize::from(cch), flags & 1 != 0, u16_scratch)
     });
     (text, input.after)
+}
+
+/// 解析可能跨 `CONTINUE (0x003C)` 续接的 `SUPBOOK (0x01AE)` 记录：
+/// 无 `CONTINUE` 时走零分配快路径；带 `CONTINUE` 时同时兼容 `XLUnicodeString` 边界分片
+/// 与字符串内部续接分片（MS-XLS §2.4.271）。
+fn parse_supbook_with_continuations(
+    stream: &[u8],
+    body_start: usize,
+    len: usize,
+    u16_scratch: &mut Vec<u16>,
+) -> (DecodedSupBook, usize) {
+    let body_end = (body_start + len).min(stream.len());
+    let has_cont = body_end + 4 <= stream.len() && u16le(stream, body_end) == Some(CONTINUE);
+    if !has_cont {
+        return (parse_supbook(&stream[body_start..body_end]), body_end);
+    }
+    let mut input = StringChunks::new(stream, body_start, len, 0);
+    let total_len: usize = input.chunks.iter().map(|c| c.len()).sum();
+    if total_len <= 7 {
+        let (payload, after) = assemble_continued(stream, body_start, len);
+        return (parse_supbook(&payload), after);
+    }
+    let Some(ctab) = input.word() else {
+        return (DecodedSupBook::Unknown, input.after);
+    };
+    let read_str = |input: &mut StringChunks<'_>, scratch: &mut Vec<u16>| -> Option<String> {
+        let cch = usize::from(input.word()?);
+        let flags = input.byte()?;
+        let rich_runs = if flags & 8 != 0 {
+            usize::from(input.word()?)
+        } else {
+            0
+        };
+        let ext_len = if flags & 4 != 0 {
+            input.dword()? as usize
+        } else {
+            0
+        };
+        let text = input.chars(cch, flags & 1 != 0, scratch)?;
+        if rich_runs > 0 {
+            input.runs(rich_runs)?;
+        }
+        if ext_len > 0 {
+            input.bytes(ext_len)?;
+        }
+        Some(text)
+    };
+    let Some(raw_path) = read_str(&mut input, u16_scratch) else {
+        return (DecodedSupBook::Unknown, input.after);
+    };
+    let file = crate::xls_formula::clean_virtual_path(&raw_path);
+    let mut sheets = Vec::with_capacity(usize::from(ctab).min(256));
+    for _ in 0..ctab {
+        let Some(sh) = read_str(&mut input, u16_scratch) else {
+            break;
+        };
+        sheets.push(sh);
+    }
+    (DecodedSupBook::External { file, sheets }, input.after)
 }
 
 /// Character data can change compression mode at CONTINUE. Formatting runs and
@@ -2736,7 +2798,12 @@ fn read_biff8_masked(
             SUPBOOK => {
                 cur_ext_link = None;
                 cur_xct = None;
-                let sb = parse_supbook(body);
+                let (sb, after) = parse_supbook_with_continuations(
+                    stream,
+                    body_start,
+                    len,
+                    &mut u16_scratch,
+                );
                 if let DecodedSupBook::External { file, sheets } = &sb
                     && !file.is_empty()
                     && file != " "
@@ -2756,6 +2823,8 @@ fn read_biff8_masked(
                 }
                 formula_ctx.supbooks.push(sb);
                 formula_ctx.extern_names.push(Vec::new());
+                i = after;
+                continue;
             }
             XCT_REC if body.len() >= 4 => {
                 let ccrn = u16le(body, 0).unwrap() as i16;
@@ -2788,7 +2857,10 @@ fn read_biff8_masked(
                 }
             }
             EXTERNSHEET => {
-                parse_externsheet(body, &mut formula_ctx.extern_sheets);
+                let (payload, after) = assemble_continued(stream, body_start, len);
+                parse_externsheet(&payload, &mut formula_ctx.extern_sheets);
+                i = after;
+                continue;
             }
             NAME_REC => {
                 let (payload, after) = assemble_continued(stream, body_start, len);
@@ -3952,5 +4024,132 @@ mod tests {
         crate::formula::recalc_all(&mut wb);
         assert_eq!(wb.sheet(0).value(0, 0), Value::Number(85.0));
         assert_eq!(wb.sheet(0).value(1, 0), Value::Text("USD".into()));
+    }
+
+    #[test]
+    fn h13_h14_reads_continued_externsheet_and_mid_string_supbook() {
+        use super::{CONTINUE, EXTERNSHEET, FORMULA, SUPBOOK, preflight_biff_stream, try_load_biff8, verify_biff8_stream};
+
+        let rec = |typ: u16, body: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(4 + body.len());
+            out.extend_from_slice(&typ.to_le_bytes());
+            out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            out.extend_from_slice(body);
+            out
+        };
+        let push_wide_xl_str = |buf: &mut Vec<u8>, s: &str| {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            buf.extend_from_slice(&(units.len() as u16).to_le_bytes());
+            buf.push(1);
+            for u in units {
+                buf.extend_from_slice(&u.to_le_bytes());
+            }
+        };
+
+        let mut bof_g = [0u8; 16];
+        bof_g[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_g[2..4].copy_from_slice(&0x0005u16.to_le_bytes());
+        let mut bof_s = [0u8; 16];
+        bof_s[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_s[2..4].copy_from_slice(&0x0010u16.to_le_bytes());
+
+        let mut stream = Vec::new();
+        stream.extend(rec(0x0809, &bof_g));
+
+        // BOUNDSHEET "Local"
+        let bs_patch = stream.len() + 4;
+        let mut bs = Vec::new();
+        bs.extend_from_slice(&0u32.to_le_bytes());
+        bs.extend_from_slice(&0u16.to_le_bytes());
+        bs.push(5);
+        bs.push(0);
+        bs.extend_from_slice(b"Local");
+        stream.extend(rec(0x0085, &bs));
+
+        // External SUPBOOK split MID-STRING across CONTINUE (with continuation grbit=1 byte)
+        // plus a second sheet name in the CONTINUE record.
+        let mut sb_head = Vec::new();
+        sb_head.extend_from_slice(&2u16.to_le_bytes()); // ctab = 2
+        push_wide_xl_str(&mut sb_head, "\x01台账.xls");
+        // Sheet 0 = "第一季度明细" (6 UTF-16 units): write header + first 2 chars in SUPBOOK.
+        let s0_units: Vec<u16> = "第一季度明细".encode_utf16().collect();
+        sb_head.extend_from_slice(&(s0_units.len() as u16).to_le_bytes());
+        sb_head.push(1);
+        for &u in &s0_units[..2] {
+            sb_head.extend_from_slice(&u.to_le_bytes());
+        }
+        stream.extend(rec(SUPBOOK, &sb_head));
+
+        let mut sb_cont = Vec::new();
+        sb_cont.push(1); // BIFF8 mid-string continuation flag (wide UTF-16LE)
+        for &u in &s0_units[2..] {
+            sb_cont.extend_from_slice(&u.to_le_bytes());
+        }
+        push_wide_xl_str(&mut sb_cont, "第二季度汇总");
+        stream.extend(rec(CONTINUE, &sb_cont));
+
+        // EXTERNSHEET split across CONTINUE: header + XTI #0 in EXTERNSHEET, XTI #1 in CONTINUE.
+        let mut es_head = Vec::new();
+        es_head.extend_from_slice(&2u16.to_le_bytes()); // cXTI = 2
+        es_head.extend_from_slice(&0u16.to_le_bytes()); // supbook 0
+        es_head.extend_from_slice(&0i16.to_le_bytes()); // sheet 0
+        es_head.extend_from_slice(&0i16.to_le_bytes());
+        stream.extend(rec(EXTERNSHEET, &es_head));
+
+        let mut es_cont = Vec::new();
+        es_cont.extend_from_slice(&0u16.to_le_bytes()); // supbook 0
+        es_cont.extend_from_slice(&1i16.to_le_bytes()); // sheet 1
+        es_cont.extend_from_slice(&1i16.to_le_bytes());
+        stream.extend(rec(CONTINUE, &es_cont));
+
+        stream.extend(rec(0x000A, &[])); // Globals EOF
+
+        let off = stream.len() as u32;
+        stream[bs_patch..bs_patch + 4].copy_from_slice(&off.to_le_bytes());
+        stream.extend(rec(0x0809, &bof_s));
+
+        let make_formula = |row: u16, ixti: u16| -> Vec<u8> {
+            let mut rgce = Vec::new();
+            rgce.push(0x5A); // PtgRef3dV
+            rgce.extend_from_slice(&ixti.to_le_bytes());
+            rgce.extend_from_slice(&0u16.to_le_bytes()); // row 0
+            rgce.extend_from_slice(&0u16.to_le_bytes()); // col 0 abs
+            let mut f = Vec::new();
+            f.extend_from_slice(&row.to_le_bytes());
+            f.extend_from_slice(&0u16.to_le_bytes());
+            f.extend_from_slice(&0u16.to_le_bytes());
+            f.extend_from_slice(&0.0f64.to_le_bytes());
+            f.extend_from_slice(&0u16.to_le_bytes());
+            f.extend_from_slice(&0u32.to_le_bytes());
+            f.extend_from_slice(&(rgce.len() as u16).to_le_bytes());
+            f.extend_from_slice(&rgce);
+            rec(FORMULA, &f)
+        };
+        stream.extend(make_formula(0, 0));
+        stream.extend(make_formula(1, 1));
+        stream.extend(rec(0x000A, &[]));
+
+        verify_biff8_stream(&stream).expect("verify_biff8_stream");
+        let diag = preflight_biff_stream(&stream);
+        assert!(diag.has_external_links);
+
+        let loaded = try_load_biff8(std::path::Path::new("continued.xls"), &stream, false, None)
+            .expect("try_load_biff8")
+            .expect("valid BIFF8");
+        assert!(loaded.formulas_complete);
+        assert_eq!(loaded.workbook.links.len(), 1);
+        assert_eq!(loaded.workbook.links[0].target, "台账.xls");
+        assert_eq!(
+            loaded.workbook.links[0].sheets,
+            vec!["第一季度明细".to_string(), "第二季度汇总".to_string()]
+        );
+        assert_eq!(
+            loaded.workbook.sheets[0].formula_of(0, 0),
+            Some("='[台账.xls]第一季度明细'!$A$1")
+        );
+        assert_eq!(
+            loaded.workbook.sheets[0].formula_of(1, 0),
+            Some("='[台账.xls]第二季度汇总'!$A$1")
+        );
     }
 }
