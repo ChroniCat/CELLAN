@@ -3767,7 +3767,8 @@ pub(super) fn call_by_id_in(
             v.sort_by(|a, b| a.total_cmp(b));
             lift_broadcast(&[q_arg], |vals| {
                 let q_f = vals[0].to_number()?;
-                if !q_f.is_finite() || !(0.0..=4.0).contains(&q_f) || v.is_empty() {
+                // 4.5 counts as 4, while -0.5 is below the range.
+                if !q_f.is_finite() || q_f < 0.0 || q_f.trunc() > 4.0 || v.is_empty() {
                     return Err(ErrKind::Num);
                 }
                 let q = q_f.trunc() as i64;

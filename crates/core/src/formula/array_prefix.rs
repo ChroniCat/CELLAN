@@ -2611,6 +2611,12 @@ impl Calc<'_> {
     }
 }
 
+/// A factor that may be applied once to the finished sum. Factors of an ordinary size, such as
+/// `*100` or `*0.0001`, cannot push a row out of range or down to zero.
+fn is_plain_sp_scale(x: f64) -> bool {
+    (1e-12..=1e12).contains(&x.abs())
+}
+
 /// Cross-cell grouped index key for conditional `SUMPRODUCT((col1=k1)*(col2=k2)*val)` /
 /// `SUMPRODUCT(--(col1=k1), val1, val2)` patterns cached in `SharedCalcCaches`.
 pub(super) type SumProductIndexKey = (Vec<RangeKey>, Option<RangeKey>, Vec<(RangeKey, bool)>);
@@ -3059,7 +3065,8 @@ impl SumProductGroupIndex {
                 }
             }
             total_combos = total_combos.saturating_mul(cands.len());
-            if total_combos == 0 || total_combos > 16 {
+            // Each one is a hash lookup, far cheaper than reading every row.
+            if total_combos == 0 || total_combos > 128 {
                 return None;
             }
             cands_per_col.push(cands);
@@ -3248,6 +3255,11 @@ impl SumProductGroupIndex {
             {
                 return None;
             }
+            // The scale is applied once at the end. If a single row could overflow with it, the
+            // rows have to be read one by one.
+            if !(combined_abs * scale).is_finite() {
+                return None;
+            }
             t
         };
 
@@ -3369,8 +3381,7 @@ impl Calc<'_> {
                     false
                 }
             }
-            Node::Number(x) if in_mul && (*x == 1.0 || *x == -1.0) => {
-                // Only unit ±1 scaling preserves exact per-row overflow/underflow/rounding semantics.
+            Node::Number(x) if in_mul && is_plain_sp_scale(*x) => {
                 *scale *= *x;
                 true
             }
@@ -3384,7 +3395,7 @@ impl Calc<'_> {
                         return false;
                     }
                     if let FValue::Number(n) = sv
-                        && (n == 1.0 || n == -1.0)
+                        && is_plain_sp_scale(n)
                     {
                         *scale *= n;
                         true
@@ -3434,7 +3445,7 @@ impl Calc<'_> {
         if self.requested.is_some() || self.aborted {
             return None;
         }
-        if conds.is_empty() || scale == 0.0 {
+        if conds.is_empty() || !is_plain_sp_scale(scale) {
             return None;
         }
 
@@ -3482,14 +3493,22 @@ impl Calc<'_> {
         let ord_interval = if ord_rk.is_some() {
             // Multi-bound fractional intervals (e.g. `>= 0.1+0.2` AND `<= 0.3`) can interact with
             // 2-ULP float equality in ways exact `fold_numeric_bounds` marks empty: bail cleanly.
-            if ord_crits.len() > 1
-                && ord_crits.iter().any(|c| {
-                    matches!(
-                        c.kind,
-                        super::conditional_index::CondCritKind::Number { val, .. }
-                            if val.fract() != 0.0
-                    )
+            // Bounds that are clearly apart cannot.
+            let bounds: Vec<f64> = ord_crits
+                .iter()
+                .filter_map(|c| match c.kind {
+                    super::conditional_index::CondCritKind::Number { val, .. } => Some(val),
+                    _ => None,
                 })
+                .collect();
+            let too_close = |a: f64, b: f64| {
+                (a.fract() != 0.0 || b.fract() != 0.0)
+                    && (a - b).abs() <= a.abs().max(b.abs()) * 1e-9
+            };
+            if bounds
+                .iter()
+                .enumerate()
+                .any(|(i, &a)| bounds[i + 1..].iter().any(|&b| too_close(a, b)))
             {
                 return None;
             }
@@ -4525,6 +4544,42 @@ mod wave3_sumproduct_tests {
         assert_eq!(sh.value(5, 6), Value::Error(ErrKind::Value));
         num_eq(&sh.value(6, 6), 10.0); // row 1: 1*0=0 (text ignored), row 2: 2*5=10
         assert_eq!(sh.value(7, 6), Value::Error(ErrKind::Div0));
+    }
+
+    #[test]
+    fn scaled_fractional_and_many_number_conditions_still_use_the_sumproduct_index() {
+        use std::sync::atomic::Ordering;
+
+        let rows = 1_200u32;
+        let mut wb = Workbook::new_blank();
+        let sh = wb.sheet_mut(0);
+        let num = |v: f64| Cell { value: Value::Number(v), formula: None };
+        for r in 0..rows {
+            let group = if r % 3 == 0 { "x" } else { "y" };
+            sh.set(r, 0, Cell { value: Value::Text(group.into()), formula: None });
+            sh.set(r, 1, num(f64::from(r % 400) + 0.25));
+            sh.set(r, 2, num(f64::from(r % 97)));
+            for c in 0..4 {
+                sh.set(r, 10 + c, num(f64::from(r % 2) + 0.1));
+            }
+        }
+        for k in 0..20 {
+            sh.set(k, 6, fcell("=SUMPRODUCT(($A$1:$A$1200=\"x\")*$C$1:$C$1200*100)"));
+            sh.set(k, 7, fcell("=SUMPRODUCT(($A$1:$A$1200=\"x\")*($B$1:$B$1200>=10.5)*($B$1:$B$1200<=200.5)*$C$1:$C$1200)"));
+            sh.set(k, 8, fcell("=SUMPRODUCT(($K$1:$K$1200=0.1)*($L$1:$L$1200=0.1)*($M$1:$M$1200=0.1)*($N$1:$N$1200=0.1)*$C$1:$C$1200)"));
+        }
+        let hits_before = super::SUMPRODUCT_INDEX_HITS.load(Ordering::Relaxed);
+        recalc_all_force(&mut wb);
+        let hits = super::SUMPRODUCT_INDEX_HITS.load(Ordering::Relaxed) - hits_before;
+        assert!(hits >= 60, "expected every formula to use the index, got {hits}");
+
+        let sum = |keep: &dyn Fn(u32) -> bool| -> f64 {
+            (0..rows).filter(|&r| keep(r)).map(|r| f64::from(r % 97)).sum()
+        };
+        let sh = wb.sheet(0);
+        num_eq(&sh.value(3, 6), sum(&|r| r % 3 == 0) * 100.0);
+        num_eq(&sh.value(3, 7), sum(&|r| r % 3 == 0 && (11..=200).contains(&(r % 400))));
+        num_eq(&sh.value(3, 8), sum(&|r| r % 2 == 0));
     }
 
     #[test]

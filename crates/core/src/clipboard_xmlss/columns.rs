@@ -495,7 +495,9 @@ pub fn sparse_column_xmlss(wb: &Workbook, si: usize, rect: (u32, u32, u32, u32))
             }
             let is_date = *date_style_cache
                 .entry(id)
-                .or_insert_with(|| crate::style::is_date_format(&wb.styles.get(id).format));
+                // Times and durations stay plain numbers: as a DateTime they would carry a day that
+                // moves by 1,462 days between the 1900 and the 1904 date system.
+                .or_insert_with(|| crate::style::is_calendar_format(&wb.styles.get(id).format));
             let cell = sh.get(r, c);
             write_cell(
                 wb,
@@ -694,7 +696,7 @@ mod tests {
         let d_serial = crate::formula::date_to_serial_in(DateSystem::D1900, 2026, 3, 15).unwrap();
         sh.set(0, 0, Cell { value: Value::Number(d_serial), formula: None });
         sh.set_style(0, 0, zh_date);
-        // Time-only serial 0.5 in 1900 system -> 1899-12-31T12:00:00.000 (M9 + M17)
+        // A time without a day stays a number, so it survives a paste into a 1904 workbook.
         sh.set(1, 0, Cell { value: Value::Number(0.5), formula: None });
         sh.set_style(1, 0, time_fmt);
         // Negative serial with date format -> falls back to Number
@@ -710,8 +712,8 @@ mod tests {
             "missing Chinese date DateTime in {xml}"
         );
         assert!(
-            xml.contains("<Data ss:Type=\"DateTime\">1899-12-31T12:00:00.000</Data>"),
-            "missing D1900 time-only DateTime in {xml}"
+            xml.contains("<Data ss:Type=\"Number\">0.5</Data>"),
+            "a time must stay a number in {xml}"
         );
         assert!(
             xml.contains("<Data ss:Type=\"Number\">-5</Data>"),

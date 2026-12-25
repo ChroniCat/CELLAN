@@ -485,6 +485,7 @@ pub(crate) fn start_update_install(host: &mut impl DocIoHost, ctx: &egui::Contex
     a.update_ui.checking = false;
     a.update_ui.error = None;
     a.update_ui.downloading = true;
+    a.update_ui.installing = false;
     a.update_ui.progress = Some((0, avail.manifest.size.max(1)));
 
     if let update::UpdateSource::CollabPeer { peer_site, .. } = &avail.source {
@@ -525,7 +526,12 @@ pub(crate) fn start_update_install(host: &mut impl DocIoHost, ctx: &egui::Contex
                     wake_prog.request_repaint();
                 }
             })
-            .and_then(|verified_path| update::install_in_place(&verified_path))
+            .and_then(|verified_path| {
+                // From here on the program file is replaced, so cancelling is no longer offered.
+                let _ = tx.send(UpdateWorkerMsg::Installing);
+                wake.request_repaint();
+                update::install_in_place(&verified_path)
+            })
         }))
         .unwrap_or_else(|_| Err("安装更新后台线程异常退出".into()));
 
@@ -841,7 +847,9 @@ pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
         if update_rx_disconnected {
             a.update_ui.rx = None;
             if (a.update_ui.checking || a.update_ui.downloading)
-                && msgs.iter().all(|m| matches!(m, UpdateWorkerMsg::Progress { .. }))
+                && msgs.iter().all(|m| {
+                    matches!(m, UpdateWorkerMsg::Progress { .. } | UpdateWorkerMsg::Installing)
+                })
             {
                 msgs.push(UpdateWorkerMsg::Failed("检查或下载更新意外中断，请重试".into()));
             }
@@ -939,6 +947,7 @@ pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
             UpdateWorkerMsg::Progress { received, total } => {
                 host.io_mut().1.update_ui.progress = Some((received, total));
             }
+            UpdateWorkerMsg::Installing => host.io_mut().1.update_ui.installing = true,
             UpdateWorkerMsg::InstalledInPlace { version } => {
                 {
                     let (_, a) = host.io_mut();

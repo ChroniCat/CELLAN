@@ -42,7 +42,7 @@ app-bin office_clipboard::audit_regression_tests::m5_retry_open_loop_retries_wit
 app-bin office_clipboard::audit_regression_tests::m16_build_xmlss_rows_maps_all_border_styles_via_core_truth_source
 app-bin office_clipboard::audit_regression_tests::m17_build_xmlss_rows_exports_chinese_dot_time_dates_date1904_and_non_finite_error
 app-bin office_clipboard::audit_regression_tests::m18_build_xmlss_rows_million_row_style_span_emits_compact_runs_without_expanding
-app-bin office_clipboard::delayed::tests::m6_cropped_used_bounds_and_clipboard_text_cap_all_large_selections
+app-bin office_clipboard::delayed::tests::m6_cropped_used_bounds_and_clipboard_text_cap_only_unrenderable_selections
 app-bin office_clipboard::delayed::tests::l5_delayed_exit_loop_prevents_double_destroy_and_handles_set_timer_failure
 # --- Slice 5: Native GDI printing chunked ExtTextOutW, rotated limits, coordinate clamping & DIB guards (H7, M7, L6-L7) ---
 app-bin native_print::tests::utf16_gdi_chunks_handles_boundaries_surrogates_and_32767_limit

@@ -481,6 +481,9 @@ impl SheetApp {
                 removed_after: self.wb.pivots_removed_parts.clone(),
             },
         );
+        if self.pivot_edit_refused() {
+            return Err(self.status.clone());
+        }
         self.load_sheet_view(first);
         self.sel = (0, 0);
         self.sel_end = self.sel;

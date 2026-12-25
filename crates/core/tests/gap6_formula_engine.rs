@@ -239,8 +239,8 @@ fn sort_multikey_text_regex_date_ols_dbcs_numberstring_accrint_and_dsum_formula(
     assert_eq!(txt_at(&wb, 0, 2, 0), "c");
     assert_eq!(txt_at(&wb, 0, 2, 1), "N/A");
     assert_eq!(txt_at(&wb, 0, 4, 5), "12");
-    assert_eq!(txt_at(&wb, 0, 4, 6), "34");
-    assert_eq!(txt_at(&wb, 0, 4, 7), "56");
+    assert_eq!(txt_at(&wb, 0, 5, 5), "34");
+    assert_eq!(txt_at(&wb, 0, 6, 5), "56");
     assert_eq!(txt_at(&wb, 0, 5, 0), "a1 b2 cX");
     assert_eq!(num_at(&wb, 0, 6, 0), 4.0); // Jan 1..7 2026: Thu 1(hol), Fri 2, Mon 5, Tue 6, Wed 7 => 4
     // Jan 1 2026 (Thu) + 1 workday skipping Fri Jan 2 => Mon Jan 5 (46027)

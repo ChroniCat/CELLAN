@@ -550,6 +550,9 @@ impl SheetApp {
                         removed_after: self.wb.pivots_removed_parts.clone(),
                     },
                 );
+                if self.pivot_edit_refused() {
+                    return;
+                }
             }
         } else {
             self.pivot_ui.pending_undo_pivots_before = Some(pivots_before);
@@ -822,7 +825,7 @@ impl SheetApp {
                     removed_after: self.wb.pivots_removed_parts.clone(),
                 },
             );
-            return true;
+            return !self.pivot_edit_refused();
         }
         false
     }

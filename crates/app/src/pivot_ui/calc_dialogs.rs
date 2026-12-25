@@ -242,6 +242,10 @@ impl SheetApp {
                 removed_after: self.wb.pivots_removed_parts.clone(),
             },
         );
+        if self.pivot_edit_refused() {
+            self.load_sheet_view(focus.0);
+            return;
+        }
         self.status = if en {
             format!("Listed PivotTable formulas on worksheet \"{sh_name}\"")
         } else {

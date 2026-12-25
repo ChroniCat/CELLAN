@@ -2369,6 +2369,9 @@ impl SheetApp {
     /// Commit a pre-applied `PivotUndoEdit` as a unified `Entry::Tx(TxDelta::Pivot)`
     /// through [`Self::finalize_local_commit`] (including coordinate-epoch & transient
     /// pivot popup cleanup when `!edit.inserted_sheets.is_empty()`).
+    ///
+    /// Check [`Self::pivot_edit_refused`] afterwards: a refused edit has been taken back, together
+    /// with any new sheet, and `status` holds the reason.
     pub(crate) fn commit_pivot_tx(
         &mut self,
         label: impl Into<String>,
@@ -2389,6 +2392,7 @@ impl SheetApp {
         let entry_id = self
             .finalize_local_commit(commit, LocalCommitOptions::local_only())
             .entry_id;
+        self.doc.collab.shift_intro.pivot_refused = false;
         if let Some((patch, base_sheets)) = sync_payload {
             self.broadcast_pivot_sync(patch, base_sheets, was_shared_only);
         }

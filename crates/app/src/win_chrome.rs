@@ -2439,8 +2439,9 @@ unsafe fn snap_subclass_dispatch(
             let t = MAX_BTN_T.load(Ordering::Relaxed);
             let b = MAX_BTN_B.load(Ordering::Relaxed);
             if l >= 0 && (l..r).contains(&pt.x) && (t..b).contains(&pt.y) {
+                // Leave tracking starts with WM_NCMOUSEMOVE. Until this answer is in, Windows does
+                // not see the pointer on the frame and would report that it left at once.
                 set_max_btn_hovered(true);
-                track_nc_mouse_leave(hwnd);
                 return HTMAXBUTTON as isize;
             }
         }
@@ -4254,13 +4255,13 @@ mod surface_recovery_tests {
             (((pt.y as u16) as usize) << 16 | ((pt.x as u16) as usize)) as isize
         };
 
-        // 1. Entering HTMAXBUTTON sets hovered, arms TrackMouseEvent, and triggers immediate repaint.
+        // 1. Entering HTMAXBUTTON sets hovered and triggers immediate repaint.
         settle_idle();
         let before = repaints.load(Ordering::Acquire);
         let hit = unsafe { SendMessageW(hwnd, WM_NCHITTEST, 0, to_lparam(230, 40)) };
         assert_eq!(hit, HTMAXBUTTON as isize);
         assert!(maximize_button_nc_hovered());
-        assert!(MAX_BTN_TRACKING_LEAVE.load(Ordering::Acquire));
+        assert!(!MAX_BTN_TRACKING_LEAVE.load(Ordering::Acquire), "a hit test must not arm leave tracking");
         assert!(repaints.load(Ordering::Acquire) > before);
         assert!(ctx.has_requested_repaint());
 

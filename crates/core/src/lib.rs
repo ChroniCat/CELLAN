@@ -500,24 +500,28 @@ pub(crate) fn formula_names_for_tables<'a>(
         {
             out.push(resolved.clone());
         }
-        for alias in [t.display.as_str(), t.name.as_str()] {
-            if alias.is_empty() || resolved.is_empty() || alias.eq_ignore_ascii_case(resolved) {
-                continue;
-            }
-            if all_resolved_lower.contains(&alias.to_lowercase()) {
-                continue;
-            }
-            if !table_rewrites
-                .iter()
-                .any(|(from, _)| from.eq_ignore_ascii_case(alias))
-            {
-                table_rewrites.push((alias.to_string(), resolved.clone()));
-            }
-            if !looks_like_a1_cell_name(alias)
-                && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(alias))
-            {
-                out.push(alias.to_string());
-            }
+    }
+    // The saved display name decides which table an alias means, so every display name is mapped
+    // before any internal name. Otherwise a table with name "T1" and display "Foo" would take the
+    // alias from the table shown as "T1", and both would be written with displayName "Foo".
+    let shown = resolved_tables.iter().map(|(t, resolved)| {
+        (if t.display.is_empty() { t.name.as_str() } else { t.display.as_str() }, resolved)
+    });
+    let internal = resolved_tables.iter().map(|(t, resolved)| (t.name.as_str(), resolved));
+    for (alias, resolved) in shown.chain(internal) {
+        if alias.is_empty() || resolved.is_empty() || alias.eq_ignore_ascii_case(resolved) {
+            continue;
+        }
+        if all_resolved_lower.contains(&alias.to_lowercase()) {
+            continue;
+        }
+        if !table_rewrites.iter().any(|(from, _)| from.eq_ignore_ascii_case(alias)) {
+            table_rewrites.push((alias.to_string(), resolved.clone()));
+        }
+        if !looks_like_a1_cell_name(alias)
+            && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(alias))
+        {
+            out.push(alias.to_string());
         }
     }
 
@@ -2549,6 +2553,21 @@ pub(crate) fn formula_needs_dynamic_meta(raw: &str) -> bool {
 
 #[cfg(test)]
 mod xlfn_table_tests {
+    #[test]
+    fn a_table_shown_as_a_cell_name_keeps_its_alias_from_a_table_named_so_inside() {
+        let table = |name: &str, display: &str| crate::table::Table {
+            name: name.into(),
+            display: display.into(),
+            columns: vec!["x".into()],
+            ..Default::default()
+        };
+        let (other, shown) = (table("T1", "Foo"), table("Inner", "T1"));
+        let names = super::formula_names_for_tables([&other, &shown]);
+        assert!(crate::table::table_xml_with_tables(&other, 1, &names).contains("displayName=\"Foo\""));
+        assert!(crate::table::table_xml_with_tables(&shown, 2, &names).contains("displayName=\"T1_\""));
+        assert_eq!(super::add_fn_prefixes_with_names("SUM(T1[x])", &names), "SUM(T1_[x])");
+    }
+
     #[test]
     fn xlfn_table_is_strictly_sorted() {
         // add_fn_prefixes 对这张表做二分查找：顺序错了会漏加前缀

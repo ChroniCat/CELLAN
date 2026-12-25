@@ -1933,18 +1933,26 @@ fn find_unquoted_char(sec: &str, needle: char) -> Option<usize> {
     None
 }
 
+/// Whether the section writes the sign of a negative number itself. A quoted or escaped sign does
+/// that too when it stands before the digits, as in `[<0]\-0.00`.
 fn section_has_neg_marker(sec: &str) -> bool {
+    let mut before_digits = true;
     let mut it = sec.chars().peekable();
     while let Some(c) = it.next() {
         match c {
             '"' => {
-                for c2 in it.by_ref() {
-                    if c2 == '"' {
-                        break;
-                    }
+                let text: String = it.by_ref().take_while(|&c2| c2 != '"').collect();
+                let text = text.trim();
+                if before_digits && (text.starts_with('-') || text.starts_with('(') && !text.contains(')')) {
+                    return true;
                 }
             }
-            '\\' | '!' | '_' | '*' => {
+            '\\' | '!' => {
+                if matches!(it.next(), Some('-' | '(')) && before_digits {
+                    return true;
+                }
+            }
+            '_' | '*' => {
                 let _ = it.next();
             }
             '[' => {
@@ -1960,6 +1968,7 @@ fn section_has_neg_marker(sec: &str) -> bool {
                 }
             }
             '-' | '(' => return true,
+            '0' | '#' | '?' => before_digits = false,
             _ => {}
         }
     }

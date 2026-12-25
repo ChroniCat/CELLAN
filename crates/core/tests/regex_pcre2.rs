@@ -74,14 +74,14 @@ fn utf_captures_case_and_replacement_occurrence() {
 
 #[test]
 fn empty_matches_advance_on_unicode_boundaries_and_retry_nonempty_alternatives() {
-    // Excel 365 REGEXEXTRACT return_mode=1 spills all matches horizontally across columns (1×N).
+    // Microsoft REGEXEXTRACT example 1 spills these two matches down A5:A6.
     assert_eq!(
-        array(1, 2, r#"=REGEXEXTRACT("DylanWilliams","[A-Z][a-z]+",1)"#),
+        array(2, 1, r#"=REGEXEXTRACT("DylanWilliams","[A-Z][a-z]+",1)"#),
         ["Dylan", "Williams"]
     );
-    assert_eq!(array(1, 2, r#"=REGEXEXTRACT("aa","a\K",1)"#), ["", ""]);
+    assert_eq!(array(2, 1, r#"=REGEXEXTRACT("aa","a\K",1)"#), ["", ""]);
     assert_eq!(
-        array(1, 3, r#"=REGEXEXTRACT("🙂","(?=.)|.|$",1)"#),
+        array(3, 1, r#"=REGEXEXTRACT("🙂","(?=.)|.|$",1)"#),
         ["", "🙂", ""]
     );
     assert_eq!(
@@ -98,7 +98,7 @@ fn empty_matches_advance_on_unicode_boundaries_and_retry_nonempty_alternatives()
     );
     assert_eq!(eval(r#"=REGEXREPLACE("🙂z","","|")"#).display(), "|🙂|z|");
     assert_eq!(
-        array(1, 2, "=REGEXEXTRACT(CHAR(13)&CHAR(10),\"(*CRLF)(?=)\",1)"),
+        array(2, 1, "=REGEXEXTRACT(CHAR(13)&CHAR(10),\"(*CRLF)(?=)\",1)"),
         ["", ""]
     );
 }

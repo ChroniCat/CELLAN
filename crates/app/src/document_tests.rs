@@ -4425,13 +4425,35 @@ fn port_reuse_by_another_document_cannot_overwrite_existing_workbook_tab() {
     guest1.switch_tab(1);
     guest1.leave_session();
 
-    // 2. 用普通 IP:端口 在干净的 A 上尝试原地接入（A 的占用卡新鲜且地址碰巧相同，但文档名与会话均不同）→ 必须在清空 A 前被拒
+    // 2. 用普通 IP:端口 加入：A 的占用卡新鲜且地址碰巧相同，但那里的房间不是卡上的会话 → 在新标签打开 B，A 不动
     let mut guest2 = app();
     guest2.workspace.has_open_workbook = true;
     guest2.wb = sheetcore::xlsx::load(&path_a).unwrap();
     guest2.doc.collab.room_password = "pw-b".into();
     guest2.dialogs.collab_chart_app.join_addr = addr_b.clone();
     guest2.join_shared();
+    assert_eq!(guest2.workspace.tabs.len(), 2);
+    let d2 = Instant::now() + Duration::from_secs(6);
+    while (!guest2.doc.collab.joined_doc || guest2.wb.sheet(0).value(0, 0) != Value::Number(888.0))
+        && Instant::now() < d2
+    {
+        host_b.poll_net();
+        guest2.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(guest2.wb.sheet(0).value(0, 0), Value::Number(888.0));
+    guest2.leave_session();
+    guest2.switch_tab(0);
+    assert_eq!(guest2.wb.path.as_ref(), Some(&path_a));
+    assert_eq!(guest2.wb.sheet(0).value(0, 0), Value::Number(111.0));
+
+    //    按占用卡自动就地接入时（卡片读取后端口才换了房间）→ 必须在清空 A 前被拒
+    let mut guest2 = app();
+    guest2.workspace.has_open_workbook = true;
+    guest2.wb = sheetcore::xlsx::load(&path_a).unwrap();
+    guest2.doc.collab.room_password = "pw-b".into();
+    guest2.join_lock(&session_lock::read(&path_a).unwrap());
+    assert!(guest2.net.is_some());
     assert_eq!(guest2.workspace.tabs.len(), 1);
     let d2 = Instant::now() + Duration::from_secs(6);
     while guest2.net.is_some() && Instant::now() < d2 {
@@ -4466,8 +4488,8 @@ fn port_reuse_by_another_document_cannot_overwrite_existing_workbook_tab() {
     guest3.workspace.has_open_workbook = true;
     guest3.wb = sheetcore::xlsx::load(&path_a).unwrap();
     guest3.doc.collab.room_password = "pw-same".into();
-    guest3.dialogs.collab_chart_app.join_addr = addr_same;
-    guest3.join_shared();
+    guest3.join_lock(&session_lock::read(&path_a).unwrap());
+    assert!(guest3.net.is_some());
     assert_eq!(guest3.workspace.tabs.len(), 1);
     let d3 = Instant::now() + Duration::from_secs(6);
     while guest3.net.is_some() && Instant::now() < d3 {

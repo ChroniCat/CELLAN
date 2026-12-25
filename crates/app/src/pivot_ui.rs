@@ -1719,6 +1719,9 @@ impl SheetApp {
                 removed_after: self.wb.pivots_removed_parts.clone(),
             },
         );
+        if self.pivot_edit_refused() {
+            return Err(self.status.clone());
+        }
         self.mark_sent_pivot_widths(layout_was_shared);
         self.sync_same_sheet_pivot_revs_after_recalc(
             target_sheet_idx,
@@ -2753,6 +2756,9 @@ impl SheetApp {
                         removed_after: self.wb.pivots_removed_parts.clone(),
                     },
                 );
+                if self.pivot_edit_refused() {
+                    return false;
+                }
             }
         } else {
             let was_shared_only = self.only_shared_cell_edits();
@@ -2785,7 +2791,7 @@ impl SheetApp {
                             label, &temp_edit, &self.wb, true,
                         );
                         let base_sheets = Self::pre_pivot_sheet_names(&self.wb, &patch, &[]);
-                        (patch, base_sheets)
+                        (patch, base_sheets, temp_edit)
                     });
                     (changed, sync_payload)
                 }
@@ -2799,8 +2805,12 @@ impl SheetApp {
                 ..Default::default()
             };
             self.apply_tx_effects(label, &effects);
-            if let Some((patch, base_sheets)) = sync_payload {
+            if let Some((patch, base_sheets, edit)) = sync_payload {
+                self.doc.collab.shift_intro.unrecorded_pivot = Some(Box::new(edit));
                 self.broadcast_pivot_sync(patch, base_sheets, was_shared_only);
+                if self.pivot_edit_refused() {
+                    return false;
+                }
             }
         }
         self.mark_sent_pivot_widths(layout_was_shared);
@@ -3009,6 +3019,9 @@ impl SheetApp {
                 removed_after: self.wb.pivots_removed_parts.clone(),
             },
         );
+        if self.pivot_edit_refused() {
+            return;
+        }
         if self.pivot_ui.active_pivot_id == Some(pivot_id) {
             self.pivot_ui.active_pivot_id = None;
             self.pivot_ui.sidebar_pinned = false;
@@ -3563,6 +3576,9 @@ impl SheetApp {
                 removed_after: self.wb.pivots_removed_parts.clone(),
             },
         );
+        if self.pivot_edit_refused() {
+            return true;
+        }
         self.load_sheet_view(ins_idx);
         self.sel = (0, 0);
         self.sel_end = (0, 0);

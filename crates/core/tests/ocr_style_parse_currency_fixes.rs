@@ -239,6 +239,11 @@ fn h39_conditional_section_fallback_sign_and_has_neg_marker_escapes() {
         format_value(&Value::Number(-5.0), "[<0]000\\-0000;0"),
         "-000-0005"
     );
+    // A quoted or escaped sign in front of the digits is the sign.
+    assert_eq!(format_value(&Value::Number(-5.0), "[<0]\\-0.00;0.00"), "-5.00");
+    assert_eq!(format_value(&Value::Number(-5.0), "[<0]\"-\"0.00;0.00"), "-5.00");
+    assert_eq!(format_value(&Value::Number(-5.0), "[<0]\\(0.00\\);0.00"), "(5.00)");
+    assert_eq!(format_value(&Value::Number(-5.0), "[<0]\"(净) \"0.00;0.00"), "-(净) 5.00");
 }
 
 #[test]
@@ -335,6 +340,20 @@ fn h41_bracket_currency_symbol_and_iso_take_precedence_over_lcid_only_fallback()
         detect_currency_in_format("[$kr-406]#,##0.00"),
         Some((dkk, CurrencyDisplayMode::Symbol))
     );
+
+    // A bare `$` belongs to the country that its LCID names.
+    for (format, code) in [
+        ("[$$-C09]#,##0.00", "AUD"),
+        ("[$$-1009]#,##0.00", "CAD"),
+        ("[$$-C04]#,##0.00", "HKD"),
+        ("[$$-409]#,##0.00", "USD"),
+    ] {
+        assert_eq!(
+            detect_currency_in_format(format),
+            Some((find_by_code(code).unwrap(), CurrencyDisplayMode::Symbol)),
+            "{format}"
+        );
+    }
 
     // LCID-only fallback remains available for localized native glyphs like Arabic Dirham.
     assert_eq!(

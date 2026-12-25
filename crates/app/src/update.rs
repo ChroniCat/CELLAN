@@ -1157,7 +1157,7 @@ fn parse_http_target(raw_url: &str) -> Result<ParsedHttpTarget, String> {
     {
         return Err("更新源地址格式异常，请联系管理员检查更新源".into());
     }
-    let rest = if no_frag.len() >= 7 && no_frag[..7].eq_ignore_ascii_case("http://") {
+    let rest = if no_frag.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
         &no_frag[7..]
     } else {
         return Err("更新源仅支持内网明文地址重定向，请联系管理员检查更新源".into());
@@ -1184,7 +1184,7 @@ fn resolve_redirect_target(
     if loc.is_empty() || loc.len() > 2048 || loc.bytes().any(|b| b <= 0x20 || b == 0x7F) {
         return Err("更新源重定向地址无效，请联系管理员检查更新源".into());
     }
-    if loc.len() >= 7 && loc[..7].eq_ignore_ascii_case("http://") {
+    if loc.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
         return parse_http_target(loc);
     }
     if let Some(after_slashes) = loc.strip_prefix("//") {
@@ -1336,7 +1336,7 @@ struct HttpResponseHead {
 
 fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
     let trimmed = value.trim();
-    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes ") {
+    if !trimmed.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("bytes ")) {
         return None;
     }
     let (span, total) = trimmed[6..].trim_start().split_once('/')?;
@@ -1905,9 +1905,12 @@ pub fn download_and_verify(
     if !verify_manifest_sig(&avail.manifest) {
         return Err("更新清单缺少有效官方签名，无法自动安装".into());
     }
+    // A cancelled download may still be winding down when the next one starts.
+    static ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let attempt = ATTEMPT.fetch_add(1, Ordering::Relaxed);
     let part_path =
-        staging_file_path(&avail.manifest.version, "part").map_err(|e| format!("创建缓存目录失败：{e}"))?;
-    let verified_path = staging_file_path(&avail.manifest.version, "verified.exe")
+        staging_file_path(&avail.manifest.version, &format!("{attempt}.part")).map_err(|e| format!("创建缓存目录失败：{e}"))?;
+    let verified_path = staging_file_path(&avail.manifest.version, &format!("{attempt}.verified.exe"))
         .map_err(|e| format!("创建验证文件路径失败：{e}"))?;
     let _ = std::fs::remove_file(&part_path);
     let _ = std::fs::remove_file(&verified_path);
@@ -2660,7 +2663,7 @@ fn resolve_allowed_exe_cached(
 /// 只支持续传用的 `bytes=<起点>-`；其他写法按规范忽略，返回整个文件。
 fn parse_range_start(value: &str) -> Option<u64> {
     let trimmed = value.trim();
-    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+    if !trimmed.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("bytes=")) {
         return None;
     }
     trimmed[6..].strip_suffix('-')?.trim().parse().ok()

@@ -927,11 +927,18 @@ impl Range {
 
     /// Render `CF_UNICODETEXT` for Win32 clipboard: always returns at least `"\n"`
     /// so `egui-winit` never silently drops `Ctrl+V` on blank DV or full-column copies,
-    /// while avoiding huge TSV renders for any large selection (full rows, full columns,
-    /// or oversized rectangles) whose trimmed area exceeds 200,000 cells.
+    /// while avoiding huge TSV renders. Whole columns keep their 200,000 cell limit. Any other
+    /// selection is what the user marked, so its text is only given up when it is far too large
+    /// to render: programs that read no XML Spreadsheet would otherwise paste a blank line.
     fn clipboard_text(&self) -> String {
-        const MAX_CLIPBOARD_TEXT_AREA: u64 = 200_000;
-        if self.trimmed_text_area() > MAX_CLIPBOARD_TEXT_AREA {
+        const MAX_FULL_COLUMN_TEXT_AREA: u64 = 200_000;
+        const MAX_TEXT_AREA: u64 = 5_000_000;
+        let limit = if !self.is_filtered() && is_full_columns(self.rect) {
+            MAX_FULL_COLUMN_TEXT_AREA
+        } else {
+            MAX_TEXT_AREA
+        };
+        if self.trimmed_text_area() > limit {
             return "\n".into();
         }
         let text = self.text();
@@ -2335,7 +2342,7 @@ mod tests {
     }
 
     #[test]
-    fn m6_cropped_used_bounds_and_clipboard_text_cap_all_large_selections() {
+    fn m6_cropped_used_bounds_and_clipboard_text_cap_only_unrenderable_selections() {
         let mut wb = Workbook::new_blank();
         // Distant cell at row 10, col 5000 (outside row 0 and outside A1:B5)
         wb.sheets[0].set(0, 0, Cell { value: Value::Text("A1".into()), formula: None });
@@ -2348,22 +2355,29 @@ mod tests {
         assert_eq!(row0.clipboard_text(), "A1\n");
         assert!(row0.should_persist_format_on_exit(13, 100, 101));
 
-        // 2) Full rows 1:5000 spanning col 0..=5000 (> 200_000 cells) must cap clipboard_text() to "\n".
+        // 2) Whole rows and rectangles over 200,000 cells still carry their text.
         let mut wide_wb = Workbook::new_blank();
         wide_wb.sheets[0].set(0, 0, Cell { value: Value::Text("top".into()), formula: None });
         wide_wb.sheets[0].set(4_999, 100, Cell { value: Value::Text("far".into()), formula: None });
         let full_rows = Range::new(&wide_wb, 0, (0, 0, 4_999, sheetcore::sync::MAX_COLS - 1));
         assert_eq!(full_rows.trimmed_text_area(), 5_000 * 101);
-        assert_eq!(
-            full_rows.clipboard_text(),
-            "\n",
-            "full-row selections > 200,000 trimmed cells must cap CF_UNICODETEXT"
-        );
-
-        // 3) Oversized rectangle (not full columns and not full rows) also enforces the 200,000 cap.
         let rect_over = Range::new(&wide_wb, 0, (0, 0, 4_999, 100));
         assert_eq!(rect_over.trimmed_text_area(), 5_000 * 101);
-        assert_eq!(rect_over.clipboard_text(), "\n");
+        for range in [&full_rows, &rect_over] {
+            let text = range.clipboard_text();
+            assert!(text.starts_with("top\t") && text.ends_with("\tfar\n"));
+            assert_eq!(text.lines().count(), 5_000);
+        }
+
+        // 3) Whole columns keep the 200,000 limit; anything past 5,000,000 cells is given up.
+        let full_cols = Range::new(&wide_wb, 0, (0, 0, sheetcore::sync::MAX_ROWS - 1, 100));
+        assert_eq!(full_cols.trimmed_text_area(), 5_000 * 101);
+        assert_eq!(full_cols.clipboard_text(), "\n");
+        let mut huge_wb = Workbook::new_blank();
+        huge_wb.sheets[0].set(99_999, 100, Cell { value: Value::Number(1.0), formula: None });
+        let huge = Range::new(&huge_wb, 0, (0, 0, 99_999, 100));
+        assert_eq!(huge.trimmed_text_area(), 100_000 * 101);
+        assert_eq!(huge.clipboard_text(), "\n");
 
         // 4) Bounded rectangle with distant uncopied cells outside rect stays small and renders text.
         wide_wb.sheets[0].set(400_000, 500, Cell { value: Value::Number(9.0), formula: None });

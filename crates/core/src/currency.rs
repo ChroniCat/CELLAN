@@ -733,6 +733,18 @@ fn match_bracket_currency(
         }
     }
 
+    // 裸 `$` 等符号由 LCID 指明国家：`[$$-C09]` 是澳元，不是美元。
+    if let Some(lcid) = norm_lcid
+        && let Some(idx) = CURRENCIES.iter().enumerate().skip(1).find_map(|(i, spec)| {
+            (!norm_sym.is_empty()
+                && spec.symbol.ends_with(norm_sym)
+                && spec.lcid.is_some_and(|l| l.trim_start_matches('0').eq_ignore_ascii_case(lcid)))
+            .then_some(i)
+        })
+    {
+        return Some((idx, CurrencyDisplayMode::Symbol));
+    }
+
     // 4) 精确符号匹配（优先于 LCID-only 回退，避免 `[$£-409]`->USD、`[$$-804]`->CNY、`[$HK$-804]`->CNY）
     if let Some(idx) = CURRENCIES
         .iter()

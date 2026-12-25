@@ -497,18 +497,15 @@ pub(crate) fn build_shared_cache(
     groups.write_fields(&mut caches);
     let calc_field_base_idx = n_fields + groups.levels.len();
     let mut valid_calc_fields: Vec<(String, String)> = Vec::new();
-    let mut prev_calc_names: Vec<String> = Vec::new();
     for cf in opts.calc_fields.iter().chain(peers.iter().flat_map(|p| &p.options.calc_fields)) {
-        if prev_calc_names.iter().any(|name| name.eq_ignore_ascii_case(&cf.0)) {
-            continue;
-        }
-        if crate::pivot_engine::is_valid_calc_formula_with_calcs(&cf.1, &names, &prev_calc_names) {
+        if !valid_calc_fields.iter().any(|(name, _)| name.eq_ignore_ascii_case(&cf.0)) {
             valid_calc_fields.push(cf.clone());
-            prev_calc_names.push(cf.0.clone());
         }
     }
+    crate::pivot_engine::keep_computable_calc_fields(&mut valid_calc_fields, &names);
+    let calc_names: Vec<String> = valid_calc_fields.iter().map(|(name, _)| name.clone()).collect();
     for (cname, cformula) in &valid_calc_fields {
-        let expr = crate::pivot_engine::native_calc_formula(cformula, &names, &prev_calc_names);
+        let expr = crate::pivot_engine::native_calc_formula(cformula, &names, &calc_names);
         let _ = write!(
             caches,
             "<cacheField name=\"{}\" numFmtId=\"0\" databaseField=\"0\" formula=\"{}\"/>",
@@ -605,6 +602,12 @@ pub(crate) fn build_table_xml_from_cache(
     let emitted_data_fields_count = next_measure;
     let remap_measure = |old_idx: usize| -> Option<usize> {
         measure_remap.get(old_idx).copied().flatten()
+    };
+    // The report on the sheet shows an error for a measure that cannot be stored. Its rows and
+    // columns have no item in the file.
+    let stored_measure = |shown: Option<usize>| match shown {
+        Some(old_idx) => remap_measure(old_idx).map(Some),
+        None => Some(None),
     };
     let total_cache_fields = cache.total_cache_fields;
     let value_cols: Vec<u32> = valid_value_entries
@@ -1069,9 +1072,8 @@ pub(crate) fn build_table_xml_from_cache(
                     Blank if i >= (meta.page_filter_rows + meta.header_rows) as usize => "blank",
                     _ => return None,
                 };
-                let rv = values_on_rows
-                    .then(|| meta.row_value_idx.get(i).copied().flatten())
-                    .flatten();
+                let rv = stored_measure(meta.row_value_idx.get(i).copied().flatten())?
+                    .filter(|_| values_on_rows);
                 Some(axis_items(
                     &row_fields,
                     meta.row_paths_by_grid_row.get(i).and_then(Option::as_ref),
@@ -1127,9 +1129,8 @@ pub(crate) fn build_table_xml_from_cache(
                 } else {
                     ""
                 };
-                let cv = col_has_values_field
-                    .then(|| meta.col_value_idx.get(i).copied().flatten())
-                    .flatten();
+                let cv = stored_measure(meta.col_value_idx.get(i).copied().flatten())?
+                    .filter(|_| col_has_values_field);
                 Some(axis_items(
                     &col_fields,
                     cp.as_ref(),
@@ -3171,6 +3172,45 @@ mod rt_pivot_tests {
         let pos_a = peer_xml.find(r#"name="CalcA "#).unwrap();
         assert!(pos_b < pos_a, "peer dataFields must follow peer's opts.calc_fields order: {peer_xml}");
         assert!(peer_xml.contains(r#"<reference field="4294967294" count="1" selected="0"><x v="1"/></reference>"#), "{peer_xml}");
+    }
+
+    #[test]
+    fn calculated_fields_shown_in_the_report_are_stored_and_the_rest_leave_no_items() {
+        let wb = sample_wb();
+        let make = |fields: &[(&str, &str)]| {
+            let mut m = PivotTableModel::new(
+                "Calc".into(),
+                "Data".into(),
+                Some(wb.sheets[0].identity),
+                1,
+                (0, 0),
+                PivotSpec2 {
+                    source: (0, 0, 3, 3),
+                    rows: vec![AxisField { col: 0, group: GroupBy::None }],
+                    cols: vec![],
+                    filters: vec![],
+                    values: vec![ValueField { col: 2, agg: Agg::Sum, label: None, show_as: ShowAs::Normal, base: None }],
+                    layout: PivotLayout::default(),
+                },
+            );
+            m.options.calc_fields = fields.iter().map(|(n, f)| ((*n).into(), (*f).into())).collect();
+            m.ensure_ext_synced();
+            build_model_wb(&wb, &m, 1, "Calc", "test").unwrap()
+        };
+        // `First` uses a field that is defined after it.
+        let (cache, _, table) = make(&[("First", "=Second+1"), ("Second", "=Sales*2")]);
+        assert!(cache.contains(r#"<cacheField name="First""#) && cache.contains(r#"<cacheField name="Second""#), "{cache}");
+        assert!(table.contains(r#"<dataFields count="3">"#), "{table}");
+        assert!(table.contains(r#"<colItems count="3">"#), "{table}");
+        // A cycle and a broken formula cannot be stored. `Good` moves up to the second place.
+        let (cache, _, table) = make(&[("A", "=B+1"), ("B", "=A+1"), ("Bad", "=1/"), ("Good", "=Sales*2")]);
+        for name in ["A", "B", "Bad"] {
+            assert!(!cache.contains(&format!(r#"<cacheField name="{name}""#)), "{cache}");
+        }
+        assert!(table.contains(r#"<dataFields count="2">"#), "{table}");
+        assert!(table.contains(r#"<colItems count="2">"#), "{table}");
+        assert!(table.contains(r#"<i i="1"><x v="1"/></i>"#), "{table}");
+        assert!(!table.contains(r#"i="4""#), "{table}");
     }
 
     #[test]

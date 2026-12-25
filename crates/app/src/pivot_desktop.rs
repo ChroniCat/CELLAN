@@ -194,7 +194,12 @@ impl SheetApp {
                     &self.wb,
                     true,
                 );
+                self.doc.collab.shift_intro.unrecorded_pivot = Some(Box::new(temp_edit));
                 self.broadcast_pivot_sync(patch, base_sheets, was_shared_only);
+                if self.pivot_edit_refused() {
+                    self.wb.restore_external_pivot(si, ext, unmerged_rects);
+                    return true;
+                }
                 for rect in unmerged_rects {
                     self.queue_or_broadcast_merge(si, rect, false);
                 }

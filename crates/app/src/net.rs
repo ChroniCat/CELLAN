@@ -4331,6 +4331,12 @@ impl HostWatermark {
         seq
     }
 
+    /// Changes with everything that can affect sheet protection, and not with plain cell edits.
+    /// `cells_rev` moves together with `seq` for those; styles, merges and structure move the rest.
+    fn protection_rev(&self) -> (u64, u64, u64, u64) {
+        (self.seq.wrapping_sub(self.cells_rev), self.styles_rev, self.merges_rev, self.axis_styles_rev)
+    }
+
     fn record_ops_with_overlay<'a>(
         &mut self,
         ops: impl IntoIterator<Item = &'a Op>,
@@ -6792,6 +6798,10 @@ const MAX_CONNECTIONS: usize = 64;
 const MAX_PREAUTH_PER_IP: usize = 8;
 /// 建连后多久不完成 Hello 就断开
 const PREAUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a guest waits for `Welcome` once the host has answered. The host first collects the
+/// workbook state from its window (`capture_intro`: up to 4 attempts of 12 s), which takes long
+/// while it saves or recalculates.
+const WELCOME_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 读一行（去掉行尾 `\n` / `\r\n`）。超过 `max` 字节立即报错断开，不无限攒内存；
 /// 对端关闭且没有残留数据时返回 `Ok(None)`。
@@ -9811,6 +9821,9 @@ fn send_room_message(msg: Msg, limit: usize, mut send: impl FnMut(String) -> boo
         _ => unreachable!(),
     }
 }
+
+/// Reason sent with a write that arrived after the host saved newer content.
+pub(crate) const STALE_WRITE_MESSAGE: &str = "主持人刚保存了更新的内容，稍早的输入已撤回，请重新输入";
 
 fn latest_cell_op(
     baseline: Option<&SharedBaseline>,
@@ -14141,6 +14154,59 @@ fn abort_host_update_relay_route(
     }
 }
 
+/// Looks up a member's sender and releases the roster again. An `if let` on
+/// `lock_unpoison(&roster).sender_of(..)` would hold it for the whole branch, and a branch that
+/// ends in [`abort_host_update_relay_route`] would then wait for itself forever.
+fn peer_sender(roster: &Mutex<RoomRoster>, site: u32) -> Option<LiveSender> {
+    lock_unpoison(roster).sender_of(site)
+}
+
+/// Relays one leased update slice from `route.0` to `route.1`. A receiver that is too slow or gone
+/// ends the lease and tells both sides. The caller must not hold the roster.
+#[allow(clippy::too_many_arguments)]
+fn relay_peer_update_slice(
+    relay_queue: &UpdateRelayQueue,
+    leases: &HostUpdatePullLeases,
+    roster: &Arc<Mutex<RoomRoster>>,
+    target_tx: LiveSender,
+    route: (u32, u32),
+    version: String,
+    req_id: u64,
+    payload: Arc<sheetcore::wire::PreparedPayload>,
+    is_done: bool,
+) -> net_seeder::RelayOutcome {
+    let (seeder, receiver) = route;
+    let outcome = relay_queue.try_relay_with(
+        seeder,
+        receiver,
+        payload,
+        |p| target_tx.try_send_update_slice(p),
+        || {
+            let relay_target = target_tx.clone();
+            Arc::new(move |p, timeout| relay_target.send_update_slice_timeout(p, timeout))
+        },
+        || {
+            let (leases, roster, version) = (leases.clone(), roster.clone(), version.clone());
+            Some(Arc::new(move || {
+                abort_host_update_relay_route(&leases, &roster, seeder, receiver, &version, req_id);
+            }))
+        },
+    );
+    match outcome {
+        net_seeder::RelayOutcome::DroppedSlowTarget | net_seeder::RelayOutcome::Closed => {
+            abort_host_update_relay_route(leases, roster, seeder, receiver, &version, req_id);
+        }
+        net_seeder::RelayOutcome::SentDirect if is_done => {
+            let mut leases = lock_unpoison(leases);
+            if leases.get(&route).is_some_and(|l| l.req_id == req_id && l.version == version) {
+                leases.remove(&route);
+            }
+        }
+        _ => {}
+    }
+    outcome
+}
+
 /// Cleans up all active relay pull leases involving a departing or evicted peer, notifying
 /// the surviving counterparty so neither receiver nor seeder hangs.
 fn cleanup_peer_update_leases(
@@ -15196,7 +15262,7 @@ fn host_initialized(
                                         && to_s != host_site_id
                                         && bytes.len() <= 390_000
                                     {
-                                        if let Some(target_tx) = lock_unpoison(&roster).sender_of(to_s)
+                                        if let Some(target_tx) = peer_sender(&roster, to_s)
                                             && target_tx.is_compact_v3()
                                         {
                                             let lease_req_id = lock_unpoison(&update_pull_leases)
@@ -15213,58 +15279,18 @@ fn host_initialized(
                                                 bytes,
                                                 false,
                                             );
-                                            let relay_target = target_tx.clone();
-                                            let abort_leases = update_pull_leases.clone();
-                                            let abort_roster = roster.clone();
-                                            let abort_ver = ver_owned.clone();
                                             drop(decode_permit);
-                                            let outcome = relay_queue.try_relay_with(
-                                                conn_site,
-                                                to_s,
+                                            relay_peer_update_slice(
+                                                &relay_queue,
+                                                &update_pull_leases,
+                                                &roster,
+                                                target_tx,
+                                                (conn_site, to_s),
+                                                ver_owned,
+                                                lease_req_id,
                                                 payload,
-                                                |p| target_tx.try_send_update_slice(p),
-                                                move || {
-                                                    Arc::new(move |p, timeout| {
-                                                        relay_target
-                                                            .send_update_slice_timeout(p, timeout)
-                                                    })
-                                                },
-                                                move || {
-                                                    Some(Arc::new(move || {
-                                                        abort_host_update_relay_route(
-                                                            &abort_leases,
-                                                            &abort_roster,
-                                                            conn_site,
-                                                            to_s,
-                                                            &abort_ver,
-                                                            lease_req_id,
-                                                        );
-                                                    }))
-                                                },
+                                                is_done,
                                             );
-                                            if matches!(
-                                                outcome,
-                                                net_seeder::RelayOutcome::DroppedSlowTarget
-                                                    | net_seeder::RelayOutcome::Closed
-                                            ) {
-                                                abort_host_update_relay_route(
-                                                    &update_pull_leases,
-                                                    &roster,
-                                                    conn_site,
-                                                    to_s,
-                                                    &ver_owned,
-                                                    lease_req_id,
-                                                );
-                                            } else if is_done
-                                                && outcome == net_seeder::RelayOutcome::SentDirect
-                                            {
-                                                let mut leases = lock_unpoison(&update_pull_leases);
-                                                if leases.get(&(conn_site, to_s)).is_some_and(|l| {
-                                                    l.req_id == lease_req_id && l.version == ver_owned
-                                                }) {
-                                                    leases.remove(&(conn_site, to_s));
-                                                }
-                                            }
                                             continue;
                                         }
                                     }
@@ -16406,7 +16432,8 @@ fn host_initialized(
                                     let current = RoomGrids::capture(&host_baseline,axis_snap,&state,&delta_ops,&styles,&delta_styles);
                                     let next = current.apply(&batch);
                                     // M16: check worksheet protection off-lock before taking `room_order`.
-                                    let observed_wm = host_watermark.lock().unwrap_or_else(|e| e.into_inner()).seq;
+                                    // Others typing in the meantime do not make the answer stale.
+                                    let observed_wm = lock_unpoison(&host_watermark).protection_rev();
                                     let observed_rev = structs.lock().unwrap_or_else(|e| e.into_inner()).len();
                                     let prot_ok = if shift_host.has_app.load(Ordering::Acquire) {
                                         let (reply_tx, reply_rx) = channel();
@@ -16433,7 +16460,7 @@ fn host_initialized(
                                     let hist_truncated = batch.plan.structural_revision < history.base_rev();
                                     let prot_stale = shift_host.has_app.load(Ordering::Acquire)
                                         && (history.len() != observed_rev
-                                            || host_watermark.lock().unwrap_or_else(|e| e.into_inner()).seq != observed_wm);
+                                            || lock_unpoison(&host_watermark).protection_rev() != observed_wm);
                                     if prot_ok && prot_stale && attempt < 2 {
                                         continue;
                                     }
@@ -16522,7 +16549,7 @@ fn host_initialized(
                                 let mut prot_attempts = 0usize;
                                 let (order, history, leases) = loop {
                                     prot_attempts += 1;
-                                    let observed_wm = host_watermark.lock().unwrap_or_else(|e| e.into_inner()).seq;
+                                    let observed_wm = lock_unpoison(&host_watermark).protection_rev();
                                     let observed_rev = structs.lock().unwrap_or_else(|e| e.into_inner()).len();
                                     if shift_host.has_app.load(Ordering::Acquire) {
                                         let (reply_tx, reply_rx) = channel();
@@ -16551,7 +16578,7 @@ fn host_initialized(
                                     let leases = locks.lock().unwrap_or_else(|e| e.into_inner());
                                     let changed = shift_host.has_app.load(Ordering::Acquire)
                                         && (history.len() != observed_rev
-                                            || host_watermark.lock().unwrap_or_else(|e| e.into_inner()).seq != observed_wm);
+                                            || lock_unpoison(&host_watermark).protection_rev() != observed_wm);
                                     if changed && prot_attempts < 2 {
                                         drop(leases);
                                         drop(history);
@@ -16710,7 +16737,47 @@ fn host_initialized(
                                 if let Some(base) = base_arc.as_deref()
                                     && base.compacted_floor_ts > 0
                                 {
-                                    ops.retain(|op| base.op_beats_baseline(op));
+                                    let mut refused: BTreeMap<usize, Vec<(u32, u32, Option<Op>)>> =
+                                        BTreeMap::new();
+                                    ops.retain(|op| {
+                                        if base.op_beats_baseline(op) {
+                                            return true;
+                                        }
+                                        // Nobody else will see this write, so its author must not
+                                        // keep it either. A replay of what was saved needs no word.
+                                        let now = latest_cell_op(
+                                            Some(&host_baseline), &state, op.sheet, op.row, op.col,
+                                        );
+                                        let same = now.as_ref().map_or(
+                                            op.value == sheetcore::sync::ValueWire::Empty
+                                                && op.formula.is_none(),
+                                            |cur| cur.value == op.value && cur.formula == op.formula,
+                                        );
+                                        if !same {
+                                            refused.entry(op.sheet).or_default().push((op.row, op.col, now));
+                                        }
+                                        false
+                                    });
+                                    for (sheet, cells) in refused {
+                                        for chunk in cells.chunks(WRITE_DENY_OP_CHUNK) {
+                                            let deny = Msg::WriteDeny {
+                                                holder: 0,
+                                                holder_name: STALE_WRITE_MESSAGE.into(),
+                                                sheet,
+                                                row: chunk[0].0,
+                                                col: chunk[0].1,
+                                                revert_ops: chunk.to_vec(),
+                                                revert_styles: Vec::new(),
+                                                revert_axis_styles: None,
+                                                revert_merge: None,
+                                                style_denied: false,
+                                            };
+                                            let _ = cmd.send(Cmd::Deliver(
+                                                vec![tx.clone()],
+                                                RoomChange::Message(deny),
+                                            ));
+                                        }
+                                    }
                                 }
                                 if ops.is_empty() {
                                     if ack_max_ts > 0 {
@@ -17916,9 +17983,7 @@ fn host_initialized(
                                     let Some(lease_req_id) = lease_req_id else {
                                         continue;
                                     };
-                                    if let Some(target_tx) =
-                                        roster.lock().unwrap_or_else(|e| e.into_inner()).sender_of(to_site)
-                                    {
+                                    if let Some(target_tx) = peer_sender(&roster, to_site) {
                                         let target_compact = target_tx.is_compact_v3();
                                         let payload_opt = if !target_compact
                                             && raw_data.is_empty()
@@ -17950,57 +18015,17 @@ fn host_initialized(
                                             ))
                                         };
                                         if let Some(payload) = payload_opt {
-                                            let relay_target = target_tx.clone();
-                                            let abort_leases = update_pull_leases.clone();
-                                            let abort_roster = roster.clone();
-                                            let abort_ver = version.clone();
-                                            let outcome = relay_queue.try_relay_with(
-                                                conn_site,
-                                                to_site,
+                                            relay_peer_update_slice(
+                                                &relay_queue,
+                                                &update_pull_leases,
+                                                &roster,
+                                                target_tx,
+                                                (conn_site, to_site),
+                                                version,
+                                                lease_req_id,
                                                 payload,
-                                                |p| target_tx.try_send_update_slice(p),
-                                                move || {
-                                                    Arc::new(move |p, timeout| {
-                                                        relay_target
-                                                            .send_update_slice_timeout(p, timeout)
-                                                    })
-                                                },
-                                                move || {
-                                                    Some(Arc::new(move || {
-                                                        abort_host_update_relay_route(
-                                                            &abort_leases,
-                                                            &abort_roster,
-                                                            conn_site,
-                                                            to_site,
-                                                            &abort_ver,
-                                                            lease_req_id,
-                                                        );
-                                                    }))
-                                                },
+                                                done,
                                             );
-                                            if matches!(
-                                                outcome,
-                                                net_seeder::RelayOutcome::DroppedSlowTarget
-                                                    | net_seeder::RelayOutcome::Closed
-                                            ) {
-                                                abort_host_update_relay_route(
-                                                    &update_pull_leases,
-                                                    &roster,
-                                                    conn_site,
-                                                    to_site,
-                                                    &version,
-                                                    lease_req_id,
-                                                );
-                                            } else if done
-                                                && outcome == net_seeder::RelayOutcome::SentDirect
-                                            {
-                                                let mut leases = lock_unpoison(&update_pull_leases);
-                                                if leases.get(&(conn_site, to_site)).is_some_and(|l| {
-                                                    l.req_id == lease_req_id && l.version == version
-                                                }) {
-                                                    leases.remove(&(conn_site, to_site));
-                                                }
-                                            }
                                         }
                                     }
                                 }
@@ -19580,7 +19605,7 @@ fn join_session_with_preauth_timeout(
                 let Some(connected) = track_socket(connected, &sockets, &alive) else { break };
                 // M13: enforce pre-Welcome total handshake deadline and 64 KiB line cap so a wedged
                 // old host or reused port can never hang the supervisor thread forever.
-                let preauth_deadline = std::time::Instant::now() + preauth_timeout;
+                let mut preauth_deadline = std::time::Instant::now() + preauth_timeout;
                 let _ = connected.set_read_timeout(Some(preauth_timeout));
                 let write_raw = match connected.try_clone() {
                     Ok(s) => s,
@@ -19724,6 +19749,7 @@ fn join_session_with_preauth_timeout(
                             min_protocol_gen,
                             ..
                         } if recv_sess.is_none() => {
+                            preauth_deadline = std::time::Instant::now() + WELCOME_TIMEOUT;
                             guest_conn_nonce.store(nonce, Ordering::Release);
                             let Some(raw) = sheetcore::wire::b64_decode(&salt).filter(|s| s.len() == 16) else { break };
                             let Some(room_raw) = sheetcore::wire::b64_decode(&room_salt).filter(|s| s.len() == 16) else {
@@ -30445,6 +30471,11 @@ mod ocr_net_transport_tests {
             "H12: stale compacted op must still ACK sender's acked_op_ts"
         );
         assert!(
+            wait_ev(&g2, 2000, |e| matches!(e, NetEvent::WriteRejected { holder: 0, sheet: 0, row: 0, col: 5, revert_ops, .. }
+                if matches!(revert_ops.as_slice(), [(0, 5, None)]))).is_some(),
+            "the author must be told, or only their copy keeps the value"
+        );
+        assert!(
             wait_ev(&g3, 200, |e| matches!(e, NetEvent::Ops(v) if v.iter().any(|o| o.col == 5 && o.ts == 400))).is_none(),
             "H12: stale compacted op must NOT be broadcast to uncompacted peer"
         );
@@ -30788,6 +30819,44 @@ mod ocr_net_transport_tests {
         }
         assert!(saw_cancel, "H18: host must forward UpdateCancel to seeder");
 
+        // A receiver without flow control (every released client) that stops reading overflows the
+        // relay. The host has to give up on that download, and must not lock itself up doing so.
+        let pull_old = Msg::UpdatePull {
+            from_site: 3,
+            to_site: 2,
+            version: manifest.version.clone(),
+            req_id: 0,
+            window_bytes: 0,
+        };
+        write_binary_frame(&mut w3, &s3.seal_binary(&serde_json::to_string(&pull_old).unwrap())).unwrap();
+        loop {
+            let (_, _, m) = super::integrity_tests::read_decoded_frame(&mut r2, &mut s2, true);
+            if matches!(m, Msg::UpdatePull { from_site: 3, to_site: 2, .. }) {
+                break;
+            }
+        }
+        w2.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let block = vec![0x5au8; 256 * 1024];
+        for i in 0..160u64 {
+            let slice = sheetcore::sync::encode_update_slice_compact(
+                2, 3, &manifest.version, i * block.len() as u64, 200 << 20, &block, false,
+            );
+            let mut wire = Vec::new();
+            s2.seal_compact_binary_with_codec_into(
+                &slice,
+                sheetcore::wire::WireCompression::None,
+                &mut wire,
+            );
+            write_binary_frame(&mut w2, &wire).expect("host must keep reading its members");
+        }
+        let _ = r2.get_ref().set_read_timeout(Some(Duration::from_secs(5)));
+        loop {
+            let (_, _, m) = super::integrity_tests::read_decoded_frame(&mut r2, &mut s2, true);
+            if matches!(m, Msg::UpdateCancel { from_site: 3, to_site: 2, .. }) {
+                break;
+            }
+        }
+
         // H17: `abort_host_update_relay_route` revokes active lease and notifies BOTH receiver
         // (cancel sentinel in `low_prio_update`) and seeder (`Msg::UpdateCancel`).
         let q_rx = PeerLiveQueue::new(4, 32, 1024 * 1024, Duration::from_secs(10), false);
@@ -30944,6 +31013,29 @@ mod ocr_net_transport_tests {
         let _ = holder2.join();
         assert!(lock_unpoison(&locks).is_empty());
         host.shutdown();
+    }
+
+    #[test]
+    fn typing_does_not_outdate_a_protection_check_but_styles_and_structure_do() {
+        let mut wm = HostWatermark::default();
+        let op = Op { sheet: 0, row: 1, col: 1, value: ValueWire::Number(1.0), formula: None, ts: 5, site: 2 };
+        let before = wm.protection_rev();
+        for _ in 0..3 {
+            wm.record_ops_with_overlay([&op], false);
+            wm.record_ops_with_overlay([&op], true);
+        }
+        assert_eq!(wm.protection_rev(), before);
+        let style = (1, 1, sheetcore::style::CellStyle::default());
+        let steps: [&dyn Fn(&mut HostWatermark); 3] = [
+            &|wm| { wm.record_styles(0, std::slice::from_ref(&style)); },
+            &|wm| { wm.bump_seq_only(); },
+            &|wm| wm.bump_all_snapshot_revs(),
+        ];
+        for step in steps {
+            let before = wm.protection_rev();
+            step(&mut wm);
+            assert_ne!(wm.protection_rev(), before);
+        }
     }
 
     #[test]

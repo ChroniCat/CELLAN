@@ -43,7 +43,7 @@ impl UpdateUiState {
         update::remember_required_manifest(&offer.manifest);
         self.available = Some(offer);
         self.peer_doc_uid = doc;
-        self.peer_installing = false;
+        self.installing = false;
         self.error = None;
         self.dialog_open = true;
         true
@@ -91,7 +91,7 @@ impl UpdateUiState {
     }
 
     pub(crate) fn can_cancel_download(&self) -> bool {
-        self.downloading && self.installed_ready_version.is_none() && !self.peer_installing
+        self.downloading && self.installed_ready_version.is_none() && !self.installing
     }
 
     /// Cancels an active download (either P2P or HTTP/SharedDir) so the user is never trapped
@@ -109,7 +109,7 @@ impl UpdateUiState {
             .map(|(attempt, _)| (attempt, self.peer_doc_uid));
         let was_http_or_shared = cancelled_peer.is_none();
         self.downloading = false;
-        self.peer_installing = false;
+        self.installing = false;
         self.peer_transfer_started = None;
         self.progress = None;
         self.rx = None;
@@ -125,7 +125,7 @@ impl UpdateUiState {
 
     pub(crate) fn fail_download(&mut self, error: String) {
         self.downloading = false;
-        self.peer_installing = false;
+        self.installing = false;
         self.peer_transfer = None;
         self.peer_transfer_started = None;
         self.progress = None;
@@ -165,7 +165,7 @@ impl UpdateUiState {
         // Only the installation worker can complete this attempt from now on.
         self.peer_transfer = None;
         self.peer_transfer_started = None;
-        self.peer_installing = true;
+        self.installing = true;
         true
     }
 }

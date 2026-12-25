@@ -2170,11 +2170,12 @@ pub fn build_xmlss_rows(
         idx
     };
 
-    // Pre-cache whether a style format is a date/time format using sheetcore's single source of truth.
+    // Only formats that show a day are written as DateTime. Times and durations stay numbers,
+    // because a day would move them by 1,462 days between the 1900 and the 1904 date system.
     let mut date_style_cache: HashMap<u16, bool> = HashMap::new();
     let mut is_date_style = |style: u16| -> bool {
         *date_style_cache.entry(style).or_insert_with(|| {
-            sheetcore::style::is_date_format(&wb.styles.get(style).format)
+            sheetcore::style::is_calendar_format(&wb.styles.get(style).format)
         })
     };
 
@@ -3046,8 +3047,8 @@ mod audit_regression_tests {
             "Chinese and dot date formats must export as DateTime: {xml}"
         );
         assert!(
-            xml.contains("ss:Type=\"DateTime\">1904-01-01T12:00:00.000</Data>"),
-            "time format must export as DateTime: {xml}"
+            xml.contains("ss:Type=\"Number\">0.5</Data>") && !xml.contains("1904-01-01T"),
+            "a time must stay a number: {xml}"
         );
         assert!(
             !xml.contains(">null<"),

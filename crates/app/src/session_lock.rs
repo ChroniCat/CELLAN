@@ -2069,10 +2069,12 @@ pub(super) fn marker_file_is_stale(path: &Path) -> bool {
 /// 不可误判为「共享不支持 `DELETE_ON_CLOSE`」而退化打开。
 #[cfg(any(windows, test))]
 fn is_claim_marker_contention_error(err: &std::io::Error) -> bool {
-    // 5 = ERROR_ACCESS_DENIED, 32 = ERROR_SHARING_VIOLATION, 33 = ERROR_LOCK_VIOLATION,
-    // 80 = ERROR_FILE_EXISTS, 183 = ERROR_ALREADY_EXISTS, 303 = ERROR_DELETE_PENDING
+    // 32 = ERROR_SHARING_VIOLATION, 33 = ERROR_LOCK_VIOLATION, 80 = ERROR_FILE_EXISTS,
+    // 183 = ERROR_ALREADY_EXISTS, 303 = ERROR_DELETE_PENDING.
+    // 5 (ERROR_ACCESS_DENIED) is not among them: some NAS shares answer `DELETE_ON_CLOSE` with it.
+    // For a marker that another member holds, the plain `create_new` fails as well.
     err.kind() == std::io::ErrorKind::AlreadyExists
-        || matches!(err.raw_os_error(), Some(5 | 32 | 33 | 80 | 183 | 303))
+        || matches!(err.raw_os_error(), Some(32 | 33 | 80 | 183 | 303))
 }
 
 fn claim_marker(claim: PathBuf) -> Option<ReclaimGuard> {
@@ -2086,7 +2088,7 @@ fn claim_marker(claim: PathBuf) -> Option<ReclaimGuard> {
             // exclusive opens with InvalidInput/Unsupported; fall back to atomic
             // `create_new` + `.share_mode(0)` + explicit unlink on drop while
             // treating `AlreadyExists` and transient NTFS/SMB contention errors
-            // (`5`, `32`, `33`, `80`, `183`, `303`) strictly as lock contention.
+            // (`32`, `33`, `80`, `183`, `303`) strictly as lock contention.
             match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -5961,8 +5963,8 @@ beat={}
 
     #[test]
     fn m2_claim_marker_contention_errors_and_stale_only_dead_cleanup() {
-        // 5 (ERROR_ACCESS_DENIED) and 303 (ERROR_DELETE_PENDING) must be classified as lock contention.
-        for code in [5, 32, 33, 80, 183, 303] {
+        // 303 (ERROR_DELETE_PENDING) must be classified as lock contention.
+        for code in [32, 33, 80, 183, 303] {
             let err = std::io::Error::from_raw_os_error(code);
             assert!(
                 is_claim_marker_contention_error(&err),
@@ -5973,7 +5975,8 @@ beat={}
             std::io::ErrorKind::AlreadyExists,
             "exists"
         )));
-        for non_contention in [1, 50, 87] {
+        // A share that denies `DELETE_ON_CLOSE` (5) must still get the plain marker.
+        for non_contention in [1, 5, 50, 87] {
             let err = std::io::Error::from_raw_os_error(non_contention);
             assert!(
                 !is_claim_marker_contention_error(&err),

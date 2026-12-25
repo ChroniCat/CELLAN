@@ -485,9 +485,16 @@ impl SheetApp {
         patch: &sheetcore::pivot_sync::PivotSyncPatch,
         original_base_digest: Option<[u8; 32]>,
         prev_digest: Option<[u8; 32]>,
+        unrecorded: Option<Box<sheetcore::undo::PivotUndoEdit>>,
     ) {
         let prev_sheet_id = self.wb.sheets.get(self.sheet_idx).map(|s| s.identity);
+        // An edit without an undo step must not be confused with the user's own last step.
+        let recorded = unrecorded.is_none();
         let mut rolled_back_via_undo = false;
+        if let Some(edit) = unrecorded {
+            self.wb.revert_pivot_edit(*edit);
+            rolled_back_via_undo = true;
+        }
 
         let edit_matches_patch = |wb: &Workbook,
                                   label: &str,
@@ -528,11 +535,11 @@ impl SheetApp {
             .net
             .as_ref()
             .map_or((None, None), crate::net::Net::host_pivot_undo_boundary);
-        let undo_matches = self
+        let undo_matches = recorded && self
             .undo
             .peek_pivot_undo(false)
             .is_some_and(|(label, edit)| edit_matches_patch(&self.wb, label, edit, true));
-        let redo_matches = self
+        let redo_matches = recorded && self
             .undo
             .peek_pivot_undo(true)
             .is_some_and(|(label, edit)| edit_matches_patch(&self.wb, label, edit, false));
@@ -734,12 +741,18 @@ impl SheetApp {
     /// 3. Disconnected (`room_lost || !net.is_live()`): queue into `rejoin_pivot_outbox`.
     /// 4. Connected `pivot_sync` guest: optimistic local apply already done -> send `PivotSyncRequest`.
     /// 5. Connected legacy `!pivot_sync` host: zero blocking, degrade to same-sheet cells/styles/widths.
+    ///
+    /// Afterwards [`Self::pivot_edit_refused`] tells whether the room refused a host edit, which
+    /// has then been taken back. An edit without an undo step is handed over in
+    /// `shift_intro.unrecorded_pivot` first, so that it can be taken back as well.
     pub(crate) fn broadcast_pivot_sync(
         &mut self,
         mut patch: sheetcore::pivot_sync::PivotSyncPatch,
         base_sheet_names: Vec<String>,
         was_shared_only: bool,
     ) {
+        let unrecorded = self.doc.collab.shift_intro.unrecorded_pivot.take();
+        self.doc.collab.shift_intro.pivot_refused = false;
         if self.net.is_none() && !self.doc.collab.room_lost {
             return;
         }
@@ -818,9 +831,11 @@ impl SheetApp {
                         &patch_arc,
                         original_base_digest,
                         prev_digest,
+                        unrecorded,
                     );
                     self.status = reason.clone();
                     self.set_notice(pivot_not_shared_notice(self.doc_uid, &reason));
+                    self.doc.collab.shift_intro.pivot_refused = true;
                 }
             }
             return;
@@ -954,6 +969,11 @@ impl SheetApp {
                 }
             }
         }
+    }
+
+    /// Whether the room refused the pivot edit that was just made, so that it was taken back.
+    pub(crate) fn pivot_edit_refused(&self) -> bool {
+        self.doc.collab.shift_intro.pivot_refused
     }
 
     /// Host-side validation of an incoming guest `PivotSyncRequest` (`NetEvent::CheckPivotSync`).
@@ -1689,6 +1709,48 @@ mod ocr_pivot_sync_regression_tests {
         app
     }
 
+    impl SheetApp {
+        fn start_test_host(&mut self) {
+            self.app.my_name = "Host".into();
+            self.doc.collab.room_password = "pw".into();
+            let mut peer = Peer::new(1);
+            peer.seed_workbook(&self.wb);
+            let net = net::host_auto_initialized(
+                1,
+                "Host".into(),
+                self.wb.title(),
+                "pw".into(),
+                crate::session_lock::new_session_id(),
+                crate::session_lock::now_ms(),
+                |n| {
+                    n.seed_snapshot(
+                        &peer,
+                        &self.wb,
+                        sheetcore::sync::Cursor {
+                            sheet: 0,
+                            site: 1,
+                            name: "Host".into(),
+                            color: 1,
+                            row: 0,
+                            col: 0,
+                            end_row: Some(0),
+                            end_col: Some(0),
+                        },
+                    );
+                },
+            )
+            .expect("start host");
+            self.doc.collab.peer = Some(peer);
+            self.doc.collab.peers_list = vec![(1, "Host".into(), 1)];
+            let d = pivots_digest(&self.wb);
+            self.doc.collab.shift_intro.synced_pivots_digest = Some(d);
+            self.doc.collab.shift_intro.last_known_pivots_digest = Some(d);
+            self.undo.set_site(1);
+            self.net = Some(net);
+            self.poll_net();
+        }
+    }
+
     fn start_host_and_guest() -> (Box<SheetApp>, Box<SheetApp>) {
         let mut host = make_app(make_sales_wb());
         host.app.my_name = "Host".into();
@@ -1755,6 +1817,114 @@ mod ocr_pivot_sync_regression_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         (host, guest)
+    }
+
+    #[test]
+    fn a_refused_pivot_edit_leaves_the_workbook_and_the_view_as_they_were() {
+        let _env = crate::test_env::TestEnv::new("refused-pivot-edit");
+        let mut app = make_app(Workbook::new_blank());
+        app.seed_pivot_demo_workbook();
+        app.start_test_host();
+        let state = |app: &SheetApp| {
+            let names: Vec<_> = app.wb.sheets.iter().map(|s| s.name.clone()).collect();
+            (names, app.wb.pivots.len(), app.undo.depth(), app.sheet_idx, pivots_digest(&app.wb))
+        };
+        let before = state(&app);
+        app.net.as_ref().unwrap().refuse_host_pivots_for_test(true);
+
+        // A new sheet that the room refused must not be opened afterwards.
+        let p = &app.wb.pivots[0];
+        let total = (p.rect.2, p.rect.3);
+        assert!(app.try_drill_down_pivot_at(total.0, total.1));
+        assert_eq!(state(&app), before);
+        assert!(app.status.contains("已回滚"), "{}", app.status);
+
+        app.sheet_idx = 0;
+        app.sel = (1, 0);
+        app.sel_end = (1, 0);
+        app.open_pivot_create_wizard(None);
+        let mut wiz = app.pivot_ui.create_wizard.take().unwrap();
+        wiz.dest_new_sheet = true;
+        app.create_pivot_from_wizard(wiz);
+        let mut on_source = before.clone();
+        on_source.3 = 0;
+        assert_eq!(state(&app), on_source);
+        assert!(app.status.contains("已回滚"), "{}", app.status);
+
+        // An automatic refresh has no undo step. Its report goes back as well, and the user's own
+        // last step stays.
+        let (id, target, rect) = {
+            let p = &app.wb.pivots[0];
+            (p.id, p.target_sheet, p.rect)
+        };
+        let cells = |app: &SheetApp| -> Vec<String> {
+            (rect.0..=rect.2)
+                .flat_map(|r| (rect.1..=rect.3).map(move |c| (r, c)))
+                .map(|(r, c)| app.wb.display_cell(target, r, c))
+                .collect()
+        };
+        let shown = cells(&app);
+        app.wb.sheets[0].set(1, 5, Cell { value: Value::Number(9_999_999.0), formula: None });
+        app.recompute_pivot_by_id(id, "源数据变动自动刷新透视表", false);
+        assert!(app.status.contains("已回滚"), "{}", app.status);
+        assert_eq!(cells(&app), shown);
+        assert_eq!(app.undo.depth(), before.2);
+
+        app.net.as_ref().unwrap().refuse_host_pivots_for_test(false);
+        app.recompute_pivot_by_id(id, "源数据变动自动刷新透视表", false);
+        assert_ne!(cells(&app), shown);
+        app.leave_session();
+    }
+
+    #[test]
+    fn a_refused_delete_of_an_external_pivot_restores_its_cells_merges_and_record() {
+        let _env = crate::test_env::TestEnv::new("refused-external-pivot-delete");
+        let mut app = make_app(make_sales_wb());
+        app.wb.sheets[0].merge_ranges([(4, 0, 4, 1)]);
+        let id = app.wb.sheets[0].identity();
+        app.wb.external_pivots.push(sheetcore::pivot_parse::external::ExternalPivot::stub_for_test(
+            id,
+            "Olap".into(),
+            "xl/pivotTables/pivotTable9.xml".into(),
+            (0, 0, 4, 1),
+        ));
+        app.start_test_host();
+        app.net.as_ref().unwrap().refuse_host_pivots_for_test(true);
+        assert!(app.external_pivot_command("PivotDelete"));
+        assert!(app.status.contains("已回滚"), "{}", app.status);
+        assert_eq!(app.wb.sheets[0].value(2, 1), Value::Number(250.0));
+        assert_eq!(app.wb.sheets[0].merges.iter().count(), 1);
+        assert_eq!(app.wb.external_pivots.len(), 1);
+        assert!(app.wb.pivots_removed_parts.is_empty());
+
+        app.net.as_ref().unwrap().refuse_host_pivots_for_test(false);
+        assert!(app.external_pivot_command("PivotDelete"));
+        assert_eq!(app.wb.sheets[0].value(2, 1), Value::Empty);
+        assert!(app.wb.external_pivots.is_empty());
+        app.leave_session();
+    }
+
+    #[test]
+    fn a_host_without_guests_keeps_a_report_too_large_for_one_message() {
+        let _env = crate::test_env::TestEnv::new("solo-host-large-pivot");
+        let mut app = make_app(make_sales_wb());
+        app.start_test_host();
+        let patch = PivotSyncPatch {
+            label: "删除超大透视表".into(),
+            recompute_targets: vec![PivotRecomputeTarget {
+                pivot_id: None,
+                old_sheet: 0,
+                old_rect: Some((10, 0, 300_009, 9)),
+            }],
+            ..Default::default()
+        };
+        assert!(!patch.wire_valid());
+        app.wb.sheets[0].remove(1, 1);
+        app.broadcast_pivot_sync(patch, vec!["Data".into()], true);
+        assert!(!app.pivot_edit_refused());
+        assert_eq!(app.wb.sheets[0].value(1, 1), Value::Empty);
+        assert!(app.doc.load.notice.is_none());
+        app.leave_session();
     }
 
     #[test]

@@ -222,6 +222,10 @@ fn only_current_peer_attempt_can_start_install_and_timeout_allows_retry() {
     );
     assert!(!ui.downloading && ui.required() && ui.error.is_some());
     ui.downloading = true;
+    assert!(ui.can_cancel_download());
+    ui.installing = true;
+    assert!(!ui.can_cancel_download(), "replacing the program file can no longer be stopped");
+    ui.installing = false;
     ui.peer_transfer = Some((2, now));
     assert!(!ui.begin_peer_install(123, 1, "99.2"));
     assert!(!ui.begin_peer_install(321, 2, "99.2"));

@@ -1209,7 +1209,15 @@ fn apply_style_patch_tag(
                 } else if let Some(rgb) = attr_cow(e, b"Color").and_then(|c| hex_rgb(&c)) {
                     patch.fill = Some(Some(rgb));
                 }
+            } else if attr_cow(e, b"Color").is_none() {
+                // A bare `<Interior/>` resets the fill of the parent style.
+                patch.fill = Some(None);
             }
+        }
+        // Callers pass this tag only when it is empty: `<Borders/>` removes the parent's borders.
+        b"Borders" => {
+            patch.borders = [Some(None); 4];
+            patch.border_fallback = Some(None);
         }
         b"Border" => {
             let line_style = attr_cow(e, b"LineStyle");
@@ -1243,9 +1251,10 @@ fn apply_style_patch_tag(
             }
         }
         b"NumberFormat" => {
-            if let Some(f) = attr_cow(e, b"Format") {
-                patch.num_format = Some(normalize_num_format(&f));
-            }
+            // A bare `<NumberFormat/>` means General, also when the parent style has a format.
+            patch.num_format = Some(
+                attr_cow(e, b"Format").map_or_else(String::new, |f| normalize_num_format(&f)),
+            );
         }
         b"Alignment" => {
             if let Some(h) = attr_cow(e, b"Horizontal") {
@@ -2971,7 +2980,7 @@ pub fn apply_borrowed_sparse_to_sheet<'a>(
                             && formula.is_none()
                             && block.styles.get(c.style_idx as usize).is_some_and(|st| {
                                 !st.num_format.is_empty()
-                                    && crate::style::is_date_format(&st.num_format)
+                                    && crate::style::is_calendar_format(&st.num_format)
                             })
                         {
                             let shifted = n + date_delta;
@@ -3479,6 +3488,7 @@ fn push_row_a1(out: &mut String, row1: u32, abs: bool) {
 
 pub fn r1c1_to_a1(f: &str, row0: u32, col0: u32) -> String {
     let bytes = f.as_bytes();
+    let [r_is_param, c_is_param] = rc_parameter_names(f);
     let mut out = String::with_capacity(f.len() + 8);
     let mut i = 0usize;
     let mut prev_ident = false;
@@ -3577,6 +3587,7 @@ pub fn r1c1_to_a1(f: &str, row0: u32, col0: u32) -> String {
             }
             // Standalone whole-row reference `R1`, `R[-1]`, `R`.
             if !matches!(bytes.get(rend1), Some(b'C' | b'c' | b':'))
+                && !(r_is_param && rend1 == i + 1)
                 && ref_end_boundary_ok(f, bytes, rend1)
             {
                 match resolve_r1c1_row(&rpart1, row0) {
@@ -3617,7 +3628,10 @@ pub fn r1c1_to_a1(f: &str, row0: u32, col0: u32) -> String {
                 }
             }
             // Standalone whole-column reference `C1`, `C[-1]`, `C`.
-            if bytes.get(cend1) != Some(&b':') && ref_end_boundary_ok(f, bytes, cend1) {
+            if bytes.get(cend1) != Some(&b':')
+                && !(c_is_param && cend1 == i + 1)
+                && ref_end_boundary_ok(f, bytes, cend1)
+            {
                 match resolve_r1c1_col(&cpart1, col0) {
                     Some(ca) => {
                         push_col_a1(&mut out, ca, cpart1.abs);
@@ -3644,6 +3658,61 @@ pub fn r1c1_to_a1(f: &str, row0: u32, col0: u32) -> String {
         }
     }
     out
+}
+
+/// Whether `LET` or `LAMBDA` declares a parameter named `r` / `c` in this formula. A bare `R` or
+/// `C` is then that parameter, as in `LAMBDA(r,c,r*c)`, and not the current row or column.
+fn rc_parameter_names(f: &str) -> [bool; 2] {
+    let bytes = f.as_bytes();
+    let mut found = [false; 2];
+    // One entry per open parenthesis: the call kind and the index of the current argument.
+    let mut calls: Vec<(Option<bool>, usize)> = Vec::new();
+    let (mut i, mut arg_start) = (0usize, 0usize);
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'"' | b'\'') => {
+                i = crate::refs::quoted_end(bytes, i, q);
+                continue;
+            }
+            b'(' => {
+                let name_start = bytes[..i]
+                    .iter()
+                    .rposition(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')))
+                    .map_or(0, |p| p + 1);
+                let name = &f[name_start..i];
+                let name = name.rsplit('.').next().unwrap_or(name);
+                let kind = if name.eq_ignore_ascii_case("LAMBDA") {
+                    Some(true)
+                } else if name.eq_ignore_ascii_case("LET") {
+                    Some(false)
+                } else {
+                    None
+                };
+                calls.push((kind, 0));
+                arg_start = i + 1;
+            }
+            b')' => {
+                calls.pop();
+            }
+            b',' => {
+                if let Some((kind, index)) = calls.last_mut() {
+                    // Every LAMBDA argument but the last is a parameter; LET alternates name, value.
+                    if kind.is_some_and(|lambda| lambda || *index % 2 == 0) {
+                        match f.get(arg_start..i).map(str::trim) {
+                            Some("r" | "R") => found[0] = true,
+                            Some("c" | "C") => found[1] = true,
+                            _ => {}
+                        }
+                    }
+                    *index += 1;
+                }
+                arg_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    found
 }
 
 /// R/C 后面的偏移：`[±n]` 相对、`n` 绝对、什么都没有就是相对 0
@@ -4349,6 +4418,43 @@ mod tests {
         check_child(&borrowed.styles[borrowed.cells[0].style_idx as usize]);
         check_child(&borrowed.styles[borrowed.cells[1].style_idx as usize]);
         assert!(borrowed.styles[borrowed.cells[2].style_idx as usize].bold);
+    }
+
+    #[test]
+    fn bare_style_elements_reset_what_the_parent_style_set() {
+        let xml = r##"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Styles>
+<Style ss:ID="s16"><Borders><Border ss:Position="Top" ss:LineStyle="Continuous" ss:Weight="1"/></Borders>
+<Font ss:Bold="1"/><Interior ss:Color="#FFFF00" ss:Pattern="Solid"/><NumberFormat ss:Format="#,##0.00"/></Style>
+<Style ss:ID="s63" ss:Parent="s16"><Borders/><Interior/><NumberFormat/></Style>
+</Styles><Worksheet><Table><Row><Cell ss:StyleID="s63"><Data ss:Type="Number">1234</Data></Cell></Row></Table></Worksheet></Workbook>"##;
+        let check = |st: &Style| {
+            assert!(st.bold, "what the child does not mention is still inherited");
+            assert_eq!((st.fill, st.border, st.borders), (None, None, [None; 4]));
+            assert_eq!(st.num_format, "");
+        };
+        check(&parse(xml).rows[0][0].style);
+        let sparse = parse_sparse(xml).unwrap();
+        check(&sparse.styles[sparse.cells[0].style_idx as usize]);
+        let borrowed = parse_sparse_borrowed(xml, false).unwrap();
+        check(&borrowed.styles[borrowed.cells[0].style_idx as usize]);
+    }
+
+    #[test]
+    fn lambda_and_let_parameters_named_r_and_c_are_not_whole_rows_and_columns() {
+        for f in [
+            "=MAKEARRAY(2,3,LAMBDA(r,c,r*c))",
+            "=BYROW(A1:B2,LAMBDA(r,SUM(r)))",
+            "=LET(r,2,c,COUNT(r),r+c)",
+            "=_xlfn.LET( R ,2,R*2)",
+        ] {
+            let back = r1c1_to_a1(&a1_to_r1c1(f, 4, 0), 4, 0);
+            assert_eq!(back, f);
+        }
+        // References next to such parameters, and undeclared bare letters, still convert.
+        assert_eq!(r1c1_to_a1("=LAMBDA(r,r*R1*C[-1])(R)", 4, 1), "=LAMBDA(r,r*$1:$1*A:A)(R)");
+        assert_eq!(r1c1_to_a1("=SUM(R)+SUM(C)", 4, 1), "=SUM(5:5)+SUM(B:B)");
+        assert_eq!(r1c1_to_a1("=LET(x,R,c,1,c+x)", 4, 1), "=LET(x,5:5,c,1,c+x)");
+        assert_eq!(r1c1_to_a1("=IF(R,C,1)", 4, 1), "=IF(5:5,B:B,1)");
     }
 
     #[test]

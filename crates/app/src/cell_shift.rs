@@ -200,6 +200,10 @@ pub(super) struct ShiftIntro {
     pub(super) synced_pivots_digest: Option<[u8; 32]>,
     /// Causal chain head of `pivots_digest(&self.wb)` across confirmed & in-flight pivot ops.
     pub(super) last_known_pivots_digest: Option<[u8; 32]>,
+    /// The edit that the next pivot broadcast shares, if it has no undo step to take it back with.
+    pub(super) unrecorded_pivot: Option<Box<sheetcore::undo::PivotUndoEdit>>,
+    /// Whether the room refused the last pivot broadcast, so that the edit was taken back.
+    pub(super) pivot_refused: bool,
     /// Host only: digests which differ from the current one by save bookkeeping alone.
     pivot_save_bases: PivotSaveBases,
     /// In-flight guest `PivotSyncRequest`s awaiting `PivotSyncCommitted` / `PivotSyncRejected`.

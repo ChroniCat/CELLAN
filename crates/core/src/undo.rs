@@ -2367,6 +2367,26 @@ pub struct PivotUndoEdit {
     pub removed_after: Vec<String>,
 }
 
+impl Workbook {
+    /// Takes back a pivot edit that never became an undo step.
+    pub fn revert_pivot_edit(&mut self, mut edit: PivotUndoEdit) {
+        let focus = (edit.target_sheet, 0, 0);
+        edit.apply(self, "", focus, false);
+    }
+
+    /// Puts back the record and the merged cells of an external report that was not deleted
+    /// after all.
+    pub fn restore_external_pivot(
+        &mut self,
+        sheet: usize,
+        pivot: crate::pivot_parse::external::ExternalPivot,
+        merges: Vec<(u32, u32, u32, u32)>,
+    ) {
+        self.sheet_mut(sheet).merge_ranges(merges);
+        self.external_pivots.push(pivot);
+    }
+}
+
 impl PivotUndoEdit {
     pub(crate) fn apply(
         &mut self,

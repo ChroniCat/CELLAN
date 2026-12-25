@@ -1152,8 +1152,9 @@ impl Painter {
     /// In `eframe`, `SharedState::viewports` drops before `SharedState::painter`, and within each
     /// `Viewport` the `window` drops before `egui_winit` (which owns `accesskit_windows`'s
     /// `SubclassingAdapter`). Clearing `surfaces` and `windows` here ensures `Viewport::window`
-    /// holds the final `Arc<Window>` and invokes `DestroyWindow(hwnd)` while `wgpu::Surface` is
-    /// already gone and before `accesskit_windows` tears down its `GWLP_WNDPROC` subclass.
+    /// holds the final `Arc<Window>` and the `wgpu::Surface` is already gone when it is dropped.
+    /// winit only posts the destroy message on drop, so this does not order it before the
+    /// `accesskit_windows` teardown. The app removes its own subclass in `on_exit` for that.
     pub fn destroy(&mut self) {
         self.screen_capture_state = None;
         self.depth_texture_view.clear();

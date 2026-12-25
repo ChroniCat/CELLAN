@@ -579,6 +579,13 @@ impl TopNFilter {
                 }
             }
         };
+        // Mixed signs reach the total before the last item. All of it is still every item.
+        if self.mode == TopNMode::Percent
+            && self.threshold >= 100.0
+            && group.iter().any(|(_, v)| v.is_some_and(|v| v < 0.0))
+        {
+            end = end.max(group.iter().filter(|(_, v)| v.is_some()).count());
+        }
         if end > 0 {
             while end < group.len() && group[end].1 == group[end - 1].1 {
                 end += 1;
@@ -3251,6 +3258,17 @@ fn compile_calc_fields_plan(
         ref_cols,
         topo_deps,
     }
+}
+
+/// Drop the calculated fields that evaluate to nothing but an error: a formula that cannot be
+/// read, a cycle, and everything that uses such a field. The order of definition does not matter.
+pub(crate) fn keep_computable_calc_fields(fields: &mut Vec<(String, String)>, src_headers: &[String]) {
+    let plan = compile_calc_fields_plan(fields, src_headers, 0);
+    let bad = |i: usize| matches!(plan.fields[i].1, CompiledCalcField::Invalid(_));
+    let mut index = 0..fields.len();
+    fields.retain(|_| {
+        index.next().is_some_and(|i| !bad(i) && !plan.topo_deps[i].iter().any(|&dep| bad(dep)))
+    });
 }
 
 fn eval_compiled_calc_field_val(
@@ -13835,6 +13853,7 @@ pub(crate) fn apply_base_field(
     // Ordered domain of base-field members per outer prefix `path[..axis]` so sparse inner
     // members still see their true previous/next base item instead of skipping empty parents.
     let mut domain_by_outer: HashMap<&[String], Vec<&str>> = HashMap::new();
+    let mut known_by_outer: HashMap<&[String], FxHashSet<&str>> = HashMap::new();
     // Separate sibling groups by `(outer_prefix, inner_suffix, subtotal_agg)` so custom
     // multi-agg subtotals (e.g. [Sum, Avg]) never mix in running totals, ranks, or diffs.
     let mut groups: HashMap<(&[String], Vec<&str>, Option<Agg>), FxHashMap<&str, usize>> =
@@ -13848,9 +13867,8 @@ pub(crate) fn apply_base_field(
         }
         let outer = &path[..axis];
         let member = path[axis].as_str();
-        let dom = domain_by_outer.entry(outer).or_default();
-        if !dom.contains(&member) {
-            dom.push(member);
+        if known_by_outer.entry(outer).or_default().insert(member) {
+            domain_by_outer.entry(outer).or_default().push(member);
         }
         let inner: Vec<&str> = path[axis + 1..].iter().map(String::as_str).collect();
         groups
@@ -13921,7 +13939,8 @@ pub(crate) fn apply_base_field(
         let explicit = domain
             .iter()
             .position(|v| member_matches(v, target) || v.eq_ignore_ascii_case(target));
-        let is_explicit = target != PREVIOUS_ITEM && target != NEXT_ITEM;
+        // Files store no name for a base item they do not use. That is not a missing item.
+        let is_explicit = !target.is_empty() && target != PREVIOUS_ITEM && target != NEXT_ITEM;
 
         for &fixed in &cross {
             let coord = |pos: usize| {

@@ -320,16 +320,17 @@ fn ocr_h31_forecast_ets_alignment_and_missing_year() {
 }
 
 #[test]
-fn ocr_h32_regex_horizontal_spill_no_groups_and_case_validation() {
+fn ocr_h32_regex_spill_direction_no_groups_and_case_validation() {
     let wb = Workbook::new_blank();
 
-    // mode=1 spills horizontally (1×N), matching Excel 365.
-    assert_num_near(&wb, r#"=ROWS(REGEXEXTRACT("a1 b2 c3", "[a-z][0-9]", 1))"#, 1.0, 0.0);
-    assert_num_near(&wb, r#"=COLUMNS(REGEXEXTRACT("a1 b2 c3", "[a-z][0-9]", 1))"#, 3.0, 0.0);
+    // mode=1 spills all matches down (N×1), mode=2 spills the groups of one match to the right.
+    assert_num_near(&wb, r#"=ROWS(REGEXEXTRACT("a1 b2 c3", "[a-z][0-9]", 1))"#, 3.0, 0.0);
+    assert_num_near(&wb, r#"=COLUMNS(REGEXEXTRACT("a1 b2 c3", "[a-z][0-9]", 1))"#, 1.0, 0.0);
+    assert_num_near(&wb, r#"=COLUMNS(REGEXEXTRACT("a1", "([a-z])([0-9])", 2))"#, 2.0, 0.0);
     let FValue::Array(arr) = eval(&wb, r#"=REGEXEXTRACT("a1 b2 c3", "[a-z][0-9]", 1)"#) else {
         panic!("expected array");
     };
-    assert_eq!((arr.rows, arr.cols), (1, 3));
+    assert_eq!((arr.rows, arr.cols), (3, 1));
     assert_eq!(arr.data[0].display(), "a1");
     assert_eq!(arr.data[1].display(), "b2");
     assert_eq!(arr.data[2].display(), "c3");
@@ -554,7 +555,7 @@ fn ocr_m23_pre_trunc_domain_validation_and_large_integer_args() {
         "=FACTDOUBLE(-1.5)",
         "=DATE(-0.5, 1, 1)",
         "=QUARTILE.INC({10,20,30}, -0.5)",
-        "=QUARTILE.INC({10,20,30}, 4.5)",
+        "=QUARTILE.INC({10,20,30}, 5)",
         "=DOLLARDE(1.02, -0.5)",
         "=DOLLARFR(1.125, -0.5)",
         "=BINOM.DIST.RANGE(-0.5, 0.5, 0)",
@@ -563,6 +564,7 @@ fn ocr_m23_pre_trunc_domain_validation_and_large_integer_args() {
     ] {
         assert_err(&wb, expr, ErrKind::Num);
     }
+    assert_num_near(&wb, "=QUARTILE.INC({10,20,30}, 4.5)", 30.0, 0.0);
     for expr in [
         "=ROMAN(-0.5)",
         "=ROMAN(10, -0.5)",

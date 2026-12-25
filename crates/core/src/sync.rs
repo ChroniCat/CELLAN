@@ -7864,8 +7864,9 @@ pub struct BaselineBook {
     /// compacted cells).
     pub base_ts: u64,
     /// Monotonic post-save compaction floor (`0` on initial seed; `cutoff_clock` after post-save
-    /// compaction). Any op with `op.ts <= compacted_floor_ts` is rejected even for empty/deleted
-    /// coordinates so compaction never resurrects deleted cells.
+    /// compaction). The host rejects any op with `op.ts <= compacted_floor_ts`, even for empty or
+    /// deleted coordinates, so compaction never resurrects deleted cells, and tells the author.
+    /// Members keep tombstones instead and accept whatever the host relays.
     pub compacted_floor_ts: u64,
     pub sheets: Vec<Sheet>,
     pub styles: Arc<crate::style::StyleTable>,
@@ -7916,16 +7917,16 @@ impl BaselineBook {
     /// shared by `Peer::apply_shared` and host shadow-grid ingestion).
     #[inline]
     pub fn op_beats_baseline(&self, op: &Op) -> bool {
-        self.op_beats_baseline_with_removed(op, false)
+        !(self.compacted_floor_ts > 0 && op.ts <= self.compacted_floor_ts)
+            && self.op_beats_baseline_with_removed(op, false)
     }
 
-    /// Same as [`Self::op_beats_baseline`], accounting for explicit baseline removals
+    /// The rule for a member's own replica. The host has already judged what reaches it, and
+    /// compaction keeps the marks of cleared cells, so an old timestamp alone is no reason to
+    /// refuse a write to a blank cell: every other member has it. Accounts for explicit removals
     /// (`CellOps::removed_baseline`, e.g. from host lease rollback).
     #[inline]
     pub fn op_beats_baseline_with_removed(&self, op: &Op, removed_from_baseline: bool) -> bool {
-        if self.compacted_floor_ts > 0 && op.ts <= self.compacted_floor_ts {
-            return false;
-        }
         if !removed_from_baseline
             && (op.ts, op.site) <= (self.base_ts, self.site)
             && self.has_cell(op.sheet, op.row, op.col)
@@ -9330,7 +9331,8 @@ impl CellOps {
             }
             match baseline.cell_value_wire(si, r, c) {
                 Some((bv, bf)) => op.value != bv || op.formula != bf,
-                None => op.value != ValueWire::Empty || op.formula.is_some(),
+                // Also a cleared cell: without its mark a late write would bring the value back.
+                None => true,
             }
         });
         self.removed_baseline.clear();
@@ -13653,8 +13655,8 @@ mod tests {
         assert_eq!(guest2_base.site, COMPACTED_BASELINE_SITE);
         assert_eq!(guest2_base.compacted_floor_ts, 505);
         guest2.cells.compact_overlay_into_baseline(guest2_base, 505);
-        assert_eq!(host.cells.overlay_len(), 0);
-        assert_eq!(guest2.cells.overlay_len(), 0);
+        assert_eq!(host.cells.overlay_len(), 1, "only the mark of the cleared A1 stays");
+        assert_eq!(guest2.cells.overlay_len(), 1);
 
         // 1) Delayed op on DELETED cell A1 (ts=400 <= 505) must NOT resurrect A1!
         let stale_a1 = Op {
@@ -13669,10 +13671,11 @@ mod tests {
         assert!(!host.cells.baseline().unwrap().op_beats_baseline(&stale_a1));
         assert!(!host.apply(stale_a1.clone()), "host must not resurrect deleted cell A1");
         assert!(!guest2.apply(stale_a1.clone()), "guest2 must not resurrect deleted cell A1");
-        assert!(host.cells.get(&(0, 0, 0)).is_none());
-        assert!(guest2.cells.get(&(0, 0, 0)).is_none());
+        assert_eq!(host.cells.get(&(0, 0, 0)).unwrap().value, ValueWire::Empty);
+        assert_eq!(guest2.cells.get(&(0, 0, 0)).unwrap().value, ValueWire::Empty);
 
-        // Also check >=32 batch fast path does not resurrect deleted cells.
+        // What the host passes on for cells nobody touched is applied, however old it is. The
+        // host's own check on what members send stays strict.
         let stale_batch: Vec<Op> = (0..40u32)
             .map(|r| Op {
                 sheet: 0,
@@ -13684,7 +13687,8 @@ mod tests {
                 site: 9,
             })
             .collect();
-        assert_eq!(host.apply_batch(stale_batch), 0, "batch fast path must respect compacted_floor_ts");
+        assert!(stale_batch.iter().all(|op| !host.cells.baseline().unwrap().op_beats_baseline(op)));
+        assert_eq!(guest2.apply_batch(stale_batch), 40);
 
         // 2) Concurrent equal-timestamp (505, site=3, "Loser") must NOT invert (505, site=5, "Winner")!
         let tie_loser = Op {
@@ -13704,10 +13708,11 @@ mod tests {
 
         // 3) Zero-overlay join snapshot check: compacted baseline ops are recognized as baseline ops.
         let snap = host.snapshot();
-        assert_eq!(snap.len(), 1);
-        assert_eq!(snap[0].ts, 505);
-        assert_eq!(snap[0].site, COMPACTED_BASELINE_SITE);
-        assert!(BaselineBook::is_baseline_snapshot_op(&snap[0]));
+        assert_eq!(snap.len(), 2);
+        let kept = snap.iter().find(|op| op.col == 1).unwrap();
+        assert_eq!(kept.ts, 505);
+        assert_eq!(kept.site, COMPACTED_BASELINE_SITE);
+        assert!(BaselineBook::is_baseline_snapshot_op(kept));
 
         // 4) Post-compaction edits with ts=506 > 505 win cleanly on both deleted and kept cells.
         let fresh_a1 = Op {

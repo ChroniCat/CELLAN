@@ -4304,18 +4304,27 @@ impl CellShiftHost {
         patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
         fresh_overlay: Option<CellShiftOverlay>,
     ) -> Result<(u64, u64), String> {
-        if id == 0 || !patch.wire_valid() {
+        if id == 0 {
             return Err("无效的透视表同步操作".into());
         }
         let has_pivot_peers = self.has_pivot_sync_peers();
-        if !has_pivot_peers {
-            check_pivot_sync_wire_len(&patch)?;
+        let sendable = if !patch.wire_valid() {
+            Err("无效的透视表同步操作".into())
+        } else if has_pivot_peers {
+            Ok(())
+        } else {
             #[cfg(test)]
             {
                 lock_unpoison(&self.transactions).pivot_sync_length_checks += 1;
             }
-        }
+            check_pivot_sync_wire_len(&patch).map(|_| ())
+        };
         let _order = lock_unpoison(&self.order);
+        // Nobody receives this patch while the host is alone, and later guests load the workbook
+        // as it then is. The limits on one message must not cost a single user a large report.
+        if !lock_unpoison(&self.roster).peers.is_empty() {
+            sendable?;
+        }
         {
             let journal = lock_unpoison(&self.transactions);
             if journal.remote_pivot_seq > journal.host_applied_remote_pivot_seq {
@@ -5412,6 +5421,13 @@ impl Net {
             return Err("仅宿主可直接提交透视表同步".into());
         };
         host.commit_host_pivot_sync(self.site, id, None, patch, fresh_overlay)
+    }
+
+    /// Answer the host's own pivot edits as if another member's were still on the way.
+    #[cfg(test)]
+    pub(crate) fn refuse_host_pivots_for_test(&self, refuse: bool) {
+        let host = self.shift_host.as_ref().expect("hosting");
+        lock_unpoison(&host.transactions).remote_pivot_seq = if refuse { u64::MAX } else { 0 };
     }
 
     pub(crate) fn commit_host_pivot_sync_checked(

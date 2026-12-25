@@ -711,7 +711,7 @@ fn ranking_places_empty_measures_after_negative_numbers_and_honors_ties() {
         (Top, Items, 2., 2, 10.),
         (Bottom, Items, 2., 2, -12.),
         (Top, Percent, 100., 4, -2.),
-        (Bottom, Percent, 100., 1, -9.),
+        (Bottom, Percent, 100., 4, -2.),
         (Bottom, Sum, 1., 5, -2.),
     ] {
         model.options.row_ext[0].top_n = Some(TopNFilter {

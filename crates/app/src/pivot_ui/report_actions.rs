@@ -45,7 +45,9 @@ impl SheetApp {
                     removed_after: self.wb.pivots_removed_parts.clone(),
                 },
             );
-            self.status = label.into();
+            if !self.pivot_edit_refused() {
+                self.status = label.into();
+            }
         }
     }
     pub(super) fn clear_pivot_items(&mut self, index: usize, fields: bool) {
@@ -347,6 +349,9 @@ impl SheetApp {
                 removed_after: removed,
             },
         );
+        if self.pivot_edit_refused() {
+            return Err(self.status.clone());
+        }
         self.mark_sent_pivot_widths(layout_was_shared);
         self.load_sheet_view(dst);
         self.sel = anchor;

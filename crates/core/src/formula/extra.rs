@@ -4447,6 +4447,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             }
             let value = |s: &str| FValue::Text(crate::model::CellText::from_interned(s));
             let mut hits = Vec::new();
+            // All matches spill down, the groups of one match spill to the right.
             match mode {
                 0 => return Ok(value(matches.group(0)?)),
                 1 => loop {
@@ -4468,7 +4469,8 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if hits.len() == 1 {
                 Ok(hits.pop().unwrap())
             } else {
-                Ok(FValue::Array(Arc::new(super::value::Array::new(1, hits.len(), hits))))
+                let (rows, cols) = if mode == 1 { (hits.len(), 1) } else { (1, hits.len()) };
+                Ok(FValue::Array(Arc::new(super::value::Array::new(rows, cols, hits))))
             }
         }),
         "REGEXREPLACE" => r(|| {

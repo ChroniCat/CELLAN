@@ -411,6 +411,17 @@ fn future_sort_epoch_repairs_the_guest_without_disconnecting() {
     assert_eq!(guest.wb.sheet(0).value(1,0),Value::Number(2.));
 }
 
+/// The host's window answers whether protection allows the sort, so it has to keep running until
+/// the network thread reaches the paused reply.
+#[cfg(test)]
+fn poll_until_paused(host: &mut SheetApp, paused: &mpsc::Receiver<()>) {
+    let start = std::time::Instant::now();
+    while paused.recv_timeout(std::time::Duration::from_millis(2)).is_err() {
+        host.poll_net();
+        assert!(start.elapsed().as_secs() < 10, "H={}", host.status);
+    }
+}
+
 #[test]
 fn rejected_sort_crossing_a_structural_frame_repairs_moved_cells_and_history() {
     use sheetcore::Value;
@@ -429,7 +440,7 @@ fn rejected_sort_crossing_a_structural_frame_repairs_moved_cells_and_history() {
             guest.wb.sheet_mut(0).set(0,0,sheetcore::Cell { value: Value::Number(8.),formula: None });
         }
         guest.send_legacy_sort_for_test((0,0,1,0),0,true);
-        wait.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        poll_until_paused(&mut host, &wait);
         let ins = sheetcore::structural::Structural::InsertRows { at: 0, n: 1 };
         sheetcore::structural::apply_structural_wb(&mut host.wb, 0, &ins);
         assert!(host.net.as_ref().unwrap().broadcast_structural(0, &ins).is_ok());
@@ -457,7 +468,7 @@ fn disconnected_sort_is_not_replayed_as_cells_but_a_later_ordinary_edit_is() {
     }));
     host.net.as_ref().unwrap().request_lock(0,0,0,"H");
     guest.send_legacy_sort_for_test((0,0,1,0),0,true);
-    wait.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    poll_until_paused(&mut host, &wait);
     guest.net.as_ref().unwrap().disconnect_socket_for_test();
     guest.wb.sheet_mut(0).set(3,0,Cell {value:Value::Number(77.),formula:None});
     guest.broadcast_cells(&[(0,3,0)]);

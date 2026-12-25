@@ -185,9 +185,8 @@ fn missing_welcome_session_cannot_replace_an_existing_workbook() {
         session_lock::now_ms(),
     )
     .unwrap();
-    guest.dialogs.collab_chart_app.join_addr = addr;
     guest.doc.collab.room_password = "room".into();
-    guest.join_shared();
+    guest.join_lock(&session_lock::read(&path).unwrap());
     assert!(guest.net.is_some());
     assert!(!guest.apply_undo(false));
     assert!(!guest.apply_undo(true));

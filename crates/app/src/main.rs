@@ -1325,6 +1325,7 @@ enum UpdateWorkerMsg {
         received: u64,
         total: u64,
     },
+    Installing,
     InstalledInPlace {
         version: String,
     },
@@ -1345,7 +1346,7 @@ pub(crate) struct UpdateUiState {
     peer_doc_uid: Option<u64>,
     peer_transfer: Option<(u64, std::time::Instant)>,
     peer_transfer_started: Option<(u64, std::time::Instant)>,
-    peer_installing: bool,
+    installing: bool,
 }
 
 /// `CentralPanel` 前后用于同帧同步顶部编辑栏/功能区/浮窗/对话框状态的紧凑快照键（避免超过 12 元组限制）。
@@ -16656,6 +16657,8 @@ struct HostHeartbeatShared {
     lease: host_lease::LeaseClock,
     /// Real time of the last renewal. Unlike `lease`, it keeps counting while the machine sleeps.
     renewed_at: std::time::Instant,
+    /// Whether another machine could have written the file while this one was away.
+    on_network_share: bool,
 }
 
 /// 把写入占用的检查结果转成「谁正在用 WPS/Excel 编辑」，有变化时通知界面。
@@ -16768,6 +16771,7 @@ impl HostHeartbeat {
                 lease_lost: None,
                 lease: host_lease::LeaseClock::new(lease_timeout, host_lease::awake_now()),
                 renewed_at: std::time::Instant::now(),
+                on_network_share: session_lock::is_remote_network_share(&path),
             }),
             std::sync::Condvar::new(),
         ));
@@ -16881,14 +16885,10 @@ impl HostHeartbeat {
 
                 // Peers count real time, sleep included. After that long they may have elected a
                 // successor, so this host yields to any live one instead of using the tiebreak.
-                let superseded = host_lease::may_have_successor(
-                    worker_shared
-                        .0
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .renewed_at
-                        .elapsed(),
-                );
+                let (superseded, on_network_share) = {
+                    let g = worker_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                    (host_lease::may_have_successor(g.renewed_at.elapsed()), g.on_network_share)
+                };
 
                 // 1) 双宿主脑裂检测：绝不因跨机时钟偏差（!is_fresh）忽视存活的 TCP 可达宿主，
                 //    也绝不覆写外部 `UnreachableButFresh` 占用卡；按房间人数优先 + 确定性时间/会话号裁决。
@@ -16984,10 +16984,11 @@ impl HostHeartbeat {
                     return;
                 }
 
-                // H1: 一旦真实墙钟失联达到 STALE_SECS，期间可能已有接任者保存后退出/崩溃，
+                // H1（仅网络共享）：一旦真实墙钟失联达到 STALE_SECS，期间可能已有接任者保存后退出/崩溃，
                 // 或被外部程序（如 Excel/WPS）改写原文件；即使此刻未发现存活的外部卡，也必须
                 // 立即自围栏并交由 HostResume 在 `.elect` 保护下重验磁盘摘要，绝不静默续卡或重持 WriteGuard。
-                if superseded {
+                // 本机磁盘上的 WriteGuard 在休眠期间一直有效，没有人能改写文件，继续主持即可。
+                if superseded && on_network_share {
                     self_fence_and_wait(
                         write_guard,
                         "协作主持租约在休眠或长时间中断期间已超过有效期，已自动退出主持以便重新核验原文件后再恢复共享"
@@ -23062,7 +23063,11 @@ mod lock_host_ocr_tests {
                 false,
                 Duration::from_secs(3600),
             );
-            hb.shared.0.lock().unwrap().renewed_at = Instant::now() - Duration::from_secs(60);
+            {
+                let mut g = hb.shared.0.lock().unwrap();
+                g.renewed_at = Instant::now() - Duration::from_secs(60);
+                g.on_network_share = true;
+            }
             hb.trigger_now();
 
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -23103,6 +23108,32 @@ mod lock_host_ocr_tests {
             );
         }
 
+        // On a local disk the write guard has kept everyone out, so the host just carries on.
+        let local = env.path("h1_local.xlsx");
+        sheetcore::xlsx::save_atomic(&local, &Workbook::new_blank()).unwrap();
+        let mut hb = HostHeartbeat::start_with_interval(
+            local,
+            7878,
+            "self".into(),
+            "sess-h1-local".into(),
+            1000,
+            "sec".into(),
+            None,
+            None,
+            None,
+            false,
+            Duration::from_secs(3600),
+        );
+        hb.shared.0.lock().unwrap().renewed_at = Instant::now() - Duration::from_secs(60);
+        hb.trigger_now();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while hb.beats() == 0 && Instant::now() < deadline {
+            assert!(hb.take_status().lease_lost.is_none());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(hb.beats() > 0, "a local host must renew after the machine wakes up");
+        hb.stop();
+
         // End-to-end check: after H1 self-fence triggers `demote_lost_lease_host`, if disk was
         // modified while asleep, `HostResume` MUST verify `file_base_hash` under `.elect` and refuse to re-host.
         let e2e_path = env.path("h1_e2e_modified.xlsx");
@@ -23121,7 +23152,11 @@ mod lock_host_ocr_tests {
 
         // Simulate >20s sleep lapse on the live HostHeartbeat while an external editor modifies disk.
         let hb = host.doc.collab.host_heartbeat.as_ref().expect("host heartbeat");
-        hb.shared.0.lock().unwrap().renewed_at = Instant::now() - Duration::from_secs(60);
+        {
+            let mut g = hb.shared.0.lock().unwrap();
+            g.renewed_at = Instant::now() - Duration::from_secs(60);
+            g.on_network_share = true;
+        }
         hb.trigger_now();
 
         let dl = Instant::now() + Duration::from_secs(10);

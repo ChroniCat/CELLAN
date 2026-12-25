@@ -2598,6 +2598,8 @@ impl SheetApp {
                     }
                     self.status = if holder == 0 && holder_name == protected_axis::LIMIT_MESSAGE {
                         holder_name
+                    } else if holder == 0 && holder_name == net::STALE_WRITE_MESSAGE {
+                        format!("{}：{holder_name}", cell_name(row, col))
                     } else if holder == 0 {
                         format!("工作表坐标已变更，对 {} 旧位置的修改已撤回", cell_name(row, col))
                     } else {
@@ -8008,7 +8010,7 @@ mod save_ocr_h16_m16_tests {
         let base = peer.cells.baseline().expect("guest overlay must compact into BaselineBook");
         assert_eq!(base.compacted_floor_ts, 505);
         assert_eq!(base.site, sheetcore::sync::COMPACTED_BASELINE_SITE);
-        assert_eq!(peer.cells.overlay_len(), 0);
+        assert_eq!(peer.cells.overlay_len(), 1, "only the mark of the cleared cell stays");
         assert!(peer.clock >= 505);
 
         // Delayed op (ts=400 < 500) must NOT resurrect deleted cell (0, 0)!
