@@ -2663,6 +2663,8 @@ pub(crate) struct SumProductGroupIndex {
     store: SpGroupStore,
     eq_has_empty: Vec<bool>,
     eq_has_fractional: Vec<bool>,
+    /// The numbers that occur in each equality column, as bits.
+    eq_numbers: Vec<super::fxhash::FxHashSet<u64>>,
     ord_has_fractional: bool,
     has_val_cols: bool,
 }
@@ -2770,6 +2772,15 @@ impl SumProductGroupIndex {
 
         let eq_has_empty: Vec<bool> = eq_cols.iter().map(|c| c.has_empty).collect();
         let mut eq_has_fractional = vec![false; eq_cols.len()];
+        let mut eq_numbers: Vec<super::fxhash::FxHashSet<u64>> = vec![Default::default(); eq_cols.len()];
+        // Called for the first row of every group, which covers all numbers.
+        let mut note_numbers = |row: usize| {
+            for (numbers, col) in eq_numbers.iter_mut().zip(eq_cols) {
+                if let FValue::Number(n) = col.cond_fvalue_at(row) {
+                    numbers.insert(if n == 0.0 { 0.0f64.to_bits() } else { n.to_bits() });
+                }
+            }
+        };
         let mut ord_has_fractional = false;
         let mut text_cache: super::fxhash::FxHashMap<String, Box<[u8]>> = Default::default();
         let mut key_buf = Vec::with_capacity(eq_cols.len() * 16);
@@ -2833,6 +2844,7 @@ impl SumProductGroupIndex {
                         if map.len() >= MAX_GROUPS {
                             return None;
                         }
+                        note_numbers(row);
                         map.insert(
                             key_buf.as_slice().into(),
                             SpExactEntry {
@@ -2881,6 +2893,7 @@ impl SumProductGroupIndex {
                         if group_meta.len() >= MAX_GROUPS {
                             return None;
                         }
+                        note_numbers(row);
                         let id = group_meta.len() as u32;
                         let boxed: Box<[u8]> = key_buf.as_slice().into();
                         group_ids.insert(boxed.clone(), id);
@@ -2989,6 +3002,7 @@ impl SumProductGroupIndex {
             store,
             eq_has_empty,
             eq_has_fractional,
+            eq_numbers,
             ord_has_fractional,
             has_val_cols: !val_cols.is_empty(),
         })
@@ -3036,7 +3050,9 @@ impl SumProductGroupIndex {
                                 let cand = f64::from_bits(b);
                                 if cand.is_finite() && cmp_f64_excel(cand, norm).is_eq() {
                                     let nb = if cand == 0.0 { 0.0f64.to_bits() } else { b };
-                                    if !bits_list[..n_bits].contains(&nb) {
+                                    if self.eq_numbers[i].contains(&nb)
+                                        && !bits_list[..n_bits].contains(&nb)
+                                    {
                                         bits_list[n_bits] = nb;
                                         n_bits += 1;
                                     }
@@ -3065,8 +3081,9 @@ impl SumProductGroupIndex {
                 }
             }
             total_combos = total_combos.saturating_mul(cands.len());
-            // Each one is a hash lookup, far cheaper than reading every row.
-            if total_combos == 0 || total_combos > 128 {
+            // Each one is a hash lookup, far cheaper than reading every row. None at all means
+            // that no row matches.
+            if total_combos > 128 {
                 return None;
             }
             cands_per_col.push(cands);
@@ -4559,19 +4576,22 @@ mod wave3_sumproduct_tests {
             sh.set(r, 0, Cell { value: Value::Text(group.into()), formula: None });
             sh.set(r, 1, num(f64::from(r % 400) + 0.25));
             sh.set(r, 2, num(f64::from(r % 97)));
+            // Half of the matching rows hold 0.1 with its last bit changed, which is equal too.
+            let tenth = if r % 4 == 0 { 0.1f64.next_up() } else { 0.1 };
             for c in 0..4 {
-                sh.set(r, 10 + c, num(f64::from(r % 2) + 0.1));
+                sh.set(r, 10 + c, num(f64::from(r % 2) + tenth));
             }
         }
         for k in 0..20 {
             sh.set(k, 6, fcell("=SUMPRODUCT(($A$1:$A$1200=\"x\")*$C$1:$C$1200*100)"));
             sh.set(k, 7, fcell("=SUMPRODUCT(($A$1:$A$1200=\"x\")*($B$1:$B$1200>=10.5)*($B$1:$B$1200<=200.5)*$C$1:$C$1200)"));
             sh.set(k, 8, fcell("=SUMPRODUCT(($K$1:$K$1200=0.1)*($L$1:$L$1200=0.1)*($M$1:$M$1200=0.1)*($N$1:$N$1200=0.1)*$C$1:$C$1200)"));
+            sh.set(k, 9, fcell("=SUMPRODUCT(($K$1:$K$1200=0.1)*($L$1:$L$1200=0.7)*$C$1:$C$1200)"));
         }
         let hits_before = super::SUMPRODUCT_INDEX_HITS.load(Ordering::Relaxed);
         recalc_all_force(&mut wb);
         let hits = super::SUMPRODUCT_INDEX_HITS.load(Ordering::Relaxed) - hits_before;
-        assert!(hits >= 60, "expected every formula to use the index, got {hits}");
+        assert!(hits >= 80, "expected every formula to use the index, got {hits}");
 
         let sum = |keep: &dyn Fn(u32) -> bool| -> f64 {
             (0..rows).filter(|&r| keep(r)).map(|r| f64::from(r % 97)).sum()
@@ -4580,6 +4600,7 @@ mod wave3_sumproduct_tests {
         num_eq(&sh.value(3, 6), sum(&|r| r % 3 == 0) * 100.0);
         num_eq(&sh.value(3, 7), sum(&|r| r % 3 == 0 && (11..=200).contains(&(r % 400))));
         num_eq(&sh.value(3, 8), sum(&|r| r % 2 == 0));
+        num_eq(&sh.value(3, 9), 0.0);
     }
 
     #[test]
