@@ -67,18 +67,12 @@ pub(super) fn bind(
     {
         return Ok(bindings);
     }
-    let rels = Document::parse(std::str::from_utf8(workbook_rels)?)?;
-    let target = rels
-        .root_element()
-        .children()
-        .find(|n| {
-            n.attribute("Type")
-                .is_some_and(|ty| ty.ends_with("/styles"))
-                && n.attribute("TargetMode") != Some("External")
-        })
-        .and_then(|n| n.attribute("Target"))
+    use crate::package_rels as rels;
+    let part = rels::parse(&crate::xlsx::patch_xml_text(workbook_rels, rels::WORKBOOK)?)?
+        .iter()
+        .find(|rel| rel.is("styles"))
+        .and_then(|rel| rel.part(rels::WORKBOOK))
         .context("透视表值字段缺少样式表关系")?;
-    let part = super::resolve_target("xl/workbook.xml", target)?;
     let xml = String::from_utf8(
         crate::xlsx::read_part(path, &part).context("无法读取透视表值字段样式")?,
     )?;

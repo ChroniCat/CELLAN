@@ -1,8 +1,8 @@
 //! 插入图片：媒体部件 + drawing + rels + content types。
 //! 包结构的增删改跟 chart_write 走同一套（rewrite_with_additions）。
 
+use crate::package_rels as rels;
 use anyhow::Result;
-use std::io::Read;
 use std::path::Path;
 
 /// 9525 EMU = 1 像素
@@ -93,66 +93,33 @@ pub fn insert_picture(
     let (w, h) = image_size(bytes).unwrap_or((240, 160));
     let (cx, cy) = (w as i64 * EMU_PER_PX, h as i64 * EMU_PER_PX);
 
-    let (media_no, drawing_no, next_rid, has_sheet_rels) = {
-        let file = std::fs::File::open(path)?;
-        let mut zip = zip::ZipArchive::new(file)?;
-        let media_no = next_index(&mut zip, "xl/media/image");
-        let drawing_no = next_index(&mut zip, "xl/drawings/drawing");
-        let rels_path = match sheet_path.rsplit_once('/') {
-            Some((d, b)) => format!("{d}/_rels/{b}.rels"),
-            None => String::new(),
-        };
-        let mut max_rid = 0u32;
-        let mut has_rels = false;
-        if let Ok(mut f) = zip.by_name(&rels_path) {
-            has_rels = true;
-            let mut xml = String::new();
-            let _ = f.read_to_string(&mut xml);
-            for chunk in xml.split("Id=\"rId").skip(1) {
-                if let Some(end) = chunk.find('"') {
-                    if let Ok(v) = chunk[..end].parse::<u32>() {
-                        max_rid = max_rid.max(v);
-                    }
-                }
-            }
-        }
-        (media_no, drawing_no, max_rid + 1, has_rels)
+    let sheet_rels_part = rels::part_for(&sheet_path);
+    let (media_no, drawing_no) = {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+        (next_index(&mut zip, "xl/media/image"), next_index(&mut zip, "xl/drawings/drawing"))
     };
+    let sheet_rels = rels::read(path, &sheet_rels_part)?;
+    let has_sheet_rels = sheet_rels.is_some();
+    let drawing_rid = rels::next_id_in(sheet_rels.as_deref().unwrap_or_default());
 
     let ext = ext.trim_start_matches('.').to_ascii_lowercase();
     let media_part = format!("xl/media/image{media_no}.{ext}");
     let drawing_part = format!("xl/drawings/drawing{drawing_no}.xml");
     let drawing_rels_part = format!("xl/drawings/_rels/drawing{drawing_no}.xml.rels");
-    let sheet_rels_part = match sheet_path.rsplit_once('/') {
-        Some((d, b)) => format!("{d}/_rels/{b}.rels"),
-        None => return Err(anyhow::anyhow!("工作表路径异常")),
-    };
 
     let drawing_body = drawing_xml(cx, cy, col, row);
     let media_rel = crate::fixups::relative_to(&drawing_rels_part, &media_part);
-    let drawing_rels = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
-<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
-<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"{}\"/>\
-</Relationships>",
-        crate::xml_text::attr(&media_rel)
-    );
+    let drawing_rels = rels::document(&[rels::Rel::office("rId1", "image", media_rel)]);
 
     let mut additions = vec![
         (media_part.clone(), bytes.to_vec()),
         (drawing_part.clone(), drawing_body.into_bytes()),
         (drawing_rels_part, drawing_rels.into_bytes()),
     ];
-    let drawing_rel_from_sheet = crate::fixups::relative_to(&sheet_rels_part, &drawing_part);
+    let drawing_link =
+        rels::Rel::office(drawing_rid.as_str(), "drawing", crate::fixups::relative_to(&sheet_rels_part, &drawing_part));
     if !has_sheet_rels {
-        let body = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
-<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
-<Relationship Id=\"rId{next_rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"{}\"/>\
-</Relationships>",
-            crate::xml_text::attr(&drawing_rel_from_sheet)
-        );
-        additions.push((sheet_rels_part.clone(), body.into_bytes()));
+        additions.push((sheet_rels_part.clone(), rels::document(std::slice::from_ref(&drawing_link)).into_bytes()));
     }
 
     let sheet_path2 = sheet_path.clone();
@@ -162,12 +129,11 @@ pub fn insert_picture(
     crate::chart_write::rewrite_with_additions_checked(path, additions, &[&sheet_path, &sheet_rels_part, "[Content_Types].xml"], move |name, buf| {
         if name == sheet_rels2 {
             let xml = crate::xlsx::patch_xml_text(&buf,name)?;
-            return Ok(crate::textbox::add_drawing_relationship(&xml, &format!("rId{next_rid}"),
-                &drawing_rel_from_sheet)?.into_bytes());
+            return Ok(rels::append(&xml, std::slice::from_ref(&drawing_link))?.into_bytes());
         }
         if name == sheet_path2 {
             let xml = crate::xlsx::patch_xml_text(&buf,name)?;
-            return Ok(crate::textbox::insert_drawing_tag(&xml,&format!("rId{next_rid}"))?.into_bytes());
+            return Ok(crate::textbox::insert_drawing_tag(&xml, &drawing_rid)?.into_bytes());
         }
         if name == "[Content_Types].xml" {
             if let Ok(xml) = String::from_utf8(buf.clone()) {
@@ -330,49 +296,15 @@ fn max_cnvpr_id(xml: &str) -> u32 {
     max_id
 }
 
-fn existing_rel_ids_in_xml(xml: &str) -> std::collections::HashSet<String> {
-    let mut ids = std::collections::HashSet::new();
-    if let Ok(doc) = roxmltree::Document::parse(xml) {
-        for n in doc
-            .descendants()
-            .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
-        {
-            if let Some(id) = n.attribute("Id") {
-                ids.insert(id.to_string());
-            }
-        }
-    }
-    ids
-}
 
-/// 提取既有 drawing 中的所有图片锚点块（供未改动图片原样保留，保住裁剪/旋转/oneCellAnchor 等细节）。
 /// Image relationships of a drawing: id to the part it names.
 pub(crate) fn image_parts(old_rels: &str, draw_part: &str) -> std::collections::HashMap<String, String> {
-    let mut rid_to_part: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let dir = draw_part.rsplit_once('/').map(|(d, _)| d).unwrap_or("xl/drawings");
-    if let Ok(doc) = roxmltree::Document::parse(old_rels) {
-        for n in doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "Relationship") {
-            if let (Some(id), Some(target)) = (n.attribute("Id"), n.attribute("Target")) {
-                if n.attribute("Type").is_some_and(|t| t.ends_with("/image")) {
-                    let resolved = if let Some(rest) = target.strip_prefix('/') {
-                        rest.to_string()
-                    } else {
-                        let mut parts: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
-                        for seg in target.split('/') {
-                            match seg {
-                                "" | "." => {}
-                                ".." => { parts.pop(); }
-                                s => parts.push(s),
-                            }
-                        }
-                        parts.join("/")
-                    };
-                    rid_to_part.insert(id.to_string(), resolved);
-                }
-            }
-        }
-    }
-    rid_to_part
+    let rels_part = rels::part_for(draw_part);
+    rels::list(old_rels)
+        .into_iter()
+        .filter(|rel| rel.has_type("image"))
+        .map(|rel| (rel.id, crate::fixups::resolve_target(&rels_part, &rel.target)))
+        .collect()
 }
 
 fn extract_existing_pic_anchors(
@@ -498,49 +430,17 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
     kept
 }
 
-/// 画布关系里保留非图片关系（图表等），图片关系重建
-/// `kept_drawing` 是仍会保留的绘图内容，它引用的图片（形状填充、链接、矢量原图）也一并保留。
-fn keep_other_rels(xml: &str, kept_drawing: &str) -> anyhow::Result<String> {
-    let doc = roxmltree::Document::parse(xml)?;
-    let root = doc.root_element();
-    anyhow::ensure!(root.tag_name().name() == "Relationships", "无效的绘图关系清单");
-    let mut kept = xml.to_owned();
-    for rel in root.children().rev().filter(|n| n.is_element() && n.tag_name().name() == "Relationship"
-        && n.attribute("Type").is_some_and(|t| t.ends_with("/image"))
-        && !n.attribute("Id").is_some_and(|id| {
-            kept_drawing.contains(&format!("=\"{id}\"")) || kept_drawing.contains(&format!("='{id}'"))
-        })) {
-        kept.replace_range(rel.range(), "");
-    }
-    if root.children().next().is_none() && xml[root.range()].trim_end().ends_with("/>") {
-        let end = root.range().end;
-        let prefix = root.tag_name().namespace().and_then(|uri| root.lookup_prefix(uri));
-        let tag = prefix.map_or_else(|| "Relationships".to_owned(), |p| format!("{p}:Relationships"));
-        kept.replace_range(end-2..end,&format!("></{tag}>"));
-    }
-    Ok(kept)
-}
 
-/// `Target` of a picture that the original package already named without containing it,
+/// Relationship of a picture that the original package already named without containing it,
 /// such as the `../NULL` Excel leaves behind for a lost picture.
-fn lost_picture_target(
+fn lost_picture(
     old_rels: &str,
     rid_to_part: &std::collections::HashMap<String, String>,
     part: &str,
-) -> Option<String> {
-    let doc = roxmltree::Document::parse(old_rels).ok()?;
-    let rel = doc.descendants().find(|n| {
-        n.attribute("Id").and_then(|id| rid_to_part.get(id)).is_some_and(|known| known == part)
-    })?;
-    let mode = rel.attribute("TargetMode").map_or_else(String::new, |mode| format!(" TargetMode=\"{mode}\""));
-    Some(format!("Target=\"{}\"{mode}", crate::model::xml_escape(rel.attribute("Target")?)))
+) -> Option<rels::Rel> {
+    rels::list(old_rels).into_iter().find(|rel| rid_to_part.get(&rel.id).is_some_and(|known| known == part))
 }
 
-fn empty_rels() -> String {
-    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
-<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"></Relationships>"
-        .to_string()
-}
 
 #[derive(Debug)]
 struct DroppedAnchor {
@@ -585,22 +485,22 @@ impl DroppedAnchors {
 
 /// Whether an anchor from an earlier save still fits: its prefixes are declared, and besides the
 /// picture `rid` it only refers to hyperlinks, whose relationships outlive the picture.
-fn dropped_anchor_fits(drawing: &str, block: &str, rels: &str, rid: &str) -> bool {
+fn dropped_anchor_fits(
+    drawing: &str,
+    block: &str,
+    hyperlinks: &std::collections::HashSet<String>,
+    rid: &str,
+) -> bool {
     let body = rewrite_drawing(drawing.to_owned(), block);
-    let (Ok(doc), Ok(rels)) = (roxmltree::Document::parse(&body), roxmltree::Document::parse(rels)) else {
+    let Ok(doc) = roxmltree::Document::parse(&body) else {
         return false;
-    };
-    let is_link = |id: &str| {
-        rels.descendants().any(|n| {
-            n.attribute("Id") == Some(id) && n.attribute("Type").is_some_and(|t| t.ends_with("/hyperlink"))
-        })
     };
     doc.root_element().children().rfind(|n| n.is_element()).is_some_and(|anchor| {
         anchor
             .descendants()
             .flat_map(|n| n.attributes())
             .filter(|a| a.namespace().is_some_and(|ns| ns.ends_with("/relationships")))
-            .all(|a| a.value().is_empty() || a.value() == rid || is_link(a.value()))
+            .all(|a| a.value().is_empty() || a.value() == rid || hyperlinks.contains(a.value()))
     })
 }
 
@@ -641,8 +541,8 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
                     .to_string()
         };
         let old_rels = if existing_parts.contains(&draw_rels) {
-            crate::textbox::drawing_relationships(path,&draw_rels)?
-        } else { empty_rels() };
+            rels::require(path, &draw_rels)?
+        } else { rels::document(&[]) };
         let listed = image_parts(&old_rels, &draw_part);
         let mut existing_pics = extract_existing_pic_anchors(&existing, &listed);
         let kept_drawing = strip_pic_anchors(&existing, &listed);
@@ -650,8 +550,18 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
         for (_, _, _, raw_block) in &existing_pics {
             still_used.push_str(&rebind_pic_anchor_rid(raw_block, ""));
         }
-        let mut rels = keep_other_rels(&old_rels, &still_used)?;
-        let mut used_rids = existing_rel_ids_in_xml(&rels);
+        // 图片关系重建，图表等其他关系保留；仍保留的绘图内容所引用的图片（形状填充、链接、矢量原图）也留下。
+        let kept_rels = rels::remove(&old_rels, |rel| {
+            rel.has_type("image")
+                && !still_used.contains(&format!("=\"{}\"", rel.id))
+                && !still_used.contains(&format!("='{}'", rel.id))
+        })?
+        .unwrap_or_else(|| old_rels.clone());
+        let mut used_rids: std::collections::HashSet<String> =
+            rels::list(&kept_rels).into_iter().map(|rel| rel.id).collect();
+        let hyperlinks: std::collections::HashSet<String> =
+            rels::list(&kept_rels).into_iter().filter(|rel| rel.has_type("hyperlink")).map(|rel| rel.id).collect();
+        let mut new_links = Vec::new();
         let mut next_pic_rid = 1usize;
         let mut next_id = max_cnvpr_id(&existing).saturating_add(1);
         let mut anchors = String::new();
@@ -663,7 +573,7 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
                     break candidate;
                 }
             };
-            let mut target = None;
+            let mut lost = None;
             // Undoing a deletion brings the bytes back in memory. If they are still the ones the
             // package holds, its anchor (border, effects, name, link) is still there to reuse.
             let packaged = pic.data.as_ref().is_some_and(|data| {
@@ -678,9 +588,9 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
                 part
             } else {
                 if !existing_parts.contains(&pic.part) && !added_parts.contains(&pic.part) {
-                    target = lost_picture_target(&old_rels, &listed, &pic.part);
+                    lost = lost_picture(&old_rels, &listed, &pic.part);
                     anyhow::ensure!(
-                        target.is_some(),
+                        lost.is_some(),
                         "图片资源尚未下载完成或原包缺失（{}），无法保存",
                         pic.part
                     );
@@ -688,15 +598,10 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
                 pic.part.clone()
             };
             let fname = media.rsplit('/').next().unwrap_or("image1.png");
-            let rel_target = target.unwrap_or_else(|| {
-                let rel_path = crate::fixups::relative_to(&draw_rels, &media);
-                format!("Target=\"{}\"", crate::xml_text::attr(&rel_path))
+            let link = lost.unwrap_or_else(|| {
+                rels::Rel::office("", "image", crate::fixups::relative_to(&draw_rels, &media))
             });
-            let rel = format!(
-                "<Relationship xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\" Id=\"{rid_i}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" {rel_target}/>"
-            );
-            let end = rels.rfind("</").ok_or_else(|| anyhow::anyhow!("绘图关系缺少根结束标记"))?;
-            rels.insert_str(end,&rel);
+            new_links.push(rels::Rel { id: rid_i.clone(), ..link });
             let ext = if pic.ext.is_empty() {
                 fname.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_else(|| "png".into())
             } else {
@@ -743,7 +648,7 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
                         let block = rebind_pic_anchor_rid(&xml, &rid_i);
                         crate::textbox::patch_cnvpr_attr(&block, "id", &id.to_string())
                     })
-                    .filter(|block| dropped_anchor_fits(&kept_drawing, block, &rels, &rid_i));
+                    .filter(|block| dropped_anchor_fits(&kept_drawing, block, &hyperlinks, &rid_i));
                 anchors.push_str(&restored.unwrap_or_else(|| pic_anchor_xml(pic, &rid_i, id)));
             }
         }
@@ -755,24 +660,25 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
                 xml,
             });
         }
+        let drawing_rels = rels::append(&kept_rels, &new_links)?;
         let body = rewrite_drawing(kept_drawing, &anchors);
         if existing_parts.contains(&draw_part) {
             crate::textbox::patch_sheet_drawing(&mut patch, &draw_part, body);
             if existing_parts.contains(&draw_rels) {
-                patch.push((draw_rels.clone(), rels));
+                patch.push((draw_rels.clone(), drawing_rels));
             } else {
-                additions.push((draw_rels.clone(), rels.into_bytes()));
+                additions.push((draw_rels.clone(), drawing_rels.into_bytes()));
             }
         } else {
             additions.push((draw_part.clone(), body.into_bytes()));
-            additions.push((draw_rels.clone(), rels.into_bytes()));
+            additions.push((draw_rels.clone(), drawing_rels.into_bytes()));
             new_drawings.push(draw_part.clone());
         }
         if let Some(rid) = rid {
-            let srels_name = crate::textbox::rels_part(&sheet_part);
+            let srels_name = rels::part_for(&sheet_part);
             let target = format!("../{}", draw_part.strip_prefix("xl/").unwrap_or(&draw_part));
-            let srels = crate::textbox::add_drawing_relationship(
-                &crate::textbox::drawing_relationships(path,&srels_name)?, &rid, &target)?;
+            let old = rels::read(path, &srels_name)?.unwrap_or_else(|| rels::document(&[]));
+            let srels = rels::append(&old, &[rels::Rel::office(rid.as_str(), "drawing", target)])?;
             if existing_parts.contains(&srels_name) {
                 patch.push((srels_name, srels));
             } else {

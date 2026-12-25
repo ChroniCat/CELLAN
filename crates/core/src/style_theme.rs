@@ -120,49 +120,10 @@ pub(crate) fn read_zip_text_ci<R: std::io::Read + std::io::Seek>(
 }
 
 pub(crate) fn parse_workbook_style_theme_rels(rels_xml: &str) -> (Option<String>, Option<String>) {
-    let mut styles_part = None;
-    let mut theme_part = None;
-    let mut r = Reader::from_str(rels_xml);
-    loop {
-        match r.read_event() {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e))
-                if local_name(e.name().as_ref()) == "Relationship" =>
-            {
-                let mut typ = None;
-                let mut target = None;
-                let mut external = false;
-                for a in e.attributes().flatten() {
-                    let k = local_name(a.key.as_ref());
-                    let v = crate::model::xml_unescape(&a.value.to_string());
-                    match k {
-                        "Type" => typ = Some(v),
-                        "Target" => target = Some(v),
-                        "TargetMode" => external = v.eq_ignore_ascii_case("External"),
-                        _ => {}
-                    }
-                }
-                if external {
-                    continue;
-                }
-                if let (Some(typ), Some(target)) = (typ, target) {
-                    if styles_part.is_none() && typ.ends_with("/styles") {
-                        styles_part = Some(crate::fixups::resolve_target(
-                            "xl/_rels/workbook.xml.rels",
-                            &target,
-                        ));
-                    } else if theme_part.is_none() && typ.ends_with("/theme") {
-                        theme_part = Some(crate::fixups::resolve_target(
-                            "xl/_rels/workbook.xml.rels",
-                            &target,
-                        ));
-                    }
-                }
-            }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-    }
-    (styles_part, theme_part)
+    use crate::package_rels as rels;
+    let known = rels::list(rels_xml);
+    let part = |name| known.iter().find(|rel| rel.is(name)).and_then(|rel| rel.part(rels::WORKBOOK));
+    (part("styles"), part("theme"))
 }
 
 pub(crate) fn read_theme_xml_from_zip<R: std::io::Read + std::io::Seek>(

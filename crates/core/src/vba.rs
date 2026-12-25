@@ -21,8 +21,12 @@ pub fn read_vba(path: &Path) -> Option<Vec<u8>> {
 
 /// 保存后把宏塞回文件
 pub fn restore_vba(path: &Path, vba: &[u8]) -> Result<()> {
+    use crate::package_rels as rels;
     // 1) 补内容类型与关系
-    crate::patch::rewrite_zip_where(path, |name| matches!(name, "[Content_Types].xml" | "xl/_rels/workbook.xml.rels"), |name, buf| {
+    let linked = rels::ensure_type(&rels::require(path, rels::WORKBOOK)?, "vbaProject", |id| {
+        rels::Rel::new(id, VBA_REL, "vbaProject.bin")
+    })?;
+    crate::patch::rewrite_zip_where(path, |name| matches!(name, "[Content_Types].xml" | rels::WORKBOOK), |name, buf| {
         if name == "[Content_Types].xml" {
             if let Ok(xml) = String::from_utf8(buf.clone()) {
                 let mut x = xml;
@@ -43,15 +47,8 @@ pub fn restore_vba(path: &Path, vba: &[u8]) -> Result<()> {
                 return x.into_bytes();
             }
         }
-        if name == "xl/_rels/workbook.xml.rels" {
-            if let Ok(xml) = String::from_utf8(buf.clone()) {
-                if !xml.contains("vbaProject") {
-                    let add = format!(
-                        "<Relationship Id=\"rIdVba1\" Type=\"{VBA_REL}\" Target=\"vbaProject.bin\"/>"
-                    );
-                    return xml.replace("</Relationships>", &format!("{add}</Relationships>")).into_bytes();
-                }
-            }
+        if name == rels::WORKBOOK {
+            return linked.clone().map_or(buf, String::into_bytes);
         }
         buf
     })?;

@@ -4551,7 +4551,7 @@ fn verify_saved_zip_reader_with_path<R: std::io::Read + std::io::Seek>(
         }
     }
     let rels = &critical["xl/_rels/workbook.xml.rels"];
-    for target in relationship_targets(rels) {
+    for target in crate::package_rels::list(rels).into_iter().filter(|rel| !rel.external).map(|rel| rel.target) {
         if target.starts_with("http://") || target.starts_with("https://") || target.starts_with("mailto:") {
             continue;
         }
@@ -5184,37 +5184,6 @@ fn override_part_names(xml: &str) -> Vec<String> {
     out
 }
 
-fn relationship_targets(xml: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut reader = quick_xml::Reader::from_str(xml);
-    loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(e)) | Ok(quick_xml::events::Event::Empty(e)) => {
-                if e.local_name().as_ref() == "Relationship" {
-                    let mut target = None;
-                    let mut external = false;
-                    for a in e.attributes().flatten() {
-                        match a.key.as_ref() {
-                            "Target" => target = Some(a.value.to_string()),
-                            "TargetMode" => external = a.value.eq_ignore_ascii_case("External"),
-                            _ => {}
-                        }
-                    }
-                    // 外部链接指向包外，不能在包里找
-                    if let Some(t) = target {
-                        if !external {
-                            out.push(t);
-                        }
-                    }
-                }
-            }
-            Ok(quick_xml::events::Event::Eof) => break,
-            Ok(_) => {}
-            Err(_) => break,
-        }
-    }
-    out
-}
 
 /// 验收专用故障注入：`SC_CORRUPT_TMP=truncate|drop-part|drop-sheet|corrupt-xml`
 /// 让「写步骤成功但产物已损坏」可复现；未设置时完全不改变行为。

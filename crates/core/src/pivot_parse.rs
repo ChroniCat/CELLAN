@@ -3,6 +3,7 @@
 //!
 //! 兼容 Excel、WPS 以及 CELLAN 自身保存的数据透视表；解析容错，单个不支持的高级特性不会阻断打开。
 
+use crate::package_rels::part_for as rels_path;
 use crate::model::Workbook;
 use crate::pivot::Agg;
 use crate::pivot_engine::{
@@ -40,61 +41,19 @@ fn rel_id_attr(e: &BytesStart<'_>) -> Option<String> {
         .map(|a| crate::model::xml_unescape(&a.value))
 }
 
-fn rels_path(part: &str) -> String {
-    let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
-    if dir.is_empty() {
-        format!("_rels/{file}.rels")
-    } else {
-        format!("{dir}/_rels/{file}.rels")
-    }
-}
-
-fn resolve_target(owner: &str, target: &str) -> String {
-    let mut parts: Vec<&str> = if target.starts_with('/') {
-        Vec::new()
-    } else {
-        owner
-            .rsplit_once('/')
-            .map(|(dir, _)| dir.split('/').filter(|s| !s.is_empty()).collect())
-            .unwrap_or_default()
-    };
-    for seg in target.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            s => parts.push(s),
-        }
-    }
-    parts.join("/")
-}
 
 fn read_zip_part<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) -> Option<Vec<u8>> {
     crate::fixups::read_zip_part_limited(zip, name, crate::fixups::open_part_cap(name))
 }
 
+/// Internal relationships of `owner` as (id, type, part).
 fn parse_rels(xml: &[u8], owner: &str) -> Vec<(String, String, String)> {
-    let mut out = Vec::new();
-    let mut reader = Reader::from_reader(xml);
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e))
-                if e.local_name().as_ref() == "Relationship" =>
-            {
-                if let (Some(id), Some(kind), Some(target)) =
-                    (attr(&e, "Id"), attr(&e, "Type"), attr(&e, "Target"))
-                {
-                    if attr(&e, "TargetMode").as_deref() != Some("External") {
-                        out.push((id, kind, resolve_target(owner, &target)));
-                    }
-                }
-            }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-    }
-    out
+    let rels_part = rels_path(owner);
+    let Ok(xml) = crate::xlsx::patch_xml_text(xml, &rels_part) else { return Vec::new() };
+    crate::package_rels::list(&xml)
+        .into_iter()
+        .filter_map(|rel| rel.part(&rels_part).map(|part| (rel.id, rel.kind, part)))
+        .collect()
 }
 
 fn parse_cell_a1(s: &str) -> Option<(u32, u32)> {

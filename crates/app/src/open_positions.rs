@@ -11,7 +11,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,7 +26,6 @@ pub(crate) const MAX_SHEET_POSITIONS_PER_BOOK: usize = 32;
 const STORE_FILE_NAME: &str = "workbook-positions.json";
 const STORE_VERSION: u32 = 1;
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SavedSheetPosition {
@@ -157,52 +155,6 @@ fn load_from_disk_into(cache: &mut PositionCache, app_dir: &Path) {
     };
 }
 
-fn replace_file_atomic(path: &Path, body: &[u8]) -> std::io::Result<()> {
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
-    let res = std::fs::write(&tmp, body).and_then(|()| {
-        if let Err(err) = std::fs::rename(&tmp, path) {
-            let replaced = {
-                #[cfg(windows)]
-                {
-                    use std::os::windows::ffi::OsStrExt;
-                    use windows_sys::Win32::Storage::FileSystem::{
-                        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-                    };
-                    let src_w: Vec<u16> = tmp
-                        .as_os_str()
-                        .encode_wide()
-                        .chain(std::iter::once(0))
-                        .collect();
-                    let dst_w: Vec<u16> = path
-                        .as_os_str()
-                        .encode_wide()
-                        .chain(std::iter::once(0))
-                        .collect();
-                    unsafe {
-                        MoveFileExW(
-                            src_w.as_ptr(),
-                            dst_w.as_ptr(),
-                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                        ) != 0
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    false
-                }
-            };
-            if !replaced {
-                return Err(err);
-            }
-        }
-        Ok(())
-    });
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
-}
 
 fn flush_cache_to_disk(cache: &mut PositionCache, app_dir: &Path) {
     let mut entries: Vec<WorkbookPosition> = cache.entries.values().cloned().collect();
@@ -235,7 +187,7 @@ fn flush_cache_to_disk(cache: &mut PositionCache, app_dir: &Path) {
     if let Some(parent) = file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if replace_file_atomic(&file, &bytes).is_err() {
+    if sheetcore::atomic_file::write(&file, &bytes).is_err() {
         let _ = std::fs::write(&file, &bytes);
     }
     cache.app_dir = Some(app_dir.to_path_buf());

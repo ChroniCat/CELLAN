@@ -1,0 +1,297 @@
+//! Reading and writing `.rels` parts.
+//!
+//! A relationship part may use a namespace prefix, single quotes, UTF-16, a byte order mark or a
+//! root without children. All of that is handled here, so no other module searches the text for
+//! `</Relationships>` or an `Id="rId` prefix.
+use anyhow::{ensure, Context, Result};
+use roxmltree::{Document, Node};
+use std::collections::HashMap;
+use std::path::Path;
+
+pub(crate) const NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+const OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+/// Relationships of `xl/workbook.xml`.
+pub(crate) const WORKBOOK: &str = "xl/_rels/workbook.xml.rels";
+/// Relationships of the package itself.
+pub(crate) const ROOT: &str = "_rels/.rels";
+
+/// One `<Relationship>`, with character references decoded. A missing attribute reads as empty.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Rel {
+    pub id: String,
+    pub kind: String,
+    pub target: String,
+    pub external: bool,
+}
+
+impl Rel {
+    /// An internal relationship of a standard Office type, such as `"drawing"`.
+    pub fn office(id: impl Into<String>, name: &str, target: impl Into<String>) -> Self {
+        Self::new(id, format!("{OFFICE}/{name}"), target)
+    }
+
+    pub fn new(id: impl Into<String>, kind: impl Into<String>, target: impl Into<String>) -> Self {
+        Self { id: id.into(), kind: kind.into(), target: target.into(), external: false }
+    }
+
+    /// Whether this names a part of the package and its type ends in `/name`.
+    pub fn is(&self, name: &str) -> bool {
+        !self.external && self.has_type(name)
+    }
+
+    /// Whether the type ends in `/name`, wherever the target lives.
+    pub fn has_type(&self, name: &str) -> bool {
+        self.kind.trim_end_matches('/').rsplit_once('/').is_some_and(|(_, last)| last.eq_ignore_ascii_case(name))
+    }
+
+    /// The part this names, or `None` for a target outside the package.
+    pub fn part(&self, rels_part: &str) -> Option<String> {
+        let target = self.target.split('#').next().unwrap_or_default().replace('\\', "/");
+        (!self.external && !target.is_empty()).then(|| crate::fixups::resolve_target(rels_part, &target))
+    }
+
+    pub fn read(node: Node<'_, '_>) -> Self {
+        let get = |name| node.attribute(name).unwrap_or_default().to_owned();
+        Self {
+            id: get("Id"),
+            kind: get("Type"),
+            target: get("Target"),
+            external: node.attribute("TargetMode").is_some_and(|mode| mode.trim().eq_ignore_ascii_case("External")),
+        }
+    }
+
+    fn write(&self, prefix: &str, out: &mut String) {
+        use crate::xml_text::attr;
+        out.push_str(&format!(
+            "<{prefix}Relationship Id=\"{}\" Type=\"{}\" Target=\"{}\"{}/>",
+            attr(&self.id),
+            attr(&self.kind),
+            attr(&self.target),
+            if self.external { " TargetMode=\"External\"" } else { "" }
+        ));
+    }
+}
+
+/// The `<Relationship>` elements of a parsed part.
+pub(crate) fn elements<'a, 'i>(doc: &'a Document<'i>) -> Result<impl DoubleEndedIterator<Item = Node<'a, 'i>>> {
+    let root = doc.root_element();
+    let name = root.tag_name().name();
+    ensure!(name == "Relationships", "关系部件的根元素应为 Relationships，实际为 {name}");
+    Ok(root.children().filter(|n| n.is_element() && n.tag_name().name() == "Relationship"))
+}
+
+pub(crate) fn parse(xml: &str) -> Result<Vec<Rel>> {
+    Ok(elements(&Document::parse(xml)?)?.map(Rel::read).collect())
+}
+
+/// Like [`parse`], for readers. From a damaged part it takes what is still legible, so a bare `&`
+/// in one web address does not hide the comments and pictures of the sheet.
+pub(crate) fn list(xml: &str) -> Vec<Rel> {
+    parse(xml).unwrap_or_else(|_| scan(xml))
+}
+
+fn scan(xml: &str) -> Vec<Rel> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut found = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(tag) | Event::Empty(tag)) if tag.local_name().as_ref() == "Relationship" => {
+                let mut rel = Rel::default();
+                for attr in tag.attributes().flatten() {
+                    let value = crate::xml_text::unescape(&attr.value);
+                    match attr.key.as_ref() {
+                        "Id" => rel.id = value,
+                        "Type" => rel.kind = value,
+                        "Target" => rel.target = value,
+                        "TargetMode" => rel.external = value.trim().eq_ignore_ascii_case("External"),
+                        _ => {}
+                    }
+                }
+                found.push(rel);
+            }
+            Ok(Event::Eof) | Err(_) => return found,
+            _ => {}
+        }
+    }
+}
+
+/// The text of a relationship part, staged changes included. `None` when the part is absent.
+pub(crate) fn read(path: &Path, part: &str) -> Result<Option<String>> {
+    crate::patch::stage_read_part(path, part)
+        .map(|bytes| Ok(crate::xlsx::patch_xml_text(&bytes, part)?.into_owned()))
+        .transpose()
+}
+
+/// Name of the part that holds the relationships of `part`.
+pub(crate) fn part_for(part: &str) -> String {
+    match part.rsplit_once('/') {
+        Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
+        None => format!("_rels/{part}.rels"),
+    }
+}
+
+/// An unused `rId<n>`, above every number already taken.
+pub(crate) fn next_id<'a>(ids: impl IntoIterator<Item = &'a str>) -> String {
+    let taken: std::collections::HashSet<&str> = ids.into_iter().collect();
+    let last = taken.iter().filter_map(|id| id.strip_prefix("rId")?.parse::<u32>().ok()).max().unwrap_or(0);
+    (u64::from(last) + 1..).map(|n| format!("rId{n}")).find(|id| !taken.contains(id.as_str())).unwrap()
+}
+
+/// [`next_id`] for the relationships of `xml`.
+pub(crate) fn next_id_in(xml: &str) -> String {
+    next_id(list(xml).iter().map(|rel| rel.id.as_str()))
+}
+
+/// A whole relationship part.
+pub(crate) fn document(rels: &[Rel]) -> String {
+    let mut out = format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"{NS}\">");
+    for rel in rels {
+        rel.write("", &mut out);
+    }
+    out + "</Relationships>"
+}
+
+/// Adds relationships and leaves the rest of the text as it is. One that is already there is
+/// skipped. An id in use for something else is an error.
+pub(crate) fn append(xml: &str, rels: &[Rel]) -> Result<String> {
+    let doc = Document::parse(xml)?;
+    let mut known: HashMap<String, Rel> = elements(&doc)?.map(Rel::read).map(|rel| (rel.id.clone(), rel)).collect();
+    let root = doc.root_element();
+    let name = xml[root.range()][1..].split(|c: char| c.is_whitespace() || c == '/' || c == '>').next().unwrap_or_default();
+    let prefix = name.strip_suffix("Relationships").unwrap_or_default();
+    let mut added = String::new();
+    for rel in rels {
+        if let Some(old) = known.get(&rel.id) {
+            ensure!(old == rel, "关系标识 {} 已被使用", rel.id);
+            continue;
+        }
+        rel.write(prefix, &mut added);
+        known.insert(rel.id.clone(), rel.clone());
+    }
+    if added.is_empty() { Ok(xml.to_owned()) } else { crate::patch::append_to_node(xml, root, &added) }
+}
+
+/// Drops the relationships that `unwanted` selects. `None` when there are none.
+pub(crate) fn remove(xml: &str, unwanted: impl Fn(&Rel) -> bool) -> Result<Option<String>> {
+    let doc = Document::parse(xml)?;
+    let mut out = String::with_capacity(xml.len());
+    let mut kept = 0;
+    for node in elements(&doc)?.filter(|node| unwanted(&Rel::read(*node))) {
+        let range = node.range();
+        out.push_str(&xml[kept..range.start]);
+        kept = range.end;
+    }
+    if kept == 0 {
+        return Ok(None);
+    }
+    out.push_str(&xml[kept..]);
+    Ok(Some(out))
+}
+
+/// Adds `rel` to `part` under a fresh id, unless a relationship of that type is already there.
+/// Returns the new text, or `None` when nothing changes.
+pub(crate) fn ensure_type(xml: &str, name: &str, rel: impl FnOnce(String) -> Rel) -> Result<Option<String>> {
+    let known = parse(xml)?;
+    if known.iter().any(|old| old.has_type(name)) {
+        return Ok(None);
+    }
+    let id = next_id(known.iter().map(|old| old.id.as_str()));
+    append(xml, &[rel(id)]).map(Some)
+}
+
+/// Links `docProps/custom.xml` from the package relationships. `None` when it already is, or when
+/// the part is damaged: that file loads and saves regardless, so the properties must not block it.
+pub(crate) fn link_custom_props(xml: &str) -> Result<Option<String>> {
+    if Document::parse(xml).is_err() {
+        return Ok(None);
+    }
+    ensure_type(xml, "custom-properties", |id| Rel::office(id, "custom-properties", "docProps/custom.xml"))
+}
+
+/// [`read`] for a part the package cannot do without.
+pub(crate) fn require(path: &Path, part: &str) -> Result<String> {
+    read(path, part)?.with_context(|| format!("缺少关系部件 {part}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LINK: &str = r#"<Relationship Id="rId7" Type="t/hyperlink" Target="http://a/?b=1&amp;c=2" TargetMode="External"/>"#;
+
+    #[test]
+    fn append_accepts_every_legal_root() {
+        let new = [Rel::office("rId8", "image", "../media/a&b.png")];
+        for xml in [
+            format!(r#"<Relationships xmlns="{NS}">{LINK}</Relationships>"#),
+            format!("\u{feff}<?xml version='1.0'?>\r\n<Relationships xmlns='{NS}' >{LINK}</Relationships \r\n>"),
+            format!(r#"<p:Relationships xmlns:p="{NS}"><!-- </Relationships> -->{}</p:Relationships>"#, LINK.replace("<R", "<p:R")),
+            format!(r#"<Relationships xmlns="{NS}"/>"#),
+            format!(r#"<p:Relationships xmlns:p="{NS}" />"#),
+        ] {
+            let before = parse(&xml).unwrap();
+            let out = append(&xml, &new).unwrap();
+            assert_eq!(parse(&out).unwrap(), [before.as_slice(), &new].concat(), "{out}");
+            let doc = Document::parse(&out).unwrap();
+            assert!(elements(&doc).unwrap().all(|n| n.tag_name().namespace() == Some(NS)), "{out}");
+            assert_eq!(append(&out, &new).unwrap(), out, "already there");
+            assert!(append(&out, &[Rel::office("rId8", "image", "other.png")]).is_err(), "id in use");
+            assert_eq!(remove(&out, |rel| rel.id == "rId8").unwrap().map(|xml| parse(&xml).unwrap()), Some(before));
+            assert_eq!(remove(&out, |rel| rel.id == "none").unwrap(), None);
+        }
+        assert_eq!(parse(&document(&new)).unwrap(), new);
+        assert!(append("<Types/>", &new).is_err() && parse("<Relationships>").is_err());
+        assert!(list("<Relationships>").is_empty());
+    }
+
+    #[test]
+    fn ids_are_never_reused() {
+        assert_eq!(next_id([]), "rId1");
+        assert_eq!(next_id(["rId2", "rId10", "rIdHk3", "x"]), "rId11");
+        assert_eq!(next_id(["rId4294967295"]), "rId4294967296");
+        assert_eq!(next_id(["rId03", "rId4"]), "rId5");
+    }
+
+    #[test]
+    fn types_and_parts_are_matched_exactly() {
+        let rel = Rel::office("rId1", "vmlDrawing", "../drawings/a.vml");
+        assert!(rel.is("vmlDrawing") && rel.is("VMLDRAWING") && !rel.is("drawing"));
+        assert_eq!(rel.part("xl/worksheets/_rels/sheet1.xml.rels").as_deref(), Some("xl/drawings/a.vml"));
+        let outside = Rel { external: true, ..rel };
+        assert!(!outside.is("vmlDrawing") && outside.has_type("vmlDrawing") && outside.part(WORKBOOK).is_none());
+        assert_eq!(part_for("xl/worksheets/sheet1.xml"), "xl/worksheets/_rels/sheet1.xml.rels");
+        assert_eq!(part_for("a.xml"), "_rels/a.xml.rels");
+    }
+
+    /// Searching for one spelling of the closing tag is how macros, shared strings and the audit
+    /// log lost their links in files that use another.
+    #[test]
+    fn no_other_module_edits_relationship_text() {
+        // Writes new packages as a stream and never touches an existing part.
+        const NEW_PACKAGES: &str = "xlsx_fresh.rs";
+        fn visit(dir: &Path, root: &Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    visit(&path, root, found);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let name = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    let production = source.lines().take_while(|l| !l.starts_with("#[cfg(test)]") && !l.starts_with("#![cfg(test)]"));
+                    if name != "package_rels.rs"
+                        && name != NEW_PACKAGES
+                        && !name.ends_with("_tests.rs")
+                        && production.into_iter().any(|l| l.contains("</Relationships>"))
+                    {
+                        found.push(name);
+                    }
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        visit(&root, &root, &mut found);
+        assert!(found.is_empty(), "use crate::package_rels instead of editing .rels text: {found:?}");
+    }
+}

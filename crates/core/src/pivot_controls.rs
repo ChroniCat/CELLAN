@@ -13,7 +13,6 @@ use std::{
 
 const WB: &str = "xl/workbook.xml";
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-const PKG: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 const X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
 const X15: &str = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/main";
 const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
@@ -306,17 +305,11 @@ impl<R: Read + Seek> Parts<'_, R> {
         if let Some((id, _, _)) = rels.iter().find(|(_, k, t)| k == kind && t == part) {
             return Ok(id.clone());
         }
-        let id = (1..)
-            .map(|i| format!("rId{i}"))
-            .find(|id| !rels.iter().any(|r| r.0 == *id))
-            .unwrap();
+        use crate::package_rels as rels;
         let path = rels_path(p);
-        let mut x = self
-            .read(&path)
-            .unwrap_or_else(|| format!(r#"<Relationships xmlns="{PKG}"/>"#));
-        let rel =
-            format!(r#"<Relationship xmlns="{PKG}" Id="{id}" Type="{kind}" Target="/{part}"/>"#);
-        insert(&mut x, "Relationships", &rel)?;
+        let x = self.read(&path).unwrap_or_else(|| rels::document(&[]));
+        let id = rels::next_id_in(&x);
+        let x = rels::append(&x, &[rels::Rel::new(id.as_str(), kind, format!("/{part}"))])?;
         self.put(&path, x);
         Ok(id)
     }

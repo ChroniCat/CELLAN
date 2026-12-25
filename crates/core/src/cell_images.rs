@@ -1,4 +1,5 @@
 //! WPS in-cell pictures are workbook assets referenced by DISPIMG, not drawing anchors.
+use crate::package_rels::{self, Rel};
 use crate::{
     formula::{Calc, FValue, Node},
     model::Workbook,
@@ -78,9 +79,9 @@ fn xml<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, part: &str) -> Result<Optio
     match zip.by_name(part) {
         Ok(f) => {
             ensure!(f.size() <= SIZE_LIMIT, "图片索引超过大小限制");
-            let mut s = String::new();
-            f.take(SIZE_LIMIT + 1).read_to_string(&mut s)?;
-            Ok(Some(s))
+            let mut bytes = Vec::new();
+            f.take(SIZE_LIMIT + 1).read_to_end(&mut bytes)?;
+            Ok(Some(crate::xlsx::patch_xml_text(&bytes, part)?.into_owned()))
         }
         Err(zip::result::ZipError::FileNotFound) => Ok(None),
         Err(e) => Err(e.into()),
@@ -96,19 +97,10 @@ pub fn read<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Result<Assets> {
         return Ok(Assets::new());
     };
     let rels = xml(zip, RELS)?.context("单元格图片关系部件缺失")?;
-    let relation = roxmltree::Document::parse(&rels)?;
-    let mut paths = HashMap::new();
-    for rel in relation
-        .descendants()
-        .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
-    {
-        if rel.attribute("TargetMode") == Some("External") {
-            continue;
-        }
-        if let (Some(id), Some(target)) = (rel.attribute("Id"), rel.attribute("Target")) {
-            paths.insert(id, crate::fixups::resolve_target(RELS, target));
-        }
-    }
+    let paths: HashMap<String, String> = crate::package_rels::parse(&rels)?
+        .into_iter()
+        .filter_map(|rel| rel.part(RELS).map(|part| (rel.id, part)))
+        .collect();
     let doc = roxmltree::Document::parse(&index)?;
     let mut out = Assets::new();
     let mut blobs: HashMap<String, Arc<Vec<u8>>> = HashMap::new();
@@ -690,6 +682,20 @@ fn without_nodes(xml: &str, nodes: Vec<std::ops::Range<usize>>) -> String {
     result
 }
 
+/// 工作簿关系里登记 `cellimages.xml`，已登记则原样返回。
+fn link_assets(wb_rels: String) -> Result<String> {
+    let known = package_rels::parse(&wb_rels)?;
+    if known.iter().any(|rel| rel.target.ends_with("cellimages.xml")) {
+        return Ok(wb_rels);
+    }
+    let id = (1..)
+        .map(|n| format!("rIdCellAssets{n}"))
+        .find(|id| !known.iter().any(|rel| rel.id == *id))
+        .context("关系标识已用尽")?;
+    let kind = "http://www.wps.cn/officeDocument/2020/cellImage";
+    package_rels::append(&wb_rels, &[Rel::new(id, kind, "cellimages.xml")])
+}
+
 fn read_part_xml(
     path: &Path,
     zip: Option<&mut zip::ZipArchive<std::io::BufReader<std::fs::File>>>,
@@ -699,7 +705,7 @@ fn read_part_xml(
         return crate::patch::stage_read_part(path, name)
             .map(|bytes| {
                 ensure!(bytes.len() as u64 <= SIZE_LIMIT, "图片部件过大");
-                Ok(String::from_utf8(bytes)?)
+                Ok(crate::xlsx::patch_xml_text(&bytes, name)?.into_owned())
             })
             .transpose();
     }
@@ -707,7 +713,7 @@ fn read_part_xml(
         return staged
             .map(|bytes| {
                 ensure!(bytes.len() as u64 <= SIZE_LIMIT, "图片部件过大");
-                Ok(String::from_utf8(bytes)?)
+                Ok(crate::xlsx::patch_xml_text(&bytes, name)?.into_owned())
             })
             .transpose();
     }
@@ -765,23 +771,14 @@ fn prune_retired(
         }
     }
     let relations = read_part_xml(path, disk_zip.as_mut(), RELS)?.context("缺少工作簿图片关系")?;
-    let mut removed = Vec::new();
-    let mut media = HashSet::new();
-    for rel in roxmltree::Document::parse(&relations)?
-        .descendants()
-        .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
-    {
-        if rel.attribute("Id").is_some_and(|id| links.contains(id)) {
-            if let Some(target) = rel.attribute("Target") {
-                let part = crate::fixups::resolve_target(RELS, target);
-                if part.starts_with("xl/media/cellan_") {
-                    media.insert(part);
-                }
-            }
-            removed.push(rel.range());
-        }
-    }
-    let relations = without_nodes(&relations, removed);
+    let is_dropped = |rel: &Rel| links.contains(rel.id.as_str());
+    let mut media: HashSet<String> = package_rels::parse(&relations)?
+        .iter()
+        .filter(|rel| is_dropped(rel))
+        .filter_map(|rel| rel.part(RELS))
+        .filter(|part| part.starts_with("xl/media/cellan_"))
+        .collect();
+    let relations = package_rels::remove(&relations, is_dropped)?.unwrap_or(relations);
     let relation_parts: Vec<_> = if staged {
         crate::patch::stage_entries(path)
             .into_iter()
@@ -841,26 +838,8 @@ fn rebuild_gallery(path: &Path, assets: &Assets) -> Result<()> {
     if assets.is_empty() {
         // 移除空的 cellimages.xml 与其 rels 及 workbook.xml.rels 中的关系，避免残留空壳部件
         if let Some(wb_rels) = read_part_xml(path, None, "xl/_rels/workbook.xml.rels")? {
-            if let Ok(doc) = roxmltree::Document::parse(&wb_rels) {
-                let mut drop_ranges = Vec::new();
-                for n in doc
-                    .descendants()
-                    .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
-                {
-                    if n.attribute("Target")
-                        .is_some_and(|t| t.ends_with("cellimages.xml"))
-                    {
-                        drop_ranges.push(n.range());
-                    }
-                }
-                if !drop_ranges.is_empty() {
-                    let cleaned = without_nodes(&wb_rels, drop_ranges);
-                    crate::patch::append_entry(
-                        path,
-                        "xl/_rels/workbook.xml.rels",
-                        cleaned.as_bytes(),
-                    )?;
-                }
+            if let Ok(Some(cleaned)) = package_rels::remove(&wb_rels, |rel| rel.target.ends_with("cellimages.xml")) {
+                crate::patch::append_entry(path, package_rels::WORKBOOK, cleaned.as_bytes())?;
             }
         }
         crate::patch::remove_entries(path, &[PART.to_owned(), RELS.to_owned()])?;
@@ -872,11 +851,9 @@ fn rebuild_gallery(path: &Path, assets: &Assets) -> Result<()> {
     }
 
     let mut pictures = format!(r#"<etc:cellImages xmlns:etc="{WPS}"></etc:cellImages>"#);
-    let mut rels =
-        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#
-            .to_owned();
+    let mut rels = crate::package_rels::document(&[]);
     let mut types = read_part_xml(path, None, "[Content_Types].xml")?.context("缺少内容类型")?;
-    let mut wb_rels =
+    let wb_rels =
         read_part_xml(path, None, "xl/_rels/workbook.xml.rels")?.context("缺少工作簿关系")?;
     let mut entries = Vec::new();
     let mut media_names: HashSet<String> = crate::patch::stage_entries(path).into_iter().collect();
@@ -905,10 +882,7 @@ fn rebuild_gallery(path: &Path, assets: &Assets) -> Result<()> {
         } else {
             let next = format!("rIdCellan{number}");
             number += 1;
-            append_xml(
-                &mut rels,
-                &format!(r#"<Relationship Id="{next}" Type="{OFFICE_REL}/image" Target="{media}"/>"#),
-            )?;
+            rels = package_rels::append(&rels, &[Rel::office(next.as_str(), "image", media.as_str())])?;
             media_to_rid.insert(media.clone(), next.clone());
             next
         };
@@ -950,24 +924,7 @@ fn rebuild_gallery(path: &Path, assets: &Assets) -> Result<()> {
             r#"<Override PartName="/xl/cellimages.xml" ContentType="application/vnd.wps-officedocument.cellimage+xml"/>"#,
         )?;
     }
-    if !roxmltree::Document::parse(&wb_rels)?
-        .descendants()
-        .any(|n| {
-            n.attribute("Target")
-                .is_some_and(|t| t.ends_with("cellimages.xml"))
-        })
-    {
-        let mut n = 1;
-        while wb_rels.contains(&format!("rIdCellAssets{n}")) {
-            n += 1;
-        }
-        append_xml(
-            &mut wb_rels,
-            &format!(
-                r#"<Relationship Id="rIdCellAssets{n}" Type="http://www.wps.cn/officeDocument/2020/cellImage" Target="cellimages.xml"/>"#
-            ),
-        )?;
-    }
+    let wb_rels = link_assets(wb_rels)?;
     entries.extend([
         (PART.into(), pictures.into_bytes()),
         (RELS.into(), rels.into_bytes()),
@@ -1011,11 +968,9 @@ fn write(path: &Path, assets: &Assets) -> Result<()> {
         return Ok(());
     }
     let mut pictures = index.clone();
-    let mut rels = read_part_xml(path, disk_zip.as_mut(), RELS)?.unwrap_or_else(|| {
-        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.into()
-    });
+    let mut rels = read_part_xml(path, disk_zip.as_mut(), RELS)?.unwrap_or_else(|| crate::package_rels::document(&[]));
     let mut types = read_part_xml(path, disk_zip.as_mut(), "[Content_Types].xml")?.context("缺少内容类型")?;
-    let mut wb_rels = read_part_xml(path, disk_zip.as_mut(), "xl/_rels/workbook.xml.rels")?.context("缺少工作簿关系")?;
+    let wb_rels = read_part_xml(path, disk_zip.as_mut(), "xl/_rels/workbook.xml.rels")?.context("缺少工作簿关系")?;
     let mut entries = vec![];
     let mut media_names: HashSet<String> = if staged {
         crate::patch::stage_entries(path).into_iter().collect()
@@ -1059,10 +1014,7 @@ fn write(path: &Path, assets: &Assets) -> Result<()> {
                 break next;
             }
         };
-        append_xml(
-            &mut rels,
-            &format!(r#"<Relationship Id="{rid}" Type="{OFFICE_REL}/image" Target="{media}"/>"#),
-        )?;
+        rels = package_rels::append(&rels, &[Rel::office(rid.as_str(), "image", media.as_str())])?;
         let (id, alt) = (
             crate::model::xml_escape(id),
             crate::model::xml_escape(&img.alt),
@@ -1101,24 +1053,7 @@ fn write(path: &Path, assets: &Assets) -> Result<()> {
             r#"<Override PartName="/xl/cellimages.xml" ContentType="application/vnd.wps-officedocument.cellimage+xml"/>"#,
         )?;
     }
-    if !roxmltree::Document::parse(&wb_rels)?
-        .descendants()
-        .any(|n| {
-            n.attribute("Target")
-                .is_some_and(|t| t.ends_with("cellimages.xml"))
-        })
-    {
-        let mut n = 1;
-        while wb_rels.contains(&format!("rIdCellAssets{n}")) {
-            n += 1;
-        }
-        append_xml(
-            &mut wb_rels,
-            &format!(
-                r#"<Relationship Id="rIdCellAssets{n}" Type="http://www.wps.cn/officeDocument/2020/cellImage" Target="cellimages.xml"/>"#
-            ),
-        )?;
-    }
+    let wb_rels = link_assets(wb_rels)?;
     drop(disk_zip);
     entries.extend([
         (PART.into(), pictures.into_bytes()),

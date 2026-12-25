@@ -56,6 +56,8 @@ mod password_files;
 mod pdf_export;
 #[path = "perf_03_fixes_regression.rs"]
 mod perf_03_fixes_regression;
+#[path = "package_relationships.rs"]
+mod package_relationships;
 #[path = "perf_core_io_budget_tests.rs"]
 mod perf_core_io_budget_tests;
 #[path = "perf_cross_layer_integration.rs"]

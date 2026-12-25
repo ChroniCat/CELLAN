@@ -655,7 +655,7 @@ impl UiPrefs {
             self.spotlight_opacity.clamp(5, 50)
         };
         text.push_str(&format!("spotlight_opacity={op}\n"));
-        let _ = write_file_atomic(p, text.as_bytes());
+        let _ = sheetcore::atomic_file::write(p, text.as_bytes());
     }
 
     pub fn save(&self) {
@@ -663,68 +663,6 @@ impl UiPrefs {
             self.save_to(&p);
         }
     }
-}
-
-static CONFIG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Writes `body` to a sibling temp file and atomically replaces `path` (falling back to
-/// `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` on Windows),
-/// preventing truncated/corrupted config files on crash or concurrent writes.
-pub(crate) fn write_file_atomic(path: &std::path::Path, body: &[u8]) -> std::io::Result<()> {
-    let seq = CONFIG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = {
-        let mut name = path
-            .file_name()
-            .map(|n| n.to_os_string())
-            .unwrap_or_else(|| std::ffi::OsString::from("config"));
-        name.push(format!(".tmp-{}-{seq}", std::process::id()));
-        match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
-            _ => std::path::PathBuf::from(name),
-        }
-    };
-    let res = std::fs::write(&tmp, body).and_then(|()| {
-        if let Err(err) = std::fs::rename(&tmp, path) {
-            let replaced = {
-                #[cfg(windows)]
-                {
-                    use std::os::windows::ffi::OsStrExt;
-                    use windows_sys::Win32::Storage::FileSystem::{
-                        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-                    };
-                    let src_w: Vec<u16> = tmp
-                        .as_os_str()
-                        .encode_wide()
-                        .chain(std::iter::once(0))
-                        .collect();
-                    let dst_w: Vec<u16> = path
-                        .as_os_str()
-                        .encode_wide()
-                        .chain(std::iter::once(0))
-                        .collect();
-                    unsafe {
-                        MoveFileExW(
-                            src_w.as_ptr(),
-                            dst_w.as_ptr(),
-                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                        ) != 0
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    false
-                }
-            };
-            if !replaced {
-                return Err(err);
-            }
-        }
-        Ok(())
-    });
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
 }
 
 #[cfg(test)]

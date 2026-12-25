@@ -121,7 +121,7 @@ fn save_roots_to(path: &Path, roots: &[PathBuf]) {
         .filter(|r| r.parent().is_some()) // 盘符不用存
         .map(|r| format!("{}\n", r.display()))
         .collect();
-    let _ = crate::ui_prefs::write_file_atomic(path, text.as_bytes());
+    let _ = sheetcore::atomic_file::write(path, text.as_bytes());
 }
 
 fn save_roots(roots: &[PathBuf]) {

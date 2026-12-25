@@ -1,0 +1,5 @@
+# One shared way to replace a file: settings, recent files, drafts, backups and audit records are flushed first and never half written.
+core-lib atomic_file::tests::replaces_content_and_leaves_no_temporary_file
+core-lib atomic_file::tests::failure_keeps_the_old_content_and_cleans_up
+core-lib atomic_file::tests::a_file_in_use_is_retried_only_when_asked
+core-lib atomic_file::tests::written_files_are_not_marked_temporary

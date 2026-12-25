@@ -7725,7 +7725,7 @@ impl Workbook {
                 else {
                     continue;
                 };
-                let xml = src.read_part(rels, 16 << 20).and_then(|b| String::from_utf8(b).ok());
+                let xml = src.read_part(rels, 16 << 20).and_then(|b| Some(crate::xlsx::patch_xml_text(&b, rels).ok()?.into_owned()));
                 for part in xml
                     .map(|xml| crate::pic_write::image_parts(&xml, &format!("xl/drawings/{drawing}")))
                     .into_iter()

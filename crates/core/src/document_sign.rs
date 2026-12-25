@@ -26,10 +26,7 @@ pub(crate) fn signed_opc<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Result
         if zip.index_for_name(name).is_none() {
             continue;
         }
-        let xml = crate::fixups::read_zip_entry_string_limited(
-            &mut zip.by_name(name)?,
-            crate::fixups::MAX_META_PART_BYTES,
-        )?;
+        let xml = crate::xlsx::read_zip_text(zip, name)?;
         let Ok(doc) = roxmltree::Document::parse(&xml) else {
             // Malformed documents still follow the normal import/repair diagnostics.
             // If they carry signature markers, keep their source write-protected.

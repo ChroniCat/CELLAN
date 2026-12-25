@@ -874,32 +874,20 @@ fn read_rels<R: Read + Seek>(
         &mut zip.by_name("xl/_rels/workbook.bin.rels")?,
         crate::fixups::MAX_META_PART_BYTES,
     )?;
-    let doc = roxmltree::Document::parse(&rels)?;
     let mut targets = HashMap::new();
     let mut style_part = None;
     let mut sst_part = None;
     let mut theme_part = None;
-    for n in doc.root_element().children().filter(|n| {
-        n.is_element()
-            && n.tag_name().name() == "Relationship"
-            && n.attribute("TargetMode") != Some("External")
-    }) {
-        let (Some(rid), Some(target), Some(typ)) = (
-            n.attribute("Id"),
-            n.attribute("Target"),
-            n.attribute("Type"),
-        ) else {
-            continue;
-        };
-        let part = crate::fixups::resolve_target("xl/_rels/workbook.bin.rels", target);
-        if typ.ends_with("/styles") {
+    for rel in crate::package_rels::parse(&rels)? {
+        let Some(part) = rel.part("xl/_rels/workbook.bin.rels") else { continue };
+        if rel.is("styles") {
             style_part = Some(part);
-        } else if typ.ends_with("/sharedStrings") {
+        } else if rel.is("sharedStrings") {
             sst_part = Some(part);
-        } else if typ.ends_with("/theme") {
+        } else if rel.is("theme") {
             theme_part = Some(part);
-        } else if typ.ends_with("/worksheet") {
-            targets.insert(rid.to_owned(), part);
+        } else if rel.is("worksheet") {
+            targets.insert(rel.id, part);
         }
     }
     if sst_part.is_none() && zip.index_for_name("xl/sharedStrings.bin").is_some() {
