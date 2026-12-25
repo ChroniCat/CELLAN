@@ -1,0 +1,10 @@
+# v2.17.3 Save OCR Audit — XLS / BIFF8 writer, reader, formula encoder & AutoFilter fixes (H12, H13, H14, M8, M9, M10, L3, L4).
+core-lib xls_formula::tests::h12_external_book_and_sheet_validation_rejects_invalid_refs
+core-lib xls_formula::tests::m10_emit_area_normalizes_reversed_ranges_and_preserves_abs_flags
+core-lib xls_write::tests::h13_externsheet_splits_across_continue_and_rejects_u16_overflow
+core-lib xls_write::tests::h14_external_supbook_splits_across_continue_and_rejects_oversized_string
+core-lib xls_write::tests::m8_sheet_name_utf16_limit_enforced_without_surrogate_split
+core-lib xls_write::tests::m9_font_name_surrogate_safe_truncation_and_height_clamping
+core-lib xls_write::tests::l3_format_and_filesharing_enforce_biff8_limits
+core-lib xls_read::tests::h13_h14_reads_continued_externsheet_and_mid_string_supbook
+core-lib xls_autofilter::tests::l4_autofilter_surrogate_safe_truncation_and_max_ticked_guard

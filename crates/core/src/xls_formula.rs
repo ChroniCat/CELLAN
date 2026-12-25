@@ -908,6 +908,15 @@ impl Compiler<'_> {
         } else if b.col == 0 && a.col == max_col {
             a.col = 255;
         }
+        // MS-XLS RgceArea requires rwFirst <= rwLast and colFirst <= colLast.
+        if a.row > b.row {
+            std::mem::swap(&mut a.row, &mut b.row);
+            std::mem::swap(&mut a.row_abs, &mut b.row_abs);
+        }
+        if a.col > b.col {
+            std::mem::swap(&mut a.col, &mut b.col);
+            std::mem::swap(&mut a.col_abs, &mut b.col_abs);
+        }
         let (r1, c1) = self.check_coords(&a)?;
         let (r2, c2) = self.check_coords(&b)?;
         let book = a.book.clone().or_else(|| b.book.clone());
@@ -1021,10 +1030,9 @@ impl Compiler<'_> {
         Ok(self.externs.add(0, i as u16, i as u16))
     }
 
-    /// 跨簿三维引用：`[1]First:Third!A1` → 外部 supbook + 首尾表索引。
-    fn book_ixti_span(&mut self, book: &str, first: &str, last: &str) -> Result<u16> {
+    fn resolve_book(&self, book: &str) -> Result<BookSheets> {
         let idx: Option<usize> = if let Ok(n) = book.parse::<usize>() {
-            Some(n.saturating_sub(1))
+            n.checked_sub(1)
         } else {
             self.books.iter().position(|b| {
                 b.file.eq_ignore_ascii_case(book)
@@ -1032,10 +1040,14 @@ impl Compiler<'_> {
                     || b.file.eq_ignore_ascii_case(&format!("{book}.xlsx"))
             })
         };
-        let Some(i) = idx else {
-            bail!("跨工作簿引用 [{book}] 找不到对应的外部链接");
-        };
-        let entry = self.books.get(i).cloned().unwrap_or_default();
+        idx.and_then(|i| self.books.get(i))
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("跨工作簿引用 [{book}] 找不到对应的外部链接"))
+    }
+
+    /// 跨簿三维引用：`[1]First:Third!A1` → 外部 supbook + 首尾表索引。
+    fn book_ixti_span(&mut self, book: &str, first: &str, last: &str) -> Result<u16> {
+        let entry = self.resolve_book(book)?;
         let find = |s: &str| -> Result<usize> {
             entry
                 .sheets
@@ -1048,29 +1060,30 @@ impl Compiler<'_> {
         if a > b {
             std::mem::swap(&mut a, &mut b);
         }
-        let sup = self.externs.book(&entry.file, entry.sheets.clone());
-        Ok(self.externs.add(sup, a as u16, b as u16))
+        let a = u16::try_from(a)
+            .map_err(|_| anyhow::anyhow!("外部工作簿 [{}] 工作表索引超出 BIFF8 上限", entry.file))?;
+        let b = u16::try_from(b)
+            .map_err(|_| anyhow::anyhow!("外部工作簿 [{}] 工作表索引超出 BIFF8 上限", entry.file))?;
+        let sup = self.externs.book(&entry.file, entry.sheets);
+        Ok(self.externs.add(sup, a, b))
     }
 
     /// 跨簿引用：book 可能是 `[1]` 这样的序号，也可能是文件名
     fn book_ixti(&mut self, book: &str, sheet: Option<&str>) -> Result<u16> {
-        let idx: Option<usize> = if let Ok(n) = book.parse::<usize>() {
-            Some(n.saturating_sub(1))
-        } else {
-            self.books.iter().position(|b| {
-                b.file.eq_ignore_ascii_case(book)
-                    || b.file.eq_ignore_ascii_case(&format!("{book}.xls"))
-                    || b.file.eq_ignore_ascii_case(&format!("{book}.xlsx"))
-            })
+        let entry = self.resolve_book(book)?;
+        let Some(sheet_name) = sheet else {
+            bail!("跨工作簿引用 [{}] 缺少工作表名", entry.file);
         };
-        let Some(i) = idx else {
-            bail!("跨工作簿引用 [{book}] 找不到对应的外部链接");
+        let Some(pos) = entry
+            .sheets
+            .iter()
+            .position(|x| x.eq_ignore_ascii_case(sheet_name))
+        else {
+            bail!("外部工作簿 [{}] 找不到工作表 {sheet_name}", entry.file);
         };
-        let entry = self.books.get(i).cloned().unwrap_or_default();
-        let sheet_no = sheet
-            .and_then(|s| entry.sheets.iter().position(|x| x.eq_ignore_ascii_case(s)))
-            .unwrap_or(0) as u16;
-        let sup = self.externs.book(&entry.file, entry.sheets.clone());
+        let sheet_no = u16::try_from(pos)
+            .map_err(|_| anyhow::anyhow!("外部工作簿 [{}] 工作表索引超出 BIFF8 上限", entry.file))?;
+        let sup = self.externs.book(&entry.file, entry.sheets);
         Ok(self.externs.add(sup, sheet_no, sheet_no))
     }
 }
@@ -1640,7 +1653,7 @@ pub struct DecodeContext {
     pub names: Vec<DecodedName>,
 }
 
-fn clean_virtual_path(raw: &str) -> String {
+pub(crate) fn clean_virtual_path(raw: &str) -> String {
     // MS-XLS §2.5.277 VirtualPath: optional 0x01 prefix followed by encoded drive/path markers.
     let mut s = raw;
     if let Some(rest) = s.strip_prefix('\u{0001}') {
@@ -3674,5 +3687,132 @@ mod tests {
         let rgce_ext = [0x3Au8, 1, 0, 0, 0, 0, 0];
         let linked = ctx.decode_rgce(&rgce_ext, &[], (0, 0), None, &mut scratch).unwrap();
         assert!(format!("{linked:?}").contains("E1:E3"), "{linked:?}");
+    }
+
+    #[test]
+    fn h12_external_book_and_sheet_validation_rejects_invalid_refs() {
+        let mut f = Fix::new();
+        f.books.push(BookSheets {
+            file: "ext.xls".into(),
+            sheets: vec!["Summary".into(), "Detail".into()],
+        });
+
+        // [0] must not alias [1]; out-of-range [99] must not fabricate a ctab=0 SUPBOOK;
+        // missing external sheet must not silently alias sheet 0 ("Summary").
+        for bad in [
+            "[0]Summary!A1",
+            "SUM([0]Summary:Detail!A1)",
+            "[99]Summary!A1",
+            "SUM([99]Summary:Detail!A1)",
+            "[1]Missing!A1",
+            "[ext.xls]Missing!A1",
+            "SUM([1]Summary:Missing!A1)",
+        ] {
+            assert!(
+                f.go(bad).is_err(),
+                "invalid external reference `{bad}` must return Err"
+            );
+        }
+        // Programmatic external cell ref with sheet == None must also be rejected.
+        let sheetless_ext = Node::Ref(RefExpr {
+            book: Some("1".into()),
+            sheet: None,
+            sheet2: None,
+            row: 0,
+            col: 0,
+            row_abs: true,
+            col_abs: true,
+        });
+        let mut c = Compiler {
+            sheets: &f.sheets,
+            cur_sheet: 0,
+            externs: &mut f.externs,
+            names: &mut f.names,
+            books: &f.books,
+            extra: Vec::new(),
+        };
+        assert!(
+            c.compile(&sheetless_ext).is_err(),
+            "external cell reference without sheet name must return Err"
+        );
+        assert!(
+            f.externs.books.is_empty() && f.externs.entries.is_empty(),
+            "rejected references must not register any SUPBOOK or XTI entries"
+        );
+
+        // Valid 1-based book and sheet references still compile accurately.
+        let t_single = f.go("[1]Detail!A1").unwrap();
+        assert_eq!(t_single[0], 0x5A);
+        let ixti_single = u16::from_le_bytes([t_single[1], t_single[2]]) as usize;
+        assert_eq!(f.externs.entries[ixti_single], (1, 1, 1));
+
+        let t_span = f.go("SUM([1]Summary:Detail!A1)").unwrap();
+        assert_eq!(t_span[0], 0x3A);
+        let ixti_span = u16::from_le_bytes([t_span[1], t_span[2]]) as usize;
+        assert_eq!(f.externs.entries[ixti_span], (1, 0, 1));
+
+        // Workbook-scoped internal names continue using same-sheet 0xFFFE XTI.
+        let node = parse("A1").unwrap();
+        let mut c2 = Compiler {
+            sheets: &f.sheets,
+            cur_sheet: 0,
+            externs: &mut f.externs,
+            names: &mut f.names,
+            books: &f.books,
+            extra: Vec::new(),
+        };
+        let wb_name = c2.compile_workbook_name(&node).unwrap();
+        assert_eq!(wb_name[0], 0x3A);
+        let ixti_wb = u16::from_le_bytes([wb_name[1], wb_name[2]]) as usize;
+        assert_eq!(f.externs.entries[ixti_wb].1, 0xFFFE);
+        assert_eq!(f.externs.entries[ixti_wb].2, 0xFFFE);
+    }
+
+    #[test]
+    fn m10_emit_area_normalizes_reversed_ranges_and_preserves_abs_flags() {
+        let mut f = Fix::new();
+        let cases = [
+            ("SUM(A10:A2)", "=SUM(A2:A10)", false, 1u16, 9u16, 0xC000u16, 0xC000u16),
+            ("SUM(B5:A1)", "=SUM(A1:B5)", false, 0, 4, 0xC000, 0xC001),
+            ("SUM($B10:A$2)", "=SUM(A$2:$B10)", false, 1, 9, 0x4000, 0x8001),
+            ("SUM(B$5:$A1)", "=SUM($A1:B$5)", false, 0, 4, 0x8000, 0x4001),
+            ("SUM(T!$C10:A$2)", "=SUM(T!A$2:$C10)", true, 1, 9, 0x4000, 0x8002),
+        ];
+
+        for (src, want_decoded, is_3d, want_r1, want_r2, want_c1, want_c2) in cases {
+            let rgce = f.go(src).unwrap_or_else(|e| panic!("compile `{src}` failed: {e:#}"));
+            let off = if is_3d {
+                assert_eq!(rgce[0], 0x3B, "{src} must emit PtgArea3dR");
+                3usize
+            } else {
+                assert_eq!(rgce[0], 0x25, "{src} must emit PtgAreaR");
+                1usize
+            };
+            let r1 = u16::from_le_bytes([rgce[off], rgce[off + 1]]);
+            let r2 = u16::from_le_bytes([rgce[off + 2], rgce[off + 3]]);
+            let c1 = u16::from_le_bytes([rgce[off + 4], rgce[off + 5]]);
+            let c2 = u16::from_le_bytes([rgce[off + 6], rgce[off + 7]]);
+            assert!(r1 <= r2 && (c1 & 0x3FFF) <= (c2 & 0x3FFF), "{src}: unsorted area");
+            assert_eq!((r1, r2, c1, c2), (want_r1, want_r2, want_c1, want_c2), "{src}");
+
+            let ctx = DecodeContext {
+                sheets: f.sheets.clone(),
+                supbooks: vec![DecodedSupBook::SelfBook],
+                extern_sheets: f
+                    .externs
+                    .entries
+                    .iter()
+                    .map(|&(sup, first, last)| DecodedExternSheet {
+                        supbook: f.externs.resolved_supbook(sup),
+                        first_sheet: first as i16,
+                        last_sheet: last as i16,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let mut scratch = DecodeScratch::new();
+            let decoded = ctx.decode_rgce(&rgce, &[], (0, 0), None, &mut scratch).unwrap();
+            assert_eq!(decoded, want_decoded, "roundtrip for `{src}`");
+        }
     }
 }
