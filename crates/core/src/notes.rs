@@ -1450,6 +1450,7 @@ mod tests {
         let targets = crate::patch::sheet_targets(&path).unwrap();
         let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
         let from_zip = load_notes_from_zip(&mut zip, &targets).unwrap();
+        drop(zip);
 
         assert_eq!(from_path, from_zip);
         let sheet_notes = &from_zip["Sheet1"];

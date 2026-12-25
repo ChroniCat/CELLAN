@@ -423,10 +423,24 @@ fn v181_item10_pdf_export_applies_picture_crop_and_rotation() {
     assert!(s_half.contains("/Width 2 /Height 2"), "裁掉左半后 PDF Image XObject 应为 2x2（被裁像素已物理剔除）");
     assert_ne!(pdf_orig, pdf_half, "裁剪后的 PDF 不得与原图相同");
     assert_ne!(pdf_orig, pdf_rot, "旋转 90° 后的 PDF 不得与原图相同");
-    // 旋转 90° 时 PDF 变换矩阵为 `q 0.0000 -w h 0.0000 e f cm /Imrot90 Do Q`（对角线 a/d 归零，非对角线 b<0, c>0）
+    // 旋转 90° 时 PDF 变换矩阵为 `q 0.0000 -w h 0.0000 e f cm /Im<24hex> Do Q`（对角线 a/d 归零，非对角线 b<0, c>0）
+    let has_rot90_xobject_draw = s_rot.lines().any(|line| {
+        let Some(rest) = line.strip_prefix("q 0.0000 -") else {
+            return false;
+        };
+        let Some((matrix_tail, xobj_tail)) = rest.split_once(" cm /Im") else {
+            return false;
+        };
+        let Some(xobj_hash) = xobj_tail.strip_suffix(" Do Q") else {
+            return false;
+        };
+        matrix_tail.contains(" 0.0000 ")
+            && xobj_hash.len() == 24
+            && xobj_hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    });
     assert!(
-        s_rot.contains("q 0.0000 -") && s_rot.contains(" 0.0000 ") && s_rot.contains(" cm /Imrot90 Do Q"),
-        "旋转 90° 后的 PDF 内容流必须包含 90° 旋转 cm 矩阵"
+        has_rot90_xobject_draw,
+        "旋转 90° 后的 PDF 内容流必须包含 90° 旋转 cm 矩阵及哈希 XObject 调用"
     );
     assert!(
         !s_orig.contains("q 0.0000 -"),
