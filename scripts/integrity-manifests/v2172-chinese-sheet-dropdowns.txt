@@ -1,0 +1,3 @@
+# v2.17.2: dropdown rules that point at a sheet with a Chinese name must not stop the workbook from being saved.
+core-lib patch::dv_tests::cross_sheet_check_accepts_multibyte_sheet_names
+core-lib patch::dv_tests::dropdown_sourced_from_chinese_sheet_survives_new_and_repeated_saves

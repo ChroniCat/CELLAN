@@ -1247,14 +1247,15 @@ fn dv_formula_needs_x14(formula: &str, had_x14_dv: bool) -> bool {
             b'\'' => in_single = true,
             b'!' => {
                 // 排除 Excel 错误字面量（#REF! / #DIV/0! / #VALUE! / #NUM! / #NULL! / #SPILL! / #CALC!）
-                let prefix = &formula[..=i];
+                // 按字节比较：`!` 前可能是中文表名，按字节长度切 `str` 会落在字符中间而 panic。
+                let prefix = &bytes[..=i];
                 let is_err = [
                     "#REF!", "#DIV/0!", "#VALUE!", "#NUM!", "#NULL!", "#SPILL!", "#CALC!",
                 ]
                 .iter()
                 .any(|e| {
                     prefix.len() >= e.len()
-                        && prefix[prefix.len() - e.len()..].eq_ignore_ascii_case(e)
+                        && prefix[prefix.len() - e.len()..].eq_ignore_ascii_case(e.as_bytes())
                 });
                 if !is_err {
                     return true;
@@ -1556,6 +1557,80 @@ mod dv_tests {
     fn skips_any_kind() {
         let dv = DataValidation { ranges: vec![(0, 0, 0, 0)], kind: DvKind::Any, ..Default::default() };
         assert!(dv_xml(&[dv]).is_empty());
+    }
+
+    /// Sheet names in Chinese put multi-byte characters right before `!`. The error-literal check
+    /// used to cut the text there by byte length and panicked, so the workbook could not be saved.
+    #[test]
+    fn cross_sheet_check_accepts_multibyte_sheet_names() {
+        for name in ["码", "编码", "物料编码", "物料编码表", "资料2026", "A码", "é", "😀清单", "客户 名单", "It''s 表"] {
+            for formula in [
+                format!("{name}!$A$1:$A$9"),
+                format!("'{name}'!$A$1:$A$9"),
+                format!("COUNTIF('{name}'!$A:$A,B2)>0"),
+            ] {
+                // An unquoted apostrophe is not a valid reference and only has to be survived.
+                let needs = dv_formula_needs_x14(&formula, false);
+                assert!(needs || formula.starts_with("It''s"), "{formula}");
+            }
+        }
+        for formula in ["#REF!", "编码+#REF!", "IF(甲,#ref!,#DIV/0!)", "\"编码表!A1\"", "甲,乙", "$B$2:$B$9"] {
+            assert!(!dv_formula_needs_x14(formula, false), "{formula}");
+        }
+        assert!(dv_formula_needs_x14("编码+#REF!", true));
+    }
+
+    #[test]
+    fn dropdown_sourced_from_chinese_sheet_survives_new_and_repeated_saves() {
+        use crate::model::{Cell, Sheet, Value, Workbook};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chinese_source.xlsx");
+        let text = |s: &str| Cell { value: Value::Text(s.into()), formula: None };
+        let rules = [("物料编码表!$A$1:$A$2", ""), ("'客户 名单'!$A$1:$A$2", ""), ("编码!$A$1", "编码!$A$2")];
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "录入".into();
+        for name in ["物料编码表", "客户 名单", "编码"] {
+            let mut sheet = Sheet::new(name);
+            sheet.set(0, 0, text("1"));
+            sheet.set(1, 0, text("9"));
+            wb.sheets.push(sheet);
+        }
+        for (col, (f1, f2)) in rules.iter().enumerate() {
+            let col = col as u32;
+            wb.sheets[0].dv.push(DataValidation {
+                ranges: vec![(1, col, 9, col)],
+                kind: if f2.is_empty() { DvKind::List } else { DvKind::Whole },
+                op: DvOp::Between,
+                f1: (*f1).into(),
+                f2: (*f2).into(),
+                ..Default::default()
+            });
+        }
+        wb.sheets[0].dv_dirty = true;
+        crate::xlsx::save(&path, &wb).unwrap();
+
+        let check = |wb: &Workbook, last_row: u32, stage: &str| {
+            let got: Vec<_> = wb.sheets[0].dv.iter().map(|d| (d.f1.as_str(), d.f2.as_str())).collect();
+            assert_eq!(got, rules, "{stage}");
+            assert!(wb.sheets[0].dv.iter().all(|d| d.ranges[0].2 == last_row), "{stage}");
+            let xml = String::from_utf8(crate::fixups::read_part(&path, "xl/worksheets/sheet1.xml").unwrap()).unwrap();
+            assert_eq!(xml.matches("<x14:dataValidation>").count() + xml.matches("<x14:dataValidation ").count(), 3, "{stage}: {xml}");
+            assert!(xml.contains("<xm:f>物料编码表!$A$1:$A$2</xm:f>"), "{stage}: {xml}");
+        };
+        let mut wb = crate::xlsx::load(&path).unwrap();
+        check(&wb, 9, "new file");
+        // The rule is edited in the opened workbook, then the file is saved in place twice.
+        for round in 1..=2 {
+            for rule in &mut wb.sheets[0].dv {
+                rule.ranges[0].2 = 9 + round;
+            }
+            wb.sheets[0].dv_dirty = true;
+            wb.sheets[0].set(1, 0, text(&round.to_string()));
+            wb.dirty = true;
+            let receipt = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+            receipt.apply_to(&mut wb);
+            check(&crate::xlsx::load(&path).unwrap(), 9 + round, "in-place save");
+        }
     }
 }
 
