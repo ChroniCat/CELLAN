@@ -896,7 +896,8 @@ impl PostOpMetaDigests {
                     .collect(),
                 &digest_sheet_textboxes,
             )?,
-            pictures: (!undo.pictures.is_empty()).then(|| digest_sheet_pictures(sh)),
+            pictures: (!undo.pictures.is_empty() || !undo.picture_placements.is_empty())
+                .then(|| digest_sheet_pictures(sh)),
         })
     }
 
@@ -998,6 +999,8 @@ pub struct PortableStructuralUndoDelta {
     pub charts: Vec<(usize, usize, ChartRefsSnapshot, Rect)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pictures: Vec<(usize, Rect, [i64; 4])>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picture_placements: Vec<(usize, crate::pic::PicturePlacement)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub textboxes: Vec<(usize, AnchorPoint, AnchorPoint)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1348,6 +1351,9 @@ impl PortableStructuralUndoDelta {
             if bp.rect != rp.rect || bp.off != rp.off {
                 out.pictures.push((pi, bp.rect, bp.off));
             }
+            if bp.placement != rp.placement {
+                out.picture_placements.push((pi, bp.placement));
+            }
         }
         for (ti, (bt, rt)) in b_sh.textboxes.iter().zip(r_sh.textboxes.iter()).enumerate() {
             if bt.from != rt.from || bt.to != rt.to {
@@ -1448,6 +1454,7 @@ impl PortableStructuralUndoDelta {
             || self.sparklines.len() > sheet_count
             || self.charts.len() > 4_096
             || self.pictures.len() > 4_096
+            || self.picture_placements.len() > 4_096
             || self.textboxes.len() > 4_096
             || self.textbox_links.len() > 4_096
             || self.foreign_anchors.len() > 16_384
@@ -1614,6 +1621,10 @@ impl PortableStructuralUndoDelta {
                 .iter()
                 .all(|(si, _, snap, anchor)| *si < sheet_count && snap.valid() && valid_rect(anchor))
             || !self.pictures.iter().all(|(_, r, _)| valid_rect(r))
+            || !self
+                .picture_placements
+                .iter()
+                .all(|(_, p)| p.is_valid_wire())
             || !self
                 .textboxes
                 .iter()
@@ -2050,6 +2061,12 @@ impl PortableStructuralUndoDelta {
                 if let Some(pic) = sh.pictures.get_mut(pi) {
                     pic.rect = rect;
                     pic.off = off;
+                    sh.pictures_dirty = true;
+                }
+            }
+            for &(pi, placement) in &self.picture_placements {
+                if let Some(pic) = sh.pictures.get_mut(pi) {
+                    pic.placement = placement;
                     sh.pictures_dirty = true;
                 }
             }

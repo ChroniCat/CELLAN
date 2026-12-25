@@ -1996,6 +1996,7 @@ fn load_rust_inner_opts<'a>(
         if layouts.contains_key(&wb.sheets[si].name) {
             restore_hidden_rows_in_workbook(&mut wb, si, manual_hidden.as_ref());
         }
+        crate::pic::reconcile_sheet_pictures(&mut wb.sheets[si]);
     }
 
     if prof_load {
@@ -8283,6 +8284,7 @@ fn try_load_ooxml_from_memory(
         if layouts.contains_key(&wb.sheets[si].name) {
             restore_hidden_rows_in_workbook(&mut wb, si, manual_hidden.as_ref());
         }
+        crate::pic::reconcile_sheet_pictures(&mut wb.sheets[si]);
     }
 
     if !side_notes.is_empty() {
@@ -12786,6 +12788,7 @@ mod tests {
             name: "图片".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         save_atomic(&path, &seed).unwrap();
         let mut live = load(&path).unwrap();
@@ -15786,6 +15789,7 @@ mod tests {
             name: "PicReport".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         wb.sheets[0].pictures_dirty = true;
 
@@ -15801,6 +15805,7 @@ mod tests {
             name: "PicGallery".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         sh2.pictures_dirty = true;
         wb.sheets.push(sh2);
@@ -16009,6 +16014,7 @@ mod tests {
             name: "FloatingPng".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         wb.sheets[0].pictures_dirty = true;
 
@@ -16091,6 +16097,7 @@ mod tests {
             name: "FloatingJpg".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         loaded.sheets[0].pictures_dirty = true;
         loaded.cell_images.remove("ID_CELL_JPG");
@@ -16161,6 +16168,7 @@ mod tests {
                 name: format!("Blob{idx}"),
                 rot_deg: 0.0,
                 crop: [0.0; 4],
+                ..Default::default()
             });
         }
         wb.sheets[0].pictures_dirty = true;
@@ -16204,6 +16212,7 @@ mod tests {
             name: "ExtraPng".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         loaded.sheets[0].pictures_dirty = true;
         let pic_out = dir.path().join("pic-only-out.xlsx");
@@ -16478,6 +16487,7 @@ mod tests {
             name: "图片 1".into(),
             rot_deg: f32::NAN,
             crop: [f32::NAN; 4],
+            ..Default::default()
         };
         assert_eq!(pic_nan, pic_nan.clone());
         let mut pic_finite = pic_nan.clone();

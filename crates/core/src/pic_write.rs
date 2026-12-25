@@ -231,6 +231,14 @@ fn patch_content_types(xml: &str, new_drawings: &[String], exts: &[String]) -> S
     }
 }
 
+fn edit_as_attr(edit_as: crate::textbox::AnchorEditAs) -> &'static str {
+    match edit_as {
+        crate::textbox::AnchorEditAs::TwoCell => "twoCell",
+        crate::textbox::AnchorEditAs::OneCell => "oneCell",
+        crate::textbox::AnchorEditAs::Absolute => "absolute",
+    }
+}
+
 fn pic_anchor_xml(pic: &crate::pic::Picture, rid: &str, id: u32) -> String {
     let (r1, c1, r2, c2) = pic.rect;
     let [dx1, dy1, dx2, dy2] = pic.off;
@@ -242,6 +250,8 @@ fn pic_anchor_xml(pic: &crate::pic::Picture, rid: &str, id: u32) -> String {
     } else {
         String::new()
     };
+    let flip_h_attr = if pic.flip_h { " flipH=\"1\"" } else { "" };
+    let flip_v_attr = if pic.flip_v { " flipV=\"1\"" } else { "" };
     let src_rect = if pic.crop.iter().any(|&v| v > 1e-4) {
         let [l, t, r, b] = pic.crop;
         format!(
@@ -254,19 +264,73 @@ fn pic_anchor_xml(pic: &crate::pic::Picture, rid: &str, id: u32) -> String {
     } else {
         String::new()
     };
+    let (xfrm_cx, xfrm_cy) = match pic.placement {
+        crate::pic::PicturePlacement::TwoCell { .. } => (0, 0),
+        crate::pic::PicturePlacement::OneCell {
+            width_emu,
+            height_emu,
+        }
+        | crate::pic::PicturePlacement::Absolute {
+            width_emu,
+            height_emu,
+            ..
+        } => (
+            width_emu.max(crate::pic::MIN_PICTURE_EMU),
+            height_emu.max(crate::pic::MIN_PICTURE_EMU),
+        ),
+    };
+    let pic_body = format!(
+        "<xdr:pic><xdr:nvPicPr><xdr:cNvPr id=\"{id}\" name=\"{name_esc}\"/><xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr></xdr:nvPicPr>\
+<xdr:blipFill><a:blip r:embed=\"{rid}\"/>{src_rect}<a:stretch><a:fillRect/></a:stretch></xdr:blipFill>\
+<xdr:spPr><a:xfrm{rot_attr}{flip_h_attr}{flip_v_attr}><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{xfrm_cx}\" cy=\"{xfrm_cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr>\
+</xdr:pic><xdr:clientData/>"
+    );
+    const XMLNS: &str = "xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" \
+xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" \
+xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"";
     // Excel declares `r` on each picture and other programs name `xdr` and `a` differently,
     // so a new anchor cannot rely on the declarations of the drawing it is put into.
-    format!(
-        "<xdr:twoCellAnchor xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" \
-xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" \
-xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" editAs=\"oneCell\">\
+    match pic.placement {
+        crate::pic::PicturePlacement::TwoCell { edit_as } => format!(
+            "<xdr:twoCellAnchor {XMLNS} editAs=\"{}\">\
 <xdr:from><xdr:col>{c1}</xdr:col><xdr:colOff>{dx1}</xdr:colOff><xdr:row>{r1}</xdr:row><xdr:rowOff>{dy1}</xdr:rowOff></xdr:from>\
 <xdr:to><xdr:col>{c2}</xdr:col><xdr:colOff>{dx2}</xdr:colOff><xdr:row>{r2}</xdr:row><xdr:rowOff>{dy2}</xdr:rowOff></xdr:to>\
-<xdr:pic><xdr:nvPicPr><xdr:cNvPr id=\"{id}\" name=\"{name_esc}\"/><xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr></xdr:nvPicPr>\
-<xdr:blipFill><a:blip r:embed=\"{rid}\"/>{src_rect}<a:stretch><a:fillRect/></a:stretch></xdr:blipFill>\
-<xdr:spPr><a:xfrm{rot_attr}><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr>\
-</xdr:pic><xdr:clientData/></xdr:twoCellAnchor>"
-    )
+{pic_body}</xdr:twoCellAnchor>",
+            edit_as_attr(edit_as)
+        ),
+        crate::pic::PicturePlacement::OneCell {
+            width_emu,
+            height_emu,
+        } => {
+            let cx = width_emu.max(crate::pic::MIN_PICTURE_EMU);
+            let cy = height_emu.max(crate::pic::MIN_PICTURE_EMU);
+            format!(
+                "<xdr:oneCellAnchor {XMLNS}>\
+<xdr:from><xdr:col>{c1}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{r1}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:from>\
+<xdr:ext cx=\"{cx}\" cy=\"{cy}\"/>\
+{pic_body}</xdr:oneCellAnchor>",
+                dx1.max(0),
+                dy1.max(0),
+            )
+        }
+        crate::pic::PicturePlacement::Absolute {
+            x_emu,
+            y_emu,
+            width_emu,
+            height_emu,
+        } => {
+            let x = x_emu.max(0);
+            let y = y_emu.max(0);
+            let cx = width_emu.max(crate::pic::MIN_PICTURE_EMU);
+            let cy = height_emu.max(crate::pic::MIN_PICTURE_EMU);
+            format!(
+                "<xdr:absoluteAnchor {XMLNS}>\
+<xdr:pos x=\"{x}\" y=\"{y}\"/>\
+<xdr:ext cx=\"{cx}\" cy=\"{cy}\"/>\
+{pic_body}</xdr:absoluteAnchor>"
+            )
+        }
+    }
 }
 
 /// 扫描已有 drawing XML 中最大的 `cNvPr id`，用于为新图片分配不冲突的唯一 id。
@@ -307,53 +371,192 @@ pub(crate) fn image_parts(old_rels: &str, draw_part: &str) -> std::collections::
         .collect()
 }
 
+/// Canonical authored anchor identity of a picture (ignoring derived `rect.2/rect.3` cache
+/// for `OneCell` and derived `rect`/`off` cache for `Absolute` so post-layout reconciliation
+/// never breaks untouched-anchor verbatim preservation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnchorPlace {
+    TwoCell {
+        edit_as: crate::textbox::AnchorEditAs,
+        rect: (u32, u32, u32, u32),
+        off: [i64; 4],
+    },
+    OneCell {
+        row: u32,
+        col: u32,
+        col_off: i64,
+        row_off: i64,
+        width_emu: i64,
+        height_emu: i64,
+    },
+    Absolute {
+        x_emu: i64,
+        y_emu: i64,
+        width_emu: i64,
+        height_emu: i64,
+    },
+}
+
+impl AnchorPlace {
+    fn of_picture(pic: &crate::pic::Picture) -> Self {
+        match pic.placement {
+            crate::pic::PicturePlacement::TwoCell { edit_as } => Self::TwoCell {
+                edit_as,
+                rect: pic.rect,
+                off: pic.off,
+            },
+            crate::pic::PicturePlacement::OneCell {
+                width_emu,
+                height_emu,
+            } => Self::OneCell {
+                row: pic.rect.0,
+                col: pic.rect.1,
+                col_off: pic.off[0].max(0),
+                row_off: pic.off[1].max(0),
+                width_emu: width_emu.max(crate::pic::MIN_PICTURE_EMU),
+                height_emu: height_emu.max(crate::pic::MIN_PICTURE_EMU),
+            },
+            crate::pic::PicturePlacement::Absolute {
+                x_emu,
+                y_emu,
+                width_emu,
+                height_emu,
+            } => Self::Absolute {
+                x_emu: x_emu.max(0),
+                y_emu: y_emu.max(0),
+                width_emu: width_emu.max(crate::pic::MIN_PICTURE_EMU),
+                height_emu: height_emu.max(crate::pic::MIN_PICTURE_EMU),
+            },
+        }
+    }
+
+    fn of_parsed(entry: &crate::pic::ParsedDrawingPic) -> Self {
+        match entry.placement {
+            crate::pic::PicturePlacement::TwoCell { edit_as } => Self::TwoCell {
+                edit_as,
+                rect: entry.rect,
+                off: entry.off,
+            },
+            crate::pic::PicturePlacement::OneCell {
+                width_emu,
+                height_emu,
+            } => Self::OneCell {
+                row: entry.rect.0,
+                col: entry.rect.1,
+                col_off: entry.off[0].max(0),
+                row_off: entry.off[1].max(0),
+                width_emu: width_emu.max(crate::pic::MIN_PICTURE_EMU),
+                height_emu: height_emu.max(crate::pic::MIN_PICTURE_EMU),
+            },
+            crate::pic::PicturePlacement::Absolute {
+                x_emu,
+                y_emu,
+                width_emu,
+                height_emu,
+            } => Self::Absolute {
+                x_emu: x_emu.max(0),
+                y_emu: y_emu.max(0),
+                width_emu: width_emu.max(crate::pic::MIN_PICTURE_EMU),
+                height_emu: height_emu.max(crate::pic::MIN_PICTURE_EMU),
+            },
+        }
+    }
+}
+
 fn extract_existing_pic_anchors(
     xml: &str,
     rid_to_part: &std::collections::HashMap<String, String>,
-) -> Vec<(String, (u32, u32, u32, u32), [i64; 4], String)> {
+) -> Vec<(String, AnchorPlace, String)> {
     let mut out = Vec::new();
     for (start, end) in crate::pic::top_level_anchor_ranges(xml) {
         let chunk = &xml[start..end];
         if crate::pic::is_standalone_pic_anchor(chunk)
-            && let Some((r1, c1, r2, c2, off, rid)) = crate::pic::parse_drawing(chunk).into_iter().next()
-            && let Some(part) = rid_to_part.get(&rid)
+            && let Some(entry) = crate::pic::parse_drawing_entries(chunk).into_iter().next()
+            && let Some(part) = rid_to_part.get(&entry.rid)
         {
-            out.push((part.clone(), (r1, c1, r2, c2), off, chunk.to_string()));
+            out.push((part.clone(), AnchorPlace::of_parsed(&entry), chunk.to_string()));
         }
     }
     out
 }
 
-/// 原锚点块换到新位置，边框、替代文字等其余内容不变。只含起点的锚点仅在大小没变时可用。
-fn moved_pic_anchor(
-    block: &str,
-    old: ((u32, u32, u32, u32), [i64; 4]),
-    new: ((u32, u32, u32, u32), [i64; 4]),
-) -> Option<String> {
-    let size = |((r1, c1, r2, c2), off): ((u32, u32, u32, u32), [i64; 4])| {
-        (r2.checked_sub(r1), c2.checked_sub(c1), off)
-    };
-    let ((r1, c1, r2, c2), [dx1, dy1, dx2, dy2]) = new;
-    let moved = crate::textbox::replace_anchor_point(block, "from", (c1, dx1, r1, dy1))?;
-    match crate::textbox::replace_anchor_point(&moved, "to", (c2, dx2, r2, dy2)) {
-        None if size(old) == size(new) => Some(moved),
-        placed => placed,
+/// 原锚点块换到新位置/新尺寸，保留边框、替代文字、超链接、前缀等其余内容。
+fn moved_pic_anchor(block: &str, old: AnchorPlace, new: AnchorPlace) -> Option<String> {
+    match (old, new) {
+        (
+            AnchorPlace::TwoCell {
+                edit_as: old_ea, ..
+            },
+            AnchorPlace::TwoCell {
+                edit_as: new_ea,
+                rect: (r1, c1, r2, c2),
+                off: [dx1, dy1, dx2, dy2],
+            },
+        ) => {
+            if old_ea != new_ea {
+                return None;
+            }
+            let moved = crate::pic::replace_direct_child_point(block, "from", (c1, dx1, r1, dy1))?;
+            crate::pic::replace_direct_child_point(&moved, "to", (c2, dx2, r2, dy2))
+        }
+        (
+            AnchorPlace::OneCell { .. },
+            AnchorPlace::OneCell {
+                row,
+                col,
+                col_off,
+                row_off,
+                width_emu,
+                height_emu,
+            },
+        ) => {
+            let moved = crate::pic::replace_direct_child_point(
+                block,
+                "from",
+                (col, col_off.max(0), row, row_off.max(0)),
+            )?;
+            crate::pic::replace_direct_child_pair_i64(
+                &moved,
+                "ext",
+                "cx",
+                width_emu.max(crate::pic::MIN_PICTURE_EMU),
+                "cy",
+                height_emu.max(crate::pic::MIN_PICTURE_EMU),
+            )
+        }
+        (
+            AnchorPlace::Absolute { .. },
+            AnchorPlace::Absolute {
+                x_emu,
+                y_emu,
+                width_emu,
+                height_emu,
+            },
+        ) => {
+            let moved = crate::pic::replace_direct_child_pair_i64(
+                block,
+                "pos",
+                "x",
+                x_emu.max(0),
+                "y",
+                y_emu.max(0),
+            )?;
+            crate::pic::replace_direct_child_pair_i64(
+                &moved,
+                "ext",
+                "cx",
+                width_emu.max(crate::pic::MIN_PICTURE_EMU),
+                "cy",
+                height_emu.max(crate::pic::MIN_PICTURE_EMU),
+            )
+        }
+        _ => None,
     }
 }
 
-/// 替换原图片锚点块里的 `r:embed="..."`（或 `embed="..."`）与可选 `cNvPr id`，其余属性/样式原样保留。
+/// 替换原图片锚点块里的 `*:embed="..."`（或 `embed="..."`），其余属性/样式原样保留。
 fn rebind_pic_anchor_rid(block: &str, new_rid: &str) -> String {
-    for pat in ["r:embed=\"", "embed=\""] {
-        if let Some(p) = block.find(pat) {
-            let start = p + pat.len();
-            if let Some(q) = block[start..].find('"') {
-                let mut out = block.to_string();
-                out.replace_range(start..start + q, new_rid);
-                return out;
-            }
-        }
-    }
-    block.to_string()
+    crate::pic::rebind_blip_embed_rid(block, new_rid)
 }
 
 /// 去掉图片列表里已有的独立浮动图片锚点（稍后按列表重写）。
@@ -363,9 +566,9 @@ fn strip_pic_anchors(xml: &str, rid_to_part: &std::collections::HashMap<String, 
     for (start, end) in crate::pic::top_level_anchor_ranges(xml) {
         let chunk = &xml[start..end];
         let listed = crate::pic::is_standalone_pic_anchor(chunk)
-            && crate::pic::parse_drawing(chunk)
+            && crate::pic::parse_drawing_entries(chunk)
                 .first()
-                .is_some_and(|picture| rid_to_part.contains_key(&picture.5));
+                .is_some_and(|picture| rid_to_part.contains_key(&picture.rid));
         if listed {
             ranges_to_strip.push((start, end));
         }
@@ -446,7 +649,7 @@ fn lost_picture(
 struct DroppedAnchor {
     sheet: u64,
     part: String,
-    place: ((u32, u32, u32, u32), [i64; 4]),
+    place: AnchorPlace,
     xml: String,
 }
 
@@ -473,11 +676,14 @@ impl DroppedAnchors {
 
     fn find(&self, sheet: u64, pic: &crate::pic::Picture) -> Option<String> {
         let list = self.list();
+        let target = AnchorPlace::of_picture(pic);
         let known = list
             .iter()
-            .find(|a| a.sheet == sheet && a.part == pic.part && a.place == (pic.rect, pic.off))?;
-        let (rot, crop) = crate::pic::parse_pic_transform(&known.xml);
+            .find(|a| a.sheet == sheet && a.part == pic.part && a.place == target)?;
+        let (rot, flip_h, flip_v, crop) = crate::pic::parse_pic_transform_full(&known.xml);
         ((rot - pic.rot_deg).abs() < 0.05
+            && flip_h == pic.flip_h
+            && flip_v == pic.flip_v
             && crop.iter().zip(&pic.crop).all(|(a, b)| (a - b).abs() < 1e-3))
         .then(|| known.xml.clone())
     }
@@ -547,7 +753,7 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
         let mut existing_pics = extract_existing_pic_anchors(&existing, &listed);
         let kept_drawing = strip_pic_anchors(&existing, &listed);
         let mut still_used = kept_drawing.clone();
-        for (_, _, _, raw_block) in &existing_pics {
+        for (_, _, raw_block) in &existing_pics {
             still_used.push_str(&rebind_pic_anchor_rid(raw_block, ""));
         }
         // 图片关系重建，图表等其他关系保留；仍保留的绘图内容所引用的图片（形状填充、链接、矢量原图）也留下。
@@ -610,30 +816,35 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
             if !ext.is_empty() && !exts.contains(&ext) {
                 exts.push(ext);
             }
-            let same_look = |(ep, _, _, raw): &(String, (u32, u32, u32, u32), [i64; 4], String)| {
+            let same_look = |(ep, _, raw): &(String, AnchorPlace, String)| {
                 if ep != &media {
                     return false;
                 }
-                let (erot, ecrop) = crate::pic::parse_pic_transform(raw);
+                let (erot, eflip_h, eflip_v, ecrop) = crate::pic::parse_pic_transform_full(raw);
                 (erot - pic.rot_deg).abs() < 0.05
+                    && eflip_h == pic.flip_h
+                    && eflip_v == pic.flip_v
                     && ecrop
                         .iter()
                         .zip(pic.crop.iter())
                         .all(|(a, b)| (a - b).abs() < 1e-3)
             };
-            let place = (pic.rect, pic.off);
+            let place = AnchorPlace::of_picture(pic);
             let source = existing_pics
                 .iter()
-                .position(|known| (known.1, known.2) == place && same_look(known))
-                .map(|pos| (pos, existing_pics[pos].3.clone()))
+                .position(|known| known.1 == place && same_look(known))
+                .map(|pos| (pos, existing_pics[pos].2.clone()))
                 .or_else(|| {
                     // Leave the anchors of pictures that did not move to those pictures.
                     let pos = existing_pics.iter().position(|known| {
                         same_look(known)
-                            && !sheet.pictures.iter().any(|other| (other.rect, other.off) == (known.1, known.2))
+                            && !sheet
+                                .pictures
+                                .iter()
+                                .any(|other| AnchorPlace::of_picture(other) == known.1)
                     })?;
                     let known = &existing_pics[pos];
-                    Some((pos, moved_pic_anchor(&known.3, (known.1, known.2), place)?))
+                    Some((pos, moved_pic_anchor(&known.2, known.1, place)?))
                 });
             if let Some((pos, block)) = source {
                 existing_pics.remove(pos);
@@ -652,11 +863,11 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
                 anchors.push_str(&restored.unwrap_or_else(|| pic_anchor_xml(pic, &rid_i, id)));
             }
         }
-        for (part, rect, off, xml) in existing_pics {
+        for (part, place, xml) in existing_pics {
             wb.dropped_pic_anchors.keep(DroppedAnchor {
                 sheet: sheet.identity,
                 part,
-                place: (rect, off),
+                place,
                 xml,
             });
         }

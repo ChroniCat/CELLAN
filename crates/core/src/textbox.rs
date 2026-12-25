@@ -1389,7 +1389,7 @@ impl TextBox {
 }
 
 /// OOXML `twoCellAnchor/@editAs` 行为（行/列增删时对象的跟随模式）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub enum AnchorEditAs {
     #[default]
     TwoCell,

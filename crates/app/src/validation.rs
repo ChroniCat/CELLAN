@@ -619,6 +619,7 @@ mod tests {
             name: "Pic1".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         other.textboxes.push(sheetcore::textbox::TextBox::default());
         other.threads.insert(

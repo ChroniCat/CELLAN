@@ -849,6 +849,7 @@ fn blindspot_print_preview_60_images_lru_and_cleanup() {
                 name: format!("Pic {i}"),
                 rot_deg: 0.0,
                 crop: [0.0; 4],
+                ..Default::default()
             });
         }
     }

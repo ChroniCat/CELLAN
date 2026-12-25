@@ -414,6 +414,7 @@ impl StagedWorkbookPatch {
                     name: pic_name,
                     rot_deg: 0.0,
                     crop: [0.0; 4],
+                    ..Default::default()
                 };
                 pictures.push(StagedPicture {
                     picture,
@@ -2544,6 +2545,7 @@ impl WorkbookBridge {
             name: pic_name,
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         };
 
         self.pictures.entry(si).or_default().push(StagedPicture {
@@ -3825,6 +3827,7 @@ names
             name: "图1".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         // Also embed a WPS DISPIMG cell image at C3 (row 2, col 2)
         wb.cell_images.insert(
@@ -4293,6 +4296,7 @@ export_sheet_image("exported_a.png", "B2")
             name: "研发票据".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         // Floating picture on excluded 销售 row 5 (r=4) -> MUST NOT appear in 研发 split
         let excl_png = make_png(20, 20);
@@ -4305,6 +4309,7 @@ export_sheet_image("exported_a.png", "B2")
             name: "销售票据".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         sh.pictures_dirty = true;
 

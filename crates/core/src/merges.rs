@@ -293,6 +293,7 @@ pub(crate) fn parse_layout_with_palettes(
     let mut matched_active_cell: Option<(u32, u32)> = None;
     let mut fallback_active_cell: Option<(u32, u32)> = None;
     let mut default_row_ht = 15.0f32;
+    let mut raw_col_widths: Vec<(u32, f32, bool, bool)> = Vec::new();
     let mut ext_depth = 0usize;
     let mut r = Reader::from_str(xml);
     loop {
@@ -350,7 +351,7 @@ pub(crate) fn parse_layout_with_palettes(
                     if hidden && idx >= 1 {
                         out.hidden_rows.push(idx - 1);
                     }
-                    if idx >= 1 && ht > 0.0 {
+                    if idx >= 1 && ht.is_finite() && ht > 0.0 {
                         let px = crate::layout::pt_to_px(ht);
                         let default_px = out.row_default.unwrap_or(crate::layout::DEFAULT_ROW_H);
                         if custom {
@@ -359,7 +360,7 @@ pub(crate) fn parse_layout_with_palettes(
                             {
                                 out.row_heights.push((idx - 1, px));
                             }
-                        } else if (ht - default_row_ht).abs() > 0.05
+                        } else if (default_row_ht == 0.0 || (ht - default_row_ht).abs() > 0.05)
                             && (px - default_px).abs() > 0.5
                         {
                             out.row_heights.push((idx - 1, px));
@@ -486,7 +487,7 @@ pub(crate) fn parse_layout_with_palettes(
                         }
                     }
                     out.outline_pr = Some((below, right, symbols));
-                } else if name.ends_with("col") {
+                } else if name == "col" || name.ends_with(":col") {
                     let mut min = 0u32;
                     let mut max = 0u32;
                     let mut width = 0f32;
@@ -498,11 +499,15 @@ pub(crate) fn parse_layout_with_palettes(
                         let key = a.key.as_ref();
                         let val = attr_cow(a.value.as_ref());
                         match key {
-                            k if k.ends_with("min") => min = val.parse().unwrap_or(0),
-                            k if k.ends_with("max") => max = val.parse().unwrap_or(0),
-                            k if k.ends_with("width") => width = val.parse().unwrap_or(0.0),
-                            k if k.ends_with("customWidth") => custom = val == "1" || val == "true",
-                            "hidden" => hidden = val == "1" || val == "true",
+                            k if k == "min" || k.ends_with(":min") => min = val.parse().unwrap_or(0),
+                            k if k == "max" || k.ends_with(":max") => max = val.parse().unwrap_or(0),
+                            k if k == "width" || k.ends_with(":width") => {
+                                width = val.parse().unwrap_or(0.0);
+                            }
+                            k if k == "customWidth" || k.ends_with(":customWidth") => {
+                                custom = val == "1" || val.eq_ignore_ascii_case("true");
+                            }
+                            "hidden" => hidden = val == "1" || val.eq_ignore_ascii_case("true"),
                             "style" => style_xf = val.parse().unwrap_or(0),
                             "outlineLevel" => outline_lv = val.parse::<u8>().unwrap_or(0),
                             _ => {}
@@ -528,38 +533,51 @@ pub(crate) fn parse_layout_with_palettes(
                         }
                     }
                     let is_default = (width - 8.43).abs() < 0.05;
-                    if min >= 1 && max >= min && width > 0.0 && (custom || !is_default) {
+                    if min >= 1 && max >= min && width.is_finite() && width > 0.0 {
                         let px = crate::layout::col_width_to_px(width);
                         let span = max - min + 1;
                         if span > 1024 {
-                            // 整表级别的列宽：当成默认宽度，不能按列展开
-                            out.col_default = Some(px);
-                        } else if (px - crate::layout::DEFAULT_COL_W).abs() > 0.5 {
+                            if custom || !is_default || out.col_default.is_some() {
+                                // 整表级别的列宽：当成默认宽度，不能按列展开
+                                out.col_default = Some(px);
+                            }
+                        } else {
                             for c in (min - 1)..max {
-                                out.col_widths.push((c, px));
+                                raw_col_widths.push((c, px, custom, is_default));
                             }
                         }
                     }
-                } else if name == "sheetFormatPr" {
+                } else if name == "sheetFormatPr" || name.ends_with(":sheetFormatPr") {
                     let mut zero_height = false;
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref().ends_with("zeroHeight") {
+                        let key = a.key.as_ref();
+                        if key == "zeroHeight" || key.ends_with(":zeroHeight") {
                             let v = attr_cow(a.value.as_ref());
-                            if v == "1" || v == "true" {
+                            if v == "1" || v.eq_ignore_ascii_case("true") {
                                 zero_height = true;
                             }
-                        } else if a.key.as_ref().ends_with("defaultRowHeight") {
+                        } else if key == "defaultRowHeight" || key.ends_with(":defaultRowHeight") {
                             let v = attr_cow(a.value.as_ref());
-                            if let Ok(pt) = v.parse::<f32>() {
-                                if pt > 0.0 {
-                                    default_row_ht = pt;
-                                    out.row_default = Some(crate::layout::pt_to_px(pt));
-                                }
+                            if let Ok(pt) = v.parse::<f32>()
+                                && pt.is_finite()
+                                && pt > 0.0
+                            {
+                                default_row_ht = pt;
+                                out.row_default = Some(crate::layout::pt_to_px(pt));
+                            }
+                        } else if key == "defaultColWidth" || key.ends_with(":defaultColWidth") {
+                            let v = attr_cow(a.value.as_ref());
+                            if let Ok(w) = v.parse::<f32>()
+                                && w.is_finite()
+                                && w > 0.0
+                            {
+                                out.col_default = Some(crate::layout::col_width_to_px(w));
                             }
                         }
                     }
                     if zero_height {
                         default_row_ht = 0.0;
+                        out.row_default = Some(0.0);
                     }
                 } else if name.ends_with("ignoredError") {
                     for a in e.attributes().flatten() {
@@ -913,6 +931,45 @@ pub(crate) fn parse_layout_with_palettes(
             _ => {}
         }
     }
+    if !raw_col_widths.is_empty() {
+        let final_col_default = out.col_default.unwrap_or(crate::layout::DEFAULT_COL_W);
+        let default_is_standard = (final_col_default - crate::layout::DEFAULT_COL_W).abs() <= 0.5;
+        let keep = |px: f32, custom: bool, is_default: bool| -> bool {
+            (px - final_col_default).abs() > 0.5 && (custom || !is_default || !default_is_standard)
+        };
+        let strictly_increasing = raw_col_widths.windows(2).all(|w| w[0].0 < w[1].0);
+        if strictly_increasing {
+            out.col_widths = raw_col_widths
+                .into_iter()
+                .filter(|&(_, px, custom, is_default)| keep(px, custom, is_default))
+                .map(|(c, px, _, _)| (c, px))
+                .collect();
+        } else {
+            let mut indexed: Vec<(u32, usize, f32, bool, bool)> = raw_col_widths
+                .into_iter()
+                .enumerate()
+                .map(|(seq, (c, px, custom, is_default))| (c, seq, px, custom, is_default))
+                .collect();
+            indexed.sort_unstable_by_key(|&(c, seq, _, _, _)| (c, seq));
+            let mut deduped: Vec<(u32, f32, bool, bool)> = Vec::with_capacity(indexed.len());
+            for (c, _, px, custom, is_default) in indexed {
+                if let Some(last) = deduped.last_mut()
+                    && last.0 == c
+                {
+                    last.1 = px;
+                    last.2 = custom;
+                    last.3 = is_default;
+                } else {
+                    deduped.push((c, px, custom, is_default));
+                }
+            }
+            out.col_widths = deduped
+                .into_iter()
+                .filter(|&(_, px, custom, is_default)| keep(px, custom, is_default))
+                .map(|(c, px, _, _)| (c, px))
+                .collect();
+        }
+    }
     if !merges_vec.is_empty() {
         out.merges = merges_vec.into();
     }
@@ -1077,6 +1134,33 @@ mod tests {
         assert!((lay.col_widths[0].1 - 133.0).abs() < 1.0); // 16 字符 × 8 + 5
         assert_eq!(lay.row_heights, vec![(1, 40.0)]);
         assert!(lay.merges.is_empty());
+    }
+
+    #[test]
+    fn parses_zero_height_default_col_width_and_15pt_vs_13_5pt_rows() {
+        // 1) zeroHeight="1" overrides defaultRowHeight -> row_default = Some(0.0), explicit positive rows kept.
+        let xml_zh = r#"<worksheet><sheetFormatPr defaultRowHeight="14.25" zeroHeight="1"/><sheetData><row r="1" ht="14.25"/><row r="2" ht="13.5" customHeight="1"/><row r="3"/></sheetData></worksheet>"#;
+        let lay_zh = parse_layout(xml_zh);
+        assert_eq!(lay_zh.row_default, Some(0.0));
+        assert_eq!(lay_zh.row_heights, vec![(0, 19.0), (1, 18.0)]);
+        assert_eq!(lay_zh.auto_row_heights, vec![0]);
+
+        // 2) defaultColWidth + narrow 72px col before/after wide col span.
+        let xml_dcw = r#"<worksheet><sheetFormatPr defaultColWidth="15"/><sheetData/></worksheet>"#;
+        let lay_dcw = parse_layout(xml_dcw);
+        assert_eq!(lay_dcw.col_default, Some(crate::layout::col_width_to_px(15.0)));
+
+        let xml_wide_after = r#"<worksheet><cols><col min="2" max="2" width="8.38" customWidth="1"/><col min="1" max="16384" width="15" customWidth="1"/></cols><sheetData/></worksheet>"#;
+        let lay_wa = parse_layout(xml_wide_after);
+        assert_eq!(lay_wa.col_default, Some(crate::layout::col_width_to_px(15.0)));
+        assert_eq!(lay_wa.col_widths, vec![(1, crate::layout::DEFAULT_COL_W)]);
+
+        // 3) defaultRowHeight="15" (20px) keeps explicit 13.5pt (18px) rows.
+        let xml_15 = r#"<worksheet><sheetFormatPr defaultRowHeight="15"/><sheetData><row r="5" ht="13.5" customHeight="1"/><row r="6" ht="13.5"/></sheetData></worksheet>"#;
+        let lay_15 = parse_layout(xml_15);
+        assert_eq!(lay_15.row_default, Some(20.0));
+        assert_eq!(lay_15.row_heights, vec![(4, 18.0), (5, 18.0)]);
+        assert_eq!(lay_15.auto_row_heights, vec![5]);
     }
 
     #[test]

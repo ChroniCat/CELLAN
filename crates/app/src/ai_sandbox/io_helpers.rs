@@ -2251,11 +2251,14 @@ pub fn export_filtered_xlsx_file_cancelable<'a>(
             dst_sh.pictures.push(sheetcore::pic::Picture {
                 rect: new_rect,
                 off: pic.off,
+                placement: pic.placement,
                 part,
                 data: Some(bytes),
                 ext: pic.ext.clone(),
                 name: pic.name.clone(),
                 rot_deg: pic.rot_deg,
+                flip_h: pic.flip_h,
+                flip_v: pic.flip_v,
                 crop: pic.crop,
             });
             floating_copied += 1;

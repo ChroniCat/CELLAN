@@ -60,6 +60,7 @@ fn make_picture(part: &str, name: &str, row: u32, payload: Vec<u8>) -> Picture {
         name: name.into(),
         rot_deg: 0.0,
         crop: [0.0; 4],
+        ..Default::default()
     }
 }
 
@@ -986,6 +987,7 @@ fn collab_media_save_as_completeness_guard_and_failover_strip_guard() {
         name: "未同步图".into(),
         rot_deg: 0.0,
         crop: [0.0; 4],
+        ..Default::default()
     });
     disconnected_guest.doc.collab.room_lost = true;
     let disc_path = env.path("disconnected_must_not_write.xlsx");
@@ -1024,6 +1026,7 @@ fn collab_media_save_as_completeness_guard_and_failover_strip_guard() {
         name: "未下载完图".into(),
         rot_deg: 0.0,
         crop: [0.0; 4],
+        ..Default::default()
     });
     failover_guest.start_host();
     assert_eq!(
@@ -1741,6 +1744,7 @@ fn collab_media_dispimg_viewport_invalidation_notice_isolation_and_failed_save_g
         name: "超限大图".into(),
         rot_deg: 0.0,
         crop: [0.0; 4],
+        ..Default::default()
     });
 
     let mut host = make_app_with_wb(wb, "HostDispNotice");

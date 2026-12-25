@@ -402,6 +402,7 @@ fn v181_item10_pdf_export_applies_picture_crop_and_rotation() {
             name: tag.into(),
             rot_deg,
             crop,
+            ..Default::default()
         });
         let pdf_path = temp_file(&format!("item10_{tag}"), "pdf");
         let _ = std::fs::remove_file(&pdf_path);

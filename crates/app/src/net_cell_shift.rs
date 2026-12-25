@@ -1069,9 +1069,12 @@ pub(super) fn workbook_overlay_hash(
             pic.part.hash(&mut h);
             pic.rect.hash(&mut h);
             pic.off.hash(&mut h);
+            pic.placement.hash(&mut h);
             pic.ext.hash(&mut h);
             pic.name.hash(&mut h);
             pic.rot_deg.to_bits().hash(&mut h);
+            pic.flip_h.hash(&mut h);
+            pic.flip_v.hash(&mut h);
             for v in pic.crop {
                 v.to_bits().hash(&mut h);
             }
@@ -5432,6 +5435,7 @@ mod shift_journal_tests {
             name: "Pic1".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         let hp1 = workbook_overlay_hash(&wb, false).unwrap();
         wb.path = Some(std::path::PathBuf::from("b.xlsx"));
@@ -6589,6 +6593,7 @@ mod shift_journal_tests {
             name: "并发图片".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         let overlay = CellShiftOverlay::capture_deferred_media(&wb, &BTreeMap::new());
         assert!(overlay.has_unresolved_media_manifest());

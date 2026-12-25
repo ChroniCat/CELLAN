@@ -1542,18 +1542,29 @@ fn infer_chart_survivors(before: &[Chart], after: &[Chart]) -> Vec<Option<usize>
 // 3. Floating Pictures + `chart.picture_depth` z-order coupling
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn is_default_picture_placement(p: &crate::pic::PicturePlacement) -> bool {
+    p.is_default()
+}
+
 /// Wire-portable picture metadata (without image bytes; raw bytes live in
 /// [`CanvasObjectsPatch::picture_assets`] only for inserted/deleted parts).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PortablePictureMeta {
     pub rect: (u32, u32, u32, u32),
     pub off: [i64; 4],
+    #[serde(default, skip_serializing_if = "is_default_picture_placement")]
+    pub placement: crate::pic::PicturePlacement,
     pub part: String,
     pub ext: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub rot_deg: f32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub flip_h: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub flip_v: bool,
     #[serde(default, skip_serializing_if = "is_zero_crop")]
     pub crop: [f32; 4],
     /// Content digest of a deleted picture whose raw bytes exceed inline wire limits
@@ -1570,10 +1581,13 @@ impl PortablePictureMeta {
         Self {
             rect: pic.rect,
             off: pic.off,
+            placement: pic.placement,
             part: pic.part.clone(),
             ext: pic.ext.clone(),
             name: pic.name.clone(),
             rot_deg: canon_f32(pic.rot_deg),
+            flip_h: pic.flip_h,
+            flip_v: pic.flip_v,
             crop: [
                 canon_f32(pic.crop[0]),
                 canon_f32(pic.crop[1]),
@@ -1589,11 +1603,14 @@ impl PortablePictureMeta {
         Picture {
             rect: self.rect,
             off: self.off,
+            placement: self.placement,
             part: self.part.clone(),
             data,
             ext: self.ext.clone(),
             name: self.name.clone(),
             rot_deg: canon_f32(self.rot_deg),
+            flip_h: self.flip_h,
+            flip_v: self.flip_v,
             crop: [
                 canon_f32(self.crop[0]),
                 canon_f32(self.crop[1]),
@@ -1605,6 +1622,7 @@ impl PortablePictureMeta {
 
     pub fn valid(&self) -> bool {
         valid_rect(&self.rect)
+            && self.placement.is_valid_wire()
             && !self.part.is_empty()
             && self.part.len() <= MAX_SHORT_TEXT
             && !self.ext.is_empty()
@@ -1626,10 +1644,13 @@ impl PortablePictureMeta {
         let other = Self::from_picture(live);
         self.rect == other.rect
             && self.off == other.off
+            && self.placement == other.placement
             && self.part == other.part
             && self.ext == other.ext
             && self.name == other.name
             && self.rot_deg == other.rot_deg
+            && self.flip_h == other.flip_h
+            && self.flip_v == other.flip_v
             && self.crop == other.crop
     }
 }
@@ -3589,6 +3610,7 @@ mod tests {
             name: "Pic 1".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         };
         let pic2 = Picture {
             rect: (6, 1, 10, 5),
@@ -3599,6 +3621,7 @@ mod tests {
             name: "Pic 2".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         };
 
         // 1. Insert 2 pictures across Sheet1 and Sheet2 in one multi-sheet transaction.
@@ -3713,6 +3736,7 @@ mod tests {
             name: "Logo".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         host.sheets[0].charts.push(Chart {
             picture_depth: 1,
@@ -3914,6 +3938,7 @@ mod tests {
             name: "GuestPic".into(),
             rot_deg: 15.0,
             crop: [0.0; 4],
+            ..Default::default()
         };
 
         let p_tb = CanvasObjectsPatch::prepare_textboxes(&guest, 0, &[tb], "插入形状").unwrap();

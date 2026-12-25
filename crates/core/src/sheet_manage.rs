@@ -2485,6 +2485,7 @@ mod tests {
             name: "stamp".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         };
         wb.sheets[0].pictures.push(pic);
         wb.sheets[0].pictures_dirty = true;

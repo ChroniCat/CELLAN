@@ -269,6 +269,81 @@ struct PictureDragHit {
     focus_body: bool,
 }
 
+fn picture_cull_rect(rect: Rect, rot_deg: f32) -> Rect {
+    if rot_deg.abs() <= 0.01 {
+        return rect;
+    }
+    let (sin_a, cos_a) = rot_deg.to_radians().sin_cos();
+    let abs_cos = cos_a.abs();
+    let abs_sin = sin_a.abs();
+    let w = rect.width();
+    let h = rect.height();
+    Rect::from_center_size(
+        rect.center(),
+        Vec2::new(w * abs_cos + h * abs_sin, w * abs_sin + h * abs_cos),
+    )
+}
+
+#[inline]
+fn picture_uv_bounds(crop: [f32; 4]) -> (f32, f32, f32, f32) {
+    let u0 = crop[0].clamp(0.0, 0.9);
+    let v0 = crop[1].clamp(0.0, 0.9);
+    let u1 = (1.0 - crop[2]).clamp(u0 + 0.02, 1.0);
+    let v1 = (1.0 - crop[3]).clamp(v0 + 0.02, 1.0);
+    (u0, v0, u1, v1)
+}
+
+fn build_picture_mesh(
+    tex_id: egui::TextureId,
+    rect: Rect,
+    crop: [f32; 4],
+    rot_deg: f32,
+    flip_h: bool,
+    flip_v: bool,
+) -> egui::Mesh {
+    let (u0, v0, u1, v1) = picture_uv_bounds(crop);
+    let (ua, ub) = if flip_h { (u1, u0) } else { (u0, u1) };
+    let (va, vb) = if flip_v { (v1, v0) } else { (v0, v1) };
+    let (sin_a, cos_a) = if rot_deg.abs() > 0.01 {
+        rot_deg.to_radians().sin_cos()
+    } else {
+        (0.0, 1.0)
+    };
+    let c = rect.center();
+    let rot = |pt: egui::Pos2| -> egui::Pos2 {
+        if rot_deg.abs() <= 0.01 {
+            return pt;
+        }
+        let dx = pt.x - c.x;
+        let dy = pt.y - c.y;
+        egui::pos2(c.x + dx * cos_a - dy * sin_a, c.y + dx * sin_a + dy * cos_a)
+    };
+    let mut mesh = egui::Mesh::with_texture(tex_id);
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rot(rect.left_top()),
+        uv: egui::pos2(ua, va),
+        color: Color32::WHITE,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rot(rect.right_top()),
+        uv: egui::pos2(ub, va),
+        color: Color32::WHITE,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rot(rect.right_bottom()),
+        uv: egui::pos2(ub, vb),
+        color: Color32::WHITE,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rot(rect.left_bottom()),
+        uv: egui::pos2(ua, vb),
+        color: Color32::WHITE,
+    });
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    mesh
+}
+
 fn hit_test_picture_drag(
     pictures: &[sheetcore::pic::Picture],
     selected_picture: Option<usize>,
@@ -698,12 +773,13 @@ impl SheetApp {
             .and_then(|d| d.preview.map(|p| (d.idx, p)));
         let pic_rect_for = |sh: &sheetcore::Sheet, pic_idx: usize| -> Option<Rect> {
             let pic = sh.pictures.get(pic_idx)?;
-            if let Some((di, (pr, poff))) = pic_preview
+            if let Some((di, (pr, poff, pplace))) = pic_preview
                 && di == pic_idx
             {
                 let mut tmp = pic.clone();
                 tmp.rect = pr;
                 tmp.off = poff;
+                tmp.placement = pplace;
                 Some(view.picture_rect(&tmp))
             } else {
                 Some(view.picture_rect(pic))
@@ -714,7 +790,7 @@ impl SheetApp {
                 egui::pos2(origin.x + head_w, origin.y + hh),
                 egui::pos2(origin.x + avail.x, origin.y + avail.y),
             );
-            let (rect, part, data, crop, rot_deg, pic_rect_coords) = {
+            let (rect, part, data, crop, rot_deg, flip_h, flip_v, pic_rect_coords) = {
                 let sh = app.wb.sheet(app.sheet_idx);
                 let Some(pic) = sh.pictures.get(pic_idx) else {
                     return;
@@ -722,7 +798,7 @@ impl SheetApp {
                 let Some(effective_rect) = pic_rect_for(sh, pic_idx) else {
                     return;
                 };
-                if !effective_rect.intersects(clip) {
+                if !picture_cull_rect(effective_rect, pic.rot_deg).intersects(clip) {
                     return;
                 }
                 (
@@ -731,6 +807,8 @@ impl SheetApp {
                     pic.data.clone(),
                     pic.crop,
                     pic.rot_deg,
+                    pic.flip_h,
+                    pic.flip_v,
                     pic.rect,
                 )
             };
@@ -803,29 +881,18 @@ impl SheetApp {
             };
             match tex {
                 ImgTexState::Ready(t) => {
-                    let u0 = crop[0].clamp(0.0, 0.9);
-                    let v0 = crop[1].clamp(0.0, 0.9);
-                    let u1 = (1.0 - crop[2]).clamp(u0 + 0.02, 1.0);
-                    let v1 = (1.0 - crop[3]).clamp(v0 + 0.02, 1.0);
-                    let uv = egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1));
-                    if rot_deg.abs() > 0.01 {
-                        let rad = rot_deg.to_radians();
-                        let (sin_a, cos_a) = rad.sin_cos();
-                        let c = rect.center();
-                        let rot = |pt: egui::Pos2| -> egui::Pos2 {
-                            let dx = pt.x - c.x;
-                            let dy = pt.y - c.y;
-                            egui::pos2(c.x + dx * cos_a - dy * sin_a, c.y + dx * sin_a + dy * cos_a)
-                        };
-                        let mut mesh = egui::Mesh::with_texture(t.id());
-                        mesh.vertices.push(egui::epaint::Vertex { pos: rot(rect.left_top()), uv: uv.left_top(), color: Color32::WHITE });
-                        mesh.vertices.push(egui::epaint::Vertex { pos: rot(rect.right_top()), uv: uv.right_top(), color: Color32::WHITE });
-                        mesh.vertices.push(egui::epaint::Vertex { pos: rot(rect.right_bottom()), uv: uv.right_bottom(), color: Color32::WHITE });
-                        mesh.vertices.push(egui::epaint::Vertex { pos: rot(rect.left_bottom()), uv: uv.left_bottom(), color: Color32::WHITE });
-                        mesh.add_triangle(0, 1, 2);
-                        mesh.add_triangle(0, 2, 3);
-                        p2.add(egui::Shape::mesh(mesh));
+                    if flip_h || flip_v || rot_deg.abs() > 0.01 {
+                        p2.add(egui::Shape::mesh(build_picture_mesh(
+                            t.id(),
+                            rect,
+                            crop,
+                            rot_deg,
+                            flip_h,
+                            flip_v,
+                        )));
                     } else {
+                        let (u0, v0, u1, v1) = picture_uv_bounds(crop);
+                        let uv = egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1));
                         p2.image(t.id(), rect, uv, egui::Color32::WHITE);
                     }
                     if dumping {
@@ -2662,13 +2729,14 @@ impl SheetApp {
                         7 => { x0 += dx; y1 += dy; }
                         _ => x0 += dx,
                     }
-                    if x1 - x0 >= 24.0 && y1 - y0 >= 16.0 {
-                        let c1 = view.x.index_at(x0); let r1 = view.y.index_at(y0);
-                        let c2 = view.x.index_at(x1); let r2 = view.y.index_at(y1);
-                        let offs = [x0-view.x.position(c1),y0-view.y.position(r1),x1-view.x.position(c2),y1-view.y.position(r2)]
-                            .map(|v| (v * 9525. / view.zoom.max(0.01)).round().max(0.) as i64);
+                    if d.mode == 0 || (x1 - x0 >= 24.0 && y1 - y0 >= 16.0) {
+                        let screen_rect = Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
+                        let (next_rect, offs, next_placement) =
+                            view.picture_drag_result(&d.before, screen_rect, d.mode == 0);
+                        let (r1, c1, _, _) = next_rect;
                         let mode = d.mode;
-                        self.interaction.pic_drag.as_mut().unwrap().preview = Some(((r1, c1, r2, c2), offs));
+                        self.interaction.pic_drag.as_mut().unwrap().preview =
+                            Some((next_rect, offs, next_placement));
                         self.status = format!(
                             "图片{} {}",
                             if mode == 0 { "移动" } else { "缩放" },
@@ -2896,6 +2964,7 @@ mod tests {
             name: "Picture 1".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         };
         let pic_rect = view.picture_rect(&pic);
         let pics = vec![pic];
@@ -3448,5 +3517,53 @@ mod tests {
                 "D6:G16 must stay in bottom-right split pane when top/left split panes show A1:B5: clip={c:?} rect={r:?}"
             );
         }
+    }
+
+    #[test]
+    fn rotated_picture_cull_rect_covers_corners_protruding_into_viewport() {
+        // Tall 20x100 picture sitting just outside the right edge of clip=[0..100, 0..200].
+        // Unrotated left=110 does NOT intersect clip, but rotated 90 deg CW around center (120, 100)
+        // it spans x=[70..170], protruding 30px into the viewport!
+        let clip = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 200.0));
+        let rect = Rect::from_min_size(egui::pos2(110.0, 50.0), egui::vec2(20.0, 100.0));
+        assert!(!picture_cull_rect(rect, 0.0).intersects(clip));
+        let rot90 = picture_cull_rect(rect, 90.0);
+        assert!(rot90.intersects(clip), "90 deg rotated picture must not be culled: {rot90:?}");
+        assert!((rot90.left() - 70.0).abs() < 0.05 && (rot90.right() - 170.0).abs() < 0.05);
+        assert!((rot90.top() - 90.0).abs() < 0.05 && (rot90.bottom() - 110.0).abs() < 0.05);
+
+        // 45 deg rotation expands both axes to (w + h) * sqrt(2) / 2.
+        let rot45 = picture_cull_rect(rect, 45.0);
+        let expected_span = (20.0 + 100.0) * std::f32::consts::FRAC_1_SQRT_2;
+        assert!((rot45.width() - expected_span).abs() < 0.1);
+        assert!((rot45.height() - expected_span).abs() < 0.1);
+        assert!(rot45.intersects(clip));
+    }
+
+    #[test]
+    fn build_picture_mesh_flips_uvs_and_rotates_vertices_consistently() {
+        let rect = Rect::from_min_size(egui::pos2(100.0, 200.0), egui::vec2(80.0, 40.0));
+        let crop = [0.1, 0.2, 0.15, 0.05]; // u=[0.1..0.85], v=[0.2..0.95]
+        let tid = egui::TextureId::default();
+
+        // flip_h swaps u0 <-> u1, keeps v0/v1 and vertex positions intact.
+        let mh = build_picture_mesh(tid, rect, crop, 0.0, true, false);
+        assert_eq!(mh.vertices.len(), 4);
+        assert_eq!(mh.indices, vec![0, 1, 2, 0, 2, 3]);
+        assert!((mh.vertices[0].uv.x - 0.85).abs() < 1e-5 && (mh.vertices[0].uv.y - 0.2).abs() < 1e-5);
+        assert!((mh.vertices[1].uv.x - 0.10).abs() < 1e-5 && (mh.vertices[1].uv.y - 0.2).abs() < 1e-5);
+        assert!((mh.vertices[2].uv.x - 0.10).abs() < 1e-5 && (mh.vertices[2].uv.y - 0.95).abs() < 1e-5);
+        assert!((mh.vertices[3].uv.x - 0.85).abs() < 1e-5 && (mh.vertices[3].uv.y - 0.95).abs() < 1e-5);
+
+        // flip_v swaps v0 <-> v1, keeps u0/u1 intact.
+        let mv = build_picture_mesh(tid, rect, crop, 0.0, false, true);
+        assert!((mv.vertices[0].uv.x - 0.10).abs() < 1e-5 && (mv.vertices[0].uv.y - 0.95).abs() < 1e-5);
+        assert!((mv.vertices[2].uv.x - 0.85).abs() < 1e-5 && (mv.vertices[2].uv.y - 0.20).abs() < 1e-5);
+
+        // Combined flip_h + flip_v + 90 deg CW rotation: local left_top (100,200) rotates around
+        // center (140,220) by 90 deg CW -> (140 - (-20), 220 + (-40)) = (160, 180) with uv=(0.85, 0.95).
+        let mhv = build_picture_mesh(tid, rect, crop, 90.0, true, true);
+        assert!((mhv.vertices[0].pos.x - 160.0).abs() < 0.05 && (mhv.vertices[0].pos.y - 180.0).abs() < 0.05);
+        assert!((mhv.vertices[0].uv.x - 0.85).abs() < 1e-5 && (mhv.vertices[0].uv.y - 0.95).abs() < 1e-5);
     }
 }

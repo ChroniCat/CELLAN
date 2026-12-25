@@ -1196,6 +1196,7 @@ fn build_rich_workbook(seed: u64) -> RichFixtures {
             name: "Logo".into(),
             rot_deg: 15.0,
             crop: [0.0, 0.0, 0.0, 0.0],
+            ..Default::default()
         });
         sh.textboxes.push(TextBox {
             id: 7,

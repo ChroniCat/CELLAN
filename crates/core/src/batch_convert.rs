@@ -2326,6 +2326,7 @@ mod tests {
             name: "Seal".into(),
             rot_deg: 0.0,
             crop: [0.0; 4],
+            ..Default::default()
         });
         wb.sheets[0].pictures_dirty = true;
         wb.encryption = Some(EncryptionSettings::new("pdfpass"));

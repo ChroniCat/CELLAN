@@ -128,6 +128,7 @@ fn native_threaded_comments_shapes_and_picture_transforms_roundtrip_ooxml() {
             name: "印章".into(),
             rot_deg: 90.0,
             crop: [0.1, 0.2, 0.15, 0.05],
+            ..Default::default()
         });
         sh.pictures_dirty = true;
     }

@@ -132,3 +132,5 @@ mod windows_text_positions;
 mod workbench_review;
 #[path = "wps_data_tools.rs"]
 mod wps_data_tools;
+#[path = "wps_picture_aspect_fixes.rs"]
+mod wps_picture_aspect_fixes;

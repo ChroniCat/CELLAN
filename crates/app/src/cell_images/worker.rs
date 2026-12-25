@@ -151,6 +151,7 @@ fn pictures_fingerprint(pics: &[Picture]) -> u64 {
     for p in pics {
         p.rect.hash(&mut h);
         p.off.hash(&mut h);
+        p.placement.hash(&mut h);
         p.part.hash(&mut h);
         p.ext.hash(&mut h);
         p.name.hash(&mut h);
@@ -160,6 +161,8 @@ fn pictures_fingerprint(pics: &[Picture]) -> u64 {
             p.rot_deg.to_bits()
         };
         rot.hash(&mut h);
+        p.flip_h.hash(&mut h);
+        p.flip_v.hash(&mut h);
         for c in p.crop {
             let bits = if c == 0.0 { 0u32 } else { c.to_bits() };
             bits.hash(&mut h);

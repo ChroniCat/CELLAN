@@ -259,6 +259,7 @@ impl Sheet {
         self.clear_orphan_spill_tails(&orphans);
         match op {
             Structural::InsertRows { at, n } => {
+                let pre_pic_sizes = self.snapshot_one_cell_two_cell_picture_sizes();
                 self.merges = self
                     .merges
                     .iter()
@@ -285,8 +286,10 @@ impl Sheet {
                 self.adjust_tables_for_row_insert(*at, *n);
                 self.shift_objects_and_page(&shift);
                 self.shift_axis_metadata(&shift);
+                self.shift_pictures_after_axis_shift(&shift, &pre_pic_sizes);
             }
             Structural::DeleteRows { at, n } => {
+                let pre_pic_sizes = self.snapshot_one_cell_two_cell_picture_sizes();
                 self.merges = self
                     .merges
                     .iter()
@@ -308,8 +311,10 @@ impl Sheet {
                 self.shift_tables(&shift);
                 self.shift_objects_and_page(&shift);
                 self.shift_axis_metadata(&shift);
+                self.shift_pictures_after_axis_shift(&shift, &pre_pic_sizes);
             }
             Structural::InsertCols { at, n } => {
+                let pre_pic_sizes = self.snapshot_one_cell_two_cell_picture_sizes();
                 self.merges = self
                     .merges
                     .iter()
@@ -332,8 +337,10 @@ impl Sheet {
                 self.shift_tables(&shift);
                 self.shift_objects_and_page(&shift);
                 self.shift_axis_metadata(&shift);
+                self.shift_pictures_after_axis_shift(&shift, &pre_pic_sizes);
             }
             Structural::DeleteCols { at, n } => {
+                let pre_pic_sizes = self.snapshot_one_cell_two_cell_picture_sizes();
                 self.merges = self
                     .merges
                     .iter()
@@ -355,6 +362,7 @@ impl Sheet {
                 self.shift_tables(&shift);
                 self.shift_objects_and_page(&shift);
                 self.shift_axis_metadata(&shift);
+                self.shift_pictures_after_axis_shift(&shift, &pre_pic_sizes);
             }
         }
         self.merges_dirty = true;
@@ -1089,6 +1097,7 @@ impl Sheet {
         crate::scenarios::transform_references(self, &transform);
 
         // 9. Axis layout: sizes, hidden intervals, outline levels, row/col default styles.
+        let pre_pic_sizes = self.snapshot_one_cell_two_cell_picture_sizes();
         {
             let ax = if rows { &mut self.rows } else { &mut self.cols };
             let ax_changed = ax.permute_band(from, n, at);
@@ -1281,31 +1290,119 @@ impl Sheet {
 
         // 13. Drawing anchors (pictures, textboxes, chart anchors) & PageSetup.
         if !self.pictures.is_empty() {
+            let need_vis = self.pictures.iter().any(|p| {
+                matches!(
+                    p.placement,
+                    crate::pic::PicturePlacement::OneCell { .. }
+                        | crate::pic::PicturePlacement::TwoCell {
+                            edit_as: crate::textbox::AnchorEditAs::OneCell
+                        }
+                )
+            });
+            let vis_cols = need_vis
+                .then(|| crate::pic::visible_axis_cow(&self.cols, &self.hidden_cols, None));
+            let vis_rows = need_vis.then(|| {
+                crate::pic::visible_axis_cow(
+                    &self.rows,
+                    &self.hidden_rows,
+                    Some(&self.hidden_rows_user),
+                )
+            });
             let mut changed = false;
-            for pic in &mut self.pictures {
-                let (r1, c1, r2, c2) = pic.rect;
-                let next = if let Some(nr) = transform.map_rect(pic.rect) {
-                    nr
-                } else if rows {
-                    let nr1 = map_anchor_fallback(r1);
-                    let nr2 = map_anchor_fallback(r2).max(nr1);
-                    (nr1, c1, nr2, c2)
-                } else {
-                    let nc1 = map_anchor_fallback(c1);
-                    let nc2 = map_anchor_fallback(c2).max(nc1);
-                    (r1, nc1, r2, nc2)
-                };
-                let mut next_off = pic.off;
-                if next.0 == next.2 && r1 != r2 && next_off[1] > next_off[3] {
-                    next_off[3] = next_off[1];
-                }
-                if next.1 == next.3 && c1 != c2 && next_off[0] > next_off[2] {
-                    next_off[2] = next_off[0];
-                }
-                if next != pic.rect || next_off != pic.off {
-                    pic.rect = next;
-                    pic.off = next_off;
-                    changed = true;
+            for (idx, pic) in self.pictures.iter_mut().enumerate() {
+                match pic.placement {
+                    crate::pic::PicturePlacement::Absolute { .. }
+                    | crate::pic::PicturePlacement::TwoCell {
+                        edit_as: crate::textbox::AnchorEditAs::Absolute,
+                    } => {}
+                    crate::pic::PicturePlacement::OneCell { .. } => {
+                        let (r1, c1, _, _) = pic.rect;
+                        let (nr1, nc1) = if rows {
+                            (perm(r1), c1)
+                        } else {
+                            (r1, perm(c1))
+                        };
+                        pic.rect.0 = nr1;
+                        pic.rect.1 = nc1;
+                        pic.reconcile_rect(vis_cols.as_ref().unwrap(), vis_rows.as_ref().unwrap());
+                        changed |= (nr1, nc1) != (r1, c1);
+                    }
+                    crate::pic::PicturePlacement::TwoCell {
+                        edit_as: crate::textbox::AnchorEditAs::OneCell,
+                    } => {
+                        let (r1, c1, r2, c2) = pic.rect;
+                        if let Some(nr) = transform.map_rect(pic.rect) {
+                            if nr != pic.rect {
+                                pic.rect = nr;
+                                changed = true;
+                            }
+                        } else {
+                            let (nr1, nc1) = if rows {
+                                (perm(r1), c1)
+                            } else {
+                                (r1, perm(c1))
+                            };
+                            let (w_px, h_px) = pre_pic_sizes
+                                .iter()
+                                .find_map(|&(pi, w, h)| (pi == idx).then_some((w, h)))
+                                .unwrap_or((0.0, 0.0));
+                            let vc = vis_cols.as_ref().unwrap();
+                            let vr = vis_rows.as_ref().unwrap();
+                            let mut next_off = pic.off;
+                            let next = if rows {
+                                let y0 = vr.pos(nr1)
+                                    + crate::pic::clamp_cell_offset_px(pic.off[1], vr.size(nr1));
+                                let y1 = y0 + h_px;
+                                let nr2 = vr.index_at(y1).clamp(nr1, crate::sync::MAX_ROWS - 1);
+                                next_off[3] = crate::pic::px_to_emu(
+                                    (y1 - vr.pos(nr2)).clamp(0.0, vr.size(nr2).max(0.0)),
+                                );
+                                (nr1, c1, nr2, c2)
+                            } else {
+                                let x0 = vc.pos(nc1)
+                                    + crate::pic::clamp_cell_offset_px(pic.off[0], vc.size(nc1));
+                                let x1 = x0 + w_px;
+                                let nc2 = vc.index_at(x1).clamp(nc1, crate::sync::MAX_COLS - 1);
+                                next_off[2] = crate::pic::px_to_emu(
+                                    (x1 - vc.pos(nc2)).clamp(0.0, vc.size(nc2).max(0.0)),
+                                );
+                                (r1, nc1, r2, nc2)
+                            };
+                            if next != pic.rect || next_off != pic.off {
+                                pic.rect = next;
+                                pic.off = next_off;
+                                changed = true;
+                            }
+                        }
+                    }
+                    crate::pic::PicturePlacement::TwoCell {
+                        edit_as: crate::textbox::AnchorEditAs::TwoCell,
+                    } => {
+                        let (r1, c1, r2, c2) = pic.rect;
+                        let next = if let Some(nr) = transform.map_rect(pic.rect) {
+                            nr
+                        } else if rows {
+                            let nr1 = map_anchor_fallback(r1);
+                            let nr2 = map_anchor_fallback(r2).max(nr1);
+                            (nr1, c1, nr2, c2)
+                        } else {
+                            let nc1 = map_anchor_fallback(c1);
+                            let nc2 = map_anchor_fallback(c2).max(nc1);
+                            (r1, nc1, r2, nc2)
+                        };
+                        let mut next_off = pic.off;
+                        if next.0 == next.2 && r1 != r2 && next_off[1] > next_off[3] {
+                            next_off[3] = next_off[1];
+                        }
+                        if next.1 == next.3 && c1 != c2 && next_off[0] > next_off[2] {
+                            next_off[2] = next_off[0];
+                        }
+                        if next != pic.rect || next_off != pic.off {
+                            pic.rect = next;
+                            pic.off = next_off;
+                            changed = true;
+                        }
+                    }
                 }
             }
             self.pictures_dirty |= changed;
@@ -1909,6 +2006,7 @@ impl Sheet {
     }
 
     fn insert_mapped_rows_inner(&mut self, shift: &MappedShift, move_cells: bool, rebase_pre: bool) {
+        let pre_pic_sizes = self.snapshot_one_cell_two_cell_picture_sizes();
         self.shift_row_cells_and_ranges(shift, move_cells);
         let min_at = if shift.insertions.is_empty() {
             shift.at
@@ -1953,6 +2051,7 @@ impl Sheet {
         self.shift_filter(shift);
         self.shift_objects_and_page(shift);
         self.shift_axis_metadata(shift);
+        self.shift_pictures_after_axis_shift(shift, &pre_pic_sizes);
         self.freeze_dirty = true;
     }
 
@@ -1964,6 +2063,7 @@ impl Sheet {
         if n == 0 {
             return;
         }
+        let pre_pic_sizes = self.snapshot_one_cell_two_cell_picture_sizes();
         let shift = (Structural::DeleteRows { at, n }).reference_shift();
         let shift = MappedShift { shift: &shift, insertions: &[] };
         self.shift_row_cells_and_ranges(&shift, move_cells);
@@ -1993,6 +2093,7 @@ impl Sheet {
         self.shift_tables(&shift);
         self.shift_objects_and_page(&shift);
         self.shift_axis_metadata(&shift);
+        self.shift_pictures_after_axis_shift(&shift, &pre_pic_sizes);
         self.freeze_dirty = true;
     }
 
@@ -2004,6 +2105,7 @@ impl Sheet {
         if n == 0 {
             return;
         }
+        let pre_pic_sizes = self.snapshot_one_cell_two_cell_picture_sizes();
         let shift = (Structural::InsertCols { at, n }).reference_shift();
         let shift = MappedShift { shift: &shift, insertions: &[] };
         let orphans = self.shift_array_and_hyperlink_ranges(&shift);
@@ -2038,6 +2140,7 @@ impl Sheet {
         self.shift_tables(&shift);
         self.shift_objects_and_page(&shift);
         self.shift_axis_metadata(&shift);
+        self.shift_pictures_after_axis_shift(&shift, &pre_pic_sizes);
         self.freeze_dirty = true;
     }
 
@@ -2047,6 +2150,7 @@ impl Sheet {
     fn insert_mapped_cols(&mut self, shift: &MappedShift, rebase_pre: bool) {
         let positions = shift.insertions;
         let Some(&min_at) = positions.first() else { return };
+        let pre_pic_sizes = self.snapshot_one_cell_two_cell_picture_sizes();
         let orphans = self.shift_array_and_hyperlink_ranges(shift);
         self.remap_cell_axis(false, min_at, |col| shift.map_bounded(col));
         self.clear_orphan_spill_tails(&orphans);
@@ -2078,6 +2182,7 @@ impl Sheet {
         }
         self.shift_objects_and_page(shift);
         self.shift_axis_metadata(shift);
+        self.shift_pictures_after_axis_shift(shift, &pre_pic_sizes);
         self.freeze_dirty = true;
     }
 
@@ -2138,6 +2243,7 @@ impl Sheet {
         if n == 0 {
             return;
         }
+        let pre_pic_sizes = self.snapshot_one_cell_two_cell_picture_sizes();
         let shift = (Structural::DeleteCols { at, n }).reference_shift();
         let shift = MappedShift { shift: &shift, insertions: &[] };
         let orphans = self.shift_array_and_hyperlink_ranges(&shift);
@@ -2171,6 +2277,7 @@ impl Sheet {
         self.shift_tables(&shift);
         self.shift_objects_and_page(&shift);
         self.shift_axis_metadata(&shift);
+        self.shift_pictures_after_axis_shift(&shift, &pre_pic_sizes);
         self.freeze_dirty = true;
     }
 
@@ -2356,6 +2463,196 @@ impl Sheet {
         }
     }
 
+    fn snapshot_one_cell_two_cell_picture_sizes(&self) -> Vec<(usize, f32, f32)> {
+        if !self.pictures.iter().any(|p| {
+            matches!(
+                p.placement,
+                crate::pic::PicturePlacement::TwoCell {
+                    edit_as: crate::textbox::AnchorEditAs::OneCell
+                }
+            )
+        }) {
+            return Vec::new();
+        }
+        let vis_cols = crate::pic::visible_axis_cow(&self.cols, &self.hidden_cols, None);
+        let vis_rows = crate::pic::visible_axis_cow(
+            &self.rows,
+            &self.hidden_rows,
+            Some(&self.hidden_rows_user),
+        );
+        self.pictures
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                matches!(
+                    p.placement,
+                    crate::pic::PicturePlacement::TwoCell {
+                        edit_as: crate::textbox::AnchorEditAs::OneCell
+                    }
+                )
+                .then(|| {
+                    let (x0, y0, x1, y1) = p.bounds_px(&vis_cols, &vis_rows);
+                    (i, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+                })
+            })
+            .collect()
+    }
+
+    fn shift_pictures_after_axis_shift(
+        &mut self,
+        shift: &MappedShift,
+        pre_one_cell_sizes: &[(usize, f32, f32)],
+    ) {
+        if shift.n == 0 || self.pictures.is_empty() {
+            return;
+        }
+        let rows = shift.axis == crate::refs::Axis::Row;
+        let max_idx = shift.axis_limit() - 1;
+        let min_at = if shift.insertions.is_empty() {
+            shift.at
+        } else {
+            shift.insertions.first().copied().unwrap_or(shift.at)
+        };
+        let map_anchor_point = |v: u32| -> u32 {
+            if let Some(m) = shift.map_bounded(v) {
+                m
+            } else if !shift.insertions.is_empty() {
+                max_idx
+            } else if shift.delete {
+                shift.at.min(max_idx)
+            } else {
+                v.min(max_idx)
+            }
+        };
+        let need_vis = self.pictures.iter().any(|p| {
+            matches!(
+                p.placement,
+                crate::pic::PicturePlacement::OneCell { .. }
+                    | crate::pic::PicturePlacement::TwoCell {
+                        edit_as: crate::textbox::AnchorEditAs::OneCell
+                    }
+            )
+        });
+        let vis_cols = need_vis
+            .then(|| crate::pic::visible_axis_cow(&self.cols, &self.hidden_cols, None));
+        let vis_rows = need_vis.then(|| {
+            crate::pic::visible_axis_cow(
+                &self.rows,
+                &self.hidden_rows,
+                Some(&self.hidden_rows_user),
+            )
+        });
+        let mut changed = false;
+        for (idx, pic) in self.pictures.iter_mut().enumerate() {
+            match pic.placement {
+                crate::pic::PicturePlacement::Absolute { .. }
+                | crate::pic::PicturePlacement::TwoCell {
+                    edit_as: crate::textbox::AnchorEditAs::Absolute,
+                } => {}
+                crate::pic::PicturePlacement::OneCell { .. } => {
+                    let (r1, c1, _, _) = pic.rect;
+                    let (nr1, nc1) = if rows {
+                        (map_anchor_point(r1), c1)
+                    } else {
+                        (r1, map_anchor_point(c1))
+                    };
+                    pic.rect.0 = nr1;
+                    pic.rect.1 = nc1;
+                    pic.reconcile_rect(vis_cols.as_ref().unwrap(), vis_rows.as_ref().unwrap());
+                    changed |= (nr1, nc1) != (r1, c1);
+                }
+                crate::pic::PicturePlacement::TwoCell {
+                    edit_as: crate::textbox::AnchorEditAs::OneCell,
+                } => {
+                    let (r1, c1, r2, c2) = pic.rect;
+                    let (a1, a2) = if rows { (r1, r2) } else { (c1, c2) };
+                    if a2 < min_at {
+                        continue;
+                    }
+                    let rigid = shift
+                        .map_bounded(a1)
+                        .zip(shift.map_bounded(a2))
+                        .filter(|&(na1, na2)| na2 >= na1 && na2 - na1 == a2 - a1);
+                    if let Some((na1, na2)) = rigid {
+                        let next = if rows {
+                            (na1, c1, na2, c2)
+                        } else {
+                            (r1, na1, r2, na2)
+                        };
+                        if next != pic.rect {
+                            pic.rect = next;
+                            changed = true;
+                        }
+                    } else {
+                        let (nr1, nc1) = if rows {
+                            (map_anchor_point(r1), c1)
+                        } else {
+                            (r1, map_anchor_point(c1))
+                        };
+                        let (w_px, h_px) = pre_one_cell_sizes
+                            .iter()
+                            .find_map(|&(pi, w, h)| (pi == idx).then_some((w, h)))
+                            .unwrap_or((0.0, 0.0));
+                        let vc = vis_cols.as_ref().unwrap();
+                        let vr = vis_rows.as_ref().unwrap();
+                        let mut next_off = pic.off;
+                        let next = if rows {
+                            let y0 = vr.pos(nr1)
+                                + crate::pic::clamp_cell_offset_px(pic.off[1], vr.size(nr1));
+                            let y1 = y0 + h_px;
+                            let nr2 = vr.index_at(y1).clamp(nr1, crate::sync::MAX_ROWS - 1);
+                            next_off[3] = crate::pic::px_to_emu(
+                                (y1 - vr.pos(nr2)).clamp(0.0, vr.size(nr2).max(0.0)),
+                            );
+                            (nr1, c1, nr2, c2)
+                        } else {
+                            let x0 = vc.pos(nc1)
+                                + crate::pic::clamp_cell_offset_px(pic.off[0], vc.size(nc1));
+                            let x1 = x0 + w_px;
+                            let nc2 = vc.index_at(x1).clamp(nc1, crate::sync::MAX_COLS - 1);
+                            next_off[2] = crate::pic::px_to_emu(
+                                (x1 - vc.pos(nc2)).clamp(0.0, vc.size(nc2).max(0.0)),
+                            );
+                            (r1, nc1, r2, nc2)
+                        };
+                        if next != pic.rect || next_off != pic.off {
+                            pic.rect = next;
+                            pic.off = next_off;
+                            changed = true;
+                        }
+                    }
+                }
+                crate::pic::PicturePlacement::TwoCell {
+                    edit_as: crate::textbox::AnchorEditAs::TwoCell,
+                } => {
+                    let (r1, c1, r2, c2) = pic.rect;
+                    let mut next_off = pic.off;
+                    let next = if rows {
+                        let nr1 = map_anchor_point(r1);
+                        let nr2 = map_anchor_point(r2).max(nr1);
+                        if nr1 == nr2 && r1 != r2 && next_off[1] > next_off[3] {
+                            next_off[3] = next_off[1];
+                        }
+                        (nr1, c1, nr2, c2)
+                    } else {
+                        let nc1 = map_anchor_point(c1);
+                        let nc2 = map_anchor_point(c2).max(nc1);
+                        if nc1 == nc2 && c1 != c2 && next_off[0] > next_off[2] {
+                            next_off[2] = next_off[0];
+                        }
+                        (r1, nc1, r2, nc2)
+                    };
+                    if next != pic.rect || next_off != pic.off {
+                        pic.rect = next;
+                        pic.off = next_off;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        self.pictures_dirty |= changed;
+    }
+
     fn shift_objects_and_page(&mut self, shift: &MappedShift) {
         if shift.n == 0 {
             return;
@@ -2374,34 +2671,6 @@ impl Sheet {
                 v.min(max_idx)
             }
         };
-        if !self.pictures.is_empty() {
-            let mut changed = false;
-            for pic in &mut self.pictures {
-                let (r1, c1, r2, c2) = pic.rect;
-                let mut next_off = pic.off;
-                let next = if rows {
-                    let nr1 = map_anchor_point(r1);
-                    let nr2 = map_anchor_point(r2).max(nr1);
-                    if nr1 == nr2 && r1 != r2 && next_off[1] > next_off[3] {
-                        next_off[3] = next_off[1];
-                    }
-                    (nr1, c1, nr2, c2)
-                } else {
-                    let nc1 = map_anchor_point(c1);
-                    let nc2 = map_anchor_point(c2).max(nc1);
-                    if nc1 == nc2 && c1 != c2 && next_off[0] > next_off[2] {
-                        next_off[2] = next_off[0];
-                    }
-                    (r1, nc1, r2, nc2)
-                };
-                if next != pic.rect || next_off != pic.off {
-                    pic.rect = next;
-                    pic.off = next_off;
-                    changed = true;
-                }
-            }
-            self.pictures_dirty |= changed;
-        }
         if !self.textboxes.is_empty() {
             let mut changed = false;
             for tb in &mut self.textboxes {
@@ -4287,6 +4556,7 @@ impl Sheet {
             self.freeze = Some((del_map.map_freeze_or_clamp(fr), fc));
         }
 
+        let pre_pic_sizes = self.snapshot_one_cell_two_cell_picture_sizes();
         self.layout_dirty |= self.rows.shift_delete_intervals(&del_map.intervals);
         // Single-pass remap of scenarios, filter, tables, objects, page setup, rich, ignored_errors,
         // and protected_ranges (eliminates O(K * objects) per-interval loop on filtered deletes).
@@ -4347,25 +4617,6 @@ impl Sheet {
         }
         let max_row = crate::sync::MAX_ROWS - 1;
         let map_anchor_point = |v: u32| del_map.map_freeze_or_clamp(v).min(max_row);
-        if !self.pictures.is_empty() {
-            let mut changed = false;
-            for pic in &mut self.pictures {
-                let (r1, c1, r2, c2) = pic.rect;
-                let nr1 = map_anchor_point(r1);
-                let nr2 = map_anchor_point(r2).max(nr1);
-                let next = (nr1, c1, nr2, c2);
-                let mut next_off = pic.off;
-                if nr1 == nr2 && r1 != r2 && next_off[1] > next_off[3] {
-                    next_off[3] = next_off[1];
-                }
-                if next != pic.rect || next_off != pic.off {
-                    pic.rect = next;
-                    pic.off = next_off;
-                    changed = true;
-                }
-            }
-            self.pictures_dirty |= changed;
-        }
         if !self.textboxes.is_empty() {
             let mut changed = false;
             for tb in &mut self.textboxes {
@@ -4557,6 +4808,100 @@ impl Sheet {
         self.layout_dirty |= self.hidden_rows.shift_delete_intervals(&del_map.intervals);
         self.layout_dirty |= self.hidden_rows_user.shift_delete_intervals(&del_map.intervals);
         self.layout_dirty |= self.auto_row_heights.shift_delete_intervals(&del_map.intervals);
+        if !self.pictures.is_empty() {
+            let need_vis = self.pictures.iter().any(|p| {
+                matches!(
+                    p.placement,
+                    crate::pic::PicturePlacement::OneCell { .. }
+                        | crate::pic::PicturePlacement::TwoCell {
+                            edit_as: crate::textbox::AnchorEditAs::OneCell
+                        }
+                )
+            });
+            let vis_cols = need_vis
+                .then(|| crate::pic::visible_axis_cow(&self.cols, &self.hidden_cols, None));
+            let vis_rows = need_vis.then(|| {
+                crate::pic::visible_axis_cow(
+                    &self.rows,
+                    &self.hidden_rows,
+                    Some(&self.hidden_rows_user),
+                )
+            });
+            let mut changed = false;
+            for (idx, pic) in self.pictures.iter_mut().enumerate() {
+                match pic.placement {
+                    crate::pic::PicturePlacement::Absolute { .. }
+                    | crate::pic::PicturePlacement::TwoCell {
+                        edit_as: crate::textbox::AnchorEditAs::Absolute,
+                    } => {}
+                    crate::pic::PicturePlacement::OneCell { .. } => {
+                        let (r1, _, _, _) = pic.rect;
+                        let nr1 = map_anchor_point(r1);
+                        pic.rect.0 = nr1;
+                        pic.reconcile_rect(vis_cols.as_ref().unwrap(), vis_rows.as_ref().unwrap());
+                        changed |= nr1 != r1;
+                    }
+                    crate::pic::PicturePlacement::TwoCell {
+                        edit_as: crate::textbox::AnchorEditAs::OneCell,
+                    } => {
+                        let (r1, c1, r2, c2) = pic.rect;
+                        if r2 < min_at {
+                            continue;
+                        }
+                        let rigid = del_map
+                            .map(r1)
+                            .zip(del_map.map(r2))
+                            .filter(|&(nr1, nr2)| nr2 >= nr1 && nr2 - nr1 == r2 - r1);
+                        if let Some((nr1, nr2)) = rigid {
+                            let next = (nr1, c1, nr2, c2);
+                            if next != pic.rect {
+                                pic.rect = next;
+                                changed = true;
+                            }
+                        } else {
+                            let nr1 = map_anchor_point(r1);
+                            let h_px = pre_pic_sizes
+                                .iter()
+                                .find_map(|&(pi, _, h)| (pi == idx).then_some(h))
+                                .unwrap_or(0.0);
+                            let vr = vis_rows.as_ref().unwrap();
+                            let y0 = vr.pos(nr1)
+                                + crate::pic::clamp_cell_offset_px(pic.off[1], vr.size(nr1));
+                            let y1 = y0 + h_px;
+                            let nr2 = vr.index_at(y1).clamp(nr1, max_row);
+                            let mut next_off = pic.off;
+                            next_off[3] = crate::pic::px_to_emu(
+                                (y1 - vr.pos(nr2)).clamp(0.0, vr.size(nr2).max(0.0)),
+                            );
+                            let next = (nr1, c1, nr2, c2);
+                            if next != pic.rect || next_off != pic.off {
+                                pic.rect = next;
+                                pic.off = next_off;
+                                changed = true;
+                            }
+                        }
+                    }
+                    crate::pic::PicturePlacement::TwoCell {
+                        edit_as: crate::textbox::AnchorEditAs::TwoCell,
+                    } => {
+                        let (r1, c1, r2, c2) = pic.rect;
+                        let nr1 = map_anchor_point(r1);
+                        let nr2 = map_anchor_point(r2).max(nr1);
+                        let next = (nr1, c1, nr2, c2);
+                        let mut next_off = pic.off;
+                        if nr1 == nr2 && r1 != r2 && next_off[1] > next_off[3] {
+                            next_off[3] = next_off[1];
+                        }
+                        if next != pic.rect || next_off != pic.off {
+                            pic.rect = next;
+                            pic.off = next_off;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            self.pictures_dirty |= changed;
+        }
 
         if !self.row_levels.is_empty() && self.row_levels.keys().any(|&r| r >= min_at) {
             self.row_levels = std::mem::take(&mut self.row_levels)

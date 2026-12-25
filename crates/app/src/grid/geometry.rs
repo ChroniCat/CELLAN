@@ -308,6 +308,453 @@ mod tests {
         );
         assert_eq!(view_vis.y.index_at(view_vis.y.body(0) - 5.0), 0);
     }
+
+    #[test]
+    fn picture_rect_one_cell_keeps_fixed_emu_size_across_tall_rows_and_row_density() {
+        let zoom = 1.5_f32;
+        let density = 1.18_f32;
+        let mut base_cols = Axis::new(72.0);
+        base_cols.set(1, 90.0);
+        let mut base_rows = Axis::new(100.0); // tall 100px rows
+        base_rows.set(1, 100.0);
+        let cols = base_cols.scaled(zoom);
+        let rows = base_rows.scaled(zoom * density);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+        let header = vec2(40.0, 22.0);
+        let view = GridViewport::new(
+            rect,
+            header,
+            rect.min + header,
+            (&cols, &rows),
+            (0, 0),
+            vec2(0.0, 0.0),
+            vec2(0.0, 0.0),
+            false,
+            None,
+            zoom,
+        )
+        .with_row_density(density);
+
+        let pic = sheetcore::pic::Picture {
+            rect: (1, 1, 5, 4), // stale/arbitrary to-cell must be ignored by OneCell!
+            off: [10 * 9525, 12 * 9525, 0, 0],
+            placement: sheetcore::pic::PicturePlacement::OneCell {
+                width_emu: 120 * 9525,
+                height_emu: 80 * 9525,
+            },
+            ..Default::default()
+        };
+        let pr = view.picture_rect(&pic);
+        // Exact fixed EMU size scaled only by zoom (NOT stretched by 100px rows or 1.18 density!).
+        assert!((pr.width() - 120.0 * zoom).abs() < 0.05, "width={}", pr.width());
+        assert!((pr.height() - 80.0 * zoom).abs() < 0.05, "height={}", pr.height());
+        // Top-left anchored to cell (1,1) + scaled offsets.
+        let expected_x0 = view.x.position(1) + 10.0 * zoom;
+        let expected_y0 = view.y.position(1) + 12.0 * zoom * density;
+        assert!((pr.left() - expected_x0).abs() < 0.05, "left={} expected={expected_x0}", pr.left());
+        assert!((pr.top() - expected_y0).abs() < 0.05, "top={} expected={expected_y0}", pr.top());
+    }
+
+    #[test]
+    fn picture_rect_absolute_respects_scroll_zoom_and_frozen_panes() {
+        let zoom = 1.25_f32;
+        let density = 1.18_f32;
+        let cols = Axis::new(80.0).scaled(zoom);
+        let rows = Axis::new(30.0).scaled(zoom * density);
+        let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(1000.0, 700.0));
+        let header = vec2(40.0, 24.0);
+        let frozen_w = cols.pos(1);
+        let frozen_h = rows.pos(2);
+        let body = pos2(rect.left() + header.x + frozen_w, rect.top() + header.y + frozen_h);
+        let scroll = vec2(150.0, 220.0);
+        let view = GridViewport::new(
+            rect,
+            header,
+            body,
+            (&cols, &rows),
+            (2, 1),
+            scroll,
+            vec2(0.0, 0.0),
+            false,
+            None,
+            zoom,
+        )
+        .with_row_density(density);
+
+        // 1) Absolute picture inside frozen top-left quadrant stays pinned despite scroll.
+        let frozen_pic = sheetcore::pic::Picture {
+            placement: sheetcore::pic::PicturePlacement::Absolute {
+                x_emu: 20 * 9525,
+                y_emu: 10 * 9525,
+                width_emu: 160 * 9525,
+                height_emu: 90 * 9525,
+            },
+            ..Default::default()
+        };
+        let fr = view.picture_rect(&frozen_pic);
+        assert!((fr.left() - (rect.left() + header.x + 20.0 * zoom)).abs() < 0.05);
+        assert!((fr.top() - (rect.top() + header.y + 10.0 * zoom)).abs() < 0.05);
+        assert!((fr.width() - 160.0 * zoom).abs() < 0.05);
+        assert!((fr.height() - 90.0 * zoom).abs() < 0.05);
+
+        // 2) Absolute picture in scrollable body scrolls smoothly with scroll.x / scroll.y.
+        let body_pic = sheetcore::pic::Picture {
+            placement: sheetcore::pic::PicturePlacement::Absolute {
+                x_emu: 200 * 9525,
+                y_emu: 300 * 9525,
+                width_emu: 160 * 9525,
+                height_emu: 90 * 9525,
+            },
+            ..Default::default()
+        };
+        let br = view.picture_rect(&body_pic);
+        assert!((br.left() - (rect.left() + header.x + 200.0 * zoom - scroll.x)).abs() < 0.05);
+        assert!((br.top() - (rect.top() + header.y + 300.0 * zoom - scroll.y)).abs() < 0.05);
+        assert!((br.width() - 160.0 * zoom).abs() < 0.05);
+        assert!((br.height() - 90.0 * zoom).abs() < 0.05);
+    }
+
+    #[test]
+    fn picture_rect_two_cell_clamps_offsets_on_hidden_and_shrunk_rows() {
+        let mut cols = Axis::new(72.0);
+        cols.set(2, 10.0); // shrunk col
+        let mut rows = Axis::new(22.0);
+        rows.set(1, 0.0); // hidden row
+        rows.set(3, 6.0); // shrunk row
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let header = vec2(40.0, 20.0);
+        let view = GridViewport::new(
+            rect,
+            header,
+            rect.min + header,
+            (&cols, &rows),
+            (0, 0),
+            vec2(0.0, 0.0),
+            vec2(0.0, 0.0),
+            false,
+            None,
+            1.0,
+        );
+        let pic = sheetcore::pic::Picture {
+            rect: (1, 1, 3, 2),
+            // Large stale offsets that exceed hidden row 1 (0px), shrunk row 3 (6px), shrunk col 2 (10px).
+            off: [15 * 9525, 18 * 9525, 50 * 9525, 25 * 9525],
+            placement: sheetcore::pic::PicturePlacement::TwoCell {
+                edit_as: sheetcore::textbox::AnchorEditAs::TwoCell,
+            },
+            ..Default::default()
+        };
+        let pr = view.picture_rect(&pic);
+        assert!((pr.top() - view.y.position(1)).abs() < 0.05, "hidden rowOff must clamp to 0");
+        assert!(
+            (pr.bottom() - (view.y.position(3) + 6.0)).abs() < 0.05,
+            "shrunk rowOff must clamp to row height 6px"
+        );
+        assert!(
+            (pr.left() - (view.x.position(1) + 15.0)).abs() < 0.05,
+            "valid colOff must stay 15px"
+        );
+        assert!(
+            (pr.right() - (view.x.position(2) + 10.0)).abs() < 0.05,
+            "oversized colOff must clamp to shrunk col width 10px"
+        );
+    }
+
+    #[test]
+    fn picture_drag_result_roundtrips_under_row_density_and_preserves_placement() {
+        let zoom = 1.25_f32;
+        let density = 1.18_f32;
+        let cols = Axis::new(72.0).scaled(zoom);
+        let rows = Axis::new(24.0).scaled(zoom * density);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+        let header = vec2(40.0, 20.0);
+        let view = GridViewport::new(
+            rect,
+            header,
+            rect.min + header,
+            (&cols, &rows),
+            (0, 0),
+            vec2(30.0, 45.0),
+            vec2(0.0, 0.0),
+            false,
+            None,
+            zoom,
+        )
+        .with_row_density(density);
+
+        // 1) TwoCell drag under row_density=1.18 roundtrips without vertical drift.
+        let two_cell = sheetcore::pic::Picture {
+            rect: (2, 1, 5, 3),
+            off: [10 * 9525, 11 * 9525, 20 * 9525, 8 * 9525],
+            placement: sheetcore::pic::PicturePlacement::TwoCell {
+                edit_as: sheetcore::textbox::AnchorEditAs::TwoCell,
+            },
+            ..Default::default()
+        };
+        let orig = view.picture_rect(&two_cell);
+        let shifted = orig.translate(vec2(37.0, 53.0));
+        let (r, off, pl) = view.picture_drag_result(&two_cell, shifted, true);
+        let updated = sheetcore::pic::Picture {
+            rect: r,
+            off,
+            placement: pl,
+            ..two_cell.clone()
+        };
+        let after = view.picture_rect(&updated);
+        assert!(
+            (after.left() - shifted.left()).abs() < 0.5
+                && (after.top() - shifted.top()).abs() < 0.5
+                && (after.right() - shifted.right()).abs() < 0.5
+                && (after.bottom() - shifted.bottom()).abs() < 0.5,
+            "TwoCell drag under row_density=1.18 drifted: expected={shifted:?} actual={after:?}"
+        );
+
+        // 2) OneCell move preserves exact EMU dimensions; resize updates EMU without density stretch.
+        let one_cell = sheetcore::pic::Picture {
+            rect: (1, 1, 3, 2),
+            off: [5 * 9525, 6 * 9525, 0, 0],
+            placement: sheetcore::pic::PicturePlacement::OneCell {
+                width_emu: 140 * 9525,
+                height_emu: 95 * 9525,
+            },
+            ..Default::default()
+        };
+        let oc_orig = view.picture_rect(&one_cell);
+        let oc_moved = oc_orig.translate(vec2(45.0, 62.0));
+        let (mr, moff, mpl) = view.picture_drag_result(&one_cell, oc_moved, true);
+        assert_eq!(mpl, one_cell.placement, "OneCell move must keep exact EMU dimensions");
+        let oc_after_move = view.picture_rect(&sheetcore::pic::Picture {
+            rect: mr,
+            off: moff,
+            placement: mpl,
+            ..one_cell.clone()
+        });
+        assert!((oc_after_move.left() - oc_moved.left()).abs() < 0.5);
+        assert!((oc_after_move.top() - oc_moved.top()).abs() < 0.5);
+
+        let oc_resized = Rect::from_min_size(oc_orig.min, vec2(200.0 * zoom, 120.0 * zoom));
+        let (_, _, rpl) = view.picture_drag_result(&one_cell, oc_resized, false);
+        assert_eq!(
+            rpl,
+            sheetcore::pic::PicturePlacement::OneCell {
+                width_emu: 200 * 9525,
+                height_emu: 120 * 9525,
+            },
+            "OneCell resize must store exact zoom-unscaled EMU (no row_density stretch)"
+        );
+
+        // 3) Absolute move & resize preserve Absolute placement and roundtrip screen coordinates.
+        let abs_pic = sheetcore::pic::Picture {
+            placement: sheetcore::pic::PicturePlacement::Absolute {
+                x_emu: 100 * 9525,
+                y_emu: 120 * 9525,
+                width_emu: 150 * 9525,
+                height_emu: 100 * 9525,
+            },
+            ..Default::default()
+        };
+        let abs_orig = view.picture_rect(&abs_pic);
+        let abs_resized = Rect::from_min_size(
+            abs_orig.min + vec2(40.0, 50.0),
+            vec2(180.0 * zoom, 110.0 * zoom),
+        );
+        let (ar, aoff, apl) = view.picture_drag_result(&abs_pic, abs_resized, false);
+        assert!(matches!(apl, sheetcore::pic::PicturePlacement::Absolute { .. }));
+        let abs_after = view.picture_rect(&sheetcore::pic::Picture {
+            rect: ar,
+            off: aoff,
+            placement: apl,
+            ..abs_pic.clone()
+        });
+        assert!(
+            (abs_after.left() - abs_resized.left()).abs() < 0.5
+                && (abs_after.top() - abs_resized.top()).abs() < 0.5
+                && (abs_after.width() - abs_resized.width()).abs() < 0.5
+                && (abs_after.height() - abs_resized.height()).abs() < 0.5,
+            "Absolute drag/resize roundtrip drifted: expected={abs_resized:?} actual={abs_after:?}"
+        );
+    }
+
+    #[test]
+    fn picture_rect_and_drag_roundtrip_across_multipage_page_geo_with_scale() {
+        let zoom = 1.25_f32;
+        let density = 1.18_f32;
+        let page_scale = 0.6_f32;
+        let base_cols = Axis::new(80.0);
+        let base_rows = Axis::new(30.0);
+        let cols = base_cols.scaled(zoom);
+        let rows = base_rows.scaled(zoom * density);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 900.0));
+        let header = vec2(40.0, 22.0);
+        // Multi-page PageGeo with print-area origin at (row 2, col 1) and page breaks before
+        // col 6 (rel_x = 5*80*1.25*0.6 = 300) and row 12 (rel_y = 10*30*1.25*1.18*0.6 = 265.5).
+        let bx = vec![300.0_f32];
+        let by = vec![265.5_f32];
+        let pg = PageGeo {
+            bx,
+            by,
+            paper_w: 380.0,
+            paper_h: 340.0,
+            ml: 30.0,
+            mr: 30.0,
+            mt: 35.0,
+            mb: 35.0,
+            content_w: 500.0,
+            content_h: 442.5,
+            origin_x: cols.pos(1),
+            origin_y: rows.pos(2),
+            area_r1: 2,
+            area_c1: 1,
+            pages_x: 2,
+            pages_y: 2,
+            total_w: 380.0 * 2.0 + PAGE_GAP,
+            total_h: 340.0 * 2.0 + PAGE_GAP,
+            scale: page_scale,
+        };
+        let scroll = vec2(120.0, 140.0);
+        let view = GridViewport::new(
+            rect,
+            header,
+            rect.min + header,
+            (&cols, &rows),
+            (0, 0),
+            scroll,
+            vec2(0.0, 0.0),
+            false,
+            Some(&pg),
+            zoom,
+        )
+        .with_row_density(density);
+
+        // 1) Absolute picture on page (1, 1) (second column page, second row page):
+        //    sheet x aligns with col 7 (unzoomed 560px -> zoomed 700px -> rel_x = (700-100)*0.6 = 360 >= 300),
+        //    sheet y = unzoomed 600px -> zoomed 750px -> rel_y = (750-rows.pos(2))*0.6 > 265.5.
+        let abs_x_px = 560.0_f32;
+        let abs_y_px = 600.0_f32;
+        let abs_pic = sheetcore::pic::Picture {
+            placement: sheetcore::pic::PicturePlacement::Absolute {
+                x_emu: (abs_x_px * 9525.0).round() as i64,
+                y_emu: (abs_y_px * 9525.0).round() as i64,
+                width_emu: 160 * 9525,
+                height_emu: 90 * 9525,
+            },
+            ..Default::default()
+        };
+        let ar = view.picture_rect(&abs_pic);
+        // Must land exactly on col 7's page-2 screen X (including PAGE_GAP + paper_w + margin + origin).
+        assert!(
+            (ar.left() - view.x.position(7)).abs() < 0.05,
+            "Absolute page-2 X must match col 7: actual={} expected={}",
+            ar.left(),
+            view.x.position(7)
+        );
+        // Expected page-2 Y projected identically to PaneAxis::body.
+        let rel_y = (abs_y_px * zoom - pg.origin_y) * page_scale;
+        let expected_abs_y =
+            (rect.top() + header.y) + PAGE_PAD + pg.mt + (rel_y - pg.by[0]) + (pg.paper_h + PAGE_GAP)
+                - scroll.y;
+        assert!(
+            (ar.top() - expected_abs_y).abs() < 0.05,
+            "Absolute page-2 Y mismatch: actual={} expected={expected_abs_y}",
+            ar.top()
+        );
+        assert!((ar.width() - 160.0 * zoom * page_scale).abs() < 0.05);
+        assert!((ar.height() - 90.0 * zoom * page_scale).abs() < 0.05);
+
+        // Drag + resize Absolute on page 2 and verify exact roundtrip.
+        let abs_target = Rect::from_min_size(
+            ar.min + vec2(24.0, 18.0),
+            vec2(180.0 * zoom * page_scale, 110.0 * zoom * page_scale),
+        );
+        let (dr, doff, dpl) = view.picture_drag_result(&abs_pic, abs_target, false);
+        let abs_after = view.picture_rect(&sheetcore::pic::Picture {
+            rect: dr,
+            off: doff,
+            placement: dpl,
+            ..abs_pic.clone()
+        });
+        assert!(
+            (abs_after.left() - abs_target.left()).abs() < 0.5
+                && (abs_after.top() - abs_target.top()).abs() < 0.5
+                && (abs_after.width() - abs_target.width()).abs() < 0.5
+                && (abs_after.height() - abs_target.height()).abs() < 0.5,
+            "Absolute PageGeo page-2 drag/resize drifted: expected={abs_target:?} actual={abs_after:?}"
+        );
+
+        // 2) OneCell picture anchored on page 2 at (row 14, col 7) with non-zero cell offsets.
+        let one_cell = sheetcore::pic::Picture {
+            rect: (14, 7, 16, 8),
+            off: [20 * 9525, 10 * 9525, 0, 0],
+            placement: sheetcore::pic::PicturePlacement::OneCell {
+                width_emu: 120 * 9525,
+                height_emu: 80 * 9525,
+            },
+            ..Default::default()
+        };
+        let or = view.picture_rect(&one_cell);
+        let expected_ox = view.x.position(7) + 20.0 * zoom * page_scale;
+        let expected_oy = view.y.position(14) + 10.0 * zoom * density * page_scale;
+        assert!((or.left() - expected_ox).abs() < 0.05, "OneCell page-2 x0 mismatch");
+        assert!((or.top() - expected_oy).abs() < 0.05, "OneCell page-2 y0 mismatch");
+        assert!((or.width() - 120.0 * zoom * page_scale).abs() < 0.05);
+        assert!((or.height() - 80.0 * zoom * page_scale).abs() < 0.05);
+
+        let oc_target = Rect::from_min_size(
+            or.min + vec2(30.0, 22.0),
+            vec2(140.0 * zoom * page_scale, 70.0 * zoom * page_scale),
+        );
+        let (or2, ooff2, opl2) = view.picture_drag_result(&one_cell, oc_target, false);
+        let oc_after = view.picture_rect(&sheetcore::pic::Picture {
+            rect: or2,
+            off: ooff2,
+            placement: opl2,
+            ..one_cell.clone()
+        });
+        assert!(
+            (oc_after.left() - oc_target.left()).abs() < 0.5
+                && (oc_after.top() - oc_target.top()).abs() < 0.5
+                && (oc_after.width() - oc_target.width()).abs() < 0.5
+                && (oc_after.height() - oc_target.height()).abs() < 0.5,
+            "OneCell PageGeo page-2 drag/resize drifted: expected={oc_target:?} actual={oc_after:?}"
+        );
+
+        // 3) TwoCell picture on page 2: offsets scale by page_scale and clamp to scaled cell size.
+        let two_cell = sheetcore::pic::Picture {
+            rect: (13, 7, 16, 9),
+            // Oversized off[2] (200px > 80px col width) must clamp to scaled col width, not unscaled!
+            off: [16 * 9525, 9 * 9525, 200 * 9525, 12 * 9525],
+            placement: sheetcore::pic::PicturePlacement::TwoCell {
+                edit_as: sheetcore::textbox::AnchorEditAs::TwoCell,
+            },
+            ..Default::default()
+        };
+        let tr = view.picture_rect(&two_cell);
+        let expected_tx0 = view.x.position(7) + 16.0 * zoom * page_scale;
+        let expected_ty0 = view.y.position(13) + 9.0 * zoom * density * page_scale;
+        let expected_tx1 = view.x.position(9) + cols.size(9) * page_scale;
+        let expected_ty1 = view.y.position(16) + 12.0 * zoom * density * page_scale;
+        assert!((tr.left() - expected_tx0).abs() < 0.05);
+        assert!((tr.top() - expected_ty0).abs() < 0.05);
+        assert!((tr.right() - expected_tx1).abs() < 0.05, "clamped TwoCell right must use page_scale");
+        assert!((tr.bottom() - expected_ty1).abs() < 0.05);
+
+        // Drag TwoCell within page 2 and verify exact roundtrip.
+        let tc_shifted = tr.translate(vec2(18.0, 21.0));
+        let (tr2, toff2, tpl2) = view.picture_drag_result(&two_cell, tc_shifted, true);
+        let tc_after = view.picture_rect(&sheetcore::pic::Picture {
+            rect: tr2,
+            off: toff2,
+            placement: tpl2,
+            ..two_cell.clone()
+        });
+        assert!(
+            (tc_after.left() - tc_shifted.left()).abs() < 0.5
+                && (tc_after.top() - tc_shifted.top()).abs() < 0.5
+                && (tc_after.right() - tc_shifted.right()).abs() < 0.5
+                && (tc_after.bottom() - tc_shifted.bottom()).abs() < 0.5,
+            "TwoCell PageGeo page-2 drag drifted: expected={tc_shifted:?} actual={tc_after:?}"
+        );
+    }
 }
 
 pub(crate) type CellRect = (u32, u32, u32, u32);
@@ -494,8 +941,8 @@ pub(super) struct PaneAxis<'a> {
 }
 
 impl PaneAxis<'_> {
-    pub(super) fn body(&self, index: u32) -> f32 {
-        let pos = self.axis.pos(index);
+    #[inline]
+    fn body_pos(&self, pos: f32) -> f32 {
         if let Some(page) = &self.page {
             let rel = (pos - page.origin) * page.scale;
             let n = page.breaks.partition_point(|&b| b <= rel);
@@ -508,6 +955,10 @@ impl PaneAxis<'_> {
         } else {
             self.body_start + pos - self.frozen_extent - self.scroll
         }
+    }
+
+    pub(super) fn body(&self, index: u32) -> f32 {
+        self.body_pos(self.axis.pos(index))
     }
 
     pub(super) fn frozen(&self, index: u32) -> f32 {
@@ -542,6 +993,58 @@ impl PaneAxis<'_> {
     /// into the scrolled body region like `position(index + 1)`.
     pub(super) fn end_position(&self, index: u32) -> f32 {
         self.position(index) + self.axis.size(index)
+    }
+
+    /// Screen pixel coordinate of an absolute sheet offset `sheet_px` (measured from
+    /// sheet origin `0`, already scaled by `zoom`), respecting frozen/split panes,
+    /// scroll, and page layout view (including multi-page breaks and print-area origin).
+    pub(super) fn abs_position(&self, sheet_px: f32) -> f32 {
+        let body = self.body_pos(sheet_px);
+        if self.page.is_some() {
+            return body;
+        }
+        if !self.split {
+            return if self.frozen_index > 0 && sheet_px < self.frozen_extent {
+                self.frozen(0) + sheet_px
+            } else {
+                body
+            };
+        }
+        if body >= self.body_start && body < self.edge {
+            return body;
+        }
+        let secondary = self.frozen(0) + sheet_px;
+        if self.frozen_index > 0 && secondary >= self.header_end && secondary < self.body_start {
+            secondary
+        } else {
+            body
+        }
+    }
+
+    /// Inverse of `abs_position`: converts a screen pixel coordinate back to an absolute
+    /// sheet offset (in zoomed screen pixels from sheet origin `0`, clamped `>= 0.0`).
+    pub(super) fn abs_sheet_px_at(&self, pixel: f32) -> f32 {
+        if let Some(page) = &self.page {
+            let scale = page.scale.max(0.01);
+            let u = pixel - (self.body_start + PAGE_PAD + page.margin - self.scroll);
+            let stride = page.paper + PAGE_GAP;
+            let rel = if u < 0.0 || page.breaks.is_empty() || stride <= 0.0 {
+                u
+            } else {
+                let n = ((u / stride).floor() as usize).min(page.breaks.len());
+                let start = n.checked_sub(1).map_or(0.0, |i| page.breaks[i]);
+                let mut in_page = u - n as f32 * stride;
+                if let Some(&end) = page.breaks.get(n) {
+                    in_page = in_page.clamp(0.0, (end - start).max(0.0));
+                }
+                start + in_page
+            };
+            (page.origin + rel / scale).max(0.0)
+        } else if self.frozen_index > 0 && pixel < self.body_start {
+            (self.split_scroll + pixel - self.header_end).max(0.0)
+        } else {
+            (self.frozen_extent + self.scroll + (pixel - self.body_start)).max(0.0)
+        }
     }
 
     pub(super) fn index_at(&self, pixel: f32) -> u32 {
@@ -579,6 +1082,7 @@ pub(super) struct GridViewport<'a> {
     pub(super) page: Option<&'a PageGeo>,
     pub(super) split: bool,
     pub(super) zoom: f32,
+    pub(super) row_density: f32,
 }
 
 impl<'a> GridViewport<'a> {
@@ -642,7 +1146,23 @@ impl<'a> GridViewport<'a> {
             page,
             split,
             zoom: zoom.clamp(0.1, 4.0),
+            row_density: 1.0,
         }
+    }
+
+    #[inline]
+    pub(super) fn with_row_density(mut self, row_density: f32) -> Self {
+        self.row_density = if row_density.is_finite() && row_density > 0.0 {
+            row_density.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        self
+    }
+
+    #[inline]
+    pub(super) fn row_zoom(&self) -> f32 {
+        self.zoom * self.row_density
     }
 
     #[inline]
@@ -691,17 +1211,186 @@ impl<'a> GridViewport<'a> {
 
     pub(super) fn picture_rect(&self, p: &sheetcore::pic::Picture) -> Rect {
         let (r1, c1, r2, c2) = p.rect;
-        let offset = |emu: i64| emu as f32 / 9525.0 * self.zoom;
-        Rect::from_min_max(
-            egui::pos2(
-                self.x.position(c1) + offset(p.off[0]),
-                self.y.position(r1) + offset(p.off[1]),
+        let zx = self.zoom;
+        let zy = self.row_zoom();
+        let page_scale = self.page.map_or(1.0, |pg| pg.scale);
+        let sx = zx * page_scale;
+        let sy = zy * page_scale;
+        let emu_scale = zx / (sheetcore::pic::EMU_PER_PX as f32);
+        match p.placement {
+            sheetcore::pic::PicturePlacement::TwoCell { .. } => {
+                let x0 = self.x.position(c1)
+                    + sheetcore::pic::clamp_cell_offset_scaled_px(
+                        p.off[0],
+                        self.x.axis.size(c1) * page_scale,
+                        sx,
+                    );
+                let y0 = self.y.position(r1)
+                    + sheetcore::pic::clamp_cell_offset_scaled_px(
+                        p.off[1],
+                        self.y.axis.size(r1) * page_scale,
+                        sy,
+                    );
+                let x1 = self.x.position(c2)
+                    + sheetcore::pic::clamp_cell_offset_scaled_px(
+                        p.off[2],
+                        self.x.axis.size(c2) * page_scale,
+                        sx,
+                    );
+                let y1 = self.y.position(r2)
+                    + sheetcore::pic::clamp_cell_offset_scaled_px(
+                        p.off[3],
+                        self.y.axis.size(r2) * page_scale,
+                        sy,
+                    );
+                Rect::from_min_max(
+                    egui::pos2(x0, y0),
+                    egui::pos2(x1.max(x0), y1.max(y0)),
+                )
+            }
+            sheetcore::pic::PicturePlacement::OneCell {
+                width_emu,
+                height_emu,
+            } => {
+                let x0 = self.x.position(c1)
+                    + sheetcore::pic::clamp_cell_offset_scaled_px(
+                        p.off[0],
+                        self.x.axis.size(c1) * page_scale,
+                        sx,
+                    );
+                let y0 = self.y.position(r1)
+                    + sheetcore::pic::clamp_cell_offset_scaled_px(
+                        p.off[1],
+                        self.y.axis.size(r1) * page_scale,
+                        sy,
+                    );
+                let w = ((width_emu.max(0) as f32) * emu_scale * page_scale).max(1.0 * sx);
+                let h = ((height_emu.max(0) as f32) * emu_scale * page_scale).max(1.0 * sx);
+                Rect::from_min_size(egui::pos2(x0, y0), egui::Vec2::new(w, h))
+            }
+            sheetcore::pic::PicturePlacement::Absolute {
+                x_emu,
+                y_emu,
+                width_emu,
+                height_emu,
+            } => {
+                let x_px = (x_emu.max(0) as f32) * emu_scale;
+                let y_px = (y_emu.max(0) as f32) * emu_scale;
+                let x0 = self.x.abs_position(x_px);
+                let y0 = self.y.abs_position(y_px);
+                let w = ((width_emu.max(0) as f32) * emu_scale * page_scale).max(1.0 * sx);
+                let h = ((height_emu.max(0) as f32) * emu_scale * page_scale).max(1.0 * sx);
+                Rect::from_min_size(egui::pos2(x0, y0), egui::Vec2::new(w, h))
+            }
+        }
+    }
+
+    /// Converts a dragged/resized screen rectangle back into updated `(rect, off, placement)`
+    /// while preserving the picture's `PicturePlacement` variant and respecting `zoom`,
+    /// `row_density`, frozen/split panes, scroll, and page scale.
+    pub(super) fn picture_drag_result(
+        &self,
+        before: &sheetcore::pic::Picture,
+        screen_rect: Rect,
+        is_move: bool,
+    ) -> ((u32, u32, u32, u32), [i64; 4], sheetcore::pic::PicturePlacement) {
+        let zx = self.zoom.max(0.01);
+        let zy = self.row_zoom().max(0.01);
+        let page_scale = self.page.map_or(1.0, |pg| pg.scale.max(0.01));
+        let sx = zx * page_scale;
+        let sy = zy * page_scale;
+        let emu_per_px = sheetcore::pic::EMU_PER_PX as f32;
+        let x0 = screen_rect.left();
+        let y0 = screen_rect.top();
+        let x1 = screen_rect.right().max(x0 + 1.0);
+        let y1 = screen_rect.bottom().max(y0 + 1.0);
+        let c1 = self.x.index_at(x0).min(16_383);
+        let r1 = self.y.index_at(y0).min(1_048_575);
+        let c2 = self.x.index_at(x1).min(16_383);
+        let r2 = self.y.index_at(y1).min(1_048_575);
+        let clamp_off = |delta: f32, cell_sz: f32, scale: f32| -> i64 {
+            let clamped = delta.clamp(0.0, cell_sz.max(0.0));
+            (clamped * emu_per_px / scale).round() as i64
+        };
+        let dx1 = clamp_off(x0 - self.x.position(c1), self.x.axis.size(c1) * page_scale, sx);
+        let dy1 = clamp_off(y0 - self.y.position(r1), self.y.axis.size(r1) * page_scale, sy);
+        let dx2 = clamp_off(x1 - self.x.position(c2), self.x.axis.size(c2) * page_scale, sx);
+        let dy2 = clamp_off(y1 - self.y.position(r2), self.y.axis.size(r2) * page_scale, sy);
+        let derived_rect = (r1, c1, r2.max(r1), c2.max(c1));
+        let derived_off = [dx1, dy1, dx2, dy2];
+
+        match before.placement {
+            sheetcore::pic::PicturePlacement::TwoCell { edit_as } => (
+                derived_rect,
+                derived_off,
+                sheetcore::pic::PicturePlacement::TwoCell { edit_as },
             ),
-            egui::pos2(
-                self.x.position(c2) + offset(p.off[2]),
-                self.y.position(r2) + offset(p.off[3]),
-            ),
-        )
+            sheetcore::pic::PicturePlacement::OneCell {
+                width_emu,
+                height_emu,
+            } => {
+                let (next_w, next_h) = if is_move {
+                    (
+                        width_emu.max(sheetcore::pic::MIN_PICTURE_EMU),
+                        height_emu.max(sheetcore::pic::MIN_PICTURE_EMU),
+                    )
+                } else {
+                    (
+                        ((x1 - x0) * emu_per_px / (zx * page_scale))
+                            .round()
+                            .max(sheetcore::pic::MIN_PICTURE_EMU as f32) as i64,
+                        ((y1 - y0) * emu_per_px / (zx * page_scale))
+                            .round()
+                            .max(sheetcore::pic::MIN_PICTURE_EMU as f32) as i64,
+                    )
+                };
+                (
+                    derived_rect,
+                    derived_off,
+                    sheetcore::pic::PicturePlacement::OneCell {
+                        width_emu: next_w,
+                        height_emu: next_h,
+                    },
+                )
+            }
+            sheetcore::pic::PicturePlacement::Absolute {
+                width_emu,
+                height_emu,
+                ..
+            } => {
+                let next_x = (self.x.abs_sheet_px_at(x0) * emu_per_px / zx)
+                    .round()
+                    .max(0.0) as i64;
+                let next_y = (self.y.abs_sheet_px_at(y0) * emu_per_px / zx)
+                    .round()
+                    .max(0.0) as i64;
+                let (next_w, next_h) = if is_move {
+                    (
+                        width_emu.max(sheetcore::pic::MIN_PICTURE_EMU),
+                        height_emu.max(sheetcore::pic::MIN_PICTURE_EMU),
+                    )
+                } else {
+                    (
+                        ((x1 - x0) * emu_per_px / (zx * page_scale))
+                            .round()
+                            .max(sheetcore::pic::MIN_PICTURE_EMU as f32) as i64,
+                        ((y1 - y0) * emu_per_px / (zx * page_scale))
+                            .round()
+                            .max(sheetcore::pic::MIN_PICTURE_EMU as f32) as i64,
+                    )
+                };
+                (
+                    derived_rect,
+                    derived_off,
+                    sheetcore::pic::PicturePlacement::Absolute {
+                        x_emu: next_x,
+                        y_emu: next_y,
+                        width_emu: next_w,
+                        height_emu: next_h,
+                    },
+                )
+            }
+        }
     }
 
     pub(super) fn chart_rect_for(

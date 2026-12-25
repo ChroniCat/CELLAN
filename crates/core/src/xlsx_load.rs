@@ -2463,9 +2463,13 @@ fn parse_section(
     let mut local_col_has_xf: Vec<bool> = Vec::new();
     let mut row_has_xf = false;
     let mut default_row_ht = default_row_ht_hint.unwrap_or(15.0f32);
-    let mut default_row_px: Option<f32> = default_row_ht_hint
-        .filter(|&ht| ht > 0.0 && (ht - 15.0).abs() > 0.05)
-        .map(crate::layout::pt_to_px);
+    let mut default_row_px: Option<f32> = default_row_ht_hint.map(|ht| {
+        if ht <= 0.0 {
+            0.0
+        } else {
+            crate::layout::pt_to_px(ht)
+        }
+    });
     let expected_root = match typ {
         calamine::SheetType::WorkSheet => "worksheet",
         calamine::SheetType::ChartSheet => "chartsheet",
@@ -2504,23 +2508,24 @@ fn parse_section(
                     "sheetFormatPr" if !in_data => {
                         let mut zero_height = false;
                         for a in e.attributes().flatten() {
-                            match a.key.as_ref() {
-                                "zeroHeight" if matches!(a.value.as_ref(), "1" | "true") => {
+                            let key = a.key.as_ref();
+                            if key == "zeroHeight" || key.ends_with(":zeroHeight") {
+                                if a.value.as_ref() == "1" || a.value.eq_ignore_ascii_case("true") {
                                     zero_height = true;
                                 }
-                                "defaultRowHeight" => {
-                                    if let Ok(pt) = a.value.parse::<f32>()
-                                        && pt > 0.0
-                                    {
-                                        default_row_ht = pt;
-                                        default_row_px = Some(crate::layout::pt_to_px(pt));
-                                    }
+                            } else if key == "defaultRowHeight" || key.ends_with(":defaultRowHeight") {
+                                if let Ok(pt) = a.value.parse::<f32>()
+                                    && pt.is_finite()
+                                    && pt > 0.0
+                                {
+                                    default_row_ht = pt;
+                                    default_row_px = Some(crate::layout::pt_to_px(pt));
                                 }
-                                _ => {}
                             }
                         }
                         if zero_height {
                             default_row_ht = 0.0;
+                            default_row_px = Some(0.0);
                         }
                     }
                     "col" if !in_data => {
@@ -2590,7 +2595,7 @@ fn parse_section(
                         if hidden {
                             dst.row_layout.hidden_rows.push(pos.0);
                         }
-                        if ht > 0.0 {
+                        if ht.is_finite() && ht > 0.0 {
                             let px = crate::layout::pt_to_px(ht);
                             let def_px = default_row_px.unwrap_or(crate::layout::DEFAULT_ROW_H);
                             if custom_ht {
@@ -2599,7 +2604,7 @@ fn parse_section(
                                 {
                                     dst.row_layout.row_heights.push((pos.0, px));
                                 }
-                            } else if (ht - default_row_ht).abs() > 0.05
+                            } else if (default_row_ht == 0.0 || (ht - default_row_ht).abs() > 0.05)
                                 && (px - def_px).abs() > 0.5
                             {
                                 dst.row_layout.row_heights.push((pos.0, px));

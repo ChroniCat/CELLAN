@@ -4028,6 +4028,7 @@ fn single_file_guest_save_as_preserves_long_chinese_table_columns_and_pictures()
         name: "公司徽标".into(),
         rot_deg: 0.0,
         crop: [0.0; 4],
+        ..Default::default()
     });
     wb.sheets[0].pictures_dirty = true;
 
@@ -4640,6 +4641,7 @@ fn encrypted_workbook_and_large_picture_sync_and_oversize_warns_guest() {
         name: "加密图".into(),
         rot_deg: 0.0,
         crop: [0.0; 4],
+        ..Default::default()
     });
     enc_wb.sheets[0].pictures_dirty = true;
     let enc_path = env.path("encrypted_pic.xlsx");
@@ -4700,6 +4702,7 @@ fn encrypted_workbook_and_large_picture_sync_and_oversize_warns_guest() {
         name: "大图225".into(),
         rot_deg: 0.0,
         crop: [0.0; 4],
+        ..Default::default()
     });
     big_wb.sheets[0].pictures_dirty = true;
     let big_path = env.path("big_pic_225.xlsx");
@@ -4754,6 +4757,7 @@ fn encrypted_workbook_and_large_picture_sync_and_oversize_warns_guest() {
         name: "超大原图".into(),
         rot_deg: 0.0,
         crop: [0.0; 4],
+        ..Default::default()
     });
     let huge_overlay = sheetcore::cell_shift_patch::CellShiftOverlay::capture(&huge_wb);
     assert_eq!(huge_overlay.skipped_pictures(), 1);
