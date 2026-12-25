@@ -10,3 +10,4 @@ core-test:core_io package_relationships::audit_parts_are_always_linked_and_remov
 core-test:core_io package_relationships::comment_authors_are_always_linked
 core-test:core_io package_relationships::query_tables_are_always_linked
 core-test:core_io package_relationships::workbooks_with_unusual_relationship_parts_survive_an_edited_save
+core-test:core_io package_relationships::a_damaged_relationship_part_hides_nothing_and_blocks_no_save

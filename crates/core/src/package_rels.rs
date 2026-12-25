@@ -84,9 +84,36 @@ pub(crate) fn parse(xml: &str) -> Result<Vec<Rel>> {
     Ok(elements(&Document::parse(xml)?)?.map(Rel::read).collect())
 }
 
-/// Like [`parse`], for readers that treat a damaged part as having no relationships.
+/// Like [`parse`], for readers. From a damaged part it takes what is still legible, so a bare `&`
+/// in one web address does not hide the comments and pictures of the sheet.
 pub(crate) fn list(xml: &str) -> Vec<Rel> {
-    parse(xml).unwrap_or_default()
+    parse(xml).unwrap_or_else(|_| scan(xml))
+}
+
+fn scan(xml: &str) -> Vec<Rel> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut found = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(tag) | Event::Empty(tag)) if tag.local_name().as_ref() == "Relationship" => {
+                let mut rel = Rel::default();
+                for attr in tag.attributes().flatten() {
+                    let value = crate::xml_text::unescape(&attr.value);
+                    match attr.key.as_ref() {
+                        "Id" => rel.id = value,
+                        "Type" => rel.kind = value,
+                        "Target" => rel.target = value,
+                        "TargetMode" => rel.external = value.trim().eq_ignore_ascii_case("External"),
+                        _ => {}
+                    }
+                }
+                found.push(rel);
+            }
+            Ok(Event::Eof) | Err(_) => return found,
+            _ => {}
+        }
+    }
 }
 
 /// The text of a relationship part, staged changes included. `None` when the part is absent.
@@ -173,8 +200,12 @@ pub(crate) fn ensure_type(xml: &str, name: &str, rel: impl FnOnce(String) -> Rel
     append(xml, &[rel(id)]).map(Some)
 }
 
-/// Links `docProps/custom.xml` from the package relationships. `None` when it already is.
+/// Links `docProps/custom.xml` from the package relationships. `None` when it already is, or when
+/// the part is damaged: that file loads and saves regardless, so the properties must not block it.
 pub(crate) fn link_custom_props(xml: &str) -> Result<Option<String>> {
+    if Document::parse(xml).is_err() {
+        return Ok(None);
+    }
     ensure_type(xml, "custom-properties", |id| Rel::office(id, "custom-properties", "docProps/custom.xml"))
 }
 

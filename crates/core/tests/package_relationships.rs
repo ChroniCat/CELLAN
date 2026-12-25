@@ -243,3 +243,26 @@ fn workbooks_with_unusual_relationship_parts_survive_an_edited_save() {
         assert!(back.audit.log.is_some(), "{how:?}");
     }
 }
+
+/// A bare `&` in a web address makes the part illegal XML. Such files still open with their
+/// comments, and still save with an audit log.
+#[test]
+fn a_damaged_relationship_part_hides_nothing_and_blocks_no_save() {
+    let dir = tempfile::tempdir().unwrap();
+    for part in [SHEET, ROOT] {
+        let (path, mut wb) = book(&dir, &part.replace('/', "_"));
+        let note = sheetcore::notes::Note { r: 0, c: 0, text: "核对".into(), author: "a".into() };
+        wb.sheets[0].notes.insert(sheetcore::model::CellRef::new(0, 0), note);
+        xlsx::save_atomic(&path, &wb).unwrap();
+        let link = r#"<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="http://a/?b=1&c=2" TargetMode="External"/></Relationships>"#;
+        let xml = decode(&fixups::read_part(&path, part).unwrap()).replace("</Relationships>", link);
+        fixups::write_parts(&path, &[(part.into(), xml.into_bytes())]).unwrap();
+        let mut wb = xlsx::load(&path).unwrap();
+        assert_eq!(wb.sheets[0].notes.len(), 1, "{part}");
+        wb.sheets[0].set(1, 0, Cell { value: Value::Number(2.0), formula: None });
+        audited(&mut wb);
+        xlsx::save_atomic(&path, &wb).unwrap_or_else(|e| panic!("{part}: {e:#}"));
+        let back = xlsx::load(&path).unwrap();
+        assert_eq!((back.sheets[0].value(1, 0), back.sheets[0].notes.len()), (Value::Number(2.0), 1), "{part}");
+    }
+}
