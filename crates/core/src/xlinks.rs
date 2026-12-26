@@ -29,6 +29,8 @@ use std::path::{Path, PathBuf};
 pub(crate) struct ExtColIndex {
     pub(crate) cols: crate::formula::fxhash::FxHashMap<(usize, u32), Vec<(u32, Value)>>,
     pub(crate) sheet_bounds: crate::formula::fxhash::FxHashMap<usize, (u32, u32)>,
+    /// Conditional indexes over these columns, kept as long as the linked values are unchanged.
+    pub(crate) derived: crate::formula::criteria_ranges::ExtDerived,
 }
 
 impl ExtColIndex {
@@ -153,7 +155,7 @@ impl ExternalCache {
         }
         #[cfg(test)]
         EXT_COL_INDEX_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let built = std::sync::Arc::new(ExtColIndex { cols, sheet_bounds });
+        let built = std::sync::Arc::new(ExtColIndex { cols, sheet_bounds, derived: Default::default() });
         if let Ok(mut wg) = self.1.write() {
             if let Some((weak, idx)) = wg.as_ref()
                 && weak.as_ptr() == ptr

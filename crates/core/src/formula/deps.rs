@@ -5689,7 +5689,7 @@ impl Deps {
             return None;
         }
         let selected = self.structural_sheets(edited, wb.sheets.len());
-        if !super::recalc_selected(wb, Some(&selected), Some(cancel), None) {
+        if !super::recalc_selected(wb, Some(&selected), Some(cancel), None, None) {
             return None;
         }
         let is_cancelled = || cancel.load(std::sync::atomic::Ordering::Relaxed);

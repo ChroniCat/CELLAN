@@ -1,0 +1,15 @@
+# Work that used to be repeated per row, per cell or per frame and is now done once.
+core-lib formula::expanding_criteria::tests::cumulative_criteria_match_reading_every_cell
+core-lib formula::expanding_criteria::tests::cumulative_totals_stop_at_the_first_matching_error
+core-lib formula::expanding_criteria::tests::one_index_serves_the_whole_cumulative_column
+core-lib formula::expanding_criteria::tests::varying_criteria_without_a_group_do_not_build_an_index_each
+core-lib formula::expanding_criteria::tests::cumulative_formulas_over_formula_columns_recalculate_after_an_edit
+core-lib formula::criteria_ranges::tests::linked_criteria_indexes_survive_recalculation_until_the_linked_values_change
+core-lib formula::criteria_ranges::tests::linked_index_memory_is_bounded
+core-lib formula::array_prefix::wave3_sumproduct_tests::wrapped_sumproduct_conditions_share_an_index_and_match_reading_each_row
+core-lib formula::calc_mode_tests::small_workbook_edit_stops_at_its_time_limit_and_can_be_finished_later
+core-lib hyperlinks::tests::spanned_lookup_finds_the_same_cells_as_reading_every_link
+app-bin comments_panel::ux_safety_onboarding_tests::editing_cells_does_not_rebuild_the_comment_list
+app-bin grid_render_cache::tests::conditional_formats_read_formula_results_instead_of_calculating_them
+app-bin ux_grid_regression_tests::moving_the_selection_does_not_parse_every_defined_name_again
+app-bin doc_io::xlinks::tests::links_are_only_kept_twice_for_a_room

@@ -1338,3 +1338,37 @@ fn item12d_bottom_tab_plus_button_inserts_after_active_sheet() {
     assert_eq!(names, vec!["Alpha", "Sheet4", "Beta", "Gamma"]);
     assert_eq!(app.sheet_idx, 1, "new sheet must be inserted immediately after active sheet");
 }
+
+#[test]
+fn moving_the_selection_does_not_parse_every_defined_name_again() {
+    let _env = crate::test_env::TestEnv::new("name-box-selection-moves");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheets.push(sheetcore::Sheet::new("Other"));
+    for k in 0..50u32 {
+        app.wb.names.push((format!("Item{k}"), None, format!("Sheet1!$B${}", k + 1)));
+    }
+    app.wb.names.push(("Second".into(), None, "Sheet1!$B$1".into()));
+    app.wb.names.push(("Mine".into(), Some(0), "$B$3".into()));
+    app.wb.names.push(("Moved".into(), None, "Other!$B$9".into()));
+    let builds = || crate::NAME_BOX_BUILDS.with(|n| n.get());
+    let select = |app: &mut SheetApp, r: u32| {
+        app.sel = (r, 1);
+        app.sel_end = (r, 1);
+        app.matching_defined_name_for_sel()
+    };
+    let before = builds();
+    assert_eq!(select(&mut app, 0).as_deref(), Some("Item0"), "the first name of a cell wins");
+    assert_eq!(select(&mut app, 2).as_deref(), Some("Mine"), "a name of this sheet wins");
+    for r in 3..50 {
+        assert_eq!(select(&mut app, r), Some(format!("Item{r}")));
+        app.doc_gen += 1;
+    }
+    assert_eq!(builds(), before + 1, "neither moving nor editing cells changes the names");
+    app.wb.names[4].2 = "Sheet1!$B$90".into();
+    app.doc_gen += 1;
+    assert_eq!(select(&mut app, 4), None);
+    assert_eq!(select(&mut app, 89).as_deref(), Some("Item4"));
+    app.sheet_idx = 1;
+    assert_eq!(select(&mut app, 8).as_deref(), Some("Moved"));
+}

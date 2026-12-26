@@ -50,9 +50,71 @@ pub fn lookup_with_hint<'a>(
     if !may_have_span {
         return None;
     }
-    map.iter()
-        .find(|(pos, link)| link.span != (0, 0) && link.covers(**pos, (r, c)))
-        .map(|(&pos, link)| (pos, link))
+    let anchor = SPANNED.with(|cache| cache.borrow_mut().index(map).find(r, c))?;
+    map.get(&anchor).map(|link| (anchor, link))
+}
+
+thread_local! {
+    static SPANNED: std::cell::RefCell<SpannedCache> = const { std::cell::RefCell::new(SpannedCache(Vec::new())) };
+}
+
+/// Links covering several cells, so that drawing a cell does not search every link of the sheet.
+/// Metadata revisions are unique, so an entry can never describe other contents.
+struct SpannedCache(Vec<(u64, SpannedLinks)>);
+
+impl SpannedCache {
+    fn index(&mut self, map: &crate::model::CellMetadata<(u32, u32), Hyperlink>) -> &SpannedLinks {
+        const SHEETS: usize = 8;
+        let rev = map.revision();
+        let at = match self.0.iter().position(|(r, _)| *r == rev) {
+            Some(at) => at,
+            None => {
+                if self.0.len() >= SHEETS {
+                    self.0.remove(0);
+                }
+                self.0.push((rev, SpannedLinks::new(map)));
+                self.0.len() - 1
+            }
+        };
+        &self.0[at].1
+    }
+}
+
+struct SpannedLinks {
+    /// Covered rectangles by first row, then first column.
+    rects: Vec<(u32, u32, u32, u32)>,
+    /// Lowest row reached by this rectangle or any before it.
+    reach: Vec<u32>,
+}
+
+impl SpannedLinks {
+    fn new(map: &crate::model::CellMetadata<(u32, u32), Hyperlink>) -> Self {
+        let mut rects: Vec<_> = map
+            .iter()
+            .filter(|(_, link)| link.span != (0, 0))
+            .map(|(&pos, link)| link.rect(pos))
+            .collect();
+        rects.sort_unstable();
+        let mut lowest = 0;
+        let reach = rects
+            .iter()
+            .map(|rect| {
+                lowest = lowest.max(rect.2);
+                lowest
+            })
+            .collect();
+        Self { rects, reach }
+    }
+
+    fn find(&self, r: u32, c: u32) -> Option<(u32, u32)> {
+        let end = self.rects.partition_point(|rect| rect.0 <= r);
+        (0..end)
+            .rev()
+            .take_while(|&i| self.reach[i] >= r)
+            .map(|i| self.rects[i])
+            .find(|rect| rect.2 >= r && rect.1 <= c && c <= rect.3)
+            .map(|rect| (rect.0, rect.1))
+    }
 }
 
 /// Full lookup for a hyperlink covering `(r, c)` (direct anchor or multi-cell span).
@@ -714,6 +776,30 @@ mod tests {
         assert!(!replaced.contains("rId1") && replaced.contains("rId2") && replaced.contains("<sheetData>"));
         let cleared = splice_links(sheet_with, None);
         assert!(!cleared.contains("<hyperlinks") && cleared.contains("<pageMargins/>"));
+    }
+
+    #[test]
+    fn spanned_lookup_finds_the_same_cells_as_reading_every_link() {
+        let mut map: crate::model::CellMetadata<(u32, u32), Hyperlink> = Default::default();
+        // Rectangles that do not overlap: tall, wide, blocks and single cells.
+        for k in 0..40u32 {
+            let span = [(0, 0), (3, 0), (0, 2), (4, 2)][k as usize % 4];
+            map.insert((k * 6, k % 5), Hyperlink { location: format!("k{k}"), span, ..Default::default() });
+        }
+        map.insert((2, 10), Hyperlink { location: "long".into(), span: (230, 0), ..Default::default() });
+        let check = |map: &crate::model::CellMetadata<(u32, u32), Hyperlink>| {
+            for r in 0..250 {
+                for c in 0..12 {
+                    let want = map.iter().find(|(pos, link)| link.covers(**pos, (r, c))).map(|(pos, _)| *pos);
+                    assert_eq!(lookup(map, r, c).map(|(pos, _)| pos), want, "({r}, {c})");
+                }
+            }
+        };
+        check(&map);
+        map.remove(&(2, 10));
+        check(&map);
+        map.insert((100, 8), Hyperlink { location: "new".into(), span: (1, 3), ..Default::default() });
+        check(&map);
     }
 
     #[test]

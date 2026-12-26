@@ -59,13 +59,26 @@ impl Drop for WorkerExitFlagGuard {
     }
 }
 
+type LinksBefore = Option<(Vec<sheetcore::xlinks::ExternalBook>, bool)>;
+
+/// The links before a change, for the room only. Holding a second handle on the cached values
+/// makes the next write copy all of them, so a workbook outside a room must not take one.
 #[inline]
-fn capture_external_links_for_poll(
-    host: &impl DocIoHost,
-) -> (Vec<sheetcore::xlinks::ExternalBook>, bool) {
+fn links_before_change(host: &impl DocIoHost) -> LinksBefore {
+    host.shares_link_changes().then(|| host.io_ref().0.wb.capture_external_links())
+}
+
+#[inline]
+fn capture_external_links_for_poll(host: &impl DocIoHost) -> LinksBefore {
     #[cfg(test)]
     TEST_THREAD_POLL_CAPTURE_CLONES.with(|c| c.set(c.get().saturating_add(1)));
-    host.io_ref().0.wb.capture_external_links()
+    links_before_change(host)
+}
+
+fn send_link_change(host: &mut impl DocIoHost, before: LinksBefore, was_shared: bool) {
+    if let Some(before) = before {
+        host.sync_external_links_meta(before, was_shared);
+    }
 }
 
 pub(crate) struct OpenTabSync {
@@ -731,10 +744,10 @@ pub(crate) fn sync_xlinks_from_open_tabs(
     ctx: Option<&egui::Context>,
 ) -> Vec<String> {
     let was_shared = host.only_shared_cell_edits();
-    let before = host.io_ref().0.wb.capture_external_links();
+    let before = links_before_change(host);
     let changed_names = sync_xlinks_from_open_tabs_inline(host);
     let out = apply_open_tab_xlink_changes(host, changed_names, ctx);
-    host.sync_external_links_meta(before, was_shared);
+    send_link_change(host, before, was_shared);
     out
 }
 
@@ -766,7 +779,7 @@ pub(crate) fn register_external_books_for_formula(
     formula: &str,
 ) -> usize {
     let was_shared = host.only_shared_cell_edits();
-    let before = host.io_ref().0.wb.capture_external_links();
+    let before = links_before_change(host);
     let mut added = 0usize;
     let books = sheetcore::xlinks::books_in_formula(formula);
     for name in books {
@@ -893,7 +906,7 @@ pub(crate) fn register_external_books_for_formula(
             added += 1;
         }
     }
-    host.sync_external_links_meta(before, was_shared);
+    send_link_change(host, before, was_shared);
     added
 }
 
@@ -1329,18 +1342,16 @@ fn start_manual_watch(
 /// 2) 未打开的本地文件交由后台外部链接线程异步读取 ZIP/XML，绝不在提交热路径阻塞 UI 线程。
 pub(crate) fn sync_external_links_after_formula_write(host: &mut impl DocIoHost) {
     let was_shared = host.only_shared_cell_edits();
-    let (filters, before) = {
+    let filters = {
         let (c, _) = host.io_ref();
         if c.wb.links.is_empty() || is_offline_binary_xlinks(c.wb) {
             return;
         }
-        (
-            sheetcore::xlinks::build_book_filters(c.wb),
-            c.wb.capture_external_links(),
-        )
+        sheetcore::xlinks::build_book_filters(c.wb)
     };
+    let before = links_before_change(host);
     let _ = sync_xlinks_from_open_tabs_inline_with_filters(host, &filters);
-    host.sync_external_links_meta(before, was_shared);
+    send_link_change(host, before, was_shared);
     let (need_disk_load, has_manual, wake) = {
         let (c, a) = host.io_mut();
         let uid = *c.doc_uid;
@@ -1528,14 +1539,14 @@ pub(crate) fn request_refresh(
         sheetcore::xlinks::build_book_filters(c.wb)
     };
     let was_shared = host.only_shared_cell_edits();
-    let before_open = host.io_ref().0.wb.capture_external_links();
+    let before_open = links_before_change(host);
     let changed = sync_open_sources(host, &filters, only);
     if !changed.is_empty() {
         host.commit_link_cache_change();
         host.invalidate_cf_stats();
         host.request_silent_bg_recalc();
     }
-    host.sync_external_links_meta(before_open, was_shared);
+    send_link_change(host, before_open, was_shared);
     let tabs = {
         let (c, _) = host.io_ref();
         c.wb.links.iter().zip(&filters).filter(|(l, bf)| {
@@ -1659,7 +1670,7 @@ pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
     let mut updated_from_bg = false;
     let mut persist_refresh = false;
     let mut bg_was_shared = false;
-    let mut bg_before: Option<(Vec<sheetcore::xlinks::ExternalBook>, bool)> = None;
+    let mut bg_before: LinksBefore = None;
 
     for delivery in pending_deliveries {
         if let WatchDelivery::Ready(res, watch) = delivery {
@@ -1677,7 +1688,7 @@ pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
             };
             if current && !res.updates.is_empty() && bg_before.is_none() {
                 bg_was_shared = host.only_shared_cell_edits();
-                bg_before = Some(capture_external_links_for_poll(host));
+                bg_before = capture_external_links_for_poll(host);
             }
             {
                 let (c, a) = host.io_mut();
@@ -1894,7 +1905,7 @@ pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
                 let tab_before = capture_external_links_for_poll(host);
                 let changed = sync_xlinks_from_open_tabs_inline_with_filters(host, &filters);
                 let _ = apply_open_tab_xlink_changes(host, changed, Some(ctx));
-                host.sync_external_links_meta(tab_before, tab_was_shared);
+                send_link_change(host, tab_before, tab_was_shared);
             }
             upsert_persistent_watch(host, &filters, Some(ctx.clone()));
             return;

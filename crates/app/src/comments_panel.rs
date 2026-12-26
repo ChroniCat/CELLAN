@@ -335,6 +335,10 @@ impl CommentStatusFilter {
 struct CommentsPanelCache {
     valid: bool,
     data_sig: (u64, u64, usize, bool, usize, u64),
+    /// Cell contents and formats the listed values were read with.
+    value_sig: u64,
+    #[cfg(test)]
+    builds: usize,
     all_items: Vec<CommentListItem>,
     haystacks: Vec<String>,
     authors: Vec<String>,
@@ -899,6 +903,36 @@ impl SheetApp {
         }
     }
 
+    fn commented_cell_value(&self, sh: &sheetcore::model::Sheet, r: u32, c: u32) -> String {
+        sh.get(r, c)
+            .filter(|cell| !cell.is_blank())
+            .map(|cell| {
+                let st = self.wb.styles.get(sh.style_of(r, c));
+                sheetcore::style::format_value_in(self.wb.date_system, &cell.value, &st.format)
+            })
+            .unwrap_or_default()
+    }
+
+    /// Reads the cell values shown on the cards again, leaving the comments themselves alone.
+    /// Returns whether a card changed its height.
+    fn refresh_comment_values(&self, items: &mut [CommentListItem]) -> bool {
+        let mut resized = false;
+        for item in items {
+            let Some(sh) = self.wb.sheets.get(item.sheet_idx) else { continue };
+            let value = self.commented_cell_value(sh, item.row, item.col);
+            if value != item.cell_value {
+                let (snip, _, _, _, _, collapsed, expanded) =
+                    CommentListItem::precompute_display_fields(&value, &item.text);
+                resized |= collapsed != item.base_height_collapsed;
+                item.cell_value = value;
+                item.cell_value_snip = snip;
+                item.base_height_collapsed = collapsed;
+                item.base_height_expanded = expanded;
+            }
+        }
+        resized
+    }
+
     /// 汇总当前工作表或整个工作簿的全部批注与线程会话（按 sheet, row, col 有序去重）
     pub(crate) fn collect_comment_items(&self, scope_all_sheets: bool) -> Vec<CommentListItem> {
         let mut items = Vec::new();
@@ -914,18 +948,7 @@ impl SheetApp {
             let keys = self.sheet_comment_keys(si);
             for (r, c) in keys {
                 let key = CellRef::new(r, c);
-                let cell_value = sh
-                    .get(r, c)
-                    .filter(|cell| !cell.is_blank())
-                    .map(|cell| {
-                        let st = self.wb.styles.get(sh.style_of(r, c));
-                        sheetcore::style::format_value_in(
-                            self.wb.date_system,
-                            &cell.value,
-                            &st.format,
-                        )
-                    })
-                    .unwrap_or_default();
+                let cell_value = self.commented_cell_value(sh, r, c);
                 let cell_addr = cell_name(r, c);
                 if let Some(tc) = sh.threads.get(&key) {
                     let text = tc.summary_text();
@@ -2314,7 +2337,9 @@ impl SheetApp {
         }
         self.comments_panel.ensure_phrases_loaded();
         let scope_all = self.comments_panel.scope_all_sheets;
-        let notes_sig: u64 = {
+        let (notes_sig, value_sig): (u64, u64) = {
+            use std::hash::{Hash, Hasher};
+            let mut values = 0xcbf2_9ce4_8422_2325u64;
             let mut h = 0xcbf2_9ce4_8422_2325u64;
             let mix = |h: &mut u64, v: u64| {
                 *h ^= v;
@@ -2328,16 +2353,20 @@ impl SheetApp {
             for si in range {
                 let sh = &self.wb.sheets[si];
                 mix(&mut h, sh.identity);
-                mix(&mut h, sh.notes.len() as u64);
-                mix(&mut h, sh.threads.len() as u64);
-                mix(&mut h, sh.cell_revision());
-                mix(&mut h, sh.display_style_revision());
+                mix(&mut h, sh.notes.revision());
+                mix(&mut h, sh.threads.revision());
+                let mut name = std::collections::hash_map::DefaultHasher::new();
+                sh.name.hash(&mut name);
+                mix(&mut h, name.finish());
+                mix(&mut values, sh.cell_revision());
+                mix(&mut values, sh.display_style_revision());
             }
-            h
+            mix(&mut values, self.doc_gen);
+            (h, values)
         };
         let data_sig = (
             self.workspace.wb_epoch,
-            self.doc_gen,
+            self.doc_uid,
             self.sheet_idx,
             scope_all,
             self.wb.sheets.len(),
@@ -2382,13 +2411,23 @@ impl SheetApp {
                 })
                 .collect();
             cache.valid = true;
+            #[cfg(test)]
+            {
+                cache.builds += 1;
+            }
             cache.data_sig = data_sig;
+            cache.value_sig = value_sig;
             cache.all_items = all_items;
             cache.haystacks = haystacks;
             cache.authors = authors;
             cache.open_threads = open_threads;
             cache.resolved_threads = resolved_threads;
             cache.filter_valid = false;
+        } else if cache.value_sig != value_sig {
+            if self.refresh_comment_values(&mut cache.all_items) {
+                cache.filter_valid = false;
+            }
+            cache.value_sig = value_sig;
         }
         if !self.comments_panel.author_filter.is_empty()
             && !cache
@@ -3753,5 +3792,42 @@ mod ux_safety_onboarding_tests {
         app.wb.sheet_mut(0).protection.as_mut().unwrap().perms.edit_objects = true;
         assert!(app.set_comment_cell(0, 0, 1, "allowed note", None, false).unwrap());
         assert_eq!(app.wb.sheet(0).notes.get(&k1).unwrap().text, "allowed note");
+    }
+
+    #[test]
+    fn editing_cells_does_not_rebuild_the_comment_list() {
+        let _env = crate::test_env::TestEnv::new("comments-list-cell-edits");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        let number = |n: f64| sheetcore::Cell { value: sheetcore::Value::Number(n), formula: None };
+        for r in 0..30u32 {
+            let note = sheetcore::notes::Note { r, c: 0, text: format!("note {r}"), author: "A".into() };
+            app.wb.sheet_mut(0).notes.insert(CellRef::new(r, 0), note);
+        }
+        app.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::Comments);
+        let draw = |app: &mut SheetApp| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.draw_comments_panel(ctx));
+        };
+        draw(&mut app);
+        assert_eq!(app.comments_panel.cache.builds, 1);
+        let empty_height = app.comments_panel.cache.card_heights[4];
+        for i in 0..5 {
+            app.wb.sheet_mut(0).set(4, 0, number(f64::from(i)));
+            app.wb.sheet_mut(0).set(200, 3, number(f64::from(i)));
+            app.doc_gen += 1;
+            draw(&mut app);
+        }
+        let cache = &app.comments_panel.cache;
+        assert_eq!(cache.builds, 1, "typing in cells must only refresh the values on the cards");
+        assert_eq!(cache.all_items[4].cell_value, "4");
+        assert!(cache.card_heights[4] > empty_height, "the card now has a line for the value");
+        // A changed comment and a renamed sheet are picked up at once.
+        app.wb.sheet_mut(0).notes.get_mut(&CellRef::new(4, 0)).unwrap().text = "changed".into();
+        app.wb.sheet_mut(0).name = "Renamed".into();
+        draw(&mut app);
+        assert_eq!(app.comments_panel.cache.builds, 2);
+        assert_eq!(app.comments_panel.cache.all_items[4].text, "changed");
+        assert_eq!(app.comments_panel.cache.all_items[4].sheet_name, "Renamed");
     }
 }

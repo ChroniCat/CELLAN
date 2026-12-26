@@ -2619,7 +2619,35 @@ fn is_plain_sp_scale(x: f64) -> bool {
 
 /// Cross-cell grouped index key for conditional `SUMPRODUCT((col1=k1)*(col2=k2)*val)` /
 /// `SUMPRODUCT(--(col1=k1), val1, val2)` patterns cached in `SharedCalcCaches`.
-pub(super) type SumProductIndexKey = (Vec<RangeKey>, Option<RangeKey>, Vec<(RangeKey, bool)>);
+pub(super) type SumProductIndexKey = (Vec<SpColumnKey>, Option<SpColumnKey>, Vec<(RangeKey, bool)>);
+/// A compared column, optionally seen through one function call such as `TEXT(…,"yyyymm")`.
+pub(super) type SpColumnKey = (RangeKey, Option<String>);
+
+/// A compared column together with the call that has to be applied to each of its cells.
+#[derive(Clone)]
+struct SpColumn<'n> {
+    key: SpColumnKey,
+    call: Option<&'n Node>,
+}
+
+/// Functions of one cell and constants that give a plain value for every input a blank can take,
+/// so a column of their results can be indexed like a stored column.
+fn sp_wrapper(id: FuncId) -> bool {
+    matches!(
+        id,
+        FuncId::Left
+            | FuncId::Right
+            | FuncId::Mid
+            | FuncId::Text
+            | FuncId::Year
+            | FuncId::Month
+            | FuncId::Day
+            | FuncId::Upper
+            | FuncId::Lower
+            | FuncId::Trim
+            | FuncId::Int
+    )
+}
 
 #[cfg(test)]
 pub(crate) static SUMPRODUCT_INDEX_BUILDS: std::sync::atomic::AtomicUsize =
@@ -3312,12 +3340,90 @@ impl Calc<'_> {
         (rows == expected_rows).then_some(rk)
     }
 
-    fn extract_sp_cmp_factor(
+    fn extract_sp_column<'n>(
         &mut self,
-        node: &Node,
+        node: &'n Node,
         si: usize,
         expected_rows: usize,
-    ) -> Option<(RangeKey, SpCmpOp, FValue)> {
+    ) -> Option<SpColumn<'n>> {
+        if let Some(rk) = self.extract_sp_range_col(node, si, expected_rows) {
+            return Some(SpColumn { key: (rk, None), call: None });
+        }
+        let Node::Func(name, args) = node else {
+            return None;
+        };
+        let (first, rest) = args.split_first()?;
+        if self.shared.is_none()
+            || !sp_wrapper(name.id())
+            || !rest.iter().all(|a| matches!(a, Node::Number(_) | Node::Text(_)))
+        {
+            return None;
+        }
+        let rk = self.extract_sp_range_col(first, si, expected_rows)?;
+        Some(SpColumn { key: (rk, Some(format!("{}{rest:?}", name.as_str()))), call: Some(node) })
+    }
+
+    /// The compared column as an index source. Results of a call are computed once per distinct
+    /// cell value; dates and codes repeat a lot.
+    fn sp_column_values(
+        &mut self,
+        column: &SpColumn<'_>,
+        range: RangeKey,
+    ) -> Option<std::sync::Arc<super::lookup_cache::SharedCondColumn>> {
+        const MAX_MEMO: usize = 65_536;
+        let Some(Node::Func(name, args)) = column.call else {
+            return self.shared_cond_col_internal(range);
+        };
+        let len = (range.3 - range.1 + 1) as usize;
+        let cells = self.materialize_range(range, len).ok()?;
+        if self.requested.is_some() || self.aborted || cells.len() != len {
+            return None;
+        }
+        let mut call: Vec<Arg> = vec![Arg::Val(FValue::Empty)];
+        for arg in &args[1..] {
+            call.push(Arg::Val(match arg {
+                Node::Number(n) => FValue::Number(*n),
+                Node::Text(t) => FValue::text(t.to_string()),
+                _ => return None,
+            }));
+        }
+        let mut memo: FxHashMap<super::CritCacheKey, FValue> = FxHashMap::default();
+        let mut results = Vec::with_capacity(len);
+        for (i, cell) in cells.iter().enumerate() {
+            if i & 4095 == 0 && self.check_abort() {
+                return None;
+            }
+            let key = super::CritCacheKey::from_fvalue(cell);
+            let value = match memo.get(&key) {
+                Some(hit) => hit.clone(),
+                None => {
+                    call[0] = Arg::Val(cell.clone());
+                    let value = functions::call_id_in(self.ctx, name.id(), name.as_str(), &call);
+                    if memo.len() < MAX_MEMO {
+                        memo.insert(key, value.clone());
+                    }
+                    value
+                }
+            };
+            if matches!(value, FValue::Error(_) | FValue::Array(_) | FValue::Lambda(_)) {
+                return None;
+            }
+            results.push((range.1 as u32 + i as u32, super::from_fvalue(&value)));
+        }
+        Some(std::sync::Arc::new(super::lookup_cache::SharedCondColumn::build_from_ext_col(
+            range.1 as u32,
+            range.3 as u32,
+            range.2 as u32,
+            &results,
+        )))
+    }
+
+    fn extract_sp_cmp_factor<'n>(
+        &mut self,
+        node: &'n Node,
+        si: usize,
+        expected_rows: usize,
+    ) -> Option<(SpColumn<'n>, SpCmpOp, FValue)> {
         let Node::Binary(op, lhs, rhs) = node else {
             return None;
         };
@@ -3330,7 +3436,7 @@ impl Calc<'_> {
             BinOp::Ge => SpCmpOp::Ge,
             _ => return None,
         };
-        if let Some(rk) = self.extract_sp_range_col(lhs, si, expected_rows) {
+        if let Some(rk) = self.extract_sp_column(lhs, si, expected_rows) {
             if self.node_uncropped_dims(rhs, si) != Some((1, 1)) {
                 return None;
             }
@@ -3340,7 +3446,7 @@ impl Calc<'_> {
             }
             return Some((rk, cmp, sv));
         }
-        if let Some(rk) = self.extract_sp_range_col(rhs, si, expected_rows) {
+        if let Some(rk) = self.extract_sp_column(rhs, si, expected_rows) {
             if self.node_uncropped_dims(lhs, si) != Some((1, 1)) {
                 return None;
             }
@@ -3353,14 +3459,14 @@ impl Calc<'_> {
         None
     }
 
-    fn collect_sp_factors(
+    fn collect_sp_factors<'n>(
         &mut self,
-        node: &Node,
+        node: &'n Node,
         si: usize,
         expected_rows: usize,
         in_mul: bool,
         coerced: bool,
-        conds: &mut Vec<(RangeKey, SpCmpOp, FValue)>,
+        conds: &mut Vec<(SpColumn<'n>, SpCmpOp, FValue)>,
         val_cols: &mut Vec<(RangeKey, bool)>,
         scale: &mut f64,
     ) -> bool {
@@ -3442,7 +3548,7 @@ impl Calc<'_> {
                 return None;
             }
         }
-        let mut conds: Vec<(RangeKey, SpCmpOp, FValue)> = Vec::new();
+        let mut conds: Vec<(SpColumn<'_>, SpCmpOp, FValue)> = Vec::new();
         let mut val_cols: Vec<(RangeKey, bool)> = Vec::new();
         let mut scale = 1.0f64;
         for node in nodes {
@@ -3467,13 +3573,13 @@ impl Calc<'_> {
         }
 
         // Partition conditions into exact-equality (`=`) columns and at most one ordered numeric column.
-        let mut eq_rks: Vec<RangeKey> = Vec::new();
+        let mut eq_rks: Vec<SpColumn<'_>> = Vec::new();
         let mut eq_vals: Vec<FValue> = Vec::new();
-        let mut ord_rk: Option<RangeKey> = None;
+        let mut ord_rk: Option<SpColumn<'_>> = None;
         let mut ord_crits: Vec<super::conditional_index::CondCrit> = Vec::new();
         for (rk, op, val) in conds {
             if op == SpCmpOp::Eq {
-                if let Some(pos) = eq_rks.iter().position(|&k| k == rk) {
+                if let Some(pos) = eq_rks.iter().position(|k| k.key == rk.key) {
                     // Duplicate `=` on same col: bail if conflicting or let fallback handle.
                     if eq_vals[pos] != val {
                         return None;
@@ -3489,8 +3595,8 @@ impl Calc<'_> {
                 if !n.is_finite() {
                     return None;
                 }
-                if let Some(existing) = ord_rk {
-                    if existing != rk {
+                if let Some(existing) = &ord_rk {
+                    if existing.key != rk.key {
                         return None;
                     }
                 } else {
@@ -3539,6 +3645,7 @@ impl Calc<'_> {
         for &rk in eq_rks
             .iter()
             .chain(ord_rk.iter())
+            .map(|c| &c.key.0)
             .chain(val_cols.iter().map(|(k, _)| k))
         {
             let cm = self.col_max_row(rk.0, rk.2 as u32);
@@ -3553,14 +3660,22 @@ impl Calc<'_> {
         let trim_rk = |rk: RangeKey| -> RangeKey {
             (rk.0, rk.1, rk.2, rk.1 + active_len as i64 - 1, rk.4)
         };
-        let eq_rks_trim: Vec<RangeKey> = eq_rks.iter().copied().map(trim_rk).collect();
-        let ord_rk_trim = ord_rk.map(trim_rk);
+        let trim_key = |c: &SpColumn<'_>| -> SpColumnKey { (trim_rk(c.key.0), c.key.1.clone()) };
+        let wrapped = eq_rks.iter().chain(&ord_rk).any(|c| c.call.is_some());
+        if wrapped && val_cols.is_empty() && rows > active_len {
+            // A call can turn the blank rows below the data into a match, such as MONTH(blank)=1.
+            return None;
+        }
         let val_cols_trim: Vec<(RangeKey, bool)> = val_cols
             .iter()
             .map(|&(rk, m)| (trim_rk(rk), m))
             .collect();
         let cache_key: SumProductIndexKey =
-            (eq_rks_trim.clone(), ord_rk_trim, val_cols_trim.clone());
+            (eq_rks.iter().map(trim_key).collect(), ord_rk.as_ref().map(trim_key), val_cols_trim.clone());
+        // Reading a column through a call pays off from the second formula on.
+        if wrapped && !self.shared.is_some_and(|s| s.sumproduct_seen_before(&cache_key)) {
+            return None;
+        }
 
         let index = if let Some(hit) = self.shared.and_then(|s| s.get_sumproduct_group(&cache_key)) {
             hit?
@@ -3573,12 +3688,12 @@ impl Calc<'_> {
             if let Some(hit) = self.shared.and_then(|s| s.get_sumproduct_group(&cache_key)) {
                 hit?
             } else {
-                let mut eq_scs = Vec::with_capacity(eq_rks_trim.len());
-                for &rk in &eq_rks_trim {
-                    eq_scs.push(self.shared_cond_col_internal(rk)?);
+                let mut eq_scs = Vec::with_capacity(eq_rks.len());
+                for column in &eq_rks {
+                    eq_scs.push(self.sp_column_values(column, trim_rk(column.key.0))?);
                 }
-                let ord_sc = match ord_rk_trim {
-                    Some(rk) => Some(self.shared_cond_col_internal(rk)?),
+                let ord_sc = match &ord_rk {
+                    Some(column) => Some(self.sp_column_values(column, trim_rk(column.key.0))?),
                     None => None,
                 };
                 let mut val_scs = Vec::with_capacity(val_cols_trim.len());
@@ -4468,6 +4583,9 @@ mod wave3_sumproduct_tests {
         }
     }
 
+    /// The index counters are shared by the whole process.
+    static COUNTERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn sumproduct_chunked_and_streaming_parity_multi_range_errors_blanks_booleans() {
         let mut wb = Workbook::new_blank();
@@ -4565,6 +4683,7 @@ mod wave3_sumproduct_tests {
 
     #[test]
     fn scaled_fractional_and_many_number_conditions_still_use_the_sumproduct_index() {
+        let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::Ordering;
 
         let rows = 1_200u32;
@@ -4604,7 +4723,64 @@ mod wave3_sumproduct_tests {
     }
 
     #[test]
+    fn wrapped_sumproduct_conditions_share_an_index_and_match_reading_each_row() {
+        let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wb = Workbook::new_blank();
+        let sh = wb.sheet_mut(0);
+        for r in 1..=1_500u32 {
+            let code = match r % 11 {
+                0 => Value::Empty,
+                1 => Value::Number(f64::from(1_000 + r)),
+                _ => Value::Text(format!("{}{r}", ["AB", "ab", "CD"][r as usize % 3]).into()),
+            };
+            sh.set(r, 0, Cell { value: code, formula: None });
+            // Blanks count as January 1900.
+            let date = if r % 13 == 0 { Value::Empty } else { Value::Number(45_000.0 + f64::from(r % 700)) };
+            sh.set(r, 1, Cell { value: date, formula: None });
+            sh.set(r, 2, Cell { value: Value::Number(f64::from(r % 50)), formula: None });
+        }
+        let templates = [
+            "SUMPRODUCT((LEFT($A$2:$A$1501,2)=\"{t}\")*$C$2:$C$1501)",
+            "SUMPRODUCT((MONTH($B$2:$B$1501)={n})*$C$2:$C$1501)",
+            "SUMPRODUCT((TEXT($B$2:$B$1501,\"yyyymm\")=\"2023{m}\")*(LEFT($A$2:$A$1501,1)=\"a\")*$C$2:$C$1501)",
+            "SUMPRODUCT((MONTH($B$2:$B$1501)={n})*(YEAR($B$2:$B$1501)>=2024)*$C$2:$C$1501)",
+            "SUMPRODUCT(--(MONTH($B$2:$B$1501)={n}))",
+            // A number never equals the text a function gives.
+            "SUMPRODUCT((LEFT($A$2:$A$1501,1)={n})*$C$2:$C$1501)",
+            // Blank rows below the data are January as well.
+            "SUMPRODUCT(--(MONTH($B$2:$B$1900)={n}))",
+        ];
+        for template in templates {
+            let shared = SharedCalcCaches::default();
+            let mut calc = Calc::new(&wb);
+            calc.shared = Some(&shared);
+            for n in 1..=12u32 {
+                let text = template
+                    .replace("{t}", ["AB", "cd", "10", ""][n as usize % 4])
+                    .replace("{n}", &n.to_string())
+                    .replace("{m}", &format!("{n:02}"));
+                let node = parse(&text).unwrap();
+                // Without shared caches every row is read.
+                let want = Calc::new(&wb).eval_node(&node, 0);
+                assert_eq!(calc.eval_node(&node, 0), want, "{text}");
+            }
+            let built = shared.shards.iter().map(|s| s.read().unwrap().sumproduct_groups.len()).sum::<usize>();
+            assert_eq!(built, usize::from(!template.contains("$1900")), "{template}");
+        }
+        // One error among the wrapped values keeps the answer an error.
+        wb.sheet_mut(0).set(700, 1, Cell { value: Value::Text("no date".into()), formula: None });
+        let shared = SharedCalcCaches::default();
+        let mut calc = Calc::new(&wb);
+        calc.shared = Some(&shared);
+        for n in 1..=3 {
+            let node = parse(&templates[1].replace("{n}", &n.to_string())).unwrap();
+            assert!(matches!(calc.eval_node(&node, 0), FValue::Error(_)));
+        }
+    }
+
+    #[test]
     fn pf_track2_indexed_sumproduct_grouped_and_ordered_parity_and_caching() {
+        let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::Ordering;
 
         let mut wb = Workbook::new_blank();

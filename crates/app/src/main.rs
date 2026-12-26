@@ -1193,7 +1193,21 @@ pub(crate) struct PageScaleCacheKey {
     pub print_area: Option<(u32, u32, u32, u32)>,
 }
 
-pub(crate) type NameBoxMatchKey = (u64, u64, u64, usize, (u32, u32, u32, u32), usize);
+pub(crate) type NameBoxMatchKey = (u64, u64, u64, usize, usize);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NAME_BOX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The defined names of one sheet by the rectangle they cover, so that moving the selection does
+/// not parse every name again.
+pub(crate) struct NameBoxMatches {
+    key: NameBoxMatchKey,
+    /// Names and sheet names the rectangles were read from; edits elsewhere leave it unchanged.
+    source: u64,
+    by_rect: HashMap<(u32, u32, u32, u32), String>,
+}
 
 /// 页面布局视图的几何：页纸尺寸、页间距、内容原点
 #[derive(Clone)]
@@ -8605,50 +8619,57 @@ impl SheetApp {
             return None;
         }
         let cur = self.sel_rect();
-        let cache_key: NameBoxMatchKey = (
+        let key: NameBoxMatchKey = (
             self.doc_uid,
             self.workspace.wb_epoch,
             self.doc_gen,
             self.sheet_idx,
-            cur,
             self.wb.names.len(),
         );
-        if let Some((k, cached)) = self.caches.name_box_match_cache.borrow().as_ref() {
-            if *k == cache_key {
-                return cached.clone();
+        let mut cache = self.caches.name_box_match_cache.borrow_mut();
+        if let Some(cached) = cache.as_mut() {
+            if cached.key == key {
+                return cached.by_rect.get(&cur).cloned();
+            }
+            if (cached.key.0, cached.key.1, cached.key.3) == (key.0, key.1, key.3)
+                && cached.source == self.name_box_source()
+            {
+                cached.key = key;
+                return cached.by_rect.get(&cur).cloned();
             }
         }
-        let mut global_hit: Option<String> = None;
-        let mut local_hit: Option<String> = None;
-        for (n, sh, body) in &self.wb.names {
-            let scope_ok = match *sh {
-                Some(si) => si == self.sheet_idx,
-                None => true,
-            };
-            if !scope_ok {
-                continue;
-            }
-            let Some((target_sh, a, b)) = self.parse_goto_target(body) else {
-                continue;
-            };
-            let resolved_sh = target_sh.or(*sh).unwrap_or(self.sheet_idx);
-            if resolved_sh != self.sheet_idx {
-                continue;
-            }
-            let rect = (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1));
-            if rect == cur {
-                if sh.is_some() {
-                    local_hit = Some(n.clone());
-                    break;
+        let mut by_rect = HashMap::new();
+        // Names of this sheet win over workbook names; within a scope the first one wins.
+        for local in [true, false] {
+            for (n, sh, body) in &self.wb.names {
+                if sh.is_some() != local || sh.is_some_and(|si| si != self.sheet_idx) {
+                    continue;
                 }
-                if global_hit.is_none() {
-                    global_hit = Some(n.clone());
+                let Some((target_sh, a, b)) = self.parse_goto_target(body) else {
+                    continue;
+                };
+                if target_sh.or(*sh).unwrap_or(self.sheet_idx) != self.sheet_idx {
+                    continue;
                 }
+                let rect = (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1));
+                by_rect.entry(rect).or_insert_with(|| n.clone());
             }
         }
-        let hit = local_hit.or(global_hit);
-        *self.caches.name_box_match_cache.borrow_mut() = Some((cache_key, hit.clone()));
+        #[cfg(test)]
+        NAME_BOX_BUILDS.with(|n| n.set(n.get() + 1));
+        let hit = by_rect.get(&cur).cloned();
+        *cache = Some(NameBoxMatches { key, source: self.name_box_source(), by_rect });
         hit
+    }
+
+    fn name_box_source(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.wb.names.hash(&mut h);
+        for sheet in &self.wb.sheets {
+            sheet.name.hash(&mut h);
+        }
+        h.finish()
     }
 
     /// 名称框下拉项直接定位：按选中的定义名称 `(scope, body)` 或表格 `(sheet, range)` 跳转，
@@ -21312,6 +21333,9 @@ impl doc_io::DocIoHost for SheetApp {
     }
     fn only_shared_cell_edits(&self) -> bool {
         SheetApp::only_shared_cell_edits(self)
+    }
+    fn shares_link_changes(&self) -> bool {
+        self.net.is_some()
     }
     fn sync_external_links_meta(
         &mut self,

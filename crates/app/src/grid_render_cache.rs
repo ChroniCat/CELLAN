@@ -2372,7 +2372,7 @@ fn eval_cfvo_formula_with<'a>(
     c0: u32,
 ) -> Option<sheetcore::Value> {
     formulas.shifted(f, r0, c0).ok().map(|node| {
-        let calc = calc.get_or_insert_with(|| sheetcore::formula::Calc::new(wb));
+        let calc = calc.get_or_insert_with(|| sheetcore::formula::Calc::new_cached(wb));
         match calc.eval_node_at(&node, sheet_idx, (r0, c0)) {
             sheetcore::formula::FValue::Number(n) => sheetcore::Value::Number(n),
             sheetcore::formula::FValue::Text(t) => sheetcore::Value::Text(t.into()),
@@ -7956,6 +7956,44 @@ mod tests {
         rules.stat_area = 100_000;
         assert!(!rules.allow_dup_fallback(false), "large stat_area must never trigger sync Dup fallback");
         assert!(rules.allow_dup_fallback(true), "dumping mode may evaluate synchronously");
+    }
+
+    #[test]
+    fn conditional_formats_read_formula_results_instead_of_calculating_them() {
+        let _env = crate::test_env::TestEnv::new("cf-reads-formula-results");
+        let ctx = egui::Context::default();
+        let mut app = crate::shared_perf_tests::start(&ctx);
+        let sh = app.wb.sheet_mut(0);
+        for r in 0..40u32 {
+            // The stored results differ from what the formulas would give, so the source shows.
+            sh.set(r, 3, sheetcore::Cell { value: sheetcore::Value::Number(5.0), formula: Some("=ROW()".into()) });
+        }
+        sh.cf.dxfs.push(cf::Dxf { fill: Some([255, 0, 0]), ..Default::default() });
+        sh.cf.blocks.push(cf::CfBlock {
+            ranges: vec![(0, 3, 39, 3)],
+            rules: vec![cf::CfRule {
+                priority: 1,
+                stop: false,
+                kind: cf::CfKind::Expr { formula: "=COUNTIF($D$1:$D$40,$D1)=40".into(), dxf: 0 },
+            }],
+            pivot: false,
+        });
+        let mut frame = eframe::Frame::_new_kittest();
+        for _ in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| eframe::App::update(&mut *app, ctx, &mut frame));
+        }
+        let shown = &app.caches.cf_cache.as_ref().expect("formats were evaluated").1;
+        for r in 0..10 {
+            assert_eq!(shown.get(&(r, 3)).and_then(|o| o.fill), Some([255, 0, 0]), "row {r}");
+        }
+
+        let mut formulas = sheetcore::formula::RuleFormulas::default();
+        let limit = eval_cfvo_formula_with(&app.wb, 0, &mut formulas, &mut None, "=MAX($D$1:$D$40)", 0, 0);
+        assert_eq!(limit, Some(sheetcore::Value::Number(5.0)));
     }
 
     #[test]

@@ -1295,15 +1295,10 @@ impl SheetApp {
                 }
             }
             if !updates.is_empty() {
-                let mut charts: Vec<Chart> = self.wb.sheets[self.sheet_idx]
-                    .charts
-                    .iter()
-                    .cloned()
-                    .collect();
+                let charts = &mut self.wb.sheets[self.sheet_idx].charts;
                 for (ci, ch) in updates {
                     charts[ci] = ch;
                 }
-                self.wb.sheets[self.sheet_idx].charts = SharedList::from(charts);
             }
             self.store_chart_refresh_cache(
                 cache_key,
@@ -1356,15 +1351,10 @@ impl SheetApp {
             }
         }
         if !updates.is_empty() {
-            let mut charts: Vec<Chart> = self.wb.sheets[self.sheet_idx]
-                .charts
-                .iter()
-                .cloned()
-                .collect();
+            let charts = &mut self.wb.sheets[self.sheet_idx].charts;
             for (ci, ch) in updates {
                 charts[ci] = ch;
             }
-            self.wb.sheets[self.sheet_idx].charts = SharedList::from(charts);
         }
         self.store_chart_refresh_cache(
             cache_key,

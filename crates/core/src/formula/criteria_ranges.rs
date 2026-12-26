@@ -9,6 +9,69 @@ use super::{
     value::Array,
 };
 
+/// Indexes over one snapshot of a linked workbook. Every recalculation used to build them again
+/// although linked values only change on a refresh. They live inside that snapshot's column index,
+/// so other contents can never be answered from them.
+#[derive(Debug, Default)]
+pub(crate) struct ExtDerived {
+    columns: ExtMemo<super::ExtCondRangeKey, super::lookup_cache::SharedCondColumn>,
+    ordered: ExtMemo<ExtOrderedKey, conditional_index::BuiltOrdered>,
+    grouped: ExtMemo<ExtGroupedKey, functions::BuiltGroups>,
+    grouped_ordered: ExtMemo<super::ExtGroupedOrderedKey, conditional_index::BuiltGroupedOrdered>,
+}
+
+type ExtOrderedKey = (Option<super::ExtCondRangeKey>, super::ExtCondRangeKey, bool);
+type ExtGroupedKey = (Option<super::ExtCondRangeKey>, Vec<super::ExtCondRangeKey>, Vec<bool>);
+
+/// A few recently built indexes, limited by the number of rows they describe.
+#[derive(Debug)]
+struct ExtMemo<K, V>(std::sync::Mutex<Vec<(K, usize, std::sync::Arc<V>)>>);
+
+impl<K, V> Default for ExtMemo<K, V> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
+impl<K: PartialEq, V> ExtMemo<K, V> {
+    const MAX_ENTRIES: usize = 24;
+    const MAX_ROWS: usize = 4_000_000;
+
+    fn get(&self, key: &K) -> Option<std::sync::Arc<V>> {
+        let entries = self.0.lock().ok()?;
+        entries.iter().find(|(k, _, _)| k == key).map(|(_, _, v)| v.clone())
+    }
+
+    fn put(&self, key: K, rows: usize, value: &std::sync::Arc<V>) {
+        let Ok(mut entries) = self.0.lock() else { return };
+        if rows > Self::MAX_ROWS || entries.iter().any(|(k, _, _)| *k == key) {
+            return;
+        }
+        while entries.len() >= Self::MAX_ENTRIES
+            || entries.iter().map(|(_, n, _)| n).sum::<usize>() + rows > Self::MAX_ROWS
+        {
+            entries.remove(0);
+        }
+        entries.push((key, rows, value.clone()));
+    }
+
+    fn get_or_build(
+        index: Option<&Self>,
+        key: K,
+        rows: usize,
+        build: impl FnOnce() -> Option<V>,
+    ) -> Option<std::sync::Arc<V>> {
+        if let Some(hit) = index.and_then(|memo| memo.get(&key)) {
+            return Some(hit);
+        }
+        let built = std::sync::Arc::new(build()?);
+        if let Some(memo) = index {
+            memo.put(key, rows, &built);
+        }
+        Some(built)
+    }
+}
+
 impl Calc<'_> {
     pub(super) fn ifs_range_key(&mut self, node: &Node, si: usize) -> Option<RangeKey> {
         if let Some(rr) = self.resolve_range_node(node, si) {
@@ -922,9 +985,16 @@ impl Calc<'_> {
         }
         let col_idx = self.wb.links[li].cache.col_index();
         let slice = col_idx.col_slice(slot, col, r1, r2);
-        let built = std::sync::Arc::new(
-            super::lookup_cache::SharedCondColumn::build_from_ext_col(r1, r2, col, slice),
-        );
+        let built = match col_idx.derived.columns.get(&key) {
+            Some(hit) => hit,
+            None => {
+                let built = std::sync::Arc::new(
+                    super::lookup_cache::SharedCondColumn::build_from_ext_col(r1, r2, col, slice),
+                );
+                col_idx.derived.columns.put(key, built.len, &built);
+                built
+            }
+        };
         if let Some(shared) = self.shared {
             shared.put_ext_cond_col(key, built.clone());
         }
@@ -1245,6 +1315,10 @@ impl Calc<'_> {
         let amt_key = amt_idx.map(|i| ext_keys[i]);
         let amt_sc = amt_idx.map(|i| &cond_cols_all[i]);
         let n_rows = cond_scs.first().map_or(0, |c| c.len);
+        // Keys name their snapshot by address, which is only meaningful inside that snapshot.
+        let one_book = ext_keys.iter().all(|k| k.0 == ext_keys[0].0);
+        let columns = one_book.then(|| self.wb.links[ext_refs[0].0].cache.col_index());
+        let derived = columns.as_ref().map(|c| &c.derived);
 
         let mut ans: Option<FValue> = None;
 
@@ -1255,6 +1329,16 @@ impl Calc<'_> {
             && amt_sc.is_none_or(|v| !v.has_error && !v.has_non_finite)
         {
             let need_mm = matches!(function, 4 | 5);
+            let build_ordered = || {
+                let key = (amt_key, cond_keys[0], need_mm);
+                ExtMemo::get_or_build(derived.map(|d| &d.ordered), key, n_rows, || {
+                    conditional_index::BuiltOrdered::build_from_cond(
+                        &cond_scs[0],
+                        amt_sc.map(std::sync::Arc::as_ref),
+                        need_mm,
+                    )
+                })
+            };
             let ordered = if let Some(s) = self.shared {
                 if let Some(hit) = s.get_ext_ordered(amt_key, cond_keys[0], need_mm) {
                     Some(hit)
@@ -1266,12 +1350,7 @@ impl Calc<'_> {
                     if let Some(hit) = s.get_ext_ordered(amt_key, cond_keys[0], need_mm) {
                         Some(hit)
                     } else {
-                        let built = conditional_index::BuiltOrdered::build_from_cond(
-                            &cond_scs[0],
-                            amt_sc.map(std::sync::Arc::as_ref),
-                            need_mm,
-                        )
-                        .map(std::sync::Arc::new);
+                        let built = build_ordered();
                         if let Some(ref b) = built {
                             s.put_ext_ordered(amt_key, cond_keys[0], need_mm, b.clone());
                         }
@@ -1279,12 +1358,7 @@ impl Calc<'_> {
                     }
                 }
             } else {
-                conditional_index::BuiltOrdered::build_from_cond(
-                    &cond_scs[0],
-                    amt_sc.map(std::sync::Arc::as_ref),
-                    need_mm,
-                )
-                .map(std::sync::Arc::new)
+                build_ordered()
             };
             if let Some(ord) = ordered
                 && ord.supports(function)
@@ -1355,6 +1429,20 @@ impl Calc<'_> {
                 && let Some(interval) = conditional_index::fold_numeric_bounds(&ord_crits)
             {
                 let go_key = (amt_key, exact_eks.clone(), exact_num.clone(), oek);
+                let build_grouped_ordered = || {
+                    let memo = derived.map(|d| &d.grouped_ordered);
+                    ExtMemo::get_or_build(memo, go_key.clone(), n_rows, || {
+                        conditional_index::BuiltGroupedOrdered::build_from_cond_cols(
+                            &exact_scs,
+                            &exact_num,
+                            &cond_scs[oci],
+                            amt_sc.map(std::sync::Arc::as_ref),
+                            262_144,
+                            self.cancel,
+                            self.deadline,
+                        )
+                    })
+                };
                 let built = if let Some(s) = self.shared {
                     if let Some(hit) = s.get_ext_grouped_ordered(&go_key) {
                         Some(hit)
@@ -1365,33 +1453,15 @@ impl Calc<'_> {
                         if let Some(hit) = s.get_ext_grouped_ordered(&go_key) {
                             Some(hit)
                         } else {
-                            let b = conditional_index::BuiltGroupedOrdered::build_from_cond_cols(
-                                &exact_scs,
-                                &exact_num,
-                                &cond_scs[oci],
-                                amt_sc.map(std::sync::Arc::as_ref),
-                                262_144,
-                                self.cancel,
-                                self.deadline,
-                            )
-                            .map(std::sync::Arc::new);
+                            let b = build_grouped_ordered();
                             if let Some(ref arc) = b {
-                                s.put_ext_grouped_ordered(go_key, arc.clone());
+                                s.put_ext_grouped_ordered(go_key.clone(), arc.clone());
                             }
                             b
                         }
                     }
                 } else {
-                    conditional_index::BuiltGroupedOrdered::build_from_cond_cols(
-                        &exact_scs,
-                        &exact_num,
-                        &cond_scs[oci],
-                        amt_sc.map(std::sync::Arc::as_ref),
-                        262_144,
-                        self.cancel,
-                        self.deadline,
-                    )
-                    .map(std::sync::Arc::new)
+                    build_grouped_ordered()
                 };
                 if let Some(go) = built {
                     ans = go.query(function, &exact_crits, interval);
@@ -1429,6 +1499,19 @@ impl Calc<'_> {
                 }
             }
             if ok {
+                let build_grouped = || {
+                    let key = (amt_key, cond_keys.to_vec(), numeric.clone());
+                    ExtMemo::get_or_build(derived.map(|d| &d.grouped), key, n_rows, || {
+                        functions::BuiltGroups::build_from_cond_cols(
+                            cond_scs,
+                            amt_sc.map(std::sync::Arc::as_ref),
+                            &numeric,
+                            262_144,
+                            self.cancel,
+                            self.deadline,
+                        )
+                    })
+                };
                 let built = if let Some(s) = self.shared {
                     if let Some(hit) = s.get_ext_grouped(amt_key, cond_keys, &numeric) {
                         Some(hit)
@@ -1440,15 +1523,7 @@ impl Calc<'_> {
                         if let Some(hit) = s.get_ext_grouped(amt_key, cond_keys, &numeric) {
                             Some(hit)
                         } else {
-                            let g = functions::BuiltGroups::build_from_cond_cols(
-                                cond_scs,
-                                amt_sc.map(std::sync::Arc::as_ref),
-                                &numeric,
-                                262_144,
-                                self.cancel,
-                                self.deadline,
-                            )
-                            .map(std::sync::Arc::new);
+                            let g = build_grouped();
                             if let Some(ref b) = g {
                                 s.put_ext_grouped(
                                     amt_key,
@@ -1461,15 +1536,7 @@ impl Calc<'_> {
                         }
                     }
                 } else {
-                    functions::BuiltGroups::build_from_cond_cols(
-                        cond_scs,
-                        amt_sc.map(std::sync::Arc::as_ref),
-                        &numeric,
-                        262_144,
-                        self.cancel,
-                        self.deadline,
-                    )
-                    .map(std::sync::Arc::new)
+                    build_grouped()
                 };
                 if let Some(g) = built {
                     ans = g.answer_typed(function, &crits);
@@ -1794,5 +1861,77 @@ mod tests {
             let exp2 = wb.sheets[0].get(i, 9).map(|c| c.value.clone());
             assert_eq!(got2, exp2, "2-col sparse SUMIFS mismatch at row {i}");
         }
+    }
+
+    #[test]
+    fn linked_criteria_indexes_survive_recalculation_until_the_linked_values_change() {
+        use crate::model::{Cell, Value, Workbook};
+        use crate::xlinks::{ExternalBook, ExternalCache};
+        let rows = 600u32;
+        let source = |bump: f64| {
+            let mut cache = std::collections::BTreeMap::new();
+            for r in 1..=rows {
+                cache.insert((0, r, 0), Value::Text(format!("ID{}", r % 40).into()));
+                cache.insert((0, r, 1), Value::Number(f64::from(r % 9)));
+                cache.insert((0, r, 2), Value::Number(f64::from(r % 100) + bump));
+            }
+            ExternalCache::from_map(cache)
+        };
+        let mut wb = Workbook::new_blank();
+        wb.links.push(ExternalBook {
+            index: 1,
+            target: "src.xlsx".into(),
+            sheets: vec!["Data".into()],
+            cache: source(0.0),
+            ..Default::default()
+        });
+        wb.sheet_mut(0).set(0, 1, Cell { value: Value::Number(3.0), formula: None });
+        for i in 1..=20u32 {
+            let id = Value::Text(format!("ID{i}").into());
+            wb.sheet_mut(0).set(i, 0, Cell { value: id, formula: None });
+            let args = format!("[1]Data!$A$2:$A$601,A{},[1]Data!$B$2:$B$601,", i + 1);
+            let sum = format!("=SUMIFS([1]Data!$C$2:$C$601,{args}$B$1)");
+            let count = format!("=COUNTIFS({args}\">=\"&$B$1)");
+            wb.sheet_mut(0).set(i, 3, Cell { value: Value::Empty, formula: Some(sum.into()) });
+            wb.sheet_mut(0).set(i, 4, Cell { value: Value::Empty, formula: Some(count.into()) });
+        }
+        let verify = |wb: &Workbook, level: f64, bump: f64| {
+            for i in 1..=20u32 {
+                let mine = (1..=rows).filter(|r| r % 40 == i).map(|r| (f64::from(r % 9), f64::from(r % 100) + bump));
+                let sum: f64 = mine.clone().filter(|(b, _)| *b == level).map(|(_, c)| c).sum();
+                let count = mine.filter(|(b, _)| *b >= level).count() as f64;
+                assert_eq!(wb.sheet(0).value(i, 3), Value::Number(sum), "sum {i}");
+                assert_eq!(wb.sheet(0).value(i, 4), Value::Number(count), "count {i}");
+            }
+        };
+        let kept = |wb: &Workbook| {
+            let index = wb.links[0].cache.col_index();
+            let grouped = index.derived.grouped.0.lock().unwrap();
+            let ordered = index.derived.grouped_ordered.0.lock().unwrap();
+            assert!(!grouped.is_empty() && !ordered.is_empty());
+            (std::sync::Arc::as_ptr(&grouped[0].2), std::sync::Arc::as_ptr(&ordered[0].2))
+        };
+        crate::formula::recalc_all(&mut wb);
+        verify(&wb, 3.0, 0.0);
+        let first = kept(&wb);
+        wb.sheet_mut(0).set(0, 1, Cell { value: Value::Number(5.0), formula: None });
+        crate::formula::recalc_all(&mut wb);
+        verify(&wb, 5.0, 0.0);
+        assert_eq!(kept(&wb), first, "the same linked values must not be indexed again");
+        wb.links[0].cache = source(1.0);
+        crate::formula::recalc_all(&mut wb);
+        verify(&wb, 5.0, 1.0);
+    }
+
+    #[test]
+    fn linked_index_memory_is_bounded() {
+        let memo: super::ExtMemo<usize, usize> = super::ExtMemo::default();
+        for k in 0..100 {
+            memo.put(k, 1_000_000, &std::sync::Arc::new(k));
+        }
+        assert_eq!(memo.0.lock().unwrap().len(), 4);
+        assert!(memo.get(&99).is_some() && memo.get(&0).is_none());
+        memo.put(200, super::ExtMemo::<usize, usize>::MAX_ROWS + 1, &std::sync::Arc::new(1));
+        assert!(memo.get(&200).is_none());
     }
 }

@@ -5144,7 +5144,21 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     let mut close = false;
                     let mut pick: Option<NameBoxPick> = None;
                     let pop_pos = egui::pos2(nb.left(), nb.bottom() + 2.0);
-                    let entries = visible_name_box_entries(&host.ctx().wb, host.ctx().sheet_idx);
+                    let entries = {
+                        let st = host.ctx();
+                        let key = (st.doc_uid, st.workspace.wb_epoch, st.doc_gen, st.sheet_idx);
+                        let slot = egui::Id::new("name_list_entries");
+                        type Entries = std::sync::Arc<Vec<(String, NameBoxPick)>>;
+                        type Cached = ((u64, u64, u64, usize), Entries);
+                        match ctx.data(|d| d.get_temp::<Cached>(slot)) {
+                            Some((k, entries)) if k == key => entries,
+                            _ => {
+                                let entries = Entries::new(visible_name_box_entries(st.wb, st.sheet_idx));
+                                ctx.data_mut(|d| d.insert_temp::<Cached>(slot, (key, entries.clone())));
+                                entries
+                            }
+                        }
+                    };
                     let area = egui::Area::new(egui::Id::new("name_list"))
                         .fixed_pos(pop_pos)
                         .order(egui::Order::Foreground)
@@ -5194,6 +5208,11 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     }
                     if close {
                         host.ctx_mut().editor.name_dropdown = false;
+                        ctx.data_mut(|d| {
+                            d.remove::<((u64, u64, u64, usize), std::sync::Arc<Vec<(String, NameBoxPick)>>)>(
+                                egui::Id::new("name_list_entries"),
+                            )
+                        });
                     }
                 }
 

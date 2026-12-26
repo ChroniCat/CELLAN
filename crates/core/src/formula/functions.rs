@@ -775,7 +775,7 @@ fn canonical_group_bits(n: f64) -> u64 {
 }
 
 #[inline]
-fn push_group_num(buf: &mut Vec<u8>, n: f64) {
+pub(super) fn push_group_num(buf: &mut Vec<u8>, n: f64) {
     buf.push(0u8);
     buf.extend_from_slice(&canonical_group_bits(n).to_le_bytes());
 }
@@ -788,7 +788,7 @@ fn push_group_text_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 #[inline]
-fn push_group_text_cached_tls(buf: &mut Vec<u8>, text: &str) {
+pub(super) fn push_group_text_cached_tls(buf: &mut Vec<u8>, text: &str) {
     GROUP_TEXT_KEY_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         if let Some(bytes) = cache.get(text) {
@@ -805,7 +805,7 @@ fn push_group_text_cached_tls(buf: &mut Vec<u8>, text: &str) {
 }
 
 #[inline]
-fn push_group_text_build(
+pub(super) fn push_group_text_build(
     buf: &mut Vec<u8>,
     cache: &mut FxHashMap<std::sync::Arc<str>, Box<[u8]>>,
     s: std::sync::Arc<str>,

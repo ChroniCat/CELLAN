@@ -16,7 +16,8 @@ mod scalar_batch;
 mod dependency_batch;
 pub(crate) mod lookup_cache;
 mod conditional_index;
-mod criteria_ranges;
+pub(crate) mod criteria_ranges;
+mod expanding_criteria;
 mod image_call;
 mod func_id;
 pub(crate) mod fxhash;
@@ -2191,6 +2192,11 @@ struct SharedCacheShard {
     grouped: FxHashMap<(Option<RangeKey>, Vec<RangeKey>, Vec<bool>), std::sync::Arc<functions::BuiltGroups>>,
     ordered: FxHashMap<(Option<RangeKey>, RangeKey, bool), std::sync::Arc<conditional_index::BuiltOrdered>>,
     grouped_ordered: FxHashMap<GroupedOrderedKey, std::sync::Arc<conditional_index::BuiltGroupedOrdered>>,
+    sumproduct_seen: FxHashSet<array_prefix::SumProductIndexKey>,
+    expanding: FxHashMap<
+        expanding_criteria::ExpandingKey,
+        Option<std::sync::Arc<expanding_criteria::ExpandingIndex>>,
+    >,
     sumproduct_groups: FxHashMap<
         array_prefix::SumProductIndexKey,
         Option<std::sync::Arc<array_prefix::SumProductGroupIndex>>,
@@ -2880,6 +2886,42 @@ impl SharedCalcCaches {
         }
     }
 
+    fn get_expanding(
+        &self,
+        key: &expanding_criteria::ExpandingKey,
+    ) -> Option<Option<std::sync::Arc<expanding_criteria::ExpandingIndex>>> {
+        self.shard_of(key).read().ok()?.expanding.get(key).cloned()
+    }
+
+    fn put_expanding(
+        &self,
+        key: expanding_criteria::ExpandingKey,
+        built: Option<std::sync::Arc<expanding_criteria::ExpandingIndex>>,
+    ) {
+        if self.exclude_cols.is_some() && key.any_range(|r| self.is_excluded_range(r)) {
+            return;
+        }
+        if let Ok(mut g) = self.shard_of(&key).write() {
+            if g.expanding.len() >= 8 {
+                g.expanding.clear();
+            }
+            g.expanding.entry(key).or_insert(built);
+        }
+    }
+
+    /// Whether another formula of this pass already asked for this index; remembers the question.
+    fn sumproduct_seen_before(&self, key: &array_prefix::SumProductIndexKey) -> bool {
+        let Ok(mut g) = self.shard_of(key).write() else { return false };
+        if g.sumproduct_groups.contains_key(key) || g.sumproduct_seen.contains(key) {
+            return true;
+        }
+        if g.sumproduct_seen.len() >= 256 {
+            g.sumproduct_seen.clear();
+        }
+        g.sumproduct_seen.insert(key.clone());
+        false
+    }
+
     fn get_sumproduct_group(
         &self,
         key: &array_prefix::SumProductIndexKey,
@@ -2893,8 +2935,7 @@ impl SharedCalcCaches {
         built: Option<std::sync::Arc<array_prefix::SumProductGroupIndex>>,
     ) {
         if self.exclude_cols.is_some()
-            && (key.0.iter().any(|r| self.is_excluded_range(r))
-                || key.1.as_ref().is_some_and(|r| self.is_excluded_range(r))
+            && (key.0.iter().chain(&key.1).any(|(r, _)| self.is_excluded_range(r))
                 || key.2.iter().any(|(r, _)| self.is_excluded_range(r)))
         {
             return;
@@ -3344,9 +3385,9 @@ impl SharedCalcCaches {
                         && !crs.iter().any(&touches_range)
                         && !touches_range(or)
                 });
+                g.expanding.retain(|key, _| !key.any_range(&touches_range));
                 g.sumproduct_groups.retain(|(eqs, ord, vals), _| {
-                    !eqs.iter().any(&touches_range)
-                        && !ord.as_ref().is_some_and(&touches_range)
+                    !eqs.iter().chain(ord).any(|(rk, _)| touches_range(rk))
                         && !vals.iter().any(|(rk, _)| touches_range(rk))
                 });
                 g.ets_models.retain(|(vrk, trk, _, _, _), _| {
@@ -3865,6 +3906,9 @@ pub struct Calc<'a> {
     expanding_lookup_ranges: FxHashMap<(usize, i64), Option<(i64, i64)>>,
     expanding_sumif_prefixes: FxHashMap<(RangeKey, RangeKey, CritCacheKey), Vec<f64>>,
     expanding_sumif_floats: usize,
+    /// Whole-column indexes of cumulative `COUNTIFS`/`SUMIFS`/... formulas.
+    expanding_ifs:
+        FxHashMap<expanding_criteria::ExpandingKey, Option<std::sync::Arc<expanding_criteria::ExpandingIndex>>>,
     /// Per-recalc cached pivot source column scans for `GETPIVOTDATA`.
     pivot_src_col_scans: FxHashMap<(usize, u32, u32, u32), grouped::PivotSrcColScan>,
     /// Per-Calc cache of fitted ETS models (`FORECAST.ETS*`), backed by `SharedCalcCaches::ets_models`.
@@ -4417,6 +4461,7 @@ impl<'a> Calc<'a> {
             expanding_lookup_ranges: FxHashMap::default(),
             expanding_sumif_prefixes: FxHashMap::default(),
             expanding_sumif_floats: 0,
+            expanding_ifs: FxHashMap::default(),
             pivot_src_col_scans: FxHashMap::default(),
             ets_cache: FxHashMap::default(),
             agg_hits: 0,
@@ -9508,8 +9553,21 @@ impl<'a> Calc<'a> {
             }
             return value;
         }
-        if let Some(value) =
-            self.try_eval_expanding_single_if(id, si2, rr, sum_spec, &cond_crit, &key.crit)
+        if let Some(value) = self
+            .try_eval_expanding_single_if(id, si2, rr, sum_spec, &cond_crit, &key.crit)
+            .or_else(|| {
+                let (function, amounts) = match id {
+                    FuncId::CountIf => (1, None),
+                    FuncId::SumIf => (0, Some(sum_spec.unwrap_or(range_tuple))),
+                    _ => return None,
+                };
+                self.try_eval_expanding_ifs(
+                    function,
+                    amounts,
+                    &[range_tuple],
+                    std::slice::from_ref(&cond_crit),
+                )
+            })
         {
             if let Some(start) = t0 {
                 prof_record(&format!("{name}#expand"), start.elapsed().as_secs_f64());
@@ -14288,22 +14346,8 @@ impl<'a> Calc<'a> {
         let r1 = rr.a_row;
         let r2 = rr.b_row;
         let col = rr.a_col;
-        let anchor_key = (si, r1, col);
-        // Require at least two distinct end rows on the same `(si, r1, col)` anchor so a
-        // standalone small formula like `=COUNTIF($A$2:A5, "x")` never scans a 50k-row column.
-        match self.expanding_cond_ends.get(&anchor_key).copied() {
-            Some(None) => {} // Already confirmed expanding!
-            Some(Some(prev_r2)) if prev_r2 != r2 => {
-                self.expanding_cond_ends.insert(anchor_key, None);
-            }
-            Some(Some(_)) => return None,
-            None => {
-                if self.expanding_cond_ends.len() >= 1024 {
-                    self.expanding_cond_ends.clear();
-                }
-                self.expanding_cond_ends.insert(anchor_key, Some(r2));
-                return None;
-            }
+        if !self.is_expanding_anchor(si, r1, col, r2) {
+            return None;
         }
 
         // Validate sum_spec alignment when SUMIF has an explicit sum_range.
@@ -18054,6 +18098,16 @@ impl<'a> Calc<'a> {
             return Some(with_blank_tail(v));
         }
 
+        {
+            let (amounts, conditions) = split_ranges(function, &key.ranges)?;
+            if let Some(v) = self.try_eval_expanding_ifs(function, amounts, conditions, &crits) {
+                return Some(with_blank_tail(v));
+            }
+            if self.aborted {
+                return Some(FValue::Error(ErrKind::Value));
+            }
+        }
+
         let cycle_hits_before = self.local_cycle_hits;
         let sparse_average = if id == FuncId::AverageIf {
             self.sparse_single_if_typed(
@@ -20957,7 +21011,19 @@ impl<'a> Calc<'a> {
             };
         }
         let args = self.function_args_named(id, name, nodes, si);
+        if self.stop_before_large_array(&args) {
+            return FValue::Error(ErrKind::Value);
+        }
         functions::call_id_in(self.ctx, id, name, &args)
+    }
+
+    /// Loops over whole arrays do not look at the clock, so look before starting a long one.
+    #[inline]
+    fn stop_before_large_array<A: std::borrow::Borrow<Arg>>(&mut self, args: &[A]) -> bool {
+        const LONG: usize = 65_536;
+        (self.deadline.is_some() || self.cancel.is_some())
+            && args.iter().any(|a| a.borrow().slice().len() >= LONG)
+            && self.check_abort()
     }
 
     #[cfg(test)]
@@ -21232,6 +21298,9 @@ impl<'a> Calc<'a> {
         let left = self.operand_block(l, si);
         let right = self.operand_block(r, si);
         self.crop_floor = prev_floor;
+        if self.stop_before_large_array(&[&left, &right]) {
+            return FValue::Error(ErrKind::Value);
+        }
         apply_binary_args(op, &left, &right)
     }
 
@@ -24898,7 +24967,7 @@ pub fn mark_pending(wb: &mut Workbook, deps: &deps::Deps, seeds: &[deps::CellKey
 /// 增量重算：只算受影响的公式单元格，其余用缓存值。
 /// 返回实际重算的格子数。
 pub fn recalc_dirty(wb: &mut Workbook, deps: &deps::Deps, seeds: &[deps::CellKey]) -> usize {
-    recalc_dirty_impl(wb, deps, seeds, None, false).unwrap_or_default()
+    recalc_dirty_impl(wb, deps, seeds, None, None).unwrap_or_default()
 }
 
 /// A cancelled worker snapshot must be discarded; a completed snapshot is ready to publish.
@@ -24908,7 +24977,7 @@ pub fn recalc_dirty_cancelable(
     seeds: &[deps::CellKey],
     cancel: &std::sync::atomic::AtomicBool,
 ) -> bool {
-    recalc_dirty_impl(wb, deps, seeds, Some(cancel), false).is_some()
+    recalc_dirty_impl(wb, deps, seeds, Some(cancel), None).is_some()
 }
 
 /// Reuse the recorded footprint or seed its actual owner when a materialized
@@ -25388,9 +25457,14 @@ fn recalc_dirty_impl(
     deps: &deps::Deps,
     seeds: &[deps::CellKey],
     cancel: Option<&std::sync::atomic::AtomicBool>,
-    small_interactive: bool,
+    // Only for an edit waiting on the UI thread: stop there and let the background repeat the work.
+    deadline: Option<std::time::Instant>,
 ) -> Option<usize> {
-    let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    let small_interactive = deadline.is_some();
+    let cancelled = || {
+        cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+    };
     if cancelled() { return None; }
     if wb.calc_manual {
         normalize_displayed_seeds(wb, seeds);
@@ -25429,7 +25503,7 @@ fn recalc_dirty_impl(
             return None;
         }
         let count = wb.sheets.iter().map(|s| s.formula_count()).sum();
-        return recalc_all_force_impl(wb, cancel, None).then_some(count);
+        return recalc_selected(wb, None, cancel, deadline, None).then_some(count);
     };
     let seeds = seeds.as_ref();
     let mut order = deps.edit_closure_vec_for_wb(wb, seeds, cancel)?;
@@ -25511,14 +25585,14 @@ fn recalc_dirty_impl(
         let Ok(changed_tails) = apply_dirty_results_local(wb, deps, chain_batch.values) else {
             functions::set_now_snapshot(prev_now);
             let count = wb.sheets.iter().map(|s| s.formula_cells().count()).sum();
-            return recalc_all_force_impl(wb, cancel, None).then_some(count);
+            return recalc_selected(wb, None, cancel, deadline, None).then_some(count);
         };
         if has_local_spill_priority_conflict(wb, &spill_snap.array_footprints)
             || detect_local_spill_unblock(wb, &spill_snap.old_shapes).1
         {
             functions::set_now_snapshot(prev_now);
             let count = wb.sheets.iter().map(|s| s.formula_cells().count()).sum();
-            return recalc_all_force_impl(wb, cancel, None).then_some(count);
+            return recalc_selected(wb, None, cancel, deadline, None).then_some(count);
         }
         if changed_tails.is_empty() {
             update_wb_runtime_cycles_incremental(wb, all_touched, &snapshot_cycle_cells());
@@ -25583,6 +25657,7 @@ fn recalc_dirty_impl(
                 calc.scope = Some(&dirty);
                 calc.fast_scope = fast_scope.as_ref();
                 calc.cancel = cancel;
+                calc.deadline = deadline;
                 calc.deps_watch = Some(deps::DynamicWatchTarget::Deps(deps));
                 calc.shared = Some(&shared_caches);
                 calc.volatile_values = std::mem::take(&mut volatile_values);
@@ -25608,7 +25683,7 @@ fn recalc_dirty_impl(
             if !write_dirty_results(wb, results) {
                 functions::set_now_snapshot(prev_now);
                 let count = wb.sheets.iter().map(|s| s.formula_cells().count()).sum();
-                return recalc_all_force_impl(wb, cancel, None).then_some(count);
+                return recalc_selected(wb, None, cancel, deadline, None).then_some(count);
             }
             last_count = order.len();
             // An acyclic closure is exact after a single dependency-evaluated pass.
@@ -25654,7 +25729,7 @@ fn recalc_dirty_impl(
         }
         all_touched.extend(order.iter().copied());
         let hop_cycle_hits_before = cycle_hit_count();
-        let parallel = if profile_enabled() || displayed {
+        let parallel = if profile_enabled() || displayed || small_interactive {
             None
         } else {
             dependency_batch::dirty(wb, &order, &dirty, &shared_caches, eval_ctx, cancel)
@@ -25674,6 +25749,7 @@ fn recalc_dirty_impl(
                     calc.scope = Some(&dirty);
                     calc.fast_scope = fast_scope.as_ref();
                     calc.cancel = cancel;
+                    calc.deadline = deadline;
                     calc.deps_watch = Some(deps::DynamicWatchTarget::Deps(deps));
                     calc.shared = Some(&shared_caches);
                     calc.batch_results = Some(BatchResults {
@@ -25717,6 +25793,7 @@ fn recalc_dirty_impl(
             calc.scope = Some(&dirty);
             calc.fast_scope = fast_scope.as_ref();
             calc.cancel = cancel;
+            calc.deadline = deadline;
             calc.deps_watch = Some(deps::DynamicWatchTarget::Deps(deps));
             calc.shared = Some(&shared_caches);
             calc.volatile_values = std::mem::take(&mut volatile_values);
@@ -25747,7 +25824,7 @@ fn recalc_dirty_impl(
         let Ok(changed_tails) = apply_dirty_results_local(wb, deps, results) else {
             functions::set_now_snapshot(prev_now);
             let count = wb.sheets.iter().map(|s| s.formula_cells().count()).sum();
-            return recalc_all_force_impl(wb, cancel, None).then_some(count);
+            return recalc_selected(wb, None, cancel, deadline, None).then_some(count);
         };
         // Guard 1 & Guard 2: fall back to full recalc on row-major spill priority conflict
         // or when a shrinking/vanishing spill may unblock another `(0, 0)` anchor on the sheet.
@@ -25756,7 +25833,7 @@ fn recalc_dirty_impl(
         {
             functions::set_now_snapshot(prev_now);
             let count = wb.sheets.iter().map(|s| s.formula_cells().count()).sum();
-            return recalc_all_force_impl(wb, cancel, None).then_some(count);
+            return recalc_selected(wb, None, cancel, deadline, None).then_some(count);
         }
         if !changed_tails.is_empty() {
             shared_caches.invalidate_cells(&changed_tails);
@@ -25778,7 +25855,7 @@ fn recalc_dirty_impl(
         if hop + 1 == 8 {
             functions::set_now_snapshot(prev_now);
             let count = wb.sheets.iter().map(|s| s.formula_cells().count()).sum();
-            return recalc_all_force_impl(wb, cancel, None).then_some(count);
+            return recalc_selected(wb, None, cancel, deadline, None).then_some(count);
         }
         shared_caches.invalidate_cells(&order);
         dirty = next_dirty;
@@ -25878,6 +25955,12 @@ fn sequence_needs_budget(
 }
 
 pub const INTERACTIVE_FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+
+/// A small workbook is recalculated before the next frame so its results never lag behind typing.
+/// One formula can still build a million values there; past this limit it moves to the background.
+/// Unoptimized builds need many times longer for the same formulas.
+const SMALL_BOOK_BUDGET: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(debug_assertions) { 1_000 } else { 20 });
 
 fn eval_formula_seeds_until(
     wb: &mut Workbook,
@@ -26486,7 +26569,14 @@ fn recalc_interactive_plan_inner(
     if deps_ready
         && total_cells <= 1_200
         && !wb.sheets.iter().any(|sh| sh.spill_shapes.values().any(large_spill))
-        && recalc_dirty_impl(wb, deps, seeds, None, true).is_some()
+        && recalc_dirty_impl(
+            wb,
+            deps,
+            seeds,
+            None,
+            Some(std::time::Instant::now() + SMALL_BOOK_BUDGET),
+        )
+        .is_some()
     {
         return Complete;
     }
@@ -26860,12 +26950,13 @@ pub fn recalc_all_force_impl(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     progress: Option<(&std::sync::atomic::AtomicUsize, &std::sync::atomic::AtomicUsize)>,
 ) -> bool {
-    recalc_selected(wb,None,cancel,progress)
+    recalc_selected(wb, None, cancel, None, progress)
 }
 
 fn recalc_selected(
     wb: &mut Workbook, selected: Option<&[bool]>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
+    deadline: Option<std::time::Instant>,
     progress: Option<(&std::sync::atomic::AtomicUsize, &std::sync::atomic::AtomicUsize)>,
 ) -> bool {
     use std::sync::atomic::Ordering;
@@ -27007,7 +27098,8 @@ fn recalc_selected(
                 done.store(0, Ordering::Relaxed);
             }
         }
-        let run_parallel = !wb.precision_as_displayed
+        let run_parallel = deadline.is_none()
+            && !wb.precision_as_displayed
             && !profile_enabled()
             && (!wb.calc_iterate || _pass == 0)
             && iter_subset.is_none();
@@ -27069,6 +27161,7 @@ fn recalc_selected(
                     calc.scope = scope.as_ref();
                 }
                 calc.cancel = cancel;
+                calc.deadline = deadline;
                 calc.shared = Some(&shared_caches);
                 if selected.is_none() {
                     calc.deps_watch = Some(deps::DynamicWatchTarget::Recorder(&watch_recorder));
@@ -27286,7 +27379,7 @@ fn recalc_selected(
                     sub_order.sort_unstable();
                     remove_cycle_cells(&sub_order);
                     let local_cycle_hits_before = cycle_hit_count();
-                    let sub_parallel = if profile_enabled() {
+                    let sub_parallel = if profile_enabled() || deadline.is_some() {
                         None
                     } else {
                         dependency_batch::dirty(
@@ -27312,6 +27405,7 @@ fn recalc_selected(
                                 calc.scope = Some(&affected);
                                 calc.fast_scope = fast_scope.as_ref();
                                 calc.cancel = cancel;
+                                calc.deadline = deadline;
                                 calc.shared = Some(&shared_caches);
                                 if selected.is_none() {
                                     calc.deps_watch =
@@ -27356,6 +27450,7 @@ fn recalc_selected(
                         calc.scope = Some(&affected);
                         calc.fast_scope = fast_scope.as_ref();
                         calc.cancel = cancel;
+                        calc.deadline = deadline;
                         calc.shared = Some(&shared_caches);
                         if selected.is_none() {
                             calc.deps_watch =
@@ -28451,7 +28546,7 @@ pub fn recalc_sheet_with_progress(
     let before_shapes = wb.sheets[sheet].spill_shapes.clone();
     let mut mask = vec![false; wb.sheets.len()];
     mask[sheet] = true;
-    let completed = recalc_selected(wb, Some(&mask), cancel, eff_progress);
+    let completed = recalc_selected(wb, Some(&mask), cancel, None, eff_progress);
     if completed {
         pending_sheets.remove(&sheet);
         if wb.sheets.len() > 1
@@ -28536,6 +28631,23 @@ mod calc_mode_tests {
             formula: Some("=A1*2".into()),
         });
         wb
+    }
+
+    #[test]
+    fn small_workbook_edit_stops_at_its_time_limit_and_can_be_finished_later() {
+        let mut wb = book();
+        let formula = "=SUM(--(MOD(ROW($1:$300000),7)=A1))";
+        wb.sheets[0].set(0, 2, Cell { value: crate::Value::Empty, formula: Some(formula.into()) });
+        recalc_all_force(&mut wb);
+        let before = (wb.sheets[0].value(0, 1), wb.sheets[0].value(0, 2));
+        let deps = deps::Deps::build(&wb);
+        wb.sheets[0].set(0, 0, Cell { value: crate::Value::Number(6.0), formula: None });
+        let limit = std::time::Instant::now() + std::time::Duration::from_millis(2);
+        assert_eq!(recalc_dirty_impl(&mut wb, &deps, &[(0, 0, 0)], None, Some(limit)), None);
+        assert_eq!(wb.sheets[0].value(0, 2), before.1, "an interrupted formula must not leave an error");
+        assert!(recalc_dirty_impl(&mut wb, &deps, &[(0, 0, 0)], None, None).is_some());
+        assert_eq!(wb.sheets[0].value(0, 1), crate::Value::Number(12.0));
+        assert_eq!(wb.sheets[0].value(0, 2), crate::Value::Number(42_857.0));
     }
 
     #[test]

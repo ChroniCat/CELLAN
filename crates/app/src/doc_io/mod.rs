@@ -192,6 +192,8 @@ pub(crate) trait DocIoHost {
     fn invalidate_cf_stats(&mut self);
     fn commit_link_cache_change(&mut self);
     fn only_shared_cell_edits(&self) -> bool { false }
+    /// Whether a room may need the links as they were before a change.
+    fn shares_link_changes(&self) -> bool { false }
     fn sync_external_links_meta(
         &mut self,
         _before: (Vec<sheetcore::xlinks::ExternalBook>, bool),

@@ -1666,7 +1666,7 @@ impl SheetApp {
                                     c,
                                     |f, r0, c0| {
                                         formulas.shifted(f, r0, c0).ok().map(|node| {
-                                            let calc = calc.get_or_insert_with(|| sheetcore::formula::Calc::new(&self.wb));
+                                            let calc = calc.get_or_insert_with(|| sheetcore::formula::Calc::new_cached(&self.wb));
                                             match calc.eval_node_at(&node, si, (r, c)) {
                                                 sheetcore::formula::FValue::Number(n) => sheetcore::Value::Number(n),
                                                 sheetcore::formula::FValue::Text(t) => sheetcore::Value::Text(t.into()),
@@ -1811,7 +1811,7 @@ impl SheetApp {
                                     prev_ran_formula = true;
                                     formulas.shifted(f, r0, c0).ok().map(|node| {
                                         let calc = calc.get_or_insert_with(|| {
-                                            sheetcore::formula::Calc::new(&self.wb)
+                                            sheetcore::formula::Calc::new_cached(&self.wb)
                                         });
                                         match calc.eval_node_at(&node, si, (r, c)) {
                                             sheetcore::formula::FValue::Number(n) => sheetcore::Value::Number(n),

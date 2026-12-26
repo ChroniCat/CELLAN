@@ -1323,3 +1323,21 @@ fn biff8_offline_links_block_open_tab_sync_watch_refresh_and_cross_tab_prop_unti
     assert_eq!(app.wb.links[0].cache.get(&(0, 0, 0)), Some(&Value::Number(999.0)));
     assert!(app.wb.links[0].refreshed);
 }
+
+#[test]
+fn links_are_only_kept_twice_for_a_room() {
+    let _env = crate::test_env::TestEnv::new("xlinks-no-second-handle");
+    let ctx = egui::Context::default();
+    let mut app = crate::SheetApp::new_with_context(&ctx, None);
+    app.wb.links.push(sheetcore::xlinks::ExternalBook {
+        index: 1,
+        target: "src.xlsx".into(),
+        cache: sheetcore::xlinks::ExternalCache::from_map([((0, 0, 0), Value::Number(1.0))].into()),
+        ..Default::default()
+    });
+    // A second handle makes the next write copy every linked value.
+    assert!(links_before_change(&*app).is_none());
+    app.net = Some(crate::net::host_for_test(1, "H", "doc", "links").0);
+    let before = links_before_change(&*app).expect("a room needs the earlier links");
+    assert_eq!(before.0, app.wb.links);
+}
