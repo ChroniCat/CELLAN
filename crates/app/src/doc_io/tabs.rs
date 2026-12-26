@@ -1843,7 +1843,7 @@ pub(crate) fn can_rename_tab(host: &impl DocIoHost, uid: u64) -> Result<(), Stri
         )
         .into());
     }
-    if tasks.reorder.is_some() || (is_active && pivot_running) || parked_pivot {
+    if tasks.has_unfinished_edit() || (is_active && pivot_running) || parked_pivot {
         return Err(crate::i18n::pick(
             "正在处理后台任务，完成后再重命名",
             "Cannot rename while a background task is running",
@@ -2490,7 +2490,7 @@ pub(crate) fn reload_tab_from_disk(host: &mut impl DocIoHost, uid: u64) -> bool 
             || tasks.open_rx.is_some()
             || tasks.open_path.is_some()
             || tasks.csv_export.is_some()
-            || tasks.reorder.is_some()
+            || tasks.has_unfinished_edit()
         {
             Err(crate::i18n::pick(
                 "当前正在执行文件或后台任务，请稍后再重新加载",
@@ -2739,7 +2739,7 @@ pub(crate) fn request_close_tab<H: DocIoHost>(host: &mut H, idx: usize) {
                 *c.doc_uid,
                 c.wb.dirty,
                 c.tasks.saving.is_some(),
-                c.tasks.reorder.is_some() || pivot_running
+                c.tasks.has_unfinished_edit() || pivot_running
                     || c.net.as_ref().is_some_and(|n| n.has_pending_host_writes()),
                 active_delegated,
                 active_covers,
@@ -2748,7 +2748,8 @@ pub(crate) fn request_close_tab<H: DocIoHost>(host: &mut H, idx: usize) {
                 doc.core.doc_uid,
                 doc.core.wb.dirty,
                 doc.core.tasks.saving.is_some(),
-                doc.core.tasks.reorder.is_some() || doc.state.calc.parked_pivot.is_some()
+                doc.core.tasks.has_unfinished_edit() || doc.state.calc.parked_pivot.is_some()
+                    || !doc.state.calc.waiting_undo.is_empty()
                     || doc.core.net.as_ref().is_some_and(|n| n.has_pending_host_writes()),
                 crate::collab_session::is_doc_delegated_collab_client(
                     doc.core.doc_uid,

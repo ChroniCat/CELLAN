@@ -877,6 +877,7 @@ fn m6_contract_large_history_at_batch_boundary() {
             "{}",
             app.status
         );
+        app.drain_long_edit();
         assert_eq!(app.undo.depth(), (1, 0));
         for (step, expected) in ["mixed", "MiXeD", "mixed"].into_iter().enumerate() {
             if step != 0 {

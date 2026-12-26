@@ -180,6 +180,22 @@ impl ShiftStylePaletteRef {
     }
 }
 
+/// Workbook style IDs of the palette applied last, filled while its cells are applied.
+struct InternedShiftStyles {
+    /// Weak, so the styles of an old patch can go. The address cannot be used again meanwhile.
+    palette: std::sync::Weak<[ShiftStylePaletteEntry]>,
+    /// The table the IDs belong to, see [`crate::style::StyleTable::snapshot_id`].
+    table: u64,
+    ids: Vec<Option<u16>>,
+}
+
+thread_local! {
+    static INTERNED: std::cell::RefCell<Option<InternedShiftStyles>> = const { std::cell::RefCell::new(None) };
+    /// Styles looked up by content.
+    #[cfg(test)]
+    static STYLES_INTERNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn hydrate_cells_palette(
     cells: &mut [ShiftCell],
     palette: Vec<ShiftStylePaletteEntry>,
@@ -670,8 +686,26 @@ impl ShiftCell {
     }
 
     /// Restore an explicit format, including theme/pattern/quotePrefix, for a winning cell write.
+    /// A room patch is applied cell by cell, so the ID of a palette entry is remembered from
+    /// its first use for as long as the workbook's table only grows.
     pub fn apply_style(&self, wb: &mut Workbook, forward: bool) {
-        self.apply_style_with_palette(wb, forward, self.palette_ref.as_slice(), None);
+        let Some(palette) = &self.palette_ref.0 else {
+            return self.apply_style_with_palette(wb, forward, &[], None);
+        };
+        INTERNED.with_borrow_mut(|last| {
+            let known = match last {
+                Some(known) if known.table == wb.styles.snapshot_id()
+                    && std::ptr::eq(known.palette.as_ptr(), Arc::as_ptr(palette)) => known,
+                _ => last.insert(InternedShiftStyles {
+                    palette: Arc::downgrade(palette),
+                    table: 0,
+                    ids: vec![None; palette.len()],
+                }),
+            };
+            self.apply_style_with_palette(wb, forward, palette, Some(&mut known.ids));
+            // Adding a style may give a shared table a new identity. Its earlier IDs stay.
+            known.table = wb.styles.snapshot_id();
+        });
     }
 
     /// Intern on first use in the actual replay direction. Unreferenced entries
@@ -694,6 +728,8 @@ impl ShiftCell {
         let id = if let Some(i) = idx {
             palette.get(i as usize).map(|(s, extras)| {
                 let mut intern = || {
+                    #[cfg(test)]
+                    STYLES_INTERNED.with(|n| n.set(n.get() + 1));
                     let ex = extras.clone().unwrap_or_default();
                     wb.styles
                         .intern_with_ext(s.clone(), ex.theme, ex.pattern, ex.quote)
@@ -3239,6 +3275,63 @@ mod palette_perf_tests {
             assert_eq!(replica.styles.len(), count + 1);
             let id = replica.sheet(0).explicit_style_of(0, 0).unwrap();
             assert_eq!(replica.styles.get(id), &styles[usize::from(forward)]);
+        }
+    }
+
+    #[test]
+    fn perf_stalls_styles_resolved_once_per_patch_equal_the_cell_by_cell_result() {
+        let patch = |marks: [fn(&mut CellStyle); 3]| {
+            let before = Workbook::new_blank();
+            let mut after = before.clone();
+            for r in 0..90u32 {
+                let mut style = CellStyle::default();
+                marks[(r % 3) as usize](&mut style);
+                let id = after.styles.intern_with_ext(style, Default::default(), None, r % 3 == 1);
+                after.sheets[0].set_style(r, 0, id);
+            }
+            ConditionalPastePatch::between(&before, &after, 0, false, false).unwrap()
+        };
+        let patches = [
+            patch([|s| s.bold = true, |s| s.italic = true, |s| s.wrap = true]),
+            patch([|s| s.underline = true, |s| s.locked = false, |s| s.bold = true]),
+        ];
+        // Two workbooks grown apart from one table, so that equal IDs mean different styles.
+        let mut one = Workbook::new_blank();
+        let mut other = one.clone();
+        one.styles.intern(CellStyle { wrap: true, ..Default::default() });
+        other.styles.intern(CellStyle { strikethrough: true, ..Default::default() });
+        let mut books = [one, other];
+        let mut each = books.clone();
+        for forward in [true, false, true] {
+            for patch in &patches {
+                for (book, direct) in books.iter_mut().zip(&mut each) {
+                    // A snapshot being saved shares the table when the first style arrives.
+                    let snapshot = book.clone();
+                    let looked_up = STYLES_INTERNED.with(|n| n.get());
+                    for cell in &patch.cells {
+                        cell.apply_style(book, forward);
+                    }
+                    assert!(STYLES_INTERNED.with(|n| n.get()) <= looked_up + 3);
+                    drop(snapshot);
+                    for cell in &patch.cells {
+                        cell.apply_style_with_palette(direct, forward, cell.palette_ref.as_slice(), None);
+                    }
+                    for r in 0..90 {
+                        let id = book.sheet(0).explicit_style_of(r, 0);
+                        assert_eq!(id, direct.sheet(0).explicit_style_of(r, 0), "row {r}, forward {forward}");
+                    }
+                    assert_eq!(book.styles.len(), direct.styles.len());
+                }
+                // Cells of both workbooks in turn never pick up each other's IDs.
+                for cell in &patch.cells {
+                    for (book, direct) in books.iter_mut().zip(&mut each) {
+                        cell.apply_style(book, forward);
+                        cell.apply_style_with_palette(direct, forward, cell.palette_ref.as_slice(), None);
+                        let id = book.sheet(0).explicit_style_of(cell.row, 0);
+                        assert_eq!(id, direct.sheet(0).explicit_style_of(cell.row, 0));
+                    }
+                }
+            }
         }
     }
 

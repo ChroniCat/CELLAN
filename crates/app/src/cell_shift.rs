@@ -2145,7 +2145,7 @@ impl SheetApp {
         res.is_ok()
     }
 
-    fn workbook_mutation_fingerprint(&self) -> u64 {
+    pub(super) fn workbook_mutation_fingerprint(&self) -> u64 {
         let peer_clock = self.doc.collab.peer.as_ref().map_or(0, |p| p.clock);
         crate::collab_session::workbook_mutation_fingerprint(
             &self.wb,
@@ -2965,6 +2965,7 @@ impl SheetApp {
                 _ => false,
             };
         let mut skip_wb_matches = false;
+        let mut fresh_paste = false;
         let canonical = if cache_eligible {
             let fp = self.workbook_mutation_fingerprint();
             let cached = self.doc.collab.shift_intro.host_validated_room_tx.take();
@@ -3004,11 +3005,14 @@ impl SheetApp {
                                 return Err("目标行列或关联内容已由其他成员修改，请重新操作".into());
                             }
                         }
-                        _ => Arc::new(
-                            patch
+                        _ => {
+                            let next = patch
                                 .canonical_forward(&self.wb)
-                                .ok_or("工作簿状态已变更，请重新执行操作")?,
-                        ),
+                                .ok_or("工作簿状态已变更，请重新执行操作")?;
+                            // As above: this has just compared the whole request.
+                            fresh_paste = matches!(next, RoomTxPatch::ConditionalPaste(_));
+                            Arc::new(next)
+                        }
                     }
                 } else {
                     patch
@@ -3068,6 +3072,14 @@ impl SheetApp {
                         return Err("分类汇总区域或关联内容已由其他成员修改，请重新操作".into());
                     }
                 }
+                RoomTxPatch::ConditionalPaste(_) => {
+                    // A sort's digest reads its whole range, so compare it only once.
+                    let next = patch
+                        .canonical_forward(&self.wb)
+                        .ok_or("工作簿状态已变更，请重新执行操作")?;
+                    fresh_paste = true;
+                    Arc::new(next)
+                }
                 _ => Arc::new(
                     patch
                         .canonical_forward(&self.wb)
@@ -3077,7 +3089,8 @@ impl SheetApp {
         } else {
             patch
         };
-        self.check_room_tx_inner(site, phase, &canonical, skip_wb_matches)?;
+        // `canonical_forward` leaves the formula results a sort relied on unchecked.
+        self.check_room_tx_parts(site, phase, &canonical, skip_wb_matches || fresh_paste, skip_wb_matches)?;
         Ok(canonical)
     }
 
@@ -3417,6 +3430,17 @@ impl SheetApp {
         patch: &RoomTxPatch,
         skip_wb_matches: bool,
     ) -> Result<(), String> {
+        self.check_room_tx_parts(site, phase, patch, skip_wb_matches, skip_wb_matches)
+    }
+
+    fn check_room_tx_parts(
+        &self,
+        site: u32,
+        phase: CellShiftPhase,
+        patch: &RoomTxPatch,
+        skip_wb_matches: bool,
+        skip_formula_values: bool,
+    ) -> Result<(), String> {
         if self.doc.calc.deps_pending {
             return Err("工作簿正在建立依赖关系，请稍后重试".into());
         }
@@ -3447,7 +3471,7 @@ impl SheetApp {
                         return Err("排序区域包含就地高级筛选隐藏行，请先清除高级筛选".into());
                     }
                     if phase == CellShiftPhase::Forward && (self.reorder_formula_results_pending(p.destination, rect)
-                        || (!skip_wb_matches && !p.reorder_formula_values_match(&self.wb))) {
+                        || (!skip_formula_values && !p.reorder_formula_values_match(&self.wb))) {
                         return Err("数据重排所依据的公式结果已改变，请重新执行".into());
                     }
                 }

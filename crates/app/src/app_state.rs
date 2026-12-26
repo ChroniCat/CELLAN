@@ -1364,6 +1364,8 @@ pub(crate) struct DataDialogsState {
     pub(crate) split_confirm: Option<(u64, usize)>,
     pub(crate) dedup_dlg: Option<DedupDlg>,
     pub(crate) adv_filter_dlg: Option<AdvFilterDlg>,
+    /// Matching rows of a long list being looked up for the dialog.
+    pub(crate) adv_filter_job: Option<crate::app_dialogs::AdvFilterJob>,
     pub(crate) st_dlg: Option<SubtotalDlg>,
     pub(crate) ff_dlg: Option<FlashDlg>,
     pub(crate) cs_dlg: Option<ConsDlg>,
@@ -1553,6 +1555,7 @@ impl DialogsState {
         self.data.split_confirm = None;
         self.data.dedup_dlg = None;
         self.data.adv_filter_dlg = None;
+        self.data.adv_filter_job = None;
         self.data.st_dlg = None;
         self.data.ff_dlg = None;
         self.data.cs_dlg = None;

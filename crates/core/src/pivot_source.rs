@@ -305,11 +305,151 @@ fn iso_day(value: &Value, sys: DateSystem) -> Option<String> {
     Some(format!("{y:04}-{m:02}-{d:02}"))
 }
 
+/// Which number formats show a date.
+#[derive(Clone, Copy)]
+pub(crate) enum DateFormats<'a> {
+    Table(&'a StyleTable),
+    /// Remembered from the last calculation, when no style table is at hand.
+    Known(Option<&'a crate::pivot_field_filter::date::DateStyles>),
+}
+
+impl DateFormats<'_> {
+    fn contains(&self, id: u16) -> bool {
+        match self {
+            Self::Table(styles) => crate::style::is_calendar_format(&styles.get(id).format),
+            Self::Known(dates) => dates.is_some_and(|d| d.contains(id)),
+        }
+    }
+}
+
+/// The different values of a source column in order of first appearance. The flag tells a
+/// number in a date format from the same number in another one.
+type ColumnValues = std::rc::Rc<Vec<(Value, bool)>>;
+
+/// Everything `column_values` reads, without keeping a sheet alive.
+#[derive(Clone, PartialEq)]
+struct ColumnKey {
+    sheet: u64,
+    cells: crate::store::CellVersion,
+    cell_styles: crate::store::CellVersion,
+    row_styles: crate::layout::AxisStyles,
+    col_style: u16,
+    style_table: u64,
+    rows: (u32, u32),
+    col: u32,
+}
+
+/// Columns kept per thread. Reports connected to one slicer read the same one in turn.
+const REMEMBERED_COLUMNS: usize = 4;
+/// A column with more different values than this is read again instead of being kept.
+const REMEMBERED_VALUES: usize = 50_000;
+
+thread_local! {
+    static COLUMNS: std::cell::RefCell<Vec<(ColumnKey, ColumnValues)>> = const { std::cell::RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static COLUMN_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    static FORMATS_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn column_values(sheet: &Sheet, formats: DateFormats<'_>, rows: (u32, u32), col: u32) -> ColumnValues {
+    let key = match formats {
+        DateFormats::Table(styles) => ColumnKey {
+            sheet: sheet.identity,
+            cells: sheet.cell_version().clone(),
+            cell_styles: sheet.styles.version().clone(),
+            row_styles: sheet.row_styles.clone(),
+            col_style: sheet.col_styles.get(&col).copied().unwrap_or(0),
+            style_table: styles.snapshot_id(),
+            rows,
+            col,
+        },
+        DateFormats::Known(_) => return std::rc::Rc::new(read_column_values(sheet, formats, rows, col)),
+    };
+    let known = COLUMNS.with_borrow_mut(|kept| {
+        let at = kept.iter().position(|(k, _)| *k == key)?;
+        let hit = kept.remove(at);
+        let values = hit.1.clone();
+        kept.push(hit);
+        Some(values)
+    });
+    if let Some(values) = known {
+        return values;
+    }
+    let values = std::rc::Rc::new(read_column_values(sheet, formats, rows, col));
+    if values.len() <= REMEMBERED_VALUES {
+        COLUMNS.with_borrow_mut(|kept| {
+            // An older state of the same column is never asked for again.
+            kept.retain(|(k, _)| (k.sheet, k.col) != (key.sheet, key.col));
+            if kept.len() >= REMEMBERED_COLUMNS {
+                kept.remove(0);
+            }
+            kept.push((key, values.clone()));
+        });
+    }
+    values
+}
+
+fn read_column_values(sheet: &Sheet, formats: DateFormats<'_>, (first, last): (u32, u32), col: u32) -> Vec<(Value, bool)> {
+    #[cfg(test)]
+    COLUMN_READS.with(|n| n.set(n.get() + 1));
+    let mut out = Vec::new();
+    let mut calendar: FxHashMap<u16, bool> = FxHashMap::default();
+    let mut in_date_format = |id: u16| *calendar.entry(id).or_insert_with(|| {
+        #[cfg(test)]
+        FORMATS_CHECKED.with(|n| n.set(n.get() + 1));
+        formats.contains(id)
+    });
+    let mut numbers: FxHashSet<(u64, bool)> = FxHashSet::default();
+    let mut texts: FxHashSet<Box<str>> = FxHashSet::default();
+    // Empty, the two logical values and one per error.
+    let mut others: Vec<Value> = Vec::new();
+    let mut previous = None;
+    for page in first / PAGE_ROWS..=last / PAGE_ROWS {
+        let base = page * PAGE_ROWS;
+        let (from, to) = (first.max(base), last.min(base + (PAGE_ROWS - 1)));
+        // Without formats of their own the rows of a page share the column's.
+        let shared = (!sheet.styles.has_any_in_col_range(from, to, col)
+            && !sheet.row_styles.intersects_range(from, to))
+            .then(|| in_date_format(sheet.style_of(from, col)));
+        for row in from..=to {
+            let value = sheet.value_ref(row, col);
+            match value.as_ref() {
+                Value::Number(n) => {
+                    let date = shared.unwrap_or_else(|| in_date_format(sheet.style_of(row, col)));
+                    let seen = (n.to_bits(), date);
+                    // Records are often in date order.
+                    if previous == Some(seen) {
+                        continue;
+                    }
+                    previous = Some(seen);
+                    if numbers.insert(seen) {
+                        out.push((value.into_owned(), date));
+                    }
+                }
+                Value::Text(text) => {
+                    if !texts.contains(text.as_ref()) {
+                        texts.insert(text.as_ref().into());
+                        out.push((value.into_owned(), false));
+                    }
+                }
+                other => {
+                    if !others.contains(other) {
+                        others.push(other.clone());
+                        out.push((value.into_owned(), false));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Source members of a date field inside an inclusive range of ISO dates. A range without any
 /// record still selects something, since an empty selection means "no filter".
 pub(crate) fn timeline_members(
     sheet: &Sheet,
-    is_date_cell: impl Fn(u32) -> bool,
+    formats: DateFormats<'_>,
     source: Range,
     col: u32,
     (from, to): (&str, &str),
@@ -318,28 +458,18 @@ pub(crate) fn timeline_members(
     let day = |text: &str| text.trim().get(..10).unwrap_or(text.trim()).to_owned();
     let (from, to) = (day(from), day(to));
     let mut members = std::collections::BTreeSet::new();
-    if let Some((first, last)) = data_rows(sheet, source) {
-        let mut cells: FxHashSet<(u64, bool)> = FxHashSet::default();
-        let mut texts: FxHashSet<Box<str>> = FxHashSet::default();
+    if let Some(rows) = data_rows(sheet, source) {
         let mut dated = false;
         let mut plain = std::collections::BTreeSet::new();
-        for row in first..=last {
-            let value = sheet.value_ref(row, col);
-            let date = match value.as_ref() {
-                Value::Number(n) => {
-                    let date = is_date_cell(row) && crate::formula::serial_to_date_in(sys, *n).is_some();
-                    dated |= date;
-                    if !cells.insert((n.to_bits(), date)) { continue }
-                    date
-                }
-                Value::Text(text) => {
-                    if !texts.insert(text.as_ref().into()) { continue }
-                    false
-                }
+        for (value, calendar) in column_values(sheet, formats, rows, col).iter() {
+            let date = match value {
+                Value::Number(n) => *calendar && crate::formula::serial_to_date_in(sys, *n).is_some(),
+                Value::Text(_) => false,
                 _ => continue,
             };
-            if iso_day(value.as_ref(), sys).is_some_and(|d| d >= from && d <= to) {
-                let key = crate::pivot::typed_member_key(value.as_ref(), &GroupBy::None, date);
+            dated |= date;
+            if iso_day(value, sys).is_some_and(|d| d >= from && d <= to) {
+                let key = crate::pivot::typed_member_key(value, &GroupBy::None, date);
                 if date { members.insert(key); } else { plain.insert(key); }
             }
         }
@@ -364,20 +494,17 @@ fn follow_selections(sheet: &Sheet, styles: Option<&StyleTable>, model: &mut Piv
     let groups = std::mem::take(&mut model.options.page_groups);
     for (&col, (group, labels)) in &groups {
         let Some(filter) = model.spec.filters.iter_mut().find(|f| f.col == col) else { continue };
-        let Some((first, last)) = data_rows(sheet, source).filter(|_| !filter.keep.is_empty()) else { continue };
-        let fallback = StyleTable::default();
-        let mut ids = SourceMembers::new(sheet, styles.unwrap_or(&fallback), col, &GroupBy::None);
-        let mut known = 0;
+        let Some(rows) = data_rows(sheet, source).filter(|_| !filter.keep.is_empty()) else { continue };
+        let formats = date_formats(styles, model.last_meta.date_styles.as_ref());
         let mut keep = std::collections::BTreeSet::new();
-        for row in first..=last {
-            if ids.id(row) == known {
-                known += 1;
-                if labels.contains(&member_key(sheet.value_ref(row, col).as_ref(), group)) {
-                    let date = matches!(sheet.value_ref(row, col).as_ref(), Value::Number(n)
-                        if is_date_cell(sheet, styles, model.last_meta.date_styles.as_ref(), row, col)
-                            && crate::formula::serial_to_date_in(sys, *n).is_some());
-                    keep.insert(crate::pivot::typed_member_key(sheet.value_ref(row, col).as_ref(), &GroupBy::None, date));
-                }
+        let mut met: FxHashSet<String> = FxHashSet::default();
+        for (value, calendar) in column_values(sheet, formats, rows, col).iter() {
+            let date = matches!(value, Value::Number(n)
+                if *calendar && crate::formula::serial_to_date_in(sys, *n).is_some());
+            let key = crate::pivot::typed_member_key(value, &GroupBy::None, date);
+            // Of the values that make up one item, the first decides its group.
+            if met.insert(key.clone()) && labels.contains(&member_key(value, group)) {
+                keep.insert(key);
             }
         }
         let saved: std::collections::BTreeSet<&String> = filter.keep.iter().collect();
@@ -408,9 +535,8 @@ fn follow_selections(sheet: &Sheet, styles: Option<&StyleTable>, model: &mut Piv
         if keep.is_empty() || !keep.iter().all(inside) {
             continue;
         }
-        let dates = model.last_meta.date_styles.clone();
-        let is_date = |row: u32| is_date_cell(sheet, styles, dates.as_ref(), row, col);
-        let members = timeline_members(sheet, is_date, source, col, (&from, &to), sys);
+        let formats = date_formats(styles, model.last_meta.date_styles.as_ref());
+        let members = timeline_members(sheet, formats, source, col, (&from, &to), sys);
         let saved: FxHashSet<&str> = keep.iter().map(String::as_str).collect();
         if members.len() == keep.len() && members.iter().all(|m| saved.contains(m.as_str())) {
             continue;
@@ -424,15 +550,10 @@ fn follow_selections(sheet: &Sheet, styles: Option<&StyleTable>, model: &mut Piv
     changed
 }
 
-fn is_date_cell(
-    sheet: &Sheet, styles: Option<&StyleTable>, dates: Option<&crate::pivot_field_filter::date::DateStyles>,
-    row: u32, col: u32,
-) -> bool {
-    let id = sheet.style_of(row, col);
-    match styles {
-        Some(styles) => crate::style::is_calendar_format(&styles.get(id).format),
-        None => dates.is_some_and(|d| d.contains(id)),
-    }
+fn date_formats<'a>(
+    styles: Option<&'a StyleTable>, known: Option<&'a crate::pivot_field_filter::date::DateStyles>,
+) -> DateFormats<'a> {
+    styles.map_or(DateFormats::Known(known), DateFormats::Table)
 }
 
 /// "Automatic" start and end of a numeric grouping mean the smallest and largest value.
@@ -514,10 +635,12 @@ pub fn settle_selection(sheet: &Sheet, styles: &StyleTable, before: &PivotTableM
         let pick_changed = picked(after, col) != old_pick;
         let on_page = after.spec.filters.iter().any(|f| f.col == col);
         if let Some(new_hidden) = new_hidden.filter(|_| !on_page && (list_changed || pick_changed)) {
+            let items = std::cell::OnceCell::new();
             let members = |exclude: bool, list: &[String]| -> Vec<String> {
                 let set: std::collections::HashSet<&str> = list.iter().map(String::as_str).collect();
-                crate::pivot_engine::distinct_field_items_with_styles(sheet, Some(styles), source, col, &GroupBy::None)
-                    .into_iter().map(|item| item.key).filter(|key| member_is_selected(key, &set) != exclude).collect()
+                items.get_or_init(|| crate::pivot_engine::distinct_field_items_with_styles(
+                    sheet, Some(styles), source, col, &GroupBy::None,
+                )).iter().filter(|item| member_is_selected(&item.key, &set) != exclude).map(|item| item.key.clone()).collect()
             };
             if list_changed {
                 let visible = if new_hidden.is_empty() { Vec::new() } else { members(true, &new_hidden) };
@@ -1050,4 +1173,112 @@ pub fn calculated_item_problem(sheet: &Sheet, styles: &StyleTable, model: &Pivot
     } else {
         CalcItemProblem::FieldNotUsable
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{CellRef, Workbook};
+    use crate::style::CellStyle;
+
+    /// The scan every release up to 2.18 made: each row on its own.
+    fn members_row_by_row(sheet: &Sheet, styles: &StyleTable, source: Range, col: u32, (from, to): (&str, &str), sys: DateSystem) -> Vec<String> {
+        let (mut members, mut plain) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+        let mut dated = false;
+        if let Some((first, last)) = data_rows(sheet, source) {
+            for row in first..=last {
+                let value = sheet.value_ref(row, col);
+                let date = matches!(value.as_ref(), Value::Number(n)
+                    if crate::style::is_calendar_format(&styles.get(sheet.style_of(row, col)).format)
+                        && crate::formula::serial_to_date_in(sys, *n).is_some());
+                dated |= date;
+                if !matches!(value.as_ref(), Value::Number(_) | Value::Text(_)) { continue }
+                if iso_day(value.as_ref(), sys).is_some_and(|d| d.as_str() >= from && d.as_str() <= to) {
+                    let key = crate::pivot::typed_member_key(value.as_ref(), &GroupBy::None, date);
+                    if date { members.insert(key); } else { plain.insert(key); }
+                }
+            }
+        }
+        (if dated { members } else { plain }).into_iter().collect()
+    }
+
+    #[test]
+    fn perf_stalls_timeline_members_match_a_row_by_row_scan() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut roll = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 33) as u32 % n
+        };
+        let mut found = 0;
+        for round in 0..300 {
+            let mut wb = Workbook::new_blank();
+            let formats: Vec<u16> = ["", "yyyy-mm-dd", "m月d日", "0.00", "h:mm"].iter()
+                .map(|f| wb.styles.intern(CellStyle { format: (*f).into(), ..Default::default() })).collect();
+            let sheet = wb.sheet_mut(0);
+            if roll(2) == 0 { sheet.col_styles.insert(1, formats[roll(5) as usize]); }
+            for _ in 0..roll(4) { sheet.row_styles.insert(roll(600), formats[roll(5) as usize]); }
+            for _ in 0..roll(3) * 200 { sheet.styles.insert(CellRef::new(roll(600), 1), formats[roll(5) as usize]); }
+            for row in 0..600 {
+                let value = match roll(if round % 3 == 0 { 9 } else { 2 }) {
+                    0 | 1 => Value::Number(f64::from(45_000 + roll(40))),
+                    2 => Value::Number(45_000.5),
+                    3 => Value::text(format!("2023-03-{:02}", 1 + roll(28))),
+                    4 => Value::text("不是日期"),
+                    5 => Value::Bool(true),
+                    6 => Value::Error(ErrKind::Na),
+                    7 => Value::Number(-3.0),
+                    _ => continue,
+                };
+                sheet.set(row, 1, Cell { value, formula: None });
+            }
+            let (source, range) = ((0, 0, 700, 2), ("2023-03-20", "2023-04-05"));
+            for sys in [DateSystem::D1900, DateSystem::D1904] {
+                let want = members_row_by_row(wb.sheet(0), &wb.styles, source, 1, range, sys);
+                let got = timeline_members(wb.sheet(0), DateFormats::Table(&wb.styles), source, 1, range, sys);
+                if want.is_empty() {
+                    assert_eq!(got.len(), 1, "an empty range still selects one date, round {round}");
+                } else {
+                    found += 1;
+                    assert_eq!(got, want, "round {round}");
+                }
+            }
+        }
+        assert!(found > 100);
+    }
+
+    #[test]
+    fn perf_stalls_connected_timelines_read_a_column_once_and_notice_changes() {
+        let mut wb = Workbook::new_blank();
+        let day = wb.styles.intern(CellStyle { format: "yyyy-mm-dd".into(), ..Default::default() });
+        let sheet = wb.sheet_mut(0);
+        for row in 1..=5_000 {
+            sheet.set(row, 0, Cell { value: Value::Number(f64::from(45_000 + row % 30)), formula: None });
+            sheet.set_style(row, 0, day);
+        }
+        let read = |wb: &Workbook| timeline_members(
+            wb.sheet(0), DateFormats::Table(&wb.styles), (0, 0, 6_000, 0), 0, ("2023-01-01", "2023-12-31"), DateSystem::D1900,
+        );
+        COLUMN_READS.with(|n| n.set(0));
+        FORMATS_CHECKED.with(|n| n.set(0));
+        let first = read(&wb);
+        assert_eq!(first.len(), 30);
+        for _ in 0..5 { assert_eq!(read(&wb), first); }
+        assert_eq!(COLUMN_READS.with(std::cell::Cell::get), 1);
+        assert_eq!(FORMATS_CHECKED.with(std::cell::Cell::get), 1, "one format is looked at once, not once per row");
+
+        // A new date, another format and a redefined format must each be seen.
+        wb.sheet_mut(0).set(5_001, 0, Cell { value: Value::Number(45_040.0), formula: None });
+        wb.sheet_mut(0).set_style(5_001, 0, day);
+        assert_eq!(read(&wb).len(), 31);
+        let plain = wb.styles.intern(CellStyle { format: "0".into(), ..Default::default() });
+        wb.sheet_mut(0).set_style(5_001, 0, plain);
+        assert_eq!(read(&wb).len(), 30);
+        wb.sheet_mut(0).set_style_rect(1, 0, 5_001, 0, 0);
+        wb.sheet_mut(0).row_styles.insert(7, day);
+        assert_eq!(read(&wb).len(), 1);
+        wb.sheet_mut(0).row_styles.insert(8, day);
+        assert_eq!(read(&wb).len(), 2);
+    }
 }

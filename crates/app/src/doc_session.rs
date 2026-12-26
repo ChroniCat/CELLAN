@@ -362,6 +362,9 @@ pub(crate) struct DocCalcState {
     pub(crate) last_seen_coord_epoch: u64,
     /// 后台异步依赖图构建通道：(doc_uid, wb_epoch, doc_gen, Deps)，不阻塞前台编辑
     pub(crate) bg_deps_rx: Option<crate::recalc_sched::DependencyBuild>,
+    /// Undo and redo requests that follow a PivotTable refresh still being computed. They stay
+    /// with their document and run when it is in front and the refresh is in the history.
+    pub(crate) waiting_undo: Vec<crate::pivot_ui::WaitingUndo>,
     /// 静默无遮罩后台公式补算通道：(doc_uid, wb_epoch, doc_gen, snapshot, deps)
     pub(crate) bg_recalc_rx: Option<
         Receiver<(
@@ -412,6 +415,7 @@ impl DocCalcState {
     pub(crate) fn new_blank() -> Self {
         Self {
             parked_pivot: None,
+            waiting_undo: Vec::new(),
             manual_calc: false,
             deps: sheetcore::formula::deps::Deps::empty().into(),
             deps_built: true,

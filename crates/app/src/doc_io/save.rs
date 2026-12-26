@@ -3651,12 +3651,12 @@ pub(crate) fn commit_edit_before_close(host: &mut impl DocIoHost, ctx: &egui::Co
     let (c, _) = host.io_mut();
     let dirty = c.workspace.has_open_workbook
         && (c.wb.dirty
-            || c.tasks.reorder.is_some()
+            || c.tasks.has_unfinished_edit()
             || pivot_running
             || c.workspace.tabs.iter().any(|t| {
                 matches!(
                     t,
-                    TabSlot::Parked(doc) if doc.core.wb.dirty || doc.core.tasks.reorder.is_some() || doc.state.calc.parked_pivot.is_some()
+                    TabSlot::Parked(doc) if doc.core.wb.dirty || doc.core.tasks.has_unfinished_edit() || doc.state.calc.parked_pivot.is_some() || !doc.state.calc.waiting_undo.is_empty()
                 )
             }));
     if !headless_exit && (dirty || pending_save || c.workspace.tab_close_confirm.is_some()) {
@@ -3804,13 +3804,13 @@ pub(crate) fn advance_save_and_exit<H: DocIoHost>(host: &mut H, ctx: &egui::Cont
         let pivot_running = host.pivot_bg_running();
         let next_action = {
             let (c, _) = host.io_mut();
-            let owner = if c.wb.dirty || c.tasks.reorder.is_some() || pivot_running {
+            let owner = if c.wb.dirty || c.tasks.has_unfinished_edit() || pivot_running {
                 Some(c.workspace.active_tab)
             } else {
                 c.workspace.tabs.iter().position(|tab| {
                     matches!(
                         tab,
-                        TabSlot::Parked(doc) if doc.core.wb.dirty || doc.core.tasks.reorder.is_some() || doc.state.calc.parked_pivot.is_some()
+                        TabSlot::Parked(doc) if doc.core.wb.dirty || doc.core.tasks.has_unfinished_edit() || doc.state.calc.parked_pivot.is_some() || !doc.state.calc.waiting_undo.is_empty()
                     )
                 })
             };
@@ -3914,7 +3914,7 @@ pub(crate) fn save_all_open_tabs<H: DocIoHost>(host: &mut H) {
                     .as_ref()
                     .is_some_and(|f| f.requires_password())
                 && wb.document_signature_source.is_none()
-                && tasks.reorder.is_none()
+                && !tasks.has_unfinished_edit()
                 && !parked_pivot
                 && !(is_active && host.pivot_bg_running())
                 && !crate::collab_session::is_doc_delegated_collab_client(
@@ -4083,7 +4083,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
             awaiting_discovery,
         ) = match &c.workspace.tabs[idx] {
             TabSlot::Active => (
-                c.tasks.reorder.is_some(),
+                c.tasks.has_unfinished_edit(),
                 c.tasks.saving.is_some(),
                 false,
                 c.wb.dirty,
@@ -4096,7 +4096,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                 doc_awaiting_collab_discovery(c.wb.path.as_ref(), c.net.as_ref(), &c.doc.collab),
             ),
             TabSlot::Parked(doc) => (
-                doc.core.tasks.reorder.is_some(),
+                doc.core.tasks.has_unfinished_edit() || !doc.state.calc.waiting_undo.is_empty(),
                 doc.core.tasks.saving.is_some(),
                 doc.core.tasks.open_rx.is_some()
                     || (!(doc.state.calc.manual_calc || doc.core.wb.calc_manual)

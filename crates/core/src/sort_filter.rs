@@ -6892,15 +6892,39 @@ fn rows_display_values_equal(
     true
 }
 
-/// Pure evaluation helper for Excel Advanced Filter: validates list/criteria ranges,
-/// clamps trailing empty rows to `sheet.used_bounds()`, and returns
-/// `(matched_rows, total_data_rows, effective_lr2)` without mutating `sheet`.
+/// The rows an Advanced Filter lets through, found without changing the sheet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdvancedFilterMatches {
+    pub rows: Vec<u32>,
+    /// Data rows looked at.
+    pub total: usize,
+    last_row: u32,
+}
+
+/// Lists longer than this are tested on several threads.
+const ADV_FILTER_PARALLEL_ROWS: u32 = 16_384;
+
 fn eval_advanced_filter_matches(
     sheet: &Sheet,
     list_range: (u32, u32, u32, u32),
     criteria_range: Option<(u32, u32, u32, u32)>,
     unique_only: bool,
-) -> Result<(Vec<u32>, usize, u32), String> {
+) -> Result<AdvancedFilterMatches, String> {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    find_advanced_filter_matches(sheet, list_range, criteria_range, unique_only, &never)
+        .map(|found| found.expect("not cancelled"))
+}
+
+/// Pure evaluation helper for Excel Advanced Filter: validates list/criteria ranges,
+/// clamps trailing empty rows to `sheet.used_bounds()`, and finds the matching rows
+/// without mutating `sheet`. `None` once `cancelled` is set.
+pub fn find_advanced_filter_matches(
+    sheet: &Sheet,
+    list_range: (u32, u32, u32, u32),
+    criteria_range: Option<(u32, u32, u32, u32)>,
+    unique_only: bool,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<Option<AdvancedFilterMatches>, String> {
     let (lr1, lc1, lr2, lc2) = list_range;
     if lr2 <= lr1 || lc2 < lc1 {
         return Err("列表区域至少包含表头和一行数据".into());
@@ -6958,44 +6982,85 @@ fn eval_advanced_filter_matches(
         }
     }
     if eff_lr2 <= lr1 {
-        return Ok((Vec::new(), 0, eff_lr2));
+        return Ok(Some(AdvancedFilterMatches { rows: Vec::new(), total: 0, last_row: eff_lr2 }));
     }
 
     let col_merges: Vec<ColMergeIndex> = (lc1..=lc2)
         .map(|c| ColMergeIndex::for_col(sheet, lr1, eff_lr2, c))
         .collect();
 
-    let mut matched_rows: Vec<u32> = Vec::new();
-    let mut unique_buckets: HashMap<u64, Vec<u32>> = HashMap::new();
+    let stop = || cancelled.load(std::sync::atomic::Ordering::Relaxed);
     let total = (eff_lr2 - lr1) as usize;
-    for r in (lr1 + 1)..=eff_lr2 {
-        let passes = if or_branches.is_empty() {
-            true
-        } else {
-            or_branches.iter().any(|branch| {
-                branch.iter().all(|(col, crit)| {
-                    let (er, ec) = col_merges[(*col - lc1) as usize].resolve(r, *col);
-                    crit.matches_value(sheet.value_ref(er, ec).as_ref())
-                })
-            })
-        };
-        if !passes {
-            continue;
-        }
-        if unique_only {
-            let h = hash_row_display_values(sheet, r, lc1, lc2, &col_merges);
-            let bucket = unique_buckets.entry(h).or_default();
-            if bucket
-                .iter()
-                .any(|&prev_r| rows_display_values_equal(sheet, r, prev_r, lc1, lc2, &col_merges))
-            {
-                continue;
+    // Rows that meet the criteria, with a hash of what they show when duplicates are to go.
+    let test_rows = |from: u32, to: u32| -> Vec<(u32, u64)> {
+        let mut out = Vec::new();
+        for r in from..=to {
+            if r % 4_096 == 0 && stop() {
+                break;
             }
-            bucket.push(r);
+            let passes = or_branches.is_empty()
+                || or_branches.iter().any(|branch| {
+                    branch.iter().all(|(col, crit)| {
+                        let (er, ec) = col_merges[(*col - lc1) as usize].resolve(r, *col);
+                        crit.matches_value(sheet.value_ref(er, ec).as_ref())
+                    })
+                });
+            if passes {
+                let hash = if unique_only { hash_row_display_values(sheet, r, lc1, lc2, &col_merges) } else { 0 };
+                out.push((r, hash));
+            }
+        }
+        out
+    };
+    let rows = eff_lr2 - lr1;
+    let workers = if rows > ADV_FILTER_PARALLEL_ROWS {
+        std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 8)) as u32
+    } else {
+        1
+    };
+    let passed: Vec<Vec<(u32, u64)>> = if workers == 1 {
+        vec![test_rows(lr1 + 1, eff_lr2)]
+    } else {
+        let part = rows.div_ceil(workers);
+        let test_rows = &test_rows;
+        std::thread::scope(|scope| {
+            let parts: Vec<_> = (0..workers)
+                .map(|i| (lr1 + 1 + i * part, eff_lr2.min(lr1 + (i + 1) * part)))
+                .filter(|(from, to)| from <= to)
+                .map(|(from, to)| scope.spawn(move || test_rows(from, to)))
+                .collect();
+            parts.into_iter().map(|h| h.join().expect("row test")).collect()
+        })
+    };
+    if stop() {
+        return Ok(None);
+    }
+    let mut matched_rows: Vec<u32> = Vec::with_capacity(passed.iter().map(Vec::len).sum());
+    // The first row with each hash, and the rare further ones that only share the hash.
+    let mut first_rows: FxHashMap<u64, u32> = FxHashMap::default();
+    let mut colliding: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
+    for (r, hash) in passed.into_iter().flatten() {
+        if unique_only {
+            if r % 4_096 == 0 && stop() {
+                return Ok(None);
+            }
+            match first_rows.entry(hash) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(r);
+                }
+                std::collections::hash_map::Entry::Occupied(slot) => {
+                    let same = |prev: u32| rows_display_values_equal(sheet, r, prev, lc1, lc2, &col_merges);
+                    let others = colliding.get(&hash).map_or(&[][..], Vec::as_slice);
+                    if same(*slot.get()) || others.iter().any(|&prev| same(prev)) {
+                        continue;
+                    }
+                    colliding.entry(hash).or_default().push(r);
+                }
+            }
         }
         matched_rows.push(r);
     }
-    Ok((matched_rows, total, eff_lr2))
+    Ok(Some(AdvancedFilterMatches { rows: matched_rows, total, last_row: eff_lr2 }))
 }
 
 /// Pre-evaluated read-only plan for Advanced Filter "Copy to Another Location", allowing callers
@@ -7017,9 +7082,21 @@ pub fn plan_advanced_filter_copy(
     copy_to: (u32, u32),
     unique_only: bool,
 ) -> Result<AdvancedFilterCopyPlan, String> {
+    plan_advanced_filter_copy_of(
+        eval_advanced_filter_matches(sheet, list_range, criteria_range, unique_only)?,
+        list_range,
+        copy_to,
+    )
+}
+
+/// [`plan_advanced_filter_copy`] for matches that were found earlier.
+pub fn plan_advanced_filter_copy_of(
+    matches: AdvancedFilterMatches,
+    list_range: (u32, u32, u32, u32),
+    copy_to: (u32, u32),
+) -> Result<AdvancedFilterCopyPlan, String> {
     let (_, lc1, _, lc2) = list_range;
-    let (matched_rows, total, _) =
-        eval_advanced_filter_matches(sheet, list_range, criteria_range, unique_only)?;
+    let AdvancedFilterMatches { rows: matched_rows, total, .. } = matches;
     let (dr, dc) = copy_to;
     let width = lc2 - lc1 + 1;
     let total_rows = matched_rows.len() as u64 + 1;
@@ -7152,30 +7229,34 @@ pub(crate) fn compute_advanced_filter_hidden(
     criteria_range: Option<(u32, u32, u32, u32)>,
     unique_only: bool,
 ) -> Result<(AdvFilterReport, crate::layout::HiddenIndices), String> {
-    let (lr1, _, _, _) = list_range;
-    let (matched_rows, total, eff_lr2) =
-        eval_advanced_filter_matches(sheet, list_range, criteria_range, unique_only)?;
-    let kept: HashSet<u32> = matched_rows.iter().copied().collect();
+    let matches = eval_advanced_filter_matches(sheet, list_range, criteria_range, unique_only)?;
+    Ok(advanced_filter_hidden(&matches, list_range))
+}
+
+/// The gaps between the matching rows, which are in ascending order.
+pub(crate) fn advanced_filter_hidden(
+    matches: &AdvancedFilterMatches,
+    list_range: (u32, u32, u32, u32),
+) -> (AdvFilterReport, crate::layout::HiddenIndices) {
     let mut ivs: Vec<(u32, u32)> = Vec::new();
-    for r in (lr1 + 1)..=eff_lr2 {
-        if !kept.contains(&r) {
-            if let Some(last) = ivs.last_mut()
-                && r == last.1.saturating_add(1)
-            {
-                last.1 = r;
-            } else {
-                ivs.push((r, r));
-            }
+    let mut next = list_range.0 + 1;
+    for &row in &matches.rows {
+        if row > next {
+            ivs.push((next, row - 1));
         }
+        next = row + 1;
     }
-    Ok((
+    if next <= matches.last_row {
+        ivs.push((next, matches.last_row));
+    }
+    (
         AdvFilterReport {
-            matched: matched_rows.len(),
-            total,
+            matched: matches.rows.len(),
+            total: matches.total,
             copied_range: None,
         },
         crate::layout::HiddenIndices::from_intervals(ivs),
-    ))
+    )
 }
 
 /// Excel 高级筛选：支持条件区域（同行 AND、多行 OR、比较运算符与 `*`/`?` 通配符）、原地隐藏或复制到目标位置、选择不重复记录。
@@ -7190,30 +7271,11 @@ pub fn advanced_filter(
         let plan = plan_advanced_filter_copy(sheet, list_range, criteria_range, dst, unique_only)?;
         return Ok(apply_advanced_filter_copy(sheet, &plan));
     }
-    let (lr1, _, _, _) = list_range;
-    let (matched_rows, total, eff_lr2) =
-        eval_advanced_filter_matches(sheet, list_range, criteria_range, unique_only)?;
-    // 原地筛选：隐藏未命中的行（O(N) 合并闭区间，避免逐行 O(K) 插入）
-    let kept: HashSet<u32> = matched_rows.iter().copied().collect();
-    let mut ivs: Vec<(u32, u32)> = Vec::new();
-    for r in (lr1 + 1)..=eff_lr2 {
-        if !kept.contains(&r) {
-            if let Some(last) = ivs.last_mut()
-                && r == last.1.saturating_add(1)
-            {
-                last.1 = r;
-            } else {
-                ivs.push((r, r));
-            }
-        }
-    }
-    sheet.hidden_rows = crate::layout::HiddenIndices::from_intervals(ivs);
+    // 原地筛选：隐藏未命中的行
+    let (report, hidden) = compute_advanced_filter_hidden(sheet, list_range, criteria_range, unique_only)?;
+    sheet.hidden_rows = hidden;
     sheet.filter_dirty = true;
-    Ok(AdvFilterReport {
-        matched: matched_rows.len(),
-        total,
-        copied_range: None,
-    })
+    Ok(report)
 }
 
 /// 扫描筛选列内的日期层级（年 -> 月 -> 日）、各日期/颜色计数、出现的填充色/字体色以及空白格状态。
@@ -10925,5 +10987,57 @@ mod tests {
         apply_advanced_filter_copy(&mut sh, &plan_uniq);
         assert!(!sh.rich.contains_key(&(1, 6)), "apply_advanced_filter_copy must clear stale rich runs");
         assert!(sh.rich_dirty);
+    }
+
+    #[test]
+    fn perf_stalls_long_advanced_filter_matches_a_row_by_row_reading() {
+        use std::sync::atomic::AtomicBool;
+        let text = |s: String| Cell { value: Value::text(s), formula: None };
+        let number = |n: u32| Cell { value: Value::Number(f64::from(n)), formula: None };
+        let last = ADV_FILTER_PARALLEL_ROWS + 3_001;
+        let mut sh = Sheet::new("List");
+        sh.set(0, 0, text("Name".into()));
+        sh.set(0, 1, text("Amount".into()));
+        for r in 1..=last {
+            if r % 11 != 0 {
+                sh.set(r, 0, text(format!("n{}", r % 701)));
+            }
+            sh.set(r, 1, if r % 13 == 0 { text((r % 90).to_string()) } else { number(r * 7 % 160) });
+        }
+        // A merge across the place where two threads meet, whatever their number.
+        for at in (900..last - 40).step_by(500) {
+            sh.merge_range(at, 0, at + 30, 0);
+        }
+        sh.set(0, 4, text("Name".into()));
+        sh.set(0, 5, text("Amount".into()));
+        sh.set(1, 5, text(">100".into()));
+        sh.set(2, 4, text("n5".into()));
+        let owner = |r: u32| {
+            let at = r.saturating_sub(900) / 500 * 500 + 900;
+            if r >= 900 && at < last - 40 && r <= at + 30 { at } else { r }
+        };
+        let list = (0, 0, last, 1);
+        for (crit, unique) in [(None, false), (None, true), (Some((0, 4, 2, 5)), false), (Some((0, 4, 2, 5)), true)] {
+            let mut seen = HashSet::new();
+            let expected: Vec<u32> = (1..=last)
+                .filter(|&r| {
+                    let (name, amount) = (sh.value(owner(r), 0), sh.value(r, 1));
+                    crit.is_none()
+                        || matches!(amount, Value::Number(n) if n > 100.)
+                        || name.display() == "n5"
+                })
+                .filter(|&r| !unique || seen.insert((sh.value(owner(r), 0).display(), sh.value(r, 1).display())))
+                .collect();
+            let never = AtomicBool::new(false);
+            let found = find_advanced_filter_matches(&sh, list, crit, unique, &never).unwrap().unwrap();
+            assert_eq!(found.total, last as usize);
+            assert!(found.rows == expected, "{crit:?} {unique}: {} {}", found.rows.len(), expected.len());
+            let (report, hidden) = advanced_filter_hidden(&found, list);
+            assert_eq!(report.matched, expected.len());
+            let kept: HashSet<u32> = expected.into_iter().collect();
+            assert!((0..=last + 1).all(|r| hidden.contains(&r) == ((1..=last).contains(&r) && !kept.contains(&r))));
+            let stop = AtomicBool::new(true);
+            assert_eq!(find_advanced_filter_matches(&sh, list, crit, unique, &stop), Ok(None));
+        }
     }
 }

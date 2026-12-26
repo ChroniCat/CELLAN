@@ -658,21 +658,29 @@ impl crate::Workbook {
         crit_rect: Option<Rect>,
         unique_only: bool,
     ) -> Result<(AdvFilterReport, bool), String> {
-        let (rep, adv_hidden) = {
-            let sh = self
-                .sheets
-                .get_mut(sheet)
-                .ok_or_else(|| "工作表不存在".to_string())?;
-            let res = crate::sort_filter::compute_advanced_filter_hidden(
-                sh,
-                list_rect,
-                crit_rect,
-                unique_only,
-            )?;
-            sh.separate_table_filter();
-            sh.filter = None;
-            res
-        };
+        let sh = self.sheets.get(sheet).ok_or_else(|| "工作表不存在".to_string())?;
+        let found = crate::sort_filter::compute_advanced_filter_hidden(sh, list_rect, crit_rect, unique_only)?;
+        self.apply_advanced_filter_hidden(sheet, found)
+    }
+
+    /// [`Self::run_in_place_advanced_filter`] for matches that were found earlier.
+    pub fn apply_advanced_filter_matches(
+        &mut self,
+        sheet: usize,
+        list_rect: Rect,
+        matches: &crate::sort_filter::AdvancedFilterMatches,
+    ) -> Result<(AdvFilterReport, bool), String> {
+        self.apply_advanced_filter_hidden(sheet, crate::sort_filter::advanced_filter_hidden(matches, list_rect))
+    }
+
+    fn apply_advanced_filter_hidden(
+        &mut self,
+        sheet: usize,
+        (rep, adv_hidden): (AdvFilterReport, HiddenIndices),
+    ) -> Result<(AdvFilterReport, bool), String> {
+        let sh = self.sheets.get_mut(sheet).ok_or_else(|| "工作表不存在".to_string())?;
+        sh.separate_table_filter();
+        sh.filter = None;
         let adv_hid_any = !adv_hidden.is_empty();
         let table_hidden = self.filtered_rows_for_sheet(sheet);
         let final_hidden = if table_hidden.is_empty() {

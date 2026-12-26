@@ -514,6 +514,24 @@ impl StyleTable {
         std::sync::Arc::ptr_eq(&self.0, &other.0)
     }
 
+    /// Changes whenever an existing ID may mean something else. Appending keeps it.
+    pub(crate) fn snapshot_id(&self) -> u64 {
+        self.0.snapshot_id
+    }
+
+    /// Every ID of this table still means the same style in `later`, which may have
+    /// gained new ones.
+    pub fn is_unchanged_in(&self, later: &Self) -> bool {
+        self.len() <= later.len()
+            && (self.unchanged_prefix_len(later)..self.len()).all(|i| {
+                let id = i as u16;
+                self.get(id) == later.get(id)
+                    && self.theme_of(id) == later.theme_of(id)
+                    && self.pattern_of(id) == later.pattern_of(id)
+                    && self.quote_of(id) == later.quote_of(id)
+            })
+    }
+
     /// Returns a guaranteed lower bound `n` such that for every style ID `< n`,
     /// `self` and `other` have identical `CellStyle`, `XfTheme`, `FillPattern`,
     /// `DiagBorder`, and `quotePrefix`.

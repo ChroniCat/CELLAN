@@ -1,4 +1,6 @@
 mod data;
-pub(crate) use data::{cmp_op_label, dyn_filter_label};
+#[cfg(test)]
+pub(crate) use data::ADV_FILTER_ASYNC_ROWS;
+pub(crate) use data::{AdvFilterJob, cmp_op_label, dyn_filter_label};
 mod formulas;
 mod objects;

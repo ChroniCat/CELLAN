@@ -8085,7 +8085,7 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
         }
         // 真正空闲休眠：无后台任务、无蚂蚁线且无时间敏感协作截止项时返回 None 实现 0Hz 休眠；
         // 静置协作房间的到达事件、心跳、脑裂与故障转移由 EvtTx / HostHeartbeat / SessionMonitor 主动 wake.request_repaint()。
-        let busy_ui = st.tasks.reorder.is_some()
+        let busy_ui = st.tasks.has_unfinished_edit()
             || st.tasks.busy
             || st.tasks.saving.is_some()
             || st.tasks.open_rx.is_some()

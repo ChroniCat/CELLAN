@@ -9,6 +9,14 @@ use std::collections::{BTreeSet, HashMap};
 const WRAP_ROW_PAD_Y: f32 = 6.0;
 const MAX_WRAP_SYNC_ROWS: usize = 16_384;
 const MAX_COL_RESIZE_WRAP_ROWS: usize = 4_096;
+/// More rows than this are measured in slices over several frames.
+const ROWS_IN_ONE_GO: u64 = 1_000;
+const ROW_SLICE: u32 = 128;
+/// How long one frame may spend measuring.
+const ROW_SLICE_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+/// After this many edits to the sheet under way, the rest is measured in one go so that a
+/// busy shared sheet cannot put it off for ever.
+const ROW_RESTARTS: u8 = 3;
 
 /// 自动行高上限。文件可声明高于 409 的默认行高，此时以默认行高为准，避免 `clamp` 上下界颠倒而 panic。
 #[inline]
@@ -21,6 +29,71 @@ enum WrapUndoMode {
     Attach(u64),
     StandaloneMeta,
     NoUndoSyncOnly,
+}
+
+enum RowHeightWork {
+    /// The command to fit the selected rows.
+    Fit { updates: Vec<(u32, f32)> },
+    /// Rows following a change of format, joined to that change's undo step.
+    Wrap { plan: Vec<(u32, f32, bool)>, allow_grow: bool, allow_shrink: bool, undo: WrapUndoMode },
+}
+
+/// Whatever the height of a row depends on, apart from the fonts.
+#[derive(PartialEq)]
+struct RowInputs {
+    revisions: [u64; 8],
+    show_formulas: bool,
+}
+
+/// Rows still being measured. Fonts belong to the window, so this runs in slices of successive
+/// frames. Nothing is changed before the last row is known, then all rows in one step.
+pub(crate) struct RowHeightJob {
+    work: RowHeightWork,
+    ranges: Vec<(u32, u32)>,
+    /// (index in `ranges`, next row)
+    next: (usize, u32),
+    gate: crate::bg_gate::CoordGate,
+    inputs: RowInputs,
+    styles: sheetcore::style::StyleTable,
+    restarts: u8,
+    fonts: Option<egui::Context>,
+    pub(crate) ctl: crate::long_edit::PlanControl,
+}
+
+impl RowHeightJob {
+    pub(crate) fn label(&self) -> &'static str {
+        crate::i18n::pick("调整行高", "Fitting row heights")
+    }
+
+    pub(crate) fn follows_a_step(&self) -> bool {
+        matches!(self.work, RowHeightWork::Wrap { .. })
+    }
+
+    pub(crate) fn total(&self) -> usize {
+        rows_in(&self.ranges) as usize
+    }
+
+    fn restart(&mut self) {
+        self.next = (0, self.ranges.first().map_or(0, |r| r.0));
+        self.ctl = Default::default();
+        match &mut self.work {
+            RowHeightWork::Fit { updates } => updates.clear(),
+            RowHeightWork::Wrap { plan, .. } => plan.clear(),
+        }
+    }
+
+    /// The next few rows to measure.
+    fn take_slice(&mut self) -> Option<(u32, u32)> {
+        let (i, from) = self.next;
+        let &(_, last) = self.ranges.get(i)?;
+        let to = last.min(from.saturating_add(ROW_SLICE - 1));
+        self.next = if to < last { (i, to + 1) } else { (i + 1, self.ranges.get(i + 1).map_or(0, |r| r.0)) };
+        Some((from, to))
+    }
+}
+
+fn rows_in(ranges: &[(u32, u32)]) -> u64 {
+    ranges.iter().map(|&(a, b)| u64::from(b.saturating_sub(a)) + 1).sum()
 }
 
 #[inline]
@@ -620,35 +693,165 @@ impl SheetApp {
         {
             return false;
         }
-        let mut plan: Vec<(u32, f32, bool)> = Vec::new();
-        for &r in rows {
-            let (cur_h, is_auto, hidden) = {
-                let sh = self.wb.sheet(si);
-                (
-                    sh.rows.size(r),
-                    sh.is_row_auto_height(r),
-                    sh.hidden_rows.contains(&r) || sh.hidden_rows_user.contains(&r),
-                )
-            };
-            // 与 Excel/WPS 一致：隐藏行与用户显式手动设定行高（customHeight="1"）的行绝不自动改高或回缩。
-            if hidden || !is_auto {
-                continue;
+        let plan: Vec<(u32, f32, bool)> = rows
+            .iter()
+            .filter_map(|&r| self.plan_wrap_row(r, allow_grow, allow_shrink, explicit_ctx))
+            .collect();
+        self.apply_wrap_row_height_plan(&plan, undo_mode)
+    }
+
+    fn plan_wrap_row(
+        &self,
+        r: u32,
+        allow_grow: bool,
+        allow_shrink: bool,
+        explicit_ctx: Option<&egui::Context>,
+    ) -> Option<(u32, f32, bool)> {
+        let sh = self.wb.sheet(self.sheet_idx);
+        // 与 Excel/WPS 一致：隐藏行与用户显式手动设定行高（customHeight="1"）的行绝不自动改高或回缩。
+        if sh.hidden_rows.contains(&r) || sh.hidden_rows_user.contains(&r) || !sh.is_row_auto_height(r) {
+            return None;
+        }
+        let cur_h = sh.rows.size(r);
+        let ideal = if allow_shrink {
+            self.ideal_auto_row_height_with_ctx(r, explicit_ctx)
+        } else {
+            self.wrap_needed_row_height_with_ctx(r, None, explicit_ctx)?
+        };
+        ((allow_grow && ideal > cur_h + 1.0) || (allow_shrink && ideal + 1.0 < cur_h)).then_some((r, ideal, true))
+    }
+
+    fn row_inputs(&self, si: usize) -> RowInputs {
+        let sh = self.wb.sheet(si);
+        RowInputs {
+            revisions: [
+                sh.cell_revision(),
+                sh.display_style_revision(),
+                sh.rows.revision(),
+                sh.cols.revision(),
+                sh.hidden_rows.revision(),
+                sh.hidden_rows_user.revision(),
+                sh.hidden_cols.revision(),
+                sh.merges_revision(),
+            ],
+            show_formulas: self.doc.view.show_formulas,
+        }
+    }
+
+    /// Measure `ranges`, which are in order and do not touch. A job of few rows, or one that
+    /// fits into a frame, is done when this returns.
+    fn start_row_height_job(&mut self, work: RowHeightWork, ranges: Vec<(u32, u32)>, fonts: Option<&egui::Context>) {
+        let si = self.sheet_idx;
+        let Some(gate) = crate::bg_gate::CoordGate::sheet(self.doc_uid, &self.wb, si) else { return };
+        let mut job = RowHeightJob {
+            work,
+            ranges,
+            next: (0, 0),
+            gate,
+            inputs: self.row_inputs(si),
+            styles: self.wb.styles.clone(),
+            restarts: 0,
+            fonts: fonts.cloned(),
+            ctl: Default::default(),
+        };
+        job.restart();
+        let budget = (rows_in(&job.ranges) > ROWS_IN_ONE_GO).then_some(ROW_SLICE_BUDGET);
+        self.run_row_height_job(job, budget);
+    }
+
+    /// Finish measuring now, for a change that must not overtake it.
+    fn finish_row_height_job(&mut self) {
+        if let Some(edit) = self.tasks.long_edit.take_if(|e| matches!(**e, crate::long_edit::LongEdit::Rows(_)))
+            && let crate::long_edit::LongEdit::Rows(job) = *edit
+        {
+            self.run_row_height_job(job, None);
+        }
+    }
+
+    pub(crate) fn advance_row_height_job(&mut self) {
+        if let Some(edit) = self.tasks.long_edit.take_if(|e| matches!(**e, crate::long_edit::LongEdit::Rows(_)))
+            && let crate::long_edit::LongEdit::Rows(job) = *edit
+        {
+            self.run_row_height_job(job, Some(ROW_SLICE_BUDGET));
+        }
+    }
+
+    fn run_row_height_job(&mut self, mut job: RowHeightJob, budget: Option<std::time::Duration>) {
+        if job.ctl.is_cancelled() {
+            self.status = crate::i18n::pick("已取消，没有调整行高", "Cancelled. Row heights were not changed").into();
+            return;
+        }
+        let Some(si) = job.gate.matches_sheet(self.doc_uid, &self.wb) else {
+            if matches!(job.work, RowHeightWork::Fit { .. }) {
+                self.status = crate::i18n::pick(
+                    "表格结构已变更，没有调整行高，请重新操作",
+                    "The sheet layout changed. Row heights were not adjusted, please try again",
+                ).into();
             }
-            let ideal = if allow_shrink {
-                self.ideal_auto_row_height_with_ctx(r, explicit_ctx)
-            } else {
-                match self.wrap_needed_row_height_with_ctx(r, None, explicit_ctx) {
-                    Some(h) => h,
-                    None => continue,
+            return;
+        };
+        if let RowHeightWork::Wrap { undo: WrapUndoMode::Attach(id), .. } = job.work
+            && !self.undo.ids_since(id).contains(&id)
+        {
+            // The change these heights belong to was undone.
+            return;
+        }
+        let inputs = self.row_inputs(si);
+        if inputs != job.inputs || !job.styles.is_unchanged_in(&self.wb.styles) {
+            job.inputs = inputs;
+            job.styles = self.wb.styles.clone();
+            job.restarts = job.restarts.saturating_add(1);
+            job.restart();
+        }
+        let budget = budget.filter(|_| job.restarts <= ROW_RESTARTS);
+        // The user may be looking at another sheet by now.
+        let shown = std::mem::replace(&mut self.sheet_idx, si);
+        let started = std::time::Instant::now();
+        let fonts = job.fonts.clone();
+        while let Some((r1, r2)) = job.take_slice() {
+            match &mut job.work {
+                RowHeightWork::Fit { updates } => {
+                    if let Some(ctx) = &fonts {
+                        let part = self.compute_autofit_rows(ctx, r1, r2);
+                        let sh = self.wb.sheet(si);
+                        updates.extend(part.into_iter().filter(|(r, _)| {
+                            !sh.hidden_rows.contains(r) && !sh.hidden_rows_user.contains(r)
+                        }));
+                    }
                 }
-            };
-            if allow_grow && ideal > cur_h + 1.0 {
-                plan.push((r, ideal, true));
-            } else if allow_shrink && ideal + 1.0 < cur_h {
-                plan.push((r, ideal, true));
+                RowHeightWork::Wrap { plan, allow_grow, allow_shrink, .. } => {
+                    plan.extend((r1..=r2).filter_map(|r| {
+                        self.plan_wrap_row(r, *allow_grow, *allow_shrink, fonts.as_ref())
+                    }));
+                }
+            }
+            job.ctl.advance((r2 - r1 + 1) as usize);
+            if budget.is_some_and(|b| started.elapsed() >= b) && job.next.0 < job.ranges.len() {
+                self.sheet_idx = shown;
+                self.tasks.long_edit = Some(Box::new(crate::long_edit::LongEdit::Rows(job)));
+                return;
             }
         }
-        self.apply_wrap_row_height_plan(&plan, undo_mode)
+        match job.work {
+            RowHeightWork::Fit { updates } if !updates.is_empty() => {
+                let msg = match job.ranges.as_slice() {
+                    [(r1, r2)] => format!("第 {}–{} 行行高已自适应", r1 + 1, r2 + 1),
+                    _ => format!("已自适应 {} 行行高", updates.len()),
+                };
+                self.apply_row_heights_undoable_auto(updates, msg);
+            }
+            RowHeightWork::Fit { .. } => {}
+            RowHeightWork::Wrap { plan, undo, .. } => {
+                // Only the latest step can take the heights in. Behind a newer one they are
+                // a step of their own, so that every height can still be undone.
+                let undo = match undo {
+                    WrapUndoMode::Attach(id) if self.undo.top_undo_id() != Some(id) => WrapUndoMode::StandaloneMeta,
+                    other => other,
+                };
+                self.apply_wrap_row_height_plan(&plan, undo);
+            }
+        }
+        self.sheet_idx = shown;
     }
 
     /// 针对当前选区同步自动换行行高：
@@ -761,6 +964,20 @@ impl SheetApp {
             }
             seen.into_iter().collect()
         };
+        // An earlier change of format is still being followed up. Its heights come first.
+        self.finish_row_height_job();
+        if rows.len() as u64 > ROWS_IN_ONE_GO && self.tasks.long_edit.is_none() {
+            let mut ranges: Vec<(u32, u32)> = Vec::new();
+            for r in rows {
+                match ranges.last_mut() {
+                    Some(last) if last.1 + 1 == r => last.1 = r,
+                    _ => ranges.push((r, r)),
+                }
+            }
+            let work = RowHeightWork::Wrap { plan: Vec::new(), allow_grow, allow_shrink, undo: undo_mode };
+            self.start_row_height_job(work, ranges, explicit_ctx);
+            return true;
+        }
         self.sync_wrap_rows_inner(&rows, allow_grow, allow_shrink, explicit_ctx, undo_mode)
     }
 
@@ -1058,7 +1275,7 @@ impl SheetApp {
 
     /// 选中行自动调整行高（批量：支持 Ctrl 非连续多选合并 + 单遍稀疏区域扫描 + 字号单行缓存 + 单次 `rows.set_many` 重建 + Undo）
     pub(super) fn autofit_sel_rows(&mut self, ctx: &egui::Context) {
-        if self.prot_denied(sheetcore::protection::ProtOp::FormatRows, "调整行高") {
+        if self.prot_denied(sheetcore::protection::ProtOp::FormatRows, "调整行高") || self.long_edit_in_the_way() {
             return;
         }
         let used_r2 = self
@@ -1097,10 +1314,7 @@ impl SheetApp {
                 merged.push((r1, r2));
             }
         }
-        let total_rows: u64 = merged
-            .iter()
-            .map(|&(r1, r2)| u64::from(r2.saturating_sub(r1)) + 1)
-            .sum();
+        let total_rows = rows_in(&merged);
         if total_rows > 50_000 {
             self.status = "选中非空行数过多，请缩小范围后再自适应行高".into();
             return;
@@ -1113,27 +1327,7 @@ impl SheetApp {
             }
             return;
         }
-        let mut updates = Vec::new();
-        for &(r1, r2) in &merged {
-            updates.extend(self.compute_autofit_rows(ctx, r1, r2));
-        }
-        {
-            let sh = self.wb.sheet(self.sheet_idx);
-            if !sh.hidden_rows.is_empty() || !sh.hidden_rows_user.is_empty() {
-                updates.retain(|&(row, _)| {
-                    !sh.hidden_rows.contains(&row) && !sh.hidden_rows_user.contains(&row)
-                });
-            }
-        }
-        if updates.is_empty() {
-            return;
-        }
-        let msg = if merged.len() == 1 {
-            format!("第 {}–{} 行行高已自适应", merged[0].0 + 1, merged[0].1 + 1)
-        } else {
-            format!("已自适应 {} 行行高", updates.len())
-        };
-        self.apply_row_heights_undoable_auto(updates, msg);
+        self.start_row_height_job(RowHeightWork::Fit { updates: Vec::new() }, merged, Some(ctx));
     }
 
     /// 选中列自动调整列宽（批量：共享二分 `MergeIndex` + O(1) 数值格式宽度上界粗筛 + 真实字形宽度校准 + 并行扫描 + Undo）
@@ -1654,7 +1848,7 @@ impl SheetApp {
     }
 
     /// 批量计算行区间自适应高度（单遍稀疏扫描 + 合并格/隐藏列/内边距/富文本/旋转对齐渲染语义 + `(sid, has_non_ascii)` 单行缓存）。
-    fn compute_autofit_rows(
+    pub(crate) fn compute_autofit_rows(
         &mut self,
         ctx: &egui::Context,
         r1: u32,
