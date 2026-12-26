@@ -969,10 +969,6 @@ pub fn try_cached_local_signed_bundle() -> Option<(PathBuf, SignedManifest)> {
 pub fn warm_local_signed_bundle_async(
     on_ready: impl FnOnce(Option<(PathBuf, SignedManifest)>) + Send + 'static,
 ) {
-    if cfg!(test) {
-        on_ready(compute_local_signed_bundle());
-        return;
-    }
     let epoch = LOCAL_BUNDLE_EPOCH.load(Ordering::Acquire);
     let cur_stamp = std::env::current_exe()
         .ok()
