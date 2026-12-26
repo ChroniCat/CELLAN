@@ -340,6 +340,83 @@ fn visible_row_count(vis_rows: &[(u32, u32)]) -> u64 {
         .fold(0u64, u64::saturating_add)
 }
 
+/// Rows compared at a time when two columns are matched run by run, so the first
+/// difference ends the scan instead of listing a whole column first.
+const STYLE_COMPARE_ROWS: u32 = 4096;
+
+#[cfg(test)]
+thread_local! {
+    /// Style runs looked at by the fill preflight. A test holds this to the number
+    /// of visible intervals plus style spans.
+    static FILL_STYLE_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Walk the styles `style_of` gives for one column over `lo..=hi` as contiguous
+/// runs in row order: the cell's own style, else the row's, else the column's.
+/// Costs the overlapping runs and spans, never the row count.
+fn visit_column_styles(
+    sh: &sheetcore::Sheet,
+    col: u32,
+    lo: u32,
+    hi: u32,
+    visit: &mut impl FnMut(u32, u32, u16) -> std::ops::ControlFlow<()>,
+) -> std::ops::ControlFlow<()> {
+    use std::ops::ControlFlow::{Break, Continue};
+    let col_st = sh.col_styles.get(&col).copied().unwrap_or(0);
+    let inherited = |a: u32, b: u32, visit: &mut dyn FnMut(u32, u32, u16) -> std::ops::ControlFlow<()>| {
+        let mut next = a;
+        for span in sh.row_styles.spans_in_range(a, b) {
+            if next < span.start {
+                visit(next, span.start - 1, col_st)?;
+            }
+            visit(span.start, span.end, span.style_id)?;
+            next = span.end + 1;
+        }
+        if next <= b { visit(next, b, col_st) } else { Continue(()) }
+    };
+    let mut visit = |a: u32, b: u32, st: u16| {
+        #[cfg(test)]
+        FILL_STYLE_RUNS.with(|n| n.set(n.get() + 1));
+        visit(a, b, st)
+    };
+    let mut next = lo;
+    let mut stopped = false;
+    sh.styles.visit_rect_style_runs((lo, col, hi, col), |_, a, b, st| {
+        let gap = if next < a { inherited(next, a - 1, &mut visit) } else { Continue(()) };
+        next = b + 1;
+        if gap.is_break() || visit(a, b, st).is_break() {
+            stopped = true;
+            return Break(());
+        }
+        Continue(())
+    });
+    if stopped {
+        return Break(());
+    }
+    if next <= hi { inherited(next, hi, &mut visit) } else { Continue(()) }
+}
+
+/// `same_except_protection` compares whole formats. A table with many row styles
+/// asks about the same few pairs again and again, so the answers are kept.
+struct SameLook<'a> {
+    styles: &'a sheetcore::style::StyleTable,
+    known: HashMap<(u16, u16), bool>,
+}
+
+impl<'a> SameLook<'a> {
+    fn new(styles: &'a sheetcore::style::StyleTable) -> Self {
+        Self { styles, known: HashMap::new() }
+    }
+
+    fn same(&mut self, a: u16, b: u16) -> bool {
+        a == b
+            || *self
+                .known
+                .entry((a, b))
+                .or_insert_with(|| self.styles.same_except_protection(a, b))
+    }
+}
+
 /// 稀疏判断单列向右填充是否会改变任意目标格（或整列默认）样式，零百万行展开。
 fn col_fill_right_styles_change(
     styles: &sheetcore::style::StyleTable,
@@ -349,47 +426,49 @@ fn col_fill_right_styles_change(
     vis_rows: &[(u32, u32)],
     whole_col_copy: bool,
 ) -> bool {
+    let mut look = SameLook::new(styles);
     let src_col_st = sh.col_styles.get(&src_col).copied().unwrap_or(0);
     let dst_col_st = sh.col_styles.get(&dst_col).copied().unwrap_or(0);
-    if whole_col_copy && !styles.same_except_protection(src_col_st, dst_col_st) {
+    let same_default = look.same(src_col_st, dst_col_st);
+    if whole_col_copy && !same_default {
         return true;
     }
-    let total_vis = visible_row_count(vis_rows);
-    if total_vis == 0 {
+    let (Some(&(first, _)), Some(&(_, last))) = (vis_rows.first(), vis_rows.last()) else {
+        return false;
+    };
+    // Rows without a style of their own on either cell share the row's style or the
+    // two column defaults, so only cell styles can then make a difference.
+    if same_default
+        && !sh.styles.has_any_in_col_range(first, last, src_col)
+        && !sh.styles.has_any_in_col_range(first, last, dst_col)
+    {
         return false;
     }
-    if !styles.same_except_protection(src_col_st, dst_col_st) {
-        let mut sparse_rows = BTreeSet::new();
-        for &(vr1, vr2) in vis_rows {
-            for (&r, _) in &sh.row_styles {
-                if r >= vr1 && r <= vr2 {
-                    sparse_rows.insert(r);
-                }
-            }
-            for (k, _) in sh.styles.iter_rect((vr1, src_col, vr2, src_col)) {
-                sparse_rows.insert(k.row);
-            }
-            for (k, _) in sh.styles.iter_rect((vr1, dst_col, vr2, dst_col)) {
-                sparse_rows.insert(k.row);
-            }
-        }
-        if (sparse_rows.len() as u64) < total_vis {
-            return true;
-        }
-        return sparse_rows
-            .into_iter()
-            .any(|r| !styles.same_except_protection(sh.style_of(r, src_col), sh.style_of(r, dst_col)));
-    }
+    let (mut src, mut dst) = (Vec::new(), Vec::new());
     for &(vr1, vr2) in vis_rows {
-        for (k, _) in sh.styles.iter_rect((vr1, src_col, vr2, src_col)) {
-            if !styles.same_except_protection(sh.style_of(k.row, src_col), sh.style_of(k.row, dst_col)) {
-                return true;
+        let mut lo = vr1;
+        loop {
+            let hi = vr2.min(lo.saturating_add(STYLE_COMPARE_ROWS - 1));
+            for (col, runs) in [(src_col, &mut src), (dst_col, &mut dst)] {
+                runs.clear();
+                let _ = visit_column_styles(sh, col, lo, hi, &mut |_, end, st| {
+                    runs.push((end, st));
+                    std::ops::ControlFlow::Continue(())
+                });
             }
-        }
-        for (k, _) in sh.styles.iter_rect((vr1, dst_col, vr2, dst_col)) {
-            if !styles.same_except_protection(sh.style_of(k.row, src_col), sh.style_of(k.row, dst_col)) {
-                return true;
+            // Both lists cover lo..=hi without gaps.
+            let (mut i, mut j) = (0, 0);
+            while let (Some(&(src_end, a)), Some(&(dst_end, b))) = (src.get(i), dst.get(j)) {
+                if !look.same(a, b) {
+                    return true;
+                }
+                i += usize::from(src_end <= dst_end);
+                j += usize::from(dst_end <= src_end);
             }
+            if hi == vr2 {
+                break;
+            }
+            lo = hi + 1;
         }
     }
     false
@@ -404,32 +483,20 @@ pub(crate) fn fill_down_rect_styles_change(
     c2: u32,
     vis_rows: &[(u32, u32)],
 ) -> bool {
-    let total_vis = visible_row_count(vis_rows);
-    if total_vis == 0 {
-        return false;
-    }
-    for col in c1..=c2 {
+    let mut look = SameLook::new(styles);
+    (c1..=c2).any(|col| {
         let src_sid = sh.style_of(src_row, col);
-        let col_st = sh.col_styles.get(&col).copied().unwrap_or(0);
-        let mut sparse_rows = BTreeSet::new();
-        for &(vr1, vr2) in vis_rows {
-            for (&r, _) in &sh.row_styles {
-                if r >= vr1 && r <= vr2 {
-                    sparse_rows.insert(r);
+        vis_rows.iter().any(|&(vr1, vr2)| {
+            visit_column_styles(sh, col, vr1, vr2, &mut |_, _, st| {
+                if look.same(st, src_sid) {
+                    std::ops::ControlFlow::Continue(())
+                } else {
+                    std::ops::ControlFlow::Break(())
                 }
-            }
-            for (k, _) in sh.styles.iter_rect((vr1, col, vr2, col)) {
-                sparse_rows.insert(k.row);
-            }
-        }
-        if !styles.same_except_protection(col_st, src_sid) && (sparse_rows.len() as u64) < total_vis {
-            return true;
-        }
-        if sparse_rows.into_iter().any(|r| !styles.same_except_protection(sh.style_of(r, col), src_sid)) {
-            return true;
-        }
-    }
-    false
+            })
+            .is_break()
+        })
+    })
 }
 
 /// 稀疏判断多列向右填充是否会改变任意目标格样式，零百万行展开。
@@ -1972,9 +2039,9 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                                     for (k, _) in sh.styles.iter_rect((vr1, col, vr2, col)) {
                                         rows_to_clear.insert(k.row);
                                     }
-                                    for (&r, &rsid) in &sh.row_styles {
-                                        if r >= vr1 && r <= vr2 && rsid != 0 {
-                                            rows_to_clear.insert(r);
+                                    for span in sh.row_styles.spans_in_range(vr1, vr2) {
+                                        if span.style_id != 0 {
+                                            rows_to_clear.extend(span.start..=span.end);
                                         }
                                     }
                                     for row in rows_to_clear {
@@ -2958,10 +3025,11 @@ fn count_styled_cells_in_rect_bounded(
             }
             let mut inherited = col_rows.saturating_sub(explicit_rows);
             if !sh.row_styles.is_empty() && inherited > 0 {
-                for (&row, &rsid) in &sh.row_styles {
-                    if rsid == 0 && row >= r1 && row <= r2 && sh.explicit_style_of(row, col).is_none()
-                    {
-                        inherited = inherited.saturating_sub(1);
+                for span in sh.row_styles.spans_in_range(r1, r2).filter(|s| s.style_id == 0) {
+                    for row in span.start..=span.end {
+                        if sh.explicit_style_of(row, col).is_none() {
+                            inherited = inherited.saturating_sub(1);
+                        }
                     }
                 }
             }
@@ -2974,10 +3042,8 @@ fn count_styled_cells_in_rect_bounded(
 
     if !skip_row_styles && !sh.row_styles.is_empty() {
         let row_cols = (c2 - c1 + 1) as usize;
-        for (&row, &sid) in &sh.row_styles {
-            if sid == 0 || row < r1 || row > r2 {
-                continue;
-            }
+        let styled = sh.row_styles.spans_in_range(r1, r2).filter(|s| s.style_id != 0);
+        for row in styled.flat_map(|s| s.start..=s.end) {
             if sh.styles.is_empty() && (skip_col_styles || sh.col_styles.is_empty()) {
                 total = total.saturating_add(row_cols);
                 if total > limit {
@@ -3150,10 +3216,8 @@ fn collect_clear_keys_for_sheet(
             }
 
             if !skip_row_styles && !sh.row_styles.is_empty() {
-                for (&row, &sid) in &sh.row_styles {
-                    if sid == 0 || row < r1 || row > r2 {
-                        continue;
-                    }
+                let styled = sh.row_styles.spans_in_range(r1, r2).filter(|s| s.style_id != 0);
+                for row in styled.flat_map(|s| s.start..=s.end) {
                     for c in c1..=c2 {
                         if sh.explicit_style_of(row, c).is_none()
                             && (skip_col_styles || sh.col_styles.get(&c).copied().unwrap_or(0) == 0)
@@ -7510,5 +7574,107 @@ mod tests {
         assert_eq!(app.wb.sheet(0).value(1, 0), Value::Empty, "hidden row must stay empty");
         assert!(!app.wb.dirty, "rejected Ctrl+D must not dirty workbook");
         assert_eq!(app.undo.depth(), undo_before, "rejected Ctrl+D must not push undo");
+    }
+    /// What the preflight must answer, one cell at a time.
+    fn naive_differs(
+        wb: &Workbook,
+        rows: &[(u32, u32)],
+        cols: std::ops::RangeInclusive<u32>,
+        source: impl Fn(u32, u32) -> (u32, u32),
+    ) -> bool {
+        let sh = wb.sheet(0);
+        cols.into_iter().any(|c| {
+            rows.iter().flat_map(|&(a, b)| a..=b).any(|r| {
+                let (sr, sc) = source(r, c);
+                !wb.styles.same_except_protection(sh.style_of(r, c), sh.style_of(sr, sc))
+            })
+        })
+    }
+
+    #[test]
+    fn perf_stalls_fill_style_preflight_matches_every_cell() {
+        use sheetcore::style::CellStyle;
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut roll = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 33) as u32 % n
+        };
+        let (mut changed, mut kept) = (0, 0);
+        for round in 0..3000 {
+            let mut wb = Workbook::new_blank();
+            let bold = wb.styles.intern(CellStyle { bold: true, ..Default::default() });
+            // Differs from `bold` only in protection, which a fill never carries over.
+            let open = wb.styles.intern(CellStyle { bold: true, locked: false, ..Default::default() });
+            let plain_open = wb.styles.intern(CellStyle { locked: false, ..Default::default() });
+            let italic = wb.styles.intern(CellStyle { italic: true, ..Default::default() });
+            // Most rounds stay inside one look so that "nothing changes" is reached too.
+            let palette: &[u16] = match round % 4 {
+                0 => &[bold, open],
+                1 => &[0, plain_open],
+                _ => &[0, plain_open, bold, open, italic],
+            };
+            let sh = wb.sheet_mut(0);
+            let pick = |roll: &mut dyn FnMut(u32) -> u32| palette[roll(palette.len() as u32) as usize];
+            for c in 0..4 {
+                if round % 4 == 0 || roll(2) == 0 {
+                    sh.col_styles.insert(c, pick(&mut roll));
+                }
+            }
+            for _ in 0..roll(4) {
+                let (a, len, st) = (roll(40), roll(12), pick(&mut roll));
+                for r in a..=a + len {
+                    sh.row_styles.insert(r, st);
+                }
+            }
+            for _ in 0..roll(4) {
+                let (a, c, len, st) = (roll(40), roll(4), roll(12), pick(&mut roll));
+                for r in a..=a + len {
+                    sh.styles.insert(CellRef::new(r, c), st);
+                }
+            }
+            for _ in 0..roll(10) {
+                sh.hidden_rows.insert(roll(50));
+            }
+            let first = roll(20);
+            let rows = MappedRows::visible_in_range(sh, first + 1, first + 1 + roll(30), RowFilterMode::FilterHiddenOnly)
+                .intervals();
+            let sh = wb.sheet(0);
+            let down = naive_differs(&wb, &rows, 0..=3, |_, c| (first, c));
+            assert_eq!(
+                fill_down_rect_styles_change(&wb.styles, sh, first, 0, 3, &rows), down, "down, round {round}",
+            );
+            let right = naive_differs(&wb, &rows, 1..=3, |r, _| (r, 0));
+            assert_eq!(
+                multi_col_fill_right_styles_change(&wb.styles, sh, 0, 1, 3, &rows), right, "right, round {round}",
+            );
+            changed += usize::from(down) + usize::from(right);
+            kept += usize::from(!down) + usize::from(!right);
+        }
+        assert!(changed > 500 && kept > 500, "both answers must be covered: {changed}/{kept}");
+    }
+
+    #[test]
+    fn perf_stalls_fill_style_preflight_grows_with_rows_not_their_square() {
+        use sheetcore::style::CellStyle;
+        let runs = |rows: u32| {
+            let mut wb = Workbook::new_blank();
+            let a = wb.styles.intern(CellStyle { bold: true, ..Default::default() });
+            let b = wb.styles.intern(CellStyle { bold: true, locked: false, ..Default::default() });
+            let sh = wb.sheet_mut(0);
+            // Neighbouring rows differ, so no two of them share a span.
+            sh.row_styles = (0..rows).map(|r| (r, if r % 2 == 0 { a } else { b })).collect();
+            sh.styles.insert(CellRef::new(5, 0), a);
+            // Every third row is filtered out.
+            let vis: Vec<(u32, u32)> = (1..rows - 2).step_by(3).map(|r| (r, r + 1)).collect();
+            FILL_STYLE_RUNS.with(|n| n.set(0));
+            assert!(!fill_down_rect_styles_change(&wb.styles, wb.sheet(0), 0, 0, 0, &vis));
+            assert!(!multi_col_fill_right_styles_change(&wb.styles, wb.sheet(0), 0, 1, 1, &vis));
+            FILL_STYLE_RUNS.with(|n| n.get())
+        };
+        let (small, large) = (runs(3_000), runs(30_000));
+        assert!(large <= small * 11, "{small} runs for 3,000 rows became {large} for 30,000");
+        assert!(large <= 4 * 30_000, "each visible row is looked at once per column: {large}");
     }
 }

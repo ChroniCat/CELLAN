@@ -516,6 +516,8 @@ pub(crate) struct DocumentTasks {
     pub checking_open_formulas: bool,
     pub refresh_pivots_on_open: Vec<u64>,
     pub reorder: Option<super::data_reorder::Pending>,
+    /// A bulk change still being worked out. The workbook does not contain any of it yet.
+    pub(crate) long_edit: Option<Box<super::long_edit::LongEdit>>,
     pub busy: bool,
     pub needs_full: bool,
     pub structural_recalc: Option<StructuralCalculation>,
@@ -691,6 +693,11 @@ pub(crate) struct DocumentTasks {
 }
 
 impl DocumentTasks {
+    /// A change the user asked for is still being worked out on a worker or over several frames.
+    pub(crate) fn has_unfinished_edit(&self) -> bool {
+        self.reorder.is_some() || self.long_edit.is_some()
+    }
+
     /// Disarm and release `open_ctrl` once loading has already completed normally.
     pub(crate) fn clear_open_ctrl(&mut self) {
         if let Some(mut ctrl) = self.open_ctrl.take() {

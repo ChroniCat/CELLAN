@@ -1,7 +1,8 @@
 //! Unified local transaction executor and post-commit side-effect driver for `SheetApp`.
 
 use super::{SheetApp, StructuralRecalc};
-use crate::selection_edit::{EditError, EditResult, SelectionEdit, SelectionEditHost};
+use crate::long_edit::{ASYNC_PLAN_CELLS, LongEdit, PlannedEdit, Rect, SelectionJob, SelectionOutcome, SelectionPlan, SelectionReport};
+use crate::selection_edit::{EditError, EditResult, Edited, SelectionEdit, SelectionEditHost};
 use sheetcore::{
     protection::ProtOp,
     sync::SheetMetaKind,
@@ -77,6 +78,42 @@ pub(crate) struct PreparedEdit {
     /// More sheets committed in the same undo step. Only
     /// [`SheetApp::prepare_sheet_batches`] fills this, for [`SheetApp::commit_sheet_batches`].
     more: Vec<(CommitGuard, CellBatchIntent)>,
+    /// The same writes already carried out on a copy. Only [`SheetApp::commit_selection_plan`]
+    /// fills this, having checked that the live sheet is still what the copy was made from.
+    executed: Option<ExecutedBatch>,
+}
+
+/// A large batch a worker carried out on a snapshot, see [`WorkbookTx::prepare_batch_on_copy`].
+pub(crate) struct ExecutedBatch {
+    prepared: sheetcore::tx::PreparedBatch,
+    source: sheetcore::Sheet,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Batches taken over from a worker instead of being carried out in the window.
+    pub(crate) static EXECUTED_BATCHES_INSTALLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl ExecutedBatch {
+    pub(crate) fn prepare(
+        mut book: sheetcore::Workbook, sheet: usize, planned: &PlannedEdit, label: &str,
+    ) -> Option<Self> {
+        let first = planned.writes.first()?;
+        let focus = (sheet, first.row, first.col);
+        let source = book.sheets.get(sheet)?.reorder_snapshot();
+        if let Some(styles) = &planned.styles {
+            book.styles = styles.clone();
+        }
+        let batch = CellBatchIntent::new(sheet, planned.writes.clone());
+        let intent = if planned.rich_updates.is_empty() {
+            TxIntent::CellBatch(batch)
+        } else {
+            TxIntent::CellBatchRich { batch, rich: planned.rich_updates.clone() }
+        };
+        let prepared = WorkbookTx::prepare_batch_on_copy(book, intent, label, focus)?;
+        Some(Self { prepared, source })
+    }
 }
 
 /// Multi-sheet anti-drift guard captured when a Find & Replace scan begins
@@ -263,16 +300,19 @@ pub(crate) enum ValuesBatchOutcome {
 impl SheetApp {
     pub(crate) fn apply_selection_edit(&mut self, edit: SelectionEdit) -> bool {
         let result = edit.apply(self);
-        self.report_selection_edit(edit.label(), result)
+        self.report_selection_edit(edit.label(), SelectionReport::Edit, result)
     }
 
-    fn report_selection_edit(&mut self, label: &str, result: EditResult) -> bool {
+    pub(crate) fn report_selection_edit(&mut self, label: &str, report: SelectionReport, result: EditResult) -> bool {
         match result {
-            Ok(count) => {
-                self.status = if count == 0 {
-                    "所选区域没有需要更改的单元格".into()
-                } else {
-                    format!("{label}完成，已更改 {count} 个单元格")
+            Ok(Edited::Started) => true,
+            Ok(Edited::Sent(_)) if report == SelectionReport::Edit => true,
+            Ok(Edited::Cells(count) | Edited::Sent(count)) => {
+                self.status = match report {
+                    SelectionReport::Edit if count == 0 => "所选区域没有需要更改的单元格".into(),
+                    SelectionReport::Edit => format!("{label}完成，已更改 {count} 个单元格"),
+                    SelectionReport::Trim if count == 0 => "所选区域没有需要去除首尾空格的文本单元格".into(),
+                    SelectionReport::Trim => format!("已去除 {count} 个单元格的首尾空格"),
                 };
                 true
             }
@@ -287,118 +327,247 @@ impl SheetApp {
         }
     }
 
-    /// Scan only stored cells, even for entire columns. Rectangles may overlap.
-    /// Content edits read authored literals; a format edit may also target numeric
-    /// results, but can emit only a style write. Neither path edits filtered rows.
-    fn selection_writes(
-        &self,
-        mut plan: impl FnMut(&sheetcore::Sheet, u32, u32, &sheetcore::Cell) -> Result<Option<CellWrite>, EditError>,
-    ) -> Result<Vec<CellWrite>, EditError> {
-        let sh = self.wb.sheets.get(self.sheet_idx).ok_or(TxError::InvalidSheet)?;
-        let rects = self.sel_rects();
-        let mut seen = std::collections::HashSet::new();
-        let mut writes = Vec::new();
-        for &rect in &rects {
-            if rect.2 >= sheetcore::sync::MAX_ROWS || rect.3 >= sheetcore::sync::MAX_COLS {
-                return Err(TxError::InvalidCellCoord.into());
-            }
-            for (pos, cell) in sh.iter_rect(rect) {
-                if sh.hidden_rows.contains(&pos.row) || (rects.len() > 1 && !seen.insert(pos)) {
-                    continue;
-                }
-                if let Some(write) = plan(sh, pos.row, pos.col, cell.as_ref())? {
-                    writes.push(write);
-                }
-            }
-        }
-        Ok(writes)
-    }
-
-    fn transform_selection_literals(
+    /// Commit what a [`SelectionPlan`] worked out as one step. `executed` spares the window
+    /// from carrying out a large batch a second time; permissions, protection and locks are
+    /// checked here either way.
+    pub(crate) fn commit_selection_plan(
         &mut self,
+        sheet: usize,
+        planned: PlannedEdit,
         label: &str,
-        change: impl Fn(&sheetcore::Value) -> Result<Option<sheetcore::Value>, EditError>,
+        executed: Option<ExecutedBatch>,
     ) -> EditResult {
-        let writes = self.selection_writes(|sh, r, c, _| {
-            let Some(input) = sh.authored_input(r, c) else { return Ok(None) };
-            if input.formula.is_some()
-                || sh.rich.contains_key(&(r, c))
-                || sh.has_source_character_data(r, c)
-            {
-                return Ok(None);
-            }
-            let Some(value) = change(&input.value)? else { return Ok(None) };
-            Ok((input.value != value).then(|| CellWrite::cell(r, c, sheetcore::Cell { value, formula: None })))
-        })?;
-        let Some(first) = writes.first() else { return Ok(0) };
-        let focus = (self.sheet_idx, first.row, first.col);
+        let PlannedEdit { writes, rich_updates, styles } = planned;
+        let Some(first) = writes.first() else { return Ok(Edited::Cells(0)) };
+        let focus = (sheet, first.row, first.col);
         let count = writes.len();
-        let outcome = self.execute_cell_batch_edit(CellBatchIntent::new(self.sheet_idx, writes), label, focus)?;
-        Ok(if outcome.entry_id == 0 { 0 } else { count })
-    }
-
-    pub(crate) fn trim_selected_error_whitespace(&mut self) -> bool {
-        let label = crate::i18n::pick("清除前后空字符串", "Trim Whitespace");
-        let mut rich_updates: Vec<(u32, u32, Option<Vec<sheetcore::richtext::RichRun>>)> = Vec::new();
-        let writes = match self.selection_writes(|sh, r, c, _| {
-            if sh.ignored_errors.contains(&(r, c)) {
-                return Ok(None);
-            }
-            let style = self.wb.styles.get(sh.style_of(r, c));
-            let Some((next_cell, next_rich)) = sh.plan_trim_whitespace_cell(r, c, style) else {
-                return Ok(None);
-            };
-            if next_rich.is_some() || sh.rich.contains_key(&(r, c)) {
-                rich_updates.push((r, c, next_rich));
-            }
-            Ok(Some(CellWrite::cell(r, c, next_cell)))
-        }) {
-            Ok(writes) => writes,
-            Err(err) => return self.report_selection_edit(label, Err(err)),
-        };
-        let Some(first) = writes.first() else {
-            return self.report_selection_edit(label, Ok(0));
-        };
-        let focus = (self.sheet_idx, first.row, first.col);
-        let count = writes.len();
-        let intent = CellBatchIntent::new(self.sheet_idx, writes);
-        if rich_updates.is_empty() {
-            let result = self
-                .execute_cell_batch_edit(intent, label, focus)
-                .map(|outcome| if outcome.entry_id == 0 { 0 } else { count })
-                .map_err(EditError::from);
-            return self.report_selection_edit(label, result);
-        }
-        let mut prepared = match self.prepare_cell_batch_edit(intent, label) {
-            Ok(prepared) => prepared,
-            Err(err) => return self.report_selection_edit(label, Err(err.into())),
-        };
-        if self.net.is_some() || self.doc.collab.room_lost {
-            if let Err(err) = prepared.guard.verify(self) {
-                return self.report_selection_edit(label, Err(err.into()));
-            }
+        let mut prepared = self.prepare_cell_batch_edit(CellBatchIntent::new(sheet, writes), label)?;
+        let keeps_rich = rich_updates.is_empty();
+        if !keeps_rich && (self.net.is_some() || self.doc.collab.room_lost) {
+            prepared.guard.verify(self)?;
             let mut draft = self.wb.clone();
-            let commit = match WorkbookTx::execute_cell_batch_with_rich(
+            let commit = WorkbookTx::execute_cell_batch_with_rich(
                 &mut draft,
                 prepared.intent,
                 &rich_updates,
                 label,
                 focus,
-            ) {
-                Ok(commit) => commit,
-                Err(err) => return self.report_selection_edit(label, Err(err.into())),
+            )?;
+            return if commit.is_noop() {
+                Ok(Edited::Cells(0))
+            } else if self.submit_room_paste_draft(draft, false, true) {
+                Ok(Edited::Sent(count))
+            } else {
+                Err(TxError::CollabRejected.into())
             };
-            if commit.is_noop() {
-                return self.report_selection_edit(label, Ok(0));
-            }
-            return self.submit_room_paste_draft(draft, false, true);
         }
         prepared.rich_updates = rich_updates;
-        let result = self
-            .commit_prepared_edit(prepared, Some(label.into()), focus, false, false)
-            .map(|outcome| if outcome.entry_id == 0 { 0 } else { count })
-            .map_err(EditError::from);
-        self.report_selection_edit(label, result)
+        prepared.executed = executed;
+        let previous = styles.map(|styles| std::mem::replace(&mut self.wb.styles, styles));
+        let outcome = self.commit_prepared_edit(prepared, Some(label.into()), focus, false, keeps_rich);
+        match outcome {
+            Ok(outcome) if outcome.entry_id != 0 => Ok(Edited::Cells(count)),
+            other => {
+                if let Some(previous) = previous {
+                    self.wb.styles = previous;
+                }
+                Ok(other.map(|_| Edited::Cells(0))?)
+            }
+        }
+    }
+
+    fn stored_cells_exceed(&self, sheet: usize, rects: &[Rect], limit: usize) -> bool {
+        self.wb.sheets.get(sheet).is_some_and(|sh| {
+            sh.len() > limit && rects.iter().flat_map(|&r| sh.iter_rect_views(r)).take(limit + 1).count() > limit
+        })
+    }
+
+    /// Run a selection command on the current selection. Returns `true` when it was carried
+    /// out or, for very many cells, when a worker has started on it.
+    pub(crate) fn run_selection_plan(&mut self, label: &str, plan: SelectionPlan, report: SelectionReport) -> bool {
+        let result = self.start_or_run_selection_plan(label, plan, report);
+        self.report_selection_edit(label, report, result)
+    }
+
+    pub(crate) fn start_or_run_selection_plan(
+        &mut self, label: &str, plan: SelectionPlan, report: SelectionReport,
+    ) -> EditResult {
+        if self.long_edit_in_the_way() {
+            return Err(TxError::WriteBlocked.into());
+        }
+        let (sheet, rects) = (self.sheet_idx, self.sel_rects());
+        if self.stored_cells_exceed(sheet, &rects, ASYNC_PLAN_CELLS) {
+            self.start_selection_job(label, plan, report, sheet, rects, false);
+            return Ok(Edited::Started);
+        }
+        self.run_selection_plan_now(label, &plan, sheet, &rects)
+    }
+
+    /// Only one long edit at a time, because the next one would be planned from cells the
+    /// first is about to change.
+    pub(crate) fn long_edit_in_the_way(&mut self) -> bool {
+        if self.tasks.long_edit.is_none() {
+            return false;
+        }
+        self.status = crate::i18n::pick(
+            "正在处理上一项批量操作，请稍候",
+            "Still working on the previous bulk change, please wait",
+        ).into();
+        true
+    }
+
+    /// Undo during a long edit gives up that edit, the latest thing the user asked for. It must
+    /// not take back an older step and let the edit land afterwards.
+    pub(crate) fn undo_meets_long_edit(&mut self, redo: bool) -> bool {
+        match self.tasks.long_edit.as_deref() {
+            // Heights that follow a change already in the history go away with it.
+            None => false,
+            Some(LongEdit::Rows(job)) if job.follows_a_step() => false,
+            Some(_) if redo => self.long_edit_in_the_way(),
+            Some(edit) => {
+                edit.cancel();
+                true
+            }
+        }
+    }
+
+    fn run_selection_plan_now(
+        &mut self, label: &str, plan: &SelectionPlan, sheet: usize, rects: &[Rect],
+    ) -> EditResult {
+        let planned = plan.work_out(&self.wb, sheet, rects, &crate::long_edit::PlanControl::default())?;
+        planned.map_or(Ok(Edited::Cells(0)), |planned| self.commit_selection_plan(sheet, planned, label, None))
+    }
+
+    fn start_selection_job(
+        &mut self, label: &str, plan: SelectionPlan, report: SelectionReport, sheet: usize, rects: Vec<Rect>,
+        restarted: bool,
+    ) {
+        let Some(gate) = crate::bg_gate::CoordGate::sheet(self.doc_uid, &self.wb, sheet) else { return };
+        let area = rects.iter().map(|r| u64::from(r.2 - r.0 + 1) * u64::from(r.3 - r.1 + 1)).sum::<u64>();
+        let total = usize::try_from(area).unwrap_or(usize::MAX).min(self.wb.sheet(sheet).len());
+        let ctl = std::sync::Arc::new(crate::long_edit::PlanControl::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let before = self.wb.clone();
+        let (book, worker, work, spans, title) =
+            (self.wb.clone(), ctl.clone(), plan.clone(), rects.clone(), label.to_owned());
+        crate::bg_gate::spawn_named("cellan-selection-edit", move || {
+            let result = work.work_out(&book, sheet, &spans, &worker).map(|planned| {
+                planned.map(|planned| {
+                    let done = (!planned.writes.is_empty())
+                        .then(|| ExecutedBatch::prepare(book, sheet, &planned, &title))
+                        .flatten();
+                    (planned, done)
+                })
+            });
+            // A cancelled result is freed here instead of in the window.
+            if !worker.is_cancelled() {
+                let _ = tx.send(result);
+            }
+        });
+        let job = SelectionJob { label: label.into(), plan, report, rects, gate, before, total, restarted, ctl, rx };
+        self.status = {
+            let edit = LongEdit::Selection(job);
+            let text = edit.progress_text();
+            self.tasks.long_edit = Some(Box::new(edit));
+            text
+        };
+    }
+
+    /// Called once per frame for the document in front.
+    pub(crate) fn poll_long_edit(&mut self) {
+        match self.tasks.long_edit.as_deref() {
+            None => {}
+            Some(LongEdit::Rows(_)) => self.advance_row_height_job(),
+            Some(LongEdit::Selection(job)) => {
+                if job.ctl.is_cancelled() {
+                    self.drop_long_edit(crate::i18n::pick("已取消，没有更改单元格", "Cancelled. No cells were changed"));
+                    return;
+                }
+                let result = match job.rx.try_recv() {
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.drop_long_edit(crate::i18n::pick("批量操作未完成，请重试", "The bulk change did not finish. Try again"));
+                        return;
+                    }
+                    Ok(result) => result,
+                };
+                if let Some(edit) = self.tasks.long_edit.take()
+                    && let LongEdit::Selection(job) = *edit
+                {
+                    self.finish_selection_job(job, result);
+                }
+            }
+        }
+    }
+
+    fn drop_long_edit(&mut self, status: &str) {
+        if let Some(job) = self.tasks.long_edit.take() {
+            crate::recalc_sched::dispose_large_value(job);
+        }
+        self.status = status.into();
+    }
+
+    fn finish_selection_job(&mut self, job: SelectionJob, result: SelectionOutcome) {
+        let Some(sheet) = job.gate.matches_sheet(self.doc_uid, &self.wb) else {
+            self.status = crate::i18n::pick(
+                "表格结构已变更，没有更改单元格，请重新操作",
+                "The sheet layout changed. No cells were changed, please try again",
+            ).into();
+            crate::recalc_sched::dispose_large_value((job, result));
+            return;
+        };
+        let label = job.label.clone();
+        let result = match result {
+            Ok(Some((planned, executed))) => {
+                if !job.plan.inputs_unchanged(&job.before, &self.wb, sheet, &planned) {
+                    // Someone edited the sheet meanwhile. Plan again from what is there now; if
+                    // that happens twice, plan the rest in one go so the command always ends.
+                    let (plan, report, rects) = (job.plan.clone(), job.report, job.rects.clone());
+                    let again = !job.restarted;
+                    crate::recalc_sched::dispose_large_value((job, planned, executed));
+                    if again {
+                        self.start_selection_job(&label, plan, report, sheet, rects, true);
+                    } else {
+                        let result = self.run_selection_plan_now(&label, &plan, sheet, &rects);
+                        self.report_selection_edit(&label, report, result);
+                    }
+                    return;
+                }
+                self.commit_selection_plan(sheet, planned, &label, executed)
+            }
+            Ok(None) => return,
+            Err(err) => Err(err),
+        };
+        let report = job.report;
+        crate::recalc_sched::dispose_large_value(job);
+        self.report_selection_edit(&label, report, result);
+    }
+
+    /// Show how far a long edit has come, and let Esc give it up.
+    pub(crate) fn show_long_edit_progress(&mut self, ctx: &eframe::egui::Context) {
+        let Some(edit) = self.tasks.long_edit.as_deref() else { return };
+        if self.editing.is_none() && ctx.input(|i| i.key_pressed(eframe::egui::Key::Escape)) {
+            edit.cancel();
+            return;
+        }
+        self.status = edit.progress_text();
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+
+/// Poll like the frame loop does until no long edit is left.
+    #[cfg(test)]
+    pub(crate) fn drain_long_edit(&mut self) {
+        let start = std::time::Instant::now();
+        while self.tasks.long_edit.is_some() {
+            self.poll_long_edit();
+            assert!(start.elapsed().as_secs() < 120, "{}", self.status);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    pub(crate) fn trim_selected_error_whitespace(&mut self) -> bool {
+        let label = crate::i18n::pick("清除前后空字符串", "Trim Whitespace");
+        self.run_selection_plan(label, SelectionPlan::Trim { respect_ignored: true }, SelectionReport::Edit)
     }
 
     /// Structural and room operations bypass the frame-budgeted queue. Put all
@@ -3322,6 +3491,7 @@ impl SheetApp {
             strip_rich,
             rich_updates: Vec::new(),
             more: Vec::new(),
+            executed: None,
         })
     }
 
@@ -3761,93 +3931,8 @@ impl SheetApp {
     /// safety, strict no-op, undo/redo, dirty/doc_gen, recalculation, and commit-ordered
     /// `CollabOutbox` broadcast entirely to `execute_text_transform_in_rect(s)`.
     pub(crate) fn trim_selected_cells(&mut self) {
-        let label = "去除首尾空格";
-        let mut rich_updates: Vec<(u32, u32, Option<Vec<sheetcore::richtext::RichRun>>)> = Vec::new();
-        let writes = match self.selection_writes(|sh, r, c, _| {
-            let style = self.wb.styles.get(sh.style_of(r, c));
-            let Some((next_cell, next_rich)) = sh.plan_trim_whitespace_cell(r, c, style) else {
-                return Ok(None);
-            };
-            if next_rich.is_some() || sh.rich.contains_key(&(r, c)) {
-                rich_updates.push((r, c, next_rich));
-            }
-            Ok(Some(CellWrite::cell(r, c, next_cell)))
-        }) {
-            Ok(writes) => writes,
-            Err(err) => {
-                match err {
-                    EditError::Invalid(msg) => self.status = msg.into(),
-                    EditError::Transaction(TxError::WriteBlocked | TxError::CollabRejected) => {}
-                    EditError::Transaction(error) => self.status = error.message().into(),
-                }
-                return;
-            }
-        };
-        let Some(first) = writes.first() else {
-            self.status = "所选区域没有需要去除首尾空格的文本单元格".into();
-            return;
-        };
-        let focus = (self.sheet_idx, first.row, first.col);
-        let count = writes.len();
-        let intent = CellBatchIntent::new(self.sheet_idx, writes);
-        if rich_updates.is_empty() {
-            match self.execute_cell_batch_edit(intent, label, focus) {
-                Ok(outcome) if outcome.entry_id > 0 => {
-                    let n = outcome.effects.revision_deltas.len();
-                    self.status = format!("已去除 {n} 个单元格的首尾空格");
-                }
-                Ok(_) => self.status = "所选区域没有需要去除首尾空格的文本单元格".into(),
-                Err(TxError::WriteBlocked | TxError::CollabRejected) => {}
-                Err(err) => self.status = err.message().into(),
-            }
-            return;
-        }
-        let mut prepared = match self.prepare_cell_batch_edit(intent, label) {
-            Ok(prepared) => prepared,
-            Err(TxError::WriteBlocked | TxError::CollabRejected) => return,
-            Err(err) => {
-                self.status = err.message().into();
-                return;
-            }
-        };
-        if self.net.is_some() || self.doc.collab.room_lost {
-            if let Err(err) = prepared.guard.verify(self) {
-                self.status = err.message().into();
-                return;
-            }
-            let mut draft = self.wb.clone();
-            let commit = match WorkbookTx::execute_cell_batch_with_rich(
-                &mut draft,
-                prepared.intent,
-                &rich_updates,
-                label,
-                focus,
-            ) {
-                Ok(commit) => commit,
-                Err(err) => {
-                    self.status = err.message().into();
-                    return;
-                }
-            };
-            if commit.is_noop() {
-                self.status = "所选区域没有需要去除首尾空格的文本单元格".into();
-                return;
-            }
-            if self.submit_room_paste_draft(draft, false, true) {
-                self.status = format!("已去除 {count} 个单元格的首尾空格");
-            }
-            return;
-        }
-        prepared.rich_updates = rich_updates;
-        match self.commit_prepared_edit(prepared, Some(label.into()), focus, false, false) {
-            Ok(outcome) if outcome.entry_id > 0 => {
-                let n = outcome.effects.revision_deltas.len();
-                self.status = format!("已去除 {n} 个单元格的首尾空格");
-            }
-            Ok(_) => self.status = "所选区域没有需要去除首尾空格的文本单元格".into(),
-            Err(TxError::WriteBlocked | TxError::CollabRejected) => {}
-            Err(err) => self.status = err.message().into(),
-        }
+        let plan = SelectionPlan::Trim { respect_ignored: false };
+        self.run_selection_plan("去除首尾空格", plan, SelectionReport::Trim);
     }
 
     /// Apply the final DISPIMG formulas, original inputs, styles and gallery additions
@@ -4359,6 +4444,10 @@ impl SheetApp {
                 (intent.sheet, covered)
             })
             .collect();
+        // Checking access can apply waiting changes, so look once more at what the copy was made of.
+        let executed = batch.executed.filter(|done| {
+            self.wb.sheets.get(batch.intent.sheet).is_some_and(|live| live.matches_reorder_source(&done.source))
+        });
         let tx_intent = if !batch.more.is_empty() {
             let more = batch.more.into_iter().map(|(_, intent)| intent);
             TxIntent::CellBatches(std::iter::once(batch.intent).chain(more).collect())
@@ -4372,6 +4461,14 @@ impl SheetApp {
         } else {
             TxIntent::CellBatch(batch.intent)
         };
+        let (tx_intent, leftovers) = match executed {
+            Some(done) => {
+                #[cfg(test)]
+                EXECUTED_BATCHES_INSTALLED.with(|n| n.set(n.get() + 1));
+                (TxIntent::Prepared(std::sync::Arc::new(done.prepared)), Some((done.source, tx_intent)))
+            }
+            None => (tx_intent, None),
+        };
         // Sample before execution marks the workbook dirty. Never let one
         // shared edit cover earlier local-only changes on a delegated guest.
         let prior_seq = (broadcast_touched && !defer_recalc
@@ -4383,6 +4480,8 @@ impl SheetApp {
         let delivery = self.local_tx_delivery_state();
         let commit = WorkbookTx::execute_with_label(&mut self.wb, tx_intent, label, focus)?
             .with_delivery(delivery);
+        // Freeing the old cells takes long, and this holds on to them until here.
+        crate::recalc_sched::dispose_large_value(leftovers);
         let outcome = self.finalize_local_commit(
             commit,
             LocalCommitOptions {
@@ -5389,7 +5488,7 @@ impl SheetApp {
 
 impl SelectionEditHost for SheetApp {
     fn transform_plain_text(&mut self, label: &str, f: fn(&str) -> String) -> EditResult {
-        self.transform_selection_literals(label, |value| match value {
+        self.start_or_run_selection_plan(label, SelectionPlan::Literals(std::sync::Arc::new(move |value| match value {
             sheetcore::Value::Text(text) => {
                 let next = f(text);
                 if next.encode_utf16().count() > 32_767 {
@@ -5398,61 +5497,22 @@ impl SelectionEditHost for SheetApp {
                 Ok(Some(sheetcore::Value::Text(next.into())))
             }
             _ => Ok(None),
-        })
+        })), SelectionReport::Edit)
     }
 
-    fn transform_numbers(&mut self, label: &str, f: impl Fn(f64) -> f64) -> EditResult {
-        self.transform_selection_literals(label, |value| {
+    fn transform_numbers(&mut self, label: &str, f: impl Fn(f64) -> f64 + Send + Sync + 'static) -> EditResult {
+        self.start_or_run_selection_plan(label, SelectionPlan::Literals(std::sync::Arc::new(move |value| {
             let sheetcore::Value::Number(n) = value else { return Ok(None) };
             let next = f(*n);
             if !next.is_finite() {
                 return Err(EditError::Invalid("计算结果超出数值范围，已取消整批操作"));
             }
             Ok(Some(sheetcore::Value::Number(next)))
-        })
+        })), SelectionReport::Edit)
     }
 
     fn format_numbers(&mut self, label: &str, format: &str) -> EditResult {
-        // Stage the style table together with its IDs. A rejected edit must not
-        // leave unused styles in the document or consume the last available ID.
-        let mut styles = self.wb.styles.clone();
-        let mut cache = std::collections::HashMap::new();
-        let writes = self.selection_writes(|sh, r, c, cell| {
-            if !matches!(cell.value, sheetcore::Value::Number(_)) {
-                return Ok(None);
-            }
-            let base = sh.style_of(r, c);
-            if styles.get(base).format == format {
-                return Ok(None);
-            }
-            let id = if let Some(&id) = cache.get(&base) {
-                id
-            } else {
-                let mut style = styles.get(base).clone();
-                style.format = format.to_owned();
-                let id = styles.intern_derived(base, style.clone());
-                if styles.get(id) != &style || styles.quote_of(id) != styles.quote_of(base)
-                    || styles.theme_of(id) != styles.theme_of(base) || styles.pattern_of(id) != styles.pattern_of(base)
-                {
-                    return Err(EditError::Invalid("工作簿样式数量已达上限，已取消整批操作"));
-                }
-                cache.insert(base, id);
-                id
-            };
-            Ok(Some(CellWrite::style(r, c, id)))
-        })?;
-        let Some(first) = writes.first() else { return Ok(0) };
-        let focus = (self.sheet_idx, first.row, first.col);
-        let count = writes.len();
-        let prepared = self.prepare_cell_batch_edit(CellBatchIntent::new(self.sheet_idx, writes), label)?;
-        let previous = std::mem::replace(&mut self.wb.styles, styles);
-        match self.commit_prepared_edit(prepared, Some(label.into()), focus, false, true) {
-            Ok(outcome) if outcome.entry_id != 0 => Ok(count),
-            other => {
-                self.wb.styles = previous;
-                other.map(|_| 0).map_err(Into::into)
-            }
-        }
+        self.start_or_run_selection_plan(label, SelectionPlan::NumberFormat(format.into()), SelectionReport::Edit)
     }
 }
 

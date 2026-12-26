@@ -2866,3 +2866,106 @@ fn pivot_auto_refresh_deferred_during_initial_discovery_and_pending_host_start()
     app.tick_pivot_auto_refresh();
     assert_eq!(app.wb.sheet(1).value(2, 1), Value::Number(777.));
 }
+
+/// A refresh that is still running, and the sender that lets it finish.
+fn held_refresh(app: &mut SheetApp) -> (std::sync::mpsc::Sender<BgModelPivotDone>, BgModelPivotDone) {
+    app.sel = (1, 0);
+    app.sel_end = app.sel;
+    assert!(app.run_pivot_command("PivotRefresh"));
+    let done = app.pivot_ui.bg_rx.take().unwrap().recv().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.pivot_ui.bg_rx = Some(rx);
+    (tx, done)
+}
+
+fn type_at(app: &mut SheetApp, at: (u32, u32), text: &str) {
+    app.sel = at;
+    app.sel_end = at;
+    app.begin_edit(Some(text.into()));
+    assert!(app.commit_edit(None), "{}", app.status);
+}
+
+fn total(app: &SheetApp) -> Value {
+    app.wb.sheet(1).value(2, 1)
+}
+
+#[test]
+fn perf_stalls_undo_during_a_refresh_waits_without_blocking_and_takes_the_refresh_back() {
+    let _env = TestEnv::new("pivot-undo-waits");
+    let mut app = two_reports_with_pending_source_growth(true);
+    let (tx, done) = held_refresh(&mut app);
+    // The refresh cannot finish before it is released below, so a blocking wait would hang here.
+    app.do_undo(false);
+    app.do_undo(true);
+    assert_eq!(app.doc.calc.waiting_undo.len(), 2);
+    assert!(!app.status.is_empty());
+    app.poll_pivot_model_bg();
+    assert_eq!((total(&app), app.undo.depth()), (Value::Number(100.), (0, 0)));
+    app.doc.calc.waiting_undo.truncate(1);
+    tx.send(done).unwrap();
+    app.poll_pivot_model_bg();
+    assert!(app.doc.calc.waiting_undo.is_empty());
+    assert_eq!((total(&app), app.undo.depth()), (Value::Number(100.), (0, 1)));
+    app.do_undo(true);
+    assert_eq!((total(&app), app.undo.depth()), (Value::Number(8300.), (1, 0)));
+
+    // One that is as good as finished is taken in at once, and both requests keep their order.
+    let mut app = two_reports_with_pending_source_growth(true);
+    let (tx, done) = held_refresh(&mut app);
+    tx.send(done).unwrap();
+    app.do_undo(false);
+    assert!(app.doc.calc.waiting_undo.is_empty());
+    assert_eq!((total(&app), app.undo.depth()), (Value::Number(100.), (0, 1)));
+    app.do_undo(true);
+    let mut app = two_reports_with_pending_source_growth(true);
+    let (tx, done) = held_refresh(&mut app);
+    app.do_undo(false);
+    app.do_undo(true);
+    tx.send(done).unwrap();
+    app.poll_pivot_model_bg();
+    assert_eq!((total(&app), app.undo.depth()), (Value::Number(8300.), (1, 0)));
+}
+
+#[test]
+fn perf_stalls_waiting_undo_never_takes_back_a_later_edit_or_reaches_another_document() {
+    let _env = TestEnv::new("pivot-undo-waits-elsewhere");
+    let mut app = two_reports_with_pending_source_growth(true);
+    // An older step, one made while the undo waits, and a refresh that turns out to be void.
+    type_at(&mut app, (20, 6), "before");
+    let (tx, done) = held_refresh(&mut app);
+    app.do_undo(false);
+    type_at(&mut app, (21, 6), "after");
+    let depth = app.undo.depth();
+    drop((tx, done));
+    app.poll_pivot_model_bg();
+    assert!(app.doc.calc.waiting_undo.is_empty());
+    assert_eq!(app.undo.depth(), depth, "{}", app.status);
+    assert_eq!(app.wb.sheet(1).value(21, 6), Value::text("after"));
+    assert!(app.status.contains("没有撤销") || app.status.contains("Not undone"), "{}", app.status);
+
+    // The request stays with its document.
+    let (tx, done) = held_refresh(&mut app);
+    app.do_undo(false);
+    let (uid, old) = (app.doc_uid, app.undo.depth());
+    app.open_in_new_tab(std::path::PathBuf::new());
+    assert_ne!(app.doc_uid, uid);
+    type_at(&mut app, (0, 0), "other");
+    let other = app.undo.depth();
+    tx.send(done).unwrap();
+    let ctx = egui::Context::default();
+    app.poll_pivot_model_bg();
+    app.poll_parked_pivot_refreshes(&ctx);
+    assert_eq!(app.undo.depth(), other);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::text("other"));
+    let parked = app.workspace.tabs.iter().find_map(|t| match t {
+        crate::TabSlot::Parked(d) if d.core.doc_uid == uid => Some(d),
+        _ => None,
+    }).unwrap();
+    assert_eq!(parked.state.calc.waiting_undo.len(), 1);
+    app.switch_tab(0);
+    assert_eq!(app.doc_uid, uid);
+    app.poll_pivot_model_bg();
+    assert!(app.doc.calc.waiting_undo.is_empty());
+    assert_eq!(app.undo.depth(), (old.0, 1));
+    assert_eq!(app.wb.sheet(1).value(21, 6), Value::text("after"));
+}

@@ -850,7 +850,7 @@ fn async_dedup_rejects_in_range_filter_change_rebases_outside_manual_hide_and_ap
         permutation: None,
     };
     let (tx, rx) = std::sync::mpsc::channel();
-    tx.send(Ok((source, prepared, super::PreparedChanges::Cells(changes))))
+    tx.send(Ok((source, prepared, super::PreparedChanges::Cells(changes), None)))
         .unwrap();
     let gate = crate::bg_gate::CoordGate::sheet(app_cells.doc_uid, &app_cells.wb, 0).unwrap();
     app_cells.tasks.reorder = Some(super::Pending {
@@ -866,6 +866,7 @@ fn async_dedup_rejects_in_range_filter_change_rebases_outside_manual_hide_and_ap
             header: false,
             total_data_rows: 4,
         }),
+        room_stamp: None,
         rx,
     });
     assert_eq!(drain(&mut app_cells), 1, "hidden_rows_user-only Cells reorder must settle as Applied");
@@ -875,4 +876,106 @@ fn async_dedup_rejects_in_range_filter_change_rebases_outside_manual_hide_and_ap
     app_cells.do_undo(false);
     assert!(!app_cells.wb.sheet(0).hidden_rows_user.contains(&1));
     assert!(app_cells.wb.sheet(0).hidden_rows_user.contains(&2));
+}
+
+/// The first two rows come from the room's own baseline.
+const FIRST: u32 = 2;
+
+/// Many records, still small enough for the room's limits.
+fn many(wb: &mut Workbook) {
+    let mut fmt = wb.styles.get(0).clone();
+    fmt.italic = true;
+    let italic = wb.styles.intern(fmt);
+    let sh = &mut wb.sheets[0];
+    for r in 0..3_000 {
+        sh.set(FIRST + r, 0, number(f64::from(r * 7 % 1_500)));
+        sh.set(FIRST + r, 1, number(f64::from(r)));
+        if r % 3 == 0 {
+            sh.set_style(FIRST + r, 1, italic);
+        }
+    }
+}
+
+fn records(wb: &Workbook) -> Vec<(Value, Value)> {
+    (FIRST..FIRST + 3_000).map(|r| (wb.sheet(0).value(r, 0), wb.sheet(0).value(r, 1))).collect()
+}
+
+fn wait_for_plan(app: &mut SheetApp) {
+    let start = std::time::Instant::now();
+    while app.tasks.reorder.is_some() {
+        app.poll_reorder();
+        assert!(start.elapsed().as_secs() < 30, "{}", app.status);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn perf_stalls_shared_reorder_prepares_its_request_on_the_worker_and_the_host_checks_it_once() {
+    use std::sync::atomic::Ordering;
+    let env = TestEnv::new("perf-stalls-shared-reorder");
+    for dedup in [false, true] {
+        for elsewhere in [false, true] {
+            let (mut h, mut g) = sort_apps_with_baseline(&env, many);
+            let original = records(&h.wb);
+            let skipped = |app: &SheetApp| app.doc.collab.shift_intro.host_check_tx_matches_skipped.load(Ordering::Relaxed);
+            let (before, prepared) = (skipped(&h), ROOM_PATCHES_PREPARED.with(|n| n.get()));
+            if dedup {
+                g.apply_dedup((FIRST, 0, FIRST + 2_999, 7), false, &[0]);
+            } else {
+                g.sort_region((FIRST, 0, FIRST + 2_999, 7), 0, true);
+            }
+            assert!(g.tasks.reorder.is_some());
+            if elsewhere {
+                // An edit the request does not depend on leaves it usable.
+                g.wb.sheets[0].set(4_000, 5, number(5.));
+                g.broadcast_cells(&[(0, 4_000, 5)]);
+            }
+            wait_for_plan(&mut g);
+            assert_eq!(ROOM_PATCHES_PREPARED.with(|n| n.get()), prepared, "prepared in the window: {}", g.status);
+            until(&mut h, &mut g, |h, g| {
+                records(&h.wb) != original && records(&g.wb) == records(&h.wb)
+                    && !g.net.as_ref().unwrap().pending_structure()
+            });
+            assert_eq!(skipped(&h), before + 1, "the host reads the range once");
+            let kept = if dedup { 1_500 } else { 3_000 };
+            for app in [&h, &g] {
+                let sh = app.wb.sheet(0);
+                for r in 0..kept {
+                    let (key, id) = (sh.value(FIRST + r, 0), sh.value(FIRST + r, 1));
+                    let Value::Number(id) = id else { panic!("row {r}: {id:?}") };
+                    assert_eq!(key, Value::Number(f64::from(id as u32 * 7 % 1_500)));
+                    assert_eq!(app.wb.styles.get(sh.style_of(FIRST + r, 1)).italic, id as u32 % 3 == 0, "row {r}");
+                    if !dedup {
+                        assert_eq!(key, Value::Number(f64::from(r / 2)));
+                    }
+                }
+                assert_eq!(sh.value(FIRST + kept, 0), Value::Empty);
+            }
+            assert_eq!(g.undo.depth().0, 1);
+        }
+    }
+}
+
+#[test]
+fn perf_stalls_shared_reorder_never_moves_a_record_edited_while_it_was_planned() {
+    let env = TestEnv::new("perf-stalls-shared-reorder-conflict");
+    let (mut h, mut g) = sort_apps_with_baseline(&env, many);
+    g.sort_region((FIRST, 0, FIRST + 2_999, 7), 0, true);
+    g.wb.sheets[0].set(10, 1, number(-77.));
+    g.broadcast_cells(&[(0, 10, 1)]);
+    let edited = records(&g.wb);
+    let key = g.wb.sheet(0).value(10, 0);
+    wait_for_plan(&mut g);
+    until(&mut h, &mut g, |h, g| {
+        records(&h.wb) == records(&g.wb) && !g.net.as_ref().unwrap().pending_structure()
+    });
+    for app in [&h, &g] {
+        let sh = app.wb.sheet(0);
+        // Either nothing moved, or the edited record moved as it is now. It is never lost.
+        let at = (FIRST..FIRST + 3_000).find(|&r| sh.value(r, 1) == Value::Number(-77.)).expect("edit lost");
+        assert_eq!(sh.value(at, 0), key);
+        if at == 10 {
+            assert_eq!(records(&app.wb), edited);
+        }
+    }
 }

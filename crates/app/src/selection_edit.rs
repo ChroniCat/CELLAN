@@ -21,11 +21,19 @@ impl From<sheetcore::tx::TxError> for EditError {
     }
 }
 
-pub(crate) type EditResult = Result<usize, EditError>;
+pub(crate) enum Edited {
+    Cells(usize),
+    /// Sent to the room, which reports the outcome itself.
+    Sent(usize),
+    /// Too many cells for one frame. The host reports when it is done.
+    Started,
+}
+
+pub(crate) type EditResult = Result<Edited, EditError>;
 
 pub(crate) trait SelectionEditHost {
     fn transform_plain_text(&mut self, label: &str, f: fn(&str) -> String) -> EditResult;
-    fn transform_numbers(&mut self, label: &str, f: impl Fn(f64) -> f64) -> EditResult;
+    fn transform_numbers(&mut self, label: &str, f: impl Fn(f64) -> f64 + Send + Sync + 'static) -> EditResult;
     fn format_numbers(&mut self, label: &str, format: &str) -> EditResult;
 }
 
@@ -49,8 +57,8 @@ impl SelectionEdit {
                 Err(EditError::Invalid("请输入有限数值"))
             }
             Self::Divide(n) if n == 0.0 => Err(EditError::Invalid("除数不能为零")),
-            Self::Multiply(n) => host.transform_numbers(label, |v| v * n),
-            Self::Divide(n) => host.transform_numbers(label, |v| v / n),
+            Self::Multiply(n) => host.transform_numbers(label, move |v| v * n),
+            Self::Divide(n) => host.transform_numbers(label, move |v| v / n),
             Self::NumberFormat { decimals, thousands } => {
                 if decimals > 15 {
                     return Err(EditError::Invalid("小数位数应在 0 到 15 之间"));

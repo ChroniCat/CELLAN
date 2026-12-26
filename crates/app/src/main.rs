@@ -45,6 +45,7 @@ mod data_reorder;
 mod cell_shift;
 mod tx_exec;
 mod selection_edit;
+mod long_edit;
 mod read_deadline;
 mod recalc_sched;
 mod structural_ops;
@@ -233,6 +234,7 @@ mod perf_app_probe_tests;
 #[cfg(test)] mod collab_save_visibility_tests;
 #[cfg(test)] mod collab_save_audit_tests;
 #[cfg(test)] mod collab_save_fuzz_tests;
+#[cfg(test)] mod perf_stalls_tests;
 mod net;
 mod protected_axis;
 mod net_sort;
@@ -3221,6 +3223,7 @@ impl SheetApp {
                     split_confirm: None,
                     dedup_dlg: None,
                     adv_filter_dlg: None,
+                    adv_filter_job: None,
                     st_dlg: None,
                     ff_dlg: None,
                     cs_dlg: None,
@@ -8167,7 +8170,12 @@ impl SheetApp {
     }
 
     fn do_undo(&mut self, redo: bool) {
-        self.settle_pivot_refresh_before_undo();
+        if !self.undo_meets_long_edit(redo) && !self.undo_waits_for_pivot(redo, None) {
+            self.do_undo_now(redo);
+        }
+    }
+
+    pub(crate) fn do_undo_now(&mut self, redo: bool) {
         let before = self.undo.depth();
         let touches_media = self.undo.next_touches_media(redo);
         structural_ops::do_undo(self, redo);
@@ -8178,7 +8186,13 @@ impl SheetApp {
 
     /// 连续撤销或重做指定步数（供 QAT 历史下拉菜单一键回退多步）
     fn apply_undo_steps(&mut self, redo: bool, count: usize) -> usize {
-        self.settle_pivot_refresh_before_undo();
+        if self.undo_meets_long_edit(redo) || self.undo_waits_for_pivot(redo, Some(count)) {
+            return 0;
+        }
+        self.apply_undo_steps_now(redo, count)
+    }
+
+    pub(crate) fn apply_undo_steps_now(&mut self, redo: bool, count: usize) -> usize {
         let applied = structural_ops::apply_undo_steps(self, redo, count);
         if applied > 0 {
             self.caches.img_cache.forget_document(self.doc_uid);
@@ -18400,6 +18414,8 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.poll_open();
         times.open = t.elapsed();
         self.poll_reorder();
+        self.poll_long_edit();
+        self.show_long_edit_progress(ctx);
         self.sync_history();
         self.sync_coord_epoch_side_effects();
         let t = std::time::Instant::now();
@@ -21519,7 +21535,10 @@ impl doc_io::DocIoHost for SheetApp {
             );
         }
     }
-    fn poll_reorder(&mut self) { SheetApp::poll_reorder(self); }
+    fn poll_reorder(&mut self) {
+        SheetApp::poll_reorder(self);
+        self.poll_long_edit();
+    }
     fn set_workbook_open_password(&mut self, password: String) { SheetApp::set_workbook_open_password(self, password); }
     fn clear_workbook_open_password(&mut self) { SheetApp::clear_workbook_open_password(self); }
 

@@ -1025,7 +1025,49 @@ pub(crate) struct Pending {
     conditional_format_gen: Option<u64>,
     ai_ticket: Option<std::sync::Weak<()>>,
     operation: std::sync::Arc<Operation>,
-    rx: Receiver<Result<(Sheet, Sheet, PreparedChanges), String>>,
+    room_stamp: Option<RoomStamp>,
+    rx: Receiver<Result<(Sheet, Sheet, PreparedChanges, Option<RoomDraft>), String>>,
+}
+
+/// Any edit to the workbook since a room request was prepared changes this.
+type RoomStamp = (u64, u64, u64);
+
+type RoomPatch = sheetcore::cell_shift_patch::ConditionalPastePatch;
+
+/// The request a room needs, prepared with the plan because its digests read the
+/// whole range before and after.
+struct RoomDraft {
+    base: sheetcore::Workbook,
+    patch: Result<RoomPatch, &'static str>,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Room requests prepared on this thread. Large ones belong to the worker.
+    static ROOM_PATCHES_PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn prepare_room_reorder(
+    before: &sheetcore::Workbook, after: &sheetcore::Workbook, sheet: usize, rect: Rect, operation: &Operation,
+) -> Result<RoomPatch, &'static str> {
+    #[cfg(test)]
+    ROOM_PATCHES_PREPARED.with(|n| n.set(n.get() + 1));
+    let mut patch = RoomPatch::between_reorder(before, after, sheet, rect,
+        matches!(operation, Operation::Dedup { .. })).ok_or("数据重排超出协作事务范围，未写入")?;
+    if patch.is_empty() {
+        return Ok(patch);
+    }
+    if matches!(operation, Operation::Columns { .. } | Operation::Multi { horizontal: true, .. }) {
+        patch.mark_horizontal_reorder();
+    }
+    if let Operation::Multi { keys, horizontal, .. } = operation
+        && operation.uses_sort_formatting()
+        && !patch.guard_sort_formatting(before, *horizontal,
+            keys.iter().filter(|k| Operation::format_key(k)).map(|k| k.col).collect())
+    {
+        return Err("无法核对本次排序依赖的条件格式，协作工作簿未修改");
+    }
+    Ok(patch)
 }
 
 impl Pending {
@@ -1118,6 +1160,17 @@ enum PreparedChanges {
         sample: Vec<sheetcore::undo::CellDelta>,
         batch: Option<sheetcore::undo::PreparedCowBatch>,
     },
+}
+
+impl PreparedChanges {
+    /// The range a room request is bound to, if the plan changes anything there.
+    fn room_rect(&self, selected: Rect) -> Option<Rect> {
+        match self {
+            Self::Room { count: 0, .. } | Self::CowSort { .. } => None,
+            Self::Room { data_rect, .. } => Some(*data_rect),
+            Self::Cells(changes) => Some(changes.permutation.as_ref().map_or(selected, |(r, _, _)| *r)),
+        }
+    }
 }
 
 impl SheetApp {
@@ -1502,7 +1555,8 @@ impl SheetApp {
                 );
                 let mut draft = self.wb.clone();
                 changes.apply(draft.sheet_mut(self.sheet_idx));
-                self.submit_shared_reorder(self.sheet_idx, data_rect, &operation, draft, changes.count);
+                let patch = prepare_room_reorder(&self.wb, &draft, self.sheet_idx, data_rect, &operation);
+                self.submit_shared_reorder(&operation, patch, changes.count);
             } else {
                 self.finish_reorder(&operation, changes, None, (self.sheet_idx,self.sel.0,self.sel.1));
             }
@@ -1518,7 +1572,10 @@ impl SheetApp {
         let (tx, rx) = mpsc::channel();
         let op = std::sync::Arc::new(operation);
         let worker_op = op.clone();
+        let room_stamp = shared.then(|| self.room_reorder_stamp());
+        let room_base = shared.then(|| self.wb.clone());
         crate::bg_gate::spawn_named("cellan-data-reorder", move || {
+            let selected = rect;
             let result = (|| {
                 let mut prepared = snapshot.clone();
                 let rect = worker_op.row_data_rect(&snapshot, rect, declared_header);
@@ -1647,7 +1704,15 @@ impl SheetApp {
                 changes.apply(&mut prepared);
                 Ok((snapshot, prepared, PreparedChanges::Cells(changes)))
             })();
-            let _ = tx.send(result);
+            let _ = tx.send(result.map(|(snapshot, prepared, changes)| {
+                let room = room_base.zip(changes.room_rect(selected)).map(|(base, data_rect)| {
+                    let mut draft = base.clone();
+                    draft.take_reorder_changes(index, &mut prepared.clone());
+                    let patch = prepare_room_reorder(&base, &draft, index, data_rect, &worker_op);
+                    RoomDraft { base, patch }
+                });
+                (snapshot, prepared, changes, room)
+            }));
         });
         let gate = crate::bg_gate::CoordGate::sheet(self.doc_uid, &self.wb, index)
             .unwrap_or_else(|| crate::bg_gate::CoordGate::workbook(self.doc_uid, &self.wb));
@@ -1660,6 +1725,7 @@ impl SheetApp {
             conditional_format_gen,
             ai_ticket: None,
             operation: op,
+            room_stamp,
             rx,
         });
     }
@@ -1678,7 +1744,7 @@ impl SheetApp {
         };
         let pending = self.tasks.reorder.take().unwrap();
         let checkpoint = self.undo.checkpoint();
-        let (source, mut prepared, changes) = match result {
+        let (source, mut prepared, changes, room) = match result {
             Err(reason) => {
                 self.status = reason;
                 return self.settle_reorder(&pending, ReorderResult::Rejected, None);
@@ -1733,9 +1799,9 @@ impl SheetApp {
                         crate::recalc_sched::dispose_large_value((source, prepared));
                         return self.settle_reorder(&pending, ReorderResult::Rejected, None);
                     }
-                    let mut draft = self.wb.clone();
-                    draft.take_reorder_changes(pending.sheet, &mut prepared);
-                    self.submit_shared_reorder(pending.sheet, data_rect, &pending.operation, draft, count)
+                    let patch = self.adopt_room_reorder(&pending, room, prepared, data_rect);
+                    crate::recalc_sched::dispose_large_value(source);
+                    self.submit_shared_reorder(&pending.operation, patch, count)
                 }
                 PreparedChanges::Cells(changes) if self.net.is_some() || self.doc.collab.room_lost => {
                     if !self.dedup_protection_allows_changes(
@@ -1748,9 +1814,9 @@ impl SheetApp {
                         return self.settle_reorder(&pending, ReorderResult::Rejected, None);
                     }
                     let data_rect = changes.permutation.as_ref().map_or(pending.rect, |(r, _, _)| *r);
-                    let mut draft = self.wb.clone();
-                    draft.take_reorder_changes(pending.sheet, &mut prepared);
-                    self.submit_shared_reorder(pending.sheet, data_rect, &pending.operation, draft, changes.count)
+                    let patch = self.adopt_room_reorder(&pending, room, prepared, data_rect);
+                    crate::recalc_sched::dispose_large_value(source);
+                    self.submit_shared_reorder(&pending.operation, patch, changes.count)
                 }
                 PreparedChanges::Cells(changes) => {
                     let changed = !changes.deltas.is_empty()
@@ -1936,27 +2002,45 @@ impl SheetApp {
         self.finish_reorder(&op,changes,None,(self.sheet_idx,self.sel.0,self.sel.1));
     }
 
-    fn submit_shared_reorder(&mut self, sheet: usize, rect: Rect, operation: &Operation, draft: sheetcore::Workbook, count: usize) -> ReorderResult {
-        use sheetcore::{cell_shift_patch::ConditionalPastePatch, sync::CellShiftPhase, tx::RoomTxPatch};
-        let Some(mut patch) = ConditionalPastePatch::between_reorder(&self.wb, &draft, sheet, rect,
-            matches!(operation, Operation::Dedup { .. })) else {
-            self.status = "数据重排超出协作事务范围，未写入".into();
-            return ReorderResult::Rejected;
+    fn room_reorder_stamp(&self) -> RoomStamp {
+        (self.doc_uid, self.doc_gen, self.workbook_mutation_fingerprint())
+    }
+
+    /// Take the request the worker prepared if the workbook is still what it was
+    /// prepared from, or if whatever changed since cannot matter to it. Otherwise
+    /// prepare it again from the live workbook and the rebased result.
+    fn adopt_room_reorder(
+        &self, pending: &Pending, room: Option<RoomDraft>, mut prepared: Sheet, data_rect: Rect,
+    ) -> Result<RoomPatch, &'static str> {
+        if let Some(room) = room {
+            let current = pending.room_stamp == Some(self.room_reorder_stamp())
+                || room.patch.as_ref().is_ok_and(|p| p.reorder_unaffected_by(&room.base, &self.wb));
+            crate::recalc_sched::dispose_large_value(room.base);
+            if current {
+                crate::recalc_sched::dispose_large_value(prepared);
+                return room.patch;
+            }
+        }
+        let mut draft = self.wb.clone();
+        draft.take_reorder_changes(pending.sheet, &mut prepared);
+        crate::recalc_sched::dispose_large_value(prepared);
+        prepare_room_reorder(&self.wb, &draft, pending.sheet, data_rect, &pending.operation)
+    }
+
+    fn submit_shared_reorder(
+        &mut self, operation: &Operation, patch: Result<RoomPatch, &'static str>, count: usize,
+    ) -> ReorderResult {
+        use sheetcore::{sync::CellShiftPhase, tx::RoomTxPatch};
+        let patch = match patch {
+            Ok(patch) => patch,
+            Err(reason) => {
+                self.status = reason.into();
+                return ReorderResult::Rejected;
+            }
         };
         if patch.is_empty() {
             self.status = operation.completed(count);
             return ReorderResult::Unchanged;
-        }
-        if matches!(operation, Operation::Columns { .. } | Operation::Multi { horizontal: true, .. }) {
-            patch.mark_horizontal_reorder();
-        }
-        if let Operation::Multi { keys, horizontal, .. } = operation
-            && operation.uses_sort_formatting()
-            && !patch.guard_sort_formatting(&self.wb, *horizontal,
-                keys.iter().filter(|k| Operation::format_key(k)).map(|k| k.col).collect())
-        {
-            self.status = "无法核对本次排序依赖的条件格式，协作工作簿未修改".into();
-            return ReorderResult::Rejected;
         }
         let Ok(id) = getrandom::u64() else { self.status = "无法创建协作事务，请重试".into(); return ReorderResult::Rejected; };
         let can_precache = self.net.is_some()

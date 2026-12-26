@@ -150,6 +150,28 @@ impl SelectionEditDialog {
     }
 }
 
+type ListRect = (u32, u32, u32, u32);
+
+/// Advanced Filter looks through longer lists on a worker.
+pub(crate) const ADV_FILTER_ASYNC_ROWS: u32 = 16_384;
+
+/// Dropping it, for example by closing the dialog, stops the search.
+pub(crate) struct AdvFilterJob {
+    gate: crate::bg_gate::CoordGate,
+    before: sheetcore::Sheet,
+    list: ListRect,
+    crit: Option<ListRect>,
+    unique_only: bool,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rx: std::sync::mpsc::Receiver<Result<sheetcore::sort_filter::AdvancedFilterMatches, String>>,
+}
+
+impl Drop for AdvFilterJob {
+    fn drop(&mut self) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl SheetApp {
     pub(crate) fn start_selection_edit(&mut self, ctx: &egui::Context, edit: SelectionEdit) {
         if !self.finish_pending_edit() {
@@ -1103,9 +1125,13 @@ impl SheetApp {
 
     /// 高级筛选对话框（支持条件区域 AND/OR/通配符、原地筛选或复制到其他位置、选择不重复记录）
     pub(crate) fn adv_filter_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut d) = self.dialogs.data.adv_filter_dlg.clone() else { return };
+        let Some(mut d) = self.dialogs.data.adv_filter_dlg.clone() else {
+            self.dialogs.data.adv_filter_job = None;
+            return;
+        };
         let en = crate::i18n::is_en();
         let tr = crate::i18n::pick;
+        let searching = self.dialogs.data.adv_filter_job.is_some();
         let mut open = true;
         let mut ok = false;
         ui_kit::window(
@@ -1122,6 +1148,8 @@ impl SheetApp {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 6.0;
                     ui_kit::dialog_section_title(ui, tr("方式", "Action"));
+                    // The search runs with the options it was started with.
+                    if searching { ui.disable(); }
                     ui.horizontal(|ui| {
                         ui.radio_value(
                             &mut d.in_place,
@@ -1139,6 +1167,7 @@ impl SheetApp {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 6.0;
                     ui_kit::dialog_section_title(ui, tr("区域设置", "Ranges"));
+                    if searching { ui.disable(); }
                     dlg_field(ui, tr("列表区域", "List Range"), |ui| {
                         let w = ui.available_width();
                         let r = ui_kit::singleline_edit(ui, &mut d.list_range, |te| {
@@ -1179,37 +1208,120 @@ impl SheetApp {
                 if !d.msg.is_empty() {
                     ui_kit::state_banner(ui, ui_kit::StateKind::Error, &d.msg, "");
                 }
+                if searching {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(tr("正在筛选…", "Filtering…"));
+                    });
+                }
                 let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
                     ui,
                     tr("确定", "OK"),
-                    true,
+                    !searching,
                     tr("取消", "Cancel"),
                 );
-                if ok_clicked {
+                if ok_clicked && !searching {
                     ok = true;
                 }
                 if cancel_clicked {
                     open = false;
                 }
             });
-        if ok {
-            let res = self.apply_adv_filter_dlg(&d);
-            match res {
-                Ok(msg) => {
-                    self.status = msg;
-                    self.dialogs.data.adv_filter_dlg = None;
-                }
-                Err(e) => {
-                    d.msg = e;
-                    self.dialogs.data.adv_filter_dlg = Some(d);
-                }
-            }
+        if !open {
+            // Closing the dialog also stops the search.
+            self.dialogs.data.adv_filter_job = None;
+            self.dialogs.data.adv_filter_dlg = None;
+            return;
+        }
+        let result = if ok {
+            d.msg.clear();
+            self.run_adv_filter_dlg(&d)
         } else {
-            self.dialogs.data.adv_filter_dlg = if open { Some(d) } else { None };
+            self.poll_adv_filter_job(&d)
+        };
+        match result {
+            Some(Ok(msg)) => {
+                self.status = msg;
+                self.dialogs.data.adv_filter_dlg = None;
+            }
+            Some(Err(e)) => {
+                d.msg = e;
+                self.dialogs.data.adv_filter_dlg = Some(d);
+            }
+            None => self.dialogs.data.adv_filter_dlg = Some(d),
+        }
+        if self.dialogs.data.adv_filter_job.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
     }
 
+    /// Carry out the dialog at once, or let a worker look through a long list first. `None`
+    /// means the outcome comes from [`Self::poll_adv_filter_job`].
+    pub(crate) fn run_adv_filter_dlg(&mut self, d: &AdvFilterDlg) -> Option<Result<String, String>> {
+        let sheet = self.sheet_idx;
+        let rects = Self::parse_rect(&d.list_range).filter(|&(r1, _, r2, _)| {
+            let last = self.wb.sheet(sheet).used_bounds().map_or(0, |b| b.2);
+            r2.min(last).saturating_sub(r1) > ADV_FILTER_ASYNC_ROWS
+        });
+        let blank = d.criteria_range.trim().is_empty();
+        let crit = Self::parse_rect(&d.criteria_range);
+        let Some(list) = rects.filter(|_| blank || crit.is_some()) else {
+            return Some(self.apply_adv_filter_dlg(d));
+        };
+        self.start_adv_filter_job(sheet, list, crit.filter(|_| !blank), d.unique_only);
+        None
+    }
+
+    fn start_adv_filter_job(&mut self, sheet: usize, list: ListRect, crit: Option<ListRect>, unique_only: bool) {
+        let Some(gate) = crate::bg_gate::CoordGate::sheet(self.doc_uid, &self.wb, sheet) else { return };
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let before = self.wb.sheet(sheet).reorder_snapshot();
+        let (source, stop) = (before.reorder_snapshot(), cancelled.clone());
+        crate::bg_gate::spawn_named("cellan-advanced-filter", move || {
+            let found = sheetcore::sort_filter::find_advanced_filter_matches(&source, list, crit, unique_only, &stop);
+            if let Some(found) = found.transpose() {
+                let _ = tx.send(found);
+            }
+        });
+        self.dialogs.data.adv_filter_job =
+            Some(AdvFilterJob { gate, before, list, crit, unique_only, cancelled, rx });
+    }
+
+    /// Apply the matches once they are there, provided the list has not changed since.
+    pub(crate) fn poll_adv_filter_job(&mut self, d: &AdvFilterDlg) -> Option<Result<String, String>> {
+        let found = match self.dialogs.data.adv_filter_job.as_ref()?.rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(crate::i18n::pick("筛选未完成，请重试", "The filter did not finish. Try again").to_owned())
+            }
+            Ok(found) => found,
+        };
+        let job = self.dialogs.data.adv_filter_job.take()?;
+        if job.gate.matches_sheet(self.doc_uid, &self.wb) != Some(self.sheet_idx) {
+            return Some(Err(crate::i18n::pick(
+                "工作表已切换或结构已变更，请重新筛选",
+                "The sheet was switched or its layout changed. Please filter again",
+            ).into()));
+        }
+        let live = self.wb.sheet(self.sheet_idx);
+        if live.cell_version() != job.before.cell_version() || live.merges != job.before.merges {
+            self.start_adv_filter_job(self.sheet_idx, job.list, job.crit, job.unique_only);
+            return None;
+        }
+        Some(found.and_then(|matches| self.apply_adv_filter(d, Some(matches))))
+    }
+
     pub(crate) fn apply_adv_filter_dlg(&mut self, d: &AdvFilterDlg) -> Result<String, String> {
+        self.apply_adv_filter(d, None)
+    }
+
+    /// `found` holds the matches when a worker has already looked them up on this same sheet.
+    fn apply_adv_filter(
+        &mut self,
+        d: &AdvFilterDlg,
+        found: Option<sheetcore::sort_filter::AdvancedFilterMatches>,
+    ) -> Result<String, String> {
         let en = crate::i18n::is_en();
         let tr = crate::i18n::pick;
         let list_rect = Self::parse_rect(&d.list_range).ok_or_else(|| {
@@ -1246,13 +1358,16 @@ impl SheetApp {
             let label = tr("高级筛选", "Advanced Filter");
             // Evaluate matches read-only FIRST so preflight & undo cover ONLY the actual
             // `(matched_rows.len() + 1) × w` output rect instead of the full input range.
-            let plan = sheetcore::sort_filter::plan_advanced_filter_copy(
-                self.wb.sheet(si),
-                list_rect,
-                crit_rect,
-                (dr, dc),
-                d.unique_only,
-            )?;
+            let plan = match found {
+                Some(found) => sheetcore::sort_filter::plan_advanced_filter_copy_of(found, list_rect, (dr, dc)),
+                None => sheetcore::sort_filter::plan_advanced_filter_copy(
+                    self.wb.sheet(si),
+                    list_rect,
+                    crit_rect,
+                    (dr, dc),
+                    d.unique_only,
+                ),
+            }?;
             let (cr1, cc1, cr2, cc2) = plan.output_rect;
             let out_area = u64::from(cr2 - cr1 + 1) * u64::from(cc2 - cc1 + 1);
             let in_room = self.net.is_some() || self.doc.collab.room_lost;
@@ -1369,12 +1484,10 @@ impl SheetApp {
             let before_hidden = self.wb.sheet(si).hidden_rows.clone();
             let before_filter_dirty = self.wb.sheet(si).filter_dirty;
             let before_adv = self.wb.sheet(si).in_place_advanced_filter;
-            let (rep, vis_changed) = self.wb.run_in_place_advanced_filter(
-                si,
-                list_rect,
-                crit_rect,
-                d.unique_only,
-            )?;
+            let (rep, vis_changed) = match &found {
+                Some(found) => self.wb.apply_advanced_filter_matches(si, list_rect, found),
+                None => self.wb.run_in_place_advanced_filter(si, list_rect, crit_rect, d.unique_only),
+            }?;
             if !crate::structural_ops::record_sheet_filter_undo_with_adv(
                 self,
                 tr("高级筛选", "Advanced Filter"),

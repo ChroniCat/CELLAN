@@ -231,7 +231,7 @@ pub(super) fn load<R: Read + Seek>(
                     let keep = if timeline {
                         range.as_ref().map(|(lo, hi)| crate::pivot_source::timeline_members(
                             src,
-                            |row| crate::style::is_calendar_format(&wb.styles.get(src.style_of(row, col)).format),
+                            crate::pivot_source::DateFormats::Table(&wb.styles),
                             model.spec.source,
                             col,
                             (lo, hi),

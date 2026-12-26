@@ -405,6 +405,9 @@ pub enum TxIntent {
         batch: CellBatchIntent,
         rich: Vec<(u32, u32, Option<Vec<crate::richtext::RichRun>>)>,
     },
+    /// A cell batch already carried out on a copy. The caller has made sure that the sheet
+    /// and the styles are still what the copy was made from. Can be executed once.
+    Prepared(std::sync::Arc<PreparedBatch>),
     /// Single-sheet compound paste (cells, formulas, dynamic declarations, deferred styles,
     /// rich runs, merges, CF, DV, notes/threads, column widths) executed in one atomic step.
     SheetPaste(Box<SheetPasteIntent>),
@@ -732,6 +735,7 @@ impl TxIntent {
                 DefinedNameIntent::Remove { .. } => "删除名称".into(),
                 DefinedNameIntent::ReplaceAll { .. } => "更新名称".into(),
             },
+            Self::Prepared(prepared) => prepared.commit.label.clone(),
             Self::CellBatch(_)
             | Self::CellBatches(_)
             | Self::CellBatchStripRich(_)
@@ -1376,6 +1380,7 @@ impl TxPatch {
             | TxIntent::CellBatches(_)
             | TxIntent::CellBatchStripRich(_)
             | TxIntent::CellBatchRich { .. }
+            | TxIntent::Prepared(_)
             | TxIntent::SheetPaste(_)
             | TxIntent::StructuralWithCells { .. }
             | TxIntent::InsertCopiedAxis(_)
@@ -2013,6 +2018,14 @@ pub struct TxCommit {
     pub effects: TxEffects,
     pub delivery: TxDeliveryState,
     pub by_site: u32,
+}
+
+/// A cell batch carried out on a copy by [`WorkbookTx::prepare_batch_on_copy`].
+#[derive(Debug)]
+pub struct PreparedBatch {
+    sheet: usize,
+    after: crate::model::Sheet,
+    commit: TxCommit,
 }
 
 impl TxCommit {
@@ -3675,6 +3688,10 @@ impl WorkbookTx {
             },
             // `execute_cell_batches` checks every sheet before the first write.
             TxIntent::CellBatches(_) => Ok(()),
+            // Everything else was checked when it was carried out on the copy.
+            TxIntent::Prepared(prepared) => {
+                if prepared.sheet < wb.sheets.len() { Ok(()) } else { Err(TxError::InvalidSheet) }
+            }
             TxIntent::CellBatch(batch) | TxIntent::CellBatchStripRich(batch) => {
                 let Some(sh) = wb.sheets.get(batch.sheet) else {
                     return Err(TxError::InvalidSheet);
@@ -4404,6 +4421,10 @@ impl WorkbookTx {
             }
             TxIntent::CellBatchStripRich(batch) => {
                 Self::execute_cell_batch_impl(wb, batch, label, focus, true, &[])
+            }
+            TxIntent::Prepared(prepared) => {
+                let prepared = std::sync::Arc::try_unwrap(prepared).map_err(|_| TxError::WriteBlocked)?;
+                Ok(Self::install_prepared_batch(wb, prepared))
             }
             TxIntent::CellBatchRich { batch, rich } => {
                 Self::execute_cell_batch_impl(wb, batch, label, focus, false, &rich)
@@ -7148,6 +7169,36 @@ impl WorkbookTx {
         }
         attach_cell_batch_arrays(&mut commit, arrays);
         Ok(commit)
+    }
+
+    /// Carry out a cell batch on a copy of the workbook, so that a worker can do it. The
+    /// result is what [`Self::execute_with_label`] would have produced on the original.
+    /// `None` when the sheet holds something that [`TxIntent::Prepared`] does not carry over,
+    /// or when nothing changes.
+    pub fn prepare_batch_on_copy(
+        mut copy: Workbook,
+        intent: TxIntent,
+        label: impl Into<String>,
+        focus: (usize, u32, u32),
+    ) -> Option<PreparedBatch> {
+        let sheet = match &intent {
+            TxIntent::CellBatch(batch) | TxIntent::CellBatchRich { batch, .. } => batch.sheet,
+            _ => return None,
+        };
+        let sh = copy.sheets.get_mut(sheet)?;
+        if !sh.arrays.is_empty() || !sh.rich_vm.is_empty() {
+            return None;
+        }
+        // Start with empty save journals: the live ones may be acknowledged meanwhile.
+        *sh = sh.reorder_snapshot();
+        let commit = Self::execute_with_label(&mut copy, intent, Some(label.into()), focus).ok()?;
+        (!commit.is_noop()).then(|| PreparedBatch { sheet, after: copy.sheets.swap_remove(sheet), commit })
+    }
+
+    fn install_prepared_batch(wb: &mut Workbook, mut prepared: PreparedBatch) -> TxCommit {
+        wb.take_reorder_changes(prepared.sheet, &mut prepared.after);
+        wb.dirty = true;
+        prepared.commit
     }
 
     /// Execute a single-sheet value batch while explicitly stripping character-level

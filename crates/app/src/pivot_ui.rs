@@ -644,6 +644,22 @@ pub(crate) struct BgModelPivotDone {
     prepared: Option<BgPreparedWriteback>,
 }
 
+/// How long an undo may hold up the window for a refresh that is about to finish.
+const UNDO_WAIT: std::time::Duration = std::time::Duration::from_millis(30);
+
+/// An undo or redo asked for while a refresh was running, see [`SheetApp::undo_waits_for_pivot`].
+pub(crate) struct WaitingUndo {
+    redo: bool,
+    /// Several steps picked from the history list.
+    steps: Option<usize>,
+    /// Edits numbered from here on were made after the request.
+    asked_at: u64,
+    /// Steps the awaited refreshes have added since.
+    refreshes: Vec<u64>,
+    /// A save was already waiting for the refresh, so it comes first.
+    after_save: bool,
+}
+
 /// Only the worker and its dependent commands travel with the document.
 /// Dialogs, drag state and other foreground UI always stay in the window.
 pub(crate) struct ParkedPivotRefresh {
@@ -2289,7 +2305,8 @@ impl SheetApp {
     }
 
     pub(crate) fn poll_pivot_model_bg(&mut self) {
-        self.advance_pivot_refreshes(false);
+        self.advance_pivot_refreshes(None);
+        self.run_waiting_undo(false);
         self.poll_bg_filter_pages();
         self.poll_bg_drill_down();
     }
@@ -2372,7 +2389,9 @@ impl SheetApp {
                         || app.wb.path.as_deref().is_none_or(|path| !sheetcore::xlsx::can_save_document_to(&app.wb, path))
                         || app.wb.document_signature_source.is_some()
                         || app.wb.file_sharing.as_ref().is_some_and(|f| f.requires_password())
-                        || app.shared_source_requires_host() || app.is_delegated_collab_client();
+                        || app.shared_source_requires_host() || app.is_delegated_collab_client()
+                        // An undo asked for before this save runs once the tab is in front.
+                        || app.doc.calc.waiting_undo.iter().any(|u| !u.after_save);
                     if !running && !interactive {
                         app.poll_silent_recalc();
                         app.start_silent_recalc(ctx);
@@ -2417,16 +2436,89 @@ impl SheetApp {
         }
     }
 
+    /// The same rule for an undo the user asked for, without holding up the window: a refresh
+    /// that needs longer than a moment leaves the request with the document instead.
+    /// `steps` is the number of steps picked from the history list.
+    pub(crate) fn undo_waits_for_pivot(&mut self, redo: bool, steps: Option<usize>) -> bool {
+        if self.editing.is_some() {
+            return false;
+        }
+        if self.doc.calc.waiting_undo.is_empty() {
+            let until = std::time::Instant::now() + UNDO_WAIT;
+            loop {
+                if self.pivot_ui.bg_rx.is_none() {
+                    return false;
+                }
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                self.advance_pivot_refreshes(Some(left));
+            }
+        }
+        self.doc.calc.waiting_undo.push(WaitingUndo {
+            redo,
+            steps,
+            asked_at: self.undo.checkpoint(),
+            refreshes: Vec::new(),
+            after_save: self.pivot_ui.save_after_refresh.is_some(),
+        });
+        self.status = if redo {
+            crate::i18n::pick("正在刷新透视表，完成后自动重做", "Refreshing a PivotTable. Redo will follow")
+        } else {
+            crate::i18n::pick("正在刷新透视表，完成后自动撤销", "Refreshing a PivotTable. Undo will follow")
+        }.into();
+        true
+    }
+
+    /// Carry out the waiting requests in the order they were made. `before_save` stops at the
+    /// first one made after a save that is still waiting too.
+    fn run_waiting_undo(&mut self, before_save: bool) {
+        while self.pivot_ui.bg_rx.is_none() && self.editing.is_none() && !self.workspace.polling_parked_collab
+            && self.doc.calc.waiting_undo.first().is_some_and(|u| !(before_save && u.after_save))
+        {
+            let ask = self.doc.calc.waiting_undo.remove(0);
+            let newer = |id: &u64| !ask.refreshes.contains(id);
+            let edited = self.undo.ids_since(ask.asked_at).iter().any(newer);
+            // A newer edit is not what the user wanted to take back. The refresh itself is,
+            // when it is still the latest step.
+            let refresh_on_top = self.undo.top_undo_id().is_some_and(|id| ask.refreshes.contains(&id));
+            if edited && (ask.redo || ask.steps.is_some_and(|n| n != 1) || !refresh_on_top) {
+                self.status = if ask.redo {
+                    crate::i18n::pick("等待透视表刷新时有新的编辑，没有重做", "Not redone: the workbook was edited while a PivotTable refreshed")
+                } else {
+                    crate::i18n::pick(
+                        "等待透视表刷新时有新的编辑，没有撤销，如仍需要请再按一次",
+                        "Not undone: the workbook was edited while a PivotTable refreshed. Undo again if you still want to",
+                    )
+                }.into();
+                continue;
+            }
+            match ask.steps {
+                Some(count) => { self.apply_undo_steps_now(ask.redo, count); }
+                None => self.do_undo_now(ask.redo),
+            }
+        }
+    }
+
     // Replacing an entire document from a restore point still needs a barrier.
     // Ordinary switches and opens transfer the receiver without waiting.
     pub(crate) fn finish_pivot_refreshes_before_park(&mut self) {
-        while self.pivot_ui.bg_rx.is_some() { self.advance_pivot_refreshes(true); }
+        if self.pivot_ui.bg_rx.is_none() { return; }
+        while self.pivot_ui.bg_rx.is_some() { self.advance_pivot_refreshes(Some(std::time::Duration::MAX)); }
+        self.run_waiting_undo(false);
     }
 
-    fn advance_pivot_refreshes(&mut self, wait: bool) {
+    /// Take in finished refreshes and start the queued ones, waiting up to `wait` for the
+    /// running one.
+    fn advance_pivot_refreshes(&mut self, wait: Option<std::time::Duration>) {
+        let mark = self.undo.checkpoint();
         self.poll_running_pivot(wait);
         while self.pivot_ui.bg_rx.is_none() {
             let Some(request) = self.pivot_ui.queued_refreshes.pop_front() else {
+                self.note_refresh_steps(mark);
+                self.run_waiting_undo(true);
+                if self.pivot_ui.bg_rx.is_some() { return; }
                 if let Some((document, dialog, cert)) = self.pivot_ui.save_after_refresh.take()
                     && document == self.doc_uid {
                     crate::doc_io::save::save_committed(self, dialog, cert);
@@ -2440,15 +2532,28 @@ impl SheetApp {
             }
             self.recompute_pivot_by_id(request.id, &request.label, request.record_undo);
         }
+        self.note_refresh_steps(mark);
     }
 
-    fn poll_running_pivot(&mut self, wait: bool) {
+    /// Everything recorded since `mark` came from refreshes. Tell the waiting requests.
+    fn note_refresh_steps(&mut self, mark: u64) {
+        if self.doc.calc.waiting_undo.is_empty() { return; }
+        let ids = self.undo.ids_since(mark);
+        for ask in &mut self.doc.calc.waiting_undo { ask.refreshes.extend(&ids); }
+    }
+
+    fn poll_running_pivot(&mut self, wait: Option<std::time::Duration>) {
         let Some(rx) = &self.pivot_ui.bg_rx else {
             return;
         };
-        let result = if wait {
-            rx.recv().map_err(|_| std::sync::mpsc::TryRecvError::Disconnected)
-        } else { rx.try_recv() };
+        let result = match wait {
+            None => rx.try_recv(),
+            Some(std::time::Duration::MAX) => rx.recv().map_err(|_| std::sync::mpsc::TryRecvError::Disconnected),
+            Some(limit) => rx.recv_timeout(limit).map_err(|e| match e {
+                std::sync::mpsc::RecvTimeoutError::Timeout => std::sync::mpsc::TryRecvError::Empty,
+                std::sync::mpsc::RecvTimeoutError::Disconnected => std::sync::mpsc::TryRecvError::Disconnected,
+            }),
+        };
         match result {
             Ok(mut done) => {
                 self.pivot_ui.bg_rx = None;
