@@ -971,7 +971,7 @@ impl SheetApp {
                                 })
                                 .inner;
                             if btn.clicked() {
-                                picked_ext = rfd::FileDialog::new()
+                                picked_ext = crate::native_dialog::FileDialog::new()
                                     .add_filter(
                                         tr("Excel 工作簿", "Excel Workbooks"),
                                         &["xlsx", "xlsm", "xls", "xlsb"],

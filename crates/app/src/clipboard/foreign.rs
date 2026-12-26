@@ -1,0 +1,523 @@
+//! Pasting what another program copied.
+//!
+//! Excel and WPS only prepare the data when somebody asks for it, and whoever asks waits until
+//! they are done. So a worker asks, and the paste command runs again on what it got.
+
+pub(crate) use super::sparse::PasteSpecialBgConfig;
+use crate::office_clipboard::{self, RawHtmlRead, RawTextRead};
+use crate::wps_menus::PasteMode;
+use std::cell::{Cell, RefCell};
+use std::sync::mpsc;
+
+/// The paste the user asked for, to be run once the data is here.
+#[derive(Clone)]
+pub(crate) enum PasteCommand {
+    Paste { values_only: bool, text: Option<String> },
+    Special(PasteSpecialBgConfig),
+    ValuesVisible,
+    Variant(PasteMode),
+    Link,
+    Picture,
+}
+
+/// Identifies one copy on the system clipboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Stamp {
+    pub(super) seq: Option<u32>,
+    /// Window of the program that copied, 0 when it is gone or gave none.
+    pub(super) owner: usize,
+}
+
+impl Stamp {
+    pub(super) fn now() -> Self {
+        #[cfg(test)]
+        {
+            TEST_SOURCE.with(|s| s.borrow().as_ref().map(|s| s.stamp)).unwrap_or_default()
+        }
+        #[cfg(not(test))]
+        {
+            Self { seq: super::current_os_clipboard_seq(), owner: office_clipboard::owner_window().0 }
+        }
+    }
+
+    /// Preparing a format raises the sequence number as well, whoever asked for it. The program
+    /// that copied stays the owner then, so only a new number with another owner is a new copy.
+    pub(super) fn same_copy(self, other: Self) -> bool {
+        self.seq == other.seq || (self.owner != 0 && self.owner == other.owner)
+    }
+}
+
+/// What the worker read. `None` on the outside of a format: nobody asked the other program for it.
+#[derive(Clone, Default)]
+pub(crate) struct Copied {
+    pub(super) has_xml: bool,
+    pub(super) has_html: bool,
+    pub(super) xml: Option<Option<Vec<u8>>>,
+    pub(super) html: Option<Option<RawHtmlRead>>,
+    pub(super) text: Option<Option<RawTextRead>>,
+    /// Width, height and PNG data.
+    pub(super) picture: Option<(u32, u32, Vec<u8>)>,
+}
+
+/// Which formats the paste can use. Every one of them costs the other program time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Wants {
+    pub(super) tables: bool,
+    /// HTML carries no formulas, so pasting values only never looks at it.
+    pub(super) html: bool,
+    /// Also when there is a table: the command compares the text with the last copy made here.
+    pub(super) text: bool,
+    pub(super) picture: bool,
+    /// The other formats too, although a table was found.
+    pub(super) all: bool,
+}
+
+impl Wants {
+    pub(super) const TABLES: Self = Self { tables: true, html: true, text: false, picture: false, all: false };
+    pub(super) const TEXT: Self = Self { tables: false, html: false, text: true, picture: false, all: false };
+
+    #[cfg_attr(test, allow(dead_code))]
+    fn read(self) -> Copied {
+        let mut got = Copied {
+            has_xml: office_clipboard::has_xml_spreadsheet(),
+            has_html: office_clipboard::has_html_format(),
+            ..Default::default()
+        };
+        if self.picture {
+            got.picture = office_clipboard::read_picture();
+            if got.picture.is_some() {
+                return got;
+            }
+        }
+        let mut found_table = false;
+        if self.tables && got.has_xml {
+            let raw = office_clipboard::read_raw_xmlss();
+            found_table = raw.as_ref().is_some_and(|raw| raw.windows(4).any(|w| w == b"Cell"));
+            got.xml = Some(raw);
+        }
+        if self.html && got.has_html && (!found_table || self.all) {
+            got.html = Some(office_clipboard::read_raw_html_checked());
+        }
+        if self.text || !found_table {
+            got.text = Some(office_clipboard::read_raw_unicode_text_checked(
+                super::paste::MAX_TSV_INPUT_BYTES,
+            ));
+        }
+        got
+    }
+}
+
+pub(super) type ReadResult = Result<Copied, String>;
+
+pub(super) struct Reading {
+    pub(super) result: mpsc::Receiver<ReadResult>,
+    pub(super) command: PasteCommand,
+    pub(super) stamp: Stamp,
+    pub(super) wants: Wants,
+}
+
+impl Reading {
+    /// Asks the other program on a worker.
+    pub(super) fn start(command: PasteCommand, wants: Wants, stamp: Stamp) -> Self {
+        let (tx, result) = mpsc::channel();
+        #[cfg(test)]
+        let source = TEST_SOURCE.with(|s| s.borrow().clone()).expect("a clipboard to read");
+        crate::bg_gate::spawn_named("cellan-clipboard-read", move || {
+            #[cfg(test)]
+            let read = Ok((source.read)());
+            #[cfg(not(test))]
+            let read = {
+                let copied = wants.read();
+                if Stamp::now().same_copy(stamp) { Ok(copied) } else { Err(changed_message()) }
+            };
+            let _ = tx.send(read);
+        });
+        Self { result, command, stamp, wants }
+    }
+}
+
+pub(super) fn changed_message() -> String {
+    crate::i18n::pick(
+        "剪贴板内容已更改，已取消粘贴，请重新粘贴",
+        "The clipboard has changed; paste cancelled, please paste again",
+    )
+    .into()
+}
+
+thread_local! {
+    /// What the running paste command sees instead of the system clipboard.
+    static HELD: RefCell<Option<Copied>> = const { RefCell::new(None) };
+    /// The running command wanted a format that was not read.
+    static MISSED: Cell<bool> = const { Cell::new(false) };
+    /// A later step of a paste that must not overtake local changes is running.
+    static ORDERED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Every background step started before this is dropped belongs before later local changes.
+pub(super) struct Ordered(bool);
+
+impl Ordered {
+    pub(super) fn enter() -> Self {
+        Self(ORDERED.with(|ordered| ordered.replace(true)))
+    }
+}
+
+impl Drop for Ordered {
+    fn drop(&mut self) {
+        ORDERED.with(|ordered| ordered.set(self.0));
+    }
+}
+
+pub(super) fn is_ordered() -> bool {
+    ORDERED.with(Cell::get)
+}
+
+/// Whether the last paste command wanted a format that was not read for it.
+pub(super) fn missed_a_format() -> bool {
+    MISSED.with(Cell::get)
+}
+
+/// Answers a clipboard query from the data read by the worker. Outer `None`: no such paste is
+/// running, so the caller asks the system.
+pub(crate) fn held<T>(ask: impl FnOnce(&Copied) -> T) -> Option<T> {
+    HELD.with(|held| held.borrow().as_ref().map(ask))
+}
+
+/// Whether the clipboard can be read at all. Tests never touch the real one.
+pub(crate) fn readable() -> bool {
+    !cfg!(test) || running()
+}
+
+pub(super) fn running() -> bool {
+    HELD.with(|held| held.borrow().is_some())
+}
+
+impl Copied {
+    fn wanted<T: Clone>(format: &Option<Option<T>>) -> Option<T> {
+        if format.is_none() {
+            MISSED.with(|missed| missed.set(true));
+        }
+        format.clone().flatten()
+    }
+
+    pub(crate) fn has_xml(&self) -> bool { self.has_xml }
+    pub(crate) fn has_html(&self) -> bool { self.has_html }
+    pub(crate) fn raw_xml(&self) -> Option<Vec<u8>> {
+        if self.has_xml { Self::wanted(&self.xml) } else { None }
+    }
+    pub(crate) fn raw_html(&self) -> Option<RawHtmlRead> {
+        if self.has_html { Self::wanted(&self.html) } else { None }
+    }
+    pub(crate) fn raw_text(&self) -> Option<RawTextRead> { Self::wanted(&self.text) }
+    pub(crate) fn picture(&self) -> Option<(u32, u32, Vec<u8>)> { self.picture.clone() }
+
+    pub(super) fn plain_text(&self) -> String {
+        match self.raw_text() {
+            Some(RawTextRead::Utf16(words)) => String::from_utf16_lossy(&words),
+            Some(RawTextRead::TooLarge { .. }) | None => String::new(),
+        }
+    }
+}
+
+/// Lets clipboard queries on this thread see `copied` until dropped.
+pub(super) struct Hold;
+
+impl Hold {
+    pub(super) fn new(copied: Copied) -> Self {
+        MISSED.with(|missed| missed.set(false));
+        HELD.with(|held| *held.borrow_mut() = Some(copied));
+        Self
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if let Some(copied) = HELD.with(|held| held.borrow_mut().take()) {
+            crate::recalc_sched::dispose_large_value(copied);
+        }
+    }
+}
+
+/// Stands in for another program's clipboard.
+#[cfg(test)]
+#[derive(Clone)]
+pub(super) struct TestSource {
+    pub(super) stamp: Stamp,
+    /// Runs on the worker, like the real reading.
+    pub(super) read: std::sync::Arc<dyn Fn() -> Copied + Send + Sync>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_SOURCE: RefCell<Option<TestSource>> = const { RefCell::new(None) };
+}
+
+/// Whether another running program copied what is on the clipboard now. Without an owner the
+/// data is complete already and reading it takes no longer than copying it.
+pub(super) fn copied_elsewhere() -> bool {
+    #[cfg(test)]
+    {
+        TEST_SOURCE.with(|s| s.borrow().is_some())
+    }
+    #[cfg(not(test))]
+    {
+        office_clipboard::owner_window().1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SheetApp;
+    use crate::clipboard::sparse::BackgroundPaste;
+    use crate::test_env::TestEnv;
+    use eframe::egui;
+    use sheetcore::Value;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    const EXCEL: Stamp = Stamp { seq: Some(10), owner: 77 };
+
+    /// Another program that hands over `copied` only once the test lets it.
+    struct Program {
+        release: mpsc::Sender<()>,
+        asked: Arc<AtomicUsize>,
+    }
+
+    impl Program {
+        fn copies(copied: Copied) -> Self {
+            let (release, wait) = mpsc::channel::<()>();
+            let wait = Mutex::new(wait);
+            let asked = Arc::new(AtomicUsize::new(0));
+            let count = asked.clone();
+            let read = move || {
+                assert_eq!(std::thread::current().name(), Some("cellan-clipboard-read"));
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = wait.lock().unwrap().recv();
+                copied.clone()
+            };
+            TEST_SOURCE.with(|s| {
+                *s.borrow_mut() = Some(TestSource { stamp: EXCEL, read: Arc::new(read) });
+            });
+            Self { release, asked }
+        }
+
+        fn stamp(&self, stamp: Stamp) {
+            TEST_SOURCE.with(|s| s.borrow_mut().as_mut().unwrap().stamp = stamp);
+        }
+
+        fn answers(&self, app: &mut SheetApp) {
+            self.release.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.clipboard.bg_paste.as_ref().is_some_and(BackgroundPaste::is_reading) {
+                assert!(Instant::now() < deadline, "the clipboard was never read");
+                std::thread::sleep(Duration::from_millis(2));
+                app.poll_background_paste();
+            }
+        }
+    }
+
+    impl Drop for Program {
+        fn drop(&mut self) {
+            TEST_SOURCE.with(|s| *s.borrow_mut() = None);
+        }
+    }
+
+    fn xml(cells: &str) -> Vec<u8> {
+        format!(
+            r#"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet><Table>{cells}</Table></Worksheet></Workbook>"#
+        )
+        .into_bytes()
+    }
+
+    fn table(number: &str) -> Copied {
+        let cell = format!(r#"<Row><Cell><Data ss:Type="Number">{number}</Data></Cell></Row>"#);
+        Copied { has_xml: true, xml: Some(Some(xml(&cell))), ..Default::default() }
+    }
+
+    fn text(text: &str) -> Copied {
+        Copied {
+            text: Some(Some(RawTextRead::Utf16(text.encode_utf16().collect()))),
+            ..Default::default()
+        }
+    }
+
+    fn app() -> Box<SheetApp> {
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app
+    }
+
+    fn select(app: &mut SheetApp, cell: (u32, u32)) {
+        app.sel = cell;
+        app.sel_end = cell;
+    }
+
+    fn edit(app: &mut SheetApp, cell: (u32, u32), text: &str) {
+        select(app, cell);
+        app.begin_edit(Some(text.into()));
+        app.commit_edit(None);
+    }
+
+    #[test]
+    fn another_programs_copy_is_read_by_the_worker_and_lands_where_it_was_asked_for() {
+        let _env = TestEnv::new("foreign-paste");
+        let mut app = app();
+        let excel = Program::copies(table("42"));
+        select(&mut app, (1, 1));
+        app.clip_paste(false, None);
+        assert!(app.clipboard.bg_paste.as_ref().unwrap().is_pending());
+        assert!(app.status.contains("Esc"), "{}", app.status);
+        assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty);
+
+        // Walking on to another cell neither moves the paste nor gets moved by it.
+        select(&mut app, (5, 3));
+        excel.answers(&mut app);
+        assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(42.0));
+        assert_eq!(app.wb.sheet(0).value(5, 3), Value::Empty);
+        assert_eq!((app.sel, app.sel_end), ((5, 3), (5, 3)));
+        assert_eq!(excel.asked.load(Ordering::SeqCst), 1);
+        assert!(!running(), "later pastes see the real clipboard again");
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty);
+    }
+
+    #[test]
+    fn a_paste_still_reading_is_dropped_after_an_edit_or_a_newer_copy() {
+        let _env = TestEnv::new("foreign-paste-stale");
+        let mut app = app();
+        {
+            let excel = Program::copies(table("42"));
+            select(&mut app, (1, 1));
+            app.clip_paste(false, None);
+            edit(&mut app, (1, 1), "7");
+            excel.answers(&mut app);
+            assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(7.0), "the later edit stays");
+            assert!(app.status.contains("已取消"), "{}", app.status);
+        }
+        let excel = Program::copies(table("42"));
+        let depth = app.undo.depth();
+        select(&mut app, (2, 1));
+        app.clip_paste(false, None);
+        excel.stamp(Stamp { seq: Some(11), owner: 88 });
+        excel.answers(&mut app);
+        assert_eq!(app.wb.sheet(0).value(2, 1), Value::Empty);
+        assert!(app.status.contains("剪贴板内容已更改"), "{}", app.status);
+        assert_eq!(app.undo.depth(), depth);
+
+        // Preparing the data raises the number too. That is still the same copy.
+        excel.stamp(EXCEL);
+        app.clip_paste(false, None);
+        excel.stamp(Stamp { seq: Some(14), ..EXCEL });
+        excel.answers(&mut app);
+        assert_eq!(app.wb.sheet(0).value(2, 1), Value::Number(42.0));
+    }
+
+    #[test]
+    fn escape_gives_up_the_wait_and_a_second_paste_does_not_replace_the_first() {
+        let _env = TestEnv::new("foreign-paste-cancel");
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let excel = Program::copies(table("42"));
+        select(&mut app, (0, 0));
+        app.clip_paste(false, None);
+        select(&mut app, (3, 0));
+        app.clip_paste(false, None);
+        assert!(app.status.contains("上一次粘贴"), "{}", app.status);
+        excel.answers(&mut app);
+        assert_eq!(excel.asked.load(Ordering::SeqCst), 1);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(42.0));
+        assert_eq!(app.wb.sheet(0).value(3, 0), Value::Empty);
+
+        app.clip_paste(false, None);
+        assert!(app.clipboard.bg_paste.is_some());
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let input = egui::RawInput { events: vec![escape], ..Default::default() };
+        let _ = ctx.run(input, |ctx| app.handle_keys(ctx));
+        assert!(app.clipboard.bg_paste.is_none());
+        assert_eq!(app.status, "已取消粘贴");
+        excel.release.send(()).unwrap();
+        app.poll_background_paste();
+        assert_eq!(app.wb.sheet(0).value(3, 0), Value::Empty);
+    }
+
+    #[test]
+    fn paste_special_and_its_shortcuts_keep_their_options_while_waiting() {
+        let _env = TestEnv::new("foreign-paste-special");
+        let ctx = egui::Context::default();
+        let mut app = app();
+        edit(&mut app, (0, 0), "5");
+        select(&mut app, (0, 0));
+        {
+            let excel = Program::copies(table("42"));
+            app.dialogs.cell_sheet.ps_kind = 1;
+            app.dialogs.cell_sheet.ps_op = 1;
+            app.paste_special_apply(&ctx);
+            app.dialogs.cell_sheet.ps_kind = 0;
+            app.dialogs.cell_sheet.ps_op = 0;
+            excel.answers(&mut app);
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(47.0), "{}", app.status);
+            assert_eq!(app.dialogs.cell_sheet.ps_op, 0);
+        }
+        for (row, paste) in [
+            (2, SheetApp::paste_values_visible as fn(&mut SheetApp, &egui::Context)),
+            (3, |app, ctx| app.paste_mode_exec(PasteMode::Values, ctx)),
+        ] {
+            let excel = Program::copies(Copied { text: Some(None), ..table("8") });
+            select(&mut app, (row, 0));
+            paste(&mut app, &ctx);
+            assert_eq!(app.wb.sheet(0).value(row, 0), Value::Empty);
+            excel.answers(&mut app);
+            assert_eq!(app.wb.sheet(0).value(row, 0), Value::Number(8.0), "{}", app.status);
+        }
+    }
+
+    #[test]
+    fn text_and_unusable_tables_are_pasted_from_what_the_worker_read() {
+        let _env = TestEnv::new("foreign-paste-text");
+        let mut app = app();
+        {
+            let editor = Program::copies(text("1\t2\r\n3\t4"));
+            app.clip_paste(false, None);
+            editor.answers(&mut app);
+            assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(4.0));
+        }
+        // No cell in the table: the other formats are fetched by the worker as well.
+        let first = Copied { has_xml: true, xml: Some(Some(xml("Cell"))), ..Default::default() };
+        let excel = Program::copies(first);
+        select(&mut app, (4, 0));
+        app.clip_paste(false, None);
+        excel.release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while excel.asked.load(Ordering::SeqCst) < 2 {
+            assert!(Instant::now() < deadline, "{}", app.status);
+            std::thread::sleep(Duration::from_millis(2));
+            app.poll_background_paste();
+        }
+        excel.answers(&mut app);
+        assert_eq!(excel.asked.load(Ordering::SeqCst), 2, "and only once more");
+        assert_eq!(app.wb.sheet(0).value(4, 0), Value::Empty);
+    }
+
+    #[test]
+    fn a_copy_made_here_is_pasted_in_the_same_frame() {
+        let _env = TestEnv::new("own-paste");
+        let ctx = egui::Context::default();
+        let mut app = app();
+        edit(&mut app, (0, 0), "9");
+        select(&mut app, (0, 0));
+        app.clip_copy(false, &ctx);
+        select(&mut app, (0, 2));
+        app.clip_paste(false, None);
+        assert!(app.clipboard.bg_paste.is_none());
+        assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(9.0));
+    }
+}

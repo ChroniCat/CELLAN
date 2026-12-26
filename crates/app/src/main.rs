@@ -149,6 +149,7 @@ mod excel_multiselect_addin;
 
 mod excel_multiselect_export;
 mod document_sign_ui;
+mod native_dialog;
 mod native_edit_ui;
 mod wps_menus;
 mod pivot_ui;
@@ -2820,6 +2821,8 @@ impl SheetApp {
                 dropped_workbooks: Default::default(),
                 dropped_images: Default::default(),
                 drop_waits_for_edit: false,
+                path_checks: Default::default(),
+                association_rx: None,
                 detached_canvas: false,
                 detached_pick: None,
                 workbook_windows: Vec::new(),
@@ -4361,7 +4364,7 @@ impl SheetApp {
                     is_legacy_clv,
                     suggested_name,
                 } => {
-                    if let Some(dest) = rfd::FileDialog::new()
+                    if let Some(dest) = crate::native_dialog::FileDialog::new()
                         .set_file_name(&suggested_name)
                         .save_file()
                     {
@@ -4388,7 +4391,7 @@ impl SheetApp {
                         self.app.backup_center.set_feedback("未找到对应的异常恢复草稿", true);
                         continue;
                     };
-                    if let Some(dest) = rfd::FileDialog::new()
+                    if let Some(dest) = crate::native_dialog::FileDialog::new()
                         .set_file_name(&suggested_name)
                         .save_file()
                     {
@@ -4426,6 +4429,7 @@ impl SheetApp {
     /// 轮询已移出主线程的异步交互作业（打印、打印机枚举、单变量求解、大透视表、大剪贴板解析）。
     pub(crate) fn poll_async_ui_jobs(&mut self) {
         self.poll_firewall_job();
+        self.poll_system_print();
         if let Some(rx) = &self.app.bg_print_rx {
             match rx.try_recv() {
                 Ok(Ok(msg)) => {
@@ -7387,10 +7391,7 @@ impl SheetApp {
                     self.request_start_host(false);
                 }
                 members_ui::MembersUiAction::PasteAndJoin => {
-                    let clip = arboard::Clipboard::new()
-                        .ok()
-                        .and_then(|mut cb| cb.get_text().ok())
-                        .unwrap_or_default();
+                    let clip = clipboard::clipboard_text();
                     if clip.trim().is_empty() {
                         let msg = "剪贴板为空，请先复制同事发来的共享链接或邀请消息".to_string();
                         self.set_status_warn(msg.clone());
@@ -7401,10 +7402,7 @@ impl SheetApp {
                     }
                 }
                 members_ui::MembersUiAction::PasteAndJoinInNewTab => {
-                    let clip = arboard::Clipboard::new()
-                        .ok()
-                        .and_then(|mut cb| cb.get_text().ok())
-                        .unwrap_or_default();
+                    let clip = clipboard::clipboard_text();
                     if clip.trim().is_empty() {
                         let msg = "剪贴板为空，请先复制同事发来的共享链接或邀请消息".to_string();
                         self.set_status_warn(msg.clone());
@@ -9577,8 +9575,7 @@ impl SheetApp {
         self.guard_flash_ghost_ime(ctx);
         let snap = KeyFrameSnapshot::from_egui(ctx);
 
-        // 粘贴选项下拉菜单展开时，首次按 Esc 仅收起菜单，不误清剪贴板蚂蚁线。
-        if !dispatch_ctx.editing
+        let grid_escape = !dispatch_ctx.editing
             && !dispatch_ctx.dialog_modal
             && !dispatch_ctx.ctx_menu_open
             && !dispatch_ctx.palette_open
@@ -9586,7 +9583,15 @@ impl SheetApp {
             && !dispatch_ctx.pivot_grid_filter_open
             && !self.chrome.file_menu_open
             && !dispatch_ctx.has_active_drag
-            && snap.key_pressed(Key::Escape)
+            && snap.key_pressed(Key::Escape);
+        // 还在后台读取或解析的粘贴，Esc 先取消它。
+        if grid_escape && self.cancel_waiting_paste() {
+            self.sync_alt_chord_on_bypass(&snap);
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+            return;
+        }
+        // 粘贴选项下拉菜单展开时，首次按 Esc 仅收起菜单，不误清剪贴板蚂蚁线。
+        if grid_escape
             && self
                 .editor
                 .last_paste
@@ -15152,10 +15157,6 @@ impl SheetApp {
                 .map(|e| format!(".{}", e.to_string_lossy()))
                 .unwrap_or_else(|| ".xlsm".into())
         ));
-        if let Err(e) = std::fs::copy(&path, &copy) {
-            self.status = format!("复制隔离副本失败：{e}");
-            return;
-        }
         let ps = format!(
             "$ErrorActionPreference='Stop'; $xl=New-Object -ComObject Excel.Application; $xl.Visible=$false; $xl.DisplayAlerts=$false; try {{ $wb=$xl.Workbooks.Open('{p}'); $xl.Run('{m}'); $wb.Save(); $wb.Close($false); Write-Output 'OK' }} finally {{ $xl.Quit() }}",
             p = copy.to_string_lossy().replace('\'', "''"),
@@ -15164,7 +15165,13 @@ impl SheetApp {
         let (tx, rx) = std::sync::mpsc::channel();
         self.app.macro_run_rx = Some(rx);
         self.status = format!("正在后台隔离副本中执行宏 {macro_trimmed}（最长等待 60 秒）…");
-        std::thread::spawn(move || {
+        bg_gate::spawn_named("cellan-excel-macro", move || {
+            if let Err(e) = std::fs::copy(&path, &copy) {
+                // 没复制完的副本不能留给用户当结果打开
+                let _ = std::fs::remove_file(&copy);
+                let _ = tx.send(Err(format!("复制隔离副本失败：{e}")));
+                return;
+            }
             let result: Result<(String, PathBuf), String> = match hidden_console_cmd("powershell")
                 .args(["-NoProfile", "-NonInteractive", "-InputFormat", "None", "-Command", &ps])
                 .stdin(std::process::Stdio::null())
@@ -15878,7 +15885,7 @@ impl SheetApp {
             self.status = "这个文件里没有 VBA 宏".into();
             return;
         };
-        let Some(out) = rfd::FileDialog::new()
+        let Some(out) = crate::native_dialog::FileDialog::new()
             .set_file_name("vbaProject.bin")
             .add_filter("VBA 工程", &["bin"])
             .save_file()
@@ -16289,7 +16296,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                     my_templates::Event::Delete(file) => self.app.my_templates.ask_delete(&file),
                 },
                 home_page::HomePageAction::AddTemplateFiles => {
-                    let picked = rfd::FileDialog::new()
+                    let picked = crate::native_dialog::FileDialog::new()
                         .add_filter(pick("Excel 或 WPS 表格", "Excel or WPS workbooks"), my_templates::store::EXTENSIONS)
                         .pick_files();
                     self.app.my_templates.add_files(ctx, picked.unwrap_or_default());
@@ -19256,6 +19263,10 @@ fn style_visual_eq(a: &sheetcore::style::CellStyle, b: &sheetcore::style::CellSt
 }
 
 fn plain_path(p: &std::path::Path) -> std::path::PathBuf {
+    // 共享盘可能没有响应，只按文字补成绝对路径
+    if !recent::is_on_local_disk(p) {
+        return std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    }
     let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let s = c.to_string_lossy();
     if let Some(rest) = s.strip_prefix("\\\\?\\") {

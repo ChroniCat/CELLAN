@@ -6,7 +6,6 @@ use eframe::egui::{self, Vec2};
 use sheetcore::Workbook;
 
 use crate::audit_ui;
-use crate::canvas_objects;
 use crate::debug_flags;
 use crate::doc_session::{TabSlot, default_auto_share};
 use crate::document_tasks::{self, CalculatedSnapshot, DocumentTasks};
@@ -22,6 +21,7 @@ use crate::{
     replace_deps, since_start,
 };
 
+use super::path_checks::{self, DropPlace, Dropped};
 use super::{DocIoHost, tabs, xlinks};
 
 pub(crate) fn open(host: &mut impl DocIoHost) {
@@ -77,77 +77,30 @@ pub(crate) fn open_dropped_workbooks(host: &mut impl DocIoHost, ctx: &egui::Cont
     }
     let dropped = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
     if !dropped.is_empty() {
-        let drop_pos = drop_pointer_pos(ctx);
-        let embed_in_cell = drop_shift_held(ctx);
-        let mut dropped_dirs = Vec::new();
-        let mut dropped_images = Vec::new();
-        let mut dropped_files = Vec::new();
-        for file in dropped {
-            if let Some(path) = file.path {
-                if path.is_dir() {
-                    dropped_dirs.push(path);
-                } else if canvas_objects::is_supported_image_path(&path) {
-                    dropped_images.push(path);
-                } else {
-                    dropped_files.push(path);
-                }
-            }
-        }
-        if host.try_drop_on_ai_panel(drop_pos, &dropped_dirs, &dropped_images, &dropped_files) {
-            ctx.request_repaint();
-        } else {
-            if !dropped_dirs.is_empty() {
-                let only_dirs = dropped_files.is_empty() && dropped_images.is_empty();
-                if host.try_drop_dirs_to_ai(ctx, dropped_dirs.clone(), only_dirs) {
-                    ctx.request_repaint();
-                } else {
-                    let (c, _) = host.io_mut();
-                    for dir in dropped_dirs {
-                        *c.status = format!("无法作为工作簿打开 {}", dir.display());
-                    }
-                }
-            }
-            if !dropped_images.is_empty() {
-                let grid_active = {
-                    let (c, a) = host.io_mut();
-                    c.workspace.has_open_workbook && !c.workspace.show_start && !*a.backstage
-                };
-                let target = if grid_active {
-                    drop_pos.and_then(|p| host.grid_cell_at_pos(p))
-                } else {
-                    None
-                };
-                host.io_mut()
-                    .0
-                    .workspace
-                    .dropped_images
-                    .push_back(PendingImageDrop {
-                        paths: dropped_images,
-                        target,
-                        embed_in_cell,
-                    });
-            }
+        let pos = drop_pointer_pos(ctx);
+        let grid_active = {
+            let (c, a) = host.io_mut();
+            c.workspace.has_open_workbook && !c.workspace.show_start && !*a.backstage
+        };
+        let cell = if grid_active { pos.and_then(|p| host.grid_cell_at_pos(p)) } else { None };
+        let place = {
             let (c, _) = host.io_mut();
-            for path in dropped_files {
-                let supported = path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|ext| {
-                        [
-                            "xlsx", "xlsm", "xltx", "xltm", "xls", "xlsb", "et", "ett", "ods",
-                            "csv", "tsv",
-                        ]
-                        .iter()
-                        .any(|kind| ext.eq_ignore_ascii_case(kind))
-                    });
-                if supported && path.is_file() {
-                    c.workspace.dropped_workbooks.push_back(path);
-                } else {
-                    *c.status = format!("无法作为工作簿打开 {}", path.display());
-                }
+            DropPlace {
+                pos,
+                cell,
+                embed_in_cell: drop_shift_held(ctx),
+                doc_uid: *c.doc_uid,
+                sheet_idx: *c.sheet_idx,
             }
+        };
+        let paths: Vec<_> = dropped.into_iter().filter_map(|file| file.path).collect();
+        if paths.iter().all(|path| path_checks::is_quick(path)) {
+            take_drop(host, ctx, Dropped::sort(paths), place);
+        } else {
+            path_checks::sort_drop(host, paths, place);
         }
     }
+    path_checks::poll(host, ctx);
     let modal_blocked = host.is_modal_blocking_open()
         || host.has_sort_warn_dlg()
         || host.io_mut().0.tasks.open_path.is_some();
@@ -185,11 +138,71 @@ pub(crate) fn open_dropped_workbooks(host: &mut impl DocIoHost, ctx: &egui::Cont
         }
         ctx.request_repaint();
     }
-    let next_wb = host.io_mut().0.workspace.dropped_workbooks.pop_front();
+    let next_wb = {
+        let workspace = &mut *host.io_mut().0.workspace;
+        if workspace.path_checks.text_waits() { None } else { workspace.dropped_workbooks.pop_front() }
+    };
     if let Some(path) = next_wb {
         *host.io_mut().1.backstage = false;
         open_any(host, path);
+        host.io_mut().0.workspace.path_checks.forget_known();
         ctx.request_repaint();
+    }
+}
+
+/// Hands dropped files to the AI panel, the grid or the queue of workbooks to open.
+pub(super) fn take_drop(
+    host: &mut impl DocIoHost,
+    ctx: &egui::Context,
+    dropped: Dropped,
+    place: DropPlace,
+) {
+    let Dropped { dirs: dropped_dirs, images: dropped_images, files: dropped_files } = dropped;
+    let files: Vec<_> = dropped_files.iter().map(|(path, _)| path.clone()).collect();
+    if host.try_drop_on_ai_panel(place.pos, &dropped_dirs, &dropped_images, &files) {
+        ctx.request_repaint();
+    } else {
+        if !dropped_dirs.is_empty() {
+            let only_dirs = dropped_files.is_empty() && dropped_images.is_empty();
+            if host.try_drop_dirs_to_ai(ctx, dropped_dirs.clone(), only_dirs) {
+                ctx.request_repaint();
+            } else {
+                let (c, _) = host.io_mut();
+                for dir in dropped_dirs {
+                    *c.status = format!("无法作为工作簿打开 {}", dir.display());
+                }
+            }
+        }
+        if !dropped_images.is_empty() {
+            host.io_mut()
+                .0
+                .workspace
+                .dropped_images
+                .push_back(PendingImageDrop {
+                    paths: dropped_images,
+                    target: place.cell,
+                    embed_in_cell: place.embed_in_cell,
+                });
+        }
+        let (c, _) = host.io_mut();
+        for (path, exists) in dropped_files {
+            let supported = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| {
+                    [
+                        "xlsx", "xlsm", "xltx", "xltm", "xls", "xlsb", "et", "ett", "ods",
+                        "csv", "tsv",
+                    ]
+                    .iter()
+                    .any(|kind| ext.eq_ignore_ascii_case(kind))
+                });
+            if supported && exists {
+                c.workspace.dropped_workbooks.push_back(path);
+            } else {
+                *c.status = format!("无法作为工作簿打开 {}", path.display());
+            }
+        }
     }
 }
 
@@ -207,7 +220,7 @@ pub(super) fn has_workbook_extension(path: &Path) -> bool {
 pub(crate) fn relink_recent(old: &Path) -> std::io::Result<bool> {
     let title = crate::i18n::pick("重新定位文件", "Locate moved file");
     let file = old.file_name().unwrap_or_default().to_string_lossy();
-    let Some(new) = rfd::FileDialog::new()
+    let Some(new) = crate::native_dialog::FileDialog::new()
         .set_title(format!("{title} · {file}"))
         .set_file_name(file.as_ref())
         .add_filter(crate::i18n::pick("电子表格", "Spreadsheets"), WORKBOOK_EXTENSIONS)
@@ -230,7 +243,7 @@ pub(crate) fn open_dialog(host: &mut impl DocIoHost) {
             .collect(),
         _ => match std::env::var("SC_OPEN_PATH") {
             Ok(p) if !p.trim().is_empty() => vec![PathBuf::from(p)],
-            _ => rfd::FileDialog::new()
+            _ => crate::native_dialog::FileDialog::new()
                 .add_filter("电子表格", WORKBOOK_EXTENSIONS)
                 .pick_files()
                 .unwrap_or_default(),
@@ -287,7 +300,7 @@ fn delimited_extension(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("tsv"))
 }
 
-fn has_workbook_signature(path: &Path) -> bool {
+pub(super) fn has_workbook_signature(path: &Path) -> bool {
     use std::io::Read;
     let Ok(mut file) = std::fs::File::open(path) else { return false };
     let mut pair = [0; 2];
@@ -295,20 +308,60 @@ fn has_workbook_signature(path: &Path) -> bool {
         || (pair == [0xD0, 0xCF] && file.read_exact(&mut pair).is_ok() && pair == [0x11, 0xE0]))
 }
 
+/// Documents and running writes that a text file could be another name for.
+fn text_owners(host: &impl DocIoHost) -> Vec<PathBuf> {
+    let (c, _) = host.io_ref();
+    if !c.workspace.has_open_workbook {
+        return Vec::new();
+    }
+    c.workspace
+        .tabs
+        .iter()
+        .flat_map(|tab| {
+            let (_, wb, tasks, _) = tab_parts(&c, tab);
+            wb.path
+                .iter()
+                .chain(&tasks.open_path)
+                .chain(tasks.saving.iter().map(|save| &save.target))
+                .chain(tasks.csv_export.iter().map(|job| &job.target))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether opening a text file continues later, because it or a document it may be another name
+/// for is not on a local disk.
+fn text_needs_check(host: &mut impl DocIoHost, path: &Path) -> bool {
+    if !delimited_extension(path) || host.io_ref().0.workspace.path_checks.known(path).is_some() {
+        return false;
+    }
+    let owners = text_owners(host);
+    if path_checks::is_quick(path) && owners.iter().all(|owner| path_checks::is_quick(owner)) {
+        return false;
+    }
+    path_checks::check_text(host, path, owners);
+    true
+}
+
 /// Exact paths focus immediately. For workbooks the loader resolves aliases
 /// before reading any data. Text import needs a decision before its modal UI.
 pub(crate) fn focus_existing_tab_by_path(host: &mut impl DocIoHost, path: &Path) -> bool {
+    if text_needs_check(host, path) {
+        return true;
+    }
     let (active_hit, parked_idx, writing_text) = {
         let (c, _) = host.io_ref();
         if !c.workspace.has_open_workbook || path.as_os_str().is_empty() {
             return false;
         }
+        let known = c.workspace.path_checks.known(path);
         let text_probe = delimited_extension(path).then(|| single_instance::PathComparison::new(path));
         let path_nfc = sheetcore::path_norm::normalize_path_nfc(path);
         let matches = |p: &PathBuf| {
             p == path
                 || sheetcore::path_norm::normalize_path_nfc(p) == path_nfc
-                || text_probe.as_ref().is_some_and(|probe| probe.matches(p))
+                || known.is_some_and(|facts| facts.same_as.as_ref() == Some(p))
+                || known.is_none() && text_probe.as_ref().is_some_and(|probe| probe.matches(p))
         };
         let active_hit = c.wb.path.iter().chain(c.tasks.open_path.iter()).any(matches);
         let parked_idx = if active_hit {
@@ -463,6 +516,9 @@ pub(crate) fn reload_path_and_join_host(
 }
 
 fn open_path_with_candidates(host: &mut impl DocIoHost, path: PathBuf, paths: Vec<PathBuf>) {
+    if text_needs_check(host, &path) {
+        return;
+    }
     {
         let (c, _) = host.io_mut();
         if c.workspace.has_open_workbook {
@@ -509,7 +565,9 @@ pub(crate) fn open_path_plain(host: &mut impl DocIoHost, path: PathBuf) {
         tabs::open_in_new_tab(host, path);
         return;
     }
-    let is_delimited_text = delimited_extension(&path) && !has_workbook_signature(&path);
+    let known = host.io_ref().0.workspace.path_checks.known(&path).map(|facts| facts.is_workbook);
+    let is_delimited_text =
+        delimited_extension(&path) && !known.unwrap_or_else(|| has_workbook_signature(&path));
     if is_delimited_text {
         let old_uid = host.io_ref().0.doc_uid;
         host.reset_editor_state();
@@ -1096,6 +1154,7 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     c.tasks.busy = false;
                     c.tasks.open_label = None;
                     c.tasks.clear_open_ctrl();
+                    c.tasks.pictures.forget();
                     c.doc.calc.deps_pending = false;
                     c.doc.calc.deps_built = false;
                     c.doc.calc.bg_deps_rx = None;
@@ -1953,6 +2012,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                         doc.core.tasks.busy = false;
                         doc.core.tasks.open_label = None;
                         doc.core.tasks.clear_open_ctrl();
+                        doc.core.tasks.pictures.forget();
                         if !base_hash.is_empty() {
                             doc.core.tasks.base_hash_rx = None;
                         }
@@ -2213,12 +2273,27 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                         wait_for_open_password(&mut doc.core.tasks, &path, err);
                         parked_done = true;
                     }
-                    OpenMsg::RecalcCancelled | OpenMsg::Failed(_) => {
+                    message @ (OpenMsg::RecalcCancelled | OpenMsg::Failed(_)) => {
                         if doc.core.tasks.checking_open_formulas
                             && !doc.state.collab.joined_doc
                             && !doc.state.collab.in_snapshot
                         {
                             doc.core.tasks.needs_full = true;
+                        }
+                        // The status line belongs to the tab in front.
+                        if let OpenMsg::Failed(error) = message
+                            && doc.core.wb.path.is_none()
+                            && !error.contains(sheetcore::xlsx::LOAD_CANCELLED_ERR)
+                        {
+                            let name = doc.core.tasks.open_label.clone().unwrap_or_default();
+                            doc.state.load.notice = Some(NoticeBanner {
+                                level: NoticeLevel::Error,
+                                title: crate::i18n::pick("文件没有打开", "The file did not open").into(),
+                                detail: format!("{name}\n{error}"),
+                                actions: Vec::new(),
+                                tag: Some("open_failed"),
+                                target_doc_uid: Some(doc.core.doc_uid),
+                            });
                         }
                         doc.core.tasks.busy = false;
                         parked_done = true;

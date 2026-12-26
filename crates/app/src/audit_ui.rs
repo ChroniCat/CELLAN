@@ -4772,18 +4772,23 @@ impl SheetApp {
         }
     }
 
-    fn check_clean_copy_export_guards(&self) -> Result<(), String> {
+    const CLEAN_COPY_PICTURES_MISSING: &str =
+        "仍有远端图片或单元格图片尚未同步完成或拉取失败，已阻止导出不完整的对外副本；请等待图片同步完成或重新连接后再试";
+
+    fn check_clean_copy_export_guards(&mut self) -> Result<(), String> {
         if self.wb.lacks_local_open_password() {
             return Err(
                 "原协作工作簿设有打开密码，不能直接导出未加密的对外副本；请先另存为带密码的本地副本，或在原文件取消密码后再导出"
                     .to_string(),
             );
         }
-        if crate::doc_io::save::has_unhydrated_remote_media(&self.wb, &self.doc.collab.media) {
-            return Err(
-                "仍有远端图片或单元格图片尚未同步完成或拉取失败，已阻止导出不完整的对外副本；请等待图片同步完成或重新连接后再试"
-                    .to_string(),
-            );
+        // While the pictures are still being looked up, the export worker decides.
+        if crate::doc_io::save::media_known_missing(
+            &self.wb,
+            &mut self.tasks,
+            &self.doc.collab.media,
+        ) {
+            return Err(Self::CLEAN_COPY_PICTURES_MISSING.to_string());
         }
         Ok(())
     }
@@ -4808,7 +4813,7 @@ impl SheetApp {
         let ext = if self.wb.has_vba { "xlsm" } else { "xlsx" };
         let dest = match std::env::var("SC_CLEAN_EXPORT") {
             Ok(p) if !p.trim().is_empty() => Some(PathBuf::from(p)),
-            _ => rfd::FileDialog::new()
+            _ => crate::native_dialog::FileDialog::new()
                 .set_file_name(format!("{stem}-对外干净副本.{ext}"))
                 .add_filter("Excel 工作簿（不含审计记录）", &[ext])
                 .save_file(),
@@ -4891,7 +4896,11 @@ impl SheetApp {
             .as_ref()
             .filter(|n| n.hosting)
             .map(|n| n.session_id.clone());
+        let pictures = crate::doc_io::pictures::PictureGate::new(&self.wb);
         let check_collab = |target: &std::path::Path, session: Option<&str>| -> Result<(), String> {
+            if pictures.has_missing() {
+                return Err(Self::CLEAN_COPY_PICTURES_MISSING.to_string());
+            }
             if let Some(msg) = crate::doc_io::save::check_save_host(target, session) {
                 return Err(msg);
             }
@@ -4971,7 +4980,7 @@ impl SheetApp {
             "{stem}-审计归档-{}-{}.cellan-audit",
             archive.rollup.from_seq, archive.rollup.to_seq
         );
-        let Some(dest) = rfd::FileDialog::new()
+        let Some(dest) = crate::native_dialog::FileDialog::new()
             .set_file_name(default_name)
             .add_filter("CELLAN 审计冷归档包", &["cellan-audit"])
             .save_file()
@@ -4999,7 +5008,7 @@ impl SheetApp {
     }
 
     fn export_all_cold_archives(&mut self, archives: &[Arc<AuditColdArchive>]) {
-        let Some(dir) = rfd::FileDialog::new().set_title("选择保存全部冷归档包的文件夹").pick_folder() else {
+        let Some(dir) = crate::native_dialog::FileDialog::new().set_title("选择保存全部冷归档包的文件夹").pick_folder() else {
             return;
         };
         let stem = self
@@ -5035,7 +5044,7 @@ impl SheetApp {
             self.dialogs.review.audit_archive_msg = Some((false, "当前工作簿未开启编辑审计".into()));
             return;
         };
-        let Some(src) = rfd::FileDialog::new()
+        let Some(src) = crate::native_dialog::FileDialog::new()
             .add_filter("CELLAN 审计冷归档包", &["cellan-audit"])
             .pick_file()
         else {
@@ -6733,7 +6742,7 @@ impl SheetApp {
         if do_export_csv {
             let rows_to_export: Vec<&UnifiedAuditRow> =
                 filtered_indices.iter().map(|&i| &all_rows[i]).collect();
-            if let Some(dest) = rfd::FileDialog::new()
+            if let Some(dest) = crate::native_dialog::FileDialog::new()
                 .set_file_name("编辑审计记录.csv")
                 .add_filter("CSV 表格", &["csv"])
                 .save_file()

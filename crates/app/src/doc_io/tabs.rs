@@ -222,20 +222,56 @@ pub(crate) fn register_file_association(host: &mut impl DocIoHost, make_default:
         *host.io_mut().0.status = "无法获取程序路径，注册文件关联失败".into();
         return;
     };
-    let res = if make_default {
-        single_instance::set_default(&exe)
-    } else {
-        single_instance::register_association(&exe)
-    };
-    let msg = match res {
-        Ok(_) if make_default => {
-            "已登记为 .xlsx/.xlsm/.xls/.csv 的默认打开方式；Windows 可能还会问你一次是否允许".into()
+    register_in_background(host, make_default, move || {
+        if make_default {
+            single_instance::set_default(&exe)
+        } else {
+            single_instance::register_association(&exe)
         }
-        Ok(_) => "已加入 .xlsx/.xlsm/.xls/.csv 的“打开方式”列表，右键即可选本程序".into(),
-        Err(e) => format!("注册关联失败：{e}"),
+    });
+}
+
+/// 每次登记要启动十几个 `reg.exe`，在后台执行，完成后由 [`poll_file_association`] 报告结果。
+fn register_in_background(
+    host: &mut impl DocIoHost,
+    make_default: bool,
+    register: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) {
+    let (c, _) = host.io_mut();
+    if c.workspace.association_rx.is_some() {
+        *c.status = "上一次文件关联登记还没完成，请稍候…".into();
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    c.workspace.association_rx = Some(rx);
+    *c.status = "正在登记文件关联…".into();
+    crate::bg_gate::spawn_named("cellan-file-association", move || {
+        let msg = match register() {
+            Ok(_) if make_default => {
+                "已登记为 .xlsx/.xlsm/.xls/.csv 的默认打开方式；Windows 可能还会问你一次是否允许".into()
+            }
+            Ok(_) => "已加入 .xlsx/.xlsm/.xls/.csv 的“打开方式”列表，右键即可选本程序".into(),
+            Err(e) => format!("注册关联失败：{e}"),
+        };
+        eprintln!("[assoc] {msg}");
+        let _ = tx.send(msg);
+    });
+}
+
+pub(crate) fn poll_file_association(host: &mut impl DocIoHost, ctx: &egui::Context) {
+    use std::sync::mpsc::TryRecvError;
+    let (c, _) = host.io_mut();
+    let Some(rx) = &c.workspace.association_rx else { return };
+    let msg = match rx.try_recv() {
+        Ok(msg) => msg,
+        Err(TryRecvError::Empty) => {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        Err(TryRecvError::Disconnected) => "注册关联失败：后台任务意外中断".into(),
     };
-    eprintln!("[assoc] {msg}");
-    *host.io_mut().0.status = msg;
+    c.workspace.association_rx = None;
+    *c.status = msg;
 }
 
 /// 若尚未缓存最近文件列表，加载并填充之，并异步触发元信息探测。
@@ -591,6 +627,8 @@ pub(crate) fn restore_restart_session(host: &mut impl DocIoHost) -> bool {
     let _ = std::fs::remove_file(&sess_path);
     let mut active_idx = 0usize;
     let mut paths: Vec<PathBuf> = Vec::new();
+    // A missing file is left to the open worker. Its tab says so, and the others still open.
+    let mut slots = Vec::new();
     for line in raw.lines() {
         if let Some(v) = line.strip_prefix("active=") {
             if let Ok(idx) = v.trim().parse::<usize>() {
@@ -598,7 +636,8 @@ pub(crate) fn restore_restart_session(host: &mut impl DocIoHost) -> bool {
             }
         } else if let Some(v) = line.strip_prefix("tab=") {
             let p = PathBuf::from(v.trim());
-            if p.exists() && !paths.iter().any(|x| x == &p) {
+            slots.push(paths.iter().position(|x| x == &p).unwrap_or(paths.len()));
+            if !paths.contains(&p) {
                 paths.push(p);
             }
         }
@@ -606,6 +645,7 @@ pub(crate) fn restore_restart_session(host: &mut impl DocIoHost) -> bool {
     if paths.is_empty() {
         return false;
     }
+    active_idx = slots.get(active_idx).copied().unwrap_or(0);
     {
         let (c, _) = host.io_mut();
         c.workspace.has_open_workbook = true;
@@ -634,7 +674,13 @@ pub(crate) fn save_restart_session(host: &impl DocIoHost) -> bool {
         return false;
     }
     let mut lines = Vec::new();
-    lines.push(format!("active={}", c.workspace.active_tab));
+    let has_file = |tab: &TabSlot| match tab {
+        TabSlot::Active => c.wb.path.is_some(),
+        TabSlot::Parked(d) => d.core.wb.path.is_some(),
+    };
+    // Blank tabs are not listed, so they must not be counted either.
+    let before = &c.workspace.tabs[..c.workspace.active_tab.min(c.workspace.tabs.len())];
+    lines.push(format!("active={}", before.iter().filter(|tab| has_file(tab)).count()));
     for tab in &c.workspace.tabs {
         let path = match tab {
             TabSlot::Active => c.wb.path.as_ref(),
@@ -2425,7 +2471,8 @@ pub(crate) fn reopen_last_closed_tab(host: &mut impl DocIoHost) -> bool {
         if open::focus_existing_tab_by_path(host, &path) {
             return true;
         }
-        if !path.is_file() {
+        // The open worker finds out about a file on a share.
+        if super::path_checks::is_quick(&path) && !path.is_file() {
             let name = path
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -2507,7 +2554,7 @@ pub(crate) fn reload_tab_from_disk(host: &mut impl DocIoHost, uid: u64) -> bool 
             return false;
         }
     };
-    if !path.is_file() {
+    if super::path_checks::is_quick(&path) && !path.is_file() {
         *host.io_mut().0.status = crate::i18n::pick(
             "磁盘原文件已不存在或已被移动",
             "Original file no longer exists on disk",
@@ -3128,5 +3175,44 @@ mod remote_rename_tests {
         assert_eq!(crate::session_lock::save_check_probe_calls_for_test(), 0);
         assert_eq!(app.wb.path.as_deref(), Some(env.path("after.xlsx").as_path()), "{}", app.status);
         assert!(!old.exists());
+    }
+}
+
+#[cfg(test)]
+mod file_association_tests {
+    use super::*;
+
+    #[test]
+    fn registration_runs_in_the_background_and_reports_how_it_ended() {
+        let _env = crate::test_env::TestEnv::new("file-association");
+        let ctx = egui::Context::default();
+        let mut boxed = crate::SheetApp::new_with_context(&ctx, None);
+        let app = &mut *boxed;
+        let finish = |app: &mut crate::SheetApp| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while app.workspace.association_rx.is_some() {
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(2));
+                poll_file_association(app, &ctx);
+            }
+        };
+        let ui = std::thread::current().id();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        register_in_background(app, false, move || {
+            assert_ne!(std::thread::current().id(), ui);
+            let _ = held.recv();
+            Err(std::io::Error::other("denied"))
+        });
+        poll_file_association(app, &ctx);
+        assert!(app.status.contains("正在登记"), "{}", app.status);
+        register_in_background(app, true, || panic!("two at once"));
+        assert!(app.status.contains("还没完成"), "{}", app.status);
+        release.send(()).unwrap();
+        finish(app);
+        assert_eq!(app.status, "注册关联失败：denied");
+
+        register_in_background(app, true, || Ok(()));
+        finish(app);
+        assert!(app.status.contains("默认打开方式"), "{}", app.status);
     }
 }

@@ -22197,6 +22197,27 @@ fn size_dialog_col_width_spin_clicks_persist_and_cancel_discards() {
 }
 
 #[test]
+fn the_macro_copy_is_made_by_the_worker_and_its_failure_is_reported() {
+    let env = crate::test_env::TestEnv::new("macro-copy");
+    let mut app = app();
+    app.wb.path = Some(env.path("gone.xlsm"));
+    app.wb.dirty = false;
+    app.run_macro_via_excel("Module1.Test");
+    // Excel is never started here: the copy already fails, and only the worker notices.
+    assert!(app.app.macro_run_rx.is_some(), "{}", app.status);
+    assert!(app.status.contains("正在后台"), "{}", app.status);
+    let ctx = egui::Context::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while app.app.macro_run_rx.is_some() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        crate::doc_io::export_import::poll_bg_import_and_macro(&mut *app, &ctx);
+    }
+    assert!(app.status.contains("复制隔离副本失败"), "{}", app.status);
+    assert!(app.dialogs.collab_chart_app.macro_result_dlg.is_none());
+}
+
+#[test]
 fn ux_audit_3a_3c_3d_3f_proof_f7_macro_dirty_launchers_and_page_tips() {
     let ctx = egui::Context::default();
     let mut app = app();

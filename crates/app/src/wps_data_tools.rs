@@ -369,7 +369,7 @@ impl SheetApp {
             MergeEvent::None => {}
             MergeEvent::Close => return,
             MergeEvent::PickFiles => {
-                let mut dialog = rfd::FileDialog::new().add_filter(
+                let mut dialog = crate::native_dialog::FileDialog::new().add_filter(
                     crate::i18n::pick("电子表格", "Spreadsheets"),
                     sheetcore::other_book::EXTENSIONS,
                 );
@@ -383,7 +383,7 @@ impl SheetApp {
                 }
             }
             MergeEvent::PickFolder => {
-                let mut dialog = rfd::FileDialog::new();
+                let mut dialog = crate::native_dialog::FileDialog::new();
                 if let Some(folder) = &panel.folder {
                     dialog = dialog.set_directory(folder);
                 }
@@ -534,7 +534,7 @@ impl SheetApp {
             ManageEvent::None => {}
             ManageEvent::Close => return,
             ManageEvent::PickFolder => {
-                let mut dialog = rfd::FileDialog::new();
+                let mut dialog = crate::native_dialog::FileDialog::new();
                 if let Some(folder) = &panel.folder {
                     dialog = dialog.set_directory(folder);
                 }
@@ -747,7 +747,7 @@ impl SheetApp {
             SplitEvent::None => {}
             SplitEvent::Close => return,
             SplitEvent::PickFolder => {
-                let mut dialog = rfd::FileDialog::new();
+                let mut dialog = crate::native_dialog::FileDialog::new();
                 if let Some(folder) = &panel.folder {
                     dialog = dialog.set_directory(folder);
                 }
@@ -824,7 +824,7 @@ impl SheetApp {
         let path = match request {
             FileRequest::Reload(path) => path,
             FileRequest::Pick => {
-                let mut dialog = rfd::FileDialog::new().add_filter(
+                let mut dialog = crate::native_dialog::FileDialog::new().add_filter(
                     crate::i18n::pick("电子表格", "Spreadsheets"),
                     sheetcore::other_book::EXTENSIONS,
                 );
@@ -1158,7 +1158,7 @@ impl SheetApp {
             PayslipEvent::None => {}
             PayslipEvent::Close => return,
             PayslipEvent::PickFolder => {
-                let mut dialog = rfd::FileDialog::new();
+                let mut dialog = crate::native_dialog::FileDialog::new();
                 if let Some(folder) = &panel.folder {
                     dialog = dialog.set_directory(folder);
                 }
@@ -1514,7 +1514,7 @@ impl SheetApp {
             ConvertEvent::None => {}
             ConvertEvent::Close => return,
             ConvertEvent::PickFiles => {
-                let mut dialog = rfd::FileDialog::new().add_filter(
+                let mut dialog = crate::native_dialog::FileDialog::new().add_filter(
                     crate::i18n::pick("电子表格", "Spreadsheets"),
                     sheetcore::batch_convert::CONVERTIBLE_EXTENSIONS,
                 );
@@ -1526,7 +1526,7 @@ impl SheetApp {
                 }
             }
             ConvertEvent::PickInputFolder => {
-                let mut dialog = rfd::FileDialog::new();
+                let mut dialog = crate::native_dialog::FileDialog::new();
                 if let Some(dir) = panel.browse_dir() {
                     dialog = dialog.set_directory(dir);
                 }
@@ -1536,7 +1536,7 @@ impl SheetApp {
                 }
             }
             ConvertEvent::PickOutputFolder => {
-                let mut dialog = rfd::FileDialog::new();
+                let mut dialog = crate::native_dialog::FileDialog::new();
                 if let Some(dir) = panel.output_dir().or_else(|| panel.browse_dir()) {
                     dialog = dialog.set_directory(dir);
                 }
@@ -1655,7 +1655,7 @@ impl SheetApp {
             ImageTableEvent::None => {}
             ImageTableEvent::Close => return,
             ImageTableEvent::PickImageFile => {
-                let mut dialog = rfd::FileDialog::new().add_filter(
+                let mut dialog = crate::native_dialog::FileDialog::new().add_filter(
                     crate::i18n::pick("图片文件", "Images"),
                     image_table::IMAGE_EXTENSIONS,
                 );
@@ -1761,7 +1761,7 @@ impl SheetApp {
             PdfImportEvent::None => {}
             PdfImportEvent::Close => return,
             PdfImportEvent::PickFile => {
-                let mut dialog = rfd::FileDialog::new().add_filter(
+                let mut dialog = crate::native_dialog::FileDialog::new().add_filter(
                     crate::i18n::pick("PDF 文档", "PDF Documents"),
                     &["pdf"],
                 );

@@ -735,7 +735,7 @@ impl HistoryPanel {
                 .extension()
                 .unwrap_or_default()
                 .to_string_lossy();
-            if let Some(path) = rfd::FileDialog::new()
+            if let Some(path) = crate::native_dialog::FileDialog::new()
                 .set_file_name(format!("{stem}-历史副本.{ext}"))
                 .save_file()
             {

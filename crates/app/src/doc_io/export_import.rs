@@ -49,7 +49,7 @@ pub(crate) fn print_to_printer(host: &mut impl DocIoHost) {
 
 pub(crate) fn export_pdf_dialog(host: &mut impl DocIoHost) {
     let title = host.io_mut().0.wb.title();
-    let Some(path) = rfd::FileDialog::new()
+    let Some(path) = crate::native_dialog::FileDialog::new()
         .set_file_name(format!("{title}.pdf"))
         .add_filter("PDF", &["pdf"])
         .save_file()
@@ -141,7 +141,7 @@ pub(crate) fn export_pdf_selected(
 
 /// 导入 CSV/TSV 到当前选区左上角
 pub(crate) fn import_csv(host: &mut impl DocIoHost) {
-    let Some(path) = rfd::FileDialog::new()
+    let Some(path) = crate::native_dialog::FileDialog::new()
         .add_filter("CSV / TSV", &["csv", "tsv", "txt"])
         .pick_file()
     else {
@@ -168,7 +168,7 @@ pub(crate) fn import_workbook(host: &mut impl DocIoHost) {
             return;
         }
     }
-    let Some(path) = rfd::FileDialog::new()
+    let Some(path) = crate::native_dialog::FileDialog::new()
         .add_filter("Excel 工作簿", &["xlsx", "xlsm", "xls"])
         .pick_file()
     else {
@@ -403,6 +403,7 @@ pub(crate) fn finish_import_workbook(host: &mut impl DocIoHost, other: Workbook)
 }
 
 pub(crate) fn poll_bg_import_and_macro(host: &mut impl DocIoHost, ctx: &egui::Context) {
+    super::tabs::poll_file_association(host, ctx);
     let imported = {
         let (c, a) = host.io_mut();
         let mut imported = None;

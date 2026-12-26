@@ -1,0 +1,374 @@
+//! Disk look-ups for paths the user picked or dropped. A share that does not answer can hold one
+//! of them for minutes, so on the UI thread only paths on a local disk are looked up. The rest
+//! goes to a worker, and the action continues when the worker is done.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+use eframe::egui;
+
+use super::DocIoHost;
+use crate::{canvas_objects, recent, single_instance};
+
+/// Look-ups that are still running, and the last answer for a text file.
+#[derive(Default)]
+pub(crate) struct PathChecks {
+    drops: Vec<(DropPlace, Receiver<Dropped>)>,
+    text: Option<Receiver<TextFacts>>,
+    known: Option<TextFacts>,
+}
+
+impl PathChecks {
+    /// Whether a text file waits for its answer. Files in the queue behind it stay there.
+    pub(super) fn text_waits(&self) -> bool {
+        self.text.is_some()
+    }
+
+    pub(super) fn known(&self, path: &Path) -> Option<&TextFacts> {
+        self.known.as_ref().filter(|facts| facts.path == path)
+    }
+
+    pub(super) fn forget_known(&mut self) {
+        self.known = None;
+    }
+}
+
+/// Where files were dropped, as of the moment they were dropped.
+#[derive(Clone, Copy)]
+pub(super) struct DropPlace {
+    pub(super) pos: Option<egui::Pos2>,
+    pub(super) cell: Option<(u32, u32)>,
+    pub(super) embed_in_cell: bool,
+    pub(super) doc_uid: u64,
+    pub(super) sheet_idx: usize,
+}
+
+/// Dropped paths by kind. A file carries whether it exists.
+#[derive(Default)]
+pub(super) struct Dropped {
+    pub(super) dirs: Vec<PathBuf>,
+    pub(super) images: Vec<PathBuf>,
+    pub(super) files: Vec<(PathBuf, bool)>,
+}
+
+impl Dropped {
+    pub(super) fn sort(paths: Vec<PathBuf>) -> Self {
+        let mut sorted = Self::default();
+        for path in paths {
+            if path.is_dir() {
+                sorted.dirs.push(path);
+            } else if canvas_objects::is_supported_image_path(&path) {
+                sorted.images.push(path);
+            } else {
+                let exists = path.is_file();
+                sorted.files.push((path, exists));
+            }
+        }
+        sorted
+    }
+}
+
+/// What has to be known before a delimited text file is imported.
+pub(super) struct TextFacts {
+    path: PathBuf,
+    /// An open or loading document, or a file being written, that is the same file.
+    pub(super) same_as: Option<PathBuf>,
+    /// The file is a workbook with a text extension.
+    pub(super) is_workbook: bool,
+}
+
+pub(super) fn sort_drop(host: &mut impl DocIoHost, paths: Vec<PathBuf>, place: DropPlace) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (c, _) = host.io_mut();
+    c.workspace.path_checks.drops.push((place, rx));
+    *c.status = crate::i18n::pick("正在检查拖入的文件…", "Checking the dropped files…").into();
+    crate::bg_gate::spawn_named("cellan-drop-check", move || {
+        let _ = tx.send(Dropped::sort(paths));
+    });
+}
+
+/// Looks up a text file on a worker, then queues it for opening. If another one is being looked
+/// up, it only joins the queue.
+pub(super) fn check_text(host: &mut impl DocIoHost, path: &Path, others: Vec<PathBuf>) {
+    let (c, _) = host.io_mut();
+    if c.workspace.path_checks.text_waits() {
+        c.workspace.dropped_workbooks.push_back(path.to_owned());
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    c.workspace.path_checks.text = Some(rx);
+    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+    *c.status = if crate::i18n::is_en() {
+        format!("Checking {name}…")
+    } else {
+        format!("正在检查 {name}…")
+    };
+    let path = path.to_owned();
+    crate::bg_gate::spawn_named("cellan-text-check", move || {
+        let probe = single_instance::PathComparison::new(&path);
+        let same_as = others.into_iter().find(|other| probe.matches(other));
+        let is_workbook = super::open::has_workbook_signature(&path);
+        let _ = tx.send(TextFacts { path, same_as, is_workbook });
+    });
+}
+
+/// Continues with the answers that have arrived.
+pub(super) fn poll(host: &mut impl DocIoHost, ctx: &egui::Context) {
+    let mut arrived = Vec::new();
+    {
+        let (c, _) = host.io_mut();
+        let checks = &mut c.workspace.path_checks;
+        checks.drops.retain(|(place, rx)| match rx.try_recv() {
+            Ok(dropped) => {
+                arrived.push((*place, dropped));
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => false,
+        });
+        match checks.text.as_ref().map(Receiver::try_recv) {
+            Some(Ok(facts)) => {
+                checks.text = None;
+                c.workspace.dropped_workbooks.push_front(facts.path.clone());
+                checks.known = Some(facts);
+            }
+            Some(Err(TryRecvError::Disconnected)) => checks.text = None,
+            _ => {}
+        }
+        if checks.text_waits() || !checks.drops.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+    for (place, mut dropped) in arrived {
+        let moved = {
+            let (c, _) = host.io_mut();
+            place.doc_uid != *c.doc_uid || place.sheet_idx != *c.sheet_idx
+        };
+        // Their cell belongs to the sheet they were dropped on.
+        let refused = moved && !dropped.images.is_empty();
+        if refused {
+            dropped.images.clear();
+        }
+        super::open::take_drop(host, ctx, dropped, place);
+        if refused {
+            *host.io_mut().0.status = crate::i18n::pick(
+                "已切换到其他工作表，图片没有插入，请重新拖入",
+                "You switched to another sheet, so the pictures were not inserted. Drop them again",
+            )
+            .into();
+        }
+    }
+}
+
+/// Whether the UI thread may look the path up itself.
+pub(super) fn is_quick(path: &Path) -> bool {
+    recent::is_on_local_disk(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SheetApp;
+    use crate::doc_session::TabSlot;
+    use crate::test_env::TestEnv;
+    use std::time::{Duration, Instant};
+
+    fn app() -> Box<SheetApp> {
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.workspace.show_start = false;
+        app
+    }
+
+    fn lookups() -> usize {
+        single_instance::PATH_LOOKUPS.with(|n| n.get())
+    }
+
+    fn frame(app: &mut SheetApp, dropped: Vec<PathBuf>) {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            dropped_files: dropped
+                .into_iter()
+                .map(|path| egui::DroppedFile { path: Some(path), ..Default::default() })
+                .collect(),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.open_dropped_workbooks(ctx));
+    }
+
+    fn until(app: &mut SheetApp, done: impl Fn(&SheetApp) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done(app) {
+            assert!(Instant::now() < deadline, "{}", app.status);
+            std::thread::sleep(Duration::from_millis(5));
+            super::super::open::poll_open(app);
+            super::super::open::poll_parked_open_tabs(app);
+            frame(app, Vec::new());
+        }
+    }
+
+    fn book(path: &Path, value: f64) {
+        let mut wb = sheetcore::Workbook::new_blank();
+        wb.sheet_mut(0).set(
+            0,
+            0,
+            sheetcore::Cell { value: sheetcore::Value::Number(value), formula: None },
+        );
+        sheetcore::xlsx::save_atomic(path, &wb).unwrap();
+    }
+
+    #[test]
+    fn files_dropped_from_a_share_are_looked_up_by_a_worker() {
+        let env = TestEnv::new("drop-share");
+        let share = env.path("share");
+        std::fs::create_dir_all(share.join("folder.xlsx")).unwrap();
+        book(&share.join("a.xlsx"), 4.0);
+        let _remote = recent::treat_as_share(&share);
+        let mut app = app();
+        app.chrome.dialog_modal = true; // keeps the queue visible
+        frame(&mut app, vec![share.join("gone.xlsx"), share.join("a.xlsx")]);
+        assert_eq!(app.workspace.path_checks.drops.len(), 1);
+        assert!(app.workspace.dropped_workbooks.is_empty());
+        until(&mut app, |app| app.workspace.path_checks.drops.is_empty());
+        assert_eq!(app.workspace.dropped_workbooks, [share.join("a.xlsx")]);
+
+        // Pictures belong to the sheet they were dropped on.
+        std::fs::write(share.join("p.png"), b"x").unwrap();
+        frame(&mut app, vec![share.join("p.png")]);
+        app.doc_uid = crate::next_doc_uid();
+        until(&mut app, |app| app.workspace.path_checks.drops.is_empty());
+        assert!(app.workspace.dropped_images.is_empty());
+        assert!(app.status.contains("重新拖入"), "{}", app.status);
+    }
+
+    #[test]
+    fn a_text_file_on_a_share_is_checked_by_a_worker_before_its_import() {
+        let env = TestEnv::new("text-share");
+        let share = env.path("share");
+        std::fs::create_dir_all(&share).unwrap();
+        let (csv, disguised) = (share.join("a.csv"), share.join("b.csv"));
+        std::fs::write(&csv, "a,b\n1,2\n").unwrap();
+        book(&share.join("b.xlsx"), 6.0);
+        std::fs::rename(share.join("b.xlsx"), &disguised).unwrap();
+        let _remote = recent::treat_as_share(&share);
+        let mut app = app();
+        single_instance::PATH_LOOKUPS.with(|n| n.set(0));
+        super::super::open::open_multiple_paths(&mut *app, [csv.clone(), disguised.clone()]);
+        assert!(app.workspace.path_checks.text_waits());
+        assert!(app.dialogs.data.csv_dlg.is_none());
+        assert_eq!(app.workspace.dropped_workbooks, [disguised.clone()]);
+        until(&mut app, |app| app.dialogs.data.csv_dlg.is_some());
+        assert_eq!(app.dialogs.data.csv_dlg.as_ref().unwrap().path, csv);
+        assert!(!app.workspace.path_checks.text_waits(), "the next file waits for the import");
+
+        // A workbook behind a text extension still opens as a workbook.
+        app.dialogs.data.csv_dlg = None;
+        until(&mut app, |app| app.wb.path.as_deref() == Some(&disguised));
+        assert!(app.dialogs.data.csv_dlg.is_none());
+
+        // The same file under another spelling returns to its tab.
+        let tabs = app.workspace.tabs.len();
+        let alias = share.join("..").join("share").join("b.csv");
+        super::super::open::open_any(&mut *app, alias);
+        until(&mut app, |app| !app.workspace.path_checks.text_waits());
+        assert_eq!(app.workspace.tabs.len(), tabs);
+        assert_eq!(lookups(), 0, "no path was resolved on this thread");
+    }
+
+    #[test]
+    fn a_missing_file_does_not_cost_the_other_restored_tabs() {
+        let env = TestEnv::new("restore-share");
+        let share = env.path("share");
+        std::fs::create_dir_all(&share).unwrap();
+        let files = ["a.xlsx", "gone.xlsx", "c.xlsx"].map(|name| share.join(name));
+        book(&files[0], 1.0);
+        book(&files[2], 3.0);
+        let session = crate::debug_flags::app_dir().join("restart-session.txt");
+        std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+        let tabs: String = files.iter().map(|p| format!("\ntab={}", p.display())).collect();
+        std::fs::write(&session, format!("active=2{tabs}")).unwrap();
+        let _remote = recent::treat_as_share(&share);
+        let mut app = app();
+        app.workspace.has_open_workbook = false;
+        assert!(super::super::tabs::restore_restart_session(&mut *app));
+        assert_eq!(app.workspace.tabs.len(), 3);
+        assert_eq!(app.workspace.active_tab, 2);
+        until(&mut app, |app| {
+            app.wb.path.is_some()
+                && app.workspace.tabs.iter().all(|tab| match tab {
+                    TabSlot::Active => app.tasks.open_rx.is_none(),
+                    TabSlot::Parked(doc) => doc.core.tasks.open_rx.is_none(),
+                })
+        });
+        assert_eq!(app.wb.path.as_deref(), Some(&*files[2]));
+        let TabSlot::Parked(first) = &app.workspace.tabs[0] else { panic!() };
+        assert_eq!(first.core.wb.path.as_deref(), Some(&*files[0]));
+        let TabSlot::Parked(gone) = &app.workspace.tabs[1] else { panic!() };
+        let notice = gone.state.load.notice.as_ref().expect("the tab says why it is empty");
+        assert!(notice.detail.contains("gone.xlsx"), "{}", notice.detail);
+    }
+
+    #[test]
+    fn the_saved_active_tab_counts_only_tabs_that_have_a_file() {
+        let env = TestEnv::new("restore-active");
+        let (a, b) = (env.path("a.xlsx"), env.path("b.xlsx"));
+        book(&a, 1.0);
+        book(&b, 2.0);
+        let mut app = app();
+        app.workspace.has_open_workbook = true;
+        app.open_in_new_tab(a.clone());
+        app.open_in_new_tab(b.clone());
+        until(&mut app, |app| app.tasks.open_rx.is_none() && app.wb.path.is_some());
+        until(&mut app, |app| {
+            app.workspace.tabs.iter().filter(|tab| {
+                matches!(tab, TabSlot::Parked(doc) if doc.core.wb.path.is_some())
+            }).count() == 1
+        });
+        assert_eq!(app.workspace.tabs.len(), 3, "a blank tab comes first");
+        assert!(super::super::tabs::save_restart_session(&*app));
+        let mut next = self::app();
+        next.workspace.has_open_workbook = false;
+        assert!(super::super::tabs::restore_restart_session(&mut *next));
+        assert_eq!(next.workspace.tabs.len(), 2);
+        until(&mut next, |app| app.wb.path.is_some());
+        assert_eq!(next.wb.path, Some(b));
+    }
+
+    #[test]
+    fn closed_and_reloaded_files_on_a_share_are_opened_without_looking_first() {
+        let env = TestEnv::new("reopen-share");
+        let share = env.path("share");
+        std::fs::create_dir_all(&share).unwrap();
+        book(&share.join("a.xlsx"), 1.0);
+        let _remote = recent::treat_as_share(&share);
+        let mut app = app();
+        app.workspace.has_open_workbook = true;
+        app.workspace.recently_closed_tabs.push_back(share.join("gone.xlsx"));
+        assert!(super::super::tabs::reopen_last_closed_tab(&mut *app));
+        assert!(app.tasks.open_rx.is_some(), "the open worker finds out");
+        until(&mut app, |app| app.tasks.open_rx.is_none());
+        assert!(app.status.contains("打开失败"), "{}", app.status);
+
+        // On a local disk a missing file is still skipped for the one closed before it.
+        let local = env.path("b.xlsx");
+        book(&local, 2.0);
+        app.workspace.recently_closed_tabs.extend([local.clone(), env.path("gone.xlsx")]);
+        assert!(super::super::tabs::reopen_last_closed_tab(&mut *app));
+        until(&mut app, |app| app.wb.path.as_deref() == Some(&*local));
+
+        app.open_in_new_tab(share.join("a.xlsx"));
+        until(&mut app, |app| {
+            app.wb.path.as_deref() == Some(&*share.join("a.xlsx")) && app.tasks.open_rx.is_none()
+        });
+        std::fs::remove_file(share.join("a.xlsx")).unwrap();
+        let uid = app.doc_uid;
+        let reloads = super::super::tabs::reload_tab_from_disk(&mut *app, uid);
+        assert!(reloads, "{}", app.status);
+        until(&mut app, |app| app.tasks.open_rx.is_none());
+        assert_eq!(
+            app.wb.sheet(0).value(0, 0),
+            sheetcore::Value::Number(1.0),
+            "a failed reload keeps what is open"
+        );
+        assert!(app.status.contains("打开失败"), "{}", app.status);
+    }
+}

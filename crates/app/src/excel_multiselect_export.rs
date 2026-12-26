@@ -2,6 +2,9 @@ use super::SheetApp;
 use eframe::egui;
 use std::{path::PathBuf, sync::mpsc, time::Duration};
 
+const PICTURES_MISSING: &str =
+    "仍有远端图片或单元格图片尚未同步完成或拉取失败，已阻止导出不完整的 Excel 多选副本；请等待图片同步完成或重新连接后再试";
+
 impl SheetApp {
     pub(super) fn pick_excel_multiselect_copy_path(&mut self) -> Option<PathBuf> {
         if self.tasks.multiselect_export.is_some() {
@@ -28,7 +31,7 @@ impl SheetApp {
         } else {
             "为 Excel 多选副本选择新文件名"
         };
-        let mut picker = rfd::FileDialog::new()
+        let mut picker = crate::native_dialog::FileDialog::new()
             .set_title(title)
             .add_filter("Excel 工作簿", &[ext])
             .set_file_name(format!("{stem}-多选.{ext}"));
@@ -49,18 +52,20 @@ impl SheetApp {
         }
     }
 
-    fn check_excel_multiselect_export_guards(&self) -> Result<(), String> {
+    fn check_excel_multiselect_export_guards(&mut self) -> Result<(), String> {
         if self.wb.lacks_local_open_password() {
             return Err(
                 "原协作工作簿设有打开密码，不能直接导出未加密的 Excel 多选副本；请先另存为带密码的本地副本，或在原文件取消密码后再导出"
                     .into(),
             );
         }
-        if crate::doc_io::save::has_unhydrated_remote_media(&self.wb, &self.doc.collab.media) {
-            return Err(
-                "仍有远端图片或单元格图片尚未同步完成或拉取失败，已阻止导出不完整的 Excel 多选副本；请等待图片同步完成或重新连接后再试"
-                    .into(),
-            );
+        // While the pictures are still being looked up, the export worker decides.
+        if crate::doc_io::save::media_known_missing(
+            &self.wb,
+            &mut self.tasks,
+            &self.doc.collab.media,
+        ) {
+            return Err(PICTURES_MISSING.into());
         }
         Ok(())
     }
@@ -83,13 +88,18 @@ impl SheetApp {
             return;
         }
         let snapshot = self.wb.clone();
+        let pictures = crate::doc_io::pictures::PictureGate::new(&self.wb);
         let (tx, rx) = mpsc::channel();
         self.tasks.multiselect_export = Some(rx);
         self.status = "正在生成 Excel 多选副本…".into();
         crate::bg_gate::spawn_named("cellan-excel-multiselect-export", move || {
-            let result = sheetcore::excel_multiselect_file::export(&snapshot, &path)
-                .map(|count| (path, count))
-                .map_err(|e| format!("{e:#}"));
+            let result = if pictures.has_missing() {
+                Err(PICTURES_MISSING.into())
+            } else {
+                sheetcore::excel_multiselect_file::export(&snapshot, &path)
+                    .map(|count| (path, count))
+                    .map_err(|e| format!("{e:#}"))
+            };
             let _ = tx.send(result);
         });
     }

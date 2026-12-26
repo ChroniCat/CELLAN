@@ -474,7 +474,7 @@ impl SheetApp {
         {
             return;
         }
-        if let Some(paths) = rfd::FileDialog::new()
+        if let Some(paths) = crate::native_dialog::FileDialog::new()
             .add_filter(
                 "图片",
                 &[
@@ -907,13 +907,13 @@ impl SheetApp {
             }
             batch_ui::BatchImageEvent::Close => {}
             batch_ui::BatchImageEvent::PickMatchFolder => {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                if let Some(dir) = crate::native_dialog::FileDialog::new().pick_folder() {
                     dlg.set_match_folder(dir);
                 }
                 self.dialogs.data.batch_image_tools = Some(dlg);
             }
             batch_ui::BatchImageEvent::PickExportFolder => {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                if let Some(dir) = crate::native_dialog::FileDialog::new().pick_folder() {
                     dlg.set_export_folder(dir);
                 }
                 self.dialogs.data.batch_image_tools = Some(dlg);
@@ -1632,7 +1632,7 @@ impl SheetApp {
         };
         let stem = sanitize_single_export_stem(suggested_stem, "图片");
         let default_name = format!("{stem}.{ext_clean}");
-        let mut dlg = rfd::FileDialog::new()
+        let mut dlg = crate::native_dialog::FileDialog::new()
             .set_file_name(&default_name)
             .add_filter("PNG 图片", &["png"])
             .add_filter("JPEG 图片", &["jpg", "jpeg"])

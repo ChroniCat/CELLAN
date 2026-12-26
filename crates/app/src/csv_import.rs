@@ -250,7 +250,9 @@ impl CsvDlg {
         self.err = None;
         // For files > 64 KiB, sample the first 64 KiB immediately (< 1ms) so the wizard
         // shows the 8-row preview right away while background tail validation completes.
-        if self.path.metadata().is_ok_and(|m| m.len() > 64 * 1024) {
+        // On a share even these look-ups may wait, so the worker's own preview has to do there.
+        if crate::recent::is_on_local_disk(&self.path)
+            && self.path.metadata().is_ok_and(|m| m.len() > 64 * 1024) {
             if let Some((rows, cols, delim, enc)) =
                 csv::read_preview_head(&self.path, self.enc, self.quote, 8)
             {

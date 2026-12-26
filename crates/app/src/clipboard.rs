@@ -2,7 +2,9 @@
 
 mod copy;
 pub(crate) mod cross_book;
+pub(crate) mod foreign;
 mod format_access;
+mod landing;
 pub(crate) use format_access::projected_style as paste_style;
 mod room_paste;
 pub(crate) use room_paste::QueuedPaste;
@@ -509,7 +511,8 @@ pub(crate) fn clear_test_clipboard() {
     TEST_CLIP.with(|c| *c.borrow_mut() = None);
 }
 
-fn clipboard_text() -> String {
+pub(crate) fn clipboard_text() -> String {
+    let _wait = crate::slow_frame::Wait::Clipboard.begin();
     arboard::Clipboard::new()
         .ok()
         .and_then(|mut c| c.get_text().ok())
@@ -517,6 +520,9 @@ fn clipboard_text() -> String {
 }
 
 pub(super) fn read_system_clip() -> SysClip {
+    if let Some(text) = foreign::held(|copied| copied.plain_text()) {
+        return SysClip { text };
+    }
     #[cfg(test)]
     {
         // 单测绝不读真实系统剪贴板，避免机器上残留的文本造成不确定性。

@@ -199,7 +199,9 @@ impl SheetApp {
     }
 
     pub(crate) fn clip_paste(&mut self, values_only: bool, text: Option<String>) {
-        let ready_tsv = super::BackgroundPaste::take_ready_tsv(&mut self.clipboard.bg_paste);
+        let (ready_tsv, landed) =
+            super::BackgroundPaste::take_ready_tsv(&mut self.clipboard.bg_paste).unzip();
+        let landed = landed.flatten();
         let date_system = self.wb.date_system;
         let owns_range = ready_tsv.is_none() && self.deferred_clip_current() == Some(true);
         if ready_tsv.is_none()
@@ -301,6 +303,14 @@ impl SheetApp {
         if self.edit_blocked() {
             return;
         }
+        if ready_tsv.is_none()
+            && self.paste_waits_for_clipboard(|| super::foreign::PasteCommand::Paste {
+                values_only,
+                text: text.clone(),
+            })
+        {
+            return;
+        }
         let (text, use_internal) = if ready_tsv.is_some() {
             (None, false)
         } else {
@@ -345,11 +355,7 @@ impl SheetApp {
             } else if owns_range || seq_unchanged {
                 None
             } else {
-                #[cfg(not(test))]
-                let checked = office_clipboard::read_raw_unicode_text_checked(MAX_TSV_INPUT_BYTES);
-                #[cfg(test)]
-                let checked: Option<office_clipboard::RawTextRead> = None;
-                match checked {
+                match office_clipboard::read_raw_unicode_text_checked(MAX_TSV_INPUT_BYTES) {
                     Some(office_clipboard::RawTextRead::TooLarge {
                         actual_bytes,
                         limit_bytes,
@@ -1583,86 +1589,48 @@ impl SheetApp {
                 }
             }
             let label = if policy.evaluates_formulas_to_values() { "粘贴数值" } else { "粘贴" };
-            let mut sample = Vec::with_capacity(sheetcore::revision::MAX_CELLS);
-            let mut changed = 0usize;
-            let dst_protected = self
-                .wb
-                .sheet(si)
-                .protection
-                .as_ref()
-                .is_some_and(|p| p.sheet);
-            let mut prot_cache: std::collections::HashMap<(bool, bool, u16), u16> =
-                std::collections::HashMap::new();
+            let target = sheetcore::matrix_write::MatrixTarget {
+                sheet: si,
+                at: (r, c),
+                writes_styles: policy.writes_styles(),
+                settles: tsv_paste,
+            };
+            if tsv_paste
+                && landed.is_none()
+                && merge_edit.is_none()
+                && super::landing::is_large(area)
+            {
+                let table = super::text::ClipTable { rows, text: clip_text };
+                self.write_text_in_background(table, target, values_only);
+                return;
+            }
             let mut styles =
                 std::mem::replace(&mut self.wb.styles, sheetcore::style::StyleTable::new());
+            let changes;
             {
                 let sh = self.wb.sheet_mut(si);
-                for (i, row) in rows.iter().enumerate() {
-                    let rr = r + i as u32;
-                    for (j, (cell, st)) in row.iter().enumerate() {
-                        let cc = c + j as u32;
-                        let mut landed = None;
-                        let mut text_style = None;
-                        if tsv_paste {
-                            let base = sh.style_of(rr, cc);
-                            let own = landed.insert(cell.clone());
-                            text_style = clip_text.land((i, j), own, base, &mut styles);
+                match landed {
+                    Some(mut landed) if landed.fits(sh, &styles, &target, clip_text.formats_locked) => {
+                        changes = landed.cells.install(sh, &mut styles);
+                        crate::recalc_sched::dispose_large_value(landed);
+                    }
+                    stale => {
+                        if let Some(stale) = stale {
+                            crate::recalc_sched::dispose_large_value(stale);
                         }
-                        let cell = landed.as_ref().unwrap_or(cell);
-                        let need_sample = sample.len() < sheetcore::revision::MAX_CELLS;
-                        let (prev_cell, prev_st) = if need_sample || (policy.writes_styles() && dst_protected) {
-                            (
-                                if need_sample {
-                                    sh.get(rr, cc).map(|c| c.into_owned()).unwrap_or_default()
-                                } else {
-                                    Cell::default()
-                                },
-                                sh.style_of(rr, cc),
-                            )
-                        } else {
-                            (Cell::default(), 0)
-                        };
-                        let cell_changed = sh.get(rr, cc).as_deref()
-                            .map_or(!cell.is_blank(), |old| old != cell || !old.same_input(cell));
-                        let eff_st = if policy.writes_styles() && dst_protected {
-                            styles.protected_format_id(prev_st, *st, &mut prot_cache)
-                        } else {
-                            *st
-                        };
-                        let st = &text_style.unwrap_or(eff_st);
-                        sh.set_with_dynamic_declaration(
-                            rr,
-                            cc,
-                            cell.clone(),
-                            policy.carries_dynamic_declaration() && declarations.at(i, j),
+                        changes = sheetcore::matrix_write::write_matrix(
+                            sh,
+                            &mut styles,
+                            &target,
+                            &rows,
+                            |at, cell, base, styles| clip_text.land(at, cell, base, styles),
+                            |i, j| policy.carries_dynamic_declaration() && declarations.at(i, j),
                         );
-                        let new_st = if policy.writes_styles() || text_style.is_some() {
-                            sh.set_style(rr, cc, *st);
-                            *st
-                        } else if need_sample {
-                            prev_st
-                        } else {
-                            0
-                        };
-                        if cell_changed || (need_sample && prev_st != new_st) {
-                            changed += 1;
-                            if need_sample {
-                                sample.push(sheetcore::undo::CellDelta {
-                                    dynamic: None,
-                                    sheet: si,
-                                    row: rr,
-                                    col: cc,
-                                    before: prev_cell,
-                                    after: cell.clone(),
-                                    before_style: prev_st,
-                                    after_style: new_st,
-                                });
-                            }
-                        }
                     }
                 }
             }
             self.wb.styles = styles;
+            crate::recalc_sched::dispose_large_value(rows);
             if use_internal && self.clipboard.clip_metadata_captured {
                 plan.apply_copied_runs(&mut self.wb, &self.clipboard.clip_runs);
             }
@@ -1700,8 +1668,14 @@ impl SheetApp {
                 sheetcore::tx::RecalcScope::Full,
                 false,
             );
-            if committed.is_some() || !sample.is_empty() {
-                self.record_cow_batch_revision_and_audit(label, si, &before_sheet, &sample, changed);
+            if committed.is_some() || !changes.sample.is_empty() {
+                self.record_cow_batch_revision_and_audit(
+                    label,
+                    si,
+                    &before_sheet,
+                    &changes.sample,
+                    changes.count,
+                );
             }
             if let Some(stage) = img_stage {
                 if let Some(entry_id) = committed {
@@ -2346,7 +2320,7 @@ impl SheetApp {
         fallback_text: Option<String>,
         allow_bg: bool,
     ) -> bool {
-        if cfg!(test) {
+        if !super::foreign::readable() {
             return false;
         }
         let mut skip_html = false;
@@ -2414,6 +2388,9 @@ impl SheetApp {
     /// 粘贴值到可见单元格：剥离公式与字符级富文本，严格跳过所有筛选隐藏行、手动隐藏行与隐藏列，
     /// 保留目标单元格样式与元数据，并统一经 `execute_cell_batch_values_edit` 提交。
     pub(crate) fn paste_values_visible(&mut self, _ctx: &eframe::egui::Context) {
+        if self.paste_waits_for_clipboard(|| super::foreign::PasteCommand::ValuesVisible) {
+            return;
+        }
         let ext_text = self.system_paste_text();
         self.paste_values_visible_impl(ext_text, None, true);
     }
@@ -2499,7 +2476,7 @@ impl SheetApp {
                 })
                 .collect()
         } else if let Some(rich) = ext_rich.or_else(|| {
-            (allow_os_rich && !cfg!(test) && office_clipboard::has_rich_table_format())
+            (allow_os_rich && super::foreign::readable() && office_clipboard::has_rich_table_format())
                 .then(|| office_clipboard::read_rich_table_ext(true))
                 .flatten()
         }) {

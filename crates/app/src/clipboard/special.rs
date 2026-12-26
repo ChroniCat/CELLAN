@@ -29,7 +29,11 @@ impl SheetApp {
             self.paste_special_apply_impl(ctx, None, None, true);
             return;
         }
-        if cfg!(test) {
+        let options = self.paste_special_options();
+        if self.paste_waits_for_clipboard(|| super::foreign::PasteCommand::Special(options)) {
+            return;
+        }
+        if !super::foreign::readable() {
             let ext_text = self.system_paste_text();
             self.paste_special_apply_impl(ctx, ext_text, None, true);
             return;
@@ -100,6 +104,36 @@ impl SheetApp {
         self.paste_special_apply_impl(ctx, ext_text, ext_rich, false);
     }
 
+    fn paste_special_options(&self) -> super::sparse::PasteSpecialBgConfig {
+        let chosen = &self.dialogs.cell_sheet;
+        super::sparse::PasteSpecialBgConfig {
+            ps_kind: chosen.ps_kind,
+            ps_op: chosen.ps_op,
+            ps_transpose: chosen.ps_transpose,
+            ps_skip_blanks: chosen.ps_skip_blanks,
+        }
+    }
+
+    fn set_paste_special_options(&mut self, options: super::sparse::PasteSpecialBgConfig) {
+        let chosen = &mut self.dialogs.cell_sheet;
+        chosen.ps_kind = options.ps_kind;
+        chosen.ps_op = options.ps_op;
+        chosen.ps_transpose = options.ps_transpose;
+        chosen.ps_skip_blanks = options.ps_skip_blanks;
+    }
+
+    /// Runs `paste` with the options it was asked for, whatever the dialog shows by now.
+    pub(super) fn with_paste_special_options(
+        &mut self,
+        options: super::sparse::PasteSpecialBgConfig,
+        paste: impl FnOnce(&mut Self),
+    ) {
+        let shown = self.paste_special_options();
+        self.set_paste_special_options(options);
+        paste(self);
+        self.set_paste_special_options(shown);
+    }
+
     pub(super) fn apply_paste_special_bg_payload(
         &mut self,
         cfg: super::sparse::PasteSpecialBgConfig,
@@ -111,23 +145,15 @@ impl SheetApp {
         let saved_sel = self.sel;
         let saved_end = self.sel_end;
         let saved_extra = self.doc.view.extra_sel.clone();
-        let saved_kind = self.dialogs.cell_sheet.ps_kind;
-        let saved_op = self.dialogs.cell_sheet.ps_op;
-        let saved_transpose = self.dialogs.cell_sheet.ps_transpose;
-        let saved_skip = self.dialogs.cell_sheet.ps_skip_blanks;
         self.sel = anchor;
         self.sel_end = sel_end;
         self.doc.view.extra_sel = extra_sel;
-        self.dialogs.cell_sheet.ps_kind = cfg.ps_kind;
-        self.dialogs.cell_sheet.ps_op = cfg.ps_op;
-        self.dialogs.cell_sheet.ps_transpose = cfg.ps_transpose;
-        self.dialogs.cell_sheet.ps_skip_blanks = cfg.ps_skip_blanks;
         let prior_clock = self.doc.collab.peer.as_ref().map(|p| p.clock);
         let undo_before = self.undo.top_undo_id();
         let dummy_ctx = egui::Context::default();
-        match payload {
+        self.with_paste_special_options(cfg, |app| match payload {
             super::sparse::BackgroundPastePayload::Xmlss(sparse) => {
-                self.paste_special_apply_impl(
+                app.paste_special_apply_impl(
                     &dummy_ctx,
                     None,
                     Some(office_clipboard::RichClipboard::Sparse(sparse)),
@@ -135,7 +161,7 @@ impl SheetApp {
                 );
             }
             super::sparse::BackgroundPastePayload::Html(block) => {
-                self.paste_special_apply_impl(
+                app.paste_special_apply_impl(
                     &dummy_ctx,
                     None,
                     Some(office_clipboard::RichClipboard::Block(block)),
@@ -143,18 +169,15 @@ impl SheetApp {
                 );
             }
             super::sparse::BackgroundPastePayload::HtmlTruncated(limit) => {
-                self.report_html_clipboard_limit(limit);
+                app.report_html_clipboard_limit(limit);
             }
-            super::sparse::BackgroundPastePayload::Tsv(table) => {
-                self.clipboard.bg_paste = Some(super::BackgroundPaste::ready_tsv(self, table));
-                self.paste_special_apply_impl(&dummy_ctx, None, None, false);
-                let _ = super::BackgroundPaste::take_ready_tsv(&mut self.clipboard.bg_paste);
+            super::sparse::BackgroundPastePayload::Tsv(table)
+            | super::sparse::BackgroundPastePayload::Landed(table, _) => {
+                app.clipboard.bg_paste = Some(super::BackgroundPaste::ready_tsv(app, table, None));
+                app.paste_special_apply_impl(&dummy_ctx, None, None, false);
+                let _ = super::BackgroundPaste::take_ready_tsv(&mut app.clipboard.bg_paste);
             }
-        }
-        self.dialogs.cell_sheet.ps_kind = saved_kind;
-        self.dialogs.cell_sheet.ps_op = saved_op;
-        self.dialogs.cell_sheet.ps_transpose = saved_transpose;
-        self.dialogs.cell_sheet.ps_skip_blanks = saved_skip;
+        });
         if self.undo.top_undo_id() == undo_before {
             self.sel = saved_sel;
             self.sel_end = saved_end;
@@ -171,7 +194,8 @@ impl SheetApp {
         ext_rich: Option<office_clipboard::RichClipboard>,
         allow_os_rich: bool,
     ) {
-        let pre_parsed_tsv = super::BackgroundPaste::take_ready_tsv(&mut self.clipboard.bg_paste);
+        let pre_parsed_tsv = super::BackgroundPaste::take_ready_tsv(&mut self.clipboard.bg_paste)
+            .map(|(table, _)| table);
         let force_external = super::BackgroundPaste::take_force_external(&mut self.clipboard.bg_paste);
         let allow_bg = pre_parsed_tsv.is_none() && ext_rich.is_none();
         if matches!(self.dialogs.cell_sheet.ps_kind, 3 | 5) {
@@ -452,12 +476,7 @@ impl SheetApp {
         let mut xmlss_formulas = false;
         let date_system = self.wb.date_system;
         let mut clip_text = super::text::ClipText::default();
-        let ps_cfg = super::sparse::PasteSpecialBgConfig {
-            ps_kind: self.dialogs.cell_sheet.ps_kind,
-            ps_op: self.dialogs.cell_sheet.ps_op,
-            ps_transpose: self.dialogs.cell_sheet.ps_transpose,
-            ps_skip_blanks: self.dialogs.cell_sheet.ps_skip_blanks,
-        };
+        let ps_cfg = self.paste_special_options();
         let (mut matrix, mut coords) = if let Some(clip) = internal {
             src_sheet_name = clip.deferred.as_ref().map(|range| range.book().sheet(0).name.clone())
                 .or_else(|| self.wb.sheets.get(clip.sheet).map(|sh| sh.name.clone()));
@@ -477,7 +496,7 @@ impl SheetApp {
             let mut resolved_rich = ext_rich;
             if resolved_rich.is_none()
                 && allow_os_rich
-                && !cfg!(test)
+                && super::foreign::readable()
                 && office_clipboard::has_rich_table_format()
             {
                 let mut skip_html = false;
@@ -615,7 +634,7 @@ impl SheetApp {
             } else {
                 let text = if let Some(t) = ext_text.filter(|s| !s.is_empty()) {
                     t
-                } else if allow_os_rich && !cfg!(test) {
+                } else if allow_os_rich && super::foreign::readable() {
                     match office_clipboard::read_raw_unicode_text_checked(
                         super::paste::MAX_TSV_INPUT_BYTES,
                     ) {

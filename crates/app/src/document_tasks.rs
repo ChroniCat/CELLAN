@@ -545,6 +545,8 @@ pub(crate) struct DocumentTasks {
     pub autosave_retry_at: Option<Instant>,
     /// The user knows that autosave waits for pictures this document never received.
     pub(crate) autosave_missing_pictures_told: bool,
+    /// Whether the pictures left in the package can still be found there.
+    pub(crate) pictures: crate::doc_io::pictures::PictureCheck,
     /// When a BIFF8 `.xls` save hits a deterministic format ceiling or unsupported metadata
     /// error, pause automatic retries until the user edits the workbook, updates its source
     /// baseline, or triggers an explicit manual save.
@@ -3105,6 +3107,7 @@ impl DocumentTasks {
                     self.last_autosave_completed_at = Some(Instant::now());
                 }
                 self.autosave_retry_at = None;
+                self.pictures.forget();
                 self.autosave_paused_for_format = None;
                 self.autosave_paused_for_foreign_host = None;
                 if wb.path.as_ref() != Some(&pending.target)
