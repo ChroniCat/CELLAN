@@ -2,6 +2,7 @@
 //! 包结构的增删改跟 chart_write 走同一套（rewrite_with_additions）。
 
 use crate::package_rels as rels;
+use crate::pic_look::PicLook;
 use anyhow::Result;
 use std::path::Path;
 
@@ -239,21 +240,29 @@ fn edit_as_attr(edit_as: crate::textbox::AnchorEditAs) -> &'static str {
     }
 }
 
-fn pic_anchor_xml(pic: &crate::pic::Picture, rid: &str, id: u32) -> String {
+/// A photo whose EXIF orientation is not the plain one, and the box it covers on the sheet, in
+/// logical pixels.
+type TurnedPhoto = (u8, (f32, f32, f32, f32));
+
+fn pic_anchor_xml(pic: &crate::pic::Picture, rid: &str, id: u32, photo: Option<TurnedPhoto>) -> String {
     let (r1, c1, r2, c2) = pic.rect;
     let [dx1, dy1, dx2, dy2] = pic.off;
     let name = if pic.name.is_empty() { "图片" } else { pic.name.as_str() };
     let name_esc = crate::xml_text::attr(name);
-    let rot_attr = if pic.rot_deg.abs() > 0.01 {
-        let r60 = ((pic.rot_deg.rem_euclid(360.0)) as f64 * 60_000.0).round() as i64;
+    let look = PicLook::of(pic);
+    // Other programs show the stored pixels, so the turn that stands the photo up goes into the
+    // rotation. Even one of zero is written: without it the photo counts as never turned.
+    let look = photo.map_or(look, |(orientation, _)| look.of_stored(orientation));
+    let rot_attr = if photo.is_some() || look.rot_deg.abs() > 0.01 {
+        let r60 = ((look.rot_deg.rem_euclid(360.0)) as f64 * 60_000.0).round() as i64;
         format!(" rot=\"{r60}\"")
     } else {
         String::new()
     };
-    let flip_h_attr = if pic.flip_h { " flipH=\"1\"" } else { "" };
-    let flip_v_attr = if pic.flip_v { " flipV=\"1\"" } else { "" };
-    let src_rect = if pic.crop.iter().any(|&v| v > 1e-4) {
-        let [l, t, r, b] = pic.crop;
+    let flip_h_attr = if look.flip_h { " flipH=\"1\"" } else { "" };
+    let flip_v_attr = if look.flip_v { " flipV=\"1\"" } else { "" };
+    let src_rect = if look.crop.iter().any(|&v| v > 1e-4) {
+        let [l, t, r, b] = look.crop;
         format!(
             "<a:srcRect l=\"{}\" t=\"{}\" r=\"{}\" b=\"{}\"/>",
             (l.clamp(0.0, 0.9) * 100_000.0).round() as i64,
@@ -279,10 +288,27 @@ fn pic_anchor_xml(pic: &crate::pic::Picture, rid: &str, id: u32) -> String {
             height_emu.max(crate::pic::MIN_PICTURE_EMU),
         ),
     };
+    // The frame of the stored pixels, before the rotation, in the middle of the anchor box.
+    let (xfrm_x, xfrm_y, xfrm_cx, xfrm_cy) = match photo {
+        Some((_, (x0, y0, x1, y1))) => {
+            let (x, y) = (crate::pic::px_to_emu(x0), crate::pic::px_to_emu(y0));
+            let (w, h) = if xfrm_cx > 0 {
+                (xfrm_cx, xfrm_cy)
+            } else {
+                (crate::pic::px_to_emu(x1 - x0).max(1), crate::pic::px_to_emu(y1 - y0).max(1))
+            };
+            if crate::pic_look::lies_across(look.rot_deg) {
+                (x + (w - h) / 2, y + (h - w) / 2, h, w)
+            } else {
+                (x, y, w, h)
+            }
+        }
+        None => (0, 0, xfrm_cx, xfrm_cy),
+    };
     let pic_body = format!(
         "<xdr:pic><xdr:nvPicPr><xdr:cNvPr id=\"{id}\" name=\"{name_esc}\"/><xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr></xdr:nvPicPr>\
 <xdr:blipFill><a:blip r:embed=\"{rid}\"/>{src_rect}<a:stretch><a:fillRect/></a:stretch></xdr:blipFill>\
-<xdr:spPr><a:xfrm{rot_attr}{flip_h_attr}{flip_v_attr}><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{xfrm_cx}\" cy=\"{xfrm_cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr>\
+<xdr:spPr><a:xfrm{rot_attr}{flip_h_attr}{flip_v_attr}><a:off x=\"{xfrm_x}\" y=\"{xfrm_y}\"/><a:ext cx=\"{xfrm_cx}\" cy=\"{xfrm_cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr>\
 </xdr:pic><xdr:clientData/>"
     );
     const XMLNS: &str = "xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" \
@@ -463,10 +489,22 @@ impl AnchorPlace {
     }
 }
 
+struct ExistingAnchor {
+    part: String,
+    place: AnchorPlace,
+    xml: String,
+    entry: crate::pic::ParsedDrawingPic,
+}
+
+/// Whether an anchor shows the picture as it looks now, here and in other programs.
+fn shows(entry: &crate::pic::ParsedDrawingPic, look: PicLook, orientation: impl Fn() -> u8) -> bool {
+    entry.look(&orientation).same(look) && !(entry.upright_in_file && orientation() != 1)
+}
+
 fn extract_existing_pic_anchors(
     xml: &str,
     rid_to_part: &std::collections::HashMap<String, String>,
-) -> Vec<(String, AnchorPlace, String)> {
+) -> Vec<ExistingAnchor> {
     let mut out = Vec::new();
     for (start, end) in crate::pic::top_level_anchor_ranges(xml) {
         let chunk = &xml[start..end];
@@ -474,7 +512,12 @@ fn extract_existing_pic_anchors(
             && let Some(entry) = crate::pic::parse_drawing_entries(chunk).into_iter().next()
             && let Some(part) = rid_to_part.get(&entry.rid)
         {
-            out.push((part.clone(), AnchorPlace::of_parsed(&entry), chunk.to_string()));
+            out.push(ExistingAnchor {
+                part: part.clone(),
+                place: AnchorPlace::of_parsed(&entry),
+                xml: chunk.to_string(),
+                entry,
+            });
         }
     }
     out
@@ -674,18 +717,14 @@ impl DroppedAnchors {
         list.push(anchor);
     }
 
-    fn find(&self, sheet: u64, pic: &crate::pic::Picture) -> Option<String> {
+    fn find(&self, sheet: u64, pic: &crate::pic::Picture, orientation: impl Fn() -> u8) -> Option<String> {
         let list = self.list();
         let target = AnchorPlace::of_picture(pic);
         let known = list
             .iter()
             .find(|a| a.sheet == sheet && a.part == pic.part && a.place == target)?;
-        let (rot, flip_h, flip_v, crop) = crate::pic::parse_pic_transform_full(&known.xml);
-        ((rot - pic.rot_deg).abs() < 0.05
-            && flip_h == pic.flip_h
-            && flip_v == pic.flip_v
-            && crop.iter().zip(&pic.crop).all(|(a, b)| (a - b).abs() < 1e-3))
-        .then(|| known.xml.clone())
+        let entry = crate::pic::parse_drawing_entries(&known.xml).into_iter().next()?;
+        shows(&entry, PicLook::of(pic), orientation).then(|| known.xml.clone())
     }
 }
 
@@ -725,6 +764,7 @@ pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
     let mut exts: Vec<String> = Vec::new();
     let mut new_drawings: Vec<String> = Vec::new();
     let mut touched = false;
+    let orientations = std::cell::RefCell::new(std::collections::HashMap::<String, u8>::new());
     let mut next = crate::textbox::next_drawing_no(path)?;
     for sheet in &wb.sheets {
         if !sheet.pictures_dirty {
@@ -753,8 +793,8 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
         let mut existing_pics = extract_existing_pic_anchors(&existing, &listed);
         let kept_drawing = strip_pic_anchors(&existing, &listed);
         let mut still_used = kept_drawing.clone();
-        for (_, _, raw_block) in &existing_pics {
-            still_used.push_str(&rebind_pic_anchor_rid(raw_block, ""));
+        for known in &existing_pics {
+            still_used.push_str(&rebind_pic_anchor_rid(&known.xml, ""));
         }
         // 图片关系重建，图表等其他关系保留；仍保留的绘图内容所引用的图片（形状填充、链接、矢量原图）也留下。
         let kept_rels = rels::remove(&old_rels, |rel| {
@@ -816,24 +856,23 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
             if !ext.is_empty() && !exts.contains(&ext) {
                 exts.push(ext);
             }
-            let same_look = |(ep, _, raw): &(String, AnchorPlace, String)| {
-                if ep != &media {
-                    return false;
-                }
-                let (erot, eflip_h, eflip_v, ecrop) = crate::pic::parse_pic_transform_full(raw);
-                (erot - pic.rot_deg).abs() < 0.05
-                    && eflip_h == pic.flip_h
-                    && eflip_v == pic.flip_v
-                    && ecrop
-                        .iter()
-                        .zip(pic.crop.iter())
-                        .all(|(a, b)| (a - b).abs() < 1e-3)
+            let orientation = || {
+                *orientations.borrow_mut().entry(media.clone()).or_insert_with(|| {
+                    let limit = crate::image_embed::EXIF_HEAD_BYTES;
+                    match &pic.data {
+                        Some(data) => crate::image_embed::exif_orientation(&data[..data.len().min(limit)]),
+                        None => crate::patch::stage_read_head(path, &media, limit)
+                            .map_or(1, |head| crate::image_embed::exif_orientation(&head)),
+                    }
+                })
             };
+            let same_look =
+                |known: &ExistingAnchor| known.part == media && shows(&known.entry, PicLook::of(pic), orientation);
             let place = AnchorPlace::of_picture(pic);
             let source = existing_pics
                 .iter()
-                .position(|known| known.1 == place && same_look(known))
-                .map(|pos| (pos, existing_pics[pos].2.clone()))
+                .position(|known| known.place == place && same_look(known))
+                .map(|pos| (pos, existing_pics[pos].xml.clone()))
                 .or_else(|| {
                     // Leave the anchors of pictures that did not move to those pictures.
                     let pos = existing_pics.iter().position(|known| {
@@ -841,10 +880,10 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
                             && !sheet
                                 .pictures
                                 .iter()
-                                .any(|other| AnchorPlace::of_picture(other) == known.1)
+                                .any(|other| AnchorPlace::of_picture(other) == known.place)
                     })?;
                     let known = &existing_pics[pos];
-                    Some((pos, moved_pic_anchor(&known.2, known.1, place)?))
+                    Some((pos, moved_pic_anchor(&known.xml, known.place, place)?))
                 });
             if let Some((pos, block)) = source {
                 existing_pics.remove(pos);
@@ -854,16 +893,28 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
                 next_id = next_id.saturating_add(1);
                 let restored = wb
                     .dropped_pic_anchors
-                    .find(sheet.identity, pic)
+                    .find(sheet.identity, pic, orientation)
                     .map(|xml| {
                         let block = rebind_pic_anchor_rid(&xml, &rid_i);
                         crate::textbox::patch_cnvpr_attr(&block, "id", &id.to_string())
                     })
                     .filter(|block| dropped_anchor_fits(&kept_drawing, block, &hyperlinks, &rid_i));
-                anchors.push_str(&restored.unwrap_or_else(|| pic_anchor_xml(pic, &rid_i, id)));
+                anchors.push_str(&restored.unwrap_or_else(|| {
+                    let orientation = orientation();
+                    let photo = (orientation != 1).then(|| {
+                        let cols = crate::pic::visible_axis_cow(&sheet.cols, &sheet.hidden_cols, None);
+                        let rows = crate::pic::visible_axis_cow(
+                            &sheet.rows,
+                            &sheet.hidden_rows,
+                            Some(&sheet.hidden_rows_user),
+                        );
+                        (orientation, pic.bounds_px(&cols, &rows))
+                    });
+                    pic_anchor_xml(pic, &rid_i, id, photo)
+                }));
             }
         }
-        for (part, place, xml) in existing_pics {
+        for ExistingAnchor { part, place, xml, .. } in existing_pics {
             wb.dropped_pic_anchors.keep(DroppedAnchor {
                 sheet: sheet.identity,
                 part,
@@ -936,6 +987,7 @@ mod tests {
             },
             "rId9",
             9,
+            None,
         );
         // 1) Custom namespace prefix `<d:wsDr>` with existing chart anchor must preserve chart and append picture.
         let prefixed = concat!(

@@ -68,6 +68,17 @@ pub(crate) fn read_zip_part_limited<R: Read + std::io::Seek>(
     read_zip_entry_limited(&mut entry, cap).ok()
 }
 
+/// The first `limit` bytes of a part, without unpacking the rest.
+pub(crate) fn read_zip_head<R: Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+    limit: usize,
+) -> Option<Vec<u8>> {
+    let mut head = Vec::new();
+    zip.by_name(name).ok()?.take(limit as u64).read_to_end(&mut head).ok()?;
+    Some(head)
+}
+
 /// [`read_zip_part_limited`] 的 UTF-8 文本版。
 pub(crate) fn read_zip_part_string_limited<R: Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,

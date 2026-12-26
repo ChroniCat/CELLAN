@@ -1,0 +1,5 @@
+# Phone photos look the same here and in WPS, whichever program inserted them.
+core-lib pic_look::tests::stored_and_upright_looks_show_every_photo_the_same
+core-test:core_features wps_picture_aspect_fixes::photos_from_wps_are_turned_only_once_and_saved_back_as_they_were
+core-test:core_features wps_picture_aspect_fixes::photos_inserted_here_are_saved_with_the_turn_wps_writes
+core-test:core_features wps_picture_aspect_fixes::photos_saved_by_older_versions_stay_upright_and_get_the_turn_on_the_next_save

@@ -6,7 +6,7 @@
 //! - [H4] Print/PDF `OneCell`/`Absolute` fixed EMU geometry + `TwoCell` clamped offsets
 //! - [L1] `flip_h` / `flip_v` parsing, save-back, and sync roundtrip
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -1147,31 +1147,240 @@ fn pdf_turns_photos_upright_by_their_exif_orientation() {
     }
 }
 
+/// The anchor WPS writes for a picture, around `[col, colOff, row, rowOff]` from and to.
+fn wps_anchor(from: [i64; 4], to: [i64; 4], xfrm: &str, crop: &str, more: &str) -> String {
+    let point = |[c, dx, r, dy]: [i64; 4]| {
+        format!("<xdr:col>{c}</xdr:col><xdr:colOff>{dx}</xdr:colOff><xdr:row>{r}</xdr:row><xdr:rowOff>{dy}</xdr:rowOff>")
+    };
+    format!(
+        r#"<xdr:twoCellAnchor editAs="oneCell"><xdr:from>{}</xdr:from><xdr:to>{}</xdr:to><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="2" name="图片 1" descr="p6"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rId1"/>{crop}<a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr>{xfrm}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>{more}</xdr:spPr></xdr:pic><xdr:clientData/></xdr:twoCellAnchor>"#,
+        point(from),
+        point(to),
+    )
+}
+
+/// The box WPS gives a 180 by 90 point phone photo, standing.
+const WPS_FROM: [i64; 4] = [1, 139700, 2, 0];
+const WPS_TO: [i64; 4] = [2, 596900, 15, 57150];
+const WPS_FRAME: &str = r#"<a:off x="254000" y="571500"/><a:ext cx="2286000" cy="1143000"/>"#;
+
+/// A saved workbook with one picture of this photo, whose anchor is then replaced.
+fn photo_book(path: &Path, orientation: u8, anchor: &str) {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].pictures.push(phone_photo(orientation));
+    wb.sheets[0].pictures_dirty = true;
+    sheetcore::xlsx::save_atomic(path, &wb).unwrap();
+    let drawing = find_drawing_part(path);
+    let xml = read_part_str(path, &drawing);
+    let (start, end) = (xml.find("<xdr:twoCellAnchor").unwrap(), xml.find("</xdr:wsDr>").unwrap());
+    let rid = xml.split("r:embed=\"").nth(1).unwrap().split('"').next().unwrap();
+    let body = format!("{}{}{}", &xml[..start], anchor.replace("rId1", rid), &xml[end..]);
+
+    let source = std::fs::read(path).unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(source)).unwrap();
+    let mut out = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).unwrap();
+        let name = entry.name().to_owned();
+        out.start_file(&name, zip::write::SimpleFileOptions::default()).unwrap();
+        if name == drawing {
+            out.write_all(body.as_bytes()).unwrap();
+        } else {
+            std::io::copy(&mut entry, &mut out).unwrap();
+        }
+    }
+    out.finish().unwrap();
+}
+
+fn phone_photo(orientation: u8) -> Picture {
+    let photo = Arc::new(oriented_jpeg_bytes(orientation, true));
+    Picture {
+        rect: (2, 1, 15, 2),
+        off: [139700, 0, 596900, 57150],
+        part: sheetcore::pic_write::memory_part(&photo, "jpeg"),
+        data: Some(photo),
+        ext: "jpeg".into(),
+        name: "图片 1".into(),
+        ..Default::default()
+    }
+}
+
+fn looks(pic: &Picture) -> (f32, bool, bool, [f32; 4]) {
+    (pic.rot_deg, pic.flip_h, pic.flip_v, pic.crop.map(|side| (side * 1000.0).round() / 1000.0))
+}
+
+/// `<a:xfrm ...>` with its frame, as the file has it.
+fn saved_xfrm(path: &Path) -> String {
+    let xml = read_part_str(path, &find_drawing_part(path));
+    let start = xml.find("<a:xfrm").unwrap();
+    xml[start..xml.find("</a:xfrm>").unwrap()].to_owned()
+}
+
+#[test]
+fn photos_from_wps_are_turned_only_once_and_saved_back_as_they_were() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wps.xlsx");
+    for (orientation, rot) in [(3, 10_800_000), (6, 5_400_000), (8, 16_200_000)] {
+        let xfrm = format!(r#"<a:xfrm rot="{rot}">{WPS_FRAME}</a:xfrm>"#);
+        let border = r#"<a:ln w="12700"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:ln>"#;
+        photo_book(&path, orientation, &wps_anchor(WPS_FROM, WPS_TO, &xfrm, "", border));
+
+        let mut wb = sheetcore::xlsx::load(&path).unwrap();
+        let pic = wb.sheets[0].pictures[0].clone();
+        assert_eq!(looks(&pic), (0.0, false, false, [0.0; 4]), "orientation {orientation}");
+        assert_eq!((pic.rect, pic.off), ((2, 1, 15, 2), [139700, 0, 596900, 57150]));
+
+        // Saving another picture of the sheet, and moving this one, keep what WPS wrote.
+        wb.sheets[0].pictures.push(Picture { rect: (40, 1, 44, 2), off: [0; 4], ..phone_photo(1) });
+        wb.sheets[0].pictures[0].rect = (3, 1, 16, 2);
+        wb.sheets[0].pictures_dirty = true;
+        sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+        let xml = read_part_str(&path, &find_drawing_part(&path));
+        assert!(xml.contains(&xfrm) && xml.contains(border) && xml.contains(r#"descr="p6""#), "{xml}");
+        assert_eq!(xml.matches(" rot=").count(), 1, "the plain photo gets none: {xml}");
+        let back = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(looks(&back.sheets[0].pictures[0]), looks(&pic));
+        assert_eq!(back.sheets[0].pictures[0].rect, (3, 1, 16, 2));
+    }
+    // Turned on by the user in WPS, from standing.
+    let xfrm = format!(r#"<a:xfrm rot="7200000">{WPS_FRAME}</a:xfrm>"#);
+    photo_book(&path, 6, &wps_anchor(WPS_FROM, WPS_TO, &xfrm, "", ""));
+    assert_eq!(looks(&sheetcore::xlsx::load(&path).unwrap().sheets[0].pictures[0]).0, 30.0);
+    // Without the tag the rotation is all there is.
+    let xfrm = format!(r#"<a:xfrm rot="5400000">{WPS_FRAME}</a:xfrm>"#);
+    photo_book(&path, 1, &wps_anchor(WPS_FROM, WPS_TO, &xfrm, "", ""));
+    assert_eq!(looks(&sheetcore::xlsx::load(&path).unwrap().sheets[0].pictures[0]).0, 90.0);
+}
+
+#[test]
+fn photos_inserted_here_are_saved_with_the_turn_wps_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("own.xlsx");
+    let save = |pic: Picture| {
+        let _ = std::fs::remove_file(&path);
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].pictures.push(pic.clone());
+        wb.sheets[0].pictures_dirty = true;
+        sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+        let back = sheetcore::xlsx::load(&path).unwrap().sheets[0].pictures[0].clone();
+        assert_eq!(looks(&back), looks(&pic), "{}", saved_xfrm(&path));
+        assert_eq!(back.placement, pic.placement);
+        if matches!(pic.placement, PicturePlacement::TwoCell { .. }) {
+            assert_eq!((back.rect, back.off), (pic.rect, pic.off));
+        }
+        saved_xfrm(&path)
+    };
+    // The box of the standing photo on this sheet, and the frame of its stored pixels in it.
+    let standing = {
+        let sheet = &Workbook::new_blank().sheets[0];
+        let (x0, y0, x1, y1) = phone_photo(6).bounds_px(&sheet.cols, &sheet.rows);
+        [x0, y0, x1 - x0, y1 - y0].map(px_to_emu)
+    };
+    let frame = |xfrm: &str| {
+        let number = |key: &str| -> i64 {
+            let rest = xfrm.split(&format!(" {key}=\"")).nth(1).unwrap();
+            rest.split('"').next().unwrap().parse().unwrap()
+        };
+        ["x", "y", "cx", "cy"].map(number)
+    };
+    let [x, y, w, h] = standing;
+    let near = |a: [i64; 4], b: [i64; 4]| a.iter().zip(&b).all(|(a, b)| (a - b).abs() <= 20);
+    for (orientation, attrs, across) in [
+        (2, r#"rot="0" flipH="1""#, false),
+        (3, r#"rot="10800000""#, false),
+        (4, r#"rot="10800000" flipH="1""#, false),
+        (5, r#"rot="16200000" flipH="1""#, true),
+        (6, r#"rot="5400000""#, true),
+        (7, r#"rot="5400000" flipH="1""#, true),
+        (8, r#"rot="16200000""#, true),
+    ] {
+        let xfrm = save(phone_photo(orientation));
+        assert!(xfrm.starts_with(&format!("<a:xfrm {attrs}>")), "orientation {orientation}: {xfrm}");
+        let want = if across { [x + (w - h) / 2, y + (h - w) / 2, h, w] } else { standing };
+        assert!(near(frame(&xfrm), want), "orientation {orientation}: {xfrm}, not {want:?}");
+    }
+    // A picture without the tag is written as before.
+    assert_eq!(save(phone_photo(1)), r#"<a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/>"#);
+
+    // Turned, cropped and flipped by the user, in every kind of anchor.
+    let (width_emu, height_emu) = (1_143_000, 2_286_000);
+    for placement in [
+        PicturePlacement::default(),
+        PicturePlacement::OneCell { width_emu, height_emu },
+        PicturePlacement::Absolute { x_emu: 0, y_emu: 0, width_emu, height_emu },
+    ] {
+        for orientation in 1..=8 {
+            for rot_deg in [0.0, 30.0, 90.0, 180.0, 270.0] {
+                for (flip_h, flip_v) in [(false, false), (true, false), (false, true)] {
+                    let mut pic = Picture {
+                        placement,
+                        rot_deg,
+                        flip_h,
+                        flip_v,
+                        crop: [0.1, 0.2, 0.3, 0.4],
+                        ..phone_photo(orientation)
+                    };
+                    pic.reconcile_rect_for_sheet(&Workbook::new_blank().sheets[0]);
+                    save(pic);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn photos_saved_by_older_versions_stay_upright_and_get_the_turn_on_the_next_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.xlsx");
+    let old_frame = r#"<a:off x="0" y="0"/><a:ext cx="0" cy="0"/>"#;
+    for (rot, turned, saved) in [("", 0.0, "5400000"), (r#" rot="5400000""#, 90.0, "10800000")] {
+        let xfrm = format!("<a:xfrm{rot}>{old_frame}</a:xfrm>");
+        photo_book(&path, 6, &wps_anchor(WPS_FROM, WPS_TO, &xfrm, "", ""));
+        let mut wb = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(looks(&wb.sheets[0].pictures[0]).0, turned);
+        wb.sheets[0].pictures_dirty = true;
+        sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+        assert!(saved_xfrm(&path).contains(&format!(r#" rot="{saved}""#)), "{}", saved_xfrm(&path));
+        let back = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(back.sheets[0].pictures.len(), 1);
+        assert_eq!(back.sheets[0].pictures[0], wb.sheets[0].pictures[0]);
+    }
+    // Other programs that write no rotation: shown standing as before, and left alone.
+    let xfrm = format!("<a:xfrm>{WPS_FRAME}</a:xfrm>");
+    photo_book(&path, 6, &wps_anchor(WPS_FROM, WPS_TO, &xfrm, "", ""));
+    let mut wb = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(looks(&wb.sheets[0].pictures[0]).0, 0.0);
+    wb.sheets[0].pictures_dirty = true;
+    sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+    assert!(read_part_str(&path, &find_drawing_part(&path)).contains(&xfrm));
+}
+
 #[test]
 fn exported_pdf_shows_phone_photos_upright_however_the_turn_is_stored() {
-    let photo = Arc::new(oriented_jpeg_bytes(6, true));
+    let dir = tempfile::tempdir().unwrap();
+    let book = dir.path().join("wps.xlsx");
+    // WPS writes the turn into the rotation and crops the stored pixels.
+    let xfrm = format!(r#"<a:xfrm rot="5400000">{WPS_FRAME}</a:xfrm>"#);
+    let from_wps = |crop: &str| {
+        photo_book(&book, 6, &wps_anchor(WPS_FROM, WPS_TO, &xfrm, crop, ""));
+        sheetcore::xlsx::load(&book).unwrap().sheets[0].pictures[0].clone()
+    };
     let mut wb = Workbook::new_blank();
-    let mut add = |row: u32, rot_deg: f32, crop: [f32; 4], flip_h: bool| {
+    let mut add = |row: u32, pic: Picture| {
         wb.sheets[0].pictures.push(Picture {
             rect: (row, 0, row + 6, 1),
-            part: "xl/media/photo.jpg".into(),
-            data: Some(Arc::clone(&photo)),
-            ext: "jpg".into(),
-            rot_deg,
-            crop,
-            flip_h,
-            ..Default::default()
+            off: [0; 4],
+            data: phone_photo(6).data,
+            ..pic
         });
     };
-    add(1, 0.0, [0.0; 4], false);
-    // WPS writes the turn into the rotation and crops the stored pixels.
-    add(10, 90.0, [0.0; 4], false);
-    add(20, 90.0, [0.5, 0.0, 0.0, 0.0], false);
-    add(30, 0.0, [0.0, 0.5, 0.0, 0.0], false);
+    add(1, phone_photo(6));
+    add(10, from_wps(""));
+    add(20, from_wps(r#"<a:srcRect l="50000"/>"#));
+    add(30, Picture { crop: [0.0, 0.5, 0.0, 0.0], ..phone_photo(6) });
     // The same photo again, on a later page.
-    add(130, 0.0, [0.0; 4], false);
+    add(130, phone_photo(6));
 
-    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("photos.pdf");
     let font = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../assets/fonts/subset/NotoSansSC-Regular.subset.ttf");
@@ -1193,29 +1402,34 @@ fn exported_pdf_shows_phone_photos_upright_however_the_turn_is_stored() {
     // The left half of the stored pixels is the top half of the photo.
     assert_eq!(size(ops[2]), size(ops[3]), "{ops:?}");
     assert_eq!(size(ops[2])[1], upright[1] * 2.0);
-    // One for each crop: the photo shown three times is stored once.
-    assert_eq!(text.matches("/Subtype /Image").count(), 3);
+    // One for each crop, whichever program made it.
+    assert_eq!(text.matches("/Subtype /Image").count(), 2);
 }
 
 #[test]
 fn a_turn_stored_as_rotation_moves_the_crop_and_flips_with_the_photo() {
-    use sheetcore::print::PrintImageTransform;
-    let stored = |rot_deg| PrintImageTransform {
-        crop: [0.1, 0.2, 0.3, 0.4],
-        rot_deg,
-        flip_h: true,
-        flip_v: false,
-    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cropped.xlsx");
+    let crop = r#"<a:srcRect l="10000" t="20000" r="30000" b="40000"/>"#;
     // Stored left, top, right and bottom end up on these sides of the upright photo.
-    for (orientation, rot, crop, flip_h) in [
-        (3, 180.0, [0.3, 0.4, 0.1, 0.2], true),
-        (6, 90.0, [0.4, 0.1, 0.2, 0.3], false),
-        (8, 270.0, [0.2, 0.3, 0.4, 0.1], false),
+    for (orientation, rot, crop_shown, flip_h) in [
+        (3, 180, [0.3, 0.4, 0.1, 0.2], true),
+        (6, 90, [0.4, 0.1, 0.2, 0.3], false),
+        (8, 270, [0.2, 0.3, 0.4, 0.1], false),
     ] {
-        let upright = stored(rot).after_orientation(orientation);
-        assert_eq!(upright, PrintImageTransform { crop, rot_deg: 0.0, flip_h, flip_v: !flip_h });
-        // Any other rotation was made on top of the upright photo.
-        assert_eq!(stored(rot + 45.0).after_orientation(orientation), stored(rot + 45.0));
-        assert_eq!(stored(rot).after_orientation(1), stored(rot));
+        let xfrm = format!(r#"<a:xfrm rot="{}" flipH="1">{WPS_FRAME}</a:xfrm>"#, rot * 60_000);
+        photo_book(&path, orientation, &wps_anchor(WPS_FROM, WPS_TO, &xfrm, crop, ""));
+        let mut wb = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(looks(&wb.sheets[0].pictures[0]), (0.0, flip_h, !flip_h, crop_shown));
+
+        // Written anew after a turn by the user, the crop is that of the stored pixels again.
+        wb.sheets[0].pictures[0].rot_deg = 180.0;
+        wb.sheets[0].pictures_dirty = true;
+        sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+        let xml = read_part_str(&path, &find_drawing_part(&path));
+        assert!(xml.contains(crop) && xml.contains(r#" flipH="1">"#), "{xml}");
+        assert!(xml.contains(&format!(r#" rot="{}""#, (rot + 180) % 360 * 60_000)), "{xml}");
+        let back = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(looks(&back.sheets[0].pictures[0]), (180.0, flip_h, !flip_h, crop_shown));
     }
 }

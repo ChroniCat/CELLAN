@@ -964,8 +964,7 @@ mod win_gdi {
                         .image_transforms
                         .get(idx)
                         .copied()
-                        .unwrap_or_default()
-                        .after_orientation(sheetcore::image_embed::exif_orientation(bytes));
+                        .unwrap_or_default();
                     let rot = rot_deg.rem_euclid(360.0);
                     let mut rot_quarter = ((rot / 90.0).round() as i32).rem_euclid(4);
                     let near_ortho = (rot - (rot_quarter as f32 * 90.0)).abs() <= 0.5
@@ -2298,15 +2297,10 @@ for page, colour in zip(book.pages, [True, False, True], strict=True):
 
             let (w, h) = (sw as f32 * 2.0, sh as f32 * 2.0);
             assert_eq!(print(&photo, w, h, Default::default()), shown, "orientation {orientation}");
-            // WPS and Excel keep the tag and write the same turn into the rotation.
-            let rot_deg = match orientation {
-                3 => 180.0,
-                6 => 90.0,
-                8 => 270.0,
-                _ => continue,
-            };
-            let stored = sheetcore::print::PrintImageTransform { rot_deg, ..Default::default() };
-            assert_eq!(print(&photo, w, h, stored), shown, "orientation {orientation}, turned by WPS");
+            // Turned upside down by the user, on top of the upright photo.
+            let turned = sheetcore::print::PrintImageTransform { rot_deg: 180.0, ..Default::default() };
+            let [a, b, c, d] = shown;
+            assert_eq!(print(&photo, w, h, turned), [d, c, b, a], "orientation {orientation}, turned");
         }
     }
 

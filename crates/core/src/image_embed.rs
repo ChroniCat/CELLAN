@@ -159,6 +159,9 @@ fn jpeg(name: &str, b: &[u8]) -> Option<PdfImage> {
     None
 }
 
+/// How much of a file is read when only its EXIF orientation is wanted. Cameras put it first.
+pub(crate) const EXIF_HEAD_BYTES: usize = 256 * 1024;
+
 /// The EXIF orientation (1 to 8) a camera stored in a JPEG file, 1 when there is none.
 pub fn exif_orientation(b: &[u8]) -> u8 {
     fn find(b: &[u8]) -> Option<u8> {

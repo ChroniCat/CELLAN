@@ -9,6 +9,7 @@ use std::io::Read;
 use std::path::Path;
 
 use crate::layout::{Axis, DEFAULT_COL_W, DEFAULT_ROW_H, HiddenIndices};
+use crate::pic_look::PicLook;
 use crate::textbox::AnchorEditAs;
 
 /// 1 像素 = 9525 EMU（96 DPI）。
@@ -1036,6 +1037,11 @@ fn tag_pair_i64(chunk: &str, tag_local: &str, k1: &str, k2: &str) -> Option<(i64
 
 /// 仅在锚点缺少直接子元素 `<ext>` 时，兜底读取 `<xfrm><ext>` 内的正尺寸。
 fn fallback_xfrm_ext_i64(chunk: &str) -> Option<(i64, i64)> {
+    xfrm_pair_i64(chunk, "ext", "cx", "cy").filter(|&(cx, cy)| cx > 0 && cy > 0)
+}
+
+/// `<xfrm>` 内 `<off x y/>` 或 `<ext cx cy/>` 的数值。
+fn xfrm_pair_i64(chunk: &str, tag_local: &str, k1: &str, k2: &str) -> Option<(i64, i64)> {
     let scope = match direct_child_span(chunk, "pic") {
         Some((s, _, _, e, _)) => &chunk[s..e],
         None => chunk,
@@ -1043,11 +1049,20 @@ fn fallback_xfrm_ext_i64(chunk: &str) -> Option<(i64, i64)> {
     let (xs, xe) = find_open_tag_local(scope, "xfrm")?;
     let xend = balanced_element_end(scope, xe, "xfrm");
     let xfrm_chunk = &scope[xs..xend];
-    let (es, ee) = find_open_tag_local(xfrm_chunk, "ext")?;
+    let (es, ee) = find_open_tag_local(xfrm_chunk, tag_local)?;
     let tag = &xfrm_chunk[es..ee];
-    let cx = attr(tag, "cx")?.trim().parse::<i64>().ok()?;
-    let cy = attr(tag, "cy")?.trim().parse::<i64>().ok()?;
-    (cx > 0 && cy > 0).then_some((cx, cy))
+    let v1 = attr(tag, k1)?.trim().parse::<i64>().ok()?;
+    let v2 = attr(tag, k2)?.trim().parse::<i64>().ok()?;
+    Some((v1, v2))
+}
+
+/// Whether the picture has a `rot` attribute, even one of zero.
+fn xfrm_has_rot(chunk: &str) -> bool {
+    let scope = match direct_child_span(chunk, "pic") {
+        Some((s, _, _, e, _)) => &chunk[s..e],
+        None => chunk,
+    };
+    find_open_tag_local(scope, "xfrm").is_some_and(|(s, e)| attr(&scope[s..e], "rot").is_some())
 }
 
 /// 解析图片块中的旋转角度（`xfrm/@rot`）、水平/垂直翻转（`xfrm/@flipH`, `xfrm/@flipV`）
@@ -1106,6 +1121,34 @@ pub(crate) struct ParsedDrawingPic {
     pub(crate) flip_v: bool,
     pub(crate) crop: [f32; 4],
     pub(crate) name: String,
+    /// Whether the file has a rotation, even one of zero.
+    has_rot: bool,
+    /// Written by a CELLAN that saved the look of the upright photo, which other programs show
+    /// lying down. It left out the frame, or gave the anchor box where the turned one belongs.
+    pub(crate) upright_in_file: bool,
+}
+
+impl ParsedDrawingPic {
+    /// How the picture looks in the workbook. `orientation` gives the EXIF orientation of its file
+    /// and is only asked for when it matters.
+    pub(crate) fn look(&self, orientation: impl FnOnce() -> u8) -> PicLook {
+        let file = PicLook {
+            rot_deg: self.rot_deg,
+            flip_h: self.flip_h,
+            flip_v: self.flip_v,
+            crop: self.crop,
+        };
+        if self.upright_in_file || !(self.has_rot || self.flip_h || self.flip_v) {
+            // Most programs that write no rotation did not look at the orientation either.
+            // Such photos have always been shown upright here.
+            return file;
+        }
+        let orientation = orientation();
+        if !self.has_rot && crate::pic_look::is_turned(orientation) {
+            return file;
+        }
+        file.of_upright(orientation)
+    }
 }
 
 fn parse_edit_as_attr(open_tag: &str) -> AnchorEditAs {
@@ -1205,6 +1248,18 @@ fn parse_pic_anchor_entry(chunk: &str) -> Option<ParsedDrawingPic> {
         }
     };
 
+    let frame = xfrm_pair_i64(chunk, "ext", "cx", "cy").filter(|&(cx, cy)| cx > 0 && cy > 0);
+    let upright_in_file = match placement {
+        PicturePlacement::TwoCell { .. } => frame.is_none(),
+        PicturePlacement::OneCell { width_emu, height_emu }
+        | PicturePlacement::Absolute { width_emu, height_emu, .. } => {
+            frame == Some((width_emu, height_emu))
+                && width_emu != height_emu
+                && crate::pic_look::lies_across(rot_deg)
+                && xfrm_pair_i64(chunk, "off", "x", "y") == Some((0, 0))
+        }
+    };
+
     Some(ParsedDrawingPic {
         rect,
         off,
@@ -1215,6 +1270,8 @@ fn parse_pic_anchor_entry(chunk: &str) -> Option<ParsedDrawingPic> {
         flip_v,
         crop,
         name,
+        has_rot: xfrm_has_rot(chunk),
+        upright_in_file,
     })
 }
 
@@ -1268,6 +1325,7 @@ pub(crate) fn load_from_zip<R: std::io::Read + std::io::Seek>(
     drawing_cache: Option<&crate::xlsx::DrawingXmlCache>,
 ) -> HashMap<String, Vec<Picture>> {
     let mut out: HashMap<String, Vec<Picture>> = HashMap::new();
+    let mut orientations: HashMap<String, u8> = HashMap::new();
 
     for (sheet_name, part) in targets.iter() {
         let rels_path = crate::package_rels::part_for(part);
@@ -1303,7 +1361,14 @@ pub(crate) fn load_from_zip<R: std::io::Read + std::io::Seek>(
         let list: Vec<Picture> = parsed
             .into_iter()
             .filter_map(|entry| {
-                draw_rels.get(&entry.rid).map(|p| Picture {
+                let p = draw_rels.get(&entry.rid)?;
+                let look = entry.look(|| {
+                    *orientations.entry(p.clone()).or_insert_with(|| {
+                        crate::fixups::read_zip_head(zip, p, crate::image_embed::EXIF_HEAD_BYTES)
+                            .map_or(1, |head| crate::image_embed::exif_orientation(&head))
+                    })
+                });
+                Some(Picture {
                     rect: entry.rect,
                     off: entry.off,
                     placement: entry.placement,
@@ -1314,10 +1379,10 @@ pub(crate) fn load_from_zip<R: std::io::Read + std::io::Seek>(
                         .map(|(_, e)| e.to_ascii_lowercase())
                         .unwrap_or_else(|| "png".into()),
                     name: entry.name,
-                    rot_deg: entry.rot_deg,
-                    flip_h: entry.flip_h,
-                    flip_v: entry.flip_v,
-                    crop: entry.crop,
+                    rot_deg: look.rot_deg,
+                    flip_h: look.flip_h,
+                    flip_v: look.flip_v,
+                    crop: look.crop,
                 })
             })
             .collect();

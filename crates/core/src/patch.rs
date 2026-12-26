@@ -4880,6 +4880,19 @@ pub(crate) fn stage_read_part(path: &Path, name: &str) -> Option<Vec<u8>> {
     stage_read_disk_part(path, name)
 }
 
+/// The first `limit` bytes of a part, without unpacking the rest.
+pub(crate) fn stage_read_head(path: &Path, name: &str, limit: usize) -> Option<Vec<u8>> {
+    if let Some(v) = staged_shared_at(path, name) {
+        return v.map(|body| body[..body.len().min(limit)].to_vec());
+    }
+    if stage_active_for(path) {
+        return with_stage_zip(path, |zip| crate::fixups::read_zip_head(zip, name, limit)).flatten();
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, file)).ok()?;
+    crate::fixups::read_zip_head(&mut zip, name, limit)
+}
+
 pub(crate) fn stage_has_part(path: &Path, name: &str) -> bool {
     if stage_active_for(path) {
         if let Some(entry) = staged_shared_at(path, name) {
