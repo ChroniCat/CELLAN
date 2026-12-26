@@ -159,6 +159,58 @@ fn jpeg(name: &str, b: &[u8]) -> Option<PdfImage> {
     None
 }
 
+/// The EXIF orientation (1 to 8) a camera stored in a JPEG file, 1 when there is none.
+pub fn exif_orientation(b: &[u8]) -> u8 {
+    fn find(b: &[u8]) -> Option<u8> {
+        if !b.starts_with(&[0xFF, 0xD8]) {
+            return None;
+        }
+        let mut i = 2;
+        loop {
+            while b.get(i)? == &0xFF && b.get(i + 1)? == &0xFF {
+                i += 1;
+            }
+            let head = b.get(i..i + 4)?;
+            // The picture data starts at SOS.
+            if head[0] != 0xFF || matches!(head[1], 0xD9 | 0xDA) {
+                return None;
+            }
+            let len = usize::from(u16::from_be_bytes([head[2], head[3]]));
+            let segment = b.get(i + 4..i + 2 + len)?;
+            if head[1] == 0xE1
+                && let Some(tiff) = segment.strip_prefix(b"Exif\0\0")
+            {
+                return tiff_orientation(tiff);
+            }
+            i += 2 + len;
+        }
+    }
+    fn tiff_orientation(t: &[u8]) -> Option<u8> {
+        let big = match t.get(..4)? {
+            [b'I', b'I', 42, 0] => false,
+            [b'M', b'M', 0, 42] => true,
+            _ => return None,
+        };
+        let u16_at = |at: usize| -> Option<u16> {
+            let v = [*t.get(at)?, *t.get(at.checked_add(1)?)?];
+            Some(if big { u16::from_be_bytes(v) } else { u16::from_le_bytes(v) })
+        };
+        let u32_at = |at: usize| -> Option<u32> {
+            let (a, b) = (u32::from(u16_at(at)?), u32::from(u16_at(at.checked_add(2)?)?));
+            Some(if big { a << 16 | b } else { b << 16 | a })
+        };
+        let ifd = u32_at(4)? as usize;
+        for n in 0..usize::from(u16_at(ifd)?) {
+            let entry = ifd.checked_add(2 + n * 12)?;
+            if u16_at(entry)? == 0x0112 && u16_at(entry + 2)? == 3 && u32_at(entry + 4)? == 1 {
+                return u8::try_from(u16_at(entry + 8)?).ok().filter(|o| (1..=8).contains(o));
+            }
+        }
+        None
+    }
+    find(b).unwrap_or(1)
+}
+
 fn png(name: &str, b: &[u8]) -> Option<PdfImage> {
     let (w, h, rgb) = decode_png_rgb(b)?;
     pack_rgb(name, w, h, &rgb)

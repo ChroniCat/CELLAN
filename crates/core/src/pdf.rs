@@ -961,9 +961,39 @@ impl Page {
         flip_h: bool,
         flip_v: bool,
     ) {
+        self.image_oriented(name, x, y, w, h, crop, rot_deg, flip_h, flip_v, 1);
+    }
+
+    /// [`Self::image_transformed`] for a photo whose EXIF orientation says how to turn the stored
+    /// pixels upright. PDF readers ignore that tag. The crop and flips refer to the upright photo.
+    #[allow(clippy::too_many_arguments)]
+    pub fn image_oriented(
+        &mut self,
+        name: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        crop: Option<[f32; 4]>,
+        rot_deg: f32,
+        flip_h: bool,
+        flip_v: bool,
+        orientation: u8,
+    ) {
+        // Maps the unit square of the stored pixels onto that of the upright photo.
+        let upright = match orientation {
+            2 => "-1 0 0 1 1 0 cm ",
+            3 => "-1 0 0 -1 1 1 cm ",
+            4 => "1 0 0 -1 0 1 cm ",
+            5 => "0 -1 -1 0 1 1 cm ",
+            6 => "0 -1 1 0 0 1 cm ",
+            7 => "0 1 1 0 0 0 cm ",
+            8 => "0 1 -1 0 1 0 cm ",
+            _ => "",
+        };
         let rot = rot_deg.rem_euclid(360.0);
         let has_rot = rot > 0.01 && (360.0 - rot) > 0.01;
-        if crop.is_none() && !has_rot && !flip_h && !flip_v {
+        if crop.is_none() && !has_rot && !flip_h && !flip_v && upright.is_empty() {
             self.image(name, x, y, w, h);
             return;
         }
@@ -996,7 +1026,7 @@ impl Page {
             let ty = cy - 0.5 * w * s - 0.5 * h * c;
             let _ = writeln!(
                 self.ops,
-                "q {c:.5} {s:.5} {:.5} {c:.5} {tx:.2} {ty:.2} cm 0 0 {w:.2} {h:.2} re W n {sx_w:.2} 0 0 {sy_h:.2} {ox:.2} {oy:.2} cm /{name} Do Q",
+                "q {c:.5} {s:.5} {:.5} {c:.5} {tx:.2} {ty:.2} cm 0 0 {w:.2} {h:.2} re W n {sx_w:.2} 0 0 {sy_h:.2} {ox:.2} {oy:.2} cm {upright}/{name} Do Q",
                 clean(-s),
             );
         } else {
@@ -1010,7 +1040,7 @@ impl Page {
             let f = cy - 0.5 * b - 0.5 * d;
             let _ = writeln!(
                 self.ops,
-                "q {a:.4} {b:.4} {cm_c:.4} {d:.4} {e:.2} {f:.2} cm /{name} Do Q"
+                "q {a:.4} {b:.4} {cm_c:.4} {d:.4} {e:.2} {f:.2} cm {upright}/{name} Do Q"
             );
         }
     }
@@ -1113,6 +1143,8 @@ pub struct Doc {
     fallback_bold: Option<Font>,
     pub images: Vec<PdfImage>,
     image_baked_crop: HashMap<String, bool>,
+    /// EXIF orientation of the photos that are stored turned.
+    image_orientations: HashMap<String, u8>,
     pub meta: DocMeta,
     pub bookmarks: Vec<Bookmark>,
     /// Reusable scratch buffer for `draw_text_auto` glyph runs (avoids per-cell Vec allocations).
@@ -1146,6 +1178,7 @@ impl Doc {
             fallback_bold: None,
             images: Vec::new(),
             image_baked_crop: HashMap::new(),
+            image_orientations: HashMap::new(),
             meta: DocMeta {
                 creator: "CELLAN Spreadsheet Engine".into(),
                 ..Default::default()
@@ -1337,6 +1370,16 @@ impl Doc {
 
     pub fn image_baked_crop(&self, name: &str) -> Option<bool> {
         self.image_baked_crop.get(name).copied()
+    }
+
+    pub(crate) fn image_orientation(&self, name: &str) -> u8 {
+        self.image_orientations.get(name).copied().unwrap_or(1)
+    }
+
+    pub(crate) fn set_image_orientation(&mut self, name: &str, orientation: u8) {
+        if orientation != 1 {
+            self.image_orientations.insert(name.to_owned(), orientation);
+        }
     }
 
     pub fn add_image_with_baked_crop(&mut self, img: PdfImage, baked_crop: bool) -> String {

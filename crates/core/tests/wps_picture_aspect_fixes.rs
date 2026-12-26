@@ -1066,3 +1066,156 @@ fn floating_picture_flip_propagates_to_print_ops_and_pdf_matrix() {
         "exported PDF must contain cropped+flipped+rotated JPEG cm matrix"
     );
 }
+
+/// [`minimal_jpeg_bytes`] with an EXIF orientation, in either byte order.
+fn oriented_jpeg_bytes(orientation: u8, big_endian: bool) -> Vec<u8> {
+    let mut tiff = Vec::new();
+    let (u16_bytes, u32_bytes): (fn(u16) -> [u8; 2], fn(u32) -> [u8; 4]) = if big_endian {
+        tiff.extend_from_slice(b"MM");
+        (u16::to_be_bytes, u32::to_be_bytes)
+    } else {
+        tiff.extend_from_slice(b"II");
+        (u16::to_le_bytes, u32::to_le_bytes)
+    };
+    tiff.extend(u16_bytes(42));
+    tiff.extend(u32_bytes(8));
+    tiff.extend(u16_bytes(2));
+    // The camera model comes before the orientation.
+    for (tag, kind, count, value) in [(0x0110, 2, 1, 0), (0x0112, 3, 1, u16::from(orientation))] {
+        tiff.extend(u16_bytes(tag));
+        tiff.extend(u16_bytes(kind));
+        tiff.extend(u32_bytes(count));
+        tiff.extend(u16_bytes(value));
+        tiff.extend([0, 0]);
+    }
+    tiff.extend(u32_bytes(0));
+
+    let jpeg = minimal_jpeg_bytes(24, 12);
+    let mut out = jpeg[..2].to_vec();
+    out.extend([0xFF, 0xE0, 0, 4, 0, 0]);
+    out.extend([0xFF, 0xE1]);
+    out.extend(((tiff.len() + 8) as u16).to_be_bytes());
+    out.extend(b"Exif\0\0");
+    out.extend(tiff);
+    out.extend(&jpeg[2..]);
+    out
+}
+
+/// Where the `cm` operators before the image put a point of its unit square.
+fn place(op: &str, x: f32, y: f32) -> (f32, f32) {
+    let words: Vec<&str> = op.split_whitespace().collect();
+    let mut at = (x, y);
+    for end in (0..words.len()).rev().filter(|&i| words[i] == "cm") {
+        let m: Vec<f32> = words[end - 6..end].iter().map(|w| w.parse().unwrap()).collect();
+        at = (m[0] * at.0 + m[2] * at.1 + m[4], m[1] * at.0 + m[3] * at.1 + m[5]);
+    }
+    at
+}
+
+#[test]
+fn exif_orientation_is_read_in_both_byte_orders_and_damaged_files_have_none() {
+    use sheetcore::image_embed::exif_orientation;
+    for big_endian in [false, true] {
+        for orientation in 1..=8 {
+            assert_eq!(exif_orientation(&oriented_jpeg_bytes(orientation, big_endian)), orientation);
+        }
+        for wrong in [0, 9] {
+            assert_eq!(exif_orientation(&oriented_jpeg_bytes(wrong, big_endian)), 1);
+        }
+        let whole = oriented_jpeg_bytes(6, big_endian);
+        for len in 0..whole.len() {
+            assert!(matches!(exif_orientation(&whole[..len]), 1 | 6));
+        }
+    }
+    assert_eq!(exif_orientation(&minimal_jpeg_bytes(24, 12)), 1);
+    assert_eq!(exif_orientation(PNG_1X1), 1);
+}
+
+#[test]
+fn pdf_turns_photos_upright_by_their_exif_orientation() {
+    // The corner of the upright photo, from its top left, that shows the first stored pixel.
+    let first_pixel_at = [(0, 0), (1, 0), (1, 1), (0, 1), (0, 0), (1, 0), (1, 1), (0, 1)];
+    // The one that shows the last pixel of the first stored row.
+    let row_end_at = [(1, 0), (0, 0), (0, 1), (1, 1), (0, 1), (1, 1), (1, 0), (0, 0)];
+    for orientation in 1..=8u8 {
+        let mut page = sheetcore::pdf::Page::new(595.0, 842.0);
+        page.image_oriented("Im", 10.0, 20.0, 60.0, 120.0, None, 0.0, false, false, orientation);
+        let corner = |(right, down): (i32, i32)| (10.0 + 60.0 * right as f32, 140.0 - 120.0 * down as f32);
+        let i = usize::from(orientation - 1);
+        assert_eq!(place(&page.ops, 0.0, 1.0), corner(first_pixel_at[i]), "{orientation}: {}", page.ops);
+        assert_eq!(place(&page.ops, 1.0, 1.0), corner(row_end_at[i]), "{orientation}: {}", page.ops);
+    }
+}
+
+#[test]
+fn exported_pdf_shows_phone_photos_upright_however_the_turn_is_stored() {
+    let photo = Arc::new(oriented_jpeg_bytes(6, true));
+    let mut wb = Workbook::new_blank();
+    let mut add = |row: u32, rot_deg: f32, crop: [f32; 4], flip_h: bool| {
+        wb.sheets[0].pictures.push(Picture {
+            rect: (row, 0, row + 6, 1),
+            part: "xl/media/photo.jpg".into(),
+            data: Some(Arc::clone(&photo)),
+            ext: "jpg".into(),
+            rot_deg,
+            crop,
+            flip_h,
+            ..Default::default()
+        });
+    };
+    add(1, 0.0, [0.0; 4], false);
+    // WPS writes the turn into the rotation and crops the stored pixels.
+    add(10, 90.0, [0.0; 4], false);
+    add(20, 90.0, [0.5, 0.0, 0.0, 0.0], false);
+    add(30, 0.0, [0.0, 0.5, 0.0, 0.0], false);
+    // The same photo again, on a later page.
+    add(130, 0.0, [0.0; 4], false);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("photos.pdf");
+    let font = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/fonts/subset/NotoSansSC-Regular.subset.ttf");
+    sheetcore::print::export_pdf(&wb, 0, &path, &font).unwrap();
+    let pdf = std::fs::read(&path).unwrap();
+    let text = String::from_utf8_lossy(&pdf);
+    let ops: Vec<&str> = text.lines().filter(|l| l.starts_with("q ") && l.ends_with(" Do Q")).collect();
+    assert_eq!(ops.len(), 5, "{ops:?}");
+    // Without the vertical position, which differs by the row.
+    let size = |op: &str| {
+        let (a, b, c) = (place(op, 0.0, 0.0), place(op, 1.0, 0.0), place(op, 0.0, 1.0));
+        [b.0 - a.0, b.1 - a.1, c.0 - a.0, c.1 - a.1].map(|v| (v * 10.0).round())
+    };
+    let upright = size(ops[0]);
+    // The start of a stored row is at the top, the first stored row on the right.
+    assert!(upright[1] < 0.0 && upright[2] > 0.0 && upright[0] == 0.0 && upright[3] == 0.0, "{upright:?}");
+    assert_eq!(size(ops[1]), upright, "turned once, not twice");
+    assert_eq!(size(ops[4]), upright, "{ops:?}");
+    // The left half of the stored pixels is the top half of the photo.
+    assert_eq!(size(ops[2]), size(ops[3]), "{ops:?}");
+    assert_eq!(size(ops[2])[1], upright[1] * 2.0);
+    // One for each crop: the photo shown three times is stored once.
+    assert_eq!(text.matches("/Subtype /Image").count(), 3);
+}
+
+#[test]
+fn a_turn_stored_as_rotation_moves_the_crop_and_flips_with_the_photo() {
+    use sheetcore::print::PrintImageTransform;
+    let stored = |rot_deg| PrintImageTransform {
+        crop: [0.1, 0.2, 0.3, 0.4],
+        rot_deg,
+        flip_h: true,
+        flip_v: false,
+    };
+    // Stored left, top, right and bottom end up on these sides of the upright photo.
+    for (orientation, rot, crop, flip_h) in [
+        (3, 180.0, [0.3, 0.4, 0.1, 0.2], true),
+        (6, 90.0, [0.4, 0.1, 0.2, 0.3], false),
+        (8, 270.0, [0.2, 0.3, 0.4, 0.1], false),
+    ] {
+        let upright = stored(rot).after_orientation(orientation);
+        assert_eq!(upright, PrintImageTransform { crop, rot_deg: 0.0, flip_h, flip_v: !flip_h });
+        // Any other rotation was made on top of the upright photo.
+        assert_eq!(stored(rot + 45.0).after_orientation(orientation), stored(rot + 45.0));
+        assert_eq!(stored(rot).after_orientation(1), stored(rot));
+    }
+}

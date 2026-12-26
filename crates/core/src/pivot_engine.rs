@@ -16395,29 +16395,13 @@ pub fn drill_down_row_indices_with_styles(
         .collect();
     let col_fb_date: Vec<bool> = spec.cols.iter().map(|f| col_is_fb_date(f.col)).collect();
 
-    // When `subtotal_hidden_items` includes hidden items on an aggregated axis level and no
-    // Top-N/value filter is active on that axis, `DrillAxisMatcher` already enforces `label_filter`
-    // directly so `meta.ranked_*` (which only holds visible leaf paths) must not discard hidden rows.
-    let use_ranked_rows = meta.ranked_rows.is_some()
-        && !(opts.subtotal_hidden_items
-            && row_matchers
-                .iter()
-                .enumerate()
-                .any(|(i, m)| m.target.is_none() && !row_hidden[i].is_empty())
-            && !opts
-                .row_ext
-                .iter()
-                .any(|e| e.top_n.is_some() || e.value_filter.is_some()));
-    let use_ranked_cols = meta.ranked_cols.is_some()
-        && !(opts.subtotal_hidden_items
-            && col_matchers
-                .iter()
-                .enumerate()
-                .any(|(i, m)| m.target.is_none() && !col_hidden[i].is_empty())
-            && !opts
-                .col_ext
-                .iter()
-                .any(|e| e.top_n.is_some() || e.value_filter.is_some()));
+    // With `subtotal_hidden_items` and a hidden item on either axis, the report adds up its totals
+    // before Top-N and value filters, so they hold the rows those filters drop. A cell that names
+    // its items on every level belongs to kept paths anyway. `DrillAxisMatcher` checks label filters.
+    let totals_before_ranking = opts.subtotal_hidden_items
+        && row_hidden.iter().chain(&col_hidden).any(|hidden| !hidden.is_empty());
+    let use_ranked_rows = meta.ranked_rows.is_some() && !totals_before_ranking;
+    let use_ranked_cols = meta.ranked_cols.is_some() && !totals_before_ranking;
 
     // Only needed when Top-N / value / label filter restricted rows or cols (`meta.ranked_*`).
     let mut row_rank_encs: Vec<AxisFieldEncoder<'_>> = if use_ranked_rows {

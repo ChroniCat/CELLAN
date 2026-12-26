@@ -1,0 +1,7 @@
+# Phone photos print upright, and drill-down lists the rows a report total adds up.
+core-test:core_pivot pivot_filter_conditions::drill_down_adds_up_to_the_report_with_hidden_items_and_top_n
+core-test:core_features wps_picture_aspect_fixes::exif_orientation_is_read_in_both_byte_orders_and_damaged_files_have_none
+core-test:core_features wps_picture_aspect_fixes::pdf_turns_photos_upright_by_their_exif_orientation
+core-test:core_features wps_picture_aspect_fixes::exported_pdf_shows_phone_photos_upright_however_the_turn_is_stored
+core-test:core_features wps_picture_aspect_fixes::a_turn_stored_as_rotation_moves_the_crop_and_flips_with_the_photo
+app-bin native_print::tests::printed_photos_stand_upright_like_on_the_screen

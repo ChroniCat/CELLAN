@@ -428,7 +428,8 @@ pub(crate) fn paint_out_on_egui(
             .image_transforms
             .get(idx)
             .copied()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .after_orientation(sheetcore::image_embed::exif_orientation(bytes));
         let key = format!("print_img:{name}:{}", bytes.len());
         let dest = Rect::from_min_max(to_xy(*x, *y + *h), to_xy(*x + *w, *y));
         if let Some(tex) = textures.get_or_load(ctx, &key, bytes) {

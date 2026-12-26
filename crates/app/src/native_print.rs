@@ -964,7 +964,8 @@ mod win_gdi {
                         .image_transforms
                         .get(idx)
                         .copied()
-                        .unwrap_or_default();
+                        .unwrap_or_default()
+                        .after_orientation(sheetcore::image_embed::exif_orientation(bytes));
                     let rot = rot_deg.rem_euclid(360.0);
                     let mut rot_quarter = ((rot / 90.0).round() as i32).rem_euclid(4);
                     let near_ortho = (rot - (rot_quarter as f32 * 90.0)).abs() <= 0.5
@@ -987,6 +988,7 @@ mod win_gdi {
                         continue;
                     }
                     if let Ok(mut img) = image::load_from_memory(bytes) {
+                        img.apply_orientation(crate::image_cache::image_orientation(bytes));
                         if crop.iter().any(|&v| v > 1e-4) {
                             let (ow, oh) = (img.width(), img.height());
                             if ow > 0 && oh > 0 {
@@ -2266,6 +2268,46 @@ for page, colour in zip(book.pages, [True, False, True], strict=True):
             ..Default::default()
         });
         assert!(is_yellow(tl) && is_green(tr) && is_blue(bl) && is_red(br), "flip_h+rot90: {tl:?} {tr:?} {bl:?} {br:?}");
+    }
+
+    #[test]
+    fn printed_photos_stand_upright_like_on_the_screen() {
+        let print = |photo: &[u8], w: f32, h: f32, transform| {
+            let mut out = Out::default();
+            let bytes = sheetcore::print::SharedImageBytes::from_arc(std::sync::Arc::new(photo.to_vec()));
+            out.images.push((0.0, 0.0, w, h, "photo".into(), bytes, "jpg".into()));
+            out.image_transforms.push(transform);
+            let png = render_out_to_png_bytes(w, h, 72, &out).expect("render png");
+            let img = image::load_from_memory(&png).expect("decode").to_rgb8();
+            let (w, h) = img.dimensions();
+            // The stored pixels are red in the top left quarter and blue elsewhere.
+            [(1, 1), (3, 1), (1, 3), (3, 3)].map(|(x, y)| img.get_pixel(w * x / 4, h * y / 4)[0] > 130)
+        };
+        for orientation in 1..=8u8 {
+            let photo = crate::image_cache::make_exif_jpeg_for_test(80, 40, orientation);
+            assert_eq!(
+                sheetcore::image_embed::exif_orientation(&photo),
+                crate::image_cache::image_orientation(&photo).to_exif(),
+                "PDF export reads the same tag as the screen"
+            );
+            let screen = crate::image_cache::ImgCache::decode_color_image(&photo, 0).unwrap();
+            let [sw, sh] = screen.size;
+            let shown = [(1, 1), (3, 1), (1, 3), (3, 3)]
+                .map(|(x, y)| screen.pixels[sh * y / 4 * sw + sw * x / 4].r() > 130);
+            assert_eq!(shown.iter().filter(|red| **red).count(), 1);
+
+            let (w, h) = (sw as f32 * 2.0, sh as f32 * 2.0);
+            assert_eq!(print(&photo, w, h, Default::default()), shown, "orientation {orientation}");
+            // WPS and Excel keep the tag and write the same turn into the rotation.
+            let rot_deg = match orientation {
+                3 => 180.0,
+                6 => 90.0,
+                8 => 270.0,
+                _ => continue,
+            };
+            let stored = sheetcore::print::PrintImageTransform { rot_deg, ..Default::default() };
+            assert_eq!(print(&photo, w, h, stored), shown, "orientation {orientation}, turned by WPS");
+        }
     }
 
     #[test]

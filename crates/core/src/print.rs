@@ -1214,6 +1214,32 @@ pub struct PrintImageTransform {
     pub flip_v: bool,
 }
 
+impl PrintImageTransform {
+    /// The transform to use on a photo that is turned upright by its EXIF orientation first.
+    ///
+    /// WPS and Excel show the stored pixels as they are and write the turn into the picture's
+    /// rotation instead, with the anchor around the upright photo. That turn must not be made
+    /// twice, and the crop and flips, which they apply before it, turn with the photo.
+    pub fn after_orientation(self, orientation: u8) -> Self {
+        let turned = match orientation {
+            3 => 180.0,
+            6 => 90.0,
+            8 => 270.0,
+            _ => return self,
+        };
+        if (self.rot_deg.rem_euclid(360.0) - turned).abs() > 0.5 {
+            return self;
+        }
+        let [l, t, r, b] = self.crop;
+        let (crop, flip_h, flip_v) = match orientation {
+            3 => ([r, b, l, t], self.flip_h, self.flip_v),
+            6 => ([b, l, t, r], self.flip_v, self.flip_h),
+            _ => ([t, r, b, l], self.flip_v, self.flip_h),
+        };
+        Self { crop, rot_deg: 0.0, flip_h, flip_v }
+    }
+}
+
 /// 页面绘制指令（预览、PDF 与原生 GDI 硬件打印 100% 共用）
 #[derive(Default)]
 pub struct Out {
@@ -6005,6 +6031,12 @@ fn emit_out_to_pdf_page(doc: &mut Doc, out: Out) {
             .poly_styled(&sp.pts, sp.width, sp.color, &sp.dash, false, 1.0);
     }
     for (idx, (x, y, w, h, name, bytes, ext)) in out.images.into_iter().enumerate() {
+        // The bytes are left out when the document already has the image.
+        let orientation = if doc.has_image(&name) {
+            doc.image_orientation(&name)
+        } else {
+            crate::image_embed::exif_orientation(&bytes)
+        };
         let PrintImageTransform {
             crop,
             rot_deg,
@@ -6014,19 +6046,23 @@ fn emit_out_to_pdf_page(doc: &mut Doc, out: Out) {
             .image_transforms
             .get(idx)
             .copied()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .after_orientation(orientation);
         let has_crop = crop.iter().any(|&v| v > 1e-4);
         if let Some(baked_crop) = doc.image_baked_crop(&name) {
             let pdf_crop = (has_crop && !baked_crop).then_some(crop);
-            doc.page_mut()
-                .image_transformed(&name, x, y, w, h, pdf_crop, rot_deg, flip_h, flip_v);
+            doc.page_mut().image_oriented(
+                &name, x, y, w, h, pdf_crop, rot_deg, flip_h, flip_v, orientation,
+            );
         } else if let Some((img, baked_crop)) =
             crate::image_embed::make_with_crop(&name, &ext, &bytes, crop)
         {
             let pdf_crop = (has_crop && !baked_crop).then_some(crop);
             let name = doc.add_image_with_baked_crop(img, baked_crop);
-            doc.page_mut()
-                .image_transformed(&name, x, y, w, h, pdf_crop, rot_deg, flip_h, flip_v);
+            doc.set_image_orientation(&name, orientation);
+            doc.page_mut().image_oriented(
+                &name, x, y, w, h, pdf_crop, rot_deg, flip_h, flip_v, orientation,
+            );
         }
     }
     for t in out.texts {

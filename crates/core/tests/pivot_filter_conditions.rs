@@ -970,3 +970,109 @@ fn imported_top_subtotals_on_group_headers_are_shaded_like_subtotals() {
     other.options.row_ext[0].subtotal_mode = SubtotalMode::Custom(vec![Agg::Sum, Agg::Max]);
     assert_eq!(fill(&other), None);
 }
+
+/// Every number in the report is the sum of the source rows its drill-down lists.
+fn assert_drill_down_matches_report(source: &Sheet, model: &mut PivotTableModel, case: &str) -> usize {
+    model.last_meta = Default::default();
+    let computed = compute_table(source, model);
+    let rect = computed.meta.rect;
+    model.last_meta = computed.meta.clone();
+    // A table read from a file or a room starts without the computed details.
+    let mut reopened = model.clone();
+    reopened.last_meta = Default::default();
+    let mut checked = 0;
+    let first_row = rect.2 + 1 - computed.grid.rows.len() as u32;
+    for r in first_row..=rect.2 {
+        for c in rect.1..=rect.3 {
+            let Some(drill) = computed.meta.drill_filter_at(r, c) else { continue };
+            let shown = match &computed.grid.rows[(r - first_row) as usize][(c - rect.1) as usize] {
+                Value::Number(n) => *n,
+                Value::Empty => 0.0,
+                other => panic!("{case}: {other:?}"),
+            };
+            let rows = drill_down_row_indices(source, model, &drill);
+            let listed: f64 = rows
+                .iter()
+                .map(|&row| match source.value(row, 4) {
+                    Value::Number(n) => n,
+                    other => panic!("{other:?}"),
+                })
+                .sum();
+            assert_eq!(listed, shown, "{case}: {drill:?}");
+            // Each of these computes the whole report again.
+            if checked % 9 == 0 {
+                assert_eq!(drill_down_row_indices(source, &reopened, &drill), rows, "{case}: {drill:?}");
+            }
+            checked += 1;
+        }
+    }
+    checked
+}
+
+#[test]
+fn drill_down_adds_up_to_the_report_with_hidden_items_and_top_n() {
+    use sheetcore::pivot_engine::{TopNFilter, TopNKind, TopNMode};
+
+    let mut source = Sheet::new("Source");
+    let mut put = |r: u32, c: u32, value: Value| source.set(r, c, Cell { value, formula: None });
+    for (c, name) in ["Region", "Item", "Year", "Half", "Sales"].into_iter().enumerate() {
+        put(0, c as u32, Value::text(name));
+    }
+    for r in 1..=90u32 {
+        put(r, 0, Value::text(["North", "South", "East", "West"][(r * 7 % 11 % 4) as usize]));
+        put(r, 1, Value::text(["A", "B", "C"][(r * 5 % 7 % 3) as usize]));
+        put(r, 2, Value::text(["Y1", "Y2", "Y3"][(r * 3 % 13 % 3) as usize]));
+        put(r, 3, Value::text(["H1", "H2"][(r % 2) as usize]));
+        put(r, 4, Value::Number(f64::from(r * r % 101 + 1)));
+    }
+
+    let (_, template) = sales();
+    let mut spec = template.spec;
+    spec.source = (0, 0, 90, 4);
+    spec.cols = vec![AxisField::plain(2), AxisField::plain(3)];
+    spec.values[0].col = 4;
+    let base = PivotTableModel::new("P".into(), "Source".into(), None, 1, (0, 0), spec);
+
+    let top = |kind, mode, threshold| Some(TopNFilter { kind, mode, threshold, value_idx: 0 });
+    let mut checked = 0;
+    for include_hidden in [false, true] {
+        for hidden in ["", "row0", "row1", "col0", "col1", "row0 row1 col0"] {
+            for filter in ["", "row0", "row1", "col0", "row0 row1 col0", "percent", "value", "label"] {
+                for collapsed in [false, true] {
+                    let mut model = base.clone();
+                    model.ensure_ext_synced();
+                    let o = &mut model.options;
+                    o.subtotal_hidden_items = include_hidden;
+                    for (name, item) in [("row0", "North"), ("row1", "B"), ("col0", "Y2"), ("col1", "H1")] {
+                        let ext = match name {
+                            "row0" => &mut o.row_ext[0],
+                            "row1" => &mut o.row_ext[1],
+                            "col0" => &mut o.col_ext[0],
+                            _ => &mut o.col_ext[1],
+                        };
+                        if hidden.contains(name) {
+                            ext.hidden_items.push(item.into());
+                        }
+                        if filter.contains(name) {
+                            ext.top_n = top(TopNKind::Top, TopNMode::Items, 1.0);
+                        }
+                    }
+                    match filter {
+                        "percent" => o.row_ext[0].top_n = top(TopNKind::Bottom, TopNMode::Percent, 40.0),
+                        "value" => o.row_ext[1].value_filter = Some((0, PivotPredicate::new(CmpOp::Gt, "300"))),
+                        "label" => o.row_ext[0].label_filter = Some(PivotPredicate::new(CmpOp::Contains, "st")),
+                        _ => {}
+                    }
+                    if collapsed {
+                        o.collapsed_rows.push(vec!["East".into()]);
+                    }
+                    let case = format!(
+                        "include_hidden={include_hidden} hidden={hidden:?} filter={filter:?} collapsed={collapsed}"
+                    );
+                    checked += assert_drill_down_matches_report(&source, &mut model, &case);
+                }
+            }
+        }
+    }
+    assert!(checked > 5_000, "only {checked} cells were checked");
+}
