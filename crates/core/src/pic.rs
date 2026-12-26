@@ -37,8 +37,9 @@ pub fn px_to_emu(px: f32) -> i64 {
     (f64::from(px) * EMU_PER_PX).round() as i64
 }
 
-/// 将单元格内 EMU 偏移换算为缩放后像素，并夹紧到 `[0.0, cell_size_scaled_px.max(0.0)]`。
+/// 将单元格内 EMU 偏移换算为缩放后像素，并夹紧到不超过 `cell_size_scaled_px.max(0.0)`。
 /// 隐藏行/列（尺寸为 0）时自动归零，行高缩小后也不会溢出单元格边界。
+/// 负偏移原样保留：横过来的图片，旋转前的外框可以伸出表格左边或上边（见 `Picture::swap_box`）。
 #[inline]
 pub fn clamp_cell_offset_scaled_px(off_emu: i64, cell_size_scaled_px: f32, scale: f32) -> f32 {
     let max_px = if cell_size_scaled_px.is_finite() {
@@ -46,13 +47,13 @@ pub fn clamp_cell_offset_scaled_px(off_emu: i64, cell_size_scaled_px: f32, scale
     } else {
         0.0
     };
-    if !scale.is_finite() || scale <= 0.0 || max_px <= 0.0 {
+    if !scale.is_finite() || scale <= 0.0 {
         return 0.0;
     }
-    (((off_emu.max(0) as f64) / EMU_PER_PX) * f64::from(scale)).clamp(0.0, f64::from(max_px)) as f32
+    ((off_emu as f64 / EMU_PER_PX) * f64::from(scale)).min(f64::from(max_px)) as f32
 }
 
-/// 将单元格内 EMU 偏移换算为未缩放像素，并夹紧到 `[0.0, cell_size_px.max(0.0)]`。
+/// 将单元格内 EMU 偏移换算为未缩放像素，并夹紧到不超过 `cell_size_px.max(0.0)`。
 #[inline]
 pub fn clamp_cell_offset_px(off_emu: i64, cell_size_px: f32) -> f32 {
     clamp_cell_offset_scaled_px(off_emu, cell_size_px, 1.0)
@@ -332,8 +333,86 @@ impl Picture {
         self.reconcile_rect(&vis_cols, &vis_rows);
     }
 
+    /// Whether the picture is turned so far that it covers its frame turned by a quarter.
+    pub fn lies_across(&self) -> bool {
+        crate::pic_look::lies_across(self.rot_deg)
+    }
+
+    /// The picture in the box that a file gives it, or, from the file, back in its frame.
+    ///
+    /// The workbook keeps the frame from before the rotation. Files keep the box that a picture
+    /// lying across takes up, so for those the sides swap around the middle. Measured as if nothing
+    /// were hidden: hidden rows would squash the box, and it could not be swapped back once they
+    /// are shown again.
+    pub(crate) fn swap_box(&self, cols: &Axis, rows: &Axis, into_file: bool) -> Self {
+        let mut pic = self.clone();
+        let start = |axis: &Axis, i: u32, off: i64| {
+            axis.start_position(i) + (off as f64 / EMU_PER_PX).min(f64::from(axis.size(i)).max(0.0))
+        };
+        let emu = |v: f64| (v * EMU_PER_PX).round() as i64;
+        // A file has no places left of or above the sheet. The frame of a picture at the edge
+        // does start there, except with an absolute anchor, which cannot say so.
+        let place = |axis: &Axis, at: f64, last: u32| {
+            if at < 0.0 { (0, emu(at)) } else { crate::picture_origin::locate(axis, at, last) }
+        };
+        match &mut pic.placement {
+            PicturePlacement::Absolute { x_emu, y_emu, width_emu, height_emu } => {
+                *x_emu = x_emu.saturating_add((*width_emu - *height_emu) / 2).max(0);
+                *y_emu = y_emu.saturating_add((*height_emu - *width_emu) / 2).max(0);
+                std::mem::swap(width_emu, height_emu);
+            }
+            placement => {
+                let (r1, c1, r2, c2) = self.rect;
+                let (x, y) = (start(cols, c1, self.off[0]), start(rows, r1, self.off[1]));
+                let (w, h) = match placement {
+                    PicturePlacement::OneCell { width_emu, height_emu } => {
+                        std::mem::swap(width_emu, height_emu);
+                        (*height_emu as f64 / EMU_PER_PX, *width_emu as f64 / EMU_PER_PX)
+                    }
+                    _ => (
+                        (start(cols, c2, self.off[2]) - x).max(0.0),
+                        (start(rows, r2, self.off[3]) - y).max(0.0),
+                    ),
+                };
+                let (mut x, mut y) = (x + (w - h) / 2.0, y + (h - w) / 2.0);
+                if into_file {
+                    (x, y) = (x.max(0.0), y.max(0.0));
+                }
+                let (c1, dx1) = place(cols, x, MAX_COL_IDX);
+                let (r1, dy1) = place(rows, y, MAX_ROW_IDX);
+                let (c2, dx2) = place(cols, x + h, MAX_COL_IDX);
+                let (r2, dy2) = place(rows, y + w, MAX_ROW_IDX);
+                pic.rect = (r1, c1, r2, c2);
+                pic.off = [dx1, dy1, dx2, dy2];
+            }
+        }
+        pic
+    }
+
+    /// The cells under the picture as it lies on the sheet. Unlike `rect`, those of a picture that
+    /// lies across are not the ones under its frame.
+    pub fn shown_cells(&self, sheet: &crate::model::Sheet) -> (u32, u32, u32, u32) {
+        if self.lies_across() { self.bounding_cells_on_sheet(sheet) } else { self.rect }
+    }
+
     /// 返回图片在当前工作表上覆盖的实时单元格外接矩形 `(r1, c1, r2, c2)`（用于分页、溢出与可见导出）。
+    /// 横过来的图片按转后的外框计算。
     pub fn bounding_cells_on_sheet(&self, sheet: &crate::model::Sheet) -> (u32, u32, u32, u32) {
+        if self.lies_across() {
+            let cols = visible_axis_cow(&sheet.cols, &sheet.hidden_cols, None);
+            let rows = visible_axis_cow(
+                &sheet.rows,
+                &sheet.hidden_rows,
+                Some(&sheet.hidden_rows_user),
+            );
+            let (x0, y0, x1, y1) = self.bounds_px(&cols, &rows);
+            let by = ((x1 - x0) - (y1 - y0)) / 2.0;
+            let r1 = rows.index_at((y0 - by).max(0.0)).min(MAX_ROW_IDX);
+            let c1 = cols.index_at((x0 + by).max(0.0)).min(MAX_COL_IDX);
+            let r2 = rows.index_at(y1 + by).clamp(r1, MAX_ROW_IDX);
+            let c2 = cols.index_at(x1 - by).clamp(c1, MAX_COL_IDX);
+            return (r1, c1, r2, c2);
+        }
         match self.placement {
             PicturePlacement::TwoCell { .. } => {
                 let (r1, c1, r2, c2) = self.rect;
@@ -1124,7 +1203,8 @@ pub(crate) struct ParsedDrawingPic {
     /// Whether the file has a rotation, even one of zero.
     has_rot: bool,
     /// Written by a CELLAN that saved the look of the upright photo, which other programs show
-    /// lying down. It left out the frame, or gave the anchor box where the turned one belongs.
+    /// lying down, and the frame from before the rotation as the anchor box. It left out the frame
+    /// in the picture itself, or gave it the size of the anchor.
     pub(crate) upright_in_file: bool,
 }
 
@@ -1148,6 +1228,11 @@ impl ParsedDrawingPic {
             return file;
         }
         file.of_upright(orientation)
+    }
+
+    /// Whether the anchor has the box of the picture as it lies on the sheet with this look.
+    pub(crate) fn swapped(&self, look: PicLook) -> bool {
+        !self.upright_in_file && crate::pic_look::lies_across(look.rot_deg)
     }
 }
 
@@ -1220,6 +1305,7 @@ fn parse_pic_anchor_entry(chunk: &str) -> Option<ParsedDrawingPic> {
             let edit_as = parse_edit_as_attr(root_tag);
             let (fr, fc) = cell_of(chunk, "from")?;
             let (fx, fy) = off_of(chunk, "from");
+            let (fx, fy) = (fx.max(0), fy.max(0));
             let ((tr, tc), (tx, ty)) = if let Some((tr, tc)) = cell_of(chunk, "to") {
                 ((tr, tc), off_of(chunk, "to"))
             } else {
@@ -1242,7 +1328,7 @@ fn parse_pic_anchor_entry(chunk: &str) -> Option<ParsedDrawingPic> {
             let c2 = tc.max(if tx > fx { fc } else { fc.saturating_add(1) }).min(MAX_COL_IDX);
             (
                 (fr.min(MAX_ROW_IDX), fc.min(MAX_COL_IDX), r2, c2),
-                [fx, fy, tx, ty],
+                [fx, fy, tx.max(0), ty.max(0)],
                 PicturePlacement::TwoCell { edit_as },
             )
         }
@@ -1305,8 +1391,19 @@ pub fn parse_drawing(xml: &str) -> Vec<(u32, u32, u32, u32, [i64; 4], String)> {
 }
 
 
+/// A picture as its file places it, and whether that is the swapped box ([`Picture::swap_box`]).
+pub(crate) type LoadedPicture = (Picture, bool);
+
+/// Puts pictures that came with a swapped box back in their frames, once the sheet has its column
+/// widths and row heights.
+pub(crate) fn restore_frames(sheet: &mut crate::model::Sheet, loaded: &[LoadedPicture]) {
+    for (pic, _) in sheet.pictures.iter_mut().zip(loaded).filter(|(_, (_, swapped))| *swapped) {
+        *pic = pic.swap_box(&sheet.cols, &sheet.rows, false);
+    }
+}
+
 /// 读整本文件：表名 → 图片列表
-pub fn load(path: &Path) -> HashMap<String, Vec<Picture>> {
+pub(crate) fn load(path: &Path) -> HashMap<String, Vec<LoadedPicture>> {
     let Ok(targets) = crate::patch::sheet_targets(path) else {
         return HashMap::new();
     };
@@ -1323,8 +1420,8 @@ pub(crate) fn load_from_zip<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     targets: &HashMap<String, String>,
     drawing_cache: Option<&crate::xlsx::DrawingXmlCache>,
-) -> HashMap<String, Vec<Picture>> {
-    let mut out: HashMap<String, Vec<Picture>> = HashMap::new();
+) -> HashMap<String, Vec<LoadedPicture>> {
+    let mut out: HashMap<String, Vec<LoadedPicture>> = HashMap::new();
     let mut orientations: HashMap<String, u8> = HashMap::new();
 
     for (sheet_name, part) in targets.iter() {
@@ -1358,7 +1455,7 @@ pub(crate) fn load_from_zip<R: std::io::Read + std::io::Seek>(
                 draw_rels.insert(rel.id, crate::fixups::resolve_target(&drawing_rels_path, &rel.target));
             }
         }
-        let list: Vec<Picture> = parsed
+        let list: Vec<LoadedPicture> = parsed
             .into_iter()
             .filter_map(|entry| {
                 let p = draw_rels.get(&entry.rid)?;
@@ -1368,7 +1465,8 @@ pub(crate) fn load_from_zip<R: std::io::Read + std::io::Seek>(
                             .map_or(1, |head| crate::image_embed::exif_orientation(&head))
                     })
                 });
-                Some(Picture {
+                let swapped = entry.swapped(look);
+                let pic = Picture {
                     rect: entry.rect,
                     off: entry.off,
                     placement: entry.placement,
@@ -1383,7 +1481,8 @@ pub(crate) fn load_from_zip<R: std::io::Read + std::io::Seek>(
                     flip_h: look.flip_h,
                     flip_v: look.flip_v,
                     crop: look.crop,
-                })
+                };
+                Some((pic, swapped))
             })
             .collect();
         if !list.is_empty() {

@@ -461,6 +461,65 @@ mod tests {
     }
 
     #[test]
+    fn turned_pictures_are_clicked_and_dragged_by_the_box_they_show() {
+        let (cols, rows) = (Axis::new(72.0), Axis::new(20.0));
+        let header = vec2(40.0, 20.0);
+        let view = GridViewport::new(
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0)),
+            header,
+            header.to_pos2(),
+            (&cols, &rows),
+            (0, 0),
+            vec2(0.0, 0.0),
+            vec2(0.0, 0.0),
+            false,
+            None,
+            1.0,
+        );
+        let close = |a: Rect, b: Rect| a.min.distance(b.min) < 0.5 && a.max.distance(b.max) < 0.5;
+        let size = (240 * 9525, 80 * 9525);
+        for (rot_deg, turned) in [(0.0, false), (30.0, false), (90.0, true), (270.0, true)] {
+            for one_cell in [false, true] {
+                let mut pic = sheetcore::pic::Picture { rot_deg, ..Default::default() };
+                if one_cell {
+                    pic.placement = sheetcore::pic::PicturePlacement::OneCell {
+                        width_emu: size.0,
+                        height_emu: size.1,
+                    };
+                }
+                pic.set_bounds_px(&cols, &rows, 200.0, 200.0, 440.0, 280.0);
+                let shown = view.picture_box(&pic);
+                let want = if turned { vec2(80.0, 240.0) } else { vec2(240.0, 80.0) };
+                let middle = pos2(360.0, 260.0);
+                assert!(close(shown, Rect::from_center_size(middle, want)), "{rot_deg}: {shown:?}");
+
+                // Its upper end is part of it, and the ends of its frame beside it are not.
+                let mut sheet = sheetcore::Sheet::new("S");
+                sheet.pictures.push(pic.clone());
+                let above = middle - vec2(0.0, 100.0);
+                let beside = middle - vec2(100.0, 0.0);
+                assert_eq!(view.top_object(&sheet, above).is_some(), turned);
+                assert_eq!(view.top_object(&sheet, beside).is_some(), !turned);
+
+                let after = |target: Rect, is_move: bool| {
+                    let (rect, off, placement) = view.picture_drag_result(&pic, target, is_move);
+                    let next = sheetcore::pic::Picture { rect, off, placement, ..pic.clone() };
+                    (view.picture_box(&next), view.picture_rect(&next).size())
+                };
+                let target = shown.translate(vec2(33.0, 41.0));
+                assert!(close(after(target, true).0, target), "{rot_deg}");
+                // Pulling the lower edge makes the shown box higher.
+                let target = Rect::from_min_max(shown.min, shown.max + vec2(0.0, 30.0));
+                assert!(close(after(target, false).0, target), "{rot_deg}");
+                // Into the corner of the sheet, without squashing it.
+                let target = Rect::from_min_size(header.to_pos2(), shown.size());
+                let (moved, frame) = after(target, true);
+                assert!(close(moved, target) && (frame - vec2(240.0, 80.0)).length() < 0.5);
+            }
+        }
+    }
+
+    #[test]
     fn picture_drag_result_roundtrips_under_row_density_and_preserves_placement() {
         let zoom = 1.25_f32;
         let density = 1.18_f32;
@@ -1285,7 +1344,12 @@ impl<'a> GridViewport<'a> {
         }
     }
 
-    /// Converts a dragged/resized screen rectangle back into updated `(rect, off, placement)`
+    /// The box a picture takes up on screen: its frame, turned by a quarter if it lies across that.
+    pub(super) fn picture_box(&self, p: &sheetcore::pic::Picture) -> Rect {
+        turned_box(p, self.picture_rect(p))
+    }
+
+    /// Converts a dragged/resized screen rectangle (as [`Self::picture_box`] gives it) back into updated `(rect, off, placement)`
     /// while preserving the picture's `PicturePlacement` variant and respecting `zoom`,
     /// `row_density`, frozen/split panes, scroll, and page scale.
     pub(super) fn picture_drag_result(
@@ -1300,6 +1364,7 @@ impl<'a> GridViewport<'a> {
         let sx = zx * page_scale;
         let sy = zy * page_scale;
         let emu_per_px = sheetcore::pic::EMU_PER_PX as f32;
+        let screen_rect = turned_box(before, screen_rect);
         let x0 = screen_rect.left();
         let y0 = screen_rect.top();
         let x1 = screen_rect.right().max(x0 + 1.0);
@@ -1312,8 +1377,16 @@ impl<'a> GridViewport<'a> {
             let clamped = delta.clamp(0.0, cell_sz.max(0.0));
             (clamped * emu_per_px / scale).round() as i64
         };
-        let dx1 = clamp_off(x0 - self.x.position(c1), self.x.axis.size(c1) * page_scale, sx);
-        let dy1 = clamp_off(y0 - self.y.position(r1), self.y.axis.size(r1) * page_scale, sy);
+        // The frame of a picture that lies across may start left of or above the sheet.
+        let first_off = |i: u32, delta: f32, cell_sz: f32, scale: f32| -> i64 {
+            if i == 0 && delta < 0.0 && before.lies_across() {
+                (delta * emu_per_px / scale).round() as i64
+            } else {
+                clamp_off(delta, cell_sz, scale)
+            }
+        };
+        let dx1 = first_off(c1, x0 - self.x.position(c1), self.x.axis.size(c1) * page_scale, sx);
+        let dy1 = first_off(r1, y0 - self.y.position(r1), self.y.axis.size(r1) * page_scale, sy);
         let dx2 = clamp_off(x1 - self.x.position(c2), self.x.axis.size(c2) * page_scale, sx);
         let dy2 = clamp_off(y1 - self.y.position(r2), self.y.axis.size(r2) * page_scale, sy);
         let derived_rect = (r1, c1, r2.max(r1), c2.max(c1));
@@ -1544,9 +1617,18 @@ impl<'a> GridViewport<'a> {
             .pictures
             .iter()
             .enumerate()
-            .filter(|(_, p)| self.picture_rect(p).contains(pos))
+            .filter(|(_, p)| self.picture_box(p).contains(pos))
             .map(|(i, _)| ((i, 1, i), (false, i)));
         cp.chain(pp).max_by_key(|o| o.0).map(|o| o.1)
+    }
+}
+
+/// Swaps the frame and the box on screen of a picture that lies across; leaves others alone.
+pub(super) fn turned_box(p: &sheetcore::pic::Picture, rect: Rect) -> Rect {
+    if p.lies_across() {
+        Rect::from_center_size(rect.center(), rect.size().yx())
+    } else {
+        rect
     }
 }
 

@@ -82,7 +82,7 @@ fn px(emu: i64) -> f64 {
 }
 
 /// The item an unzoomed position falls into, and the distance from its start.
-fn locate(axis: &Axis, at: f64, last: u32) -> (u32, i64) {
+pub(crate) fn locate(axis: &Axis, at: f64, last: u32) -> (u32, i64) {
     // Half an EMU, so that a position on a border belongs to the item it starts.
     const EPS: f64 = 0.5 / EMU_PER_PX;
     let at = at.max(0.0);

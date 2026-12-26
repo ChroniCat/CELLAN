@@ -34,9 +34,12 @@ pub(crate) fn is_turned(orientation: u8) -> bool {
     upright(orientation).1 != 0
 }
 
-/// Whether the frame of the stored pixels lies across the anchor box at this rotation.
+/// Whether a picture turned this far lies across its frame. WPS and Excel then give the anchor the
+/// box of the frame turned by a quarter: as wide as the frame is high, around the same middle.
 pub(crate) fn lies_across(rot_deg: f32) -> bool {
-    (45.0..135.0).contains(&rot_deg.rem_euclid(180.0))
+    // As precise as the angles in a file.
+    let rot = (f64::from(rot_deg) * 60_000.0).round().rem_euclid(180.0 * 60_000.0) / 60_000.0;
+    (45.0..135.0).contains(&rot)
 }
 
 /// The sides of a picture after clockwise quarter turns.

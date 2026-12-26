@@ -329,7 +329,10 @@ pub fn resolve_picture_anchor_cell(
     policy: AnchorPolicy,
 ) -> (u32, u32) {
     let (r, c) = match policy {
-        AnchorPolicy::TopLeft => (pic.rect.0.min(MAX_ROWS - 1), pic.rect.1.min(MAX_COLS - 1)),
+        AnchorPolicy::TopLeft => {
+            let (r, c, _, _) = pic.shown_cells(sh);
+            (r, c)
+        }
         AnchorPolicy::Center => {
             let (x0, y0, x1, y1) = picture_rect_px(&sh.cols, &sh.rows, pic);
             let cx = (x0 + x1) * 0.5;
@@ -962,8 +965,8 @@ fn coord_in_rects(coord: (u32, u32), rects: &[(u32, u32, u32, u32)]) -> bool {
     })
 }
 
-fn picture_intersects_rects(pic: &Picture, rects: &[(u32, u32, u32, u32)]) -> bool {
-    let (pr1, pc1, pr2, pc2) = pic.rect;
+fn picture_intersects_rects(sh: &Sheet, pic: &Picture, rects: &[(u32, u32, u32, u32)]) -> bool {
+    let (pr1, pc1, pr2, pc2) = pic.shown_cells(sh);
     rects.iter().any(|&(r1, c1, r2, c2)| {
         let (r1, r2) = (r1.min(r2), r1.max(r2));
         let (c1, c2) = (c1.min(c2), c1.max(c2));
@@ -1013,7 +1016,7 @@ pub fn plan_floating_to_embedded(
             FloatingConvertScope::SelectedPictures => selected_set.contains(&pi),
             FloatingConvertScope::SelectionRects => {
                 let anchor = resolve_picture_anchor_cell(sh, pic, opts.anchor_policy);
-                coord_in_rects(anchor, sel_rects) || picture_intersects_rects(pic, sel_rects)
+                coord_in_rects(anchor, sel_rects) || picture_intersects_rects(sh, pic, sel_rects)
             }
             FloatingConvertScope::EntireSheet => true,
         };
@@ -1026,14 +1029,11 @@ pub fn plan_floating_to_embedded(
         } else {
             pic.name.clone()
         };
-        let orig_span = if pic.rect.0 == pic.rect.2 && pic.rect.1 == pic.rect.3 {
-            cell_name(pic.rect.0, pic.rect.1)
+        let (r1, c1, r2, c2) = pic.shown_cells(sh);
+        let orig_span = if (r1, c1) == (r2, c2) {
+            cell_name(r1, c1)
         } else {
-            format!(
-                "{}:{}",
-                cell_name(pic.rect.0, pic.rect.1),
-                cell_name(pic.rect.2, pic.rect.3)
-            )
+            format!("{}:{}", cell_name(r1, c1), cell_name(r2, c2))
         };
 
         let status = if obj_denied {
@@ -1556,7 +1556,7 @@ pub fn plan_image_export(
                 if opts.scope == ExportScope::Selection
                     && si == active_sheet
                     && !coord_in_rects(anchor, sel_rects)
-                    && !picture_intersects_rects(pic, sel_rects)
+                    && !picture_intersects_rects(sh, pic, sel_rects)
                 {
                     continue;
                 }

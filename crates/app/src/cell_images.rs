@@ -1685,11 +1685,9 @@ impl SheetApp {
             self.status = "无法读取该图片的原始字节数据".into();
             return;
         };
-        let fallback = format!(
-            "{}_{}",
-            self.wb.sheet(self.sheet_idx).name,
-            crate::cell_name(pic.rect.0, pic.rect.1)
-        );
+        let sh = self.wb.sheet(self.sheet_idx);
+        let (row, col, _, _) = pic.shown_cells(sh);
+        let fallback = format!("{}_{}", sh.name, crate::cell_name(row, col));
         let stem = if pic.name.trim().is_empty() {
             fallback
         } else {
@@ -1749,6 +1747,7 @@ impl SheetApp {
             if entries.len() >= MAX_GALLERY_ITEMS {
                 break;
             }
+            let (row, col, _, _) = pic.shown_cells(sh);
             entries.push(viewer::ImageViewerEntry {
                 target: viewer::ImageViewerTarget::Floating {
                     sheet,
@@ -1756,7 +1755,7 @@ impl SheetApp {
                     part: pic.part.clone(),
                     name: pic.name.clone(),
                 },
-                sort_coord: (pic.rect.0, pic.rect.1),
+                sort_coord: (row, col),
             });
         }
         entries.sort_by(|a, b| {
@@ -2175,7 +2174,8 @@ impl SheetApp {
                 else {
                     return;
                 };
-                let anchor_lbl = crate::cell_name(pic.rect.0, pic.rect.1);
+                let (row, col, _, _) = pic.shown_cells(&self.wb.sheets[sheet]);
+                let anchor_lbl = crate::cell_name(row, col);
                 let title = if pic.name.trim().is_empty() {
                     if !name.trim().is_empty() {
                         name
@@ -2286,7 +2286,7 @@ impl SheetApp {
                             self.doc.collab.media.part_state(&pic.part),
                             crate::collab_media::RemotePartState::NotTracked
                         ));
-                let anchor_cell = self.merge_anchor_at(pic.rect.0, pic.rect.1);
+                let anchor_cell = self.merge_anchor_at(row, col);
                 let cell_blocked =
                     sheetcore::image_batch::cell_write_blocked_reason(&self.wb, sheet, anchor_cell.0, anchor_cell.1);
                 let embed_disabled_reason = if room_lost {
@@ -2388,11 +2388,9 @@ impl SheetApp {
                         && let Some(pic) = self.wb.sheets.get(*sheet).and_then(|s| s.pictures.get(*index))
                         && let Some(bytes) = self.wb.read_picture_bytes(pic)
                     {
-                        let fallback = format!(
-                            "{}_{}",
-                            self.wb.sheet(*sheet).name,
-                            crate::cell_name(pic.rect.0, pic.rect.1)
-                        );
+                        let sh = self.wb.sheet(*sheet);
+                        let (row, col, _, _) = pic.shown_cells(sh);
+                        let fallback = format!("{}_{}", sh.name, crate::cell_name(row, col));
                         let stem = if pic.name.trim().is_empty() {
                             fallback
                         } else {

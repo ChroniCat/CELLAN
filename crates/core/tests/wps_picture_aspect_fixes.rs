@@ -389,7 +389,7 @@ fn m2_and_l1_prefix_agnostic_parsing_direct_child_ext_and_in_place_resize_save()
         r#"<d:ext cx="1905000" cy="952500"/>"#,
         r#"<d:pic><d:nvPicPr><d:cNvPr id="7" name="自定义前缀图" descr="KeepDescr"/><d:cNvPicPr/></d:nvPicPr>"#,
         r#"<d:blipFill><a1:blip rel:embed="rId1"/><a1:srcRect l="10000" t="20000" r="5000" b="15000"/><a1:stretch><a1:fillRect/></a1:stretch></d:blipFill>"#,
-        r#"<d:spPr><a1:xfrm rot="5400000" flipH="1" flipV="1"><a1:off x="0" y="0"/><a1:ext cx="0" cy="0"/></a1:xfrm>"#,
+        r#"<d:spPr><a1:xfrm rot="10800000" flipH="1" flipV="1"><a1:off x="0" y="0"/><a1:ext cx="0" cy="0"/></a1:xfrm>"#,
         r#"<a1:prstGeom prst="rect"><a1:avLst/></a1:prstGeom><a1:ln w="9525"><a1:solidFill><a1:srgbClr val="112233"/></a1:solidFill></a1:ln></d:spPr>"#,
         r#"</d:pic><d:clientData/></d:oneCellAnchor>"#,
         // Custom-prefixed absoluteAnchor with flipH="true".
@@ -435,7 +435,7 @@ fn m2_and_l1_prefix_agnostic_parsing_direct_child_ext_and_in_place_resize_save()
             height_emu: 952_500
         }
     );
-    assert!((p0.rot_deg - 90.0).abs() < 0.01);
+    assert!((p0.rot_deg - 180.0).abs() < 0.01);
     assert!(p0.flip_h && p0.flip_v);
     assert!((p0.crop[0] - 0.10).abs() < 1e-4 && (p0.crop[1] - 0.20).abs() < 1e-4);
     assert!((p0.crop[2] - 0.05).abs() < 1e-4 && (p0.crop[3] - 0.15).abs() < 1e-4);
@@ -1205,6 +1205,21 @@ fn phone_photo(orientation: u8) -> Picture {
     }
 }
 
+/// A blank workbook with the row height that it has after saving and loading.
+fn settled_blank() -> Workbook {
+    static AXES: std::sync::OnceLock<(Axis, Axis)> = std::sync::OnceLock::new();
+    let (cols, rows) = AXES.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blank.xlsx");
+        sheetcore::xlsx::save_atomic(&path, &Workbook::new_blank()).unwrap();
+        let sheet = sheetcore::xlsx::load(&path).unwrap().sheets.remove(0);
+        (sheet.cols, sheet.rows)
+    });
+    let mut wb = Workbook::new_blank();
+    (wb.sheets[0].cols, wb.sheets[0].rows) = (cols.clone(), rows.clone());
+    wb
+}
+
 fn looks(pic: &Picture) -> (f32, bool, bool, [f32; 4]) {
     (pic.rot_deg, pic.flip_h, pic.flip_v, pic.crop.map(|side| (side * 1000.0).round() / 1000.0))
 }
@@ -1258,7 +1273,7 @@ fn photos_inserted_here_are_saved_with_the_turn_wps_writes() {
     let path = dir.path().join("own.xlsx");
     let save = |pic: Picture| {
         let _ = std::fs::remove_file(&path);
-        let mut wb = Workbook::new_blank();
+        let mut wb = settled_blank();
         wb.sheets[0].pictures.push(pic.clone());
         wb.sheets[0].pictures_dirty = true;
         sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
@@ -1266,13 +1281,13 @@ fn photos_inserted_here_are_saved_with_the_turn_wps_writes() {
         assert_eq!(looks(&back), looks(&pic), "{}", saved_xfrm(&path));
         assert_eq!(back.placement, pic.placement);
         if matches!(pic.placement, PicturePlacement::TwoCell { .. }) {
-            assert_eq!((back.rect, back.off), (pic.rect, pic.off));
+            assert!(same_place(&back, &pic), "{back:?}, not {pic:?}");
         }
         saved_xfrm(&path)
     };
     // The box of the standing photo on this sheet, and the frame of its stored pixels in it.
     let standing = {
-        let sheet = &Workbook::new_blank().sheets[0];
+        let sheet = &settled_blank().sheets[0];
         let (x0, y0, x1, y1) = phone_photo(6).bounds_px(&sheet.cols, &sheet.rows);
         [x0, y0, x1 - x0, y1 - y0].map(px_to_emu)
     };
@@ -1307,7 +1322,7 @@ fn photos_inserted_here_are_saved_with_the_turn_wps_writes() {
     for placement in [
         PicturePlacement::default(),
         PicturePlacement::OneCell { width_emu, height_emu },
-        PicturePlacement::Absolute { x_emu: 0, y_emu: 0, width_emu, height_emu },
+        PicturePlacement::Absolute { x_emu: 1_500_000, y_emu: 1_000_000, width_emu, height_emu },
     ] {
         for orientation in 1..=8 {
             for rot_deg in [0.0, 30.0, 90.0, 180.0, 270.0] {
@@ -1320,7 +1335,7 @@ fn photos_inserted_here_are_saved_with_the_turn_wps_writes() {
                         crop: [0.1, 0.2, 0.3, 0.4],
                         ..phone_photo(orientation)
                     };
-                    pic.reconcile_rect_for_sheet(&Workbook::new_blank().sheets[0]);
+                    pic.reconcile_rect_for_sheet(&settled_blank().sheets[0]);
                     save(pic);
                 }
             }
@@ -1432,4 +1447,244 @@ fn a_turn_stored_as_rotation_moves_the_crop_and_flips_with_the_photo() {
         let back = sheetcore::xlsx::load(&path).unwrap();
         assert_eq!(looks(&back.sheets[0].pictures[0]), (180.0, flip_h, !flip_h, crop_shown));
     }
+}
+
+const RED_BORDER: &str =
+    r#"<a:ln w="12700"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:ln>"#;
+
+/// Left, top, width and height on the sheet, in EMU.
+fn frame_of(wb: &Workbook, i: usize) -> [i64; 4] {
+    let sheet = &wb.sheets[0];
+    let (x0, y0, x1, y1) = sheet.pictures[i].bounds_px(&sheet.cols, &sheet.rows);
+    [x0, y0, x1 - x0, y1 - y0].map(px_to_emu)
+}
+
+/// The box around the same middle with the sides swapped.
+fn across([x, y, w, h]: [i64; 4]) -> [i64; 4] {
+    [x + (w - h) / 2, y + (h - w) / 2, h, w]
+}
+
+fn close(a: [i64; 4], b: [i64; 4]) -> bool {
+    a.iter().zip(&b).all(|(a, b)| (a - b).abs() <= 40)
+}
+
+/// `<from>` and `<to>` of the first anchor: col, colOff, row, rowOff.
+fn saved_points(xml: &str) -> [i64; 8] {
+    let numbers: Vec<i64> = ["<xdr:from>", "<xdr:to>"]
+        .iter()
+        .flat_map(|tag| {
+            let body = xml.split(tag).nth(1).unwrap().split("</xdr:rowOff>").next().unwrap();
+            body.split('>').filter_map(|s| s.split('<').next().unwrap().parse().ok()).collect::<Vec<_>>()
+        })
+        .collect();
+    numbers.try_into().unwrap()
+}
+
+fn save_and_load(path: &Path, wb: &Workbook) -> (Workbook, String) {
+    sheetcore::xlsx::save_atomic(path, wb).unwrap();
+    (sheetcore::xlsx::load(path).unwrap(), read_part_str(path, &find_drawing_part(path)))
+}
+
+fn same_place(a: &Picture, b: &Picture) -> bool {
+    a.placement == b.placement
+        && a.rect == b.rect
+        && a.off.iter().zip(&b.off).all(|(a, b)| (a - b).abs() <= 1)
+}
+
+#[test]
+fn pictures_turned_in_wps_keep_their_proportions_and_their_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wps.xlsx");
+    photo_book(&path, 1, &wps_anchor(WPS_FROM, WPS_TO, "<a:xfrm/>", "", ""));
+    let shown = frame_of(&sheetcore::xlsx::load(&path).unwrap(), 0);
+    // What WPS writes for a picture turned this far, measured from 0 to 316 degrees.
+    for (rot, lies_across) in [
+        (30, false),
+        (44, false),
+        (45, true),
+        (90, true),
+        (134, true),
+        (135, false),
+        (180, false),
+        (224, false),
+        (225, true),
+        (270, true),
+        (314, true),
+        (315, false),
+    ] {
+        let xfrm = format!(r#"<a:xfrm rot="{}">{WPS_FRAME}</a:xfrm>"#, rot * 60_000);
+        let anchor = wps_anchor(WPS_FROM, WPS_TO, &xfrm, "", RED_BORDER);
+        photo_book(&path, 1, &anchor);
+        let mut wb = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(wb.sheets[0].pictures[0].rot_deg, rot as f32);
+        let want = if lies_across { across(shown) } else { shown };
+        assert!(close(frame_of(&wb, 0), want), "{rot}: {:?}, not {want:?}", frame_of(&wb, 0));
+
+        // The cells under the picture are still those of the anchor.
+        assert_eq!(wb.sheets[0].pictures[0].shown_cells(&wb.sheets[0]), (2, 1, 15, 2), "{rot}");
+
+        // Saving another picture of the sheet leaves this one as WPS wrote it.
+        wb.sheets[0].pictures.push(Picture { rect: (40, 1, 44, 2), off: [0; 4], ..phone_photo(1) });
+        wb.sheets[0].pictures_dirty = true;
+        let (back, xml) = save_and_load(&path, &wb);
+        assert_eq!(saved_points(&xml), [WPS_FROM, WPS_TO].concat()[..], "{rot}");
+        assert!(xml.contains(&xfrm) && xml.contains(RED_BORDER), "{xml}");
+        assert_eq!(back.sheets[0].pictures[0], wb.sheets[0].pictures[0]);
+
+        // So does moving it, other than the place.
+        let mut wb = back;
+        wb.sheets[0].pictures[0].rect.0 += 3;
+        wb.sheets[0].pictures[0].rect.2 += 3;
+        wb.sheets[0].pictures_dirty = true;
+        let (back, xml) = save_and_load(&path, &wb);
+        let (mut from, mut to) = (WPS_FROM, WPS_TO);
+        (from[2], to[2]) = (from[2] + 3, to[2] + 3);
+        let moved = [from, to].concat();
+        assert!(saved_points(&xml).iter().zip(&moved).all(|(a, b)| (a - b).abs() <= 1), "{rot}: {xml}");
+        assert!(xml.contains(&xfrm) && xml.contains(RED_BORDER), "{xml}");
+        assert!(same_place(&back.sheets[0].pictures[0], &wb.sheets[0].pictures[0]), "{rot}");
+
+        // And so does deleting it, saving, and taking that back.
+        let mut wb = back;
+        let gone = Picture { data: phone_photo(1).data, ..wb.sheets[0].pictures.remove(0) };
+        wb.sheets[0].pictures_dirty = true;
+        sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+        wb.sheets[0].pictures.insert(0, gone);
+        wb.sheets[0].pictures_dirty = true;
+        let (back, xml) = save_and_load(&path, &wb);
+        assert!(xml.contains(&xfrm) && xml.contains(RED_BORDER), "{rot}: {xml}");
+        assert!(same_place(&back.sheets[0].pictures[0], &wb.sheets[0].pictures[0]), "{rot}");
+    }
+
+    // A photo that stands by its EXIF orientation, laid down again in WPS.
+    let xfrm = r#"<a:xfrm rot="0"><a:off x="0" y="0"/><a:ext cx="1143000" cy="2286000"/></a:xfrm>"#;
+    photo_book(&path, 6, &wps_anchor(WPS_FROM, WPS_TO, xfrm, "", ""));
+    let wb = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(looks(&wb.sheets[0].pictures[0]).0, 270.0);
+    assert!(close(frame_of(&wb, 0), across(shown)));
+}
+
+#[test]
+fn turned_pictures_at_the_edge_and_in_hidden_rows_stay_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("edge.xlsx");
+    let xfrm = format!(r#"<a:xfrm rot="5400000">{WPS_FRAME}</a:xfrm>"#);
+    // In the corner. The frame of the wide picture, before it was turned, starts left of the sheet.
+    let (from, to) = ([0, 0, 0, 0], [1, 457200, 13, 57150]);
+    photo_book(&path, 1, &wps_anchor(from, to, &xfrm, "", ""));
+    let mut wb = sheetcore::xlsx::load(&path).unwrap();
+    let [x, y, w, h] = frame_of(&wb, 0);
+    assert!(x < -500_000 && y > 500_000 && w > h, "{:?}", [x, y, w, h]);
+    let [shown_x, shown_y, shown_w, shown_h] = across([x, y, w, h]);
+    assert!(shown_x.abs() <= 40 && shown_y.abs() <= 40 && shown_w < shown_h);
+    assert_eq!(wb.sheets[0].pictures[0].shown_cells(&wb.sheets[0]).0, 0);
+    wb.sheets[0].pictures_dirty = true;
+    let (back, xml) = save_and_load(&path, &wb);
+    assert_eq!(saved_points(&xml), [from, to].concat()[..]);
+    assert_eq!(back.sheets[0].pictures[0], wb.sheets[0].pictures[0]);
+
+    // The PDF has it in the corner as well, not squashed.
+    let layout = paginate(&wb.sheets[0], &wb.sheets[0].page);
+    wb.sheets[0].pictures[0].data = phone_photo(1).data;
+    let turned = page_ops_with(&wb, 0, &layout, 0, None).images[0].clone();
+    assert!((turned.2 / turned.3 - w as f32 / h as f32).abs() < 0.01, "{} by {}", turned.2, turned.3);
+
+    // One turned here can lie partly off the sheet, which no file can say. It moves in whole.
+    let mut wb = settled_blank();
+    wb.sheets[0].pictures.push(Picture {
+        placement: PicturePlacement::OneCell { width_emu: 1_143_000, height_emu: 2_286_000 },
+        rect: (30, 0, 30, 0),
+        off: [0; 4],
+        rot_deg: 90.0,
+        ..phone_photo(1)
+    });
+    wb.sheets[0].pictures_dirty = true;
+    let other = dir.path().join("own.xlsx");
+    let (back, xml) = save_and_load(&other, &wb);
+    assert!(xml.contains(r#"<xdr:ext cx="2286000" cy="1143000"/>"#), "{xml}");
+    assert_eq!(back.sheets[0].pictures[0].placement, wb.sheets[0].pictures[0].placement);
+    assert!((frame_of(&back, 0)[0] - 571_500).abs() <= 40);
+
+    // All its rows hidden, as by a filter: the anchor stays, and showing them brings it back.
+    photo_book(&path, 1, &wps_anchor(WPS_FROM, WPS_TO, &xfrm, "", ""));
+    let frame = frame_of(&sheetcore::xlsx::load(&path).unwrap(), 0);
+    let mut wb = sheetcore::xlsx::load(&path).unwrap();
+    wb.sheets[0].hidden_rows_user = (0..30).collect();
+    wb.sheets[0].layout_dirty = true;
+    wb.sheets[0].pictures_dirty = true;
+    let (mut back, xml) = save_and_load(&path, &wb);
+    assert!(!back.sheets[0].hidden_rows_user.is_empty());
+    assert_eq!(saved_points(&xml), [WPS_FROM, WPS_TO].concat()[..]);
+    back.sheets[0].hidden_rows_user = Default::default();
+    assert_eq!(frame_of(&back, 0), frame);
+}
+
+#[test]
+fn pictures_turned_here_are_saved_with_the_box_wps_expects() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("own.xlsx");
+    let (width_emu, height_emu) = (2_286_000, 1_143_000);
+    for placement in [
+        PicturePlacement::default(),
+        PicturePlacement::OneCell { width_emu, height_emu },
+        PicturePlacement::Absolute { x_emu: 2_000_000, y_emu: 1_500_000, width_emu, height_emu },
+    ] {
+        for (rot_deg, turned) in [(44.0, false), (60.0, true), (90.0, true), (180.0, false), (270.0, true)] {
+            let _ = std::fs::remove_file(&path);
+            let mut wb = settled_blank();
+            let mut pic = Picture { rect: (20, 4, 20, 4), placement, rot_deg, ..phone_photo(1) };
+            let sheet = &wb.sheets[0];
+            let [x, y, w, h] = [2_000_000, 1_500_000, width_emu, height_emu].map(|v| v as f32 / 9525.0);
+            pic.set_bounds_px(&sheet.cols, &sheet.rows, x, y, x + w, y + h);
+            wb.sheets[0].pictures.push(pic);
+            wb.sheets[0].pictures_dirty = true;
+            let frame = frame_of(&wb, 0);
+            let shown = if turned { across(frame) } else { frame };
+            let (back, xml) = save_and_load(&path, &wb);
+            assert_eq!(back.sheets[0].pictures[0].rot_deg, rot_deg);
+            assert!(same_place(&back.sheets[0].pictures[0], &wb.sheets[0].pictures[0]), "{xml}");
+
+            // The box that other programs read.
+            let own = wb.sheets[0].pictures[0].clone();
+            let plain = xml.replace(&format!(r#" rot="{}""#, (rot_deg * 60_000.0) as i64), "");
+            let start = plain.find("<xdr:twoCellAnchor").or(plain.find("<xdr:oneCellAnchor")).or(plain.find("<xdr:absoluteAnchor")).unwrap();
+            photo_book(&path, 1, &plain[start..plain.find("</xdr:wsDr>").unwrap()]);
+            let read = sheetcore::xlsx::load(&path).unwrap();
+            assert!(close(frame_of(&read, 0), shown), "{own:?}: {xml}");
+            // Neither program takes it for one of an older CELLAN.
+            if turned {
+                let size = format!(r#"<a:ext cx="{}" cy="{}"/>"#, frame[2], frame[3]);
+                let near = xml.contains(&size) || matches!(placement, PicturePlacement::TwoCell { .. });
+                assert!(near && !xml.contains(r#"cx="0""#), "{xml}");
+            }
+        }
+    }
+}
+
+#[test]
+fn turned_pictures_of_older_versions_get_the_box_wps_expects_on_the_next_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.xlsx");
+    let xfrm = r#"<a:xfrm rot="5400000"><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></a:xfrm>"#;
+    photo_book(&path, 1, &wps_anchor(WPS_FROM, WPS_TO, xfrm, "", ""));
+    let mut wb = sheetcore::xlsx::load(&path).unwrap();
+    let pic = wb.sheets[0].pictures[0].clone();
+    assert_eq!((pic.rect, pic.off), (phone_photo(1).rect, phone_photo(1).off), "its frame as before");
+    let frame = frame_of(&wb, 0);
+
+    // Wider columns alone rewrite the box: it covers other cells than the frame.
+    wb.sheets[0].cols.set(1, 150.0);
+    wb.sheets[0].layout_dirty = true;
+    let wider = frame_of(&wb, 0);
+    assert!(wider[2] > frame[2] + 100_000);
+    let (mut back, xml) = save_and_load(&path, &wb);
+    assert_ne!(saved_points(&xml), [WPS_FROM, WPS_TO].concat()[..]);
+    assert!(same_place(&back.sheets[0].pictures[0], &pic), "{xml}");
+    assert!(close(frame_of(&back, 0), wider));
+
+    back.sheets[0].cols.set(1, 90.0);
+    back.sheets[0].layout_dirty = true;
+    let narrow = frame_of(&back, 0);
+    let (again, _) = save_and_load(&path, &back);
+    assert!(close(frame_of(&again, 0), narrow));
 }

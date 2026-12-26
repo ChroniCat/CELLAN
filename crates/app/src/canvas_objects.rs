@@ -1041,7 +1041,8 @@ impl SheetApp {
         let Some(pic) = self.wb.sheet(self.sheet_idx).pictures.get(i).cloned() else {
             return;
         };
-        let anchor = self.merge_anchor_at(pic.rect.0, pic.rect.1);
+        let (row, col, _, _) = pic.shown_cells(self.wb.sheet(self.sheet_idx));
+        let anchor = self.merge_anchor_at(row, col);
         if !self.write_preflight(&[anchor], "图片嵌入单元格") {
             return;
         }
@@ -4614,7 +4615,7 @@ mod collab_canvas_ui_tests {
         });
 
         // Atomic pic_embed_in_cell(0): removes floating picture 0 and writes _xlfn.DISPIMG on BOTH peers!
-        let embed_anchor = guest.wb.sheet(0).pictures[0].rect;
+        let embed_anchor = guest.wb.sheet(0).pictures[0].shown_cells(guest.wb.sheet(0));
         guest.pic_embed_in_cell(0);
         until(&mut host, &mut guest, |h, g| {
             h.wb.sheet(0).pictures.len() == 1

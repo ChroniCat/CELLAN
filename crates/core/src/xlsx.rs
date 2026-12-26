@@ -1829,7 +1829,7 @@ fn load_rust_inner_opts<'a>(
     {
         for sheet in wb.sheets.iter_mut() {
             if let Some(list) = pics.get(&sheet.name) {
-                sheet.pictures = list.clone();
+                sheet.pictures = list.iter().map(|(pic, _)| pic.clone()).collect();
             }
         }
     }
@@ -1995,6 +1995,9 @@ fn load_rust_inner_opts<'a>(
     for si in 0..wb.sheets.len() {
         if layouts.contains_key(&wb.sheets[si].name) {
             restore_hidden_rows_in_workbook(&mut wb, si, manual_hidden.as_ref());
+        }
+        if let Some(list) = pics.get(&wb.sheets[si].name) {
+            crate::pic::restore_frames(&mut wb.sheets[si], list);
         }
         crate::pic::reconcile_sheet_pictures(&mut wb.sheets[si]);
     }

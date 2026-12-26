@@ -4285,7 +4285,7 @@ impl SheetApp {
         }
         if let Some(pi) = self.interaction.selected_picture()
             && let Some(pic) = sh.pictures.get(pi)
-            && chart_handle_at(view.picture_rect(pic), p).is_some()
+            && chart_handle_at(view.picture_box(pic), p).is_some()
         {
             return true;
         }

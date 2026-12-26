@@ -256,7 +256,7 @@ pub(super) fn compute(
     }
     let mut linked_pictures = 0_u32;
     for pic in &source.pictures {
-        let (r, c, _, _) = pic.rect;
+        let (r, c, _, _) = pic.shown_cells(source);
         if !(first..=r2).contains(&r) || !(c1..=c2).contains(&c) || !in_image_col(c) {
             continue;
         }

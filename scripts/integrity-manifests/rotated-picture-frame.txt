@@ -1,0 +1,6 @@
+# A picture turned by a quarter keeps its proportions between here and WPS.
+core-test:core_features wps_picture_aspect_fixes::pictures_turned_in_wps_keep_their_proportions_and_their_anchor
+core-test:core_features wps_picture_aspect_fixes::turned_pictures_at_the_edge_and_in_hidden_rows_stay_in_place
+core-test:core_features wps_picture_aspect_fixes::pictures_turned_here_are_saved_with_the_box_wps_expects
+core-test:core_features wps_picture_aspect_fixes::turned_pictures_of_older_versions_get_the_box_wps_expects_on_the_next_save
+app-bin grid::geometry::tests::turned_pictures_are_clicked_and_dragged_by_the_box_they_show

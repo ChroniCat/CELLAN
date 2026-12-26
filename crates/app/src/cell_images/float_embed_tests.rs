@@ -89,9 +89,13 @@ fn embedding_and_floating_again_keeps_every_setting_through_save_undo_and_redo()
     for (i, mut pic) in cases.into_iter().enumerate() {
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
         app.wb = blank.wb.clone();
+        // Low enough to be wholly on the sheet when turned. A file cannot say anything else.
+        (pic.rect.0, pic.rect.2) = (pic.rect.0 + 10, pic.rect.2 + 10);
         pic.reconcile_rect_for_sheet(app.wb.sheet(0));
         app.wb.sheet_mut(0).pictures.push(pic.clone());
         app.wb.sheet_mut(0).pictures_dirty = true;
+        // The one its upper left corner is in as shown, also when it is turned.
+        let (row, col, _, _) = pic.shown_cells(app.wb.sheet(0));
 
         app.pic_embed_in_cell(0);
         assert!(app.wb.sheet(0).pictures.is_empty(), "{}", app.status);
@@ -99,13 +103,13 @@ fn embedding_and_floating_again_keeps_every_setting_through_save_undo_and_redo()
 
         // The cell picture carries everything through a file.
         let mut app = reopen(&env, &app, &format!("embedded{i}.xlsx"));
-        assert_eq!(app.cell_image_to_floating(0, &[(3, 2)], true).unwrap(), 1);
+        assert_eq!(app.cell_image_to_floating(0, &[(row, col)], true).unwrap(), 1);
         assert_same(&app.wb.sheet(0).pictures[0], &pic);
         assert!(app.wb.cell_images.is_empty());
 
         assert!(app.apply_undo(false), "{}", app.status);
         assert!(app.wb.sheet(0).pictures.is_empty());
-        assert!(app.wb.sheet(0).formula_of(3, 2).unwrap().contains("DISPIMG"));
+        assert!(app.wb.sheet(0).formula_of(row, col).unwrap().contains("DISPIMG"));
         assert!(app.apply_undo(true), "{}", app.status);
         assert_same(&app.wb.sheet(0).pictures[0], &pic);
 
@@ -118,9 +122,9 @@ fn embedding_and_floating_again_keeps_every_setting_through_save_undo_and_redo()
 
         // A copy taken out leaves the cell as it is.
         app.pic_embed_in_cell(0);
-        assert_eq!(app.cell_image_to_floating(0, &[(3, 2)], false).unwrap(), 1);
+        assert_eq!(app.cell_image_to_floating(0, &[(row, col)], false).unwrap(), 1);
         assert_same(&app.wb.sheet(0).pictures[0], &pic);
-        assert!(app.wb.sheet(0).formula_of(3, 2).is_some());
+        assert!(app.wb.sheet(0).formula_of(row, col).is_some());
     }
 }
 

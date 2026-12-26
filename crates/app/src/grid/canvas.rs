@@ -353,7 +353,7 @@ fn hit_test_picture_drag(
     if let Some(i) = selected_picture
         && let Some(pic) = pictures.get(i)
     {
-        let r = view.picture_rect(pic);
+        let r = view.picture_box(pic);
         if let Some(mode) = chart_handle_at(r, pos) {
             return Some(PictureDragHit {
                 idx: i,
@@ -364,7 +364,7 @@ fn hit_test_picture_drag(
         }
     }
     for (i, pic) in pictures.iter().enumerate().rev() {
-        let r = view.picture_rect(pic);
+        let r = view.picture_box(pic);
         if r.contains(pos) {
             return Some(PictureDragHit {
                 idx: i,
@@ -784,6 +784,9 @@ impl SheetApp {
             } else {
                 Some(view.picture_rect(pic))
             }
+        };
+        let pic_box_for = |sh: &sheetcore::Sheet, pic_idx: usize| -> Option<Rect> {
+            Some(super::geometry::turned_box(sh.pictures.get(pic_idx)?, pic_rect_for(sh, pic_idx)?))
         };
         let paint_picture_idx = |app: &mut Self, pic_idx: usize, dump: &mut Vec<String>| {
             let clip = egui::Rect::from_min_max(
@@ -1242,7 +1245,7 @@ impl SheetApp {
             let rects = charts
                 .iter()
                 .filter_map(|&ci| sh.charts.get(ci).map(|ch| view.chart_rect(ch)))
-                .chain(pictures.iter().filter_map(|&pi| pic_rect_for(sh, pi)))
+                .chain(pictures.iter().filter_map(|&pi| pic_box_for(sh, pi)))
                 // `shapes` 有序去重：遍历一次已绘制形状并二分命中，形状很多时仍是 O(m log n)。
                 .chain(
                     tb_rects
@@ -1265,7 +1268,7 @@ impl SheetApp {
         // 选中的图片：8 向缩放手柄（严格裁剪在网格正文区）+ 悬浮快捷工具条（旋转/裁剪/置顶/置底/复制/删除）
         let mut pic_bar_act: Option<(usize, u8)> = None;
         if let Some(i) = self.interaction.selected_picture() {
-            if let Some(rect) = pic_rect_for(self.wb.sheet(self.sheet_idx), i) {
+            if let Some(rect) = pic_box_for(self.wb.sheet(self.sheet_idx), i) {
                 let pic_clip = Rect::from_min_max(
                     egui::pos2(origin.x + head_w, origin.y + hh),
                     resp.rect.max,
@@ -2809,7 +2812,7 @@ impl SheetApp {
                             ctx.set_cursor_icon(handle_cursor(m));
                         } else if let Some(pi) = self.interaction.selected_picture()
                             && let Some(pic) = sh.pictures.get(pi)
-                            && let Some(m) = chart_handle_at(view.picture_rect(pic), pos)
+                            && let Some(m) = chart_handle_at(view.picture_box(pic), pos)
                         {
                             ctx.set_cursor_icon(handle_cursor(m));
                         }

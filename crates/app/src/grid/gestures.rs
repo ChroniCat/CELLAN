@@ -1759,7 +1759,7 @@ impl SheetApp {
                         .enumerate()
                         .rev()
                         .find_map(|(i, pic)| {
-                            view.picture_rect(pic).contains(pos).then(|| {
+                            view.picture_box(pic).contains(pos).then(|| {
                                 let name = if pic.name.is_empty() {
                                     format!("图片 {}", i + 1)
                                 } else {

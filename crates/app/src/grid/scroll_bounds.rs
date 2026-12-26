@@ -128,6 +128,7 @@ fn objects_bounds_fingerprint(wb: &Workbook, sheet_idx: usize) -> u64 {
     sh.pictures.len().hash(&mut h);
     for pic in &sh.pictures {
         pic.rect.hash(&mut h);
+        pic.lies_across().hash(&mut h);
     }
     sh.textboxes.len().hash(&mut h);
     for tb in &sh.textboxes {
@@ -218,7 +219,8 @@ pub(crate) fn compute_sheet_visual_bounds(
     }
 
     for pic in &sh.pictures {
-        include(pic.rect.0.max(pic.rect.2), pic.rect.1.max(pic.rect.3));
+        let (_, _, r2, c2) = pic.shown_cells(sh);
+        include(pic.rect.0.max(pic.rect.2).max(r2), pic.rect.1.max(pic.rect.3).max(c2));
     }
 
     for tb in &sh.textboxes {
