@@ -344,7 +344,30 @@ fn dispatch_outbox_payload_to_net(
     Ok(())
 }
 
+/// Another member's move may have reached the room but not this workbook yet. The host's own edit
+/// waits for it, or it would land on the old position.
+fn dispatch_host_payload_to_net(
+    net: &net::Net,
+    payload: OutboxPayload,
+) -> Result<(), OutboxPayload> {
+    match payload {
+        // Encoding the formats takes a while and must not hold up the room.
+        OutboxPayload::Styles { sheet, items } if net.is_live() => net
+            .send_style_chunk(sheet, items, true)
+            .map_err(|items| OutboxPayload::Styles { sheet, items }),
+        payload => net.send_at_settled_positions(payload, |p| dispatch_outbox_payload_to_net(net, p)),
+    }
+}
+
 impl crate::doc_session::DocCollabState {
+    /// Ask the host to save, and remember what its save has to contain to answer this request.
+    pub(crate) fn request_host_save(&mut self, doc_uid: u64, net: &net::Net) {
+        net.request_save();
+        self.delegated_save_pending = Some((doc_uid, std::time::Instant::now()));
+        self.delegated_save_covers =
+            (self.peer.as_ref().map_or(0, |p| p.clock), net.needed_save_watermark());
+    }
+
     /// A synchronous metadata write can be rejected immediately (for example,
     /// a stale thread or a table filter). Preserve that decision, but never
     /// let it overtake a previously committed, frame-budgeted edit.
@@ -363,6 +386,12 @@ impl crate::doc_session::DocCollabState {
         let report = drain_doc_collab_outbox(
             doc_uid, &mut self.outbox, Some(net), self.room_lost, None, None, None,
         );
+        // The host holds its own edits while a member's row or sheet move is still unapplied
+        // here. The queue moves them along with the sheet.
+        if net.hosting && !self.outbox.is_empty() && net.host_shift_pending_ack() {
+            self.outbox.enqueue_sheet_meta(doc_uid, &net.outbox_session_id(), sheet, kind);
+            return true;
+        }
         !report.stopped_by_transport && report.remaining_ops == 0 && net.broadcast_sheet_meta(sheet, kind)
     }
 }
@@ -438,6 +467,10 @@ fn drain_doc_collab_outbox(
     outbox.drain_matching_until(doc_uid, &session_id, budget, soft_deadline, |payload| {
         if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
             return Err(payload);
+        }
+        // Leaving the room cannot wait for a move.
+        if net.hosting && deadline.is_none() {
+            return dispatch_host_payload_to_net(net, payload);
         }
         dispatch_outbox_payload_to_net(net, payload)
     })
@@ -1331,6 +1364,7 @@ impl SheetApp {
         timeout: Duration,
     ) -> SessionExitReport {
         self.doc.collab.pending_exit_reason = None;
+        self.doc.collab.leave_when_saved = false;
         self.doc.collab.delegated_save_pending = None;
         self.tasks.pending_save_requesters.clear();
         self.tasks.queued_save_requesters.clear();
@@ -1520,7 +1554,10 @@ impl SheetApp {
     }
 
     pub(crate) fn demote_conflicting_host(&mut self, demotion: HostDemotion<'_>) {
+        // Edits still being written are not in the file yet, and the save may fail.
+        let saving = self.tasks.saving.is_some();
         let can_auto_rejoin = self.doc.collab.auto_share && !self.wb.dirty;
+        self.doc.collab.leave_when_saved = false;
         self.cancel_pending_host_start();
         self.stop_host_heartbeat();
         self.tasks.shared_autosave = None;
@@ -1586,7 +1623,8 @@ impl SheetApp {
                     if self.net.is_some() {
                         return;
                     }
-                    if self.editing.is_some()
+                    if saving
+                        || self.editing.is_some()
                         || self.doc.collab.pending_edit.is_some()
                         || self.editor.dv_alert.is_some()
                     {
@@ -1601,8 +1639,9 @@ impl SheetApp {
                             );
                         }
                         self.status = format!(
-                            "检测到 {who}（{}）正在主持此工作簿，已停止本机重复共享；完成当前输入后将自动加入",
-                            winner.host
+                            "检测到 {who}（{}）正在主持此工作簿，已停止本机重复共享；完成当前{}后将自动加入",
+                            winner.host,
+                            if saving { "保存" } else { "输入" },
                         );
                         eprintln!("[net] {}", self.status);
                         return;
@@ -1779,6 +1818,22 @@ impl SheetApp {
         }
         self.doc.collab.media.clear();
         true
+    }
+
+    /// The user stops sharing or leaves the room. A save of the room's file that is still being
+    /// written comes first: the members take over from its receipt, and without one the next host
+    /// could never save over that file.
+    pub(crate) fn leave_session_when_saved(&mut self) {
+        // Asking again does not wait: the save may hang on a slow share.
+        if !self.doc.collab.leave_when_saved
+            && self.tasks.saving.is_some()
+            && room_has_guests(self.net.as_ref(), &self.doc.collab.peers_list)
+        {
+            self.doc.collab.leave_when_saved = true;
+            self.status = "正在完成保存，随后停止共享…".into();
+        } else {
+            self.leave_session();
+        }
     }
 
     pub(crate) fn leave_session(&mut self) {
@@ -3122,6 +3177,11 @@ impl SheetApp {
             || self.doc.collab.pending_edit.is_some()
             || self.editor.dv_alert.is_some()
         {
+            return;
+        }
+        // A running save cleared the unsaved mark already. Should it fail, the host's copy would
+        // have replaced the only one with these edits.
+        if self.net.is_none() && self.tasks.saving.is_some() {
             return;
         }
         // 接任者可能使用另一地址。更换整个网络连接前同样要检查旧连接的未确认修改。

@@ -2781,6 +2781,7 @@ impl CellShiftHost {
         };
         queue_room_change(&self.cmd, &self.roster, None, room_change);
         let _ = self.events.send(NetEvent::CellShiftCommitted {
+            acked_op_ts: 0,
             site,
             id,
             phase,
@@ -3420,6 +3421,7 @@ impl CellShiftHost {
         };
         queue_room_change(&self.cmd, &self.roster, None, room_change);
         let _ = self.events.send(NetEvent::RoomTxCommitted {
+            acked_op_ts: 0,
             site,
             id,
             phase,
@@ -5124,7 +5126,7 @@ impl Net {
             enc,
         )
     }
-    pub(super) fn host_shift_pending_ack(&self) -> bool {
+    pub(crate) fn host_shift_pending_ack(&self) -> bool {
         self.shift_host
             .as_ref()
             .is_some_and(|host| host.needs_ack(self.site, 0))

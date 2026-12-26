@@ -3192,6 +3192,10 @@ pub enum Msg {
         /// 宿主因格式/整行整列样式被拒而发回的回滚通知（即使改由分片 `AxisStyleSpanSnapshot` 下发回滚）。
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         style_denied: bool,
+        /// Newest cell timestamp the refusal covers. What the author entered after that is still
+        /// on its way, so the refusal must not take it back. Older hosts send nothing.
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        denied_ts: u64,
     },
     /// 释放（编辑结束/取消/断线）
     LockRelease { site: u32, sheet: usize, row: u32, col: u32 },
@@ -4141,9 +4145,11 @@ impl Msg {
                 revert_styles,
                 revert_axis_styles,
                 revert_merge,
+                denied_ts,
                 ..
             } => {
                 cell_in_bounds(*sheet, *row, *col)
+                    && ts_ok(*denied_ts)
                     && revert_ops.len() <= MAX_BATCH_ITEMS
                     && revert_ops.iter().all(|(r, c, op)| {
                         cell_in_bounds(*sheet, *r, *c) && op.as_ref().is_none_or(Op::is_valid)
@@ -9607,14 +9613,14 @@ impl CellOps {
         let moved_formulas: Vec<_> = self
             .formula_keys
             .extract_if((at, 0, 0).., |_| true)
-            .filter_map(|(s, r, c)| (s >= end).then_some((s - count, r, c)))
+            .filter_map(|(s, r, c)| (s >= end).then(|| (s - count, r, c)))
             .collect();
         self.formula_keys.extend(moved_formulas);
 
         let moved_removed: Vec<_> = self
             .removed_baseline
             .extract_if((at, 0, 0).., |_| true)
-            .filter_map(|(s, r, c)| (s >= end).then_some((s - count, r, c)))
+            .filter_map(|(s, r, c)| (s >= end).then(|| (s - count, r, c)))
             .collect();
         self.removed_baseline.extend(moved_removed);
 
@@ -9710,14 +9716,14 @@ impl CellOps {
         let moved_formulas: Vec<_> = self
             .formula_keys
             .extract_if((at, 0, 0).., |_| true)
-            .filter_map(|(s, r, c)| (s >= end).then_some((s - count, r, c)))
+            .filter_map(|(s, r, c)| (s >= end).then(|| (s - count, r, c)))
             .collect();
         self.formula_keys.extend(moved_formulas);
 
         let moved_removed: Vec<_> = self
             .removed_baseline
             .extract_if((at, 0, 0).., |_| true)
-            .filter_map(|(s, r, c)| (s >= end).then_some((s - count, r, c)))
+            .filter_map(|(s, r, c)| (s >= end).then(|| (s - count, r, c)))
             .collect();
         self.removed_baseline.extend(moved_removed);
     }
@@ -13883,6 +13889,7 @@ mod tests {
             revert_axis_styles: None,
             revert_merge: None,
             style_denied: true,
+            denied_ts: 0,
         };
         assert!(style_deny.is_within_limits());
         let rt = decode_msg_compact(&encode_msg_compact_v8(&style_deny)).unwrap();

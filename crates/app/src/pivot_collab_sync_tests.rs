@@ -2785,3 +2785,38 @@ fn v217_pivot_commits_keep_offline_cell_edits_valid() {
         host.leave_session();
     }
 }
+
+#[test]
+fn pivot_made_in_the_room_is_saved_once_after_a_guest_takes_over() {
+    for delete in [false, true] {
+        let env = crate::test_env::TestEnv::new(if delete { "pivot-takeover-delete" } else { "pivot-takeover-once" });
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let path = env.path("room.xlsx");
+        sheetcore::xlsx::save_atomic(&path, &make_sales_workbook()).unwrap();
+        let (mut host, mut guest) = start_disk_room(&path);
+        let (_, name) = create_preset_pivot(&mut host, false, "E1");
+        settle_pivots(&mut host, &mut guest, &[&name]);
+        save_room(&mut host, &mut guest, false);
+        assert_eq!(disk_pivot_names(&path), [name.clone()]);
+        host.leave_session();
+        poll_all(&mut [&mut guest], |a| a[0].doc.collab.room_lost);
+        guest.promote_to_host();
+        assert!(guest.net.as_ref().is_some_and(|n| n.hosting), "{}", guest.status);
+        if delete {
+            guest.sheet_idx = 0;
+            let id = guest.wb.pivots[0].id;
+            guest.delete_pivot_by_id(id);
+            assert!(guest.wb.pivots.is_empty());
+        } else {
+            guest.sel = (20, 0);
+            guest.sel_end = (20, 0);
+            guest.begin_edit(Some("5".into()));
+            assert!(guest.commit_edit(None));
+        }
+        guest.save(false);
+        poll_all(&mut [&mut guest], |a| { a[0].poll_save(); a[0].tasks.saving.is_none() && !a[0].wb.dirty });
+        let want: Vec<String> = if delete { Vec::new() } else { vec![name] };
+        assert_eq!(disk_pivot_names(&path), want, "delete={delete}");
+        guest.leave_session();
+    }
+}

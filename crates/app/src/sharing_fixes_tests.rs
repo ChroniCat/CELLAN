@@ -2075,7 +2075,7 @@ fn collab_ux_fix_6c_sheet_protection_dialog_structural_and_meta_enforcement() {
 }
 
 #[cfg(test)]
-fn connect_shared_drive_delegated_pair(
+pub(crate) fn connect_shared_drive_delegated_pair(
     env: &crate::test_env::TestEnv,
     file_name: &str,
     wb: sheetcore::Workbook,

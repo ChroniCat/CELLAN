@@ -161,6 +161,53 @@ fn collect_slicer_cache_ids(xml: &[u8], out: &mut HashSet<u32>) {
     }
 }
 
+/// Reports in a file saved by another member of the room that this workbook no longer keeps
+/// there: made, rewritten or deleted since this member opened the file. Without removing them
+/// the next save would add its own copy beside each one. Only reports this program wrote are
+/// listed, because it always reads those back as live models.
+pub(super) fn superseded_tables<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    wb: &crate::model::Workbook,
+) -> Result<Vec<String>> {
+    let tables: Vec<String> = zip
+        .file_names()
+        .filter(|n| n.starts_with("xl/pivotTables/") && !n.contains("/_rels/") && n.ends_with(".xml"))
+        .map(str::to_owned)
+        .collect();
+    let mut superseded = Vec::new();
+    for part in tables {
+        if wb.external_pivots.iter().any(|p| p.part.trim_start_matches('/') == part) {
+            continue;
+        }
+        let mut read = |name: &str| -> Result<Vec<u8>> {
+            let mut entry = zip.by_name(name)?;
+            Ok(crate::fixups::read_zip_entry_limited(&mut entry, crate::fixups::MAX_META_PART_BYTES)?)
+        };
+        let Ok(rels) = read(&rels_of(&part)) else { continue };
+        let Some(cache) = relationships(&rels, &part)?
+            .into_iter()
+            .find(|r| r.kind.ends_with("/pivotCacheDefinition"))
+            .and_then(|r| r.target)
+        else {
+            continue;
+        };
+        let refreshed_by = tag_attr(&read(&cache)?, "pivotCacheDefinition", "refreshedBy")?;
+        if !refreshed_by.is_some_and(|by| is_any_sheetcore_marker(&by)) {
+            continue;
+        }
+        let name = tag_attr(&read(&part)?, "pivotTableDefinition", "name")?;
+        let kept = wb.pivots.iter().any(|p| {
+            !p.needs_rebuild(wb)
+                && p.imported_part.as_deref().is_some_and(|own| own.trim_start_matches('/') == part)
+                && name.as_deref() == Some(p.name.as_str())
+        });
+        if !kept {
+            superseded.push(part);
+        }
+    }
+    Ok(superseded)
+}
+
 pub(super) fn strip_plan(
     path: &Path,
     session: &str,

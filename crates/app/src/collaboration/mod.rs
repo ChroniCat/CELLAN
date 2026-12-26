@@ -3,6 +3,8 @@ mod table_filters;
 mod pivot_sync;
 mod rejoin;
 mod session;
+#[cfg(test)]
+pub(crate) use session::HostDemotion;
 pub(crate) use session::discard_pending_join_probe;
 #[cfg(test)]
 mod canvas_object_room_tests;

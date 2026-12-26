@@ -5818,6 +5818,18 @@ pub(crate) fn rewrite_shared_sheet(sheet: &mut crate::Sheet) {
     sheet.sparklines_dirty = true;
 }
 
+/// The workbook directory of a shared file, and the pivot parts in it that the next save replaces.
+fn shared_base_parts<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    wb: &Workbook,
+) -> Result<(String, String, Vec<String>)> {
+    Ok((
+        read_zip_text(zip, "xl/workbook.xml")?,
+        read_zip_text(zip, "xl/_rels/workbook.xml.rels")?,
+        pivots::superseded_tables(zip, wb)?,
+    ))
+}
+
 // Only the save worker reads the new base. Do not use package_receipt here:
 // live cells may already include edits made after the host's save.
 fn bind_shared_package(wb: &mut Cow<'_, Workbook>, source: &crate::model::PackageSource,
@@ -5841,7 +5853,7 @@ fn bind_shared_package(wb: &mut Cow<'_, Workbook>, source: &crate::model::Packag
     anyhow::ensure!(verified.wait_digest() == Some(base.digest),
         "原文件已被其他进程修改或移走，请重新打开或另存副本");
     let retained_path = verified.preserved.ready_path().context("无法读取已保存的原件")?;
-    let (book, rels) = if crate::crypto::is_encrypted(&retained_path) {
+    let (book, rels, old_pivots) = if crate::crypto::is_encrypted(&retained_path) {
         let credentials = wb
             .source_encryption
             .as_ref()
@@ -5849,10 +5861,7 @@ fn bind_shared_package(wb: &mut Cow<'_, Workbook>, source: &crate::model::Packag
             .context("缺少共享加密原件的打开密码，请重新打开原件")?;
         if let Some(cached) = decrypted_cache_get_by_digest(base.digest, &credentials.password) {
             let mut zip = zip::ZipArchive::new(std::io::Cursor::new(cached.as_slice()))?;
-            (
-                read_zip_text(&mut zip, "xl/workbook.xml")?,
-                read_zip_text(&mut zip, "xl/_rels/workbook.xml.rels")?,
-            )
+            shared_base_parts(&mut zip, wb)?
         } else if std::fs::metadata(&retained_path)
             .ok()
             .is_some_and(|m| m.len() > DECRYPTED_CACHE_MAX_BYTES as u64)
@@ -5867,10 +5876,7 @@ fn bind_shared_package(wb: &mut Cow<'_, Workbook>, source: &crate::model::Packag
             )
             .context("无法使用当前打开密码解密共享原件，请重新打开原件")?;
             let mut zip = zip::ZipArchive::new(std::fs::File::open(&plain_path)?)?;
-            (
-                read_zip_text(&mut zip, "xl/workbook.xml")?,
-                read_zip_text(&mut zip, "xl/_rels/workbook.xml.rels")?,
-            )
+            shared_base_parts(&mut zip, wb)?
         } else {
             let bytes = crate::crypto::decrypt_cached(
                 &retained_path,
@@ -5878,12 +5884,9 @@ fn bind_shared_package(wb: &mut Cow<'_, Workbook>, source: &crate::model::Packag
                 Some(wb.crypto_keys()),
             )
             .context("无法使用当前打开密码解密共享原件，请重新打开原件")?;
-            let (book, rels) = {
+            let base_parts = {
                 let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice()))?;
-                (
-                    read_zip_text(&mut zip, "xl/workbook.xml")?,
-                    read_zip_text(&mut zip, "xl/_rels/workbook.xml.rels")?,
-                )
+                shared_base_parts(&mut zip, wb)?
             };
             decrypted_cache_put_with_meta(
                 &retained_path,
@@ -5892,17 +5895,19 @@ fn bind_shared_package(wb: &mut Cow<'_, Workbook>, source: &crate::model::Packag
                 None,
                 Some(base.digest),
             );
-            (book, rels)
+            base_parts
         }
     } else {
         let mut zip = zip::ZipArchive::new(std::fs::File::open(&retained_path)?)?;
-        (
-            read_zip_text(&mut zip, "xl/workbook.xml")?,
-            read_zip_text(&mut zip, "xl/_rels/workbook.xml.rels")?,
-        )
+        shared_base_parts(&mut zip, wb)?
     };
     let targets = crate::patch::sheet_targets_xml(Some(&book), Some(&rels));
     let snapshot = wb.to_mut();
+    for part in old_pivots {
+        if !snapshot.pivots_removed_parts.contains(&part) {
+            snapshot.pivots_removed_parts.push(part);
+        }
+    }
     if base.full_rewrite {
         snapshot.names_dirty = true;
         snapshot.protection_dirty = true;

@@ -158,9 +158,11 @@ pub enum NetEvent {
         reply: Sender<Result<(), String>>,
     },
     CheckCellShift { site: u32, id: u64, phase: CellShiftPhase, patch: Arc<CellShiftPatch>, reply: Sender<Result<Arc<CellShiftPatch>, String>> },
-    CellShiftCommitted { site: u32, id: u64, phase: CellShiftPhase, patch: Arc<CellShiftPatch>, first_ts: u64, seq: u64, snapshot: bool },
+    /// `acked_op_ts` is what the host had confirmed of this member's own cells when the commit
+    /// was read. Later ones were sent to the old positions. The host itself sends 0.
+    CellShiftCommitted { acked_op_ts: u64, site: u32, id: u64, phase: CellShiftPhase, patch: Arc<CellShiftPatch>, first_ts: u64, seq: u64, snapshot: bool },
     CheckRoomTx { site: u32, phase: CellShiftPhase, patch: Arc<RoomTxPatch>, reply: Sender<Result<Arc<RoomTxPatch>, String>> },
-    RoomTxCommitted { site: u32, id: u64, phase: CellShiftPhase, patch: Arc<RoomTxPatch>, seq: u64, first_ts:u64, snapshot: bool },
+    RoomTxCommitted { acked_op_ts: u64, site: u32, id: u64, phase: CellShiftPhase, patch: Arc<RoomTxPatch>, seq: u64, first_ts:u64, snapshot: bool },
     CheckPivotSync {
         site: u32,
         patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
@@ -267,7 +269,12 @@ pub enum NetEvent {
         revert_styles: Vec<(u32, u32, Option<sheetcore::style::CellStyle>)>,
         revert_axis_styles: Option<AxisStylePatch>,
         revert_merge: Option<(u32, u32, u32, u32, bool)>,
+        /// Newest refused cell timestamp, 0 if the host did not say.
+        denied_ts: u64,
     },
+    /// The host refused cells of a member. Its copy counts as current up to `ts`, so that the
+    /// author's next save is not left waiting for an edit nobody keeps.
+    RefusedThrough { ts: u64 },
     /// 某格释放
     LockRelease { site: u32, sheet: usize, row: u32, col: u32 },
     /// 协作者请求宿主将权威状态写回原文件
@@ -9750,6 +9757,7 @@ fn send_room_message(msg: Msg, limit: usize, mut send: impl FnMut(String) -> boo
             revert_styles,
             revert_axis_styles,
             style_denied,
+            denied_ts,
             ..
         } => {
             if !revert_ops.is_empty() {
@@ -9766,6 +9774,7 @@ fn send_room_message(msg: Msg, limit: usize, mut send: impl FnMut(String) -> boo
                         revert_axis_styles: None,
                         revert_merge: None,
                         style_denied: false,
+                        denied_ts,
                     })
                 }, send)
             } else if !revert_styles.is_empty() {
@@ -9777,6 +9786,7 @@ fn send_room_message(msg: Msg, limit: usize, mut send: impl FnMut(String) -> boo
                         revert_ops: Vec::new(), revert_styles: batch.to_vec(),
                         revert_axis_styles: None, revert_merge: None,
                         style_denied: style_denied && is_last,
+                        denied_ts,
                     })
                 }, send)
             } else if let Some(ax) = revert_axis_styles {
@@ -9792,6 +9802,7 @@ fn send_room_message(msg: Msg, limit: usize, mut send: impl FnMut(String) -> boo
                             revert_axis_styles: Some(Box::new(AxisStylePatch { rows: batch.to_vec(), cols: Vec::new() })),
                             revert_merge: None,
                             style_denied: style_denied && is_last,
+                            denied_ts,
                         })
                     }, &mut send);
                 }
@@ -9805,6 +9816,7 @@ fn send_room_message(msg: Msg, limit: usize, mut send: impl FnMut(String) -> boo
                             revert_axis_styles: Some(Box::new(AxisStylePatch { rows: Vec::new(), cols: batch.to_vec() })),
                             revert_merge: None,
                             style_denied: style_denied && is_last,
+                            denied_ts,
                         })
                     }, send);
                 }
@@ -9815,11 +9827,47 @@ fn send_room_message(msg: Msg, limit: usize, mut send: impl FnMut(String) -> boo
                     revert_ops: Vec::new(), revert_styles: Vec::new(),
                     revert_axis_styles: None, revert_merge: None,
                     style_denied,
+                    denied_ts,
                 }).is_ok_and(send)
             }
         }
         _ => unreachable!(),
     }
+}
+
+thread_local! {
+    /// Set while this thread sends inside [`Net::send_at_settled_positions`].
+    static ROOM_ORDER_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Takes the room order lock, unless this thread already holds it for the edit being sent.
+fn lock_room_order(order: Option<&Mutex<()>>) -> Option<std::sync::MutexGuard<'_, ()>> {
+    if ROOM_ORDER_HELD.get() {
+        return None;
+    }
+    order.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Reason sent with a write made before its author learned that cells had moved.
+pub(crate) const MOVED_WRITE_MESSAGE: &str = "工作表位置已变更";
+
+/// Settle the save reservation of a member whose edit was refused. Nothing in the room changed,
+/// but the author counts on one watermark step per edit and could never save again without it.
+/// To everyone else the step belongs to another member, as `ack_ts` tells them.
+fn settle_refused_edit(
+    cmd: &Sender<Cmd>,
+    roster: &Mutex<RoomRoster>,
+    wm: &Mutex<HostWatermark>,
+    structure_revision: usize,
+    site: u32,
+    author: &LiveSender,
+) {
+    let seq = lock_unpoison(wm).bump_seq_only();
+    let step = |ack_ts| {
+        RoomChange::Message(Msg::Watermark { seq, structure_revision, ack_site: site, ack_ts })
+    };
+    let _ = cmd.send(Cmd::Deliver(vec![author.clone()], step(0)));
+    queue_room_change(cmd, roster, Some(site), step(1));
 }
 
 /// Reason sent with a write that arrived after the host saved newer content.
@@ -10681,6 +10729,7 @@ impl Net {
     fn emit_batched_local_op_rejections(
         &self,
         rejected_groups: BTreeMap<(usize, u32, String), Vec<(u32, u32, Option<Op>)>>,
+        denied_ts: u64,
     ) {
         for ((sheet, holder, holder_name), ops) in rejected_groups {
             for chunk in ops.chunks(WRITE_DENY_OP_CHUNK) {
@@ -10697,6 +10746,7 @@ impl Net {
                     revert_styles: Vec::new(),
                     revert_axis_styles: None,
                     revert_merge: None,
+                    denied_ts,
                 });
             }
         }
@@ -10706,6 +10756,7 @@ impl Net {
         if ops.is_empty() {
             return;
         }
+        let denied_ts = ops.iter().map(|op| op.ts).max().unwrap_or(0);
         let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         if self.host_shift_pending_ack() {
             self.write_deny_count.fetch_add(1, Ordering::AcqRel);
@@ -10720,7 +10771,7 @@ impl Net {
                     .or_default()
                     .push((op.row, op.col, prev));
             }
-            self.emit_batched_local_op_rejections(groups);
+            self.emit_batched_local_op_rejections(groups, denied_ts);
             return;
         }
         let now = self.host_now_ms();
@@ -10759,7 +10810,7 @@ impl Net {
                 }
                 true
             });
-            self.emit_batched_local_op_rejections(groups);
+            self.emit_batched_local_op_rejections(groups, denied_ts);
         } else {
             for op in &mut ops {
                 op.site = self.site;
@@ -10777,7 +10828,8 @@ impl Net {
         if ops.is_empty() {
             return;
         }
-        let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        let denied_ts = ops.iter().map(|op| op.ts).max().unwrap_or(0);
+        let _order = lock_room_order(self.room_order.as_deref());
         if self.host_shift_pending_ack() {
             self.write_deny_count.fetch_add(1, Ordering::AcqRel);
             let mut groups: BTreeMap<(usize, u32, String), Vec<(u32, u32, Option<Op>)>> =
@@ -10791,7 +10843,7 @@ impl Net {
                     .or_default()
                     .push((op.row, op.col, prev));
             }
-            self.emit_batched_local_op_rejections(groups);
+            self.emit_batched_local_op_rejections(groups, denied_ts);
             return;
         }
         let now = self.host_now_ms();
@@ -10837,7 +10889,7 @@ impl Net {
                 }
                 true
             });
-            self.emit_batched_local_op_rejections(groups);
+            self.emit_batched_local_op_rejections(groups, denied_ts);
         } else {
             for op_arc in &mut ops {
                 if op_arc.site != self.site {
@@ -11417,6 +11469,16 @@ impl Net {
         } else if let Ok(s) = serde_json::to_string(&msg) {
             let _ = self.cmd.send(Cmd::Broadcast(s));
         }
+    }
+
+    /// Host: put a save request behind the edits still waiting for the UI.
+    pub(crate) fn requeue_save_request(&self, site: u32, name: String) {
+        let _ = self.evt_tx.send(NetEvent::SaveRequested { site, name });
+    }
+
+    /// The watermark a save has to reach to cover every edit this member made so far.
+    pub(crate) fn needed_save_watermark(&self) -> u64 {
+        self.min_saved_watermark.load(Ordering::Acquire)
     }
 
     /// 客户端请求宿主代为将权威合并状态写入共享原文件
@@ -12180,8 +12242,19 @@ impl Net {
     }
 
     fn send_style_batch_chunk(&self, sheet: usize, items: Vec<(u32, u32, sheetcore::style::CellStyle)>) {
+        let _ = self.send_style_chunk(sheet, items, false);
+    }
+
+    /// With `wait_for_move`, a chunk that a member's move overtook comes back instead of being
+    /// refused.
+    pub(crate) fn send_style_chunk(
+        &self,
+        sheet: usize,
+        items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
+        wait_for_move: bool,
+    ) -> Result<(), Vec<(u32, u32, sheetcore::style::CellStyle)>> {
         if items.is_empty() {
-            return;
+            return Ok(());
         }
         // F06: hash/intern the palette and pre-sort large batches before taking
         // `room_order`; readers and the host UI frame contend on that lock.
@@ -12191,6 +12264,9 @@ impl Net {
                 .then(|| sorted_last_wins_palette_entries(sheet, encoded, palette.len()))
         });
         let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        if wait_for_move && self.host_shift_pending_ack() {
+            return Err(items);
+        }
         let keys: Vec<(u32, u32)> = items.iter().map(|(r, c, _)| (*r, *c)).collect();
         if let Some((holder, holder_name, row, col)) = self.host_lock_conflict_cells(sheet, &keys) {
             let axis_snap = self
@@ -12229,10 +12305,12 @@ impl Net {
                 revert_styles,
                 revert_axis_styles: None,
                 revert_merge: None,
+                denied_ts: 0,
             });
-            return;
+            return Ok(());
         }
         self.send_encoded_cell_styles_under_order(sheet, items, encoded_palette, presorted.as_deref());
+        Ok(())
     }
 
     #[allow(clippy::type_complexity)]
@@ -12382,6 +12460,7 @@ impl Net {
                     revert_styles: Vec::new(),
                     revert_axis_styles,
                     revert_merge: None,
+                    denied_ts: 0,
                 });
                 return false;
             }
@@ -12442,6 +12521,7 @@ impl Net {
                     revert_styles: Vec::new(),
                     revert_axis_styles: revert_legacy,
                     revert_merge: None,
+                    denied_ts: 0,
                 });
                 if let Some(spans) = revert_spans
                     && spans.total_indices() > 2_048
@@ -12497,6 +12577,7 @@ impl Net {
             revert_axis_styles: None,
             revert_merge: None,
             style_denied: false,
+            denied_ts: 0,
         };
         if let Ok(line) = serde_json::to_string(&msg) {
             let _ = self.cmd.send(Cmd::SendTo(rejected_site, line));
@@ -12524,7 +12605,7 @@ impl Net {
             let msg = Msg::WriteDeny {
                 holder: 0, holder_name: crate::protected_axis::LIMIT_MESSAGE.into(),
                 sheet, row: 0, col: 0, revert_ops: Vec::new(), revert_styles: Vec::new(),
-                revert_axis_styles: None, revert_merge: None, style_denied: false,
+                revert_axis_styles: None, revert_merge: None, style_denied: false, denied_ts: 0,
             };
             if let Ok(line) = serde_json::to_string(&msg) {
                 let _ = self.cmd.send(Cmd::SendTo(site, line));
@@ -12581,9 +12662,31 @@ impl Net {
         }
     }
 
+    /// Sends one of the host's own queued edits, unless a member's row, column or sheet move has
+    /// reached the room and is still unapplied in this workbook. The payload then comes back to
+    /// wait. Checking before taking the lock is not enough: the move may be what holds it.
+    pub(crate) fn send_at_settled_positions<P>(
+        &self,
+        payload: P,
+        send: impl FnOnce(P) -> Result<(), P>,
+    ) -> Result<(), P> {
+        let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        if self.host_shift_pending_ack() {
+            return Err(payload);
+        }
+        struct Held(bool);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                ROOM_ORDER_HELD.set(self.0);
+            }
+        }
+        let _held = Held(ROOM_ORDER_HELD.replace(_order.is_some()));
+        send(payload)
+    }
+
     /// 广播合并/取消合并
     pub fn broadcast_merge(&self, sheet: usize, rect: (u32, u32, u32, u32), on: bool) {
-        let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        let _order = lock_room_order(self.room_order.as_deref());
         if let Some((holder, holder_name, row, col)) = self.host_lock_conflict_rect(sheet, rect) {
             self.write_deny_count.fetch_add(1, Ordering::AcqRel);
             let _ = self.evt_tx.send(NetEvent::WriteRejected {
@@ -12596,6 +12699,7 @@ impl Net {
                 revert_styles: Vec::new(),
                 revert_axis_styles: None,
                 revert_merge: Some((rect.0, rect.1, rect.2, rect.3, !on)),
+                denied_ts: 0,
             });
             return;
         }
@@ -12648,7 +12752,7 @@ impl Net {
         accepted: bool,
     ) -> bool {
         let Some(host) = self.shift_host.as_ref() else { return false };
-        let _order = lock_unpoison(&host.order);
+        let _order = lock_room_order(Some(&host.order));
         let revision = lock_unpoison(&host.structs).len();
         let roster = lock_unpoison(&host.roster);
         if let Some((site, conn, expected_rev)) = author {
@@ -12665,10 +12769,9 @@ impl Net {
                 // settles that reservation even though the table itself did not change.
                 drop(roster);
                 let Some(kind) = kind else { return false };
-                let seq = lock_unpoison(&host.wm).bump();
                 let msg = Msg::SheetMetaOp { site: 0, sheet, ts: 0, kind };
-                let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(msg)));
-                emit_room_watermark(&self.cmd, &host.roster, seq, revision);
+                let _ = self.cmd.send(Cmd::Deliver(vec![peer.clone()], RoomChange::Message(msg)));
+                settle_refused_edit(&self.cmd, &host.roster, &host.wm, revision, site, &peer);
                 return false;
             }
         }
@@ -12697,7 +12800,7 @@ impl Net {
         accepted: bool,
     ) -> bool {
         let Some(host) = self.shift_host.as_ref() else { return false };
-        let _order = lock_unpoison(&host.order);
+        let _order = lock_room_order(Some(&host.order));
         let revision = lock_unpoison(&host.structs).len();
         let roster = lock_unpoison(&host.roster);
         if let Some((site, conn, expected_rev)) = author {
@@ -12712,10 +12815,9 @@ impl Net {
             if !accepted {
                 drop(roster);
                 let Some(kind) = kind else { return false };
-                let seq = lock_unpoison(&host.wm).bump();
                 let msg = Msg::SheetMetaOp { site: 0, sheet, ts: 0, kind };
-                let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(msg)));
-                emit_room_watermark(&self.cmd, &host.roster, seq, revision);
+                let _ = self.cmd.send(Cmd::Deliver(vec![peer.clone()], RoomChange::Message(msg)));
+                settle_refused_edit(&self.cmd, &host.roster, &host.wm, revision, site, &peer);
                 return false;
             }
             if !roster.all_peers_have_cap(|c| c.supports_sheet_filter_sync()) {
@@ -12754,7 +12856,7 @@ impl Net {
         include_sender: bool,
     ) -> bool {
         let Some(host) = self.shift_host.as_ref() else { return false };
-        let _order = lock_unpoison(&host.order);
+        let _order = lock_room_order(Some(&host.order));
         let revision = lock_unpoison(&host.structs).len();
         let roster = lock_unpoison(&host.roster);
         if let Some((site, conn, expected_rev)) = author {
@@ -12768,21 +12870,18 @@ impl Net {
             }
             if !accepted {
                 drop(roster);
-                let seq = lock_unpoison(&host.wm).bump();
-                if let Some(kind) = kind {
-                    let msg = Msg::SheetMetaOp { site: 0, sheet, ts: 0, kind: kind.redacted() };
-                    let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(msg)));
-                } else {
-                    let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(Msg::CellShiftResync)));
-                }
-                emit_room_watermark(&self.cmd, &host.roster, seq, revision);
+                let msg = match kind {
+                    Some(kind) => Msg::SheetMetaOp { site: 0, sheet, ts: 0, kind: kind.redacted() },
+                    None => Msg::CellShiftResync,
+                };
+                let _ = self.cmd.send(Cmd::Deliver(vec![peer.clone()], RoomChange::Message(msg)));
+                settle_refused_edit(&self.cmd, &host.roster, &host.wm, revision, site, &peer);
                 return false;
             }
             if !roster.all_peers_have_cap(|c| c.supports_peer_eq_meta()) {
                 drop(roster);
-                let seq = lock_unpoison(&host.wm).bump();
-                let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(Msg::CellShiftResync)));
-                emit_room_watermark(&self.cmd, &host.roster, seq, revision);
+                let _ = self.cmd.send(Cmd::Deliver(vec![peer.clone()], RoomChange::Message(Msg::CellShiftResync)));
+                settle_refused_edit(&self.cmd, &host.roster, &host.wm, revision, site, &peer);
                 return false;
             }
         } else if !roster.all_peers_have_cap(|c| c.supports_peer_eq_meta()) {
@@ -12864,7 +12963,7 @@ impl Net {
             return false;
         }
         if !self.alive.load(Ordering::Acquire) { return false; }
-        let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        let _order = lock_room_order(self.room_order.as_deref());
         let (kind, echo_host_ui) = if let Some(threads) = &self.host_threads {
             match apply_host_thread_meta(threads, sheet, kind, false) {
                 Ok(pair) => pair,
@@ -16641,6 +16740,7 @@ fn host_initialized(
                                 let lt = locks.lock().unwrap_or_else(|e| e.into_inner());
                                 let stale=shift_host.needs_ack(conn_site,hello_conn_id);
                                 let received_ts=ops.iter().map(|op|op.ts).max().unwrap_or(0);
+                                let received = ops.len();
                                 if !lt.is_empty() || stale {
                                     let now = now_ms();
                                     let mut deny_groups: BTreeMap<
@@ -16648,7 +16748,10 @@ fn host_initialized(
                                         Vec<(u32, u32, Option<Op>)>,
                                     > = BTreeMap::new();
                                     ops.retain(|op| {
-                                        let holder = lt.holder_other(op.sheet, op.row, op.col, conn_site, now);
+                                        // A stale coordinate says nothing about who edits that cell now.
+                                        let holder = (!stale)
+                                            .then(|| lt.holder_other(op.sheet, op.row, op.col, conn_site, now))
+                                            .flatten();
                                         if !stale && holder.is_none() {
                                             return true;
                                         }
@@ -16661,7 +16764,7 @@ fn host_initialized(
                                         );
                                         let h_site = holder.map_or(0, |h| h.site);
                                         let h_name = holder.map_or_else(
-                                            || "工作表位置已变更".to_string(),
+                                            || MOVED_WRITE_MESSAGE.to_string(),
                                             |h| h.name.clone(),
                                         );
                                         deny_groups
@@ -16686,6 +16789,7 @@ fn host_initialized(
                                                 revert_axis_styles: None,
                                                 revert_merge: None,
                                                 style_denied: false,
+                                                denied_ts: received_ts,
                                             };
                                             // C1: causal state rollback MUST use strict FIFO bulk lane.
                                             let _ = cmd.send(Cmd::Deliver(
@@ -16701,6 +16805,7 @@ fn host_initialized(
                                     // (after WriteDeny on the same bulk FIFO lane) even on normal
                                     // lease rejections so guest exit flush never hangs to `TimedOut`.
                                     if received_ts > 0 {
+                                        let _ = evt_tx.send(NetEvent::RefusedThrough { ts: received_ts });
                                         let mut acks = lock_unpoison(&host_acked_ts);
                                         let entry = acks.entry(conn_site).or_insert(0);
                                         *entry = (*entry).max(received_ts);
@@ -16771,6 +16876,7 @@ fn host_initialized(
                                                 revert_axis_styles: None,
                                                 revert_merge: None,
                                                 style_denied: false,
+                                                denied_ts: received_ts,
                                             };
                                             let _ = cmd.send(Cmd::Deliver(
                                                 vec![tx.clone()],
@@ -16781,6 +16887,7 @@ fn host_initialized(
                                 }
                                 if ops.is_empty() {
                                     if ack_max_ts > 0 {
+                                        let _ = evt_tx.send(NetEvent::RefusedThrough { ts: ack_max_ts });
                                         let wm_msg = Msg::Watermark {
                                             seq: lock_unpoison(&host_watermark).seq,
                                             structure_revision: lock_unpoison(&structs).len(),
@@ -16807,7 +16914,11 @@ fn host_initialized(
                                 let struct_rev = structs.lock().unwrap_or_else(|e| e.into_inner()).len();
                                 queue_room_change(&cmd, &roster, Some(conn_site), RoomChange::SharedCells(shared));
                                 emit_room_watermark_ack(&cmd, &roster, seq, struct_rev, conn_site, ack_max_ts);
+                                let some_refused = ops.len() < received;
                                 let _ = evt_tx.send(NetEvent::Ops(ops));
+                                if some_refused {
+                                    let _ = evt_tx.send(NetEvent::RefusedThrough { ts: ack_max_ts });
+                                }
                             }
                             Msg::CursorMsg(mut c) => {
                                 let Some(conn_site) = hello_site else { break };
@@ -16889,10 +17000,10 @@ fn host_initialized(
                                         .unwrap()
                                         .conflicts_structural(sheet, &op, conn_site, now_ms())
                                         .map(|((r, c), h)| (h.site, h.name.clone(), r, c));
-                                    let conflict = conflict.or_else(|| shift_host.needs_ack(conn_site, hello_conn_id).then(|| {
+                                    let conflict = shift_host.needs_ack(conn_site, hello_conn_id).then(|| {
                                         let (row, col) = structural_anchor(&op);
-                                        (0, "工作表位置已变更".into(), row, col)
-                                    }));
+                                        (0, MOVED_WRITE_MESSAGE.into(), row, col)
+                                    }).or(conflict);
                                     if let Some((holder, holder_name, row, col)) = conflict {
                                         if revision.is_some() {
                                             let reason = if holder == 0 { format!("{holder_name}，请重新执行{}", op.label()) }
@@ -17052,10 +17163,10 @@ fn host_initialized(
                                         })
                                     }
                                 };
-                                let conflict = conflict.or_else(|| shift_host.needs_ack(conn_site, hello_conn_id).then(|| {
+                                let conflict = shift_host.needs_ack(conn_site, hello_conn_id).then(|| {
                                     let (row, col) = items.first().map(|&(r, c, _)| (r, c)).unwrap_or_default();
-                                    (0, "工作表位置已变更".into(), row, col)
-                                }));
+                                    (0, MOVED_WRITE_MESSAGE.into(), row, col)
+                                }).or(conflict);
                                 if let Some((holder, holder_name, row, col)) = conflict {
                                     let axis_snap = host_watermark.lock().unwrap_or_else(|e| e.into_inner()).axis_styles_snapshot();
                                     let revert_styles: Vec<_> = items
@@ -17075,9 +17186,12 @@ fn host_initialized(
                                         holder, holder_name, sheet, row, col,
                                         revert_ops: Vec::new(), revert_styles, revert_axis_styles: None, revert_merge: None,
                                         style_denied: true,
+                                        denied_ts: 0,
                                     };
                                     // C1: causal state rollback MUST use strict FIFO bulk lane.
                                     let _ = cmd.send(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(deny)));
+                                    let struct_rev = lock_unpoison(&structs).len();
+                                    settle_refused_edit(&cmd, &roster, &host_watermark, struct_rev, conn_site, &tx);
                                     continue;
                                 }
                                 // 直接按调色板写入宿主共享样式并原样透传 `StylePaletteOp`，彻底消除 decode -> re-encode 与逐格哈希！
@@ -17169,10 +17283,10 @@ fn host_initialized(
                                         })
                                     }
                                 };
-                                let conflict = conflict.or_else(|| shift_host.needs_ack(conn_site, hello_conn_id).then(|| {
+                                let conflict = shift_host.needs_ack(conn_site, hello_conn_id).then(|| {
                                     let (row, col) = items.first().map(|&(r, c, _)| (r, c)).unwrap_or_default();
-                                    (0, "工作表位置已变更".into(), row, col)
-                                }));
+                                    (0, MOVED_WRITE_MESSAGE.into(), row, col)
+                                }).or(conflict);
                                 if let Some((holder, holder_name, row, col)) = conflict {
                                     let axis_snap = host_watermark.lock().unwrap_or_else(|e| e.into_inner()).axis_styles_snapshot();
                                     let revert_styles: Vec<_> = items
@@ -17194,9 +17308,12 @@ fn host_initialized(
                                         holder, holder_name, sheet, row, col,
                                         revert_ops: Vec::new(), revert_styles, revert_axis_styles: None, revert_merge: None,
                                         style_denied: true,
+                                        denied_ts: 0,
                                     };
                                     // C1: causal state rollback MUST use strict FIFO bulk lane.
                                     let _ = cmd.send(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(deny)));
+                                    let struct_rev = lock_unpoison(&structs).len();
+                                    settle_refused_edit(&cmd, &roster, &host_watermark, struct_rev, conn_site, &tx);
                                     continue;
                                 }
                                 if let Some((ref palette, ref encoded)) = pre_encoded_palette {
@@ -17271,12 +17388,12 @@ fn host_initialized(
                                             .then(|| (h.site, h.name.clone(), r, c))
                                     })
                                 };
-                                let conflict = conflict.or_else(|| shift_host.needs_ack(conn_site, hello_conn_id).then(|| {
+                                let conflict = shift_host.needs_ack(conn_site, hello_conn_id).then(|| {
                                     let (row, col) = span_chunks
                                         .first()
                                         .map_or((0, 0), AxisStyleSpanPatch::first_anchor);
-                                    (0, "工作表位置已变更".into(), row, col)
-                                }));
+                                    (0, MOVED_WRITE_MESSAGE.into(), row, col)
+                                }).or(conflict);
                                 if let Some((holder, holder_name, row, col)) = conflict {
                                     let revert_axis_styles = Some(Box::new(
                                         host_watermark
@@ -17298,8 +17415,11 @@ fn host_initialized(
                                             revert_axis_styles,
                                             revert_merge: None,
                                             style_denied: true,
+                                            denied_ts: 0,
                                         }),
                                     ));
+                                    let struct_rev = lock_unpoison(&structs).len();
+                                    settle_refused_edit(&cmd, &roster, &host_watermark, struct_rev, conn_site, &tx);
                                     continue;
                                 }
                                 let mut seq = 0u64;
@@ -17369,10 +17489,10 @@ fn host_initialized(
                                             .then(|| (h.site, h.name.clone(), r, c))
                                     })
                                 };
-                                let conflict = conflict.or_else(|| shift_host.needs_ack(conn_site, hello_conn_id).then(|| {
+                                let conflict = shift_host.needs_ack(conn_site, hello_conn_id).then(|| {
                                     let (row, col) = patch.first_anchor();
-                                    (0, "工作表位置已变更".into(), row, col)
-                                }));
+                                    (0, MOVED_WRITE_MESSAGE.into(), row, col)
+                                }).or(conflict);
                                 if let Some((holder, holder_name, row, col)) = conflict {
                                     let revert_spans = host_watermark
                                         .lock()
@@ -17403,6 +17523,7 @@ fn host_initialized(
                                             revert_axis_styles,
                                             revert_merge: None,
                                             style_denied: true,
+                                            denied_ts: 0,
                                         }),
                                     ));
                                     if !send_inline_legacy {
@@ -17414,6 +17535,8 @@ fn host_initialized(
                                             }),
                                         ));
                                     }
+                                    let struct_rev = lock_unpoison(&structs).len();
+                                    settle_refused_edit(&cmd, &roster, &host_watermark, struct_rev, conn_site, &tx);
                                     continue;
                                 }
                                 let seq = host_watermark
@@ -17475,8 +17598,11 @@ fn host_initialized(
                                             revert_axis_styles: None,
                                             revert_merge: Some((r1, c1, r2, c2, !on)),
                                             style_denied: false,
+                                            denied_ts: 0,
                                         }),
                                     ));
+                                    let struct_rev = lock_unpoison(&structs).len();
+                                    settle_refused_edit(&cmd, &roster, &host_watermark, struct_rev, conn_site, &tx);
                                     continue;
                                 }
                                 if push_bounded_delta_merge(
@@ -17579,6 +17705,8 @@ fn host_initialized(
                                                 let msg = Msg::SheetMetaOp { site: 0, sheet, ts: 0, kind };
                                                 let _ = cmd.send(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(msg)));
                                             }
+                                            let struct_rev = lock_unpoison(&structs).len();
+                                            settle_refused_edit(&cmd, &roster, &host_watermark, struct_rev, conn_site, &tx);
                                             continue;
                                         }
                                     };
@@ -19798,6 +19926,8 @@ fn join_session_with_preauth_timeout(
                             if !pending_sorts.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
                                 || pending_structure_for_reader.load(Ordering::Acquire)
                                 || unconfirmed_styles_for_reader.swap(0, Ordering::AcqRel) > 0
+                                || min_saved_wm_for_reader.load(Ordering::Acquire)
+                                    > last_wm_for_reader.load(Ordering::Acquire)
                             {
                                 resume_state = None;
                             }
@@ -20006,6 +20136,11 @@ fn join_session_with_preauth_timeout(
                                 if same_room {
                                     acked_op_ts_for_reader.fetch_max(acked_op_ts, Ordering::AcqRel);
                                     last_wm_for_reader.fetch_max(watermark, Ordering::AcqRel);
+                                    // The full copy shows what became of every edit sent before.
+                                    // One the host dropped would otherwise hold up each save.
+                                    if !delta_sync {
+                                        min_saved_wm_for_reader.fetch_min(watermark, Ordering::AcqRel);
+                                    }
                                 } else {
                                     // 已同步但未写盘的修改随新快照进入新的序号空间。旧房间尚未确认的
                                     // 格式和工作表设置没有可跨房间重放的坐标，不能让新快照覆盖原稿。
@@ -20276,7 +20411,7 @@ fn join_session_with_preauth_timeout(
                             if seq > shift_seq {
                                 shift_seq = seq;
                                 advance_watermark(seq, true, true);
-                                let _ = evt_tx.send(NetEvent::CellShiftCommitted {site,id,phase,first_ts,seq,patch,snapshot:false});
+                                let _ = evt_tx.send(NetEvent::CellShiftCommitted {acked_op_ts: acked_op_ts_for_reader.load(Ordering::Acquire), site,id,phase,first_ts,seq,patch,snapshot:false});
                             }
                         }
                         Msg::CellShiftOverlayPart { seq, index, last, data, raw_data } => {
@@ -20331,7 +20466,7 @@ fn join_session_with_preauth_timeout(
                             let pending=lock_unpoison(&shift_pending_reader);
                             if pending.as_ref().is_some_and(|(tid,p,_)|*tid==id && *p==phase) {
                                 shift_receipt=true;
-                                let _=evt_tx.send(NetEvent::CellShiftCommitted {site,id,phase,first_ts,seq,patch,snapshot:true});
+                                let _=evt_tx.send(NetEvent::CellShiftCommitted {acked_op_ts:0,site,id,phase,first_ts,seq,patch,snapshot:true});
                             }
                         }
                         Msg::RoomTxRejected { id, phase, reason } if room_tx_cap_reader.load(Ordering::Acquire) => {
@@ -20359,7 +20494,7 @@ fn join_session_with_preauth_timeout(
                                 {
                                     shift_seq = shift_seq.max(seq);
                                 }
-                                let _ = evt_tx.send(NetEvent::RoomTxCommitted { site, id, phase, seq, first_ts, patch, snapshot: false });
+                                let _ = evt_tx.send(NetEvent::RoomTxCommitted { acked_op_ts: acked_op_ts_for_reader.load(Ordering::Acquire), site, id, phase, seq, first_ts, patch, snapshot: false });
                             }
                         }
                         Msg::RoomTxReceipt { site: author, id, phase, first_ts, seq, patch } => {
@@ -20372,7 +20507,7 @@ fn join_session_with_preauth_timeout(
                             let pending = lock_unpoison(&room_tx_pending_reader);
                             if pending.as_ref().is_some_and(|(tid, p, _)| *tid == id && *p == phase) {
                                 shift_receipt = true;
-                                let _ = evt_tx.send(NetEvent::RoomTxCommitted { site, id, phase, seq, first_ts, patch, snapshot: true });
+                                let _ = evt_tx.send(NetEvent::RoomTxCommitted { acked_op_ts: 0, site, id, phase, seq, first_ts, patch, snapshot: true });
                             }
                         }
                         Msg::PivotSyncRejected { id, reason } if pivot_sync_cap_reader.load(Ordering::Acquire) => {
@@ -20593,8 +20728,8 @@ fn join_session_with_preauth_timeout(
                             }
                         }
                         Msg::SheetMetaOp { site: msite, sheet, ts: _, kind } => {
-                            let correction = msite == 0
-                                && (kind.is_host_arbitrated_filter() || kind.is_host_arbitrated_meta());
+                            // Site 0 is the host's answer to a refused edit of this member.
+                            let correction = msite == 0;
                             unrelated_change |= !in_initial_snapshot && !correction && msite != site;
                             let _ = evt_tx.send(NetEvent::SheetMeta {
                                 site: msite,
@@ -20636,6 +20771,7 @@ fn join_session_with_preauth_timeout(
                             revert_axis_styles,
                             revert_merge,
                             style_denied,
+                            denied_ts,
                         } => {
                             write_deny_for_reader.fetch_add(1, Ordering::AcqRel);
                             // A rejection may concern the first of many queued batches.
@@ -20655,6 +20791,7 @@ fn join_session_with_preauth_timeout(
                                 revert_styles,
                                 revert_axis_styles: revert_axis_styles.map(|b| *b),
                                 revert_merge,
+                                denied_ts,
                             });
                         }
                         Msg::LockRelease { site, sheet, row, col } => {
@@ -29666,6 +29803,7 @@ mod ocr_net_transport_tests {
             revert_axis_styles: None,
             revert_merge: None,
             style_denied: false,
+            denied_ts: 0,
         };
         let rev = Msg::StructureRevision { revision: 3 };
         let axis_snap = Msg::AxisStyleSpanSnapshot {
@@ -30149,6 +30287,7 @@ mod ocr_net_transport_tests {
                 revert_axis_styles: None,
                 revert_merge: None,
                 style_denied: false,
+                denied_ts: 0,
             }),
             24 * 1024 * 1024
         );

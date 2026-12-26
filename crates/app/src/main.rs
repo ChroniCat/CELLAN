@@ -230,6 +230,8 @@ mod perf_app_probe_tests;
 #[cfg(test)] mod ux_grid_regression_tests;
 #[cfg(test)] mod cascade_dv_tests;
 #[cfg(test)] mod collab_save_visibility_tests;
+#[cfg(test)] mod collab_save_audit_tests;
+#[cfg(test)] mod collab_save_fuzz_tests;
 mod net;
 mod protected_axis;
 mod net_sort;
@@ -3701,7 +3703,12 @@ impl SheetApp {
     ) -> Result<String, String> {
         doc_io::save::start_document_save_to(wb, tasks, diagnostic, force_dialog, other_paths, host, generation, deps, chosen, certificate)
     }
-    fn poll_save(&mut self) { doc_io::save::poll_save(self); }
+    fn poll_save(&mut self) {
+        doc_io::save::poll_save(self);
+        if self.doc.collab.leave_when_saved && self.tasks.saving.is_none() {
+            self.leave_session();
+        }
+    }
     fn has_pending_save(&self) -> bool { doc_io::save::has_pending_save(self) }
     fn guest_can_save_local_copy(&self) -> bool { doc_io::save::guest_can_save_local_copy(self) }
     pub(crate) fn tick_autosave(&mut self, ctx: Option<&egui::Context>) { doc_io::save::tick_autosave(self, ctx); }
@@ -6205,6 +6212,13 @@ impl SheetApp {
             sheet,
             items,
         });
+        crate::collab_session::finish_delegated_post_commit_sync_step(
+            self.doc_uid,
+            self.doc_gen,
+            self.net.as_ref(),
+            &mut self.doc.collab,
+            false,
+        );
         self.enforce_rejoin_outbox_capacity();
     }
 
@@ -6218,6 +6232,13 @@ impl SheetApp {
             before_present: !on,
             on,
         });
+        crate::collab_session::finish_delegated_post_commit_sync_step(
+            self.doc_uid,
+            self.doc_gen,
+            self.net.as_ref(),
+            &mut self.doc.collab,
+            false,
+        );
         self.enforce_rejoin_outbox_capacity();
     }
 
@@ -6534,7 +6555,7 @@ impl SheetApp {
         }
         let key = (self.sheet_idx, dr, dc);
         let delegated_eligible = self.tasks.saving.is_none()
-            && self.is_delegated_or_live_remote_guest()
+            && self.room_gets_edit(false)
             && self.only_shared_or_pending_outbox_edits();
         let txn = self.txn_begin(&[(dr, dc)]);
         self.wb.sheet_mut(self.sheet_idx).set(dr, dc, cell.clone());
@@ -7409,7 +7430,7 @@ impl SheetApp {
                     self.save(true);
                 }
                 members_ui::MembersUiAction::LeaveSession => {
-                    self.leave_session();
+                    self.leave_session_when_saved();
                 }
                 members_ui::MembersUiAction::RequestHostSave => {
                     self.request_host_save();
@@ -14105,7 +14126,7 @@ impl SheetApp {
                     ctx.copy_text(msg);
                     self.status = "已复制邀请消息，其他用户粘贴即可加入".into();
                 }
-                backstage_ui::BackstageAction::LeaveSession => self.leave_session(),
+                backstage_ui::BackstageAction::LeaveSession => self.leave_session_when_saved(),
                 backstage_ui::BackstageAction::OpenFirewall => self.open_firewall_port(),
                 backstage_ui::BackstageAction::CloseCurrentTab => {
                     let idx = self.workspace.active_tab;

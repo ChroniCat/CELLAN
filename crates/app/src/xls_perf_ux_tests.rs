@@ -2812,3 +2812,50 @@ fn xls_biff8_autofilter_and_hyperlink_save_reopen_and_load_incomplete_bounds_gua
     .unwrap();
     assert_eq!(vba_bytes, b"VBA_E2E_STREAM");
 }
+
+#[test]
+fn next_xls_host_can_save_a_tab_change_after_an_uncovered_save() {
+    let env = TestEnv::new("biff8-takeover-tab-change");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let xls = copy_xls_fixture(
+        &env,
+        "../core/tests/fixtures/xls-m0/wps_invoice_ledger.xls",
+        "takeover/ledger.xls",
+    );
+    session_lock::set_dir_marked_shared(&xls, true).unwrap();
+    let mut host = new_test_app("甲");
+    open_path_until_ready(&mut host, xls.clone());
+    let d0 = host.wb.biff8_source.unwrap();
+    let mut guest = new_test_app("乙");
+    open_path_until_ready(&mut guest, xls.clone());
+    pump_pair_until(&mut host, &mut guest, 10, "join", |_, b| b.doc.collab.joined_doc);
+    edit_cell_text(&mut host, 10, 0, "FIRST");
+    host.save(false);
+    assert!(host.tasks.saving.is_some());
+    // This edit is not part of the save that is running.
+    edit_cell_text(&mut host, 11, 0, "SECOND");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while guest.wb.sheet(0).value(11, 0) != Value::Text("SECOND".into()) && Instant::now() < deadline {
+        host.poll_net();
+        guest.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    host.app.autosave = false;
+    pump_pair_until(&mut host, &mut guest, 15, "receipt", |a, b| {
+        a.wb.biff8_source.is_some_and(|d| d != d0) && b.wb.biff8_source == a.wb.biff8_source
+    });
+    assert!(guest.wb.dirty);
+    host.leave_session();
+    promote_peer_to_host(&mut guest);
+    guest.add_sheet();
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        guest.save(false);
+        wait_for_saves_idle(&mut guest);
+        guest.poll_net();
+        seen.push(guest.status.clone());
+        if !guest.wb.dirty { break; }
+    }
+    assert!(!guest.wb.dirty, "status={seen:#?} notice={:?}", guest.doc.load.notice);
+    guest.leave_session();
+}

@@ -1483,7 +1483,7 @@ impl SheetApp {
             self.commit_cross_book_links(cb, before_links, was_shared_links);
         }
         let paste_delegated_eligible = self.tasks.saving.is_none()
-            && self.is_delegated_or_live_remote_guest()
+            && self.room_gets_edit(!deferred_note_edit.is_empty())
             && self.only_shared_or_pending_outbox_edits()
             && !carry_cf
             && !carry_dv
@@ -2036,7 +2036,7 @@ impl SheetApp {
             crate::recalc_sched::dispose_large_value(before_sheet);
         } else {
             let paste_delegated_eligible = self.tasks.saving.is_none()
-                && self.is_delegated_or_live_remote_guest()
+                && self.room_gets_edit(false)
                 && self.only_shared_or_pending_outbox_edits();
             let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
             let touched: Vec<(usize, u32, u32)> = deltas

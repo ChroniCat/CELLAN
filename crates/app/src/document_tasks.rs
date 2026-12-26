@@ -583,6 +583,9 @@ pub(crate) struct DocumentTasks {
     /// Guest `site` IDs queued for the follow-up save (`manual_save_queued`) when a `SaveReq`
     /// arrives for newer dirty edits while another save is already in flight on the host.
     pub queued_save_requesters: Vec<u32>,
+    /// Save requests (connection, site, name, arrival) that overtook edits still waiting to be
+    /// applied. They are answered as soon as the workbook contains those edits.
+    pub(crate) deferred_save_requests: Vec<(u64, u32, String, Instant)>,
     /// Most recent `(undo_id, changed_cells)` already attributed by `commit_cow_batch_tx`,
     /// reused by an immediately following `record_cow_batch_revision_and_audit` to avoid rescanning.
     pub(crate) last_cow_audit_undo: Option<(u64, usize)>,

@@ -1000,6 +1000,7 @@ impl SheetApp {
             remaining.spend(items, batch.len());
         }
         if self.doc.collab.pending_bg_net_events.is_empty() {
+            self.answer_deferred_save_requests();
             self.poll_guest_media(Some(ctx));
             self.poll_queued_paste();
         } else {
@@ -1020,7 +1021,7 @@ impl SheetApp {
             let pos = (start + offset) % parked;
             let idx = pos + usize::from(pos >= self.workspace.active_tab);
             let budget = frame.map(|(left, count)| left.share(count.max(1)));
-            let (has_events, has_calc, has_media) = match &mut self.workspace.tabs[idx] {
+            let (has_events, has_calc, has_media, leaving) = match &mut self.workspace.tabs[idx] {
                 TabSlot::Parked(doc) => {
                     // Each idle connection was already checked once above. New
                     // arrivals use the regular network wakeup for the next pass.
@@ -1046,10 +1047,16 @@ impl SheetApp {
                         !doc.state.collab.pending_bg_net_events.is_empty(),
                         pending,
                         media_active,
+                        doc.state.collab.leave_when_saved && doc.core.tasks.saving.is_none(),
                     )
                 }
-                TabSlot::Active => (false, false, false),
+                TabSlot::Active => (false, false, false, false),
             };
+            if leaving {
+                // The user stopped sharing here before switching tabs, and its save is written.
+                let _ = self.with_parked_doc_shielded(idx, |app| app.leave_session());
+                continue;
+            }
             if has_events || has_calc || has_media {
                 let _ = self.with_parked_doc_shielded(idx, |app| {
                     if has_events {
@@ -1187,6 +1194,7 @@ impl SheetApp {
             n.receive_net_batch(&mut raw_events, None);
         }
         if raw_events.is_empty() {
+            self.answer_deferred_save_requests();
             self.poll_guest_media(budget.map(|(ctx, _)| ctx));
             if !self.workspace.polling_parked_collab {
                 self.poll_queued_paste();
@@ -1245,7 +1253,9 @@ impl SheetApp {
         let mut events_iter = events.into_iter().peekable();
         let mut first = true;
         let mut replaying_intro = false;
+        let mut seen_gen = self.doc_gen;
         while let Some(mut e) = events_iter.next() {
+            self.keep_queued_coverage(&mut seen_gen);
             if !first && self.net.as_ref().map(|n| n.handle_id()) != connection {
                 break;
             }
@@ -1412,7 +1422,7 @@ impl SheetApp {
                 net::NetEvent::CheckCellShift { site, id: _, phase, patch, reply } => {
                     let _ = reply.send(self.validate_room_shift_request(site, phase, patch));
                 }
-                net::NetEvent::CellShiftCommitted { site, id, phase, patch, first_ts, snapshot, seq } => {
+                net::NetEvent::CellShiftCommitted { acked_op_ts, site, id, phase, patch, first_ts, snapshot, seq } => {
                     if snapshot {
                         let local_author = self
                             .net
@@ -1430,6 +1440,7 @@ impl SheetApp {
                         let pre_clock = self.doc.collab.peer.as_ref().map(|p| p.clock).unwrap_or(0);
                         let old_seq = self.doc.collab.shift_intro.applied_seq;
                         let patch_ref = patch.clone();
+                        let overtaken = self.cells_overtaken_by_move(acked_op_ts);
                         if self.commit_room_cell_shift(site, id, phase, patch, first_ts) {
                             self.on_live_cell_shift_committed(
                                 site,
@@ -1441,6 +1452,8 @@ impl SheetApp {
                                 pre_clock,
                             );
                             if let Some(net) = &self.net { net.ack_cell_shift(seq); }
+                            self.keep_queued_coverage(&mut seen_gen);
+                            self.resend_overtaken_cells(overtaken);
                         }
                     }
                 }
@@ -1490,7 +1503,7 @@ impl SheetApp {
                     };
                     let _ = reply.send(res);
                 }
-                net::NetEvent::RoomTxCommitted { site, id, phase, patch, snapshot, seq, first_ts } => {
+                net::NetEvent::RoomTxCommitted { acked_op_ts, site, id, phase, patch, snapshot, seq, first_ts } => {
                     if snapshot {
                         if self.net.as_ref().is_some_and(|n| n.site == site) {
                             let op_count = patch.cell_op_count_for_phase(
@@ -1589,6 +1602,11 @@ impl SheetApp {
                         } else {
                             Vec::new()
                         };
+                        let overtaken = if needs_ack {
+                            self.cells_overtaken_by_move(acked_op_ts)
+                        } else {
+                            Vec::new()
+                        };
                         if self.commit_room_tx(site, id, phase, patch, seq, old_seq, pre_clock, first_ts) {
                             let is_hosting = self.net.as_ref().is_some_and(|n| n.hosting);
                             if !undo_canvas_digests.is_empty() {
@@ -1610,6 +1628,8 @@ impl SheetApp {
                             if needs_ack && let Some(net) = &self.net {
                                 net.ack_room_tx(seq);
                             }
+                            self.keep_queued_coverage(&mut seen_gen);
+                            self.resend_overtaken_cells(overtaken);
                         }
                     }
                 }
@@ -2494,7 +2514,19 @@ impl SheetApp {
                     revert_styles,
                     revert_axis_styles,
                     revert_merge,
+                    denied_ts,
                 } => {
+                    // Cells refused at their old position were sent again when the move arrived.
+                    let moved = holder == 0 && holder_name == net::MOVED_WRITE_MESSAGE;
+                    let resent = moved
+                        && revert_styles.is_empty()
+                        && revert_axis_styles.is_none()
+                        && revert_merge.is_none();
+                    let refused_through = match denied_ts {
+                        0 if moved => self.doc.collab.shift_intro.pre_shift_stale_ts,
+                        0 => u64::MAX,
+                        ts => ts,
+                    };
                     if holder != 0 {
                         let _ = self.doc.collab.locks.release_all_except(holder, (sheet, row, col));
                         self.doc.collab.locks
@@ -2521,6 +2553,13 @@ impl SheetApp {
                         let mut seeds = Vec::new();
                         for (r, c, auth_op) in revert_ops {
                             if let Some(peer) = self.doc.collab.peer.as_mut() {
+                                // Entered again after the refused write, and the host has yet
+                                // to decide about that one.
+                                if peer.cells.get(&(sheet, r, c)).is_some_and(|op| {
+                                    op.site == peer.site && op.ts > refused_through
+                                }) {
+                                    continue;
+                                }
                                 peer.force_cell(sheet, r, c, auth_op);
                             }
                             seeds.push((sheet, r, c));
@@ -2596,6 +2635,9 @@ impl SheetApp {
                             .outbox
                             .acknowledge_deny_count(net.write_deny_count());
                     }
+                    if resent {
+                        continue;
+                    }
                     self.status = if holder == 0 && holder_name == protected_axis::LIMIT_MESSAGE {
                         holder_name
                     } else if holder == 0 && holder_name == net::STALE_WRITE_MESSAGE {
@@ -2605,6 +2647,11 @@ impl SheetApp {
                     } else {
                         format!("{holder_name} 正在编辑 {}，冲突修改已被主持人驳回并回滚", cell_name(row, col))
                     };
+                }
+                net::NetEvent::RefusedThrough { ts } => {
+                    if let Some(peer) = self.doc.collab.peer.as_mut() {
+                        peer.clock = peer.clock.max(ts);
+                    }
                 }
                 crate::net::NetEvent::LockRelease { site, sheet, row, col } => {
                     self.doc.collab.locks.release(sheet, row, col, site);
@@ -2679,6 +2726,14 @@ impl SheetApp {
                     self.doc.collab.in_snapshot = true;
                     self.doc.collab.snapshot_is_delta = delta_sync;
                     self.doc.collab.collab_ui_cache = None;
+                    // Everything this member changed is known to the room or queued for it.
+                    if self.wb.dirty
+                        && (self.only_shared_cell_edits()
+                            || self.doc.collab.outbox.has_staged_coverage(self.doc_uid, self.doc_gen)
+                            || self.doc.collab.outbox.has_offline_coverage(self.doc_uid, self.doc_gen))
+                    {
+                        self.doc.collab.outbox.stage_offline_coverage(self.doc_uid, self.doc_gen);
+                    }
                     // 重连：必须在重置 shift_intro.applied_seq 和 structure_seen 之前按旧坐标纪元暂存未确认编辑，
                     // 快照落定后再按统一坐标纪元校验并决定补发或取消。
                     if !was_in_snapshot {
@@ -2783,7 +2838,8 @@ impl SheetApp {
                         net::NetEvent::DeltaSnapshotDone(delta) => (None, Some(delta)),
                         _ => (None, None),
                     };
-                    let shared_cells_only = self.only_shared_cell_edits();
+                    let shared_cells_only = self.only_shared_cell_edits()
+                        || self.doc.collab.outbox.has_offline_coverage(self.doc_uid, self.doc_gen);
                     let was_dirty_before_snapshot = self.wb.dirty;
                     self.doc.collab.in_snapshot = false;
                     self.doc.collab.joined_doc = true;
@@ -4001,6 +4057,15 @@ impl SheetApp {
                                     "主持人正在加载工作簿，请稍后再保存。".into(),
                                 );
                             }
+                        } else if self.wb.document_signature_source.is_none()
+                            && let Some(net) = self.net.as_ref()
+                            && net.current_watermark_cursor().is_none()
+                        {
+                            // Edits received before this request are still waiting to be applied.
+                            // The save must contain them, so it goes behind them.
+                            self.tasks.deferred_save_requests.push((
+                                net.handle_id(), site, name, std::time::Instant::now(),
+                            ));
                         } else if self.tasks.saving.is_some() {
                             if self.wb.document_signature_source.is_some() {
                                 if let Some(net) = self.net.as_ref() {
@@ -4420,12 +4485,52 @@ impl SheetApp {
                 net::NetEvent::Error(msg) => self.status = msg,
             }
         }
+        self.keep_queued_coverage(&mut seen_gen);
+        self.answer_deferred_save_requests();
         self.poll_guest_media(budget.map(|(ctx, _)| ctx));
         if !self.workspace.polling_parked_collab {
             self.drain_completed_transfer_moves();
         }
         if !prefetched && !self.workspace.polling_parked_collab {
             self.poll_parked_collab_tabs(None);
+        }
+    }
+
+    /// A change from the room raised the document generation while edits of this member still
+    /// wait in the queue. Nothing local was added, so sending the queue still shares everything.
+    pub(super) fn keep_queued_coverage(&mut self, seen_gen: &mut u64) {
+        if self.net.as_ref().is_some_and(|n| n.hosting) {
+            self.doc.collab.outbox.clear_pending_delegated_coverage();
+        }
+        if *seen_gen != self.doc_gen {
+            self.doc.collab.outbox.advance_pending_delegated_coverage_gen(
+                self.doc_uid,
+                *seen_gen,
+                self.doc_gen,
+            );
+            *seen_gen = self.doc_gen;
+        }
+    }
+
+    /// Requeue the save requests that had overtaken unapplied edits once those are in the workbook.
+    fn answer_deferred_save_requests(&mut self) {
+        if self.tasks.deferred_save_requests.is_empty() {
+            return;
+        }
+        let waiting = std::mem::take(&mut self.tasks.deferred_save_requests);
+        let Some(net) = self.net.as_ref().filter(|n| n.hosting) else { return };
+        let ready = net.current_watermark_cursor().is_some();
+        for (connection, site, name, since) in waiting {
+            if connection != net.handle_id() {
+                continue;
+            }
+            if ready {
+                net.requeue_save_request(site, name);
+            } else if since.elapsed() < std::time::Duration::from_secs(5) {
+                self.tasks.deferred_save_requests.push((connection, site, name, since));
+            } else {
+                net.reject_save_request(site, "主持人正在同步编辑，请稍后再保存。".into());
+            }
         }
     }
 
@@ -4614,6 +4719,7 @@ impl SheetApp {
         ctx: Option<&egui::Context>,
     ) {
         let mut any_hydrated = false;
+        self.doc.collab.fill_synced_pictures(self.doc_uid, &targets.parts, &bytes);
         if !targets.parts.is_empty()
             && self.wb.hydrate_picture_parts(&targets.parts, Arc::clone(&bytes)) > 0
         {
@@ -4711,6 +4817,11 @@ impl SheetApp {
                 continue;
             }
             if let Some(bytes) = guest_cache.get_verified(sha256, Some(*byte_len)) {
+                self.doc.collab.fill_synced_pictures(
+                    self.doc_uid,
+                    std::slice::from_ref(part),
+                    &bytes,
+                );
                 if self.wb.hydrate_picture_parts(std::slice::from_ref(part), bytes) > 0 {
                     hydrated_any = true;
                 }

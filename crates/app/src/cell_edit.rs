@@ -2332,7 +2332,7 @@ impl SheetApp {
         let _ = &mut base_formula;
         let link_count = self.wb.links.len();
         let delegated_eligible = self.tasks.saving.is_none()
-            && self.is_delegated_or_live_remote_guest()
+            && self.room_gets_edit(false)
             && self.only_shared_or_pending_outbox_edits();
         let rich_changes_empty = rich_changes.is_empty();
         self.caches.cf_inputs.grid.mark_cells_dirty(keys.iter().copied());

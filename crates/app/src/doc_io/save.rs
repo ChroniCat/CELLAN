@@ -126,6 +126,7 @@ pub(crate) fn receive_host_save_with_receipts(
             host.io_mut().0.wb.confirm_biff8_saved_tabs(digest);
         }
     }
+    answer_requested_save(host, clock, watermark_seq);
     // Phase B: After host receipt coverage has been checked and dirty flags cleared,
     // stamp persisted OOXML chart `(part, drawing)` and purge `deleted_charts` on guests
     // so subsequent guest edits/deletes/undos and failover takeovers match the saved `.xlsx`.
@@ -170,6 +171,32 @@ pub(crate) fn receive_host_save_with_receipts(
             }
         }
     }
+}
+
+/// The host saved everything that was there when this guest asked for it, but the workbook is
+/// still unsaved: the guest changed more since then, or holds something only it knows. Say so,
+/// instead of waiting for a save nobody asked for.
+fn answer_requested_save(host: &mut impl DocIoHost, clock: u64, watermark_seq: Option<u64>) {
+    {
+        let (c, _) = host.io_ref();
+        let (need_clock, need_wm) = c.doc.collab.delegated_save_covers;
+        let answered = c.doc.collab.delegated_save_pending.is_some_and(|(uid, _)| uid == c.doc_uid)
+            && c.wb.dirty
+            && c.tasks.saving.is_none()
+            && clock >= need_clock
+            && watermark_seq.map_or(need_wm == 0, |seq| seq >= need_wm);
+        if !answered {
+            return;
+        }
+    }
+    let shared = host.host_receipt_covers_workbook();
+    let (c, _) = host.io_mut();
+    c.doc.collab.delegated_save_pending = None;
+    *c.status = if shared {
+        "主持人已保存，之后的改动尚未保存".into()
+    } else {
+        "主持人已保存共享工作簿，但本机仍有主持人无法确认的本地改动，请使用「另存为」保留副本".into()
+    };
 }
 
 pub(crate) fn receive_host_save_with_watermark(
@@ -582,8 +609,7 @@ pub(crate) fn request_host_save<H: DocIoHost>(host: &mut H) -> bool {
     host.guest_send_audit_attest_before_save();
     let (c, _) = host.io_mut();
     if let Some(net) = c.net.as_ref() {
-        net.request_save();
-        c.doc.collab.delegated_save_pending = Some((doc_uid, std::time::Instant::now()));
+        c.doc.collab.request_host_save(doc_uid, net);
         *c.status = "已向主持人发送保存请求…".into();
         return true;
     }
@@ -895,9 +921,8 @@ pub(crate) fn save_committed<H: DocIoHost>(
         }
         let (c, _) = host.io_mut();
         if let Some(net) = c.net.as_ref() {
-            net.request_save();
+            c.doc.collab.request_host_save(*c.doc_uid, net);
             c.tasks.autosave_after_detach = Some(false);
-            c.doc.collab.delegated_save_pending = Some((*c.doc_uid, std::time::Instant::now()));
             *c.status = "正在保存…".into();
             return;
         }
@@ -4164,10 +4189,8 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                     let requested = match &mut c.workspace.tabs[idx] {
                         TabSlot::Active => {
                             if let Some(net) = &*c.net {
-                                net.request_save();
+                                c.doc.collab.request_host_save(uid, net);
                                 c.tasks.autosave_after_detach = Some(false);
-                                c.doc.collab.delegated_save_pending =
-                                    Some((uid, std::time::Instant::now()));
                                 true
                             } else {
                                 false
@@ -4175,10 +4198,8 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                         }
                         TabSlot::Parked(doc) => {
                             if let Some(net) = doc.core.net.as_ref() {
-                                net.request_save();
+                                doc.state.collab.request_host_save(uid, net);
                                 doc.core.tasks.autosave_after_detach = Some(false);
-                                doc.state.collab.delegated_save_pending =
-                                    Some((uid, std::time::Instant::now()));
                                 true
                             } else {
                                 false

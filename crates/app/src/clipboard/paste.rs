@@ -2128,7 +2128,7 @@ impl SheetApp {
             self.commit_cross_book_links(cb, before_links, was_shared_links);
         }
         let paste_delegated_eligible = self.tasks.saving.is_none()
-            && self.is_delegated_or_live_remote_guest()
+            && self.room_gets_edit(!paste_note_edit.is_empty())
             && self.only_shared_or_pending_outbox_edits()
             && !carry_cf
             && !carry_dv

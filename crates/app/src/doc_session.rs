@@ -714,6 +714,10 @@ pub(crate) struct DocCollabState {
     pub(crate) collab_ui_probe_path: Option<PathBuf>,
     /// 委托宿主保存等待状态
     pub(crate) delegated_save_pending: Option<(u64, Instant)>,
+    /// The user stopped sharing while a save was running. Leave once it is written.
+    pub(crate) leave_when_saved: bool,
+    /// Clock and watermark a save must reach to answer `delegated_save_pending`.
+    pub(crate) delegated_save_covers: (u64, u64),
     /// The source and tab identified by the host's lock card when joining.
     pub(crate) shared_client_source: Option<(u64, PathBuf)>,
     /// Latest document generation reached exclusively through replicated cell edits.
@@ -845,6 +849,26 @@ pub(crate) struct GuestRejoin {
 }
 
 impl DocCollabState {
+    /// The bytes of a shared picture arrived. The copy kept to recognise shared state gets them
+    /// too, or the picture would look like a change only this member has.
+    pub(crate) fn fill_synced_pictures(
+        &mut self,
+        doc_uid: u64,
+        parts: &[String],
+        bytes: &std::sync::Arc<Vec<u8>>,
+    ) {
+        for ((uid, _), meta) in &mut self.synced_structural_meta {
+            if *uid != doc_uid {
+                continue;
+            }
+            for pic in meta.pictures.iter_mut().flatten() {
+                if pic.data.is_none() && parts.contains(&pic.part) {
+                    pic.data = Some(std::sync::Arc::clone(bytes));
+                }
+            }
+        }
+    }
+
     pub(crate) fn new_blank() -> Self {
         let now = Instant::now();
         Self {
@@ -890,6 +914,8 @@ impl DocCollabState {
             collab_ui_probe_rx: None,
             collab_ui_probe_path: None,
             delegated_save_pending: None,
+            leave_when_saved: false,
+            delegated_save_covers: (0, 0),
             shared_client_source: None,
             shared_cell_generation: None,
             synced_layout_revs: HashMap::new(),

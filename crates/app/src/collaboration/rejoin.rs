@@ -341,6 +341,93 @@ impl SheetApp {
         self.stash_own_ops_for_rejoin_at(coord);
     }
 
+    /// Cells of this member that the host confirmed neither before `acked` nor in a room change,
+    /// whether they are still queued here or already sent. A sort is confirmed on its own.
+    fn unconfirmed_own_ops(&self, acked: u64) -> Vec<&std::sync::Arc<sheetcore::sync::Op>> {
+        let Some(peer) = self.doc.collab.peer.as_ref() else { return Vec::new() };
+        let sorts = normalize_sort_clock_ranges(
+            self.net.as_ref().map(|n| n.sort_clock_ranges()).unwrap_or_default(),
+        );
+        peer.cells
+            .values()
+            .filter(|op| {
+                // ts = 1 是宿主播种的磁盘基准格；ts <= acked 已由宿主确认提交，均不属于待补发的断线编辑
+                if op.site != peer.site || op.ts <= 1 || op.ts <= acked {
+                    return false;
+                }
+                let i = sorts.partition_point(|(first, _)| *first <= op.ts);
+                !(i > 0 && op.ts < sorts[i - 1].1)
+                    && !self.doc.collab.shift_intro.is_committed_shift_ts(op.ts)
+            })
+            .collect()
+    }
+
+    /// Cells already sent when another member moved rows, columns or sheets. `acked` is what the
+    /// host had confirmed before that change, so it refuses these at their old positions.
+    pub(super) fn cells_overtaken_by_move(&self, acked: u64) -> Vec<sheetcore::sync::Op> {
+        if self.net.as_ref().is_none_or(|n| n.hosting)
+            || self.doc.collab.in_snapshot
+            || self.doc.collab.outbox.newest_cell_ts() <= acked
+        {
+            return Vec::new();
+        }
+        let queued = self.doc.collab.outbox.queued_guest_timestamps(self.doc_uid);
+        self.unconfirmed_own_ops(acked)
+            .into_iter()
+            .filter(|op| !queued.contains(&op.ts))
+            .map(|op| op.as_ref().clone())
+            .collect()
+    }
+
+    /// Send those cells again from where the move put them. The ones it removed or replaced are
+    /// kept as conflict drafts. Call it after the move was acknowledged to the host.
+    pub(super) fn resend_overtaken_cells(&mut self, sent: Vec<sheetcore::sync::Op>) {
+        if sent.is_empty() {
+            return;
+        }
+        let mut lost: std::collections::HashMap<u64, sheetcore::sync::Op> =
+            sent.into_iter().map(|op| (op.ts, op)).collect();
+        let Some(peer) = self.doc.collab.peer.as_ref() else { return };
+        let keys: Vec<(usize, u32, u32)> = peer
+            .cells
+            .values()
+            .filter(|op| op.site == peer.site && lost.contains_key(&op.ts))
+            .map(|op| (op.sheet, op.row, op.col))
+            .collect();
+        for op in peer.cells.values() {
+            if op.site == peer.site {
+                lost.remove(&op.ts);
+            }
+        }
+        if !keys.is_empty() {
+            self.enqueue_collab_cell_ops(&keys);
+            let clock = self.doc.collab.peer.as_ref().map_or(0, |p| p.clock);
+            self.doc.collab.outbox.require_batch_ack(clock);
+            // The save asked for before the move would miss these cells.
+            if self.doc.collab.delegated_save_pending.is_some_and(|(uid, _)| uid == self.doc_uid) {
+                self.drain_collab_outbox_all();
+                if let Some(net) = self.net.as_ref() {
+                    self.doc.collab.request_host_save(self.doc_uid, net);
+                }
+            }
+        }
+        if !lost.is_empty() {
+            let coord = self.current_outbox_coord();
+            let count = lost.len();
+            for op in lost.values() {
+                self.archive_cancelled_offline_op(
+                    coord.room_id.clone(),
+                    coord.epoch,
+                    op,
+                    "所在位置已被他人改动".into(),
+                );
+            }
+            self.set_status_warn(format!(
+                "他人刚改动了工作表的行列或位置，你刚输入的 {count} 处内容没有保留，可在冲突草稿中查看"
+            ));
+        }
+    }
+
     pub(crate) fn stash_own_ops_for_rejoin_at(&mut self, coord: cell_shift::OutboxCoord) {
         if self.net.as_ref().is_some_and(|n| n.hosting) {
             return;
@@ -364,28 +451,13 @@ impl SheetApp {
                 }
             }
         }
-        let Some(peer) = self.doc.collab.peer.as_ref() else { return };
-        // ts = 1 是宿主播种的磁盘基准格；ts <= acked_ts 已由宿主确认提交，均不属于待补发的断线编辑
-        let sorts = normalize_sort_clock_ranges(
-            self.net.as_ref().map(|n| n.sort_clock_ranges()).unwrap_or_default(),
-        );
         let pre_shift_stale_ts = self.doc.collab.shift_intro.pre_shift_stale_ts;
         // A live shift has already isolated the conflicting queue entries.
         // The surviving, never-submitted cells are valid in the new epoch.
         let unsent = self.doc.collab.outbox.queued_guest_timestamps(uid);
         let mut stale_pre_shift_ops: Vec<sheetcore::sync::Op> = Vec::new();
         let mut mine: Vec<sheetcore::sync::Op> = Vec::new();
-        for op in peer.cells.values() {
-            if op.site != peer.site || op.ts <= 1 || op.ts <= acked_ts {
-                continue;
-            }
-            if self.doc.collab.shift_intro.is_committed_shift_ts(op.ts) {
-                continue;
-            }
-            let i = sorts.partition_point(|(first, _)| *first <= op.ts);
-            if i > 0 && op.ts < sorts[i - 1].1 {
-                continue;
-            }
+        for op in self.unconfirmed_own_ops(acked_ts) {
             if pre_shift_stale_ts > 0 && op.ts <= pre_shift_stale_ts && !unsent.contains(&op.ts) {
                 stale_pre_shift_ops.push(op.as_ref().clone());
                 continue;
@@ -1417,6 +1489,7 @@ impl SheetApp {
                         }
                         if let Some(net) = self.net.as_ref() {
                             for chunk in to_send.chunks(sheetcore::sync::LIVE_OP_BATCH) {
+                                self.doc.collab.outbox.note_cells_sent(chunk.last().map_or(0, |op| op.ts));
                                 net.broadcast_ops(chunk.to_vec());
                             }
                         }

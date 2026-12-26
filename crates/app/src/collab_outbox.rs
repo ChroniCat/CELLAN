@@ -358,8 +358,13 @@ pub(crate) struct CollabOutbox {
     next_commit_seq: u64,
     /// Last delegated cell batch that must have reached the host before Saved.
     required_batch_ack: u64,
+    /// Newest timestamp among the cells queued or sent so far.
+    newest_cell_ts: u64,
     /// Multi-frame delegated coverage waiting for queued chunks of `(doc_uid, session_id)` to drain.
     pending_delegated_coverage: Option<PendingDelegatedCoverage>,
+    /// `(doc_uid, doc_gen)` up to which everything the room lacks waits here to be sent again
+    /// after a reconnect.
+    offline_coverage: Option<(u64, u64)>,
     deny_baseline: Option<u64>,
     /// O(1) mirror of `chunks.iter().map(op_count).sum()` (F32).
     pending_ops: usize,
@@ -390,6 +395,14 @@ impl CollabOutbox {
 
     pub(crate) fn batch_ack_satisfied(&self, acked: u64) -> bool {
         acked >= self.required_batch_ack
+    }
+
+    pub(crate) fn note_cells_sent(&mut self, ts: u64) {
+        self.newest_cell_ts = self.newest_cell_ts.max(ts);
+    }
+
+    pub(crate) fn newest_cell_ts(&self) -> u64 {
+        self.newest_cell_ts
     }
 
     pub(crate) fn confirm_saved_batches(&mut self) {
@@ -453,10 +466,29 @@ impl CollabOutbox {
         {
             pending.generation = next_gen;
         }
+        if self.offline_coverage == Some((doc_uid, prev_gen)) {
+            self.offline_coverage = Some((doc_uid, next_gen));
+        }
+    }
+
+    pub(crate) fn stage_offline_coverage(&mut self, doc_uid: u64, doc_gen: u64) {
+        self.offline_coverage = Some((doc_uid, doc_gen));
+    }
+
+    pub(crate) fn has_offline_coverage(&self, doc_uid: u64, doc_gen: u64) -> bool {
+        self.offline_coverage == Some((doc_uid, doc_gen))
+    }
+
+    /// Covered edits still queued for any session of this document.
+    pub(crate) fn has_staged_coverage(&self, doc_uid: u64, doc_gen: u64) -> bool {
+        self.pending_delegated_coverage
+            .as_ref()
+            .is_some_and(|p| p.doc_uid == doc_uid && p.generation == doc_gen)
     }
 
     pub(crate) fn clear_pending_delegated_coverage(&mut self) {
         self.pending_delegated_coverage = None;
+        self.offline_coverage = None;
     }
 
     /// Consume staged delegated coverage once all queued chunks for `(doc_uid, session_id)` have
@@ -747,6 +779,7 @@ impl CollabOutbox {
             ops.windows(2).all(|w| w[0].ts < w[1].ts || w[0].ts == u64::MAX),
             "CollabOutbox::enqueue_cells requires commit-time monotonically increasing Lamport timestamps"
         );
+        self.note_cells_sent(ops.last().map_or(0, |op| op.ts));
         let commit_seq = self.alloc_commit_seq();
         let mut iter = ops.into_iter();
         loop {
@@ -1590,6 +1623,7 @@ impl CollabOutbox {
         self.guest_session = None;
         self.required_batch_ack = 0;
         self.pending_delegated_coverage = None;
+        self.offline_coverage = None;
         self.rejoin_meta.clear();
         self.deny_baseline = None;
         dropped

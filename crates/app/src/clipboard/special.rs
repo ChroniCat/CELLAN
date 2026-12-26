@@ -1690,7 +1690,7 @@ impl SheetApp {
             && before_rules.is_none()
             && !policy.is_metadata_only()
             && self.tasks.saving.is_none()
-            && self.is_delegated_or_live_remote_guest()
+            && self.room_gets_edit(!pasted_all_note_edit.is_empty())
             && self.only_shared_or_pending_outbox_edits()
             && pasted_all_note_edit
                 .rich

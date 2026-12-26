@@ -4199,6 +4199,16 @@ impl SheetApp {
             && (self.is_delegated_collab_client() || self.wb.path.is_none())
     }
 
+    /// Whether the room gets the cells, formats and merges of the edit being made, now or after
+    /// a reconnect. Comments and links are only sent while connected.
+    pub(crate) fn room_gets_edit(&self, with_notes: bool) -> bool {
+        self.is_delegated_or_live_remote_guest()
+            || (!with_notes
+                && self.doc.collab.peer.is_some()
+                && crate::collab_session::awaits_rejoin(self.net.as_ref(), &self.doc.collab)
+                && (self.wb.path.is_none() || self.is_shared_client_source()))
+    }
+
     pub(crate) fn only_shared_or_pending_outbox_edits(&self) -> bool {
         crate::collab_session::doc_only_shared_or_pending_outbox_edits(
             self.doc_uid,
@@ -4367,7 +4377,7 @@ impl SheetApp {
         let prior_seq = (broadcast_touched && !defer_recalc
             // A pending local save has provisionally cleared the dirty flag.
             && self.tasks.saving.is_none()
-            && self.is_delegated_or_live_remote_guest()
+            && self.room_gets_edit(false)
             && self.only_shared_or_pending_outbox_edits())
             .then(|| self.doc.collab.outbox.latest_commit_seq());
         let delivery = self.local_tx_delivery_state();
@@ -4601,7 +4611,7 @@ impl SheetApp {
         let after_id = self.undo.top_undo_id();
         let pre_broadcast = crate::collab_session::take_delegated_pre_broadcast_cell_action();
         let delegated_eligible = self.tasks.saving.is_none()
-            && self.is_delegated_or_live_remote_guest()
+            && self.room_gets_edit(note_sync.is_some())
             && self.only_shared_or_pending_outbox_edits();
         let note_cov_before = if delegated_eligible
             && let Some(note_edit) = note_sync.as_ref()
@@ -4900,6 +4910,9 @@ impl SheetApp {
                 .enqueue_sheet_meta(self.doc_uid, &session_id, sheet, kind);
         if was_empty && live {
             self.drain_committed_outbox();
+        }
+        if crate::collab_session::awaits_rejoin(self.net.as_ref(), &self.doc.collab) {
+            crate::collab_session::abandon_delegated_post_commit_sync(&mut self.doc.collab);
         }
         crate::collab_session::finish_delegated_post_commit_sync_step(
             self.doc_uid,

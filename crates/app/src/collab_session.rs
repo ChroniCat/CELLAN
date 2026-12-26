@@ -319,6 +319,14 @@ pub(crate) fn is_live_collab_guest_session(
         && !collab.in_snapshot
 }
 
+/// Whether this member lost the connection to a room it had joined, so that its cells, formats
+/// and merges are queued until it is back.
+pub(crate) fn awaits_rejoin(net: Option<&net::Net>, collab: &DocCollabState) -> bool {
+    net.is_some_and(|n| {
+        !n.hosting && !collab.in_snapshot && (collab.room_lost || (!n.is_live() && collab.joined_doc))
+    })
+}
+
 /// Advance `shared_cell_generation` to `(doc_uid, doc_gen)` after a confirmed remote or
 /// broadcast-backed delegated edit when the workbook was previously clean or shared-only.
 pub(crate) fn preserve_shared_cell_generation(
@@ -347,6 +355,9 @@ pub(crate) fn doc_only_shared_or_pending_outbox_edits(
                     &n.outbox_session_id(),
                 )
             }))
+        || (awaits_rejoin(net, collab)
+            && (collab.outbox.has_offline_coverage(doc_uid, doc_gen)
+                || collab.outbox.has_staged_coverage(doc_uid, doc_gen)))
 }
 
 /// Record the layouts a guest's pivot edit shares with the room. Call it right after the edit was
@@ -404,6 +415,7 @@ pub(crate) fn drop_pending_pivots(collab: &mut DocCollabState, local_lost: bool)
 ///   cell ops were signed) and advance `shared_cell_generation` immediately.
 /// - If chunks remain queued in `collab.outbox` (multi-frame budget > 8,192 ops), stage pending
 ///   coverage bound to `(doc_uid, session_id, doc_gen)` so it promotes once `outbox` empties.
+/// - Without a connection, remember that the queue holds the edit. Rejoining sends it.
 pub(crate) fn certify_delegated_edit(
     doc_uid: u64,
     doc_gen: u64,
@@ -411,6 +423,10 @@ pub(crate) fn certify_delegated_edit(
     collab: &mut DocCollabState,
     sent_cell_ops: bool,
 ) -> bool {
+    if awaits_rejoin(net, collab) && collab.peer.is_some() {
+        collab.outbox.stage_offline_coverage(doc_uid, doc_gen);
+        return true;
+    }
     let Some(net) = net.filter(|_| is_live_collab_guest_session(net, collab)) else {
         return false;
     };
@@ -782,6 +798,27 @@ pub(crate) fn arm_delegated_post_commit_sync(
     });
 }
 
+/// The rest of this commit reaches the room only if nothing else changes there meanwhile, so the
+/// commit does not count as shared.
+pub(crate) fn abandon_delegated_post_commit_sync(collab: &mut DocCollabState) {
+    DELEGATED_COMMIT_SCOPE.with(|slot| {
+        if let Some(DelegatedCommitScope::PostCommitSync {
+            armed: true, sent_cell_ops, doc_uid, expected_gen, prev_shared_gen, ..
+        }) = slot.get()
+        {
+            collab.outbox.clear_pending_delegated_coverage();
+            slot.set(Some(DelegatedCommitScope::PostCommitSync {
+                eligible: false,
+                armed: true,
+                sent_cell_ops,
+                doc_uid,
+                expected_gen,
+                prev_shared_gen,
+            }));
+        }
+    });
+}
+
 /// Update `collab.shared_cell_generation` (or stage pending outbox coverage when chunks exceed
 /// the single-frame drain budget) during a `PostCommitSync` scope.
 pub(crate) fn finish_delegated_post_commit_sync_step(
@@ -808,7 +845,9 @@ pub(crate) fn finish_delegated_post_commit_sync_step(
         }
         let total_cell_ops = prev_cell_ops || sent_cell_ops;
         let cell_ack_ready = !total_cell_ops || collab.peer.is_some();
-        if !cell_ack_ready || !is_live_collab_guest_session(net, collab) {
+        if !cell_ack_ready
+            || !(is_live_collab_guest_session(net, collab) || awaits_rejoin(net, collab))
+        {
             collab.shared_cell_generation = prev_shared_gen;
             collab.outbox.clear_pending_delegated_coverage();
             slot.set(Some(DelegatedCommitScope::PostCommitSync {

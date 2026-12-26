@@ -1,7 +1,7 @@
 //! Exercise the real tab and save handlers without creating a native window.
 
 #[path = "sharing_fixes_tests.rs"]
-mod sharing_fixes_tests;
+pub(crate) mod sharing_fixes_tests;
 
 #[path = "fault_matrix_tests.rs"]
 mod fault_matrix_tests;
@@ -13,7 +13,7 @@ use super::*;
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
-fn app() -> Box<SheetApp> {
+pub(super) fn app() -> Box<SheetApp> {
     SheetApp::new_with_context(&egui::Context::default(), None)
 }
 
@@ -541,7 +541,7 @@ fn room_password_belongs_to_its_workbook_tab() {
     assert_eq!(app.doc.collab.room_password, "second-room");
 }
 
-fn book(number: f64) -> Workbook {
+pub(super) fn book(number: f64) -> Workbook {
     let mut wb = Workbook::new_blank();
     put(&mut wb, number);
     wb.dirty = false;
@@ -2914,7 +2914,7 @@ fn review_183_join_guest(site: u32, name: &str, port: u16, pw: &str, host: &mut 
     g
 }
 
-fn review_183_poll_until(
+pub(super) fn review_183_poll_until(
     peers: &mut [&mut SheetApp],
     timeout_ms: u64,
     label: &str,
