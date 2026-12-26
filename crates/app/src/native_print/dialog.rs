@@ -82,9 +82,27 @@ fn device_name(bytes: &[u8]) -> Result<String> {
     Ok(String::from_utf16(&words[..end])?)
 }
 
+/// Asks the driver for the settings the dialog starts with. The driver may wait for a printer that
+/// does not answer, so this belongs on a worker. `None` lets the dialog use its own defaults.
+pub fn prepare_print_dialog(opts: &NativePrintOptions, media: (u16, bool)) -> Option<Vec<u8>> {
+    if opts.printer.is_empty() {
+        return None;
+    }
+    // Allow the user to select another queue even if the previous driver is offline.
+    win_gdi::build_devmode(&opts.printer, Some(media), opts)
+        .or_else(|_| win_gdi::build_devmode(&opts.printer, None, opts))
+        .ok()
+}
+
+/// Whether a window of this thread is in front, so that the dialog has an owner.
+pub fn can_open_dialog() -> bool {
+    !unsafe { GetActiveWindow() }.is_null()
+}
+
+/// Shows the dialog on the calling thread with settings from [`prepare_print_dialog`].
 pub fn system_print_dialog(
     opts: &NativePrintOptions,
-    media: (u16, bool),
+    prepared: Option<&[u8]>,
 ) -> Result<Option<DialogSelection>> {
     let owner = unsafe { GetActiveWindow() };
     ensure!(!owner.is_null(), "请先激活 CELLAN 窗口");
@@ -107,14 +125,14 @@ pub fn system_print_dialog(
     });
     if !opts.printer.is_empty() {
         dialog.0.hDevNames = movable(&printer_names(&opts.printer)?)?;
-        // Allow the user to select another queue even if the previous driver is offline.
-        if let Ok(mode) = win_gdi::build_devmode(&opts.printer, Some(media), opts)
-            .or_else(|_| win_gdi::build_devmode(&opts.printer, None, opts))
-        {
-            dialog.0.hDevMode = movable(&mode)?;
+        if let Some(mode) = prepared {
+            dialog.0.hDevMode = movable(mode)?;
         }
     }
-    let hr = unsafe { PrintDlgExW(&mut dialog.0) };
+    let hr = {
+        let _wait = crate::slow_frame::Wait::NativeDialog.begin();
+        unsafe { PrintDlgExW(&mut dialog.0) }
+    };
     ensure!(hr >= 0, "无法显示系统打印对话框（HRESULT 0x{hr:08X}）");
     if dialog.0.dwResultAction == PD_RESULT_CANCEL {
         return Ok(None);
@@ -216,7 +234,10 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
             });
-            let answer = super::system_print_dialog(&opts, (9, false));
+            let answer = super::system_print_dialog(
+                &opts,
+                super::prepare_print_dialog(&opts, (9, false)).as_deref(),
+            );
             stop.store(true, std::sync::atomic::Ordering::Release);
             closer.join().unwrap();
             DestroyWindow(owner);

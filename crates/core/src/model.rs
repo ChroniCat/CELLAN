@@ -4185,6 +4185,20 @@ impl Sheet {
         }
     }
 
+    /// Install cells written by a worker into a snapshot this sheet still matches. Everything
+    /// [`Self::set`] and [`Self::set_style`] touch comes along.
+    pub fn take_pasted_cells(&mut self, result: &mut Self) {
+        let formulas_changed = self.formula_revision != result.formula_revision;
+        self.take_reorder_changes(result);
+        std::mem::swap(&mut self.overwritten_vm, &mut result.overwritten_vm);
+        if self.spill_shapes != result.spill_shapes {
+            std::mem::swap(&mut self.spill_shapes, &mut result.spill_shapes);
+        }
+        if formulas_changed {
+            self.bump_formula_revision();
+        }
+    }
+
     /// Merge concurrent edits into staged replacement pages. Changed target values
     /// survive and are excluded from the undo/broadcast transaction. A whole-row
     /// format change or a large intervening edit is cheaper to restage off-thread.
@@ -7477,6 +7491,128 @@ pub struct MediaPackageSource {
     pub enc_password: Option<String>,
 }
 
+/// The packages a workbook's unloaded parts can be read from, in the order they are tried.
+/// Independent of the `Workbook`, so opening them can happen on a worker.
+#[derive(Clone)]
+pub struct MediaPackages {
+    office: Option<std::sync::Arc<crate::office_compat::Source>>,
+    decrypted: Option<PathBuf>,
+    path: Option<PathBuf>,
+    base: Option<std::sync::Arc<BasePackage>>,
+    password: Option<String>,
+}
+
+/// Tells whether two [`MediaPackages`] name the same files, without keeping temporary ones alive.
+#[derive(Clone)]
+pub struct MediaPackagesId {
+    office: std::sync::Weak<crate::office_compat::Source>,
+    decrypted: Option<PathBuf>,
+    path: Option<PathBuf>,
+    base: std::sync::Weak<BasePackage>,
+    password: Option<String>,
+}
+
+impl PartialEq for MediaPackagesId {
+    fn eq(&self, other: &Self) -> bool {
+        self.office.ptr_eq(&other.office)
+            && self.base.ptr_eq(&other.base)
+            && self.decrypted == other.decrypted
+            && self.path == other.path
+            && self.password == other.password
+    }
+}
+
+impl MediaPackages {
+    pub fn id(&self) -> MediaPackagesId {
+        MediaPackagesId {
+            office: self.office.as_ref().map(std::sync::Arc::downgrade).unwrap_or_default(),
+            decrypted: self.decrypted.clone(),
+            path: self.path.clone(),
+            base: self.base.as_ref().map(std::sync::Arc::downgrade).unwrap_or_default(),
+            password: self.password.clone(),
+        }
+    }
+
+    /// Whether there is no package at all, as in a workbook that was never saved.
+    pub fn is_empty(&self) -> bool {
+        self.office.is_none()
+            && self.decrypted.is_none()
+            && self.path.is_none()
+            && self.base.is_none()
+    }
+
+    /// Open the first readable package. Reads the disk, and may decrypt or wait for a copy
+    /// that is still being written.
+    pub fn open(&self) -> Option<crate::pic::MediaZipSource> {
+        use crate::pic::MediaZipSource;
+        let plain = [
+            self.office.as_ref().and_then(|s| s.normalized_path()),
+            self.decrypted.as_deref(),
+            self.path.as_deref(),
+        ];
+        if let Some(src) = plain.into_iter().flatten().find_map(MediaZipSource::open_file) {
+            return Some(src);
+        }
+        let password = self.password.as_deref();
+        if let Some(path) = self.base.as_ref().and_then(|b| b.ready_path())
+            && let Some(src) = MediaZipSource::open_path_with_optional_password(&path, password)
+        {
+            return Some(src);
+        }
+        MediaZipSource::open_encrypted_ole(self.path.as_deref()?, password?)
+    }
+
+    /// Look for `parts` in the package. The drawings are read only for names it does not contain.
+    pub fn find_pictures(&self, parts: &std::collections::BTreeSet<String>) -> PackagePictures {
+        let Some(mut src) = self.open() else {
+            return PackagePictures { opened: false, stored: Default::default(), linked: None };
+        };
+        let stored = src.part_names();
+        let linked = parts.iter().any(|part| !stored.contains(part)).then(|| {
+            let mut linked = std::collections::HashSet::new();
+            for rels in &stored {
+                let Some(drawing) = rels
+                    .strip_prefix("xl/drawings/_rels/")
+                    .and_then(|name| name.strip_suffix(".rels"))
+                else {
+                    continue;
+                };
+                let xml = src
+                    .read_part(rels, 16 << 20)
+                    .and_then(|b| Some(crate::xlsx::patch_xml_text(&b, rels).ok()?.into_owned()));
+                if let Some(xml) = xml {
+                    let drawing = format!("xl/drawings/{drawing}");
+                    linked.extend(crate::pic_write::image_parts(&xml, &drawing).into_values());
+                }
+            }
+            linked
+        });
+        PackagePictures { opened: true, stored, linked }
+    }
+}
+
+/// What [`MediaPackages::find_pictures`] saw, able to answer for other pictures later.
+pub struct PackagePictures {
+    opened: bool,
+    stored: std::collections::HashSet<String>,
+    /// Names the drawings link to, whether or not the package contains them. Read on demand.
+    linked: Option<std::collections::HashSet<String>>,
+}
+
+impl PackagePictures {
+    /// Whether saving can take this picture from the package. `None` when the drawings, not read
+    /// so far, have to tell.
+    pub fn holds(&self, part: &str) -> Option<bool> {
+        if !self.opened {
+            return Some(false);
+        }
+        if self.stored.contains(part) {
+            return Some(true);
+        }
+        self.linked.as_ref().map(|linked| linked.contains(part))
+    }
+}
+
 /// Read-only snapshot of all picture and `cell_images` media references in a `Workbook`
 /// for populating a host-side room media whitelist without mutating `Workbook`.
 #[derive(Clone, Debug, Default)]
@@ -7536,38 +7672,31 @@ impl Workbook {
     /// Open a reusable single-open `MediaZipSource` for batch-indexing or batch-reading media parts
     /// (plain ZIP, `decrypted`, `office_source`, `base_package`, or once-decrypted encrypted OLE).
     pub fn open_media_zip_source(&self) -> Option<crate::pic::MediaZipSource> {
-        if let Some(path) = self
-            .office_source
-            .as_ref()
-            .and_then(|s| s.normalized_path())
-            && let Some(src) = crate::pic::MediaZipSource::open_file(path)
-        {
-            return Some(src);
+        self.media_packages().open()
+    }
+
+    /// The packages holding this workbook's unloaded parts, for a worker to open. Reads nothing.
+    pub fn media_packages(&self) -> MediaPackages {
+        MediaPackages {
+            office: self.office_source.clone(),
+            decrypted: self.decrypted.clone(),
+            path: self.path.clone(),
+            base: self.base_package.clone(),
+            password: self
+                .source_encryption
+                .as_ref()
+                .or(self.encryption.as_ref())
+                .map(|e| e.password.clone()),
         }
-        if let Some(path) = self.decrypted.as_ref()
-            && let Some(src) = crate::pic::MediaZipSource::open_file(path)
-        {
-            return Some(src);
-        }
-        if let Some(path) = self.path.as_deref()
-            && let Some(src) = crate::pic::MediaZipSource::open_file(path)
-        {
-            return Some(src);
-        }
-        let enc_pw = self
-            .source_encryption
-            .as_ref()
-            .or(self.encryption.as_ref())
-            .map(|e| e.password.as_str());
-        if let Some(path) = self.base_package.as_ref().and_then(|b| b.ready_path())
-            && let Some(src) =
-                crate::pic::MediaZipSource::open_path_with_optional_password(&path, enc_pw)
-        {
-            return Some(src);
-        }
-        let path = self.path.as_deref()?;
-        let pw = enc_pw?;
-        crate::pic::MediaZipSource::open_encrypted_ole(path, pw)
+    }
+
+    /// Part names of the floating pictures whose bytes are not in memory. Reads nothing.
+    pub fn unloaded_picture_parts(&self) -> impl Iterator<Item = &str> {
+        self.sheets
+            .iter()
+            .flat_map(|sh| &sh.pictures)
+            .filter(|pic| pic.data.is_none())
+            .map(|pic| pic.part.as_str())
     }
 
     /// 读取浮动图片的原始字节：优先内存 `pic.data`，其次普通 `.xlsx`/解密缓存/基准包 ZIP，最后尝试使用当前打开密码解密加密 OLE 容器。
@@ -7703,41 +7832,13 @@ impl Workbook {
     /// Pictures the opened package itself names without containing them (Excel leaves such links
     /// behind) are not missing: nobody can send them, and saving keeps the link as it is.
     pub fn unhydrated_picture_parts(&self) -> Vec<String> {
-        let mut need_check = std::collections::BTreeSet::new();
-        for sh in &self.sheets {
-            for pic in &sh.pictures {
-                if pic.data.is_none() {
-                    need_check.insert(pic.part.clone());
-                }
-            }
+        let mut parts: std::collections::BTreeSet<String> =
+            self.unloaded_picture_parts().map(str::to_owned).collect();
+        if !parts.is_empty() {
+            let found = self.media_packages().find_pictures(&parts);
+            parts.retain(|part| found.holds(part) != Some(true));
         }
-        if need_check.is_empty() {
-            return Vec::new();
-        }
-        if let Some(mut src) = self.open_media_zip_source() {
-            let local_parts = src.part_names();
-            need_check.retain(|p| !local_parts.contains(p));
-            for rels in &local_parts {
-                if need_check.is_empty() {
-                    break;
-                }
-                let Some(drawing) = rels
-                    .strip_prefix("xl/drawings/_rels/")
-                    .and_then(|name| name.strip_suffix(".rels"))
-                else {
-                    continue;
-                };
-                let xml = src.read_part(rels, 16 << 20).and_then(|b| Some(crate::xlsx::patch_xml_text(&b, rels).ok()?.into_owned()));
-                for part in xml
-                    .map(|xml| crate::pic_write::image_parts(&xml, &format!("xl/drawings/{drawing}")))
-                    .into_iter()
-                    .flat_map(|parts| parts.into_values())
-                {
-                    need_check.remove(&part);
-                }
-            }
-        }
-        need_check.into_iter().collect()
+        parts.into_iter().collect()
     }
 
     /// Remove any floating pictures that lack both in-memory bytes and a local backing package part

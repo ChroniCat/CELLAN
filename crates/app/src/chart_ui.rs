@@ -2427,7 +2427,7 @@ impl SheetApp {
                 .collect();
             format!("{clean}.png")
         };
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::native_dialog::FileDialog::new()
             .add_filter(pick("PNG 高清图片", "PNG Image"), &["png"])
             .set_file_name(&default_name)
             .save_file()
@@ -3192,7 +3192,7 @@ impl SheetApp {
                 .collect();
             format!("{clean}.svg")
         };
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::native_dialog::FileDialog::new()
             .add_filter(pick("矢量图 SVG", "SVG Vector Image"), &["svg"])
             .set_file_name(&default_name)
             .save_file()

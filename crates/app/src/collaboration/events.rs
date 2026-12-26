@@ -4954,7 +4954,7 @@ impl SheetApp {
             return;
         }
         if self.doc.collab.media.failed_count() > 0
-            || !doc_io::save::unhydrated_remote_picture_parts(&self.wb).is_empty()
+            || self.tasks.pictures.known(&self.wb) == doc_io::pictures::PictureState::Missing
             || self.doc.collab.media.has_unhydrated_remote_dispimg(&self.wb)
         {
             self.status = "部分远端图片未能同步完成，已取消另存以避免生成缺图工作簿".into();
@@ -7291,6 +7291,8 @@ mod ocr_media_collab_tests {
         // 1) start_document_save_to must block unhydrated remote picture even when wb.path.is_some()!
         let out_copy = env.path("must_not_save_c8.xlsx");
         let target = sheetcore::xlsx::SaveTarget::new_file(&out_copy).unwrap();
+        app.tasks.pictures.state(&app.wb);
+        app.tasks.pictures.settle();
         let err = crate::doc_io::save::start_document_save_to(
             &mut app.wb,
             &mut app.tasks,

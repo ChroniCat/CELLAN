@@ -1,5 +1,7 @@
 //! Sparse and deferred range paste, including background XMLSS results.
 
+use super::foreign::{self, Copied, Hold, PasteCommand, Reading, Stamp, Wants};
+use crate::office_clipboard::RawTextRead;
 use crate::{sheet_edit_target::SheetEditTarget, SheetApp};
 use sheetcore::transfer::{
     CellTransferPlan, CellTransferPolicy, MappedRows, SourceAxis, TransferExecutionStrategy,
@@ -19,10 +21,12 @@ pub(super) enum BackgroundPastePayload {
     Html(crate::office_clipboard::OfficeBlock),
     HtmlTruncated(crate::office_clipboard::HtmlLimitKind),
     Tsv(super::text::ClipTable),
+    /// A large table that is already written into a snapshot of the sheet.
+    Landed(super::text::ClipTable, Box<super::landing::Landed>),
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct PasteSpecialBgConfig {
+pub(crate) struct PasteSpecialBgConfig {
     pub(super) ps_kind: u8,
     pub(super) ps_op: u8,
     pub(super) ps_transpose: bool,
@@ -32,8 +36,10 @@ pub(super) struct PasteSpecialBgConfig {
 enum BackgroundPasteReceiver {
     Xmlss(mpsc::Receiver<ParsedPaste>),
     Payload(mpsc::Receiver<Result<BackgroundPastePayload, String>>),
-    ReadyTsv(super::text::ClipTable),
+    ReadyTsv(super::text::ClipTable, Option<Box<super::landing::Landed>>),
     ForceExternal,
+    /// Another program is still preparing what it copied.
+    Reading(Reading),
 }
 
 pub(crate) struct BackgroundPaste {
@@ -43,6 +49,9 @@ pub(crate) struct BackgroundPaste {
     gate: crate::bg_gate::CoordGate,
     values_only: bool,
     special: Option<PasteSpecialBgConfig>,
+    /// Newest local change when the paste was asked for, kept when the data comes from another
+    /// program. The paste belongs before every later change, so with one it is dropped.
+    before_edit: Option<Option<u64>>,
     result: BackgroundPasteReceiver,
 }
 
@@ -50,14 +59,23 @@ impl BackgroundPaste {
     pub(crate) fn is_pending(&self) -> bool {
         !matches!(
             self.result,
-            BackgroundPasteReceiver::ReadyTsv(_) | BackgroundPasteReceiver::ForceExternal
+            BackgroundPasteReceiver::ReadyTsv(..) | BackgroundPasteReceiver::ForceExternal
         )
     }
 
-    pub(super) fn ready_tsv(
-        app: &SheetApp,
-        table: super::text::ClipTable,
-    ) -> Self {
+    pub(super) fn is_reading(&self) -> bool {
+        matches!(self.result, BackgroundPasteReceiver::Reading(_))
+    }
+
+    pub(super) fn reading(app: &SheetApp, reading: Reading) -> Self {
+        Self {
+            before_edit: Some(app.undo.top_undo_id()),
+            ..Self::here(app, BackgroundPasteReceiver::Reading(reading))
+        }
+    }
+
+    /// A paste into the current selection.
+    fn here(app: &SheetApp, result: BackgroundPasteReceiver) -> Self {
         let gate = crate::bg_gate::CoordGate::sheet(app.doc_uid, &app.wb, app.sheet_idx)
             .unwrap_or_else(|| crate::bg_gate::CoordGate::workbook(app.doc_uid, &app.wb));
         Self {
@@ -67,17 +85,29 @@ impl BackgroundPaste {
             gate,
             values_only: false,
             special: None,
-            result: BackgroundPasteReceiver::ReadyTsv(table),
+            // Parsing what was read is still the same paste.
+            before_edit: foreign::is_ordered().then(|| app.undo.top_undo_id()),
+            result,
         }
     }
 
-    pub(super) fn take_ready_tsv(slot: &mut Option<Self>) -> Option<super::text::ClipTable> {
+    pub(super) fn ready_tsv(
+        app: &SheetApp,
+        table: super::text::ClipTable,
+        landed: Option<Box<super::landing::Landed>>,
+    ) -> Self {
+        Self::here(app, BackgroundPasteReceiver::ReadyTsv(table, landed))
+    }
+
+    pub(super) fn take_ready_tsv(
+        slot: &mut Option<Self>,
+    ) -> Option<(super::text::ClipTable, Option<Box<super::landing::Landed>>)> {
         if matches!(
             slot.as_ref().map(|p| &p.result),
-            Some(BackgroundPasteReceiver::ReadyTsv(_))
+            Some(BackgroundPasteReceiver::ReadyTsv(..))
         ) {
             match slot.take().map(|p| p.result) {
-                Some(BackgroundPasteReceiver::ReadyTsv(table)) => Some(table),
+                Some(BackgroundPasteReceiver::ReadyTsv(table, landed)) => Some((table, landed)),
                 _ => None,
             }
         } else {
@@ -86,17 +116,7 @@ impl BackgroundPaste {
     }
 
     pub(super) fn force_external(app: &SheetApp) -> Self {
-        let gate = crate::bg_gate::CoordGate::sheet(app.doc_uid, &app.wb, app.sheet_idx)
-            .unwrap_or_else(|| crate::bg_gate::CoordGate::workbook(app.doc_uid, &app.wb));
-        Self {
-            target: SheetEditTarget::current(app, app.sel),
-            sel_end: app.sel_end,
-            extra_sel: app.doc.view.extra_sel.clone(),
-            gate,
-            values_only: false,
-            special: None,
-            result: BackgroundPasteReceiver::ForceExternal,
-        }
+        Self::here(app, BackgroundPasteReceiver::ForceExternal)
     }
 
     pub(super) fn take_force_external(slot: &mut Option<Self>) -> bool {
@@ -202,16 +222,9 @@ impl PasteRows {
 impl SheetApp {
     pub(crate) fn begin_background_paste(&mut self, values_only: bool) -> mpsc::Sender<ParsedPaste> {
         let (tx, result) = mpsc::channel();
-        let gate = crate::bg_gate::CoordGate::sheet(self.doc_uid, &self.wb, self.sheet_idx)
-            .unwrap_or_else(|| crate::bg_gate::CoordGate::workbook(self.doc_uid, &self.wb));
         self.clipboard.bg_paste = Some(BackgroundPaste {
-            target: SheetEditTarget::current(self, self.sel),
-            sel_end: self.sel_end,
-            extra_sel: self.doc.view.extra_sel.clone(),
-            gate,
             values_only,
-            special: None,
-            result: BackgroundPasteReceiver::Xmlss(result),
+            ..BackgroundPaste::here(self, BackgroundPasteReceiver::Xmlss(result))
         });
         tx
     }
@@ -222,29 +235,154 @@ impl SheetApp {
         special: Option<PasteSpecialBgConfig>,
     ) -> mpsc::Sender<Result<BackgroundPastePayload, String>> {
         let (tx, result) = mpsc::channel();
-        let gate = crate::bg_gate::CoordGate::sheet(self.doc_uid, &self.wb, self.sheet_idx)
-            .unwrap_or_else(|| crate::bg_gate::CoordGate::workbook(self.doc_uid, &self.wb));
         self.clipboard.bg_paste = Some(BackgroundPaste {
-            target: SheetEditTarget::current(self, self.sel),
-            sel_end: self.sel_end,
-            extra_sel: self.doc.view.extra_sel.clone(),
-            gate,
             values_only,
             special,
-            result: BackgroundPasteReceiver::Payload(result),
+            ..BackgroundPaste::here(self, BackgroundPasteReceiver::Payload(result))
         });
         tx
     }
 
+    /// Writes a large text table on a worker. The paste command runs again with the result and
+    /// checks everything anew before it takes the cells over.
+    pub(super) fn write_text_in_background(
+        &mut self,
+        table: super::text::ClipTable,
+        target: sheetcore::matrix_write::MatrixTarget,
+        values_only: bool,
+    ) {
+        let (before, styles) = (self.wb.sheet(target.sheet).clone(), self.wb.styles.clone());
+        let tx = self.begin_background_paste_payload(values_only, None);
+        self.status = crate::i18n::pick(
+            "正在后台写入粘贴内容…（按 Esc 取消）",
+            "Writing the pasted cells in the background… (press Esc to cancel)",
+        )
+        .into();
+        crate::bg_gate::spawn_named("cellan-clipboard-land", move || {
+            let landed = Box::new(super::landing::Landed::write(&table, target, before, styles));
+            let _ = tx.send(Ok(BackgroundPastePayload::Landed(table, landed)));
+        });
+    }
+
+    /// Starts reading another program's copy for `command`. `true`: the command is waiting for
+    /// it, so the caller stops here. `false`: the clipboard can be read right away.
+    pub(crate) fn paste_waits_for_clipboard(&mut self, command: impl FnOnce() -> PasteCommand) -> bool {
+        if foreign::running() || !foreign::copied_elsewhere() {
+            return false;
+        }
+        if self.clipboard.bg_paste.as_ref().is_some_and(BackgroundPaste::is_reading) {
+            self.set_status_warn(crate::i18n::pick(
+                "上一次粘贴还在读取剪贴板，请稍候；按 Esc 可取消",
+                "The previous paste is still reading the clipboard; press Esc to cancel it",
+            ));
+            return true;
+        }
+        let command = command();
+        // A copy made here can only be told apart by its text when no number was kept for it.
+        let compares = self.clipboard.clip.is_some() && self.clipboard.clip_seq.is_none();
+        let wants = match &command {
+            PasteCommand::Paste { values_only, .. } => {
+                Wants { html: !values_only, text: compares, ..Wants::TABLES }
+            }
+            PasteCommand::Special(_) => Wants { text: compares, ..Wants::TABLES },
+            // Asked for at once by these, before they look for a table.
+            PasteCommand::ValuesVisible | PasteCommand::Variant(_) => {
+                Wants { text: true, ..Wants::TABLES }
+            }
+            PasteCommand::Link => Wants::TEXT,
+            PasteCommand::Picture => Wants { picture: true, ..Wants::TEXT },
+        };
+        self.start_reading(command, wants, Stamp::now());
+        true
+    }
+
+    fn start_reading(&mut self, command: PasteCommand, wants: Wants, stamp: Stamp) {
+        self.clipboard.bg_paste =
+            Some(BackgroundPaste::reading(self, Reading::start(command, wants, stamp)));
+        self.status = crate::i18n::pick(
+            "正在读取剪贴板…（按 Esc 取消）",
+            "Reading the clipboard… (press Esc to cancel)",
+        )
+        .into();
+    }
+
+    /// Gives up a paste that is still waiting for its data. The worker may go on waiting for the
+    /// other program; nobody listens to it any more.
+    pub(crate) fn cancel_waiting_paste(&mut self) -> bool {
+        if !self.clipboard.bg_paste.as_ref().is_some_and(BackgroundPaste::is_pending) {
+            return false;
+        }
+        self.clipboard.bg_paste = None;
+        self.status = crate::i18n::pick("已取消粘贴", "Paste cancelled").into();
+        true
+    }
+
+    /// Runs the waiting command on what the worker read. The caller has checked the target and
+    /// restored the selection the command was given for.
+    pub(super) fn run_waiting_paste(&mut self, reading: Reading, copied: Copied) {
+        let Reading { command, stamp, wants, .. } = reading;
+        if !Stamp::now().same_copy(stamp) {
+            self.set_status_warn(foreign::changed_message());
+            return;
+        }
+        let too_large = match &copied.text {
+            Some(Some(RawTextRead::TooLarge { actual_bytes, limit_bytes })) => {
+                Some((*actual_bytes, *limit_bytes))
+            }
+            _ => None,
+        };
+        // These two take the text as it is and would report an empty clipboard.
+        if let Some((actual, limit)) = too_large
+            && matches!(command, PasteCommand::ValuesVisible | PasteCommand::Variant(_))
+            && !copied.has_xml
+            && !copied.has_html
+        {
+            self.set_status_warn(super::paste::format_tsv_size_limit_msg(actual, limit));
+            return;
+        }
+        let undo_before = self.undo.top_undo_id();
+        let hold = Hold::new(copied);
+        let ctx = eframe::egui::Context::default();
+        match command.clone() {
+            PasteCommand::Paste { values_only, text } => self.clip_paste(values_only, text),
+            PasteCommand::Special(options) => {
+                self.with_paste_special_options(options, |app| app.paste_special_apply(&ctx));
+            }
+            PasteCommand::ValuesVisible => self.paste_values_visible(&ctx),
+            PasteCommand::Variant(mode) => self.apply_wps_paste_variant(&ctx, mode),
+            PasteCommand::Link => self.paste_link(),
+            PasteCommand::Picture => self.paste_as_picture(&ctx),
+        }
+        drop(hold);
+        // The table that was read turned out to be unusable, so the command went on to a format
+        // nobody had asked for. Read all of them and let it choose again.
+        if foreign::missed_a_format()
+            && wants.tables
+            && !wants.all
+            && self.undo.top_undo_id() == undo_before
+            && !self.clipboard.bg_paste.as_ref().is_some_and(BackgroundPaste::is_pending)
+        {
+            self.start_reading(command, Wants { text: true, all: true, ..wants }, stamp);
+        }
+    }
+
     pub(crate) fn poll_background_paste(&mut self) {
+        enum Arrived {
+            Parsed(BackgroundPastePayload),
+            Read(Copied),
+        }
         let Some(paste) = &self.clipboard.bg_paste else { return };
         let recv_res = match &paste.result {
-            BackgroundPasteReceiver::Xmlss(rx) => match rx.try_recv() {
-                Ok(res) => Ok(res.map(BackgroundPastePayload::Xmlss)),
-                Err(e) => Err(e),
-            },
-            BackgroundPasteReceiver::Payload(rx) => rx.try_recv(),
-            BackgroundPasteReceiver::ReadyTsv(_) | BackgroundPasteReceiver::ForceExternal => {
+            BackgroundPasteReceiver::Xmlss(rx) => rx
+                .try_recv()
+                .map(|res| res.map(|block| Arrived::Parsed(BackgroundPastePayload::Xmlss(block)))),
+            BackgroundPasteReceiver::Payload(rx) => {
+                rx.try_recv().map(|res| res.map(Arrived::Parsed))
+            }
+            BackgroundPasteReceiver::Reading(reading) => {
+                reading.result.try_recv().map(|res| res.map(Arrived::Read))
+            }
+            BackgroundPasteReceiver::ReadyTsv(..) | BackgroundPasteReceiver::ForceExternal => {
                 self.clipboard.bg_paste = None;
                 return;
             }
@@ -282,75 +420,118 @@ impl SheetApp {
             self.status = "目标工作表或行列结构已改变，已取消后台粘贴".into();
             return;
         }
-        match result {
-            Ok(payload) => {
-                if let Some(cfg) = special {
-                    self.apply_paste_special_bg_payload(cfg, anchor, sel_end, extra_sel, payload);
-                    return;
+        if paste.before_edit.is_some_and(|top| top != self.undo.top_undo_id()) {
+            self.set_status_warn(crate::i18n::pick(
+                "读取剪贴板期间已有新的修改，已取消后台粘贴，请重新粘贴",
+                "The workbook was changed while the clipboard was being read; paste cancelled, please paste again",
+            ));
+            return;
+        }
+        // Whoever went on to another cell meanwhile stays there.
+        let moved_to = (paste.before_edit.is_some()
+            && ((self.sel, self.sel_end) != (anchor, sel_end)
+                || self.doc.view.extra_sel != extra_sel))
+            .then(|| (self.sel, self.sel_end, self.doc.view.extra_sel.clone()));
+        let _ordered = paste.before_edit.is_some().then(foreign::Ordered::enter);
+        match (result, paste.result) {
+            (Ok(Arrived::Read(copied)), BackgroundPasteReceiver::Reading(reading)) => {
+                self.sel = anchor;
+                self.sel_end = sel_end;
+                self.doc.view.extra_sel = extra_sel;
+                self.run_waiting_paste(reading, copied);
+            }
+            (Ok(Arrived::Parsed(payload)), _) => {
+                self.apply_background_payload(payload, anchor, sel_end, extra_sel, values_only, special);
+            }
+            (Err(e), BackgroundPasteReceiver::Reading(_)) => self.set_status_warn(e),
+            (Err(e), _) => self.status = format!("粘贴解析失败：{e}"),
+            (Ok(Arrived::Read(_)), _) => {}
+        }
+        if let Some((sel, end, extra)) = moved_to {
+            self.sel = sel;
+            self.sel_end = end;
+            self.doc.view.extra_sel = extra;
+        }
+    }
+
+    fn apply_background_payload(
+        &mut self,
+        payload: BackgroundPastePayload,
+        anchor: (u32, u32),
+        sel_end: (u32, u32),
+        extra_sel: Vec<(u32, u32, u32, u32)>,
+        values_only: bool,
+        special: Option<PasteSpecialBgConfig>,
+    ) {
+        if let Some(cfg) = special {
+            self.apply_paste_special_bg_payload(cfg, anchor, sel_end, extra_sel, payload);
+            return;
+        }
+        match payload {
+            BackgroundPastePayload::Xmlss(sparse) => {
+                let saved = self.sel;
+                let saved_end = self.sel_end;
+                let saved_extra = self.doc.view.extra_sel.clone();
+                self.sel = anchor;
+                if !extra_sel.is_empty() {
+                    self.sel_end = sel_end;
+                    self.doc.view.extra_sel = extra_sel;
                 }
-                match payload {
-                    BackgroundPastePayload::Xmlss(sparse) => {
-                        let saved = self.sel;
-                        let saved_end = self.sel_end;
-                        let saved_extra = self.doc.view.extra_sel.clone();
-                        self.sel = anchor;
-                        if !extra_sel.is_empty() {
-                            self.sel_end = sel_end;
-                            self.doc.view.extra_sel = extra_sel;
-                        }
-                        let prior_clock = self.doc.collab.peer.as_ref().map(|p| p.clock);
-                        if !self.paste_sparse_xmlss_ext(&sparse, values_only) {
-                            self.sel = saved;
-                            self.sel_end = saved_end;
-                            self.doc.view.extra_sel = saved_extra;
-                        } else if let (Some(first), Some(peer)) = (prior_clock, self.doc.collab.peer.as_ref()) {
-                            self.track_deferred_paste(first, peer.clock);
-                        }
-                    }
-                    BackgroundPastePayload::Html(block) => {
-                        let saved = self.sel;
-                        let saved_end = self.sel_end;
-                        let saved_extra = self.doc.view.extra_sel.clone();
-                        self.sel = anchor;
-                        if !extra_sel.is_empty() {
-                            self.sel_end = sel_end;
-                            self.doc.view.extra_sel = extra_sel;
-                        }
-                        let prior_clock = self.doc.collab.peer.as_ref().map(|p| p.clock);
-                        if !self.paste_office_block(&block) {
-                            self.sel = saved;
-                            self.sel_end = saved_end;
-                            self.doc.view.extra_sel = saved_extra;
-                        } else if let (Some(first), Some(peer)) = (prior_clock, self.doc.collab.peer.as_ref()) {
-                            self.track_deferred_paste(first, peer.clock);
-                        }
-                    }
-                    BackgroundPastePayload::HtmlTruncated(limit) => {
-                        self.report_html_clipboard_limit(limit);
-                    }
-                    BackgroundPastePayload::Tsv(table) => {
-                        let saved = self.sel;
-                        let saved_end = self.sel_end;
-                        let saved_extra = self.doc.view.extra_sel.clone();
-                        self.sel = anchor;
-                        self.sel_end = sel_end;
-                        self.doc.view.extra_sel = extra_sel;
-                        let prior_clock = self.doc.collab.peer.as_ref().map(|p| p.clock);
-                        let undo_before = self.undo.top_undo_id();
-                        self.clipboard.bg_paste = Some(BackgroundPaste::ready_tsv(self, table));
-                        self.clip_paste(values_only, None);
-                        let _ = BackgroundPaste::take_ready_tsv(&mut self.clipboard.bg_paste);
-                        if self.undo.top_undo_id() == undo_before {
-                            self.sel = saved;
-                            self.sel_end = saved_end;
-                            self.doc.view.extra_sel = saved_extra;
-                        } else if let (Some(first), Some(peer)) = (prior_clock, self.doc.collab.peer.as_ref()) {
-                            self.track_deferred_paste(first, peer.clock);
-                        }
-                    }
+                let prior_clock = self.doc.collab.peer.as_ref().map(|p| p.clock);
+                if !self.paste_sparse_xmlss_ext(&sparse, values_only) {
+                    self.sel = saved;
+                    self.sel_end = saved_end;
+                    self.doc.view.extra_sel = saved_extra;
+                } else if let (Some(first), Some(peer)) = (prior_clock, self.doc.collab.peer.as_ref()) {
+                    self.track_deferred_paste(first, peer.clock);
                 }
             }
-            Err(e) => self.status = format!("粘贴解析失败：{e}"),
+            BackgroundPastePayload::Html(block) => {
+                let saved = self.sel;
+                let saved_end = self.sel_end;
+                let saved_extra = self.doc.view.extra_sel.clone();
+                self.sel = anchor;
+                if !extra_sel.is_empty() {
+                    self.sel_end = sel_end;
+                    self.doc.view.extra_sel = extra_sel;
+                }
+                let prior_clock = self.doc.collab.peer.as_ref().map(|p| p.clock);
+                if !self.paste_office_block(&block) {
+                    self.sel = saved;
+                    self.sel_end = saved_end;
+                    self.doc.view.extra_sel = saved_extra;
+                } else if let (Some(first), Some(peer)) = (prior_clock, self.doc.collab.peer.as_ref()) {
+                    self.track_deferred_paste(first, peer.clock);
+                }
+            }
+            BackgroundPastePayload::HtmlTruncated(limit) => {
+                self.report_html_clipboard_limit(limit);
+            }
+            BackgroundPastePayload::Tsv(_) | BackgroundPastePayload::Landed(..) => {
+                let (table, landed) = match payload {
+                    BackgroundPastePayload::Landed(table, landed) => (table, Some(landed)),
+                    BackgroundPastePayload::Tsv(table) => (table, None),
+                    _ => unreachable!("matched above"),
+                };
+                let saved = self.sel;
+                let saved_end = self.sel_end;
+                let saved_extra = self.doc.view.extra_sel.clone();
+                self.sel = anchor;
+                self.sel_end = sel_end;
+                self.doc.view.extra_sel = extra_sel;
+                let prior_clock = self.doc.collab.peer.as_ref().map(|p| p.clock);
+                let undo_before = self.undo.top_undo_id();
+                self.clipboard.bg_paste = Some(BackgroundPaste::ready_tsv(self, table, landed));
+                self.clip_paste(values_only, None);
+                let _ = BackgroundPaste::take_ready_tsv(&mut self.clipboard.bg_paste);
+                if self.undo.top_undo_id() == undo_before {
+                    self.sel = saved;
+                    self.sel_end = saved_end;
+                    self.doc.view.extra_sel = saved_extra;
+                } else if let (Some(first), Some(peer)) = (prior_clock, self.doc.collab.peer.as_ref()) {
+                    self.track_deferred_paste(first, peer.clock);
+                }
+            }
         }
     }
 

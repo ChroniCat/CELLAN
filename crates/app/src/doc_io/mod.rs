@@ -5,12 +5,15 @@
 //! - [`save`]：原位保存、另存为、后台保存轮询、自动保存、关闭前保存队列与宿主保存回执；
 //! - [`export_import`]：PDF/CSV/工作簿导入导出与打印页码范围；
 //! - [`dialogs`]：加载诊断、打开/修改密码、加密设置、未保存关闭确认、CSV 导入导出与软件更新对话框；
+//! - [`pictures`]：后台核对未载入的图片是否仍在文件中；
 //! - [`xlinks`]：外部链接内存标签同步、后台磁盘监控与不受信任链接横幅；
 //! - [`tabs`]：工作簿多标签停放/激活/切换/重排/关闭、重启会话恢复、窗口标题与单实例状态同步。
 
 pub(crate) mod dialogs;
 pub(crate) mod export_import;
 pub(crate) mod open;
+pub(crate) mod path_checks;
+pub(crate) mod pictures;
 pub(crate) mod save;
 pub(crate) mod tabs;
 pub(crate) mod xlinks;
@@ -418,6 +421,8 @@ mod tests {
                     dropped_workbooks: std::collections::VecDeque::new(),
                     dropped_images: std::collections::VecDeque::new(),
                     drop_waits_for_edit: false,
+                    path_checks: Default::default(),
+                    association_rx: None,
                     detached_canvas: false,
                     detached_pick: None,
                     workbook_windows: Vec::new(),

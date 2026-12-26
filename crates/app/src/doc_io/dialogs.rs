@@ -10,6 +10,7 @@ use crate::theme;
 use crate::ui_kit;
 use crate::update;
 
+use super::pictures::PictureState;
 use super::{DocIoHost, open, save, tabs};
 
 /// 工作簿读取问题及原格式保存限制。
@@ -761,31 +762,45 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
     let mut open_win = true;
     let mut action = 0;
     let title = tabs::tab_title(host, idx);
-    let (retry, has_saveable_path, close_save_error, missing_media_detached) = {
+    let (retry, has_saveable_path, close_save_error, detached_pictures) = {
         let (c, _) = host.io_mut();
         let retry = c.workspace.close_save_error.is_some();
-        let (has_saveable_path, missing_media_detached) = match &mut c.workspace.tabs[idx] {
+        let (has_saveable_path, detached_pictures) = match &mut c.workspace.tabs[idx] {
             TabSlot::Active => (
                 c.tasks.can_save_original(c.wb),
-                c.net.is_none() && save::has_unhydrated_remote_media(c.wb, &c.doc.collab.media),
+                c.net.is_none()
+                    .then(|| save::shown_media_state(c.wb, c.tasks, &c.doc.collab.media)),
             ),
             TabSlot::Parked(doc) => (
                 doc.core.tasks.can_save_original(&doc.core.wb),
-                doc.core.net.is_none()
-                    && save::has_unhydrated_remote_media(&doc.core.wb, &doc.state.collab.media),
+                doc.core.net.is_none().then(|| {
+                    save::shown_media_state(
+                        &doc.core.wb,
+                        &mut doc.core.tasks,
+                        &doc.state.collab.media,
+                    )
+                }),
             ),
         };
         (
             retry,
             has_saveable_path,
             c.workspace.close_save_error.clone(),
-            missing_media_detached,
+            detached_pictures,
         )
     };
+    let missing_media_detached = detached_pictures == Some(PictureState::Missing);
+    // Choosing a place for a copy waits for the answer, so it is not refused afterwards.
+    let checking_pictures = detached_pictures == Some(PictureState::Checking);
+    if checking_pictures {
+        ctx.request_repaint_after(save::PICTURE_POLL);
+    }
+    let save_picks_path = !retry && !has_saveable_path;
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         action = 3;
     } else if ctx
         .input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift && !i.modifiers.alt)
+        && !(checking_pictures && save_picks_path)
     {
         action = 1;
     }
@@ -817,6 +832,10 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
                 &prompt_title,
                 close_save_error.as_deref().unwrap_or(default_detail),
             );
+            if checking_pictures {
+                ui.add_space(6.0);
+                ui.label(tr("正在核对工作簿中的图片…", "Checking the pictures in this workbook…"));
+            }
             ui.add_space(12.0);
             ui_kit::footer(ui, |ui| {
                 if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
@@ -834,23 +853,27 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
                 {
                     action = 5;
                 }
-                if (retry || has_saveable_path)
-                    && ui_kit::secondary_button(ui, tr("另存为", "Save As")).clicked()
-                {
-                    action = 4;
+                if retry || has_saveable_path {
+                    ui.add_enabled_ui(!checking_pictures, |ui| {
+                        if ui_kit::secondary_button(ui, tr("另存为", "Save As")).clicked() {
+                            action = 4;
+                        }
+                    });
                 }
-                if ui_kit::primary_button(
-                    ui,
-                    if retry {
-                        tr("重试", "Retry")
-                    } else {
-                        tr("保存", "Save")
-                    },
-                )
-                .clicked()
-                {
-                    action = 1;
-                }
+                ui.add_enabled_ui(!(checking_pictures && save_picks_path), |ui| {
+                    if ui_kit::primary_button(
+                        ui,
+                        if retry {
+                            tr("重试", "Retry")
+                        } else {
+                            tr("保存", "Save")
+                        },
+                    )
+                    .clicked()
+                    {
+                        action = 1;
+                    }
+                });
             });
         });
     if !open_win {
@@ -906,7 +929,7 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
                 c.workspace.pending_tab_closes.push(uid);
             }
         }
-        let choose_path = action == 4 || (!retry && !has_saveable_path);
+        let choose_path = action == 4 || save_picks_path;
         save::save_closing_document(host, idx, choose_path);
     }
     ctx.request_repaint();
@@ -1009,7 +1032,7 @@ pub(crate) fn csv_export_dialog(host: &mut impl DocIoHost, ctx: &egui::Context) 
         };
         let target = match std::env::var("SC_EXPORT_CSV") {
             Ok(p) if !p.trim().is_empty() => Some(PathBuf::from(p)),
-            _ => rfd::FileDialog::new()
+            _ => crate::native_dialog::FileDialog::new()
                 .add_filter("CSV 逗号分隔值", &["csv"])
                 .add_filter("TSV 制表符分隔值", &["tsv", "txt"])
                 .set_file_name(format!("{sheet_name}.{default_ext}"))
@@ -1380,15 +1403,17 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
         TabSlot::Active => c.workspace.has_open_workbook && c.wb.dirty,
         TabSlot::Parked(d) => d.core.wb.dirty,
     });
-    let dirty_missing_media = dirty.is_some_and(|idx| match &c.workspace.tabs[idx] {
-        TabSlot::Active => {
-            c.net.is_none() && save::has_unhydrated_remote_media(c.wb, &c.doc.collab.media)
-        }
-        TabSlot::Parked(d) => {
-            d.core.net.is_none()
-                && save::has_unhydrated_remote_media(&d.core.wb, &d.state.collab.media)
-        }
+    let dirty_pictures = dirty.and_then(|idx| match &mut c.workspace.tabs[idx] {
+        TabSlot::Active => c.net.is_none()
+            .then(|| save::shown_media_state(c.wb, c.tasks, &c.doc.collab.media)),
+        TabSlot::Parked(d) => d.core.net.is_none().then(|| {
+            save::shown_media_state(&d.core.wb, &mut d.core.tasks, &d.state.collab.media)
+        }),
     });
+    let dirty_missing_media = dirty_pictures == Some(PictureState::Missing);
+    if dirty_pictures == Some(PictureState::Checking) {
+        ctx.request_repaint_after(save::PICTURE_POLL);
+    }
     let mut save_copy = None;
     let mut save_without_missing = None;
     let mut do_install = false;

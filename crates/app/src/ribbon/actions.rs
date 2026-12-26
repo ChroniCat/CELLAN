@@ -998,7 +998,7 @@ impl SheetApp {
             "Redo" => self.do_undo(true),
             "NewTab" => self.open_in_new_tab(std::path::PathBuf::new()),
             "OpenInNewTab" => {
-                if let Some(p) = rfd::FileDialog::new()
+                if let Some(p) = crate::native_dialog::FileDialog::new()
                     .add_filter("Excel 工作簿", &["xlsx", "xlsm", "csv"])
                     .pick_file()
                 {
@@ -1505,7 +1505,7 @@ impl SheetApp {
             }
             "InsertPivot" => self.open_pivot_create_wizard(None),
             "InsertPicture" => {
-                if let Some(paths) = rfd::FileDialog::new()
+                if let Some(paths) = crate::native_dialog::FileDialog::new()
                     .add_filter("图片", crate::canvas_objects::SUPPORTED_IMAGE_EXTS)
                     .pick_files()
                 {

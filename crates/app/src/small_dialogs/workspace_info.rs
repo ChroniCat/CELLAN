@@ -1671,7 +1671,7 @@ pub(crate) fn open_compare(
     wake: Option<egui::Context>,
 ) {
     let tr = crate::i18n::pick;
-    let picked = rfd::FileDialog::new()
+    let picked = crate::native_dialog::FileDialog::new()
         .add_filter(tr("Excel 文件", "Excel Files"), &["xlsx", "xlsm", "xls"])
         .set_title(tr(
             "选择要并排比较的文件",

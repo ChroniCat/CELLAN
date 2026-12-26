@@ -13,9 +13,9 @@ use sheetcore::print::Out;
 #[cfg(windows)]
 mod dialog;
 #[cfg(windows)]
-pub use dialog::system_print_dialog;
+pub use dialog::{can_open_dialog, prepare_print_dialog, system_print_dialog};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DriverSettings {
     pub printer: String,
     pub bytes: Vec<u8>,
@@ -27,7 +27,7 @@ pub struct DialogSelection {
 }
 
 /// 打印作业硬件配置（直接写入 Win32 `DEVMODEW`）
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NativePrintOptions {
     /// 打印机名称；为空表示自动选用系统默认打印机
     pub printer: String,
@@ -1281,7 +1281,17 @@ mod win_gdi {
 }
 
 #[cfg(not(windows))]
-pub fn system_print_dialog(_: &NativePrintOptions, _: (u16,bool)) -> Result<Option<DialogSelection>> {
+pub fn can_open_dialog() -> bool {
+    true
+}
+
+#[cfg(not(windows))]
+pub fn prepare_print_dialog(_: &NativePrintOptions, _: (u16, bool)) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn system_print_dialog(_: &NativePrintOptions, _: Option<&[u8]>) -> Result<Option<DialogSelection>> {
     anyhow::bail!("此平台不支持 Windows 系统打印对话框")
 }
 

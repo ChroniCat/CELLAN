@@ -161,6 +161,24 @@ impl PreviewTextureCache {
     }
 }
 
+/// 等驱动回答的最长时间，之后不带驱动设置打开对话框
+const PRINTER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 系统打印对话框针对的表与设置，等待期间有变化就不再打开
+#[derive(PartialEq)]
+pub(crate) struct PrintTarget {
+    doc_uid: u64,
+    sheet: u64,
+    media: (u16, bool),
+    options: native_print::NativePrintOptions,
+}
+
+pub(crate) struct DialogPrep {
+    target: PrintTarget,
+    started: std::time::Instant,
+    rx: std::sync::mpsc::Receiver<Option<Vec<u8>>>,
+}
+
 pub(crate) struct PrintStudioState {
     pub printers_requested: bool,
     /// 打印范围作用域：0 = 当前工作表，1 = 整个工作簿（所有可见表），2 = 仅当前选区
@@ -183,6 +201,8 @@ pub(crate) struct PrintStudioState {
     pub watermark_open: bool,
     /// 系统原厂打印机属性对话框返回的 DEVMODEW 缓冲
     pub devmode_override: Option<native_print::DriverSettings>,
+    /// 正在后台读取驱动设置、随后要打开的系统打印对话框
+    pub dialog_prep: Option<Box<DialogPrep>>,
     /// 预览中嵌入图片的有界 LRU GPU 纹理缓存
     pub preview_textures: PreviewTextureCache,
     /// 可视化三区页眉页脚设计器草稿（堆上分配，按 `(doc_uid, wb_epoch, sheet_id)` 严格绑定）
@@ -217,6 +237,7 @@ impl Default for PrintStudioState {
             png_dpi: 300,
             watermark_open: false,
             devmode_override: None,
+            dialog_prep: None,
             preview_textures: PreviewTextureCache::default(),
             hf_draft: None,
             drag_margins: None,
@@ -1212,9 +1233,82 @@ impl SheetApp {
         }
     }
 
+    /// 驱动可能在等一台没有响应的打印机，先在后台取得它的设置，再由 [`Self::poll_system_print`] 打开对话框。
     fn system_print(&mut self) {
-        let page = &self.wb.sheet(self.sheet_idx).page;
-        match native_print::system_print_dialog(&self.printer_options(), (page.paper,page.landscape)) {
+        self.prepare_system_print(native_print::prepare_print_dialog);
+    }
+
+    fn prepare_system_print(
+        &mut self,
+        prepare: impl FnOnce(&native_print::NativePrintOptions, (u16, bool)) -> Option<Vec<u8>> + Send + 'static,
+    ) {
+        if self.print_studio.dialog_prep.is_some() {
+            return;
+        }
+        let target = self.system_print_target();
+        let (options, media) = (target.options.clone(), target.media);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.print_studio.dialog_prep =
+            Some(Box::new(DialogPrep { target, started: std::time::Instant::now(), rx }));
+        self.status = crate::i18n::pick("正在读取打印机设置…", "Reading the printer settings…").into();
+        crate::bg_gate::spawn_named("cellan-print-settings", move || {
+            let _ = tx.send(prepare(&options, media));
+        });
+    }
+
+    fn system_print_target(&self) -> PrintTarget {
+        let sheet = self.wb.sheet(self.sheet_idx);
+        PrintTarget {
+            doc_uid: self.doc_uid,
+            sheet: sheet.identity,
+            media: (sheet.page.paper, sheet.page.landscape),
+            options: self.printer_options(),
+        }
+    }
+
+    /// 后台取得驱动设置后，在界面线程打开系统打印对话框。
+    pub(crate) fn poll_system_print(&mut self) {
+        if let Some((options, settings)) = self.take_prepared_system_print() {
+            // 窗口失去焦点时对话框没有归属窗口，留到用户回来再打开。
+            self.open_system_print(options, settings.as_deref());
+        }
+        if self.print_studio.dialog_prep.is_some()
+            && let Some(ctx) = &self.caches.ui_ctx
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
+    fn take_prepared_system_print(
+        &mut self,
+    ) -> Option<(native_print::NativePrintOptions, Option<Vec<u8>>)> {
+        use std::sync::mpsc::TryRecvError;
+        let prep = self.print_studio.dialog_prep.as_ref()?;
+        if prep.target != self.system_print_target() {
+            self.print_studio.dialog_prep = None;
+            self.status = crate::i18n::pick(
+                "打印内容或设置已改变，请重新打开系统打印对话框",
+                "The sheet or print settings changed. Open the system Print dialog again",
+            )
+            .into();
+            return None;
+        }
+        if !cfg!(test) && !native_print::can_open_dialog() {
+            return None;
+        }
+        let settings = match prep.rx.try_recv() {
+            Ok(settings) => settings,
+            Err(TryRecvError::Empty) if prep.started.elapsed() < PRINTER_WAIT => return None,
+            // 打印机没有响应，仍让用户在对话框里改选别的打印机，已选过的驱动设置照样带上。
+            Err(_) => prep.target.options.devmode_override.as_ref().map(|d| d.bytes.clone()),
+        };
+        let prep = self.print_studio.dialog_prep.take()?;
+        self.status.clear();
+        Some((prep.target.options, settings))
+    }
+
+    fn open_system_print(&mut self, options: native_print::NativePrintOptions, settings: Option<&[u8]>) {
+        match native_print::system_print_dialog(&options, settings) {
             Ok(Some(selection)) => {
                 match selection.settings.job_controls() {
                     Ok((copies, duplex, collate)) => {
@@ -1307,7 +1401,7 @@ impl SheetApp {
     /// 导出整本工作簿（所有可见表 + PDF 书签目录 `/Outlines`）
     pub(crate) fn export_workbook_pdf_dialog(&mut self) {
         let en = crate::i18n::is_en();
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::native_dialog::FileDialog::new()
             .set_file_name(if en {
                 format!("{}_Workbook.pdf", self.wb.title())
             } else {
@@ -1386,7 +1480,7 @@ impl SheetApp {
             self.export_workbook_pdf_dialog();
             return;
         }
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::native_dialog::FileDialog::new()
             .set_file_name(format!("{}.pdf", self.wb.title()))
             .add_filter(crate::i18n::pick("PDF 文档", "PDF Document"), &["pdf"])
             .save_file()
@@ -1498,7 +1592,7 @@ impl SheetApp {
         }
         let en = crate::i18n::is_en();
         let page_no = self.dialogs.page_setup.preview_page + 1;
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::native_dialog::FileDialog::new()
             .set_file_name(if en {
                 format!("{}_Page{}.png", self.wb.title(), page_no)
             } else {
@@ -1814,7 +1908,7 @@ impl SheetApp {
                 return;
             }
             crate::image_export::ImageExportEvent::PickBatchFolder => {
-                let mut dlg = rfd::FileDialog::new();
+                let mut dlg = crate::native_dialog::FileDialog::new();
                 if let Some(dir) = &panel.batch_folder {
                     dlg = dlg.set_directory(dir);
                 }
@@ -1855,7 +1949,7 @@ impl SheetApp {
                             &["jpg", "jpeg"],
                         ),
                     };
-                    if let Some(path) = rfd::FileDialog::new()
+                    if let Some(path) = crate::native_dialog::FileDialog::new()
                         .set_file_name(&default_name)
                         .add_filter(filter_name, exts)
                         .save_file()
@@ -4351,6 +4445,64 @@ mod tests {
                 "Windows CJK .ttc/.ttf fallback font should load cleanly"
             );
         }
+    }
+
+    #[test]
+    fn the_system_print_dialog_waits_for_the_driver_without_holding_the_window() {
+        let _env = TestEnv::new("print-settings-wait");
+        let mut app = crate::SheetApp::new_with_context(&egui::Context::default(), None);
+        app.dialogs.page_setup.page_setup_printer = "slow".into();
+        app.wb.sheet_mut(0).page.paper = 8;
+        let (asked, was_asked) = std::sync::mpsc::channel();
+        let (answer, driver) = std::sync::mpsc::channel::<()>();
+        let ui = std::thread::current().id();
+        app.prepare_system_print(move |options, media| {
+            assert_ne!(std::thread::current().id(), ui);
+            asked.send((options.printer.clone(), media)).unwrap();
+            let _ = driver.recv();
+            Some(vec![1, 2, 3])
+        });
+        let wait = std::time::Duration::from_secs(20);
+        assert_eq!(was_asked.recv_timeout(wait).unwrap(), ("slow".into(), (8, false)));
+        assert!(app.take_prepared_system_print().is_none());
+        // Clicking again does not ask the driver twice.
+        app.prepare_system_print(|_, _| panic!("asked twice"));
+        answer.send(()).unwrap();
+        let deadline = std::time::Instant::now() + wait;
+        let (options, settings) = loop {
+            if let Some(ready) = app.take_prepared_system_print() {
+                break ready;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        assert_eq!((options.printer.as_str(), settings), ("slow", Some(vec![1, 2, 3])));
+        assert!(app.print_studio.dialog_prep.is_none());
+    }
+
+    #[test]
+    fn prepared_print_settings_are_dropped_after_a_change_and_not_awaited_forever() {
+        let _env = TestEnv::new("print-settings-stale");
+        let mut app = crate::SheetApp::new_with_context(&egui::Context::default(), None);
+        app.dialogs.page_setup.page_setup_printer = "slow".into();
+        app.prepare_system_print(|_, _| Some(vec![1]));
+        app.wb.sheet_mut(0).page.landscape = true;
+        assert!(app.take_prepared_system_print().is_none());
+        assert!(app.print_studio.dialog_prep.is_none());
+        assert!(app.status.contains("重新打开系统打印对话框"), "{}", app.status);
+
+        // Without an answer the dialog opens with what the user chose for this printer before.
+        app.print_studio.devmode_override =
+            Some(native_print::DriverSettings { printer: "slow".into(), bytes: vec![7] });
+        let (_answer, driver) = std::sync::mpsc::channel::<()>();
+        app.prepare_system_print(move |_, _| {
+            let _ = driver.recv();
+            None
+        });
+        assert!(app.take_prepared_system_print().is_none());
+        app.print_studio.dialog_prep.as_mut().unwrap().started -= PRINTER_WAIT;
+        let (_, settings) = app.take_prepared_system_print().unwrap();
+        assert_eq!(settings, Some(vec![7]));
     }
 
     #[test]

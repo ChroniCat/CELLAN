@@ -7961,7 +7961,7 @@ impl SheetApp {
             self.ai.status_hint = err;
         }
         if pick_ro_files && !self.ai.busy {
-            if let Some(files) = rfd::FileDialog::new()
+            if let Some(files) = crate::native_dialog::FileDialog::new()
                 .set_title("选择要附带的只读文件")
                 .pick_files()
             {
@@ -7971,7 +7971,7 @@ impl SheetApp {
             }
         }
         if pick_ro_mount && !self.ai.busy {
-            if let Some(dir) = rfd::FileDialog::new()
+            if let Some(dir) = crate::native_dialog::FileDialog::new()
                 .set_title("选择要附带的只读文件夹")
                 .pick_folder()
             {
@@ -8001,7 +8001,7 @@ impl SheetApp {
                     "At most 8 images can be attached per message",
                 )
                 .to_owned();
-            } else if let Some(path) = rfd::FileDialog::new()
+            } else if let Some(path) = crate::native_dialog::FileDialog::new()
                 .set_title(crate::i18n::pick("附加多模态图片", "Attach Image for Vision AI"))
                 .add_filter(
                     crate::i18n::pick("图片文件", "Images"),
@@ -8018,7 +8018,7 @@ impl SheetApp {
             self.ai.remove_sandbox_mount(idx);
         }
         if pick_output_dir && !self.ai.busy {
-            if let Some(dir) = rfd::FileDialog::new()
+            if let Some(dir) = crate::native_dialog::FileDialog::new()
                 .set_title("自定义导出目录（仅允许新建文件）")
                 .pick_folder()
             {

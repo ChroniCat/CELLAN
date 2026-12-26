@@ -10,6 +10,7 @@
 pub mod delayed;
 pub mod shortcut;
 
+use crate::clipboard::foreign::held;
 use std::collections::HashMap;
 #[cfg(windows)]
 use std::ffi::c_void;
@@ -89,6 +90,46 @@ pub fn is_external_clipboard() -> bool {
 unsafe extern "system" {
     fn EmptyClipboard() -> i32;
     fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
+}
+
+/// Window of the program that copied what is on the clipboard (0: none), and whether that is
+/// another program than this one.
+#[cfg(not(test))]
+pub(crate) fn owner_window() -> (usize, bool) {
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetClipboardOwner() -> *mut c_void;
+            fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
+        }
+        let owner = GetClipboardOwner();
+        let mut pid = 0;
+        let known = !owner.is_null() && GetWindowThreadProcessId(owner, &mut pid) != 0;
+        (owner as usize, known && pid != std::process::id())
+    }
+    #[cfg(not(windows))]
+    {
+        (0, false)
+    }
+}
+
+/// The picture on the clipboard as width, height and PNG data.
+pub(crate) fn read_picture() -> Option<(u32, u32, Vec<u8>)> {
+    if let Some(picture) = held(|copied| copied.picture()) {
+        return picture;
+    }
+    let _wait = crate::slow_frame::Wait::Clipboard.begin();
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        let img = arboard::Clipboard::new().ok()?.get_image().ok()?;
+        let (w, h) = (img.width as u32, img.height as u32);
+        Some((w, h, crate::wps_menus::encode_rgba_png(w, h, img.bytes.as_ref())))
+    }
 }
 
 #[cfg(windows)]
@@ -276,12 +317,14 @@ fn package_cf_html_for_parse(raw: &[u8], max_fragment_bytes: usize) -> Result<Ve
 }
 
 /// 原始 `"HTML Format"` 剪贴板读取结果（先校验 `GlobalSize`/片段字节上限，超限时零拷贝直接拒绝）
+#[derive(Clone)]
 pub enum RawHtmlRead {
     Bytes(Vec<u8>),
     TooLarge(HtmlLimitKind),
 }
 
 /// 原始 `CF_UNICODETEXT` 剪贴板读取结果（先校验 `GlobalSize`，超限时零拷贝拒绝）
+#[derive(Clone)]
 pub enum RawTextRead {
     Utf16(Vec<u16>),
     TooLarge { actual_bytes: usize, limit_bytes: usize },
@@ -319,6 +362,7 @@ fn read_format(fmt: u32) -> Option<Vec<u8>> {
 
 #[cfg(all(windows, not(test)))]
 fn read_html_format_checked(fmt: u32, max_bytes: usize) -> Option<RawHtmlRead> {
+    let _wait = crate::slow_frame::Wait::Clipboard.begin();
     if fmt == 0 {
         return None;
     }
@@ -485,6 +529,9 @@ pub fn has_pasteable() -> bool {
 }
 
 pub fn has_xml_spreadsheet() -> bool {
+    if let Some(has) = held(|copied| copied.has_xml()) {
+        return has;
+    }
     #[cfg(any(test, not(windows)))]
     {
         false
@@ -497,6 +544,9 @@ pub fn has_xml_spreadsheet() -> bool {
 }
 
 pub fn has_html_format() -> bool {
+    if let Some(has) = held(|copied| copied.has_html()) {
+        return has;
+    }
     #[cfg(test)]
     {
         false
@@ -514,6 +564,9 @@ pub fn has_html_format() -> bool {
 }
 
 pub fn has_rich_table_format() -> bool {
+    if let Some(has) = held(|copied| copied.has_xml() || copied.has_html()) {
+        return has;
+    }
     #[cfg(test)]
     {
         false
@@ -599,42 +652,26 @@ pub fn read_rich_table() -> Option<RichClipboard> {
 }
 
 pub fn read_rich_table_ext(values_only: bool) -> Option<RichClipboard> {
-    #[cfg(test)]
-    {
-        let _ = values_only;
-        return None;
-    }
-    #[cfg(all(windows, not(test)))]
-    unsafe {
-        let xml_fmt = RegisterClipboardFormatW(wide("XML Spreadsheet").as_ptr());
-        if xml_fmt != 0 && IsClipboardFormatAvailable(xml_fmt) != 0 {
-            if let Some(raw) = read_format_raw(xml_fmt) {
-                match parse_raw_xmlss_checked(&raw, values_only) {
-                    XmlssRawParse::Sparse(sparse) => return Some(RichClipboard::Sparse(sparse)),
-                    XmlssRawParse::Block(block) => return Some(RichClipboard::Block(block)),
-                    XmlssRawParse::ExplicitEmptyTable => return None,
-                    XmlssRawParse::NoTable => {}
-                }
-            }
+    if let Some(raw) = read_raw_xmlss() {
+        match parse_raw_xmlss_checked(&raw, values_only) {
+            XmlssRawParse::Sparse(sparse) => return Some(RichClipboard::Sparse(sparse)),
+            XmlssRawParse::Block(block) => return Some(RichClipboard::Block(block)),
+            XmlssRawParse::ExplicitEmptyTable => return None,
+            XmlssRawParse::NoTable => {}
         }
-        read_html_table().map(|res| match res {
-            Ok(block) => RichClipboard::Block(block),
-            Err(limit) => RichClipboard::HtmlTruncated(limit),
-        })
     }
-    #[cfg(all(not(windows), not(test)))]
-    {
-        let _ = values_only;
-        read_html_table().map(|res| match res {
-            Ok(block) => RichClipboard::Block(block),
-            Err(limit) => RichClipboard::HtmlTruncated(limit),
-        })
-    }
+    read_html_table().map(|res| match res {
+        Ok(block) => RichClipboard::Block(block),
+        Err(limit) => RichClipboard::HtmlTruncated(limit),
+    })
 }
 
 /// Read raw `"XML Spreadsheet"` bytes once from the system clipboard so callers can invoke
 /// zero-copy `sheetcore::clipboard_xmlss::parse_sparse_borrowed` / `apply_sparse_xmlss_to_sheet`.
 pub fn read_raw_xmlss() -> Option<Vec<u8>> {
+    if let Some(raw) = held(|copied| copied.raw_xml()) {
+        return raw;
+    }
     #[cfg(any(test, not(windows)))]
     {
         None
@@ -652,6 +689,10 @@ pub fn read_raw_xmlss() -> Option<Vec<u8>> {
 /// Read raw `CF_UNICODETEXT` UTF-16 code units with an early `GlobalSize` cap check before
 /// copying or UTF-8 decoding gigantic clipboard text on the UI thread.
 pub fn read_raw_unicode_text_checked(max_utf8_bytes: usize) -> Option<RawTextRead> {
+    if let Some(text) = held(|copied| copied.raw_text()) {
+        return text;
+    }
+    let _wait = crate::slow_frame::Wait::Clipboard.begin();
     #[cfg(test)]
     {
         let _ = max_utf8_bytes;
@@ -731,6 +772,9 @@ pub fn read_raw_unicode_text_checked(max_utf8_bytes: usize) -> Option<RawTextRea
 /// Read raw `"HTML Format"` fragment bytes with early `GlobalSize` / byte-limit rejection
 /// BEFORE copying or decoding >`MAX_HTML_INPUT_BYTES` payloads on the UI thread.
 pub fn read_raw_html_checked() -> Option<RawHtmlRead> {
+    if let Some(raw) = held(|copied| copied.raw_html()) {
+        return raw;
+    }
     #[cfg(test)]
     {
         None
@@ -797,7 +841,6 @@ pub fn parse_raw_html_checked(raw: &[u8]) -> Option<Result<OfficeBlock, HtmlLimi
     }
 }
 
-#[cfg(not(test))]
 fn read_html_table() -> Option<Result<OfficeBlock, HtmlLimitKind>> {
     match read_raw_html_checked()? {
         RawHtmlRead::TooLarge(limit) => Some(Err(limit)),
@@ -1655,6 +1698,7 @@ pub(crate) fn convert_block(b: sheetcore::clipboard_xmlss::Block) -> OfficeBlock
 /// 读整块内存（二进制格式不能按 NUL 截断）
 #[cfg(windows)]
 fn read_format_raw(fmt: u32) -> Option<Vec<u8>> {
+    let _wait = crate::slow_frame::Wait::Clipboard.begin();
     if fmt == 0 {
         return None;
     }

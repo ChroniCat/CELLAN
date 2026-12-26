@@ -2020,6 +2020,11 @@ impl SheetApp {
         if self.edit_blocked() || !self.object_edit_allowed(tr("粘贴为图片", "Paste as Picture")) {
             return;
         }
+        if self.clipboard.clip_pic.is_none()
+            && self.paste_waits_for_clipboard(|| crate::clipboard::foreign::PasteCommand::Picture)
+        {
+            return;
+        }
         let en = crate::i18n::is_en();
         let mut decoded: Option<(u32, u32, Vec<u8>)> = None;
         if let Some((w, h, png)) = self.clipboard.clip_pic.clone() {
@@ -2037,16 +2042,8 @@ impl SheetApp {
             let png = encode_rgba_png(w, h, &rgba);
             decoded = Some((w, h, png));
         }
-        #[cfg(not(test))]
         if decoded.is_none() {
-            if let Ok(mut cb) = arboard::Clipboard::new() {
-                if let Ok(img) = cb.get_image() {
-                    let w = img.width as u32;
-                    let h = img.height as u32;
-                    let png = encode_rgba_png(w, h, img.bytes.as_ref());
-                    decoded = Some((w, h, png));
-                }
-            }
+            decoded = crate::office_clipboard::read_picture();
         }
         if decoded.is_none() {
             let ext = crate::read_system_clip().text;
@@ -2149,7 +2146,10 @@ impl SheetApp {
         }
     }
 
-    fn apply_wps_paste_variant(&mut self, _ctx: &egui::Context, mode: PasteMode) {
+    pub(crate) fn apply_wps_paste_variant(&mut self, _ctx: &egui::Context, mode: PasteMode) {
+        if self.paste_waits_for_clipboard(|| crate::clipboard::foreign::PasteCommand::Variant(mode)) {
+            return;
+        }
         let ext_text = self.system_paste_text();
         self.apply_wps_paste_variant_impl(mode, ext_text, None, true);
     }
@@ -2231,7 +2231,7 @@ impl SheetApp {
             };
             (clip.cells().to_vec(), Some(coords), widths)
         } else if let Some(rich) = ext_rich.or_else(|| {
-            (allow_os_rich && !cfg!(test) && crate::office_clipboard::has_rich_table_format())
+            (allow_os_rich && crate::clipboard::foreign::readable() && crate::office_clipboard::has_rich_table_format())
                 .then(|| crate::office_clipboard::read_rich_table_ext(values_only_rich))
                 .flatten()
         }) {
@@ -2827,6 +2827,11 @@ impl SheetApp {
         }
         let en = crate::i18n::is_en();
         let tr = crate::i18n::pick;
+        if self.clipboard.clip.is_some()
+            && self.paste_waits_for_clipboard(|| crate::clipboard::foreign::PasteCommand::Link)
+        {
+            return;
+        }
         let Some(clip) = self.internal_clip_for(self.system_paste_text().as_deref(), true).cloned() else {
             self.status = tr(
                 "请先在工作簿内复制单元格区域，再使用「粘贴链接」",

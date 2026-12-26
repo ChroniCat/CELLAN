@@ -48,7 +48,7 @@ const MAX_ENCODED_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PREVIEW_EDIT_ROWS: usize = 80;
 const MAX_PREVIEW_EDIT_COLS: usize = 24;
 
-/// Supported local image extensions for `rfd::FileDialog`.
+/// Supported local image extensions for `crate::native_dialog::FileDialog`.
 pub(crate) const IMAGE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "bmp", "webp", "tif", "tiff",
 ];
@@ -263,6 +263,7 @@ pub(crate) fn load_clipboard_image_cancellable(cancel: &CancelToken) -> Result<P
     }
     #[cfg(not(test))]
     {
+        let _wait = crate::slow_frame::Wait::Clipboard.begin();
         let mut cb = arboard::Clipboard::new().map_err(|e| {
             format!(
                 "{}{e}",

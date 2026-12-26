@@ -113,6 +113,10 @@ pub(crate) struct AppWorkspaceState {
     pub(crate) dropped_workbooks: VecDeque<PathBuf>,
     pub(crate) dropped_images: VecDeque<PendingImageDrop>,
     pub(crate) drop_waits_for_edit: bool,
+    /// Look-ups of picked or dropped paths that may be on a slow share
+    pub(crate) path_checks: crate::doc_io::path_checks::PathChecks,
+    /// Registration of the file types that is still running
+    pub(crate) association_rx: Option<Receiver<String>>,
     pub(crate) detached_canvas: bool,
     pub(crate) detached_pick: Option<((u32, u32), bool)>,
     pub(crate) workbook_windows: Vec<workbook_views::WorkbookWindow>,

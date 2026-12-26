@@ -675,6 +675,54 @@ fn trim_preserving_pinned(list: &mut Vec<RecentEntry>) {
     list.truncate(cap);
 }
 
+#[cfg(test)]
+thread_local! {
+    static SHARE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Until the guard is dropped, this thread takes everything below `root` for a network share.
+#[cfg(test)]
+pub(crate) fn treat_as_share(root: &Path) -> impl Drop {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SHARE.with(|share| share.take());
+        }
+    }
+    SHARE.with(|share| *share.borrow_mut() = Some(root.to_owned()));
+    Guard
+}
+
+/// 判断路径是否在本机磁盘上。只查对象管理器里的盘符映射，不访问磁盘或网络，可在 UI 线程调用。
+/// 无法确认时返回 `false`，由调用方转到后台处理。
+pub(crate) fn is_on_local_disk(path: &Path) -> bool {
+    #[cfg(test)]
+    if SHARE.with(|share| share.borrow().as_ref().is_some_and(|root| path.starts_with(root))) {
+        return false;
+    }
+    let Ok(full) = std::path::absolute(path) else { return false };
+    let text = full.to_string_lossy();
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    let [letter, b':', ..] = *text.as_bytes() else { return false };
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn QueryDosDeviceW(name: *const u16, target: *mut u16, len: u32) -> u32;
+        }
+        let name = [u16::from(letter), u16::from(b':'), 0];
+        let mut target = [0u16; 512];
+        // SAFETY: the name ends with a null, and the length is that of the output buffer.
+        let len = unsafe { QueryDosDeviceW(name.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+        String::from_utf16_lossy(&target[..len as usize]).starts_with(r"\Device\HarddiskVolume")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = letter;
+        true
+    }
+}
+
 /// 判断路径是否为网络路径（UNC 或 Windows 映射网络驱动器）。
 ///
 /// **仅允许在后台工作线程调用**（`MetadataWorker` / `prune_missing_manual_async`），

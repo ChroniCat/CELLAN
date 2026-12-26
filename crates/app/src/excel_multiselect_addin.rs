@@ -3,7 +3,7 @@ use anyhow::Result;
 use std::path::PathBuf;
 
 pub(super) fn export() -> Result<Option<PathBuf>> {
-    let Some(folder) = rfd::FileDialog::new()
+    let Some(folder) = crate::native_dialog::FileDialog::new()
         .set_title("选择 Excel 多选加载项的导出目录")
         .pick_folder()
     else {

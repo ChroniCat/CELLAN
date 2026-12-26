@@ -1039,7 +1039,7 @@ impl SheetApp {
         }
         if let Some(i) = change {
             if self.can_change_external_link_source(i) {
-                if let Some(p) = rfd::FileDialog::new()
+                if let Some(p) = crate::native_dialog::FileDialog::new()
                     .add_filter(tr("Excel 工作簿", "Excel Workbooks"), &["xlsx", "xlsm", "xls"])
                     .pick_file()
                 {

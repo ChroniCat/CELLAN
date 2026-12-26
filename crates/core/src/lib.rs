@@ -100,6 +100,7 @@ pub mod pivot_parts2;
 pub mod pivot_sync;
 pub mod pivot_xml;
 pub mod qtable;
+pub mod matrix_write;
 pub mod model;
 pub mod currency;
 pub mod number_format_catalog;

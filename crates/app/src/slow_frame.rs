@@ -20,6 +20,51 @@ pub(crate) struct Timings {
     pub(crate) links: Duration,
     pub(crate) grid: Duration,
     pub(crate) dialogs: Duration,
+    pub(crate) waits: Waits,
+}
+
+/// Time the UI thread spent waiting for the user or for another program. The phase it happened in
+/// contains it as well.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Waits {
+    pub(crate) native_dialog: Duration,
+    pub(crate) clipboard: Duration,
+}
+
+thread_local! {
+    static WAITS: std::cell::Cell<Waits> = const {
+        std::cell::Cell::new(Waits { native_dialog: Duration::ZERO, clipboard: Duration::ZERO })
+    };
+    static WAITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Wait {
+    /// A system dialog is open
+    NativeDialog,
+    /// The clipboard is being read
+    Clipboard,
+}
+
+impl Wait {
+    /// Counts the time until the guard is dropped. A wait inside another one counts only once.
+    pub(crate) fn begin(self) -> impl Drop {
+        struct Guard(Option<(Wait, Instant)>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let Some((wait, start)) = self.0 else { return };
+                WAITING.with(|waiting| waiting.set(false));
+                let mut waits = WAITS.with(std::cell::Cell::get);
+                *match wait {
+                    Wait::NativeDialog => &mut waits.native_dialog,
+                    Wait::Clipboard => &mut waits.clipboard,
+                } += start.elapsed();
+                WAITS.with(|total| total.set(waits));
+            }
+        }
+        let nested = WAITING.with(|waiting| waiting.replace(true));
+        Guard((!nested).then(|| (self, Instant::now())))
+    }
 }
 
 struct Sample {
@@ -89,6 +134,7 @@ pub(crate) struct Frame {
 
 impl Frame {
     pub(crate) fn begin() -> Self {
+        WAITS.with(std::cell::Cell::take);
         Self {
             start: Instant::now(),
             cpu_start: cpu_ms(),
@@ -96,7 +142,8 @@ impl Frame {
         }
     }
 
-    pub(crate) fn finish(self, counts: impl FnOnce() -> (usize, usize, usize)) {
+    pub(crate) fn finish(mut self, counts: impl FnOnce() -> (usize, usize, usize)) {
+        self.phases.waits = WAITS.with(std::cell::Cell::take);
         #[cfg(test)]
         TEST_PHASES.with(|slot| slot.set(self.phases));
         let total = self.start.elapsed();
@@ -162,7 +209,7 @@ fn append(dir: &Path, sample: Sample) -> std::io::Result<()> {
         .total
         .saturating_sub(t.sync + t.calc + t.save + t.open + t.links + t.grid + t.dialogs);
     let line = format!(
-        "unix_ms={} version={} books={} rooms={} active_users={} rss_mib={} process_cpu_ms={} total_us={} sync_us={} calc_us={} save_us={} open_us={} links_us={} grid_us={} dialogs_us={} other_us={} calc_queued={} calc_running={} calc_finished={} calc_withdrawn={} silent_snapshots={} disposed_batches={}\n",
+        "unix_ms={} version={} books={} rooms={} active_users={} rss_mib={} process_cpu_ms={} total_us={} sync_us={} calc_us={} save_us={} open_us={} links_us={} grid_us={} dialogs_us={} other_us={} calc_queued={} calc_running={} calc_finished={} calc_withdrawn={} silent_snapshots={} disposed_batches={} native_dialog_us={} clipboard_us={}\n",
         sample.at,
         crate::update::VERSION,
         sample.books,
@@ -185,6 +232,8 @@ fn append(dir: &Path, sample: Sample) -> std::io::Result<()> {
         sample.jobs.withdrawn,
         sample.jobs.snapshots,
         sample.jobs.disposed,
+        t.waits.native_dialog.as_micros(),
+        t.waits.clipboard.as_micros(),
     );
     if fs::metadata(&path).is_ok_and(|m| m.len() + line.len() as u64 > LOG_LIMIT) {
         fs::rename(&path, dir.join("slow-frames.previous.log"))?;
@@ -216,6 +265,10 @@ mod tests {
                     total: LIMIT,
                     phases: Timings {
                         sync: Duration::from_millis(28),
+                        waits: Waits {
+                            native_dialog: Duration::from_millis(9),
+                            clipboard: Duration::from_millis(3),
+                        },
                         ..Default::default()
                     },
                     books: 3,
@@ -233,6 +286,8 @@ mod tests {
             assert!(line.contains("rooms=3 active_users=2"));
             assert!(line.contains("sync_us=28000") && line.contains("other_us=22000"));
             assert!(line.contains("calc_queued=2 calc_running=1 calc_finished=30 calc_withdrawn=4 silent_snapshots=3 disposed_batches=7"));
+            // Added at the end: they are part of the phases above, not of the remaining time.
+            assert!(line.ends_with("disposed_batches=7 native_dialog_us=9000 clipboard_us=3000\n"));
             assert!(line.split_whitespace().all(|v| {
                 v.split_once('=')
                     .unwrap()
@@ -247,5 +302,34 @@ mod tests {
                 LOG_LIMIT
             );
         }
+    }
+
+    #[test]
+    fn waits_count_once_and_belong_to_one_frame() {
+        let pause = Duration::from_millis(2);
+        drop(Wait::Clipboard.begin());
+        std::thread::sleep(pause);
+        let frame = Frame::begin();
+        {
+            let _dialog = Wait::NativeDialog.begin();
+            let _inside = Wait::Clipboard.begin();
+            std::thread::sleep(pause);
+        }
+        frame.finish(|| (0, 0, 0));
+        let waits = TEST_PHASES.with(std::cell::Cell::get).waits;
+        assert!(waits.native_dialog >= pause);
+        assert_eq!(waits.clipboard, Duration::ZERO, "part of the dialog's time");
+
+        let frame = Frame::begin();
+        {
+            let _read = Wait::Clipboard.begin();
+            std::thread::sleep(pause);
+        }
+        // Another thread's wait does not hold this one up.
+        std::thread::spawn(|| drop(Wait::NativeDialog.begin())).join().unwrap();
+        frame.finish(|| (0, 0, 0));
+        let waits = TEST_PHASES.with(std::cell::Cell::get).waits;
+        assert_eq!(waits.native_dialog, Duration::ZERO);
+        assert!(waits.clipboard >= pause);
     }
 }

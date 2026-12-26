@@ -1,0 +1,26 @@
+# The window keeps responding while a disk, share, printer or other program is slow.
+app-bin doc_io::save::save_ocr_h15_m17_tests::close_and_update_dialogs_open_the_package_once_for_unloaded_pictures
+app-bin doc_io::save::save_ocr_h15_m17_tests::save_without_a_known_answer_lets_its_worker_refuse_missing_pictures
+app-bin doc_io::save::save_ocr_h15_m17_tests::a_book_whose_pictures_are_in_its_file_saves_and_is_checked_anew_afterwards
+app-bin clipboard::foreign::tests::another_programs_copy_is_read_by_the_worker_and_lands_where_it_was_asked_for
+app-bin clipboard::foreign::tests::a_paste_still_reading_is_dropped_after_an_edit_or_a_newer_copy
+app-bin clipboard::foreign::tests::escape_gives_up_the_wait_and_a_second_paste_does_not_replace_the_first
+app-bin clipboard::foreign::tests::paste_special_and_its_shortcuts_keep_their_options_while_waiting
+app-bin clipboard::foreign::tests::text_and_unusable_tables_are_pasted_from_what_the_worker_read
+app-bin clipboard::foreign::tests::a_copy_made_here_is_pasted_in_the_same_frame
+app-bin clipboard::landing::tests::a_change_while_the_worker_writes_keeps_its_pages_out
+core-lib matrix_write::tests::a_staged_matrix_gives_the_same_sheet_as_writing_it_in_place
+core-lib matrix_write::tests::a_staged_matrix_does_not_fit_after_any_relevant_change
+app-bin clipboard::landing::tests::a_large_text_table_is_written_by_a_worker_with_the_same_result
+app-bin clipboard::landing::tests::escape_drops_a_table_that_is_still_being_written
+app-bin edit_regression_tests::the_macro_copy_is_made_by_the_worker_and_its_failure_is_reported
+app-bin doc_io::path_checks::tests::files_dropped_from_a_share_are_looked_up_by_a_worker
+app-bin doc_io::path_checks::tests::a_text_file_on_a_share_is_checked_by_a_worker_before_its_import
+app-bin doc_io::path_checks::tests::a_missing_file_does_not_cost_the_other_restored_tabs
+app-bin doc_io::path_checks::tests::the_saved_active_tab_counts_only_tabs_that_have_a_file
+app-bin doc_io::path_checks::tests::closed_and_reloaded_files_on_a_share_are_opened_without_looking_first
+app-bin doc_io::tabs::file_association_tests::registration_runs_in_the_background_and_reports_how_it_ended
+app-bin print_studio::tests::the_system_print_dialog_waits_for_the_driver_without_holding_the_window
+app-bin print_studio::tests::prepared_print_settings_are_dropped_after_a_change_and_not_awaited_forever
+app-bin slow_frame::tests::waits_count_once_and_belong_to_one_frame
+app-bin native_dialog::tests::system_dialogs_are_only_opened_through_the_timed_helper
