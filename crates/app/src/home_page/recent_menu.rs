@@ -273,8 +273,8 @@ impl Command {
                 "Keep the file on disk",
             )),
             Self::Prune => Some(pick(
-                "清理整个列表中失效的本地记录，保留固定项和共享盘记录",
-                "Keep pinned entries and network shares when cleaning the list",
+                "清理整个列表中文件已不存在的记录，保留固定和暂时无法访问的记录",
+                "Keep pinned and unreachable entries when cleaning the list",
             )),
             _ => None,
         }

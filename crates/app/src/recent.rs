@@ -1,7 +1,7 @@
 //! 最近打开的文件 + 启动页数据。
 //!
 //! 存 `%LOCALAPPDATA%\CELLAN\recent.txt`，一行一个路径（以 `*` 开头表示已固定），新的在上面。
-//! 网络盘暂时断开时**不**自动删除条目，保留给用户；支持固定/取消固定与手动移除。
+//! 不自动删除条目；手动清理时，共享盘断开的条目保留给用户。支持固定/取消固定与手动移除。
 
 use std::path::{Path, PathBuf};
 
@@ -450,65 +450,243 @@ fn parse_entries(text: &str) -> Vec<RecentEntry> {
 }
 
 /// 不再在启动后台静默删除离线/网盘文件条目，避免临时断网导致历史记录永久丢失。
-/// 保留签名兼容现有启动代码；手动清理请调用 `prune_missing_manual`。
+/// 保留签名兼容现有启动代码；手动清理请调用 `start_manual_prune`。
 pub fn prune_missing_async(
     _wake: Option<eframe::egui::Context>,
 ) -> Option<std::sync::mpsc::Receiver<Vec<PathBuf>>> {
     None
 }
 
-/// 两阶段无锁探测清理本地已不存在的未固定条目：
+/// 探测一条最近记录得到的结论。只有 `Missing` 可以清理。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Presence {
+    Exists,
+    Missing,
+    /// 共享盘未连接、没有权限等，无法断定文件是否还在。
+    Unknown,
+}
+
+/// 一次手动清理的结果，用来向用户说明哪些记录留下了、为什么。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PruneReport {
+    pub(crate) removed: usize,
+    /// 文件已不存在，但用户固定了这条记录。
+    pub(crate) pinned: usize,
+    /// 无法断定文件是否还在。
+    pub(crate) unknown: usize,
+}
+
+impl PruneReport {
+    fn message(self) -> String {
+        let Self { removed, pinned, unknown } = self;
+        if crate::i18n::is_en() {
+            let mut text = match removed {
+                0 => "No missing entries to clean".to_owned(),
+                n => format!("Missing entries removed: {n}"),
+            };
+            if pinned > 0 {
+                text += &format!(". Missing but pinned: {pinned} (unpin to clean)");
+            }
+            if unknown > 0 {
+                text += &format!(". Could not be checked, kept: {unknown}");
+            }
+            text
+        } else {
+            let mut text = match removed {
+                0 => "没有可清理的失效记录".to_owned(),
+                n => format!("已清理 {n} 条失效记录"),
+            };
+            if pinned > 0 {
+                text += &format!("，另有 {pinned} 条已失效但被固定，取消固定后可清理");
+            }
+            if unknown > 0 {
+                text += &format!("，{unknown} 条暂时无法访问，已保留");
+            }
+            text
+        }
+    }
+}
+
+/// 读取路径是否为普通文件。会访问磁盘或网络，仅限后台线程。
+fn stat_is_file(path: &Path) -> std::io::Result<bool> {
+    // 测试不得访问真实网络地址，UNC 路径一律视为断线（ERROR_BAD_NETPATH）。
+    #[cfg(test)]
+    if display_path(path).starts_with(r"\\") {
+        return Err(std::io::Error::from_raw_os_error(53));
+    }
+    std::fs::metadata(path).map(|md| md.is_file())
+}
+
+/// 系统明确回答“找不到文件或目录”。
+/// 不能用 `ErrorKind::NotFound`：标准库把“找不到网络路径”（53、67）也归为这一类。
+fn says_not_found(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(2 | 3))
+}
+
+/// 判断本地文件是否还在。
+fn probe_local(path: &Path, stat: &mut impl FnMut(&Path) -> std::io::Result<bool>) -> Presence {
+    use std::io::ErrorKind;
+    match stat(path) {
+        Ok(true) => Presence::Exists,
+        Ok(false) => Presence::Missing,
+        Err(e) if says_not_found(&e) => Presence::Missing,
+        Err(e) if matches!(
+            e.kind(),
+            ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename | ErrorKind::InvalidInput
+        ) => Presence::Missing,
+        Err(_) => Presence::Unknown,
+    }
+}
+
+/// 判断共享盘上的文件是否还在。断线的映射盘也会报“找不到路径”，
+/// 所以查询文件的前后都要确认共享根目录可达，才能认定文件已删除。
+/// 断线的根目录记入 `offline`，同一共享盘只等待一次超时。
+fn probe_share(
+    path: &Path,
+    offline: &mut std::collections::HashSet<PathBuf>,
+    stat: &mut impl FnMut(&Path) -> std::io::Result<bool>,
+) -> Presence {
+    let shown = PathBuf::from(display_path(path));
+    let Some(root) = shown.ancestors().last().map(Path::to_path_buf) else {
+        return Presence::Unknown;
+    };
+    if offline.contains(&root) {
+        return Presence::Unknown;
+    }
+    let reachable = |stat: &mut dyn FnMut(&Path) -> std::io::Result<bool>| match stat(&root) {
+        Ok(_) => true,
+        // 根目录不允许读取，说明服务器有应答。
+        Err(e) => e.raw_os_error() == Some(5),
+    };
+    let mut found = Presence::Unknown;
+    if reachable(stat) {
+        found = match stat(path) {
+            Ok(true) => return Presence::Exists,
+            Ok(false) => Presence::Missing,
+            Err(e) if says_not_found(&e) => Presence::Missing,
+            Err(_) => Presence::Unknown,
+        };
+        if reachable(stat) {
+            return found;
+        }
+        found = Presence::Unknown;
+    }
+    offline.insert(root);
+    found
+}
+
+/// 两阶段无锁探测清理已不存在的未固定条目：
 /// - 阶段 1：短持 `RECENT_IO_LOCK` 读取快照后立刻释放锁；
-/// - 阶段 2：**不持有任何锁**逐条执行 `probe_keep` 探测（避免 SMB / 离线盘探测阻塞并发读写）；
+/// - 阶段 2：**不持有任何锁**逐条执行 `probe` 探测（避免 SMB / 离线盘探测阻塞并发读写），
+///   返回 `None` 的条目不参与本轮；
 /// - 阶段 3：重新短持 `RECENT_IO_LOCK` 读取最新列表，仅移除仍未固定且命中 `missing` 的条目，
 ///   保留探测期间并发发生的 `touch` / `toggle_pin` / `forget` 改动。
-fn prune_missing_manual_with(mut probe_keep: impl FnMut(&Path) -> bool) -> usize {
-    let snapshot = {
-        let _guard = RECENT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        load_entries_unlocked()
-    };
+fn prune_missing_manual_with(mut probe: impl FnMut(&Path) -> Option<Presence>) -> PruneReport {
+    let snapshot = load_entries();
+    let mut report = PruneReport::default();
     let mut missing: Vec<PathBuf> = Vec::new();
     for e in snapshot {
-        if e.pinned {
-            continue;
-        }
-        if !probe_keep(&e.path) {
-            missing.push(e.path);
+        match probe(&e.path) {
+            Some(Presence::Missing) if e.pinned => report.pinned += 1,
+            Some(Presence::Missing) => missing.push(e.path),
+            Some(Presence::Unknown) => report.unknown += 1,
+            Some(Presence::Exists) | None => {}
         }
     }
     if missing.is_empty() {
-        return 0;
+        return report;
     }
     let _guard = RECENT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = load_entries_unlocked();
     let before = list.len();
     list.retain(|e| e.pinned || !missing.iter().any(|m| same(&e.path, m)));
-    let removed = before.saturating_sub(list.len());
-    if removed > 0 {
+    report.removed = before.saturating_sub(list.len());
+    if report.removed > 0 {
         save_entries(&list);
     }
-    removed
+    report
 }
 
-/// 用户主动触发清理本地已不存在的未固定条目（跳过网络路径以防断网误删；探测阶段不持有全局 I/O 锁）。
-pub fn prune_missing_manual() -> usize {
-    prune_missing_manual_with(|p| is_network_path(p) || p.is_file())
+/// 先清理本地记录，再检查共享盘。`local_done` 在两轮之间调用，断线共享盘的超时不拖延本地结果。
+fn prune_missing_manual(
+    mut stat: impl FnMut(&Path) -> std::io::Result<bool>,
+    local_done: impl FnOnce(),
+) -> PruneReport {
+    let local = prune_missing_manual_with(|p| (!is_network_path(p)).then(|| probe_local(p, &mut stat)));
+    if local.removed > 0 {
+        local_done();
+    }
+    let mut offline = std::collections::HashSet::new();
+    let share = prune_missing_manual_with(|p| is_network_path(p).then(|| probe_share(p, &mut offline, &mut stat)));
+    PruneReport {
+        removed: local.removed + share.removed,
+        pinned: local.pinned + share.pinned,
+        unknown: local.unknown + share.unknown,
+    }
 }
 
-/// 在后台探测并清理失效本地条目，仅通知删除数。
-/// 收到通知时再从本地历史读取列表，防止覆盖期间发生的重命名或重新定位。
-pub fn prune_missing_manual_async(
-    wake: Option<eframe::egui::Context>,
-) -> std::sync::mpsc::Receiver<usize> {
+/// 后台清理的进度。收到通知时再从本地历史读取列表，防止覆盖期间发生的重命名或重新定位。
+pub(crate) enum PruneStep {
+    ListChanged,
+    Done(PruneReport),
+}
+
+fn prune_missing_manual_async(wake: eframe::egui::Context) -> std::sync::mpsc::Receiver<PruneStep> {
     let (tx, rx) = std::sync::mpsc::channel();
     crate::bg_gate::spawn_named("cellan-recent", move || {
-        let removed = prune_missing_manual();
-        let _ = tx.send(removed);
-        if let Some(ctx) = wake {
-            ctx.request_repaint();
-        }
+        let report = prune_missing_manual(stat_is_file, || {
+            let _ = tx.send(PruneStep::ListChanged);
+            wake.request_repaint();
+        });
+        let _ = tx.send(PruneStep::Done(report));
+        wake.request_repaint();
     });
     rx
+}
+
+/// 首页不显示状态栏，清理的进度和结果同时用浮动提示告知。
+fn announce(ctx: &eframe::egui::Context, status: &mut String, text: String, removed: bool, secs: f32) {
+    use crate::ui_kit::ToastLevel;
+    let level = if removed { ToastLevel::Success } else { ToastLevel::Info };
+    crate::frame_pipeline::push_floating_toast(ctx, text.clone(), level, secs);
+    *status = text;
+}
+
+/// 在后台清理失效的最近文件记录，避免 UI 线程触盘或阻塞断线共享盘。
+pub(crate) fn start_manual_prune(
+    job: &mut Option<std::sync::mpsc::Receiver<PruneStep>>,
+    status: &mut String,
+    ctx: &eframe::egui::Context,
+) {
+    if job.is_none() {
+        *job = Some(prune_missing_manual_async(ctx.clone()));
+    }
+    let text = crate::i18n::pick("正在检查失效记录…", "Checking for missing entries…");
+    announce(ctx, status, text.into(), false, 2.0);
+}
+
+/// 收取后台清理的结果。返回 `true` 表示最近列表需要重新读取。
+pub(crate) fn poll_manual_prune(
+    job: &mut Option<std::sync::mpsc::Receiver<PruneStep>>,
+    status: &mut String,
+    ctx: &eframe::egui::Context,
+) -> bool {
+    use std::sync::mpsc::TryRecvError;
+    let mut changed = false;
+    while let Some(rx) = job {
+        match rx.try_recv() {
+            Ok(PruneStep::ListChanged) => changed = true,
+            Ok(PruneStep::Done(report)) => {
+                *job = None;
+                changed = true;
+                let secs = if report.pinned + report.unknown > 0 { 5.0 } else { 2.5 };
+                announce(ctx, status, report.message(), report.removed > 0, secs);
+            }
+            Err(TryRecvError::Disconnected) => *job = None,
+            Err(TryRecvError::Empty) => break,
+        }
+    }
+    changed
 }
 
 /// 把一个文件提到最前（打开/保存时调用；若已固定则保持固定并提到固定区最前）。
@@ -1076,7 +1254,10 @@ mod tests {
         assert!(!entries[1].pinned && entries[1].path == net_path);
 
         // Manual prune keeps pinned & UNC network paths.
-        assert_eq!(prune_missing_manual(), 0);
+        assert_eq!(
+            prune_missing_manual(stat_is_file, || {}),
+            PruneReport { removed: 0, pinned: 1, unknown: 1 }
+        );
         assert_eq!(load().len(), 2);
 
         // Manual forget removes explicitly.
@@ -1398,7 +1579,6 @@ mod tests {
         // 1. Hold probe blocked in background; UI-thread load/toggle_pin/touch must NOT block on RECENT_IO_LOCK
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let gone_b_for_probe = gone_b.clone();
         let existing_for_probe = existing.clone();
         let handle = std::thread::spawn(move || {
             let mut signaled = false;
@@ -1408,7 +1588,13 @@ mod tests {
                     let _ = entered_tx.send(());
                     let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
                 }
-                same(p, &existing_for_probe) || is_network_path(p) || same(p, &gone_b_for_probe) && false
+                Some(if same(p, &existing_for_probe) {
+                    Presence::Exists
+                } else if is_network_path(p) {
+                    Presence::Unknown
+                } else {
+                    Presence::Missing
+                })
             })
         });
 
@@ -1429,7 +1615,7 @@ mod tests {
         );
 
         let _ = release_tx.send(());
-        let removed = handle.join().expect("prune worker joined");
+        let removed = handle.join().expect("prune worker joined").removed;
         assert_eq!(removed, 1, "only unpinned missing gone_a should be removed");
         let after = load();
         assert!(!after.iter().any(|p| same(p, &gone_a)));
@@ -1446,13 +1632,86 @@ mod tests {
         assert!(app.app.recent_manual_prune_rx.is_some());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while app.app.recent_manual_prune_rx.is_some() {
-            app.poll_recent_manual_prune();
+            poll_manual_prune(&mut app.app.recent_manual_prune_rx, &mut app.status, &ctx);
             assert!(std::time::Instant::now() < deadline, "async recent prune timed out");
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert!(app.status.contains("已清理"), "status={}", app.status);
+        assert!(app.status.contains("暂时无法访问"), "status={}", app.status);
+        // 首页没有状态栏，结果必须同时出现在浮动提示里。
+        let toast = crate::frame_pipeline::floating_toast_text(&ctx);
+        assert_eq!(toast.as_deref(), Some(app.status.as_str()));
         assert!(!load().iter().any(|p| same(p, &gone_c)));
         assert!(load().iter().any(|p| same(p, &net_p)));
+    }
+
+    #[test]
+    fn manual_prune_removes_deleted_share_files_and_keeps_unreachable_ones() {
+        let env = TestEnv::new("recent-prune-share");
+        let local_gone = env.path("local_gone.xlsx");
+        let gone = PathBuf::from(r"\\nas\finance\gone.xlsx");
+        let gone_dir = PathBuf::from(r"\\?\UNC\nas\finance\old\gone.xlsx");
+        let kept = PathBuf::from(r"\\nas\finance\kept.xlsx");
+        let denied = PathBuf::from(r"\\nas\finance\denied.xlsx");
+        let pinned = PathBuf::from(r"\\nas\finance\pinned.xlsx");
+        let off_a = PathBuf::from(r"\\offline\share\a.xlsx");
+        let off_b = PathBuf::from(r"\\offline\share\b.xlsx");
+        for p in [&local_gone, &gone, &gone_dir, &kept, &denied, &off_a, &off_b] {
+            touch(p);
+        }
+        assert!(toggle_pin(&pinned));
+
+        let mut offline_calls = 0;
+        let mut after_local = Vec::new();
+        let report = prune_missing_manual(
+            |p| {
+                let text = display_path(p);
+                let code = if text.starts_with(r"\\offline\") {
+                    offline_calls += 1;
+                    // 断线的映射盘也报“找不到路径”，不能据此认定文件已删除。
+                    3
+                } else if text == r"\\nas\finance\" {
+                    return Ok(false);
+                } else if text.ends_with("kept.xlsx") {
+                    return Ok(true);
+                } else if text.ends_with("denied.xlsx") {
+                    5
+                } else if text.contains(r"\old\") {
+                    3
+                } else {
+                    2
+                };
+                Err(std::io::Error::from_raw_os_error(code))
+            },
+            || after_local = load(),
+        );
+        assert_eq!(report, PruneReport { removed: 3, pinned: 1, unknown: 3 });
+        assert_eq!(offline_calls, 1, "同一断线共享盘只应等待一次");
+        assert!(!after_local.contains(&local_gone), "本地记录应先清理，不等共享盘");
+        assert!(after_local.contains(&gone));
+        assert_eq!(load(), [pinned, off_b, off_a, denied, kept]);
+        let text = report.message();
+        for part in ["已清理 3 条", "1 条已失效但被固定", "3 条暂时无法访问"] {
+            assert!(text.contains(part), "{text}");
+        }
+    }
+
+    #[test]
+    fn share_probe_keeps_entries_when_the_share_drops_midway() {
+        let file = Path::new(r"\\nas\finance\report.xlsx");
+        let run = |answers: &[Result<bool, i32>]| {
+            let mut answers = answers.iter();
+            let mut offline = Default::default();
+            probe_share(file, &mut offline, &mut |_| {
+                answers.next().expect("unexpected probe").map_err(std::io::Error::from_raw_os_error)
+            })
+        };
+        assert_eq!(run(&[Ok(false), Err(2), Ok(false)]), Presence::Missing);
+        assert_eq!(run(&[Err(5), Err(2), Err(5)]), Presence::Missing);
+        assert_eq!(run(&[Ok(false), Err(3), Err(3)]), Presence::Unknown);
+        // 53、67 在标准库里也归为 NotFound，但含义是网络不通。
+        assert_eq!(run(&[Ok(false), Err(53), Ok(false)]), Presence::Unknown);
+        assert_eq!(run(&[Err(67)]), Presence::Unknown);
     }
 
     #[test]

@@ -738,6 +738,11 @@ fn floating_toast_state_id() -> egui::Id {
     egui::Id::new("cellan_floating_toast_state")
 }
 
+#[cfg(test)]
+pub(crate) fn floating_toast_text(ctx: &egui::Context) -> Option<String> {
+    ctx.data(|d| d.get_temp::<FloatingToastState>(floating_toast_state_id())).map(|t| t.message)
+}
+
 /// 推入一条轻量化悬浮反馈通知（存入 `egui::Context` 临时数据槽，零新增 `SheetApp` 顶层字段）。
 pub(crate) fn push_floating_toast(
     ctx: &egui::Context,
@@ -3239,23 +3244,9 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
                 }
             }
         }
-        if let Some(rx) = &st.app.recent_manual_prune_rx {
-            match rx.try_recv() {
-                Ok(removed) => {
-                    st.app.recent_manual_prune_rx = None;
-                    st.app.recent_cache = None;
-                    st.app.tree.set_recent(crate::recent::load());
-                    *st.status = if removed > 0 {
-                        format!("已清理 {removed} 条失效的本地文件记录（网络共享盘路径已保留）")
-                    } else {
-                        "没有可清理的失效本地文件记录".into()
-                    };
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    st.app.recent_manual_prune_rx = None;
-                }
-            }
+        if crate::recent::poll_manual_prune(&mut st.app.recent_manual_prune_rx, st.status, ctx) {
+            st.app.recent_cache = None;
+            st.app.tree.set_recent(crate::recent::load());
         }
     }
     frame_start

@@ -4603,42 +4603,12 @@ impl SheetApp {
         }
         small_dialogs::what_if_formula::poll_bg_scenario_summary(self);
         small_dialogs::what_if_formula::poll_bg_data_table(self);
-        self.poll_recent_manual_prune();
         self.poll_background_paste();
     }
 
-    /// 在后台线程异步清理失效的本地最近文件记录，避免 UI 线程触盘或阻塞断线共享盘。
     pub(crate) fn start_prune_missing_recent(&mut self, ctx: &egui::Context) {
-        if self.app.recent_manual_prune_rx.is_some() {
-            self.status = "正在后台清理失效的最近文件记录…".into();
-            return;
-        }
-        self.app.recent_manual_prune_rx =
-            Some(recent::prune_missing_manual_async(Some(ctx.clone())));
-        self.status = "正在后台清理失效的最近文件记录…".into();
+        recent::start_manual_prune(&mut self.app.recent_manual_prune_rx, &mut self.status, ctx);
     }
-
-    pub(crate) fn poll_recent_manual_prune(&mut self) {
-        if let Some(rx) = &self.app.recent_manual_prune_rx {
-            match rx.try_recv() {
-                Ok(removed) => {
-                    self.app.recent_manual_prune_rx = None;
-                    self.app.recent_cache = None;
-                    self.app.tree.set_recent(recent::load());
-                    self.status = if removed > 0 {
-                        format!("已清理 {removed} 条失效的本地文件记录（网络共享盘路径已保留）")
-                    } else {
-                        "没有可清理的失效本地文件记录".into()
-                    };
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.app.recent_manual_prune_rx = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-        }
-    }
-
 
     pub(crate) fn draw_notice_banner(&mut self, ctx: &egui::Context) {
         let Some(banner) = self.doc.load.notice.clone() else { return };

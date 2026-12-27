@@ -963,7 +963,7 @@ fn recent_toolbar(
             edit.request_focus();
         }
     }
-    // 文件清理作用于整个本地最近列表，搜索期间不把它显示成只清理搜索结果的操作。
+    // 文件清理作用于整个最近列表，搜索期间不把它显示成只清理搜索结果的操作。
     if show_prune && ctx.home_query.is_empty() {
         let r = Rect::from_min_size(
             egui::pos2(rect.right() - reserve + 8.0, rect.top() + 2.0),
@@ -987,8 +987,8 @@ fn recent_toolbar(
         ui_kit::focus_ring(ui, &resp, r, 5.0);
         if resp
             .on_hover_text(pick(
-                "从列表移除已失效的本地文件记录，保留已固定和共享盘记录",
-                "Remove missing local files from this list. Pinned files and network shares are kept.",
+                "从列表移除文件已不存在的记录，保留已固定和暂时无法访问的记录",
+                "Remove entries whose files no longer exist. Pinned and unreachable entries are kept.",
             ))
             .clicked()
         {

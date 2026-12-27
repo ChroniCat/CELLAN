@@ -4066,7 +4066,7 @@ impl SheetApp {
                                 menu_sep_line(ui);
                                 if ui_kit::popup_item(
                                     ui,
-                                    crate::i18n::pick("清理已删除的本地文件记录", "Clean missing local entries"),
+                                    crate::i18n::pick("清理已删除的文件记录", "Clean missing entries"),
                                     true,
                                     ui.available_width(),
                                 )

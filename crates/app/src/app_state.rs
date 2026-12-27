@@ -632,8 +632,8 @@ pub(crate) struct AppRuntimeState {
     pub(crate) recent_metadata: recent::MetadataWorker,
     /// 启动期后台清理失效最近文件列表的回传通道
     pub(crate) recent_prune_rx: Option<Receiver<Vec<PathBuf>>>,
-    /// 用户主动触发后台清理失效本地最近文件的回传通道 `(removed, latest_paths)`
-    pub(crate) recent_manual_prune_rx: Option<Receiver<usize>>,
+    /// 用户主动触发后台清理失效最近文件的回传通道
+    pub(crate) recent_manual_prune_rx: Option<Receiver<recent::PruneStep>>,
     /// 独立影子自动恢复后台线程
     pub(crate) recovery_worker: Option<recovery::RecoveryWorker>,
     pub(crate) recovery_last_tick: Instant,
