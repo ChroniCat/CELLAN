@@ -59,6 +59,17 @@ fn apply_xls_meta_stream(stream: &[u8], wb: &mut Workbook) {
         }
         sheet.hidden_cols = crate::layout::HiddenIndices::from_intervals(sz.hidden_cols.iter().copied());
         sheet.hidden_rows_user = crate::layout::HiddenIndices::from_intervals(sz.hidden_rows.iter().map(|&r| (r, r)));
+        sheet.row_levels.extend(sz.row_levels.iter().copied());
+        for &(first, last, level) in &sz.col_levels {
+            sheet.col_levels.extend((first..=last).map(|col| (col, level)));
+        }
+        if let Some((below, right)) = sz.outline_summary {
+            sheet.outline_summary_below = below;
+            sheet.outline_summary_right = right;
+        }
+        if let Some(symbols) = sz.outline_symbols {
+            sheet.outline_symbols = symbols;
+        }
         sheet.freeze=sz.freeze;
         if let Some(percent) = sz.zoom_scale {
             sheet.zoom_scale = percent;
@@ -2560,6 +2571,7 @@ struct Biff8SheetDirtySnapshot {
     ignored_errors: Option<crate::model::CellSet<(u32, u32)>>,
     freeze: Option<Option<(u32, u32)>>,
     layout: Option<Biff8LayoutSnapshot>,
+    outline_pr: Option<(bool, bool, bool)>,
     filter: Option<(
         Option<crate::sort_filter::Filter>,
         Vec<Option<Box<crate::sort_filter::Filter>>>,
@@ -2598,6 +2610,11 @@ impl Biff8SheetDirtySnapshot {
             ignored_errors: sh.ignored_errors_dirty.then(|| sh.ignored_errors.clone()),
             freeze: sh.freeze_dirty.then_some(sh.freeze),
             layout: sh.layout_dirty.then(|| Biff8LayoutSnapshot::capture(sh)),
+            outline_pr: sh.outline_pr_dirty.then_some((
+                sh.outline_summary_below,
+                sh.outline_summary_right,
+                sh.outline_symbols,
+            )),
             filter: sh.filter_dirty.then(|| {
                 (
                     sh.filter.clone(),
@@ -3109,6 +3126,15 @@ impl SaveReceipt {
                         &mut any_post_snapshot_dirty,
                     );
                     let layout_matches = committed.layout.as_ref().map(|s| s.matches(sh));
+                    // The native writer only accepts an outline past IV when it
+                    // proved those levels were shifted off the original sheet.
+                    // Retire that tail with the insertion journal, never a later edit.
+                    if committed.layout.as_ref().is_some_and(|saved| {
+                        saved.col_levels.keys().any(|&c| c > u32::from(u8::MAX))
+                            && saved.col_levels == sh.col_levels
+                    }) {
+                        sh.col_levels.retain(|&c, _| c <= u32::from(u8::MAX));
+                    }
                     reconcile_biff8_dirty_flag(
                         &mut sh.layout_dirty,
                         layout_matches,
@@ -3194,11 +3220,13 @@ impl SaveReceipt {
                         }),
                         &mut any_post_snapshot_dirty,
                     );
-                    if sh.outline_pr_dirty
-                        || sh.tab_color_dirty
-                        || sh.protect_dirty
-                        || sh.view_dirty
-                    {
+                    let outline = (sh.outline_summary_below, sh.outline_summary_right, sh.outline_symbols);
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.outline_pr_dirty,
+                        committed.outline_pr.map(|saved| saved == outline),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    if sh.tab_color_dirty || sh.protect_dirty || sh.view_dirty {
                         any_post_snapshot_dirty = true;
                     }
                 }
@@ -8736,7 +8764,7 @@ pub fn will_preserve_biff8_container(wb: &Workbook, target: &Path) -> bool {
             && !sh.textboxes_dirty
             && !sh.sparklines_dirty
             && !sh.scenarios_dirty
-            && !sh.outline_pr_dirty
+            && crate::xls_layout::valid_outline(sh)
             && !sh.tab_color_dirty
             && !sh.protect_dirty
             && !sh.protected_ranges_dirty

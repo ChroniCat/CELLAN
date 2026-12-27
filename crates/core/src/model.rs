@@ -7847,6 +7847,12 @@ impl Workbook {
     pub fn strip_unhydrated_remote_pictures(&mut self) -> usize {
         let missing: std::collections::HashSet<String> =
             self.unhydrated_picture_parts().into_iter().collect();
+        self.strip_unloaded_picture_parts(&missing)
+    }
+
+    /// Apply the same omissions to a save snapshot and its matching live document without
+    /// reading the package a second time. An image that has since received its bytes is kept.
+    pub fn strip_unloaded_picture_parts(&mut self, missing: &std::collections::HashSet<String>) -> usize {
         if missing.is_empty() {
             return 0;
         }

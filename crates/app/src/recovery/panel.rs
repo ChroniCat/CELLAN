@@ -824,7 +824,10 @@ impl SheetApp {
             .app
             .recovery_worker
             .get_or_insert_with(|| recovery::RecoveryWorker::new(Some(ctx.clone())));
-        let entry = recovery::build_entry(uid, &title, orig.as_deref(), wb.has_vba);
+        let mut entry = recovery::build_entry(uid, &title, orig.as_deref(), wb.has_vba);
+        if orig.is_none() {
+            entry.backup_draft_id = Some(self.app.backup_center.draft_id(uid));
+        }
         if worker.enqueue_save(entry, wb, doc_gen_now) {
             self.app.recovery_inflight_gen.insert(uid, doc_gen_now);
         } else {
@@ -899,6 +902,9 @@ impl SheetApp {
                 }
                 self.open_in_new_tab(PathBuf::new());
                 self.doc_uid = uid;
+                if let Some(id) = entry.backup_draft_id {
+                    self.app.backup_center.adopt_draft_id(uid, id);
+                }
                 self.wb = wb;
                 self.workspace.wb_epoch = self.workspace.wb_epoch.wrapping_add(1);
                 self.doc_gen = self.doc_gen.wrapping_add(1);
@@ -2467,6 +2473,7 @@ mod stagger_tests {
             saved_unix_secs: 1_700_000_000,
             pid: 0,
             doc_uid: 70_002,
+            backup_draft_id: None,
             ext: "xlsx".into(),
         };
         assert!(worker.enqueue_save(dead_entry.clone(), dead_wb.clone(), 1));

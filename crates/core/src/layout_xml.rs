@@ -17,7 +17,7 @@ pub(crate) struct Baseline {
     manual: HiddenIndices,
     hidden_cols: HiddenIndices,
     row_levels: Vec<u32>,
-    col_levels: Vec<u32>,
+    col_levels: crate::model::CellMetadata<u32, u8>,
 }
 
 impl Baseline {
@@ -30,7 +30,7 @@ impl Baseline {
             manual: s.hidden_rows_user.clone(),
             hidden_cols: s.hidden_cols.clone(),
             row_levels: s.row_levels.keys().copied().collect(),
-            col_levels: s.col_levels.keys().copied().collect(),
+            col_levels: s.col_levels.clone(),
         }
     }
 }
@@ -186,13 +186,19 @@ impl Changes {
                 }
             }
         }
-        for &c in &old.col_levels {
-            if !s.col_levels.contains_key(&c) {
-                out.cols.entry(c).or_default().level = Some(0);
+        // A single <col> may group all 16,384 columns. Unrelated edits must not
+        // fan out to every column or rewrite overlapping source definitions.
+        if !old.col_levels.ptr_eq(&s.col_levels) {
+            for &c in old.col_levels.keys() {
+                if !s.col_levels.contains_key(&c) {
+                    out.cols.entry(c).or_default().level = Some(0);
+                }
             }
-        }
-        for (&c, &lv) in &s.col_levels {
-            out.cols.entry(c).or_default().level = Some(lv);
+            for (&c, &lv) in &s.col_levels {
+                if old.col_levels.get(&c) != Some(&lv) {
+                    out.cols.entry(c).or_default().level = Some(lv);
+                }
+            }
         }
 
         // Unchanged row axes share a revision with the captured baseline: skip
@@ -1157,6 +1163,23 @@ pub(super) fn apply_bytes(raw: &[u8], changes: &Changes) -> Result<Option<Vec<u8
 mod tests {
     use super::*;
     const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+
+    #[test]
+    fn wide_outline_layout_diff_only_emits_changed_columns() {
+        let mut sheet = Sheet::new("Outline");
+        sheet.col_levels.extend((0..crate::sync::MAX_COLS).map(|c| (c, 1)));
+        let old = Baseline::capture(&sheet);
+        sheet.rows.set(1, 42.0);
+        let changes = Changes::diff_from_sheet(&sheet, &old);
+        assert_eq!(changes.rows.len(), 1);
+        assert!(changes.cols.is_empty());
+        sheet.col_levels.remove(&1024);
+        sheet.col_levels.insert(1025, 2);
+        let changes = Changes::diff_from_sheet(&sheet, &old);
+        assert_eq!(changes.cols.len(), 2);
+        assert_eq!(changes.cols[&1024].level, Some(0));
+        assert_eq!(changes.cols[&1025].level, Some(2));
+    }
 
     #[test]
     fn unhiding_zero_width_column_restores_default_without_losing_styles() {

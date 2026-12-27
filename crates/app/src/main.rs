@@ -3483,6 +3483,7 @@ impl SheetApp {
                             saved_unix_secs: now.saturating_sub(180),
                             pid: 0,
                             doc_uid: 101,
+                            backup_draft_id: None,
                             ext: "xlsx".into(),
                         },
                         recovery::RecoveryEntry {
@@ -3492,6 +3493,7 @@ impl SheetApp {
                             saved_unix_secs: now.saturating_sub(2400),
                             pid: 0,
                             doc_uid: 102,
+                            backup_draft_id: None,
                             ext: "xlsx".into(),
                         },
                     ];
@@ -3941,7 +3943,7 @@ impl SheetApp {
         let active_doc_id = self
             .workspace
             .has_open_workbook
-            .then(|| backup_center::doc_key_and_id(self.doc_uid, self.wb.path.as_deref()).1);
+            .then(|| self.app.backup_center.doc_key_and_id(self.doc_uid, self.wb.path.as_deref()).1);
         let active_path = self.wb.path.clone();
         let effects = self.app.backup_center.poll_worker(
             Some(ctx),
@@ -4415,7 +4417,7 @@ impl SheetApp {
                         );
                         continue;
                     }
-                    if backup_center::doc_key_and_id(self.doc_uid, self.wb.path.as_deref()).1 != doc_id {
+                    if self.app.backup_center.doc_key_and_id(self.doc_uid, self.wb.path.as_deref()).1 != doc_id {
                         self.app.backup_center.set_feedback(backup_center::RESTORE_CHANGED, true);
                         continue;
                     }
@@ -4863,8 +4865,8 @@ impl SheetApp {
                     }
                 }
                 NoticeAction::SaveWithoutMissingPictures => {
-                    if switch_to_target(self) && self.drop_missing_room_pictures() {
-                        self.save(true);
+                    if switch_to_target(self) {
+                        doc_io::save::save_copy_without_missing_pictures(self);
                     }
                 }
                 NoticeAction::OpenLoadDiag => {
@@ -8576,6 +8578,8 @@ impl SheetApp {
         if prev != (self.sheet_idx, first_a.0, first_a.1) {
             self.push_goto_history(prev.0, prev.1, prev.2);
         }
+        // 解析失败、受保护或新建名称均须保留 Tab / Enter 导航前的完整选区。
+        self.interaction.nav_rect = None;
         self.sel = first_a;
         self.sel_end = first_b;
         self.doc.view.extra_sel = ranges
@@ -8635,7 +8639,6 @@ impl SheetApp {
         if text.is_empty() {
             return Err("请输入引用位置、名称或表名".into());
         }
-        self.interaction.nav_rect = None;
         if !self.finish_pending_edit() {
             return Err("当前单元格编辑尚未完成".into());
         }
@@ -8733,7 +8736,6 @@ impl SheetApp {
     /// 名称框下拉项直接定位：按选中的定义名称 `(scope, body)` 或表格 `(sheet, range)` 跳转，
     /// 绝不跌落到新建定义名称分支。
     pub(crate) fn goto_name_box_pick(&mut self, pick: frame_pipeline::NameBoxPick) {
-        self.interaction.nav_rect = None;
         if !self.finish_pending_edit() {
             return;
         }
@@ -8771,7 +8773,6 @@ impl SheetApp {
         if text.is_empty() {
             return;
         }
-        self.interaction.nav_rect = None;
         if !self.finish_pending_edit() {
             return;
         }
@@ -13488,7 +13489,6 @@ impl SheetApp {
             Decision::Cancel => Err("智能填充已取消，未写入数据".into()),
             Decision::Inspect => {
                 let notes = p.take_warning().ok_or("验证结果已失效")?;
-                self.interaction.nav_rect = None;
                 self.apply_goto_ranges(None, &flash_fill::ranges(notes.cells))?;
                 self.status = "已选中需要确认的单元格，未写入数据".into();
                 Ok(())
@@ -13663,7 +13663,6 @@ impl SheetApp {
                     }
                     (flash_fill::ranges(points), None)
                 };
-                self.interaction.nav_rect = None;
                 if let Err(e) = self.apply_goto_ranges(None, &ranges) {
                     self.status = e;
                     return;
@@ -21235,6 +21234,14 @@ impl doc_io::DocIoHost for SheetApp {
         );
     }
     fn ai_recalculated(&mut self, previous_gen: u64) { SheetApp::ai_recalculated(self, previous_gen); }
+    fn ai_drop_target(&self, pos: Option<egui::Pos2>) -> doc_io::path_checks::AiDropTarget {
+        doc_io::path_checks::AiDropTarget {
+            session: self.ai_session_binding_key(),
+            epoch: self.ai.sandbox_drop_epoch,
+            on_panel: self.ai.open
+                && self.ai.ai_panel_rect.is_some_and(|r| pos.is_some_and(|p| r.contains(p))),
+        }
+    }
     fn try_drop_on_ai_panel(
         &mut self,
         drop_pos: Option<egui::Pos2>,
@@ -21242,9 +21249,7 @@ impl doc_io::DocIoHost for SheetApp {
         images: &[PathBuf],
         files: &[PathBuf],
     ) -> bool {
-        let dropped_on_ai = self.ai.open
-            && self.ai.ai_panel_rect.is_some_and(|r| drop_pos.is_some_and(|p| r.contains(p)));
-        if !dropped_on_ai {
+        if !self.ai_drop_target(drop_pos).on_panel {
             return false;
         }
         let mut ai_paths = Vec::with_capacity(dirs.len() + images.len() + files.len());
@@ -21429,6 +21434,7 @@ impl doc_io::DocIoHost for SheetApp {
     }
     fn forget_closed_doc_caches(&mut self, doc_uid: u64) {
         self.on_closed_doc_clear_ai(doc_uid);
+        self.app.backup_center.forget_draft_id(doc_uid);
         self.caches.image_links.forget(doc_uid);
         self.caches.img_cache.forget_document(doc_uid);
         self.caches.cf_inputs.forget_document(doc_uid);

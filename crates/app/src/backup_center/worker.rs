@@ -33,7 +33,6 @@ use super::types::{
 pub(crate) struct AutosavePostSaveJob {
     pub(crate) doc_uid: u64,
     pub(crate) doc_id: String,
-    pub(crate) old_path: Option<PathBuf>,
     pub(crate) new_path: PathBuf,
     pub(crate) title: String,
     pub(crate) capture_on_save: bool,
@@ -63,9 +62,9 @@ pub(crate) enum BackupWorkerCmd {
         pre_slim: bool,
     },
     RekeyAndCaptureSaved {
-        untitled_uid: u64,
+        doc_uid: u64,
         doc_id: String,
-        old_path: Option<PathBuf>,
+        untitled_key: Option<String>,
         new_path: PathBuf,
         title: String,
         capture_on_save: bool,
@@ -105,6 +104,7 @@ pub(crate) enum BackupWorkerCmd {
     },
     RestoreToCurrentDoc {
         version: RestoreVersion,
+        draft_id: u128,
         save_target: Option<Box<sheetcore::xlsx::SaveTarget>>,
         current_title: String,
         current_book: Box<Workbook>,
@@ -497,9 +497,9 @@ fn worker_loop(
                 if let Some(doc_id) = q.coalesced_order.pop_front() {
                     if let Some(job) = q.coalesced_autosaves.remove(&doc_id) {
                         break BackupWorkerCmd::RekeyAndCaptureSaved {
-                            untitled_uid: job.doc_uid,
+                            doc_uid: job.doc_uid,
                             doc_id: job.doc_id,
-                            old_path: job.old_path,
+                            untitled_key: None,
                             new_path: job.new_path,
                             title: job.title,
                             capture_on_save: job.capture_on_save,
@@ -721,9 +721,9 @@ fn handle_cmd(
             }
         }
         BackupWorkerCmd::RekeyAndCaptureSaved {
-            untitled_uid,
+            doc_uid,
             doc_id,
-            old_path,
+            untitled_key,
             new_path,
             title,
             capture_on_save,
@@ -735,12 +735,9 @@ fn handle_cmd(
             let mut rekeyed_doc_id = None;
             let outcome = (|| -> Result<Option<CaptureOutcome>, String> {
                 let vault = open_or_reuse_vault(root, cached_vault).map_err(|e| e.to_string())?;
-                if old_path.is_none() {
-                    if let Ok(Some(new_id)) =
-                        vault.rekey_untitled(&untitled_uid.to_string(), &new_path, &title)
-                    {
-                        rekeyed_doc_id = Some(new_id);
-                    }
+                if let Some(key) = untitled_key {
+                    rekeyed_doc_id = vault.rekey_untitled(&key, &new_path, &title)
+                        .map_err(|e| format!("未能迁移此草稿的备份历史：{e}"))?;
                 }
                 if !capture_on_save || (local_source.is_none() && !new_path.is_file()) {
                     drop(local_source);
@@ -782,7 +779,7 @@ fn handle_cmd(
                 *cached_vault = None;
             }
             BackupWorkerResult::SavedDocCaptured {
-                doc_uid: untitled_uid,
+                doc_uid,
                 doc_id,
                 saved_fingerprint,
                 rekeyed_doc_id,
@@ -1013,6 +1010,7 @@ fn handle_cmd(
         }
         BackupWorkerCmd::RestoreToCurrentDoc {
             version,
+            draft_id,
             save_target,
             current_title,
             current_book,
@@ -1025,7 +1023,7 @@ fn handle_cmd(
             let result = (|| -> Result<RestorePayload, LoadSnapError> {
                 let current_path = current_book.path.clone();
                 let (current_doc_key, current_doc_id) =
-                    super::doc_key_and_id(version.doc_uid, current_path.as_deref());
+                    super::doc_key_and_id(draft_id, current_path.as_deref());
                 if current_doc_id != target_doc_id
                     || save_target.as_ref().map(|t| t.path()) != current_path.as_deref()
                 {

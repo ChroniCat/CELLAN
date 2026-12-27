@@ -549,6 +549,8 @@ pub(crate) struct DocumentTasks {
     pub(crate) autosave_missing_pictures_told: bool,
     /// Whether the pictures left in the package can still be found there.
     pub(crate) pictures: crate::doc_io::pictures::PictureCheck,
+    /// Only an explicitly requested disconnected copy may omit unavailable pictures.
+    pub(crate) picture_copy: Option<Box<PictureCopy>>,
     /// When a BIFF8 `.xls` save hits a deterministic format ceiling or unsupported metadata
     /// error, pause automatic retries until the user edits the workbook, updates its source
     /// baseline, or triggers an explicit manual save.
@@ -839,6 +841,63 @@ fn is_deterministic_biff8_save_error(wb: &Workbook, target: &Path, error: &str) 
         "受限写回",
     ];
     DETERMINISTIC_HINTS.iter().any(|hint| error.contains(hint))
+}
+
+/// Captured before the password prompt. The worker reports the exact set it omitted,
+/// so adopting the copy never needs to reopen a potentially remote or encrypted package.
+pub(crate) struct PictureCopy {
+    uid: u64,
+    generation: u64,
+    was_dirty: bool,
+    session_matches: bool,
+    media_generation: u64,
+    media_active: bool,
+    pending: usize,
+    failed: usize,
+    cell_image_count: usize,
+    pictures: Vec<(usize, String, bool)>,
+    omitted: std::sync::Arc<std::sync::OnceLock<std::collections::HashSet<String>>>,
+}
+
+impl PictureCopy {
+    fn pictures(wb: &Workbook) -> impl Iterator<Item = (usize, &str, bool)> {
+        wb.sheets.iter().enumerate().flat_map(|(sheet, sh)| {
+            sh.pictures.iter().map(move |pic| (sheet, pic.part.as_str(), pic.data.is_some()))
+        })
+    }
+
+    pub(crate) fn new(
+        uid: u64, generation: u64, wb: &Workbook, media: &crate::collab_media::GuestMediaState,
+    ) -> Box<Self> {
+        Box::new(Self {
+            uid,
+            generation,
+            was_dirty: wb.dirty,
+            session_matches: false,
+            media_generation: media.conn_gen(),
+            media_active: media.is_active(),
+            pending: media.pending_count(),
+            failed: media.failed_count(),
+            cell_image_count: wb.cell_images.len(),
+            pictures: Self::pictures(wb).map(|(s, p, loaded)| (s, p.to_owned(), loaded)).collect(),
+            omitted: Default::default(),
+        })
+    }
+
+    pub(crate) fn check_session(
+        &mut self, uid: u64, generation: u64, media: &crate::collab_media::GuestMediaState,
+    ) -> bool {
+        self.session_matches = self.uid == uid && self.generation == generation
+            && self.media_generation == media.conn_gen()
+            && self.media_active == media.is_active()
+            && self.pending == media.pending_count() && self.failed == media.failed_count();
+        self.session_matches
+    }
+
+    pub(crate) fn matches_pictures(&self, wb: &Workbook) -> bool {
+        self.cell_image_count == wb.cell_images.len()
+            && Self::pictures(wb).eq(self.pictures.iter().map(|(s, p, loaded)| (*s, p.as_str(), *loaded)))
+    }
 }
 
 pub(crate) struct PendingSave {
@@ -2332,6 +2391,7 @@ impl DocumentTasks {
         let large_auto = self.automatic_history_save && Self::large_for_autosave(wb);
         self.large_autosave_running = large_auto;
         let encryption_override = self.next_save_encryption_override.take();
+        let omitted = self.picture_copy.as_ref().map(|copy| copy.omitted.clone());
         let mut snapshot = wb.clone();
         if let Some(ref enc) = encryption_override {
             snapshot.encryption = Some(enc.clone());
@@ -2448,6 +2508,12 @@ impl DocumentTasks {
                 Err(e) => { let _ = tx.send(Err(format!("{e:#}"))); return; }
             };
             revision_barrier.wait();
+            if let Some(omitted) = omitted {
+                let parts = crate::doc_io::save::unhydrated_remote_picture_parts(&snapshot)
+                    .into_iter().collect();
+                snapshot.strip_unloaded_picture_parts(&parts);
+                let _ = omitted.set(parts);
+            }
             // A missing original has no package to inherit on Save As.
             let orig_wb_path = snapshot.path.clone();
             let template_path = snapshot.path.take().filter(|p| p.exists());
@@ -3091,6 +3157,7 @@ impl DocumentTasks {
             Err(TryRecvError::Disconnected) => Err("保存线程意外退出，改动尚未保存".into()),
         };
         let pending = self.saving.take().unwrap();
+        let picture_copy = self.picture_copy.take();
         self.large_autosave_running = false;
         let was_autosave = std::mem::take(&mut self.save_inflight_is_autosave);
         let save_start_gen = self.save_start_generation.take();
@@ -3110,8 +3177,15 @@ impl DocumentTasks {
         self.last_ooxml_chart_save_receipt = None;
         self.last_save_pivots_rebase = None;
         self.last_save_receipt_check = None;
+        let adopt = picture_copy.as_ref().is_none_or(|copy| {
+            !self.save_in_room && copy.session_matches && !wb.dirty && copy.matches_pictures(wb)
+        });
+        let was_clean = picture_copy.as_ref().is_some_and(|copy| !copy.was_dirty);
         Some(match result {
-            Ok((receipt, calculated, write_elapsed)) => {
+            Ok((receipt, calculated, write_elapsed)) if adopt => {
+                if let Some(parts) = picture_copy.as_ref().and_then(|copy| copy.omitted.get()) {
+                    wb.strip_unloaded_picture_parts(parts);
+                }
                 self.last_save_ms = Some(write_elapsed.as_millis() as u64);
                 if was_autosave {
                     self.last_autosave_completed_at = Some(Instant::now());
@@ -3284,8 +3358,22 @@ impl DocumentTasks {
                 }
                 Ok((pending.target, applied))
             }
-            Err(error) => {
+            // A newer edit, hydration or reconnect keeps its own path and media.
+            // A copy written separately has no receipt for this live document.
+            Err(error) if was_clean => Err(error),
+            Ok(separate) if was_clean => {
+                crate::recalc_sched::dispose_large_value(separate);
+                return None;
+            }
+            failed_or_separate => {
                 wb.dirty = true;
+                let error = match failed_or_separate {
+                    Err(error) => error,
+                    Ok(separate) => {
+                        crate::recalc_sched::dispose_large_value(separate);
+                        return None;
+                    }
+                };
                 self.manual_save_queued = false;
                 self.close_save_stall_count = 0;
                 if is_foreign_host_save_error(&error) {

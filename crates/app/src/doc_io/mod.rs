@@ -129,6 +129,7 @@ pub(crate) trait DocIoHost {
     fn on_workbook_replaced_in_place(&mut self) {}
     fn abort_ai_for_reload(&mut self) {}
     fn ai_recalculated(&mut self, _previous_gen: u64) {}
+    fn ai_drop_target(&self, pos: Option<egui::Pos2>) -> path_checks::AiDropTarget;
     fn try_drop_on_ai_panel(
         &mut self,
         drop_pos: Option<egui::Pos2>,
@@ -557,6 +558,9 @@ mod tests {
         fn focus_editing_for_cross_book_ref(&mut self, _move_to_fx: bool) {}
         fn ai_is_busy(&self) -> bool { false }
         fn ai_sync_sandbox_mounts(&mut self, _doc_uid: u64) {}
+        fn ai_drop_target(&self, _: Option<egui::Pos2>) -> path_checks::AiDropTarget {
+            path_checks::AiDropTarget { session: (self.io_ref().0.doc_uid, 0, 0), epoch: 0, on_panel: false }
+        }
         fn try_drop_on_ai_panel(&mut self, _: Option<egui::Pos2>, _: &[PathBuf], _: &[PathBuf], _: &[PathBuf]) -> bool { false }
         fn try_drop_dirs_to_ai(&mut self, _: &egui::Context, _: Vec<PathBuf>, _: bool) -> bool { false }
         fn pivot_bg_running(&self) -> bool { false }

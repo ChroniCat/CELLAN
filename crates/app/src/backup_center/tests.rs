@@ -28,14 +28,14 @@ fn version(doc_uid: u64) -> RestoreVersion {
 /// 每份测试历史都归属于被恢复的工作簿，包括仅用于验证拒写的快照。
 fn capture_history(
     vault: &Vault,
-    uid: u64,
+    draft_id: u128,
     path: Option<&std::path::Path>,
     book: &Workbook,
 ) -> sheetcore::backup::vault::SnapshotMeta {
     vault.capture_workbook(
         book,
         sheetcore::backup::vault::CaptureWorkbookRequest {
-            doc_key: super::doc_key_and_id(uid, path).0,
+            doc_key: super::doc_key_and_id(draft_id, path).0,
             title: "测试版本".into(),
             original_path: path.map(std::path::Path::to_path_buf),
             ext: Some("xlsx".into()),
@@ -138,7 +138,7 @@ fn backup_center_timed_incremental_and_idle_skip_for_saved_and_untitled() {
     let root = storage_root().expect("TestEnv must expose isolated backup root");
     let vault = Vault::open(root.clone()).unwrap();
     let saved_id = doc_id_for_path(&saved_path);
-    let untitled_id = doc_id_for_untitled("12");
+    let untitled_id = state.doc_key_and_id(12, None).1;
     assert_eq!(vault.list_snapshots(&saved_id).unwrap().len(), 1);
     assert_eq!(vault.list_snapshots(&untitled_id).unwrap().len(), 1);
 
@@ -216,7 +216,7 @@ fn backup_center_save_capture_and_untitled_rekey_lineage() {
     let _ = poll_until_idle(&mut state, &ctx, None, None, &prefs);
 
     let vault = Vault::open(storage_root().unwrap()).unwrap();
-    let old_id = doc_id_for_untitled("77");
+    let old_id = state.doc_key_and_id(77, None).1;
     let new_id = doc_id_for_path(&saved_path);
     assert!(
         vault.list_snapshots(&old_id).unwrap().is_empty(),
@@ -230,6 +230,86 @@ fn backup_center_save_capture_and_untitled_rekey_lineage() {
     );
     assert!(snaps.iter().any(|s| s.trigger == BackupTrigger::Manual));
     assert!(snaps.iter().any(|s| s.trigger == BackupTrigger::PostSave));
+}
+
+#[test]
+fn untitled_history_isolated_when_another_instance_reuses_the_uid() {
+    let env = TestEnv::new("backup-untitled-same-uid");
+    let ctx = egui::Context::default();
+    let prefs = UiPrefs::default();
+    let uid = 77;
+    let mut first = BackupCenterState::default();
+    let first_id = first.doc_key_and_id(uid, None).1;
+    assert!(first.trigger_manual_backup(
+        Some(&ctx), uid, "A".into(), &make_sample_book(88., "A"), "A".into(), &prefs,
+    ));
+    poll_until_idle(&mut first, &ctx, None, None, &prefs);
+    let vault = Vault::open(storage_root().unwrap()).unwrap();
+    let old = vault.list_snapshots(&first_id).unwrap().pop().unwrap();
+    let mut second = BackupCenterState::default();
+    let second_id = second.doc_key_and_id(uid, None).1;
+    assert_ne!(first_id, second_id);
+    assert_ne!(second_id, doc_id_for_untitled("77"));
+    assert!(!second.dispatch_restore_to_current(
+        Some(&ctx), version(uid), "B".into(), &make_sample_book(188., "B"),
+        first_id.clone(), old.snap_id.clone(), None,
+    ));
+    drop(first);
+    let path = env.path("B.xlsx");
+    sheetcore::xlsx::save(&path, &make_sample_book(188., "B")).unwrap();
+    second.on_doc_saved(Some(&ctx), uid, None, path.clone(), &prefs);
+    poll_until_idle(&mut second, &ctx, None, None, &prefs);
+    let vault = Vault::open(storage_root().unwrap()).unwrap();
+    for (id, expected) in [(first_id, 88.), (doc_id_for_path(&path), 188.)] {
+        let versions = vault.list_snapshots(&id).unwrap();
+        assert_eq!(versions.len(), 1);
+        let snapshot = vault.materialize_to_temp(&id, &versions[0].snap_id).unwrap();
+        assert_eq!(sheetcore::xlsx::load(snapshot.path()).unwrap().sheet(0).value(0, 1),
+            Value::Number(expected));
+    }
+}
+
+#[test]
+fn untitled_history_follows_the_recovered_draft_through_first_save() {
+    let env = TestEnv::new("backup-untitled-crash");
+    let ctx = egui::Context::default();
+    let prefs = UiPrefs::default();
+    let uid = 78;
+    let mut first = BackupCenterState::default();
+    let first_id = first.doc_key_and_id(uid, None).1;
+    assert!(first.trigger_manual_backup(
+        Some(&ctx), uid, "A".into(), &make_sample_book(88., "A"), "A".into(), &prefs,
+    ));
+    poll_until_idle(&mut first, &ctx, None, None, &prefs);
+    let mut entry = recovery::build_entry(uid, "A", None, false);
+    entry.pid = 0;
+    entry.token = recovery::make_token(0, uid);
+    entry.backup_draft_id = Some(first.draft_id(uid));
+    recovery::write_recovery_snapshot(&entry, &make_sample_book(188., "A")).unwrap();
+    drop(first);
+    let mut app = crate::SheetApp::new_with_context(&ctx, None);
+    app.app.recovery_orphans = recovery::scan_orphaned_entries();
+    let source = app.app.recovery_orphans.iter().find(|e| e.token == entry.token).unwrap();
+    assert_eq!(source.backup_draft_id, entry.backup_draft_id);
+    app.app.recovery_open = Some(recovery::PendingRestore::start(source.clone(), None, ctx.clone()).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.app.recovery_open.is_some() {
+        app.tick_recovery(&ctx);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(188.));
+    assert_eq!(app.app.backup_center.doc_key_and_id(app.doc_uid, None).1, first_id);
+    let path = env.path("recovered.xlsx");
+    sheetcore::xlsx::save(&path, &app.wb).unwrap();
+    app.app.backup_center.on_doc_saved(Some(&ctx), app.doc_uid, None, path.clone(), &prefs);
+    poll_until_idle(&mut app.app.backup_center, &ctx, None, None, &prefs);
+    let vault = Vault::open(storage_root().unwrap()).unwrap();
+    assert!(vault.list_snapshots(&first_id).unwrap().is_empty());
+    let saved = vault.list_snapshots(&doc_id_for_path(&path)).unwrap();
+    assert_eq!(saved.len(), 2);
+    assert!(saved.iter().any(|s| s.trigger == BackupTrigger::Manual));
+    assert!(saved.iter().any(|s| s.trigger == BackupTrigger::PostSave));
 }
 
 #[test]
@@ -1609,8 +1689,8 @@ fn c2_restore_to_current_enforced_across_ui_host_and_worker_disk_signature() {
             .requires_password()
     );
     let untitled_uid = 503u64;
-    let untitled_doc_id = doc_id_for_untitled(&untitled_uid.to_string());
-    let untitled_v1 = capture_history(&vault, untitled_uid, None, &v1);
+    let untitled_doc_id = state.doc_key_and_id(untitled_uid, None).1;
+    let untitled_v1 = capture_history(&vault, state.draft_id(untitled_uid), None, &v1);
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
         version(untitled_uid),
@@ -1660,7 +1740,7 @@ fn c2_restore_to_current_enforced_across_ui_host_and_worker_disk_signature() {
     disconnected_guest.host_has_open_password = true;
     disconnected_guest.encryption = None;
     let guest_uid = 504u64;
-    let guest_v1 = capture_history(&vault, guest_uid, None, &v1);
+    let guest_v1 = capture_history(&vault, state.draft_id(guest_uid), None, &v1);
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
         version(guest_uid),
@@ -1939,6 +2019,7 @@ fn restore_rejects_stale_catalog_confirmation_and_foreign_snapshot() {
     // Even a direct command with a valid B destination must never import A into B.
     assert!(state.dispatch(Some(&ctx), super::BackupWorkerCmd::RestoreToCurrentDoc {
         version: active.version,
+        draft_id: state.draft_id(active.version.doc_uid),
         save_target: Some(Box::new(sheetcore::xlsx::SaveTarget::prepare_deferred(&app.wb, &b).unwrap())),
         current_title: "B".into(),
         current_book: Box::new(app.wb.clone()),
@@ -1984,7 +2065,7 @@ fn restore_preserves_new_edits_drafts_and_recovery_on_late_result() {
         app.app.prefs.backup_enabled = false;
         let uid = app.doc_uid;
         let path = disk.then(|| env.path(&format!("saved-{draft}.xlsx")));
-        let snap = capture_history(&vault, uid, path.as_deref(), &make_sample_book(10., "旧"));
+        let snap = capture_history(&vault, app.app.backup_center.draft_id(uid), path.as_deref(), &make_sample_book(10., "旧"));
         app.wb = make_sample_book(15., "当前");
         if let Some(p) = &path {
             sheetcore::xlsx::save_atomic(p, &app.wb).unwrap();
@@ -2052,7 +2133,7 @@ fn restore_rechecks_document_after_disk_commit() {
     app.app.autosave = false;
     let uid = app.doc_uid;
     let path = env.path("current.xlsx");
-    let snap = capture_history(&vault, uid, Some(&path), &make_sample_book(10., "旧"));
+    let snap = capture_history(&vault, app.app.backup_center.draft_id(uid), Some(&path), &make_sample_book(10., "旧"));
     sheetcore::xlsx::save_atomic(&path, &make_sample_book(20., "当前")).unwrap();
     app.wb = sheetcore::xlsx::load(&path).unwrap();
     app.apply_backup_host_effects(&ctx, vec![BackupHostEffect::RequestRestoreCurrent {
@@ -2146,7 +2227,7 @@ fn restore_only_closes_center_and_reports_copy_for_accepted_result() {
         app.app.prefs.backup_enabled = false;
         // A historical .xlsx for a current .xlsm must open a detached copy.
         let path = env.path(&format!("original-{switch}.xlsm"));
-        let snap = capture_history(&vault, app.doc_uid, Some(&path), &make_sample_book(10., "旧"));
+        let snap = capture_history(&vault, app.app.backup_center.draft_id(app.doc_uid), Some(&path), &make_sample_book(10., "旧"));
         sheetcore::xlsx::save_atomic(&path, &make_sample_book(20., "当前")).unwrap();
         app.wb = sheetcore::xlsx::load(&path).unwrap();
         app.app.backup_center.open_window(None, true, 0);

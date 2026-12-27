@@ -168,6 +168,7 @@ fn audit_1_3_close_prompts_on_named_dirty_file_and_autorecover_handles_unnamed()
         saved_unix_secs: 1,
         pid: std::process::id(),
         doc_uid: 987654,
+        backup_draft_id: None,
         ext: "xlsx".into(),
     };
     recovery::write_recovery_snapshot(&entry, &unnamed).unwrap();

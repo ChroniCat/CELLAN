@@ -1928,6 +1928,23 @@ impl CmpOp {
             CmpOp::Contains | CmpOp::NotContains | CmpOp::Begins | CmpOp::Ends
         )
     }
+
+    /// 文本条件本身允许通配符。外加的尾星必须独立于原模式末尾的字面波浪号。
+    pub(crate) fn text_pattern(self, val: &str) -> String {
+        debug_assert!(self.is_text());
+        let mut pattern = String::with_capacity(val.len() + 3);
+        if self != Self::Begins {
+            pattern.push('*');
+        }
+        pattern.push_str(val);
+        if self != Self::Ends {
+            if val.bytes().rev().take_while(|&b| b == b'~').count() % 2 == 1 {
+                pattern.push('~');
+            }
+            pattern.push('*');
+        }
+        pattern
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2296,13 +2313,56 @@ pub fn wildcard_match_ci(text: &str, pattern: &str) -> bool {
 }
 
 #[inline]
-fn pattern_has_wildcard(s: &str) -> bool {
+pub(crate) fn pattern_has_wildcard(s: &str) -> bool {
     s.contains('*') || s.contains('?') || s.contains('~')
+}
+
+/// Excel 自定义筛选仅在去掉外围星号后只剩普通文本时才可转为文本操作。
+/// 含通配符或转义的模式按原样交给匹配器，避免将字面星号重新解释成通配符。
+pub(crate) fn normalize_wildcard_op(op: CmpOp, val: String, is_str: bool) -> (CmpOp, String) {
+    if is_str && matches!(op, CmpOp::Eq | CmpOp::Ne) {
+        let simple = if let Some(inner) = val.strip_prefix('*').and_then(|s| s.strip_suffix('*')) {
+            let kind = if op == CmpOp::Eq { CmpOp::Contains } else { CmpOp::NotContains };
+            Some((kind, inner))
+        } else if op == CmpOp::Eq {
+            val.strip_suffix('*').map(|s| (CmpOp::Begins, s))
+                .or_else(|| val.strip_prefix('*').map(|s| (CmpOp::Ends, s)))
+        } else {
+            None
+        };
+        if let Some((kind, inner)) = simple && !pattern_has_wildcard(inner) {
+            return (kind, inner.to_owned());
+        }
+    }
+    (op, val)
+}
+
+fn between_numeric_bounds(a: &str, b: &str) -> (Option<f64>, Option<f64>) {
+    let parse = |s: &str| s.trim().parse::<f64>().ok().filter(|n| n.is_finite());
+    (parse(a), parse(b))
+}
+
+fn between_bounds_ordered(lo: &str, hi: &str) -> bool {
+    match between_numeric_bounds(lo, hi) {
+        (Some(a), Some(b)) => a <= b,
+        (None, None) => lo.to_lowercase() <= hi.to_lowercase(),
+        _ => false,
+    }
+}
+
+// 非数字单元格仍按文本比较，但两个数字端点的顺序必须与写入的 >=、<= 一致。
+// 否则 5..25 会被重新排成 "25".."5"，额外选中 "3x"。
+fn between_text_bounds(a: String, b: String) -> (String, String) {
+    let ordered = match between_numeric_bounds(&a, &b) {
+        (Some(x), Some(y)) => x <= y,
+        _ => a <= b,
+    };
+    if ordered { (a, b) } else { (b, a) }
 }
 
 /// 只容忍微小的舍入误差，避免金额或编号增大后连相邻的可表示整数也被视作相等。
 #[inline]
-pub fn filter_numbers_equal(a: f64, b: f64) -> bool {
+pub(crate) fn filter_numbers_equal(a: f64, b: f64) -> bool {
     a == b || (a - b).abs() <= 1e-12
 }
 
@@ -2351,11 +2411,42 @@ impl Criterion {
         }
     }
 
+    /// 介于允许倒序输入，写为两个独立比较时需要先排好上下界。
+    pub(crate) fn ordered_between_bounds(&self) -> (&str, &str) {
+        debug_assert_eq!(self.op, CmpOp::Between);
+        let a = self.val.as_str();
+        let b = self.val2.as_deref().unwrap_or("");
+        if !between_bounds_ordered(a, b) && between_bounds_ordered(b, a) {
+            (b, a)
+        } else {
+            (a, b)
+        }
+    }
+
+    /// 读取两条独立比较。仅当区间有序时才合并，保留矛盾条件与 OR 的原意。
+    pub(crate) fn from_custom_pair(
+        op1: CmpOp,
+        val1: String,
+        is_and: bool,
+        op2: CmpOp,
+        val2: String,
+    ) -> Self {
+        match (is_and, op1, op2) {
+            (true, CmpOp::Ge, CmpOp::Le) if between_bounds_ordered(&val1, &val2) => {
+                Self::between(val1, val2)
+            }
+            (true, CmpOp::Le, CmpOp::Ge) if between_bounds_ordered(&val2, &val1) => {
+                Self::between(val2, val1)
+            }
+            _ => Self::compound(op1, val1, is_and, op2, val2),
+        }
+    }
+
     fn matches_single(op: CmpOp, val: &str, val2: Option<&str>, text: &str) -> bool {
         match op {
             CmpOp::Contains => {
                 if pattern_has_wildcard(val) {
-                    wildcard_match_ci(text, &format!("*{val}*"))
+                    wildcard_match_ci(text, &op.text_pattern(val))
                 } else {
                     text.to_lowercase().contains(&val.to_lowercase())
                 }
@@ -2363,14 +2454,14 @@ impl Criterion {
             CmpOp::NotContains => !Self::matches_single(CmpOp::Contains, val, None, text),
             CmpOp::Begins => {
                 if pattern_has_wildcard(val) {
-                    wildcard_match_ci(text, &format!("{val}*"))
+                    wildcard_match_ci(text, &op.text_pattern(val))
                 } else {
                     text.to_lowercase().starts_with(&val.to_lowercase())
                 }
             }
             CmpOp::Ends => {
                 if pattern_has_wildcard(val) {
-                    wildcard_match_ci(text, &format!("*{val}"))
+                    wildcard_match_ci(text, &op.text_pattern(val))
                 } else {
                     text.to_lowercase().ends_with(&val.to_lowercase())
                 }
@@ -2408,8 +2499,7 @@ impl Criterion {
                     CmpOp::Lt => t < v,
                     CmpOp::Le => t <= v,
                     CmpOp::Between => {
-                        let hi = val2.unwrap_or("").to_lowercase();
-                        let (lo, hi) = if v <= hi { (v, hi) } else { (hi, v) };
+                        let (lo, hi) = between_text_bounds(v, val2.unwrap_or("").to_lowercase());
                         t >= lo && t <= hi
                     }
                     _ => true,
@@ -2747,20 +2837,20 @@ fn ascii_contains_ci(hay: &[u8], needle_lower: &[u8]) -> bool {
     false
 }
 
-struct CompiledCriterion {
+/// 一次编译、逐行复用的筛选条件。网格、状态栏与核心计算共用同一匹配语义。
+pub struct CompiledCriterion {
     op: CmpOp,
     num1: Option<f64>,
     num2: Option<f64>,
     lower1: String,
     lower2: String,
     ascii_only: bool,
-    has_wild: bool,
     wildcard: Option<CompiledWildcard>,
     second: Option<(bool, Box<CompiledCriterion>)>,
 }
 
 impl CompiledCriterion {
-    fn new(c: &Criterion) -> Self {
+    pub fn new(c: &Criterion) -> Self {
         let num1 = if c.op.is_text() {
             None
         } else {
@@ -2776,9 +2866,13 @@ impl CompiledCriterion {
         };
         let lower1 = c.val.to_lowercase();
         let lower2 = c.val2.as_deref().unwrap_or("").to_lowercase();
+        let (lower1, lower2) = if c.op == CmpOp::Between {
+            between_text_bounds(lower1, lower2)
+        } else {
+            (lower1, lower2)
+        };
         let ascii_only = lower1.is_ascii() && lower2.is_ascii();
-        let has_wild = pattern_has_wildcard(&c.val);
-        let wildcard = if has_wild {
+        let wildcard = if pattern_has_wildcard(&c.val) {
             match c.op {
                 CmpOp::Eq | CmpOp::Ne => Some(CompiledWildcard::compile(&c.val, false, false)),
                 CmpOp::Contains | CmpOp::NotContains => {
@@ -2801,7 +2895,6 @@ impl CompiledCriterion {
             lower1,
             lower2,
             ascii_only,
-            has_wild,
             wildcard,
             second,
         }
@@ -2825,14 +2918,9 @@ impl CompiledCriterion {
     }
 
     fn matches_str_single(&self, text: &str) -> bool {
-        if self.has_wild {
-            return match (&self.wildcard, self.op) {
-                (Some(w), CmpOp::Eq | CmpOp::Contains | CmpOp::Begins | CmpOp::Ends) => {
-                    w.matches(text)
-                }
-                (Some(w), CmpOp::Ne | CmpOp::NotContains) => !w.matches(text),
-                _ => false,
-            };
+        // 比较大小时 *、?、~ 是普通字符，只有模式匹配运算符会生成 wildcard。
+        if let Some(w) = &self.wildcard {
+            return w.matches(text) != matches!(self.op, CmpOp::Ne | CmpOp::NotContains);
         }
         if self.op.is_text() {
             if self.ascii_only && text.is_ascii() {
@@ -2871,25 +2959,17 @@ impl CompiledCriterion {
         if self.ascii_only && text.is_ascii() {
             let tb = text.as_bytes();
             let vb = self.lower1.as_bytes();
+            // 不为每个 ASCII 单元格分配大小写转换副本。
+            let cmp = |lower: &[u8]| tb.iter().map(u8::to_ascii_lowercase).cmp(lower.iter().copied());
             return match self.op {
                 CmpOp::Eq => tb.eq_ignore_ascii_case(vb),
                 CmpOp::Ne => !tb.eq_ignore_ascii_case(vb),
-                _ => {
-                    let t = text.to_ascii_lowercase();
-                    let v = &self.lower1;
-                    match self.op {
-                        CmpOp::Gt => &t > v,
-                        CmpOp::Ge => &t >= v,
-                        CmpOp::Lt => &t < v,
-                        CmpOp::Le => &t <= v,
-                        CmpOp::Between => {
-                            let hi = &self.lower2;
-                            let (lo, hi) = if v <= hi { (v, hi) } else { (hi, v) };
-                            &t >= lo && &t <= hi
-                        }
-                        _ => true,
-                    }
-                }
+                CmpOp::Gt => cmp(vb).is_gt(),
+                CmpOp::Ge => cmp(vb).is_ge(),
+                CmpOp::Lt => cmp(vb).is_lt(),
+                CmpOp::Le => cmp(vb).is_le(),
+                CmpOp::Between => cmp(vb).is_ge() && cmp(self.lower2.as_bytes()).is_le(),
+                _ => true,
             };
         }
         let t = text.to_lowercase();
@@ -2901,11 +2981,7 @@ impl CompiledCriterion {
             CmpOp::Ge => &t >= v,
             CmpOp::Lt => &t < v,
             CmpOp::Le => &t <= v,
-            CmpOp::Between => {
-                let hi = &self.lower2;
-                let (lo, hi) = if v <= hi { (v, hi) } else { (hi, v) };
-                &t >= lo && &t <= hi
-            }
+            CmpOp::Between => &t >= v && &t <= &self.lower2,
             _ => true,
         }
     }
@@ -2921,7 +2997,7 @@ impl CompiledCriterion {
 
     #[inline]
     fn matches_f64_single(&self, n: f64) -> bool {
-        if !self.op.is_text() && !self.has_wild && n.is_finite()
+        if !self.op.is_text() && self.wildcard.is_none() && n.is_finite()
             && let Some(b) = self.num1
         {
             return self.matches_num(n, b);
@@ -2951,7 +3027,7 @@ impl CompiledCriterion {
     }
 
     #[inline]
-    fn matches_value(&self, v: &Value) -> bool {
+    pub fn matches_value(&self, v: &Value) -> bool {
         let a = self.matches_value_single(v);
         if let Some((is_and, b)) = &self.second {
             if *is_and { a && b.matches_value(v) } else { a || b.matches_value(v) }
@@ -7141,6 +7217,18 @@ pub fn plan_advanced_filter_copy_of(
     })
 }
 
+// 数据行复制与筛选、去重一样取合并锚点，保留原单元格内容和显示样式。表头仍按原列复制。
+fn advanced_filter_copy_cell(
+    sheet: &Sheet,
+    header_row: u32,
+    row: u32,
+    col: u32,
+) -> (crate::model::Cell, u16) {
+    let (r, c) = filter_data_merge_anchor(sheet, header_row, row, col);
+    let cell = sheet.get(r, c).map(|cell| cell.into_owned()).unwrap_or_default();
+    (cell, sheet.style_of(r, c))
+}
+
 /// Build a declarative [`crate::tx::SheetPasteIntent`] for an [`AdvancedFilterCopyPlan`],
 /// snapshotting all source header & matched rows read-only (safe even when `copy_to` overlaps
 /// `list_range`). Returns `(intent, any_style_change, clears_target_rich)`.
@@ -7163,11 +7251,7 @@ pub fn build_advanced_filter_copy_intent(
         for col_off in 0..width {
             let src_c = lc1 + col_off;
             let dst_c = dc + col_off;
-            let cell = sheet
-                .get(src_r, src_c)
-                .map(|c| c.into_owned())
-                .unwrap_or_default();
-            let src_sid = sheet.style_of(src_r, src_c);
+            let (cell, src_sid) = advanced_filter_copy_cell(sheet, lr1, src_r, src_c);
             let dst_sid = sheet.style_of(dst_r, dst_c);
             let style_changed = src_sid != dst_sid;
             if style_changed {
@@ -7202,23 +7286,9 @@ pub fn apply_advanced_filter_copy(
     // 先完整快照表头与命中行，避免 copy_to 与源区重叠时读到刚覆写的新值
     let mut snapshot: Vec<Vec<(crate::model::Cell, u16)>> =
         Vec::with_capacity(plan.matched_rows.len() + 1);
-    let header_row: Vec<(crate::model::Cell, u16)> = (0..width)
-        .map(|off| {
-            let src_c = lc1 + off;
-            let cell = sheet.get(lr1, src_c).map(|c| c.into_owned()).unwrap_or_default();
-            let sid = sheet.style_of(lr1, src_c);
-            (cell, sid)
-        })
-        .collect();
-    snapshot.push(header_row);
-    for &src_r in &plan.matched_rows {
+    for src_r in std::iter::once(lr1).chain(plan.matched_rows.iter().copied()) {
         let row_cells: Vec<(crate::model::Cell, u16)> = (0..width)
-            .map(|off| {
-                let src_c = lc1 + off;
-                let cell = sheet.get(src_r, src_c).map(|c| c.into_owned()).unwrap_or_default();
-                let sid = sheet.style_of(src_r, src_c);
-                (cell, sid)
-            })
+            .map(|off| advanced_filter_copy_cell(sheet, lr1, src_r, lc1 + off))
             .collect();
         snapshot.push(row_cells);
     }
@@ -11051,6 +11121,68 @@ mod tests {
         sh.set(1, 4, Cell { value: Value::text("b"), formula: Some("=A3".into()) });
         assert_eq!(rows(&sh, criteria, false), vec![2, 3]);
         assert_eq!(rows(&sh, criteria, true), vec![2]);
+    }
+
+    #[test]
+    fn advanced_filter_copies_merged_fields_through_intent_direct_and_unique_paths() {
+        let mut wb = crate::Workbook::new_blank();
+        let sid = wb.styles.intern(crate::style::CellStyle { bold: true, ..Default::default() });
+        let sh = wb.sheet_mut(0);
+        let txt = |s: &str| Cell { value: Value::text(s), formula: None };
+        let amount = |n| Cell { value: Value::Number(n), formula: None };
+        for col in [0, 3] {
+            sh.set(0, col, txt("Dept"));
+            sh.set(0, col + 1, txt("Amount"));
+            sh.set(1, col, txt("a"));
+        }
+        sh.set(1, 1, amount(10.0));
+        sh.set(2, 1, amount(20.0));
+        sh.set(1, 4, txt(">15"));
+        sh.set_style(1, 0, sid);
+        sh.merges.push((1, 0, 2, 0));
+        let list = (0, 0, 2, 1);
+        let criteria = Some((0, 3, 1, 4));
+        let plan = plan_advanced_filter_copy(sh, list, criteria, (0, 6), false).unwrap();
+        assert_eq!(plan.matched_rows, [2]);
+        let (intent, format_change, _) = build_advanced_filter_copy_intent(sh, 0, &plan);
+        assert!(format_change);
+        assert_eq!(intent.writes[2].cell.as_ref(), Some(&txt("a")));
+        assert_eq!(intent.writes[2].style, Some(crate::tx::PasteStyleWrite::Id(sid)));
+        assert_eq!(sh.value(1, 6), Value::Empty);
+        let check = |sheet: &Sheet| {
+            assert_eq!(sheet.value(0, 6), Value::text("Dept"));
+            assert_eq!(sheet.value(1, 6), Value::text("a"));
+            assert_eq!(sheet.style_of(1, 6), sid);
+            assert_eq!(sheet.value(1, 7), Value::Number(20.0));
+            assert_eq!(sheet.value(2, 0), Value::Empty);
+        };
+        let mut direct = sh.clone();
+        advanced_filter(&mut direct, list, criteria, Some((0, 6)), false).unwrap();
+        check(&direct);
+
+        let commit = crate::tx::WorkbookTx::execute_with_label(
+            &mut wb,
+            crate::tx::TxIntent::SheetPaste(Box::new(intent)),
+            Some("高级筛选".into()),
+            (0, 0, 6),
+        )
+        .unwrap();
+        check(wb.sheet(0));
+        let mut undo = crate::undo::UndoStack::default();
+        undo.push_tx(commit);
+        assert!(undo.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        let sh = wb.sheet_mut(0);
+        assert_eq!(sh.value(1, 6), Value::Empty);
+        assert_eq!(sh.style_of(1, 6), 0);
+
+        // 第一条命中来自合并区域的从格，后续值相同的独立记录应被去重。
+        sh.set(3, 0, txt("a"));
+        sh.set(3, 1, amount(20.0));
+        let unique = plan_advanced_filter_copy(sh, (0, 0, 3, 1), criteria, (0, 6), true).unwrap();
+        assert_eq!(unique.matched_rows, [2]);
+        assert_eq!(apply_advanced_filter_copy(sh, &unique).matched, 1);
+        check(sh);
+        assert_eq!(sh.value(2, 6), Value::Empty);
     }
 
     #[test]

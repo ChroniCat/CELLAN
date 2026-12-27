@@ -116,6 +116,7 @@ pub(crate) struct CellPatch {
 /// Row height and visibility mutation (`ROW 0x0208`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RowLayoutPatch {
+    pub(crate) outline_level: Option<u8>,
     /// `Some(Some(px))` sets explicit height in pixels; `Some(None)` resets to default height.
     pub(crate) height_px: Option<Option<f32>>,
     /// `Some(true)` clears `fUnsynced` (`auto_row_heights`); `Some(false)` sets `fUnsynced`.
@@ -129,6 +130,7 @@ pub(crate) struct RowLayoutPatch {
 /// Column width and visibility mutation (`COLINFO 0x007D`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ColLayoutPatch {
+    pub(crate) outline_level: Option<u8>,
     /// `Some(Some(px))` sets explicit width in pixels; `Some(None)` resets to default width.
     pub(crate) width_px: Option<Option<f32>>,
     /// `Some(true)` hides the column (`fHidden`); `Some(false)` unhides it.
@@ -172,7 +174,8 @@ pub(crate) struct PageSetupPatch {
     pub(crate) headings: Option<bool>,
     pub(crate) gridlines: Option<bool>,
     pub(crate) fit_to_page: Option<bool>,
-    /// Used only if `WSBOOL (0x0081)` is absent and must be synthesized.
+    /// Preserve existing WSBOOL summary bits unless an outline preference actually changed.
+    pub(crate) update_outline_summary: bool,
     pub(crate) outline_summary_below: bool,
     pub(crate) outline_summary_right: bool,
     pub(crate) row_breaks: Option<Vec<u32>>,
@@ -227,6 +230,7 @@ pub(crate) struct WorksheetPatch {
     pub(crate) cells: HashMap<(u32, u32), CellPatch>,
     pub(crate) rows: HashMap<u32, RowLayoutPatch>,
     pub(crate) cols: HashMap<u32, ColLayoutPatch>,
+    pub(crate) outline_gutters: Option<[u8; 8]>,
     /// `Some(merges)` rewrites all `MERGEDCELLS (0x00E5)` records (chunked at `<= 1027` per record).
     pub(crate) merges: Option<Vec<(u32, u32, u32, u32)>>,
     /// `Some(None)` removes freeze panes; `Some(Some((r, c)))` sets freeze panes at `(r, c)`.
@@ -252,6 +256,7 @@ impl Default for WorksheetPatch {
             cells: HashMap::new(),
             rows: HashMap::new(),
             cols: HashMap::new(),
+            outline_gutters: None,
             merges: None,
             freeze: None,
             zoom_scale: None,
@@ -269,6 +274,7 @@ impl WorksheetPatch {
         self.cells.is_empty()
             && self.rows.is_empty()
             && self.cols.is_empty()
+            && self.outline_gutters.is_none()
             && self.merges.is_none()
             && self.freeze.is_none()
             && self.zoom_scale.is_none()
@@ -1203,6 +1209,7 @@ fn build_page_breaks_bytes(id: u16, breaks: &[u32], is_row: bool) -> Result<Vec<
 fn build_wsbool_rec(
     orig_body: Option<&[u8]>,
     fit_to_page: bool,
+    update_outline_summary: bool,
     outline_summary_below: bool,
     outline_summary_right: bool,
 ) -> Result<Vec<u8>> {
@@ -1216,6 +1223,10 @@ fn build_wsbool_rec(
         init.to_le_bytes().to_vec()
     };
     let mut bits = u16le(&body, 0)?;
+    if update_outline_summary {
+        bits = (bits & !0x00c0) | (u16::from(outline_summary_below) << 6)
+            | (u16::from(outline_summary_right) << 7);
+    }
     if fit_to_page {
         bits |= 0x0100;
     } else {
@@ -1524,6 +1535,7 @@ fn build_page_setup_edits(
         let bytes = build_wsbool_rec(
             wsbool_last_body,
             fit_to_page,
+            page_patch.update_outline_summary,
             page_patch.outline_summary_below,
             page_patch.outline_summary_right,
         )?;
@@ -2071,12 +2083,14 @@ fn rewrite_worksheet_patch_inner(
             "行号 {} 超出 BIFF8 65536 行上限",
             row + 1
         );
-        if rp.height_px.is_some() || rp.hidden.is_some() || rp.ixfe.is_some() {
+        ensure!(rp.outline_level.is_none_or(|lv| lv <= 7), "行分组超出 BIFF8 大纲范围");
+        if rp.height_px.is_some() || rp.hidden.is_some() || rp.ixfe.is_some() || rp.outline_level.is_some() {
             row_layout_by_row.insert(row as u16, rp);
         }
     }
 
-    for &col in patch.cols.keys() {
+    for (&col, cp) in &patch.cols {
+        ensure!(cp.outline_level.is_none_or(|lv| lv <= 7), "列分组超出 BIFF8 大纲范围");
         ensure!(
             col <= MAX_BIFF8_COL,
             "列号 {} 超出 BIFF8 256 列上限",
@@ -2326,6 +2340,7 @@ fn rewrite_worksheet_patch_inner(
         ensure!(
             row_layout_by_row.is_empty()
                 && patch.cols.is_empty()
+                && patch.outline_gutters.is_none()
                 && patch.merges.is_none()
                 && patch.page.as_ref().is_none_or(PageSetupPatch::is_empty)
                 && patch.note_texts.is_empty()
@@ -2380,6 +2395,9 @@ fn rewrite_worksheet_patch_inner(
             }
             if let Some(ixfe) = cp.ixfe {
                 state.ixfe = ixfe;
+            }
+            if let Some(level) = cp.outline_level {
+                state.grbit = (state.grbit & !0x0700) | (u16::from(level) << 8);
             }
             col_default_xfs[ci] = Some(state.ixfe);
         }
@@ -2807,6 +2825,9 @@ fn rewrite_worksheet_patch_inner(
                 } else {
                     grbit &= !0x0020;
                 }
+            }
+            if let Some(level) = rp.outline_level {
+                grbit = (grbit & !7) | u16::from(level);
             }
             if let Some(style) = rp.ixfe {
                 // The upper four bits describe borders, not the format.
@@ -3693,6 +3714,16 @@ fn rewrite_worksheet_patch_inner(
     );
     let mut emitted_colinfo = false;
     let mut emitted_af = false;
+    // GUTS precedes DEFAULTROWHEIGHT and WSBOOL. Preserve an existing record's unused words.
+    let guts_at = if patch.outline_gutters.is_some() {
+        let header = &top_items[..ct_start];
+        header.iter().position(|item| matches!(item, TopItem::Record { id: crate::xls_layout::GUTS, .. }))
+            .or_else(|| header.iter().position(|item| {
+                matches!(item, TopItem::Record { id: DEFAULTROWHEIGHT | WSBOOL | COLINFO | DIMENSIONS, .. })
+            }))
+    } else {
+        None
+    };
 
     for (idx, item) in top_items[..ct_start].iter().enumerate() {
         if let Some(ref page_plan) = page_edit_plan
@@ -3700,6 +3731,18 @@ fn rewrite_worksheet_patch_inner(
         {
             for chunk in chunks {
                 out.extend_from_slice(chunk);
+            }
+        }
+        if Some(idx) == guts_at && let Some(mut guts) = patch.outline_gutters {
+            let existing = matches!(item, TopItem::Record { id: crate::xls_layout::GUTS, .. });
+            if existing {
+                let span = item.span();
+                ensure!(span.len() == 12, "GUTS 记录长度无效");
+                guts[..4].copy_from_slice(&sheet_bytes[span.start + 4..span.start + 8]);
+            }
+            push_rec(&mut out, crate::xls_layout::GUTS, &guts)?;
+            if existing {
+                continue;
             }
         }
         if !emitted_af && af_insert_before_idx == Some(idx) {
@@ -5160,6 +5203,7 @@ mod tests {
         patch.rows.insert(
             2,
             RowLayoutPatch {
+                outline_level: None,
                 height_px: Some(Some(36.0)),
                 hidden: Some(true),
                 auto_height: None,
@@ -5169,6 +5213,7 @@ mod tests {
         patch.cols.insert(
             1,
             ColLayoutPatch {
+                outline_level: None,
                 width_px: Some(Some(140.0)),
                 hidden: Some(true),
                 ixfe: None,

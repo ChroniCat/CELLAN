@@ -7167,12 +7167,11 @@ mod ocr_media_collab_tests {
         assert_eq!(notice.tag, Some("collab_missing_pictures"));
         assert!(notice.actions.iter().any(|(_, a)| *a == NoticeAction::SaveWithoutMissingPictures));
 
-        assert!(app.drop_missing_room_pictures());
-        assert!(app.doc.load.notice.as_ref().is_none_or(|n| n.tag != Some("collab_missing_pictures")));
-        assert!(app.wb.sheet(0).pictures.is_empty());
         let out = env.path("copy.xlsx");
-        let target = sheetcore::xlsx::SaveTarget::new_file(&out).unwrap();
-        crate::doc_io::save::resume_deferred_media_save(&mut *app, true, Some(target));
+        env.sc("SC_SAVE_AS", out.to_str().unwrap());
+        crate::doc_io::save::save_copy_without_missing_pictures(&mut *app);
+        assert_eq!(app.wb.sheet(0).pictures.len(), 1);
+        assert!(app.doc.collab.media.has_unhydrated_remote_dispimg(&app.wb));
         let deadline = Instant::now() + Duration::from_secs(10);
         while app.tasks.saving.is_some() {
             app.poll_save();
@@ -7180,6 +7179,10 @@ mod ocr_media_collab_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(out.exists(), "{}", app.status);
+        assert!(app.doc.load.notice.as_ref().is_none_or(|n| n.tag != Some("collab_missing_pictures")));
+        assert!(app.wb.sheet(0).pictures.is_empty());
+        assert!(!app.doc.collab.media.has_unhydrated_remote_dispimg(&app.wb));
+        assert!(sheetcore::xlsx::load(&out).unwrap().sheet(0).pictures.is_empty());
     }
 
     #[test]

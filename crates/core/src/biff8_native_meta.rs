@@ -21,6 +21,7 @@ pub(super) fn has_fixed_view_visibility_changes(before: &Sheet, after: &Sheet) -
     before.visibility() != after.visibility()
         || before.show_gridlines != after.show_gridlines
         || before.show_headings != after.show_headings
+        || before.outline_symbols != after.outline_symbols
 }
 
 /// Compare persistent BIFF8 external-link state (`SUPBOOK`/`XCT`/`CRN`/`EXTERNNAME`),
@@ -179,14 +180,8 @@ pub(super) fn describe_biff8_sheet_metadata_drift(
     {
         return Some("默认行高列宽");
     }
-    if before.row_levels != after.row_levels
-        || before.col_levels != after.col_levels
-        || before.outline_summary_below != after.outline_summary_below
-        || before.outline_summary_right != after.outline_summary_right
-        || before.outline_symbols != after.outline_symbols
-        || (after.outline_pr_dirty && !before.outline_pr_dirty)
-    {
-        return Some("行列分组大纲设置");
+    if !crate::xls_layout::valid_outline(after) {
+        return Some("超出旧版 .xls 行列范围或 7 级限制的分组大纲");
     }
     if before.scenarios != after.scenarios
         || before.scenario_settings != after.scenario_settings
@@ -307,14 +302,15 @@ pub(super) fn collect_fixed_view_visibility_edits(
     }
 
     for (ws_idx, s1) in wb.sheets.iter().enumerate() {
-        let grid_or_head_changed = base_wb
+        let view_changed = base_wb
             .and_then(|b| b.sheets.get(ws_idx))
             .is_none_or(|s0| {
                 s0.show_gridlines != s1.show_gridlines || s0.show_headings != s1.show_headings
+                    || s0.outline_symbols != s1.outline_symbols
             });
         let do_activate = activate_ws == Some(ws_idx);
         let do_deactivate = deactivate_ws == Some(ws_idx);
-        if !grid_or_head_changed && !do_activate && !do_deactivate {
+        if !view_changed && !do_activate && !do_deactivate {
             continue;
         }
         let Some(&sub_idx) = layout.sheet_by_name.get(&s1.name) else {
@@ -348,6 +344,11 @@ pub(super) fn collect_fixed_view_visibility_edits(
                     } else {
                         new_flags &= !0x0004;
                     }
+                    if s1.outline_symbols {
+                        new_flags |= crate::xls_layout::SHOW_OUTLINE;
+                    } else {
+                        new_flags &= !crate::xls_layout::SHOW_OUTLINE;
+                    }
                     if do_activate {
                         new_flags |= 0x0600;
                     } else if do_deactivate {
@@ -364,10 +365,11 @@ pub(super) fn collect_fixed_view_visibility_edits(
         }
         if !patched_w2
             && let Some(s0) = base_wb.and_then(|b| b.sheets.get(ws_idx))
-            && (s0.show_gridlines != s1.show_gridlines || s0.show_headings != s1.show_headings)
+            && (s0.show_gridlines != s1.show_gridlines || s0.show_headings != s1.show_headings
+                || s0.outline_symbols != s1.outline_symbols)
         {
             bail!(
-                "工作表「{}」缺少 WINDOW2 记录，无法原位修改网格线或行列标题显隐",
+                "工作表「{}」缺少 WINDOW2 记录，无法原位修改网格线、行列标题或大纲显隐",
                 s1.name
             );
         }

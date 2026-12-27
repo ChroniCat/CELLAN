@@ -493,6 +493,7 @@ fn drafts_and_backups_blame_the_password_only_when_it_is_wrong() {
         saved_unix_secs: 1_700_000_000,
         pid: 0,
         doc_uid: 70_001,
+        backup_draft_id: None,
         ext: "xlsx".into(),
     };
     let path = entry.snapshot_path();

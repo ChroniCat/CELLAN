@@ -868,6 +868,73 @@ fn rejected_draft_keeps_its_cell_when_clicking_grid_or_headers() {
 }
 
 #[test]
+fn name_box_uses_the_entire_tab_selection_including_disjoint_ranges() {
+    let env = crate::test_env::TestEnv::new("name-box-tab-selection");
+    for multiple in [false, true] {
+        let mut app = app();
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.sel = (0, 0);
+        app.sel_end = (1, 1);
+        app.advance_active(0, 1);
+        assert_eq!(app.sel, (0, 1));
+        if multiple {
+            app.doc.view.extra_sel.push((4, 4, 5, 5));
+            app.doc.view.bump_extra_sel_rev();
+        }
+        let before = app.sel_rects();
+        assert!(before.contains(&(0, 0, 1, 1)));
+        app.editor.name_buf = "Audit_Total".into();
+        app.goto_name();
+        let (_, _, defined) = app.wb.names.iter().find(|(n, _, _)| n == "Audit_Total").unwrap();
+        let body = defined.clone();
+        assert!(body.contains("!$A$1:$B$2"), "{body}");
+        assert_eq!(body.contains("!$E$5:$F$6"), multiple);
+        assert_eq!(app.sel_rects(), before);
+        assert_eq!(app.undo.depth().0, 1);
+        let path = env.path(if multiple { "many.xlsx" } else { "one.xlsx" });
+        sheetcore::xlsx::save(&path, &app.wb).unwrap();
+        let loaded = sheetcore::xlsx::load(&path).unwrap();
+        assert!(loaded.names.iter().any(|(n, _, formula)| n == "Audit_Total" && formula == &body));
+        app.do_undo(false);
+        assert!(!app.wb.names.iter().any(|(n, _, _)| n == "Audit_Total"));
+        app.do_undo(true);
+        assert!(app.wb.names.iter().any(|(n, _, formula)| n == "Audit_Total" && formula == &body));
+    }
+}
+
+#[test]
+fn goto_rejections_keep_navigation_until_a_valid_range_replaces_it() {
+    let _env = crate::test_env::TestEnv::new("goto-preserve-nav");
+    let mut app = app();
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.sel = (0, 0);
+    app.sel_end = (1, 1);
+    app.advance_active(0, 1);
+    app.doc.view.extra_sel.push((4, 5, 6, 7));
+    app.doc.view.bump_extra_sel_rev();
+    let before = app.sel_rects();
+    let history = app.doc.analysis.goto_history.clone();
+    assert!(app.goto_ref_from_dialog("No_Such_Audit_Name").is_err());
+    assert_eq!(app.sel_rects(), before);
+    app.goto_name_box_pick(frame_pipeline::NameBoxPick::DefinedName {
+        name: "Constant".into(), scope: None, body: "=42".into(),
+    });
+    assert_eq!(app.sel_rects(), before);
+    app.goto_name_box_pick(frame_pipeline::NameBoxPick::Table {
+        sheet: usize::MAX, name: "Deleted".into(), range: (1, 2, 3, 4),
+    });
+    assert_eq!(app.sel_rects(), before);
+    assert_eq!(app.doc.analysis.goto_history, history);
+    assert_eq!(app.undo.depth().0, 0);
+    app.goto_ref_from_dialog("B1,F2:G3").unwrap();
+    assert_eq!(app.interaction.nav_rect, None);
+    assert_eq!(app.sel_rect(), (0, 1, 0, 1));
+    assert_eq!(app.doc.view.extra_sel, vec![(1, 5, 2, 6)]);
+}
+
+#[test]
 fn name_box_selects_named_range_and_prefers_local_scope() {
     let mut app = app();
     let sheet = app.wb.sheets[0].name.clone();

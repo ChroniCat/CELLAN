@@ -18,6 +18,10 @@ pub struct SheetSizes {
     pub protected_ranges: Vec<crate::protection::ProtectedRange>,
     pub hidden_cols: Vec<(u32, u32)>,
     pub hidden_rows: Vec<u32>,
+    pub col_levels: Vec<(u32, u32, u8)>,
+    pub row_levels: Vec<(u32, u8)>,
+    pub outline_summary: Option<(bool, bool)>,
+    pub outline_symbols: Option<bool>,
     pub freeze: Option<(u32,u32)>,
     pub zoom_scale: Option<u16>,
     pub show_gridlines: Option<bool>,
@@ -74,10 +78,25 @@ pub(crate) const BOTTOMMARGIN: u16 = 0x0029;
 pub(crate) const PRINTHEADERS: u16 = 0x002A;
 pub(crate) const PRINTGRIDLINES: u16 = 0x002B;
 pub(crate) const WSBOOL: u16 = 0x0081;
+pub(crate) const GUTS: u16 = 0x0080;
+pub(crate) const SHOW_OUTLINE: u16 = 0x0080; // WINDOW2.fDspGuts
 pub(crate) const HCENTER: u16 = 0x0083;
 pub(crate) const VCENTER: u16 = 0x0084;
 pub(crate) const SETUP: u16 = 0x00A1;
 pub(crate) const HEADERFOOTER: u16 = 0x089C;
+
+pub(crate) fn valid_outline(sheet: &crate::Sheet) -> bool {
+    sheet.row_levels.iter().all(|(&r, &level)| r <= u32::from(u16::MAX) && level <= 7)
+        && sheet.col_levels.iter().all(|(&c, &level)| c <= u32::from(u8::MAX) && level <= 7)
+}
+
+/// MS-XLS §2.4.134 encodes a nonempty gutter as the deepest level plus one.
+pub(crate) fn outline_gutters(sheet: &crate::Sheet) -> [u8; 8] {
+    let count = |level: Option<u8>| level.filter(|&v| v > 0).map_or(0, |v| v.min(7) + 1);
+    let rows = count(sheet.row_levels.values().copied().max());
+    let cols = count(sheet.col_levels.values().copied().max());
+    [0, 0, 0, 0, rows, 0, cols, 0]
+}
 
 fn u16le(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?]))
@@ -558,10 +577,11 @@ pub(crate) fn within_xls_columns(wb: &crate::model::Workbook) -> Option<crate::m
     if wb.biff8_source.is_none() && !from_xls {
         return None;
     }
+    // Outlines need the original BIFF8 levels and column operations. Only
+    // the native writer has the verified source to check them.
     let over = |s: &Sheet| {
         s.col_styles.max_index().is_some_and(|c| c >= LIMIT)
             || s.hidden_cols.intervals().last().is_some_and(|i| i.1 >= LIMIT)
-            || s.col_levels.keys().any(|&c| c >= LIMIT)
             || s.merges.max_col().is_some_and(|c| c >= LIMIT)
             || s.styles.max_coords().is_some_and(|(_, c)| c >= LIMIT)
             || s.cols.custom_pairs().last().is_some_and(|p| p.0 >= LIMIT)
@@ -583,8 +603,6 @@ pub(crate) fn within_xls_columns(wb: &crate::model::Workbook) -> Option<crate::m
         if n > 1 {
             s.hidden_cols.remove_range(LIMIT, LIMIT + n - 2);
         }
-        let n = reach(&|c| s.col_levels.contains_key(&c));
-        s.col_levels.retain(|&c, _| c < LIMIT || c > LIMIT + n);
         let n = reach(&|c| s.cols.custom_size_at(c).is_some());
         if n > 1 {
             let size = s.cols.default_size();
@@ -931,6 +949,7 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
                     if windows_seen == 1 {
                         out.sheets[si].show_gridlines = Some((flags & 0x0002) != 0);
                         out.sheets[si].show_headings = Some((flags & 0x0004) != 0);
+                        out.sheets[si].outline_symbols = Some(flags & SHOW_OUTLINE != 0);
                         out.sheets[si].is_active_sheet = (flags & 0x0400) != 0;
                         if body.len() >= 6 {
                             let rw_top = u32::from(u16le(body, 2).unwrap());
@@ -985,13 +1004,20 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
                     }
                 }
                 COLINFO if body.len() >= 6 => {
-                    if let Some(span) = physical_columns(body)
-                        && u16le(body, 8).is_some_and(|bits| bits & 1 != 0)
-                    {
-                        out.sheets[si].hidden_cols.push(span);
+                    if let Some((start, end)) = physical_columns(body) {
+                        let flags = u16le(body, 8).unwrap_or(0);
+                        if flags & 1 != 0 {
+                            out.sheets[si].hidden_cols.push((start, end));
+                        }
+                        let level = ((flags >> 8) & 7) as u8;
+                        if level != 0 {
+                            out.sheets[si].col_levels.push((start, end, level));
+                        }
                     }
                     let chars = u16le(body, 4).unwrap() as f32 / 256.0;
-                    if let Some((first, last)) = physical_columns(body).filter(|_| chars > 0.0) {
+                    if let Some((first, last)) = physical_columns(body)
+                        && chars > 0.0 && !has_default_width(body)
+                    {
                         let px = crate::layout::col_width_to_px(chars);
                         if (px - crate::layout::DEFAULT_COL_W).abs() > 0.5 {
                             out.sheets[si].cols.push((first, last, px));
@@ -1005,6 +1031,9 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
                     // ROW: rw(0) colMic(2) colMac(4) miyRw(6) ... grbit(12)
                     let r = u16le(body, 0).unwrap() as u32;
                     let grbit = u16le(body, 12).unwrap_or(0);
+                    if grbit & 7 != 0 {
+                        out.sheets[si].row_levels.push((r, (grbit & 7) as u8));
+                    }
                     if grbit & 0x20 != 0 {
                         out.sheets[si].hidden_rows.push(r);
                     }
@@ -1021,6 +1050,9 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
                     }
                 }
                 _ => {
+                    if typ == WSBOOL && let Some(flags) = u16le(body, 0) {
+                        out.sheets[si].outline_summary = Some((flags & 0x40 != 0, flags & 0x80 != 0));
+                    }
                     apply_page_record(&mut out.sheets[si].page, typ, body);
                 }
             }

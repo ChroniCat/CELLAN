@@ -9,7 +9,7 @@ use sheetcore::Workbook;
 use crate::audit_ui;
 use crate::doc_session::TabSlot;
 use crate::document_sign_ui;
-use crate::document_tasks::{DocumentTasks, SaveCalcAdoption};
+use crate::document_tasks::{DocumentTasks, PictureCopy, SaveCalcAdoption};
 use crate::recovery;
 use crate::session_lock;
 use crate::single_instance;
@@ -1205,7 +1205,7 @@ fn ask_guest_copy_password(
     }
     let uid = c.doc_uid;
     let Some(target) = chosen.take() else { return false };
-    let dialog = super::dialogs::EncryptDialog::guest_copy(uid, force_dialog, target);
+    let dialog = super::dialogs::EncryptDialog::guest_copy(uid, force_dialog, target, None);
     *host.security_dialogs_mut().2 = Some(dialog);
     true
 }
@@ -1218,9 +1218,19 @@ pub(crate) fn save_guest_copy(
     target: sheetcore::xlsx::SaveTarget,
     password: Option<String>,
 ) {
+    save_guest_copy_with_pictures(host, force_dialog, target, password, None);
+}
+
+pub(super) fn save_guest_copy_with_pictures(
+    host: &mut impl DocIoHost,
+    force_dialog: bool,
+    target: sheetcore::xlsx::SaveTarget,
+    password: Option<String>,
+    picture_copy: Option<Box<PictureCopy>>,
+) {
     host.io_mut().0.tasks.next_save_encryption_override =
         password.map(sheetcore::crypto::EncryptionSettings::new);
-    save_after_media(host, force_dialog, Some(target));
+    save_after_media(host, force_dialog, Some(target), picture_copy);
     // Clear any unconsumed override if `save_after_media` returned early before starting a save.
     host.io_mut().0.tasks.next_save_encryption_override = None;
 }
@@ -1232,7 +1242,7 @@ pub(crate) fn resume_deferred_media_save<H: DocIoHost>(
     mut chosen: Option<sheetcore::xlsx::SaveTarget>,
 ) {
     if !ask_guest_copy_password(host, force_dialog, &mut chosen) {
-        save_after_media(host, force_dialog, chosen);
+        save_after_media(host, force_dialog, chosen, None);
     }
 }
 
@@ -1240,9 +1250,24 @@ fn save_after_media<H: DocIoHost>(
     host: &mut H,
     force_dialog: bool,
     chosen: Option<sheetcore::xlsx::SaveTarget>,
+    mut picture_copy: Option<Box<PictureCopy>>,
 ) {
     let active_tab = host.io_ref().0.workspace.active_tab;
     let mut other_paths = other_document_paths(host, active_tab);
+    if let Some(copy) = &mut picture_copy {
+        let (c, _) = host.io_mut();
+        if !force_dialog || chosen.is_none() || c.net.is_some()
+            || !copy.check_session(*c.doc_uid, *c.doc_gen, &c.doc.collab.media)
+            || !copy.matches_pictures(c.wb)
+        {
+            *c.status = "工作簿或协作状态已变化，请重新确认要另存的副本".into();
+            return;
+        }
+        // Even after leaving a room, an explicitly incomplete copy must never
+        // replace its source. The worker checks aliases of both paths as well.
+        other_paths.extend(c.wb.path.clone());
+        other_paths.extend(c.doc.collab.shared_client_source.as_ref().map(|(_, p)| p.clone()));
+    }
     let shared_requires_host = host.shared_source_requires_host();
     let awaiting_discovery = {
         let (c, _) = host.io_ref();
@@ -1341,7 +1366,11 @@ fn save_after_media<H: DocIoHost>(
     let deps_for_save = host.fresh_deps_for_worker();
     let revision_barrier = host.revision_barrier();
     let (c, a) = host.io_mut();
-    if media_known_missing(c.wb, c.tasks, &c.doc.collab.media) {
+    if c.tasks.saving.is_some() {
+        *c.status = "上一次保存还没完成…".into();
+        return;
+    }
+    if picture_copy.is_none() && media_known_missing(c.wb, c.tasks, &c.doc.collab.media) {
         *c.status = "仍有远端图片未同步完成或拉取失败，已取消自动另存".into();
         return;
     }
@@ -1366,6 +1395,9 @@ fn save_after_media<H: DocIoHost>(
     if c.net.is_none() && !c.doc.collab.joined_doc {
         c.wb.sync_active_sheet_for_save(*c.sheet_idx);
     }
+    // From here until the receipt this exception belongs only to this document's
+    // one in-flight save. A refused dispatch must not affect the next Ctrl+S.
+    c.tasks.picture_copy = picture_copy;
     let started = start_document_save_to(
         c.wb,
         c.tasks,
@@ -1381,6 +1413,8 @@ fn save_after_media<H: DocIoHost>(
     if started.is_ok() {
         c.tasks.manual_save_queued = false;
         c.tasks.save_after_recalc = false;
+    } else {
+        c.tasks.picture_copy = None;
     }
     *c.status = started.unwrap_or_else(|message| message);
 }
@@ -1856,7 +1890,7 @@ pub(crate) fn start_document_save_to(
         return Err("正在加载或重算，完成后再保存".into());
     }
     const PICTURES_MISSING: &str = "仍有远端图片正在同步或缺失图片数据，请等待图片同步完成后再另存为工作簿";
-    if tasks.pictures.known(wb) == PictureState::Missing {
+    if tasks.picture_copy.is_none() && tasks.pictures.known(wb) == PictureState::Missing {
         return Err(PICTURES_MISSING.into());
     }
     let selection = match (chosen, &wb.path, force_dialog) {
@@ -1935,7 +1969,7 @@ pub(crate) fn start_document_save_to(
         return Err("工作簿来源已变化，请重新选择要签署的文件".into());
     }
     tasks.history_root = version_history::storage_root();
-    let pictures = tasks.pictures.gate(wb);
+    let pictures = tasks.picture_copy.is_none().then(|| tasks.pictures.gate(wb));
     tasks.start_save_bound(
         wb,
         path,
@@ -1944,7 +1978,7 @@ pub(crate) fn start_document_save_to(
         Some(generation),
         certificate,
         move |target| {
-            if pictures.has_missing() {
+            if pictures.is_some_and(|gate| gate.has_missing()) {
                 return Some(PICTURES_MISSING.into());
             }
             let probe = single_instance::PathComparison::new(target);
@@ -2185,6 +2219,26 @@ fn check_close_save_convergence(
     }
 }
 
+/// Recheck the session before accepting a copy, even after the tab was parked.
+/// The more expensive picture comparison runs only when the receipt arrives.
+fn check_picture_copy(
+    tasks: &mut DocumentTasks,
+    doc: &crate::doc_session::DocState,
+    uid: u64,
+    generation: u64,
+) -> bool {
+    let Some(copy) = &mut tasks.picture_copy else { return false };
+    copy.check_session(uid, generation, &doc.collab.media);
+    true
+}
+
+fn finish_picture_copy(doc: &mut crate::doc_session::DocState) {
+    doc.collab.media.clear();
+    doc.load.clear_notice_tag(MISSING_PICTURES_TAG);
+}
+
+const SEPARATE_COPY: &str = "副本已另存。工作簿或协作状态已变化，当前文档仍保留在原位置。";
+
 /// Poll each save against the workbook that owns its channel, even off-screen.
 pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     host.poll_history_warnings();
@@ -2246,8 +2300,16 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
         let previous = saved_host
             .filter(|_| c.wb.biff8_source.is_none())
             .and_then(|_| c.wb.shared_disk_digest_for_current_path());
+        let picture_copy = check_picture_copy(c.tasks, c.doc, *c.doc_uid, *c.doc_gen);
         c.tasks.save_in_room = c.net.is_some();
         let poll_res = c.tasks.poll_save(c.wb);
+        if picture_copy && c.tasks.saving.is_none() {
+            match &poll_res {
+                Some(Ok(_)) => finish_picture_copy(c.doc),
+                None => *c.status = SEPARATE_COPY.into(),
+                Some(Err(_)) => {}
+            }
+        }
         c.tasks.save_poll_deps = None;
         if let Some(result) = poll_res {
             let save_requesters = std::mem::take(&mut c.tasks.pending_save_requesters);
@@ -2579,8 +2641,14 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             let previous = saved_host
                 .filter(|_| doc.core.wb.biff8_source.is_none())
                 .and_then(|_| doc.core.wb.shared_disk_digest_for_current_path());
+            let picture_copy = check_picture_copy(
+                &mut doc.core.tasks, &doc.state, doc.core.doc_uid, doc.core.doc_gen,
+            );
             doc.core.tasks.save_in_room = doc.core.net.is_some();
             if let Some(result) = doc.core.tasks.poll_save(&mut doc.core.wb) {
+                if picture_copy && result.is_ok() {
+                    finish_picture_copy(&mut doc.state);
+                }
                 let save_requesters = std::mem::take(&mut doc.core.tasks.pending_save_requesters);
                 match result {
                     Ok((path, applied)) => {
@@ -2854,6 +2922,8 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         }
                     }
                 }
+            } else if picture_copy && doc.core.tasks.saving.is_none() {
+                *c.status = SEPARATE_COPY.into();
             }
             doc.core.tasks.save_poll_deps = None;
         }
@@ -3854,22 +3924,41 @@ fn resume_save_after_calculation<H: DocIoHost>(host: &mut H) {
     save_committed(host, false, None);
 }
 
-/// Give up pictures that never arrived from a room this document has left and immediately
-/// launch Save As so a disconnected guest can rescue a copy even during mandatory update (M10).
+/// Only the selected copy may omit unavailable pictures. Cancellation, a refused target
+/// and failed writes must all leave the original workbook and its media guard intact.
 pub(crate) fn save_copy_without_missing_pictures<H: DocIoHost>(host: &mut H) {
-    host.clear_notice_tag(MISSING_PICTURES_TAG);
-    {
-        let (c, _) = host.io_mut();
-        if c.net.is_some() {
-            *c.status = "已重新加入协作，图片同步完成后即可保存".into();
+    let uid = host.io_ref().0.doc_uid;
+    if host.io_ref().0.net.is_some() {
+        *host.io_mut().0.status = "已重新加入协作，图片同步完成后即可保存".into();
+        return;
+    }
+    if !host.finish_pending_edit() || host.io_ref().0.doc_uid != uid {
+        return;
+    }
+    if host.pivot_bg_running() {
+        *host.io_mut().0.status = "正在刷新透视表，完成后请重新另存副本".into();
+        return;
+    }
+    let (c, _) = host.io_mut();
+    let target = match pick_save_path(c.wb, false) {
+        Ok(Some(target)) => target,
+        Ok(None) => {
+            *c.status = "已取消保存".into();
             return;
         }
-        if !unhydrated_remote_picture_parts(c.wb).is_empty() {
-            c.wb.strip_unhydrated_remote_pictures();
+        Err(message) => {
+            *c.status = message;
+            return;
         }
-        c.doc.collab.media.clear();
+    };
+    let copy = PictureCopy::new(uid, *c.doc_gen, c.wb, &c.doc.collab.media);
+    if c.wb.host_has_open_password && !c.wb.has_open_password() {
+        *host.security_dialogs_mut().2 = Some(super::dialogs::EncryptDialog::guest_copy(
+            uid, true, target, Some(copy),
+        ));
+        return;
     }
-    save(host, true);
+    save_after_media(host, true, Some(target), Some(copy));
 }
 
 pub(crate) fn advance_save_and_exit<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
@@ -5108,6 +5197,126 @@ mod save_ocr_h15_m17_tests {
     }
 
     #[test]
+    fn picture_copy_cancel_refusal_and_retry_preserve_media_until_commit() {
+        let env = crate::test_env::TestEnv::new("copy-without-missing");
+        let ctx = egui::Context::default();
+        let original = env.path("source.xlsx");
+        let mut app = book_missing_a_picture(&ctx, &original);
+        app.app.autosave = false;
+        let uid = app.doc_uid;
+        let generation = app.doc_gen;
+        let history = app.undo.depth();
+        app.doc.collab.media.reset_from_manifest(
+            41, false,
+            vec![crate::collab_media::ManifestPictureRef {
+                part: "xl/media/never_arrived.png".into(), sha256: [2; 32],
+                byte_len: 100, needs_fetch: true,
+            }],
+            vec![], false,
+        );
+        let unchanged = |app: &SheetApp| {
+            assert_eq!(app.wb.path.as_ref(), Some(&original));
+            assert_eq!(app.wb.sheet(0).pictures.len(), 1);
+            assert_eq!(app.doc.collab.media.pending_count(), 1);
+            assert_eq!(app.doc.collab.media.conn_gen(), 41);
+            assert_eq!(app.doc_gen, generation);
+            assert_eq!(app.undo.depth(), history);
+            assert!(app.wb.dirty && app.tasks.saving.is_none(), "{}", app.status);
+            assert_eq!(saved_a1(&original), Value::Number(100.0));
+        };
+        let directory = env.path("directory.xlsx");
+        std::fs::create_dir(&directory).unwrap();
+        for choice in ["<cancel>", original.to_str().unwrap(), directory.to_str().unwrap()] {
+            env.sc("SC_SAVE_AS", choice);
+            save_copy_without_missing_pictures(&mut *app);
+            wait_for_tab_saves_done(&mut app, &ctx, 15);
+            unchanged(&app);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let occupied = env.path("occupied.xlsx");
+            make_saved_xlsx(&occupied, 98.0, None);
+            let hold = std::fs::OpenOptions::new().read(true).share_mode(1).open(&occupied).unwrap();
+            env.sc("SC_SAVE_AS", occupied.to_str().unwrap());
+            save_copy_without_missing_pictures(&mut *app);
+            assert!(app.tasks.saving.is_some(), "{}", app.status);
+            wait_for_tab_saves_done(&mut app, &ctx, 15);
+            drop(hold);
+            unchanged(&app);
+            assert_eq!(saved_a1(&occupied), Value::Number(98.0));
+        }
+        app.save(false);
+        unchanged(&app);
+        let copy = env.path("copy.xlsx");
+        env.sc("SC_SAVE_AS", copy.to_str().unwrap());
+        save_copy_without_missing_pictures(&mut *app);
+        assert!(app.tasks.saving.is_some(), "{}", app.status);
+        assert_eq!(app.wb.sheet(0).pictures.len(), 1);
+        assert_eq!(app.doc.collab.media.pending_count(), 1);
+        app.open_in_new_tab(PathBuf::new());
+        assert_ne!(app.doc_uid, uid);
+        wait_for_tab_saves_done(&mut app, &ctx, 15);
+        assert!(app.wb.path.is_none());
+        app.switch_tab(0);
+        assert_eq!(app.doc_uid, uid);
+        assert_eq!(app.wb.path.as_ref(), Some(&copy), "{}", app.status);
+        assert!(!app.wb.dirty && !app.wb.sheet(0).pictures_dirty);
+        assert!(app.wb.sheet(0).pictures.is_empty());
+        assert!(!app.doc.collab.media.has_pending());
+        assert_eq!(app.undo.depth(), history);
+        assert_eq!(saved_a1(&original), Value::Number(100.0));
+        assert_eq!(saved_a1(&copy), Value::Number(7.0));
+        assert!(sheetcore::xlsx::load(&copy).unwrap().sheet(0).pictures.is_empty());
+    }
+
+    #[test]
+    fn picture_copy_keeps_new_edits_hydration_and_reconnected_media() {
+        for change in ["edit", "hydrated", "added", "reconnected"] {
+            let env = crate::test_env::TestEnv::new("copy-without-missing-stale");
+            let ctx = egui::Context::default();
+            let original = env.path("source.xlsx");
+            let copy = env.path("copy.xlsx");
+            let mut app = book_missing_a_picture(&ctx, &original);
+            app.app.autosave = false;
+            env.sc("SC_SAVE_AS", copy.to_str().unwrap());
+            save_copy_without_missing_pictures(&mut *app);
+            assert!(app.tasks.saving.is_some(), "{}", app.status);
+            match change {
+                "edit" => {
+                    app.begin_edit(Some("53".into()));
+                    assert!(app.commit_edit(None));
+                }
+                "hydrated" => {
+                    app.wb.sheets[0].pictures[0].data = Some(std::sync::Arc::new(vec![42]));
+                }
+                "added" => {
+                    let mut later = app.wb.sheet(0).pictures[0].clone();
+                    later.part = "xl/media/later.png".into();
+                    app.wb.sheets[0].pictures.push(later);
+                }
+                _ => app.doc.collab.media.set_conn_gen(42, true),
+            }
+            let generation = app.doc_gen;
+            let history = app.undo.depth();
+            wait_for_tab_saves_done(&mut app, &ctx, 15);
+            assert!(app.tasks.saving.is_none() && app.wb.dirty, "{change}: {}", app.status);
+            assert_eq!(app.wb.path.as_ref(), Some(&original), "{change}");
+            assert_eq!(app.doc_gen, generation);
+            assert_eq!(app.undo.depth(), history);
+            assert_eq!(app.wb.sheet(0).pictures.len(), if change == "added" { 2 } else { 1 });
+            assert_eq!(app.wb.sheet(0).pictures[0].data.is_some(), change == "hydrated");
+            assert_eq!(app.doc.collab.media.is_active(), change == "reconnected");
+            if change == "edit" {
+                assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(53.0));
+            }
+            assert_eq!(saved_a1(&original), Value::Number(100.0));
+            assert_eq!(saved_a1(&copy), Value::Number(7.0));
+            assert!(sheetcore::xlsx::load(&copy).unwrap().sheet(0).pictures.is_empty());
+        }
+    }
+
+    #[test]
     fn missing_pictures_pause_autosave_once_without_reading_the_file_every_frame() {
         let env = crate::test_env::TestEnv::new("autosave-missing-pictures");
         let ctx = egui::Context::default();
@@ -5340,11 +5549,12 @@ mod save_ocr_h15_m17_tests {
         let notice = app.doc.load.notice.as_ref().expect("a way to save the copy");
         assert!(notice.actions.iter().any(|(_, a)| *a == NoticeAction::SaveWithoutMissingPictures));
 
-        assert!(app.drop_missing_room_pictures());
         let copy = env.path("copy.xlsx");
-        let target = sheetcore::xlsx::SaveTarget::new_file(&copy).unwrap();
-        resume_deferred_media_save(&mut *app, true, Some(target));
+        env.sc("SC_SAVE_AS", copy.to_str().unwrap());
+        save_copy_without_missing_pictures(&mut *app);
+        assert_eq!(app.wb.sheet(0).pictures.len(), 1);
         wait_for_tab_saves_done(&mut *app, &ctx, 15);
+        assert!(app.wb.sheet(0).pictures.is_empty());
         assert_eq!(sheetcore::xlsx::load(&copy).unwrap().sheet(0).value(0, 0), Value::Number(7.0));
         assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(100.0), "the original is untouched");
     }

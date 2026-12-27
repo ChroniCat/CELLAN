@@ -449,7 +449,11 @@ enum EncryptTask {
     Set,
     Remove,
     /// 受邀者把主持人的加密工作簿另存到本机，位置已经选好
-    GuestCopy { force_dialog: bool, target: sheetcore::xlsx::SaveTarget },
+    GuestCopy {
+        force_dialog: bool,
+        target: sheetcore::xlsx::SaveTarget,
+        picture_copy: Option<Box<crate::document_tasks::PictureCopy>>,
+    },
 }
 
 /// 设置、修改、取消打开密码，以及给协作副本设密码。
@@ -484,8 +488,9 @@ impl EncryptDialog {
         doc_uid: u64,
         force_dialog: bool,
         target: sheetcore::xlsx::SaveTarget,
+        picture_copy: Option<Box<crate::document_tasks::PictureCopy>>,
     ) -> Self {
-        Self::new(doc_uid, EncryptTask::GuestCopy { force_dialog, target })
+        Self::new(doc_uid, EncryptTask::GuestCopy { force_dialog, target, picture_copy })
     }
 }
 
@@ -629,8 +634,12 @@ enum SetChoice {
 
 fn finish_password_dialog(host: &mut impl DocIoHost, task: EncryptTask, password: Option<String>) {
     match (task, password) {
-        (EncryptTask::GuestCopy { force_dialog, target }, password) => {
-            save::save_guest_copy(host, force_dialog, target, password);
+        (EncryptTask::GuestCopy { force_dialog, target, picture_copy }, password) => {
+            if picture_copy.is_some() {
+                save::save_guest_copy_with_pictures(host, force_dialog, target, password, picture_copy);
+            } else {
+                save::save_guest_copy(host, force_dialog, target, password);
+            }
         }
         (_, Some(password)) => {
             host.set_workbook_open_password(password);
@@ -1694,6 +1703,67 @@ mod password_tests {
     use crate::{OpenMsg, SheetApp, test_env::TestEnv};
     use sheetcore::{Cell, Value, Workbook};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn picture_copy_password_prompt_keeps_placeholders_on_cancel_and_rechecks_the_source() {
+        let env = TestEnv::new("picture-copy-password");
+        let ctx = egui::Context::default();
+        let out = env.path("guest-copy.xlsx");
+        env.sc("SC_SAVE_AS", out.to_str().unwrap());
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.app.autosave = false;
+        app.doc.collab.auto_share = false;
+        app.wb.host_has_open_password = true;
+        app.wb.sheets[0].pictures.push(sheetcore::pic::Picture {
+            part: "xl/media/never_arrived.png".into(),
+            ..Default::default()
+        });
+        let dirty = app.wb.dirty;
+        let untouched = |app: &SheetApp| {
+            assert!(app.tasks.saving.is_none() && !out.exists());
+            assert!(app.wb.host_has_open_password && app.wb.encryption.is_none());
+            assert_eq!(app.wb.dirty, dirty);
+            assert_eq!(app.wb.sheet(0).pictures.len(), 1);
+        };
+
+        save::save_copy_without_missing_pictures(&mut *app);
+        assert!(app.dialogs.security.enc_dlg.is_some());
+        let _ = ctx.run(egui::RawInput::default(), |ctx| encrypt_dialog_ui(&mut *app, ctx));
+        let raw = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| encrypt_dialog_ui(&mut *app, ctx));
+        assert!(app.dialogs.security.enc_dlg.is_none());
+        untouched(&app);
+
+        save::save_copy_without_missing_pictures(&mut *app);
+        let dlg = app.dialogs.security.enc_dlg.take().unwrap();
+        app.doc.collab.media.set_conn_gen(1, true);
+        finish_password_dialog(&mut *app, dlg.task, Some("fixture".into()));
+        untouched(&app);
+        assert!(app.tasks.next_save_encryption_override.is_none());
+
+        app.doc.collab.media.set_conn_gen(2, false);
+        save::save_copy_without_missing_pictures(&mut *app);
+        let dlg = app.dialogs.security.enc_dlg.take().unwrap();
+        finish_password_dialog(&mut *app, dlg.task, Some("fixture".into()));
+        assert!(app.tasks.saving.is_some() && app.wb.encryption.is_none(), "{}", app.status);
+        assert_eq!(app.wb.sheet(0).pictures.len(), 1);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while app.tasks.saving.is_some() {
+            assert!(Instant::now() < deadline, "{}", app.status);
+            app.poll_save();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(sheetcore::crypto::needs_password(&out), "{}", app.status);
+        assert!(app.wb.has_open_password() && app.wb.sheet(0).pictures.is_empty());
+    }
 
     #[test]
     fn encryption_confirmation_cancel_wins_over_enter_in_the_same_frame() {

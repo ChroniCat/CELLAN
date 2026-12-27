@@ -1532,7 +1532,7 @@ fn style_column_get(sc: &crate::store::StyleColumn, ro: u32) -> Option<u16> {
 pub(crate) fn added_worksheet_shell(sheet: &Sheet, calc_manual: bool) -> Result<Vec<u8>> {
     let mut out = sheet_header(sheet, calc_manual, 512, true);
     rec(&mut out, DIMENSIONS, &[0; 14]);
-    write_window2(&mut out, false, false, sheet.show_gridlines, sheet.show_headings);
+    write_window2(&mut out, false, false, sheet);
     for (&(r, c), link) in sheet.hyperlinks.iter() {
         let (body, tip_opt) = crate::xls_hyperlink::encode_biff8_pair(r, c, link)
             .context("新增工作表的超链接无法写入 .xls，请另存为 .xlsx")?;
@@ -1549,14 +1549,16 @@ fn write_window2(
     out: &mut Vec<u8>,
     selected: bool,
     frozen: bool,
-    show_gridlines: bool,
-    show_headings: bool,
+    sheet: &Sheet,
 ) {
-    let mut flags = 0x00b0u16;
-    if show_gridlines {
+    let mut flags = 0x0030u16;
+    if sheet.outline_symbols {
+        flags |= crate::xls_layout::SHOW_OUTLINE;
+    }
+    if sheet.show_gridlines {
         flags |= 0x0002;
     }
-    if show_headings {
+    if sheet.show_headings {
         flags |= 0x0004;
     }
     if frozen {
@@ -1597,6 +1599,9 @@ fn sheet_header(sheet: &Sheet, calc_manual: bool, capacity: usize, indexed: bool
         let page = &sheet.page;
         rec(&mut out, crate::xls_layout::PRINTHEADERS, &w16(u16::from(page.headings)));
         rec(&mut out, crate::xls_layout::PRINTGRIDLINES, &w16(u16::from(page.gridlines)));
+        if !sheet.row_levels.is_empty() || !sheet.col_levels.is_empty() {
+            rec(&mut out, crate::xls_layout::GUTS, &crate::xls_layout::outline_gutters(sheet));
+        }
         let wsbool: u16 = 0x0401
             | (u16::from(sheet.outline_summary_below) << 6)
             | (u16::from(sheet.outline_summary_right) << 7)
@@ -1750,6 +1755,8 @@ fn sheet_stream_with_xf(
     for &row in sheet.row_styles.keys() {
         rmax = rmax.max(row);
     }
+    rmax = rmax.max(sheet.row_levels.keys().copied().max().unwrap_or(0));
+    cmax = cmax.max(sheet.col_levels.keys().copied().max().unwrap_or(0));
     if let Some(&(_, r)) = sheet.hidden_rows_user.intervals().last() {
         rmax = rmax.max(r);
     }
@@ -1797,7 +1804,7 @@ fn sheet_stream_with_xf(
 
     // 列宽
     let mut widths: BTreeMap<_, _> = sheet.cols.custom_pairs().into_iter().collect();
-    for &col in sheet.hidden_cols.iter().chain(sheet.col_styles.keys()) {
+    for &col in sheet.hidden_cols.iter().chain(sheet.col_styles.keys()).chain(sheet.col_levels.keys()) {
         widths.entry(col).or_insert_with(|| sheet.cols.size(col));
     }
     for (c, w) in widths {
@@ -1814,14 +1821,17 @@ fn sheet_stream_with_xf(
         });
         push_u16(&mut out, sheet.col_styles.get(&c).copied().map(&mut *cell_xf).unwrap_or(0x0F));
         let user_set = if custom { crate::xls_layout::COL_USER_SET } else { 0 };
-        push_u16(&mut out, u16::from(sheet.hidden_cols.contains(&c)) | user_set);
+        let level = u16::from(sheet.col_levels.get(&c).copied().unwrap_or(0));
+        push_u16(&mut out, u16::from(sheet.hidden_cols.contains(&c)) | user_set | (level << 8));
         push_u16(&mut out, 0);
         end_rec(&mut out, s);
     }
 
     // 行高
     let mut heights: BTreeMap<_, _> = sheet.rows.custom_pairs().into_iter().collect();
-    for &row in sheet.hidden_rows_user.iter().chain(sheet.hidden_rows.iter()).chain(sheet.row_styles.keys()) {
+    for &row in sheet.hidden_rows_user.iter().chain(sheet.hidden_rows.iter())
+        .chain(sheet.row_styles.keys()).chain(sheet.row_levels.keys())
+    {
         heights.entry(row).or_insert_with(|| sheet.rows.size(row));
     }
     for (r, h) in heights {
@@ -1845,6 +1855,7 @@ fn sheet_stream_with_xf(
         push_u16(
             &mut out,
             0x0100
+                | u16::from(sheet.row_levels.get(&r).copied().unwrap_or(0))
                 | (u16::from(f_unsynced) << 6)
                 | (u16::from(hidden) << 5)
                 | (u16::from(style.is_some()) << 7),
@@ -2440,8 +2451,7 @@ fn sheet_stream_with_xf(
         &mut out,
         is_active_sheet && !sheet.is_hidden(),
         freeze.is_some(),
-        sheet.show_gridlines,
-        sheet.show_headings,
+        sheet,
     );
     if zoom != 100 {
         let record = begin_rec(&mut out, crate::xls_layout::SCL);
@@ -2684,6 +2694,9 @@ fn compatibility_issues(wb: &Workbook, include_reports: bool) -> Vec<String> {
     for sh in &wb.sheets {
         if !(1..=31).contains(&sh.name.encode_utf16().count()) {
             bad_sheet_name = true;
+        }
+        if !crate::xls_layout::valid_outline(sh) {
+            warns.push(format!("工作表「{}」的行列分组超出旧版 .xls 的行列范围或 7 级大纲限制", sh.name));
         }
         if sh
             .used_bounds()
@@ -2928,6 +2941,9 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
         bail!(".xls 最多 255 张工作表");
     }
     for sheet in &wb.sheets {
+        if !crate::xls_layout::valid_outline(sheet) {
+            bail!("工作表「{}」的行列分组超出 .xls 的 65536 行、256 列或 7 级大纲限制，请另存为 .xlsx", sheet.name);
+        }
         let name_u16_len = sheet.name.encode_utf16().count();
         if !(1..=31).contains(&name_u16_len) {
             bail!(
@@ -4353,6 +4369,86 @@ mod tests {
         let (elapsed2, err2) = fastest("oob_rows.xls", &wb2);
         assert!(elapsed2 < std::time::Duration::from_millis(100), "took {elapsed2:?}");
         assert!(format!("{err2:#}").contains("65536"), "{err2:#}");
+    }
+
+    #[test]
+    fn biff8_outline_records_roundtrip_grouped_empty_axes_and_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outline.xls");
+        let mut wb = Workbook::new_blank();
+        let sh = wb.sheet_mut(0);
+        sh.set(0, 0, crate::model::Cell { value: Value::Number(42.0), formula: None });
+        sh.row_levels.extend([(1, 1), (2, 2), (3, 1)]);
+        sh.col_levels.extend([(1, 1), (2, 2), (3, 1)]);
+        sh.rows.set(2, 42.0);
+        sh.cols.set(2, 125.0);
+        sh.hidden_rows_user.insert(2);
+        sh.hidden_cols.insert(2);
+        sh.outline_summary_below = false;
+        sh.outline_summary_right = true;
+        sh.outline_symbols = false;
+        write(&path, &wb).unwrap();
+
+        // Also check raw BIFF fields so matching reader/writer mistakes cannot hide drift.
+        let raw = crate::cfb::read_workbook_stream_file(&path).unwrap();
+        let word = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+        let mut rows = BTreeMap::new();
+        let mut cols = BTreeMap::new();
+        let mut guts = None;
+        let mut pos = 0;
+        while pos + 4 <= raw.len() {
+            let id = word(&raw, pos);
+            let len = usize::from(word(&raw, pos + 2));
+            pos += 4;
+            let body = &raw[pos..pos + len];
+            pos += len;
+            match id {
+                ROW => { rows.insert(word(body, 0), word(body, 12)); }
+                COLINFO => { cols.insert(word(body, 0), word(body, 8)); }
+                crate::xls_layout::GUTS => guts = Some((word(body, 4), word(body, 6))),
+                EOF if guts.is_some() => break,
+                _ => {}
+            }
+        }
+        assert_eq!(guts, Some((3, 3)));
+        assert_eq!(rows[&1] & 0x67, 1);
+        assert_eq!(rows[&2] & 0x67, 0x62);
+        assert_eq!(cols[&1] & 0x703, 0x100);
+        assert_eq!(cols[&2] & 0x703, 0x203);
+        let fallback = crate::xls_layout::parse(&raw);
+        let meta = &fallback.sheets[0];
+        assert_eq!(meta.row_levels, [(1, 1), (2, 2), (3, 1)]);
+        assert_eq!(meta.col_levels, [(1, 1, 1), (2, 2, 2), (3, 3, 1)]);
+        assert_eq!(meta.outline_summary, Some((false, true)));
+        assert_eq!(meta.outline_symbols, Some(false));
+
+        let loaded = crate::xlsx::load(&path).unwrap();
+        let sh = loaded.sheet(0);
+        assert_eq!(sh.row_levels, wb.sheet(0).row_levels);
+        assert_eq!(sh.col_levels, wb.sheet(0).col_levels);
+        assert!(!sh.outline_summary_below && sh.outline_summary_right && !sh.outline_symbols);
+        assert!(sh.hidden_rows_user.contains(&2) && sh.hidden_cols.contains(&2));
+        assert_eq!(sh.rows.size(2), 42.0);
+        assert!((sh.cols.size(2) - 125.0).abs() <= 1.0);
+        assert_eq!(sh.cols.custom_size_at(1), None);
+    }
+
+    #[test]
+    fn biff8_outline_rejects_overflow_without_replacing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("safe.xls");
+        write(&path, &Workbook::new_blank()).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        for (row, col, level) in [(65_536, 0, 1), (0, 256, 1), (0, 0, 8)] {
+            let mut wb = Workbook::new_blank();
+            let sh = wb.sheet_mut(0);
+            sh.row_levels.insert(row, level);
+            sh.col_levels.insert(col, level);
+            sh.layout_dirty = true;
+            assert!(workbook_stream(&wb).is_err());
+            assert!(crate::xlsx::save_atomic(&path, &wb).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
     }
 
     #[test]

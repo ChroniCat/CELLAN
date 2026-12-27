@@ -827,6 +827,8 @@ pub struct AiState {
     /// 当前会话可选授权的「仅新建」输出目录（映射为 /output，严禁覆盖或删除已有文件）
     pub sandbox_output_dir: Option<std::path::PathBuf>,
     sandbox_mounts_doc_uid: Option<u64>,
+    /// 清空会话或手动移除授权后，丢弃先前尚未完成分类的拖放请求。
+    pub(crate) sandbox_drop_epoch: u64,
     /// 顶层扩展名元数据扫描缓存，用于展示本地快捷建议芯片（绝不注入模型上下文）
     pub(crate) mount_hint_stats: MountHintStats,
     /// 当前帧 AI 侧边栏屏幕区域（面板关闭时清空），用于拖放文件夹命中判定
@@ -1180,6 +1182,7 @@ impl Default for AiState {
             sandbox_mount_meta: std::collections::HashMap::new(),
             sandbox_output_dir: None,
             sandbox_mounts_doc_uid: None,
+            sandbox_drop_epoch: 0,
             mount_hint_stats: MountHintStats::default(),
             ai_panel_rect: None,
             busy: false,
@@ -1304,6 +1307,7 @@ impl AiState {
     }
 
     pub(crate) fn clear_sandbox_mounts(&mut self) {
+        self.sandbox_drop_epoch = self.sandbox_drop_epoch.wrapping_add(1);
         self.sandbox_mounts.clear();
         self.sandbox_mount_meta.clear();
         self.sandbox_output_dir = None;
@@ -1574,6 +1578,7 @@ impl AiState {
 
     pub(crate) fn remove_sandbox_mount(&mut self, idx: usize) {
         if idx < self.sandbox_mounts.len() {
+            self.sandbox_drop_epoch = self.sandbox_drop_epoch.wrapping_add(1);
             let removed = self.sandbox_mounts.remove(idx);
             self.sandbox_mount_meta.remove(&removed);
         }

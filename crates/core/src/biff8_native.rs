@@ -1011,7 +1011,6 @@ pub(crate) fn same_biff8_unchanged_metadata(
     after: &Sheet,
 ) -> bool {
     let unmodeled_dirty_clean = (!after.scenarios_dirty || before.scenarios_dirty)
-        && (!after.outline_pr_dirty || before.outline_pr_dirty)
         && (!after.tab_color_dirty || before.tab_color_dirty)
         && (!after.protect_dirty || before.protect_dirty);
     before.name == after.name
@@ -1019,11 +1018,7 @@ pub(crate) fn same_biff8_unchanged_metadata(
         && before.threads == after.threads
         && before.tab_color == after.tab_color
         && crate::xls_array::same_multi_cell_arrays(before, after)
-        && before.row_levels == after.row_levels
-        && before.col_levels == after.col_levels
-        && before.outline_summary_below == after.outline_summary_below
-        && before.outline_summary_right == after.outline_summary_right
-        && before.outline_symbols == after.outline_symbols
+        && crate::xls_layout::valid_outline(after)
         && before.sparklines == after.sparklines
         && before.textboxes == after.textboxes
         && before.display_shapes == after.display_shapes
@@ -1512,6 +1507,15 @@ fn diff_sheet_incremental_with_equiv(
         after.outline_summary_below,
         after.outline_summary_right,
     )?;
+    if before.outline_summary_below != after.outline_summary_below
+        || before.outline_summary_right != after.outline_summary_right
+    {
+        let page = diff.page.get_or_insert_with(Default::default);
+        page.fit_to_page = Some(after.page.fit_to_page);
+        page.update_outline_summary = true;
+        page.outline_summary_below = after.outline_summary_below;
+        page.outline_summary_right = after.outline_summary_right;
+    }
 
     // 1. Existing Note text edits only (fail closed on add / delete / move / author change).
     if before.notes != after.notes {
@@ -1576,6 +1580,24 @@ fn diff_sheet_incremental_with_equiv(
             after.zoom_scale
         );
         diff.zoom_scale = Some(after.zoom_scale);
+    }
+
+    // Level-only edits must materialize ROW/COLINFO even on empty, default-size axes.
+    if before.row_levels != after.row_levels {
+        for &row in before.row_levels.keys().chain(after.row_levels.keys()) {
+            if before.row_levels.get(&row) != after.row_levels.get(&row) {
+                diff.rows.entry(row).or_default().outline_level =
+                    Some(after.row_levels.get(&row).copied().unwrap_or(0));
+            }
+        }
+    }
+    if before.col_levels != after.col_levels {
+        for &col in before.col_levels.keys().chain(after.col_levels.keys()) {
+            if before.col_levels.get(&col) != after.col_levels.get(&col) {
+                diff.cols.entry(col).or_default().outline_level =
+                    Some(after.col_levels.get(&col).copied().unwrap_or(0));
+            }
+        }
     }
 
     // 4. Row heights & hidden rows.
@@ -3191,6 +3213,14 @@ fn verify_one_sheet_roundtrip(
         "复开后工作表「{}」隐藏列不一致",
         s_wb.name
     );
+    ensure!(
+        s_wb.row_levels == s_rt.row_levels && s_wb.col_levels == s_rt.col_levels
+            && s_wb.outline_summary_below == s_rt.outline_summary_below
+            && s_wb.outline_summary_right == s_rt.outline_summary_right
+            && s_wb.outline_symbols == s_rt.outline_symbols,
+        "复开后工作表「{}」行列分组大纲不一致",
+        s_wb.name
+    );
     for (&r, rp) in &diff.rows {
         if let Some(h_opt) = rp.height_px {
             let expected_h = h_opt.unwrap_or_else(|| s_wb.rows.default_size());
@@ -3499,6 +3529,8 @@ fn build_phase2(
         let mut ws_patch = WorksheetPatch {
             rows: diff.rows.clone(),
             cols: diff.cols.clone(),
+            outline_gutters: (s0.row_levels != s1.row_levels || s0.col_levels != s1.col_levels)
+                .then(|| crate::xls_layout::outline_gutters(s1)),
             merges: diff.merges.clone(),
             freeze: diff.freeze,
             zoom_scale: diff.zoom_scale,
@@ -4213,6 +4245,49 @@ fn check_original(wb: &Workbook, base: &Workbook, diag: &LoadDiag) -> Result<()>
     meta::ensure_biff8_wb_invariants(wb, base, diag, false)
 }
 
+/// Only a continuation of a source outline pushed past IV can be clipped.
+/// Trace each such column back through the plan about to be applied to the
+/// verified source. A newly inserted column has no predecessor.
+fn project_column_outlines(
+    wb: &Workbook,
+    base: &Workbook,
+    plan: &column_ops::ColumnPlan,
+) -> Result<Option<Workbook>> {
+    const IV: u32 = u8::MAX as u32;
+    let mut projected = None;
+    for (sheet_idx, sh) in wb.sheets.iter().enumerate() {
+        let Some(&last) = sh.col_levels.keys().max().filter(|&&c| c > IV) else { continue };
+        let source = sh.biff8_origin
+            .filter(|(digest, _)| Some(*digest) == wb.biff8_source)
+            .and_then(|(_, slot)| base.sheets.get(slot))
+            .context("无法核验越界分组的原工作表，请另存为 .xlsx")?;
+        let inverse: Vec<_> = plan.iter().rev()
+            .filter(|(name, _)| name == &sh.name)
+            .map(|(_, shift)| crate::transform::CoordTransform::AxisShift {
+                sheet_idx,
+                axis: crate::refs::Axis::Col,
+                at: shift.at,
+                n: shift.count,
+                delete: !shift.delete,
+                band: None,
+            })
+            .collect();
+        ensure!(
+            last - IV <= source.col_levels.len() as u32
+                && sh.col_levels.contains_key(&IV)
+                && (IV + 1..=last).all(|col| {
+                    inverse.iter().try_fold(col, |c, shift| shift.map_index(c))
+                        .and_then(|old| source.col_levels.get(&old))
+                        .is_some_and(|level| sh.col_levels.get(&col) == Some(level))
+                }),
+            "工作表「{}」的列分组超出 .xls 的最后一列（IV），请另存为 .xlsx", sh.name
+        );
+        let book = projected.get_or_insert_with(|| wb.clone());
+        book.sheets[sheet_idx].col_levels.retain(|&c, _| c <= IV);
+    }
+    Ok(projected)
+}
+
 pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8; 32], u64)> {
     let trimmed = crate::xls_layout::within_xls_columns(wb);
     let wb = trimmed.as_ref().unwrap_or(wb);
@@ -4278,11 +4353,13 @@ fn stage_with_columns(
     let catalog = objects::read_catalog(staged, in_mem_cfb.as_deref(), &data)?;
     // Reports and renamed or moved worksheets are taken apart first; see `objects::stage`.
     let moved_columns = plan.is_some();
+    let mut projected = None;
     if catalog.is_none() && !objects::moves_columns_later(wb, &layout) && let Some(plan) = plan.take() {
         layout.ensure_relocatable()?;
         check_relocatable_cfb_source(staged, in_mem_cfb.as_deref(), &data, &layout)?;
         let (base, _, _) = load_biff_fast_for_stage(staged, &data, has_vba)?
             .context("原件包含未完整解析的公式，无法写回插入或删除的列，请另存为 .xlsx")?;
+        projected = project_column_outlines(wb, &base, plan)?;
         data = column_ops::move_columns(&data, &base, plan)?;
         layout = WorkbookLayout::parse(&data)?;
         if let Some((bytes, _)) = commit_cfb_workbook_stream(
@@ -4292,6 +4369,7 @@ fn stage_with_columns(
         }
     }
 
+    let wb = projected.as_ref().unwrap_or(wb);
     let check_wb_invariants = |base: &Workbook, diag: &LoadDiag| check_original(wb, base, diag);
 
     // Strict scalar-only check used solely to detect when `biff8_row_ops` was undone back to baseline.
@@ -4375,8 +4453,12 @@ fn stage_with_columns(
     if catalog.is_some() || plan.is_some() || objects::needs_extension(wb, &layout, fast_loaded.as_ref().map(|b| &b.0)) {
         let (base, diag, complete) = fast_loaded.context("原件包含未完整解析的公式，无法写回 .xls 对象，请另存为 .xlsx")?;
         ensure!(complete, "原文件存在未完整解析的格式或数据，无法安全写回 .xls 对象");
+        let projected = match plan {
+            Some(steps) => project_column_outlines(wb, &base, steps)?,
+            None => None,
+        };
         return objects::stage(
-            staged, part, data, layout, wb, base, diag, catalog, in_mem_cfb, plan,
+            staged, part, data, layout, projected.as_ref().unwrap_or(wb), base, diag, catalog, in_mem_cfb, plan,
         ).context("无法原包写回 .xls 工作表、透视表或批注");
     }
 
@@ -5029,6 +5111,179 @@ mod structural_metadata_parity_tests {
     use crate::notes::Note;
     use crate::sort_filter::Filter;
     use crate::table::Table;
+
+    fn write_native_outline_template(path: &Path, wb: &Workbook) {
+        crate::xls_write::write(path, wb).unwrap();
+        // Standard Office properties alone can still use the fresh writer.
+        // A supported extra storage binds the source to its original container.
+        let mut cf = cfb::open_rw(path).unwrap();
+        cf.create_storage("/MsoDataStore").unwrap();
+        cf.create_stream("/\u{5}SummaryInformation")
+            .unwrap()
+            .write_all(&[0u8; 64])
+            .unwrap();
+        cf.flush().unwrap();
+    }
+
+    fn insert_before_grouped_columns(path: &Path, grouped: bool) -> Workbook {
+        let mut template = Workbook::new_blank();
+        let sh = template.sheet_mut(0);
+        sh.set(0, 2, crate::model::Cell { value: Value::Number(42.0), formula: None });
+        if grouped {
+            sh.col_levels.extend([(254, 1), (255, 1)]);
+        }
+        write_native_outline_template(path, &template);
+        let mut wb = crate::xlsx::load(path).unwrap();
+        assert!(is_original(&wb, path));
+        crate::structural::apply_structural_wb(
+            &mut wb, 0, &crate::structural::Structural::InsertCols { at: 1, n: 1 },
+        );
+        assert_eq!(wb.sheet(0).value(0, 3), Value::Number(42.0));
+        assert!(wb.biff8_row_ops.iter().any(|op| op.is_column()));
+        wb.dirty = true;
+        wb
+    }
+
+    #[test]
+    fn native_outline_refuses_new_or_changed_groups_beyond_iv_after_insertion() {
+        let dir = tempfile::tempdir().unwrap();
+        for grouped in [false, true] {
+            let path = dir.path().join(format!("overflow-{grouped}.xls"));
+            let mut wb = insert_before_grouped_columns(&path, grouped);
+            let before = std::fs::read(&path).unwrap();
+            let sh = wb.sheet_mut(0);
+            if grouped {
+                // A new nesting level on IW cannot be explained by the insertion.
+                assert_eq!(sh.col_levels.insert(256, 2), Some(1));
+            } else {
+                // Group IV:IX after inserting one unrelated column at B.
+                sh.col_levels.extend([(255, 1), (256, 1), (257, 1)]);
+            }
+            sh.layout_dirty = true;
+            let error = stage(&path, &dir.path().join("staged.xls"), &wb).unwrap_err();
+            assert!(format!("{error:#}").contains("列分组超出"), "{error:#}");
+            assert!(crate::xlsx::save_atomic_with_receipt(&path, &wb).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(wb.dirty && wb.sheet(0).col_levels.contains_key(&256));
+        }
+    }
+
+    #[test]
+    fn native_outline_clips_verified_source_tail_and_preserves_concurrent_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pushed.xls");
+        let mut wb = insert_before_grouped_columns(&path, true);
+        assert_eq!(wb.sheet(0).col_levels.get(&256), Some(&1));
+        let receipt = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(receipt.biff8_source().is_some());
+        assert!(cfb::open(&path).unwrap().exists("/MsoDataStore"));
+        let mut later = wb.clone();
+        later.sheet_mut(0).col_levels.insert(256, 2);
+        receipt.adopt_document(&mut later, &path, true);
+        assert!(later.dirty && later.sheet(0).layout_dirty);
+        assert_eq!(later.sheet(0).col_levels.get(&256), Some(&2));
+
+        receipt.adopt_document(&mut wb, &path, true);
+        assert!(wb.biff8_row_ops.is_empty() && !wb.sheet(0).layout_dirty);
+        assert_eq!(wb.sheet(0).col_levels.len(), 1);
+        assert_eq!(wb.sheet(0).col_levels.get(&255), Some(&1));
+        // A second save has no insertion journal. Memory must now match the disk.
+        let reopened = crate::xlsx::load(&path).unwrap();
+        assert_eq!(reopened.sheet(0).col_levels, wb.sheet(0).col_levels);
+        assert_eq!(reopened.sheet(0).value(0, 3), Value::Number(42.0));
+        crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(cfb::open(&path).unwrap().exists("/MsoDataStore"));
+    }
+
+    #[test]
+    fn native_outline_edit_adds_changes_and_removes_gutters() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut path = dir.path().join("template.xls");
+        let mut wb = Workbook::new_blank();
+        let sh = wb.sheet_mut(0);
+        sh.set(0, 0, crate::model::Cell { value: crate::model::Value::Number(42.0), formula: None });
+        sh.rows.set(2, 42.0);
+        sh.cols.set(2, 125.0);
+        sh.hidden_rows_user.insert(2);
+        sh.hidden_cols.insert(2);
+        write_native_outline_template(&path, &wb);
+
+        for level in [1u8, 3, 0] {
+            let mut live = crate::xlsx::load(&path).unwrap();
+            assert!(is_original(&live, &path));
+            let sh = live.sheet_mut(0);
+            let width = sh.cols.size(2);
+            if level == 0 {
+                sh.row_levels.clear();
+                sh.col_levels.clear();
+            } else {
+                sh.row_levels.extend([(1, 1), (2, level), (3, 1)]);
+                sh.col_levels.extend([(1, 1), (2, level), (3, 1)]);
+            }
+            sh.layout_dirty = true;
+            sh.outline_summary_below = level != 1;
+            sh.outline_summary_right = level != 3;
+            sh.outline_symbols = level != 1;
+            sh.outline_pr_dirty = true;
+            live.dirty = true;
+            let staged = dir.path().join(format!("group-{level}.xls"));
+            // Exercise the native patcher directly. A full rewrite cannot mask a failed patch.
+            stage(&path, &staged, &live).unwrap();
+            assert!(cfb::open(&staged).unwrap().exists("/\u{5}SummaryInformation"));
+            assert!(cfb::open(&staged).unwrap().exists("/MsoDataStore"));
+            let raw = crate::cfb::read_workbook_stream_file(&staged).unwrap();
+            let mut pos = 0;
+            let mut gutters = Vec::new();
+            while pos + 4 <= raw.len() {
+                let (id, range) = record(&raw, &mut pos).unwrap();
+                if id == crate::xls_layout::GUTS {
+                    let rec = &raw[range];
+                    gutters.push((word(rec, 4).unwrap(), word(rec, 6).unwrap()));
+                }
+            }
+            let count = if level == 0 { 0 } else { u16::from(level) + 1 };
+            assert_eq!(gutters, [(count, count)]);
+            let saved = crate::xlsx::load(&staged).unwrap();
+            let sh = saved.sheet(0);
+            assert_eq!(sh.row_levels, live.sheet(0).row_levels);
+            assert_eq!(sh.col_levels, live.sheet(0).col_levels);
+            assert_eq!(sh.outline_summary_below, level != 1);
+            assert_eq!(sh.outline_summary_right, level != 3);
+            assert_eq!(sh.outline_symbols, level != 1);
+            assert!(sh.hidden_rows_user.contains(&2) && sh.hidden_cols.contains(&2));
+            assert_eq!(sh.rows.size(2), 42.0);
+            assert_eq!(sh.cols.size(2), width);
+            assert_eq!(sh.cols.custom_size_at(1), None);
+            path = staged;
+        }
+    }
+
+    #[test]
+    fn native_outline_receipt_keeps_later_edits_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("receipt.xls");
+        write_native_outline_template(&path, &Workbook::new_blank());
+        let mut wb = crate::xlsx::load(&path).unwrap();
+        assert!(is_original(&wb, &path));
+        let sh = wb.sheet_mut(0);
+        sh.row_levels.insert(1, 1);
+        sh.layout_dirty = true;
+        sh.outline_symbols = false;
+        sh.outline_pr_dirty = true;
+        wb.dirty = true;
+        let receipt = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(receipt.biff8_source().is_some());
+        let mut later = wb.clone();
+        later.sheet_mut(0).row_levels.insert(1, 2);
+        later.sheet_mut(0).outline_symbols = true;
+        receipt.adopt_document(&mut wb, &path, true);
+        assert!(!wb.sheet(0).layout_dirty && !wb.sheet(0).outline_pr_dirty);
+        receipt.adopt_document(&mut later, &path, true);
+        assert!(later.dirty && later.sheet(0).layout_dirty && later.sheet(0).outline_pr_dirty);
+        let saved = crate::xlsx::load(&path).unwrap();
+        assert_eq!(saved.sheet(0).row_levels.get(&1), Some(&1));
+        assert!(!saved.sheet(0).outline_symbols);
+    }
 
     #[test]
     fn structural_roundtrip_metadata_catches_each_modeled_field_drift() {

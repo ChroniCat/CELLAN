@@ -2040,8 +2040,13 @@ fn parse_biff_worksheet_slot(
             }
             COLINFO if body.len() >= 6 => {
                 if let Some((c1, c2)) = crate::xls_layout::physical_columns(body) {
-                    if u16le(body, 8).is_some_and(|bits| bits & 1 != 0) {
+                    let flags = u16le(body, 8).unwrap_or(0);
+                    if flags & 1 != 0 {
                         hidden_cols.push((c1, c2));
+                    }
+                    let level = ((flags >> 8) & 7) as u8;
+                    if level != 0 {
+                        sh.col_levels.extend((c1..=c2).map(|c| (c, level)));
                     }
                     let chars = u16le(body, 4).unwrap() as f32 / 256.0;
                     if chars > 0.0 && !crate::xls_layout::has_default_width(body) {
@@ -2075,6 +2080,9 @@ fn parse_biff_worksheet_slot(
             ROW_REC if body.len() >= 8 => {
                 let r = u16le(body, 0).unwrap() as u32;
                 let grbit = u16le(body, 12).unwrap_or(0);
+                if grbit & 7 != 0 {
+                    sh.row_levels.insert(r, (grbit & 7) as u8);
+                }
                 if grbit & 0x0020 != 0 {
                     hidden_rows.push(r);
                 }
@@ -2102,6 +2110,7 @@ fn parse_biff_worksheet_slot(
                 if windows_seen == 1 {
                     sh.show_gridlines = (flags & 0x0002) != 0;
                     sh.show_headings = (flags & 0x0004) != 0;
+                    sh.outline_symbols = flags & crate::xls_layout::SHOW_OUTLINE != 0;
                     is_active_sheet = (flags & 0x0400) != 0;
                     if body.len() >= 6 {
                         let rw_top = u32::from(u16le(body, 2).unwrap());
@@ -2249,6 +2258,10 @@ fn parse_biff_worksheet_slot(
             | crate::xls_layout::HCENTER
             | crate::xls_layout::VCENTER
             | crate::xls_layout::SETUP => {
+                if typ == crate::xls_layout::WSBOOL && let Some(flags) = u16le(body, 0) {
+                    sh.outline_summary_below = flags & 0x40 != 0;
+                    sh.outline_summary_right = flags & 0x80 != 0;
+                }
                 crate::xls_layout::apply_page_record(&mut sh.page, typ, body);
             }
             NUMBER | RK | MULRK | LABELSST | LABEL | BOOLERR | BLANK | MULBLANK | FORMULA => {

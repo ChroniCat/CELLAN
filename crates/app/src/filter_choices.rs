@@ -1,7 +1,7 @@
 use super::*;
 use sheetcore::{
     model::Sheet,
-    sort_filter::{CmpOp, ColMergeIndex, Criterion, Filter, FilterColumn, filter_numbers_equal},
+    sort_filter::{ColMergeIndex, Criterion, Filter, FilterColumn},
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -2525,26 +2525,6 @@ impl Drop for FilterPopup {
 
 // ===== 零堆分配 + 多核加速筛选隐藏行求值器（替代百万行逐格 `Value::display()`） =====
 
-#[inline]
-fn format_int_stack(n: i64, buf: &mut [u8; 24]) -> &str {
-    if n == 0 {
-        return "0";
-    }
-    let neg = n < 0;
-    let mut abs = n.unsigned_abs();
-    let mut pos = buf.len();
-    while abs > 0 {
-        pos -= 1;
-        buf[pos] = b'0' + (abs % 10) as u8;
-        abs /= 10;
-    }
-    if neg {
-        pos -= 1;
-        buf[pos] = b'-';
-    }
-    std::str::from_utf8(&buf[pos..]).unwrap_or("")
-}
-
 pub(crate) struct CompiledAllows<'a> {
     col: u32,
     matcher: sheetcore::sort_filter::AllowsMatcher<'a>,
@@ -2596,180 +2576,32 @@ impl<'a> CompiledAllows<'a> {
     }
 }
 
-pub(crate) struct CompiledCriterion<'a> {
+// 选区统计也会单独求值。它必须和工作表使用同一个条件判断器，
+// 包括所有行都可见、因而没有缓存隐藏行的情况。
+struct CompiledCriterion {
     col: u32,
-    raw: &'a Criterion,
-    v1_num: Option<f64>,
-    v2_num: Option<f64>,
-    v1_lower: String,
-    v2_lower: String,
+    matcher: sheetcore::sort_filter::CompiledCriterion,
     empty_passes: bool,
     merges: ColMergeIndex,
 }
 
-impl<'a> CompiledCriterion<'a> {
-    pub(crate) fn new(col: u32, raw: &'a Criterion, merges: ColMergeIndex) -> Self {
-        let v1_num = raw.val.trim().parse::<f64>().ok();
-        let v2_num = raw
-            .val2
-            .as_deref()
-            .and_then(|v| v.trim().parse::<f64>().ok());
-        let v1_lower = raw.val.to_lowercase();
-        let v2_lower = raw.val2.as_deref().unwrap_or(&raw.val).to_lowercase();
-        let empty_passes = raw.matches("");
-        Self {
-            col,
-            raw,
-            v1_num,
-            v2_num,
-            v1_lower,
-            v2_lower,
-            empty_passes,
-            merges,
-        }
+impl CompiledCriterion {
+    fn new(col: u32, raw: &Criterion, merges: ColMergeIndex) -> Self {
+        let matcher = sheetcore::sort_filter::CompiledCriterion::new(raw);
+        let empty_passes = matcher.matches_value(&sheetcore::Value::Empty);
+        Self { col, matcher, empty_passes, merges }
     }
 
     #[inline]
-    fn compare_num(&self, a: f64, b: f64) -> bool {
-        match self.raw.op {
-            CmpOp::Eq => filter_numbers_equal(a, b),
-            CmpOp::Ne => !filter_numbers_equal(a, b),
-            CmpOp::Gt => a > b,
-            CmpOp::Ge => a >= b,
-            CmpOp::Lt => a < b,
-            CmpOp::Le => a <= b,
-            CmpOp::Between => {
-                let hi = self.v2_num.unwrap_or(b);
-                a >= b.min(hi) && a <= b.max(hi)
-            }
-            _ => true,
-        }
-    }
-
-    #[inline]
-    fn matches_str(&self, text: &str) -> bool {
-        match self.raw.op {
-            CmpOp::Contains => {
-                if text.is_ascii() && self.v1_lower.is_ascii() {
-                    ascii_contains_ci(text.as_bytes(), self.v1_lower.as_bytes())
-                } else {
-                    text.to_lowercase().contains(&self.v1_lower)
-                }
-            }
-            CmpOp::NotContains => {
-                if text.is_ascii() && self.v1_lower.is_ascii() {
-                    !ascii_contains_ci(text.as_bytes(), self.v1_lower.as_bytes())
-                } else {
-                    !text.to_lowercase().contains(&self.v1_lower)
-                }
-            }
-            CmpOp::Begins => {
-                if text.is_ascii() && self.v1_lower.is_ascii() {
-                    text.len() >= self.v1_lower.len()
-                        && text.as_bytes()[..self.v1_lower.len()]
-                            .eq_ignore_ascii_case(self.v1_lower.as_bytes())
-                } else {
-                    text.to_lowercase().starts_with(&self.v1_lower)
-                }
-            }
-            CmpOp::Ends => {
-                if text.is_ascii() && self.v1_lower.is_ascii() {
-                    text.len() >= self.v1_lower.len()
-                        && text.as_bytes()[text.len() - self.v1_lower.len()..]
-                            .eq_ignore_ascii_case(self.v1_lower.as_bytes())
-                } else {
-                    text.to_lowercase().ends_with(&self.v1_lower)
-                }
-            }
-            _ => {
-                if let Some(b) = self.v1_num {
-                    if let Ok(a) = text.trim().parse::<f64>() {
-                        return self.compare_num(a, b);
-                    }
-                }
-                if text.is_ascii() && self.v1_lower.is_ascii()
-                    && (self.raw.op != CmpOp::Between || self.v2_lower.is_ascii())
-                {
-                    let cmp_lower = |a: &str, b_lower: &str| -> std::cmp::Ordering {
-                        for (&ba, &bb) in a.as_bytes().iter().zip(b_lower.as_bytes().iter()) {
-                            let ord = ba.to_ascii_lowercase().cmp(&bb);
-                            if ord != std::cmp::Ordering::Equal {
-                                return ord;
-                            }
-                        }
-                        a.len().cmp(&b_lower.len())
-                    };
-                    let v = &self.v1_lower;
-                    return match self.raw.op {
-                        CmpOp::Eq => text.eq_ignore_ascii_case(v),
-                        CmpOp::Ne => !text.eq_ignore_ascii_case(v),
-                        CmpOp::Gt => cmp_lower(text, v).is_gt(),
-                        CmpOp::Ge => cmp_lower(text, v).is_ge(),
-                        CmpOp::Lt => cmp_lower(text, v).is_lt(),
-                        CmpOp::Le => cmp_lower(text, v).is_le(),
-                        CmpOp::Between => {
-                            let hi = &self.v2_lower;
-                            let (lo, hi) = if v <= hi { (v, hi) } else { (hi, v) };
-                            cmp_lower(text, lo).is_ge() && cmp_lower(text, hi).is_le()
-                        }
-                        _ => true,
-                    };
-                }
-                let t = text.to_lowercase();
-                let v = &self.v1_lower;
-                match self.raw.op {
-                    CmpOp::Eq => t == *v,
-                    CmpOp::Ne => t != *v,
-                    CmpOp::Gt => t > *v,
-                    CmpOp::Ge => t >= *v,
-                    CmpOp::Lt => t < *v,
-                    CmpOp::Le => t <= *v,
-                    CmpOp::Between => {
-                        let hi = &self.v2_lower;
-                        let (lo, hi) = if v <= hi { (v, hi) } else { (hi, v) };
-                        &t >= lo && &t <= hi
-                    }
-                    _ => true,
-                }
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn matches_value(&self, value: Option<&sheetcore::Value>) -> bool {
-        let Some(v) = value else {
-            return self.empty_passes;
-        };
-        match v {
-            sheetcore::Value::Empty => self.empty_passes,
-            sheetcore::Value::Number(a) => {
-                if !self.raw.op.is_text() && a.is_finite() {
-                    if let Some(b) = self.v1_num {
-                        return self.compare_num(*a, b);
-                    }
-                }
-                if a.is_finite() && a.fract() == 0.0 && a.abs() < 1e15 {
-                    let mut buf = [0u8; 24];
-                    return self.matches_str(format_int_stack(*a as i64, &mut buf));
-                }
-                sheetcore::Value::Number(*a).with_display_str(|s| self.matches_str(s))
-            }
-            sheetcore::Value::Text(s) => self.matches_str(s),
-            sheetcore::Value::Bool(b) => self.matches_str(if *b { "TRUE" } else { "FALSE" }),
-            sheetcore::Value::Error(e) => self.matches_str(e.text()),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn matches_cell(&self, cell: Option<&sheetcore::Cell>) -> bool {
-        self.matches_value(cell.map(|c| &c.value))
+    fn matches_value(&self, value: Option<&sheetcore::Value>) -> bool {
+        value.map_or(self.empty_passes, |v| self.matcher.matches_value(v))
     }
 }
 
 pub(crate) struct CompiledFilter<'a> {
     pub(crate) range: (u32, u32, u32, u32),
     allows: Vec<CompiledAllows<'a>>,
-    criteria: Vec<CompiledCriterion<'a>>,
+    criteria: Vec<CompiledCriterion>,
     blank_row_hidden: bool,
     merge_max_row: u32,
 }
@@ -2944,6 +2776,7 @@ pub(crate) fn compute_filter_hidden_fast(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sheetcore::sort_filter::CmpOp;
 
     fn add_filter_table(sheet: &mut Sheet, name: &str, filter: Filter) {
         let range = filter.range;

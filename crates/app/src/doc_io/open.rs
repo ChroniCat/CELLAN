@@ -171,13 +171,26 @@ pub(super) fn take_drop(
     place: DropPlace,
 ) {
     let Dropped { dirs: dropped_dirs, images: dropped_images, files: dropped_files } = dropped;
-    let files: Vec<_> = dropped_files.iter().map(|(path, _)| path.clone()).collect();
-    if host.try_drop_on_ai_panel(place.pos, &dropped_dirs, &dropped_images, &files) {
+    let same_target = place.ai == host.ai_drop_target(place.pos);
+    let stale_message = || crate::i18n::pick(
+        "工作簿、AI 会话或授权已改变，未附带拖入的内容，请重新拖入",
+        "The workbook, AI session or permissions changed. Drop the items again.",
+    );
+    // An attachment intended for the panel must never turn into an open or an image edit.
+    if place.ai.on_panel {
+        if !same_target {
+            *host.io_mut().0.status = stale_message().into();
+            return;
+        }
+        let files: Vec<_> = dropped_files.iter().map(|(path, _)| path.clone()).collect();
+        host.try_drop_on_ai_panel(place.pos, &dropped_dirs, &dropped_images, &files);
         ctx.request_repaint();
     } else {
         if !dropped_dirs.is_empty() {
             let only_dirs = dropped_files.is_empty() && dropped_images.is_empty();
-            if host.try_drop_dirs_to_ai(ctx, dropped_dirs.clone(), only_dirs) {
+            if !same_target {
+                *host.io_mut().0.status = stale_message().into();
+            } else if host.try_drop_dirs_to_ai(ctx, dropped_dirs.clone(), only_dirs) {
                 ctx.request_repaint();
             } else {
                 let (c, _) = host.io_mut();

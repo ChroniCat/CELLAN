@@ -35,9 +35,17 @@ impl PathChecks {
 }
 
 /// Where files were dropped, as of the moment they were dropped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AiDropTarget {
+    pub(crate) session: (u64, u64, u64),
+    pub(crate) epoch: u64,
+    pub(crate) on_panel: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct DropPlace {
     pub(super) pos: Option<egui::Pos2>,
+    pub(super) ai: AiDropTarget,
     pub(super) image_target: Option<ImageDropTarget>,
     pub(super) embed_in_cell: bool,
     pub(super) doc_uid: u64,
@@ -65,6 +73,7 @@ impl DropPlace {
     ) -> Self {
         // Sorting changes cell contents without necessarily changing the structural epoch.
         // A floating picture may wait for a draft already in progress to be corrected and saved.
+        let ai = host.ai_drop_target(pos);
         let check_cells = embed_in_cell || !host.is_editing();
         let (c, _) = host.io_mut();
         let (doc_uid, sheet_idx) = (*c.doc_uid, *c.sheet_idx);
@@ -81,7 +90,7 @@ impl DropPlace {
         } else {
             Some(ImageDropTarget::NewWorkbook { doc_uid })
         };
-        Self { pos, image_target, embed_in_cell, doc_uid, sheet_idx }
+        Self { pos, ai, image_target, embed_in_cell, doc_uid, sheet_idx }
     }
 }
 
@@ -314,6 +323,63 @@ mod tests {
         frame(app, Vec::new());
         assert_eq!(app.workspace.dropped_images.len(), 1);
         app.chrome.dialog_modal = false;
+    }
+
+    #[test]
+    fn delayed_directory_drop_never_authorizes_another_document_or_chat() {
+        let env = TestEnv::new("drop-dir-session");
+        let dir = env.path("input");
+        std::fs::create_dir_all(&dir).unwrap();
+        for transition in 0..5 {
+            let mut app = drop_sheet();
+            let place = DropPlace::capture(&mut *app, None, None, false);
+            sort_drop(&mut *app, vec![dir.clone()], place);
+            match transition {
+                0 => app.open_in_new_tab(PathBuf::new()),
+                1 => app.doc.instance_epoch += 1,
+                2 => app.doc.collab.collab_session_epoch += 1,
+                3 => app.ai.clear_conversation(),
+                _ => {}
+            }
+            until(&mut app, |a| a.workspace.path_checks.drops.is_empty());
+            assert_eq!(!app.ai.sandbox_mounts.is_empty(), transition == 4, "case {transition}");
+            if transition == 4 {
+                assert!(app.ai.open && app.ai.sandbox_mounts.contains(&dir));
+            } else {
+                assert!(!app.ai.open && app.ai.sandbox_mount_meta.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_drop_keeps_grid_workbooks_separate_from_ai_attachments() {
+        let env = TestEnv::new("drop-ai-routing");
+        let dir = env.path("directory");
+        std::fs::create_dir_all(&dir).unwrap();
+        let book_path = env.path("separate.xlsx");
+        book(&book_path, 48.);
+        let ctx = egui::Context::default();
+        let panel = egui::Rect::from_min_max(egui::pos2(30., 10.), egui::pos2(180., 200.));
+        for on_panel in [false, true] {
+            let mut app = drop_sheet();
+            app.ai.open = on_panel;
+            app.ai.ai_panel_rect = Some(panel);
+            let place = DropPlace::capture(&mut *app, Some(panel.center()), None, false);
+            sort_drop(&mut *app, vec![dir.clone(), book_path.clone()], place);
+            app.open_in_new_tab(PathBuf::new());
+            app.ai.open = !on_panel;
+            app.ai.ai_panel_rect = Some(panel);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !app.workspace.path_checks.drops.is_empty() {
+                poll(&mut *app, &ctx);
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(app.ai.sandbox_mounts.is_empty());
+            assert_eq!(app.workspace.dropped_workbooks.pop_front(), (!on_panel).then(|| book_path.clone()));
+            assert!(app.workspace.dropped_workbooks.is_empty());
+            assert!(app.workspace.dropped_images.is_empty());
+        }
     }
 
     #[test]

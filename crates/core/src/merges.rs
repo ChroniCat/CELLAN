@@ -249,6 +249,27 @@ pub(crate) fn parse_layout_with_filter_range(
     )
 }
 
+/// 先按属性合并半开列区间。每个边界最多保存一次，重叠的整表定义不会逐条展开。
+#[derive(Default)]
+struct ColumnRuns<T>(std::collections::BTreeMap<u32, Option<T>>);
+
+impl<T: Copy> ColumnRuns<T> {
+    fn assign(&mut self, start: u32, end: u32, value: T) {
+        let rest = self.0.range(..=end).next_back().and_then(|(_, v)| *v);
+        while let Some((&at, _)) = self.0.range(start..end).next() {
+            self.0.remove(&at);
+        }
+        self.0.insert(start, Some(value));
+        self.0.insert(end, rest);
+    }
+
+    fn runs(&self) -> impl Iterator<Item = (std::ops::Range<u32>, T)> + '_ {
+        self.0.iter().zip(self.0.keys().skip(1)).filter_map(|((&start, &v), &end)| {
+            v.map(|value| (start..end, value))
+        })
+    }
+}
+
 pub(crate) fn parse_layout_with_palettes(
     xml: &str,
     dxfs: &[crate::cf::Dxf],
@@ -293,7 +314,11 @@ pub(crate) fn parse_layout_with_palettes(
     let mut matched_active_cell: Option<(u32, u32)> = None;
     let mut fallback_active_cell: Option<(u32, u32)> = None;
     let mut default_row_ht = 15.0f32;
-    let mut raw_col_widths: Vec<(u32, f32, bool, bool)> = Vec::new();
+    let mut widths = ColumnRuns::default();
+    let mut hidden_columns = ColumnRuns::default();
+    let mut column_levels = ColumnRuns::default();
+    let mut column_styles = ColumnRuns::default();
+    let mut defined_through = 0;
     let mut ext_depth = 0usize;
     let mut r = Reader::from_str(xml);
     loop {
@@ -517,33 +542,29 @@ pub(crate) fn parse_layout_with_palettes(
                         out.invalid_column_bounds = true;
                         max = max.min(crate::sync::MAX_COLS);
                     }
-                    if outline_lv > 0 && min >= 1 && max >= min && (max - min) < 1024 {
-                        for c in (min - 1)..max {
-                            out.col_levels.push((c, outline_lv));
+                    if min >= 1 && max >= min {
+                        let start = min - 1;
+                        if start <= defined_through {
+                            defined_through = defined_through.max(max);
                         }
-                    }
-                    if style_xf > 0 && min >= 1 && max >= min {
-                        for c in (min - 1)..max.min(16_384) {
-                            out.col_xfs.push((c, style_xf));
+                        if outline_lv > 0 {
+                            column_levels.assign(start, max, outline_lv);
                         }
-                    }
-                    if hidden && min >= 1 && max >= min && (max - min) < 1024 {
-                        for c in (min - 1)..max {
-                            out.hidden_cols.push(c);
+                        if style_xf > 0 {
+                            column_styles.assign(start, max, style_xf);
                         }
-                    }
-                    let is_default = (width - 8.43).abs() < 0.05;
-                    if min >= 1 && max >= min && width.is_finite() && width > 0.0 {
-                        let px = crate::layout::col_width_to_px(width);
-                        let span = max - min + 1;
-                        if span > 1024 {
-                            if custom || !is_default || out.col_default.is_some() {
-                                // 整表级别的列宽：当成默认宽度，不能按列展开
-                                out.col_default = Some(px);
-                            }
-                        } else {
-                            for c in (min - 1)..max {
-                                raw_col_widths.push((c, px, custom, is_default));
+                        if hidden {
+                            hidden_columns.assign(start, max, ());
+                        }
+                        if width.is_finite() && width > 0.0 {
+                            let is_default = (width - 8.43).abs() < 0.05;
+                            let px = crate::layout::col_width_to_px(width);
+                            if start == 0 && max == crate::sync::MAX_COLS {
+                                if custom || !is_default || out.col_default.is_some() {
+                                    out.col_default = Some(px);
+                                }
+                            } else {
+                                widths.assign(start, max, (px, custom, is_default));
                             }
                         }
                     }
@@ -683,107 +704,20 @@ pub(crate) fn parse_layout_with_palettes(
                         }
                         let op_key = if op_s.is_empty() { "equal" } else { op_s.as_str() };
                         if let Some(raw_op) = crate::sort_filter::CmpOp::from_xml(op_key) {
-                            let unesc_wild = |s: &str| -> String {
-                                let mut out = String::with_capacity(s.len());
-                                let mut chars = s.chars();
-                                while let Some(ch) = chars.next() {
-                                    if ch == '~' {
-                                        if let Some(next) = chars.next() {
-                                            out.push(next);
-                                        }
-                                    } else {
-                                        out.push(ch);
-                                    }
-                                }
-                                out
-                            };
-                            let trailing_unescaped_star = |s: &str| -> bool {
-                                if !s.ends_with('*') {
-                                    return false;
-                                }
-                                let tilde_run = s[..s.len() - 1]
-                                    .chars()
-                                    .rev()
-                                    .take_while(|&c| c == '~')
-                                    .count();
-                                tilde_run % 2 == 0
-                            };
-                            let (op, val) = match raw_op {
-                                crate::sort_filter::CmpOp::Eq => {
-                                    let lead = val.starts_with('*');
-                                    let trail = trailing_unescaped_star(&val);
-                                    if lead && trail && val.len() >= 2 {
-                                        (
-                                            crate::sort_filter::CmpOp::Contains,
-                                            unesc_wild(&val[1..val.len() - 1]),
-                                        )
-                                    } else if trail && val.len() >= 1 {
-                                        (
-                                            crate::sort_filter::CmpOp::Begins,
-                                            unesc_wild(&val[..val.len() - 1]),
-                                        )
-                                    } else if lead && val.len() >= 1 {
-                                        (
-                                            crate::sort_filter::CmpOp::Ends,
-                                            unesc_wild(&val[1..]),
-                                        )
-                                    } else {
-                                        (raw_op, val)
-                                    }
-                                }
-                                crate::sort_filter::CmpOp::Ne => {
-                                    let lead = val.starts_with('*');
-                                    let trail = trailing_unescaped_star(&val);
-                                    if lead && trail && val.len() >= 2 {
-                                        (
-                                            crate::sort_filter::CmpOp::NotContains,
-                                            unesc_wild(&val[1..val.len() - 1]),
-                                        )
-                                    } else {
-                                        (raw_op, val)
-                                    }
-                                }
-                                _ => (raw_op, val),
-                            };
+                            use crate::sort_filter::{CmpOp, Criterion, normalize_wildcard_op};
+                            let (op, val) = normalize_wildcard_op(raw_op, val, true);
                             match af_criteria.get_mut(&key) {
-                                // 第二条 between 的上界（标准 OOXML: greaterThanOrEqual + lessThanOrEqual）
-                                Some(c)
-                                    if c.op == crate::sort_filter::CmpOp::Ge
-                                        && op == crate::sort_filter::CmpOp::Le
-                                        && c.val2.is_none()
-                                        && cur_custom_and =>
-                                {
-                                    c.op = crate::sort_filter::CmpOp::Between;
+                                Some(c) if c.op == CmpOp::Between && c.val2.is_none() => {
                                     c.val2 = Some(val);
                                 }
-                                Some(c)
-                                    if c.op == crate::sort_filter::CmpOp::Le
-                                        && op == crate::sort_filter::CmpOp::Ge
-                                        && c.val2.is_none()
-                                        && cur_custom_and =>
-                                {
-                                    let hi = std::mem::replace(&mut c.val, val);
-                                    c.op = crate::sort_filter::CmpOp::Between;
-                                    c.val2 = Some(hi);
-                                }
-                                Some(c)
-                                    if c.op == crate::sort_filter::CmpOp::Between
-                                        && c.val2.is_none() =>
-                                {
-                                    c.val2 = Some(val);
-                                }
-                                Some(c) if c.second.is_none() => {
-                                    c.second = Some((cur_custom_and, op, val));
+                                Some(c) if c.second.is_none() && c.val2.is_none() => {
+                                    *c = Criterion::from_custom_pair(
+                                        c.op, std::mem::take(&mut c.val), cur_custom_and, op, val,
+                                    );
                                 }
                                 Some(_) => {}
                                 None => {
-                                    let c = crate::sort_filter::Criterion {
-                                        op,
-                                        val,
-                                        val2: None,
-                                        second: None,
-                                    };
-                                    af_criteria.insert(key, c);
+                                    af_criteria.insert(key, Criterion::new(op, val));
                                 }
                             }
                         }
@@ -931,44 +865,41 @@ pub(crate) fn parse_layout_with_palettes(
             _ => {}
         }
     }
-    if !raw_col_widths.is_empty() {
-        let final_col_default = out.col_default.unwrap_or(crate::layout::DEFAULT_COL_W);
-        let default_is_standard = (final_col_default - crate::layout::DEFAULT_COL_W).abs() <= 0.5;
-        let keep = |px: f32, custom: bool, is_default: bool| -> bool {
-            (px - final_col_default).abs() > 0.5 && (custom || !is_default || !default_is_standard)
-        };
-        let strictly_increasing = raw_col_widths.windows(2).all(|w| w[0].0 < w[1].0);
-        if strictly_increasing {
-            out.col_widths = raw_col_widths
-                .into_iter()
-                .filter(|&(_, px, custom, is_default)| keep(px, custom, is_default))
-                .map(|(c, px, _, _)| (c, px))
-                .collect();
-        } else {
-            let mut indexed: Vec<(u32, usize, f32, bool, bool)> = raw_col_widths
-                .into_iter()
-                .enumerate()
-                .map(|(seq, (c, px, custom, is_default))| (c, seq, px, custom, is_default))
-                .collect();
-            indexed.sort_unstable_by_key(|&(c, seq, _, _, _)| (c, seq));
-            let mut deduped: Vec<(u32, f32, bool, bool)> = Vec::with_capacity(indexed.len());
-            for (c, _, px, custom, is_default) in indexed {
-                if let Some(last) = deduped.last_mut()
-                    && last.0 == c
-                {
-                    last.1 = px;
-                    last.2 = custom;
-                    last.3 = is_default;
-                } else {
-                    deduped.push((c, px, custom, is_default));
-                }
-            }
-            out.col_widths = deduped
-                .into_iter()
-                .filter(|&(_, px, custom, is_default)| keep(px, custom, is_default))
-                .map(|(c, px, _, _)| (c, px))
-                .collect();
+    for (span, ()) in hidden_columns.runs() {
+        out.hidden_cols.extend(span);
+    }
+    for (span, level) in column_levels.runs() {
+        out.col_levels.extend(span.map(|c| (c, level)));
+    }
+    for (span, xf) in column_styles.runs() {
+        out.col_xfs.extend(span.map(|c| (c, xf)));
+    }
+    // Excel 也会拆成多段写出整表列宽。仅在所有列都有定义时压缩，多数列的宽度作默认，
+    // 只带样式等属性的列仍保留原来的隐式宽度。
+    let standard = crate::layout::DEFAULT_COL_W;
+    let mut split_default = false;
+    if defined_through == crate::sync::MAX_COLS && out.col_default.is_none()
+        && let Some((_, (px, _, _))) = widths.runs().find(|(span, (px, custom, normal))| {
+            span.len() > crate::sync::MAX_COLS as usize / 2
+                && (*custom || !*normal) && (*px - standard).abs() > 0.5
+        })
+    {
+        out.col_default = Some(px);
+        split_default = true;
+    }
+    let default = out.col_default.unwrap_or(standard);
+    let mut next = 0;
+    for (span, (px, custom, normal)) in widths.runs() {
+        if split_default {
+            out.col_widths.extend((next..span.start).map(|c| (c, standard)));
         }
+        next = span.end;
+        if (px - default).abs() > 0.5 && (custom || !normal || (default - standard).abs() > 0.5) {
+            out.col_widths.extend(span.map(|c| (c, px)));
+        }
+    }
+    if split_default {
+        out.col_widths.extend((next..crate::sync::MAX_COLS).map(|c| (c, standard)));
     }
     if !merges_vec.is_empty() {
         out.merges = merges_vec.into();
@@ -1041,6 +972,136 @@ pub(crate) fn parse_cell(s: &str) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 每张表只带一条规则。每次加载后重新求值，不能依赖文件里缓存的隐藏行。
+    fn check_custom_filter_roundtrips(
+        values: &[crate::Value],
+        cases: &[(crate::sort_filter::Criterion, crate::sort_filter::Criterion, &[u32])],
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wb = crate::Workbook::new_blank();
+        for (index, (input, _, _)) in cases.iter().enumerate() {
+            if index > 0 {
+                wb.sheets.push(crate::Sheet::new(format!("Case{index}")));
+            }
+            let sh = wb.sheet_mut(index);
+            sh.set(0, 0, crate::Cell { value: crate::Value::text("Value"), formula: None });
+            for (r, value) in (1u32..).zip(values) {
+                sh.set(r, 0, crate::Cell { value: value.clone(), formula: None });
+            }
+            let mut filter = crate::sort_filter::Filter::new(0, 0, values.len() as u32, 0);
+            filter.criteria.insert(0, input.clone());
+            sh.filter = Some(filter);
+        }
+        for pass in 0..=2 {
+            for (index, (input, decoded, rows)) in cases.iter().enumerate() {
+                let sh = wb.sheet_mut(index);
+                let filter = sh.filter.as_ref().unwrap();
+                let criterion = &filter.criteria[&0];
+                let expected = if pass == 0 { input } else { decoded };
+                assert_eq!(criterion, expected, "pass {pass}, {input:?}");
+                let hidden = filter.hidden_rows(sh);
+                let visible: Vec<_> = (1..=values.len() as u32)
+                    .filter(|r| !hidden.contains(r))
+                    .collect();
+                assert_eq!(visible.as_slice(), *rows, "pass {pass}, {input:?}");
+                for (r, value) in (1u32..).zip(values) {
+                    assert_eq!(criterion.matches(&value.display()), rows.contains(&r), "{input:?}, row {r}");
+                }
+                sh.filter_dirty = true;
+            }
+            if pass < 2 {
+                let path = dir.path().join(format!("filter-{pass}.xlsx"));
+                crate::xlsx::save_atomic(&path, &wb).unwrap();
+                wb = crate::xlsx::load(&path).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn xlsx_custom_filter_preserves_inverted_and_but_orders_between_bounds() {
+        use crate::sort_filter::{CmpOp::*, Criterion};
+        let inverted = Criterion::compound(Ge, "20", true, Le, "10");
+        let reversed = Criterion::compound(Le, "10", true, Ge, "20");
+        let either = Criterion::compound(Ge, "20", false, Le, "10");
+        let mixed = Criterion::compound(Ge, "10", true, Le, "z");
+        let ordered = Criterion::between("10", "20");
+        check_custom_filter_roundtrips(
+            &[5.0, 15.0, 25.0].map(crate::Value::Number),
+            &[
+                (inverted.clone(), inverted, &[]),
+                (reversed.clone(), reversed, &[]),
+                (either.clone(), either, &[1, 3]),
+                (mixed.clone(), mixed, &[2, 3]),
+                (Criterion::between("20", "10"), ordered.clone(), &[2]),
+                (Criterion::compound(Ge, "10", true, Le, "20"), ordered.clone(), &[2]),
+                (Criterion::compound(Le, "20", true, Ge, "10"), ordered, &[2]),
+                (Criterion::compound(Ge, "5", true, Le, "25"), Criterion::between("5", "25"), &[1, 2, 3]),
+            ],
+        );
+        let ordered = Criterion::between("5", "25");
+        check_custom_filter_roundtrips(
+            &[
+                crate::Value::Number(5.0),
+                crate::Value::Number(15.0),
+                crate::Value::Number(25.0),
+                crate::Value::text("3x"),
+                crate::Value::text("3号"),
+                crate::Value::text("15"),
+            ],
+            &[
+                (Criterion::compound(Ge, "5", true, Le, "25"), ordered.clone(), &[1, 2, 3, 6]),
+                (Criterion::compound(Le, "25", true, Ge, "5"), ordered.clone(), &[1, 2, 3, 6]),
+                (Criterion::between("25", "5"), ordered, &[1, 2, 3, 6]),
+            ],
+        );
+        let inverted = Criterion::compound(Le, "a", true, Ge, "Z");
+        check_custom_filter_roundtrips(
+            &["A", "m", "z"].map(crate::Value::text),
+            &[
+                (inverted.clone(), inverted, &[]),
+                (Criterion::between("Z", "a"), Criterion::between("a", "Z"), &[1, 2, 3]),
+            ],
+        );
+    }
+
+    #[test]
+    fn xlsx_custom_filter_keeps_wildcards_and_odd_even_tilde_escapes() {
+        use crate::sort_filter::{CmpOp::*, Criterion};
+        let eq = |s: &str| Criterion::new(Eq, s);
+        let ne = |s: &str| Criterion::new(Ne, s);
+        check_custom_filter_roundtrips(
+            &["A*B", "AB", "tail", "A?B", "A~B", "A~~B", "A~*", "星?", "*start"].map(crate::Value::text),
+            &[
+                (eq("*~**"), eq("*~**"), &[1, 7, 9]),
+                (ne("*~**"), ne("*~**"), &[2, 3, 4, 5, 6, 8]),
+                (eq("*~?*"), eq("*~?*"), &[4, 8]),
+                (eq("*~~*"), eq("*~~*"), &[5, 6, 7]),
+                (eq("A~*"), eq("A~*"), &[]),
+                (eq("A~~*"), eq("A~~*"), &[5, 6, 7]),
+                (eq("A~~~*"), eq("A~~~*"), &[7]),
+                (eq("A~~~~*"), eq("A~~~~*"), &[6]),
+                (eq("~**"), eq("~**"), &[9]),
+                (
+                    Criterion::new(Ge, "A*B"),
+                    Criterion::new(Ge, "A*B"),
+                    &[1, 2, 3, 4, 5, 6, 7, 8],
+                ),
+                (Criterion::new(Contains, "~*"), eq("*~**"), &[1, 7, 9]),
+                (Criterion::new(Contains, "A?B"), eq("*A?B*"), &[1, 4, 5]),
+                (Criterion::new(NotContains, "~?"), ne("*~?*"), &[1, 2, 3, 5, 6, 7, 9]),
+                (Criterion::new(Begins, "A~"), eq("A~~*"), &[5, 6, 7]),
+                (Criterion::new(Begins, "A~~"), eq("A~~*"), &[5, 6, 7]),
+                (Criterion::new(Ends, "~*"), eq("*~*"), &[7]),
+                (Criterion::new(Contains, "tail"), Criterion::new(Contains, "tail"), &[3]),
+                (
+                    Criterion::compound(Eq, "*~**", false, Ends, "~?"),
+                    Criterion::compound(Eq, "*~**", false, Eq, "*~?"),
+                    &[1, 7, 8, 9],
+                ),
+            ],
+        );
+    }
 
     #[test]
     fn parses_merge_refs() {
@@ -1134,6 +1195,78 @@ mod tests {
         assert!((lay.col_widths[0].1 - 133.0).abs() < 1.0); // 16 字符 × 8 + 5
         assert_eq!(lay.row_heights, vec![(1, 40.0)]);
         assert!(lay.merges.is_empty());
+    }
+
+    #[test]
+    fn wide_column_spans_roundtrip_hidden_outline_and_local_widths() {
+        let dir = tempfile::tempdir().unwrap();
+        for span in [1024u32, 1025, crate::sync::MAX_COLS] {
+            let first = u32::from(span < crate::sync::MAX_COLS);
+            let end = first + span;
+            let path = dir.path().join(format!("wide-{span}.xlsx"));
+            crate::xlsx::save(&path, &crate::Workbook::new_blank()).unwrap();
+            let part = crate::patch::sheet_targets(&path).unwrap()["Sheet1"].clone();
+            let xml = format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                    <sheetFormatPr defaultColWidth="11"/>
+                    <cols><col min="{}" max="{end}" width="15" customWidth="1"
+                        hidden="1" outlineLevel="2"/></cols><sheetData/></worksheet>"#,
+                first + 1,
+            );
+            crate::fixups::write_parts(&path, &[(part, xml.into_bytes())]).unwrap();
+            let check = |sheet: &crate::Sheet| {
+                assert_eq!(sheet.hidden_cols.len(), span as usize);
+                assert_eq!(sheet.col_levels.len(), span as usize);
+                for col in [first, end - 1] {
+                    assert!(sheet.hidden_cols.contains(&col));
+                    assert_eq!(sheet.col_levels.get(&col), Some(&2));
+                    assert_eq!(sheet.cols.size(col), crate::layout::col_width_to_px(15.0));
+                }
+                if first > 0 {
+                    let base = crate::layout::col_width_to_px(11.0);
+                    assert_eq!(sheet.cols.default_size(), base);
+                    for col in [0, end] {
+                        assert_eq!(sheet.cols.size(col), base);
+                        assert!(!sheet.hidden_cols.contains(&col));
+                        assert!(!sheet.col_levels.contains_key(&col));
+                    }
+                } else {
+                    assert_eq!(sheet.cols.default_size(), crate::layout::col_width_to_px(15.0));
+                    assert_eq!(sheet.cols.len(), 0);
+                }
+            };
+            let mut wb = crate::xlsx::load(&path).unwrap();
+            check(wb.sheet(0));
+            wb.sheet_mut(0).rows.set(2, 35.0);
+            wb.sheet_mut(0).layout_dirty = true;
+            crate::xlsx::save_atomic(&path, &wb).unwrap();
+            check(crate::xlsx::load(&path).unwrap().sheet(0));
+        }
+    }
+
+    #[test]
+    fn overlapping_column_spans_are_clipped_and_expanded_once() {
+        let repeated = r#"<col min="2" max="4294967295" width="15" hidden="1" outlineLevel="1" style="6"/>"#;
+        let xml = format!(
+            r#"<worksheet><cols>{}<col min="5" max="6" width="20" outlineLevel="3" style="9"/>
+               <col min="16385" max="4294967295" width="11"/></cols><sheetData/></worksheet>"#,
+            repeated.repeat(256),
+        );
+        let lay = parse_layout(&xml);
+        let count = crate::sync::MAX_COLS as usize - 1;
+        assert!(lay.invalid_column_bounds);
+        assert_eq!(lay.col_default, None);
+        assert_eq!(lay.col_widths.len(), count);
+        assert_eq!(lay.hidden_cols.len(), count);
+        assert_eq!(lay.col_levels.len(), count);
+        assert_eq!(lay.col_xfs.len(), count);
+        assert_eq!(lay.hidden_cols[0], 1);
+        assert_eq!(lay.hidden_cols[count - 1], crate::sync::MAX_COLS - 1);
+        assert_eq!(lay.col_levels[3], (4, 3));
+        assert_eq!(lay.col_levels[5], (6, 1));
+        assert_eq!(lay.col_xfs[4], (5, 9));
+        assert_eq!(lay.col_widths[3], (4, crate::layout::col_width_to_px(20.0)));
+        assert_eq!(lay.col_widths[5], (6, crate::layout::col_width_to_px(15.0)));
     }
 
     #[test]

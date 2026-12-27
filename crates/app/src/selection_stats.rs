@@ -2803,6 +2803,36 @@ mod perf_tests {
     }
 
     #[test]
+    fn status_bar_counts_every_visible_row_for_escaped_wildcards_and_double_conditions() {
+        use sheetcore::sort_filter::{CmpOp, Criterion, Filter};
+        let _env = crate::test_env::TestEnv::new("status-filter-literal");
+        let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.sel = (1, 1);
+        app.sel_end = (2, 1);
+        let sh = app.wb.sheet_mut(0);
+        for (r, text, n) in [(1, "A*B", 10.0), (2, "C*D", 20.0)] {
+            sh.set(r, 0, Cell { value: Value::text(text), formula: None });
+            sh.set(r, 1, Cell { value: Value::Number(n), formula: None });
+        }
+        for rule in [
+            Criterion::new(CmpOp::Eq, "*~**"),
+            Criterion::compound(CmpOp::Eq, "A~*B", false, CmpOp::Eq, "C~*D"),
+            Criterion::compound(CmpOp::Ge, "A", true, CmpOp::Le, "D"),
+        ] {
+            let mut filter = Filter::new(0, 0, 2, 1);
+            filter.criteria.insert(0, rule);
+            assert!(filter.hidden_row_intervals_in_workbook(&app.wb, 0).is_empty());
+            assert!(crate::filter_choices::compute_filter_hidden_fast(app.wb.sheet(0), &filter).is_empty());
+            app.wb.sheet_mut(0).filter = Some(filter);
+            assert!(app.wb.sheet(0).hidden_rows.is_empty());
+            assert_eq!(app.selection_stats_label_cached(&ctx, 8), "求和: 30");
+        }
+    }
+
+    #[test]
     fn status_bar_formats_visible_numbers_and_refreshes_style_cache() {
         let _env = crate::test_env::TestEnv::new("status-bar-formats");
         let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);

@@ -159,15 +159,13 @@ fn check_added_sheet(sheet: &Sheet) -> Result<()> {
             && sheet.spilled.is_empty()
             && sheet.arrays.is_empty()
             && sheet.dynamic_formula_declarations().is_empty()
-            && sheet.row_levels.is_empty()
-            && sheet.col_levels.is_empty()
+            && crate::xls_layout::valid_outline(sheet)
             && sheet.ignored_errors.is_empty()
             && sheet.tab_color.is_none()
             && sheet.row_styles.is_empty()
             && sheet.col_styles.is_empty()
             && sheet.rows.default_size() == crate::layout::DEFAULT_ROW_H
-            && sheet.cols.default_size() == crate::layout::DEFAULT_COL_W
-            && sheet.outline_symbols,
+            && sheet.cols.default_size() == crate::layout::DEFAULT_COL_W,
         "新增工作表「{name}」包含暂不支持原包写回的对象或格式，请另存为 .xlsx"
     );
     let page = &sheet.page;
@@ -385,6 +383,12 @@ pub(crate) fn append(
         for &c in sheet.hidden_cols.iter() {
             patch.cols.entry(c).or_default().hidden = Some(true);
         }
+        for (&row, &level) in &sheet.row_levels {
+            patch.rows.entry(row).or_default().outline_level = Some(level);
+        }
+        for (&col, &level) in &sheet.col_levels {
+            patch.cols.entry(col).or_default().outline_level = Some(level);
+        }
         for (pos, cell, style) in sheet.iter_with_styles() {
             let ixfe = style
                 .map(|sid| styles.resolve_or_append_style_id(&wb.styles, sid))
@@ -492,6 +496,10 @@ mod tests {
             report.zoom_scale = 115;
             report.merges.push((0, 0, 0, 1));
             report.cols.set(0, 128.0);
+            report.row_levels.extend([(31, 1), (32, 2)]);
+            report.col_levels.extend([(0, 1), (1, 2)]);
+            report.outline_summary_below = false;
+            report.outline_symbols = false;
             wb.sheets.push(report);
             let mut linked = Sheet::new("链接");
             linked.set(
@@ -554,6 +562,9 @@ mod tests {
             assert_eq!(report.freeze, Some((1, 0)));
             assert_eq!(report.zoom_scale, 115);
             assert_eq!(report.merges.to_vec(), vec![(0, 0, 0, 1)]);
+            assert_eq!(report.row_levels, wb.sheet(first).row_levels);
+            assert_eq!(report.col_levels, wb.sheet(first).col_levels);
+            assert!(!report.outline_summary_below && !report.outline_symbols);
             assert!(
                 saved
                     .sheet(first + 1)

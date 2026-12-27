@@ -2308,56 +2308,31 @@ pub fn auto_filter_xml_with_dxfs(
         }
         if let Some(crit) = f.criteria.get(&col) {
             // 条件筛选：介于写成两条 and="1"；文本筛选使用 OOXML 标准 equal/notEqual + 通配符
-            let esc_wild = |s: &str| -> String {
-                let mut out = String::with_capacity(s.len());
-                for ch in s.chars() {
-                    if matches!(ch, '~' | '*' | '?') {
-                        out.push('~');
+            use crate::sort_filter::CmpOp;
+            use std::borrow::Cow;
+            let write_one_custom = |out: &mut String, op: CmpOp, val: &str| {
+                let (op, val) = match op {
+                    CmpOp::Contains | CmpOp::Begins | CmpOp::Ends => {
+                        (CmpOp::Eq, Cow::Owned(op.text_pattern(val)))
                     }
-                    out.push(ch);
-                }
-                out
-            };
-            let write_one_custom = |out: &mut String, op: crate::sort_filter::CmpOp, val: &str| {
-                match op {
-                    crate::sort_filter::CmpOp::Contains => {
-                        let pat = format!("*{}*", esc_wild(val));
-                        out.push_str(&format!("<customFilter operator=\"equal\" val=\"{}\"/>", crate::xml_text::attr(&pat)));
-                    }
-                    crate::sort_filter::CmpOp::NotContains => {
-                        let pat = format!("*{}*", esc_wild(val));
-                        out.push_str(&format!("<customFilter operator=\"notEqual\" val=\"{}\"/>", crate::xml_text::attr(&pat)));
-                    }
-                    crate::sort_filter::CmpOp::Begins => {
-                        let pat = format!("{}*", esc_wild(val));
-                        out.push_str(&format!("<customFilter operator=\"equal\" val=\"{}\"/>", crate::xml_text::attr(&pat)));
-                    }
-                    crate::sort_filter::CmpOp::Ends => {
-                        let pat = format!("*{}", esc_wild(val));
-                        out.push_str(&format!("<customFilter operator=\"equal\" val=\"{}\"/>", crate::xml_text::attr(&pat)));
-                    }
-                    other => out.push_str(&format!(
-                        "<customFilter operator=\"{}\" val=\"{}\"/>",
-                        other.xml_operator(),
-                        crate::xml_text::attr(val)
-                    )),
-                }
+                    CmpOp::NotContains => (CmpOp::Ne, Cow::Owned(op.text_pattern(val))),
+                    _ => (op, Cow::Borrowed(val)),
+                };
+                out.push_str(&format!(
+                    "<customFilter operator=\"{}\" val=\"{}\"/>",
+                    op.xml_operator(),
+                    crate::xml_text::attr(&val)
+                ));
             };
             let is_and = crit.second.as_ref().map(|(a, _, _)| *a).unwrap_or(true);
             let and_attr = if is_and { " and=\"1\"" } else { "" };
             out.push_str(&format!(
                 "<filterColumn colId=\"{col_id}\"><customFilters{and_attr}>"
             ));
-            if crit.op == crate::sort_filter::CmpOp::Between {
-                let hi = crit.val2.clone().unwrap_or_default();
-                out.push_str(&format!(
-                    "<customFilter operator=\"greaterThanOrEqual\" val=\"{}\"/>",
-                    crate::xml_text::attr(&crit.val)
-                ));
-                out.push_str(&format!(
-                    "<customFilter operator=\"lessThanOrEqual\" val=\"{}\"/>",
-                    crate::xml_text::attr(&hi)
-                ));
+            if crit.op == CmpOp::Between {
+                let (lo, hi) = crit.ordered_between_bounds();
+                write_one_custom(&mut out, CmpOp::Ge, lo);
+                write_one_custom(&mut out, CmpOp::Le, hi);
             } else {
                 write_one_custom(&mut out, crit.op, &crit.val);
                 if let Some((_, op2, val2)) = &crit.second {

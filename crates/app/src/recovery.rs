@@ -99,6 +99,8 @@ pub struct RecoveryEntry {
     pub saved_unix_secs: u64,
     pub pid: u32,
     pub doc_uid: u64,
+    /// 未命名工作簿的备份历史标识。旧草稿没有此字段，不能凭其进程内 UID 认领历史。
+    pub backup_draft_id: Option<u128>,
     /// 快照文件扩展名（`xlsx` 或 `xlsm`，兼容旧版无此字段的 `.meta` 默认 `xlsx`）
     pub ext: String,
 }
@@ -121,17 +123,17 @@ impl RecoveryEntry {
         let orig = self.original_path.as_deref().unwrap_or("").replace('\n', " ");
         let title = self.title.replace('\n', " ");
         let ext = if self.ext.is_empty() { "xlsx" } else { self.ext.as_str() };
+        let mut text = format!(
+            "token={}\ntitle={}\noriginal_path={}\nsaved_unix_secs={}\npid={}\ndoc_uid={}\next={}\n",
+            self.token, title, orig, self.saved_unix_secs, self.pid, self.doc_uid, ext
+        );
         if wal_epoch != 0 {
-            format!(
-                "token={}\ntitle={}\noriginal_path={}\nsaved_unix_secs={}\npid={}\ndoc_uid={}\next={}\nwal_epoch={}\n",
-                self.token, title, orig, self.saved_unix_secs, self.pid, self.doc_uid, ext, wal_epoch
-            )
-        } else {
-            format!(
-                "token={}\ntitle={}\noriginal_path={}\nsaved_unix_secs={}\npid={}\ndoc_uid={}\next={}\n",
-                self.token, title, orig, self.saved_unix_secs, self.pid, self.doc_uid, ext
-            )
+            text.push_str(&format!("wal_epoch={wal_epoch}\n"));
         }
+        if let Some(id) = self.backup_draft_id {
+            text.push_str(&format!("backup_draft_id={id:032x}\n"));
+        }
+        text
     }
 
     fn decode_meta(text: &str) -> Option<Self> {
@@ -141,6 +143,7 @@ impl RecoveryEntry {
         let mut saved_unix_secs = 0u64;
         let mut pid = 0u32;
         let mut doc_uid = 0u64;
+        let mut backup_draft_id = None;
         let mut ext = String::from("xlsx");
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
@@ -155,6 +158,7 @@ impl RecoveryEntry {
                 "saved_unix_secs" => saved_unix_secs = v.trim().parse().unwrap_or(0),
                 "pid" => pid = v.trim().parse().unwrap_or(0),
                 "doc_uid" => doc_uid = v.trim().parse().unwrap_or(0),
+                "backup_draft_id" if v.len() == 32 => backup_draft_id = u128::from_str_radix(v, 16).ok(),
                 "ext" => {
                     let e = v.trim();
                     if matches!(e, "xlsx" | "xlsm" | "xls") {
@@ -176,6 +180,7 @@ impl RecoveryEntry {
             saved_unix_secs,
             pid,
             doc_uid,
+            backup_draft_id,
             ext,
         })
     }
@@ -489,6 +494,7 @@ fn resolve_entry_provenance(entry: &RecoveryEntry) -> RecoveryEntry {
         // A restored workbook deliberately has no writable path. Keep the
         // provenance and macro extension through every subsequent checkpoint.
         entry.original_path = previous.original_path;
+        entry.backup_draft_id = entry.backup_draft_id.or(previous.backup_draft_id);
         entry.title = previous.title;
         if matches!(previous.ext.as_str(), "xlsm" | "xls") {
             entry.ext = previous.ext;
@@ -1131,6 +1137,7 @@ pub fn build_entry(
         saved_unix_secs: now_unix_secs(),
         pid,
         doc_uid,
+        backup_draft_id: None,
         ext: ext.into(),
     }
 }
@@ -1303,7 +1310,7 @@ mod tests {
             let entry = RecoveryEntry {
                 token: make_token(0, uid), title: "草稿".into(),
                 original_path: named.then(|| original.display().to_string()),
-                saved_unix_secs: 1, pid: 0, doc_uid: uid, ext: "xlsx".into(),
+                saved_unix_secs: 1, pid: 0, doc_uid: uid, backup_draft_id: None, ext: "xlsx".into(),
             };
             write_recovery_snapshot(&entry,&wb).unwrap();
             let original_bytes = std::fs::read(entry.snapshot_path()).unwrap();
@@ -1376,6 +1383,7 @@ mod tests {
             saved_unix_secs: 1_700_000_000,
             pid: 0,
             doc_uid: 42,
+            backup_draft_id: None,
             ext: "xlsx".into(),
         };
         write_recovery_snapshot(&entry, &wb).unwrap();
@@ -1448,6 +1456,7 @@ mod tests {
             saved_unix_secs: 1_700_000_000,
             pid: 0,
             doc_uid: 50_003,
+            backup_draft_id: None,
             ext: "xlsx".into(),
         };
         write_recovery_snapshot(&orphan, &wb).unwrap();
@@ -1642,6 +1651,7 @@ mod tests {
             saved_unix_secs: 100,
             pid: 0,
             doc_uid: 60_002,
+            backup_draft_id: None,
             ext: "xlsx".into(),
         };
         std::fs::copy(entry.snapshot_path(), orphan_wal.snapshot_path()).unwrap();
@@ -1773,6 +1783,7 @@ mod tests {
             saved_unix_secs: 1_700_000_000,
             pid: 0,
             doc_uid: 60_005,
+            backup_draft_id: None,
             ext: "xlsx".into(),
         };
         write_recovery_snapshot(&legacy_entry, &legacy_wb).unwrap();

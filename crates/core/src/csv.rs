@@ -2,18 +2,94 @@
 //!
 //! 支持：逗号/制表符/分号自动判别、双引号包裹、字段内换行、`""` 转义。
 
-/// 猜分隔符：看表头一行里哪个出现最多
+/// 按引号外的分隔符统计逻辑记录。限制样本大小，避免预览时扫描整份文件。
 pub fn sniff(text: &str) -> char {
-    let first = text.lines().next().unwrap_or("");
-    let count = |c: char| first.matches(c).count();
-    let (comma, tab, semi) = (count(','), count('\t'), count(';'));
-    if tab > comma && tab >= semi {
-        '\t'
-    } else if semi > comma {
-        ';'
-    } else {
-        ','
+    const DELIMS: [u8; 3] = [b',', b'\t', b';'];
+    const SAMPLE_BYTES: usize = 256 * 1024;
+    const SAMPLE_ROWS: usize = 32;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut bytes = text.bytes().take(SAMPLE_BYTES).peekable();
+    let mut records = Vec::with_capacity(SAMPLE_ROWS);
+    let mut row = [0usize; 3];
+    let mut quote_edges = [0usize; 3];
+    let mut quote_conflict = [false; 3];
+    let mut preceding_delim = None;
+    let (mut at_start, mut in_quotes, mut closed) = (true, false, false);
+    while let Some(b) = bytes.next() {
+        if in_quotes {
+            if b == b'"' && bytes.next_if_eq(&b'"').is_none() {
+                in_quotes = false;
+                closed = true;
+            }
+            continue;
+        }
+        if b == b'"' && at_start {
+            in_quotes = true;
+            at_start = false;
+            continue;
+        }
+        if b == b'\n' {
+            if row != [0; 3] {
+                records.push(row);
+                if records.len() == SAMPLE_ROWS {
+                    break;
+                }
+            }
+            row = [0; 3];
+            preceding_delim = None;
+            at_start = true;
+        } else if let Some(i) = DELIMS.iter().position(|&delim| b == delim) {
+            row[i] += 1;
+            // 行首或候选分隔符后开启的引号字段，闭引号后只能接同一分隔符或换行。
+            // 不能让小数逗号的列数更稳定这一点压过严格解析器的语法约束。
+            if closed {
+                for (candidate, conflict) in quote_conflict.iter_mut().enumerate() {
+                    if candidate != i && preceding_delim.is_none_or(|prev| prev == candidate) {
+                        *conflict = true;
+                    }
+                }
+            }
+            if closed || bytes.peek() == Some(&b'"') {
+                quote_edges[i] += 1;
+            }
+            preceding_delim = Some(i);
+            at_start = true;
+        } else {
+            at_start = false;
+        }
+        closed = false;
     }
+    // 样本末尾的半条记录不参与投票，除非没有完整记录可用。
+    if records.len() < SAMPLE_ROWS && row != [0; 3]
+        && (records.is_empty() || (!in_quotes && text.len() <= SAMPLE_BYTES))
+    {
+        records.push(row);
+    }
+
+    // 每个非零列分隔数计一票，符合最常见列数的记录再计一票。
+    // 同分时优先覆盖更多行、紧邻引号和列数较多的分隔符，最后沿用逗号、制表符、分号的顺序。
+    let mut best = (false, 0, 0, 0, 0);
+    let mut delimiter = ',';
+    for (i, candidate) in DELIMS.into_iter().enumerate() {
+        let widths = records.iter().map(|r| r[i]).filter(|&count| count > 0);
+        let coverage = widths.clone().count();
+        let (agree, width) = widths
+            .map(|count| (records.iter().filter(|r| r[i] == count).count(), count))
+            .max()
+            .unwrap_or_default();
+        let score = (
+            coverage != 0 && !quote_conflict[i],
+            coverage + agree,
+            coverage,
+            quote_edges[i],
+            width,
+        );
+        if score > best {
+            best = score;
+            delimiter = candidate as char;
+        }
+    }
+    delimiter
 }
 
 /// 解析成二维字符串；空行跳过
@@ -233,6 +309,76 @@ mod tests {
         assert_eq!(sniff("a\tb\tc\n1\t2\t3"), '\t');
         assert_eq!(sniff("a;b;c\n1;2;3"), ';');
         assert_eq!(sniff("a,b\n1,2"), ',');
+    }
+
+    #[test]
+    fn sniff_excludes_quoted_header_delimiters_in_preview_and_other_book() {
+        let body = "\"Code, Department, Tier\";Amount\r\nA1;30\r\nA2;40";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("semicolon.csv");
+        std::fs::write(&path, body).unwrap();
+        let (preview, cols, delimiter, _) = read_preview_head(&path, None, '"', 8).unwrap();
+        assert_eq!((delimiter, cols), (';', 2));
+        assert_eq!(preview, parse_strict(body, ';').unwrap());
+        assert_eq!(preview[0], ["Code, Department, Tier", "Amount"]);
+        let workbook = crate::other_book::load(&path, &|| false, &|_, _| None).unwrap();
+        let sheet = workbook.sheet(0);
+        assert_eq!(sheet.value(0, 0), crate::Value::text("Code, Department, Tier"));
+        assert_eq!(sheet.value(1, 1), crate::Value::Number(30.0));
+        assert_eq!(sheet.value(2, 1), crate::Value::Number(40.0));
+
+        // Alternating omitted Memo fields make decimal commas more consistent than semicolons.
+        let body = concat!(
+            "\"Code, Department, Tier\";Amount;Memo\r\n",
+            "A1;30,00\r\nA2;40,00;ok\r\nA3;10,00\r\nA4;20,00;ok\r\n",
+            "A5;30,00\r\nA6;40,00;ok\r\nA7;50,00",
+        );
+        std::fs::write(&path, body).unwrap();
+        assert!(parse_strict(body, ',').is_err());
+        let (preview, cols, delimiter, _) = read_preview_head(&path, None, '"', 8).unwrap();
+        assert_eq!((delimiter, cols), (';', 3));
+        assert_eq!(preview, parse_strict(body, ';').unwrap());
+        assert_eq!(preview[1], ["A1", "30,00"]);
+        let workbook = crate::other_book::load(&path, &|| false, &|_, _| None).unwrap();
+        assert_eq!(workbook.sheet(0).value(2, 2), crate::Value::text("ok"));
+        assert_eq!(workbook.sheet(0).value(7, 0), crate::Value::text("A7"));
+    }
+
+    #[test]
+    fn sniff_tracks_logical_records_with_multiline_and_escaped_quotes() {
+        for (delimiter, distractors) in [(';', ",,,\t"), ('\t', ";;,,"), (',', ";;\t\t")] {
+            let body = format!(
+                "Key{delimiter}\"x\"\"{distractors}\r\n{distractors}\"\"y\"\r\n\
+                 A{delimiter}\"{distractors}\n{distractors}\"\r\n\
+                 B{delimiter}\"{distractors}\""
+            );
+            assert_eq!(sniff(&body), delimiter);
+            assert_eq!(sniff(&format!("\u{feff}{body}")), delimiter);
+            let rows = parse_strict(&body, sniff(&body)).unwrap();
+            assert_eq!(rows.len(), 3);
+            assert!(rows.iter().all(|r| r.len() == 2));
+            assert_eq!(rows[0][1], format!("x\"{distractors}\r\n{distractors}\"y"));
+        }
+        assert_eq!(sniff("16\";2;3\n18\";4;5"), ';');
+    }
+
+    #[test]
+    fn sniff_uses_stable_columns_despite_titles_and_short_rows() {
+        for (body, delimiter) in [
+            ("Report, Region, 2026, Q1\r\n\r\nCode;Amount;Tax\r\nA;3;4\r\nB;5\r\nC;6;7", ';'),
+            ("Title\n\nItem\tCount\tCost\nShort\nA\t2\nB\t8\t1,000\nC\t3\t2,000", '\t'),
+            ("Code;Amount\nA;30,00\nB;40,00\nC;50,00", ';'),
+            ("Key,Other;Amt\nA,one,two;20\nB,three;40\nC,four,five,six;60", ';'),
+            ("Only one column\n\nNext row\n", ','),
+            ("", ','),
+            ("a;b,c", ','),
+            ("a\tb;c", '\t'),
+        ] {
+            assert_eq!(sniff(body), delimiter, "{body:?}");
+        }
+        let malformed = "Key;Amount\nA;1\nB;\"2,3,4\n";
+        assert_eq!(sniff(malformed), ';');
+        assert!(parse_strict(malformed, sniff(malformed)).is_err());
     }
 
     #[test]

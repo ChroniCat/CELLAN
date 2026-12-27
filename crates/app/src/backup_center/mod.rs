@@ -48,8 +48,25 @@ pub fn storage_root() -> Option<PathBuf> {
     Some(profile.join("backups"))
 }
 
-/// 根据工作簿路径与 `doc_uid` 计算统一的备份文档键与 `doc_id`。
-pub(crate) fn doc_key_and_id(doc_uid: u64, path: Option<&Path>) -> (DocKey, String) {
+/// 文档 UID 只在本次运行中唯一。不同实例不能用同一 UID 认领对方的未命名历史。
+fn new_draft_namespace() -> u128 {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_ok() {
+        return u128::from_le_bytes(bytes);
+    }
+    // 随机源暂时不可用时保留实例隔离。标识仅用于归类历史。
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_nanos();
+    (now << 64) | (u128::from(std::process::id()) << 32) | u128::from(seq)
+}
+
+fn draft_key(id: u128) -> String {
+    format!("draft-{id:032x}")
+}
+
+fn doc_key_and_id(draft_id: u128, path: Option<&Path>) -> (DocKey, String) {
     match path {
         Some(p) => {
             let norm = normalize_doc_path(p);
@@ -57,7 +74,7 @@ pub(crate) fn doc_key_and_id(doc_uid: u64, path: Option<&Path>) -> (DocKey, Stri
             (DocKey::Path(norm), id)
         }
         None => {
-            let key_s = doc_uid.to_string();
+            let key_s = draft_key(draft_id);
             let id = doc_id_for_untitled(&key_s);
             (DocKey::Untitled(key_s), id)
         }
@@ -206,6 +223,9 @@ pub(crate) struct PreSlimBackupReceipt {
 pub(crate) struct BackupCenterState {
     pub(crate) open: bool,
     pub(crate) ui_state: BackupCenterUiState,
+    draft_namespace: u128,
+    // 只有从旧进程恢复的文档更换过 UID。
+    recovered_drafts: HashMap<u64, u128>,
     worker: Option<BackupWorker>,
     worker_root: Option<PathBuf>,
     pending_jobs: usize,
@@ -260,6 +280,8 @@ impl Default for BackupCenterState {
         Self {
             open: false,
             ui_state: BackupCenterUiState::default(),
+            draft_namespace: new_draft_namespace(),
+            recovered_drafts: HashMap::new(),
             worker: None,
             worker_root: None,
             pending_jobs: 0,
@@ -297,6 +319,22 @@ impl Default for BackupCenterState {
 }
 
 impl BackupCenterState {
+    pub(crate) fn draft_id(&self, uid: u64) -> u128 {
+        self.recovered_drafts.get(&uid).copied().unwrap_or(self.draft_namespace ^ u128::from(uid))
+    }
+
+    pub(crate) fn adopt_draft_id(&mut self, uid: u64, id: u128) {
+        self.recovered_drafts.insert(uid, id);
+    }
+
+    pub(crate) fn forget_draft_id(&mut self, uid: u64) {
+        self.recovered_drafts.remove(&uid);
+    }
+
+    pub(crate) fn doc_key_and_id(&self, uid: u64, path: Option<&Path>) -> (DocKey, String) {
+        doc_key_and_id(self.draft_id(uid), path)
+    }
+
     #[inline]
     pub(crate) fn is_busy(&self) -> bool {
         self.pending_jobs > 0 || !self.inflight_capture_uids.is_empty()
@@ -574,7 +612,7 @@ impl BackupCenterState {
             );
             return false;
         }
-        let (doc_key, _doc_id) = doc_key_and_id(doc_uid, wb.path.as_deref());
+        let (doc_key, _doc_id) = self.doc_key_and_id(doc_uid, wb.path.as_deref());
         let fp = workbook_fingerprint(wb);
         let ext = wb
             .path
@@ -633,7 +671,7 @@ impl BackupCenterState {
             );
             return false;
         }
-        let (doc_key, _doc_id) = doc_key_and_id(doc_uid, wb.path.as_deref());
+        let (doc_key, _doc_id) = self.doc_key_and_id(doc_uid, wb.path.as_deref());
         let fp = workbook_fingerprint(wb);
         let ext = wb
             .path
@@ -766,7 +804,6 @@ impl BackupCenterState {
             let job = worker::AutosavePostSaveJob {
                 doc_uid,
                 doc_id: doc_id.clone(),
-                old_path,
                 new_path,
                 title,
                 capture_on_save: prefs.backup_on_save,
@@ -791,6 +828,7 @@ impl BackupCenterState {
             return;
         }
 
+        let untitled_key = old_path.is_none().then(|| draft_key(self.draft_id(doc_uid)));
         let Some(worker) = self.ensure_worker(ctx) else {
             if let Some(src) = local_source {
                 crate::recalc_sched::dispose_large_value(src);
@@ -798,9 +836,9 @@ impl BackupCenterState {
             return;
         };
         let cmd = BackupWorkerCmd::RekeyAndCaptureSaved {
-            untitled_uid: doc_uid,
+            doc_uid,
+            untitled_key,
             doc_id: doc_id.clone(),
-            old_path,
             new_path,
             title,
             capture_on_save: prefs.backup_on_save,
@@ -860,7 +898,7 @@ impl BackupCenterState {
         target_snap_id: String,
         password: Option<String>,
     ) -> bool {
-        if self.restoring || doc_key_and_id(version.doc_uid, current_wb.path.as_deref()).1 != target_doc_id {
+        if self.restoring || self.doc_key_and_id(version.doc_uid, current_wb.path.as_deref()).1 != target_doc_id {
             self.set_feedback("正在恢复其他快照，或所选快照不属于当前工作簿，请刷新后重试。", true);
             return false;
         }
@@ -880,6 +918,7 @@ impl BackupCenterState {
             ctx,
             BackupWorkerCmd::RestoreToCurrentDoc {
                 version,
+                draft_id: self.draft_id(version.doc_uid),
                 save_target,
                 current_title,
                 current_book: Box::new(current_wb.clone()),
@@ -1084,7 +1123,7 @@ impl BackupCenterState {
         let mut dispatched_cells = 0usize;
         let mut failed_send = false;
         for (cand, fp, cells) in eligible.into_iter().take(max_this_tick) {
-            let (doc_key, _) = doc_key_and_id(cand.doc_uid, cand.wb.path.as_deref());
+            let (doc_key, _) = self.doc_key_and_id(cand.doc_uid, cand.wb.path.as_deref());
             let ext = cand
                 .wb
                 .path
@@ -1587,7 +1626,7 @@ impl BackupCenterState {
         }
         let active_doc_id = active
             .has_active_doc
-            .then(|| doc_key_and_id(active.version.doc_uid, active.path.as_deref()).1);
+            .then(|| self.doc_key_and_id(active.version.doc_uid, active.path.as_deref()).1);
         let version = active.has_active_doc.then_some(active.version);
         if self.displayed_version != version {
             self.ui_state.clear_confirmations();
@@ -1953,7 +1992,7 @@ pub(crate) fn open_folder_in_explorer(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod stagger_tests {
     use super::*;
-    use sheetcore::backup::vault::{Vault, doc_id_for_untitled};
+    use sheetcore::backup::vault::Vault;
     use sheetcore::{Cell, Value, Workbook};
 
     fn make_book(cells: u32, tag: &str) -> Workbook {
@@ -2042,7 +2081,7 @@ mod stagger_tests {
         let root = storage_root().expect("TestEnv backup root");
         let vault = Vault::open(root).unwrap();
         for uid in [201u64, 202, 203] {
-            let doc_id = doc_id_for_untitled(&uid.to_string());
+            let doc_id = state.doc_key_and_id(uid, None).1;
             assert_eq!(
                 vault.list_snapshots(&doc_id).unwrap().len(),
                 1,
@@ -2070,7 +2109,7 @@ mod stagger_tests {
         assert_eq!(state.inflight_capture_uids.len(), 1);
         wait_idle(&mut state, &ctx, &prefs);
         for uid in [301u64, 302] {
-            let doc_id = doc_id_for_untitled(&uid.to_string());
+            let doc_id = state.doc_key_and_id(uid, None).1;
             assert_eq!(vault.list_snapshots(&doc_id).unwrap().len(), 1);
         }
     }
@@ -2505,7 +2544,7 @@ mod stagger_tests {
         wait_idle(&mut state, &ctx, &prefs);
         assert_eq!(
             vault
-                .list_snapshots(&doc_id_for_untitled("702"))
+                .list_snapshots(&state.doc_key_and_id(702, None).1)
                 .unwrap()
                 .len(),
             1
@@ -2538,11 +2577,11 @@ mod stagger_tests {
         prefs.backup_interval_secs = 60;
 
         let doc_uid = 901u64;
-        let doc_id = doc_id_for_untitled(&doc_uid.to_string());
         let wb_v1 = make_book(3, "before-edit-v1");
         let wb_v2 = make_book(3, "after-edit-v2");
 
         let mut state = BackupCenterState::default();
+        let doc_id = state.doc_key_and_id(doc_uid, None).1;
         state.set_worker_paused_for_test(Some(&ctx), true);
 
         // 1. In-flight timed backup for doc_uid=901 captures V1.

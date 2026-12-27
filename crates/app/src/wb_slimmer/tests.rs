@@ -338,7 +338,7 @@ fn wb_slimmer_skips_protected_sheets_and_creates_pre_slim_backup() {
     assert!(triggered, "pre-slim backup should enqueue");
 
     let active_doc_id = Some(
-        crate::backup_center::doc_key_and_id(app.doc_uid, app.wb.path.as_deref()).1,
+        app.app.backup_center.doc_key_and_id(app.doc_uid, app.wb.path.as_deref()).1,
     );
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut receipt_opt = None;

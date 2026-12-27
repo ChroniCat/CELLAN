@@ -4991,6 +4991,7 @@ fn m3c_protocol_rejection_preserves_unsaved_edits_outbox_failover_autoupdate_and
         saved_unix_secs: crate::session_lock::now_secs(),
         pid: std::process::id(),
         doc_uid: guest.doc_uid,
+        backup_draft_id: None,
         ext: "xlsx".into(),
     };
     crate::recovery::write_recovery_snapshot(&rec_entry, &guest.wb).unwrap();

@@ -16,7 +16,9 @@
 use std::collections::{BTreeSet, HashSet};
 
 use crate::model::{Sheet, Value, Workbook};
-use crate::sort_filter::{CmpOp, Criterion, DateGroupItem, Filter, TopFilter};
+use crate::sort_filter::{
+    CmpOp, Criterion, DateGroupItem, Filter, TopFilter, normalize_wildcard_op, pattern_has_wildcard,
+};
 use crate::xls_formula::{DecodedExternSheet, DecodedSupBook, Externs};
 use crate::xls_print_names::{
     BIFF8_MAX_COL, BIFF8_MAX_ROW, BUILTIN_FILTER_DATABASE, BuiltinNameKind, encode_area3d_ptg,
@@ -121,69 +123,6 @@ fn op_to_sgn(op: CmpOp) -> Option<u8> {
         CmpOp::Ge => 6,
         _ => return None,
     })
-}
-
-#[inline]
-fn pattern_has_wildcard(s: &str) -> bool {
-    s.contains('*') || s.contains('?') || s.contains('~')
-}
-
-fn trailing_unescaped_star(s: &str) -> bool {
-    if !s.ends_with('*') {
-        return false;
-    }
-    let tilde_run = s[..s.len() - 1]
-        .chars()
-        .rev()
-        .take_while(|&c| c == '~')
-        .count();
-    tilde_run % 2 == 0
-}
-
-fn normalize_wildcard_op(raw_op: CmpOp, val: String, is_str: bool) -> (CmpOp, String) {
-    if !is_str {
-        return (raw_op, val);
-    }
-    // Only fold `*inner*` / `inner*` / `*inner` into `Contains`/`NotContains`/`Begins`/`Ends`
-    // when `inner` contains NO wildcard or escape characters (`*`, `?`, `~`).
-    // Keeping escaped-literal / wildcard patterns such as `*~**`, `*~?*`, `*~~*`, `*a?b*` as
-    // `Eq`/`Ne` preserves exact Excel wildcard matching in `sort_filter` (`AB*12` matches `*~**`
-    // while `AB12` does NOT) AND guarantees byte-exact BIFF8 / OOXML roundtrip!
-    match raw_op {
-        CmpOp::Eq => {
-            let lead = val.starts_with('*');
-            let trail = trailing_unescaped_star(&val);
-            if lead && trail && val.len() >= 2 {
-                let inner = &val[1..val.len() - 1];
-                if !pattern_has_wildcard(inner) {
-                    return (CmpOp::Contains, inner.to_owned());
-                }
-            } else if trail && !val.is_empty() {
-                let inner = &val[..val.len() - 1];
-                if !pattern_has_wildcard(inner) {
-                    return (CmpOp::Begins, inner.to_owned());
-                }
-            } else if lead && !val.is_empty() {
-                let inner = &val[1..];
-                if !pattern_has_wildcard(inner) {
-                    return (CmpOp::Ends, inner.to_owned());
-                }
-            }
-            (raw_op, val)
-        }
-        CmpOp::Ne => {
-            let lead = val.starts_with('*');
-            let trail = trailing_unescaped_star(&val);
-            if lead && trail && val.len() >= 2 {
-                let inner = &val[1..val.len() - 1];
-                if !pattern_has_wildcard(inner) {
-                    return (CmpOp::NotContains, inner.to_owned());
-                }
-            }
-            (raw_op, val)
-        }
-        _ => (raw_op, val),
-    }
 }
 
 /// Returns `true` if `body` is a `_FilterDatabase (0x0D)` `NAME (0x0018)` record
@@ -612,17 +551,6 @@ fn emit_autofilter12(filter: &Filter, col: u32, emit: &mut dyn FnMut(u16, &[u8])
     }
 }
 
-fn between_bounds_ordered(lo: &str, hi: &str) -> bool {
-    match (
-        lo.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
-        hi.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
-    ) {
-        (Some(a), Some(b)) => a <= b,
-        (None, None) => lo.to_lowercase() <= hi.to_lowercase(),
-        _ => false,
-    }
-}
-
 fn oper_to_parts(oper: DecodedOper) -> Option<(CmpOp, String, Option<String>)> {
     match oper {
         DecodedOper::Unused => None,
@@ -694,28 +622,8 @@ fn apply_parsed_record(filter: &mut Filter, abs_col: u32, rec: ParsedAutoFilterR
                 filter.allows.insert(abs_col, set);
                 return true;
             }
-            // Collapse `Ge(lo) AND Le(hi)` (or `Le(hi) AND Ge(lo)`) into `Between(lo, hi)`
-            // ONLY when `lo <= hi` under numeric-or-case-insensitive ordering; otherwise
-            // (e.g. `>= 20 AND <= 10`, an impossible/empty condition), keep `Criterion::compound`
-            // so `Between`'s `(min, max)` swap does not invert it into `[10, 20]`.
-            let is_and = !rec.is_or;
-            if is_and
-                && op1 == CmpOp::Ge
-                && op2 == CmpOp::Le
-                && between_bounds_ordered(&val1, &val2)
-            {
-                filter.criteria.insert(abs_col, Criterion::between(val1, val2));
-            } else if is_and
-                && op1 == CmpOp::Le
-                && op2 == CmpOp::Ge
-                && between_bounds_ordered(&val2, &val1)
-            {
-                filter.criteria.insert(abs_col, Criterion::between(val2, val1));
-            } else {
-                filter
-                    .criteria
-                    .insert(abs_col, Criterion::compound(op1, val1, is_and, op2, val2));
-            }
+            let criterion = Criterion::from_custom_pair(op1, val1, !rec.is_or, op2, val2);
+            filter.criteria.insert(abs_col, criterion);
             true
         }
     }
@@ -1249,15 +1157,7 @@ pub(crate) fn encode_sheet_autofilter(
 
         if let Some(crit) = f.criteria.get(&col) {
             if crit.op == CmpOp::Between {
-                let raw_a = crit.val.as_str();
-                let raw_b = crit.val2.as_deref().unwrap_or("");
-                let (lo, hi) = if between_bounds_ordered(raw_a, raw_b) {
-                    (raw_a, raw_b)
-                } else if between_bounds_ordered(raw_b, raw_a) {
-                    (raw_b, raw_a)
-                } else {
-                    (raw_a, raw_b)
-                };
+                let (lo, hi) = crit.ordered_between_bounds();
                 let (d1, s1) = encode_single_oper(Custom(CmpOp::Ge), lo, hints, &mut str_buf);
                 let (d2, s2) = encode_single_oper(Custom(CmpOp::Le), hi, hints, &mut str_buf);
                 doper1 = d1;
@@ -1741,6 +1641,24 @@ mod tests {
         let decoded = decoded.unwrap();
         assert_eq!(decoded.criteria.get(&0), Some(&Criterion::between("10", "50")));
         assert!(decoded.hidden_rows(&wb.sheets[0]).is_empty());
+
+        // Numeric order 5..25 and lexicographic order "25".."5" disagree on mixed columns.
+        let sh = &mut wb.sheets[0];
+        sh.set(1, 0, num(15.0));
+        sh.set(2, 0, txt("3x"));
+        sh.set(3, 0, txt("3号"));
+        let mut f = Filter::new(0, 0, 3, 0);
+        f.criteria.insert(0, Criterion::compound(CmpOp::Ge, "5", true, CmpOp::Le, "25"));
+        assert_eq!(f.hidden_rows(sh), HashSet::from([2, 3]));
+        sh.filter = Some(f);
+        let mut emitted = Vec::new();
+        encode_sheet_autofilter(sh, &mut |tag, body| emitted.push((tag, body.to_vec())));
+        let stream = wrap_sheet_records(&emitted);
+        let (decoded, all_modeled) = decode_sheet_autofilter(&stream, Some((0, 0, 3, 0)));
+        assert!(all_modeled);
+        let decoded = decoded.unwrap();
+        assert_eq!(decoded.criteria.get(&0), Some(&Criterion::between("5", "25")));
+        assert_eq!(decoded.hidden_rows(sh), HashSet::from([2, 3]));
     }
 
     #[test]
