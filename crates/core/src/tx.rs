@@ -8183,14 +8183,9 @@ impl WorkbookTx {
                     tooltip,
                 } => {
                     let sh = &mut wb.sheets[*si];
-                    let next = target.as_ref().map(|t| crate::hyperlinks::Hyperlink {
-                        target: t.clone(),
-                        location: String::new(),
-                        tooltip: tooltip.clone(),
-                        external: true,
-                        span: (0, 0),
-                        attributes: Vec::new(),
-                    });
+                    let next = target.as_ref().map(|t| crate::hyperlinks::Hyperlink::retarget(
+                        sh.hyperlinks.get(&(*row, *col)), t, tooltip.clone(),
+                    ));
                     if sh.hyperlinks.get(&(*row, *col)) != next.as_ref() {
                         match next {
                             Some(h) => {

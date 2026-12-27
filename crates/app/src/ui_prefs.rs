@@ -1038,10 +1038,13 @@ mod tests {
 // ---------------------------------------------------------------- 工作表视图
 
 /// 一个保存下来的工作表视图（缩放 + 冻结 + 选区）
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SavedView {
     pub name: String,
-    pub sheet: usize,
+    pub sheet_name: String,
+    pub source_part: Option<String>,
+    #[serde(skip)]
+    pub sheet_identity: Option<u64>,
     pub zoom: f32,
     pub freeze: Option<(u32, u32)>,
     pub sel: (u32, u32),
@@ -1062,17 +1065,20 @@ fn views_path(key: &str) -> Option<std::path::PathBuf> {
 }
 
 impl SavedView {
-    fn to_line(&self) -> String {
-        let fz = match self.freeze {
-            Some((r, c)) => format!("{r},{c}"),
-            None => "-".into(),
-        };
-        format!(
-            "{}|{}|{:.3}|{}|{},{}",
-            self.name, self.sheet, self.zoom, fz, self.sel.0, self.sel.1
-        )
+    pub fn target(&self, wb: &sheetcore::Workbook) -> Option<usize> {
+        let id = self.sheet_identity?;
+        wb.sheets.iter().position(|sh| sh.identity == id)
     }
+
+    fn to_line(&self) -> String {
+        serde_json::to_string(self).expect("sheet view contains only scalar fields")
+    }
+
     fn from_line(line: &str) -> Option<Self> {
+        if let Ok(v) = serde_json::from_str(line) {
+            return Some(v);
+        }
+        // Old ordinals cannot identify the original sheet. Keep the entry visible for replacement.
         let parts: Vec<&str> = line.split('|').collect();
         if parts.len() != 5 {
             return None;
@@ -1086,7 +1092,9 @@ impl SavedView {
         let (sr, sc) = parts[4].split_once(',')?;
         Some(Self {
             name: parts[0].to_string(),
-            sheet: parts[1].parse().ok()?,
+            sheet_name: String::new(),
+            source_part: None,
+            sheet_identity: None,
             zoom: parts[2].parse().ok()?,
             freeze,
             sel: (sr.parse().ok()?, sc.parse().ok()?),
@@ -1094,8 +1102,49 @@ impl SavedView {
     }
 }
 
+/// Resolve once on open. Deleting and recreating the sheet under the same
+/// name must not retarget an existing view.
+pub fn bind_views(wb: &sheetcore::Workbook, mut views: Vec<SavedView>) -> Vec<SavedView> {
+    for v in &mut views {
+        v.sheet_identity = wb.sheets.iter().find(|s| {
+            !v.sheet_name.is_empty() && s.name == v.sheet_name
+                && v.source_part.is_some() && s.source_part == v.source_part
+        }).map(|s| s.identity);
+    }
+    views
+}
+
+/// The save receipt assigns worksheet parts by session identity. Refresh both
+/// names and parts before a future open can mistake a replacement for the original.
+pub(crate) fn refresh_views_after_save(
+    wb: &sheetcore::Workbook,
+    views: &mut [SavedView],
+    new_path: bool,
+) {
+    if views.is_empty() { return; }
+    let Some(path) = &wb.path else { return };
+    let mut changed = new_path;
+    let sheets: std::collections::HashMap<_, _> = wb.sheets.iter()
+        .map(|sh| (sh.identity, sh)).collect();
+    for v in views.iter_mut() {
+        let sh = v.sheet_identity.and_then(|id| sheets.get(&id));
+        let name = sh.map_or("", |s| s.name.as_str());
+        let part = sh.and_then(|s| s.source_part.as_ref());
+        if v.sheet_name != name || v.source_part.as_ref() != part {
+            // Keep the session identity for undo, but invalidate deleted sheets on disk.
+            v.sheet_name = name.to_owned();
+            v.source_part = part.cloned();
+            changed = true;
+        }
+    }
+    if changed {
+        save_views(&path.to_string_lossy(), views);
+    }
+}
+
 /// 读某个工作簿保存的视图
 pub fn load_views(key: &str) -> Vec<SavedView> {
+    if key.is_empty() { return Vec::new(); }
     let Some(p) = views_path(key) else {
         return Vec::new();
     };
@@ -1107,6 +1156,7 @@ pub fn load_views(key: &str) -> Vec<SavedView> {
 
 /// 写某个工作簿的视图（空列表 = 删文件）
 pub fn save_views(key: &str, views: &[SavedView]) {
+    if key.is_empty() { return; }
     let Some(p) = views_path(key) else {
         return;
     };
@@ -1129,7 +1179,9 @@ mod view_tests {
     fn saved_view_line_roundtrip() {
         let v = SavedView {
             name: "看一季度".into(),
-            sheet: 2,
+            sheet_name: "Sheet3".into(),
+            source_part: None,
+            sheet_identity: None,
             zoom: 1.25,
             freeze: Some((1, 2)),
             sel: (10, 3),
@@ -1144,6 +1196,45 @@ mod view_tests {
     }
 
     #[test]
+    fn persisted_views_rebind_by_name_and_part_and_decline_legacy_ordinals() {
+        let env = crate::test_env::TestEnv::new("sheet-view-reload");
+        let mut wb = sheetcore::Workbook::new_blank();
+        let path = env.root().join("views.xlsx");
+        wb.path = Some(path.clone());
+        wb.sheets[0].name = "Budget|2026".into();
+        wb.sheets[0].source_part = Some("xl/worksheets/sheet3.xml".into());
+        let v = SavedView {
+            name: "Totals|USD".into(),
+            sheet_name: wb.sheets[0].name.clone(),
+            source_part: wb.sheets[0].source_part.clone(),
+            sheet_identity: Some(wb.sheets[0].identity),
+            zoom: 1.5,
+            ..Default::default()
+        };
+        let reloaded = SavedView::from_line(&v.to_line()).unwrap();
+        assert_eq!(reloaded.sheet_identity, None);
+        wb.sheets.insert(0, sheetcore::Sheet::new("New"));
+        let legacy = SavedView::from_line("Totals|0|1.5|-|0,0").unwrap();
+        let views = bind_views(&wb, vec![reloaded.clone(), legacy]);
+        assert_eq!(views[0].target(&wb), Some(1));
+        assert_eq!(views[1].target(&wb), None);
+        wb.sheets[1].source_part = None;
+        assert_eq!(bind_views(&wb, vec![reloaded])[0].target(&wb), None);
+        let mut fresh = vec![SavedView { source_part: None, ..v }];
+        assert_eq!(bind_views(&wb, fresh.clone())[0].target(&wb), None);
+        wb.sheets[1].name = "Renamed".into();
+        wb.sheets[1].source_part = Some("xl/worksheets/sheet2.xml".into());
+        wb.sheets.push(sheetcore::Sheet::new("Budget|2026"));
+        refresh_views_after_save(&wb, &mut fresh, false);
+        let key = path.to_string_lossy();
+        assert_eq!(bind_views(&wb, load_views(&key))[0].target(&wb), Some(1));
+        wb.sheets[1] = sheetcore::Sheet::new("Renamed");
+        wb.sheets[1].source_part = Some("xl/worksheets/sheet2.xml".into());
+        refresh_views_after_save(&wb, &mut fresh, false);
+        assert_eq!(bind_views(&wb, load_views(&key))[0].target(&wb), None);
+    }
+
+    #[test]
     fn views_file_roundtrip() {
         let dir = crate::test_env::scratch("views");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1152,14 +1243,18 @@ mod view_tests {
         let views = vec![
             SavedView {
                 name: "A".into(),
-                sheet: 0,
+                sheet_name: "Sheet1".into(),
+                source_part: None,
+                sheet_identity: None,
                 zoom: 1.0,
                 freeze: None,
                 sel: (0, 0),
             },
             SavedView {
                 name: "B".into(),
-                sheet: 1,
+                sheet_name: "Sheet2".into(),
+                source_part: None,
+                sheet_identity: None,
                 zoom: 1.5,
                 freeze: Some((0, 1)),
                 sel: (3, 4),

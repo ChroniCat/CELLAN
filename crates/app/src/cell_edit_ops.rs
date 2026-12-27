@@ -215,7 +215,7 @@ pub(crate) fn open_format_dialog_on_tab(host: &mut impl CellStyleHost, tab: u8) 
         let ctx = host.ctx_mut();
         let (r, c) = *ctx.sel;
         let id = ctx.wb.sheet(ctx.sheet_idx).style_of(r, c);
-        let st = ctx.wb.styles.get(id).clone();
+        let st = ctx.wb.styles.for_display(id).clone();
         let (eff_fill, pattern_style, pattern_color) = resolve_fill_and_pattern(&ctx.wb.styles, id);
         ctx.format_dlg.fmt_tab = tab.min(5);
         ctx.format_dlg.fmt_state = FmtState {
@@ -442,7 +442,7 @@ fn fmt_mixed_for_rect_iter(
     };
     let (fr1, fc1, _, _) = normalize_rect(first_rect);
     let first_id = sh.style_of(fr1, fc1);
-    let first = wb.styles.get(first_id);
+    let first = wb.styles.for_display(first_id);
     let (first_fill, first_pat_style, first_pat_color) =
         resolve_fill_and_pattern(&wb.styles, first_id);
     let mut seen_ids = SeenStyleIds::new(first_id);
@@ -450,7 +450,7 @@ fn fmt_mixed_for_rect_iter(
         if !seen_ids.insert(id) {
             return false;
         }
-        let s = wb.styles.get(id);
+        let s = wb.styles.for_display(id);
         let (cur_fill, cur_pat_style, cur_pat_color) =
             resolve_fill_and_pattern(&wb.styles, id);
         m.font |= s.font != first.font;
@@ -1109,7 +1109,7 @@ pub(crate) fn current_style_ref(
     sel: (u32, u32),
 ) -> &sheetcore::style::CellStyle {
     let id = wb.sheet(sheet_idx).style_of(sel.0, sel.1);
-    wb.styles.get(id)
+    wb.styles.for_display(id)
 }
 
 pub(crate) fn current_style(
@@ -1660,7 +1660,37 @@ fn apply_style_cached<F: Fn(&mut sheetcore::style::CellStyle)>(
     host: &mut impl CellStyleHost,
     f: F,
 ) -> bool {
-    apply_style_cached_dyn(host, &f)
+    // An unstyled XLSX cell is stored as style 0, but its font comes from
+    // cellXfs[0]. Derive edits from that font without materializing an explicit
+    // style on a no-op. This also covers the cached rectangle and axis paths.
+    let implicit = {
+        let ctx = host.ctx_mut();
+        let raw = ctx.wb.styles.get(0);
+        let displayed = ctx.wb.styles.for_display(0);
+        (!std::ptr::eq(raw, displayed)).then(|| (raw.clone(), displayed.clone()))
+    };
+    let Some((raw, displayed)) = implicit else {
+        return apply_style_cached_dyn(host, &f);
+    };
+    apply_style_cached_dyn(host, &|style| {
+        if *style == raw {
+            let mut next = displayed.clone();
+            f(&mut next);
+            if next != displayed {
+                *style = next;
+            }
+        } else {
+            f(style);
+        }
+    })
+}
+
+pub(crate) fn stepped_font_size(current: f32, delta: f32) -> f32 {
+    if delta > 0.0 {
+        (current + delta).min(409.0).max(current)
+    } else {
+        (current + delta).max(6.0).min(current)
+    }
 }
 
 /// `apply_style_cached` 的内核。闭包类型在这里截断，否则每个格式按钮都会让整条样式重映射链
@@ -2802,6 +2832,7 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
                     anchor_display: shown.clone(),
                     removed: removed_cells,
                     kind: MergeKind::Standard,
+                    center_after_merge: false,
                     confirmed: false,
                 });
                 *ctx.status = format!(
@@ -2988,6 +3019,7 @@ pub(crate) fn merge_across(host: &mut impl CellStyleHost) {
                 anchor_display: shown,
                 removed: removed_cells,
                 kind: MergeKind::Across,
+                center_after_merge: false,
                 confirmed: false,
             });
             *ctx.status = format!(
@@ -3253,6 +3285,7 @@ pub(crate) fn merge_contents(host: &mut impl CellStyleHost) {
                 anchor_display: ctx.wb.display_cell(si, r1, c1),
                 removed,
                 kind: MergeKind::JoinText,
+                center_after_merge: false,
                 confirmed: false,
             });
             *ctx.status = "拼接会把原始内容转为静态显示文本，请确认后继续".into();
@@ -4646,6 +4679,63 @@ mod tests {
         app.workspace.show_start = false;
         app.workspace.has_open_workbook = true;
         app
+    }
+
+    #[test]
+    fn font_steps_preserve_workbook_defaults_and_mixed_selection_faces() {
+        let env = crate::test_env::TestEnv::new("implicit-font-step");
+        let ctx = eframe::egui::Context::default();
+        for size in [12, 96, 409] {
+            let path = env.root().join(format!("implicit-{size}.xlsx"));
+            sheetcore::xlsx::save_atomic(&path, &Workbook::new_blank()).unwrap();
+            let styles = format!(r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+              <fonts count="2">
+                <font><sz val="{size}"/><name val="Calibri"/></font>
+                <font><sz val="18"/><name val="Arial"/><b/></font>
+              </fonts>
+              <cellXfs count="2">
+                <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
+                <xf numFmtId="4" fontId="1" fillId="0" borderId="0"/>
+              </cellXfs></styleSheet>"#);
+            let sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+              <sheetData><row r="1"><c r="A1"><v>1234</v></c>
+                <c r="B1" s="1"><v>1234</v></c><c r="C1"><v>1234</v></c>
+              </row></sheetData></worksheet>"#;
+            sheetcore::fixups::write_parts(&path, &[
+                ("xl/styles.xml".into(), styles.into_bytes()),
+                ("xl/worksheets/sheet1.xml".into(), sheet.as_bytes().to_vec()),
+            ]).unwrap();
+            let mut app = test_app();
+            app.wb = sheetcore::xlsx::load(&path).unwrap();
+            let original = app.current_style();
+            assert_eq!((original.font.as_str(), original.size), ("Calibri", size as f32));
+            assert_eq!(app.editing_cell_style(), original);
+            if size == 409 {
+                app.ribbon_action("GrowFont", &ctx);
+                assert_eq!(app.wb.sheet(0).explicit_style_of(0, 0), None);
+                assert_eq!(app.undo.depth(), (0, 0));
+                assert!(!app.wb.dirty);
+                continue;
+            }
+            let mut expected_a = original;
+            expected_a.size += 1.0;
+            let mut expected_b = current_style(&app.wb, 0, (0, 1));
+            expected_b.size += 1.0;
+            app.sel_end = (0, 1);
+            app.ribbon_action("FontGrow", &ctx);
+            assert_eq!(app.current_style(), expected_a);
+            assert_eq!(current_style_ref(&app.wb, 0, (0, 1)), &expected_b);
+            assert_eq!(app.wb.sheet(0).explicit_style_of(0, 2), None);
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(1234.0));
+            assert_eq!(app.undo.depth(), (1, 0));
+            assert!(app.apply_undo(false));
+            assert_eq!(app.wb.sheet(0).explicit_style_of(0, 0), None);
+            assert!(app.apply_undo(true));
+            assert_eq!(app.current_style(), expected_a);
+            app.ribbon_action("ShrinkFont", &ctx);
+            assert_eq!(app.current_style().font, "Calibri");
+            assert_eq!(app.current_style().size, size as f32);
+        }
     }
 
     #[test]

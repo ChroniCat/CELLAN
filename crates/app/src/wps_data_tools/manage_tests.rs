@@ -568,6 +568,24 @@ fn manage_export_files_and_directory_end_to_end() {
 }
 
 #[test]
+fn filtered_select_all_replaces_out_of_filter_defaults_before_batch_rename() {
+    let _env = TestEnv::new("manage-filter-select-all");
+    let ctx = egui::Context::default();
+    let mut app = new_app(&ctx);
+    seed_sheets(&mut app.wb, &["Other", "Report A", "Report B"]);
+    app.wb.sheets[2].set_visibility(SheetVisibility::Hidden);
+    app.ribbon_action("ManageWorksheets", &ctx);
+    let panel = app.dialogs.data.wps_data_dialog.as_mut().unwrap().manage.as_mut().unwrap();
+    panel.search = " REPORT ".into();
+    panel.rename_prefix = "2026_".into();
+    click(&mut app, &ctx, "全选");
+    let selected = &app.dialogs.data.wps_data_dialog.as_ref().unwrap().manage.as_ref().unwrap().selected;
+    assert_eq!(selected, &HashSet::from([app.wb.sheets[1].identity, app.wb.sheets[2].identity]));
+    click(&mut app, &ctx, "重命名 2 张表");
+    assert_eq!(sheet_names(&app.wb), ["Other", "2026_Report A", "2026_Report B"]);
+}
+
+#[test]
 fn manage_ui_renders_hidden_badges_switches_tabs_and_commits_via_click() {
     let _env = TestEnv::new("manage-ui-clicks");
     let ctx = egui::Context::default();

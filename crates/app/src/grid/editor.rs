@@ -481,7 +481,7 @@ impl SheetApp {
             let editor_scroll = self.doc.view.scroll;
             let (cell_st, cell_halign, cell_valign, cell_is_num, cell_is_bool) = {
                 let sh_ref = self.wb.sheet(ac_sheet_idx);
-                let cst = self.wb.styles.get(sh_ref.style_of(editor_cell.0, editor_cell.1)).clone();
+                let cst = self.wb.styles.for_display(sh_ref.style_of(editor_cell.0, editor_cell.1)).clone();
                 let val = sh_ref.get(editor_cell.0, editor_cell.1);
                 let is_num = val.as_deref().is_some_and(|c| matches!(c.value, Value::Number(_)));
                 let is_bool = val.as_deref().is_some_and(|c| matches!(c.value, Value::Bool(_)));
@@ -1574,7 +1574,7 @@ impl SheetApp {
         let cell_st = self
             .wb
             .styles
-            .get(self.wb.sheet(self.sheet_idx).style_of(er, ec));
+            .for_display(self.wb.sheet(self.sheet_idx).style_of(er, ec));
         let edit_fs = (if cell_st.size > 0.0 {
             cell_st.size * 4.0 / 3.0 * self.interaction.paint_scale
         } else {

@@ -33,7 +33,7 @@ pub fn show_backup_center(
     let dlg_w = ui_kit::dialog_width(900.0, screen);
     let dlg_h = (screen.height() - 96.0).clamp(400.0, 620.0);
 
-    ui_kit::window(ctx, "本地备份中心", dlg_w)
+    ui_kit::window(ctx, crate::i18n::pick("本地备份中心", "Local Backup Center"), dlg_w)
         .id_salt("cellan_backup_center_dialog")
         .default_size([dlg_w, dlg_h])
         .min_width(640.0)
@@ -123,7 +123,7 @@ fn render_top_header(
         // 紧凑存储与去重节省胶囊
         let usage = &view.usage;
         let summary_text = if usage.snapshot_count == 0 {
-            "本地增量备份就绪 · 暂无快照".to_owned()
+            crate::i18n::pick("本地增量备份就绪 · 暂无快照", "Local incremental backups ready · No snapshots yet").to_owned()
         } else {
             let saved_pct = usage.dedup_saved_percent().round() as u32;
             let quota_str = if usage.quota_bytes > 0 {
@@ -131,8 +131,8 @@ fn render_top_header(
             } else {
                 String::new()
             };
-            format!(
-                "已用 {}{} · {} 份快照 · 去重节省 {}%",
+            crate::i18n::format_ui!(
+                "已用 {}{} · {} 份快照 · 去重节省 {}%", "{}{} used · {} snapshots · {}% saved by deduplication",
                 format_bytes(usage.total_stored_bytes),
                 quota_str,
                 usage.snapshot_count,
@@ -146,10 +146,10 @@ fn render_top_header(
         };
         paint_badge(ui, &summary_text, pill_bg, pill_border, pill_fg)
             .on_hover_text(if usage.backup_dir_display.is_empty() {
-                "本地增量备份库存储统计".to_owned()
+                crate::i18n::pick("本地增量备份库存储统计", "Local backup storage statistics").to_owned()
             } else {
-                format!(
-                    "逻辑总大小：{}，实际占用：{}，去重节省：{}\n存储目录：{}",
+                crate::i18n::format_ui!(
+                    "逻辑总大小：{}，实际占用：{}，去重节省：{}\n存储目录：{}", "Logical size {} · On disk {} · Saved {}\nFolder {}",
                     format_bytes(usage.total_logical_bytes),
                     format_bytes(usage.total_stored_bytes),
                     format_bytes(usage.dedup_saved_bytes),
@@ -158,21 +158,21 @@ fn render_top_header(
             });
 
         if usage.pinned_exceeds_quota {
-            paint_badge(ui, "收藏超配额", pal.warn_bg, pal.warn_border(), pal.warn_fg)
-                .on_hover_text("已收藏保护的快照总占用已超过当前配额上限，请前往「备份设置」调整");
+            paint_badge(ui, crate::i18n::pick("收藏超配额", "Over quota"), pal.warn_bg, pal.warn_border(), pal.warn_fg)
+                .on_hover_text(crate::i18n::pick("已收藏保护的快照总占用已超过当前配额上限，请前往「备份设置」调整", "Pinned snapshots exceed your quota. Increase it in Backup settings."));
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = tokens::space::M;
-            if ui_kit::compact_button(ui, "关闭")
-                .on_hover_text("关闭本地备份中心（Esc）")
+            if ui_kit::compact_button(ui, crate::i18n::pick("关闭", "Close"))
+                .on_hover_text(crate::i18n::pick("关闭本地备份中心（Esc）", "Close Local Backup Center (Esc)"))
                 .clicked()
             {
                 *open = false;
             }
             ui.add_enabled_ui(!view.backup_in_progress, |ui| {
-                if ui_kit::compact_button(ui, "刷新")
-                    .on_hover_text("重新扫描本地备份目录与异常恢复草稿")
+                if ui_kit::compact_button(ui, crate::i18n::pick("刷新", "Refresh"))
+                    .on_hover_text(crate::i18n::pick("重新扫描本地备份目录与异常恢复草稿", "Rescan local backups and recovery drafts"))
                     .clicked()
                 {
                     actions.push(BackupCenterAction::Refresh);
@@ -304,14 +304,14 @@ fn render_current_doc_tab(
                 ui_icons::draw_mono(ui.painter(), icon_r.shrink(10.0), Icon::Sheet, pal.brand_ink());
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("当前尚未打开工作簿")
+                    RichText::new(crate::i18n::pick("当前尚未打开工作簿", "No workbook open"))
                         .font(ui_kit::medium_in(ui.ctx(), tokens::text::H2))
                         .color(pal.text),
                 );
                 ui.add(
                     egui::Label::new(
                         RichText::new(
-                            "打开或新建文档后，可在此随时创建手动备份并浏览历史快照；您也可以先浏览本机全部备份或处理异常恢复草稿。",
+                            crate::i18n::pick("打开或新建文档后，可在此随时创建手动备份并浏览历史快照；您也可以先浏览本机全部备份或处理异常恢复草稿。", "Open or create a workbook to back it up and browse snapshots. You can also review all local backups and recovery drafts."),
                         )
                         .size(tokens::text::BODY)
                         .color(pal.text_weak),
@@ -320,7 +320,7 @@ fn render_current_doc_tab(
                 );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui_kit::compact_primary_button(ui, "查看全部备份").clicked() {
+                    if ui_kit::compact_primary_button(ui, crate::i18n::pick("查看全部备份", "View all backups")).clicked() {
                         ui_state.active_tab = BackupCenterTab::AllBackups;
                         ui_state.clear_on_tab_switch();
                         actions.push(BackupCenterAction::SelectTab(BackupCenterTab::AllBackups));
@@ -328,7 +328,7 @@ fn render_current_doc_tab(
                     if !view.crash_drafts.is_empty()
                         && ui_kit::compact_button(
                             ui,
-                            &format!("查看异常恢复 ({})", view.crash_drafts.len()),
+                            &crate::i18n::format_ui!("查看异常恢复 ({})", "View recovery drafts ({})", view.crash_drafts.len()),
                         )
                         .clicked()
                     {
@@ -361,7 +361,7 @@ fn render_current_doc_tab(
             ui_icons::draw_mono(ui.painter(), ir.shrink(4.0), Icon::Sheet, pal.accent);
 
             let title = if view.active_doc_title.is_empty() {
-                "未命名工作簿"
+                crate::i18n::pick("未命名工作簿", "Untitled workbook")
             } else {
                 view.active_doc_title.as_str()
             };
@@ -375,17 +375,17 @@ fn render_current_doc_tab(
             );
 
             if view.active_doc_is_collab {
-                paint_badge(ui, "协同编辑中", pal.warn_bg, pal.warn_border(), pal.warn_fg)
-                    .on_hover_text("协同会话期间可随时备份或打开副本，但不可直接覆盖当前文档");
+                paint_badge(ui, crate::i18n::pick("协同编辑中", "Collaborating"), pal.warn_bg, pal.warn_border(), pal.warn_fg)
+                    .on_hover_text(crate::i18n::pick("协同会话期间可随时备份或打开副本，但不可直接覆盖当前文档", "During collaboration you can back up or open copies, but cannot replace the current workbook."));
             }
             if view.active_doc_busy {
-                paint_badge(ui, "文档忙碌", pal.warn_bg, pal.warn_border(), pal.warn_fg)
-                    .on_hover_text("当前文档正在保存、加载或刷新透视表");
+                paint_badge(ui, crate::i18n::pick("文档忙碌", "Busy"), pal.warn_bg, pal.warn_border(), pal.warn_fg)
+                    .on_hover_text(crate::i18n::pick("当前文档正在保存、加载或刷新透视表", "A save, load or pivot refresh is in progress"));
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    RichText::new(format!("共 {} 个历史快照", view.current_doc_snapshots.len()))
+                    RichText::new(crate::i18n::format_ui!("共 {} 个历史快照", "{} snapshots", view.current_doc_snapshots.len()))
                         .size(tokens::text::SMALL)
                         .color(pal.text_weak),
                 );
@@ -401,7 +401,7 @@ fn render_current_doc_tab(
 
             let note_resp = ui_kit::singleline_edit(ui, &mut ui_state.manual_note, |te| {
                 te.desired_width(note_w)
-                    .hint_text("可选：输入手动备份备注（例如“月度结账前留档”）")
+                    .hint_text(crate::i18n::pick("可选：输入手动备份备注（例如“月度结账前留档”）", "Optional backup note, such as “Before month-end close”"))
             });
             let submitted = can_backup && ui_kit::text_edit_enter_submitted(ui, &note_resp);
 
@@ -409,12 +409,12 @@ fn render_current_doc_tab(
                 ui.add_enabled_ui(false, |ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui_kit::compact_button(ui, "正在备份…");
+                        ui_kit::compact_button(ui, crate::i18n::pick("正在备份…", "Backing up…"));
                     });
                 });
                 false
             } else {
-                ui.add_enabled_ui(can_backup, |ui| ui_kit::primary_button(ui, "立即备份").clicked())
+                ui.add_enabled_ui(can_backup, |ui| ui_kit::primary_button(ui, crate::i18n::pick("立即备份", "Back up now")).clicked())
                     .inner
             };
 
@@ -461,13 +461,13 @@ fn render_all_backups_tab(
             let search_w = (ui.available_width() * 0.36).clamp(180.0, 290.0);
             let search_resp = ui_kit::singleline_edit(ui, &mut ui_state.search_query, |te| {
                 te.desired_width(search_w)
-                    .hint_text("搜索文档名称或原始路径…")
+                    .hint_text(crate::i18n::pick("搜索文档名称或原始路径…", "Search by name or original path…"))
             });
             if search_resp.changed() {
                 ui_state.recent_search_doc = None;
                 ui_state.clear_confirmations();
             }
-            if !ui_state.search_query.is_empty() && ui_kit::compact_button(ui, "清除").clicked() {
+            if !ui_state.search_query.is_empty() && ui_kit::compact_button(ui, crate::i18n::pick("清除", "Clear")).clicked() {
                 ui_state.recent_search_doc = None;
                 ui_state.search_query.clear();
                 ui_state.clear_confirmations();
@@ -559,9 +559,9 @@ fn render_all_backups_tab(
                                 ui.vertical_centered(|ui| {
                                     ui.label(
                                         RichText::new(if view.docs.is_empty() {
-                                            "暂无本地备份文档"
+                                            crate::i18n::pick("暂无本地备份文档", "No local backups")
                                         } else {
-                                            "没有匹配的备份文档"
+                                            crate::i18n::pick("没有匹配的备份文档", "No matching workbooks")
                                         })
                                         .size(tokens::text::BODY)
                                         .color(pal.text_weak),
@@ -626,11 +626,11 @@ fn render_all_backups_tab(
                         ui.vertical_centered(|ui| {
                             ui.add_space(56.0);
                             let msg = if view.docs.is_empty() {
-                                "暂无本地备份文档"
+                                crate::i18n::pick("暂无本地备份文档", "No local backups")
                             } else if filtered_docs.is_empty() {
-                                "当前搜索或筛选条件下没有匹配的备份文档"
+                                crate::i18n::pick("当前搜索或筛选条件下没有匹配的备份文档", "No backups match the current search or filter")
                             } else {
-                                "在左侧选择文档以查看其历史快照与预览"
+                                crate::i18n::pick("在左侧选择文档以查看其历史快照与预览", "Choose a workbook on the left to see its snapshots and previews")
                             };
                             ui.label(
                                 RichText::new(msg)
@@ -639,7 +639,7 @@ fn render_all_backups_tab(
                             );
                             if !view.docs.is_empty()
                                 && filtered_docs.is_empty()
-                                && ui_kit::compact_button(ui, "重置筛选").clicked()
+                                && ui_kit::compact_button(ui, crate::i18n::pick("重置筛选", "Reset filters")).clicked()
                             {
                                 ui_state.recent_search_doc = None;
                                 ui_state.search_query.clear();
@@ -683,11 +683,11 @@ fn render_doc_list_item(
         |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             if doc.is_active {
-                paint_badge_static(ui, "当前", pal.accent_tint, pal.accent_border(), pal.brand_ink());
+                paint_badge_static(ui, crate::i18n::pick("当前", "Current"), pal.accent_tint, pal.accent_border(), pal.brand_ink());
             } else if doc.is_untitled {
-                paint_badge_static(ui, "未命名", pal.surface_subtle(), pal.card_border, pal.text_weak);
+                paint_badge_static(ui, crate::i18n::pick("未命名", "Untitled"), pal.surface_subtle(), pal.card_border, pal.text_weak);
             } else if !doc.path_exists {
-                paint_badge_static(ui, "原文件缺失", pal.warn_bg, pal.warn_border(), pal.warn_fg);
+                paint_badge_static(ui, crate::i18n::pick("原文件缺失", "Missing"), pal.warn_bg, pal.warn_border(), pal.warn_fg);
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let title_col = if selected && !pal.theme.is_dark() {
@@ -709,11 +709,11 @@ fn render_doc_list_item(
     );
 
     let path_line = if doc.is_untitled {
-        "未保存至磁盘的工作簿".to_owned()
+        crate::i18n::pick("未保存至磁盘的工作簿", "Unsaved workbook").to_owned()
     } else {
         doc.original_path
             .clone()
-            .unwrap_or_else(|| "未知路径".to_owned())
+            .unwrap_or_else(|| crate::i18n::pick("未知路径", "Unknown path").to_owned())
     };
     child.add(
         egui::Label::new(
@@ -726,12 +726,12 @@ fn render_doc_list_item(
     );
 
     let pin_part = if doc.pinned_count > 0 {
-        format!(" · 已收藏 {}", doc.pinned_count)
+        crate::i18n::format_ui!(" · 已收藏 {}", " · {} pinned", doc.pinned_count)
     } else {
         String::new()
     };
-    let meta = format!(
-        "{} · {} 版{} · 占 {}",
+    let meta = crate::i18n::format_ui!(
+        "{} · {} 版{} · 占 {}", "{} · {} versions{} · {}",
         doc.latest_time_label,
         doc.snapshot_count,
         pin_part,
@@ -748,8 +748,8 @@ fn render_doc_list_item(
     );
 
     ui_kit::a11y_name(&resp, &doc.title, true, Some(selected));
-    let tip = format!(
-        "{}\n路径：{}\n最新版本大小：{}，累计增量占用：{}",
+    let tip = crate::i18n::format_ui!(
+        "{}\n路径：{}\n最新版本大小：{}，累计增量占用：{}", "{}\nPath {}\nLatest version {} · Total incremental size {}",
         doc.title,
         path_line,
         format_bytes(doc.latest_logical_bytes),
@@ -778,7 +778,7 @@ fn render_selected_doc_header(ui: &mut egui::Ui, pal: ThemePalette, doc: &Backup
                 if !doc.is_untitled && !doc.path_exists {
                     paint_badge(
                         ui,
-                        "原文件已移动或删除",
+                        crate::i18n::pick("原文件已移动或删除", "Original moved or deleted"),
                         pal.warn_bg,
                         pal.warn_border(),
                         pal.warn_fg,
@@ -786,7 +786,7 @@ fn render_selected_doc_header(ui: &mut egui::Ui, pal: ThemePalette, doc: &Backup
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format!("{} 版", doc.snapshot_count))
+                        RichText::new(crate::i18n::format_ui!("{} 版", "{} versions", doc.snapshot_count))
                             .size(tokens::text::SMALL)
                             .color(pal.text_weak),
                     );
@@ -839,14 +839,14 @@ fn render_snapshot_master_detail(
                 ui_icons::draw_mono(ui.painter(), ir.shrink(9.0), Icon::Revision, pal.brand_ink());
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("暂无历史快照")
+                    RichText::new(crate::i18n::pick("暂无历史快照", "No snapshots yet"))
                         .font(ui_kit::medium_in(ui.ctx(), tokens::text::TITLE))
                         .color(pal.text),
                 );
                 ui.add(
                     egui::Label::new(
                         RichText::new(
-                            "点击「立即备份」可随时留下检查点；开启定时增量备份或保存自动留档后，新版本会自动出现在这里。",
+                            crate::i18n::pick("点击「立即备份」可随时留下检查点；开启定时增量备份或保存自动留档后，新版本会自动出现在这里。", "Choose Back up now to create a snapshot. With scheduled backups or backups on save enabled, new snapshots appear here automatically."),
                         )
                         .size(tokens::text::BODY)
                         .color(pal.text_weak),
@@ -1038,7 +1038,7 @@ fn render_snapshot_timeline_item(
                 ui_icons::draw_mono(ui.painter(), pr.shrink(1.0), Icon::Pin, pal.accent);
             }
             if is_latest {
-                paint_badge_static(ui, "最新", pal.accent_tint, pal.accent_border(), pal.accent);
+                paint_badge_static(ui, crate::i18n::pick("最新", "Latest"), pal.accent_tint, pal.accent_border(), pal.accent);
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -1082,7 +1082,7 @@ fn render_snapshot_timeline_item(
             .selectable(false),
         );
         let delta_label = if snap.is_legacy_clv {
-            "旧版副本".to_owned()
+            crate::i18n::pick("旧版副本", "Legacy").to_owned()
         } else if snap.added_bytes == 0 {
             "+0 B".to_owned()
         } else {
@@ -1101,16 +1101,16 @@ fn render_snapshot_timeline_item(
             ui_kit::draw_padlock(ui.painter(), lr, pal.warn_fg);
         }
         if snap.is_signed {
-            paint_badge_static(ui, "已签名", pal.info_bg, pal.info_border(), pal.info_fg);
+            paint_badge_static(ui, crate::i18n::pick("已签名", "Signed"), pal.info_bg, pal.info_border(), pal.info_fg);
         }
         if snap.is_unsigned_draft {
-            paint_badge_static(ui, "未签名草稿", pal.warn_bg, pal.warn_border(), pal.warn_fg);
+            paint_badge_static(ui, crate::i18n::pick("未签名草稿", "Unsigned"), pal.warn_bg, pal.warn_border(), pal.warn_fg);
         }
         if snap.load_incomplete {
-            paint_badge_static(ui, "部分加载", pal.warn_bg, pal.warn_border(), pal.warn_fg);
+            paint_badge_static(ui, crate::i18n::pick("部分加载", "Partial"), pal.warn_bg, pal.warn_border(), pal.warn_fg);
         }
         if snap.corrupted {
-            paint_badge_static(ui, "已损坏", pal.err_bg, pal.err_border(), pal.err_fg);
+            paint_badge_static(ui, crate::i18n::pick("已损坏", "Corrupt"), pal.err_bg, pal.err_border(), pal.err_fg);
         }
     });
 
@@ -1123,7 +1123,7 @@ fn render_snapshot_timeline_item(
     if snap.note.is_empty() {
         resp
     } else {
-        resp.on_hover_text(format!("备注：{}", snap.note))
+        resp.on_hover_text(crate::i18n::format_ui!("备注：{}", "Note · {}", snap.note))
     }
 }
 
@@ -1164,36 +1164,36 @@ fn render_snapshot_detail_pane(
                             .color(pal.text),
                     );
                     if snap.pinned {
-                        paint_badge(ui, "已收藏保护", pal.accent_tint, pal.accent_border(), pal.brand_ink());
+                        paint_badge(ui, crate::i18n::pick("已收藏保护", "Pinned"), pal.accent_tint, pal.accent_border(), pal.brand_ink());
                     }
                     if snap.is_encrypted {
-                        paint_badge(ui, "加密工作簿", pal.warn_bg, pal.warn_border(), pal.warn_fg);
+                        paint_badge(ui, crate::i18n::pick("加密工作簿", "Encrypted"), pal.warn_bg, pal.warn_border(), pal.warn_fg);
                     }
                     if snap.is_signed {
-                        paint_badge(ui, "含数字签名", pal.info_bg, pal.info_border(), pal.info_fg);
+                        paint_badge(ui, crate::i18n::pick("含数字签名", "Signed"), pal.info_bg, pal.info_border(), pal.info_fg);
                     }
                     if snap.is_unsigned_draft {
-                        paint_badge(ui, "未签名草稿", pal.warn_bg, pal.warn_border(), pal.warn_fg);
+                        paint_badge(ui, crate::i18n::pick("未签名草稿", "Unsigned draft"), pal.warn_bg, pal.warn_border(), pal.warn_fg);
                     }
                     if snap.load_incomplete {
-                        paint_badge(ui, "部分加载", pal.warn_bg, pal.warn_border(), pal.warn_fg);
+                        paint_badge(ui, crate::i18n::pick("部分加载", "Partially loaded"), pal.warn_bg, pal.warn_border(), pal.warn_fg);
                     }
                 });
 
                 // 体积与工作表元信息
                 let delta_desc = if snap.is_legacy_clv {
-                    "旧版只读历史副本".to_owned()
+                    crate::i18n::pick("旧版只读历史副本", "Read-only legacy version").to_owned()
                 } else {
-                    format!("本次增量 +{}", format_bytes(snap.added_bytes))
+                    crate::i18n::format_ui!("本次增量 +{}", "Increment +{}", format_bytes(snap.added_bytes))
                 };
                 let sheet_desc = if snap.sheet_count > 0 {
-                    format!(" · {} 张工作表", snap.sheet_count)
+                    crate::i18n::format_ui!(" · {} 张工作表", " · {} sheets", snap.sheet_count)
                 } else {
                     String::new()
                 };
                 ui.label(
-                    RichText::new(format!(
-                        "{}（{}）· 逻辑大小 {} · {}{}",
+                    RichText::new(crate::i18n::format_ui!(
+                        "{}（{}）· 逻辑大小 {} · {}{}", "{} ({}) · Logical size {} · {}{}",
                         snap.title,
                         snap.ext,
                         format_bytes(snap.logical_bytes),
@@ -1207,7 +1207,7 @@ fn render_snapshot_detail_pane(
                 if !snap.note.is_empty() {
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!("备注：{}", snap.note))
+                            RichText::new(crate::i18n::format_ui!("备注：{}", "Note · {}", snap.note))
                                 .size(tokens::text::BODY)
                                 .color(pal.text),
                         )
@@ -1219,7 +1219,7 @@ fn render_snapshot_detail_pane(
                     render_callout_banner(
                         ui,
                         pal,
-                        "该快照校验异常或部分增量块缺失，无法恢复或预览。建议前往「备份设置」执行「校验并重建索引」，或选用其他快照。",
+                        crate::i18n::pick("该快照校验异常或部分增量块缺失，无法恢复或预览。建议前往「备份设置」执行「校验并重建索引」，或选用其他快照。", "This snapshot is corrupt or missing data. Choose Verify and rebuild index in Backup settings or select another snapshot."),
                         true,
                         false,
                     );
@@ -1227,7 +1227,7 @@ fn render_snapshot_detail_pane(
                     render_callout_banner(
                         ui,
                         pal,
-                        "此条目来自升级前的本地版本历史（只读桥接），支持预览、新标签打开副本与另存为。",
+                        crate::i18n::pick("此条目来自升级前的本地版本历史（只读桥接），支持预览、新标签打开副本与另存为。", "This read-only version comes from your previous local history. Preview it, open a copy in a new tab or use Save As."),
                         false,
                         false,
                     );
@@ -1241,11 +1241,11 @@ fn render_snapshot_detail_pane(
                     // 1. 新标签打开副本
                     let open_copy_resp = ui
                         .add_enabled_ui(!snap.corrupted, |ui| {
-                            ui_kit::compact_primary_button(ui, "新标签打开副本")
+                            ui_kit::compact_primary_button(ui, crate::i18n::pick("新标签打开副本", "Open a copy"))
                         })
                         .inner
-                        .on_hover_text("以未保存副本形式在新标签页打开此快照，不影响当前原文件")
-                        .on_disabled_hover_text("快照已损坏，无法打开");
+                        .on_hover_text(crate::i18n::pick("以未保存副本形式在新标签页打开此快照，不影响当前原文件", "Open an unsaved copy in a new tab and keep the original unchanged"))
+                        .on_disabled_hover_text(crate::i18n::pick("快照已损坏，无法打开", "Cannot open a corrupt snapshot"));
                     if open_copy_resp.clicked() && !snap.corrupted {
                         ui_state.clear_confirmations();
                         actions.push(BackupCenterAction::OpenAsNewTab {
@@ -1258,31 +1258,31 @@ fn render_snapshot_detail_pane(
 
                     // 2. 恢复到当前文档（需二次确认，协同/忙碌/签名/未解锁修改密码/明文降级/非当前文档/旧版/损坏时禁用并给出原因）
                     let restore_block_reason: Option<&'static str> = if snap.corrupted {
-                        Some("快照已损坏，无法恢复")
+                        Some(crate::i18n::pick("快照已损坏，无法恢复", "Cannot restore a corrupt snapshot"))
                     } else if snap.is_legacy_clv {
-                        Some("旧版只读副本请使用「新标签打开副本」或「另存为…」")
+                        Some(crate::i18n::pick("旧版只读副本请使用「新标签打开副本」或「另存为…」", "For legacy copies, choose Open a copy or Save As"))
                     } else if !can_restore_target
                         || !view.has_active_doc
                         || view.active_doc_id.as_deref() != Some(snap.doc_id.as_str())
                     {
-                        Some("仅支持恢复当前打开文档的快照；其他文档请使用「新标签打开副本」")
+                        Some(crate::i18n::pick("仅支持恢复当前打开文档的快照；其他文档请使用「新标签打开副本」", "Only the current workbook can be restored directly. For another workbook, choose Open a copy."))
                     } else if view.active_doc_is_collab {
-                        Some("当前处于实时协同编辑会话中，禁止直接覆盖当前文档；请先断开协作或使用「新标签打开副本」")
+                        Some(crate::i18n::pick("当前处于实时协同编辑会话中，禁止直接覆盖当前文档；请先断开协作或使用「新标签打开副本」", "Disconnect from collaboration first or choose Open a copy."))
                     } else if view.active_doc_busy {
-                        Some("当前文档正在保存或执行后台任务，请稍候再试")
+                        Some(crate::i18n::pick("当前文档正在保存或执行后台任务，请稍候再试", "The current workbook is busy. Try again later."))
                     } else if view.active_doc_is_signed {
-                        Some("当前文档包含数字签名，禁止通过历史快照直接覆盖原文件；请改用「新标签打开副本」")
+                        Some(crate::i18n::pick("当前文档包含数字签名，禁止通过历史快照直接覆盖原文件；请改用「新标签打开副本」", "The current workbook is signed. Choose Open a copy."))
                     } else if view.active_doc_requires_modify_password {
-                        Some("当前文档受修改密码保护且尚未通过修改密码验证，禁止直接覆盖恢复；请先验证修改密码或改用「新标签打开副本」")
+                        Some(crate::i18n::pick("当前文档受修改密码保护且尚未通过修改密码验证，禁止直接覆盖恢复；请先验证修改密码或改用「新标签打开副本」", "Enter the password to modify this workbook or choose Open a copy."))
                     } else if view.active_doc_lacks_local_open_password {
-                        Some("原协作工作簿设有打开密码且本机不持有原密码，禁止直接覆盖当前文档；请改用「新标签打开副本」")
+                        Some(crate::i18n::pick("原协作工作簿设有打开密码且本机不持有原密码，禁止直接覆盖当前文档；请改用「新标签打开副本」", "The original password for this shared workbook is unavailable. Choose Open a copy."))
                     } else if view.active_doc_is_encrypted
                         && !snap.is_encrypted
                         && view.active_doc_path_ext.as_deref().is_some_and(|ext| {
                             !snap.ext.is_empty() && snap.ext.eq_ignore_ascii_case(ext)
                         })
                     {
-                        Some("当前文档已加密，而所选历史快照为未加密明文，禁止直接覆盖原文件；请改用「新标签打开副本」")
+                        Some(crate::i18n::pick("当前文档已加密，而所选历史快照为未加密明文，禁止直接覆盖原文件；请改用「新标签打开副本」", "The workbook is encrypted and this snapshot is not. Choose Open a copy."))
                     } else {
                         None
                     };
@@ -1291,11 +1291,11 @@ fn render_snapshot_detail_pane(
                     }
                     let restore_resp = ui
                         .add_enabled_ui(restore_block_reason.is_none(), |ui| {
-                            ui_kit::compact_button(ui, "恢复到当前文档")
+                            ui_kit::compact_button(ui, crate::i18n::pick("恢复到当前文档", "Restore"))
                         })
                         .inner;
                     let restore_tip = restore_block_reason.unwrap_or(
-                        "将当前文档回退到此快照（恢复前会自动创建「恢复前保护」快照）",
+                        crate::i18n::pick("将当前文档回退到此快照（恢复前会自动创建「恢复前保护」快照）", "Revert to this snapshot after automatically backing up the current workbook"),
                     );
                     if restore_resp
                         .on_hover_text(restore_tip)
@@ -1309,10 +1309,10 @@ fn render_snapshot_detail_pane(
 
                     // 3. 另存为…
                     let export_resp = ui
-                        .add_enabled_ui(!snap.corrupted, |ui| ui_kit::compact_button(ui, "另存为…"))
+                        .add_enabled_ui(!snap.corrupted, |ui| ui_kit::compact_button(ui, crate::i18n::pick("另存为…", "Save As…")))
                         .inner
-                        .on_hover_text("将该快照导出为独立的本地工作簿文件")
-                        .on_disabled_hover_text("快照已损坏，无法导出");
+                        .on_hover_text(crate::i18n::pick("将该快照导出为独立的本地工作簿文件", "Save this snapshot as a separate local workbook"))
+                        .on_disabled_hover_text(crate::i18n::pick("快照已损坏，无法导出", "Cannot export a corrupt snapshot"));
                     if export_resp.clicked() && !snap.corrupted {
                         ui_state.clear_confirmations();
                         actions.push(BackupCenterAction::ExportSnapshot {
@@ -1324,13 +1324,13 @@ fn render_snapshot_detail_pane(
                     }
 
                     // 4. 收藏保护 / 取消收藏
-                    let pin_label = if snap.pinned { "取消收藏" } else { "收藏保护" };
+                    let pin_label = if snap.pinned { crate::i18n::pick("取消收藏", "Unpin") } else { crate::i18n::pick("收藏保护", "Pin") };
                     let pin_tip = if snap.is_legacy_clv {
-                        "旧版只读历史副本不支持收藏保护"
+                        crate::i18n::pick("旧版只读历史副本不支持收藏保护", "Legacy snapshots cannot be pinned")
                     } else if snap.pinned {
-                        "取消收藏后，该快照将重新参与过期与空间配额自动清理"
+                        crate::i18n::pick("取消收藏后，该快照将重新参与过期与空间配额自动清理", "Once unpinned, the snapshot may be removed by retention or quota limits")
                     } else {
-                        "收藏保护后，该快照不会被自动清理或误删"
+                        crate::i18n::pick("收藏保护后，该快照不会被自动清理或误删", "Pin to protect this snapshot from deletion and automatic cleanup")
                     };
                     if ui
                         .add_enabled_ui(!snap.is_legacy_clv, |ui| {
@@ -1352,16 +1352,16 @@ fn render_snapshot_detail_pane(
 
                     // 5. 删除（已收藏或旧版时禁用）
                     let delete_block: Option<&'static str> = if snap.is_legacy_clv {
-                        Some("旧版只读历史副本不支持在此删除")
+                        Some(crate::i18n::pick("旧版只读历史副本不支持在此删除", "Legacy snapshots cannot be deleted here"))
                     } else if snap.pinned {
-                        Some("该快照已开启「收藏保护」，请先点击「取消收藏」后再删除")
+                        Some(crate::i18n::pick("该快照已开启「收藏保护」，请先点击「取消收藏」后再删除", "Unpin this snapshot before deleting it"))
                     } else {
                         None
                     };
-                    let del_tip = delete_block.unwrap_or("永久删除此快照");
+                    let del_tip = delete_block.unwrap_or(crate::i18n::pick("永久删除此快照", "Permanently delete this snapshot"));
                     let del_resp = ui
                         .add_enabled_ui(delete_block.is_none(), |ui| {
-                            ui_kit::compact_danger_button(ui, "删除")
+                            ui_kit::compact_danger_button(ui, crate::i18n::pick("删除", "Delete"))
                         })
                         .inner;
                     if del_resp
@@ -1387,7 +1387,7 @@ fn render_snapshot_detail_pane(
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(
-                                        "确认将此历史快照恢复到当前文档？系统会先自动为当前文档创建一份「恢复前保护」快照，确保当前修改可随时回退。",
+                                        crate::i18n::pick("确认将此历史快照恢复到当前文档？系统会先自动为当前文档创建一份「恢复前保护」快照，确保当前修改可随时回退。", "Restore this snapshot to the current workbook? A backup will be created first so you can recover your current changes."),
                                     )
                                     .size(tokens::text::BODY)
                                     .color(pal.warn_fg),
@@ -1396,14 +1396,14 @@ fn render_snapshot_detail_pane(
                             );
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                if ui_kit::compact_primary_button(ui, "确认恢复").clicked() {
+                                if ui_kit::compact_primary_button(ui, crate::i18n::pick("确认恢复", "Confirm restore")).clicked() {
                                     ui_state.confirm_restore_snap = None;
                                     actions.push(BackupCenterAction::RestoreToCurrentDoc {
                                         doc_id: snap.doc_id.clone(),
                                         snap_id: snap.snap_id.clone(),
                                     });
                                 }
-                                if ui_kit::compact_button(ui, "取消").clicked() {
+                                if ui_kit::compact_button(ui, crate::i18n::pick("取消", "Cancel")).clicked() {
                                     ui_state.confirm_restore_snap = None;
                                 }
                             });
@@ -1422,7 +1422,7 @@ fn render_snapshot_detail_pane(
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(
-                                        "确认永久删除该历史快照？此操作不可撤销，系统将自动回收不再被引用的数据块。",
+                                        crate::i18n::pick("确认永久删除该历史快照？此操作不可撤销，系统将自动回收不再被引用的数据块。", "Permanently delete this snapshot? This cannot be undone. Unused data blocks will be reclaimed."),
                                     )
                                     .size(tokens::text::BODY)
                                     .color(pal.err_fg),
@@ -1431,14 +1431,14 @@ fn render_snapshot_detail_pane(
                             );
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                if ui_kit::compact_danger_button(ui, "确认删除").clicked() {
+                                if ui_kit::compact_danger_button(ui, crate::i18n::pick("确认删除", "Confirm deletion")).clicked() {
                                     ui_state.confirm_delete_snap = None;
                                     actions.push(BackupCenterAction::DeleteSnapshot {
                                         doc_id: snap.doc_id.clone(),
                                         snap_id: snap.snap_id.clone(),
                                     });
                                 }
-                                if ui_kit::compact_button(ui, "取消").clicked() {
+                                if ui_kit::compact_button(ui, crate::i18n::pick("取消", "Cancel")).clicked() {
                                     ui_state.confirm_delete_snap = None;
                                 }
                             });
@@ -1468,10 +1468,10 @@ fn render_preview_section(
         preview.filter(|p| p.doc_id == snap.doc_id && p.snap_id == snap.snap_id);
 
     ui.horizontal(|ui| {
-        ui_kit::dialog_section_title(ui, "内容预览（前 6 行 × 5 列）");
+        ui_kit::dialog_section_title(ui, crate::i18n::pick("内容预览（前 6 行 × 5 列）", "Preview (first 6 rows × 5 columns)"));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if matched_preview.is_none_or(|p| !p.loading)
-                && ui_kit::compact_button(ui, "刷新预览").clicked()
+                && ui_kit::compact_button(ui, crate::i18n::pick("刷新预览", "Refresh preview")).clicked()
             {
                 actions.push(BackupCenterAction::RequestPreview {
                     doc_id: snap.doc_id.clone(),
@@ -1485,18 +1485,18 @@ fn render_preview_section(
     let Some(pv) = matched_preview else {
         if !snap.sheet_names.is_empty() {
             ui.label(
-                RichText::new(format!("包含工作表：{}", snap.sheet_names.join("、")))
+                RichText::new(crate::i18n::format_ui!("包含工作表：{}", "Worksheets · {}", snap.sheet_names.join("、")))
                     .size(tokens::text::SMALL)
                     .color(pal.text_weak),
             );
         }
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("尚未加载该快照的表格预览。")
+                RichText::new(crate::i18n::pick("尚未加载该快照的表格预览。", "No preview loaded yet."))
                     .size(tokens::text::BODY)
                     .color(pal.text_weak),
             );
-            if ui_kit::compact_button(ui, "加载预览").clicked() {
+            if ui_kit::compact_button(ui, crate::i18n::pick("加载预览", "Load preview")).clicked() {
                 actions.push(BackupCenterAction::RequestPreview {
                     doc_id: snap.doc_id.clone(),
                     snap_id: snap.snap_id.clone(),
@@ -1511,7 +1511,7 @@ fn render_preview_section(
         ui.horizontal(|ui| {
             ui.spinner();
             ui.label(
-                RichText::new("正在解密并生成工作表预览…")
+                RichText::new(crate::i18n::pick("正在解密并生成工作表预览…", "Decrypting and loading the preview…"))
                     .size(tokens::text::BODY)
                     .color(pal.text_weak),
             );
@@ -1528,7 +1528,7 @@ fn render_preview_section(
             .show(ui, |ui| {
                 ui.set_width((ui.available_width() - 2.0).max(160.0));
                 ui.label(
-                    RichText::new("该快照受密码保护，请输入工作簿打开密码以预览内容")
+                    RichText::new(crate::i18n::pick("该快照受密码保护，请输入工作簿打开密码以预览内容", "Enter the workbook password to preview this snapshot"))
                         .font(ui_kit::medium_in(ui.ctx(), tokens::text::BODY))
                         .color(pal.warn_fg),
                 );
@@ -1546,12 +1546,12 @@ fn render_preview_section(
                                 ui,
                                 ("backup_preview_pw", scope_id, &snap.snap_id),
                                 &mut ui_state.preview_password,
-                                "输入打开密码",
+                                crate::i18n::pick("输入打开密码", "Password"),
                             )
                         })
                         .inner;
                     let enter = ui_kit::text_edit_enter_submitted(ui, &pw_resp);
-                    if enter || ui_kit::compact_primary_button(ui, "解密预览").clicked() {
+                    if enter || ui_kit::compact_primary_button(ui, crate::i18n::pick("解密预览", "Unlock preview")).clicked() {
                         let pw = std::mem::take(&mut ui_state.preview_password);
                         actions.push(BackupCenterAction::RequestPreview {
                             doc_id: snap.doc_id.clone(),
@@ -1584,7 +1584,7 @@ fn render_preview_section(
             }
             if pv.sheet_names.len() > 8 {
                 ui.label(
-                    RichText::new(format!("等 {} 张表", pv.sheet_names.len()))
+                    RichText::new(crate::i18n::format_ui!("等 {} 张表", "{} sheets total", pv.sheet_names.len()))
                         .size(tokens::text::SMALL)
                         .color(pal.text_muted),
                 );
@@ -1594,7 +1594,7 @@ fn render_preview_section(
 
     if pv.rows.is_empty() {
         ui.label(
-            RichText::new("该工作表当前为空，无可见单元格数据。")
+            RichText::new(crate::i18n::pick("该工作表当前为空，无可见单元格数据。", "No visible data in this worksheet."))
                 .size(tokens::text::BODY)
                 .color(pal.text_weak),
         );
@@ -1743,14 +1743,14 @@ fn render_crash_recovery_tab(
                 ui_icons::draw_mono(ui.painter(), ir.shrink(10.0), Icon::Revision, pal.brand_ink());
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("当前没有待处理的异常恢复草稿")
+                    RichText::new(crate::i18n::pick("当前没有待处理的异常恢复草稿", "No recovery drafts"))
                         .font(ui_kit::medium_in(ui.ctx(), tokens::text::H2))
                         .color(pal.text),
                 );
                 ui.add(
                     egui::Label::new(
                         RichText::new(
-                            "CELLAN 会按设定间隔自动保护未保存的编辑内容。当程序意外关闭、断电或重启时，未保存的工作簿会自动出现在此处供您恢复。",
+                            crate::i18n::pick("CELLAN 会按设定间隔自动保护未保存的编辑内容。当程序意外关闭、断电或重启时，未保存的工作簿会自动出现在此处供您恢复。", "CELLAN periodically protects unsaved changes. After an unexpected shutdown, unsaved workbooks appear here for recovery."),
                         )
                         .size(tokens::text::BODY)
                         .color(pal.text_weak),
@@ -1759,12 +1759,12 @@ fn render_crash_recovery_tab(
                 );
                 ui.add_space(8.0);
                 let status_line = if view.settings.autorecover_enabled {
-                    format!(
-                        "崩溃自动恢复保护：已开启（每 {} 秒保护一次）",
+                    crate::i18n::format_ui!(
+                        "崩溃自动恢复保护：已开启（每 {} 秒保护一次）", "AutoRecover enabled every {} seconds",
                         view.settings.autorecover_secs
                     )
                 } else {
-                    "崩溃自动恢复保护：当前已关闭（建议在「备份设置」中开启）".to_owned()
+                    crate::i18n::pick("崩溃自动恢复保护：当前已关闭（建议在「备份设置」中开启）", "AutoRecover is off. Enable it in Backup settings.").to_owned()
                 };
                 paint_badge(
                     ui,
@@ -1786,7 +1786,7 @@ fn render_crash_recovery_tab(
                     },
                 );
                 ui.add_space(8.0);
-                if ui_kit::compact_button(ui, "调整异常恢复设置").clicked() {
+                if ui_kit::compact_button(ui, crate::i18n::pick("调整异常恢复设置", "Recovery settings")).clicked() {
                     ui_state.active_tab = BackupCenterTab::Settings;
                     ui_state.clear_on_tab_switch();
                     actions.push(BackupCenterAction::SelectTab(BackupCenterTab::Settings));
@@ -1806,8 +1806,8 @@ fn render_crash_recovery_tab(
         .show(ui, |ui| {
             let banner_w = (ui.available_width() - 2.0).max(200.0);
             ui.set_width(banner_w);
-            let banner_text = format!(
-                "检测到 {} 份异常退出前未保存的文档草稿，恢复后将以新标签页打开，不会覆盖原文件。",
+            let banner_text = crate::i18n::format_ui!(
+                "检测到 {} 份异常退出前未保存的文档草稿，恢复后将以新标签页打开，不会覆盖原文件。", "Found {} unsaved drafts. Each opens in a new tab and leaves the original unchanged.",
                 view.crash_drafts.len()
             );
             let btn_reserve = if ui_state.confirm_clear_all_crash {
@@ -1904,8 +1904,8 @@ fn render_crash_draft_card(
                 |ui| {
                     ui.spacing_mut().item_spacing.x = tokens::space::M;
                     ui.label(
-                        RichText::new(format!(
-                            "{} · 保存于 {}",
+                        RichText::new(crate::i18n::format_ui!(
+                            "{} · 保存于 {}", "{} · Saved {}",
                             format_bytes(draft.size_bytes),
                             draft.saved_time_label
                         ))
@@ -1913,7 +1913,7 @@ fn render_crash_draft_card(
                         .color(pal.text_weak),
                     );
                     if draft.is_encrypted {
-                        paint_badge(ui, "已加密", pal.warn_bg, pal.warn_border(), pal.warn_fg);
+                        paint_badge(ui, crate::i18n::pick("已加密", "Encrypted"), pal.warn_bg, pal.warn_border(), pal.warn_fg);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = tokens::space::M;
@@ -1942,10 +1942,10 @@ fn render_crash_draft_card(
             let orig = draft
                 .original_path
                 .as_deref()
-                .unwrap_or("未命名文档（尚未保存到磁盘）");
+                .unwrap_or(crate::i18n::pick("未命名文档（尚未保存到磁盘）", "Untitled workbook (unsaved)"));
             ui.add(
                 egui::Label::new(
-                    RichText::new(format!("原位置：{orig}"))
+                    RichText::new(crate::i18n::format_ui!("原位置：{orig}", "Original path · {orig}"))
                         .size(tokens::text::SMALL)
                         .color(pal.text_weak),
                 )
@@ -1970,12 +1970,12 @@ fn render_crash_draft_card(
                                         ui,
                                         ("backup_crash_pw", &draft.token),
                                         &mut ui_state.crash_password,
-                                        "输入文档打开密码以解密恢复",
+                                        crate::i18n::pick("输入文档打开密码以解密恢复", "Enter the workbook password to recover it"),
                                     )
                                 })
                                 .inner;
                             let enter = ui_kit::text_edit_enter_submitted(ui, &pw_resp);
-                            if enter || ui_kit::compact_primary_button(ui, "确认恢复").clicked() {
+                            if enter || ui_kit::compact_primary_button(ui, crate::i18n::pick("确认恢复", "Confirm recovery")).clicked() {
                                 let pw = std::mem::take(&mut ui_state.crash_password);
                                 ui_state.crash_password_token = None;
                                 actions.push(BackupCenterAction::RecoverCrashDraft {
@@ -1983,7 +1983,7 @@ fn render_crash_draft_card(
                                     password: Some(pw),
                                 });
                             }
-                            if ui_kit::compact_button(ui, "取消").clicked() {
+                            if ui_kit::compact_button(ui, crate::i18n::pick("取消", "Cancel")).clicked() {
                                 ui_state.crash_password.clear();
                                 ui_state.crash_password_token = None;
                             }
@@ -1994,7 +1994,7 @@ fn render_crash_draft_card(
             // 操作按钮栏
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(tokens::space::M, tokens::space::XS);
-                if ui_kit::compact_primary_button(ui, "恢复为新标签").clicked() {
+                if ui_kit::compact_primary_button(ui, crate::i18n::pick("恢复为新标签", "Recover in new tab")).clicked() {
                     ui_state.clear_confirmations();
                     if draft.is_encrypted {
                         if asking_pw && !ui_state.crash_password.is_empty() {
@@ -2015,13 +2015,13 @@ fn render_crash_draft_card(
                         });
                     }
                 }
-                if ui_kit::compact_button(ui, "另存为副本").clicked() {
+                if ui_kit::compact_button(ui, crate::i18n::pick("另存为副本", "Save a copy")).clicked() {
                     ui_state.clear_confirmations();
                     actions.push(BackupCenterAction::ExportCrashDraft {
                         token: draft.token.clone(),
                     });
                 }
-                if ui_kit::compact_danger_button(ui, "删除草稿").clicked() {
+                if ui_kit::compact_danger_button(ui, crate::i18n::pick("删除草稿", "Delete draft")).clicked() {
                     ui_state.clear_confirmations();
                     ui_state.confirm_delete_crash = Some(draft.token.clone());
                 }
@@ -2037,7 +2037,7 @@ fn render_crash_draft_card(
                     .show(ui, |ui| {
                         let bar_w = (ui.available_width() - 2.0).max(160.0);
                         ui.set_width(bar_w);
-                        let msg = "确认永久删除这份未保存草稿？删除后无法找回。";
+                        let msg = crate::i18n::pick("确认永久删除这份未保存草稿？删除后无法找回。", "Permanently delete this unsaved draft? This cannot be undone.");
                         if bar_w >= 340.0 {
                             ui.horizontal(|ui| {
                                 let text_w = (bar_w - 148.0).max(140.0);
@@ -2058,10 +2058,10 @@ fn render_crash_draft_card(
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui_kit::compact_button(ui, "取消").clicked() {
+                                        if ui_kit::compact_button(ui, crate::i18n::pick("取消", "Cancel")).clicked() {
                                             ui_state.confirm_delete_crash = None;
                                         }
-                                        if ui_kit::compact_danger_button(ui, "确认删除").clicked() {
+                                        if ui_kit::compact_danger_button(ui, crate::i18n::pick("确认删除", "Confirm deletion")).clicked() {
                                             ui_state.confirm_delete_crash = None;
                                             actions.push(BackupCenterAction::DeleteCrashDraft {
                                                 token: draft.token.clone(),
@@ -2081,13 +2081,13 @@ fn render_crash_draft_card(
                             );
                             ui.add_space(tokens::space::XS);
                             ui.horizontal_wrapped(|ui| {
-                                if ui_kit::compact_danger_button(ui, "确认删除").clicked() {
+                                if ui_kit::compact_danger_button(ui, crate::i18n::pick("确认删除", "Confirm deletion")).clicked() {
                                     ui_state.confirm_delete_crash = None;
                                     actions.push(BackupCenterAction::DeleteCrashDraft {
                                         token: draft.token.clone(),
                                     });
                                 }
-                                if ui_kit::compact_button(ui, "取消").clicked() {
+                                if ui_kit::compact_button(ui, crate::i18n::pick("取消", "Cancel")).clicked() {
                                     ui_state.confirm_delete_crash = None;
                                 }
                             });
@@ -2103,15 +2103,15 @@ fn render_clear_all_crash_controls(
     actions: &mut Vec<BackupCenterAction>,
 ) {
     if ui_state.confirm_clear_all_crash {
-        if ui_kit::compact_button(ui, "取消").clicked() {
+        if ui_kit::compact_button(ui, crate::i18n::pick("取消", "Cancel")).clicked() {
             ui_state.confirm_clear_all_crash = false;
         }
-        if ui_kit::compact_danger_button(ui, "确认清空全部").clicked() {
+        if ui_kit::compact_danger_button(ui, crate::i18n::pick("确认清空全部", "Confirm delete all")).clicked() {
             ui_state.confirm_clear_all_crash = false;
             ui_state.confirm_delete_crash = None;
             actions.push(BackupCenterAction::ClearAllCrashDrafts);
         }
-    } else if ui_kit::compact_danger_button(ui, "清空全部草稿").clicked() {
+    } else if ui_kit::compact_danger_button(ui, crate::i18n::pick("清空全部草稿", "Delete all drafts")).clicked() {
         ui_state.clear_confirmations();
         ui_state.confirm_clear_all_crash = true;
     }
@@ -2144,26 +2144,26 @@ fn render_settings_tab(
             ui_kit::dialog_card_frame(pal).show(ui, |ui| {
                 ui.set_width((ui.available_width() - 2.0).max(200.0));
                 ui.spacing_mut().item_spacing.y = tokens::space::L;
-                ui_kit::dialog_section_title(ui, "自动备份与异常恢复保护");
+                ui_kit::dialog_section_title(ui, crate::i18n::pick("自动备份与异常恢复保护", "Automatic backups and recovery"));
 
-                ui.checkbox(&mut next.enabled, "启用定时本地增量备份");
+                ui.checkbox(&mut next.enabled, crate::i18n::pick("启用定时本地增量备份", "Enable scheduled local incremental backups"));
                 ui.label(
                     RichText::new(
-                        "按内容块去重留存增量快照，支持已保存文档与未命名文档；文档无变化时不产生磁盘写入。",
+                        crate::i18n::pick("按内容块去重留存增量快照，支持已保存文档与未命名文档；文档无变化时不产生磁盘写入。", "Deduplicate snapshots of saved and untitled workbooks. Unchanged workbooks skip disk writes."),
                     )
                     .size(tokens::text::SMALL)
                     .color(pal.text_weak),
                 );
 
                 ui.add_enabled_ui(next.enabled, |ui| {
-                    render_setting_row(ui, pal, "定时备份间隔", |ui| {
+                    render_setting_row(ui, pal, crate::i18n::pick("定时备份间隔", "Backup interval"), |ui| {
                         let choices: &[(u64, &str)] = &[
-                            (60, "1 分钟"),
-                            (180, "3 分钟"),
-                            (300, "5 分钟"),
-                            (600, "10 分钟"),
-                            (900, "15 分钟"),
-                            (1800, "30 分钟"),
+                            (60, crate::i18n::pick("1 分钟", "1 min")),
+                            (180, crate::i18n::pick("3 分钟", "3 min")),
+                            (300, crate::i18n::pick("5 分钟", "5 min")),
+                            (600, crate::i18n::pick("10 分钟", "10 min")),
+                            (900, crate::i18n::pick("15 分钟", "15 min")),
+                            (1800, crate::i18n::pick("30 分钟", "30 min")),
                         ];
                         if let Some(val) = ui_kit::dialog_segmented_pills(
                             ui,
@@ -2175,19 +2175,19 @@ fn render_settings_tab(
                     });
                 });
 
-                ui.checkbox(&mut next.on_save, "每次保存文档时自动留存一份历史快照");
+                ui.checkbox(&mut next.on_save, crate::i18n::pick("每次保存文档时自动留存一份历史快照", "Keep a snapshot whenever the workbook is saved"));
 
                 ui.separator();
 
-                ui.checkbox(&mut next.autorecover_enabled, "启用异常退出自动恢复保护");
+                ui.checkbox(&mut next.autorecover_enabled, crate::i18n::pick("启用异常退出自动恢复保护", "Enable AutoRecover"));
                 ui.add_enabled_ui(next.autorecover_enabled, |ui| {
-                    render_setting_row(ui, pal, "异常恢复草稿间隔", |ui| {
+                    render_setting_row(ui, pal, crate::i18n::pick("异常恢复草稿间隔", "Save recovery drafts every"), |ui| {
                         let choices: &[(u64, &str)] = &[
-                            (30, "30 秒"),
-                            (60, "1 分钟"),
-                            (180, "3 分钟"),
-                            (300, "5 分钟"),
-                            (600, "10 分钟"),
+                            (30, crate::i18n::pick("30 秒", "30 s")),
+                            (60, crate::i18n::pick("1 分钟", "1 min")),
+                            (180, crate::i18n::pick("3 分钟", "3 min")),
+                            (300, crate::i18n::pick("5 分钟", "5 min")),
+                            (600, crate::i18n::pick("10 分钟", "10 min")),
                         ];
                         if let Some(val) = ui_kit::dialog_segmented_pills(
                             ui,
@@ -2204,15 +2204,15 @@ fn render_settings_tab(
             ui_kit::dialog_card_frame(pal).show(ui, |ui| {
                 ui.set_width((ui.available_width() - 2.0).max(200.0));
                 ui.spacing_mut().item_spacing.y = tokens::space::L;
-                ui_kit::dialog_section_title(ui, "保留策略与空间配额");
+                ui_kit::dialog_section_title(ui, crate::i18n::pick("保留策略与空间配额", "Retention and quota"));
 
-                render_setting_row(ui, pal, "单文档最多版本数", |ui| {
+                render_setting_row(ui, pal, crate::i18n::pick("单文档最多版本数", "Versions per workbook"), |ui| {
                     let choices: &[(usize, &str)] = &[
-                        (10, "10 版"),
-                        (20, "20 版"),
-                        (50, "50 版"),
-                        (100, "100 版"),
-                        (200, "200 版"),
+                        (10, crate::i18n::pick("10 版", "10")),
+                        (20, crate::i18n::pick("20 版", "20")),
+                        (50, crate::i18n::pick("50 版", "50")),
+                        (100, crate::i18n::pick("100 版", "100")),
+                        (200, crate::i18n::pick("200 版", "200")),
                     ];
                     if let Some(val) = ui_kit::dialog_segmented_pills(
                         ui,
@@ -2223,13 +2223,13 @@ fn render_settings_tab(
                     }
                 });
 
-                render_setting_row(ui, pal, "快照保留天数", |ui| {
+                render_setting_row(ui, pal, crate::i18n::pick("快照保留天数", "Keep snapshots for"), |ui| {
                     let choices: &[(u32, &str)] = &[
-                        (7, "7 天"),
-                        (15, "15 天"),
-                        (30, "30 天"),
-                        (90, "90 天"),
-                        (0, "永久"),
+                        (7, crate::i18n::pick("7 天", "7 days")),
+                        (15, crate::i18n::pick("15 天", "15 days")),
+                        (30, crate::i18n::pick("30 天", "30 days")),
+                        (90, crate::i18n::pick("90 天", "90 days")),
+                        (0, crate::i18n::pick("永久", "Forever")),
                     ];
                     if let Some(val) =
                         ui_kit::dialog_segmented_pills(ui, Some(next.retain_days), choices)
@@ -2238,7 +2238,7 @@ fn render_settings_tab(
                     }
                 });
 
-                render_setting_row(ui, pal, "备份库总空间上限", |ui| {
+                render_setting_row(ui, pal, crate::i18n::pick("备份库总空间上限", "Storage limit"), |ui| {
                     let choices: &[(u32, &str)] = &[
                         (256, "256 MB"),
                         (512, "512 MB"),
@@ -2254,7 +2254,7 @@ fn render_settings_tab(
                 });
 
                 ui.label(
-                    RichText::new("已「收藏保护」的快照免于版本数量、保留天数和总空间配额的自动清理。")
+                    RichText::new(crate::i18n::pick("已「收藏保护」的快照免于版本数量、保留天数和总空间配额的自动清理。", "Pinned snapshots are exempt from version, age and quota cleanup."))
                         .size(tokens::text::SMALL)
                         .color(pal.text_weak),
                 );
@@ -2302,28 +2302,28 @@ fn render_storage_stats_card(
     ui_kit::dialog_card_frame(pal).show(ui, |ui| {
         ui.set_width((ui.available_width() - 2.0).max(200.0));
         ui.spacing_mut().item_spacing.y = tokens::space::L;
-        ui_kit::dialog_section_title(ui, "存储空间与去重效率");
+        ui_kit::dialog_section_title(ui, crate::i18n::pick("存储空间与去重效率", "Storage and deduplication"));
 
         // 指标概览
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(tokens::space::L, tokens::space::M);
-            render_stat_tile(ui, pal, "备份文档数", &format!("{} 份", usage.doc_count));
+            render_stat_tile(ui, pal, crate::i18n::pick("备份文档数", "Workbooks"), &crate::i18n::format_ui!("{} 份", "{}", usage.doc_count));
             render_stat_tile(
                 ui,
                 pal,
-                "历史快照数",
-                &format!("{} 版（收藏 {}）", usage.snapshot_count, usage.pinned_count),
+                crate::i18n::pick("历史快照数", "Snapshots"),
+                &crate::i18n::format_ui!("{} 版（收藏 {}）", "{} versions ({} pinned)", usage.snapshot_count, usage.pinned_count),
             );
             render_stat_tile(
                 ui,
                 pal,
-                "逻辑总大小",
+                crate::i18n::pick("逻辑总大小", "Logical size"),
                 &format_bytes(usage.total_logical_bytes),
             );
             render_stat_tile(
                 ui,
                 pal,
-                "实际磁盘占用",
+                crate::i18n::pick("实际磁盘占用", "Size on disk"),
                 &format_bytes(usage.total_stored_bytes),
             );
         });
@@ -2354,14 +2354,14 @@ fn render_storage_stats_card(
 
         ui.horizontal_wrapped(|ui| {
             let quota_label = if usage.quota_bytes > 0 {
-                format!(
-                    "配额占用：{} / {}（{:.0}%）",
+                crate::i18n::format_ui!(
+                    "配额占用：{} / {}（{:.0}%）", "Quota used · {} / {} ({:.0}%)",
                     format_bytes(usage.total_stored_bytes),
                     format_bytes(usage.quota_bytes),
                     ratio * 100.0
                 )
             } else {
-                format!("实际占用：{}", format_bytes(usage.total_stored_bytes))
+                crate::i18n::format_ui!("实际占用：{}", "Size on disk · {}", format_bytes(usage.total_stored_bytes))
             };
             ui.label(
                 RichText::new(quota_label)
@@ -2374,8 +2374,8 @@ fn render_storage_stats_card(
                     .color(pal.text_muted),
             );
             ui.label(
-                RichText::new(format!(
-                    "增量去重已节省 {}（{:.1}%）",
+                RichText::new(crate::i18n::format_ui!(
+                    "增量去重已节省 {}（{:.1}%）", "Deduplication saved {} ({:.1}%)",
                     format_bytes(usage.dedup_saved_bytes),
                     saved_pct
                 ))
@@ -2388,7 +2388,7 @@ fn render_storage_stats_card(
             render_callout_banner(
                 ui,
                 pal,
-                "已收藏保护的快照总占用已超出当前配额上限。常规过期快照已全部清理，如需进一步释放空间，请取消部分收藏或调大备份库总空间上限。",
+                crate::i18n::pick("已收藏保护的快照总占用已超出当前配额上限。常规过期快照已全部清理，如需进一步释放空间，请取消部分收藏或调大备份库总空间上限。", "Pinned snapshots exceed the quota. All expired unpinned snapshots have been removed. Unpin snapshots or increase the quota to free more space."),
                 false,
                 true,
             );
@@ -2397,7 +2397,7 @@ fn render_storage_stats_card(
         if !usage.backup_dir_display.is_empty() {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("存储路径：")
+                    RichText::new(crate::i18n::pick("存储路径：", "Storage folder"))
                         .size(tokens::text::SMALL)
                         .color(pal.text_weak),
                 );
@@ -2417,22 +2417,22 @@ fn render_storage_stats_card(
         // 维护按钮行
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(tokens::space::M, tokens::space::M);
-            if ui_kit::compact_button(ui, "立即清理过期快照")
-                .on_hover_text("按当前保留策略清理过期/超额快照并回收未引用数据块（保留已收藏快照）")
+            if ui_kit::compact_button(ui, crate::i18n::pick("立即清理过期快照", "Clean up expired snapshots"))
+                .on_hover_text(crate::i18n::pick("按当前保留策略清理过期/超额快照并回收未引用数据块（保留已收藏快照）", "Remove expired or excess snapshots and reclaim unused storage. Pinned snapshots are kept."))
                 .clicked()
             {
                 ui_state.clear_confirmations();
                 ui_state.confirm_cleanup_expired = true;
             }
-            if ui_kit::compact_button(ui, "校验并重建索引")
-                .on_hover_text("重新扫描所有快照元数据、校验完整性并重建本地目录索引")
+            if ui_kit::compact_button(ui, crate::i18n::pick("校验并重建索引", "Verify and rebuild index"))
+                .on_hover_text(crate::i18n::pick("重新扫描所有快照元数据、校验完整性并重建本地目录索引", "Verify all snapshots and rebuild the local index"))
                 .clicked()
             {
                 ui_state.clear_confirmations();
                 actions.push(BackupCenterAction::VerifyAndRebuildCatalog);
             }
-            if ui_kit::compact_button(ui, "打开本地备份文件夹")
-                .on_hover_text("在资源管理器中打开 CELLAN 本地备份存储目录")
+            if ui_kit::compact_button(ui, crate::i18n::pick("打开本地备份文件夹", "Open backup folder"))
+                .on_hover_text(crate::i18n::pick("在资源管理器中打开 CELLAN 本地备份存储目录", "Show the CELLAN backup folder in File Explorer"))
                 .clicked()
             {
                 actions.push(BackupCenterAction::OpenBackupFolder);
@@ -2451,16 +2451,16 @@ fn render_storage_stats_card(
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(
-                                "确认按当前保留策略清理过期及超额快照？已收藏保护的快照不会被删除。",
+                                crate::i18n::pick("确认按当前保留策略清理过期及超额快照？已收藏保护的快照不会被删除。", "Remove expired and excess snapshots under the current policy? Pinned snapshots will be kept."),
                             )
                             .size(tokens::text::BODY)
                             .color(pal.warn_fg),
                         );
-                        if ui_kit::compact_primary_button(ui, "确认清理").clicked() {
+                        if ui_kit::compact_primary_button(ui, crate::i18n::pick("确认清理", "Confirm cleanup")).clicked() {
                             ui_state.confirm_cleanup_expired = false;
                             actions.push(BackupCenterAction::CleanupExpired);
                         }
-                        if ui_kit::compact_button(ui, "取消").clicked() {
+                        if ui_kit::compact_button(ui, crate::i18n::pick("取消", "Cancel")).clicked() {
                             ui_state.confirm_cleanup_expired = false;
                         }
                     });

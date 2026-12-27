@@ -1367,8 +1367,6 @@ fn item36_page_setup_refedit_sheet_switch_preserves_new_sheet_sel_and_pagination
         orig_sel_end: (4, 3),
         pick_time: 0.0,
         saw_grid_press: false,
-        last_sel: (2, 1),
-        last_sel_end: (4, 3),
         return_tab: 3,
     });
     // User dragged temporarily on Sheet1 during pick before switching sheet
@@ -1395,8 +1393,6 @@ fn item36_page_setup_refedit_sheet_switch_preserves_new_sheet_sel_and_pagination
         orig_sel_end: (4, 3),
         pick_time: 0.0,
         saw_grid_press: false,
-        last_sel: (2, 1),
-        last_sel_end: (4, 3),
         return_tab: 3,
     });
     app.sheet_idx = 1;

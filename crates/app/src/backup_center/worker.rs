@@ -737,7 +737,7 @@ fn handle_cmd(
                 let vault = open_or_reuse_vault(root, cached_vault).map_err(|e| e.to_string())?;
                 if let Some(key) = untitled_key {
                     rekeyed_doc_id = vault.rekey_untitled(&key, &new_path, &title)
-                        .map_err(|e| format!("未能迁移此草稿的备份历史：{e}"))?;
+                        .map_err(|e| crate::i18n::format_ui!("未能迁移此草稿的备份历史：{e}", "Could not transfer the backup history for this draft. {e}"))?;
                 }
                 if !capture_on_save || (local_source.is_none() && !new_path.is_file()) {
                     drop(local_source);
@@ -1027,7 +1027,7 @@ fn handle_cmd(
                 if current_doc_id != target_doc_id
                     || save_target.as_ref().map(|t| t.path()) != current_path.as_deref()
                 {
-                    return Err(LoadSnapError::Other(super::RESTORE_CHANGED.into()));
+                    return Err(LoadSnapError::Other(super::restore_changed().into()));
                 }
                 let vault = open_or_reuse_vault(root, cached_vault)
                     .map_err(|e| LoadSnapError::Other(e.to_string()))?;
@@ -1039,7 +1039,7 @@ fn handle_cmd(
                     || mat.meta().snap_id != target_snap_id
                     || mat.meta().doc_key != current_doc_key
                 {
-                    return Err(LoadSnapError::Other(super::RESTORE_CHANGED.into()));
+                    return Err(LoadSnapError::Other(super::restore_changed().into()));
                 }
                 let loaded = load_verified_detached(mat.path(), password.as_deref())?;
                 let verified_pw = if sheetcore::crypto::needs_password(mat.path()) {
@@ -1217,7 +1217,7 @@ fn handle_cmd(
                 // 3) 跨格式且无法无损写回原路径时，绝不静默清空当前标签页的 `wb.path`，改为打开独立恢复副本标签。
                 if let Some(dest) = current_path {
                     if will_overwrite_disk {
-                        let target = save_target.ok_or_else(|| LoadSnapError::Other(super::RESTORE_CHANGED.into()))?;
+                        let target = save_target.ok_or_else(|| LoadSnapError::Other(super::restore_changed().into()))?;
                         target.write_export(|staged| {
                             if same_ext_overwrite {
                                 let mut reader = File::open(mat.path())?;
@@ -1228,11 +1228,12 @@ fn handle_cmd(
                                 sheetcore::xlsx::save_snapshot_to_target(&stage, *loaded)?;
                             }
                             check_restore_host(&dest)?;
-                            anyhow::ensure!(approve_write(version, dest.clone()), super::RESTORE_CHANGED);
+                            anyhow::ensure!(approve_write(version, dest.clone()), super::restore_changed());
                             // 等待前台核对期间，其他客户端仍可能发起选主或取得主持权。
                             check_restore_host(&dest)
-                        }).map_err(|e| LoadSnapError::Other(format!(
-                            "未恢复原文件（已保留恢复前保护快照）。{e:#}"
+                        }).map_err(|e| LoadSnapError::Other(crate::i18n::format_ui!(
+                            "未恢复原文件（已保留恢复前保护快照）。{e:#}",
+                            "The original file was not restored. The pre-restore backup is available. {e:#}",
                         )))?;
                         return Ok(RestorePayload::ReloadOnDisk {
                             path: dest,

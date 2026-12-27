@@ -1164,18 +1164,10 @@ impl SheetApp {
             SheetMetaKind::Hyperlink { row, col, target, tooltip } => {
                 if let Some(sh) = self.wb.sheets.get_mut(sheet) {
                     if let Some(t) = target {
-                        let is_internal = t.starts_with('#');
-                        sh.hyperlinks.insert(
-                            (row, col),
-                            sheetcore::hyperlinks::Hyperlink {
-                                target: if is_internal { String::new() } else { t.clone() },
-                                location: if is_internal { t.trim_start_matches('#').to_string() } else { String::new() },
-                                tooltip,
-                                external: !is_internal,
-                                span: (0, 0),
-                                attributes: Vec::new(),
-                            },
+                        let link = sheetcore::hyperlinks::Hyperlink::retarget(
+                            sh.hyperlinks.get(&(row, col)), &t, tooltip,
                         );
+                        sh.hyperlinks.insert((row, col), link);
                     } else {
                         sh.hyperlinks.remove(&(row, col));
                     }

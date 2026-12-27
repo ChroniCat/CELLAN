@@ -45,17 +45,17 @@ impl WorkbookWindow {
         let mut discard = false;
         ctx.show_viewport_immediate(
             self.id,
-            egui::ViewportBuilder::default().with_title("工作簿窗口 · 单元格草稿"),
+            egui::ViewportBuilder::default().with_title(crate::i18n::pick("工作簿窗口 · 单元格草稿", "Workbook window · Cell draft")),
             |ctx, _| {
                 let pal = crate::theme::palette();
                 egui::CentralPanel::default().show(ctx, |ui| {
                     crate::ui_kit::dialog_card_frame(pal).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        crate::ui_kit::dialog_section_title(ui, "工作表暂不可用");
+                        crate::ui_kit::dialog_section_title(ui, crate::i18n::pick("工作表暂不可用", "Worksheet unavailable"));
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new(format!(
-                                "{} 所在的工作表已隐藏、删除或关闭，草稿仍可复制。",
+                            egui::RichText::new(crate::i18n::format_ui!(
+                                "{} 所在的工作表已隐藏、删除或关闭，草稿仍可复制。", "The worksheet containing {} is hidden, deleted or closed. You can still copy the draft.",
                                 cell_name(self.selected.0, self.selected.1)
                             ))
                             .size(crate::ui_kit::T_SMALL)
@@ -78,10 +78,10 @@ impl WorkbookWindow {
                         });
                     });
                     crate::ui_kit::footer(ui, |ui| {
-                        if crate::ui_kit::secondary_button(ui, "丢弃草稿").clicked() {
+                        if crate::ui_kit::secondary_button(ui, crate::i18n::pick("丢弃草稿", "Discard draft")).clicked() {
                             discard = true;
                         }
-                        if crate::ui_kit::primary_button(ui, "复制草稿").clicked() {
+                        if crate::ui_kit::primary_button(ui, crate::i18n::pick("复制草稿", "Copy draft")).clicked() {
                             ctx.copy_text(input.buf.clone());
                         }
                     });
@@ -163,7 +163,7 @@ impl SheetApp {
             let Some(slot) = self.find_tab_by_uid(w.doc) else {
                 return w.show_unavailable_draft(ctx);
             };
-            let title = format!("{} · 工作簿窗口", self.tab_title(slot));
+            let title = crate::i18n::format_ui!("{} · 工作簿窗口", "{} · Workbook window", self.tab_title(slot));
             let book = match &self.workspace.tabs[slot] {
                 TabSlot::Active => &self.wb,
                 TabSlot::Parked(p) => &p.core.wb,
@@ -255,20 +255,20 @@ impl SheetApp {
                                         if std::mem::take(&mut w.focus_input) {
                                             field.request_focus();
                                         }
-                                        if crate::ui_kit::compact_button(ui, "确定").clicked()
+                                        if crate::ui_kit::compact_button(ui, crate::i18n::pick("确定", "OK")).clicked()
                                             || ui.input(|i| i.key_pressed(egui::Key::Enter))
                                         {
                                             commit = w.draft.as_ref().map(|(original, ed)| {
                                                 (original.clone(), ed.buf.clone())
                                             });
-                                        } else if crate::ui_kit::compact_button(ui, "取消").clicked()
+                                        } else if crate::ui_kit::compact_button(ui, crate::i18n::pick("取消", "Cancel")).clicked()
                                             || ui.input(|i| i.key_pressed(egui::Key::Escape))
                                         {
                                             w.draft = None;
                                         }
                                     } else {
                                         let value = input_text(book, sheet, w.selected);
-                                        if crate::ui_kit::compact_button(ui, "编辑").clicked()
+                                        if crate::ui_kit::compact_button(ui, crate::i18n::pick("编辑", "Edit")).clicked()
                                             || ui.input(|i| i.key_pressed(egui::Key::F2))
                                         {
                                             w.draft = Some((
@@ -278,14 +278,14 @@ impl SheetApp {
                                             w.focus_input = true;
                                         }
                                         ui.label(value);
-                                        if crate::ui_kit::compact_button(ui, "撤销").clicked()
+                                        if crate::ui_kit::compact_button(ui, crate::i18n::pick("撤销", "Undo")).clicked()
                                             || ui.input_mut(|i| {
                                                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)
                                             })
                                         {
                                             undo = Some(false);
                                         }
-                                        if crate::ui_kit::compact_button(ui, "重做").clicked()
+                                        if crate::ui_kit::compact_button(ui, crate::i18n::pick("重做", "Redo")).clicked()
                                             || ui.input_mut(|i| {
                                                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
                                             })
@@ -345,14 +345,14 @@ impl SheetApp {
                     {
                         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                         close = false;
-                        w.notice = "请确认或取消当前单元格编辑后再关闭窗口".into();
+                        w.notice = crate::i18n::pick("请确认或取消当前单元格编辑后再关闭窗口", "Finish or cancel the current edit before closing this window").into();
                     }
                 },
             );
             if let Some(redo) = undo {
                 let previous = self.doc_uid;
                 if self.editing.is_some() || self.editor.dv_alert.is_some() {
-                    w.notice = "请先完成主窗口中正在编辑的单元格".into();
+                    w.notice = crate::i18n::pick("请先完成主窗口中正在编辑的单元格", "Finish editing the cell in the main window first").into();
                 } else {
                     self.switch_tab(slot);
                     if self.doc_uid == w.doc {
@@ -401,10 +401,10 @@ impl SheetApp {
         input: String,
     ) -> Result<(), String> {
         if self.editing.is_some() || self.editor.dv_alert.is_some() {
-            return Err("请先完成主窗口中正在编辑的单元格".into());
+            return Err(crate::i18n::pick("请先完成主窗口中正在编辑的单元格", "Finish editing the cell in the main window first").into());
         }
         let previous = self.doc_uid;
-        let slot = self.find_tab_by_uid(doc).ok_or("工作簿已关闭")?;
+        let slot = self.find_tab_by_uid(doc).ok_or(crate::i18n::pick("工作簿已关闭", "Workbook closed"))?;
         self.switch_tab(slot);
         if self.doc_uid != doc {
             return Err(self.status.clone());
@@ -419,9 +419,9 @@ impl SheetApp {
                 .sheets
                 .iter()
                 .position(|s| s.identity == sheet && !s.hidden)
-                .ok_or("工作表已关闭或隐藏")?;
+                .ok_or(crate::i18n::pick("工作表已关闭或隐藏", "Worksheet closed or hidden"))?;
             if DraftSource::capture(&self.wb, self.wb.sheet(si), pos) != *old {
-                return Err("该单元格已被修改，请取消后重新编辑".into());
+                return Err(crate::i18n::pick("该单元格已被修改，请取消后重新编辑", "The cell has changed. Cancel and edit it again.").into());
             }
             self.sheet_idx = si;
             self.sel = pos;
@@ -487,10 +487,10 @@ impl SheetApp {
             )
             .unwrap_or(false)
         {
-            self.status = format!(
-                "已移动分页符至第 {} {}前",
+            self.status = crate::i18n::format_ui!(
+                "已移动分页符至第 {} {}前", "Page break moved before {1} {0}",
                 new + 1,
-                if horizontal { "行" } else { "列" }
+                if horizontal { crate::i18n::pick("行", "row") } else { crate::i18n::pick("列", "column") }
             );
         }
     }

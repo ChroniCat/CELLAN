@@ -229,6 +229,8 @@ impl SheetApp {
                         let a = self.editor.pick_anchor.unwrap();
                         let c = view.x.index_at(p.x);
                         let r = view.y.index_at(p.y);
+                        let (r, c) = self.caches.cf_inputs.merges.at(r, c)
+                            .map_or((r, c), |(top, left, _, _)| (top, left));
                         let new_rect = (a.0.min(r), a.1.min(c), a.0.max(r), a.1.max(c));
                         if self.editor.pick_rect != Some(new_rect) {
                             // 跨工作簿/跨表拖动时自动补限定符，同表则只写 A1 风格
@@ -1590,6 +1592,8 @@ impl SheetApp {
                     {
                         let c = view.x.index_at(p.x);
                         let r = view.y.index_at(p.y);
+                        let (r, c) = self.caches.cf_inputs.merges.at(r, c)
+                            .map_or((r, c), |(top, left, _, _)| (top, left));
                         let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
                         let pick_is_whole_axis = self.editor.pick_rect.is_some_and(|(r1, c1, r2, c2)| {
                             (r1 == 0 && r2 == 1_048_575) || (c1 == 0 && c2 == 16_383)
@@ -2161,11 +2165,12 @@ impl SheetApp {
                 if response.clicked() { ui.memory_mut(|m| m.toggle_popup(id)); }
                 if ui.memory(|m| m.is_popup_open(id)) {
                     egui::popup_below_widget(ui, id, &response, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                        ui.set_width(156.0);
                         let selected = table.totals_fns.get((self.sel.1 - table.range.1) as usize).map(String::as_str).unwrap_or("none");
                         for &(name, label) in sheetcore::table::TOTALS_FN_OPTIONS {
                             if crate::ui_kit::selectable_item(ui, selected == name, label).clicked() {
                                 self.set_table_totals_fn(name);
-                                ui.close_menu();
+                                ui.memory_mut(|m| m.close_popup());
                             }
                         }
                     });

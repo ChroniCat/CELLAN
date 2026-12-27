@@ -1371,7 +1371,7 @@ impl SheetApp {
         let pal = rc.grid_pal;
         let ov = rc.cf_map.get(&(r, c));
         let sid = sh.style_of(r, c);
-        let base_st = rc.wb.styles.get(sid);
+        let base_st = rc.wb.styles.for_display(sid);
         let preview_ov = rc.live_preview.and_then(|lp| {
             apply_live_preview_to_cell(
                 base_st,

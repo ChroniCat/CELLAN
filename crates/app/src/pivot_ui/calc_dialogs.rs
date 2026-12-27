@@ -21,6 +21,7 @@ pub(crate) struct PivotCalcFieldDialog {
     pub formula: String,
     pub selected_field_idx: usize,
     pub error_msg: Option<String>,
+    edited: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -31,6 +32,7 @@ pub(crate) struct PivotCalcItemDialog {
     pub formula: String,
     pub selected_item_idx: usize,
     pub error_msg: Option<String>,
+    edited: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +59,7 @@ impl SheetApp {
             formula: "= 0".into(),
             selected_field_idx: 0,
             error_msg: None,
+            edited: false,
         });
     }
 
@@ -76,6 +79,7 @@ impl SheetApp {
             formula: "= 0".into(),
             selected_item_idx: 0,
             error_msg: None,
+            edited: false,
         });
     }
 
@@ -311,9 +315,9 @@ impl SheetApp {
                         .show(ui, |ui| {
                             ui.label(pick("名称(N)：", "Name:"));
                             ui.horizontal(|ui| {
-                                let _ = ui_kit::singleline_edit(ui, &mut dlg.name, |te| {
+                                dlg.edited |= ui_kit::singleline_edit(ui, &mut dlg.name, |te| {
                                     te.desired_width(220.0)
-                                });
+                                }).changed();
                                 if !existing_calcs.is_empty() {
                                     let mut picked: Option<(String, String)> = None;
                                     ui_kit::combo_box_custom(
@@ -341,6 +345,7 @@ impl SheetApp {
                                         } else {
                                             format!("={cf}")
                                         };
+                                        dlg.edited = false;
                                         dlg.error_msg = None;
                                     }
                                 }
@@ -359,6 +364,7 @@ impl SheetApp {
                             )
                             .changed()
                             {
+                                dlg.edited = true;
                                 dlg.error_msg = None;
                             }
                             ui.end_row();
@@ -394,6 +400,7 @@ impl SheetApp {
                                 if resp.double_clicked() {
                                     dlg.selected_field_idx = i;
                                     append_formula_token(&mut dlg.formula, fname);
+                                    dlg.edited = true;
                                     dlg.error_msg = None;
                                 }
                             }
@@ -404,6 +411,7 @@ impl SheetApp {
                                 && let Some(fname) = all_insertable.get(dlg.selected_field_idx)
                             {
                                 append_formula_token(&mut dlg.formula, fname);
+                                dlg.edited = true;
                                 dlg.error_msg = None;
                             }
                             ui.add_space(6.0);
@@ -412,7 +420,7 @@ impl SheetApp {
                             } else {
                                 pick("添加(A)", "Add")
                             };
-                            if ui_kit::primary_button(ui, add_lbl).clicked() {
+                            if ui_kit::compact_primary_button(ui, add_lbl).clicked() {
                                 action_add_or_modify = true;
                             }
                             ui.add_space(4.0);
@@ -448,7 +456,9 @@ impl SheetApp {
                 let (ok_clicked, close_clicked) =
                     ui_kit::footer_ok_cancel(ui, pick("确定", "OK"), true, pick("关闭", "Close"));
                 if ok_clicked {
-                    action_add_or_modify = true;
+                    // Add resets the form to a suggested name and "= 0".
+                    // OK only submits a new edit, never that untouched template.
+                    action_add_or_modify = dlg.edited;
                     close_now = true;
                 }
                 if close_clicked {
@@ -456,10 +466,10 @@ impl SheetApp {
                 }
             });
 
-        if action_delete
-            && let Some(pos) = existing_pos
-            && !self.edit_blocked()
-        {
+        let existing_pos = existing_calcs.iter().position(|(n, _)| n.eq_ignore_ascii_case(dlg.name.trim()));
+        if (action_delete || action_add_or_modify) && self.pivot_fields_edit_blocked(pidx) {
+            close_now = false;
+        } else if action_delete && let Some(pos) = existing_pos {
             self.capture_pivot_undo_before();
             let value_fields = self.wb.pivots[pidx].spec.values.len();
             let removed = self.wb.pivots[pidx].options.remove_calc_field(pos, value_fields).0;
@@ -471,8 +481,9 @@ impl SheetApp {
                 format!("字段{next_n}")
             };
             dlg.formula = "= 0".into();
+            dlg.edited = false;
             dlg.error_msg = None;
-        } else if action_add_or_modify && !self.edit_blocked() {
+        } else if action_add_or_modify {
             let cname = dlg.name.trim().to_string();
             let raw_f = dlg.formula.trim().trim_start_matches('=').trim().to_string();
             if cname.is_empty() {
@@ -512,23 +523,17 @@ impl SheetApp {
                 } else {
                     self.capture_pivot_undo_before();
                     let list = &mut self.wb.pivots[pidx].options.calc_fields;
-                    if let Some(pos) = existing_pos {
+                    let label = if let Some(pos) = existing_pos {
                         list[pos] = (cname.clone(), raw_f);
-                        self.recompute_pivot_by_id(
-                            dlg.pivot_id,
-                            &format!("修改计算字段「{cname}」"),
-                            true,
-                        );
+                        format!("修改计算字段「{cname}」")
                     } else {
                         list.push((cname.clone(), raw_f));
-                        self.recompute_pivot_by_id(
-                            dlg.pivot_id,
-                            &format!("插入计算字段「{cname}」"),
-                            true,
-                        );
-                    }
-                    dlg.error_msg = None;
-                    if !close_now {
+                        format!("插入计算字段「{cname}」")
+                    };
+                    if !self.recompute_pivot_by_id_checked(dlg.pivot_id, &label, true) {
+                        close_now = false;
+                    } else if !close_now {
+                        dlg.error_msg = None;
                         let next_n = self.wb.pivots[pidx].options.calc_fields.len() + 1;
                         dlg.name = if en {
                             format!("Field{next_n}")
@@ -536,6 +541,7 @@ impl SheetApp {
                             format!("字段{next_n}")
                         };
                         dlg.formula = "= 0".into();
+                        dlg.edited = false;
                     }
                 }
             }
@@ -629,9 +635,9 @@ impl SheetApp {
                         .show(ui, |ui| {
                             ui.label(pick("名称(N)：", "Name:"));
                             ui.horizontal(|ui| {
-                                let _ = ui_kit::singleline_edit(ui, &mut dlg.name, |te| {
+                                dlg.edited |= ui_kit::singleline_edit(ui, &mut dlg.name, |te| {
                                     te.desired_width(240.0)
-                                });
+                                }).changed();
                                 if !existing_items.is_empty() {
                                     let mut picked: Option<(String, String)> = None;
                                     ui_kit::combo_box_custom(
@@ -659,6 +665,7 @@ impl SheetApp {
                                         } else {
                                             format!("={ce}")
                                         };
+                                        dlg.edited = false;
                                         dlg.error_msg = None;
                                     }
                                 }
@@ -677,6 +684,7 @@ impl SheetApp {
                             )
                             .changed()
                             {
+                                dlg.edited = true;
                                 dlg.error_msg = None;
                             }
                             ui.end_row();
@@ -727,6 +735,7 @@ impl SheetApp {
                                     if resp.double_clicked() {
                                         dlg.selected_item_idx = i;
                                         append_item_token(&mut dlg.formula, &axis_fields[dlg.axis_field_idx].0, it_lbl, &shared_items);
+                                        dlg.edited = true;
                                         dlg.error_msg = None;
                                     }
                                 }
@@ -739,6 +748,7 @@ impl SheetApp {
                                 && let Some(it) = field_items.get(dlg.selected_item_idx)
                             {
                                 append_item_token(&mut dlg.formula, &axis_fields[dlg.axis_field_idx].0, it, &shared_items);
+                                dlg.edited = true;
                                 dlg.error_msg = None;
                             }
                             ui.add_space(6.0);
@@ -747,7 +757,7 @@ impl SheetApp {
                             } else {
                                 pick("添加(A)", "Add")
                             };
-                            if ui_kit::primary_button(ui, add_lbl).clicked() {
+                            if ui_kit::compact_primary_button(ui, add_lbl).clicked() {
                                 action_add_or_modify = true;
                             }
                             ui.add_space(4.0);
@@ -783,7 +793,7 @@ impl SheetApp {
                 let (ok_clicked, close_clicked) =
                     ui_kit::footer_ok_cancel(ui, pick("确定", "OK"), true, pick("关闭", "Close"));
                 if ok_clicked {
-                    action_add_or_modify = true;
+                    action_add_or_modify = dlg.edited;
                     close_now = true;
                 }
                 if close_clicked {
@@ -791,10 +801,10 @@ impl SheetApp {
                 }
             });
 
-        if action_delete
-            && let Some(pos) = existing_pos
-            && !self.edit_blocked()
-        {
+        let existing_pos = existing_items.iter().position(|(n, _)| n.eq_ignore_ascii_case(dlg.name.trim()));
+        if (action_delete || action_add_or_modify) && self.pivot_fields_edit_blocked(pidx) {
+            close_now = false;
+        } else if action_delete && let Some(pos) = existing_pos {
             self.capture_pivot_undo_before();
             let removed = self.wb.pivots[pidx].options.calc_items.remove(pos).0;
             self.wb.pivots[pidx]
@@ -809,8 +819,9 @@ impl SheetApp {
                 format!("公式{next_n}")
             };
             dlg.formula = "= 0".into();
+            dlg.edited = false;
             dlg.error_msg = None;
-        } else if action_add_or_modify && !self.edit_blocked() {
+        } else if action_add_or_modify {
             let cname = dlg.name.trim().to_string();
             let raw_f = dlg.formula.trim().trim_start_matches('=').trim().to_string();
             if cname.is_empty() {
@@ -829,23 +840,17 @@ impl SheetApp {
             } else {
                 self.capture_pivot_undo_before();
                 let list = &mut self.wb.pivots[pidx].options.calc_items;
-                if let Some(pos) = existing_pos {
+                let label = if let Some(pos) = existing_pos {
                     list[pos] = (cname.clone(), raw_f);
-                    self.recompute_pivot_by_id(
-                        dlg.pivot_id,
-                        &format!("修改计算项「{cname}」"),
-                        true,
-                    );
+                    format!("修改计算项「{cname}」")
                 } else {
                     list.push((cname.clone(), raw_f));
-                    self.recompute_pivot_by_id(
-                        dlg.pivot_id,
-                        &format!("插入计算项「{cname}」"),
-                        true,
-                    );
-                }
-                dlg.error_msg = None;
-                if !close_now {
+                    format!("插入计算项「{cname}」")
+                };
+                if !self.recompute_pivot_by_id_checked(dlg.pivot_id, &label, true) {
+                    close_now = false;
+                } else if !close_now {
+                    dlg.error_msg = None;
                     let next_n = self.wb.pivots[pidx].options.calc_items.len() + 1;
                     dlg.name = if en {
                         format!("Formula{next_n}")
@@ -853,6 +858,7 @@ impl SheetApp {
                         format!("公式{next_n}")
                     };
                     dlg.formula = "= 0".into();
+                    dlg.edited = false;
                 }
             }
         }

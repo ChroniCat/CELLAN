@@ -890,7 +890,7 @@ impl crate::SheetApp {
             .unwrap_or(self.sheet_idx);
         let (r, c) = self.editor.edit_sel.unwrap_or(self.sel);
         let sid = self.wb.sheet(si).style_of(r, c);
-        self.wb.styles.get(sid).clone()
+        self.wb.styles.for_display(sid).clone()
     }
 
     /// Return the font style & mixed flags that Ribbon font controls should display.
@@ -922,7 +922,7 @@ impl crate::SheetApp {
         if !self.is_inline_rich_editing() {
             return false;
         }
-        let clamped = size.clamp(6.0, 72.0);
+        let clamped = size.clamp(6.0, 409.0);
         let cell_st = self.editing_cell_style();
         if let Some(ed) = self.editing.as_mut() {
             ed.apply_inline_format(&cell_st, |r| r.size = Some(clamped))
@@ -940,7 +940,7 @@ impl crate::SheetApp {
         if let Some(ed) = self.editing.as_mut() {
             ed.apply_inline_format(&cell_st, |r| {
                 let cur = r.size.unwrap_or(eff_cell_size);
-                r.size = Some((cur + delta).clamp(6.0, 72.0));
+                r.size = Some(crate::cell_edit_ops::stepped_font_size(cur, delta));
             })
         } else {
             false
@@ -1033,7 +1033,7 @@ impl crate::SheetApp {
             let cell_st = self.editing_cell_style();
             let target_font = want_font.then(|| normalized_font_for_run(&st.font, &cell_st));
             let target_u = st.underline || st.double_underline;
-            let target_sz = st.size.clamp(6.0, 72.0);
+            let target_sz = st.size.clamp(6.0, 409.0);
             if want_color {
                 self.clipboard.last_font_color = st.color;
                 self.push_recent_color(st.color);

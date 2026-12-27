@@ -509,7 +509,7 @@ impl SheetApp {
                         self.app.recovery_saved_gen.insert(res.doc_uid, res.doc_gen);
                     }
                     Some(e) => {
-                        self.status = format!("自动恢复草稿未写入，本轮修改仍需保存：{e}");
+                        self.status = crate::i18n::format_ui!("自动恢复草稿未写入，本轮修改仍需保存：{e}", "AutoRecover could not save a draft. Save your changes manually. {e}");
                         self.app.recovery_last_tick = std::time::Instant::now();
                     }
                 }
@@ -834,7 +834,7 @@ impl SheetApp {
             self.app.recovery_worker = None;
             self.app.recovery_inflight_gen.clear();
             self.app.recovery_last_tick = now;
-            self.status = "自动恢复线程中断，稍后重试".into();
+            self.status = crate::i18n::pick("自动恢复线程中断，稍后重试", "AutoRecover interrupted. Retrying later.").into();
             ctx.request_repaint_after(interval);
         }
     }
@@ -854,10 +854,10 @@ impl SheetApp {
                 );
                 self.set_notice(NoticeBanner {
                     level: NoticeLevel::Warn,
-                    title: format!("检测到 {count} 份未正常保存的自动恢复草稿"),
-                    detail: "程序上次异常退出前已在独立恢复区保存副本，点击查看可恢复或清理。"
+                    title: crate::i18n::format_ui!("检测到 {count} 份未正常保存的自动恢复草稿", "Found {count} unsaved drafts"),
+                    detail: crate::i18n::pick("程序上次异常退出前已在独立恢复区保存副本，点击查看可恢复或清理。", "Copies were saved before the last unexpected shutdown. Review them to recover or remove drafts.")
                         .into(),
-                    actions: vec![("打开备份中心".into(), NoticeAction::OpenRecovery)],
+                    actions: vec![(crate::i18n::pick("打开备份中心", "Open Backup Center").into(), NoticeAction::OpenRecovery)],
                     tag: Some("recovery"),
                     target_doc_uid: None,
                 });
@@ -875,7 +875,7 @@ impl SheetApp {
         let result = match pending.rx.try_recv() {
             Ok(result) => result,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(_) => Err(anyhow::anyhow!("恢复读取线程已中断")),
+            Err(_) => Err(anyhow::anyhow!(crate::i18n::pick("恢复读取线程已中断", "Recovery thread stopped"))),
         };
         let PendingRestore { entry, uid, .. } = self.app.recovery_open.take().unwrap();
         let from_backup_center = self.app.backup_center.take_pending_crash_restore();
@@ -889,7 +889,7 @@ impl SheetApp {
                 }
             }
             Err(error) => {
-                let msg = format!("无法读取恢复副本（已保留草稿）：{error:#}");
+                let msg = crate::i18n::format_ui!("无法读取恢复副本（已保留草稿）：{error:#}", "Could not load the recovery copy. Draft retained. {error:#}");
                 self.status = msg.clone();
                 if from_backup_center {
                     self.app.backup_center.reopen_crash_error(msg);
@@ -916,10 +916,10 @@ impl SheetApp {
                 self.recalc_all_and_deps_adaptive();
                 self.set_notice(NoticeBanner {
                     level: NoticeLevel::Info,
-                    title: format!("已恢复「{}」", entry.title),
-                    detail: "当前已作为未保存副本打开，请核对内容后点击「另存为」保存到正式位置。"
+                    title: crate::i18n::format_ui!("已恢复「{}」", "Recovered “{}”", entry.title),
+                    detail: crate::i18n::pick("当前已作为未保存副本打开，请核对内容后点击「另存为」保存到正式位置。", "This is an unsaved copy. Check its contents and choose Save As to save it.")
                         .into(),
-                    actions: vec![("另存为".into(), NoticeAction::SaveAs)],
+                    actions: vec![(crate::i18n::pick("另存为", "Save As").into(), NoticeAction::SaveAs)],
                     tag: Some("recovered"),
                     target_doc_uid: Some(uid),
                 });
@@ -942,7 +942,7 @@ impl SheetApp {
         let mut confirm_all = ctx.data(|d| d.get_temp::<bool>(confirm_all_id).unwrap_or(false));
         let mut confirm_one = ctx.data(|d| d.get_temp::<String>(confirm_one_id));
         let draft_count = self.app.recovery_orphans.len();
-        let count_pill = (draft_count > 0).then(|| format!("{draft_count} 份"));
+        let count_pill = (draft_count > 0).then(|| crate::i18n::format_ui!("{draft_count} 份", "{draft_count} drafts"));
 
         ui_kit::left_side_panel_card("document_recovery", 356.0, 290.0..=520.0)
             .fill(pal.surface_subtle())
@@ -1000,8 +1000,8 @@ impl SheetApp {
                                         ui.spinner();
                                         ui.add(
                                             egui::Label::new(
-                                                egui::RichText::new(format!(
-                                                    "正在读取「{}」…",
+                                                egui::RichText::new(crate::i18n::format_ui!(
+                                                    "正在读取「{}」…", "Loading “{}”…",
                                                     pending.entry.title
                                                 ))
                                                 .font(ui_kit::medium_in(ui.ctx(), 13.0))
@@ -1013,7 +1013,7 @@ impl SheetApp {
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(
-                                                "正在独立线程中校验并加载恢复副本，不会改动原文件。",
+                                                crate::i18n::pick("正在独立线程中校验并加载恢复副本，不会改动原文件。", "Checking and loading the recovery copy in the background. The original file will stay unchanged."),
                                             )
                                             .size(11.0)
                                             .color(pal.text_weak),
@@ -1058,14 +1058,14 @@ impl SheetApp {
                                             true,
                                         );
                                         ui.label(
-                                            egui::RichText::new("当前没有待恢复的草稿")
+                                            egui::RichText::new(crate::i18n::pick("当前没有待恢复的草稿", "No drafts to recover"))
                                                 .font(ui_kit::medium_in(ui.ctx(), 14.0))
                                                 .color(pal.text),
                                         );
                                         ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(
-                                                    "所有未保存的工作簿恢复副本均已妥善处理或清理。",
+                                                    crate::i18n::pick("所有未保存的工作簿恢复副本均已妥善处理或清理。", "All recovery copies have been handled or removed."),
                                                 )
                                                 .size(11.0)
                                                 .color(pal.text_weak),
@@ -1073,7 +1073,7 @@ impl SheetApp {
                                             .wrap(),
                                         );
                                         ui.add_space(4.0);
-                                        if ui_kit::compact_button(ui, "关闭").clicked() {
+                                        if ui_kit::compact_button(ui, crate::i18n::pick("关闭", "Close")).clicked() {
                                             open = false;
                                         }
                                     });
@@ -1102,19 +1102,19 @@ impl SheetApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             if confirm_all {
-                                if ui_kit::compact_danger_solid_button(ui, "确认清空全部")
-                                    .on_hover_text("再次点击将永久删除所有未保存恢复草稿")
+                                if ui_kit::compact_danger_solid_button(ui, crate::i18n::pick("确认清空全部", "Confirm delete all"))
+                                    .on_hover_text(crate::i18n::pick("再次点击将永久删除所有未保存恢复草稿", "Click again to permanently delete all recovery drafts"))
                                     .clicked()
                                 {
                                     discard_all = true;
                                     confirm_all = false;
                                     confirm_one = None;
                                 }
-                                if ui_kit::compact_button(ui, "取消").clicked() {
+                                if ui_kit::compact_button(ui, crate::i18n::pick("取消", "Cancel")).clicked() {
                                     confirm_all = false;
                                 }
-                            } else if ui_kit::compact_danger_button(ui, "全部清理")
-                                .on_hover_text("永久清除以下全部待恢复草稿（需二次确认）")
+                            } else if ui_kit::compact_danger_button(ui, crate::i18n::pick("全部清理", "Delete all"))
+                                .on_hover_text(crate::i18n::pick("永久清除以下全部待恢复草稿（需二次确认）", "Permanently delete all recovery drafts below after confirmation"))
                                 .clicked()
                             {
                                 confirm_all = true;
@@ -1123,7 +1123,7 @@ impl SheetApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui_kit::compact_button(ui, "稍后处理").clicked() {
+                                    if ui_kit::compact_button(ui, crate::i18n::pick("稍后处理", "Later")).clicked() {
                                         open = false;
                                     }
                                 },
@@ -1188,14 +1188,14 @@ impl SheetApp {
                                             ui.set_width((card_outer_w - 25.0).max(60.0));
                                             ui.spacing_mut().item_spacing.y = 3.0;
                                             ui.label(
-                                                egui::RichText::new("检测到异常退出前的自动恢复草稿")
+                                                egui::RichText::new(crate::i18n::pick("检测到异常退出前的自动恢复草稿", "Recovered drafts from an unexpected shutdown"))
                                                     .font(ui_kit::medium_in(ui.ctx(), 12.0))
                                                     .color(pal.warn_fg),
                                             );
                                             ui.add(
                                                 egui::Label::new(
                                                     egui::RichText::new(
-                                                        "以下副本保存在独立恢复目录中，未覆盖任何原文件。可恢复查看后另存为正式文件。",
+                                                        crate::i18n::pick("以下副本保存在独立恢复目录中，未覆盖任何原文件。可恢复查看后另存为正式文件。", "These copies were saved separately. Review them and use Save As to keep them. The originals are unchanged."),
                                                     )
                                                     .size(11.0)
                                                     .color(pal.text_weak),
@@ -1327,18 +1327,18 @@ impl SheetApp {
                                                             if crate::i18n::is_en() {
                                                                 format!("Original: {p}")
                                                             } else {
-                                                                format!("原路径：{p}")
+                                                                crate::i18n::format_ui!("原路径：{p}", "Original path · {p}")
                                                             },
                                                             p.clone(),
                                                         ),
                                                         None => (
                                                             crate::i18n::pick(
-                                                                "未命名新建工作簿",
+                                                                crate::i18n::pick("未命名新建工作簿", "Untitled workbook"),
                                                                 "Untitled New Workbook",
                                                             )
                                                             .into(),
                                                             crate::i18n::pick(
-                                                                "恢复前尚未保存到磁盘的新建工作簿",
+                                                                crate::i18n::pick("恢复前尚未保存到磁盘的新建工作簿", "This new workbook had never been saved to disk."),
                                                                 "Unsaved new workbook before recovery",
                                                             )
                                                             .into(),
@@ -1385,7 +1385,7 @@ impl SheetApp {
                                                             ui.spacing_mut().item_spacing.y = 5.0;
                                                             ui.label(
                                                                 egui::RichText::new(
-                                                                    "该恢复副本受打开密码保护，请输入密码：",
+                                                                    crate::i18n::pick("该恢复副本受打开密码保护，请输入密码：", "Enter the password to open this recovery copy"),
                                                                 )
                                                                 .size(11.0)
                                                                 .color(pal.warn_fg),
@@ -1394,7 +1394,7 @@ impl SheetApp {
                                                                 ui,
                                                                 ("rec_pw", idx),
                                                                 pw,
-                                                                "输入工作簿密码",
+                                                                crate::i18n::pick("输入工作簿密码", "Workbook password"),
                                                             );
                                                             if !err.is_empty() {
                                                                 ui.add(
@@ -1407,7 +1407,7 @@ impl SheetApp {
                                                                 );
                                                             }
                                                             let submitted = ui_kit::text_edit_enter_submitted(ui, &pw_resp);
-                                                            if ui_kit::compact_primary_button(ui, "解密并恢复").clicked()
+                                                            if ui_kit::compact_primary_button(ui, crate::i18n::pick("解密并恢复", "Unlock and recover")).clicked()
                                                                 || submitted
                                                             {
                                                                 restore_idx = Some(idx);
@@ -1430,7 +1430,7 @@ impl SheetApp {
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 6.0;
                                                     if !confirming_this
-                                                        && ui_kit::compact_primary_button(ui, "恢复打开")
+                                                        && ui_kit::compact_primary_button(ui, crate::i18n::pick("恢复打开", "Recover"))
                                                             .clicked()
                                                     {
                                                         restore_idx = Some(idx);
@@ -1442,25 +1442,25 @@ impl SheetApp {
                                                         |ui| {
                                                             ui.spacing_mut().item_spacing.x = 6.0;
                                                             if confirming_this {
-                                                                if ui_kit::compact_button(ui, "取消")
+                                                                if ui_kit::compact_button(ui, crate::i18n::pick("取消", "Cancel"))
                                                                     .clicked()
                                                                 {
                                                                     confirm_one = None;
                                                                 }
                                                                 if ui_kit::compact_danger_solid_button(
-                                                                    ui, "确认删除",
+                                                                    ui, crate::i18n::pick("确认删除", "Confirm deletion"),
                                                                 )
                                                                 .on_hover_text(
-                                                                    "确认永久删除此条自动恢复草稿",
+                                                                    crate::i18n::pick("确认永久删除此条自动恢复草稿", "Permanently delete this recovery draft"),
                                                                 )
                                                                 .clicked()
                                                                 {
                                                                     discard_idx = Some(idx);
                                                                     confirm_one = None;
                                                                 }
-                                                            } else if ui_kit::compact_danger_button(ui, "删除")
+                                                            } else if ui_kit::compact_danger_button(ui, crate::i18n::pick("删除", "Delete"))
                                                             .on_hover_text(
-                                                                "永久删除此条自动恢复草稿（需二次确认）",
+                                                                crate::i18n::pick("永久删除此条自动恢复草稿（需二次确认）", "Permanently delete this recovery draft after confirmation"),
                                                             )
                                                             .clicked()
                                                             {
@@ -1486,7 +1486,7 @@ impl SheetApp {
                 .map(|(_, value, _)| value.clone());
             match PendingRestore::start(entry, password, ctx.clone()) {
                 Ok(task) => self.app.recovery_open = Some(task),
-                Err(e) => self.status = format!("无法启动恢复读取（已保留草稿）：{e}"),
+                Err(e) => self.status = crate::i18n::format_ui!("无法启动恢复读取（已保留草稿）：{e}", "Could not start recovery. Draft retained. {e}"),
             }
         } else if let Some(idx) = discard_idx.filter(|_| open) {
             self.app.recovery_scan.invalidate_inflight();
@@ -1530,7 +1530,7 @@ impl SheetApp {
 
 fn format_recovery_age(saved_unix_secs: u64) -> String {
     if saved_unix_secs == 0 {
-        return "自动恢复草稿".into();
+        return crate::i18n::pick("自动恢复草稿", "AutoRecover draft").into();
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1538,13 +1538,13 @@ fn format_recovery_age(saved_unix_secs: u64) -> String {
         .unwrap_or(0);
     let diff = now.saturating_sub(saved_unix_secs);
     if diff < 60 {
-        "刚刚保存".into()
+        crate::i18n::pick("刚刚保存", "Saved just now").into()
     } else if diff < 3600 {
-        format!("{} 分钟前保存", diff / 60)
+        crate::i18n::format_ui!("{} 分钟前保存", "Saved {} min ago", diff / 60)
     } else if diff < 86400 {
-        format!("{} 小时前保存", diff / 3600)
+        crate::i18n::format_ui!("{} 小时前保存", "Saved {} h ago", diff / 3600)
     } else {
-        format!("{} 天前保存", diff / 86400)
+        crate::i18n::format_ui!("{} 天前保存", "Saved {} d ago", diff / 86400)
     }
 }
 

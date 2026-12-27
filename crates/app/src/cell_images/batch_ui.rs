@@ -259,8 +259,8 @@ impl BatchImageToolsDialog {
         self.export_error.clear();
     }
 
-    pub(crate) fn set_commit_error(&mut self, msg: String) {
-        match BatchImageTab::from_u8(self.tab) {
+    pub(crate) fn set_commit_error(&mut self, origin: BatchImageTab, msg: String) {
+        match origin {
             BatchImageTab::MatchInsert => {
                 self.match_error = msg;
                 self.match_notice.clear();
@@ -275,8 +275,8 @@ impl BatchImageToolsDialog {
         }
     }
 
-    pub(crate) fn set_commit_success(&mut self, msg: String) {
-        match BatchImageTab::from_u8(self.tab) {
+    pub(crate) fn set_commit_success(&mut self, origin: BatchImageTab, msg: String) {
+        match origin {
             BatchImageTab::MatchInsert => {
                 self.match_error.clear();
                 self.match_notice = msg;
@@ -2041,4 +2041,36 @@ fn opt_col_selector_combo(
             });
     });
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_commit_feedback_belongs_to_original_image_tool() {
+        let _env = crate::test_env::TestEnv::new("image-tool-result-owner");
+        let app = crate::SheetApp::new_with_context(&egui::Context::default(), None);
+        let view = BatchImageView {
+            doc_uid: app.doc_uid,
+            wb_epoch: app.workspace.wb_epoch,
+            book: &app.wb,
+            sheet: 0,
+            active: (0, 0),
+            sel_rects: &[],
+            selected_pics: &[],
+            finish_pending_calc: false,
+            in_collab: false,
+            can_float_cells: true,
+            room_lost: false,
+        };
+        let mut dialog = BatchImageToolsDialog::new(BatchImageTab::MatchInsert, &view);
+        dialog.switch_tab(BatchImageTab::Export, &view);
+        dialog.set_commit_error(BatchImageTab::Convert, "stale".into());
+        dialog.set_commit_success(BatchImageTab::MatchInsert, "done".into());
+        assert_eq!(dialog.convert_error, "stale");
+        assert_eq!(dialog.match_notice, "done");
+        assert!(dialog.export_error.is_empty());
+        assert_eq!(dialog.tab, BatchImageTab::Export as u8);
+    }
 }

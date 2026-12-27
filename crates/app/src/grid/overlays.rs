@@ -76,6 +76,34 @@ pub(super) fn paint_cross_sheet_trace_icon(
     }
 }
 
+/// Use the same pane as the painted cells, including the trailing edge of the
+/// last frozen row/column. A scrolled-away body cell must not alias a frozen one.
+fn trace_bounds(view: &GridViewport<'_>, (r1, c1, r2, c2): CellRect) -> Option<Rect> {
+    let bounds = |axis: &geometry::PaneAxis<'_>, first, last| {
+        let mut lo = axis.position(first);
+        let mut hi = axis.end_position(last);
+        if !view.split && axis.frozen_index > 0 {
+            if first >= axis.frozen_index {
+                lo = lo.max(axis.body_start);
+            } else if last >= axis.frozen_index {
+                hi = hi.max(axis.body_start);
+            }
+        }
+        (lo, hi)
+    };
+    let (left, right) = bounds(&view.x, c1, c2);
+    let (top, bottom) = bounds(&view.y, r1, r2);
+    let rect = Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom));
+    rect.is_positive().then_some(rect)
+}
+
+fn cross_trace_anchor(view: &GridViewport<'_>, clip: Rect, (r, c): (u32, u32)) -> Option<egui::Pos2> {
+    // Cull before clamping the icon to the viewport. Otherwise a million-row
+    // scroll turns a 30px connector into millions of off-screen dash segments.
+    let center = trace_bounds(view, (r, c, r, c))?.center();
+    clip.contains(center).then_some(center)
+}
+
 impl SheetApp {
     pub(super) fn draw_collaborators(&mut self, ui: &mut egui::Ui, surface: &GridSurface) {
         let view = surface.view;
@@ -638,14 +666,13 @@ impl SheetApp {
             let tp = painter.with_clip_rect(clip);
             let col = canvas_pal.info_fg;
             for &(from, to) in &self.doc.analysis.trace_arrows {
-                let (sx0, sy0) = (view.x.body(from.1), view.y.body(from.0));
-                let (sx1, sy1) = (view.x.body(from.3 + 1), view.y.body(from.2 + 1));
-                let (tx0, ty0) = (view.x.body(to.1), view.y.body(to.0));
-                let (tx1, ty1) = (view.x.body(to.1 + 1), view.y.body(to.0 + 1));
-                let sc = ((sx0 + sx1) * 0.5, (sy0 + sy1) * 0.5);
-                let tc = ((tx0 + tx1) * 0.5, (ty0 + ty1) * 0.5);
-                let (ax, ay) = edge_point(sx0, sy0, sx1, sy1, tc.0, tc.1);
-                let (bx, by) = edge_point(tx0, ty0, tx1, ty1, sc.0, sc.1);
+                let Some(src) = trace_bounds(view, from) else { continue };
+                let Some(dst) = trace_bounds(view, (to.0, to.1, to.0, to.1)) else { continue };
+                let edge = |rect: Rect, other: egui::Pos2| {
+                    edge_point(rect.left(), rect.top(), rect.right(), rect.bottom(), other.x, other.y)
+                };
+                let (ax, ay) = edge(src, dst.center());
+                let (bx, by) = edge(dst, src.center());
                 let a = egui::pos2(ax, ay);
                 let b = egui::pos2(bx, by);
                 if !clip.intersects(Rect::from_two_pos(a, b).expand(18.0)) {
@@ -690,19 +717,14 @@ impl SheetApp {
             let is_hc = canvas_pal.theme == theme::AppTheme::HighContrast;
             let mut open_cross: Option<((u32, u32), Vec<(usize, u32, u32, u32, u32)>)> = None;
             for (idx, &(cell_rc, ref targets)) in self.doc.analysis.cross_sheet_traces.iter().enumerate() {
-                let cx = view.x.body(cell_rc.1) + cols.size(cell_rc.1) * 0.5;
-                let cy = view.y.body(cell_rc.0) + rows.size(cell_rc.0) * 0.5;
+                let Some(target_pt) = cross_trace_anchor(view, clip, cell_rc) else { continue };
                 let icon_center = egui::pos2(
-                    (cx - 30.0).max(origin.x + head_w + 14.0),
-                    (cy - 18.0).max(origin.y + hh + 12.0),
+                    (target_pt.x - 30.0).max(clip.left() + 14.0),
+                    (target_pt.y - 18.0).max(clip.top() + 12.0),
                 );
                 let icon_rect = Rect::from_center_size(icon_center, Vec2::new(18.0, 14.0));
-                let target_pt = egui::pos2(cx, cy);
-                if !clip.intersects(icon_rect.union(Rect::from_center_size(target_pt, Vec2::splat(8.0)))) {
-                    continue;
-                }
                 let icon_id = ui.make_persistent_id(("cross_trace_icon", idx));
-                let ir = ui.interact(icon_rect.expand(3.0), icon_id, Sense::click());
+                let ir = ui.interact(icon_rect.expand(3.0).intersect(clip), icon_id, Sense::click());
                 if ir.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -784,6 +806,31 @@ impl SheetApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_anchors_follow_frozen_panes_and_cull_million_row_connectors() {
+        let cols = sheetcore::layout::Axis::new(80.0);
+        let rows = sheetcore::layout::Axis::new(20.0);
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let clip = Rect::from_min_max(egui::pos2(40.0, 20.0), rect.max);
+        for offset in [50_000, 1_000_000] {
+            let view = GridViewport::new(
+                rect, clip.min.to_vec2(), egui::pos2(120.0, 40.0), (&cols, &rows),
+                (1, 1), egui::vec2(160.0, rows.pos(offset)), Vec2::ZERO, false, None, 1.0,
+            );
+            assert_eq!(trace_bounds(&view, (0, 0, 0, 0)).unwrap().max, egui::pos2(120.0, 40.0));
+            assert_eq!(cross_trace_anchor(&view, clip, (0, 0)), Some(egui::pos2(80.0, 30.0)));
+            assert_eq!(cross_trace_anchor(&view, clip, (offset + 1, 3)), Some(egui::pos2(160.0, 50.0)));
+            assert_eq!(cross_trace_anchor(&view, clip, (1, 3)), None);
+            assert_eq!(cross_trace_anchor(&view, clip, (offset, 3)), None);
+
+            let scrolled = GridViewport::new(
+                rect, clip.min.to_vec2(), clip.min, (&cols, &rows),
+                (0, 0), egui::vec2(0.0, rows.pos(offset)), Vec2::ZERO, false, None, 1.0,
+            );
+            assert_eq!(cross_trace_anchor(&scrolled, clip, (0, 0)), None);
+        }
+    }
 
     #[test]
     fn cross_sheet_trace_icon_paints_cleanly_across_all_themes_and_hover_states() {

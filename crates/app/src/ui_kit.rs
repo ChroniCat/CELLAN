@@ -1420,7 +1420,9 @@ pub(crate) fn apply_widget_visuals(v: &mut egui::Visuals, pal: crate::theme::The
     v.window_shadow = dialog_shadow(pal);
     v.extreme_bg_color = pal.grid_bg;
     v.faint_bg_color = pal.hover;
-    v.override_text_color = if dark { Some(pal.text) } else { None };
+    // Let egui derive weak hint colors from the foreground instead of forcing every
+    // unstyled text span (including placeholders) to use the regular foreground.
+    v.override_text_color = None;
     v.widgets.noninteractive.bg_fill = pal.card_bg;
     v.widgets.noninteractive.weak_bg_fill = pal.card_bg;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.card_border);
@@ -2788,6 +2790,22 @@ fn footer_separator(ui: &mut egui::Ui) {
         Stroke::new(1.0_f32, crate::theme::palette().card_border),
     );
     ui.add_space(12.0);
+}
+
+/// Keep the standard action row outside the scroll area on short screens.
+/// The parent dialog opts out of scrolling so its body height is bounded.
+pub(crate) fn body_above_footer(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let reserved = 22.0 + 32.0 + ui.spacing().item_spacing.y;
+    egui::ScrollArea::vertical()
+        .id_salt("body_above_footer")
+        .max_height((ui.available_height() - reserved).max(1.0))
+        .min_scrolled_height(0.0)
+        .auto_shrink([false, true])
+        .animated(false)
+        .show(ui, |ui| {
+            add(ui);
+            scroll_to_focused_control(ui);
+        });
 }
 
 /// 对话框底部的按钮行（右对齐，统一 12px 呼吸留白与细分割线）
@@ -6794,6 +6812,18 @@ pub fn color_swatch_picker_color32(
     allow_alpha: bool,
     tip: &str,
 ) -> bool {
+    color_swatch_picker_with_popup(ui, id_salt, color, allow_alpha, tip).0
+}
+
+/// A palette containing the swatch needs the child popup bounds for outside-click handling.
+pub(crate) fn color_swatch_picker_with_popup(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    color: &mut Color32,
+    allow_alpha: bool,
+    tip: &str,
+) -> (bool, Option<Rect>) {
+    let mut popup_rect = None;
     let pal = crate::theme::palette();
     let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
     let popup_id = ui.make_persistent_id(("ui_kit_color_swatch_picker", id_salt));
@@ -6880,7 +6910,8 @@ pub fn color_swatch_picker_color32(
                         }
                     });
             });
-        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        popup_rect = Some(area_resp.response.rect);
+        let esc = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let clicked_outside = ui.input(|i| i.pointer.any_pressed())
             && ui.input(|i| {
                 i.pointer
@@ -6891,7 +6922,7 @@ pub fn color_swatch_picker_color32(
             ui.memory_mut(|m| m.close_popup());
         }
     }
-    changed
+    (changed, popup_rect)
 }
 
 /// 统一 RGB 颜色色块选择器：圆角色块按钮 + 主题化 `popup_frame` 拾色浮层。
@@ -8452,6 +8483,31 @@ mod filter_list_cache_tests {
 #[cfg(test)]
 mod state_tests {
     use super::*;
+
+    #[test]
+    fn dark_plain_hint_is_weaker_than_entered_text() {
+        let _env = crate::test_env::TestEnv::new("dark-plain-hint");
+        let ctx = egui::Context::default();
+        crate::theme::apply_app_theme(&ctx, crate::theme::AppTheme::Dark);
+        let out = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                singleline_input(ui, &mut String::new(), 160.0, "Search groups…");
+                singleline_input(ui, &mut "Finance".to_owned(), 160.0, "Search groups…");
+            });
+        });
+        let ink = |label: &str| out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => {
+                let color = t.galley.job.sections[0].format.color;
+                Some(t.override_text_color.unwrap_or(
+                    if color == Color32::PLACEHOLDER { t.fallback_color } else { color }
+                ))
+            }
+            _ => None,
+        }).expect("input text visible");
+        let pal = crate::theme::palette();
+        assert!(crate::theme::contrast_ratio(ink("Search groups…"), pal.grid_bg)
+            < crate::theme::contrast_ratio(ink("Finance"), pal.grid_bg));
+    }
 
     #[test]
     fn keyboard_combo_focuses_current_option_and_returns_focus_on_enter() {

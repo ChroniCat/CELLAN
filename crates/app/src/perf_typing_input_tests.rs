@@ -1109,8 +1109,8 @@ fn perf_typing_comment_editor_and_sidebar_reply_drain_events_and_preserve_shortc
 
     // 6) 批注侧边栏行内回复框打字（ASCII + KeyUp + 中文 IME）也必须清空已消费事件并保留 Tab
     app.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::Comments);
-    app.comments_panel.reply_target = Some((0, 0, 0));
-    let reply_id = egui::Id::new(("comments_panel_reply_draft", 0usize, 0u32, 0u32));
+    app.begin_panel_reply(0, 0, 0);
+    let reply_id = egui::Id::new(("comments_panel_reply_draft", app.doc_uid, app.wb.sheet(0).identity, 0u32, 0u32));
     // 等待侧边栏 140ms 滑入展开动画完成，再测量稳态打字帧的 repaint_delay
     for _ in 0..12 {
         let _ = run_app_frame(&mut app, &ctx, vec![]);
@@ -1129,7 +1129,7 @@ fn perf_typing_comment_editor_and_sidebar_reply_drain_events_and_preserve_shortc
         &ctx,
         vec![key_event(Key::X, true), egui::Event::Text("x".into())],
     );
-    assert_eq!(app.comments_panel.reply_draft, "x");
+    assert_eq!(app.doc.comments.reply_draft, "x");
     assert!(
         !out_rx.viewport_output[&egui::ViewportId::ROOT]
             .repaint_delay
@@ -1170,7 +1170,7 @@ fn perf_typing_comment_editor_and_sidebar_reply_drain_events_and_preserve_shortc
             key_event(Key::Space, false),
         ],
     );
-    assert_eq!(app.comments_panel.reply_draft, "x好");
+    assert_eq!(app.doc.comments.reply_draft, "x好");
     assert!(
         !out_r_commit.viewport_output[&egui::ViewportId::ROOT]
             .repaint_delay

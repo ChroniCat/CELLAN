@@ -22,6 +22,23 @@ pub struct Hyperlink {
 }
 
 impl Hyperlink {
+    /// The link editor and the collaboration message only supply a destination
+    /// and tooltip. Retain the existing OOXML rectangle and opaque attributes.
+    pub fn retarget(existing: Option<&Self>, address: &str, tooltip: String) -> Self {
+        let mut link = existing.cloned().unwrap_or_default();
+        if let Some(location) = address.strip_prefix('#') {
+            link.external = false;
+            link.target.clear();
+            link.location = location.to_owned();
+        } else {
+            link.external = true;
+            link.target = address.to_owned();
+            link.location.clear();
+        }
+        link.tooltip = tooltip;
+        link
+    }
+
     pub fn rect(&self, (row, col): (u32, u32)) -> (u32, u32, u32, u32) {
         (row, col, row.saturating_add(self.span.0), col.saturating_add(self.span.1))
     }
@@ -753,6 +770,24 @@ fn find_insert(xml: &str, pfx: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retarget_preserves_worksheet_range_and_unedited_attributes() {
+        let link = Hyperlink {
+            span: (3, 4),
+            attributes: vec![("display".into(), "old".into())],
+            target: "https://example.com".into(),
+            external: true,
+            ..Default::default()
+        };
+        let edited = Hyperlink::retarget(Some(&link), "#Budget!B2", "tip".into());
+        assert_eq!(edited.span, link.span);
+        assert_eq!(edited.attributes, link.attributes);
+        assert!(!edited.external && edited.target.is_empty());
+        assert_eq!(edited.location, "Budget!B2");
+        let back = Hyperlink::retarget(Some(&edited), &link.target, String::new());
+        assert_eq!(back, link);
+    }
 
     #[test]
     fn parses_hyperlink_tags() {

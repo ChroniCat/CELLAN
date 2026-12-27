@@ -386,54 +386,19 @@ fn bar_like_kind(kind: ChartKind) -> bool {
 }
 
 pub(crate) fn cartesian_kind(kind: ChartKind) -> bool {
-    !matches!(
-        kind,
-        ChartKind::Pie
-            | ChartKind::Doughnut
-            | ChartKind::Radar
-            | ChartKind::Funnel
-            | ChartKind::Treemap
-            | ChartKind::Unknown
-    )
+    kind.is_cartesian()
 }
 
 pub(crate) fn trendline_capable_kind(kind: ChartKind) -> bool {
-    matches!(
-        kind,
-        ChartKind::Column
-            | ChartKind::Bar
-            | ChartKind::Line
-            | ChartKind::Area
-            | ChartKind::Scatter
-            | ChartKind::Combo
-    )
+    sheetcore::chart_engine::chart_control_capabilities(kind).trendlines
 }
 
 pub(crate) fn error_bars_capable_kind(kind: ChartKind) -> bool {
-    matches!(
-        kind,
-        ChartKind::Column
-            | ChartKind::ColumnStacked
-            | ChartKind::ColumnStacked100
-            | ChartKind::Bar
-            | ChartKind::BarStacked
-            | ChartKind::BarStacked100
-            | ChartKind::Line
-            | ChartKind::LineStacked
-            | ChartKind::Area
-            | ChartKind::AreaStacked
-            | ChartKind::AreaStacked100
-            | ChartKind::Scatter
-            | ChartKind::Bubble
-            | ChartKind::Combo
-    )
+    sheetcore::chart_engine::chart_control_capabilities(kind).error_bars
 }
 
 pub(crate) fn smooth_capable_kind(kind: ChartKind) -> bool {
-    matches!(
-        kind,
-        ChartKind::Line | ChartKind::LineStacked | ChartKind::Scatter
-    )
+    sheetcore::chart_engine::chart_control_capabilities(kind).line_style
 }
 
 /// 绘制图表专属右键上下文菜单 + 顶部悬浮迷你工具条 + 二级飞出子菜单。
@@ -2019,12 +1984,14 @@ fn draw_submenu_elements(
             *keep_open = true;
         }
     }
-    if cartesian_kind(ch.kind) {
+    if sheetcore::chart_engine::chart_control_capabilities(ch.kind).extrema {
         let mut extrema = ch.analytics.highlight_extrema;
         if ui_kit::checkbox(ui, &mut extrema, pick("高低极值标注", "Highlight Extrema")).changed() {
             *action = Some(ChartCtxAction::ToggleExtrema);
             *keep_open = true;
         }
+    }
+    if cartesian_kind(ch.kind) {
         let mut growth = ch.analytics.show_growth_badge;
         if ui_kit::checkbox(ui, &mut growth, pick("首末增长率徽章", "Growth Badge")).changed() {
             *action = Some(ChartCtxAction::ToggleGrowthBadge);

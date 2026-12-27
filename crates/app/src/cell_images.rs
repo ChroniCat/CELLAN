@@ -930,16 +930,18 @@ impl SheetApp {
                 self.dialogs.data.batch_image_tools = Some(dlg);
             }
             batch_ui::BatchImageEvent::CommitMatch(prepared) => {
+                let origin = batch_ui::BatchImageTab::MatchInsert;
                 match self.commit_prepared_match_images(prepared) {
-                    Ok(msg) => dlg.set_commit_success(msg),
-                    Err(err) => dlg.set_commit_error(err),
+                    Ok(msg) => dlg.set_commit_success(origin, msg),
+                    Err(err) => dlg.set_commit_error(origin, err),
                 }
                 self.dialogs.data.batch_image_tools = Some(dlg);
             }
             batch_ui::BatchImageEvent::CommitConvert(prepared) => {
+                let origin = batch_ui::BatchImageTab::Convert;
                 match self.commit_prepared_convert_images(prepared) {
-                    Ok(msg) => dlg.set_commit_success(msg),
-                    Err(err) => dlg.set_commit_error(err),
+                    Ok(msg) => dlg.set_commit_success(origin, msg),
+                    Err(err) => dlg.set_commit_error(origin, err),
                 }
                 self.dialogs.data.batch_image_tools = Some(dlg);
             }

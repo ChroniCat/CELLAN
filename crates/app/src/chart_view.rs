@@ -1791,16 +1791,8 @@ fn compute_chart_layout_uncached(
         }
     }
 
-    let has_y2 = chart.has_secondary_axis()
-        && matches!(
-            chart.kind,
-            ChartKind::Combo
-                | ChartKind::Column
-                | ChartKind::Line
-                | ChartKind::Area
-                | ChartKind::Scatter
-                | ChartKind::Bubble
-        );
+    let has_y2 = chart.has_secondary_axis() && !chart.y2_axis.hidden
+        && sheetcore::chart_engine::chart_control_capabilities(chart.kind).secondary_axis;
     let has_pareto = chart.kind == ChartKind::Histogram && chart.analytics.show_pareto_line;
     let non_axis = matches!(
         chart.kind,
@@ -1817,12 +1809,18 @@ fn compute_chart_layout_uncached(
         estimate_axis_label_widths(painter, chart, sys, content_hash, &mut scatter)
     };
     let y_ax = chart.effective_y_axis();
+    let x_ax = chart.effective_x_axis();
+    let (left_axis, bottom_axis) = if chart.kind.is_horizontal() {
+        (&x_ax, &y_ax)
+    } else {
+        (&y_ax, &x_ax)
+    };
     let left_pad = if non_axis {
         6.0
+    } else if left_axis.hidden {
+        10.0
     } else if chart.kind.is_horizontal() {
         (left_lbl_w + 10.0).clamp(48.0, (inner.width() * 0.28).clamp(56.0, 128.0))
-    } else if y_ax.hidden {
-        10.0
     } else {
         (left_lbl_w + 12.0).clamp(40.0, (inner.width() * 0.28).max(48.0))
     };
@@ -1836,13 +1834,12 @@ fn compute_chart_layout_uncached(
         12.0
     };
     let has_top_y_title = !non_axis
-        && !chart.kind.is_horizontal()
-        && (!y_ax.title.is_empty() || (has_y2 && !chart.y2_axis.title.is_empty()));
+        && ((!left_axis.hidden && !left_axis.title.is_empty()) || (has_y2 && !chart.y2_axis.title.is_empty()));
     let top_pad = if has_top_y_title { 22.0 } else { 6.0 };
-    let bottom_pad = if non_axis {
+    let bottom_pad = if non_axis || bottom_axis.hidden {
         6.0
     } else {
-        22.0 + if chart.effective_x_axis().title.is_empty() {
+        22.0 + if bottom_axis.title.is_empty() {
             0.0
         } else {
             15.0
@@ -2259,15 +2256,19 @@ fn paint_plot_frame_and_y_grid(
     }
     let sx = snap(plot.min.x);
     let sy_bot = snap(plot.max.y);
-    cv.line_segment(
-        [Pos2::new(plot.min.x, sy_bot), Pos2::new(plot.max.x, sy_bot)],
-        axis_stroke,
-    );
-    cv.line_segment(
-        [Pos2::new(sx, plot.min.y), Pos2::new(sx, plot.max.y)],
-        axis_stroke,
-    );
-    if sc.min < 0.0 && sc.max > 0.0 {
+    if !chart.x_axis.hidden {
+        cv.line_segment(
+            [Pos2::new(plot.min.x, sy_bot), Pos2::new(plot.max.x, sy_bot)],
+            axis_stroke,
+        );
+    }
+    if !y_ax.hidden {
+        cv.line_segment(
+            [Pos2::new(sx, plot.min.y), Pos2::new(sx, plot.max.y)],
+            axis_stroke,
+        );
+    }
+    if !chart.x_axis.hidden && sc.min < 0.0 && sc.max > 0.0 {
         let zy = snap(plot.max.y - plot.height() * sc.zero_norm());
         cv.line_segment(
             [Pos2::new(plot.min.x, zy), Pos2::new(plot.max.x, zy)],
@@ -2279,7 +2280,7 @@ fn paint_plot_frame_and_y_grid(
     }
     let axis_title_font = chart_axis_title_font(Some(cv.painter.ctx()));
     let x_ax = chart.effective_x_axis();
-    if !x_ax.title.is_empty() {
+    if !x_ax.hidden && !x_ax.title.is_empty() {
         cv.text(
             Pos2::new(plot.center().x, plot.max.y + 19.0),
             Align2::CENTER_TOP,
@@ -2288,7 +2289,7 @@ fn paint_plot_frame_and_y_grid(
             rgb(th.text_fg),
         );
     }
-    if !y_ax.title.is_empty() {
+    if !y_ax.hidden && !y_ax.title.is_empty() {
         // 置于纵轴顶刻度之上的独立标题带（左对齐于卡片内边距），绝不与宽格式刻度或主标题重叠
         cv.text(
             Pos2::new(inner.min.x + 2.0, plot.min.y - 8.0),
@@ -2664,7 +2665,7 @@ fn paint_secondary_axis(
     sys: DateSystem,
     plot_only: bool,
 ) {
-    if chart.has_secondary_axis() {
+    if chart.has_secondary_axis() && !chart.y2_axis.hidden {
         cv.line_segment(
             [Pos2::new(plot.max.x, plot.min.y), Pos2::new(plot.max.x, plot.max.y)],
             Stroke::new(1.1_f32, rgb(th.axis_line)),
@@ -2755,7 +2756,7 @@ fn paint_cartesian(
     if !trans_focus_only {
         let bg_start = cv.shapes.len();
         paint_plot_frame_and_y_grid(cv, inner, plot, chart, th, sc1, &y1_cfg, sys, plot_only);
-        if !plot_only {
+        if !plot_only && !chart.x_axis.hidden {
             paint_category_labels(cv, plot, cats, n, th);
         }
         // 次 Y 轴（右侧）
@@ -3552,6 +3553,49 @@ fn paint_area_mesh(cv: &mut ChartCanvas<'_>, pts: &[Pos2], zero_y: f32, col: Col
     cv.add(egui::Shape::mesh(mesh));
 }
 
+/// Horizontal numeric axis shared by bar charts and XY plots. Visit ticks
+/// left-to-right even for a reversed scale, so collision checks stay valid.
+fn paint_horizontal_ticks(
+    cv: &mut ChartCanvas<'_>,
+    plot: Rect,
+    axis: &AxisConfig,
+    scale: &AxisScale,
+    th: &ChartThemeSpec,
+    sys: DateSystem,
+    plot_only: bool,
+) {
+    let font = FontId::proportional(10.0);
+    let mut last_right = f32::NEG_INFINITY;
+    for i in 0..scale.ticks.len() {
+        let idx = if scale.reverse { scale.ticks.len() - 1 - i } else { i };
+        let tick = scale.ticks[idx];
+        let x = plot.min.x + plot.width() * scale.norm(tick);
+        if axis.show_major_grid {
+            cv.dashed_segment(
+                Pos2::new(x, plot.min.y),
+                Pos2::new(x, plot.max.y),
+                Stroke::new(1.0_f32, rgb(th.grid)),
+                LineDash::Dot,
+            );
+        }
+        if axis.show_minor_grid && let Some(next) = scale.ticks.get(idx + 1) {
+            let mid = plot.min.x + plot.width() * scale.norm((tick + next) * 0.5);
+            cv.line_segment(
+                [Pos2::new(mid, plot.min.y), Pos2::new(mid, plot.max.y)],
+                Stroke::new(0.6_f32, rgb(th.minor_grid)),
+            );
+        }
+        if !plot_only && !axis.hidden {
+            let label = format_chart_number(tick, &axis.num_fmt, sys);
+            let half_width = 0.5 * measure_text_w(Some(cv.painter), &label, &font);
+            if x - half_width >= last_right + 4.0 {
+                cv.text(Pos2::new(x, plot.max.y + 4.0), Align2::CENTER_TOP, label, font.clone(), rgb(th.muted_fg));
+                last_right = x + half_width;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_horizontal_bars(
     cv: &mut ChartCanvas<'_>,
@@ -3578,52 +3622,32 @@ fn paint_horizontal_bars(
         if !chart.style.transparent_bg {
             cv.rect_filled(plot, 2.0, rgb(th.plot_bg));
         }
-        let mut last_tick_right = f32::NEG_INFINITY;
-        for &t in &sc.ticks {
-            let x = plot.min.x + plot.width() * sc.norm(t);
-            cv.dashed_segment(
-                Pos2::new(x, plot.min.y),
-                Pos2::new(x, plot.max.y),
-                Stroke::new(1.0_f32, rgb(th.grid)),
-                LineDash::Dot,
-            );
-            if !plot_only {
-                let lbl = format_chart_number(t, &y_ax.num_fmt, sys);
-                let lw = measure_text_w(Some(cv.painter), &lbl, &tick_font);
-                if x - lw * 0.5 >= last_tick_right + 4.0 {
-                    cv.text(
-                        Pos2::new(x, plot.max.y + 4.0),
-                        Align2::CENTER_TOP,
-                        lbl,
-                        tick_font.clone(),
-                        rgb(th.muted_fg),
-                    );
-                    last_tick_right = x + lw * 0.5;
-                }
+        paint_horizontal_ticks(cv, plot, y_ax, sc, th, sys, plot_only);
+        let x_ax = chart.effective_x_axis();
+        let stroke = Stroke::new(1.1_f32, rgb(th.axis_line));
+        if !x_ax.hidden {
+            cv.line_segment([plot.left_top(), plot.left_bottom()], stroke);
+            if sc.min < 0.0 && sc.max > 0.0 {
+                let zx = plot.min.x + plot.width() * sc.zero_norm();
+                cv.line_segment([Pos2::new(zx, plot.min.y), Pos2::new(zx, plot.max.y)], stroke);
+            }
+            if !plot_only && !x_ax.title.is_empty() {
+                cv.text(
+                    Pos2::new(inner.min.x + 2.0, plot.min.y - 8.0),
+                    Align2::LEFT_BOTTOM,
+                    &x_ax.title,
+                    chart_axis_title_font(Some(cv.painter.ctx())),
+                    rgb(th.text_fg),
+                );
             }
         }
-        cv.line_segment(
-            [Pos2::new(plot.min.x, plot.min.y), Pos2::new(plot.min.x, plot.max.y)],
-            Stroke::new(1.1_f32, rgb(th.axis_line)),
-        );
-        cv.line_segment(
-            [Pos2::new(plot.min.x, plot.max.y), Pos2::new(plot.max.x, plot.max.y)],
-            Stroke::new(1.1_f32, rgb(th.axis_line)),
-        );
-        if sc.min < 0.0 && sc.max > 0.0 {
-            let zx = plot.min.x + plot.width() * sc.zero_norm();
-            cv.line_segment(
-                [Pos2::new(zx, plot.min.y), Pos2::new(zx, plot.max.y)],
-                Stroke::new(1.1_f32, rgb(th.axis_line)),
-            );
-        }
-        if !plot_only {
-            let x_ax = chart.effective_x_axis();
-            if !x_ax.title.is_empty() {
+        if !y_ax.hidden {
+            cv.line_segment([plot.left_bottom(), plot.right_bottom()], stroke);
+            if !plot_only && !y_ax.title.is_empty() {
                 cv.text(
                     Pos2::new(plot.center().x, plot.max.y + 19.0),
                     Align2::CENTER_TOP,
-                    &x_ax.title,
+                    &y_ax.title,
                     chart_axis_title_font(Some(cv.painter.ctx())),
                     rgb(th.text_fg),
                 );
@@ -3635,7 +3659,7 @@ fn paint_horizontal_bars(
     }
     let zero_x = plot.min.x + plot.width() * sc.zero_norm();
     let row_slot = plot.height() / n.max(1) as f32;
-    if !plot_only {
+    if !plot_only && !chart.x_axis.hidden {
         let max_rows_lbl = (plot.height() / 14.0).floor().max(2.0) as usize;
         let step_lbl = n.div_ceil(max_rows_lbl).max(1);
         let max_cat_w = (plot.min.x - inner.min.x - 8.0).max(28.0);
@@ -3995,7 +4019,9 @@ fn paint_waterfall(
     let y_ax = chart.effective_y_axis();
     let sc = compute_axis_scale(dmin, dmax, &y_ax, true, 5);
     paint_plot_frame_and_y_grid(cv, inner, plot, chart, th, &sc, &y_ax, sys, false);
-    paint_category_labels_by(cv, plot, bars.len(), bars.len(), th, |i| bars[i].label.as_str());
+    if !chart.x_axis.hidden {
+        paint_category_labels_by(cv, plot, bars.len(), bars.len(), th, |i| bars[i].label.as_str());
+    }
 
     let caps = chart_label_capabilities(chart);
     let has_data_labels = chart_has_visible_data_labels(chart);
@@ -4390,7 +4416,9 @@ fn paint_histogram(
     let y_ax = chart.effective_y_axis();
     let sc = compute_axis_scale(0.0, max_c, &y_ax, true, 5);
     paint_plot_frame_and_y_grid(cv, inner, plot, chart, th, &sc, &y_ax, sys, false);
-    paint_category_labels_by(cv, plot, bins.len(), bins.len(), th, |i| bins[i].label.as_str());
+    if !chart.x_axis.hidden {
+        paint_category_labels_by(cv, plot, bins.len(), bins.len(), th, |i| bins[i].label.as_str());
+    }
 
     let slot = plot.width() / bins.len() as f32;
     let col = series_color_in(chart, th, 0);
@@ -4485,7 +4513,9 @@ fn paint_box_whisker(
     let y_ax = chart.effective_y_axis();
     let sc = compute_axis_scale(lo, hi, &y_ax, false, 5);
     paint_plot_frame_and_y_grid(cv, inner, plot, chart, th, &sc, &y_ax, sys, false);
-    paint_category_labels_by(cv, plot, boxes.len(), boxes.len(), th, |i| boxes[i].label.as_str());
+    if !chart.x_axis.hidden {
+        paint_category_labels_by(cv, plot, boxes.len(), boxes.len(), th, |i| boxes[i].label.as_str());
+    }
 
     let slot = plot.width() / boxes.len() as f32;
     let bw = (slot * 0.44).clamp(12.0, 56.0);
@@ -4639,32 +4669,7 @@ fn paint_scatter_bubble(
             plot_only,
         );
         paint_secondary_axis(cv, inner, plot, chart, th, y2sc, sys, plot_only);
-        let mut last_tick_right = f32::NEG_INFINITY;
-        for &tx in &xsc.ticks {
-            let x = plot.min.x + plot.width() * xsc.norm(tx);
-            if x_ax.show_major_grid {
-                cv.dashed_segment(
-                    Pos2::new(x, plot.min.y),
-                    Pos2::new(x, plot.max.y),
-                    Stroke::new(1.0_f32, rgb(th.grid)),
-                    LineDash::Dot,
-                );
-            }
-            if !plot_only {
-                let lbl = format_chart_number(tx, &x_ax.num_fmt, sys);
-                let lw = measure_text_w(Some(cv.painter), &lbl, &tick_font);
-                if x - lw * 0.5 >= last_tick_right + 4.0 {
-                    cv.text(
-                        Pos2::new(x, plot.max.y + 4.0),
-                        Align2::CENTER_TOP,
-                        lbl,
-                        tick_font.clone(),
-                        rgb(th.muted_fg),
-                    );
-                    last_tick_right = x + lw * 0.5;
-                }
-            }
-        }
+        paint_horizontal_ticks(cv, plot, &x_ax, xsc, th, sys, plot_only);
         if let Some(sink) = layers_out.as_deref_mut() {
             sink.bg_shapes.extend(cv.shapes.drain(bg_start..));
         }
@@ -8799,6 +8804,26 @@ mod tests {
             legend: false,
             legend_pos: "b".into(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn axes_hide_real_labels_and_horizontal_grid_switches_change_rendering() {
+        let _env = crate::test_env::TestEnv::new("chart-axis-render");
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(560.0, 340.0));
+        for kind in [ChartKind::Column, ChartKind::Bar, ChartKind::Combo, ChartKind::Line] {
+            let mut chart = sample_label_test_chart(kind);
+            let before = render_digest(&ctx, rect, &chart);
+            assert!(before.texts.iter().any(|(text, _, _)| text == "Q1"));
+            chart.x_axis.hidden = true;
+            let hidden = render_digest(&ctx, rect, &chart);
+            assert!(!hidden.texts.iter().any(|(text, _, _)| text == "Q1"), "{kind:?}");
+            chart.y_axis.show_major_grid = false;
+            let no_grid = render_digest(&ctx, rect, &chart);
+            assert!(no_grid.lines < hidden.lines, "{kind:?}");
+            chart.y_axis.show_minor_grid = true;
+            assert!(render_digest(&ctx, rect, &chart).lines > no_grid.lines, "{kind:?}");
         }
     }
 

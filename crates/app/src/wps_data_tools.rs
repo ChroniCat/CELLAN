@@ -43,6 +43,7 @@ use translate::{TranslateCommit, TranslateEvent, TranslatePanel};
 #[derive(Default)]
 pub(super) struct ToolsDialog {
     document: u64,
+    awaiting_ai_settings: bool,
     merge: Option<Box<MergePanel>>,
     manage: Option<Box<ManagePanel>>,
     split: Option<Box<SplitPanel>>,
@@ -189,6 +190,7 @@ impl SheetApp {
             .then(|| Box::new(TranslatePanel::new(current, self.ai.cfg.clone())));
         self.dialogs.data.wps_data_dialog = Some(ToolsDialog {
             document: self.doc_uid,
+            awaiting_ai_settings: false,
             merge,
             manage,
             split,
@@ -1667,8 +1669,7 @@ impl SheetApp {
                 }
             }
             ImageTableEvent::OpenAiSettings => {
-                self.ai.open = true;
-                self.ai.settings_open = true;
+                self.show_settings_for_data_tool(ctx, &mut d);
             }
             ImageTableEvent::Commit(output) => match self.commit_image_table(d.document, output) {
                 Ok(()) => return,
@@ -1839,8 +1840,7 @@ impl SheetApp {
             TranslateEvent::None => {}
             TranslateEvent::Close => return,
             TranslateEvent::OpenAiSettings => {
-                self.ai.open = true;
-                self.ai.settings_open = true;
+                self.show_settings_for_data_tool(ctx, &mut d);
             }
             TranslateEvent::Commit(commit) => match self.commit_translate(d.document, commit) {
                 Ok(()) => return,
@@ -1971,13 +1971,39 @@ impl SheetApp {
         }
     }
 
+    fn show_settings_for_data_tool(&mut self, ctx: &egui::Context, dialog: &mut ToolsDialog) {
+        dialog.awaiting_ai_settings = true;
+        self.ai.open = true;
+        if !self.ai.settings_open {
+            self.ai.draft_cfg = self.ai.cfg.clone();
+            self.ai.draft_mode_explicitly_set = false;
+            self.ai.settings_error = None;
+            self.ai.advanced_settings_open = false;
+            self.ai.confirm_new_chat = false;
+            self.ai.settings_open = true;
+        }
+        self.ai.show_key = false;
+        crate::ui_kit::workspace_panels::reveal(ctx, self.doc_uid, true);
+        ctx.request_repaint();
+    }
+
+    pub(super) fn data_tool_modal_open(&self) -> bool {
+        self.dialogs.data.wps_data_dialog.as_ref().is_some_and(|dialog| {
+            !dialog.awaiting_ai_settings || !self.ai.open || !self.ai.settings_open
+        })
+    }
+
     pub(super) fn show_wps_data_tools(&mut self, ctx: &egui::Context) {
-        let Some(d) = self.dialogs.data.wps_data_dialog.take() else {
+        if !self.data_tool_modal_open() {
+            return;
+        }
+        let Some(mut d) = self.dialogs.data.wps_data_dialog.take() else {
             return;
         };
         if d.document != self.doc_uid {
             return;
         }
+        d.awaiting_ai_settings = false;
         if d.merge.is_some() {
             return self.show_merge_panel(ctx, d);
         }
@@ -2058,6 +2084,33 @@ mod translate_tests;
 mod tests {
     use super::*;
     use sheetcore::model::Workbook;
+    #[test]
+    fn ai_settings_suspend_image_and_translation_modals_until_closed() {
+        let _env = crate::test_env::TestEnv::new("data-tools-ai-settings");
+        for action in ["ImageToTable", "TranslateCells"] {
+            let ctx = egui::Context::default();
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.open_data_tool(action);
+            let labels = split_tests::draw(&mut app, &ctx);
+            let label = if labels.iter().any(|s| s == "打开 AI 设置…") {
+                "打开 AI 设置…"
+            } else {
+                "AI 设置…"
+            };
+            split_tests::click(&mut app, &ctx, label);
+            assert!(app.ai.open && app.ai.settings_open);
+            assert!(!app.data_tool_modal_open());
+            assert!(split_tests::draw(&mut app, &ctx).is_empty());
+            app.ai.settings_open = false;
+            assert!(app.data_tool_modal_open());
+            assert!(!split_tests::draw(&mut app, &ctx).is_empty());
+            let dialog = app.dialogs.data.wps_data_dialog.as_ref().unwrap();
+            assert!(!dialog.awaiting_ai_settings);
+            assert_eq!(dialog.image_table.is_some(), action == "ImageToTable");
+            assert_eq!(dialog.translate.is_some(), action == "TranslateCells");
+        }
+    }
+
     #[test]
     fn merge_external_invoice_uses_recalculated_amount_before_values_only_copy() {
         let env = crate::test_env::TestEnv::new("merge-external-invoice");

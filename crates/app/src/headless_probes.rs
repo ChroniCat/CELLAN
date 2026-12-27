@@ -2306,7 +2306,9 @@ mod tests {
         fn view_capture(&self, name: &str) -> ui_prefs::SavedView {
             ui_prefs::SavedView {
                 name: name.to_string(),
-                sheet: 0,
+                sheet_name: "Sheet1".into(),
+                source_part: None,
+                sheet_identity: None,
                 zoom: 1.0,
                 freeze: None,
                 sel: (0, 0),

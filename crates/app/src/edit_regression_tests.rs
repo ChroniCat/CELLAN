@@ -828,6 +828,46 @@ fn drag_extends_selection_while_button_is_down() {
     assert_eq!(app.sel_end, (4, 1), "没松开也要扩到第 5 行");
 }
 
+fn paint_grid_frame(app: &mut SheetApp, ctx: &egui::Context) -> egui::FullOutput {
+    ctx.run(egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+        ..Default::default()
+    }, |ctx| {
+        egui::CentralPanel::default().frame(egui::Frame::NONE)
+            .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+    })
+}
+
+#[test]
+fn offscreen_cross_sheet_traces_keep_grid_paint_work_bounded() {
+    let _env = crate::test_env::TestEnv::new("trace-deep-scroll");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheets.push(sheetcore::Sheet::new("Source"));
+    app.wb.sheet_mut(0).set(0, 1, formula("=Source!A1"));
+    app.wb.sheet_mut(0).set(1_000_050, 1, number(1.0));
+    app.sel = (0, 1);
+    app.sel_end = app.sel;
+    app.trace_precedents();
+    for row in [50_000, 1_000_000] {
+        app.doc.view.scroll.y = app.wb.sheet(0).rows.pos(row);
+        app.sel = (row, 1);
+        app.sel_end = app.sel;
+        let mut samples = Vec::new();
+        for i in 0..11 {
+            let start = std::time::Instant::now();
+            let count = paint_grid_frame(&mut app, &ctx).shapes.len();
+            let elapsed = start.elapsed();
+            assert!(count < 10_000, "row {row} generated {count} paint shapes");
+            if i > 0 { samples.push(elapsed); }
+        }
+        assert_eq!(app.doc.analysis.cross_sheet_traces.len(), 1);
+        assert!(visible_row_window(&app).0.abs_diff(row) <= 1);
+        samples.sort_unstable();
+        eprintln!("trace row={row} headless grid median={:?}", (samples[4] + samples[5]) / 2);
+    }
+}
+
 fn click_grid(app: &mut SheetApp, ctx: &egui::Context, pos: egui::Pos2) {
     for pressed in [None, Some(true), Some(false)] {
         let mut input = egui::RawInput {
@@ -4021,6 +4061,46 @@ fn moving_a_picture_is_undoable() {
     assert_eq!(app.undo.depth(), (1, 0), "移动一步撤销");
     app.do_undo(false);
     assert_eq!(app.wb.sheet(0).pictures[0].rect, (0, 0, 3, 3), "撤销回到原位");
+}
+
+#[test]
+fn totals_popup_has_room_for_labels_and_closes_on_selection() {
+    let _env = crate::test_env::TestEnv::new("totals-popup");
+    let ctx = egui::Context::default();
+    crate::install_fonts(&ctx);
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    for c in 0..2 {
+        app.wb.sheet_mut(0).set(0, c, text(&format!("h{c}")));
+        app.wb.sheet_mut(0).set(1, c, number(1.0));
+        app.wb.sheet_mut(0).set(2, c, number(2.0));
+    }
+    app.sel_end = (2, 1);
+    app.make_table();
+    let name = app.wb.sheet(0).tables[0].name.clone();
+    app.toggle_totals_row(&name);
+    app.sel = (3, 1);
+    app.sel_end = app.sel;
+    let sh = app.wb.sheet(0);
+    let arrow = egui::pos2(HEAD_W + sh.cols.pos(2) + 9.0, HEAD_H + sh.rows.pos(3) + 9.0);
+    click_grid(&mut app, &ctx, arrow);
+    assert!(ctx.memory(|m| m.any_popup_open()), "totals arrow");
+    // egui opens an Area with an invisible sizing pass. Inspect its interactive frame.
+    let frame = paint_grid_frame(&mut app, &ctx);
+    let label = frame.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(t) if t.galley.text() == "平均值 (101)" => {
+            assert_eq!(t.galley.rows.len(), 1);
+            Some(t.pos + t.galley.size() * 0.5)
+        }
+        _ => None,
+    }).expect("average label visible");
+    assert!(ctx.viewport(|v| v.prev_pass.widgets.layers()
+        .filter(|(layer, _)| layer.order == egui::Order::Foreground)
+        .flat_map(|(_, items)| items)
+        .any(|w| w.sense.senses_click() && w.rect.contains(label) && w.rect.width() >= 110.0)));
+    click_grid(&mut app, &ctx, label);
+    assert!(!ctx.memory(|m| m.any_popup_open()));
+    assert_eq!(app.wb.sheet(0).tables[0].totals_fns[1], "average");
+    assert_eq!(app.wb.sheet(0).value(3, 1), Value::Number(1.5));
 }
 
 #[test]
@@ -11568,6 +11648,84 @@ fn xlookup_cross_sheet_clicking_target_a1_and_headers_picks_without_committing()
 }
 
 #[test]
+fn formula_pick_on_merged_tail_uses_anchor_even_while_held() {
+    let _env = crate::test_env::TestEnv::new("merged-formula-pick");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheet_mut(0).merge_range(1, 1, 2, 3);
+    app.sel = (0, 5);
+    app.sel_end = app.sel;
+    app.begin_edit(Some("=".into()));
+    let d3 = egui::pos2(
+        HEAD_W + app.wb.sheet(0).cols.pos(3) + 12.0,
+        HEAD_H + app.wb.sheet(0).rows.pos(2) + 8.0,
+    );
+    click_grid(&mut app, &ctx, d3);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=B2");
+    drag_grid(&mut app, &ctx, d3, d3 + egui::vec2(2.0, 2.0));
+    assert_eq!(app.editing.as_ref().unwrap().buf, "=B2");
+    assert_eq!(app.sel, (0, 5));
+}
+
+#[test]
+fn merge_center_confirmation_preserves_requested_alignment_only_on_success() {
+    use small_dialogs::workspace_info::MergeConfirmChoice::{Cancel, ConfirmDiscard};
+    let _env = crate::test_env::TestEnv::new("merge-center-choice");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheet_mut(0).set(0, 0, text("Title"));
+    app.wb.sheet_mut(0).set(0, 1, text("Discard"));
+    app.sel_end = (0, 1);
+    app.ribbon_action("MergeCenter", &ctx);
+    assert!(!app.resolve_merge_pending(Cancel));
+    assert!(app.wb.sheet(0).merges.is_empty());
+    assert_ne!(app.current_style().halign, 2);
+    app.ribbon_action("MergeCenter", &ctx);
+    assert!(app.resolve_merge_pending(ConfirmDiscard));
+    assert_eq!(app.wb.sheet(0).merges, vec![(0, 0, 0, 1)]);
+    assert_eq!(app.current_style().halign, 2);
+}
+
+#[test]
+fn large_font_grows_and_unchanged_page_breaks_do_not_report_success() {
+    let _env = crate::test_env::TestEnv::new("font-size-and-page-breaks");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.apply_style(|s| s.size = 96.0);
+    app.ribbon_action("GrowFont", &ctx);
+    assert_eq!(app.current_style().size, 97.0);
+    let depth = app.undo.depth();
+    for action in ["PageBreakInsert", "PageBreakRemove", "PageBreakResetAll"] {
+        app.ribbon_action(action, &ctx);
+        assert_eq!(app.status, crate::i18n::pick("分页符没有变化", "No page breaks changed"));
+        assert_eq!(app.undo.depth(), depth);
+    }
+}
+
+#[test]
+fn fill_series_parses_percent_and_rejects_bad_parameters_before_writing() {
+    let _env = crate::test_env::TestEnv::new("series-parameters");
+    let mut app = app();
+    app.wb.sheet_mut(0).set(0, 0, number(1.0));
+    app.sel_end = (2, 0);
+    let mut cfg = crate::wps_menus::FillSeriesDlgState {
+        by_row: false, kind: 0, date_unit: 0, step: "10%".into(), stop: "120%".into(),
+    };
+    app.apply_fill_series(&cfg);
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(1.1));
+    assert_eq!(app.wb.sheet(0).value(2, 0), Value::Number(1.2));
+    app.do_undo(false);
+    let depth = app.undo.depth();
+    for (step, stop) in [("", ""), ("bad", ""), ("NaN", ""), ("1", "bad"), ("1", "inf")] {
+        cfg.step = step.into();
+        cfg.stop = stop.into();
+        app.apply_fill_series(&cfg);
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Empty);
+        assert_eq!(app.undo.depth(), depth);
+    }
+}
+
+#[test]
 fn xlookup_cell_pick_preserves_sel_end_and_editor_focus() {
     let _env = crate::test_env::TestEnv::new("xlookup-focus-sel");
     let ctx = egui::Context::default();
@@ -15266,7 +15424,7 @@ fn gap10_hyperlinks_formula_jump_and_dialog_prefill() {
     app.sel = (0, 0);
     app.sel_end = (0, 0);
     app.open_hyperlink_dialog();
-    let (u, t, tip) = app.dialogs.cell_sheet.hyper_dlg.clone().expect("应打开并预填超链接编辑框");
+    let (u, t, tip) = app.dialogs.cell_sheet.hyper_dlg.clone().expect("应打开并预填超链接编辑框").fields;
     assert_eq!(u, "#明细表!C5");
     assert_eq!(t, "查看明细");
     assert_eq!(tip, "跳转到明细表 C5");
@@ -21871,7 +22029,7 @@ fn bare_domain_hyperlink_dialog_jitter_click_and_internal_missing_sheet_guard() 
     app.sel = (0, 2);
     app.sel_end = (0, 2);
     app.open_hyperlink_dialog();
-    if let Some((url, _, _)) = app.dialogs.cell_sheet.hyper_dlg.as_mut() {
+    if let Some((url, _, _)) = app.dialogs.cell_sheet.hyper_dlg.as_mut().map(|d| &mut d.fields) {
         *url = "Google.com".into();
     }
     let run_dlg = |app: &mut SheetApp, events: Vec<egui::Event>, time: f64| {

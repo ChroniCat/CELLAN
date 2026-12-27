@@ -4525,7 +4525,7 @@ fn size_combo_with_host(
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
             });
             ui.memory_mut(|m| m.surrender_focus(sid));
-            size_buf.trim().parse::<f32>().ok().map(|v| v.clamp(6.0, 72.0))
+            size_buf.trim().parse::<f32>().ok().map(|v| v.clamp(6.0, 409.0))
         } else {
             None
         };

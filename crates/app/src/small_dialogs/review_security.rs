@@ -2028,253 +2028,256 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
     {
         let ctx = host.ctx_mut();
         ui_kit::window(egui_ctx, title, if en { 480.0_f32 } else { 424.0_f32 })
+        .scrollable(false)
         .open(&mut open)
         .show(egui_ctx, |ui| {
             let pal = theme::palette();
             ui.spacing_mut().item_spacing.y = 8.0;
-            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 6.0;
-                ui_kit::dialog_section_title(ui, tr("工作表密码", "Sheet Password"));
-                ui.label(
-                    egui::RichText::new(if d.unprotect {
-                        tr(
-                            "输入保护密码（未设密码可直接确定）",
-                            "Enter password to unprotect sheet (leave blank if none)",
-                        )
-                    } else {
-                        tr(
-                            "设置密码后，锁定单元格将不能编辑；留空表示只防误改、不设密码",
-                            "Locked cells cannot be edited while protected. Leave password blank to protect without a password.",
-                        )
-                    })
-                    .size(ui_kit::T_SMALL)
-                    .color(pal.text_weak),
-                );
-                ui_kit::field_with_label_width(ui, tr("密码", "Password"), if en { 122.0 } else { 64.0 }, |ui| {
-                    let pw_resp = ui_kit::password_input(
-                        ui,
-                        "protect_sheet_pw",
-                        &mut d.pw,
-                        if d.unprotect {
-                            tr("输入保护密码", "Enter password")
+            ui_kit::body_above_footer(ui, |ui| {
+                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui_kit::dialog_section_title(ui, tr("工作表密码", "Sheet Password"));
+                    ui.label(
+                        egui::RichText::new(if d.unprotect {
+                            tr(
+                                "输入保护密码（未设密码可直接确定）",
+                                "Enter password to unprotect sheet (leave blank if none)",
+                            )
                         } else {
-                            tr("留空表示不设密码", "Leave blank for no password")
-                        },
+                            tr(
+                                "设置密码后，锁定单元格将不能编辑；留空表示只防误改、不设密码",
+                                "Locked cells cannot be edited while protected. Leave password blank to protect without a password.",
+                            )
+                        })
+                        .size(ui_kit::T_SMALL)
+                        .color(pal.text_weak),
                     );
-                    ui_kit::autofocus(ui, &pw_resp);
-                });
-                if !d.unprotect {
-                    ui_kit::field_with_label_width(ui, tr("确认密码", "Confirm password"), if en { 122.0 } else { 64.0 }, |ui| {
-                        ui_kit::password_input(
+                    ui_kit::field_with_label_width(ui, tr("密码", "Password"), if en { 122.0 } else { 64.0 }, |ui| {
+                        let pw_resp = ui_kit::password_input(
                             ui,
-                            "protect_sheet_confirm",
-                            &mut d.confirm,
-                            tr("再次输入密码", "Re-enter password"),
+                            "protect_sheet_pw",
+                            &mut d.pw,
+                            if d.unprotect {
+                                tr("输入保护密码", "Enter password")
+                            } else {
+                                tr("留空表示不设密码", "Leave blank for no password")
+                            },
                         );
+                        ui_kit::autofocus(ui, &pw_resp);
                     });
-                }
-            });
-            if !d.unprotect {
-                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    ui_kit::dialog_section_title(
-                        ui,
-                        tr(
-                            "允许此工作表的所有用户进行：",
-                            "Allow all users of this worksheet to:",
-                        ),
-                    );
-                    let base_widgets = ui.visuals().widgets.clone();
-                    ui_kit::dialog_list_frame(pal).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui_kit::style_list_scrollbar(ui);
-                        egui::ScrollArea::vertical()
-                            .id_salt("protect_perms_scroll")
-                            .max_height(180.0)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.visuals_mut().widgets = base_widgets;
-                                use sheetcore::protection::ProtPerms as P;
-                                let row = |ui: &mut egui::Ui, label: &str, v: &mut bool| {
-                                    ui.checkbox(v, label);
-                                };
-                                let P {
-                                    select_locked,
-                                    select_unlocked,
-                                    format_cells,
-                                    format_columns,
-                                    format_rows,
-                                    insert_columns,
-                                    insert_rows,
-                                    delete_columns,
-                                    delete_rows,
-                                    insert_links,
-                                    sort,
-                                    auto_filter,
-                                    pivot_tables,
-                                    edit_objects,
-                                    edit_scenarios,
-                                } = &mut d.perms;
-                                row(ui, tr("选定锁定单元格", "Select locked cells"), select_locked);
-                                row(
-                                    ui,
-                                    tr("选定未锁定的单元格", "Select unlocked cells"),
-                                    select_unlocked,
-                                );
-                                row(ui, tr("设置单元格格式", "Format cells"), format_cells);
-                                row(ui, tr("设置列格式", "Format columns"), format_columns);
-                                row(ui, tr("设置行格式", "Format rows"), format_rows);
-                                row(ui, tr("插入列", "Insert columns"), insert_columns);
-                                row(ui, tr("插入行", "Insert rows"), insert_rows);
-                                row(ui, tr("删除列", "Delete columns"), delete_columns);
-                                row(ui, tr("删除行", "Delete rows"), delete_rows);
-                                row(ui, tr("插入超链接", "Insert hyperlinks"), insert_links);
-                                row(ui, tr("排序", "Sort"), sort);
-                                row(ui, tr("使用自动筛选", "Use AutoFilter"), auto_filter);
-                                row(
-                                    ui,
-                                    tr("使用数据透视表", "Use PivotTable and PivotChart"),
-                                    pivot_tables,
-                                );
-                                row(ui, tr("编辑对象", "Edit objects"), edit_objects);
-                                row(ui, tr("编辑方案", "Edit scenarios"), edit_scenarios);
-                            });
-                    });
-                });
-                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    ui_kit::dialog_section_title(
-                        ui,
-                        tr("允许用户编辑的区域", "Allow Users to Edit Ranges"),
-                    );
-                    let mut add_pr = false;
-                    let mut del_pr: Option<usize> = None;
-                    ui.horizontal(|ui| {
-                        let btn_w = if en { 132.0_f32 } else { 104.0_f32 };
-                        let gap = ui.spacing().item_spacing.x;
-                        let name_w = (ui.available_width() - btn_w - gap).max(100.0);
-                        let _ = ui_kit::singleline_edit(ui, &mut d.new_range_title, |te| {
-                            te.hint_text(tr(
-                                "区域名称（留空自动命名）",
-                                "Range title (auto-named if blank)",
-                            ))
-                            .desired_width(name_w)
-                        });
-                        if ui_kit::compact_button(ui, tr("添加当前选区", "Add Selection"))
-                            .clicked()
-                        {
-                            add_pr = true;
-                        }
-                    });
-                    ui_kit::password_input(
-                        ui,
-                        "protect_range_pw_add",
-                        &mut d.range_password,
-                        tr("区域密码（可选）", "Range password (optional)"),
-                    );
-                    for (i, pr) in d.ranges.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(format!("{}: {}", pr.title, pr.sqref_string()));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui_kit::compact_danger_button(ui, tr("删除", "Delete"))
-                                        .clicked()
-                                    {
-                                        del_pr = Some(i);
-                                    }
-                                },
+                    if !d.unprotect {
+                        ui_kit::field_with_label_width(ui, tr("确认密码", "Confirm password"), if en { 122.0 } else { 64.0 }, |ui| {
+                            ui_kit::password_input(
+                                ui,
+                                "protect_sheet_confirm",
+                                &mut d.confirm,
+                                tr("再次输入密码", "Re-enter password"),
                             );
                         });
                     }
-                    if add_pr {
-                        let title = if d.new_range_title.trim().is_empty() {
-                            if en {
-                                format!("Range{}", d.ranges.len() + 1)
-                            } else {
-                                format!("区域{}", d.ranges.len() + 1)
-                            }
-                        } else {
-                            d.new_range_title.trim().to_string()
-                        };
-                        d.ranges.push(sheetcore::protection::ProtectedRange::new(
-                            title,
-                            vec![cur_rect],
-                            &d.range_password,
-                        ));
-                        d.new_range_title.clear();
-                        d.range_password.clear();
-                    }
-                    if let Some(i) = del_pr {
-                        d.ranges.remove(i);
-                    }
                 });
-            } else if !d.ranges.is_empty() {
+                if !d.unprotect {
+                    ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui_kit::dialog_section_title(
+                            ui,
+                            tr(
+                                "允许此工作表的所有用户进行：",
+                                "Allow all users of this worksheet to:",
+                            ),
+                        );
+                        let base_widgets = ui.visuals().widgets.clone();
+                        ui_kit::dialog_list_frame(pal).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui_kit::style_list_scrollbar(ui);
+                            egui::ScrollArea::vertical()
+                                .id_salt("protect_perms_scroll")
+                                .max_height(180.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.visuals_mut().widgets = base_widgets;
+                                    use sheetcore::protection::ProtPerms as P;
+                                    let row = |ui: &mut egui::Ui, label: &str, v: &mut bool| {
+                                        ui.checkbox(v, label);
+                                    };
+                                    let P {
+                                        select_locked,
+                                        select_unlocked,
+                                        format_cells,
+                                        format_columns,
+                                        format_rows,
+                                        insert_columns,
+                                        insert_rows,
+                                        delete_columns,
+                                        delete_rows,
+                                        insert_links,
+                                        sort,
+                                        auto_filter,
+                                        pivot_tables,
+                                        edit_objects,
+                                        edit_scenarios,
+                                    } = &mut d.perms;
+                                    row(ui, tr("选定锁定单元格", "Select locked cells"), select_locked);
+                                    row(
+                                        ui,
+                                        tr("选定未锁定的单元格", "Select unlocked cells"),
+                                        select_unlocked,
+                                    );
+                                    row(ui, tr("设置单元格格式", "Format cells"), format_cells);
+                                    row(ui, tr("设置列格式", "Format columns"), format_columns);
+                                    row(ui, tr("设置行格式", "Format rows"), format_rows);
+                                    row(ui, tr("插入列", "Insert columns"), insert_columns);
+                                    row(ui, tr("插入行", "Insert rows"), insert_rows);
+                                    row(ui, tr("删除列", "Delete columns"), delete_columns);
+                                    row(ui, tr("删除行", "Delete rows"), delete_rows);
+                                    row(ui, tr("插入超链接", "Insert hyperlinks"), insert_links);
+                                    row(ui, tr("排序", "Sort"), sort);
+                                    row(ui, tr("使用自动筛选", "Use AutoFilter"), auto_filter);
+                                    row(
+                                        ui,
+                                        tr("使用数据透视表", "Use PivotTable and PivotChart"),
+                                        pivot_tables,
+                                    );
+                                    row(ui, tr("编辑对象", "Edit objects"), edit_objects);
+                                    row(ui, tr("编辑方案", "Edit scenarios"), edit_scenarios);
+                                });
+                        });
+                    });
+                    ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui_kit::dialog_section_title(
+                            ui,
+                            tr("允许用户编辑的区域", "Allow Users to Edit Ranges"),
+                        );
+                        let mut add_pr = false;
+                        let mut del_pr: Option<usize> = None;
+                        ui.horizontal(|ui| {
+                            let btn_w = if en { 132.0_f32 } else { 104.0_f32 };
+                            let gap = ui.spacing().item_spacing.x;
+                            let name_w = (ui.available_width() - btn_w - gap).max(100.0);
+                            let _ = ui_kit::singleline_edit(ui, &mut d.new_range_title, |te| {
+                                te.hint_text(tr(
+                                    "区域名称（留空自动命名）",
+                                    "Range title (auto-named if blank)",
+                                ))
+                                .desired_width(name_w)
+                            });
+                            if ui_kit::compact_button(ui, tr("添加当前选区", "Add Selection"))
+                                .clicked()
+                            {
+                                add_pr = true;
+                            }
+                        });
+                        ui_kit::password_input(
+                            ui,
+                            "protect_range_pw_add",
+                            &mut d.range_password,
+                            tr("区域密码（可选）", "Range password (optional)"),
+                        );
+                        for (i, pr) in d.ranges.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{}: {}", pr.title, pr.sqref_string()));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui_kit::compact_danger_button(ui, tr("删除", "Delete"))
+                                            .clicked()
+                                        {
+                                            del_pr = Some(i);
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                        if add_pr {
+                            let title = if d.new_range_title.trim().is_empty() {
+                                if en {
+                                    format!("Range{}", d.ranges.len() + 1)
+                                } else {
+                                    format!("区域{}", d.ranges.len() + 1)
+                                }
+                            } else {
+                                d.new_range_title.trim().to_string()
+                            };
+                            d.ranges.push(sheetcore::protection::ProtectedRange::new(
+                                title,
+                                vec![cur_rect],
+                                &d.range_password,
+                            ));
+                            d.new_range_title.clear();
+                            d.range_password.clear();
+                        }
+                        if let Some(i) = del_pr {
+                            d.ranges.remove(i);
+                        }
+                    });
+                } else if !d.ranges.is_empty() {
+                    ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui_kit::dialog_section_title(
+                            ui,
+                            tr("允许用户编辑的区域", "Allow Users to Edit Ranges"),
+                        );
+                        ui_kit::password_input(
+                            ui,
+                            "protect_range_pw_unlock",
+                            &mut d.range_password,
+                            tr("输入区域密码", "Enter range password"),
+                        );
+                        for (idx, pr) in d.ranges.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{} ({})", pr.title, pr.sqref_string()));
+                                if allowed_flags.get(idx).copied().unwrap_or(false) {
+                                    ui.label(
+                                        egui::RichText::new(tr("已允许编辑", "Unlocked"))
+                                            .size(ui_kit::T_SMALL)
+                                            .color(pal.accent),
+                                    );
+                                } else if ui_kit::compact_button(ui, tr("解锁此区域", "Unlock Range"))
+                                    .clicked()
+                                {
+                                    unlock_req = Some((pr.title.clone(), d.range_password.clone()));
+                                }
+                            });
+                        }
+                    });
+                }
                 ui_kit::dialog_card_frame(pal).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 6.0;
-                    ui_kit::dialog_section_title(
-                        ui,
-                        tr("允许用户编辑的区域", "Allow Users to Edit Ranges"),
+                    ui_kit::dialog_section_title(ui, tr("工作簿结构", "Workbook Structure"));
+                    ui.checkbox(
+                        &mut d.lock_wb_structure,
+                        tr(
+                            "保护工作簿结构（禁止增删/改名/移动/隐藏工作表）",
+                            "Protect workbook structure (prevent adding, deleting, renaming, moving, or hiding sheets)",
+                        ),
                     );
-                    ui_kit::password_input(
-                        ui,
-                        "protect_range_pw_unlock",
-                        &mut d.range_password,
-                        tr("输入区域密码", "Enter range password"),
-                    );
-                    for (idx, pr) in d.ranges.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(format!("{} ({})", pr.title, pr.sqref_string()));
-                            if allowed_flags.get(idx).copied().unwrap_or(false) {
-                                ui.label(
-                                    egui::RichText::new(tr("已允许编辑", "Unlocked"))
-                                        .size(ui_kit::T_SMALL)
-                                        .color(pal.accent),
-                                );
-                            } else if ui_kit::compact_button(ui, tr("解锁此区域", "Unlock Range"))
-                                .clicked()
-                            {
-                                unlock_req = Some((pr.title.clone(), d.range_password.clone()));
-                            }
+                    if ctx
+                        .wb
+                        .protection
+                        .as_ref()
+                        .is_some_and(|p| p.lock_structure || p.lock_windows || p.has_password())
+                        || d.lock_wb_structure
+                    {
+                        ui_kit::field_with_label_width(ui, tr("工作簿密码", "Workbook password"), if en { 122.0 } else { 64.0 }, |ui| {
+                            ui_kit::password_input(
+                                ui,
+                                "protect_wb_pw",
+                                &mut d.wb_pw,
+                                tr("工作簿密码（可选）", "Workbook password (optional)"),
+                            );
                         });
                     }
                 });
-            }
-            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 6.0;
-                ui_kit::dialog_section_title(ui, tr("工作簿结构", "Workbook Structure"));
-                ui.checkbox(
-                    &mut d.lock_wb_structure,
-                    tr(
-                        "保护工作簿结构（禁止增删/改名/移动/隐藏工作表）",
-                        "Protect workbook structure (prevent adding, deleting, renaming, moving, or hiding sheets)",
-                    ),
-                );
-                if ctx
-                    .wb
-                    .protection
-                    .as_ref()
-                    .is_some_and(|p| p.lock_structure || p.lock_windows || p.has_password())
-                    || d.lock_wb_structure
-                {
-                    ui_kit::field_with_label_width(ui, tr("工作簿密码", "Workbook password"), if en { 122.0 } else { 64.0 }, |ui| {
-                        ui_kit::password_input(
-                            ui,
-                            "protect_wb_pw",
-                            &mut d.wb_pw,
-                            tr("工作簿密码（可选）", "Workbook password (optional)"),
-                        );
-                    });
+                if !d.err.is_empty() {
+                    ui_kit::state_banner(ui, ui_kit::StateKind::Error, &d.err, "");
                 }
             });
-            if !d.err.is_empty() {
-                ui_kit::state_banner(ui, ui_kit::StateKind::Error, &d.err, "");
-            }
             let (ok_clicked, cancel_clicked) =
                 ui_kit::footer_ok_cancel(ui, tr("确定", "OK"), true, tr("取消", "Cancel"));
             if ok_clicked {
@@ -3015,6 +3018,7 @@ mod tests {
                     name_new: String::new(),
                     name_refers: String::new(),
                     name_edit_idx: None,
+                    name_edit_origin: None,
                     name_scope_local: false,
                     name_err: String::new(),
                     watch_open: false,

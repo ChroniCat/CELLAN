@@ -615,14 +615,26 @@ pub(crate) fn collapsed_comment_preview(text: &str) -> String {
     }
 }
 
+pub(crate) enum ReplyRoot {
+    Thread(String),
+    Note(sheetcore::notes::Note),
+}
+
+impl ReplyRoot {
+    fn matches(&self, sh: &sheetcore::Sheet, key: CellRef) -> bool {
+        match self {
+            Self::Thread(id) => sh.threads.get(&key).and_then(|t| t.entries.first()).is_some_and(|e| &e.id == id),
+            Self::Note(note) => !sh.threads.contains_key(&key) && sh.notes.get(&key) == Some(note),
+        }
+    }
+}
+
 /// 批注侧边栏与常用语模板状态
 pub(crate) struct CommentsPanelState {
     pub(crate) scope_all_sheets: bool,
     pub(crate) query: String,
     pub(crate) status_filter: CommentStatusFilter,
     pub(crate) author_filter: String,
-    pub(crate) reply_target: Option<(usize, u32, u32)>,
-    pub(crate) reply_draft: String,
     pub(crate) confirm_batch_delete: bool,
     pub(crate) confirm_delete_one: Option<(usize, u32, u32)>,
     pub(crate) custom_phrases: Vec<String>,
@@ -640,8 +652,6 @@ impl Default for CommentsPanelState {
             query: String::new(),
             status_filter: CommentStatusFilter::All,
             author_filter: String::new(),
-            reply_target: None,
-            reply_draft: String::new(),
             confirm_batch_delete: false,
             confirm_delete_one: None,
             custom_phrases: Vec::new(),
@@ -1322,6 +1332,53 @@ impl SheetApp {
         );
         self.status = format!("已保存 {} 的批注", cell_name(r, c));
         Ok(true)
+    }
+
+    pub(crate) fn begin_panel_reply(&mut self, si: usize, r: u32, c: u32) {
+        let sh = self.wb.sheet(si);
+        let key = CellRef::new(r, c);
+        let root = sh.threads.get(&key).and_then(|t| t.entries.first())
+            .map(|entry| ReplyRoot::Thread(entry.id.clone()))
+            .or_else(|| sh.notes.get(&key).cloned().map(ReplyRoot::Note));
+        self.doc.comments.reply_target = root.map(|root| (sh.identity, key, root));
+        self.doc.comments.reply_draft.clear();
+    }
+
+    fn replying_to(&self, si: usize, r: u32, c: u32) -> bool {
+        self.doc.comments.reply_target.as_ref().is_some_and(|(id, at, root)| {
+            *at == CellRef::new(r, c) && self.wb.sheets.get(si)
+                .is_some_and(|sh| sh.identity == *id && root.matches(sh, *at))
+        })
+    }
+
+    /// A name prompt may have stayed open across a tab change or sheet reordering.
+    pub(crate) fn send_panel_reply(&mut self, doc_uid: u64, sheet_id: u64, r: u32, c: u32, draft: &str) {
+        if self.doc_uid != doc_uid
+            || self.doc.comments.reply_draft != draft
+        {
+            return;
+        }
+        let Some(si) = self.wb.sheets.iter().position(|s| s.identity == sheet_id) else { return };
+        if !self.replying_to(si, r, c) {
+            self.set_status_warn(crate::i18n::pick("原批注已不存在", "The original comment no longer exists"));
+            return;
+        }
+        // reply_comment_cell resolves a merged address to the top-left cell.
+        // A draft belongs to its original thread even if the area merged later.
+        if self.wb.sheet(si).merge_at(r, c).is_some_and(|(top, left, _, _)| (top, left) != (r, c)) {
+            self.set_status_warn(crate::i18n::pick(
+                "原批注所在单元格已合并，请先取消合并再回复",
+                "The original cell has been merged. Unmerge it before replying.",
+            ));
+            return;
+        }
+        match self.reply_comment_cell(si, r, c, draft, None) {
+            Ok(_) => {
+                self.doc.comments.reply_target = None;
+                self.doc.comments.reply_draft.clear();
+            }
+            Err(err) => self.set_status_warn(err),
+        }
     }
 
     /// 向指定单元格追加线程回复（若原先为传统批注则平滑升级为线程会话）
@@ -3119,8 +3176,7 @@ impl SheetApp {
                                             item.col,
                                         ));
                                     }
-                                    let is_replying = self.comments_panel.reply_target
-                                        == Some((item.sheet_idx, item.row, item.col));
+                                    let is_replying = self.replying_to(item.sheet_idx, item.row, item.col);
                                     if mini_action_btn(
                                         ui,
                                         if is_replying {
@@ -3134,12 +3190,10 @@ impl SheetApp {
                                     .clicked()
                                     {
                                         if is_replying {
-                                            self.comments_panel.reply_target = None;
-                                            self.comments_panel.reply_draft.clear();
+                                            self.doc.comments.reply_target = None;
+                                            self.doc.comments.reply_draft.clear();
                                         } else {
-                                            self.comments_panel.reply_target =
-                                                Some((item.sheet_idx, item.row, item.col));
-                                            self.comments_panel.reply_draft.clear();
+                                            self.begin_panel_reply(item.sheet_idx, item.row, item.col);
                                         }
                                     }
                                     let next_res = !(item.is_thread && item.resolved);
@@ -3205,8 +3259,7 @@ impl SheetApp {
 
                             // 行内快速回复框
                             if !edit_blocked
-                                && self.comments_panel.reply_target
-                                    == Some((item.sheet_idx, item.row, item.col))
+                                && self.replying_to(item.sheet_idx, item.row, item.col)
                             {
                                 ui.add_space(5.0);
                                 ui.horizontal(|ui| {
@@ -3218,26 +3271,20 @@ impl SheetApp {
                                                 ui_kit::compact_primary_button(ui, tr("发送", "Send")).clicked();
                                             let reply_edit_id = egui::Id::new((
                                                 "comments_panel_reply_draft",
-                                                item.sheet_idx,
+                                                self.doc_uid,
+                                                self.wb.sheet(item.sheet_idx).identity,
                                                 item.row,
                                                 item.col,
                                             ));
                                             let r_resp = ui_kit::compact_text_input(
-                                                ui, Some(reply_edit_id), &mut self.comments_panel.reply_draft,
+                                                ui, Some(reply_edit_id), &mut self.doc.comments.reply_draft,
                                                 tr("输入回复，Enter 发送…", "Write a reply, press Enter to send…"),
                                             );
                                             let enter_send = ui_kit::text_edit_enter_submitted(ui, &r_resp);
                                             if (send_clicked || enter_send)
-                                                && !self
-                                                    .comments_panel
-                                                    .reply_draft
-                                                    .trim()
-                                                    .is_empty()
+                                                && !self.doc.comments.reply_draft.trim().is_empty()
                                             {
-                                                let draft = std::mem::take(
-                                                    &mut self.comments_panel.reply_draft,
-                                                );
-                                                self.comments_panel.reply_target = None;
+                                                let draft = self.doc.comments.reply_draft.clone();
                                                 actions.push(PanelAction::SendReply(
                                                     item.sheet_idx,
                                                     item.row,
@@ -3435,14 +3482,15 @@ impl SheetApp {
                     if self.needs_display_name_onboarding() {
                         self.open_name_onboarding(
                             crate::app_state::NameOnboardingAction::ReplyComment {
-                                sheet: si,
+                                sheet_id: self.wb.sheet(si).identity,
+                                doc_uid: self.doc_uid,
                                 row: r,
                                 col: c,
                                 text: draft,
                             },
                         );
                     } else {
-                        let _ = self.reply_comment_cell(si, r, c, &draft, None);
+                        self.send_panel_reply(self.doc_uid, self.wb.sheet(si).identity, r, c, &draft);
                     }
                 }
                 PanelAction::NewAtSelection => {
@@ -3681,6 +3729,59 @@ mod ux_safety_onboarding_tests {
         assert_eq!(app.undo.depth(), (1, 0));
         assert_eq!(app.wb.sheet(0).notes.get(&k0).unwrap().text, "beta-1");
         assert_eq!(app.wb.sheet(1).threads.get(&k1).unwrap().entries[0].text, "beta-thread");
+    }
+
+    #[test]
+    fn panel_reply_stays_with_document_and_survives_rejected_submission() {
+        let _env = crate::test_env::TestEnv::new("panel-reply-document");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.app.my_name = "Tester".into();
+        app.set_comment_cell(0, 0, 0, "Original", None, false).unwrap();
+        let uid = app.doc_uid;
+        let sid = app.wb.sheet(0).identity;
+        app.begin_panel_reply(0, 0, 0);
+        app.doc.comments.reply_draft = "reply".into();
+        app.open_in_new_tab(std::path::PathBuf::new());
+        app.set_comment_cell(0, 0, 0, "Other", None, false).unwrap();
+        assert!(app.doc.comments.reply_target.is_none());
+        assert!(app.doc.comments.reply_draft.is_empty());
+        let depth = app.undo.depth();
+        app.send_panel_reply(uid, sid, 0, 0, "reply");
+        assert_eq!(app.undo.depth(), depth);
+        app.switch_tab(0);
+        assert_eq!(app.doc.comments.reply_draft, "reply");
+        let mut prot = sheetcore::protection::SheetProtection::default();
+        prot.perms.edit_objects = false;
+        app.wb.sheet_mut(0).protection = Some(prot);
+        app.send_panel_reply(uid, sid, 0, 0, "reply");
+        assert_eq!(app.doc.comments.reply_draft, "reply");
+        app.wb.sheet_mut(0).protection = None;
+        app.send_panel_reply(uid, sid, 0, 0, "reply");
+        assert!(app.doc.comments.reply_draft.is_empty());
+        assert!(app.doc.comments.reply_target.is_none());
+        let key = CellRef::new(0, 0);
+        let thread = &app.wb.sheet(0).threads.get(&key).unwrap().entries;
+        assert_eq!(thread.last().unwrap().text, "reply");
+        app.begin_panel_reply(0, 0, 0);
+        app.doc.comments.reply_draft = "old thread".into();
+        let mut replacement = app.wb.sheet(0).threads.get(&key).unwrap().clone();
+        replacement.entries[0].id = "replacement".into();
+        app.wb.sheet_mut(0).threads.insert(key, replacement);
+        assert!(!app.replying_to(0, 0, 0));
+        app.send_panel_reply(uid, sid, 0, 0, "old thread");
+        assert_eq!(app.doc.comments.reply_draft, "old thread");
+
+        app.set_comment_cell(0, 0, 1, "Second", None, false).unwrap();
+        app.begin_panel_reply(0, 0, 1);
+        app.doc.comments.reply_draft = "for B1".into();
+        app.wb.sheet_mut(0).merges.push((0, 0, 0, 1));
+        let before = app.undo.depth();
+        let root = app.wb.sheet(0).threads.get(&key).cloned();
+        app.send_panel_reply(uid, sid, 0, 1, "for B1");
+        assert_eq!(app.doc.comments.reply_draft, "for B1");
+        assert_eq!(app.undo.depth(), before);
+        assert_eq!(app.wb.sheet(0).threads.get(&key), root.as_ref());
     }
 
     #[test]

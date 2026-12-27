@@ -1626,6 +1626,7 @@ impl<'a> StyleLookup<'a> {
         parsed: &'a ParsedStylesBook,
     ) -> Self {
         styles.set_fill_palette(&parsed.theme_palette, parsed.indexed_palette);
+        styles.set_implicit_display_font(&parsed.resolve_xf(0).0);
         let cap = parsed.xf_count().saturating_add(16).max(64);
         let cache: Vec<AtomicU16> = (0..cap).map(|_| AtomicU16::new(u16::MAX)).collect();
         let canonical_cache: Vec<AtomicU8> = (0..cap).map(|_| AtomicU8::new(0)).collect();
@@ -3140,6 +3141,44 @@ pub(super) fn worksheets<'a>(
 mod tests {
     use super::*;
     use crate::model::{DateSystem, Workbook};
+
+    #[test]
+    fn implicit_cells_use_workbook_font_without_materializing_styles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fonts.xlsx");
+        super::super::save_atomic(&path, &Workbook::new_blank()).unwrap();
+        let styles = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <fonts count="2">
+            <font><sz val="10"/><name val="Arial"/></font>
+            <font><sz val="12"/><name val="Calibri"/></font>
+          </fonts>
+          <cellXfs count="3">
+            <xf numFmtId="0" fontId="1" fillId="0" borderId="0"/>
+            <xf numFmtId="4" fontId="1" fillId="0" borderId="0"/>
+            <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
+          </cellXfs></styleSheet>"#;
+        let sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData><row r="1"><c r="A1"><v>1234</v></c>
+            <c r="B1" s="1"><v>1234</v></c><c r="C1" s="2"><v>1234</v></c>
+          </row></sheetData></worksheet>"#;
+        crate::fixups::write_parts(&path, &[
+            ("xl/styles.xml".into(), styles.as_bytes().to_vec()),
+            ("xl/worksheets/sheet1.xml".into(), sheet.as_bytes().to_vec()),
+        ]).unwrap();
+        let wb = super::super::load(&path).unwrap();
+        let sh = &wb.sheets[0];
+        assert_eq!(sh.explicit_style_of(0, 0), None);
+        assert!(wb.styles.get(0).font.is_empty());
+        let face = |col| {
+            let style = wb.styles.for_display(sh.style_of(0, col));
+            (style.font.as_str(), style.size)
+        };
+        assert_eq!(face(0), ("Calibri", 12.0));
+        assert_eq!(face(0), face(1));
+        assert_eq!(face(2), ("Arial", 10.0));
+        assert!(wb.styles.font_names().any(|f| f == "Calibri"));
+        assert!(!wb.dirty);
+    }
 
     #[test]
     fn malformed_typed_literals_keep_the_sheet_read_error() {

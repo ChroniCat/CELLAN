@@ -58,8 +58,6 @@ impl HistoryPanel {
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         self.task = Some(rx);
-        self.message.clear();
-        self.message_is_error = false;
         crate::bg_gate::spawn_named("cellan-version-history", move || {
             let result = run().map_err(|e| format!("{e:#}"));
             let _ = tx.send(result);
@@ -118,6 +116,8 @@ impl HistoryPanel {
         password: Option<String>,
     ) {
         let original = self.source.clone();
+        self.message.clear();
+        self.message_is_error = false;
         self.preview.clear();
         self.previewing_stamp = Some(version.stamp.clone());
         self.background(ctx, move || {
@@ -145,7 +145,7 @@ impl HistoryPanel {
                         return Ok(Response::Password(version.clone()));
                     }
                     Err(sheetcore::backup::vault::VaultError::WrongPassword) => {
-                        anyhow::bail!("打开密码不正确");
+                        anyhow::bail!(crate::i18n::pick("打开密码不正确", "Incorrect password"));
                     }
                     Ok(None) | Err(_) => {}
                 }
@@ -197,7 +197,7 @@ impl HistoryPanel {
         let result = match rx.try_recv() {
             Ok(r) => r,
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => Err("历史任务中断，请刷新后重试".into()),
+            Err(mpsc::TryRecvError::Disconnected) => Err(crate::i18n::pick("历史任务中断，请刷新后重试", "History task interrupted. Refresh to retry.").into()),
         };
         self.task = None;
         match result {
@@ -209,7 +209,7 @@ impl HistoryPanel {
                 self.preview_gen = self.preview_gen.wrapping_add(1);
             }
             Ok(Response::Saved(path)) => {
-                self.message = format!("副本已保存到 {}", path.display());
+                self.message = crate::i18n::format_ui!("副本已保存到 {}", "Copy saved to {}", path.display());
                 self.message_is_error = false;
             }
             Err(e) => {
@@ -224,22 +224,23 @@ impl HistoryPanel {
 
     /// 渲染本地版本历史侧边栏；若用户点击关闭 `×` 则返回 `true`。
     pub fn show(&mut self, ctx: &egui::Context) -> bool {
-        if self.needs_reload && !self.source.as_os_str().is_empty() {
+        self.poll();
+        if self.needs_reload && self.task.is_none() && !self.source.as_os_str().is_empty() {
             self.needs_reload = false;
             if let Some(root) = storage_root() {
+                // Preserve any preview/export feedback while refreshing the list.
                 let path = self.source.clone();
                 self.background(ctx, move || {
                     Ok(Response::List(timeline::list(&root, &path)?))
                 });
             }
         }
-        self.poll();
         let pal = crate::theme::palette();
         let mut preview = None;
         let mut export = None;
         let mut refresh = false;
         let mut close_panel = false;
-        let count_pill = (!self.versions.is_empty()).then(|| format!("{} 版", self.versions.len()));
+        let count_pill = (!self.versions.is_empty()).then(|| crate::i18n::format_ui!("{} 版", "{} saved", self.versions.len()));
 
         crate::ui_kit::side_panel_card("workbook_version_history", 352.0, 286.0..=520.0)
             .with_header()
@@ -253,18 +254,18 @@ impl HistoryPanel {
                     pal.info_bg,
                     pal.info_border(),
                     pal.brand_ink(),
-                    "本地版本历史",
+                    crate::i18n::pick("本地版本历史", "Local version history"),
                     count_pill
                         .as_deref()
                         .map(|txt| (txt, pal.info_bg, pal.info_border(), pal.brand_ink())),
                     |ui| {
-                        if crate::ui_kit::close_icon_button(ui, "关闭版本历史").clicked() {
+                        if crate::ui_kit::close_icon_button(ui, crate::i18n::pick("关闭版本历史", "Close version history")).clicked() {
                             close_panel = true;
                         }
                         ui.add_enabled_ui(
                             self.task.is_none() && !self.source.as_os_str().is_empty(),
                             |ui| {
-                                if crate::ui_kit::pill(ui, "刷新", "重新扫描当前工作簿的本地留存版本")
+                                if crate::ui_kit::pill(ui, crate::i18n::pick("刷新", "Refresh"), crate::i18n::pick("重新扫描当前工作簿的本地留存版本", "Rescan local versions of this workbook"))
                                     .clicked()
                                 {
                                     refresh = true;
@@ -303,7 +304,7 @@ impl HistoryPanel {
                                         ui.set_width(cw);
                                         ui.spacing_mut().item_spacing.y = 5.0;
                                         let file_name = if self.source.as_os_str().is_empty() {
-                                            "当前工作簿尚未保存".to_string()
+                                            crate::i18n::pick("当前工作簿尚未保存", "This workbook has not been saved").to_string()
                                         } else {
                                             self.source
                                                 .file_name()
@@ -312,7 +313,7 @@ impl HistoryPanel {
                                                 .into_owned()
                                         };
                                         let hover_path = if self.source.as_os_str().is_empty() {
-                                            "请先保存工作簿，之后保存时将自动留存本地版本快照".to_string()
+                                            crate::i18n::pick("请先保存工作簿，之后保存时将自动留存本地版本快照", "Save the workbook to start keeping local versions.").to_string()
                                         } else {
                                             self.source.display().to_string()
                                         };
@@ -352,7 +353,7 @@ impl HistoryPanel {
                                         ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(
-                                                    "每份工作簿最多留存 10 版（本机共用 512 MB），手动保存时留存，自动保存每 5 分钟留存一次。",
+                                                    crate::i18n::pick("每份工作簿最多留存 10 版（本机共用 512 MB），手动保存时留存，自动保存每 5 分钟留存一次。", "Up to 10 versions per workbook within a shared 512 MB limit. Snapshots are taken on manual saves and every 5 minutes during autosave."),
                                                 )
                                                 .size(11.0)
                                                 .color(pal.text_weak),
@@ -364,7 +365,7 @@ impl HistoryPanel {
                                                 ui.spacing_mut().item_spacing.x = 6.0;
                                                 ui.spinner();
                                                 ui.label(
-                                                    egui::RichText::new("正在读取历史版本…")
+                                                    egui::RichText::new(crate::i18n::pick("正在读取历史版本…", "Loading version history…"))
                                                         .size(11.0)
                                                         .color(pal.text_weak),
                                                 );
@@ -412,7 +413,7 @@ impl HistoryPanel {
                                                                 egui::Align::Center,
                                                             ),
                                                             |ui| {
-                                                        dismiss_msg = crate::ui_kit::close_icon_button(ui, "关闭提示")
+                                                        dismiss_msg = crate::ui_kit::close_icon_button(ui, crate::i18n::pick("关闭提示", "Dismiss"))
                                                             .clicked();
                                                             },
                                                         );
@@ -438,7 +439,7 @@ impl HistoryPanel {
                                             ui.set_width(cw);
                                             ui.spacing_mut().item_spacing.y = 6.0;
                                             ui.label(
-                                                egui::RichText::new("输入工作簿的打开密码以预览此版本")
+                                                egui::RichText::new(crate::i18n::pick("输入工作簿的打开密码以预览此版本", "Enter the workbook password to preview this version"))
                                                     .font(crate::ui_kit::medium_in(ui.ctx(), 12.0))
                                                     .color(pal.warn_fg),
                                             );
@@ -446,10 +447,10 @@ impl HistoryPanel {
                                                 ui,
                                                 "version_history_pw",
                                                 pw,
-                                                "输入工作簿密码",
+                                                crate::i18n::pick("输入工作簿密码", "Workbook password"),
                                             );
                                             let submitted = crate::ui_kit::text_edit_enter_submitted(ui, &r);
-                                            if (crate::ui_kit::compact_primary_button(ui, "解密预览").clicked()
+                                            if (crate::ui_kit::compact_primary_button(ui, crate::i18n::pick("解密预览", "Unlock preview")).clicked()
                                                 || submitted)
                                                 && !close_panel
                                                 && !refresh
@@ -497,7 +498,7 @@ impl HistoryPanel {
                                                         true,
                                                     );
                                                     ui.label(
-                                                        egui::RichText::new("当前没有已留存的版本")
+                                                        egui::RichText::new(crate::i18n::pick("当前没有已留存的版本", "No saved versions yet"))
                                                             .font(crate::ui_kit::medium_in(
                                                                 ui.ctx(),
                                                                 14.0,
@@ -509,9 +510,9 @@ impl HistoryPanel {
                                                             egui::RichText::new(
                                                                 if self.source.as_os_str().is_empty()
                                                                 {
-                                                                    "当前工作簿尚未保存到本地，保存后即可在此查看历史快照。"
+                                                                    crate::i18n::pick("当前工作簿尚未保存到本地，保存后即可在此查看历史快照。", "Save the workbook locally to see snapshots here.")
                                                                 } else {
-                                                                    "下次保存或自动保存后将在此显示历史快照。"
+                                                                    crate::i18n::pick("下次保存或自动保存后将在此显示历史快照。", "Snapshots will appear after the next save or autosave.")
                                                                 },
                                                             )
                                                             .size(11.0)
@@ -554,7 +555,7 @@ impl HistoryPanel {
                                                         );
                                                         if vi == 0 {
                                                             let g = ui.painter().layout_no_wrap(
-                                                                "最新".into(),
+                                                                crate::i18n::pick("最新", "Latest").into(),
                                                                 egui::FontId::proportional(11.0),
                                                                 pal.accent,
                                                             );
@@ -578,14 +579,14 @@ impl HistoryPanel {
                                                             ui.painter().text(
                                                                 pr.center(),
                                                                 egui::Align2::CENTER_CENTER,
-                                                                "最新",
+                                                                crate::i18n::pick("最新", "Latest"),
                                                                 egui::FontId::proportional(11.0),
                                                                 pal.accent,
                                                             );
                                                         }
                                                         if is_previewing {
                                                             let g = ui.painter().layout_no_wrap(
-                                                                "预览中".into(),
+                                                                crate::i18n::pick("预览中", "Previewing").into(),
                                                                 egui::FontId::proportional(11.0),
                                                                 pal.on_accent(),
                                                             );
@@ -604,7 +605,7 @@ impl HistoryPanel {
                                                             ui.painter().text(
                                                                 pr.center(),
                                                                 egui::Align2::CENTER_CENTER,
-                                                                "预览中",
+                                                                crate::i18n::pick("预览中", "Previewing"),
                                                                 egui::FontId::proportional(11.0),
                                                                 pal.on_accent(),
                                                             );
@@ -628,7 +629,7 @@ impl HistoryPanel {
                                                     ui.horizontal(|ui| {
                                                         ui.spacing_mut().item_spacing.x = 6.0;
                                                         if crate::ui_kit::compact_toggle_button(
-                                                            ui, "预览", is_previewing,
+                                                            ui, crate::i18n::pick("预览", "Preview"), is_previewing,
                                                         )
                                                         .clicked()
                                                         {
@@ -636,9 +637,9 @@ impl HistoryPanel {
                                                                 Some((version.clone(), None));
                                                             self.password = None;
                                                         }
-                                                        if crate::ui_kit::compact_button(ui, "另存为")
+                                                        if crate::ui_kit::compact_button(ui, crate::i18n::pick("另存为", "Save As"))
                                                         .on_hover_text(
-                                                            "将该历史快照另存为独立工作簿副本",
+                                                            crate::i18n::pick("将该历史快照另存为独立工作簿副本", "Save this version as a separate workbook"),
                                                         )
                                                         .clicked()
                                                         {
@@ -664,7 +665,7 @@ impl HistoryPanel {
                                             ui.spacing_mut().item_spacing.y = 6.0;
                                             ui.label(
                                                 egui::RichText::new(
-                                                    "工作表预览（各表使用区域的前 6 行、5 列）",
+                                                    crate::i18n::pick("工作表预览（各表使用区域的前 6 行、5 列）", "Worksheet preview (first 6 rows and 5 columns)"),
                                                 )
                                                 .font(crate::ui_kit::medium_in(ui.ctx(), 12.0))
                                                 .color(pal.text),
@@ -688,7 +689,7 @@ impl HistoryPanel {
                                                                 if sheet.sample.is_empty() {
                                                                     ui.label(
                                                                         egui::RichText::new(
-                                                                            "（空工作表）",
+                                                                            crate::i18n::pick("（空工作表）", "(Empty sheet)"),
                                                                         )
                                                                         .size(11.0)
                                                                         .color(pal.text_weak),
@@ -736,9 +737,11 @@ impl HistoryPanel {
                 .unwrap_or_default()
                 .to_string_lossy();
             if let Some(path) = crate::native_dialog::FileDialog::new()
-                .set_file_name(format!("{stem}-历史副本.{ext}"))
+                .set_file_name(crate::i18n::format_ui!("{stem}-历史副本.{ext}", "{stem}-copy.{ext}"))
                 .save_file()
             {
+                self.message.clear();
+                self.message_is_error = false;
                 self.background(ctx, move || {
                     version.export_new(&path)?;
                     Ok(Response::Saved(path))
@@ -764,7 +767,7 @@ fn warning(uid: u64, tasks: &mut crate::DocumentTasks) -> Option<NoticeBanner> {
     }
     (!messages.is_empty()).then(|| NoticeBanner {
         level: NoticeLevel::Warn,
-        title: "本地版本历史提示".into(),
+        title: crate::i18n::pick("本地版本历史提示", "Local version history").into(),
         detail: messages.join("；"),
         actions: vec![],
         tag: Some("local_history"),
@@ -784,6 +787,10 @@ impl SheetApp {
         if !self.is_non_ai_sidebar_open(RightSidebarSlot::VersionHistory) {
             return;
         }
+        // An asynchronous timeline capture may outlive the workbook save itself.
+        if self.tasks.history_warning.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
         if self.app.version_history.show(ctx) {
             self.close_non_ai_sidebar(RightSidebarSlot::VersionHistory, CloseReason::UserDismiss);
         }
@@ -794,8 +801,14 @@ impl SheetApp {
         self.app
             .version_history
             .sync_source_path(is_open, self.wb.path.as_deref());
+        // The save worker hands its last sender to the asynchronous history writer.
+        // Only reload after both have finished, and never replace an in-flight preview.
+        let waiting_for_save = is_open && self.tasks.history_warning.is_some();
         if let Some(notice) = warning(self.doc_uid, &mut self.tasks) {
             self.set_notice(notice);
+        }
+        if waiting_for_save && self.tasks.history_warning.is_none() {
+            self.app.version_history.needs_reload = true;
         }
         for tab in &mut self.workspace.tabs {
             if let TabSlot::Parked(doc) = tab
@@ -804,5 +817,40 @@ impl SheetApp {
                 doc.state.load.push_notice(notice);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_history_refreshes_after_save_captures_complete() {
+        let env = crate::test_env::TestEnv::new("open-history-save");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let path = env.path("history.xlsx");
+        app.wb.path = Some(path.clone());
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        app.open_version_history_sidebar(&ctx, &path);
+        let (tx, rx) = mpsc::channel();
+        app.tasks.history_warning = Some(rx);
+        app.poll_history_warnings();
+        assert!(!app.app.version_history.needs_reload);
+        sheetcore::backup::timeline::capture(&storage_root().unwrap(), &path).unwrap();
+        drop(tx);
+        app.poll_history_warnings();
+        assert!(app.app.version_history.needs_reload);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let _ = ctx.run(Default::default(), |ctx| app.draw_version_history_sidebar(ctx));
+            let history = &app.app.version_history;
+            if !history.needs_reload && history.task.is_none() {
+                assert_eq!(history.versions.len(), 1, "{}", history.message);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("history list did not reload");
     }
 }

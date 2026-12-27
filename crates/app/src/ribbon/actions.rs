@@ -585,9 +585,8 @@ impl SheetApp {
                 let ch = self.chart_at_sel();
                 st.checked =
                     ch.is_some_and(|c| c.series.iter().any(|s| !s.trendlines.is_empty()));
-                // 饼图、雷达图等没有趋势线；已带趋势线的外来图表仍允许移除。
                 st.enabled = ch.is_some_and(|c| {
-                    editable_chart(c) && (st.checked || trendline_capable_kind(c.kind))
+                    editable_chart(c) && trendline_capable_kind(c.kind) && !c.series.is_empty()
                 });
             }
             "ChartTypeMenu" | "ChartThemeMenu" => {
@@ -1138,28 +1137,15 @@ impl SheetApp {
                     "格式刷：点选目标起点，或拖选要套用的区域，Esc 取消".into()
                 };
             }
-            "GrowFont" | "FontGrow" => {
-                if self.apply_inline_grow_shrink_font(1.0) {
+            "GrowFont" | "FontGrow" | "ShrinkFont" | "FontShrink" => {
+                let delta = if matches!(action, "GrowFont" | "FontGrow") { 1.0 } else { -1.0 };
+                if self.apply_inline_grow_shrink_font(delta) {
                     return;
                 }
-                let cur = self.current_style();
-                let s2 = (cur.size + 1.0).min(72.0);
                 let before_id = self.undo.top_undo_id();
-                if crate::cell_edit_ops::apply_style_uniform(self, move |s| s.size = s2) {
-                    let after_id = self.undo.top_undo_id();
-                    if after_id != before_id {
-                        self.sync_sel_rows_for_wrap(true, true, Some(ctx), after_id);
-                    }
-                }
-            }
-            "ShrinkFont" | "FontShrink" => {
-                if self.apply_inline_grow_shrink_font(-1.0) {
-                    return;
-                }
-                let cur = self.current_style();
-                let s2 = (cur.size - 1.0).max(6.0);
-                let before_id = self.undo.top_undo_id();
-                if crate::cell_edit_ops::apply_style_uniform(self, move |s| s.size = s2) {
+                if crate::cell_edit_ops::apply_style_uniform(self, |s| {
+                    s.size = crate::cell_edit_ops::stepped_font_size(s.size, delta);
+                }) {
                     let after_id = self.undo.top_undo_id();
                     if after_id != before_id {
                         self.sync_sel_rows_for_wrap(true, true, Some(ctx), after_id);
@@ -1303,8 +1289,12 @@ impl SheetApp {
                 let was_merged = self.ctl_state("MergeCenter").checked;
                 let on = !was_merged;
                 self.toggle_merge(on);
-                if on && self.editor.merge_pending.is_none() && self.ctl_state("MergeCenter").checked {
-                    self.apply_style(|s| s.halign = 2);
+                if on {
+                    if let Some(pending) = self.editor.merge_pending.as_mut() {
+                        pending.center_after_merge = true;
+                    } else if self.ctl_state("MergeCenter").checked {
+                        self.apply_style(|s| s.halign = 2);
+                    }
                 }
                 self.set_repeat_action(crate::RepeatAction::MergeToggle);
             }
@@ -1529,11 +1519,7 @@ impl SheetApp {
             }
             "WorkbookLinks" => self.dialogs.formula.xlink_dlg = true,
             "InsertSlicer" => {
-                if self.active_pivot().is_some() {
-                    self.run_pivot_command("PivotInsertSlicer");
-                } else {
-                    self.status = "请先选中一个数据透视表".into();
-                }
+                self.run_pivot_command("PivotInsertSlicer");
             }
 
             // ---------------------------------------------------- 页面布局
@@ -1760,7 +1746,7 @@ impl SheetApp {
                 self.tb_mutate_selected_text("切换形状文字下划线", |tb| tb.underline = !tb.underline);
             }
             "DrawTextSizeUp" => {
-                self.tb_mutate_selected_text("增大形状字号", |tb| tb.size = (tb.size + 1.0).min(72.0));
+                self.tb_mutate_selected_text("增大形状字号", |tb| tb.size = (tb.size + 1.0).min(409.0).max(tb.size));
             }
             "DrawTextSizeDown" => {
                 self.tb_mutate_selected_text("减小形状字号", |tb| tb.size = (tb.size - 1.0).max(6.0));
@@ -1818,7 +1804,7 @@ impl SheetApp {
                 None => self.status = "先选中一个文本框".into(),
             },
             "DeleteTextBox" => match self.interaction.selected_shape() {
-                Some(_) => self.tb_delete_selected(),
+                Some(_) => { self.tb_delete_selected(); }
                 None => self.status = "先选中一个文本框".into(),
             },
             // ---------------------------------------------------- 迷你图
@@ -2283,18 +2269,17 @@ impl SheetApp {
                         after.col_breaks.sort_unstable();
                         after.col_breaks.dedup();
                     }
-                    if self
-                        .commit_peer_eq_meta(
-                            si,
-                            "插入分页符",
-                            sheetcore::sync::SheetMetaKind::PageSetup {
-                                before: Box::new(before),
-                                after: Box::new(after),
-                            },
-                        )
-                        .is_ok()
-                    {
-                        self.status = format!("已在第 {} 行、第 {} 列前插入分页符", r + 1, c + 1);
+                    match self.commit_peer_eq_meta(
+                        si,
+                        "插入分页符",
+                        sheetcore::sync::SheetMetaKind::PageSetup {
+                            before: Box::new(before),
+                            after: Box::new(after),
+                        },
+                    ) {
+                        Ok(true) => self.status = crate::i18n::pick("已插入手动分页符", "Inserted manual page breaks").into(),
+                        Ok(false) => self.status = crate::i18n::pick("分页符没有变化", "No page breaks changed").into(),
+                        Err(_) => {}
                     }
                 }
             }
@@ -2308,18 +2293,17 @@ impl SheetApp {
                     let mut after = before.clone();
                     after.row_breaks.retain(|x| *x != r);
                     after.col_breaks.retain(|x| *x != c);
-                    if self
-                        .commit_peer_eq_meta(
-                            si,
-                            "删除分页符",
-                            sheetcore::sync::SheetMetaKind::PageSetup {
-                                before: Box::new(before),
-                                after: Box::new(after),
-                            },
-                        )
-                        .is_ok()
-                    {
-                        self.status = format!("已删除第 {} 行、第 {} 列的分页符", r + 1, c + 1);
+                    match self.commit_peer_eq_meta(
+                        si,
+                        "删除分页符",
+                        sheetcore::sync::SheetMetaKind::PageSetup {
+                            before: Box::new(before),
+                            after: Box::new(after),
+                        },
+                    ) {
+                        Ok(true) => self.status = crate::i18n::pick("已删除手动分页符", "Removed manual page breaks").into(),
+                        Ok(false) => self.status = crate::i18n::pick("分页符没有变化", "No page breaks changed").into(),
+                        Err(_) => {}
                     }
                 }
             }
@@ -2332,18 +2316,17 @@ impl SheetApp {
                     let mut after = before.clone();
                     after.row_breaks.clear();
                     after.col_breaks.clear();
-                    if self
-                        .commit_peer_eq_meta(
-                            si,
-                            "重置所有分页符",
-                            sheetcore::sync::SheetMetaKind::PageSetup {
-                                before: Box::new(before),
-                                after: Box::new(after),
-                            },
-                        )
-                        .is_ok()
-                    {
-                        self.status = "已重置当前工作表的所有手动分页符".into();
+                    match self.commit_peer_eq_meta(
+                        si,
+                        "重置所有分页符",
+                        sheetcore::sync::SheetMetaKind::PageSetup {
+                            before: Box::new(before),
+                            after: Box::new(after),
+                        },
+                    ) {
+                        Ok(true) => self.status = crate::i18n::pick("已重置当前工作表的所有手动分页符", "Reset all manual page breaks on this sheet").into(),
+                        Ok(false) => self.status = crate::i18n::pick("分页符没有变化", "No page breaks changed").into(),
+                        Err(_) => {}
                     }
                 }
             }

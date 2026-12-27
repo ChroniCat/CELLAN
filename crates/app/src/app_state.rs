@@ -527,7 +527,8 @@ pub(crate) enum NameOnboardingAction {
     JoinSharedInNewTab,
     OpenNoteEditor { anchor: Option<Pos2> },
     ReplyComment {
-        sheet: usize,
+        sheet_id: u64,
+        doc_uid: u64,
         row: u32,
         col: u32,
         text: String,
@@ -1297,8 +1298,6 @@ pub(crate) struct PageSetupPickState {
     pub(crate) orig_sel_end: (u32, u32),
     pub(crate) pick_time: f64,
     pub(crate) saw_grid_press: bool,
-    pub(crate) last_sel: (u32, u32),
-    pub(crate) last_sel_end: (u32, u32),
     pub(crate) return_tab: u8,
 }
 
@@ -1416,6 +1415,7 @@ pub(crate) struct FormulaDialogsState {
     pub(crate) name_new: String,
     pub(crate) name_refers: String,
     pub(crate) name_edit_idx: Option<usize>,
+    pub(crate) name_edit_origin: Option<(u64, String, Option<u64>, String)>,
     pub(crate) name_scope_local: bool,
     pub(crate) name_err: String,
     pub(crate) watch_open: bool,
@@ -1442,7 +1442,7 @@ pub(crate) struct CellSheetDialogsState {
     pub(crate) cf_rule_dlg: Option<wps_menus::CfRuleDlgState>,
     pub(crate) spark_dlg: Option<SparkDlg>,
     pub(crate) rich_dlg: Option<RichDlg>,
-    pub(crate) hyper_dlg: Option<(String, String, String)>,
+    pub(crate) hyper_dlg: Option<crate::small_dialogs::cell_sheet::HyperlinkDraft>,
     /// 非网页外部超链接（本地文件 / UNC / `file://` / 自定义协议）二次安全确认弹窗。
     pub(crate) hyper_confirm_dlg: Option<String>,
     pub(crate) symbol_dlg: bool,
@@ -1595,6 +1595,7 @@ impl DialogsState {
         self.formula.eval_formula_dlg = None;
         self.formula.name_mgr = false;
         self.formula.name_edit_idx = None;
+        self.formula.name_edit_origin = None;
         self.formula.name_err.clear();
         self.formula.watch_open = false;
         self.formula.error_dlg = false;

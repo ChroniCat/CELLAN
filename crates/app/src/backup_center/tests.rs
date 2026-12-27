@@ -646,7 +646,15 @@ fn backup_center_headless_ui_four_tabs_search_settings_and_collab_guard() {
     };
     let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0));
 
-    for th in [theme::AppTheme::Light, theme::AppTheme::Dark, theme::AppTheme::HighContrast] {
+    let original_language = crate::i18n::current_lang();
+    use crate::i18n::AppLang::{EnUs, ZhCn};
+    for (th, lang) in [
+        (theme::AppTheme::Light, ZhCn),
+        (theme::AppTheme::Dark, ZhCn),
+        (theme::AppTheme::HighContrast, ZhCn),
+        (theme::AppTheme::Dark, EnUs),
+    ] {
+        crate::i18n::set_current_lang(lang);
         theme::set_current_theme(th);
         for tab in BackupCenterTab::ALL {
             ui_state.active_tab = tab;
@@ -668,7 +676,16 @@ fn backup_center_headless_ui_four_tabs_search_settings_and_collab_guard() {
                 collect_texts(std::slice::from_ref(&cs.shape), &mut texts);
             }
             let joined = texts.join("\n");
-            assert!(joined.contains("本地备份中心"), "missing title on {tab:?}: {joined}");
+            if lang == EnUs {
+                assert!(joined.contains("Local Backup Center"), "missing title on {tab:?}: {joined}");
+                assert!(!joined.contains("本地备份中心"));
+                assert!(joined.contains("Backup settings"));
+                if tab == BackupCenterTab::CurrentDoc {
+                    assert!(joined.contains("年度预算表.xlsx"), "keep the user's own file name");
+                }
+            } else {
+                assert!(joined.contains("本地备份中心"), "missing title on {tab:?}: {joined}");
+            }
             assert!(
                 joined.contains(tab.title()),
                 "missing tab heading on {tab:?}: {joined}"
@@ -681,6 +698,8 @@ fn backup_center_headless_ui_four_tabs_search_settings_and_collab_guard() {
             );
         }
     }
+
+    crate::i18n::set_current_lang(original_language);
 
     // Verify ActiveDocContext + BackupCenterState::show_window smoke works cleanly.
     let prefs = UiPrefs::default();
@@ -2016,6 +2035,22 @@ fn restore_rejects_stale_catalog_confirmation_and_foreign_snapshot() {
         Some(&ctx), active.version, "B".into(), &app.wb,
         old.doc_id.clone(), old.snap_id.clone(), None,
     ));
+    let previous_lang = crate::i18n::current_lang();
+    crate::i18n::set_current_lang(crate::i18n::AppLang::EnUs);
+    assert!(state.handle_ui_actions(&ctx, &active, Some(b_id.clone()), vec![
+        BackupCenterAction::RestoreToCurrentDoc {
+            doc_id: old.doc_id.clone(), snap_id: old.snap_id.clone(),
+        },
+    ]).is_empty());
+    let (msg, rejected) = state.last_feedback_for_test().unwrap();
+    assert!(rejected && msg.contains("Restore canceled"), "{msg}");
+    assert!(!state.dispatch_restore_to_current(
+        Some(&ctx), active.version, "B".into(), &app.wb,
+        old.doc_id.clone(), old.snap_id.clone(), None,
+    ));
+    let (msg, rejected) = state.last_feedback_for_test().unwrap();
+    assert!(rejected && msg.contains("different workbook"), "{msg}");
+    crate::i18n::set_current_lang(previous_lang);
     // Even a direct command with a valid B destination must never import A into B.
     assert!(state.dispatch(Some(&ctx), super::BackupWorkerCmd::RestoreToCurrentDoc {
         version: active.version,
@@ -2029,7 +2064,7 @@ fn restore_rejects_stale_catalog_confirmation_and_foreign_snapshot() {
     }));
     state.set_worker_paused_for_test(Some(&ctx), false);
     let effects = poll_until_idle(state, &ctx, Some(b_id.clone()), Some(b.clone()), &prefs);
-    assert!(effects.iter().any(|e| matches!(e, BackupHostEffect::StatusMessage(s) if s == super::RESTORE_CHANGED)));
+    assert!(effects.iter().any(|e| matches!(e, BackupHostEffect::StatusMessage(s) if s == super::restore_changed())));
     assert!(state.current_doc_snapshots.is_empty());
     assert_eq!(state.current_doc_id_cached, Some(b_id.clone()));
     assert!(vault.list_snapshots(&b_id).unwrap().is_empty());
@@ -2250,7 +2285,7 @@ fn restore_only_closes_center_and_reports_copy_for_accepted_result() {
             assert!(app.app.backup_center.open);
             assert_eq!(app.doc_uid, uid);
             assert_eq!(app.workspace.tabs.len(), count);
-            assert_eq!(app.status, super::RESTORE_CHANGED);
+            assert_eq!(app.status, super::restore_changed());
         } else {
             assert!(!app.app.backup_center.open);
             assert_eq!(app.workspace.tabs.len(), count + 1);

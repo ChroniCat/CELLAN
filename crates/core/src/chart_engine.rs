@@ -2531,6 +2531,39 @@ pub fn build_smart_chart(
 // 8. 统一数据标签与图例能力矩阵（供画布、侧边栏设计器、SVG 导出、打印共享）
 // =============================================================================
 
+/// Rendering capabilities independent of point data. Inspectors use a chart
+/// without point arrays, so this must not depend on scanning its series.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChartControlCapabilities {
+    pub numeric_x: bool,
+    pub secondary_axis: bool,
+    pub trendlines: bool,
+    pub error_bars: bool,
+    pub reference_lines: bool,
+    pub extrema: bool,
+    pub line_style: bool,
+    pub markers: bool,
+}
+
+pub fn chart_control_capabilities(kind: ChartKind) -> ChartControlCapabilities {
+    use ChartKind::*;
+    let numeric_x = matches!(kind, Scatter | Bubble);
+    let line_style = matches!(kind, Line | LineStacked | Area | AreaStacked | AreaStacked100);
+    // Horizontal bars, XY plots and statistical plots each have a dedicated
+    // renderer. Only the vertical category renderer paints reference lines.
+    let vertical = line_style || matches!(kind, Column | ColumnStacked | ColumnStacked100 | Combo);
+    ChartControlCapabilities {
+        numeric_x,
+        secondary_axis: numeric_x || matches!(kind, Column | Line | Area | Combo),
+        trendlines: matches!(kind, Column | Line | Area | Scatter | Combo),
+        error_bars: vertical,
+        reference_lines: vertical,
+        extrema: vertical,
+        line_style,
+        markers: line_style || kind == Scatter,
+    }
+}
+
 /// 某张图表当前真实支持并会产生可见渲染变化的图例与数据标签能力。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChartLabelCapabilities {
