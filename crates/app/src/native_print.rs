@@ -389,6 +389,16 @@ mod win_gdi {
     }
 
     #[repr(C)]
+    struct Xform {
+        m11: f32,
+        m12: f32,
+        m21: f32,
+        m22: f32,
+        dx: f32,
+        dy: f32,
+    }
+
+    #[repr(C)]
     pub struct LogBrush {
         pub lb_style: u32,
         pub lb_color: COLORREF,
@@ -520,6 +530,9 @@ mod win_gdi {
             i_pitch_and_family: u32,
             psz_face_name: *const u16,
         ) -> HFONT;
+        fn GetTextExtentPoint32W(hdc: HDC, text: *const u16, len: i32, size: *mut PointI) -> i32;
+        fn SetGraphicsMode(hdc: HDC, mode: i32) -> i32;
+        fn SetWorldTransform(hdc: HDC, transform: *const Xform) -> i32;
         pub fn ExtTextOutW(
             hdc: HDC,
             x: i32,
@@ -1220,6 +1233,24 @@ mod win_gdi {
                         let old_font = SelectObject(hdc, font);
                         if is_valid_gdi_obj(old_font) {
                             SetTextColor(hdc, text_color);
+                            // Only transform within a saved DC. The device clip has
+                            // already been set, and RestoreDC resets the next run.
+                            if saved > 0 && esc == 0 && let Some(width) = t.layout_width {
+                                let mut extent = PointI { x: 0, y: 0 };
+                                let budget = width * sx;
+                                const GM_ADVANCED: i32 = 2;
+                                if GetTextExtentPoint32W(hdc, wide.as_ptr(), wide.len() as i32, &mut extent) != 0
+                                    && extent.x as f32 > budget && budget > 0.0
+                                    && SetGraphicsMode(hdc, GM_ADVANCED) != 0
+                                {
+                                    let scale = budget / extent.x as f32;
+                                    let transform = Xform {
+                                        m11: scale, m12: 0.0, m21: 0.0, m22: 1.0,
+                                        dx: gx as f32 * (1.0 - scale), dy: 0.0,
+                                    };
+                                    SetWorldTransform(hdc, &transform);
+                                }
+                            }
                             ext_text_out_chunked(hdc, gx, gy, h_px, esc, &wide);
                             SelectObject(hdc, old_font);
                         }
@@ -2126,6 +2157,25 @@ for page, colour in zip(book.pages, [True, False, True], strict=True):
 "#).arg(&path).output().expect("python with pypdf");
         assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stderr));
     }
+    #[cfg(windows)]
+    #[test]
+    fn gdi_fits_amount_within_its_reserved_advance_before_clipping() {
+        let _env = crate::test_env::TestEnv::new("gdi-amount");
+        let mut out = Out::default();
+        let mut t = sheetcore::print::TextOp::simple(
+            10.0, 10.0, 11.0, "24,326.33".into(), [0, 0, 0], false, false, 0.0,
+        );
+        t.clip = Some([0.0, 0.0, 100.0, 30.0]);
+        t.layout_width = Some(40.0);
+        out.texts.push(t);
+        let png = render_out_to_png_bytes(100.0, 30.0, 288, &out).unwrap();
+        let img = image::load_from_memory(&png).unwrap().to_rgb8();
+        let right = img.enumerate_pixels()
+            .filter_map(|(x, _, p)| (p[0] < 128).then_some(x))
+            .max().expect("amount rendered");
+        assert!((184..=204).contains(&right), "expected right edge near 50pt, got {right}px");
+    }
+
     #[test]
     fn render_out_to_png_produces_valid_high_dpi_image() {
         let mut out = Out::default();

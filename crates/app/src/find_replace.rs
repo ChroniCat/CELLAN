@@ -853,6 +853,7 @@ pub(crate) enum FindUiAction {
 }
 
 pub(crate) struct FindUiCtx<'a> {
+    pub(crate) is_editing: bool,
     pub(crate) wb: &'a Workbook,
     pub(crate) sheet_idx: usize,
     pub(crate) sel: (u32, u32),
@@ -1307,7 +1308,8 @@ fn show_compact_find_bar(
                                     }
                                     r.request_focus();
                                 }
-                                if !ime_busy
+                                if !ui_ctx.is_editing
+                                    && !ime_busy
                                     && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
                                 {
                                     close = true;
@@ -4090,6 +4092,7 @@ mod tests {
                 },
                 |ctx| {
                     let mut ui_ctx = FindUiCtx {
+                        is_editing: false,
                         wb: &wb,
                         sheet_idx: 0,
                         sel: (0, 0),
@@ -4502,6 +4505,13 @@ mod tests {
             app.find.find, "Z",
             "Typing immediately after reopening compact find bar must replace selected previous query"
         );
+
+        ctx.memory_mut(|m| m.surrender_focus(qid_c));
+        app.begin_edit(None);
+        assert!(app.editing.is_some());
+        step(&mut app, 0.05, vec![key_ev(Key::Escape, egui::Modifiers::NONE)], egui::Modifiers::NONE);
+        assert!(app.editing.is_none(), "Esc must cancel the active cell edit");
+        assert!(app.find.open, "the compact find bar must not steal the editor's Esc");
     }
 
     #[test]

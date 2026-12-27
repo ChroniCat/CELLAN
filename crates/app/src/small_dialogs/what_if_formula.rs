@@ -716,10 +716,40 @@ fn translate_scenario_capture_err(msg: String) -> String {
     msg
 }
 
+// Imported names may differ only by surrounding spaces. Reuse an exact name
+// before normalizing a newly typed name.
+fn scenario_name<'a>(list: &[sheetcore::scenarios::Scenario], raw: &'a str) -> &'a str {
+    if list.iter().any(|entry| entry.name == raw) { raw } else { raw.trim() }
+}
+
+fn scenario_for_save(
+    sheet: &sheetcore::Sheet,
+    name: &str,
+    comment: &str,
+    range: &str,
+    replace_values: bool,
+) -> Result<sheetcore::scenarios::Scenario, String> {
+    if name.is_empty() {
+        return Err(crate::i18n::pick("名称不能为空", "Scenario name cannot be empty").into());
+    }
+    if !replace_values && let Some(saved) = sheet.scenarios.iter().find(|s| s.name == name) {
+        let mut edited = saved.clone();
+        edited.comment = comment.into();
+        return Ok(edited);
+    }
+    let rect = parse_rect(range).ok_or_else(|| crate::i18n::pick(
+        "可变单元格引用无效（示例：A1:C3）",
+        "Invalid changing cells reference (e.g. A1:C3)",
+    ).to_owned())?;
+    sheetcore::scenarios::capture(sheet, name, comment, rect)
+        .map_err(|err| translate_scenario_capture_err(err.to_string()))
+}
+
 /// 方案管理器：保存/显示/删除/摘要。
 pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::Context) {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
+    let mut replace_values = false;
     let (open, do_add, do_show, do_del, do_summary) = {
         let ctx = host.ctx_mut();
         if !ctx.what_if.scen_dlg {
@@ -827,11 +857,15 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
                     ui_kit::singleline_edit(ui, &mut ctx.what_if.scen_range, |te| {
                         te.desired_width(120.0)
                     });
-                    ui.label(
-                        egui::RichText::new(tr("例如 A1:C3", "e.g. A1:C3"))
-                            .size(11.0)
-                            .color(pal.text_weak),
-                    );
+                    let existing_name = scenario_name(list, &ctx.what_if.scen_name);
+                    if list.iter().any(|s| s.name == existing_name) {
+                        if ui_kit::secondary_button(ui, tr("用此区域的当前值覆盖方案", "Replace values from this range")).clicked() {
+                            replace_values = true;
+                            do_add = true;
+                        }
+                    } else {
+                        ui.label(egui::RichText::new(tr("例如 A1:C3", "e.g. A1:C3")).small().color(pal.text_weak));
+                    }
                 });
                 ui.horizontal(|ui| {
                     ui.add_sized(
@@ -864,7 +898,13 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
                             .inner
                             .clicked()
                     };
-                    if act_btn(ui, tr("添加/修改", "Add / Edit"), true) {
+                    let existing_name = scenario_name(list, &ctx.what_if.scen_name);
+                    let save_label = if list.iter().any(|s| s.name == existing_name) {
+                        tr("保存备注", "Save comment")
+                    } else {
+                        tr("添加", "Add")
+                    };
+                    if act_btn(ui, save_label, true) {
                         do_add = true;
                     }
                     if act_btn(ui, tr("显示", "Show"), sel.is_some()) {
@@ -902,62 +942,46 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
     if do_add {
         let planned = {
             let ctx = host.ctx_mut();
-            let rect = parse_rect(&ctx.what_if.scen_range);
-            match (rect, ctx.what_if.scen_name.trim().is_empty()) {
-                (Some(r), false) => {
-                    let name = ctx.what_if.scen_name.trim().to_string();
-                    let comment = ctx.what_if.scen_comment.trim().to_string();
-                    let si = *ctx.sheet_idx;
-                    let sc = match sheetcore::scenarios::capture(
-                        ctx.wb.sheet(si),
-                        &name,
-                        &comment,
-                        r,
-                    ) {
-                        Ok(sc) => sc,
-                        Err(err) => {
-                            ctx.what_if.scen_msg = translate_scenario_capture_err(err.to_string());
-                            return;
-                        }
-                    };
-                    let n = sc.cells.len();
-                    let Some(before) = ctx.wb.capture_scenario_state(si) else {
-                        return;
-                    };
-                    let sh = ctx.wb.sheet(si);
-                    let mut next_list = sh.scenarios.clone();
-                    let next_settings = sh.scenario_settings.clone();
-                    let mut mutated = false;
-                    if let Some(existing) = next_list.iter_mut().find(|x| x.name == name) {
-                        if existing.comment != sc.comment || existing.cells != sc.cells {
-                            existing.replace_inputs(sc);
-                            mutated = true;
-                        }
-                    } else {
-                        next_list.push(sc);
-                        mutated = true;
-                    }
-                    let after = sheetcore::sync::ScenarioState::from_parts(
-                        &next_list,
-                        &next_settings,
-                    );
-                    Some((si, name, n, mutated, before, after))
+            let si = *ctx.sheet_idx;
+            let name = scenario_name(&ctx.wb.sheet(si).scenarios, &ctx.what_if.scen_name).to_owned();
+            let sc = match scenario_for_save(
+                ctx.wb.sheet(si),
+                &name,
+                ctx.what_if.scen_comment.trim(),
+                &ctx.what_if.scen_range,
+                replace_values,
+            ) {
+                Ok(sc) => sc,
+                Err(err) => {
+                    ctx.what_if.scen_msg = err;
+                    return;
                 }
-                (None, _) => {
-                    ctx.what_if.scen_msg = tr(
-                        "可变单元格引用无效（示例：A1:C3）",
-                        "Invalid changing cells reference (e.g. A1:C3)",
-                    )
-                    .into();
-                    None
+            };
+            let n = sc.cells.len();
+            let Some(before) = ctx.wb.capture_scenario_state(si) else {
+                return;
+            };
+            let sh = ctx.wb.sheet(si);
+            let mut next_list = sh.scenarios.clone();
+            let next_settings = sh.scenario_settings.clone();
+            let mut mutated = false;
+            if let Some(existing) = next_list.iter_mut().find(|x| x.name == name) {
+                if existing.comment != sc.comment || existing.cells != sc.cells {
+                    existing.replace_inputs(sc);
+                    mutated = true;
                 }
-                (_, true) => {
-                    ctx.what_if.scen_msg = tr("名称不能为空", "Scenario name cannot be empty").into();
-                    None
-                }
+            } else {
+                next_list.push(sc);
+                mutated = true;
             }
+            let after = sheetcore::sync::ScenarioState::from_parts(
+                &next_list,
+                &next_settings,
+            );
+            (si, name, n, mutated, before, after)
         };
-        if let Some((si, name, n, mutated, before, after)) = planned {
+        {
+            let (si, name, n, mutated, before, after) = planned;
             let res = if mutated {
                 host.commit_peer_eq_meta(
                     si,
@@ -2311,16 +2335,21 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
                     });
                 });
                 ui.horizontal(|ui| {
-                    ui.checkbox(
-                        &mut ctx.formula_dlg.name_scope_local,
-                        tr("仅当前工作表", "Current sheet only"),
-                    );
+                    let local_label = ctx.formula_dlg.name_edit_idx
+                        .and_then(|i| ctx.wb.names.get(i))
+                        .and_then(|(_, scope, _)| *scope)
+                        .and_then(|si| ctx.wb.sheets.get(si))
+                        .map(|s| if en { format!("Only on {}", s.name) } else { format!("仅限工作表「{}」", s.name) })
+                        .unwrap_or_else(|| tr("仅当前工作表", "Current sheet only").into());
+                    ui.checkbox(&mut ctx.formula_dlg.name_scope_local, local_label);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ctx.formula_dlg.name_edit_idx.is_some()
                             && ui_kit::secondary_button(ui, tr("取消编辑", "Cancel Edit"))
                                 .clicked()
                         {
                             ctx.formula_dlg.name_edit_idx = None;
+                            ctx.formula_dlg.name_edit_origin = None;
+                            ctx.formula_dlg.name_scope_local = false;
                             ctx.formula_dlg.name_new.clear();
                             ctx.formula_dlg.name_refers.clear();
                             ctx.formula_dlg.name_err.clear();
@@ -2366,9 +2395,15 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
         if let Some(i) = start_edit {
             let item = ctx.wb.names.get(i).cloned();
             if let Some((name, sheet, refers)) = item {
+                ctx.formula_dlg.name_edit_origin = Some((
+                    ctx.doc_uid,
+                    name.clone(),
+                    sheet.and_then(|si| ctx.wb.sheets.get(si)).map(|s| s.identity),
+                    refers.clone(),
+                ));
                 ctx.formula_dlg.name_new = name;
                 ctx.formula_dlg.name_refers = refers;
-                ctx.formula_dlg.name_scope_local = sheet == Some(*ctx.sheet_idx);
+                ctx.formula_dlg.name_scope_local = sheet.is_some();
                 ctx.formula_dlg.name_edit_idx = Some(i);
             }
         }
@@ -2390,6 +2425,8 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
             match ctx.formula_dlg.name_edit_idx {
                 Some(edit) if edit == i || (ctx.has_net && edit > i) => {
                     ctx.formula_dlg.name_edit_idx = None;
+                    ctx.formula_dlg.name_edit_origin = None;
+                    ctx.formula_dlg.name_scope_local = false;
                     ctx.formula_dlg.name_new.clear();
                     ctx.formula_dlg.name_refers.clear();
                     ctx.formula_dlg.name_err.clear();
@@ -2421,15 +2458,22 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
             let (intent, focus) = {
                 let ctx = host.ctx_mut();
                 let si = *ctx.sheet_idx;
-                let scope = if ctx.formula_dlg.name_scope_local {
-                    Some(si)
-                } else {
-                    None
-                };
-                let edit_idx = ctx
-                    .formula_dlg
-                    .name_edit_idx
-                    .filter(|&i| i < ctx.wb.names.len());
+                let edit_idx = ctx.formula_dlg.name_edit_idx;
+                if let Some(i) = edit_idx && !ctx.wb.names.get(i).is_some_and(|(original, scope, formula)| {
+                    ctx.formula_dlg.name_edit_origin.as_ref().is_some_and(|(doc, key, owner, prev)| {
+                        *doc == ctx.doc_uid && key == original && prev == formula
+                            && match scope {
+                                Some(si) => ctx.wb.sheets.get(*si).is_some_and(|s| Some(s.identity) == *owner),
+                                None => owner.is_none(),
+                            }
+                    })
+                }) {
+                    ctx.formula_dlg.name_err = tr("名称已失效，请重新选择", "Select the name again").into();
+                    return;
+                }
+                let scope = ctx.formula_dlg.name_scope_local.then(|| {
+                    edit_idx.and_then(|i| ctx.wb.names[i].1).unwrap_or(si)
+                });
                 let intent = match edit_idx {
                     Some(index) => sheetcore::tx::DefinedNameIntent::Update {
                         index,
@@ -2450,6 +2494,8 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
                     let ctx = host.ctx_mut();
                     if changed || !ctx.has_net {
                         ctx.formula_dlg.name_edit_idx = None;
+                        ctx.formula_dlg.name_edit_origin = None;
+                        ctx.formula_dlg.name_scope_local = false;
                         ctx.formula_dlg.name_err.clear();
                         ctx.formula_dlg.name_new.clear();
                         ctx.formula_dlg.name_refers.clear();
@@ -3095,6 +3141,7 @@ mod tests {
                     name_new: String::new(),
                     name_refers: String::new(),
                     name_edit_idx: None,
+                    name_edit_origin: None,
                     name_scope_local: false,
                     name_err: String::new(),
                     watch_open: false,
@@ -3318,6 +3365,28 @@ mod tests {
                 Err(e) => Err(format!("{e:?}")),
             }
         }
+    }
+
+    #[test]
+    fn scenario_comment_preserves_saved_inputs_until_explicit_recapture() {
+        let _env = crate::test_env::TestEnv::new("scenario-update");
+        let mut sh = sheetcore::Sheet::new("Budget");
+        sh.set(0, 0, Cell { value: Value::Number(13.0), formula: None });
+        let original = scenario_for_save(&sh, "Plan", "first", "A1", false).unwrap();
+        sh.scenarios.push(original.clone());
+        sh.set(0, 0, Cell { value: Value::Number(22.0), formula: None });
+        sh.set(1, 2, Cell { value: Value::Number(58.0), formula: None });
+        let saved = scenario_for_save(&sh, "Plan", "second", "C2", false).unwrap();
+        assert_eq!(saved.comment, "second");
+        assert_eq!(saved.cells, original.cells);
+        assert_eq!(scenario_for_save(&sh, "Plan", "", "C2", true).unwrap().cells,
+            vec![((1, 2), "58".into())]);
+        let spaced = scenario_for_save(&sh, "Plan ", "spaced", "C2", false).unwrap();
+        sh.scenarios.push(spaced.clone());
+        let exact = scenario_name(&sh.scenarios, "Plan ");
+        assert_eq!(exact, "Plan ");
+        assert_eq!(scenario_for_save(&sh, exact, "edit", "A1", false).unwrap().cells, spaced.cells);
+        assert_eq!(scenario_name(&sh.scenarios, " New "), "New");
     }
 
     #[test]

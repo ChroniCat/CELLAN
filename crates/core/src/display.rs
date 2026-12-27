@@ -166,7 +166,7 @@ pub(crate) fn view_with_merge(
 ) -> Option<CellView> {
     let cell = sheet.get_view(r, c);
     let sid = sheet.style_of(r, c);
-    let st: &CellStyle = wb.styles.get(sid);
+    let st: &CellStyle = wb.styles.for_display(sid);
     let pattern = wb.styles.display_pattern_of(sid).map(std::borrow::Cow::into_owned);
     let has_style = st.fill.is_some()
         || pattern.is_some()

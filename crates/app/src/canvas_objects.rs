@@ -2586,13 +2586,17 @@ impl SheetApp {
         if objs.is_empty() {
             return false;
         }
+        if cut && !self.tb_delete_selected() {
+            return false;
+        }
         self.clipboard.tb_clip_objs = objs;
         self.clipboard.pic_clip_obj = None;
         self.clipboard.chart_clip_obj = None;
         self.clear_internal_clip();
         if cut {
-            self.tb_delete_selected();
-            self.status = "已剪切形状（Ctrl+V 可粘贴到任意工作表）".into();
+            if self.net.is_none() {
+                self.status = crate::i18n::pick("已剪切形状（Ctrl+V 可粘贴到任意工作表）", "Shape cut. Paste with Ctrl+V.").into();
+            }
         } else {
             self.status = "已复制形状（Ctrl+V 可粘贴到任意工作表）".into();
         }
@@ -2822,13 +2826,13 @@ impl SheetApp {
     }
 
     /// 删除全部选中形状（支持多选批量一步撤销）。
-    pub(crate) fn tb_delete_selected(&mut self) {
+    pub(crate) fn tb_delete_selected(&mut self) -> bool {
         if !self.object_edit_allowed("删除形状") {
-            return;
+            return false;
         }
         let selected = self.tb_selected_indices();
         if selected.is_empty() {
-            return;
+            return false;
         }
         let before = self.wb.sheet(self.sheet_idx).textboxes.clone();
         let mut after = before.clone();
@@ -2842,10 +2846,11 @@ impl SheetApp {
         } else {
             "批量删除形状"
         };
-        self.tb_commit_shapes_vec(label, before, after, Some(format!("已{label}")));
-        if self.net.is_none() {
+        let changed = self.tb_commit_shapes_vec(label, before, after, Some(format!("已{label}")));
+        if changed && self.net.is_none() {
             self.tb_select_single(None);
         }
+        changed
     }
 
     /// 删除「定位 → 对象」混选的全部图表、图片与形状。单机走 `TxIntent::DeleteCanvasObjects`，
@@ -3081,7 +3086,7 @@ impl SheetApp {
                 ui.horizontal(|ui| {
                     ui_kit::field(ui, if en { "Size" } else { "字号" }, |ui| {
                         let mut v = d.size as f64;
-                        if ui_kit::spin(ui, &mut v, 6.0, 72.0, 1.0, 64.0) {
+                        if ui_kit::spin(ui, &mut v, 6.0, 409.0, 1.0, 64.0) {
                             d.size = v as f32;
                         }
                     });
@@ -4652,6 +4657,22 @@ mod collab_canvas_ui_tests {
                 && h.wb.sheet(0).textboxes.len() == 1
                 && g.wb.sheet(0).textboxes.len() == 1
         });
+    }
+
+    #[test]
+    fn rejected_shape_cut_preserves_original_object_and_clipboard() {
+        let _env = crate::test_env::TestEnv::new("rejected-shape-cut");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.tb_create_kind(10.0, 10.0, 100.0, 40.0, sheetcore::textbox::ShapeKind::Rect);
+        let mut protection = sheetcore::protection::SheetProtection::default();
+        protection.perms.edit_objects = false;
+        app.wb.sheet_mut(0).protection = Some(protection);
+        app.tb_select_single(Some(0));
+        assert!(!app.tb_copy_selected(true));
+        assert!(app.clipboard.tb_clip_objs.is_empty());
+        assert_eq!(app.wb.sheet(0).textboxes.len(), 1);
+        assert!(!app.status.contains("已剪切"));
     }
 
     #[test]

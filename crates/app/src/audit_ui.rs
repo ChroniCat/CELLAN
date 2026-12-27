@@ -654,6 +654,7 @@ impl PendingStructuralOp {
 /// 统一审计面板缓存键（用于零分配判断是否需重建 `all_rows` 与 `user_counts`）
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AuditRowsCacheKey {
+    lang: crate::i18n::AppLang,
     doc_uid: u64,
     doc_gen: u64,
     wb_epoch: u64,
@@ -685,7 +686,8 @@ impl AuditRowsCacheKey {
         auto_enable_active: bool,
         path: Option<&Path>,
     ) -> bool {
-        if self.doc_uid != doc_uid
+        if self.lang != crate::i18n::current_lang()
+            || self.doc_uid != doc_uid
             || self.doc_gen != doc_gen
             || self.wb_epoch != wb_epoch
             || self.rev_len != rev_len
@@ -733,6 +735,7 @@ impl AuditRowsCacheKey {
         path: Option<&Path>,
     ) -> Self {
         Self {
+            lang: crate::i18n::current_lang(),
             doc_uid,
             doc_gen,
             wb_epoch,
@@ -2922,9 +2925,9 @@ impl SheetApp {
                 self.upgrade_audit_to_strict_for_current_workbook();
             } else {
                 self.status = if log.is_strict_tamper_alert() {
-                    "当前工作簿已开启严格防篡改审计".into()
+                    crate::i18n::pick("当前工作簿已开启严格防篡改审计", "Strict audit is already enabled for this workbook").into()
                 } else {
-                    "当前工作簿已开启编辑审计记录".into()
+                    crate::i18n::pick("当前工作簿已开启编辑审计记录", "Edit audit is already enabled for this workbook").into()
                 };
                 self.open_audit_panel();
             }
@@ -2932,30 +2935,30 @@ impl SheetApp {
         }
         if let Some(net) = self.net.as_ref().filter(|n| !n.hosting) {
             if self.doc.collab.room_lost || !net.is_live() || !self.doc.collab.joined_doc {
-                self.set_status_warn("请等待协作连接就绪后再开启编辑审计");
+                self.set_status_warn(crate::i18n::pick("请等待协作连接就绪后再开启编辑审计", "Wait for the collaboration connection before enabling edit audit."));
                 return;
             }
             if !net.supports_peer_eq_meta() {
-                self.set_status_warn("当前协作主持人版本较旧，请升级客户端后再由访客开启编辑审计");
+                self.set_status_warn(crate::i18n::pick("当前协作主持人版本较旧，请升级客户端后再由访客开启编辑审计", "The host must update CELLAN before a guest can enable edit audit."));
                 return;
             }
             if net.request_audit_mode(strict) {
                 self.status = if strict {
-                    "已向主持人请求开启严格防篡改审计…".into()
+                    crate::i18n::pick("已向主持人请求开启严格防篡改审计…", "Asked the host to enable strict audit…").into()
                 } else {
-                    "已向主持人请求开启编辑审计…".into()
+                    crate::i18n::pick("已向主持人请求开启编辑审计…", "Asked the host to enable edit audit…").into()
                 };
             } else {
-                self.set_status_warn("发送开启编辑审计请求失败，请检查协作连接");
+                self.set_status_warn(crate::i18n::pick("发送开启编辑审计请求失败，请检查协作连接", "Could not request edit audit. Check the collaboration connection."));
             }
             return;
         }
         if is_ooxml_audit_unsupported_path(self.wb.path.as_deref()) {
-            self.status = "当前文件格式不支持内嵌审计记录，请先「另存为」.xlsx 后再开启".into();
+            self.status = crate::i18n::pick("当前文件格式不支持内嵌审计记录，请先「另存为」.xlsx 后再开启", "Save the workbook as .xlsx to enable embedded audit records.").into();
             return;
         }
         if !self.doc.audit.audit_state.can_opt_in(&self.wb) {
-            self.status = "当前文档存在防篡改高危异常或审计损坏，无法直接覆盖开启审计".into();
+            self.status = crate::i18n::pick("当前文档存在防篡改高危异常或审计损坏，无法直接覆盖开启审计", "Audit records are damaged or a high-risk issue was detected. Cannot overwrite audit history.").into();
             return;
         }
         if self.doc.audit.audit_state.baseline.is_none() {
@@ -2982,9 +2985,9 @@ impl SheetApp {
             None,
         );
         self.status = if strict {
-            "已勾选开启「严格防篡改审计」，按 Ctrl+S 保存为 .xlsx 后生效".into()
+            crate::i18n::pick("已勾选开启「严格防篡改审计」，按 Ctrl+S 保存为 .xlsx 后生效", "Strict audit selected. Press Ctrl+S to save as .xlsx and enable it.").into()
         } else {
-            "已勾选开启「编辑审计记录」（兼容 WPS/Excel），按 Ctrl+S 保存为 .xlsx 后生效".into()
+            crate::i18n::pick("已勾选开启「编辑审计记录」（兼容 WPS/Excel），按 Ctrl+S 保存为 .xlsx 后生效", "Edit audit selected (WPS/Excel compatible). Press Ctrl+S to save as .xlsx and enable it.").into()
         };
     }
 
@@ -2995,27 +2998,27 @@ impl SheetApp {
             return;
         };
         if log.is_strict_tamper_alert() {
-            self.status = "当前工作簿已是严格防篡改模式".into();
+            self.status = crate::i18n::pick("当前工作簿已是严格防篡改模式", "This workbook already uses strict mode.").into();
             return;
         }
         if let Some(net) = self.net.as_ref().filter(|n| !n.hosting) {
             if self.doc.collab.room_lost || !net.is_live() || !self.doc.collab.joined_doc {
-                self.set_status_warn("请等待协作连接就绪后再升级严格防篡改模式");
+                self.set_status_warn(crate::i18n::pick("请等待协作连接就绪后再升级严格防篡改模式", "Wait for the collaboration connection before switching to strict mode."));
                 return;
             }
             if !net.supports_peer_eq_meta() {
-                self.set_status_warn("当前协作主持人版本较旧，请升级客户端后再升级严格防篡改模式");
+                self.set_status_warn(crate::i18n::pick("当前协作主持人版本较旧，请升级客户端后再升级严格防篡改模式", "The host must update CELLAN before upgrading to strict mode."));
                 return;
             }
             if net.request_audit_mode(true) {
-                self.status = "已向主持人请求升级为严格防篡改模式…".into();
+                self.status = crate::i18n::pick("已向主持人请求升级为严格防篡改模式…", "Asked the host to switch to strict mode…").into();
             } else {
-                self.set_status_warn("发送升级严格防篡改请求失败，请检查协作连接");
+                self.set_status_warn(crate::i18n::pick("发送升级严格防篡改请求失败，请检查协作连接", "Could not request strict mode. Check the collaboration connection."));
             }
             return;
         }
         if !self.doc.audit.audit_state.can_upgrade_to_strict(&self.wb) {
-            self.status = "当前文档存在高危异常或已待保存升级，无法重复升级".into();
+            self.status = crate::i18n::pick("当前文档存在高危异常或已待保存升级，无法重复升级", "Strict mode is already pending or the audit has high-risk issues.").into();
             return;
         }
         self.doc.audit.audit_state.pending_upgrade_strict = true;
@@ -3026,7 +3029,7 @@ impl SheetApp {
             false,
             None,
         );
-        self.status = "已标记升级为「严格防篡改模式」，按 Ctrl+S 保存后密码学锁定生效".into();
+        self.status = crate::i18n::pick("已标记升级为「严格防篡改模式」，按 Ctrl+S 保存后密码学锁定生效", "Strict mode pending. Press Ctrl+S to save and lock strict mode.").into();
     }
 
     /// 宿主响应 Gen 6 协作访客发来的开启编辑审计或升级严格防篡改请求，
@@ -5135,7 +5138,7 @@ impl SheetApp {
         let e = &self.doc.audit.rev[idx];
         let user_name = normalize_user_name(&e.who);
         let loc = if e.sheet.is_empty() {
-            "(工作簿)".to_string()
+            crate::i18n::pick("(工作簿)", "(Workbook)").to_string()
         } else {
             format!("{}!{}", e.sheet, e.range())
         };
@@ -5145,18 +5148,18 @@ impl SheetApp {
             .map(|ch| (e.sheet.clone(), ch.r, ch.c));
         let detail = e.delta_text();
         let action = if pending && will_sign {
-            format!("待保存·{}", e.label)
+            crate::i18n::format_ui!("待保存·{}", "Pending · {}", e.label)
         } else {
             e.label.clone()
         };
         let hover_tip: Arc<str> = if !pending {
-            "本机编辑记录：只保存在这台电脑上，没有写入文件，其他人看不到。".to_string()
+            crate::i18n::pick("本机编辑记录：只保存在这台电脑上，没有写入文件，其他人看不到。", "Local changes are visible on this computer only. They are not stored in the file.").to_string()
         } else if will_sign {
-            "尚未保存落盘的编辑记录；按 Ctrl+S 保存 .xlsx 后将自动计算净变更并写入防篡改编辑审计记录。".to_string()
+            crate::i18n::pick("尚未保存落盘的编辑记录；按 Ctrl+S 保存 .xlsx 后将自动计算净变更并写入防篡改编辑审计记录。", "Unsaved changes. Press Ctrl+S to calculate net changes and save the audit history in .xlsx.").to_string()
         } else if is_ooxml_audit_unsupported_path(self.wb.path.as_deref()) {
-            "本次会话编辑记录（当前文件格式不支持内嵌审计签名链）".to_string()
+            crate::i18n::pick("本次会话编辑记录（当前文件格式不支持内嵌审计签名链）", "Session edits only. This format does not support signed audit records.").to_string()
         } else {
-            "本次会话编辑记录（尚未开启内嵌审计；如需持久化记录可在上方开启编辑审计）".to_string()
+            crate::i18n::pick("本次会话编辑记录（尚未开启内嵌审计；如需持久化记录可在上方开启编辑审计）", "Session edits only. Enable edit audit above to keep them in the file.").to_string()
         }
         .into();
         let search_haystack = format!(
@@ -5190,7 +5193,7 @@ impl SheetApp {
             detail,
             hover_tip,
             revert_rev_idx: (!e.remote && !e.cells.is_empty()).then_some(idx),
-            badge_text: Some(if pending { "待保存" } else { "本机记录" }.into()),
+            badge_text: Some(if pending { crate::i18n::pick("待保存", "Pending") } else { crate::i18n::pick("本机记录", "Local") }.into()),
             badge_is_warn: false,
             search_haystack,
             ..UnifiedAuditRow::default()
@@ -5641,9 +5644,78 @@ impl SheetApp {
         }
     }
 
+    fn strict_audit_warning(guest: bool) -> &'static str {
+        if guest {
+            crate::i18n::pick(
+                "请求发出后无法撤回。主持人客户端自动校验通过后，严格防篡改立即对所有协作者生效且不可降级。外部修改或清除审计记录将触发高危告警。",
+                "You cannot withdraw this request. Once the host app automatically validates the request, strict mode is permanent and takes effect immediately for everyone. External edits or removal of audit records trigger high-risk alerts.",
+            )
+        } else {
+            crate::i18n::pick(
+                "严格防篡改在保存后不可降级。用 WPS 或 Excel 修改文件或清除审计记录会触发高危告警。",
+                "Strict mode cannot be reversed after saving. External edits in WPS or Excel and removal of audit records will trigger high-risk alerts.",
+            )
+        }
+    }
+
+    // Keep confirmation local to this document and this open panel. Do not mark the
+    // workbook dirty or send a guest request until the explicit second click.
+    fn strict_audit_controls(&mut self, ui: &mut egui::Ui, requested: bool, panel: &str) {
+        use crate::i18n::pick;
+        let audit = &self.doc.audit.audit_state;
+        let guest = self.net.as_ref().is_some_and(|n| !n.hosting);
+        let saving = self.tasks.saving.is_some();
+        let pending = audit.pending_upgrade_strict
+            || (audit.auto_enable_active(&self.wb) && audit.pending_strict_tamper_alert);
+        if pending && !guest && !self.wb.audit.log.as_ref().is_some_and(|l| l.is_strict_tamper_alert()) {
+            if ui.add_enabled_ui(!saving, |ui| {
+                ui_kit::secondary_button(ui, pick("改回普通审计", "Use standard audit"))
+            }).inner.clicked() {
+                self.doc.audit.audit_state.pending_strict_tamper_alert = false;
+                self.doc.audit.audit_state.pending_upgrade_strict = false;
+                self.finish_post_mutation_effects(
+                    &sheetcore::tx::RecalcScope::None, false, false, false, None,
+                );
+                self.status = pick("已取消严格防篡改，保留普通审计", "Strict mode cancelled. Standard audit retained.").into();
+            }
+            return;
+        }
+        if !(audit.can_opt_in(&self.wb) || audit.can_upgrade_to_strict(&self.wb)) {
+            return;
+        }
+        let id = ui.make_persistent_id(("strict_audit_confirm", panel, self.doc_uid, guest));
+        let pass = ui.ctx().cumulative_pass_nr();
+        let confirming = ui.data(|d| d.get_temp::<u64>(id)).is_some_and(|last| pass <= last + 1);
+        if !requested && !confirming {
+            return;
+        }
+        ui.label(RichText::new(Self::strict_audit_warning(guest)).color(crate::theme::palette().warn_fg));
+        let (cancel, confirm) = ui.horizontal_wrapped(|ui| {
+            let cancel = ui_kit::secondary_button(ui, pick("取消", "Cancel")).clicked();
+            let label = if guest {
+                pick("确认向主持人请求开启", "Confirm request to host")
+            } else {
+                pick("确认开启严格防篡改", "Confirm strict mode")
+            };
+            let confirm = ui.add_enabled_ui(!saving && !requested, |ui| {
+                ui_kit::danger_button(ui, label, true)
+            }).inner.clicked();
+            (cancel, confirm)
+        }).inner;
+        if cancel || confirm {
+            ui.data_mut(|d| d.remove::<u64>(id));
+            if confirm && !cancel {
+                self.opt_in_audit_for_current_workbook(true);
+            }
+        } else {
+            ui.data_mut(|d| d.insert_temp(id, pass));
+        }
+    }
+
     /// Backstage「文件 → 信息」中的编辑审计与防篡改状态卡片
     pub(crate) fn draw_backstage_audit_section(&mut self, ui: &mut egui::Ui, close: &mut bool) {
         let pal = crate::theme::palette();
+        let mut request_strict = false;
         let is_guest = self
             .net
             .as_ref()
@@ -5651,9 +5723,9 @@ impl SheetApp {
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(6.0);
-        ui.label(RichText::new("编辑审计").strong().size(13.0));
+        ui.label(RichText::new(crate::i18n::pick("编辑审计", "Edit audit")).strong().size(13.0));
         ui.label(
-            RichText::new("按单元格记录修改人、时间与前后变化，便于追溯单格改动（区别于上方按保存时间恢复的本地版本历史）。")
+            RichText::new(crate::i18n::pick("按单元格记录修改人、时间与前后变化，便于追溯单格改动（区别于上方按保存时间恢复的本地版本历史）。", "Track who changed each cell, when, and what changed. Local version history above restores entire saved files."))
                 .size(11.0)
                 .color(pal.text_weak),
         );
@@ -5666,9 +5738,9 @@ impl SheetApp {
             let (badge, col, warn_icon) = match ver.severity {
                 AuditSeverity::Verified => (
                     if ver.strict_tamper_alert {
-                        "严格防篡改 · 密码学核验完整"
+                        crate::i18n::pick("严格防篡改 · 密码学核验完整", "Strict mode · Verified")
                     } else {
-                        "编辑审计已开启 · 核验完整（兼容 WPS/Excel）"
+                        crate::i18n::pick("编辑审计已开启 · 核验完整（兼容 WPS/Excel）", "Edit audit enabled · Verified (WPS/Excel compatible)")
                     },
                     pal.accent,
                     false,
@@ -5676,18 +5748,18 @@ impl SheetApp {
                 AuditSeverity::Warning if ver.is_external_or_info_only() => {
                     if ver.has_external_gap() {
                         (
-                            "编辑审计已开启 · 外部软件曾修改（保存后自动衔接）",
+                            crate::i18n::pick("编辑审计已开启 · 外部软件曾修改（保存后自动衔接）", "Edit audit enabled · External changes detected. Save to reconnect the history."),
                             pal.brand_ink(),
                             false,
                         )
                     } else if is_stripped {
-                        ("审计记录已被外部软件清理", pal.text, false)
+                        (crate::i18n::pick("审计记录已被外部软件清理", "Audit records removed by another application"), pal.text, false)
                     } else {
-                        ("编辑审计已开启 · 含外部编辑衔接记录", pal.accent, false)
+                        (crate::i18n::pick("编辑审计已开启 · 含外部编辑衔接记录", "Edit audit enabled · Includes external edits"), pal.accent, false)
                     }
                 }
-                AuditSeverity::Warning => ("审计提醒 · 作者身份指纹发生变化", pal.warn_fg, true),
-                AuditSeverity::Tampered => ("检测到防篡改高危异常", pal.err_fg, true),
+                AuditSeverity::Warning => (crate::i18n::pick("审计提醒 · 作者身份指纹发生变化", "Audit warning · Author fingerprint changed"), pal.warn_fg, true),
+                AuditSeverity::Tampered => (crate::i18n::pick("检测到防篡改高危异常", "High-risk tampering detected"), pal.err_fg, true),
             };
             ui.horizontal(|ui| {
                 if warn_icon {
@@ -5699,15 +5771,15 @@ impl SheetApp {
             });
             if let Some(log) = self.wb.audit.log.as_ref() {
                 let mode_tag = if log.is_strict_tamper_alert() {
-                    "严格防篡改"
+                    crate::i18n::pick("严格防篡改", "Strict")
                 } else if self.doc.audit.audit_state.pending_upgrade_strict {
-                    "待保存升级严格防篡改"
+                    crate::i18n::pick("待保存升级严格防篡改", "Strict mode pending save")
                 } else {
-                    "普通审计（兼容 WPS/Excel）"
+                    crate::i18n::pick("普通审计（兼容 WPS/Excel）", "Standard (WPS/Excel compatible)")
                 };
                 ui.label(
-                    RichText::new(format!(
-                        "模式：{mode_tag} · 文档标识：{} · 审计链高度：#{}（明细 {} 条 + 折叠 {} 条）· {:.1} / {} KB",
+                    RichText::new(crate::i18n::format_ui!(
+                        "模式：{mode_tag} · 文档标识：{} · 审计链高度：#{}（明细 {} 条 + 折叠 {} 条）· {:.1} / {} KB", "{mode_tag} · ID {} · Revision #{} ({} detailed + {} archived) · {:.1} / {} KB",
                         audit_store::safe_prefix(&log.doc_id, 12),
                         ver.head_seq,
                         ver.detailed_commit_count,
@@ -5721,25 +5793,25 @@ impl SheetApp {
             }
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                if ui_kit::primary_button(ui, "查看编辑审计记录").clicked() {
+                if ui_kit::primary_button(ui, crate::i18n::pick("查看编辑审计记录", "View audit log")).clicked() {
                     self.open_audit_panel();
                     *close = true;
                 }
                 if !is_guest && self.doc.audit.audit_state.can_upgrade_to_strict(&self.wb) {
-                    if ui_kit::secondary_button(ui, "升级为严格防篡改").clicked() {
-                        self.upgrade_audit_to_strict_for_current_workbook();
+                    if ui_kit::secondary_button(ui, crate::i18n::pick("升级为严格防篡改", "Upgrade to strict mode")).clicked() {
+                        request_strict = true;
                     }
                 }
                 if !is_guest
                     && self.wb.audit.log.is_none()
                     && self.doc.audit.audit_state.can_opt_in(&self.wb)
                 {
-                    if ui_kit::secondary_button(ui, "重新开启编辑审计").clicked() {
+                    if ui_kit::secondary_button(ui, crate::i18n::pick("重新开启编辑审计", "Enable audit again")).clicked() {
                         self.opt_in_audit_for_current_workbook(false);
                     }
                 }
                 if self.wb.audit.log.is_some()
-                    && ui_kit::secondary_button(ui, "导出对外副本（无审计记录）(.xlsx)…").clicked()
+                    && ui_kit::secondary_button(ui, crate::i18n::pick("导出对外副本（无审计记录）(.xlsx)…", "Export copy without audit history (.xlsx)…")).clicked()
                 {
                     *close = true;
                     self.export_clean_copy_dialog();
@@ -5749,9 +5821,9 @@ impl SheetApp {
             let strict = self.doc.audit.audit_state.pending_strict_tamper_alert;
             ui.label(
                 RichText::new(if strict {
-                    "已勾选严格防篡改 · 按 Ctrl+S 保存 .xlsx 后生效"
+                    crate::i18n::pick("已勾选严格防篡改 · 按 Ctrl+S 保存 .xlsx 后生效", "Strict mode pending · Press Ctrl+S to save as .xlsx")
                 } else {
-                    "已勾选编辑审计 · 按 Ctrl+S 保存 .xlsx 后生效"
+                    crate::i18n::pick("已勾选编辑审计 · 按 Ctrl+S 保存 .xlsx 后生效", "Edit audit pending · Press Ctrl+S to save as .xlsx")
                 })
                 .size(13.0)
                 .strong()
@@ -5759,62 +5831,63 @@ impl SheetApp {
             );
             ui.label(
                 RichText::new(if strict {
-                    "保存时将内嵌防篡改修改记录并锁定严格告警：外部软件修改或清除审计记录将触发高危红警。"
+                    crate::i18n::pick("保存时将内嵌防篡改修改记录并锁定严格告警：外部软件修改或清除审计记录将触发高危红警。", "Saving embeds the audit history and locks strict mode. External edits or removal of audit records will trigger high-risk alerts.")
                 } else {
-                    "保存时将内嵌防篡改修改记录与单元格修改历史；与 WPS/Excel 交叉编辑时仅温和衔接，不弹红警。"
+                    crate::i18n::pick("保存时将内嵌防篡改修改记录与单元格修改历史；与 WPS/Excel 交叉编辑时仅温和衔接，不弹红警。", "Saving embeds the audit history. Changes made in WPS or Excel are tracked without high-risk alerts.")
                 })
                 .size(11.0)
                 .weak(),
             );
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                if ui_kit::primary_button(ui, "查看编辑审计记录").clicked() {
+                if ui_kit::primary_button(ui, crate::i18n::pick("查看编辑审计记录", "View audit log")).clicked() {
                     self.open_audit_panel();
                     *close = true;
                 }
                 if !strict
                     && !is_guest
-                    && ui_kit::secondary_button(ui, "改用严格防篡改").clicked()
+                    && ui_kit::secondary_button(ui, crate::i18n::pick("改用严格防篡改", "Use strict mode")).clicked()
                 {
-                    self.opt_in_audit_for_current_workbook(true);
+                    request_strict = true;
                 }
             });
         } else if self.doc.audit.audit_state.can_opt_in(&self.wb) {
             ui.label(
-                RichText::new("未开启（默认关闭，方便与 WPS / Excel 交替编辑）")
+                RichText::new(crate::i18n::pick("未开启（默认关闭，方便与 WPS / Excel 交替编辑）", "Off by default for easy editing in WPS or Excel"))
                     .size(12.0)
                     .color(pal.text_weak),
             );
             ui.label(
-                RichText::new("按需开启后，保存 .xlsx 时内嵌防篡改修改记录与单元格修改历史，便于追溯单元格改动。")
+                RichText::new(crate::i18n::pick("按需开启后，保存 .xlsx 时内嵌防篡改修改记录与单元格修改历史，便于追溯单元格改动。", "Enable audit to store tamper-evident cell history when you save an .xlsx file."))
                     .size(11.0)
                     .weak(),
             );
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                if !is_guest && ui_kit::primary_button(ui, "开启编辑审计").clicked() {
+                if !is_guest && ui_kit::primary_button(ui, crate::i18n::pick("开启编辑审计", "Enable edit audit")).clicked() {
                     self.opt_in_audit_for_current_workbook(false);
                 }
-                if !is_guest && ui_kit::secondary_button(ui, "开启严格防篡改").clicked() {
-                    self.opt_in_audit_for_current_workbook(true);
+                if !is_guest && ui_kit::secondary_button(ui, crate::i18n::pick("开启严格防篡改", "Enable strict mode")).clicked() {
+                    request_strict = true;
                 }
-                if ui_kit::secondary_button(ui, "查看本次编辑记录").clicked() {
+                if ui_kit::secondary_button(ui, crate::i18n::pick("查看本次编辑记录", "View session changes")).clicked() {
                     self.open_audit_panel();
                     *close = true;
                 }
             });
         } else {
             ui.label(
-                RichText::new("当前文件格式不支持内嵌审计签名链；如需开启请先另存为 .xlsx。")
+                RichText::new(crate::i18n::pick("当前文件格式不支持内嵌审计签名链；如需开启请先另存为 .xlsx。", "To embed a signed audit history, save as .xlsx first."))
                     .size(11.0)
                     .weak(),
             );
             ui.add_space(4.0);
-            if ui_kit::secondary_button(ui, "查看本次编辑记录").clicked() {
+            if ui_kit::secondary_button(ui, crate::i18n::pick("查看本次编辑记录", "View session changes")).clicked() {
                 self.open_audit_panel();
                 *close = true;
             }
         }
+        self.strict_audit_controls(ui, request_strict, "backstage");
     }
 
     /// 统一的「编辑与审计记录」单页列表面板（融合 P2 表格体验、动态用户下拉筛选、审计算法验真与导出）
@@ -5853,34 +5926,34 @@ impl SheetApp {
             let (title, fg, bg, border_col) = match ver.severity {
                 AuditSeverity::Verified => {
                     let t = if self.doc.audit.audit_state.pending_upgrade_strict {
-                        format!("编辑审计核验完整（共 #{} 版 · 待保存升级严格防篡改）", ver.head_seq)
+                        crate::i18n::format_ui!("编辑审计核验完整（共 #{} 版 · 待保存升级严格防篡改）", "Audit verified (#{} · Strict mode pending save)", ver.head_seq)
                     } else if ver.strict_tamper_alert {
-                        format!("严格防篡改核验完整（共 #{} 版）", ver.head_seq)
+                        crate::i18n::format_ui!("严格防篡改核验完整（共 #{} 版）", "Strict mode verified (#{})", ver.head_seq)
                     } else {
-                        format!("编辑审计核验完整（共 #{} 版 · 兼容 WPS/Excel）", ver.head_seq)
+                        crate::i18n::format_ui!("编辑审计核验完整（共 #{} 版 · 兼容 WPS/Excel）", "Audit verified (#{} · WPS/Excel compatible)", ver.head_seq)
                     };
                     (t, pal.accent, pal.accent_tint, pal.accent_border())
                 }
                 AuditSeverity::Warning if calm_info_only => {
                     let t = if ver.has_external_gap() {
-                        format!("外部软件已修改（共 #{} 版 · 保存后自动衔接）", ver.head_seq)
+                        crate::i18n::format_ui!("外部软件已修改（共 #{} 版 · 保存后自动衔接）", "External changes (#{} · Save to reconnect history)", ver.head_seq)
                     } else if is_stripped {
-                        "审计记录已被外部软件清理".to_string()
+                        crate::i18n::pick("审计记录已被外部软件清理", "Audit records removed by another application").to_string()
                     } else if ver.strict_tamper_alert {
-                        format!("严格防篡改核验通过（共 #{} 版 · 含 {} 项说明）", ver.head_seq, ver.issues.len())
+                        crate::i18n::format_ui!("严格防篡改核验通过（共 #{} 版 · 含 {} 项说明）", "Strict mode verified (#{} · {} notes)", ver.head_seq, ver.issues.len())
                     } else {
-                        format!("编辑审计完整（共 #{} 版 · 含外部编辑衔接记录）", ver.head_seq)
+                        crate::i18n::format_ui!("编辑审计完整（共 #{} 版 · 含外部编辑衔接记录）", "Audit verified (#{} · Includes external edits)", ver.head_seq)
                     };
                     (t, pal.brand_ink(), pal.info_bg, pal.info_border())
                 }
                 AuditSeverity::Warning => (
-                    format!("审计提醒：作者身份指纹发生变化（共 #{} 版）", ver.head_seq),
+                    crate::i18n::format_ui!("审计提醒：作者身份指纹发生变化（共 #{} 版）", "Author fingerprint changed (#{})", ver.head_seq),
                     pal.warn_fg,
                     pal.warn_bg,
                     pal.warn_border(),
                 ),
                 AuditSeverity::Tampered => (
-                    format!("检测到 {} 项高危防篡改异常！", ver.issues.len()),
+                    crate::i18n::format_ui!("检测到 {} 项高危防篡改异常！", "High-risk audit issues detected ({})", ver.issues.len()),
                     pal.err_fg,
                     pal.err_bg,
                     pal.err_border(),
@@ -5895,15 +5968,15 @@ impl SheetApp {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui_kit::compact_button(ui, "重新核验").clicked() {
+                            if ui_kit::compact_button(ui, crate::i18n::pick("重新核验", "Verify again")).clicked() {
                                 do_reverify = true;
                             }
                             if ver.path_replacement_can_be_trusted() {
                                 let confirm_id = ui.id().with("trust_replaced_audit_file");
                                 let confirming = ui.data(|d| d.get_temp(confirm_id).unwrap_or(false));
-                                let label = if confirming { "确认信任？" } else { "信任此文件" };
+                                let label = if confirming { crate::i18n::pick("确认信任？", "Confirm trust?") } else { crate::i18n::pick("信任此文件", "Trust this file") };
                                 if ui_kit::compact_button(ui, label)
-                                    .on_hover_text("确认同事或您本人替换了这份文件时使用。之后本机以当前文件为准核对，不再提示审计链不一致")
+                                    .on_hover_text(crate::i18n::pick("确认同事或您本人替换了这份文件时使用。之后本机以当前文件为准核对，不再提示审计链不一致", "Only use this if you or a colleague replaced this file. This computer will use the current file as the audit baseline."))
                                     .clicked()
                                 {
                                     do_trust = confirming;
@@ -5912,8 +5985,8 @@ impl SheetApp {
                             }
                             if !is_guest && self.doc.audit.audit_state.can_upgrade_to_strict(&self.wb)
                             {
-                                if ui_kit::compact_button(ui, "升级严格防篡改")
-                                    .on_hover_text("开启后，WPS/Excel 等外部修改或清除审计记录将触发高危红警（保存生效且不可降级）")
+                                if ui_kit::compact_button(ui, crate::i18n::pick("升级严格防篡改", "Use strict mode"))
+                                    .on_hover_text(Self::strict_audit_warning(self.net.as_ref().is_some_and(|n| !n.hosting)))
                                     .clicked()
                                 {
                                     do_upgrade_strict = true;
@@ -5923,7 +5996,7 @@ impl SheetApp {
                                 && log_opt.is_none()
                                 && self.doc.audit.audit_state.can_opt_in(&self.wb)
                             {
-                                if ui_kit::compact_button(ui, "重新开启编辑审计").clicked() {
+                                if ui_kit::compact_button(ui, crate::i18n::pick("重新开启编辑审计", "Enable audit again")).clicked() {
                                     do_opt_in_normal = true;
                                 }
                             }
@@ -5963,13 +6036,13 @@ impl SheetApp {
                         let genesis_hint = if genesis_who.is_empty() {
                             String::new()
                         } else {
-                            format!("基线:{genesis_who} · ")
+                            crate::i18n::format_ui!("基线:{genesis_who} · ", "Baseline {genesis_who} · ")
                         };
                         ui.add_space(2.0);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!(
-                                    "{genesis_hint}ID:{} · {:.1}/{}KB · 溯源 {}格",
+                                RichText::new(crate::i18n::format_ui!(
+                                    "{genesis_hint}ID:{} · {:.1}/{}KB · 溯源 {}格", "{genesis_hint}ID {} · {:.1}/{} KB · {} cells",
                                     audit_store::safe_prefix(&log.doc_id, 8),
                                     ver.embedded_bytes as f64 / 1024.0,
                                     log.max_embedded_bytes / 1024,
@@ -6016,7 +6089,7 @@ impl SheetApp {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if !strict && !is_guest && ui_kit::compact_button(ui, "改为严格防篡改").clicked() {
+                            if !strict && !is_guest && ui_kit::compact_button(ui, crate::i18n::pick("改为严格防篡改", "Use strict mode")).clicked() {
                                 do_opt_in_strict = true;
                             }
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -6028,9 +6101,9 @@ impl SheetApp {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(if strict {
-                                            "已勾选「严格防篡改审计」· 按 Ctrl+S 保存 .xlsx 后生成签名链并锁定严格告警"
+                                            crate::i18n::pick("已勾选「严格防篡改审计」· 按 Ctrl+S 保存 .xlsx 后生成签名链并锁定严格告警", "Strict mode selected. Press Ctrl+S to save as .xlsx and lock strict alerts.")
                                         } else {
-                                            "已勾选「编辑审计记录」· 按 Ctrl+S 保存 .xlsx 后生成防篡改修改记录（兼容 WPS/Excel）"
+                                            crate::i18n::pick("已勾选「编辑审计记录」· 按 Ctrl+S 保存 .xlsx 后生成防篡改修改记录（兼容 WPS/Excel）", "Audit selected. Press Ctrl+S to save a tamper-evident history in .xlsx (WPS/Excel compatible).")
                                         })
                                         .size(12.0)
                                         .color(pal.accent),
@@ -6056,7 +6129,7 @@ impl SheetApp {
                         ui.vertical(|ui| {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new("编辑审计默认关闭，方便与 WPS / Excel 自由交替编辑；按需开启后可留存防篡改修改记录与单元格修改历史。")
+                                    RichText::new(crate::i18n::pick("编辑审计默认关闭，方便与 WPS / Excel 自由交替编辑；按需开启后可留存防篡改修改记录与单元格修改历史。", "Edit audit is off by default for compatibility with WPS and Excel. Enable it to keep tamper-evident cell history."))
                                         .size(12.0)
                                         .color(pal.text),
                                 )
@@ -6065,10 +6138,10 @@ impl SheetApp {
                             if !is_guest {
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui_kit::primary_button(ui, "开启编辑审计（兼容 WPS）").clicked() {
+                                    if ui_kit::primary_button(ui, crate::i18n::pick("开启编辑审计（兼容 WPS）", "Enable edit audit")).clicked() {
                                         do_opt_in_normal = true;
                                     }
-                                    if ui_kit::secondary_button(ui, "开启严格防篡改").clicked() {
+                                    if ui_kit::secondary_button(ui, crate::i18n::pick("开启严格防篡改", "Enable strict mode")).clicked() {
                                         do_opt_in_strict = true;
                                     }
                                 });
@@ -6090,7 +6163,7 @@ impl SheetApp {
                         ui_icons::draw_info_vector(ui.painter(), irect, pal.brand_ink());
                         ui.add(
                             egui::Label::new(
-                                RichText::new("当前格式不支持内嵌审计签名链，仅展示本次会话编辑记录；另存为 .xlsx 后可按需开启编辑审计。")
+                                RichText::new(crate::i18n::pick("当前格式不支持内嵌审计签名链，仅展示本次会话编辑记录；另存为 .xlsx 后可按需开启编辑审计。", "Only session edits are available in this format. Save as .xlsx to enable signed audit history."))
                                     .size(12.0)
                                     .color(pal.text),
                             )
@@ -6101,6 +6174,8 @@ impl SheetApp {
         }
 
         ui.add_space(6.0);
+
+        self.strict_audit_controls(ui, do_opt_in_strict || do_upgrade_strict, "audit_panel");
 
         // 2. 从文档缓存读取统一记录行、动态用户下拉选项与筛选索引（稳态帧零重建/零分配）
         self.doc.audit.audit_state.local_archives.poll(self.wb.audit.log.as_ref(), ui.ctx());
@@ -6151,7 +6226,7 @@ impl SheetApp {
                     if let Some(picked) = ui_kit::dialog_segmented_pills(
                         ui,
                         Some(view),
-                        &[(false, "操作记录"), (true, "净变更明细")],
+                        &[(false, crate::i18n::pick("操作记录", "Operations")), (true, crate::i18n::pick("净变更明细", "Net changes"))],
                     ) && picked != view
                     {
                         self.dialogs.review.rev_filter.net_detail = picked;
@@ -6160,8 +6235,8 @@ impl SheetApp {
                         ui.ctx().request_repaint();
                     }
                     ui.label(
-                        RichText::new(format!(
-                            "显示 {} / {} 条",
+                        RichText::new(crate::i18n::format_ui!(
+                            "显示 {} / {} 条", "Showing {} / {}",
                             filtered_indices.len(),
                             all_rows.len()
                         ))
@@ -6211,34 +6286,34 @@ impl SheetApp {
                         filter.range.label(),
                         96.0,
                         |ui, close| {
-                            for (range, label) in AuditTimeRange::ALL {
-                                if ui_kit::combo_option_row(ui, label, filter.range == range, 116.0).clicked() {
+                            for range in AuditTimeRange::ALL {
+                                if ui_kit::combo_option_row(ui, range.label(), filter.range == range, 116.0).clicked() {
                                     filter.range = range;
                                     *close = true;
                                 }
                             }
                         },
                     );
-                    audit_value_combo(ui, "audit_sheet_filter_combo", "全部工作表", &mut filter.sheet, &sheet_counts);
-                    audit_value_combo(ui, "audit_action_filter_combo", "全部操作", &mut filter.action, &action_counts);
+                    audit_value_combo(ui, "audit_sheet_filter_combo", crate::i18n::pick("全部工作表", "All sheets"), &mut filter.sheet, &sheet_counts);
+                    audit_value_combo(ui, "audit_action_filter_combo", crate::i18n::pick("全部操作", "All actions"), &mut filter.action, &action_counts);
                     let _ = ui_kit::singleline_input(
                         ui,
                         &mut self.dialogs.review.rev_filter_kw,
                         155.0,
-                        "按表/位置/内容筛选",
+                        crate::i18n::pick("按表/位置/内容筛选", "Filter by sheet, cell or text"),
                     );
-                    if ui_kit::compact_button(ui, "导出 CSV…").clicked() {
+                    if ui_kit::compact_button(ui, crate::i18n::pick("导出 CSV…", "Export CSV…")).clicked() {
                         do_export_csv = true;
                     }
                     if log_opt.is_some() {
-                        if ui_kit::compact_button(ui, "导出干净副本…")
-                            .on_hover_text("生成不含审计记录的脱敏 .xlsx，用于发给外部客户/供应商")
+                        if ui_kit::compact_button(ui, crate::i18n::pick("导出干净副本…", "Export clean copy…"))
+                            .on_hover_text(crate::i18n::pick("生成不含审计记录的脱敏 .xlsx，用于发给外部客户/供应商", "Create a shareable .xlsx copy without audit records"))
                             .clicked()
                         {
                             do_export_clean = true;
                         }
-                        if ui_kit::compact_button(ui, "验证冷归档…")
-                            .on_hover_text("导入历史折叠导出的 .cellan-audit 归档包并核验 Merkle 根")
+                        if ui_kit::compact_button(ui, crate::i18n::pick("验证冷归档…", "Verify archive…"))
+                            .on_hover_text(crate::i18n::pick("导入历史折叠导出的 .cellan-audit 归档包并核验 Merkle 根", "Import a .cellan-audit archive and verify its Merkle root"))
                             .clicked()
                         {
                             do_verify_archive = true;
@@ -6247,7 +6322,7 @@ impl SheetApp {
                             l.last_compacted.is_some()
                                 || !self.doc.audit.audit_state.local_archives.loaded.archives.is_empty()
                         })
-                            && ui_kit::compact_button(ui, "导出冷归档…").clicked()
+                            && ui_kit::compact_button(ui, crate::i18n::pick("导出冷归档…", "Export archive…")).clicked()
                         {
                             do_export_archive = true;
                         }
@@ -6312,22 +6387,22 @@ impl SheetApp {
                             ui.set_min_width(table_w);
                             ui.horizontal(|ui| {
                                 crate::dlg_col(ui, ts_w, |ui| {
-                                    ui.label(RichText::new("时间").font(ui_kit::medium_in(ui.ctx(), 11.0)).color(pal.text_weak));
+                                    ui.label(RichText::new(crate::i18n::pick("时间", "Time")).font(ui_kit::medium_in(ui.ctx(), 11.0)).color(pal.text_weak));
                                 });
                                 crate::dlg_col(ui, user_w, |ui| {
-                                    ui.label(RichText::new("用户").font(ui_kit::medium_in(ui.ctx(), 11.0)).color(pal.text_weak));
+                                    ui.label(RichText::new(crate::i18n::pick("用户", "User")).font(ui_kit::medium_in(ui.ctx(), 11.0)).color(pal.text_weak));
                                 });
                                 crate::dlg_col(ui, action_w, |ui| {
-                                    ui.label(RichText::new("动作").font(ui_kit::medium_in(ui.ctx(), 11.0)).color(pal.text_weak));
+                                    ui.label(RichText::new(crate::i18n::pick("动作", "Action")).font(ui_kit::medium_in(ui.ctx(), 11.0)).color(pal.text_weak));
                                 });
                                 crate::dlg_col(ui, loc_w, |ui| {
-                                    ui.label(RichText::new("位置").font(ui_kit::medium_in(ui.ctx(), 11.0)).color(pal.text_weak));
+                                    ui.label(RichText::new(crate::i18n::pick("位置", "Location")).font(ui_kit::medium_in(ui.ctx(), 11.0)).color(pal.text_weak));
                                 });
                                 crate::dlg_col(ui, detail_w, |ui| {
-                                    ui.label(RichText::new("改动").font(ui_kit::medium_in(ui.ctx(), 11.0)).color(pal.text_weak));
+                                    ui.label(RichText::new(crate::i18n::pick("改动", "Change")).font(ui_kit::medium_in(ui.ctx(), 11.0)).color(pal.text_weak));
                                 });
                                 crate::dlg_col(ui, status_w, |ui| {
-                                    ui.label(RichText::new("状态").font(ui_kit::medium_in(ui.ctx(), 11.0)).color(pal.text_weak));
+                                    ui.label(RichText::new(crate::i18n::pick("状态", "Status")).font(ui_kit::medium_in(ui.ctx(), 11.0)).color(pal.text_weak));
                                 });
                             });
                         });
@@ -6336,9 +6411,9 @@ impl SheetApp {
                     if filtered_indices.is_empty() && !has_rollups {
                         ui.add_space(12.0);
                         let empty_txt = if all_rows.is_empty() {
-                            "尚无编辑修改记录。修改单元格后会实时记录，按 Ctrl+S 保存 .xlsx 时自动签名保护。"
+                            crate::i18n::pick("尚无编辑修改记录。修改单元格后会实时记录，按 Ctrl+S 保存 .xlsx 时自动签名保护。", "No edits yet. Cell changes appear here as you work. Press Ctrl+S to sign and save in .xlsx.")
                         } else {
-                            "没有匹配的编辑记录。"
+                            crate::i18n::pick("没有匹配的编辑记录。", "No matching edits.")
                         };
                         ui.label(RichText::new(empty_txt).color(pal.text_weak));
                         ui.add_space(12.0);
@@ -6417,17 +6492,17 @@ impl SheetApp {
                                                                 my_pk.as_deref(),
                                                             );
                                                             let bt = match badge {
-                                                                AuthorTrustBadge::SelfDevice => "本机签名",
-                                                                AuthorTrustBadge::KnownTrusted => "已信任设备",
-                                                                AuthorTrustBadge::FirstSeen => "首次见设备",
+                                                                AuthorTrustBadge::SelfDevice => crate::i18n::pick("本机签名", "Local signature"),
+                                                                AuthorTrustBadge::KnownTrusted => crate::i18n::pick("已信任设备", "Trusted device"),
+                                                                AuthorTrustBadge::FirstSeen => crate::i18n::pick("首次见设备", "New device"),
                                                                 AuthorTrustBadge::KeyChanged => {
                                                                     key_changed = true;
                                                                     name_color = Some(pal.err_fg);
-                                                                    "警告：身份密钥发生变化"
+                                                                    crate::i18n::pick("警告：身份密钥发生变化", "Warning · Identity key changed")
                                                                 }
                                                             };
-                                                            author_tip = format!(
-                                                                "{}（Windows：{} · 设备：{}）\n信任状态：{bt} · 指纹：{}",
+                                                            author_tip = crate::i18n::format_ui!(
+                                                                "{}（Windows：{} · 设备：{}）\n信任状态：{bt} · 指纹：{}", "{} (Windows {} · Device {})\nTrust {bt} · Fingerprint {}",
                                                                 au.display_name,
                                                                 if au.os_user.is_empty() { "-" } else { &au.os_user },
                                                                 if au.machine.is_empty() { "-" } else { &au.machine },
@@ -6469,8 +6544,8 @@ impl SheetApp {
                                                             if resp.clicked() {
                                                                 toggle_op = Some(op);
                                                             }
-                                                            resp.on_hover_text(format!(
-                                                                "{} · 点击查看涉及的单元格\n\n{}",
+                                                            resp.on_hover_text(crate::i18n::format_ui!(
+                                                                "{} · 点击查看涉及的单元格\n\n{}", "{} · Click to see affected cells\n\n{}",
                                                                 row.action, row.hover_tip
                                                             ));
                                                             return;
@@ -6536,7 +6611,7 @@ impl SheetApp {
                                                     });
                                                     crate::dlg_col(ui, status_w, |ui| {
                                                         if let Some(rev_idx) = row.revert_rev_idx {
-                                                            if ui_kit::compact_button(ui, "撤回").clicked() {
+                                                            if ui_kit::compact_button(ui, crate::i18n::pick("撤回", "Revert")).clicked() {
                                                                 *revert = Some(rev_idx);
                                                             }
                                                         } else if let Some(ref btxt) = row.badge_text {
@@ -6606,7 +6681,7 @@ impl SheetApp {
                                             .iter()
                                             .filter_map(|&(au, cnt)| {
                                                 log.author_of(au)
-                                                    .map(|a| format!("{}({cnt}次)", a.display_name))
+                                                    .map(|a| crate::i18n::format_ui!("{}({cnt}次)", "{} (×{cnt})", a.display_name))
                                             })
                                             .collect::<Vec<_>>()
                                             .join("、");
@@ -6628,8 +6703,8 @@ impl SheetApp {
                                                     );
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new(format!(
-                                                                "历史归档折叠 #{}..#{}（{} ~ {}）",
+                                                            RichText::new(crate::i18n::format_ui!(
+                                                                "历史归档折叠 #{}..#{}（{} ~ {}）", "Archived revisions #{}..#{} ({} – {})",
                                                                 rollup.from_seq,
                                                                 rollup.to_seq,
                                                                 sheetcore::audit::format_local_ms(
@@ -6647,8 +6722,8 @@ impl SheetApp {
                                                 });
                                                 ui.add(
                                                     egui::Label::new(
-                                                        RichText::new(format!(
-                                                            "参与人：{authors_txt} · 累计 {} 格改动 · Merkle根：{}…（可导入 .cellan-audit 归档包验真）",
+                                                        RichText::new(crate::i18n::format_ui!(
+                                                            "参与人：{authors_txt} · 累计 {} 格改动 · Merkle根：{}…（可导入 .cellan-audit 归档包验真）", "Contributors {authors_txt} · {} cell changes · Merkle root {}… (verify with a .cellan-audit archive)",
                                                             rollup.total_cell_changes,
                                                             audit_store::safe_prefix(&rollup.commit_merkle_root, 14),
                                                         ))
@@ -6674,8 +6749,8 @@ impl SheetApp {
                                                             pal.accent,
                                                         );
                                                         ui.label(
-                                                            RichText::new(format!(
-                                                                "已加载冷归档包：{}",
+                                                            RichText::new(crate::i18n::format_ui!(
+                                                                "已加载冷归档包：{}", "Loaded archive · {}",
                                                                 res.summary
                                                             ))
                                                             .size(11.0)
@@ -6689,8 +6764,8 @@ impl SheetApp {
                                                             .map(|a| a.display_name.as_str())
                                                             .unwrap_or("?");
                                                         ui.label(
-                                                            RichText::new(format!(
-                                                                "  #{} {} · {} · {}（{} 格）",
+                                                            RichText::new(crate::i18n::format_ui!(
+                                                                "  #{} {} · {} · {}（{} 格）", "  #{} {} · {} · {} ({} cells)",
                                                                 hc.seq,
                                                                 sheetcore::audit::format_local_ms(hc.ts_ms),
                                                                 who,
@@ -6721,7 +6796,7 @@ impl SheetApp {
             if jump.is_none() {
                 self.dialogs.review.audit_archive_msg = Some((
                     false,
-                    format!("{} 所在的行、列或工作表后来已被删除，无法跳转", row.location),
+                    crate::i18n::format_ui!("{} 所在的行、列或工作表后来已被删除，无法跳转", "Cannot navigate to {} because its row, column or worksheet has been deleted", row.location),
                 ));
             }
         }
@@ -6734,17 +6809,13 @@ impl SheetApp {
         }
         if do_opt_in_normal {
             self.opt_in_audit_for_current_workbook(false);
-        } else if do_opt_in_strict {
-            self.opt_in_audit_for_current_workbook(true);
-        } else if do_upgrade_strict {
-            self.upgrade_audit_to_strict_for_current_workbook();
         }
         if do_export_csv {
             let rows_to_export: Vec<&UnifiedAuditRow> =
                 filtered_indices.iter().map(|&i| &all_rows[i]).collect();
             if let Some(dest) = crate::native_dialog::FileDialog::new()
-                .set_file_name("编辑审计记录.csv")
-                .add_filter("CSV 表格", &["csv"])
+                .set_file_name(crate::i18n::pick("编辑审计记录.csv", "Edit audit.csv"))
+                .add_filter(crate::i18n::pick("CSV 表格", "CSV"), &["csv"])
                 .save_file()
             {
                 let Some(target) = self.selected_export_target(&dest) else { return };
@@ -6752,11 +6823,11 @@ impl SheetApp {
                     Ok(_) => {
                         self.dialogs.review.audit_archive_msg = Some((
                             true,
-                            format!("已导出 {} 条记录至 {}", rows_to_export.len(), dest.display()),
+                            crate::i18n::format_ui!("已导出 {} 条记录至 {}", "Exported {} records to {}", rows_to_export.len(), dest.display()),
                         ));
                     }
                     Err(e) => {
-                        self.dialogs.review.audit_archive_msg = Some((false, format!("导出失败：{e}")));
+                        self.dialogs.review.audit_archive_msg = Some((false, crate::i18n::format_ui!("导出失败：{e}", "Export failed. {e}")));
                     }
                 }
             }
@@ -7154,7 +7225,7 @@ fn audit_value_combo(
             *close = true;
         }
         for (v, n) in options {
-            if ui_kit::combo_option_row(ui, &format!("{v} ({n}条)"), value == v, 152.0).clicked() {
+            if ui_kit::combo_option_row(ui, &crate::i18n::format_ui!("{v} ({n}条)", "{v} ({n})"), value == v, 152.0).clicked() {
                 value.clone_from(v);
                 *close = true;
             }
@@ -7182,22 +7253,22 @@ pub(crate) fn audit_commit_context(
     let committer = author_of(commit.committer_idx);
     let committer_name = committer
         .map(|a| normalize_user_name(&a.display_name))
-        .unwrap_or_else(|| "未知用户".into());
+        .unwrap_or_else(|| crate::i18n::pick("未知用户", "Unknown user").into());
 
     let mut tip_lines = vec![
-        format!(
-            "防篡改提交 #{} · 时间：{}",
+        crate::i18n::format_ui!(
+            "防篡改提交 #{} · 时间：{}", "Signed revision #{} · {}",
             commit.seq,
             sheetcore::audit::format_local_ms(commit.ts_ms)
         ),
-        format!(
-            "提交签名人：{}",
+        crate::i18n::format_ui!(
+            "提交签名人：{}", "Signed by {}",
             committer
-                .map(|a| format!("{}（指纹 {}）", a.short_label(), a.fingerprint()))
+                .map(|a| crate::i18n::format_ui!("{}（指纹 {}）", "{} (fingerprint {})", a.short_label(), a.fingerprint()))
                 .unwrap_or_else(|| committer_name.clone())
         ),
-        format!(
-            "提交哈希：{}…  |  状态根：{}…",
+        crate::i18n::format_ui!(
+            "提交哈希：{}…  |  状态根：{}…", "Commit hash {}…  ·  State root {}…",
             audit_store::safe_prefix(&commit.commit_hash, 16),
             audit_store::safe_prefix(&commit.state_hash, 16),
         ),
@@ -7205,38 +7276,38 @@ pub(crate) fn audit_commit_context(
     for co in &commit.co_signers {
         let cname = author_of(co.author_idx)
             .map(|a| a.short_label())
-            .unwrap_or_else(|| "未知".into());
+            .unwrap_or_else(|| crate::i18n::pick("未知", "Unknown").into());
         let ctag = if co.attested_by_peer {
-            "已验签：协作者独立私钥联署"
+            crate::i18n::pick("已验签：协作者独立私钥联署", "Verified co-signature")
         } else {
-            "主持人代签"
+            crate::i18n::pick("主持人代签", "Signed by host")
         };
-        tip_lines.push(format!("协作参与：{cname}（{} 格 · {ctag}）", co.change_count));
+        tip_lines.push(crate::i18n::format_ui!("协作参与：{cname}（{} 格 · {ctag}）", "Contributor {cname} ({} cells · {ctag})", co.change_count));
     }
     let strict_mode = log.is_strict_tamper_alert();
     if commit.external_gap_hash.is_some() {
         if strict_mode {
-            tip_lines.push("警告：本次提交记录了绕过严格防篡改审计的外部修改/恢复状态缺口".into());
+            tip_lines.push(crate::i18n::pick("警告：本次提交记录了绕过严格防篡改审计的外部修改/恢复状态缺口", "Warning · This revision records a gap in strict audit caused by an external edit or restore").into());
         } else {
-            tip_lines.push("说明：此版本前文件曾被外部软件（如 WPS/Excel）修改，本次保存已自动衔接记录".into());
+            tip_lines.push(crate::i18n::pick("说明：此版本前文件曾被外部软件（如 WPS/Excel）修改，本次保存已自动衔接记录", "An external application edited the file before this revision. Saving reconnected the history.").into());
         }
     }
     if archived {
-        tip_lines.push("此版本明细已从文件折叠，来自本机归档并通过签名核验".into());
+        tip_lines.push(crate::i18n::pick("此版本明细已从文件折叠，来自本机归档并通过签名核验", "This verified revision was loaded from the local archive.").into());
     }
     let hover_tip: Arc<str> = tip_lines.join("\n").into();
 
     let (badge_text, badge_is_warn) = if commit.external_gap_hash.is_some() {
         if strict_mode {
-            (Some("缺口".into()), true)
+            (Some(crate::i18n::pick("缺口", "Gap").into()), true)
         } else {
-            (Some("外部衔接".into()), false)
+            (Some(crate::i18n::pick("外部衔接", "External").into()), false)
         }
     } else if !commit.co_signers.is_empty() {
         let attested = commit.co_signers.iter().filter(|c| c.attested_by_peer).count();
-        (Some(format!("联署{attested}/{}", commit.co_signers.len())), false)
+        (Some(crate::i18n::format_ui!("联署{attested}/{}", "Signed {attested}/{}", commit.co_signers.len())), false)
     } else {
-        (Some(if archived { "本机归档" } else { "已签名" }.into()), false)
+        (Some(if archived { crate::i18n::pick("本机归档", "Archived") } else { crate::i18n::pick("已签名", "Signed") }.into()), false)
     };
     Some(AuditCommitContext {
         committer: committer.cloned(),
@@ -7346,13 +7417,13 @@ pub(crate) fn push_commit_rows(
     {
         let action = format!("#{} {}", commit.seq, commit.action);
         let detail = if commit.external_gap_hash.is_some() {
-            "检测到绕过审计的外部修改/恢复状态缺口".to_string()
+            crate::i18n::pick("检测到绕过审计的外部修改/恢复状态缺口", "External changes or restoration bypassed the audit").to_string()
         } else if commit.total_cell_changes > 0 {
-            format!("{} 格改动（明细已折叠）", commit.total_cell_changes)
+            crate::i18n::format_ui!("{} 格改动（明细已折叠）", "{} changed cells (details archived)", commit.total_cell_changes)
         } else if !commit.bulk_ops.is_empty() {
-            "没有单元格净变化，每步经过见「操作记录」".to_string()
+            crate::i18n::pick("没有单元格净变化，每步经过见「操作记录」", "No net cell changes. See Operations for individual steps.").to_string()
         } else {
-            "工作簿结构/名称或元数据变更".to_string()
+            crate::i18n::pick("工作簿结构/名称或元数据变更", "Structure, name or metadata changes").to_string()
         };
         let search_haystack = format!(
             "#{} {} {} {}",
@@ -7367,7 +7438,7 @@ pub(crate) fn push_commit_rows(
             user_name: committer_name,
             author: committer.cloned(),
             action,
-            location: "(工作簿)".into(),
+            location: crate::i18n::pick("(工作簿)", "(Workbook)").into(),
             jump: None,
             detail,
             hover_tip,
@@ -7469,12 +7540,12 @@ pub(crate) fn collect_user_filter_counts(rows: &[UnifiedAuditRow]) -> Vec<(Strin
 
 /// 格式化“全部用户”筛选下拉标签：明确标注实际参与修改的用户人数，避免误把修改条数当成用户数
 pub(crate) fn format_all_users_filter_label(user_count: usize) -> String {
-    format!("全部用户 ({user_count}人)")
+    crate::i18n::format_ui!("全部用户 ({user_count}人)", "All users ({user_count})")
 }
 
 /// 格式化单用户筛选下拉选项：明确标注该用户的修改记录条数
 pub(crate) fn format_user_filter_option(user_name: &str, record_count: usize) -> String {
-    format!("{user_name} ({record_count}条)")
+    crate::i18n::format_ui!("{user_name} ({record_count}条)", "{user_name} ({record_count})")
 }
 
 #[cfg(test)]
@@ -8765,6 +8836,57 @@ mod tests {
         app.doc.audit.audit_state.auto_enable_disabled = false;
         let _ = app.refresh_unified_audit_panel_cache();
         assert_eq!(app.doc.audit.audit_state.panel_cache.rows_builds, 4);
+    }
+
+    #[test]
+    fn strict_audit_click_requires_confirmation_and_can_be_cancelled_until_save() {
+        let _env = crate::test_env::TestEnv::new("strict-audit-two-step");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        assert!(SheetApp::strict_audit_warning(true).contains("立即对所有协作者生效"));
+        assert!(SheetApp::strict_audit_warning(false).contains("保存后不可降级"));
+        crate::i18n::set_current_lang(crate::i18n::AppLang::EnUs);
+        assert!(SheetApp::strict_audit_warning(true).contains("immediately for everyone"));
+        assert!(SheetApp::strict_audit_warning(false).contains("after saving"));
+        let render = |app: &mut SheetApp, events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 720.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.draw_backstage_audit_section(ui, &mut false);
+                });
+            })
+        };
+        let click = |app: &mut SheetApp, label: &str| {
+            let output = render(app, vec![]);
+            let pos = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing button {label}"));
+            for pressed in [true, false] {
+                let _ = render(app, vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default(),
+                    },
+                ]);
+            }
+        };
+        let before = (app.wb.dirty, app.doc_gen);
+        click(&mut app, "Enable strict mode");
+        assert!(!app.doc.audit.audit_state.opt_in_enable);
+        click(&mut app, "Cancel");
+        assert_eq!((app.wb.dirty, app.doc_gen), before);
+        assert!(!app.doc.audit.audit_state.pending_strict_tamper_alert);
+        click(&mut app, "Enable strict mode");
+        click(&mut app, "Confirm strict mode");
+        assert!(app.doc.audit.audit_state.pending_strict_tamper_alert);
+        click(&mut app, "Use standard audit");
+        assert!(app.doc.audit.audit_state.opt_in_enable);
+        assert!(!app.doc.audit.audit_state.pending_strict_tamper_alert);
     }
 
     #[test]

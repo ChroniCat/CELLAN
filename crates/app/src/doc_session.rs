@@ -1158,9 +1158,11 @@ impl DocLoadState {
     }
 }
 
-/// 单文档批注固定、隐藏与卡片拖拽位置状态（3 字段）。
+/// 单文档批注显示、卡片位置与回复草稿。
 #[derive(Default)]
 pub(crate) struct DocCommentState {
+    pub(crate) reply_target: Option<(u64, sheetcore::CellRef, crate::comments_panel::ReplyRoot)>,
+    pub(crate) reply_draft: String,
     /// 单格固定显示（常驻）的批注集合：`(sheet.identity, anchor CellRef)`
     pub(crate) pinned_comments: HashSet<(u64, sheetcore::model::CellRef)>,
     /// 用户手动拖拽过的批注便签偏移量：`(sheet.identity, anchor CellRef) -> 相对默认锚点偏移`
@@ -1233,7 +1235,7 @@ pub(crate) struct DocState {
     pub(crate) collab: DocCollabState,
     pub(crate) audit: DocAuditRuntime,
     pub(crate) load: DocLoadState,
-    pub(crate) comments: DocCommentState,
+    pub(crate) comments: Box<DocCommentState>,
     pub(crate) analysis: DocAnalysisState,
     pub(crate) compare: DocCompareState,
     /// 工作簿实例全局单调代次（新建/加载/原地恢复副本替换时严格递增，保留 `doc_uid` 仍可区分不同工作簿实例）。
@@ -1248,7 +1250,7 @@ impl DocState {
             collab: DocCollabState::new_blank(),
             audit: DocAuditRuntime::new_for_blank(wb),
             load: DocLoadState::default(),
-            comments: DocCommentState::default(),
+            comments: Box::default(),
             analysis: DocAnalysisState::default(),
             compare: DocCompareState::new_blank(),
             instance_epoch: next_doc_instance_epoch(),

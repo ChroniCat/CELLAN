@@ -535,6 +535,7 @@ impl SplitPanel {
         let mut event = SplitEvent::None;
         ui_kit::window(ctx, pick("拆分工作表", "Split Worksheet"), 560.0)
             .id_salt("sheet_split")
+            .scrollable(false)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
@@ -551,46 +552,48 @@ impl SplitPanel {
     fn body(&mut self, ui: &mut egui::Ui, view: &SplitView<'_>) -> SplitEvent {
         let running = self.job.is_some();
         let mut event = SplitEvent::None;
-        ui.add_enabled_ui(!running, |ui| {
-            self.source_rows(ui, view);
-            if self.source_info().is_none() {
+        ui_kit::body_above_footer(ui, |ui| {
+            ui.add_enabled_ui(!running, |ui| {
+                self.source_rows(ui, view);
+                if self.source_info().is_none() {
+                    ui_kit::state_banner(
+                        ui,
+                        ui_kit::StateKind::Empty,
+                        pick("这张表没有数据", "This sheet is empty"),
+                        pick("请选择有数据的源表。", "Choose a sheet with data."),
+                    );
+                    return;
+                }
+                self.rule_rows(ui);
+                self.group_list(ui);
+                if self.output_rows(ui, view) {
+                    event = SplitEvent::PickFolder;
+                }
+            });
+            if let Some((count, folder)) = &self.finished {
                 ui_kit::state_banner(
                     ui,
-                    ui_kit::StateKind::Empty,
-                    pick("这张表没有数据", "This sheet is empty"),
-                    pick("请选择有数据的源表。", "Choose a sheet with data."),
+                    ui_kit::StateKind::Info,
+                    &if is_en() {
+                        format!("{count} files exported")
+                    } else {
+                        format!("已导出 {count} 个文件")
+                    },
+                    &folder.display().to_string(),
                 );
-                return;
+                if ui_kit::small_action(ui, pick("打开文件夹", "Open Folder")).clicked() {
+                    event = SplitEvent::OpenFolder(folder.clone());
+                }
             }
-            self.rule_rows(ui);
-            self.group_list(ui);
-            if self.output_rows(ui, view) {
-                event = SplitEvent::PickFolder;
+            if !self.error.is_empty() {
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Error,
+                    pick("没有完成拆分", "Split did not finish"),
+                    &self.error,
+                );
             }
         });
-        if let Some((count, folder)) = &self.finished {
-            ui_kit::state_banner(
-                ui,
-                ui_kit::StateKind::Info,
-                &if is_en() {
-                    format!("{count} files exported")
-                } else {
-                    format!("已导出 {count} 个文件")
-                },
-                &folder.display().to_string(),
-            );
-            if ui_kit::small_action(ui, pick("打开文件夹", "Open Folder")).clicked() {
-                event = SplitEvent::OpenFolder(folder.clone());
-            }
-        }
-        if !self.error.is_empty() {
-            ui_kit::state_banner(
-                ui,
-                ui_kit::StateKind::Error,
-                pick("没有完成拆分", "Split did not finish"),
-                &self.error,
-            );
-        }
         if let Some(job) = &self.job {
             let (done, total) = job.ctl.progress();
             let label = if job.ctl.is_cancelled() {

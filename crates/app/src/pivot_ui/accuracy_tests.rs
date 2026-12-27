@@ -99,6 +99,98 @@ fn assert_matches_model(app: &SheetApp) {
 }
 
 #[test]
+fn calculated_field_add_then_ok_does_not_insert_the_zero_template() {
+    let _env = TestEnv::new("pivot-calculated-field-ok");
+    let mut app = app_with_data(12);
+    let pid = add_report(&mut app, 12, &[0], &[2]);
+    let ctx = egui::Context::default();
+    crate::install_fonts(&ctx);
+    app.open_pivot_calc_field_dialog(pid);
+    let dialog = app.pivot_ui.calc_field_dialog.as_mut().unwrap();
+    dialog.name = "Margin".into();
+    dialog.formula = "=Sales-Qty".into();
+    let frame = |app: &mut SheetApp, events| {
+        ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 850.0))),
+            events,
+            ..Default::default()
+        }, |ctx| app.draw_pivot_calc_field_dialog(ctx))
+    };
+    let click = |app: &mut SheetApp, caption: &str| {
+        for _ in 0..3 { frame(app, vec![]); }
+        let out = frame(app, vec![]);
+        let pos = out.shapes.iter().find_map(|shape| {
+            if let egui::Shape::Text(t) = &shape.shape && t.galley.text() == caption {
+                return Some(t.pos + t.galley.size() * 0.5);
+            }
+            None
+        }).unwrap_or_else(|| panic!("missing {caption}"));
+        frame(app, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(app, vec![egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+    };
+    click(&mut app, crate::i18n::pick("添加(A)", "Add"));
+    let expected = vec![("Margin".to_owned(), "Sales-Qty".to_owned())];
+    assert_eq!(app.wb.pivots[0].options.calc_fields, expected);
+    let history = app.undo.depth();
+    assert!(app.pivot_ui.calc_field_dialog.is_some());
+    click(&mut app, crate::i18n::pick("确定", "OK"));
+    assert!(app.pivot_ui.calc_field_dialog.is_none());
+    assert_eq!(app.wb.pivots[0].options.calc_fields, expected);
+    assert_eq!(app.undo.depth(), history);
+    app.do_undo(false);
+    assert!(app.wb.pivots[0].options.calc_fields.is_empty());
+
+    // OK still creates a field when the user actually edits the next formula.
+    app.open_pivot_calc_field_dialog(pid);
+    app.pivot_ui.calc_field_dialog.as_mut().unwrap().selected_field_idx = 2;
+    click(&mut app, crate::i18n::pick("插入字段(I)", "Insert Field"));
+    click(&mut app, crate::i18n::pick("确定", "OK"));
+    assert_eq!(app.wb.pivots[0].options.calc_fields.len(), 1);
+    assert_eq!(app.wb.pivots[0].options.calc_fields[0].1, "Sales");
+}
+
+#[test]
+fn deferred_fields_keep_current_slicer_geometry_but_reject_conflicting_filters() {
+    let _env = TestEnv::new("pivot-defer-slicer");
+    let mut app = app_with_data(12);
+    let pid = add_report(&mut app, 12, &[0], &[2]);
+    app.wb.pivots[0].options.defer_layout_update = true;
+    app.wb.pivots[0].options.slicers.push(slicer(0));
+    let before = app.undo.depth();
+    edit(&mut app, "加字段", |m| m.spec.rows.push(AxisField::plain(1)));
+    let pending = app.pivot_field_layout(0);
+    let control = &mut app.wb.pivots[0].options.slicers[0];
+    control.pos = [102.0, 48.0];
+    control.width = 240.0;
+    control.height = 172.0;
+    control.multi_select = true;
+    let expected = control.clone();
+    assert!(!app.discard_stale_field_layout(0));
+    assert_eq!(app.pivot_field_layout(0).options.slicers[0], expected);
+    assert_eq!(app.pivot_field_layout(0).spec.rows.len(), 2);
+    assert_eq!(app.wb.pivots[0].spec.rows.len(), 1);
+    assert_eq!(app.undo.depth(), before);
+    app.apply_pivot_field_layout(0, pending, "更新", true);
+    assert_eq!(app.wb.pivots[0].spec.rows.len(), 2);
+    assert_eq!(app.wb.pivots[0].options.slicers[0], expected);
+    assert_matches_model(&app);
+    app.do_undo(false);
+    assert_eq!(app.wb.pivots[0].spec.rows.len(), 1);
+    assert_eq!(app.wb.pivots[0].options.slicers[0], expected);
+
+    edit(&mut app, "加字段", |m| m.spec.rows.push(AxisField::plain(1)));
+    assert!(app.pivot_ui.deferred_field_layouts.contains_key(&pid));
+    app.wb.pivots[0].options.slicer_filters.insert(0, vec!["East".into()]);
+    assert!(app.discard_stale_field_layout(0));
+    assert!(!app.pivot_ui.deferred_field_layouts.contains_key(&pid));
+    assert_eq!(app.wb.pivots[0].spec.rows.len(), 1);
+}
+
+#[test]
 fn undo_during_background_refresh_takes_back_the_pending_edit() {
     let _env = TestEnv::new("pivot-undo-bg");
     let mut app = app_with_data(9000);

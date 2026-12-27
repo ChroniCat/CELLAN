@@ -1153,188 +1153,191 @@ impl SheetApp {
             .min_width(420.0)
             .block_background(false)
             .resizable(true)
+            .scrollable(false)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
-                let before = d.model.clone();
-                ui.add_enabled_ui(d.pending.is_none(), |ui| {
-                    crate::ui_kit::dialog_card_frame(pal).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        crate::ui_kit::dialog_section_title(
-                            ui,
-                            if en { "Objective & Method" } else { "目标与求解方法" },
-                        );
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
+                crate::ui_kit::body_above_footer(ui, |ui| {
+                    let before = d.model.clone();
+                    ui.add_enabled_ui(d.pending.is_none(), |ui| {
+                        crate::ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            crate::ui_kit::dialog_section_title(
+                                ui,
+                                if en { "Objective & Method" } else { "目标与求解方法" },
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(if en { "Solving Method" } else { "求解方法" })
+                                        .size(crate::ui_kit::T_SMALL)
+                                        .color(pal.text_weak),
+                                );
+                                let _ = crate::ui_kit::combo_box(
+                                    ui,
+                                    "solver_method",
+                                    &mut d.model.method,
+                                    &[
+                                        (Method::Auto, Method::Auto.title()),
+                                        (Method::Linear, Method::Linear.title()),
+                                        (Method::Nonlinear, Method::Nonlinear.title()),
+                                        (Method::Evolutionary, Method::Evolutionary.title()),
+                                    ],
+                                    if en { 248.0_f32 } else { 220.0_f32 },
+                                );
+                            });
+                            ui.add_space(4.0);
                             ui.label(
-                                egui::RichText::new(if en { "Solving Method" } else { "求解方法" })
+                                egui::RichText::new(if en { "Set Objective" } else { "目标单元格" })
                                     .size(crate::ui_kit::T_SMALL)
                                     .color(pal.text_weak),
                             );
-                            let _ = crate::ui_kit::combo_box(
+                            let target_w = ui.available_width();
+                            let target_resp = crate::ui_kit::singleline_edit(
                                 ui,
-                                "solver_method",
-                                &mut d.model.method,
-                                &[
-                                    (Method::Auto, Method::Auto.title()),
-                                    (Method::Linear, Method::Linear.title()),
-                                    (Method::Nonlinear, Method::Nonlinear.title()),
-                                    (Method::Evolutionary, Method::Evolutionary.title()),
-                                ],
-                                if en { 248.0_f32 } else { 220.0_f32 },
+                                &mut d.model.target,
+                                move |te| te.desired_width(target_w),
                             );
-                        });
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(if en { "Set Objective" } else { "目标单元格" })
-                                .size(crate::ui_kit::T_SMALL)
-                                .color(pal.text_weak),
-                        );
-                        let target_w = ui.available_width();
-                        let target_resp = crate::ui_kit::singleline_edit(
-                            ui,
-                            &mut d.model.target,
-                            move |te| te.desired_width(target_w),
-                        );
-                        crate::ui_kit::autofocus(ui, &target_resp);
-                        ui.add_space(4.0);
-                        let mode_items = [
-                            (Mode::Max, if en { "Max" } else { "最大值" }),
-                            (Mode::Min, if en { "Min" } else { "最小值" }),
-                            (Mode::Target, if en { "Value Of" } else { "指定值" }),
-                        ];
-                        if let Some(m) =
-                            crate::ui_kit::dialog_segmented_pills(ui, Some(d.model.mode), &mode_items)
-                        {
-                            d.model.mode = m;
-                        }
-                        if d.model.mode == Mode::Target {
+                            crate::ui_kit::autofocus(ui, &target_resp);
                             ui.add_space(4.0);
-                            let _ = crate::ui_kit::singleline_input(
-                                ui,
-                                &mut d.model.goal,
-                                ui.available_width(),
-                                if en { "Enter target value" } else { "输入目标数值" },
-                            );
-                        }
-                    });
-
-                    crate::ui_kit::dialog_card_frame(pal).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        crate::ui_kit::dialog_section_title(
-                            ui,
-                            if en { "Variables & Constraints" } else { "可变单元格与约束" },
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(if en {
-                                "By Changing Variable Cells (e.g. A1:B2,D4)"
-                            } else {
-                                "可变单元格（如 A1:B2,D4）"
-                            })
-                            .size(crate::ui_kit::T_SMALL)
-                            .color(pal.text_weak),
-                        );
-                        let vars_w = ui.available_width();
-                        let _ = crate::ui_kit::singleline_edit(
-                            ui,
-                            &mut d.model.variables,
-                            move |te| te.desired_width(vars_w),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(if en {
-                                "One constraint per line, e.g. B5 <= 100, C4 = D4, A1 = int (32-bit integer), or A2 = bin (0/1)"
-                            } else {
-                                "每行一个约束，如 B5 <= 100、C4 = D4、A1 = int（32 位整数）或 A2 = bin（0/1）"
-                            })
-                            .size(crate::ui_kit::T_SMALL)
-                            .color(pal.text_weak),
-                        );
-                        ui.scope(|ui| {
-                            let base_widgets = ui.visuals().widgets.clone();
-                            crate::ui_kit::style_list_scrollbar(ui);
-                            egui::ScrollArea::vertical()
-                                .id_salt("solver_constraints_scroll")
-                                .max_height(120.0)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    ui.visuals_mut().widgets = base_widgets;
-                                    crate::ui_kit::multiline_edit(
-                                        ui,
-                                        &mut d.model.constraints,
-                                        |te| te.desired_rows(4).desired_width(f32::INFINITY),
-                                    );
-                                });
+                            let mode_items = [
+                                (Mode::Max, if en { "Max" } else { "最大值" }),
+                                (Mode::Min, if en { "Min" } else { "最小值" }),
+                                (Mode::Target, if en { "Value Of" } else { "指定值" }),
+                            ];
+                            if let Some(m) =
+                                crate::ui_kit::dialog_segmented_pills(ui, Some(d.model.mode), &mode_items)
+                            {
+                                d.model.mode = m;
+                            }
+                            if d.model.mode == Mode::Target {
+                                ui.add_space(4.0);
+                                let _ = crate::ui_kit::singleline_input(
+                                    ui,
+                                    &mut d.model.goal,
+                                    ui.available_width(),
+                                    if en { "Enter target value" } else { "输入目标数值" },
+                                );
+                            }
                         });
-                        ui.add_space(4.0);
-                        ui.checkbox(
-                            &mut d.model.nonnegative,
-                            if en {
-                                "Make Unconstrained Variables Non-Negative"
-                            } else {
-                                "可变单元格非负"
-                            },
-                        );
-                        ui.checkbox(
-                            &mut d.answer_report,
-                            if en { "Create Answer Report" } else { "生成答案报告" },
-                        );
-                    });
-                });
-                if before != d.model {
-                    d.preview = None;
-                    d.message.clear();
-                }
-                if d.pending.is_some() {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(
-                            egui::RichText::new(if en { "Solving..." } else { "正在求解…" })
-                                .color(pal.text_weak),
-                        );
-                    });
-                }
-                if let Some(sol) = &d.preview {
-                    egui::Frame::NONE
-                        .fill(pal.accent_tint)
-                        .stroke(egui::Stroke::new(1.0_f32, pal.accent_border()))
-                        .corner_radius(6.0)
-                        .inner_margin(egui::Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
+
+                        crate::ui_kit::dialog_card_frame(pal).show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                            crate::ui_kit::dialog_section_title(
+                                ui,
+                                if en { "Variables & Constraints" } else { "可变单元格与约束" },
+                            );
+                            ui.add_space(4.0);
                             ui.label(
                                 egui::RichText::new(if en {
-                                    format!(
-                                        "{} · {} objective {}, {} variable(s)",
-                                        sol.method.title(),
-                                        if sol.optimal { "Optimal" } else { "Feasible" },
-                                        sol.target,
-                                        sol.values.len()
-                                    )
+                                    "By Changing Variable Cells (e.g. A1:B2,D4)"
                                 } else {
-                                    format!(
-                                        "{} · {}目标值 {}，{} 个可变单元格",
-                                        sol.method.title(),
-                                        if sol.optimal { "最优" } else { "可行" },
-                                        sol.target,
-                                        sol.values.len()
-                                    )
+                                    "可变单元格（如 A1:B2,D4）"
                                 })
-                                .color(pal.text),
+                                .size(crate::ui_kit::T_SMALL)
+                                .color(pal.text_weak),
+                            );
+                            let vars_w = ui.available_width();
+                            let _ = crate::ui_kit::singleline_edit(
+                                ui,
+                                &mut d.model.variables,
+                                move |te| te.desired_width(vars_w),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(if en {
+                                    "One constraint per line, e.g. B5 <= 100, C4 = D4, A1 = int (32-bit integer), or A2 = bin (0/1)"
+                                } else {
+                                    "每行一个约束，如 B5 <= 100、C4 = D4、A1 = int（32 位整数）或 A2 = bin（0/1）"
+                                })
+                                .size(crate::ui_kit::T_SMALL)
+                                .color(pal.text_weak),
+                            );
+                            ui.scope(|ui| {
+                                let base_widgets = ui.visuals().widgets.clone();
+                                crate::ui_kit::style_list_scrollbar(ui);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("solver_constraints_scroll")
+                                    .max_height(120.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        ui.visuals_mut().widgets = base_widgets;
+                                        crate::ui_kit::multiline_edit(
+                                            ui,
+                                            &mut d.model.constraints,
+                                            |te| te.desired_rows(4).desired_width(f32::INFINITY),
+                                        );
+                                    });
+                            });
+                            ui.add_space(4.0);
+                            ui.checkbox(
+                                &mut d.model.nonnegative,
+                                if en {
+                                    "Make Unconstrained Variables Non-Negative"
+                                } else {
+                                    "可变单元格非负"
+                                },
+                            );
+                            ui.checkbox(
+                                &mut d.answer_report,
+                                if en { "Create Answer Report" } else { "生成答案报告" },
                             );
                         });
-                }
-                if !d.message.is_empty() {
-                    let msg_col = if d.message.starts_with("已采用结果")
-                        || d.message.starts_with("Solution applied")
-                    {
-                        pal.accent
-                    } else {
-                        pal.err_fg
-                    };
-                    ui.label(egui::RichText::new(&d.message).color(msg_col));
-                }
+                    });
+                    if before != d.model {
+                        d.preview = None;
+                        d.message.clear();
+                    }
+                    if d.pending.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new(if en { "Solving..." } else { "正在求解…" })
+                                    .color(pal.text_weak),
+                            );
+                        });
+                    }
+                    if let Some(sol) = &d.preview {
+                        egui::Frame::NONE
+                            .fill(pal.accent_tint)
+                            .stroke(egui::Stroke::new(1.0_f32, pal.accent_border()))
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    egui::RichText::new(if en {
+                                        format!(
+                                            "{} · {} objective {}, {} variable(s)",
+                                            sol.method.title(),
+                                            if sol.optimal { "Optimal" } else { "Feasible" },
+                                            sol.target,
+                                            sol.values.len()
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} · {}目标值 {}，{} 个可变单元格",
+                                            sol.method.title(),
+                                            if sol.optimal { "最优" } else { "可行" },
+                                            sol.target,
+                                            sol.values.len()
+                                        )
+                                    })
+                                    .color(pal.text),
+                                );
+                            });
+                    }
+                    if !d.message.is_empty() {
+                        let msg_col = if d.message.starts_with("已采用结果")
+                            || d.message.starts_with("Solution applied")
+                        {
+                            pal.accent
+                        } else {
+                            pal.err_fg
+                        };
+                        ui.label(egui::RichText::new(&d.message).color(msg_col));
+                    }
+                });
                 let has_preview = d.preview.is_some();
                 let idle = d.pending.is_none();
                 crate::ui_kit::footer(ui, |ui| {

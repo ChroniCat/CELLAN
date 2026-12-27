@@ -227,7 +227,7 @@ impl SheetApp {
         }
         let sh = self.wb.sheet(self.sheet_idx);
         let sid = sh.style_of(r, c);
-        let st = self.wb.styles.get(sid);
+        let st = self.wb.styles.for_display(sid);
         if only_wrapped && (!st.wrap || st.vertical_text || st.rotation != 0) {
             return None;
         }
@@ -1546,12 +1546,12 @@ impl SheetApp {
                         let meta: &AutofitStyleBound =
                             if let Some(slot) = shared_style_bounds.get(sid_idx) {
                                 slot.get_or_init(|| {
-                                    Box::new(build_one_autofit_style_bound(styles.get(sid)))
+                                    Box::new(build_one_autofit_style_bound(styles.for_display(sid)))
                                 })
                                 .as_ref()
                             } else {
                                 overflow_style_bounds.entry(sid).or_insert_with(|| {
-                                    Box::new(build_one_autofit_style_bound(styles.get(sid)))
+                                    Box::new(build_one_autofit_style_bound(styles.for_display(sid)))
                                 });
                                 overflow_style_bounds[&sid].as_ref()
                             };
@@ -1581,7 +1581,7 @@ impl SheetApp {
                                     {
                                         cached_px
                                     } else {
-                                        let st = styles.get(sid);
+                                        let st = styles.for_display(sid);
                                         let font = if st.font.trim().is_empty() {
                                             "等线"
                                         } else {
@@ -1621,7 +1621,7 @@ impl SheetApp {
                                 if ub <= widths[idx] {
                                     continue;
                                 }
-                                let st = styles.get(sid);
+                                let st = styles.for_display(sid);
                                 let font = if st.font.trim().is_empty() {
                                     "等线"
                                 } else {
@@ -1664,7 +1664,7 @@ impl SheetApp {
                             _ => {}
                         }
                     }
-                    let st = styles.get(sid);
+                    let st = styles.for_display(sid);
                     let font_size = if st.size > 0.0 { st.size } else { 11.0 };
                     let font = if st.font.trim().is_empty() {
                         "等线"
@@ -1726,7 +1726,7 @@ impl SheetApp {
                     for (group, sample) in samples.0 {
                         if let Some(required) = numeric_column_width(
                             &painter,
-                            styles.get(group.sid),
+                            styles.for_display(group.sid),
                             date_system,
                             sample.value,
                             group.has_filter,
@@ -1925,7 +1925,7 @@ impl SheetApp {
                         continue;
                     }
                     let sid = sh.style_of(row, c);
-                    let st = styles.get(sid);
+                    let st = styles.for_display(sid);
                     let val = cell.value();
                     let font_size = if st.size > 0.0 { st.size } else { 11.0 };
                     let base_px = (font_size * 4.0 / 3.0).max(5.0);

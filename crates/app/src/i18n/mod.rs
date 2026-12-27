@@ -186,6 +186,18 @@ pub fn pick<'a>(zh: &'a str, en: &'a str) -> &'a str {
     if is_en() { en } else { zh }
 }
 
+/// Keep both format strings compiler-checked, with the same values for either language.
+macro_rules! format_ui {
+    ($zh:literal, $en:literal $(, $value:expr)* $(,)?) => {
+        if $crate::i18n::is_en() {
+            format!($en $(, $value)*)
+        } else {
+            format!($zh $(, $value)*)
+        }
+    };
+}
+pub(crate) use format_ui;
+
 fn en_text_map() -> &'static HashMap<&'static str, &'static str> {
     static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     MAP.get_or_init(|| {

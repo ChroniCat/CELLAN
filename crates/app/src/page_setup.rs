@@ -575,11 +575,18 @@ impl SheetApp {
             .input(|i| i.pointer.latest_pos())
             .is_some_and(|p| bar_rect.is_some_and(|r| r.contains(p)));
         let now = ctx.input(|i| i.time);
-        if now > pick.pick_time
-            && ctx.input(|i| i.pointer.primary_pressed())
-            && !over_bar
-        {
-            pick.saw_grid_press = true;
+        // Only a drag started in this sheet's grid (including its row/column
+        // headers) can finish a pick. Scrollbars, ribbon and tabs are outside.
+        if now > pick.pick_time && ctx.input(|i| i.pointer.primary_pressed()) {
+            let origin = ctx.input(|i| i.pointer.press_origin().or(i.pointer.latest_pos()));
+            pick.saw_grid_press = origin.is_some_and(|p| {
+                !bar_rect.is_some_and(|r| r.contains(p))
+                    && self.interaction.last_grid_hit.as_ref().is_some_and(|grid| {
+                        grid.doc_uid == self.doc_uid
+                            && grid.sheet_idx == self.sheet_idx
+                            && grid.rect.contains(p)
+                    })
+            });
         }
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if cancel_pick || !bar_open || esc {
@@ -588,9 +595,9 @@ impl SheetApp {
             ctx.data_mut(|d| d.insert_temp(tab_id, pick.return_tab));
             return;
         }
-        let released = now > pick.pick_time && ctx.input(|i| i.pointer.any_released());
-        let sel_changed = self.sel != pick.last_sel || self.sel_end != pick.last_sel_end;
-        if finish_btn || (released && !over_bar && (pick.saw_grid_press || sel_changed)) {
+        let released = now > pick.pick_time && ctx.input(|i| i.pointer.primary_released());
+        let grid_release = released && std::mem::take(&mut pick.saw_grid_press);
+        if finish_btn || (grid_release && !over_bar) {
             match pick.target {
                 PageSetupPickTarget::PrintArea => {
                     self.dialogs.page_setup.page_setup_draft.print_area = Some(sr);
@@ -759,13 +766,15 @@ impl SheetApp {
                             });
                         });
 
-                    let body_max_h = (ctx.screen_rect().height() - 230.0).clamp(300.0, 448.0);
+                    // Reserve the action row, separator and spacing after the actual tab/summary heights.
+                    let body_max_h = (ui.available_height() - 72.0).clamp(48.0, 448.0);
                     ui.scope(|ui| {
                         let orig_widgets = ui.visuals().widgets.clone();
                         ui_kit::style_list_scrollbar(ui);
                         egui::ScrollArea::vertical()
                             .id_salt("page_setup_scroll")
                             .max_height(body_max_h)
+                            .min_scrolled_height(0.0)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 ui.visuals_mut().widgets = orig_widgets;
@@ -904,8 +913,6 @@ impl SheetApp {
                 orig_sel_end: self.sel_end,
                 pick_time: ctx.input(|i| i.time),
                 saw_grid_press: false,
-                last_sel: self.sel,
-                last_sel_end: self.sel_end,
                 return_tab: 3,
             });
             return;
@@ -3143,8 +3150,6 @@ mod tests {
             orig_sel_end: (5, 2),
             pick_time: 0.5,
             saw_grid_press: true,
-            last_sel: (5, 2),
-            last_sel_end: (5, 2),
             return_tab: 3,
         });
         // 模拟用户在工作表拖选了第 1~2 行并松开鼠标
@@ -3282,6 +3287,102 @@ mod tests {
             |c| draw(c),
         );
         ctx.run(make(t + 0.1, vec![]), |c| draw(c))
+    }
+
+    #[test]
+    fn print_area_picker_ignores_scrollbar_drag_and_finishes_on_grid_release() {
+        let _env = TestEnv::new("page-setup-scroll-pick");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].set(500, 0, Cell { value: Value::Number(42.0), formula: None });
+        app.open_page_setup();
+        app.dialogs.page_setup.ui.picking = Some(PageSetupPickState {
+            target: PageSetupPickTarget::PrintArea,
+            orig_sel: (0, 0),
+            orig_sel_end: (0, 0),
+            pick_time: 0.0,
+            saw_grid_press: false,
+            return_tab: 3,
+        });
+        let mut time = 0.0;
+        let mut draw = |app: &mut SheetApp, events| {
+            time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(910.0, 512.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                ui_kit::reset_dialog_blocking(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| app.draw_grid(ui, ctx));
+                app.page_setup_dialog(ctx);
+            });
+        };
+        for _ in 0..3 {
+            draw(&mut app, vec![]);
+        }
+        let grid = app.interaction.last_grid_hit.as_ref().unwrap().rect;
+        let start = egui::pos2(grid.right() + 8.0, 36.0);
+        let end = egui::pos2(grid.right() - 4.0, 380.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        draw(&mut app, vec![egui::Event::PointerMoved(start), button(start, true)]);
+        draw(&mut app, vec![egui::Event::PointerMoved(end)]);
+        draw(&mut app, vec![button(end, false)]);
+        assert!(app.dialogs.page_setup.ui.picking.is_some());
+        assert_eq!(app.dialogs.page_setup.page_setup_draft.print_area, None);
+
+        let p = egui::pos2(350.0, 380.0);
+        draw(&mut app, vec![egui::Event::PointerMoved(p)]);
+        let cell = app.grid_cell_at_pos(p).unwrap();
+        draw(&mut app, vec![button(p, true)]);
+        draw(&mut app, vec![button(p, false)]);
+        assert!(app.dialogs.page_setup.ui.picking.is_none());
+        assert_eq!(app.dialogs.page_setup.page_setup_draft.print_area,
+            Some((cell.0, cell.1, cell.0, cell.1)));
+        assert_eq!(app.sel, (0, 0));
+        assert_eq!(app.wb.sheet(0).page.print_area, None);
+    }
+
+    #[test]
+    fn compact_print_dialogs_keep_footer_buttons_in_view() {
+        let _env = TestEnv::new("compact-print-dialogs");
+        for (width, height, preview) in [(1280.0, 800.0, true), (910.0, 512.0, true), (910.0, 512.0, false)] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(42.0), formula: None });
+            let label = if preview {
+                app.dialogs.page_setup.print_preview = true;
+                crate::i18n::pick("关闭", "Close")
+            } else {
+                app.open_page_setup();
+                crate::i18n::pick("确定", "OK")
+            };
+            let mut frame = 0;
+            for tab in 0..if preview { 1u8 } else { 4u8 } {
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new(PAGE_SETUP_TAB_ID), tab));
+                let mut button = None;
+                for _ in 0..4 {
+                    frame += 1;
+                    let out = ctx.run(egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height))),
+                        time: Some(frame as f64 * 0.2),
+                        ..Default::default()
+                    }, |ctx| {
+                        ui_kit::reset_dialog_blocking(ctx);
+                        app.draw_print_studio(ctx);
+                        app.page_setup_dialog(ctx);
+                    });
+                    button = find_label_center_in_shapes(&out.shapes, label);
+                }
+                let p = button.unwrap_or_else(|| panic!("{label} at {width}x{height}, tab {tab}"));
+                assert!(p.y + 16.0 <= height, "{label} at {p:?} in {width}x{height}");
+            }
+        }
     }
 
     #[test]

@@ -68,54 +68,29 @@ impl SheetApp {
                         });
                         ui_kit::autofocus(ui, &title_resp);
                         ui.end_row();
+                        let labels = sheetcore::chart_engine::chart_label_capabilities(&ch);
                         ui.label(pick("数据标签", "Data Labels"));
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(col2_w, 0.0),
-                            egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
-                            |ui| {
-                                ui.set_max_width(col2_w);
-                                ui.checkbox(&mut ch.show_labels, pick("值", "Value"));
-                                ui.checkbox(&mut ch.label_opts.show_cat, pick("类别", "Category"));
-                                ui.checkbox(&mut ch.label_opts.show_ser, pick("系列", "Series"));
-                                ui.checkbox(&mut ch.label_opts.show_pct, pick("百分比", "Percentage"));
-                                ui.checkbox(&mut ch.label_opts.show_legend_key, pick("图例项", "Legend Key"));
-                                ui.checkbox(&mut ch.label_opts.leader_lines, pick("引导线", "Leader Lines"));
-                            },
-                        );
-                        ui.end_row();
-                        ui.label(pick("标签位置", "Label Position"));
-                        let dlbl_lbl = match ch.label_opts.position.as_str() {
-                            "ctr" => pick("居中", "Center"),
-                            "inBase" => pick("轴内侧", "Inside Base"),
-                            "inEnd" => pick("数据标签内", "Inside End"),
-                            "outEnd" => pick("数据标签外", "Outside End"),
-                            "bestFit" => pick("最佳位置", "Best Fit"),
-                            "l" => pick("靠左", "Left"),
-                            "r" => pick("靠右", "Right"),
-                            "t" => pick("靠上", "Top"),
-                            "b" => pick("靠下", "Bottom"),
-                            _ => pick("默认", "Default"),
-                        };
-                        ui_kit::combo_box_custom(ui, "dlbl_pos", dlbl_lbl, col2_w, |ui, close| {
-                            for (k, label) in [
-                                ("", pick("默认", "Default")),
-                                ("ctr", pick("居中", "Center")),
-                                ("inBase", pick("轴内侧", "Inside Base")),
-                                ("inEnd", pick("数据标签内", "Inside End")),
-                                ("outEnd", pick("数据标签外", "Outside End")),
-                                ("bestFit", pick("最佳位置", "Best Fit")),
-                                ("l", pick("靠左", "Left")),
-                                ("r", pick("靠右", "Right")),
-                                ("t", pick("靠上", "Top")),
-                                ("b", pick("靠下", "Bottom")),
-                            ] {
-                                if ui_kit::combo_option_row(ui, label, ch.label_opts.position == k, opt_w).clicked() {
-                                    ch.label_opts.position = k.to_string();
-                                    *close = true;
-                                }
-                            }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.set_max_width(col2_w);
+                            ui_kit::checkbox_enabled(ui, labels.supports_value, &mut ch.show_labels, pick("值", "Value"));
+                            ui_kit::checkbox_enabled(ui, labels.supports_category, &mut ch.label_opts.show_cat, pick("类别", "Category"));
+                            ui_kit::checkbox_enabled(ui, labels.supports_series, &mut ch.label_opts.show_ser, pick("系列", "Series"));
+                            ui_kit::checkbox_enabled(ui, labels.supports_percent, &mut ch.label_opts.show_pct, pick("百分比", "Percentage"));
+                            let leader = labels.supports_leader_lines && sheetcore::chart_engine::pie_labels_use_callout(&ch);
+                            ui_kit::checkbox_enabled(ui, leader, &mut ch.label_opts.leader_lines, pick("引导线", "Leader Lines"));
                         });
                         ui.end_row();
+                        if !labels.allowed_positions.is_empty() && sheetcore::chart_engine::chart_has_visible_data_labels(&ch) {
+                            ui.label(pick("标签位置", "Label Position"));
+                            let mut pos = sheetcore::chart_engine::effective_label_position(ch.kind, &ch.label_opts.position);
+                            let options: Vec<_> = labels.allowed_positions.iter()
+                                .map(|&code| (code, crate::chart_ui::label_position_display(ch.kind, code)))
+                                .collect();
+                            if ui_kit::combo_box(ui, "dlbl_pos", &mut pos, &options, col2_w) {
+                                ch.label_opts.position = pos.into();
+                            }
+                            ui.end_row();
+                        }
 
                         ui.label(pick("系列引用", "Series Refs"));
                         ui.allocate_ui(egui::vec2(col2_w, 0.0), |ui| {
@@ -231,40 +206,42 @@ impl SheetApp {
                         });
                         ui.end_row();
 
-                        ui.label(pick("X 轴标题", "X Axis Title"));
-                        let _ = ui_kit::singleline_edit(ui, &mut ch.axis_x, |te| {
-                            te.desired_width(col2_w)
-                        });
-                        ui.end_row();
-                        ui.label(pick("Y 轴标题", "Y Axis Title"));
-                        let _ = ui_kit::singleline_edit(ui, &mut ch.axis_y, |te| {
-                            te.desired_width(col2_w)
-                        });
-                        ui.end_row();
-                        ui.label(pick("Y 轴范围", "Y Axis Range"));
-                        ui.horizontal(|ui| {
-                            let mut auto = ch.y_min.is_none() && ch.y_max.is_none();
-                            if ui.checkbox(&mut auto, pick("自动", "Auto")).changed() {
-                                if auto {
-                                    ch.y_min = None;
-                                    ch.y_max = None;
-                                } else {
-                                    ch.y_min = Some(0.0);
-                                    ch.y_max = Some(100.0);
+                        if ch.kind.is_cartesian() {
+                            ui.label(pick("X 轴标题", "X Axis Title"));
+                            let _ = ui_kit::singleline_edit(ui, &mut ch.axis_x, |te| {
+                                te.desired_width(col2_w)
+                            });
+                            ui.end_row();
+                            ui.label(pick("Y 轴标题", "Y Axis Title"));
+                            let _ = ui_kit::singleline_edit(ui, &mut ch.axis_y, |te| {
+                                te.desired_width(col2_w)
+                            });
+                            ui.end_row();
+                            ui.label(pick("Y 轴范围", "Y Axis Range"));
+                            ui.horizontal(|ui| {
+                                let mut auto = ch.y_min.is_none() && ch.y_max.is_none();
+                                if ui_kit::checkbox(ui, &mut auto, pick("自动", "Auto")).changed() {
+                                    if auto {
+                                        ch.y_min = None;
+                                        ch.y_max = None;
+                                    } else {
+                                        ch.y_min = Some(0.0);
+                                        ch.y_max = Some(100.0);
+                                    }
                                 }
-                            }
-                            if !auto {
-                                let mut lo = ch.y_min.unwrap_or(0.0);
-                                let mut hi = ch.y_max.unwrap_or(100.0);
-                                let spin_w = ((col2_w - 84.0) * 0.5).clamp(56.0, 86.0);
-                                ui_kit::spin(ui, &mut lo, -1e9, 1e9, 1.0, spin_w);
-                                ui.label(pick("到", "to"));
-                                ui_kit::spin(ui, &mut hi, -1e9, 1e9, 1.0, spin_w);
-                                ch.y_min = Some(lo);
-                                ch.y_max = Some(hi);
-                            }
-                        });
-                        ui.end_row();
+                                if !auto {
+                                    let mut lo = ch.y_min.unwrap_or(0.0);
+                                    let mut hi = ch.y_max.unwrap_or(100.0);
+                                    let spin_w = ((col2_w - 84.0) * 0.5).clamp(56.0, 86.0);
+                                    ui_kit::spin(ui, &mut lo, -1e9, 1e9, 1.0, spin_w);
+                                    ui.label(pick("到", "to"));
+                                    ui_kit::spin(ui, &mut hi, -1e9, 1e9, 1.0, spin_w);
+                                    ch.y_min = Some(lo);
+                                    ch.y_max = Some(hi);
+                                }
+                            });
+                            ui.end_row();
+                        }
                         ui.label(pick("数据区域", "Data Range"));
                         ui.horizontal(|ui| {
                             let btn_w = if en { 72.0_f32 } else { 78.0_f32 };
@@ -293,7 +270,7 @@ impl SheetApp {
                         ui.end_row();
                     });
                 });
-                let y_range_invalid = match (ch.y_min, ch.y_max) {
+                let y_range_invalid = ch.kind.is_cartesian() && match (ch.y_min, ch.y_max) {
                     (Some(lo), Some(hi)) => lo >= hi,
                     _ => false,
                 };
@@ -335,7 +312,7 @@ impl SheetApp {
                                             ) {
                                                 srs.color = Some(c);
                                             }
-                                            let allow_combo_axis = crate::chart_ctx_menu::cartesian_kind(ch.kind);
+                                            let allow_combo_axis = sheetcore::chart_engine::chart_control_capabilities(ch.kind).secondary_axis;
                                             let combo_w = if allow_combo_axis {
                                                 if en { 114.0_f32 } else { 96.0_f32 }
                                             } else {
@@ -429,30 +406,23 @@ impl SheetApp {
             self.dialogs.collab_chart_app.chart_reload_src = false;
             if let Some(rect) = sheetcore::table::parse_a1(&self.dialogs.collab_chart_app.chart_src) {
                 let name = self.wb.sheet(self.sheet_idx).name.clone();
-                let mut fresh = sheetcore::chart_write::chart_from_selection(
+                let fresh = sheetcore::chart_engine::build_smart_chart(
                     self.wb.sheet(self.sheet_idx),
                     &name,
                     rect,
                     &ch.title,
                     ch.kind,
+                    ch.style.switch_row_col,
+                    Some(&self.wb.styles),
+                    self.wb.date_system,
                 );
-                fresh.anchor = ch.anchor;
-                fresh.placement = ch.placement;
-                fresh.lock_aspect = ch.lock_aspect;
-                fresh.legend = ch.legend;
-                fresh.legend_pos = ch.legend_pos.clone();
-                fresh.show_labels = ch.show_labels;
-                fresh.label_opts = ch.label_opts.clone();
-                fresh.axis_x = ch.axis_x.clone();
-                fresh.axis_y = ch.axis_y.clone();
-                fresh.y_min = ch.y_min;
-                fresh.y_max = ch.y_max;
-                fresh.part = ch.part.clone();
-                fresh.drawing = ch.drawing.clone();
-                fresh.series.iter_mut().enumerate().for_each(|(i, s2)| {
-                    s2.color = ch.series.get(i).and_then(|x| x.color);
-                });
-                ch = Box::new(fresh);
+                if ch.source_range == fresh.source_range {
+                    sheetcore::charts::refresh_chart_from_sheets(
+                        &mut ch, &self.wb.sheets, self.sheet_idx, Some(&self.wb.styles), self.wb.date_system,
+                    );
+                } else {
+                    crate::chart_ui::rebind_chart_data(&mut ch, fresh);
+                }
                 self.status = if en {
                     format!("Reloaded chart data from {}", self.dialogs.collab_chart_app.chart_src)
                 } else {

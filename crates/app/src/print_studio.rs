@@ -367,6 +367,34 @@ pub(crate) fn make_header_ctx(wb: &sheetcore::Workbook, sheet_idx: usize) -> Hea
     HeaderContext::for_workbook(wb, sheet_idx)
 }
 
+/// egui rounds glyph positions at each zoom. Fit the final mesh to the same
+/// advance as the PDF without changing the font height or cached layout.
+fn fit_preview_advance(galley: &mut std::sync::Arc<egui::Galley>, budget: f32) {
+    let actual = galley.size().x;
+    if budget <= 0.0 || actual <= budget {
+        return;
+    }
+    let scale = budget / actual;
+    let scale_rect = |rect: &mut Rect| {
+        rect.min.x *= scale;
+        rect.max.x *= scale;
+    };
+    let galley = std::sync::Arc::make_mut(galley);
+    scale_rect(&mut galley.rect);
+    scale_rect(&mut galley.mesh_bounds);
+    for row in &mut galley.rows {
+        scale_rect(&mut row.rect);
+        scale_rect(&mut row.visuals.mesh_bounds);
+        for glyph in &mut row.glyphs {
+            glyph.pos.x *= scale;
+            glyph.advance_width *= scale;
+        }
+        for vertex in &mut row.visuals.mesh.vertices {
+            vertex.pos.x *= scale;
+        }
+    }
+}
+
 /// 将 `sheetcore::print::Out` 矢量显示列表完整绘制到 `egui::Painter` 纸张矩形上
 /// （预览、缩略图、双页对开 100% 复用同一管线；拖拽水印草稿时可通过 `watermark_override` 零重算即时叠加）。
 #[allow(clippy::too_many_arguments)]
@@ -585,7 +613,10 @@ pub(crate) fn paint_out_on_egui(
                 ..Default::default()
             },
         );
-        let galley = target_painter.layout_job(job);
+        let mut galley = target_painter.layout_job(job);
+        if let Some(width) = t.layout_width {
+            fit_preview_advance(&mut galley, width * s_pt);
+        }
         let base = to_xy(t.x, t.baseline);
         let top_left = egui::pos2(base.x, base.y - galley.size().y * 0.84);
         if t.rotation.abs() > 0.5 {
@@ -2109,9 +2140,13 @@ impl SheetApp {
             .scrollable(false)
             .show(ctx, |ui| {
                 let pal = crate::theme::palette();
-                let body_h = (ui.available_height() - 56.0).max(320.0);
+                // Keep the footer and its separator inside the dialog, even on short screens.
+                let body_h = (ui.available_height() - 72.0).max(140.0);
                 let panel_top = ui.cursor().top();
                 ui.horizontal_top(|ui| {
+                    // The vertical separator takes the entire row height, even
+                    // when the two scroll areas are already shorter.
+                    ui.set_max_height(body_h);
                     // ==================== 左侧控制面板（可独立滚动，Fluent 卡片分组） ====================
                     ui.vertical(|ui| {
                         ui.set_width(left_panel_w);
@@ -2243,13 +2278,14 @@ impl SheetApp {
 
                         ui.separator();
 
-                        let controls_h = (panel_top + body_h - ui.cursor().top() - 4.0).max(200.0);
+                        let controls_h = (panel_top + body_h - ui.cursor().top() - 4.0).max(48.0);
                         ui.scope(|ui| {
                             let orig_widgets = ui.visuals().widgets.clone();
                             ui_kit::style_list_scrollbar(ui);
                             let ctrl_scroll = egui::ScrollArea::vertical()
                                 .id_salt("print_studio_controls")
                                 .max_height(controls_h)
+                                .min_scrolled_height(0.0)
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     ui.visuals_mut().widgets = orig_widgets;
@@ -3450,9 +3486,9 @@ impl SheetApp {
                         }
                         ui.add_space(4.0);
 
-                        let canvas_h = (panel_top + body_h - ui.cursor().top() - 4.0).max(240.0);
-                        let thumb_inner_h = (canvas_h - 14.0).max(200.0);
-                        let desk_inner_h = (canvas_h - 28.0).max(200.0);
+                        let canvas_h = (panel_top + body_h - ui.cursor().top() - 4.0).max(112.0);
+                        let thumb_inner_h = canvas_h - 14.0;
+                        let desk_inner_h = canvas_h - 28.0;
                         ui.horizontal_top(|ui| {
                             // 可选左侧缩略图导航栏（严格纵向虚拟化堆叠，圆角卡片 + 激活态 accent 高亮环）
                             if self.print_studio.show_thumbnails && total > 1 {
@@ -4417,6 +4453,39 @@ mod tests {
     use super::*;
     use crate::test_env::TestEnv;
     use sheetcore::model::{Cell, Value};
+
+    #[test]
+    fn preview_amount_and_date_fit_cell_clips_at_fractional_zooms() {
+        let _env = TestEnv::new("preview-fit-numbers");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut out = Out::default();
+        for (i, text) in ["24,326.33", "2025-01-01"].into_iter().enumerate() {
+            let width = sheetcore::display::text_width(text, 11.0);
+            let y = 30.0 * i as f32;
+            let mut t = sheetcore::print::TextOp::simple(
+                98.0 - width, y + 7.0, 11.0, text.into(), [0, 0, 0], i == 1, false, 0.0,
+            );
+            t.clip = Some([0.0, y, 100.0, 26.0]);
+            t.layout_width = Some(width);
+            out.texts.push(t);
+        }
+        for scale in [0.75, 1.0, 1.25, 1.5] {
+            let page = Rect::from_min_size(Pos2::ZERO, Vec2::new(120.0, 80.0) * scale);
+            let frame = ctx.run(egui::RawInput::default(), |c| {
+                let painter = c.layer_painter(egui::LayerId::background());
+                paint_out_on_egui(c, &painter, page, 80.0, &out,
+                    &mut PreviewTextureCache::default(), false, None);
+            });
+            for t in &out.texts {
+                let (text, clip) = frame.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(run) if run.galley.text() == t.text => Some((run, s.clip_rect)),
+                    _ => None,
+                }).expect("all digits retained");
+                assert!(text.pos.x + text.galley.size().x < clip.right(), "{} at {scale}", t.text);
+            }
+        }
+    }
 
     #[test]
     fn hf_three_zone_split_and_compose_roundtrip() {

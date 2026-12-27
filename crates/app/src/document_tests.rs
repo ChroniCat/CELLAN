@@ -6014,7 +6014,9 @@ fn tab_switch_preserves_and_isolates_extra_sel_and_view_flags() {
     app.doc.analysis.circle_invalid = true;
     app.doc.analysis.views = vec![ui_prefs::SavedView {
         name: "视图A".into(),
-        sheet: 0,
+        sheet_name: "Sheet1".into(),
+        source_part: None,
+        sheet_identity: None,
         zoom: 1.2,
         freeze: None,
         sel: (2, 2),
@@ -6037,7 +6039,9 @@ fn tab_switch_preserves_and_isolates_extra_sel_and_view_flags() {
     app.doc.view.tab_scroll = 42.0;
     app.doc.analysis.views = vec![ui_prefs::SavedView {
         name: "视图B".into(),
-        sheet: 0,
+        sheet_name: "Sheet1".into(),
+        source_part: None,
+        sheet_identity: None,
         zoom: 0.9,
         freeze: Some((1, 0)),
         sel: (5, 1),

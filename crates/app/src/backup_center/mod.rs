@@ -351,7 +351,7 @@ impl BackupCenterState {
         self.ui_state.crash_password_token = Some(token);
         self.ui_state.crash_password.clear();
         let msg = if reason.is_empty() {
-            "此异常恢复草稿受密码保护，请输入打开密码".to_string()
+            crate::i18n::pick("此异常恢复草稿受密码保护，请输入打开密码", "Enter the workbook password to recover this draft.").to_string()
         } else {
             reason
         };
@@ -466,7 +466,7 @@ impl BackupCenterState {
         } else {
             self.worker = None;
             self.worker_root = None;
-            self.set_feedback("本地备份后台线程已断开，请重试", true);
+            self.set_feedback(crate::i18n::pick("本地备份后台线程已断开，请重试", "The backup worker stopped. Try again."), true);
             false
         }
     }
@@ -532,7 +532,7 @@ impl BackupCenterState {
     ) -> bool {
         if wb.lacks_local_open_password() {
             self.set_feedback(
-                "原协作工作簿设有打开密码，本机不持有原密码，无法创建未加密的本地备份；请先使用「另存为」为副本设置打开密码",
+                crate::i18n::pick("原协作工作簿设有打开密码，本机不持有原密码，无法创建未加密的本地备份；请先使用「另存为」为副本设置打开密码", "The original password for this shared workbook is unavailable. Use Save As to set an opening password on a copy before backing up."),
                 true,
             );
             return false;
@@ -590,7 +590,7 @@ impl BackupCenterState {
             self.pre_slim_outcomes.insert(
                 doc_uid,
                 Err(
-                    "原协作工作簿设有打开密码，本机不持有原密码，无法创建未加密的瘦身前备份；请先使用「另存为」为副本设置打开密码"
+                    crate::i18n::pick("原协作工作簿设有打开密码，本机不持有原密码，无法创建未加密的瘦身前备份；请先使用「另存为」为副本设置打开密码", "The original password for this shared workbook is unavailable. Use Save As to set an opening password on a copy before optimizing.")
                         .into(),
                 ),
             );
@@ -637,7 +637,7 @@ impl BackupCenterState {
             }
             self.pre_slim_outcomes.insert(
                 doc_uid,
-                Err("无法启动本地备份中心（请检查本机存储目录权限）".into()),
+                Err(crate::i18n::pick("无法启动本地备份中心（请检查本机存储目录权限）", "Cannot start Backup Center. Check permissions on the local backup folder.").into()),
             );
         }
         ok
@@ -748,7 +748,7 @@ impl BackupCenterState {
                 worker::CoalesceEnqueue::Disconnected => {
                     self.worker = None;
                     self.worker_root = None;
-                    self.set_feedback("本地备份后台线程已断开，请重试", true);
+                    self.set_feedback(crate::i18n::pick("本地备份后台线程已断开，请重试", "The backup worker stopped. Try again."), true);
                 }
             }
             return;
@@ -784,7 +784,7 @@ impl BackupCenterState {
             None => {
                 self.worker = None;
                 self.worker_root = None;
-                self.set_feedback("本地备份后台线程已断开，请重试", true);
+                self.set_feedback(crate::i18n::pick("本地备份后台线程已断开，请重试", "The backup worker stopped. Try again."), true);
             }
         }
     }
@@ -824,7 +824,7 @@ impl BackupCenterState {
         password: Option<String>,
     ) -> bool {
         let (current_doc_key, _) = doc_key_and_id(current_doc_uid, current_wb.path.as_deref());
-        self.set_feedback("正在创建恢复前保护快照并校验历史版本…", false);
+        self.set_feedback(crate::i18n::pick("正在创建恢复前保护快照并校验历史版本…", "Creating a backup and verifying the selected snapshot…"), false);
         self.dispatch(
             ctx,
             BackupWorkerCmd::RestoreToCurrentDoc {
@@ -855,7 +855,7 @@ impl BackupCenterState {
             None
         };
         if is_legacy_clv && legacy.is_none() {
-            self.set_feedback("未找到对应的旧版历史版本，请刷新后重试", true);
+            self.set_feedback(crate::i18n::pick("未找到对应的旧版历史版本，请刷新后重试", "Legacy version unavailable. Refresh and try again."), true);
             return false;
         }
         self.dispatch(
@@ -1154,7 +1154,7 @@ impl BackupCenterState {
                             }
                             if manual && !pre_slim {
                                 let added = types::format_bytes(out.meta().added_bytes);
-                                let msg = format!("已创建手动备份快照（新增存储 {added}）");
+                                let msg = crate::i18n::format_ui!("已创建手动备份快照（新增存储 {added}）", "Manual snapshot created ({added} added)");
                                 self.set_feedback(msg.clone(), false);
                                 effects.push(BackupHostEffect::StatusMessage(msg));
                             }
@@ -1168,7 +1168,7 @@ impl BackupCenterState {
                                 self.pre_slim_outcomes.insert(doc_uid, Err(err.clone()));
                             }
                             if manual && !pre_slim {
-                                let msg = format!("手动备份失败：{err}");
+                                let msg = crate::i18n::format_ui!("手动备份失败：{err}", "Manual backup failed. {err}");
                                 self.set_feedback(msg.clone(), true);
                                 effects.push(BackupHostEffect::StatusMessage(msg));
                             } else if !pre_slim {
@@ -1292,7 +1292,7 @@ impl BackupCenterState {
                             needs_password: true,
                             ..Default::default()
                         });
-                        self.set_feedback("此备份快照受密码保护，请在右侧预览区输入打开密码后重试", true);
+                        self.set_feedback(crate::i18n::pick("此备份快照受密码保护，请在右侧预览区输入打开密码后重试", "Enter the workbook password in the preview pane and try again."), true);
                     }
                     Err(LoadSnapError::WrongPassword(err)) => {
                         self.unlocked_password = None;
@@ -1366,7 +1366,7 @@ impl BackupCenterState {
                             needs_password: true,
                             ..Default::default()
                         });
-                        self.set_feedback("此备份快照受密码保护，请在右侧预览区输入打开密码后再恢复", true);
+                        self.set_feedback(crate::i18n::pick("此备份快照受密码保护，请在右侧预览区输入打开密码后再恢复", "Enter the workbook password in the preview pane before restoring."), true);
                     }
                     Err(LoadSnapError::WrongPassword(err)) => {
                         self.unlocked_password = None;
@@ -1387,12 +1387,12 @@ impl BackupCenterState {
                 },
                 BackupWorkerResult::ExportDone { dest, result } => match result {
                     Ok(()) => {
-                        let msg = format!("备份副本已另存至 {}", dest.display());
+                        let msg = crate::i18n::format_ui!("备份副本已另存至 {}", "Backup copy saved to {}", dest.display());
                         self.set_feedback(msg.clone(), false);
                         effects.push(BackupHostEffect::StatusMessage(msg));
                     }
                     Err(err) => {
-                        let msg = format!("导出备份副本失败：{err}");
+                        let msg = crate::i18n::format_ui!("导出备份副本失败：{err}", "Could not export a backup copy. {err}");
                         self.set_feedback(msg.clone(), true);
                         effects.push(BackupHostEffect::StatusMessage(msg));
                     }
@@ -1400,9 +1400,9 @@ impl BackupCenterState {
                 BackupWorkerResult::PinUpdated { result } => match result {
                     Ok(meta) => {
                         let msg = if meta.pinned {
-                            "已收藏该快照，自动清理将永久保留"
+                            crate::i18n::pick("已收藏该快照，自动清理将永久保留", "Pinned. Automatic cleanup will keep this snapshot.")
                         } else {
-                            "已取消收藏保护"
+                            crate::i18n::pick("已取消收藏保护", "Snapshot unpinned")
                         };
                         self.set_feedback(msg, false);
                         should_refresh = true;
@@ -1423,7 +1423,7 @@ impl BackupCenterState {
                             self.ui_state.selected_snap_key = None;
                             self.preview = None;
                         }
-                        self.set_feedback("已删除指定快照并回收无用数据块", false);
+                        self.set_feedback(crate::i18n::pick("已删除指定快照并回收无用数据块", "Snapshot deleted and unused data reclaimed"), false);
                         should_refresh = true;
                     }
                     Err(err) => {
@@ -1433,8 +1433,8 @@ impl BackupCenterState {
                 BackupWorkerResult::CleanupDone { result } => match result {
                     Ok(rep) => {
                         let freed = types::format_bytes(rep.gc.freed_bytes);
-                        let mut msg = format!(
-                            "已清理 {} 条过期快照，释放存储空间 {freed}",
+                        let mut msg = crate::i18n::format_ui!(
+                            "已清理 {} 条过期快照，释放存储空间 {freed}", "Removed {} expired snapshots and freed {freed}",
                             rep.deleted_snapshots
                         );
                         if rep.pinned_exceeds_quota {
@@ -1445,7 +1445,7 @@ impl BackupCenterState {
                         should_refresh = true;
                     }
                     Err(err) => {
-                        self.set_feedback(format!("清理过期快照失败：{err}"), true);
+                        self.set_feedback(crate::i18n::format_ui!("清理过期快照失败：{err}", "Could not clean up expired snapshots. {err}"), true);
                     }
                 },
                 BackupWorkerResult::VerifyRebuildDone { result } => match result {
@@ -1457,10 +1457,10 @@ impl BackupCenterState {
                         self.usage =
                             map_usage_view(&stats, policy.max_total_bytes, backup_dir_display);
                         let msg = if corrupted == 0 {
-                            format!("校验完成：全部 {checked} 条快照完整，已重建本地目录索引")
+                            crate::i18n::format_ui!("校验完成：全部 {checked} 条快照完整，已重建本地目录索引", "Verified all {checked} snapshots and rebuilt the index")
                         } else {
-                            format!(
-                                "校验完成：共检查 {checked} 条快照，发现 {corrupted} 条数据异常，已重建索引"
+                            crate::i18n::format_ui!(
+                                "校验完成：共检查 {checked} 条快照，发现 {corrupted} 条数据异常，已重建索引", "Checked {checked} snapshots and found {corrupted} with errors. Index rebuilt."
                             )
                         };
                         self.set_feedback(msg.clone(), corrupted > 0);
@@ -1468,7 +1468,7 @@ impl BackupCenterState {
                         should_refresh = true;
                     }
                     Err(err) => {
-                        self.set_feedback(format!("校验并重建索引失败：{err}"), true);
+                        self.set_feedback(crate::i18n::format_ui!("校验并重建索引失败：{err}", "Verification and index rebuild failed. {err}"), true);
                     }
                 },
                 BackupWorkerResult::WorkerPanicked {
@@ -1684,7 +1684,7 @@ impl BackupCenterState {
                     let snap = self.find_snapshot_item(&doc_id, &snap_id);
                     let title = snap
                         .map(|s| s.title.clone())
-                        .unwrap_or_else(|| "历史快照副本".into());
+                        .unwrap_or_else(|| crate::i18n::pick("历史快照副本", "Snapshot copy").into());
                     let pw = (!self.ui_state.preview_password.is_empty())
                         .then(|| self.ui_state.preview_password.clone())
                         .or_else(|| self.cached_password_for(&doc_id, &snap_id));
@@ -1724,7 +1724,7 @@ impl BackupCenterState {
                             let st = Path::new(&s.title)
                                 .file_stem()
                                 .and_then(|v| v.to_str())
-                                .unwrap_or("工作簿")
+                                .unwrap_or(crate::i18n::pick("工作簿", "Workbook"))
                                 .to_owned();
                             let ex = if s.ext.is_empty() {
                                 "xlsx".to_owned()
@@ -1733,12 +1733,12 @@ impl BackupCenterState {
                             };
                             (st, ex)
                         })
-                        .unwrap_or_else(|| ("工作簿".into(), "xlsx".into()));
+                        .unwrap_or_else(|| (crate::i18n::pick("工作簿", "Workbook").into(), "xlsx".into()));
                     effects.push(BackupHostEffect::RequestExportSnapshot {
                         doc_id,
                         snap_id,
                         is_legacy_clv,
-                        suggested_name: format!("{stem}-历史备份.{ext}"),
+                        suggested_name: crate::i18n::format_ui!("{stem}-历史备份.{ext}", "{stem}-backup.{ext}"),
                     });
                 }
                 BackupCenterAction::SetPinned {
@@ -1770,11 +1770,11 @@ impl BackupCenterState {
                             let stem = Path::new(&e.title)
                                 .file_stem()
                                 .and_then(|v| v.to_str())
-                                .unwrap_or("恢复草稿");
+                                .unwrap_or(crate::i18n::pick("恢复草稿", "Recovered draft"));
                             let ext = if e.ext.is_empty() { "xlsx" } else { &e.ext };
-                            format!("{stem}-异常恢复.{ext}")
+                            crate::i18n::format_ui!("{stem}-异常恢复.{ext}", "{stem}-recovered.{ext}")
                         })
-                        .unwrap_or_else(|| "异常恢复副本.xlsx".into());
+                        .unwrap_or_else(|| crate::i18n::pick("异常恢复副本.xlsx", "Recovered copy.xlsx").into());
                     effects.push(BackupHostEffect::RequestExportCrashDraft {
                         token,
                         suggested_name: suggested,
@@ -1843,7 +1843,7 @@ pub(crate) fn open_folder_in_explorer(path: &Path) -> Result<(), String> {
             .arg(path)
             .spawn()
             .map(|_| ())
-            .map_err(|e| format!("无法打开资源管理器：{e}"))
+            .map_err(|e| crate::i18n::format_ui!("无法打开资源管理器：{e}", "Cannot open File Explorer. {e}"))
     }
     #[cfg(all(not(windows), not(test)))]
     {

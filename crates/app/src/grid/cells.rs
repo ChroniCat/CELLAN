@@ -51,7 +51,7 @@ impl SheetApp {
         let pal = self.effective_grid_palette();
         let sh = self.wb.sheet(self.sheet_idx);
         let sid = sh.style_of(r, c);
-        let base_st = self.wb.styles.get(sid);
+        let base_st = self.wb.styles.for_display(sid);
         let live_preview = crate::wps_menus::active_live_style_preview(painter.ctx());
         let preview_ov = live_preview.as_ref().and_then(|lp| {
             let preview_rects = self.sel_rects();

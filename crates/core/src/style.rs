@@ -426,6 +426,9 @@ fn remove_bucket(map: &mut crate::sort_filter::FxHashMap<u64, StyleBucket>, key:
 #[derive(Debug)]
 struct StyleTableInner {
     styles: Vec<CellStyle>,
+    // OOXML cellXfs[0] supplies the display font of implicit cells. Keep the
+    // model's style 0 sentinel intact for edits, history and file round trips.
+    implicit_display: Option<Box<CellStyle>>,
     /// Complete hash-bucketed index over every entry `(CellStyle, XfTheme, FillPattern, quotePrefix)`.
     /// Invariant: every `i in 0..styles.len()` is indexed under its exact current `ext_hash_of`,
     /// and no stale IDs exist, so hash misses are guaranteed O(1) with no linear fallback scan.
@@ -451,6 +454,7 @@ impl Default for StyleTableInner {
     fn default() -> Self {
         Self {
             styles: Vec::new(),
+            implicit_display: None,
             ext_index: crate::sort_filter::FxHashMap::default(),
             themes: Vec::new(),
             patterns: Vec::new(),
@@ -475,6 +479,7 @@ impl Clone for StyleTableInner {
         }
         Self {
             styles: self.styles.clone(),
+            implicit_display: self.implicit_display.clone(),
             ext_index: self.ext_index.clone(),
             themes: self.themes.clone(),
             patterns: self.patterns.clone(),
@@ -567,6 +572,7 @@ impl StyleTable {
             .styles
             .iter()
             .map(|s| s.font.as_str())
+            .chain(self.0.implicit_display.iter().map(|s| s.font.as_str()))
             .filter(|f| !f.trim().is_empty())
     }
 }
@@ -909,6 +915,28 @@ impl StyleTable {
         };
         let quote = self.quote_of(base_id);
         self.intern_with_ext(s, theme, pattern, quote)
+    }
+
+    pub(crate) fn set_implicit_display_font(&mut self, xf: &CellStyle) {
+        if xf.font.is_empty() && xf.size == 11.0 {
+            return;
+        }
+        let mut style = CellStyle::default_dark();
+        style.font.clone_from(&xf.font);
+        if xf.size.is_finite() && xf.size > 0.0 {
+            style.size = xf.size;
+        }
+        std::sync::Arc::make_mut(&mut self.0).implicit_display = Some(Box::new(style));
+    }
+
+    /// Read only for grid painting, editor typography, printing and AutoFit.
+    /// Style edits and serialization always use the original value from get().
+    #[inline]
+    pub fn for_display(&self, id: u16) -> &CellStyle {
+        if id == 0 && let Some(style) = &self.0.implicit_display {
+            return style;
+        }
+        self.get(id)
     }
 
     pub(crate) fn set_fill_palette(&mut self, theme: &[[u8; 3]], indexed: [[u8; 3]; 64]) {

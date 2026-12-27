@@ -276,6 +276,72 @@ pub(crate) struct FillSeriesDlgState {
     pub stop: String,
 }
 
+fn series_number(raw: &str) -> Option<f64> {
+    let raw = raw.trim();
+    let n = match raw.strip_suffix('%').or_else(|| raw.strip_suffix('％')) {
+        Some(percent) => percent.trim().parse::<f64>().ok()? / 100.0,
+        None => raw.parse().ok()?,
+    };
+    n.is_finite().then_some(n)
+}
+
+impl FillSeriesDlgState {
+    fn parameters(&self, system: sheetcore::DateSystem) -> Result<(f64, Option<f64>), &'static str> {
+        let tr = crate::i18n::pick;
+        let step = series_number(&self.step)
+            .ok_or_else(|| tr("请输入有效步长，例如 1 或 10%", "Enter a valid step such as 1 or 10%"))?;
+        if self.kind == 2 && (step.fract() != 0.0 || step.abs() > 2_958_465.0) {
+            return Err(tr("日期步长须为有效整数", "Enter a whole step within the date range"));
+        }
+        let raw = self.stop.trim();
+        let stop = if raw.is_empty() {
+            None
+        } else if let Some(n) = series_number(raw) {
+            Some(n)
+        } else if self.kind == 2 {
+            let parsed = sheetcore::input_parse::parse_cell_input(raw, "", system);
+            match parsed.value {
+                Value::Number(n) if n.is_finite() && parsed.auto_format.is_some() => Some(n),
+                _ => return Err(tr("请输入有效终止日期", "Enter a valid stop date")),
+            }
+        } else {
+            return Err(tr("请输入有效终止值", "Enter a valid stop value"));
+        };
+        if self.kind == 1 && step < 0.0 && stop.is_some() {
+            return Err(tr("等比步长为负时请框选范围并留空终止值", "For a negative growth factor, select a range and leave Stop blank"));
+        }
+        if self.kind == 2 && stop.is_some_and(|n| sheetcore::formula::serial_to_date_in(system, n).is_none()) {
+            return Err(tr("请输入有效终止日期", "Enter a valid stop date"));
+        }
+        Ok((step, stop))
+    }
+}
+
+/// Find the first value that reaches or passes Stop, using the very same
+/// arithmetic as the writer. In particular 30% / 10% rounds below three.
+fn series_prefix_len(
+    cap: u32,
+    stop: f64,
+    descending: bool,
+    tolerance: f64,
+    value_at: impl Fn(u32) -> f64,
+) -> u32 {
+    let mut lo = 0;
+    let mut hi = cap;
+    let reached = |v: f64| (v - stop).abs() <= tolerance;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let v = value_at(mid);
+        let before = if descending { v > stop } else { v < stop };
+        if before && !reached(v) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo + u32::from(lo < cap && reached(value_at(lo)))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum CfRuleOp {
     Greater,
@@ -3793,8 +3859,14 @@ impl SheetApp {
     }
 
     pub(crate) fn apply_fill_series(&mut self, cfg: &FillSeriesDlgState) {
+        let (step, stop) = match cfg.parameters(self.wb.date_system) {
+            Ok(values) => values,
+            Err(err) => {
+                self.set_status_warn(err);
+                return;
+            }
+        };
         self.commit_edit(None);
-        let step = cfg.step.trim().parse::<f64>().unwrap_or(1.0);
         let is_date = cfg.kind == 2;
         let date_sys = self.wb.date_system;
         let parse_val = |raw: &str| -> Option<f64> {
@@ -3815,7 +3887,6 @@ impl SheetApp {
             }
             None
         };
-        let stop = parse_val(&cfg.stop);
         let (r1, c1, mut r2, mut c2) = self.sel_rect();
         let start_val = self
             .wb
@@ -3832,6 +3903,7 @@ impl SheetApp {
         let advance_serial = |idx: u32, base: f64| -> f64 {
             if !is_date {
                 match cfg.kind {
+                    1 if base == 0.0 => 0.0,
                     1 => base * step.powi(idx as i32),
                     _ => base + step * idx as f64,
                 }
@@ -3885,53 +3957,60 @@ impl SheetApp {
             }
         };
 
-        if r1 == r2 && c1 == c2 {
-            if let Some(lim) = stop {
-                let cap = if self.net.is_none() {
-                    if cfg.by_row {
-                        16_384 - c1
-                    } else {
-                        1_048_576 - r1
-                    }
-                } else {
-                    5_000
-                };
-                let count = if is_date {
-                    // 按实际日期单元精确递增，避免月/年/工作日序列用天数近似产生越界或截断
-                    let mut k = 1u32;
-                    while k < cap && step_i != 0 {
-                        let nxt = advance_serial(k, start_val);
-                        if (step_i > 0 && nxt > lim + 1e-9) || (step_i < 0 && nxt < lim - 1e-9) {
-                            break;
-                        }
-                        k += 1;
-                    }
-                    k
-                } else if cfg.kind == 1 {
-                    let mut cur = start_val;
-                    let mut k = 1u32;
-                    while k < cap {
-                        cur *= step;
-                        if step <= 0.0
-                            || (step - 1.0).abs() < 1e-9
-                            || (step > 1.0 && cur > lim)
-                            || (step > 0.0 && step < 1.0 && cur < lim)
-                        {
-                            break;
-                        }
-                        k += 1;
-                    }
-                    k
-                } else if step.abs() > 1e-9 {
-                    (((lim - start_val) / step).floor().max(0.0) as u32 + 1).min(cap)
-                } else {
-                    1
-                };
-                if cfg.by_row {
-                    c2 = (c1 + count.saturating_sub(1)).min(16_383);
-                } else {
-                    r2 = (r1 + count.saturating_sub(1)).min(1_048_575);
+        let overflow = crate::i18n::pick(
+            "序列结果超出有效范围，请缩小选区或调整步长",
+            "Series exceeds the valid range. Reduce the selection or change the step.",
+        );
+        let valid = |v: f64| v.is_finite()
+            && (!is_date || sheetcore::formula::serial_to_date_in(date_sys, v).is_some());
+        let plan_line = |base: f64, cap: u32| {
+            if !valid(base) {
+                return None;
+            }
+            let descending = if cfg.kind == 1 {
+                (step < 1.0) != (base < 0.0)
+            } else {
+                step < 0.0
+            };
+            // Guard date arithmetic before converting a distant year back to i32.
+            let value_at = |i: u32| {
+                if is_date && i64::from(i) * step_i.abs() > 2_958_465 {
+                    return if descending { f64::NEG_INFINITY } else { f64::INFINITY };
                 }
+                advance_serial(i, base)
+            };
+            let count = stop.map_or(cap, |limit| {
+                // Allow cancellation near zero (0.3 - 3 * 0.1), but never
+                // merge adjacent terms when a large seed has a small step.
+                let (scale, gap) = if cfg.kind == 1 {
+                    (limit.abs(), (limit * (step - 1.0)).abs())
+                } else {
+                    (base.abs().max(limit.abs()), step.abs())
+                };
+                let tolerance = (8.0 * f64::EPSILON * scale).min(gap * 0.25);
+                series_prefix_len(cap, limit, descending, tolerance, value_at)
+            });
+            // Linear and date sequences are monotone. The absolute values in a
+            // geometric sequence are monotone even when the sign alternates.
+            (count == 0 || valid(value_at(count - 1))).then_some((base, count))
+        };
+        if r1 == r2 && c1 == c2 && stop.is_some() {
+            let available = if cfg.by_row { 16_384 - c1 } else { 1_048_576 - r1 };
+            let cap = if step == 0.0 || (cfg.kind == 1 && (start_val == 0.0 || step == 1.0)) {
+                1
+            } else if self.net.is_some() {
+                available.min(5_000)
+            } else {
+                available
+            };
+            let Some((_, count)) = plan_line(start_val, cap) else {
+                self.set_status_warn(overflow);
+                return;
+            };
+            if cfg.by_row {
+                c2 = c1 + count.saturating_sub(1);
+            } else {
+                r2 = r1 + count.saturating_sub(1);
             }
         }
         let area = (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64;
@@ -3962,6 +4041,30 @@ impl SheetApp {
         };
         if vis_rows.is_empty() {
             self.status = "选区内没有可填充的可见行（筛选隐藏行已保留）".into();
+            return;
+        }
+        // Validate every independent row/column before either commit path writes
+        // anything. Store only its seed and length, never a second cell matrix.
+        let visible_rows = || vis_rows.iter().flat_map(|&(first, last)| first..=last);
+        let sh = self.wb.sheet(si);
+        let seed = |r, c| match sh.get(r, c).as_deref().map(|cell| &cell.value) {
+            Some(Value::Number(n)) => *n,
+            _ => start_val,
+        };
+        let lines: Option<Vec<_>> = if cfg.by_row {
+            visible_rows().map(|r| plan_line(seed(r, c1), c2 - c1 + 1)).collect()
+        } else {
+            let rows = vis_rows.iter().map(|&(a, b)| b - a + 1).sum();
+            (c1..=c2).map(|c| plan_line(seed(vis_rows[0].0, c), rows)).collect()
+        };
+        let Some(lines) = lines else {
+            self.set_status_warn(overflow);
+            return;
+        };
+        if lines.iter().all(|&(_, n)| n == 0) {
+            self.set_status_warn(crate::i18n::pick(
+                "终止值与填充方向不符", "The stop value is in the wrong direction.",
+            ));
             return;
         }
         let src_sid = self.wb.sheet(si).style_of(r1, c1);
@@ -4021,24 +4124,12 @@ impl SheetApp {
             {
                 let sh = self.wb.sheet_mut(si);
                 if cfg.by_row {
+                    let mut lines = lines.into_iter();
                     for &(vr1, vr2) in &vis_rows {
-                        for r in vr1..=vr2 {
-                            let base = sh
-                                .get(r, c1)
-                                .and_then(|c| match c.value {
-                                    Value::Number(n) => Some(n),
-                                    _ => None,
-                                })
-                                .unwrap_or(start_val);
+                        for (r, (base, count)) in (vr1..=vr2).zip(lines.by_ref()) {
                             let mut last_c = None;
-                            for c in c1..=c2 {
+                            for c in c1..c1 + count {
                                 let v = advance_serial(c - c1, base);
-                                if let Some(lim) = stop {
-                                    if (step >= 0.0 && v > lim + 1e-9) || (step < 0.0 && v < lim - 1e-9)
-                                    {
-                                        break;
-                                    }
-                                }
                                 let after = Cell {
                                     value: Value::Number(v),
                                     formula: None,
@@ -4092,42 +4183,16 @@ impl SheetApp {
                         }
                     }
                 } else {
-                    for c in c1..=c2 {
-                        let first_r = vis_rows.first().map(|&(a, _)| a).unwrap_or(r1);
-                        let base = sh
-                            .get(first_r, c)
-                            .and_then(|cell| match cell.value {
-                                Value::Number(n) => Some(n),
-                                _ => None,
-                            })
-                            .unwrap_or(start_val);
+                    for (c, (base, count)) in (c1..=c2).zip(lines) {
                         let mut step_idx = 0u32;
-                        'col_fill: for &(vr1, vr2) in &vis_rows {
+                        for &(vr1, vr2) in &vis_rows {
+                            if step_idx >= count {
+                                break;
+                            }
                             let mut last_r = None;
-                            for r in vr1..=vr2 {
+                            for r in vr1..=vr2.min(vr1 + (count - step_idx) - 1) {
                                 let v = advance_serial(step_idx, base);
                                 step_idx += 1;
-                                if let Some(lim) = stop {
-                                    if (step >= 0.0 && v > lim + 1e-9) || (step < 0.0 && v < lim - 1e-9)
-                                    {
-                                        if target_sid != 0
-                                            && let Some(lr) = last_r
-                                        {
-                                            if protected {
-                                                sheetcore::model::Workbook::apply_style_id_rect_preserving_protection_on(
-                                                    sh,
-                                                    &mut styles,
-                                                    (vr1, c, lr, c),
-                                                    target_sid,
-                                                    &mut prot_cache,
-                                                );
-                                            } else {
-                                                sh.set_style_rect(vr1, c, lr, c, target_sid);
-                                            }
-                                        }
-                                        break 'col_fill;
-                                    }
-                                }
                                 let after = Cell {
                                     value: Value::Number(v),
                                     formula: None,
@@ -4240,26 +4305,9 @@ impl SheetApp {
             std::collections::HashMap::new();
 
         if cfg.by_row {
-            for r in r1..=r2 {
-                if has_hidden && self.wb.sheet(self.sheet_idx).hidden_rows.contains(&r) {
-                    continue;
-                }
-                let base = self
-                    .wb
-                    .sheet(self.sheet_idx)
-                    .get(r, c1)
-                    .and_then(|c| match c.value {
-                        Value::Number(n) => Some(n),
-                        _ => None,
-                    })
-                    .unwrap_or(start_val);
-                for c in c1..=c2 {
+            for (r, (base, count)) in visible_rows().zip(lines) {
+                for c in c1..c1 + count {
                     let v = advance_serial(c - c1, base);
-                    if let Some(lim) = stop {
-                        if (step >= 0.0 && v > lim + 1e-9) || (step < 0.0 && v < lim - 1e-9) {
-                            break;
-                        }
-                    }
                     let target_sid = if target_sid != 0 && protected {
                         let old_sid = self.wb.sheet(self.sheet_idx).style_of(r, c);
                         self.wb
@@ -4282,31 +4330,9 @@ impl SheetApp {
                 }
             }
         } else {
-            for c in c1..=c2 {
-                let first_r = (r1..=r2)
-                    .find(|r| !has_hidden || !self.wb.sheet(self.sheet_idx).hidden_rows.contains(r))
-                    .unwrap_or(r1);
-                let base = self
-                    .wb
-                    .sheet(self.sheet_idx)
-                    .get(first_r, c)
-                    .and_then(|cell| match cell.value {
-                        Value::Number(n) => Some(n),
-                        _ => None,
-                    })
-                    .unwrap_or(start_val);
-                let mut step_idx = 0u32;
-                for r in r1..=r2 {
-                    if has_hidden && self.wb.sheet(self.sheet_idx).hidden_rows.contains(&r) {
-                        continue;
-                    }
-                    let v = advance_serial(step_idx, base);
-                    step_idx += 1;
-                    if let Some(lim) = stop {
-                        if (step >= 0.0 && v > lim + 1e-9) || (step < 0.0 && v < lim - 1e-9) {
-                            break;
-                        }
-                    }
+            for (c, (base, count)) in (c1..=c2).zip(lines) {
+                for (step_idx, r) in visible_rows().take(count as usize).enumerate() {
+                    let v = advance_serial(step_idx as u32, base);
                     let target_sid = if target_sid != 0 && protected {
                         let old_sid = self.wb.sheet(self.sheet_idx).style_of(r, c);
                         self.wb
@@ -4458,10 +4484,14 @@ impl SheetApp {
                 });
             });
 
+            let params = st.parameters(self.wb.date_system);
+            if let Err(err) = params {
+                ui_kit::state_banner(ui, ui_kit::StateKind::Error, err, "");
+            }
             let (ok, canc) = ui_kit::footer_ok_cancel(
                 ui,
                 tr("确定", "OK"),
-                true,
+                params.is_ok(),
                 tr("取消", "Cancel"),
             );
             if ok {
@@ -8344,6 +8374,108 @@ fn normalize_disjoint_search_rects(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn series_number_cell(value: f64) -> Cell {
+        Cell { value: Value::Number(value), formula: None }
+    }
+
+    #[test]
+    fn series_stops_include_decimal_endpoints_and_follow_geometric_direction() {
+        let _env = crate::test_env::TestEnv::new("series-decimal-stops");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        let mut cfg = FillSeriesDlgState {
+            by_row: false,
+            kind: 0,
+            date_unit: 0,
+            step: "10%".into(),
+            stop: "0.3".into(),
+        };
+        app.wb.sheet_mut(0).set(0, 0, series_number_cell(0.0));
+        app.sel = (0, 0);
+        app.sel_end = app.sel;
+        app.apply_fill_series(&cfg);
+        assert_eq!(app.sel_end, (3, 0));
+        assert_eq!(app.wb.sheet(0).value(3, 0), Value::Number(3.0 * 0.1));
+        assert_eq!(app.wb.sheet(0).value(4, 0), Value::Empty);
+        cfg.step = "-0.1".into();
+        cfg.stop = "0".into();
+        app.wb.sheet_mut(0).set(0, 1, series_number_cell(0.3));
+        app.sel = (0, 1);
+        app.sel_end = app.sel;
+        app.apply_fill_series(&cfg);
+        assert_eq!(app.sel_end, (3, 1));
+        assert_eq!(app.wb.sheet(0).value(4, 1), Value::Empty);
+        cfg.kind = 1;
+        cfg.step = "50%".into();
+        cfg.by_row = true;
+        for (r, base) in [(5, 100.0), (6, -100.0)] {
+            app.wb.sheet_mut(0).set(r, 0, series_number_cell(base));
+            app.sel = (r, 0);
+            app.sel_end = app.sel;
+            cfg.stop = (base / 8.0).to_string();
+            app.apply_fill_series(&cfg);
+            assert_eq!(app.sel_end, (r, 3));
+            assert_eq!(app.wb.sheet(0).value(r, 1), Value::Number(base / 2.0));
+            assert_eq!(app.wb.sheet(0).value(r, 3), Value::Number(base / 8.0));
+            assert_eq!(app.wb.sheet(0).value(r, 4), Value::Empty);
+        }
+    }
+
+    #[test]
+    fn series_overflow_rejects_entire_range_before_small_or_cow_writes() {
+        let _env = crate::test_env::TestEnv::new("series-overflow");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.wb.sheet_mut(0).set(0, 0, series_number_cell(0.0));
+        app.wb.sheet_mut(0).set(0, 1, series_number_cell(1.0));
+        let before = (app.undo.depth(), app.doc_gen, app.wb.dirty);
+        let large = sheetcore::undo::COW_BATCH_THRESHOLD as u32 / 2;
+        // The second column overflows even though every value in the first is finite.
+        for (kind, step, end) in [(0, "1e308", (2, 0)), (1, "2", (large, 1))] {
+            app.sel = (0, 0);
+            app.sel_end = end;
+            app.apply_fill_series(&FillSeriesDlgState {
+                by_row: false,
+                kind,
+                date_unit: 0,
+                step: step.into(),
+                stop: String::new(),
+            });
+            assert_eq!(app.wb.sheet(0).value(1, 0), Value::Empty);
+            assert_eq!(app.wb.sheet(0).value(end.0, end.1), Value::Empty);
+            assert_eq!((app.undo.depth(), app.doc_gen, app.wb.dirty), before);
+        }
+    }
+
+    #[test]
+    fn series_cow_respects_protection_hidden_rows_and_stop() {
+        let _env = crate::test_env::TestEnv::new("series-cow-stop");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        let cfg = FillSeriesDlgState {
+            by_row: false,
+            kind: 1,
+            date_unit: 0,
+            step: "50%".into(),
+            stop: "12.5".into(),
+        };
+        app.sel = (0, 0);
+        app.sel_end = (sheetcore::undo::COW_BATCH_THRESHOLD as u32 + 1, 0);
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, series_number_cell(100.0));
+        sh.hidden_rows.insert(1);
+        sh.protection = Some(sheetcore::protection::SheetProtection::default());
+        let before = (app.undo.depth(), app.doc_gen, app.wb.dirty);
+        app.apply_fill_series(&cfg);
+        assert_eq!(app.wb.sheet(0).value(2, 0), Value::Empty);
+        assert_eq!((app.undo.depth(), app.doc_gen, app.wb.dirty), before);
+        app.wb.sheet_mut(0).protection = None;
+        app.apply_fill_series(&cfg);
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Empty);
+        assert_eq!(app.wb.sheet(0).value(2, 0), Value::Number(50.0));
+        assert_eq!(app.wb.sheet(0).value(4, 0), Value::Number(12.5));
+        assert_eq!(app.wb.sheet(0).value(5, 0), Value::Empty);
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).value(2, 0), Value::Empty);
+    }
 
     fn rect_cells(rects: &[GotoRect]) -> Vec<(u32, u32)> {
         let mut cells: Vec<(u32, u32)> = rects

@@ -878,6 +878,7 @@ impl Page {
         baseline: f32,
         size: f32,
         gids: &[u16],
+        horizontal_scale: f32,
         rgb: [u8; 3],
         synthetic_bold: bool,
         italic: bool,
@@ -896,8 +897,8 @@ impl Page {
         let rad = rotation.to_radians();
         let (sin, cos) = (rad.sin(), rad.cos());
         let skew = if italic { 0.21 } else { 0.0 };
-        let a = cos;
-        let b = sin;
+        let a = cos * horizontal_scale;
+        let b = sin * horizontal_scale;
         let c = -sin + skew * cos;
         let d = cos;
         let (r0, g0, b0) = (
@@ -1249,6 +1250,23 @@ impl Doc {
         rotation: f32,
         alpha: f32,
     ) {
+        self.draw_text_with_width(x, baseline, size, text, rgb, bold, italic, rotation, alpha, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_text_with_width(
+        &mut self,
+        x: f32,
+        baseline: f32,
+        size: f32,
+        text: &str,
+        rgb: [u8; 3],
+        bold: bool,
+        italic: bool,
+        rotation: f32,
+        alpha: f32,
+        layout_width: Option<f32>,
+    ) {
         if text.is_empty() {
             return;
         }
@@ -1282,8 +1300,8 @@ impl Doc {
             None
         };
 
-        for ch in text.chars() {
-            let (slot, synth_bold, gid, adv) = if bold {
+        let glyph = |ch| {
+            if bold {
                 if let Some(bf) = bold_f {
                     let (g, w) = bf.gid_and_width(ch, size);
                     if g != 0 {
@@ -1317,8 +1335,18 @@ impl Doc {
                 } else {
                     (0u8, false, g, w)
                 }
-            };
+            }
+        };
 
+        // Measure the actual regular/bold/fallback faces selected for this run.
+        // Keep all glyphs and their baseline, compressing only the horizontal
+        // advance when the output font would overrun the allocated cell text.
+        let horizontal_scale = layout_width.map_or(1.0, |budget| {
+            let actual: f32 = text.chars().map(|ch| glyph(ch).3).sum();
+            if actual > budget && budget > 0.0 { budget / actual } else { 1.0 }
+        });
+        for ch in text.chars() {
+            let (slot, synth_bold, gid, adv) = glyph(ch);
             if run_gids.is_empty() {
                 cur_slot = slot;
                 cur_synth = synth_bold;
@@ -1334,13 +1362,14 @@ impl Doc {
                     baseline + pen * dy_u,
                     size,
                     &run_gids,
+                    horizontal_scale,
                     rgb,
                     cur_synth,
                     italic,
                     rotation,
                     alpha,
                 );
-                pen += run_adv;
+                pen += run_adv * horizontal_scale;
                 run_gids.clear();
                 cur_slot = slot;
                 cur_synth = synth_bold;
@@ -1355,6 +1384,7 @@ impl Doc {
                 baseline + pen * dy_u,
                 size,
                 &run_gids,
+                horizontal_scale,
                 rgb,
                 cur_synth,
                 italic,

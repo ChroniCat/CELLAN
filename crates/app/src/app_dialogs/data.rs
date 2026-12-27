@@ -439,92 +439,95 @@ impl SheetApp {
         )
             .collapsible(false)
             .resizable(false)
+            .scrollable(false)
             .open(&mut open)
             .show(ctx, |ui| {
                 let pal = theme::palette();
                 ui.spacing_mut().item_spacing.y = 8.0;
-                ui_kit::dialog_card_frame(pal).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.checkbox(&mut dlg.header, tr("数据包含标题", "My data has headers"));
-                });
-                ui_kit::dialog_section_title(
-                    ui,
-                    tr("用于判断重复的列：", "Columns to check for duplicates:"),
-                );
-                let row_height = ui.spacing().interact_size.y;
-                let columns = dlg.cols.len();
-                let base_widgets = ui.visuals().widgets.clone();
-                ui_kit::dialog_list_frame(pal).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui_kit::style_list_scrollbar(ui);
-                    egui::ScrollArea::vertical()
-                        .id_salt("dedup_cols_scroll")
-                        .max_height(240.0)
-                        .auto_shrink([false, false])
-                        .show_rows(
-                            ui,
-                            row_height,
-                            columns.div_ceil(2),
-                            |ui, visible| {
-                                ui.visuals_mut().widgets = base_widgets.clone();
-                                for row in visible {
-                                    ui.horizontal(|ui| {
-                                        for i in row * 2..(row * 2 + 2).min(columns) {
-                                            let col = c1 + i as u32;
-                                            let name = self.wb.display_cell(self.sheet_idx, dlg.rect.0, col);
-                                            let label = if dlg.header && !name.is_empty() {
-                                                if en {
-                                                    format!("Column {} ({})", col_label(col), name)
-                                                } else {
-                                                    format!("{} 列（{}）", col_label(col), name)
-                                                }
-                                            } else if en {
-                                                format!("Column {}", col_label(col))
-                                            } else {
-                                                format!("{} 列", col_label(col))
-                                            };
-                                            ui.checkbox(&mut dlg.cols[i], label);
-                                        }
-                                    });
-                                }
-                            },
-                        );
-                });
-                let (preview_txt, preview_col) = if chosen.is_empty() {
-                    (
-                        tr("至少要选一列", "Select at least one column").to_string(),
-                        pal.warn_fg,
-                    )
-                } else {
-                    match dup {
-                        Some(0) => (
-                            tr("没有重复行", "No duplicate rows found").to_string(),
-                            pal.accent,
-                        ),
-                        Some(count) => (
-                            if en {
-                                format!("Preview: {count} duplicate row(s) will be removed")
-                            } else {
-                                format!("预览：将删除 {count} 行重复")
-                            },
-                            pal.text,
-                        ),
-                        None => (
-                            tr("正在计算重复行数…", "Counting duplicate rows…").to_string(),
-                            pal.text_weak,
-                        ),
-                    }
-                };
-                ui_kit::dialog_card_frame(pal)
-                    .inner_margin(egui::Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
+                ui_kit::body_above_footer(ui, |ui| {
+                    ui_kit::dialog_card_frame(pal).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(
-                            egui::RichText::new(preview_txt)
-                                .size(ui_kit::T_SMALL)
-                                .color(preview_col),
-                        );
+                        ui.checkbox(&mut dlg.header, tr("数据包含标题", "My data has headers"));
                     });
+                    ui_kit::dialog_section_title(
+                        ui,
+                        tr("用于判断重复的列：", "Columns to check for duplicates:"),
+                    );
+                    let row_height = ui.spacing().interact_size.y;
+                    let columns = dlg.cols.len();
+                    let base_widgets = ui.visuals().widgets.clone();
+                    ui_kit::dialog_list_frame(pal).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui_kit::style_list_scrollbar(ui);
+                        egui::ScrollArea::vertical()
+                            .id_salt("dedup_cols_scroll")
+                            .max_height(240.0)
+                            .auto_shrink([false, false])
+                            .show_rows(
+                                ui,
+                                row_height,
+                                columns.div_ceil(2),
+                                |ui, visible| {
+                                    ui.visuals_mut().widgets = base_widgets.clone();
+                                    for row in visible {
+                                        ui.horizontal(|ui| {
+                                            for i in row * 2..(row * 2 + 2).min(columns) {
+                                                let col = c1 + i as u32;
+                                                let name = self.wb.display_cell(self.sheet_idx, dlg.rect.0, col);
+                                                let label = if dlg.header && !name.is_empty() {
+                                                    if en {
+                                                        format!("Column {} ({})", col_label(col), name)
+                                                    } else {
+                                                        format!("{} 列（{}）", col_label(col), name)
+                                                    }
+                                                } else if en {
+                                                    format!("Column {}", col_label(col))
+                                                } else {
+                                                    format!("{} 列", col_label(col))
+                                                };
+                                                ui.checkbox(&mut dlg.cols[i], label);
+                                            }
+                                        });
+                                    }
+                                },
+                            );
+                    });
+                    let (preview_txt, preview_col) = if chosen.is_empty() {
+                        (
+                            tr("至少要选一列", "Select at least one column").to_string(),
+                            pal.warn_fg,
+                        )
+                    } else {
+                        match dup {
+                            Some(0) => (
+                                tr("没有重复行", "No duplicate rows found").to_string(),
+                                pal.accent,
+                            ),
+                            Some(count) => (
+                                if en {
+                                    format!("Preview: {count} duplicate row(s) will be removed")
+                                } else {
+                                    format!("预览：将删除 {count} 行重复")
+                                },
+                                pal.text,
+                            ),
+                            None => (
+                                tr("正在计算重复行数…", "Counting duplicate rows…").to_string(),
+                                pal.text_weak,
+                            ),
+                        }
+                    };
+                    ui_kit::dialog_card_frame(pal)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new(preview_txt)
+                                    .size(ui_kit::T_SMALL)
+                                    .color(preview_col),
+                            );
+                        });
+                });
                 let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
                     ui,
                     tr("执行", "OK"),

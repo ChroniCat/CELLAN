@@ -483,6 +483,28 @@ impl DesktopRequest {
 mod tests {
     use super::*;
     #[test]
+    fn insert_slicer_ribbon_targets_the_selected_external_report() {
+        let _env = crate::test_env::TestEnv::new("external-pivot-ribbon-slicer");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        let part = "xl/pivotTables/pivotTable9.xml";
+        let id = app.wb.sheets[0].identity();
+        app.wb.external_pivots.push(ExternalPivot::stub_for_test(
+            id, "Olap".into(), part.into(), (0, 0, 4, 1),
+        ));
+        app.sel = (2, 1);
+        assert!(app.ctl_state("InsertSlicer").enabled);
+        app.ribbon_action("InsertSlicer", &ctx);
+        assert_eq!(app.pivot_ui.desktop.table, Some((app.doc_uid, part.into())));
+        assert_eq!(app.pivot_ui.desktop.op, Operation::Slicer);
+        assert!(app.is_non_ai_sidebar_open(crate::app_state::RightSidebarSlot::PivotFields));
+        assert!(app.pivot_ui.slicer_picker_pivot_id.is_none());
+        assert!(app.pivot_ui.desktop.pending.is_none());
+    }
+
+    #[test]
     fn desktop_pivot_reuses_an_untouched_preview_and_preserves_a_newer_draft() {
         let _env = crate::test_env::TestEnv::new("external-pivot-result-tabs");
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);

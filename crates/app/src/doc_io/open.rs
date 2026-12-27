@@ -1283,7 +1283,8 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     host.on_workbook_loaded_audit();
                     // 工作表视图（存在本机，按文件路径分）
                     let key = host.views_key();
-                    host.io_mut().0.doc.analysis.views = ui_prefs::load_views(&key);
+                    let c = host.io_mut().0;
+                    c.doc.analysis.views = ui_prefs::bind_views(c.wb, ui_prefs::load_views(&key));
                 }
                 let (n, sharing_notice, incomplete_notice, elapsed_ms) = {
                     let (c, a) = host.io_mut();
@@ -1866,7 +1867,7 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                         c.doc.audit.rev = merged;
                     }
                     if c.doc.analysis.views.is_empty() && !aux.views.is_empty() {
-                        c.doc.analysis.views = aux.views;
+                        c.doc.analysis.views = ui_prefs::bind_views(c.wb, aux.views);
                     }
                     let path = c.wb.path.clone();
                     let skip_audit_apply = aux.audit_verification.is_none()
@@ -2316,7 +2317,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                         }
                         let live_new_len = doc.state.audit.rev.len();
                         if doc.state.analysis.views.is_empty() && !aux.views.is_empty() {
-                            doc.state.analysis.views = aux.views;
+                            doc.state.analysis.views = ui_prefs::bind_views(&doc.core.wb, aux.views);
                         }
                         if !aux.revisions.is_empty() {
                             let live_new = std::mem::take(&mut doc.state.audit.rev);

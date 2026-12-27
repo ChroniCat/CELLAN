@@ -687,6 +687,20 @@ struct DeferredFieldLayout {
     edited: PivotTableModel,
 }
 
+/// The field list owns the report layout. Moving the floating control or
+/// changing its click mode must neither invalidate nor be undone by that draft.
+/// Keep comparing identities, connections, filters and timeline selections.
+fn sync_slicer_presentation(model: &mut PivotTableModel, live: &PivotTableModel) {
+    for (dst, src) in model.options.slicers.iter_mut().zip(&live.options.slicers) {
+        if dst.id == src.id {
+            dst.pos = src.pos;
+            dst.width = src.width;
+            dst.height = src.height;
+            dst.multi_select = src.multi_select;
+        }
+    }
+}
+
 pub(crate) struct BgDrillDownDone {
     pub doc_uid: u64,
     pub doc_gen: u64,
@@ -7244,7 +7258,9 @@ impl SheetApp {
 
     fn discard_stale_field_layout(&mut self, index: usize) -> bool {
         let live = &self.wb.pivots[index];
-        let stale = self.pivot_ui.deferred_field_layouts.get(&live.id).is_some_and(|draft| {
+        let stale = self.pivot_ui.deferred_field_layouts.get_mut(&live.id).is_some_and(|draft| {
+            sync_slicer_presentation(&mut draft.base, live);
+            sync_slicer_presentation(&mut draft.edited, live);
             let base = &draft.base;
             base.spec != live.spec || base.options != live.options
                 || base.source_sheet != live.source_sheet || base.source_sheet_id != live.source_sheet_id
@@ -7278,6 +7294,8 @@ impl SheetApp {
             self.status = format!("找不到透视表源工作表「{}」", live.source_sheet);
             return;
         }
+        // An already-open field settings dialog may still hold an older snapshot.
+        sync_slicer_presentation(&mut edited, live);
         edited.ensure_ext_synced();
         self.pivot_ui.field_settings = None;
         self.pivot_ui.grid_filter = None;

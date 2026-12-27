@@ -1248,6 +1248,9 @@ impl Out {
 #[derive(Clone, Debug)]
 pub struct TextOp {
     pub x: f32,
+    /// Horizontal advance reserved by cell layout (in points). A wider output
+    /// font must fit this advance so the clip cannot remove trailing digits.
+    pub layout_width: Option<f32>,
     pub baseline: f32,
     pub size: f32,
     pub text: String,
@@ -1277,6 +1280,7 @@ impl TextOp {
     ) -> Self {
         Self {
             x,
+            layout_width: None,
             baseline,
             size,
             text,
@@ -2733,6 +2737,7 @@ fn emit_text_with_decorations(
 ) {
     out.texts.push(TextOp {
         x,
+        layout_width: clip.map(|_| tw).filter(|&w| w > 0.0 && w.is_finite()),
         baseline,
         size,
         text,
@@ -5010,6 +5015,7 @@ fn draw_objects(
             };
             out.texts.push(TextOp {
                 x: tx,
+                layout_width: None,
                 baseline: ty,
                 size,
                 text: line,
@@ -5256,6 +5262,7 @@ fn draw_page_comment_callouts(
         // 标题与正文
         out.texts.push(TextOp {
             x: bx + 4.5,
+            layout_width: None,
             baseline: by_bot + box_h - 9.0,
             size: 7.5,
             text: hdr,
@@ -5273,6 +5280,7 @@ fn draw_page_comment_callouts(
         for line in lines {
             out.texts.push(TextOp {
                 x: bx + 5.0,
+                layout_width: None,
                 baseline: ty,
                 size: font_sz,
                 text: line,
@@ -6042,7 +6050,7 @@ fn emit_out_to_pdf_page(doc: &mut Doc, out: Out) {
         if let Some([cx, cy, cw, ch]) = t.clip {
             doc.page_mut().push_clip(cx, cy, cw, ch);
         }
-        doc.draw_text_auto(
+        doc.draw_text_with_width(
             t.x,
             t.baseline,
             t.size,
@@ -6052,6 +6060,7 @@ fn emit_out_to_pdf_page(doc: &mut Doc, out: Out) {
             t.italic,
             t.rotation,
             t.alpha,
+            t.layout_width,
         );
         if t.clip.is_some() {
             doc.page_mut().pop_clip();
@@ -6293,6 +6302,45 @@ fn nice_max(v: f64) -> f64 {
 mod wave5_print_tests {
     use super::*;
     use crate::model::{Cell, Sheet, Value};
+
+    #[test]
+    fn pdf_amount_and_date_use_actual_glyph_advances_inside_cell_clips() {
+        let mut wb = Workbook::new_blank();
+        let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/subset");
+        let regular = Font::load(&fonts.join("NotoSansSC-Regular.subset.ttf")).unwrap();
+        let bold = Font::load(&fonts.join("NotoSansSC-Bold.subset.ttf")).unwrap();
+        let mut doc = Doc::new(regular);
+        doc.set_bold_font(bold);
+        for (row, value, format) in [(0, 24326.33, "#,##0.00"), (1, 45658.0, "yyyy-mm-dd")] {
+            let style = wb.styles.intern(crate::style::CellStyle {
+                format: format.into(), font: "Calibri".into(), bold: row == 1,
+                ..crate::style::CellStyle::default_dark()
+            });
+            wb.sheets[0].set(row, 0, Cell { value: Value::Number(value), formula: None });
+            wb.sheets[0].set_style(row, 0, style);
+        }
+        wb.sheets[0].cols.set(0, 120.0);
+        let sheet = wb.sheet(0);
+        let layout = paginate(sheet, &sheet.page);
+        let out = page_ops(&wb, 0, &layout, 0);
+        doc.add_page(layout.page_size.0, layout.page_size.1);
+        let runs = ["24,326.33", "2025-01-01"].map(|text| {
+            let t = out.texts.iter().find(|t| t.text == text).unwrap();
+            let [x, _, width, _] = t.clip.expect("right aligned cell");
+            let font = doc.font_for(t.bold);
+            let actual = font.text_width(text, t.size);
+            assert!(t.x + actual > x + width, "fixture must overflow before fitting");
+            (crate::pdf::Page::glyph_hex(font, text), actual, x, x + width)
+        });
+        emit_out_to_pdf_page(&mut doc, out);
+        let ops = &doc.page_mut().ops;
+        for (hex, actual, left, right) in runs {
+            let op = ops.lines().find(|line| line.contains(&hex)).unwrap();
+            let tm: Vec<f32> = op.split_once(" Tf ").unwrap().1.split_once(" Tm ").unwrap().0
+                .split_whitespace().map(|n| n.parse().unwrap()).collect();
+            assert!(tm[4] >= left && tm[4] + actual * tm[0] < right, "{op}");
+        }
+    }
 
     #[test]
     fn paginate_million_row_filtered_sheet_and_fit_to_page_runs_in_o_spans() {

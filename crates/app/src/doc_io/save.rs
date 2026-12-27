@@ -2255,6 +2255,9 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         },
                         path.clone(),
                     ));
+                    if c.wb.path.as_ref() == Some(&path) {
+                        crate::ui_prefs::refresh_views_after_save(c.wb, &mut c.doc.analysis.views, new_path);
+                    }
                     c.doc.collab.clear_foreign_host_block();
                     clear_save_err = true;
                     if let Some(pos) = crate::open_positions::capture_from_doc(
@@ -2586,6 +2589,11 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             },
                             path.clone(),
                         ));
+                        if doc.core.wb.path.as_ref() == Some(&path) {
+                            crate::ui_prefs::refresh_views_after_save(
+                                &doc.core.wb, &mut doc.state.analysis.views, new_path,
+                            );
+                        }
                         doc.state.collab.clear_foreign_host_block();
                         doc.state.load.clear_notice_tag("save_err");
                         if let Some(pos) = crate::open_positions::capture_from_doc(

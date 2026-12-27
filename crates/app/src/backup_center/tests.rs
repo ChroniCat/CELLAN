@@ -533,7 +533,15 @@ fn backup_center_headless_ui_four_tabs_search_settings_and_collab_guard() {
     };
     let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0));
 
-    for th in [theme::AppTheme::Light, theme::AppTheme::Dark, theme::AppTheme::HighContrast] {
+    let original_language = crate::i18n::current_lang();
+    use crate::i18n::AppLang::{EnUs, ZhCn};
+    for (th, lang) in [
+        (theme::AppTheme::Light, ZhCn),
+        (theme::AppTheme::Dark, ZhCn),
+        (theme::AppTheme::HighContrast, ZhCn),
+        (theme::AppTheme::Dark, EnUs),
+    ] {
+        crate::i18n::set_current_lang(lang);
         theme::set_current_theme(th);
         for tab in BackupCenterTab::ALL {
             ui_state.active_tab = tab;
@@ -555,7 +563,16 @@ fn backup_center_headless_ui_four_tabs_search_settings_and_collab_guard() {
                 collect_texts(std::slice::from_ref(&cs.shape), &mut texts);
             }
             let joined = texts.join("\n");
-            assert!(joined.contains("本地备份中心"), "missing title on {tab:?}: {joined}");
+            if lang == EnUs {
+                assert!(joined.contains("Local Backup Center"), "missing title on {tab:?}: {joined}");
+                assert!(!joined.contains("本地备份中心"));
+                assert!(joined.contains("Backup settings"));
+                if tab == BackupCenterTab::CurrentDoc {
+                    assert!(joined.contains("年度预算表.xlsx"), "keep the user's own file name");
+                }
+            } else {
+                assert!(joined.contains("本地备份中心"), "missing title on {tab:?}: {joined}");
+            }
             assert!(
                 joined.contains(tab.title()),
                 "missing tab heading on {tab:?}: {joined}"
@@ -568,6 +585,8 @@ fn backup_center_headless_ui_four_tabs_search_settings_and_collab_guard() {
             );
         }
     }
+
+    crate::i18n::set_current_lang(original_language);
 
     // Verify ActiveDocContext + BackupCenterState::show_window smoke works cleanly.
     let prefs = UiPrefs::default();

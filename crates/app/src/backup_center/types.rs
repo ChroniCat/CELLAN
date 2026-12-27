@@ -43,10 +43,10 @@ impl BackupCenterTab {
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::CurrentDoc => "当前文档",
-            Self::AllBackups => "全部备份",
-            Self::CrashRecovery => "异常恢复",
-            Self::Settings => "备份设置",
+            Self::CurrentDoc => crate::i18n::pick("当前文档", "Current workbook"),
+            Self::AllBackups => crate::i18n::pick("全部备份", "All backups"),
+            Self::CrashRecovery => crate::i18n::pick("异常恢复", "Recovery"),
+            Self::Settings => crate::i18n::pick("备份设置", "Backup settings"),
         }
     }
 }
@@ -71,10 +71,10 @@ impl BackupDocFilter {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "全部",
-            Self::Pinned => "已收藏",
-            Self::Untitled => "未命名",
-            Self::MissingOriginal => "原文件已移动或删除",
+            Self::All => crate::i18n::pick("全部", "All"),
+            Self::Pinned => crate::i18n::pick("已收藏", "Pinned"),
+            Self::Untitled => crate::i18n::pick("未命名", "Untitled"),
+            Self::MissingOriginal => crate::i18n::pick("原文件已移动或删除", "Original moved or deleted"),
         }
     }
 }
@@ -95,13 +95,13 @@ pub enum SnapshotTriggerKind {
 impl SnapshotTriggerKind {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Manual => "手动备份",
-            Self::TimedIncremental => "定时增量",
-            Self::PreSave => "保存前",
-            Self::PostSave => "保存后",
-            Self::PreRestore => "恢复前保护",
-            Self::AutoRecover => "自动恢复",
-            Self::LegacyVersion => "历史版本",
+            Self::Manual => crate::i18n::pick("手动备份", "Manual"),
+            Self::TimedIncremental => crate::i18n::pick("定时增量", "Scheduled"),
+            Self::PreSave => crate::i18n::pick("保存前", "Before save"),
+            Self::PostSave => crate::i18n::pick("保存后", "After save"),
+            Self::PreRestore => crate::i18n::pick("恢复前保护", "Before restore"),
+            Self::AutoRecover => crate::i18n::pick("自动恢复", "AutoRecover"),
+            Self::LegacyVersion => crate::i18n::pick("历史版本", "Legacy"),
         }
     }
 }

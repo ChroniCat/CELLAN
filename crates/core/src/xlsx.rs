@@ -1587,6 +1587,11 @@ fn load_rust_inner_opts<'a>(
                 false,
             )
         };
+    if let Some(parsed) = &fallback_parsed {
+        wb.styles.set_implicit_display_font(&parsed.resolve_xf(0).0);
+    } else if let Some(xf) = ooxml_styles.first() {
+        wb.styles.set_implicit_display_font(&convert_style(xf));
+    }
     let mut style_ids = std::collections::HashMap::<u16, u16>::new();
     let mut page_names = std::collections::HashMap::new();
     if workbook_xml.contains("Print_Area") || workbook_xml.contains("Print_Titles") {

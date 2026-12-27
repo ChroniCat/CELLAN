@@ -312,7 +312,7 @@ pub(crate) fn show_backstage(
                                     );
                                     ui.label(egui::RichText::new(path).size(12.0).color(bs_pal.text_weak));
                                     ui.add_space(4.0);
-                                    ui_kit::hairline(ui);
+                                    ui.separator();
                                     ui.add_space(6.0);
                                     let sheet_val = if i18n::is_en() {
                                         bs.sheet_count.to_string()
@@ -484,8 +484,7 @@ pub(crate) fn show_backstage(
                                     });
                                     if let Some(cb) = render_audit.take() {
                                         ui.add_space(4.0);
-                                        ui_kit::hairline(ui);
-                                        ui.add_space(2.0);
+                                        // The audit section draws its own horizontal separator.
                                         cb(ui, &mut close);
                                     }
                                 });

@@ -3126,6 +3126,31 @@ mod sheet_tab_tests {
         assert_eq!(fprev.font_color, Some(blue_rgb));
         assert_eq!(fprev.fill, None);
 
+        // Custom picker lives in a separate area below the parent palette.
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("wps_color_custom_rgb"), true);
+            d.insert_temp(egui::Id::new("wps_color_custom_val"), [12u8, 34, 56]);
+        });
+        let _ = draw_popup(&mut app, vec![]);
+        let out = draw_popup(&mut app, vec![]);
+        let swatch = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == Color32::from_rgb(12, 34, 56) => Some(r.rect.center()),
+            _ => None,
+        }).expect("custom swatch visible");
+        for events in pointer_click_events(swatch, egui::PointerButton::Primary) {
+            let _ = draw_popup(&mut app, events);
+        }
+        let _ = draw_popup(&mut app, vec![]);
+        assert!(ctx.memory(|m| m.any_popup_open()));
+        for events in pointer_click_events(swatch + egui::vec2(60.0, 110.0), egui::PointerButton::Primary) {
+            let _ = draw_popup(&mut app, events);
+        }
+        assert_eq!(app.chrome.color_popup, Some(true));
+        assert!(ctx.memory(|m| m.any_popup_open()));
+        let _ = draw_popup(&mut app, key_tap(Key::Escape));
+        assert_eq!(app.chrome.color_popup, Some(true));
+        assert!(!ctx.memory(|m| m.any_popup_open()));
+
         // Zero mutation invariant
         assert_eq!(app.wb.dirty, orig_dirty);
         assert_eq!(app.doc_gen, orig_gen);
@@ -4221,6 +4246,7 @@ impl SheetApp {
         let mut clear_clicked = false;
         let mut picked: Option<[u8; 3]> = None;
         let mut hovered_color: Option<ColorPaletteHover> = None;
+        let mut picker_rect = None;
         let mut show_custom = ctx.data_mut(|d| d.get_temp::<bool>(custom_id).unwrap_or(false));
         let recent = self.clipboard.recent_colors.clone();
 
@@ -4278,13 +4304,15 @@ impl SheetApp {
                             let mut c32 = Color32::from_rgb(cur[0], cur[1], cur[2]);
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(crate::i18n::pick("自选：", "Custom:")).size(12.0));
-                                if ui_kit::color_swatch_picker_color32(
+                                let (changed, popup_rect) = ui_kit::color_swatch_picker_with_popup(
                                     ui,
                                     "wps_color_custom_picker",
                                     &mut c32,
                                     false,
                                     crate::i18n::pick("自定义颜色", "Custom Color"),
-                                ) {
+                                );
+                                picker_rect = popup_rect;
+                                if changed {
                                     cur = [c32.r(), c32.g(), c32.b()];
                                     ctx.data_mut(|d| d.insert_temp::<[u8; 3]>(rgb_state_id, cur));
                                 }
@@ -4316,7 +4344,8 @@ impl SheetApp {
             self.chrome.color_popup = None;
             return;
         }
-        if check_outside_dismiss(ctx, pass_id, &[area_resp.response.rect]) {
+        let bounds = [area_resp.response.rect, picker_rect.unwrap_or(Rect::NOTHING)];
+        if check_outside_dismiss(ctx, pass_id, &bounds) {
             clear_live_style_preview(ctx);
             self.chrome.color_popup = None;
             if inline_font_edit {

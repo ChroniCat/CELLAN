@@ -55,8 +55,7 @@ pub(crate) trait CellSheetHost {
     fn edit_blocked(&mut self) -> bool;
     fn prot_denied(&mut self, op: sheetcore::protection::ProtOp, label: &str) -> bool;
     fn write_preflight(&mut self, keys: &[(u32, u32)], label: &str) -> bool;
-    fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta>;
-    fn txn_end(&mut self, label: &str, before: Vec<sheetcore::undo::CellDelta>);
+    fn write_hyperlink_label(&mut self, at: (usize, u32, u32), text: String) -> bool;
     fn commit_meta_tx(
         &mut self,
         label: &str,
@@ -1498,24 +1497,24 @@ pub(crate) fn outline_settings_window<H: CellSheetHost>(host: &mut H, egui_ctx: 
                     ui.spacing_mut().item_spacing.y = 6.0;
                     ui_kit::dialog_section_title(ui, tr("明细数据的表示方式", "Direction"));
                     changed |= ui
-                        .radio_value(&mut below, true, tr("明细数据在下方", "Summary rows below detail"))
+                        .radio_value(&mut below, true, tr("汇总行在明细下方", "Summary rows below detail"))
                         .changed();
                     changed |= ui
-                        .radio_value(&mut below, false, tr("明细数据在上方", "Summary rows above detail"))
+                        .radio_value(&mut below, false, tr("汇总行在明细上方", "Summary rows above detail"))
                         .changed();
                     ui.add_space(4.0);
                     changed |= ui
                         .radio_value(
                             &mut right,
                             true,
-                            tr("明细数据在右侧", "Summary columns to right of detail"),
+                            tr("汇总列在明细右侧", "Summary columns to right of detail"),
                         )
                         .changed();
                     changed |= ui
                         .radio_value(
                             &mut right,
                             false,
-                            tr("明细数据在左侧", "Summary columns to left of detail"),
+                            tr("汇总列在明细左侧", "Summary columns to left of detail"),
                         )
                         .changed();
                     ui.add_space(4.0);
@@ -1821,12 +1820,12 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                         .color(pal.text_weak),
                 );
                 let fallback_sz = sheetcore::richtext::effective_style_size(&cell_st);
-                let mut sz = if d.size >= 6.0 { d.size } else { fallback_sz }.clamp(6.0, 72.0) as f64;
-                if ui_kit::spin(ui, &mut sz, 6.0, 72.0, 1.0, 54.0) {
+                let mut sz = if d.size >= 6.0 { d.size } else { fallback_sz }.clamp(6.0, 409.0) as f64;
+                if ui_kit::spin(ui, &mut sz, 6.0, 409.0, 1.0, 54.0) {
                     d.size = sz as f32;
                 }
                 if ui_kit::compact_button(ui, tr("应用字号", "Apply size")).clicked() {
-                    let sz = if d.size >= 6.0 { d.size } else { fallback_sz }.clamp(6.0, 72.0);
+                    let sz = if d.size >= 6.0 { d.size } else { fallback_sz }.clamp(6.0, 409.0);
                     apply_rich(&mut d.runs, &move |r| r.size = Some(sz));
                 }
             });
@@ -2692,6 +2691,40 @@ fn launch_external_target(target: String) -> Result<(), String> {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct HyperlinkDraft {
+    pub(crate) fields: (String, String, String),
+    doc: u64,
+    sheet: u64,
+    coordinates: u64,
+    at: (u32, u32),
+    original_text: String,
+    input: sheetcore::Cell,
+    origin: sheetcore::InputOrigin,
+    dynamic: bool,
+    link: Option<sheetcore::hyperlinks::Hyperlink>,
+}
+
+impl HyperlinkDraft {
+    fn valid(&self, ctx: &CellSheetCtx<'_>) -> bool {
+        let Some(sh) = ctx.wb.sheets.get(*ctx.sheet_idx) else { return false };
+        let state = sh.input_state(self.at.0, self.at.1);
+        self.doc == ctx.doc_uid && self.sheet == sh.identity
+            && self.coordinates == sh.coordinate_revision() && self.at == *ctx.sel
+            && state.origin == self.origin && state.declared_dynamic == self.dynamic
+            && state.same_authored_input(&self.input)
+            && self.link.as_ref() == sh.hyperlinks.get(&self.at)
+    }
+}
+
+fn editable_link_text(sh: &sheetcore::Sheet, r: u32, c: u32) -> bool {
+    use sheetcore::model::{InputOrigin, Value};
+    let input = sh.input_state(r, c);
+    input.origin == InputOrigin::Empty
+        || (input.origin == InputOrigin::Literal
+            && input.input.is_some_and(|cell| matches!(cell.value, Value::Text(_))))
+}
+
 /// 打开超链接编辑框并预填已有地址、显示文字与悬停提示（ScreenTip）。
 pub(crate) fn open_hyperlink_dialog<H: CellSheetHost>(host: &mut H) {
     let ctx = host.ctx_mut();
@@ -2707,7 +2740,19 @@ pub(crate) fn open_hyperlink_dialog<H: CellSheetHost>(host: &mut H) {
         (String::new(), String::new())
     };
     ctx.formula_dlg.link_err.clear();
-    ctx.cell_sheet.hyper_dlg = Some((url, text, tooltip));
+    let state = sh.input_state(r, c);
+    ctx.cell_sheet.hyper_dlg = Some(HyperlinkDraft {
+        fields: (url, text.clone(), tooltip),
+        doc: ctx.doc_uid,
+        sheet: sh.identity,
+        coordinates: sh.coordinate_revision(),
+        at: (r, c),
+        original_text: text,
+        input: state.input.map(|cell| cell.into_owned()).unwrap_or_default(),
+        origin: state.origin,
+        dynamic: state.declared_dynamic,
+        link: sh.hyperlinks.get(&(r, c)).cloned(),
+    });
 }
 
 /// 提取 `=HYPERLINK(link_location, [friendly_name])` 公式单元格的可跳转目标。
@@ -3058,11 +3103,10 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
     hyperlink_confirm_dialog(host, egui_ctx);
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
+    let Some(mut draft) = host.ctx_mut().cell_sheet.hyper_dlg.take() else { return };
     let (mut url, text, tooltip, open, apply, remove, close) = {
         let ctx = host.ctx_mut();
-        let Some((mut url, mut text, mut tooltip)) = ctx.cell_sheet.hyper_dlg.take() else {
-            return;
-        };
+        let (mut url, mut text, mut tooltip) = std::mem::take(&mut draft.fields);
         let has_existing = ctx.wb.sheet(*ctx.sheet_idx).hyperlinks.contains_key(ctx.sel);
         let mut open = true;
         let mut apply = false;
@@ -3101,7 +3145,10 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
                 });
                 ui_kit::field_with_label_width(ui, tr("显示文字", "Text to display"), label_width, |ui| {
                     let w = ui.available_width();
-                    let r = ui_kit::singleline_edit(ui, &mut text, |te| te.desired_width(w));
+                    let editable = editable_link_text(ctx.wb.sheet(*ctx.sheet_idx), ctx.sel.0, ctx.sel.1);
+                    let r = ui.add_enabled_ui(editable, |ui| {
+                        ui_kit::singleline_edit(ui, &mut text, |te| te.desired_width(w))
+                    }).inner;
                     if ui_kit::text_edit_enter_submitted(ui, &r) {
                         apply = true;
                     }
@@ -3144,6 +3191,13 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
         });
         (url, text, tooltip, open, apply, remove, close)
     };
+    if (remove || apply) && !draft.valid(&host.ctx_mut()) {
+        *host.ctx_mut().status = tr(
+            "单元格或链接已变化，请重新打开超链接窗口",
+            "The cell or link changed. Reopen the hyperlink dialog.",
+        ).into();
+        return;
+    }
     if remove {
         let (r, c, si) = {
             let ctx = host.ctx_mut();
@@ -3212,10 +3266,13 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
             };
             let normalized_url =
                 normalize_hyperlink_dialog_target(&url_trimmed, wb_path.as_deref());
-            let show = if text.trim().is_empty() {
-                url_trimmed.clone()
-            } else {
-                text.trim().to_string()
+            // Formatted numbers, formula results and spill tails are never link labels to write back.
+            let write_label = {
+                let ctx = host.ctx_mut();
+                let sh = ctx.wb.sheet(si);
+                editable_link_text(sh, r, c)
+                    && (sh.input_state(r, c).origin == sheetcore::model::InputOrigin::Empty
+                        || text != draft.original_text)
             };
             let tip = tooltip.trim().to_string();
             let ins_lbl = tr("插入超链接", "Insert hyperlink");
@@ -3234,39 +3291,25 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
                 .hyperlinks
                 .get(&(r, c))
                 .cloned();
-            let is_internal = normalized_url.starts_with('#');
-            let new_link = sheetcore::hyperlinks::Hyperlink {
-                external: !is_internal,
-                target: if is_internal {
-                    String::new()
-                } else {
-                    normalized_url.clone()
-                },
-                location: if is_internal {
-                    normalized_url.trim_start_matches('#').to_string()
-                } else {
-                    String::new()
-                },
-                tooltip: tip.clone(),
-                ..Default::default()
-            };
-            let txn = host.txn_begin(&[(r, c)]);
+            let new_link = sheetcore::hyperlinks::Hyperlink::retarget(
+                before_link.as_ref(), &normalized_url, tip.clone(),
+            );
+            if !write_label && before_link.as_ref() == Some(&new_link) {
+                host.ctx_mut().formula_dlg.link_err.clear();
+                return;
+            }
+            if write_label {
+                let show = if text.trim().is_empty() { url_trimmed.clone() } else { text };
+                if !host.write_hyperlink_label((si, r, c), show) || before_link.as_ref() == Some(&new_link) {
+                    return;
+                }
+            }
             {
                 let ctx = host.ctx_mut();
                 let sh = ctx.wb.sheet_mut(si);
-                sh.set(
-                    r,
-                    c,
-                    sheetcore::model::Cell {
-                        value: sheetcore::model::Value::Text(show.into()),
-                        formula: None,
-                    },
-                );
                 sh.hyperlinks.insert((r, c), new_link.clone());
                 sh.hyperlinks_dirty = true;
             }
-            let _delegated_scope = crate::collab_session::scoped_delegated_post_commit_sync();
-            host.txn_end(tr("插入超链接文本", "Insert hyperlink text"), txn);
             host.commit_meta_tx(
                 tr("插入超链接", "Insert hyperlink"),
                 (si, r, c),
@@ -3287,7 +3330,6 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
                     },
                 )],
             );
-            host.recalc_and_broadcast(&[(si, r, c)]);
             let ctx = host.ctx_mut();
             *ctx.status = if en {
                 format!("Inserted hyperlink {}", normalized_url)
@@ -3305,7 +3347,8 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
         ctx.cell_sheet.hyper_dlg = None;
         ctx.formula_dlg.link_err.clear();
     } else {
-        ctx.cell_sheet.hyper_dlg = Some((url, text, tooltip));
+        draft.fields = (url, text, tooltip);
+        ctx.cell_sheet.hyper_dlg = Some(draft);
     }
 }
 
@@ -3362,7 +3405,7 @@ pub(crate) fn shift_cells_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui
                     ui.radio_value(&mut dlg.choice, idx as u8, *lbl);
                 }
             });
-            if ui.input(|i| i.key_pressed(Key::Enter)) {
+            if ui.memory(|m| m.focused().is_none()) && ui.input(|i| i.key_pressed(Key::Enter)) {
                 apply = true;
             }
             let (ok_clicked, cancel_clicked) =
@@ -3374,7 +3417,7 @@ pub(crate) fn shift_cells_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui
                 open = false;
             }
         });
-    if apply {
+    if apply && open {
         host.ctx_mut().cell_sheet.shift_cells_dlg = None;
         let (r1, c1, r2, c2) = host.sel_rect();
         match (dlg.insert, dlg.choice) {
@@ -3696,7 +3739,9 @@ pub(crate) fn view_capture(
 ) -> ui_prefs::SavedView {
     ui_prefs::SavedView {
         name: name.to_string(),
-        sheet: sheet_idx,
+        sheet_name: wb.sheet(sheet_idx).name.clone(),
+        source_part: wb.sheet(sheet_idx).source_part.clone(),
+        sheet_identity: Some(wb.sheet(sheet_idx).identity),
         zoom,
         freeze: wb.sheet(sheet_idx).freeze,
         sel,
@@ -3710,10 +3755,29 @@ pub(crate) fn view_apply<H: CellSheetHost>(host: &mut H, idx: usize) {
         let Some(v) = ctx.analysis.views.get(idx).cloned() else {
             return;
         };
-        let target = v.sheet.min(ctx.wb.sheets.len().saturating_sub(1));
+        let Some(target) = v.target(ctx.wb) else {
+            *ctx.status = crate::i18n::pick(
+                "无法确认视图原工作表，请在目标表重新保存视图",
+                "Cannot identify the original sheet. Save the view again on the intended sheet.",
+            ).into();
+            return;
+        };
         (v, target, *ctx.sheet_idx)
     };
     if target != cur_si && !host.switch_sheet_view(target) {
+        return;
+    }
+    if *host.ctx_mut().sheet_idx != target {
+        return;
+    }
+    if host.ctx_mut().wb.sheet(target).freeze != v.freeze
+        && let Err(err) = host.commit_peer_eq_meta(
+            target,
+            crate::i18n::pick("切换视图冻结窗格", "Apply view freeze panes"),
+            sheetcore::sync::SheetMetaKind::Freeze(v.freeze),
+        )
+    {
+        *host.ctx_mut().status = err;
         return;
     }
     let si = {
@@ -3734,11 +3798,6 @@ pub(crate) fn view_apply<H: CellSheetHost>(host: &mut H, idx: usize) {
     } else {
         false
     };
-    let _ = host.commit_peer_eq_meta(
-        si,
-        crate::i18n::pick("切换视图冻结窗格", "Apply view freeze panes"),
-        sheetcore::sync::SheetMetaKind::Freeze(v.freeze),
-    );
     *host.ctx_mut().status = if crate::i18n::is_en() {
         format!("Switched to sheet view \"{}\"", v.name)
     } else {
@@ -3879,10 +3938,13 @@ pub(crate) fn views_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Cont
                                     if ui_kit::selectable_item(ui, is_cur, &v.name).clicked() {
                                         pick = Some(i);
                                     }
+                                    let sheet_label = v.target(ctx.wb)
+                                        .map(|si| ctx.wb.sheet(si).name.as_str())
+                                        .unwrap_or(tr("原表不可用", "Sheet unavailable"));
                                     let detail = if en {
                                         format!(
-                                            "Sheet {} · {:.0}% · {}",
-                                            v.sheet + 1,
+                                            "{} · {:.0}% · {}",
+                                            sheet_label,
                                             v.zoom * 100.0,
                                             v.freeze
                                                 .map(|(r, c)| format!("Freeze {r}R {c}C"))
@@ -3890,8 +3952,8 @@ pub(crate) fn views_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Cont
                                         )
                                     } else {
                                         format!(
-                                            "{} 表 · {:.0}% · {}",
-                                            v.sheet + 1,
+                                            "{} · {:.0}% · {}",
+                                            sheet_label,
                                             v.zoom * 100.0,
                                             v.freeze
                                                 .map(|(r, c)| format!("冻结 {r} 行 {c} 列"))
@@ -5259,6 +5321,114 @@ mod tests {
         assert!(take_test_launched_hyperlinks().is_empty());
     }
 
+    fn click_link_button(ctx: &egui::Context, app: &mut crate::SheetApp, label: &str) {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5));
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let run = |app: &mut crate::SheetApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1024.0, 768.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |c| hyperlink_dialog(app, c));
+            let mut seen = Vec::new();
+            out.shapes.iter().for_each(|s| walk(&s.shape, &mut seen));
+            seen
+        };
+        let _ = run(app, vec![]);
+        let seen = run(app, vec![]);
+        let pos = seen
+            .iter()
+            .rfind(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("button `{label}` not found in {seen:?}"))
+            .1;
+        let _ = run(app, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = run(
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+    }
+
+    #[test]
+    fn hyperlink_dialog_preserves_formula_and_number_across_history_and_xlsx() {
+        use sheetcore::{Cell, Value};
+        let env = crate::test_env::TestEnv::new("link-authored-cell");
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::font_defs());
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(3.0), formula: None });
+        app.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Number(6.0), formula: Some("=A1*2".into()) });
+        app.wb.sheet_mut(0).set(0, 2, Cell { value: Value::Empty, formula: Some("=SUM(A1:B1)".into()) });
+        for col in 0..=1 {
+            app.sel = (0, col);
+            app.sel_end = app.sel;
+            let before = app.wb.sheet(0).authored_input(0, col).unwrap().into_owned();
+            let depth = app.undo.depth().0;
+            open_hyperlink_dialog(&mut *app);
+            app.dialogs.cell_sheet.hyper_dlg.as_mut().unwrap().fields.0 = "https://example.com".into();
+            click_link_button(&ctx, &mut app, crate::i18n::pick("确定", "OK"));
+            assert_eq!(app.wb.sheet(0).authored_input(0, col).as_deref(), Some(&before));
+            assert_eq!(app.undo.depth().0, depth + 1);
+            app.do_undo(false);
+            assert!(!app.wb.sheet(0).hyperlinks.contains_key(&(0, col)));
+            app.do_undo(true);
+            assert!(app.wb.sheet(0).hyperlinks.contains_key(&(0, col)));
+        }
+        let path = env.path("links.xlsx");
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        let mut wb = sheetcore::xlsx::load(&path).unwrap();
+        sheetcore::formula::recalc_all(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 2), Value::Number(9.0));
+        assert!(wb.sheet(0).get(0, 1).unwrap().formula.is_some());
+        assert_eq!(wb.sheet(0).hyperlinks.len(), 2);
+
+        open_hyperlink_dialog(&mut *app);
+        app.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Text("changed".into()), formula: None });
+        let depth = app.undo.depth();
+        click_link_button(&ctx, &mut app, crate::i18n::pick("确定", "OK"));
+        assert_eq!(app.wb.display_cell(0, 0, 1), "changed");
+        assert_eq!(app.undo.depth(), depth);
+    }
+
+    #[test]
+    fn sheet_view_tracks_original_sheet_and_refuses_reused_ordinal_or_name() {
+        let _env = crate::test_env::TestEnv::new("sheet-view-identity");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets.push(sheetcore::Sheet::new("Budget"));
+        app.wb.sheets[1].freeze = Some((1, 2));
+        let view = view_capture(&app.wb, 1, 1.25, (2, 3), "saved");
+        app.doc.analysis.views.push(view);
+        app.wb.sheets.swap(0, 1);
+        app.wb.sheets[0].name = "Renamed".into();
+        app.wb.sheets[0].freeze = None;
+        view_apply(&mut *app, 0);
+        assert_eq!(app.sheet_idx, 0);
+        assert_eq!(app.wb.sheets[0].freeze, Some((1, 2)));
+        app.wb.sheets[0] = sheetcore::Sheet::new("Budget");
+        let depth = app.undo.depth();
+        view_apply(&mut *app, 0);
+        assert_eq!(app.undo.depth(), depth);
+        assert!(app.wb.sheets.iter().all(|s| s.freeze.is_none()));
+    }
+
     #[test]
     fn h11_hyperlink_perm_and_m3_internal_jump_guards() {
         let _env = crate::test_env::TestEnv::new("h11-hyperlink-and-m3");
@@ -5281,57 +5451,14 @@ mod tests {
         app.sel_end = (0, 0);
         app.wb.dirty = false;
 
-        let click_btn = |app: &mut crate::SheetApp, label: &str| {
-            fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
-                match shape {
-                    egui::Shape::Text(t) => {
-                        out.push((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5));
-                    }
-                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
-                    _ => {}
-                }
-            }
-            let run = |app: &mut crate::SheetApp, events: Vec<egui::Event>| {
-                let raw = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1024.0, 768.0),
-                    )),
-                    events,
-                    ..Default::default()
-                };
-                let out = ctx.run(raw, |c| hyperlink_dialog(app, c));
-                let mut seen = Vec::new();
-                out.shapes.iter().for_each(|s| walk(&s.shape, &mut seen));
-                seen
-            };
-            let _ = run(app, vec![]);
-            let seen = run(app, vec![]);
-            let pos = seen
-                .iter()
-                .rfind(|(t, _)| t == label)
-                .unwrap_or_else(|| panic!("button `{label}` not found in {seen:?}"))
-                .1;
-            let _ = run(app, vec![egui::Event::PointerMoved(pos)]);
-            for pressed in [true, false] {
-                let _ = run(
-                    app,
-                    vec![egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    }],
-                );
-            }
-        };
-
+        let click_btn = |app: &mut crate::SheetApp, label: &str| click_link_button(&ctx, app, label);
         let ok_lbl = crate::i18n::pick("确定", "OK");
         let rm_lbl = crate::i18n::pick("移除链接", "Remove Link");
 
         // 1) Insert hyperlink blocked when InsertHyperlinks == false even on unlocked cell!
-        app.dialogs.cell_sheet.hyper_dlg =
-            Some(("https://example.com".into(), "Example".into(), String::new()));
+        open_hyperlink_dialog(&mut *app);
+        app.dialogs.cell_sheet.hyper_dlg.as_mut().unwrap().fields =
+            ("https://example.com".into(), "Example".into(), String::new());
         click_btn(&mut app, ok_lbl);
         assert!(app.wb.sheet(0).hyperlinks.is_empty());
         assert!(!app.wb.dirty);
@@ -5345,8 +5472,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        app.dialogs.cell_sheet.hyper_dlg =
-            Some(("https://example.com".into(), "Example".into(), String::new()));
+        open_hyperlink_dialog(&mut *app);
+        app.dialogs.cell_sheet.hyper_dlg.as_mut().unwrap().fields =
+            ("https://example.com".into(), "Example".into(), String::new());
         click_btn(&mut app, rm_lbl);
         assert!(app.wb.sheet(0).hyperlinks.contains_key(&(0, 0)));
 
@@ -5358,8 +5486,9 @@ mod tests {
         app.clear_hyperlinks_in_sel();
         assert!(app.wb.sheet(0).hyperlinks.is_empty());
 
-        app.dialogs.cell_sheet.hyper_dlg =
-            Some(("https://example.com".into(), "Example".into(), String::new()));
+        open_hyperlink_dialog(&mut *app);
+        app.dialogs.cell_sheet.hyper_dlg.as_mut().unwrap().fields =
+            ("https://example.com".into(), "Example".into(), String::new());
         click_btn(&mut app, ok_lbl);
         assert!(app.wb.sheet(0).hyperlinks.contains_key(&(0, 0)));
 
@@ -5374,7 +5503,9 @@ mod tests {
 
         app.doc.analysis.views.push(crate::ui_prefs::SavedView {
             name: "LockedTarget".into(),
-            sheet: 0,
+            sheet_name: "Sheet1".into(),
+            source_part: None,
+            sheet_identity: Some(app.wb.sheet(0).identity),
             zoom: 1.0,
             freeze: None,
             sel: (1, 0), // locked A2

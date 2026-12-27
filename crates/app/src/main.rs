@@ -505,6 +505,7 @@ pub(crate) struct MergePending {
     anchor_display: String,
     removed: Vec<(u32, u32, sheetcore::model::Cell)>,
     kind: MergeKind,
+    center_after_merge: bool,
     confirmed: bool,
 }
 
@@ -3266,6 +3267,7 @@ impl SheetApp {
                     name_new: String::new(),
                     name_refers: String::new(),
                     name_edit_idx: None,
+                    name_edit_origin: None,
                     name_scope_local: false,
                     name_err: String::new(),
                     watch_open: false,
@@ -7977,7 +7979,13 @@ impl SheetApp {
         &mut self,
         choice: small_dialogs::workspace_info::MergeConfirmChoice,
     ) -> bool {
-        cell_edit_ops::resolve_merge_pending(self, choice)
+        let center = self.editor.merge_pending.as_ref().is_some_and(|p| p.center_after_merge);
+        let before = self.doc_gen;
+        let applied = cell_edit_ops::resolve_merge_pending(self, choice);
+        if applied && center && before != self.doc_gen && self.ctl_state("MergeCenter").checked {
+            self.apply_style(|s| s.halign = 2);
+        }
+        applied
     }
 
     fn move_sheet(&mut self, idx: usize, delta: i32) {
@@ -10286,7 +10294,8 @@ impl SheetApp {
                 {
                     return;
                 }
-                if self.interaction.selected_shape().is_some() && self.tb_copy_selected(true) {
+                if self.interaction.selected_shape().is_some() {
+                    self.tb_copy_selected(true);
                     return;
                 }
                 self.clipboard.pic_clip_obj = None;
@@ -12113,12 +12122,13 @@ impl SheetApp {
                 self.open_note_editor_at_direct(ctx, anchor);
             }
             app_state::NameOnboardingAction::ReplyComment {
-                sheet,
+                sheet_id,
+                doc_uid,
                 row,
                 col,
                 text,
             } => {
-                let _ = self.reply_comment_cell(sheet, row, col, &text, None);
+                self.send_panel_reply(doc_uid, sheet_id, row, col, &text);
             }
         }
     }
@@ -15782,6 +15792,7 @@ impl SheetApp {
         let sel_rect = self.sel_rect();
         let actions = {
             let mut ui_ctx = find_replace::FindUiCtx {
+                is_editing: self.editing.is_some(),
                 wb: &self.wb,
                 sheet_idx: self.sheet_idx,
                 sel: self.sel,
@@ -18028,7 +18039,7 @@ impl SheetApp {
             || self.dialogs.cell_sheet.rich_dlg.is_some()
             || self.dialogs.security.resign_dialog.is_some()
             || self.dialogs.security.native_edit_dialog.is_some()
-            || self.dialogs.data.wps_data_dialog.is_some()
+            || self.data_tool_modal_open()
             || self.dialogs.data.batch_image_tools.is_some()
             || self.dialogs.data.image_viewer.is_some()
             || self.dialogs.data.wb_slimmer_dlg.is_some()
@@ -18166,7 +18177,7 @@ impl SheetApp {
             | ((self.dialogs.cell_sheet.rich_dlg.is_some() as u64) << 39)
             | ((self.dialogs.security.resign_dialog.is_some() as u64) << 40)
             | ((self.dialogs.security.native_edit_dialog.is_some() as u64) << 41)
-            | ((self.dialogs.data.wps_data_dialog.is_some() as u64) << 42)
+            | ((self.data_tool_modal_open() as u64) << 42)
             | ((self.dialogs.data.csv_dlg.is_some() as u64) << 43)
             | ((self.dialogs.data.csv_export_dlg.is_some() as u64) << 44)
             | ((self.dialogs.collab_chart_app.pic_crop_dlg.is_some() as u64) << 45)
@@ -19304,11 +19315,21 @@ impl small_dialogs::cell_sheet::CellSheetHost for SheetApp {
     fn write_preflight(&mut self, keys: &[(u32, u32)], label: &str) -> bool {
         SheetApp::write_preflight(self, keys, label)
     }
-    fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta> {
-        SheetApp::txn_begin(self, keys)
-    }
-    fn txn_end(&mut self, label: &str, before: Vec<sheetcore::undo::CellDelta>) {
-        SheetApp::txn_end(self, label, before);
+    fn write_hyperlink_label(&mut self, at: (usize, u32, u32), text: String) -> bool {
+        use sheetcore::tx::{CellBatchIntent, CellWrite, TxError};
+        let label = i18n::pick("插入超链接文本", "Insert hyperlink text");
+        let write = CellWrite::cell(at.1, at.2, sheetcore::Cell {
+            value: sheetcore::model::Value::Text(text.into()),
+            formula: None,
+        });
+        match self.execute_cell_batch_edit(CellBatchIntent::new(at.0, vec![write]), label, at) {
+            Ok(_) | Err(TxError::NoOp) => true,
+            Err(TxError::WriteBlocked | TxError::CollabRejected) => false,
+            Err(err) => {
+                self.set_status_warn(err.message());
+                false
+            }
+        }
     }
     fn commit_meta_tx(
         &mut self,

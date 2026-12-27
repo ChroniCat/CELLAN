@@ -112,13 +112,22 @@ fn load_roots() -> Vec<PathBuf> {
     load_roots_from(&roots_store())
 }
 
+fn is_drive_root(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    path.parent().is_none()
+        && matches!(path.components().next(), Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+}
+
 fn save_roots_to(path: &Path, roots: &[PathBuf]) {
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
     let text: String = roots
         .iter()
-        .filter(|r| r.parent().is_some()) // 盘符不用存
+        // Drive letters are regenerated at launch. UNC shares also have no parent,
+        // but they must be saved explicitly, including verbatim UNC paths.
+        .filter(|r| !is_drive_root(r))
         .map(|r| format!("{}\n", r.display()))
         .collect();
     let _ = sheetcore::atomic_file::write(path, text.as_bytes());
@@ -291,9 +300,9 @@ impl FileTree {
                     self.children.insert(path, list);
                 }
                 None => {
-                    // 读不到（盘符不存在 / 权限不足）：根节点直接移除，子节点记为空目录
-                    let is_root = path.parent().is_none();
-                    if is_root {
+                    // Only remove unavailable auto-discovered drives. Keep saved
+                    // shares visible when offline so Refresh can retry them.
+                    if is_drive_root(&path) {
                         self.roots.retain(|r| r != &path);
                     } else {
                         self.children.insert(path, Arc::new(Vec::new()));
@@ -370,13 +379,13 @@ impl FileTree {
             pal.info_bg,
             pal.info_border(),
             pal.brand_ink(),
-            "文件",
+            crate::i18n::pick("文件", "Files"),
             None,
             |ui| {
-                if show_close && ui_kit::close_icon_button(ui, "关闭文件面板").clicked() {
+                if show_close && ui_kit::close_icon_button(ui, crate::i18n::pick("关闭文件面板", "Close file panel")).clicked() {
                     close_clicked = true;
                 }
-                if ui_kit::pill(ui, "刷新", "刷新已展开的目录").clicked() {
+                if ui_kit::pill(ui, crate::i18n::pick("刷新", "Refresh"), crate::i18n::pick("刷新已展开的目录", "Refresh expanded folders")).clicked() {
                     refresh_clicked = true;
                 }
             },
@@ -414,7 +423,7 @@ impl FileTree {
                         ui.set_width((ui.available_width() - 2.0).max(80.0));
                         ui.spacing_mut().item_spacing.y = 6.0;
                         let filter = ui_kit::text_input_sized(
-                            ui, None, &mut self.filter, "过滤文件名…", Vec2::new(f32::INFINITY, 28.0),
+                            ui, None, &mut self.filter, crate::i18n::pick("过滤文件名…", "Filter by file name…"), Vec2::new(f32::INFINITY, 28.0),
                         );
                         // 实时过滤不需确认，回车只结束输入，不能同时打开目录树中选中的文件。
                         let _ = ui_kit::text_edit_enter_submitted(ui, &filter);
@@ -422,15 +431,15 @@ impl FileTree {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             let input_w = (ui.available_width() - 50.0).max(60.0);
                             let resp = ui_kit::text_input_sized(
-                                ui, None, &mut self.manual, "输入本地路径或局域网共享路径…", Vec2::new(input_w, 28.0),
+                                ui, None, &mut self.manual, crate::i18n::pick("输入本地路径或局域网共享路径…", "Local or network folder path…"), Vec2::new(input_w, 28.0),
                             );
                             let submit = ui_kit::text_edit_enter_submitted(ui, &resp);
-                            if ui_kit::pill(ui, "转到", "加入网络共享或本地文件夹路径").clicked()
+                            if ui_kit::pill(ui, crate::i18n::pick("转到", "Go"), crate::i18n::pick("加入网络共享或本地文件夹路径", "Add a local or shared folder")).clicked()
                                 || submit
                             {
                                 let p = PathBuf::from(self.manual.trim());
                                 if p.as_os_str().is_empty() {
-                                    self.error = Some("请输入路径".into());
+                                    self.error = Some(crate::i18n::pick("请输入路径", "Enter a path").into());
                                 } else {
                                     self.error = None;
                                     self.add_root(p);
@@ -477,18 +486,23 @@ impl FileTree {
                                 let mut quick_all = self.quick.clone();
                                 if let Some(d) = self.current.as_ref().and_then(|p| p.parent()) {
                                     if !quick_all.iter().any(|(_, p)| p == d) {
-                                        quick_all.insert(0, ("当前文件".to_string(), d.to_path_buf()));
+                                        quick_all.insert(0, (crate::i18n::pick("当前文件", "Current folder").to_string(), d.to_path_buf()));
                                     }
                                 }
                                 if !quick_all.is_empty() {
-                                    section(ui, "快速访问");
+                                    section(ui, crate::i18n::pick("快速访问", "Quick access"));
                                     for (label, path) in &quick_all {
                                         let mut act = None;
                                         let r = self.row(
                                             ui,
                                             0,
                                             RowKind::QuickFolder,
-                                            label,
+                                            match label.as_str() {
+                                                "桌面" => crate::i18n::pick("桌面", "Desktop"),
+                                                "文档" => crate::i18n::pick("文档", "Documents"),
+                                                "下载" => crate::i18n::pick("下载", "Downloads"),
+                                                other => other,
+                                            },
                                             false,
                                             false,
                                             &mut act,
@@ -511,7 +525,7 @@ impl FileTree {
                                 // 最近文件
                                 let recent = self.recent.clone();
                                 if !recent.is_empty() && !self.filtering() {
-                                    section(ui, "最近");
+                                    section(ui, crate::i18n::pick("最近", "Recent"));
                                     for p in recent.iter().take(6) {
                                         let name = sheetcore::path_norm::file_name_lossy_nfc(p)
                                             .unwrap_or_else(|| {
@@ -547,7 +561,7 @@ impl FileTree {
                                     }
                                 }
 
-                                section(ui, "目录");
+                                section(ui, crate::i18n::pick("目录", "Folders"));
                                 let roots = self.roots.clone();
                                 for r in roots {
                                     let mut act = None;
@@ -557,7 +571,7 @@ impl FileTree {
                                 if self.filtering() && flat.is_empty() {
                                     ui.add_space(6.0);
                                     ui.label(
-                                        egui::RichText::new("没有匹配的文件（只搜已展开的目录）")
+                                        egui::RichText::new(crate::i18n::pick("没有匹配的文件（只搜已展开的目录）", "No matches in expanded folders"))
                                             .size(11.0)
                                             .color(pal.text_weak),
                                     );
@@ -621,13 +635,13 @@ impl FileTree {
             .selected
             .as_ref()
             .and_then(|s| flat.iter().position(|(p, _)| p == s));
-        let (down, up, enter, right, left) = ui.input(|i| {
+        let (down, up, enter, right, left) = ui.input_mut(|i| {
             (
-                i.key_pressed(egui::Key::ArrowDown),
-                i.key_pressed(egui::Key::ArrowUp),
-                i.key_pressed(egui::Key::Enter),
-                i.key_pressed(egui::Key::ArrowRight),
-                i.key_pressed(egui::Key::ArrowLeft),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft),
             )
         });
         if down || up {
@@ -1103,6 +1117,10 @@ mod tests {
         assert!(tree.expanded.contains(&root), "路径回车只应执行一次转到");
         let _ = draw(&mut tree, key(egui::Key::Enter).to_vec());
         assert!(!tree.expanded.contains(&root), "回到目录树后可继续用回车折叠目录");
+        for arrow in [egui::Key::ArrowRight, egui::Key::ArrowLeft, egui::Key::ArrowDown, egui::Key::ArrowUp] {
+            let _ = draw(&mut tree, key(arrow).to_vec());
+            assert!(!ctx.input(|i| i.key_pressed(arrow)), "{arrow:?} must not reach the grid");
+        }
     }
 
     #[test]
@@ -1230,11 +1248,18 @@ mod tests {
         );
 
         let r2 = vec![
+            PathBuf::from(r"\\server\tax"),
+            PathBuf::from(r"\\?\UNC\server\share"),
             PathBuf::from(r"\\server\tax\q1"),
             PathBuf::from(r"\\server\audit\2026"),
         ];
         save_roots_to(&file, &r2);
         assert_eq!(load_roots_from(&file), r2);
+        let mut tree = FileTree::new();
+        tree.roots = r2.clone();
+        tree.tx.send((r2[0].clone(), None)).unwrap();
+        tree.pump();
+        assert_eq!(tree.roots, r2, "a temporarily offline share must stay visible");
 
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()

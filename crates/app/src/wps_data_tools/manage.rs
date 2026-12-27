@@ -921,6 +921,20 @@ impl ManagePanel {
         }
     }
 
+    fn matches_search(sheet: &SheetSummary, query: &str) -> bool {
+        query.is_empty() || sheet.name.to_lowercase().contains(query)
+    }
+
+    fn select_matching(&mut self, query: &str, only_hidden: Option<bool>, invert: bool) {
+        // Replace the default selection, which can contain sheets outside the search.
+        self.selected = self.summaries.iter()
+            .filter(|s| Self::matches_search(s, query))
+            .filter(|s| only_hidden.is_none_or(|hidden| s.is_hidden() == hidden))
+            .filter(|s| !invert || !self.selected.contains(&s.identity))
+            .map(|s| s.identity)
+            .collect();
+    }
+
     /// 左侧工作表列表（支持搜索、快捷选择芯片、可见/隐藏徽标、标签色点与轻量维度统计）。
     fn sheet_selector_panel(&mut self, ui: &mut egui::Ui, list_h: f32) {
         let pal = crate::theme::palette();
@@ -936,39 +950,19 @@ impl ManagePanel {
 
         // 快捷选择芯片：全选 / 反选 / 仅可见 / 仅隐藏 / 清空
         let query = self.search.trim().to_lowercase();
-        let visible_ids: Vec<u64> = self
-            .summaries
-            .iter()
-            .filter(|s| !s.is_hidden())
-            .map(|s| s.identity)
-            .collect();
-        let hidden_ids: Vec<u64> = self
-            .summaries
-            .iter()
-            .filter(|s| s.is_hidden())
-            .map(|s| s.identity)
-            .collect();
-        let all_ids: Vec<u64> = self.summaries.iter().map(|s| s.identity).collect();
-
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
             if ui_kit::action_chip(ui, pick("全选", "All"), false).clicked() {
-                for id in &all_ids {
-                    self.selected.insert(*id);
-                }
+                self.select_matching(&query, None, false);
             }
             if ui_kit::action_chip(ui, pick("反选", "Invert"), false).clicked() {
-                for id in &all_ids {
-                    if !self.selected.remove(id) {
-                        self.selected.insert(*id);
-                    }
-                }
+                self.select_matching(&query, None, true);
             }
             if ui_kit::action_chip(ui, pick("仅可见", "Visible"), false).clicked() {
-                self.selected = visible_ids.iter().copied().collect();
+                self.select_matching(&query, Some(false), false);
             }
             if ui_kit::action_chip(ui, pick("仅隐藏", "Hidden"), false).clicked() {
-                self.selected = hidden_ids.iter().copied().collect();
+                self.select_matching(&query, Some(true), false);
             }
             if ui_kit::action_chip(ui, pick("清空", "None"), false).clicked() {
                 self.selected.clear();
@@ -988,7 +982,7 @@ impl ManagePanel {
                     set_compact_list_spacing(ui);
                     let mut shown = 0usize;
                     for sh in &self.summaries {
-                        if !query.is_empty() && !sh.name.to_lowercase().contains(&query) {
+                        if !Self::matches_search(sh, &query) {
                             continue;
                         }
                         shown += 1;
@@ -1099,8 +1093,8 @@ impl ManagePanel {
         // 底部汇总统计
         let sel_count = self.selected.len();
         let total = self.summaries.len();
-        let vis_count = visible_ids.len();
-        let hid_count = hidden_ids.len();
+        let hid_count = self.summaries.iter().filter(|s| s.is_hidden()).count();
+        let vis_count = total - hid_count;
         let footer_text = if is_en() {
             format!("Selected {sel_count}/{total} ({vis_count} visible, {hid_count} hidden)")
         } else {
@@ -1516,7 +1510,10 @@ impl ManagePanel {
                 };
                 // 取消隐藏时提供一键选中全部隐藏表的快捷入口
                 if target == SheetVisibility::Visible {
-                    let hidden_count = self.summaries.iter().filter(|s| s.is_hidden()).count();
+                    let query = self.search.trim().to_lowercase();
+                    let hidden_count = self.summaries.iter()
+                        .filter(|s| s.is_hidden() && Self::matches_search(s, &query))
+                        .count();
                     if hidden_count > 0 {
                         ui.horizontal(|ui| {
                             if ui_kit::action_chip(
@@ -1530,12 +1527,7 @@ impl ManagePanel {
                             )
                             .clicked()
                             {
-                                self.selected = self
-                                    .summaries
-                                    .iter()
-                                    .filter(|s| s.is_hidden())
-                                    .map(|s| s.identity)
-                                    .collect();
+                                self.select_matching(&query, Some(true), false);
                             }
                         });
                     }

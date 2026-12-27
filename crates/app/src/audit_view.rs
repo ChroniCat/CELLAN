@@ -20,15 +20,15 @@ pub(crate) enum AuditTimeRange {
 }
 
 impl AuditTimeRange {
-    pub(crate) const ALL: [(Self, &'static str); 4] = [
-        (Self::All, "全部时间"),
-        (Self::Today, "今天"),
-        (Self::Week, "近 7 天"),
-        (Self::Month, "近 30 天"),
-    ];
+    pub(crate) const ALL: [Self; 4] = [Self::All, Self::Today, Self::Week, Self::Month];
 
     pub(crate) fn label(self) -> &'static str {
-        Self::ALL.iter().find(|(r, _)| *r == self).map_or("", |(_, l)| l)
+        match self {
+            Self::All => crate::i18n::pick("全部时间", "All time"),
+            Self::Today => crate::i18n::pick("今天", "Today"),
+            Self::Week => crate::i18n::pick("近 7 天", "Last 7 days"),
+            Self::Month => crate::i18n::pick("近 30 天", "Last 30 days"),
+        }
     }
 
     /// 起始时刻（本地零点）；同一天内保持不变，可直接作缓存键。
@@ -140,7 +140,7 @@ pub(crate) fn resolve_user_labels(rows: &mut [UnifiedAuditRow]) {
                 format!("{name} ({})", id.fingerprint)
             };
             let aka = (id.names.len() > 1)
-                .then(|| format!("曾用名：{}", id.names[1..].join("、")).into());
+                .then(|| crate::i18n::format_ui!("曾用名：{}", "Previous names · {}", id.names[1..].join("、")).into());
             (k.as_str(), (label, aka))
         })
         .collect();
@@ -150,7 +150,7 @@ pub(crate) fn resolve_user_labels(rows: &mut [UnifiedAuditRow]) {
             None => match owners.get(r.user_name.as_str()) {
                 Some(o) if o.len() == 1 => o.iter().next().and_then(|k| labels.get(k)),
                 Some(_) => {
-                    r.user_name.push_str(" (设备未知)");
+                    r.user_name.push_str(crate::i18n::pick(" (设备未知)", " (unknown device)"));
                     continue;
                 }
                 None => None,
@@ -302,7 +302,7 @@ impl CommitView<'_> {
                 row.change = Some((b, a));
             } else {
                 let over = self.overflow_of(author);
-                row.detail = over.map_or_else(|| format!("修改 {} 格", cells.len()), str::to_string);
+                row.detail = over.map_or_else(|| crate::i18n::format_ui!("修改 {} 格", "{} changed cells", cells.len()), str::to_string);
                 row.op = Some(OpRef { seq: self.commit.seq, part: OpPart::Group { author, sheet } });
             }
             rows.push(self.seal(row));
@@ -333,7 +333,7 @@ impl CommitView<'_> {
                             .flatten()
                             .filter(|rest| !rest.is_empty())
                     });
-                    return vec![self.note(note.map_or("没有删除已有内容", |n| n.trim_start_matches('，')))];
+                    return vec![self.note(note.map_or(crate::i18n::pick("没有删除已有内容", "No existing content was deleted"), |n| n.trim_start_matches('，')))];
                 }
                 let Some(meta) = audit_ops::parse_step(&bo.range_digest) else { return Vec::new() };
                 (bo.author_idx, bo.sheet_idx, Some(meta))
@@ -369,9 +369,9 @@ impl CommitView<'_> {
             .collect();
         if out.is_empty() {
             out.push(self.note(if self.overflow_of(author).is_some() {
-                "这些单元格超出单次保存的明细上限，只留有汇总"
+                crate::i18n::pick("这些单元格超出单次保存的明细上限，只留有汇总", "Only a summary is available because the per-save detail limit was exceeded.")
             } else {
-                "保存时这些单元格的内容没有净变化（只改了格式，或之后又被改回、覆盖）"
+                crate::i18n::pick("保存时这些单元格的内容没有净变化（只改了格式，或之后又被改回、覆盖）", "No net change on save. The cells were reformatted, restored or overwritten.")
             }));
         } else if let Some(over) = self.overflow_of(author) {
             out.push(self.note(over));
@@ -422,7 +422,7 @@ pub(crate) fn pending_step_row(s: &PendingStep, sheet: &str, rev_idx: Option<usi
     UnifiedAuditRow {
         ts_ms: s.step.ts_ms,
         pending: true,
-        search_haystack: haystack(&["待保存", &s.step.action, &location, &detail, &user_name]),
+        search_haystack: haystack(&[crate::i18n::pick("待保存", "Pending"), &s.step.action, &location, &detail, &user_name]),
         user_name,
         author: (!s.step.author.pubkey_hex.is_empty()).then(|| s.step.author.clone()),
         action: s.step.action.clone(),
@@ -431,9 +431,9 @@ pub(crate) fn pending_step_row(s: &PendingStep, sheet: &str, rev_idx: Option<usi
         location,
         sheet: sheet.to_string(),
         detail,
-        hover_tip: "尚未保存的操作；按 Ctrl+S 保存后随本次提交签名写入文件。".into(),
+        hover_tip: crate::i18n::pick("尚未保存的操作；按 Ctrl+S 保存后随本次提交签名写入文件。", "Unsaved operation. Press Ctrl+S to sign and save this revision.").into(),
         revert_rev_idx: rev_idx,
-        badge_text: Some("待保存".into()),
+        badge_text: Some(crate::i18n::pick("待保存", "Pending").into()),
         ..UnifiedAuditRow::default()
     }
 }

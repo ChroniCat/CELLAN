@@ -375,6 +375,70 @@ fn name_manager_fits_its_rows_and_keeps_header_and_close_visible() {
 }
 
 #[test]
+fn editing_a_defined_name_keeps_the_other_sheets_scope_and_rejects_stale_rows() {
+    let _env = TestEnv::new("remote-sheet-name-edit");
+    let mut h = Harness::new();
+    h.app.wb.sheets.push(sheetcore::Sheet::new("Other"));
+    h.app.wb.names = vec![("LocalTax".into(), Some(1), "Other!$A$1".into()), name(2)];
+    h.app.ribbon_action("NameManager", &h.ctx.clone());
+    let out = h.settle();
+    let _ = h.click(first_row_button(&out, "编辑"));
+    h.app.dialogs.formula.name_refers = "Other!$B$3".into();
+    let out = h.settle();
+    let _ = h.click(button(&out, "保存"));
+    assert_eq!(h.app.wb.names[0], ("LocalTax".into(), Some(1), "Other!$B$3".into()));
+    let out = h.settle();
+    let _ = h.click(first_row_button(&out, "编辑"));
+    h.app.wb.names.remove(0);
+    let survivors = h.app.wb.names.clone();
+    let out = h.settle();
+    let _ = h.click(button(&out, "保存"));
+    assert_eq!(h.app.wb.names, survivors);
+}
+
+#[test]
+fn compact_dialogs_keep_actions_visible_and_enter_respects_cancel_focus() {
+    let _env = TestEnv::new("compact-dialog-actions");
+    for (cmd, label) in [
+        ("delete", "取消"), ("fx", "取消"), ("protect", "确定"),
+        ("dedup", "执行"), ("Solver", "关闭"), ("SplitTable", "取消"),
+    ] {
+        let mut h = Harness::new();
+        h.screen = Vec2::new(910.0, 512.0);
+        for r in 0..4 {
+            h.app.wb.sheet_mut(0).set(r, 0, sheetcore::Cell {
+                value: sheetcore::Value::Text(format!("item{r}").into()), formula: None,
+            });
+        }
+        match cmd {
+            "delete" => h.app.dialogs.cell_sheet.shift_cells_dlg = Some(crate::ShiftCellsDlg { insert: false, choice: 1 }),
+            "fx" => h.app.open_fn_wizard(),
+            "protect" => h.app.open_protect_sheet_dialog(),
+            "dedup" => h.app.open_dedup_dialog(),
+            "SplitTable" => h.app.open_data_tool(cmd),
+            _ => h.app.ribbon_action(cmd, &h.ctx.clone()),
+        }
+        let out = h.settle();
+        let (rect, _) = node(&out, Role::Button, label).unwrap_or_else(|| panic!("{cmd}: missing {label}"));
+        assert!(Rect::from_min_size(Pos2::ZERO, h.screen).contains_rect(rect), "{cmd} {rect:?}");
+        if matches!(cmd, "delete" | "fx") {
+            let id = h.ctx.viewport(|v| v.prev_pass.widgets.layers()
+                .flat_map(|(_, items)| items)
+                .find(|w| w.sense.is_focusable() && w.rect.contains(rect.center()) && w.rect.width() < 180.0)
+                .map(|w| w.id)).expect("focusable Cancel");
+            h.ctx.memory_mut(|m| m.request_focus(id));
+            let before = h.app.undo.depth();
+            let _ = h.key(Key::Enter);
+            assert!(h.app.dialogs.formula.fn_wizard.is_none());
+            assert!(h.app.dialogs.cell_sheet.shift_cells_dlg.is_none());
+            assert!(h.app.editing.is_none());
+            assert_eq!(h.app.undo.depth(), before);
+            assert_eq!(h.app.wb.display_cell(0, 0, 0), "item0");
+        }
+    }
+}
+
+#[test]
 fn name_manager_asks_before_deleting_and_keeps_the_edited_entry() {
     let _env = TestEnv::new("list-name-manager-delete");
     let mut h = Harness::new();
