@@ -273,6 +273,10 @@ const MAX_CACHED_BASELINES: usize = 8;
 
 fn read_meta_wal_epoch(meta_path: &Path) -> Option<u64> {
     let text = std::fs::read_to_string(meta_path).ok()?;
+    meta_wal_epoch(&text)
+}
+
+fn meta_wal_epoch(text: &str) -> Option<u64> {
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
         if k.trim() == "wal_epoch" {
@@ -613,11 +617,9 @@ fn write_recovery_checkpoint_owned(
                             return Ok(());
                         }
                         Err(err) => {
-                            // Evict the journal state and remove the potentially corrupted `.wal`
-                            // so the next checkpoint writes a fresh full base snapshot instead of
-                            // appending behind corrupt tail bytes and silently dropping later ticks.
+                            // Replay stops at a torn frame. Keep the durable prefix, but never
+                            // append behind that tail. The next tick must compact instead.
                             journals.remove(&entry.token);
-                            let _ = std::fs::remove_file(&wal);
                             return Err(err.into());
                         }
                     }
@@ -630,14 +632,13 @@ fn write_recovery_checkpoint_owned(
     // Full base snapshot / compaction path.
     let prior_state = journals.remove(&entry.token);
     let old_base_sha256 = prior_state.as_ref().map(|s| s.base_sha256);
-    let next_epoch = prior_state
-        .as_ref()
-        .map_or_else(
-            || read_meta_wal_epoch(&entry.meta_path()).unwrap_or(0).wrapping_add(1).max(1),
-            |s| s.wal_epoch.wrapping_add(1).max(1),
-        );
+    // Until the new index is durable, the last good WAL still needs its original base.
+    let old = WalBase::protect(&entry)?;
+    let next_epoch = old.as_ref().map(|pin| pin.epoch)
+        .or_else(|| prior_state.as_ref().map(|state| state.wal_epoch))
+        .or_else(|| read_meta_wal_epoch(&entry.meta_path()))
+        .unwrap_or(0).wrapping_add(1).max(1);
     drop(prior_state);
-
     let cacheable = wb.encryption.is_none()
         && wb.source_encryption.is_none()
         && !wb.host_has_open_password
@@ -718,6 +719,9 @@ fn write_recovery_checkpoint_owned(
     // stale `.wal` or previous-extension snapshot files so a crash at any point either recovers
     // the full prior snapshot+WAL or the full new snapshot (never a dangling `.meta`).
     publish_metadata_with_epoch(&entry, next_epoch, draft_key.as_deref())?;
+    if let Some(old) = old {
+        old.commit();
+    }
     let _ = std::fs::remove_file(&wal);
     cleanup_other_recovery_exts(&dir, &entry.token, &entry.ext);
 
@@ -747,6 +751,61 @@ fn write_recovery_checkpoint_owned(
         }
     }
     Ok(())
+}
+
+/// A full checkpoint can replace the base before publishing its new epoch.
+/// Pin the old file (normally one hard link) while it still backs a WAL.
+struct WalBase {
+    snapshot: PathBuf,
+    saved: PathBuf,
+    epoch: u64,
+    committed: bool,
+}
+
+impl WalBase {
+    fn path(snapshot: &Path, epoch: u64) -> PathBuf {
+        snapshot.with_extension(format!("wal-base-{epoch:016x}"))
+    }
+
+    fn protect(entry: &RecoveryEntry) -> anyhow::Result<Option<Self>> {
+        if !entry.wal_path().try_exists()? || !entry.meta_path().try_exists()? {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(entry.meta_path())?;
+        let Some(epoch) = meta_wal_epoch(&text) else { return Ok(None) };
+        let previous = RecoveryEntry::decode_meta(&text)
+            .filter(|e| e.token == entry.token)
+            .ok_or_else(|| anyhow::anyhow!("自动恢复索引与草稿不匹配"))?;
+        let snapshot = previous.snapshot_path();
+        let saved = Self::path(&snapshot, epoch);
+        if saved.try_exists()? {
+            anyhow::ensure!(std::fs::symlink_metadata(&saved)?.is_file(), "恢复基准副本无效");
+        } else {
+            // Do not expose a partially copied fallback on volumes without hard links.
+            let nonce = getrandom::u64().map_err(|e| anyhow::anyhow!("{e}"))?;
+            let tmp = snapshot.with_extension(format!("draft-{nonce:016x}.wal-base"));
+            link_or_copy_exclusive(&snapshot, &tmp)?;
+            if let Err(err) = sheetcore::atomic_file::replace(&tmp, &saved) {
+                let _ = std::fs::remove_file(tmp);
+                return Err(err.into());
+            }
+        }
+        Ok(Some(Self { snapshot, saved, epoch, committed: false }))
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+        let _ = std::fs::remove_file(&self.saved);
+    }
+}
+
+impl Drop for WalBase {
+    fn drop(&mut self) {
+        if !self.committed {
+            // On failure leave the pinned file for the next orphan scan.
+            let _ = sheetcore::atomic_file::replace(&self.saved, &self.snapshot);
+        }
+    }
 }
 
 fn publish_metadata_with_epoch(
@@ -853,8 +912,9 @@ pub fn remove_recovery(token: &str) {
     let _ = std::fs::remove_file(dir.join(format!("{token}.meta.tmp")));
     // 换名前中断会留下写到一半的草稿，内容与正式草稿相同，一并删掉。
     let prefix = format!("{token}.draft-");
+    let old_base = format!("{token}.wal-base-");
     for item in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-        if item.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) {
+        if item.file_name().to_str().is_some_and(|n| n.starts_with(&prefix) || n.starts_with(&old_base)) {
             let _ = std::fs::remove_file(item.path());
         }
     }
@@ -923,6 +983,16 @@ pub fn scan_orphaned_entries() -> Vec<RecoveryEntry> {
         };
         if entry.meta_path() != p || draft_owner_alive(&entry) {
             continue;
+        }
+        if let Some(epoch) = meta_wal_epoch(&text) {
+            // A crash between swapping the base and publishing the index leaves the
+            // old epoch indexed. A crash just after publication leaves a stale link.
+            let snapshot = entry.snapshot_path();
+            let saved = WalBase::path(&snapshot, epoch);
+            if saved.is_file() && sheetcore::atomic_file::replace(&saved, &snapshot).is_err() {
+                continue;
+            }
+            let _ = std::fs::remove_file(WalBase::path(&snapshot, epoch.wrapping_sub(1)));
         }
         if entry.snapshot_path().is_file() {
             if let Some(wal_ts) = latest_valid_wal_timestamp(&entry) {
@@ -1719,6 +1789,45 @@ mod tests {
     }
 
     #[test]
+    fn wal_compaction_interrupted_before_or_after_index_reopens_last_published_epoch() {
+        let env = TestEnv::new("wal-epoch-switch");
+        for publish in [false, true] {
+            let uid = 61_200 + u64::from(publish);
+            let entry = RecoveryEntry {
+                token: make_token(0, uid),
+                pid: 0,
+                ..build_entry(uid, "epoch.xlsx", None, false)
+            };
+            let mut journals = HashMap::new();
+            let mut seq = 0;
+            let mut wb = Workbook::new_blank();
+            for number in [10.0, 20.0] {
+                wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(number), formula: None });
+                write_recovery_checkpoint_owned(&entry, wb.clone(), &mut journals, &mut seq).unwrap();
+            }
+            let epoch = read_meta_wal_epoch(&entry.meta_path()).unwrap();
+            let saved = WalBase::path(&entry.snapshot_path(), epoch);
+            let staged = env.path("staged.xlsx");
+            wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(30.0), formula: None });
+            sheetcore::xlsx::save_internal_snapshot(&staged, &wb).unwrap();
+            // Reconstruct the exact on-disk state after a process exit without destructors.
+            link_or_copy_exclusive(&entry.snapshot_path(), &saved).unwrap();
+            sheetcore::atomic_file::replace(&staged, &entry.snapshot_path()).unwrap();
+            if publish {
+                publish_metadata_with_epoch(&entry, epoch + 1, None).unwrap();
+            }
+            let orphan = scan_orphaned_entries().pop().unwrap();
+            assert_eq!(orphan.token, entry.token);
+            let LoadRecoveryOutcome::Ready(recovered) = load_recovery_workbook(&orphan, None).unwrap()
+            else { panic!("expected replayable draft") };
+            let expected = if publish { 30.0 } else { 20.0 };
+            assert_eq!(recovered.sheet(0).value(0, 0), Value::Number(expected));
+            assert!(!saved.exists());
+            remove_entry(&entry);
+        }
+    }
+
+    #[test]
     fn wal_append_failure_evicts_journal_and_next_tick_writes_replayable_full_snapshot() {
         let _env = TestEnv::new("recovery-wal-midwrite-eviction");
         let mut journals: HashMap<String, DraftJournalState> = HashMap::new();
@@ -1741,7 +1850,7 @@ mod tests {
         assert!(entry.wal_path().is_file());
 
         // Tick 3: mid-write WAL append failure leaves partial tail before returning Err.
-        // Checkpoint must evict the journal AND remove the corrupted `.wal`.
+        // Evict the in-memory journal while preserving all previously durable frames.
         wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(30.0), formula: None });
         INJECT_NEXT_WAL_APPEND_PARTIAL_ERR.with(|f| f.set(true));
         let err = write_recovery_checkpoint_owned(
@@ -1755,10 +1864,19 @@ mod tests {
             !journals.contains_key(&entry.token),
             "failed WAL append must evict stale journal entry"
         );
-        assert!(
-            !entry.wal_path().exists(),
-            "failed WAL append must remove potentially corrupted .wal file"
-        );
+        let check_last_good = || {
+            let LoadRecoveryOutcome::Ready(recovered) = load_recovery_workbook(&entry, None).unwrap()
+            else { panic!("draft should be recoverable without a password") };
+            assert_eq!(recovered.sheet(0).value(0, 0), Value::Number(20.0));
+        };
+        check_last_good();
+
+        // The first attempt at compaction also fails, after replacing the base.
+        let blocked = entry.meta_path().with_extension("meta.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(write_recovery_checkpoint_owned(&entry, wb.clone(), &mut journals, &mut seq_counter).is_err());
+        std::fs::remove_dir(blocked).unwrap();
+        check_last_good();
 
         // Tick 4: subsequent checkpoint must write a fresh full base snapshot (not append behind
         // corruption), followed by Tick 5 as a fresh WAL frame — all replayable with 0 data loss!

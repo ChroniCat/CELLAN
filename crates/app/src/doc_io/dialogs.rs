@@ -762,17 +762,19 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
     let mut open_win = true;
     let mut action = 0;
     let title = tabs::tab_title(host, idx);
-    let (retry, has_saveable_path, close_save_error, detached_pictures) = {
+    let (retry, has_saveable_path, retry_copy, close_save_error, detached_pictures) = {
         let (c, _) = host.io_mut();
         let retry = c.workspace.close_save_error.is_some();
-        let (has_saveable_path, detached_pictures) = match &mut c.workspace.tabs[idx] {
+        let (has_saveable_path, retry_copy, detached_pictures) = match &mut c.workspace.tabs[idx] {
             TabSlot::Active => (
                 c.tasks.can_save_original(c.wb),
+                c.tasks.close_save_as_uid == Some(uid),
                 c.net.is_none()
                     .then(|| save::shown_media_state(c.wb, c.tasks, &c.doc.collab.media)),
             ),
             TabSlot::Parked(doc) => (
                 doc.core.tasks.can_save_original(&doc.core.wb),
+                doc.core.tasks.close_save_as_uid == Some(uid),
                 doc.core.net.is_none().then(|| {
                     save::shown_media_state(
                         &doc.core.wb,
@@ -785,6 +787,7 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
         (
             retry,
             has_saveable_path,
+            retry_copy,
             c.workspace.close_save_error.clone(),
             detached_pictures,
         )
@@ -795,7 +798,7 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
     if checking_pictures {
         ctx.request_repaint_after(save::PICTURE_POLL);
     }
-    let save_picks_path = !retry && !has_saveable_path;
+    let save_picks_path = retry_copy || (!retry && !has_saveable_path);
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         action = 3;
     } else if ctx
@@ -882,27 +885,21 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
     if action == 0 {
         return;
     }
+    if action == 3 {
+        save::stop_closing(host, uid);
+        host.io_mut().0.workspace.batch_close_queue.clear();
+        return;
+    }
     let exiting = {
         let (c, _) = host.io_mut();
         let exiting = std::mem::take(&mut c.workspace.resume_exit_after_close_choice);
         c.workspace.tab_close_confirm = None;
         c.workspace.close_save_error = None;
-        if action == 3 {
-            c.workspace.prompt_next_dirty_on_exit = false;
-            c.workspace.close_confirmed_uids.remove(&uid);
-            c.workspace.batch_close_queue.clear();
-            return;
-        }
         c.workspace.save_all_before_exit = exiting;
         exiting
     };
     if action == 5 {
-        {
-            let (c, _) = host.io_mut();
-            c.workspace.save_all_before_exit = false;
-            c.workspace.prompt_next_dirty_on_exit = false;
-            c.workspace.pending_tab_closes.retain(|&pending| pending != uid);
-        }
+        save::stop_closing(host, uid);
         if idx != host.io_ref().0.workspace.active_tab {
             tabs::switch_tab(host, idx);
         }

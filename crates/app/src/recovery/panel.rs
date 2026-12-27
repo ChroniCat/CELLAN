@@ -81,12 +81,12 @@ fn backup_center_untitled_restore_marks_dirty_bumps_gen_and_recalcs_and_crash_pw
             formula: Some("=A1*2".into()),
         },
     );
-    let target_uid = app.doc_uid;
+    let version = app.backup_restore_version();
     let gen_before = app.doc_gen;
     app.apply_backup_host_effects(
         &ctx,
         vec![crate::backup_center::BackupHostEffect::RestoreReplaceInMemory {
-            doc_uid: target_uid,
+            version,
             book: Box::new(restored_book),
             pre_restore_snap_id: "pre-1".into(),
         }],

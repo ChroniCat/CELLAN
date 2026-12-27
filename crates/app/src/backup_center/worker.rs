@@ -24,6 +24,7 @@ use sheetcore::backup::vault::{
     Vault, VaultError, VaultStats,
 };
 
+use super::RestoreVersion;
 use super::types::{
     BackupDocItem, BackupSnapshotItem, PreviewGridData, SnapshotTriggerKind, VaultUsageView,
 };
@@ -79,6 +80,7 @@ pub(crate) enum BackupWorkerCmd {
         title: String,
     },
     RefreshCatalog {
+        generation: u64,
         active_doc_id: Option<String>,
         active_path: Option<PathBuf>,
         selected_doc_id: Option<String>,
@@ -102,10 +104,9 @@ pub(crate) enum BackupWorkerCmd {
         legacy: Option<(PathBuf, timeline::Version)>,
     },
     RestoreToCurrentDoc {
-        current_doc_uid: u64,
-        current_doc_key: DocKey,
+        version: RestoreVersion,
+        save_target: Option<Box<sheetcore::xlsx::SaveTarget>>,
         current_title: String,
-        current_path: Option<PathBuf>,
         current_book: Box<Workbook>,
         target_doc_id: String,
         target_snap_id: String,
@@ -140,7 +141,6 @@ pub(crate) enum BackupWorkerCmd {
 pub(crate) enum RestorePayload {
     /// 原文件已通过原子替换写回磁盘，由宿主通过标准打开管线重新加载。
     ReloadOnDisk {
-        doc_uid: u64,
         path: PathBuf,
         #[allow(dead_code)]
         pre_restore_snap_id: String,
@@ -148,7 +148,6 @@ pub(crate) enum RestorePayload {
     },
     /// 未命名文档：已验证并脱离临时路径，由宿主原地安装。
     ReplaceInMemory {
-        doc_uid: u64,
         book: Box<Workbook>,
         #[allow(dead_code)]
         pre_restore_snap_id: String,
@@ -156,6 +155,7 @@ pub(crate) enum RestorePayload {
     /// 历史快照格式与当前已绑定路径的文档（如含宏/原包对象的 `.xls`）无法无损互写：
     /// 保持原标签页路径绑定不被切断，并在新独立副本标签页中打开历史快照。
     OpenDetachedCopy {
+        path: PathBuf,
         title: String,
         book: Box<Workbook>,
         #[allow(dead_code)]
@@ -189,6 +189,7 @@ pub(crate) enum BackupWorkerResult {
         outcome: Result<Option<CaptureOutcome>, String>,
     },
     CatalogLoaded {
+        generation: u64,
         docs: Vec<BackupDocItem>,
         current_doc_id: Option<String>,
         current_snaps: Vec<BackupSnapshotItem>,
@@ -212,7 +213,13 @@ pub(crate) enum BackupWorkerResult {
         title: String,
         result: Result<Box<Workbook>, LoadSnapError>,
     },
+    CheckRestoreWrite {
+        version: RestoreVersion,
+        path: PathBuf,
+        approve: Sender<()>,
+    },
     RestoreToCurrentReady {
+        version: RestoreVersion,
         doc_id: String,
         snap_id: String,
         result: Result<RestorePayload, LoadSnapError>,
@@ -236,6 +243,7 @@ pub(crate) enum BackupWorkerResult {
         result: Result<(VaultStats, usize, usize), String>,
     },
     WorkerPanicked {
+        restoring: bool,
         capture_doc_uid: Option<u64>,
         capture_id: Option<u64>,
         post_save_doc_id: Option<String>,
@@ -546,6 +554,7 @@ fn worker_loop(
             BackupWorkerCmd::RekeyAndCaptureSaved { doc_id, .. } => Some(doc_id.clone()),
             _ => None,
         };
+        let restoring = matches!(&cmd, BackupWorkerCmd::RestoreToCurrentDoc { .. });
         let heavy_heap_cmd = matches!(
             &cmd,
             BackupWorkerCmd::CaptureWorkbook { .. }
@@ -578,6 +587,23 @@ fn worker_loop(
                 &mut cached_vault,
                 &mut retention,
                 &mut pending_delete_gc,
+                |version, path| {
+                    // 只在暂存完成后请求一次批准。主线程不等待磁盘，关程序或超时均放弃写入。
+                    let (approve, rx) = mpsc::channel();
+                    if res_tx.send(BackupWorkerResult::CheckRestoreWrite {
+                        version,
+                        path,
+                        approve,
+                    }).is_err() {
+                        return false;
+                    }
+                    if let Ok(guard) = wake_slot.lock()
+                        && let Some(ctx) = guard.as_ref()
+                    {
+                        ctx.request_repaint();
+                    }
+                    rx.recv_timeout(Duration::from_secs(15)).is_ok()
+                },
             )
         }));
         let msg = match res {
@@ -585,6 +611,7 @@ fn worker_loop(
             Err(_) => {
                 cached_vault = None;
                 BackupWorkerResult::WorkerPanicked {
+                    restoring,
                     capture_doc_uid,
                     capture_id,
                     post_save_doc_id,
@@ -634,12 +661,23 @@ fn maybe_run_auto_retention(
     }
 }
 
+fn check_restore_host(path: &Path) -> anyhow::Result<()> {
+    if let Some(msg) = crate::doc_io::save::check_save_host(path, None) {
+        anyhow::bail!("{msg}（已保留恢复前保护快照），请改用「在新标签打开」");
+    }
+    if crate::session_lock::has_fresh_election(path) {
+        anyhow::bail!("检测到其他同事正在启动此文件的实时协作，已阻止恢复覆盖原文件（已保留恢复前保护快照），请改用「在新标签打开」");
+    }
+    Ok(())
+}
+
 fn handle_cmd(
     root: &Path,
     cmd: BackupWorkerCmd,
     cached_vault: &mut Option<Vault>,
     retention: &mut AutoRetentionTracker,
     pending_delete_gc: &mut Option<Instant>,
+    approve_write: impl FnOnce(RestoreVersion, PathBuf) -> bool,
 ) -> BackupWorkerResult {
     match cmd {
         BackupWorkerCmd::CaptureWorkbook {
@@ -777,6 +815,7 @@ fn handle_cmd(
             }
         }
         BackupWorkerCmd::RefreshCatalog {
+            generation,
             active_doc_id,
             active_path,
             selected_doc_id,
@@ -788,6 +827,7 @@ fn handle_cmd(
                 Err(err) => {
                     *cached_vault = None;
                     return BackupWorkerResult::CatalogLoaded {
+                        generation,
                         docs: Vec::new(),
                         current_doc_id: active_doc_id,
                         current_snaps: Vec::new(),
@@ -808,6 +848,7 @@ fn handle_cmd(
                 Ok(d) => d,
                 Err(err) => {
                     return BackupWorkerResult::CatalogLoaded {
+                        generation,
                         docs: Vec::new(),
                         current_doc_id: active_doc_id,
                         current_snaps: Vec::new(),
@@ -858,6 +899,7 @@ fn handle_cmd(
 
             let usage = map_usage_view(&stats, policy.max_total_bytes, backup_dir_display);
             BackupWorkerResult::CatalogLoaded {
+                generation,
                 docs,
                 current_doc_id: active_doc_id,
                 current_snaps,
@@ -970,10 +1012,9 @@ fn handle_cmd(
             }
         }
         BackupWorkerCmd::RestoreToCurrentDoc {
-            current_doc_uid,
-            current_doc_key,
+            version,
+            save_target,
             current_title,
-            current_path,
             current_book,
             target_doc_id,
             target_snap_id,
@@ -982,12 +1023,26 @@ fn handle_cmd(
             let doc_id_out = target_doc_id.clone();
             let snap_id_out = target_snap_id.clone();
             let result = (|| -> Result<RestorePayload, LoadSnapError> {
+                let current_path = current_book.path.clone();
+                let (current_doc_key, current_doc_id) =
+                    super::doc_key_and_id(version.doc_uid, current_path.as_deref());
+                if current_doc_id != target_doc_id
+                    || save_target.as_ref().map(|t| t.path()) != current_path.as_deref()
+                {
+                    return Err(LoadSnapError::Other(super::RESTORE_CHANGED.into()));
+                }
                 let vault = open_or_reuse_vault(root, cached_vault)
                     .map_err(|e| LoadSnapError::Other(e.to_string()))?;
                 // 先校验目标快照可物化并能正常解密/读取（避免因缺密码白白产生无意义的恢复前快照）
                 let mat = vault
                     .materialize_to_temp(&target_doc_id, &target_snap_id)
                     .map_err(|e| LoadSnapError::Other(format!("无法提取历史快照：{e}")))?;
+                if mat.meta().doc_id != target_doc_id
+                    || mat.meta().snap_id != target_snap_id
+                    || mat.meta().doc_key != current_doc_key
+                {
+                    return Err(LoadSnapError::Other(super::RESTORE_CHANGED.into()));
+                }
                 let loaded = load_verified_detached(mat.path(), password.as_deref())?;
                 let verified_pw = if sheetcore::crypto::needs_password(mat.path()) {
                     password.filter(|p| !p.is_empty())
@@ -1164,60 +1219,27 @@ fn handle_cmd(
                 // 3) 跨格式且无法无损写回原路径时，绝不静默清空当前标签页的 `wb.path`，改为打开独立恢复副本标签。
                 if let Some(dest) = current_path {
                     if will_overwrite_disk {
-                        if let Some(msg) = crate::doc_io::save::check_save_host(&dest, None) {
-                            return Err(LoadSnapError::Other(format!(
-                                "{msg}（已保留恢复前保护快照）；请改用「在新标签打开」"
-                            )));
-                        }
-                        if crate::session_lock::has_fresh_election(&dest) {
-                            return Err(LoadSnapError::Other(
-                                "检测到其他同事正在启动此文件的实时协作，已阻止恢复覆盖原文件（已保留恢复前保护快照）；请改用「在新标签打开」".into(),
-                            ));
-                        }
-                    }
-                    if same_ext_overwrite {
-                        let target = sheetcore::xlsx::SaveTarget::for_workbook(&current_book, &dest)
-                            .map_err(|e| {
-                                LoadSnapError::Other(format!(
-                                    "无法核验原文件状态（已保留恢复前保护快照）：{e:#}"
-                                ))
-                            })?;
-                        target
-                            .write_export(|staged| {
+                        let target = save_target.ok_or_else(|| LoadSnapError::Other(super::RESTORE_CHANGED.into()))?;
+                        target.write_export(|staged| {
+                            if same_ext_overwrite {
                                 let mut reader = File::open(mat.path())?;
                                 let mut writer = File::create(staged)?;
                                 io::copy(&mut reader, &mut writer)?;
-                                Ok(())
-                            })
-                            .map_err(|e| {
-                                LoadSnapError::Other(format!(
-                                    "无法覆盖写入原文件（可能被其他程序占用或外部已修改，已保留恢复前保护快照）：{e:#}"
-                                ))
-                            })?;
+                            } else {
+                                let stage = sheetcore::xlsx::SaveTarget::capture(staged)?;
+                                sheetcore::xlsx::save_snapshot_to_target(&stage, *loaded)?;
+                            }
+                            check_restore_host(&dest)?;
+                            anyhow::ensure!(approve_write(version, dest.clone()), super::RESTORE_CHANGED);
+                            // 等待前台核对期间，其他客户端仍可能发起选主或取得主持权。
+                            check_restore_host(&dest)
+                        }).map_err(|e| LoadSnapError::Other(format!(
+                            "未恢复原文件（已保留恢复前保护快照）。{e:#}"
+                        )))?;
                         return Ok(RestorePayload::ReloadOnDisk {
-                            doc_uid: current_doc_uid,
                             path: dest,
                             pre_restore_snap_id,
                             password: verified_pw,
-                        });
-                    }
-                    if can_losslessly_convert_to_xls {
-                        let target = sheetcore::xlsx::SaveTarget::for_workbook(&current_book, &dest)
-                            .map_err(|e| {
-                                LoadSnapError::Other(format!(
-                                    "无法核验原 .xls 文件状态（已保留恢复前保护快照）：{e:#}"
-                                ))
-                            })?;
-                        sheetcore::xlsx::save_snapshot_to_target(&target, *loaded).map_err(|e| {
-                            LoadSnapError::Other(format!(
-                                "无法将历史快照写回原 .xls 文件（已保留恢复前保护快照）：{e:#}"
-                            ))
-                        })?;
-                        return Ok(RestorePayload::ReloadOnDisk {
-                            doc_uid: current_doc_uid,
-                            path: dest,
-                            pre_restore_snap_id,
-                            password: None,
                         });
                     }
                     let stem = dest
@@ -1232,6 +1254,7 @@ fn handle_cmd(
                         "该历史快照为 .{snap_ext} 格式，为保护原 .{dest_ext} 文件路径与原包对象不被覆盖丢失，已在新标签打开恢复副本「{copy_title}」"
                     );
                     return Ok(RestorePayload::OpenDetachedCopy {
+                        path: dest,
                         title: copy_title,
                         book: detached_book,
                         pre_restore_snap_id,
@@ -1239,12 +1262,12 @@ fn handle_cmd(
                     });
                 }
                 Ok(RestorePayload::ReplaceInMemory {
-                    doc_uid: current_doc_uid,
                     book: loaded,
                     pre_restore_snap_id,
                 })
             })();
             BackupWorkerResult::RestoreToCurrentReady {
+                version,
                 doc_id: doc_id_out,
                 snap_id: snap_id_out,
                 result,

@@ -574,6 +574,9 @@ pub(crate) struct DocumentTasks {
     /// (background recalculation, open-time check or F9). The save starts as soon as that result
     /// is adopted, instead of recalculating the same snapshot a second time on the save worker.
     pub(crate) save_after_recalc: bool,
+    /// A close-time Save As stays on its document through deferral and retry, including
+    /// while parked. Clear only on cancellation or after adopting the new file's receipt.
+    pub(crate) close_save_as_uid: Option<u64>,
     pub private_part_edit_consent: Option<u64>,
     /// A shared document inherits the host preference until the room switch is changed.
     pub shared_autosave: Option<bool>,
@@ -3244,6 +3247,10 @@ impl DocumentTasks {
                     &pending.target,
                     !calculated_on_save || applied,
                 );
+                if saved_own_copy || !wb.dirty {
+                    // Later edits during the write must follow the adopted copy.
+                    self.close_save_as_uid = None;
+                }
                 if let Some(enc) = pending.adopted_encryption
                     && wb.encryption.is_none()
                 {

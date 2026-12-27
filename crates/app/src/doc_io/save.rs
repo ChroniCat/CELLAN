@@ -862,6 +862,12 @@ pub(crate) fn save_committed<H: DocIoHost>(
     force_dialog: bool,
     certificate: Option<document_sign_ui::SignatureChoice>,
 ) {
+    // A queued Ctrl+S may also resume from a pivot refresh. The close queue now
+    // owns this save and must ask for the copy's location before any write.
+    let (c, _) = host.io_ref();
+    if !force_dialog && c.tasks.close_save_as_uid == Some(c.doc_uid) {
+        return;
+    }
     if host.pivot_bg_running() {
         let uid = *host.io_mut().0.doc_uid;
         host.set_pivot_save_after_refresh(uid, force_dialog, certificate);
@@ -1594,6 +1600,10 @@ pub(crate) fn pick_save_path(
     if let Ok(path) = std::env::var("SC_SAVE_AS")
         && !path.trim().is_empty()
     {
+        #[cfg(test)]
+        if path == "<cancel>" {
+            return Ok(None);
+        }
         return bind(PathBuf::from(path)).map(Some);
     }
     let dialog = crate::native_dialog::FileDialog::new();
@@ -2202,7 +2212,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     let mut quiet_notices_to_set: Vec<NoticeBanner> = Vec::new();
     let mut backup_saved: Vec<(u64, Option<PathBuf>, PathBuf)> = Vec::new();
     {
-        let (c, a) = host.io_mut();
+        let (mut c, a) = host.io_mut();
         let mut export_failed = false;
         poll_csv_export(c.tasks, c.doc, *c.doc_uid, c.status, &mut export_failed);
         let pending_quiet = c.tasks.saving.as_ref().is_some_and(|s| s.quiet);
@@ -2851,6 +2861,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             c.workspace.save_all_before_exit = false;
             c.workspace.prompt_next_dirty_on_exit = false;
             c.workspace.resume_exit_after_close_choice = false;
+            clear_aborted_close_copies(&mut c);
         }
         if let Some((uid, title, error, format_paused, foreign_host, quiet_parked)) =
             parked_save_err
@@ -3426,6 +3437,7 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
             };
             let is_closing = c.workspace.save_all_before_exit
                 || c.workspace.tab_close_confirm == Some(uid)
+                || tasks.close_save_as_uid == Some(uid)
                 || c.workspace.pending_tab_closes.contains(&uid);
             // A deferred Ctrl+S already owns this document's next save.
             let deferred_manual = active && c.tasks.save_after_recalc;
@@ -3720,13 +3732,39 @@ pub(crate) fn commit_edit_before_close(host: &mut impl DocIoHost, ctx: &egui::Co
     }
 }
 
-/// Give up closing: the user first has something to answer in the workbook itself.
-fn stop_closing(host: &mut impl DocIoHost, uid: u64) {
-    let workspace = host.io_mut().0.workspace;
+/// An aborted window exit may have other copies waiting for calculation. Keep only
+/// independent tab closes and any choice that is still being shown to the user.
+fn clear_aborted_close_copies(c: &mut super::DocIoCore<'_>) {
+    let workspace = &mut *c.workspace;
+    let mut clear = |tasks: &mut DocumentTasks| {
+        if let Some(uid) = tasks.close_save_as_uid
+            && workspace.tab_close_confirm != Some(uid)
+            && !workspace.pending_tab_closes.contains(&uid)
+        {
+            tasks.close_save_as_uid = None;
+            workspace.close_confirmed_uids.remove(&uid);
+        }
+    };
+    clear(c.tasks);
+    for tab in &mut workspace.tabs {
+        if let TabSlot::Parked(doc) = tab {
+            clear(&mut doc.core.tasks);
+        }
+    }
+}
+
+/// Cancel a close, as opposed to pausing it for a retry of the same save.
+pub(super) fn stop_closing(host: &mut impl DocIoHost, uid: u64) {
+    let (mut c, _) = host.io_mut();
+    let workspace = &mut *c.workspace;
     workspace.save_all_before_exit = false;
     workspace.resume_exit_after_close_choice = false;
+    workspace.prompt_next_dirty_on_exit = false;
     workspace.pending_tab_closes.retain(|&pending| pending != uid);
+    workspace.close_confirmed_uids.remove(&uid);
     workspace.tab_close_confirm = None;
+    workspace.close_save_error = None;
+    clear_aborted_close_copies(&mut c);
 }
 
 // A missing path or failed write pauses the close on its owning document.
@@ -3797,6 +3835,9 @@ pub(crate) fn active_calculation_in_flight(host: &impl DocIoHost) -> bool {
 fn resume_save_after_calculation<H: DocIoHost>(host: &mut H) {
     let (pending, dirty, saving) = {
         let (c, _) = host.io_ref();
+        if c.workspace.tab_close_confirm == Some(c.doc_uid) {
+            return;
+        }
         (c.tasks.save_after_recalc, c.wb.dirty, c.tasks.saving.is_some())
     };
     if !pending {
@@ -3845,9 +3886,10 @@ pub(crate) fn advance_save_and_exit<H: DocIoHost>(host: &mut H, ctx: &egui::Cont
             return;
         }
         if !host.finish_pending_edit() {
-            let (c, _) = host.io_mut();
+            let (mut c, _) = host.io_mut();
             c.workspace.save_all_before_exit = false;
             c.workspace.prompt_next_dirty_on_exit = false;
+            clear_aborted_close_copies(&mut c);
             return;
         }
         let pivot_running = host.pivot_bg_running();
@@ -4075,6 +4117,25 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
     idx: usize,
     choose_path: bool,
 ) {
+    // Remember the choice before *any* wait. Both the window-exit loop and the tab
+    // queue can revisit this document after it moved to a different slot.
+    let choose_path = {
+        let (c, _) = host.io_mut();
+        let (uid, tasks) = match c.workspace.tabs.get_mut(idx) {
+            Some(TabSlot::Active) => (*c.doc_uid, &mut **c.tasks),
+            Some(TabSlot::Parked(doc)) => (doc.core.doc_uid, &mut *doc.core.tasks),
+            None => return,
+        };
+        if choose_path {
+            tasks.close_save_as_uid = Some(uid);
+            // A newer Save As supersedes an earlier, still deferred local Ctrl+S.
+            tasks.save_after_recalc = false;
+            if tasks.queued_save_requesters.is_empty() {
+                tasks.manual_save_queued = false;
+            }
+        }
+        tasks.close_save_as_uid == Some(uid)
+    };
     let active_tab = host.io_mut().0.workspace.active_tab;
     let (c, _) = host.io_ref();
     if match c.workspace.tabs.get(idx) {
@@ -4090,12 +4151,8 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
         return;
     }
     if idx == active_tab && !host.finish_pending_edit() {
-        let (c, _) = host.io_mut();
-        c.workspace.save_all_before_exit = false;
-        let uid = *c.doc_uid;
-        c.workspace
-            .pending_tab_closes
-            .retain(|&pending| pending != uid);
+        let uid = host.io_ref().0.doc_uid;
+        stop_closing(host, uid);
         return;
     }
     let active_delegated = host.is_delegated_collab_client();
@@ -4366,10 +4423,17 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
             if idx == active_tab && active_calculation_in_flight(host) {
                 // Let the running calculation land first; `advance_save_and_exit` retries every
                 // frame (60 ms) and the save then writes the adopted results without recalculating.
-                *host.io_mut().0.status = crate::i18n::pick(
-                    "正在完成公式计算，完成后自动保存…",
-                    "Finishing formula calculation; saving right after…",
-                )
+                *host.io_mut().0.status = if choose_path {
+                    crate::i18n::pick(
+                        "正在完成公式计算，完成后请选择副本的保存位置…",
+                        "Finishing formula calculation. You can choose where to save the copy next.",
+                    )
+                } else {
+                    crate::i18n::pick(
+                        "正在完成公式计算，完成后自动保存…",
+                        "Saving automatically once formula calculation finishes…",
+                    )
+                }
                 .into();
                 return;
             }
@@ -4566,6 +4630,189 @@ mod save_ocr_h15_m17_tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn close_copy_book(ctx: &egui::Context, path: &Path) -> Box<SheetApp> {
+        make_saved_xlsx(path, 10.0, Some("=A1*2"));
+        let mut app = SheetApp::new_with_context(ctx, None);
+        app.app.autosave = false;
+        app.doc.collab.auto_share = false;
+        app.workspace.has_open_workbook = true;
+        app.wb = sheetcore::xlsx::load(path).unwrap();
+        app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(42.0), formula: None });
+        app.wb.dirty = true;
+        app
+    }
+
+    fn click_close_choice(app: &mut SheetApp, ctx: &egui::Context, label: &str) {
+        use egui::accesskit::{Action, ActionRequest, Role};
+        ctx.enable_accesskit();
+        let draw = |app: &mut SheetApp, events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(980.0, 720.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(raw, |ctx| app.tab_close_confirm_dialog(ctx))
+        };
+        let _ = draw(app, vec![]);
+        let tree = draw(app, vec![]).platform_output.accesskit_update.unwrap();
+        let (target, _) = tree.nodes.iter().find(|(_, n)| {
+            n.role() == Role::Button && n.label() == Some(label) && !n.is_disabled()
+        }).unwrap_or_else(|| panic!("missing enabled close choice {label}"));
+        let _ = draw(app, vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            target: *target,
+            action: Action::Click,
+            data: None,
+        })]);
+    }
+
+    fn saved_a1(path: &Path) -> Value {
+        sheetcore::xlsx::load(path).unwrap().sheet(0).value(0, 0)
+    }
+
+    #[test]
+    fn close_save_as_survives_recalc_for_tab_and_window_exit() {
+        for exiting in [false, true] {
+            let env = crate::test_env::TestEnv::new("close-copy-recalc");
+            let source = env.path("source.xlsx");
+            let copy = env.path("copy.xlsx");
+            env.sc("SC_SAVE_AS", copy.to_str().unwrap());
+            let ctx = egui::Context::default();
+            let mut app = close_copy_book(&ctx, &source);
+            let (_tx, rx) = std::sync::mpsc::channel();
+            app.doc.calc.bg_recalc_rx = Some(rx);
+            if exiting {
+                let mut raw = egui::RawInput::default();
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events
+                    .push(egui::ViewportEvent::Close);
+                let _ = ctx.run(raw, |ctx| {
+                    app.commit_edit_before_close(ctx);
+                    app.advance_save_and_exit(ctx);
+                });
+            } else {
+                // An earlier Ctrl+S has not reached disk. The close choice supersedes it.
+                app.save(false);
+                assert!(app.tasks.save_after_recalc);
+                app.request_close_tab(0);
+            }
+            assert_eq!(app.workspace.tab_close_confirm, Some(app.doc_uid));
+            click_close_choice(&mut app, &ctx, "另存为");
+            assert_eq!(app.tasks.close_save_as_uid, Some(app.doc_uid));
+            assert_eq!(app.workspace.save_all_before_exit, exiting);
+            app.advance_save_and_exit(&ctx);
+            assert!(app.tasks.saving.is_none() && !copy.exists());
+            assert_eq!(saved_a1(&source), Value::Number(10.0));
+
+            app.doc.calc.bg_recalc_rx = None;
+            // A second deferred original-file save must not beat the close queue.
+            save_committed(&mut *app, false, None);
+            assert!(app.tasks.saving.is_none());
+            app.advance_save_and_exit(&ctx);
+            assert_eq!(app.tasks.saving.as_ref().unwrap().target, copy);
+            wait_for_tab_saves_done(&mut app, &ctx, 15);
+            assert!(app.tasks.close_save_as_uid.is_none() && !app.wb.dirty);
+            let frame = ctx.run(Default::default(), |ctx| app.advance_save_and_exit(ctx));
+            if exiting {
+                assert!(frame.viewport_output[&egui::ViewportId::ROOT].commands
+                    .contains(&egui::ViewportCommand::Close));
+            } else {
+                assert!(!app.workspace.has_open_workbook);
+            }
+            assert_eq!(saved_a1(&source), Value::Number(10.0));
+            assert_eq!(saved_a1(&copy), Value::Number(42.0));
+        }
+    }
+
+    #[test]
+    fn close_save_as_cancel_then_retry_or_cancel_close_preserves_source() {
+        for retry in [true, false] {
+            let env = crate::test_env::TestEnv::new("close-copy-cancel");
+            let source = env.path("source.xlsx");
+            let copy = env.path("copy.xlsx");
+            env.sc("SC_SAVE_AS", "<cancel>");
+            let ctx = egui::Context::default();
+            let mut app = close_copy_book(&ctx, &source);
+            let uid = app.doc_uid;
+            let (_tx, rx) = std::sync::mpsc::channel();
+            app.doc.calc.bg_recalc_rx = Some(rx);
+            if retry {
+                app.request_close_tab(0);
+            } else {
+                app.workspace.save_all_before_exit = true;
+                app.workspace.prompt_next_dirty_on_exit = true;
+                app.advance_save_and_exit(&ctx);
+            }
+            click_close_choice(&mut app, &ctx, "另存为");
+            app.doc.calc.bg_recalc_rx = None;
+            app.advance_save_and_exit(&ctx);
+            assert_eq!(app.workspace.tab_close_confirm, Some(uid));
+            assert_eq!(app.workspace.resume_exit_after_close_choice, !retry);
+            assert!(app.workspace.close_save_error.as_deref().unwrap().contains("取消"));
+            assert!(app.workspace.has_open_workbook && app.wb.dirty && !app.has_pending_save());
+            assert!(app.workspace.pending_tab_closes.is_empty());
+            assert_eq!(saved_a1(&source), Value::Number(10.0));
+            env.sc("SC_SAVE_AS", copy.to_str().unwrap());
+            if retry {
+                click_close_choice(&mut app, &ctx, "重试");
+                wait_for_tab_saves_done(&mut app, &ctx, 15);
+                assert_eq!(saved_a1(&copy), Value::Number(42.0));
+                assert_eq!(saved_a1(&source), Value::Number(10.0));
+            } else {
+                click_close_choice(&mut app, &ctx, "取消");
+                app.advance_save_and_exit(&ctx);
+                assert!(app.workspace.tab_close_confirm.is_none());
+                assert!(!app.workspace.save_all_before_exit && !app.workspace.resume_exit_after_close_choice);
+                assert!(app.workspace.has_open_workbook && app.wb.dirty && !app.has_pending_save());
+                assert!(!app.workspace.close_confirmed_uids.contains(&uid));
+                assert_eq!(saved_a1(&source), Value::Number(10.0));
+                // A fresh, explicit Save on the next close may write the original.
+                app.request_close_tab(0);
+                click_close_choice(&mut app, &ctx, "保存");
+                wait_for_tab_saves_done(&mut app, &ctx, 15);
+                assert_eq!(saved_a1(&source), Value::Number(42.0));
+                assert!(!copy.exists());
+            }
+            assert!(app.tasks.close_save_as_uid.is_none());
+        }
+    }
+
+    #[test]
+    fn parked_close_save_as_retries_on_its_own_uid_after_reorder() {
+        let env = crate::test_env::TestEnv::new("parked-close-copy");
+        let source = env.path("source.xlsx");
+        let other = env.path("other.xlsx");
+        let copy = env.path("copy.xlsx");
+        env.sc("SC_SAVE_AS", source.to_str().unwrap());
+        make_saved_xlsx(&other, 99.0, None);
+        let ctx = egui::Context::default();
+        let mut app = close_copy_book(&ctx, &source);
+        let uid = app.doc_uid;
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.doc.calc.bg_recalc_rx = Some(rx);
+        app.request_close_tab(0);
+        click_close_choice(&mut app, &ctx, "另存为");
+        app.open_in_new_tab(PathBuf::new());
+        app.doc.collab.auto_share = false;
+        app.wb = sheetcore::xlsx::load(&other).unwrap();
+        assert!(app.move_tab(0, 1));
+        let other_uid = app.doc_uid;
+        assert_ne!(uid, other_uid);
+        app.advance_save_and_exit(&ctx);
+        // Choosing the source as the copy must still be refused by the path guard.
+        assert_eq!(app.workspace.tab_close_confirm, Some(uid));
+        assert!(app.workspace.close_save_error.is_some() && !app.has_pending_save());
+        assert_eq!(saved_a1(&source), Value::Number(10.0));
+        env.sc("SC_SAVE_AS", copy.to_str().unwrap());
+        click_close_choice(&mut app, &ctx, "重试");
+        wait_for_tab_saves_done(&mut app, &ctx, 15);
+        app.advance_save_and_exit(&ctx);
+        assert_eq!(app.workspace.tabs.len(), 1);
+        assert_eq!(app.doc_uid, other_uid);
+        assert!(app.tasks.close_save_as_uid.is_none());
+        assert_eq!(saved_a1(&source), Value::Number(10.0));
+        assert_eq!(saved_a1(&other), Value::Number(99.0));
+        assert_eq!(saved_a1(&copy), Value::Number(42.0));
     }
 
     #[test]

@@ -1261,7 +1261,10 @@ fn render_snapshot_detail_pane(
                         Some("快照已损坏，无法恢复")
                     } else if snap.is_legacy_clv {
                         Some("旧版只读副本请使用「新标签打开副本」或「另存为…」")
-                    } else if !can_restore_target || !view.has_active_doc {
+                    } else if !can_restore_target
+                        || !view.has_active_doc
+                        || view.active_doc_id.as_deref() != Some(snap.doc_id.as_str())
+                    {
                         Some("仅支持恢复当前打开文档的快照；其他文档请使用「新标签打开副本」")
                     } else if view.active_doc_is_collab {
                         Some("当前处于实时协同编辑会话中，禁止直接覆盖当前文档；请先断开协作或使用「新标签打开副本」")
@@ -1283,6 +1286,9 @@ fn render_snapshot_detail_pane(
                     } else {
                         None
                     };
+                    if restore_block_reason.is_some() {
+                        ui_state.confirm_restore_snap = None;
+                    }
                     let restore_resp = ui
                         .add_enabled_ui(restore_block_reason.is_none(), |ui| {
                             ui_kit::compact_button(ui, "恢复到当前文档")

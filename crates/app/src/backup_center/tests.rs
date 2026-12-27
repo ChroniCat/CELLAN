@@ -13,12 +13,37 @@ use super::types::{
     SnapshotTriggerKind, VaultUsageView,
 };
 use super::{
-    ActiveDocContext, BackupCenterState, BackupHostEffect, TimedBackupCandidate, storage_root, ui,
+    ActiveDocContext, BackupCenterState, BackupHostEffect, RestoreVersion, TimedBackupCandidate,
+    storage_root, ui,
 };
 use crate::recovery;
 use crate::test_env::TestEnv;
 use crate::theme;
 use crate::ui_prefs::UiPrefs;
+
+fn version(doc_uid: u64) -> RestoreVersion {
+    RestoreVersion { doc_uid, wb_epoch: 1, doc_gen: 0 }
+}
+
+/// 每份测试历史都归属于被恢复的工作簿，包括仅用于验证拒写的快照。
+fn capture_history(
+    vault: &Vault,
+    uid: u64,
+    path: Option<&std::path::Path>,
+    book: &Workbook,
+) -> sheetcore::backup::vault::SnapshotMeta {
+    vault.capture_workbook(
+        book,
+        sheetcore::backup::vault::CaptureWorkbookRequest {
+            doc_key: super::doc_key_and_id(uid, path).0,
+            title: "测试版本".into(),
+            original_path: path.map(std::path::Path::to_path_buf),
+            ext: Some("xlsx".into()),
+            trigger: BackupTrigger::Manual,
+            note: String::new(),
+        },
+    ).unwrap().meta().clone()
+}
 
 #[cfg(test)]
 fn poll_until_idle(
@@ -32,7 +57,15 @@ fn poll_until_idle(
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let batch = state.poll_worker(Some(ctx), active_doc_id.clone(), active_path.clone(), prefs);
-        all.extend(batch);
+        for effect in batch {
+            if let BackupHostEffect::CheckRestoreWrite { path, approve, .. } = effect {
+                assert_eq!(Some(&path), active_path.as_ref());
+                assert_eq!(Some(doc_id_for_path(&path)), active_doc_id);
+                approve.send(()).unwrap();
+            } else {
+                all.push(effect);
+            }
+        }
         if !state.is_busy() {
             break;
         }
@@ -315,7 +348,7 @@ fn backup_center_restore_creates_prerestore_safety_snapshot_before_replacing() {
     // Restore v1 onto current saved doc: must capture PreRestore of v2 first, then replace disk file with v1.
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
-        31,
+        version(31),
         "statement.xlsx".into(),
         &v2,
         doc_id.clone(),
@@ -327,12 +360,12 @@ fn backup_center_restore_creates_prerestore_safety_snapshot_before_replacing() {
         .into_iter()
         .find_map(|e| match e {
             BackupHostEffect::RestoreReloadOnDisk {
-                doc_uid,
+                version,
                 path: reloaded,
                 pre_restore_snap_id,
                 password,
             } => {
-                assert_eq!(doc_uid, 31);
+                assert_eq!(version.doc_uid, 31);
                 assert_eq!(reloaded, path);
                 assert!(password.is_none());
                 Some(pre_restore_snap_id)
@@ -575,7 +608,7 @@ fn backup_center_headless_ui_four_tabs_search_settings_and_collab_guard() {
     state.open_window(Some(BackupCenterTab::Settings), false, 0);
     let active = ActiveDocContext {
         has_active_doc: false,
-        doc_uid: 1,
+        version: version(1),
         title: String::new(),
         path: None,
         is_collab: false,
@@ -631,7 +664,7 @@ fn backup_center_encrypted_snapshot_unlock_open_and_restore_roundtrip() {
 
     let active = ActiveDocContext {
         has_active_doc: true,
-        doc_uid: 51,
+        version: version(51),
         title: "secret.xlsx".into(),
         path: Some(path.clone()),
         is_collab: false,
@@ -726,7 +759,7 @@ fn backup_center_encrypted_snapshot_unlock_open_and_restore_roundtrip() {
     sheetcore::xlsx::save(&path, &v2).unwrap();
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
-        51,
+        version(51),
         "secret.xlsx".into(),
         &v2,
         doc_id.clone(),
@@ -757,7 +790,7 @@ fn backup_center_refresh_catalog_no_per_frame_flood() {
 
     let active = ActiveDocContext {
         has_active_doc: true,
-        doc_uid: 88,
+        version: version(88),
         title: "未命名.xlsx".into(),
         path: None,
         is_collab: false,
@@ -878,7 +911,7 @@ fn backup_center_xls_manual_timed_and_restore_preserve_original_path_and_vba() {
     // OpenAsNewTab on the `.xls` snapshot must succeed (not fail on `load_incomplete`) and keep `has_vba`.
     let active = ActiveDocContext {
         has_active_doc: true,
-        doc_uid: 301,
+        version: version(301),
         title: "macro_book.xls".into(),
         path: Some(vba_path.clone()),
         is_collab: false,
@@ -928,7 +961,7 @@ fn backup_center_xls_manual_timed_and_restore_preserve_original_path_and_vba() {
     );
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
-        301,
+        version(301),
         "macro_book.xls".into(),
         &wb_v2,
         doc_id.clone(),
@@ -940,7 +973,8 @@ fn backup_center_xls_manual_timed_and_restore_preserve_original_path_and_vba() {
     assert!(
         restore_effects.iter().any(|e| matches!(
             e,
-            BackupHostEffect::RestoreReloadOnDisk { doc_uid: 301, path, .. } if path == &vba_path
+            BackupHostEffect::RestoreReloadOnDisk { version, path, .. }
+                if version.doc_uid == 301 && path == &vba_path
         )),
         "restoring .xls snapshot onto open .xls must emit RestoreReloadOnDisk (never detach wb.path), count={}",
         restore_effects.len()
@@ -975,7 +1009,7 @@ fn backup_center_xls_manual_timed_and_restore_preserve_original_path_and_vba() {
 
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
-        301,
+        version(301),
         "macro_book.xls".into(),
         &reloaded_disk,
         doc_id.clone(),
@@ -1026,7 +1060,7 @@ fn backup_center_xls_manual_timed_and_restore_preserve_original_path_and_vba() {
         .unwrap();
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
-        302,
+        version(302),
         "plain_ledger.xls".into(),
         &plain_wb,
         plain_doc_id.clone(),
@@ -1043,7 +1077,8 @@ fn backup_center_xls_manual_timed_and_restore_preserve_original_path_and_vba() {
     assert!(
         plain_restore_effects.iter().any(|e| matches!(
             e,
-            BackupHostEffect::RestoreReloadOnDisk { doc_uid: 302, path, .. } if path == &plain_xls
+            BackupHostEffect::RestoreReloadOnDisk { version, path, .. }
+                if version.doc_uid == 302 && path == &plain_xls
         )),
         "simple .xls restoring clean .xlsx snapshot must convert in-place via RestoreReloadOnDisk"
     );
@@ -1095,7 +1130,7 @@ fn h10_restore_to_current_guards_signed_file_sharing_and_encryption_downgrade() 
     current_signed.document_signature_source = Some([0x5A; 32]);
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
-        401,
+        version(401),
         "signed.xlsx".into(),
         &current_signed,
         signed_doc_id.clone(),
@@ -1165,7 +1200,7 @@ fn h10_restore_to_current_guards_signed_file_sharing_and_encryption_downgrade() 
         .is_some_and(|f| f.requires_password()));
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
-        402,
+        version(402),
         "sharing.xlsx".into(),
         &current_sharing,
         sharing_doc_id.clone(),
@@ -1206,7 +1241,7 @@ fn h10_restore_to_current_guards_signed_file_sharing_and_encryption_downgrade() 
         .authorize("mod-secret"));
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
-        402,
+        version(402),
         "sharing.xlsx".into(),
         &current_sharing,
         sharing_doc_id.clone(),
@@ -1224,7 +1259,7 @@ fn h10_restore_to_current_guards_signed_file_sharing_and_encryption_downgrade() 
     assert!(
         effects_b_ok
             .iter()
-            .any(|e| matches!(e, BackupHostEffect::RestoreReloadOnDisk { doc_uid: 402, .. })),
+            .any(|e| matches!(e, BackupHostEffect::RestoreReloadOnDisk { version, .. } if version.doc_uid == 402)),
         "authorized file_sharing workbook should allow restore: {msgs_b_ok:?}"
     );
     assert_eq!(
@@ -1263,7 +1298,7 @@ fn h10_restore_to_current_guards_signed_file_sharing_and_encryption_downgrade() 
     assert!(loaded_enc_cur.encryption.is_some() && loaded_enc_cur.source_encryption.is_some());
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
-        403,
+        version(403),
         "secret_downgrade.xlsx".into(),
         &loaded_enc_cur,
         enc_doc_id.clone(),
@@ -1430,7 +1465,7 @@ fn c2_restore_to_current_enforced_across_ui_host_and_worker_disk_signature() {
     let mut state = BackupCenterState::default();
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
-        501,
+        version(501),
         "externally_signed.xlsx".into(),
         &current_book,
         doc_id.clone(),
@@ -1513,7 +1548,7 @@ fn c2_restore_to_current_enforced_across_ui_host_and_worker_disk_signature() {
     current_xls.document_signature_source = None;
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
-        502,
+        version(502),
         "externally_signed_legacy.xls".into(),
         &current_xls,
         xls_doc_id.clone(),
@@ -1575,13 +1610,14 @@ fn c2_restore_to_current_enforced_across_ui_host_and_worker_disk_signature() {
     );
     let untitled_uid = 503u64;
     let untitled_doc_id = doc_id_for_untitled(&untitled_uid.to_string());
+    let untitled_v1 = capture_history(&vault, untitled_uid, None, &v1);
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
-        untitled_uid,
+        version(untitled_uid),
         "未命名修改密码".into(),
         &untitled_mod_pw,
-        doc_id.clone(),
-        snap_v1.meta().snap_id.clone(),
+        untitled_v1.doc_id,
+        untitled_v1.snap_id.clone(),
         None,
     ));
     let effects_untitled = poll_until_idle(
@@ -1610,11 +1646,10 @@ fn c2_restore_to_current_enforced_across_ui_host_and_worker_disk_signature() {
             .any(|m| m.contains("修改密码") && m.contains("在新标签打开")),
         "expected modify-password refusal on untitled doc restore: {msgs_untitled:?}"
     );
-    assert!(
-        vault
-            .list_snapshots(&untitled_doc_id)
-            .unwrap_or_default()
-            .is_empty(),
+    assert_eq!(
+        vault.list_snapshots(&untitled_doc_id).unwrap().iter()
+            .map(|s| &s.snap_id).collect::<Vec<_>>(),
+        vec![&untitled_v1.snap_id],
         "refused untitled unauthorized file_sharing restore must not create a PreRestore snapshot"
     );
 
@@ -1625,13 +1660,14 @@ fn c2_restore_to_current_enforced_across_ui_host_and_worker_disk_signature() {
     disconnected_guest.host_has_open_password = true;
     disconnected_guest.encryption = None;
     let guest_uid = 504u64;
+    let guest_v1 = capture_history(&vault, guest_uid, None, &v1);
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
-        guest_uid,
+        version(guest_uid),
         "断线受邀表".into(),
         &disconnected_guest,
-        doc_id,
-        snap_v1.meta().snap_id.clone(),
+        guest_v1.doc_id,
+        guest_v1.snap_id,
         None,
     ));
     let effects_guest = poll_until_idle(&mut state, &ctx, None, None, &prefs);
@@ -1703,7 +1739,7 @@ fn c2_restore_to_current_enforced_across_ui_host_and_worker_disk_signature() {
     enc_cur_match.document_signature_source = None;
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
-        505,
+        version(505),
         "externally_signed_encrypted.xlsx".into(),
         &enc_cur_match,
         enc_doc_id.clone(),
@@ -1754,13 +1790,14 @@ fn c2_restore_to_current_enforced_across_ui_host_and_worker_disk_signature() {
     enc_cur_mismatch.encryption = Some(sheetcore::crypto::EncryptionSettings::new(enc_pw));
     enc_cur_mismatch.source_encryption = Some(sheetcore::crypto::EncryptionSettings::new(enc_pw));
     enc_cur_mismatch.document_signature_source = None;
+    let enc_other_snap = capture_history(&vault, 506, Some(&enc_other_pw_disk), &enc_snap_book);
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
-        506,
+        version(506),
         "externally_reencrypted_signed.xlsx".into(),
         &enc_cur_mismatch,
-        enc_doc_id.clone(),
-        enc_snap.meta().snap_id.clone(),
+        enc_other_snap.doc_id,
+        enc_other_snap.snap_id.clone(),
         Some(enc_pw.to_owned()),
     ));
     let effects_enc_uninsp = poll_until_idle(
@@ -1790,11 +1827,10 @@ fn c2_restore_to_current_enforced_across_ui_host_and_worker_disk_signature() {
         "expected uninspectable encrypted signature refusal: {msgs_enc_uninsp:?}"
     );
     assert_eq!(std::fs::read(&enc_other_pw_disk).unwrap(), enc_other_bytes_before);
-    assert!(
-        vault
-            .list_snapshots(&enc_other_doc_id)
-            .unwrap_or_default()
-            .is_empty(),
+    assert_eq!(
+        vault.list_snapshots(&enc_other_doc_id).unwrap().iter()
+            .map(|s| &s.snap_id).collect::<Vec<_>>(),
+        vec![&enc_other_snap.snap_id],
         "fail-closed uninspectable restore must not create a PreRestore snapshot"
     );
 
@@ -1807,13 +1843,14 @@ fn c2_restore_to_current_enforced_across_ui_host_and_worker_disk_signature() {
         sheetcore::xlsx::load_with_password_diag(&enc_unsigned_disk, enc_pw).unwrap();
     assert!(opened_enc_unsigned.document_signature_source.is_none());
     assert!(opened_enc_unsigned.source_encryption.is_some());
+    let enc_unsigned_snap = capture_history(&vault, 507, Some(&enc_unsigned_disk), &enc_snap_book);
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
-        507,
+        version(507),
         "unsigned_encrypted.xlsx".into(),
         &opened_enc_unsigned,
-        enc_doc_id,
-        enc_snap.meta().snap_id.clone(),
+        enc_unsigned_snap.doc_id,
+        enc_unsigned_snap.snap_id,
         Some(enc_pw.to_owned()),
     ));
     let effects_enc_ok = poll_until_idle(
@@ -1836,4 +1873,309 @@ fn c2_restore_to_current_enforced_across_ui_host_and_worker_disk_signature() {
             .any(|e| matches!(e, BackupHostEffect::RestoreReloadOnDisk { .. })),
         "verified-unsigned custom-password encrypted disk target should still allow encrypted restore: {msgs_enc_ok:?}"
     );
+}
+
+#[test]
+fn restore_rejects_stale_catalog_confirmation_and_foreign_snapshot() {
+    let env = TestEnv::new("backup-restore-owner");
+    let ctx = egui::Context::default();
+    let prefs = UiPrefs::default();
+    let vault = Vault::open(storage_root().unwrap()).unwrap();
+    let a = env.path("A.xlsx");
+    let b = env.path("B.xlsx");
+    let old = capture_history(&vault, 31, Some(&a), &make_sample_book(100., "A"));
+    sheetcore::xlsx::save_atomic(&b, &make_sample_book(999., "B")).unwrap();
+    let original = std::fs::read(&b).unwrap();
+    let mut app = crate::SheetApp::new_with_context(&ctx, None);
+    app.workspace.has_open_workbook = true;
+    app.workspace.show_start = false;
+    app.wb = sheetcore::xlsx::load(&b).unwrap();
+    let b_id = doc_id_for_path(&b);
+    let active = ActiveDocContext {
+        has_active_doc: true,
+        version: app.backup_restore_version(),
+        title: "B.xlsx".into(),
+        path: Some(b.clone()),
+        is_busy: false,
+        is_collab: false,
+        is_signed: false,
+        requires_modify_password: false,
+        is_encrypted: false,
+        lacks_local_open_password: false,
+        crash_orphans: &[],
+        prefs: &prefs,
+    };
+    let state = &mut app.app.backup_center;
+    state.open_window(None, true, 0);
+    state.trigger_refresh(Some(&ctx), Some(old.doc_id.clone()), Some(a.clone()), &prefs);
+    poll_until_idle(state, &ctx, Some(old.doc_id.clone()), Some(a.clone()), &prefs);
+    assert_eq!(state.current_doc_snapshots[0].snap_id, old.snap_id);
+    state.set_worker_paused_for_test(Some(&ctx), true);
+    state.trigger_refresh(Some(&ctx), Some(old.doc_id.clone()), Some(a), &prefs);
+    state.close_window();
+    state.open_window(None, true, 0);
+    let key = (old.doc_id.clone(), old.snap_id.clone());
+    state.ui_state.selected_snap_key = Some(key.clone());
+    state.ui_state.confirm_restore_snap = Some(key);
+    state.ui_state.preview_password = "temp".into();
+    state.trigger_refresh(Some(&ctx), Some(b_id.clone()), Some(b.clone()), &prefs);
+    assert!(state.ui_state.selected_snap_key.is_none());
+    assert!(state.ui_state.confirm_restore_snap.is_none());
+    assert!(state.ui_state.preview_password.is_empty());
+    let view = state.build_view(&active, Some(b_id.clone()));
+    assert!(view.current_doc_snapshots.is_empty());
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        state.show_window(ctx, &active);
+    });
+    assert!(state.handle_ui_actions(&ctx, &active, Some(b_id.clone()), vec![
+        BackupCenterAction::RestoreToCurrentDoc {
+            doc_id: old.doc_id.clone(), snap_id: old.snap_id.clone(),
+        },
+    ]).is_empty());
+    assert!(!state.dispatch_restore_to_current(
+        Some(&ctx), active.version, "B".into(), &app.wb,
+        old.doc_id.clone(), old.snap_id.clone(), None,
+    ));
+    // Even a direct command with a valid B destination must never import A into B.
+    assert!(state.dispatch(Some(&ctx), super::BackupWorkerCmd::RestoreToCurrentDoc {
+        version: active.version,
+        save_target: Some(Box::new(sheetcore::xlsx::SaveTarget::prepare_deferred(&app.wb, &b).unwrap())),
+        current_title: "B".into(),
+        current_book: Box::new(app.wb.clone()),
+        target_doc_id: old.doc_id.clone(),
+        target_snap_id: old.snap_id.clone(),
+        password: None,
+    }));
+    state.set_worker_paused_for_test(Some(&ctx), false);
+    let effects = poll_until_idle(state, &ctx, Some(b_id.clone()), Some(b.clone()), &prefs);
+    assert!(effects.iter().any(|e| matches!(e, BackupHostEffect::StatusMessage(s) if s == super::RESTORE_CHANGED)));
+    assert!(state.current_doc_snapshots.is_empty());
+    assert_eq!(state.current_doc_id_cached, Some(b_id.clone()));
+    assert!(vault.list_snapshots(&b_id).unwrap().is_empty());
+    assert_eq!(std::fs::read(&b).unwrap(), original);
+    app.begin_edit(Some("123".into()));
+    app.apply_backup_host_effects(&ctx, vec![BackupHostEffect::RequestRestoreCurrent {
+        doc_id: old.doc_id, snap_id: old.snap_id, password: None,
+    }]);
+    assert_eq!(app.editing.as_ref().unwrap().buf, "123");
+    assert!(!app.app.backup_center.is_busy());
+}
+
+fn wait_for_restore(app: &mut crate::SheetApp, ctx: &egui::Context) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.app.backup_center.is_busy() {
+        app.tick_backup_center(ctx);
+        assert!(Instant::now() < deadline, "restore worker did not drain");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn restore_preserves_new_edits_drafts_and_recovery_on_late_result() {
+    let env = TestEnv::new("backup-restore-edit");
+    let ctx = egui::Context::default();
+    let vault = Vault::open(storage_root().unwrap()).unwrap();
+    for (disk, draft) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.doc.collab.auto_share = false;
+        app.app.autosave = false;
+        app.app.prefs.backup_enabled = false;
+        let uid = app.doc_uid;
+        let path = disk.then(|| env.path(&format!("saved-{draft}.xlsx")));
+        let snap = capture_history(&vault, uid, path.as_deref(), &make_sample_book(10., "旧"));
+        app.wb = make_sample_book(15., "当前");
+        if let Some(p) = &path {
+            sheetcore::xlsx::save_atomic(p, &app.wb).unwrap();
+            app.wb = sheetcore::xlsx::load(p).unwrap();
+        }
+        app.sel = (0, 1);
+        app.sel_end = app.sel;
+        app.begin_edit(Some("20".into()));
+        assert!(app.commit_edit(None));
+        let before = app.doc_gen;
+        let request = || BackupHostEffect::RequestRestoreCurrent {
+            doc_id: snap.doc_id.clone(),
+            snap_id: snap.snap_id.clone(),
+            password: None,
+        };
+        app.app.backup_center.open_window(None, true, 0);
+        app.app.backup_center.set_worker_paused_for_test(Some(&ctx), true);
+        app.apply_backup_host_effects(&ctx, vec![request()]);
+        assert!(app.app.backup_center.restoring);
+        app.app.backup_center.close_window();
+        app.sel = (0, 1);
+        app.sel_end = app.sel;
+        app.begin_edit(Some("30".into()));
+        if !draft {
+            assert!(app.commit_edit(None));
+            assert_ne!(app.doc_gen, before);
+        }
+        let edited_gen = app.doc_gen;
+        app.app.recovery_saved_gen.insert(uid, before);
+        app.app.recovery_inflight_gen.insert(uid, edited_gen);
+        app.app.backup_center.set_worker_paused_for_test(Some(&ctx), false);
+        wait_for_restore(&mut app, &ctx);
+        assert_eq!(app.doc_uid, uid);
+        assert_eq!(app.doc_gen, edited_gen);
+        assert!(app.wb.dirty);
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(if draft { 20. } else { 30. }));
+        assert_eq!(app.editing.as_ref().map(|ed| ed.buf.as_str()), draft.then_some("30"));
+        assert_eq!(app.app.recovery_saved_gen.get(&uid), Some(&before));
+        assert_eq!(app.app.recovery_inflight_gen.get(&uid), Some(&edited_gen));
+        assert!(!app.app.backup_center.restoring);
+        assert!(app.status.contains("已取消恢复"), "{}", app.status);
+        if let Some(p) = &path {
+            assert_eq!(sheetcore::xlsx::load(p).unwrap().sheet(0).value(0, 1), Value::Number(15.));
+            assert!(app.tasks.open_rx.is_none());
+        } else if !draft {
+            // A fresh confirmation, with no intervening edit, must still restore normally.
+            app.apply_backup_host_effects(&ctx, vec![request()]);
+            wait_for_restore(&mut app, &ctx);
+            assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(10.));
+            assert!(!app.app.recovery_saved_gen.contains_key(&uid));
+            assert!(!app.app.recovery_inflight_gen.contains_key(&uid));
+        }
+    }
+}
+
+#[test]
+fn restore_rechecks_document_after_disk_commit() {
+    let env = TestEnv::new("backup-restore-late-receipt");
+    let ctx = egui::Context::default();
+    let vault = Vault::open(storage_root().unwrap()).unwrap();
+    let mut app = crate::SheetApp::new_with_context(&ctx, None);
+    app.workspace.has_open_workbook = true;
+    app.workspace.show_start = false;
+    app.doc.collab.auto_share = false;
+    app.app.autosave = false;
+    let uid = app.doc_uid;
+    let path = env.path("current.xlsx");
+    let snap = capture_history(&vault, uid, Some(&path), &make_sample_book(10., "旧"));
+    sheetcore::xlsx::save_atomic(&path, &make_sample_book(20., "当前")).unwrap();
+    app.wb = sheetcore::xlsx::load(&path).unwrap();
+    app.apply_backup_host_effects(&ctx, vec![BackupHostEffect::RequestRestoreCurrent {
+        doc_id: snap.doc_id.clone(), snap_id: snap.snap_id, password: None,
+    }]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut receipt = None;
+    while app.app.backup_center.is_busy() {
+        let effects = app.app.backup_center.poll_worker(
+            Some(&ctx), Some(snap.doc_id.clone()), Some(path.clone()), &app.app.prefs,
+        );
+        for effect in effects {
+            if matches!(effect, BackupHostEffect::RestoreReloadOnDisk { .. }) {
+                receipt = Some(effect);
+            } else {
+                app.apply_backup_host_effects(&ctx, vec![effect]);
+            }
+        }
+        assert!(Instant::now() < deadline, "disk restore did not drain");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 1), Value::Number(10.));
+    app.sel = (0, 1);
+    app.sel_end = app.sel;
+    app.begin_edit(Some("42".into()));
+    assert!(app.commit_edit(None));
+    let generation = app.doc_gen;
+    app.app.recovery_saved_gen.insert(uid, generation);
+    app.apply_backup_host_effects(&ctx, vec![receipt.expect("missing disk restore receipt")]);
+    assert!(app.tasks.open_rx.is_none());
+    assert!(app.wb.dirty);
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(42.));
+    assert_eq!(app.app.recovery_saved_gen.get(&uid), Some(&generation));
+    assert!(app.status.contains("已保留当前编辑"), "{}", app.status);
+}
+
+#[test]
+fn restore_rechecks_election_after_foreground_approval() {
+    let env = TestEnv::new("backup-restore-late-election");
+    let ctx = egui::Context::default();
+    let prefs = UiPrefs::default();
+    let vault = Vault::open(storage_root().unwrap()).unwrap();
+    let path = env.path("election.xlsx");
+    let snap = capture_history(&vault, 502, Some(&path), &make_sample_book(10., "原版"));
+    sheetcore::xlsx::save_atomic(&path, &make_sample_book(20., "当前")).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let current = sheetcore::xlsx::load(&path).unwrap();
+    let mut state = BackupCenterState::default();
+    assert!(state.dispatch_restore_to_current(
+        Some(&ctx), version(502), "election.xlsx".into(), &current,
+        snap.doc_id.clone(), snap.snap_id, None,
+    ));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let approve = loop {
+        let effects = state.poll_worker(
+            Some(&ctx), Some(snap.doc_id.clone()), Some(path.clone()), &prefs,
+        );
+        if let Some(BackupHostEffect::CheckRestoreWrite { approve, .. }) = effects.into_iter().next() {
+            break approve;
+        }
+        assert!(state.is_busy() && Instant::now() < deadline, "missing foreground check");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let session = "backup-restore-election-during-approval";
+    assert!(crate::session_lock::claim_election_for(&path, session));
+    approve.send(()).unwrap();
+    let effects = poll_until_idle(
+        &mut state, &ctx, Some(snap.doc_id.clone()), Some(path.clone()), &prefs,
+    );
+    crate::session_lock::release_election_for(&path, session);
+    assert!(effects.iter().any(|e| matches!(e,
+        BackupHostEffect::StatusMessage(s) if s.contains("已阻止") && s.contains("已保留恢复前保护快照")
+    )));
+    assert!(!effects.iter().any(|e| matches!(e, BackupHostEffect::RestoreReloadOnDisk { .. })));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(vault.list_snapshots(&snap.doc_id).unwrap().iter()
+        .any(|s| s.trigger == BackupTrigger::PreRestore));
+}
+
+#[test]
+fn restore_only_closes_center_and_reports_copy_for_accepted_result() {
+    let env = TestEnv::new("backup-restore-copy-feedback");
+    let ctx = egui::Context::default();
+    let vault = Vault::open(storage_root().unwrap()).unwrap();
+    for switch in [true, false] {
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.doc.collab.auto_share = false;
+        app.app.autosave = false;
+        app.app.prefs.backup_enabled = false;
+        // A historical .xlsx for a current .xlsm must open a detached copy.
+        let path = env.path(&format!("original-{switch}.xlsm"));
+        let snap = capture_history(&vault, app.doc_uid, Some(&path), &make_sample_book(10., "旧"));
+        sheetcore::xlsx::save_atomic(&path, &make_sample_book(20., "当前")).unwrap();
+        app.wb = sheetcore::xlsx::load(&path).unwrap();
+        app.app.backup_center.open_window(None, true, 0);
+        app.app.backup_center.set_worker_paused_for_test(Some(&ctx), true);
+        app.apply_backup_host_effects(&ctx, vec![BackupHostEffect::RequestRestoreCurrent {
+            doc_id: snap.doc_id, snap_id: snap.snap_id, password: None,
+        }]);
+        assert!(app.app.backup_center.restoring);
+        if switch {
+            app.app.backup_center.close_window();
+            app.open_in_new_tab(PathBuf::new());
+            app.app.backup_center.open_window(None, true, 0);
+        }
+        let uid = app.doc_uid;
+        let count = app.workspace.tabs.len();
+        app.app.backup_center.set_worker_paused_for_test(Some(&ctx), false);
+        wait_for_restore(&mut app, &ctx);
+        assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 1), Value::Number(20.));
+        if switch {
+            assert!(app.app.backup_center.open);
+            assert_eq!(app.doc_uid, uid);
+            assert_eq!(app.workspace.tabs.len(), count);
+            assert_eq!(app.status, super::RESTORE_CHANGED);
+        } else {
+            assert!(!app.app.backup_center.open);
+            assert_eq!(app.workspace.tabs.len(), count + 1);
+            assert!(app.wb.path.is_none());
+            assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(10.));
+            assert!(app.status.contains("已在新标签打开历史备份副本"), "{}", app.status);
+        }
+    }
 }

@@ -107,10 +107,21 @@ pub(crate) struct TimedBackupCandidate<'a> {
     pub(crate) opening_or_saving: bool,
 }
 
+/// 恢复只对确认时的这一版工作簿有效。相同路径重开、原地替换和普通编辑都能使确认失效。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RestoreVersion {
+    pub(crate) doc_uid: u64,
+    pub(crate) wb_epoch: u64,
+    pub(crate) doc_gen: u64,
+}
+
+pub(crate) const RESTORE_CHANGED: &str =
+    "工作簿已切换、修改或正在处理其他操作，已取消恢复。可在备份中心重新选择快照或在新标签打开副本。";
+
 /// 渲染帧传给 `BackupCenterState` 的当前活动文档窄只读信息。
 pub(crate) struct ActiveDocContext<'a> {
     pub(crate) has_active_doc: bool,
-    pub(crate) doc_uid: u64,
+    pub(crate) version: RestoreVersion,
     pub(crate) title: String,
     pub(crate) path: Option<PathBuf>,
     pub(crate) is_collab: bool,
@@ -129,19 +140,26 @@ pub(crate) enum BackupHostEffect {
     SavePrefs(BackupSettingsView),
     OpenNewTab {
         title: String,
+        status_msg: String,
+        restored_from: Option<(RestoreVersion, PathBuf)>,
         #[allow(dead_code)]
         snap_id: String,
         book: Box<Workbook>,
     },
+    CheckRestoreWrite {
+        version: RestoreVersion,
+        path: PathBuf,
+        approve: std::sync::mpsc::Sender<()>,
+    },
     RestoreReloadOnDisk {
-        doc_uid: u64,
+        version: RestoreVersion,
         path: PathBuf,
         #[allow(dead_code)]
         pre_restore_snap_id: String,
         password: Option<String>,
     },
     RestoreReplaceInMemory {
-        doc_uid: u64,
+        version: RestoreVersion,
         book: Box<Workbook>,
         #[allow(dead_code)]
         pre_restore_snap_id: String,
@@ -212,6 +230,9 @@ pub(crate) struct BackupCenterState {
     /// 缓存的备份库文档与快照列表。
     docs: Vec<BackupDocItem>,
     current_doc_id_cached: Option<String>,
+    catalog_generation: u64,
+    displayed_version: Option<RestoreVersion>,
+    restoring: bool,
     current_doc_snapshots: Vec<BackupSnapshotItem>,
     current_legacy_map: HashMap<String, (PathBuf, timeline::Version)>,
     selected_doc_snapshots: Vec<BackupSnapshotItem>,
@@ -254,6 +275,9 @@ impl Default for BackupCenterState {
             last_backup_error: None,
             docs: Vec::new(),
             current_doc_id_cached: None,
+            catalog_generation: 0,
+            displayed_version: None,
+            restoring: false,
             current_doc_snapshots: Vec::new(),
             current_legacy_map: HashMap::new(),
             selected_doc_snapshots: Vec::new(),
@@ -317,6 +341,7 @@ impl BackupCenterState {
 
     pub(crate) fn close_window(&mut self) {
         self.open = false;
+        self.catalog_generation = self.catalog_generation.wrapping_add(1);
         if self.ui_state.recent_search_doc.take().is_some() {
             self.ui_state.search_query.clear();
         }
@@ -471,6 +496,16 @@ impl BackupCenterState {
         }
     }
 
+    fn clear_current_snapshots(&mut self) {
+        self.current_doc_snapshots.clear();
+        self.current_legacy_map.clear();
+        self.ui_state.selected_snap_key = None;
+        self.ui_state.preview_password.clear();
+        self.ui_state.clear_confirmations();
+        self.preview = None;
+        self.clear_unlocked_passwords();
+    }
+
     /// 触发一次完整的备份库目录与快照刷新。
     pub(crate) fn trigger_refresh(
         &mut self,
@@ -481,14 +516,16 @@ impl BackupCenterState {
     ) {
         self.needs_refresh = false;
         if self.current_doc_id_cached != active_doc_id {
-            self.clear_unlocked_passwords();
+            self.clear_current_snapshots();
             self.current_doc_id_cached = active_doc_id.clone();
         }
+        self.catalog_generation = self.catalog_generation.wrapping_add(1);
         let selected_doc_id = self.ui_state.selected_doc_id.clone();
         let policy = retention_policy_from_prefs(prefs);
         self.dispatch(
             ctx,
             BackupWorkerCmd::RefreshCatalog {
+                generation: self.catalog_generation,
                 active_doc_id,
                 active_path,
                 selected_doc_id,
@@ -816,28 +853,42 @@ impl BackupCenterState {
     pub(crate) fn dispatch_restore_to_current(
         &mut self,
         ctx: Option<&egui::Context>,
-        current_doc_uid: u64,
+        version: RestoreVersion,
         current_title: String,
         current_wb: &Workbook,
         target_doc_id: String,
         target_snap_id: String,
         password: Option<String>,
     ) -> bool {
-        let (current_doc_key, _) = doc_key_and_id(current_doc_uid, current_wb.path.as_deref());
+        if self.restoring || doc_key_and_id(version.doc_uid, current_wb.path.as_deref()).1 != target_doc_id {
+            self.set_feedback("正在恢复其他快照，或所选快照不属于当前工作簿，请刷新后重试。", true);
+            return false;
+        }
+        // 在批准时绑定文件基线。摘要解析与文件校验留在后台，不能等任务出队后再取基线。
+        let save_target = match current_wb.path.as_deref()
+            .map(|p| sheetcore::xlsx::SaveTarget::prepare_deferred(current_wb, p))
+            .transpose()
+        {
+            Ok(target) => target.map(Box::new),
+            Err(err) => {
+                self.set_feedback(format!("无法核验恢复目标，已取消恢复。{err:#}"), true);
+                return false;
+            }
+        };
         self.set_feedback("正在创建恢复前保护快照并校验历史版本…", false);
-        self.dispatch(
+        self.restoring = self.dispatch(
             ctx,
             BackupWorkerCmd::RestoreToCurrentDoc {
-                current_doc_uid,
-                current_doc_key,
+                version,
+                save_target,
                 current_title,
-                current_path: current_wb.path.clone(),
                 current_book: Box::new(current_wb.clone()),
                 target_doc_id,
                 target_snap_id,
                 password,
             },
-        )
+        );
+        self.restoring
     }
 
     /// 启动快照导出至目标路径。
@@ -1111,7 +1162,13 @@ impl BackupCenterState {
         };
         let mut should_refresh = false;
         for res in results {
-            self.pending_jobs = self.pending_jobs.saturating_sub(1);
+            // 写盘前的复核不会结束任务，仍需等待写入回执。
+            if !matches!(res, BackupWorkerResult::CheckRestoreWrite { .. }) {
+                self.pending_jobs = self.pending_jobs.saturating_sub(1);
+            }
+            if matches!(res, BackupWorkerResult::RestoreToCurrentReady { .. }) {
+                self.restoring = false;
+            }
             match res {
                 BackupWorkerResult::CapturedWorkbook {
                     doc_uid,
@@ -1209,6 +1266,7 @@ impl BackupCenterState {
                     }
                 },
                 BackupWorkerResult::CatalogLoaded {
+                    generation,
                     docs,
                     current_doc_id,
                     current_snaps,
@@ -1219,8 +1277,10 @@ impl BackupCenterState {
                     usage,
                     error,
                 } => {
+                    if self.catalog_generation != generation || current_doc_id != active_doc_id {
+                        continue;
+                    }
                     self.docs = docs;
-                    self.current_doc_id_cached = current_doc_id;
                     self.current_doc_snapshots = current_snaps;
                     self.current_legacy_map = current_legacy
                         .into_iter()
@@ -1255,6 +1315,11 @@ impl BackupCenterState {
                     }
                 }
                 BackupWorkerResult::PreviewLoaded(data) => {
+                    if !self.preview.as_ref().is_some_and(|p| {
+                        p.loading && p.doc_id == data.doc_id && p.snap_id == data.snap_id
+                    }) {
+                        continue;
+                    }
                     if !data.needs_password && data.error.is_none() {
                         if let Some((d, s, pw)) = self.pending_preview_password.take() {
                             if d == data.doc_id && s == data.snap_id {
@@ -1278,7 +1343,9 @@ impl BackupCenterState {
                     Ok(book) => {
                         self.close_window();
                         effects.push(BackupHostEffect::OpenNewTab {
+                            status_msg: format!("已打开历史备份副本：{title}"),
                             title,
+                            restored_from: None,
                             snap_id,
                             book,
                         });
@@ -1311,51 +1378,55 @@ impl BackupCenterState {
                         effects.push(BackupHostEffect::StatusMessage(err));
                     }
                 },
+                BackupWorkerResult::CheckRestoreWrite { version, path, approve } => {
+                    if active_path.as_ref() == Some(&path)
+                        && active_doc_id.as_ref() == Some(&doc_id_for_path(&path))
+                    {
+                        effects.push(BackupHostEffect::CheckRestoreWrite { version, path, approve });
+                    }
+                }
                 BackupWorkerResult::RestoreToCurrentReady {
+                    version,
                     doc_id,
                     snap_id,
                     result,
                 } => match result {
                     Ok(RestorePayload::ReloadOnDisk {
-                        doc_uid,
                         path,
                         pre_restore_snap_id,
                         password,
                     }) => {
-                        self.close_window();
                         effects.push(BackupHostEffect::RestoreReloadOnDisk {
-                            doc_uid,
+                            version,
                             path,
                             pre_restore_snap_id,
                             password,
                         });
                     }
                     Ok(RestorePayload::ReplaceInMemory {
-                        doc_uid,
                         book,
                         pre_restore_snap_id,
                     }) => {
-                        self.close_window();
                         effects.push(BackupHostEffect::RestoreReplaceInMemory {
-                            doc_uid,
+                            version,
                             book,
                             pre_restore_snap_id,
                         });
                     }
                     Ok(RestorePayload::OpenDetachedCopy {
+                        path,
                         title,
                         book,
                         pre_restore_snap_id: _,
                         status_msg,
                     }) => {
-                        self.close_window();
-                        self.set_feedback(status_msg.clone(), false);
                         effects.push(BackupHostEffect::OpenNewTab {
                             title,
+                            status_msg,
+                            restored_from: Some((version, path)),
                             snap_id,
                             book,
                         });
-                        effects.push(BackupHostEffect::StatusMessage(status_msg));
                     }
                     Err(LoadSnapError::NeedsPassword) => {
                         self.unlocked_password = None;
@@ -1472,11 +1543,15 @@ impl BackupCenterState {
                     }
                 },
                 BackupWorkerResult::WorkerPanicked {
+                    restoring,
                     capture_doc_uid,
                     capture_id,
                     post_save_doc_id,
                     message,
                 } => {
+                    if restoring {
+                        self.restoring = false;
+                    }
                     if let Some(uid) = capture_doc_uid {
                         self.finish_inflight_capture(capture_id, uid);
                         if let Some(cid) = capture_id
@@ -1512,7 +1587,18 @@ impl BackupCenterState {
         }
         let active_doc_id = active
             .has_active_doc
-            .then(|| doc_key_and_id(active.doc_uid, active.path.as_deref()).1);
+            .then(|| doc_key_and_id(active.version.doc_uid, active.path.as_deref()).1);
+        let version = active.has_active_doc.then_some(active.version);
+        if self.displayed_version != version {
+            self.ui_state.clear_confirmations();
+            if self.displayed_version.is_some_and(|prev| {
+                prev.doc_uid != active.version.doc_uid || prev.wb_epoch != active.version.wb_epoch
+            }) {
+                self.clear_current_snapshots();
+                self.needs_refresh = true;
+            }
+            self.displayed_version = version;
+        }
         if self.needs_refresh || self.current_doc_id_cached != active_doc_id {
             self.trigger_refresh(
                 Some(ctx),
@@ -1575,7 +1661,7 @@ impl BackupCenterState {
             active_doc_title: active.title.clone(),
             active_doc_path_ext,
             active_doc_is_collab: active.is_collab,
-            active_doc_busy: active.is_busy,
+            active_doc_busy: active.is_busy || self.restoring,
             active_doc_is_signed: active.is_signed,
             active_doc_requires_modify_password: active.requires_modify_password,
             active_doc_is_encrypted: active.is_encrypted,
@@ -1615,6 +1701,8 @@ impl BackupCenterState {
                 }
                 BackupCenterAction::SelectDoc(doc_id) => {
                     self.ui_state.selected_doc_id = Some(doc_id.clone());
+                    self.selected_doc_snapshots.clear();
+                    self.selected_legacy_map.clear();
                     self.ui_state.selected_snap_key = None;
                     self.ui_state.clear_confirmations();
                     self.clear_unlocked_passwords();
@@ -1703,6 +1791,16 @@ impl BackupCenterState {
                     );
                 }
                 BackupCenterAction::RestoreToCurrentDoc { doc_id, snap_id } => {
+                    if self.restoring
+                        || !active.has_active_doc
+                        || self.displayed_version != Some(active.version)
+                        || active_doc_id.as_ref() != Some(&doc_id)
+                        || !self.current_doc_snapshots.iter().chain(&self.selected_doc_snapshots)
+                            .any(|s| s.doc_id == doc_id && s.snap_id == snap_id && !s.is_legacy_clv && !s.corrupted)
+                    {
+                        self.set_feedback(RESTORE_CHANGED, true);
+                        continue;
+                    }
                     let pw = (!self.ui_state.preview_password.is_empty())
                         .then(|| self.ui_state.preview_password.clone())
                         .or_else(|| self.cached_password_for(&doc_id, &snap_id));

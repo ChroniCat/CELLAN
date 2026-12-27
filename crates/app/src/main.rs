@@ -3937,6 +3937,46 @@ impl SheetApp {
         }
     }
 
+    fn backup_restore_version(&self) -> backup_center::RestoreVersion {
+        backup_center::RestoreVersion {
+            doc_uid: self.doc_uid,
+            wb_epoch: self.workspace.wb_epoch,
+            doc_gen: self.doc_gen,
+        }
+    }
+
+    fn backup_restore_collaborating(&self) -> bool {
+        self.net.is_some()
+            || self.doc.collab.room_lost
+            || self.shared_source_requires_host()
+            || self.doc.collab.awaiting_initial_discovery
+            || self.doc.collab.pending_host_start.is_some()
+            || self.doc.collab.ready_host_start.is_some()
+    }
+
+    fn backup_restore_busy(&self) -> bool {
+        self.tasks.has_io() || self.tasks.busy || self.tasks.has_unfinished_edit()
+            || self.pivot_ui.bg_rx.is_some()
+    }
+
+    // 暂存完成和结果回到前台时各复核一次。此处不能提交或取消恢复期间新输入的草稿。
+    fn accepts_backup_restore(
+        &self,
+        version: backup_center::RestoreVersion,
+        path: Option<&std::path::Path>,
+    ) -> bool {
+        self.workspace.has_open_workbook
+            && version == self.backup_restore_version()
+            && self.wb.path.as_deref() == path
+            && self.editing.is_none()
+            && self.editor.dv_alert.is_none()
+            && !self.backup_restore_busy()
+            && !self.backup_restore_collaborating()
+            && self.wb.document_signature_source.is_none()
+            && !self.wb.lacks_local_open_password()
+            && !self.wb.file_sharing.as_ref().is_some_and(|f| f.requires_password())
+    }
+
     /// 渲染本地备份中心模态窗口并派发用户动作。
     pub(crate) fn draw_backup_center(&mut self, ctx: &egui::Context) {
         if !self.app.backup_center.open {
@@ -3949,16 +3989,11 @@ impl SheetApp {
         };
         let active = backup_center::ActiveDocContext {
             has_active_doc: self.workspace.has_open_workbook,
-            doc_uid: self.doc_uid,
+            version: self.backup_restore_version(),
             title,
             path: self.wb.path.clone(),
-            is_collab: self.net.is_some()
-                || self.doc.collab.room_lost
-                || self.shared_source_requires_host()
-                || self.doc.collab.awaiting_initial_discovery
-                || self.doc.collab.pending_host_start.is_some()
-                || self.doc.collab.ready_host_start.is_some(),
-            is_busy: self.tasks.has_io() || self.tasks.busy || self.pivot_ui.bg_rx.is_some(),
+            is_collab: self.backup_restore_collaborating(),
+            is_busy: self.backup_restore_busy(),
             is_signed: self.wb.document_signature_source.is_some(),
             requires_modify_password: self
                 .wb
@@ -4130,9 +4165,19 @@ impl SheetApp {
                 }
                 BackupHostEffect::OpenNewTab {
                     title,
+                    status_msg,
+                    restored_from,
                     snap_id: _,
                     book,
                 } => {
+                    if let Some((version, path)) = restored_from {
+                        if !self.accepts_backup_restore(version, Some(&path)) {
+                            self.status = backup_center::RESTORE_CHANGED.into();
+                            recalc_sched::dispose_large_value(book);
+                            continue;
+                        }
+                        self.app.backup_center.close_window();
+                    }
                     let banner = NoticeBanner {
                         level: NoticeLevel::Info,
                         title: format!("已在新标签打开历史备份副本「{title}」"),
@@ -4144,20 +4189,27 @@ impl SheetApp {
                     doc_io::tabs::open_detached_workbook_in_new_tab(
                         self,
                         *book,
-                        format!("已打开历史备份副本：{title}"),
+                        status_msg,
                         Some(banner),
                     );
                 }
+                BackupHostEffect::CheckRestoreWrite { version, path, approve } => {
+                    if self.accepts_backup_restore(version, Some(&path)) {
+                        let _ = approve.send(());
+                    }
+                }
                 BackupHostEffect::RestoreReloadOnDisk {
-                    doc_uid,
+                    version,
                     path,
                     pre_restore_snap_id: _,
                     password,
                 } => {
-                    recovery::retire(self.app.recovery_worker.as_ref(), doc_uid);
-                    self.app.recovery_inflight_gen.remove(&doc_uid);
-                    self.app.recovery_saved_gen.remove(&doc_uid);
-                    if self.doc_uid == doc_uid {
+                    if self.accepts_backup_restore(version, Some(&path)) {
+                        self.app.backup_center.close_window();
+                        let doc_uid = version.doc_uid;
+                        recovery::retire(self.app.recovery_worker.as_ref(), doc_uid);
+                        self.app.recovery_inflight_gen.remove(&doc_uid);
+                        self.app.recovery_saved_gen.remove(&doc_uid);
                         if let Some(pw) = password {
                             self.detach_session_for_navigation();
                             self.doc.collab.room_password.clear();
@@ -4180,19 +4232,24 @@ impl SheetApp {
                             target_doc_uid: None,
                         });
                     } else {
-                        self.status = "历史快照已写回磁盘（恢复前保护快照已保存）".into();
+                        self.status = format!(
+                            "历史快照已写入「{}」。工作簿状态已变化，已保留当前编辑和恢复草稿，请核对后另存。",
+                            path.display()
+                        );
                     }
                     self.app.backup_center.mark_needs_refresh();
                 }
                 BackupHostEffect::RestoreReplaceInMemory {
-                    doc_uid,
+                    version,
                     book,
                     pre_restore_snap_id: _,
                 } => {
-                    recovery::retire(self.app.recovery_worker.as_ref(), doc_uid);
-                    self.app.recovery_inflight_gen.remove(&doc_uid);
-                    self.app.recovery_saved_gen.remove(&doc_uid);
-                    if self.doc_uid == doc_uid {
+                    if self.accepts_backup_restore(version, None) {
+                        self.app.backup_center.close_window();
+                        let doc_uid = version.doc_uid;
+                        recovery::retire(self.app.recovery_worker.as_ref(), doc_uid);
+                        self.app.recovery_inflight_gen.remove(&doc_uid);
+                        self.app.recovery_saved_gen.remove(&doc_uid);
                         let banner = NoticeBanner {
                             level: NoticeLevel::Info,
                             title: "已恢复至选定的历史快照".into(),
@@ -4214,6 +4271,9 @@ impl SheetApp {
                             true,
                             None,
                         );
+                    } else {
+                        self.status = backup_center::RESTORE_CHANGED.into();
+                        recalc_sched::dispose_large_value(book);
                     }
                     self.app.backup_center.mark_needs_refresh();
                 }
@@ -4283,13 +4343,7 @@ impl SheetApp {
                         self.app.backup_center.set_feedback("当前没有已打开的工作簿可恢复", true);
                         continue;
                     }
-                    if self.net.is_some()
-                        || self.doc.collab.room_lost
-                        || self.shared_source_requires_host()
-                        || self.doc.collab.awaiting_initial_discovery
-                        || self.doc.collab.pending_host_start.is_some()
-                        || self.doc.collab.ready_host_start.is_some()
-                    {
+                    if self.backup_restore_collaborating() {
                         self.app.backup_center.set_feedback(
                             "当前文档处于共享协作状态（或正在检测协作状态），禁止直接覆盖恢复；请改用「在新标签打开」",
                             true,
@@ -4337,11 +4391,15 @@ impl SheetApp {
                         );
                         continue;
                     }
-                    if self.tasks.has_io() || self.tasks.busy || self.pivot_ui.bg_rx.is_some() {
+                    if self.backup_restore_busy() {
                         self.app.backup_center.set_feedback(
                             "当前文档正在执行保存、打开或透视表刷新任务，请稍后再恢复",
                             true,
                         );
+                        continue;
+                    }
+                    if backup_center::doc_key_and_id(self.doc_uid, self.wb.path.as_deref()).1 != doc_id {
+                        self.app.backup_center.set_feedback(backup_center::RESTORE_CHANGED, true);
                         continue;
                     }
                     if !self.finish_pending_edit() {
@@ -4351,9 +4409,10 @@ impl SheetApp {
                     let title = self.tab_title(self.workspace.active_tab);
                     let effective_pw = password
                         .or_else(|| self.wb.encryption.as_ref().map(|e| e.password.clone()));
+                    let version = self.backup_restore_version();
                     self.app.backup_center.dispatch_restore_to_current(
                         Some(ctx),
-                        self.doc_uid,
+                        version,
                         title,
                         &self.wb,
                         doc_id,

@@ -8167,6 +8167,7 @@ fn ocr_c1_open_base_hash_matches_bound_digest_plain_encrypted_and_xls() {
 #[test]
 fn ocr_c2_backup_worker_blocks_restore_for_foreign_host_fresh_election_and_external_edit() {
     let env = crate::test_env::TestEnv::new("ocr-c2-backup-restore");
+    let version = crate::backup_center::RestoreVersion { doc_uid: 501, wb_epoch: 1, doc_gen: 0 };
     let ctx = egui::Context::default();
     let prefs = ui_prefs::UiPrefs::default();
     let shared = env.path("shared_backup.xlsx");
@@ -8180,7 +8181,17 @@ fn ocr_c2_backup_worker_blocks_restore_for_foreign_host_fresh_election_and_exter
         let mut all = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            all.extend(st.poll_worker(Some(&ctx), doc_id.clone(), Some(shared.clone()), &prefs));
+            for effect in st.poll_worker(Some(&ctx), doc_id.clone(), Some(shared.clone()), &prefs) {
+                if let crate::backup_center::BackupHostEffect::CheckRestoreWrite {
+                    version: requested, path, approve,
+                } = effect {
+                    assert_eq!(requested, version);
+                    assert_eq!(path, shared);
+                    approve.send(()).unwrap();
+                } else {
+                    all.push(effect);
+                }
+            }
             if !st.is_busy() {
                 break;
             }
@@ -8216,7 +8227,7 @@ fn ocr_c2_backup_worker_blocks_restore_for_foreign_host_fresh_election_and_exter
     session_lock::write_session(&shared, &addr, "host-a", "sess-foreign-c2", 100).unwrap();
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
-        501,
+        version,
         "shared_backup.xlsx".into(),
         &wb_v2,
         doc_id.clone(),
@@ -8255,7 +8266,7 @@ fn ocr_c2_backup_worker_blocks_restore_for_foreign_host_fresh_election_and_exter
     assert!(session_lock::has_fresh_election(&shared));
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
-        501,
+        version,
         "shared_backup.xlsx".into(),
         &wb_v2,
         doc_id.clone(),
@@ -8293,7 +8304,7 @@ fn ocr_c2_backup_worker_blocks_restore_for_foreign_host_fresh_election_and_exter
     sheetcore::xlsx::save_atomic(&shared, &book(777.0)).unwrap();
     assert!(state.dispatch_restore_to_current(
         Some(&ctx),
-        501,
+        version,
         "shared_backup.xlsx".into(),
         &wb_v2,
         doc_id.clone(),
