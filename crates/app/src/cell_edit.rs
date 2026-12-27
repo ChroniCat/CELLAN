@@ -339,8 +339,39 @@ impl SheetApp {
         }
     }
 
+    /// The title bar and Ctrl+W run before the grid has read the current frame.
+    /// Leave text and composition events for the same editor that normally handles them.
+    pub(crate) fn incoming_cell_text(ctx: &egui::Context) -> bool {
+        ctx.input(|input| input.events.iter().any(|event| match event {
+            egui::Event::Text(text) => text.chars().next().is_some_and(|c| !c.is_control()),
+            egui::Event::Paste(text) => !text.is_empty(),
+            egui::Event::Ime(egui::ImeEvent::Enabled | egui::ImeEvent::Commit(_)) => true,
+            egui::Event::Ime(egui::ImeEvent::Preedit(text)) => !text.is_empty(),
+            _ => false,
+        }))
+    }
+
+    pub(crate) fn defer_close_for_cell_input(
+        &mut self, closes_owner: impl FnOnce(&Self, u64) -> bool,
+    ) -> bool {
+        if !self.caches.ui_ctx.as_ref().is_some_and(Self::incoming_cell_text)
+            || !closes_owner(self, self.editor.edit_doc_uid.unwrap_or(self.doc_uid))
+        {
+            return false;
+        }
+        // A pointer press outside egui's TextEdit can also collapse an IME selection.
+        // Restore the range before the editor receives the final text.
+        self.restore_editor_focus_after_popup();
+        true
+    }
+
     pub(crate) fn finish_pending_edit(&mut self) -> bool {
         if self.editor.dv_alert.is_none() && let Some(ed) = self.editing.as_mut() {
+            // The text buffer still contains the IME's preedit. Leave the editor and
+            // its composition intact until the existing IME handler receives Commit.
+            if ed.ime_composing {
+                return false;
+            }
             ed.skip_unchanged_formula = ed.spot == EditSpot::FormulaBar;
             self.commit_edit(None);
         }

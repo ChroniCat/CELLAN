@@ -21,7 +21,7 @@ use crate::{
     replace_deps, since_start,
 };
 
-use super::path_checks::{self, DropPlace, Dropped};
+use super::path_checks::{self, DropPlace, Dropped, ImageDropTarget};
 use super::{DocIoHost, tabs, xlinks};
 
 pub(crate) fn open(host: &mut impl DocIoHost) {
@@ -70,6 +70,18 @@ pub(crate) fn drop_shift_held(ctx: &egui::Context) -> bool {
     win_chrome::shift_key_down() || ctx.input(|i| i.modifiers.shift)
 }
 
+/// Discard stale images before a drop can commit an unrelated document's active draft.
+fn discard_stale_images(host: &mut impl DocIoHost) {
+    let (c, _) = host.io_mut();
+    while c.workspace.dropped_images.front().is_some_and(|batch| !batch.target.is_current(&c)) {
+        c.workspace.dropped_images.pop_front();
+        *c.status = path_checks::stale_image_message();
+        if c.workspace.dropped_images.is_empty() && c.workspace.dropped_workbooks.is_empty() {
+            c.workspace.drop_waits_for_edit = false;
+        }
+    }
+}
+
 pub(crate) fn open_dropped_workbooks(host: &mut impl DocIoHost, ctx: &egui::Context) {
     if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
         // Windows OLE DragOver 不派发 CursorMoved，悬停期间低频重绘以实时跟踪目标单元格与 Shift 状态
@@ -83,16 +95,7 @@ pub(crate) fn open_dropped_workbooks(host: &mut impl DocIoHost, ctx: &egui::Cont
             c.workspace.has_open_workbook && !c.workspace.show_start && !*a.backstage
         };
         let cell = if grid_active { pos.and_then(|p| host.grid_cell_at_pos(p)) } else { None };
-        let place = {
-            let (c, _) = host.io_mut();
-            DropPlace {
-                pos,
-                cell,
-                embed_in_cell: drop_shift_held(ctx),
-                doc_uid: *c.doc_uid,
-                sheet_idx: *c.sheet_idx,
-            }
-        };
+        let place = DropPlace::capture(host, pos, cell, drop_shift_held(ctx));
         let paths: Vec<_> = dropped.into_iter().filter_map(|file| file.path).collect();
         if paths.iter().all(|path| path_checks::is_quick(path)) {
             take_drop(host, ctx, Dropped::sort(paths), place);
@@ -101,6 +104,7 @@ pub(crate) fn open_dropped_workbooks(host: &mut impl DocIoHost, ctx: &egui::Cont
         }
     }
     path_checks::poll(host, ctx);
+    discard_stale_images(host);
     let modal_blocked = host.is_modal_blocking_open()
         || host.has_sort_warn_dlg()
         || host.io_mut().0.tasks.open_path.is_some();
@@ -115,22 +119,31 @@ pub(crate) fn open_dropped_workbooks(host: &mut impl DocIoHost, ctx: &egui::Cont
     if host.io_mut().0.workspace.drop_waits_for_edit && host.is_editing() {
         return;
     }
-    if host.is_editing() && !host.finish_pending_edit() {
-        host.io_mut().0.workspace.drop_waits_for_edit = true;
-        return;
+    if host.is_editing() {
+        // 取引用时显示的是另一张表。提交编辑会切回原表，拖图不应代替用户提交公式。
+        if !host.is_on_edit_origin() && !host.io_ref().0.workspace.dropped_images.is_empty() {
+            host.io_mut().0.workspace.drop_waits_for_edit = true;
+            return;
+        }
+        if !host.finish_pending_edit() {
+            host.io_mut().0.workspace.drop_waits_for_edit = true;
+            return;
+        }
+        discard_stale_images(host);
     }
     host.io_mut().0.workspace.drop_waits_for_edit = false;
     let next_img = host.io_mut().0.workspace.dropped_images.pop_front();
     if let Some(batch) = next_img {
-        if !host.io_mut().0.workspace.has_open_workbook {
-            new_document(host);
-        }
-        let anchor = {
-            let (c, a) = host.io_mut();
-            c.workspace.show_start = false;
-            *a.backstage = false;
-            batch.target.unwrap_or(*c.sel)
+        let anchor = match batch.target {
+            ImageDropTarget::Sheet { anchor, .. } => anchor,
+            ImageDropTarget::NewWorkbook { .. } => {
+                new_document(host);
+                *host.io_mut().0.sel
+            }
         };
+        let (c, a) = host.io_mut();
+        c.workspace.show_start = false;
+        *a.backstage = false;
         if batch.embed_in_cell {
             host.insert_cell_image_files_at(&batch.paths, anchor);
         } else {
@@ -173,18 +186,18 @@ pub(super) fn take_drop(
                 }
             }
         }
+        let (c, _) = host.io_mut();
         if !dropped_images.is_empty() {
-            host.io_mut()
-                .0
-                .workspace
-                .dropped_images
-                .push_back(PendingImageDrop {
+            if let Some(target) = place.image_target.filter(|target| target.is_current(&c)) {
+                c.workspace.dropped_images.push_back(PendingImageDrop {
                     paths: dropped_images,
-                    target: place.cell,
+                    target,
                     embed_in_cell: place.embed_in_cell,
                 });
+            } else {
+                *c.status = path_checks::stale_image_message();
+            }
         }
-        let (c, _) = host.io_mut();
         for (path, exists) in dropped_files {
             let supported = path
                 .extension()

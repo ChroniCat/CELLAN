@@ -1,0 +1,19 @@
+# Selection, delayed file operations, filtering and file round trips
+app-bin clipboard::foreign::tests::delayed_excel_parse_uses_request_selection_and_preserves_later_ctrl_selection
+app-bin clipboard::sparse::tests::async_html_and_xml_keep_original_extra_ranges_and_later_navigation
+app-bin doc_io::path_checks::tests::async_image_drop_rejects_shifted_target_and_keeps_workbooks
+app-bin doc_io::path_checks::tests::queued_image_drop_rechecks_structure_and_sort_before_writing
+app-bin doc_io::path_checks::tests::queued_image_drop_does_not_commit_another_tabs_draft
+app-bin doc_io::path_checks::tests::queued_image_drop_keeps_original_selection_and_start_page_behavior
+app-bin doc_io::tabs::close_edit_tests::title_close_and_middle_click_commit_first_draft_before_save_prompt
+app-bin doc_io::tabs::close_edit_tests::invalid_draft_blocks_tab_and_batch_close_before_any_sibling_is_removed
+app-bin doc_io::tabs::close_edit_tests::closing_other_tabs_keeps_drafts_bound_to_their_edit_origin
+app-bin doc_io::tabs::close_edit_tests::ctrl_w_yields_to_text_and_new_ime_events_in_the_same_frame
+app-bin doc_io::tabs::close_edit_tests::title_buttons_wait_for_text_delivered_on_release
+app-bin doc_io::tabs::close_edit_tests::title_buttons_accept_text_delivered_on_press
+app-bin doc_io::tabs::close_edit_tests::title_buttons_keep_ime_selection_during_click
+app-bin doc_io::tabs::close_edit_tests::close_input_guard_leaves_context_menu_grid_and_tab_selection_alone
+app-bin doc_io::tabs::close_edit_tests::close_waits_for_ime_commit_then_accepts_the_finished_text
+core-lib sort_filter::tests::advanced_filter_rejects_unknown_criteria_before_copy_or_hide
+core-lib sort_filter::tests::advanced_filter_keeps_empty_criteria_formula_values_and_unique_only
+app-bin perf_stalls_tests::advanced_filter_rejects_unknown_headers_without_editing_in_both_dialog_paths

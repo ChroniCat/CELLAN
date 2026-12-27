@@ -4720,6 +4720,24 @@ impl SheetApp {
                                 if was_dragging { Sense::hover() } else { Sense::click() },
                             ))
                         };
+                        // egui 在按下鼠标时让输入框失焦，关闭请求要等到松开才发出。
+                        // 保留原编辑框的焦点，确保这段时间到达的文本和输入法上屏仍归它处理。
+                        if item.active && !self.chrome.dialog_modal && !item.pinned
+                            && let Some(ed) = self.editing.as_ref()
+                            && self.editor.edit_doc_uid.unwrap_or(self.doc_uid) == item.uid
+                            && ((cr.as_ref().is_some_and(|r| r.is_pointer_button_down_on() || r.clicked())
+                                && ctx.input(|i| i.pointer.primary_pressed()))
+                                || ((tr.is_pointer_button_down_on() || tr.middle_clicked())
+                                    && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle))
+                                    && !self.can_switch_target_for_formula_ref()
+                                    && self.editor.wiz_pick.is_none()))
+                        {
+                            let editor = match ed.spot {
+                                crate::EditSpot::Grid => "grid_edit",
+                                crate::EditSpot::FormulaBar => "fx_edit",
+                            };
+                            ui_kit::EditField::keep_focus_on_press(ctx, egui::Id::new(editor));
+                        }
                         if can_drag && tr.drag_started_by(egui::PointerButton::Primary) {
                             let start_px = press_origin
                                 .or_else(|| tr.interact_pointer_pos())

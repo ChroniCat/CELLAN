@@ -7,7 +7,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use eframe::egui;
 
-use super::DocIoHost;
+use super::{DocIoCore, DocIoHost};
+use crate::bg_gate::CoordGate;
 use crate::{canvas_objects, recent, single_instance};
 
 /// Look-ups that are still running, and the last answer for a text file.
@@ -37,10 +38,84 @@ impl PathChecks {
 #[derive(Clone, Copy)]
 pub(super) struct DropPlace {
     pub(super) pos: Option<egui::Pos2>,
-    pub(super) cell: Option<(u32, u32)>,
+    pub(super) image_target: Option<ImageDropTarget>,
     pub(super) embed_in_cell: bool,
     pub(super) doc_uid: u64,
     pub(super) sheet_idx: usize,
+}
+
+/// Keep the original sheet and fallback selection across both file lookup and modal delays.
+#[derive(Clone, Copy)]
+pub(crate) enum ImageDropTarget {
+    NewWorkbook { doc_uid: u64 },
+    Sheet {
+        gate: CoordGate,
+        anchor: (u32, u32),
+        cells: Option<u64>,
+        embedded_layout: Option<(u64, u64)>,
+    },
+}
+
+impl DropPlace {
+    pub(super) fn capture(
+        host: &mut impl DocIoHost,
+        pos: Option<egui::Pos2>,
+        cell: Option<(u32, u32)>,
+        embed_in_cell: bool,
+    ) -> Self {
+        // Sorting changes cell contents without necessarily changing the structural epoch.
+        // A floating picture may wait for a draft already in progress to be corrected and saved.
+        let check_cells = embed_in_cell || !host.is_editing();
+        let (c, _) = host.io_mut();
+        let (doc_uid, sheet_idx) = (*c.doc_uid, *c.sheet_idx);
+        let image_target = if c.workspace.has_open_workbook {
+            CoordGate::sheet(doc_uid, c.wb, sheet_idx).map(|gate| {
+                let sheet = c.wb.sheet(sheet_idx);
+                ImageDropTarget::Sheet {
+                    gate,
+                    anchor: cell.unwrap_or(*c.sel),
+                    cells: check_cells.then(|| sheet.cell_revision()),
+                    embedded_layout: embed_in_cell.then(|| cell_image_layout(sheet)),
+                }
+            })
+        } else {
+            Some(ImageDropTarget::NewWorkbook { doc_uid })
+        };
+        Self { pos, image_target, embed_in_cell, doc_uid, sheet_idx }
+    }
+}
+
+// Embedded pictures are written to merge anchors on consecutive visible rows.
+fn cell_image_layout(sheet: &sheetcore::Sheet) -> (u64, u64) {
+    (sheet.merges_revision(), sheet.rows.zero_size_revision())
+}
+
+impl ImageDropTarget {
+    pub(super) fn is_current(self, c: &DocIoCore<'_>) -> bool {
+        match self {
+            Self::NewWorkbook { doc_uid } => {
+                !c.workspace.has_open_workbook && *c.doc_uid == doc_uid
+            }
+            Self::Sheet { gate, cells, embedded_layout, .. } => {
+                if !c.workspace.has_open_workbook
+                    || gate.matches_sheet(*c.doc_uid, c.wb) != Some(*c.sheet_idx)
+                {
+                    return false;
+                }
+                let sheet = c.wb.sheet(*c.sheet_idx);
+                cells.is_none_or(|rev| sheet.cell_revision() == rev)
+                    && embedded_layout.is_none_or(|layout| cell_image_layout(sheet) == layout)
+            }
+        }
+    }
+}
+
+pub(super) fn stale_image_message() -> String {
+    crate::i18n::pick(
+        "目标工作表或内容已改变，图片没有插入，请重新拖入",
+        "The target sheet or its contents changed. Drop the pictures again.",
+    )
+    .into()
 }
 
 /// Dropped paths by kind. A file carries whether it exists.
@@ -151,11 +226,7 @@ pub(super) fn poll(host: &mut impl DocIoHost, ctx: &egui::Context) {
         }
         super::open::take_drop(host, ctx, dropped, place);
         if refused {
-            *host.io_mut().0.status = crate::i18n::pick(
-                "已切换到其他工作表，图片没有插入，请重新拖入",
-                "You switched to another sheet, so the pictures were not inserted. Drop them again",
-            )
-            .into();
+            *host.io_mut().0.status = stale_image_message();
         }
     }
 }
@@ -214,6 +285,162 @@ mod tests {
             sheetcore::Cell { value: sheetcore::Value::Number(value), formula: None },
         );
         sheetcore::xlsx::save_atomic(path, &wb).unwrap();
+    }
+
+    fn picture(env: &TestEnv) -> PathBuf {
+        let path = env.path("drop.png");
+        image::RgbImage::from_pixel(3, 3, image::Rgb([252, 0, 0])).save(&path).unwrap();
+        path
+    }
+
+    fn drop_sheet() -> Box<SheetApp> {
+        let mut app = app();
+        app.workspace.has_open_workbook = true;
+        app.doc.collab.auto_share = false;
+        for row in [2, 3] {
+            app.wb.sheet_mut(0).set(row, 2, sheetcore::Cell {
+                value: sheetcore::Value::Number(f64::from(row + 1)),
+                formula: None,
+            });
+        }
+        app
+    }
+
+    fn queue_image(app: &mut SheetApp, path: &Path, embed: bool) {
+        let place = DropPlace::capture(app, None, None, embed);
+        let dropped = Dropped::sort(vec![path.to_owned()]);
+        super::super::open::take_drop(app, &egui::Context::default(), dropped, place);
+        app.chrome.dialog_modal = true;
+        frame(app, Vec::new());
+        assert_eq!(app.workspace.dropped_images.len(), 1);
+        app.chrome.dialog_modal = false;
+    }
+
+    #[test]
+    fn async_image_drop_rejects_shifted_target_and_keeps_workbooks() {
+        let env = TestEnv::new("drop-image-async-shift");
+        let mut app = drop_sheet();
+        let file = env.path("other.xlsx");
+        book(&file, 12.0);
+        let place = DropPlace::capture(&mut *app, None, Some((3, 2)), true);
+        sort_drop(&mut *app, vec![picture(&env), file.clone()], place);
+        app.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
+        let before = (app.doc_gen, app.undo.depth());
+        // Poll only classification, before the queue consumer gets a chance to reject the batch.
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !app.workspace.path_checks.drops.is_empty() {
+            assert!(Instant::now() < deadline, "{}", app.status);
+            std::thread::sleep(Duration::from_millis(5));
+            poll(&mut *app, &ctx);
+        }
+        assert!(app.workspace.dropped_images.is_empty());
+        assert_eq!(app.workspace.dropped_workbooks, [file]);
+        assert!(app.status.contains("重新拖入"), "{}", app.status);
+        assert_eq!(app.wb.sheet(0).value(3, 2), sheetcore::Value::Number(3.0));
+        assert_eq!(app.wb.sheet(0).value(4, 2), sheetcore::Value::Number(4.0));
+        assert!(app.wb.cell_images.is_empty());
+        assert_eq!((app.doc_gen, app.undo.depth()), before);
+    }
+
+    #[test]
+    fn queued_image_drop_rechecks_structure_and_sort_before_writing() {
+        let env = TestEnv::new("drop-image-queued-record");
+        let path = picture(&env);
+        let mut app = drop_sheet();
+        app.sel = (3, 2);
+        queue_image(&mut app, &path, true);
+        app.sort_region_data_only((2, 2, 3, 2), 2, false);
+        assert_eq!(app.wb.sheet(0).value(3, 2), sheetcore::Value::Number(3.0));
+        let before = (app.doc_gen, app.undo.depth());
+        frame(&mut app, Vec::new());
+        assert!(app.workspace.dropped_images.is_empty());
+        assert!(app.wb.cell_images.is_empty());
+        assert_eq!(app.wb.sheet(0).value(3, 2), sheetcore::Value::Number(3.0));
+        assert_eq!((app.doc_gen, app.undo.depth()), before);
+
+        queue_image(&mut app, &path, false);
+        app.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
+        let before = (app.doc_gen, app.undo.depth());
+        frame(&mut app, Vec::new());
+        assert!(app.workspace.dropped_images.is_empty());
+        assert!(app.wb.sheet(0).pictures.is_empty());
+        assert_eq!((app.doc_gen, app.undo.depth()), before);
+
+        app.sel = (4, 2);
+        queue_image(&mut app, &path, true);
+        app.wb.sheet_mut(0).merge_range(3, 2, 4, 2);
+        frame(&mut app, Vec::new());
+        assert!(app.workspace.dropped_images.is_empty());
+        assert!(app.wb.cell_images.is_empty());
+        assert_eq!(app.wb.sheet(0).value(3, 2), sheetcore::Value::Number(4.0));
+    }
+
+    #[test]
+    fn queued_image_drop_does_not_commit_another_tabs_draft() {
+        let env = TestEnv::new("drop-image-other-tab");
+        let path = picture(&env);
+        let mut app = drop_sheet();
+        app.wb.sheets.push(sheetcore::Sheet::new("Other"));
+        queue_image(&mut app, &path, false);
+        assert!(app.switch_sheet_view(1));
+        frame(&mut app, Vec::new());
+        assert!(app.workspace.dropped_images.is_empty());
+        assert!(app.wb.sheets.iter().all(|sheet| sheet.pictures.is_empty()));
+
+        queue_image(&mut app, &path, true);
+        let old_uid = app.doc_uid;
+        app.open_in_new_tab(PathBuf::new());
+        assert_ne!(app.doc_uid, old_uid);
+        app.begin_edit(Some("still typing".into()));
+        frame(&mut app, Vec::new());
+        assert!(app.workspace.dropped_images.is_empty());
+        assert_eq!(app.editing.as_ref().unwrap().buf, "still typing");
+        assert!(app.wb.cell_images.is_empty());
+        assert!(!app.wb.dirty && !app.undo.can_undo());
+
+        // The image target is current, but the formula being edited belongs to another book.
+        app.cancel_edit();
+        let owner = app.doc_uid;
+        app.begin_edit(Some("=1+".into()));
+        app.switch_tab_for_ref(0);
+        assert_eq!(app.doc_uid, old_uid);
+        assert_eq!(app.editor.edit_doc_uid, Some(owner));
+        let before = (app.doc_gen, app.undo.depth());
+        queue_image(&mut app, &path, true);
+        frame(&mut app, Vec::new());
+        assert_eq!(app.doc_uid, old_uid);
+        assert_eq!(app.editing.as_ref().unwrap().buf, "=1+");
+        assert_eq!((app.doc_gen, app.undo.depth()), before);
+        assert!(app.wb.cell_images.is_empty());
+        app.cancel_edit();
+        frame(&mut app, Vec::new());
+        assert_eq!(app.doc_uid, owner);
+        assert!(app.workspace.dropped_images.is_empty());
+        assert!(app.wb.cell_images.is_empty());
+        assert!(!app.wb.dirty && !app.undo.can_undo());
+    }
+
+    #[test]
+    fn queued_image_drop_keeps_original_selection_and_start_page_behavior() {
+        let env = TestEnv::new("drop-image-anchor");
+        let path = picture(&env);
+        let mut app = app();
+        app.workspace.has_open_workbook = false;
+        app.workspace.show_start = true;
+        queue_image(&mut app, &path, false);
+        frame(&mut app, Vec::new());
+        assert!(app.workspace.has_open_workbook && !app.workspace.show_start);
+        assert_eq!(app.wb.sheet(0).pictures.len(), 1);
+        app.sel = (3, 2);
+        queue_image(&mut app, &path, true);
+        app.sel = (8, 7);
+        frame(&mut app, Vec::new());
+        assert!(app.wb.sheet(0).get(3, 2).unwrap().formula.is_some());
+        assert!(app.wb.sheet(0).get(8, 7).is_none());
+        app.do_undo(false);
+        assert!(app.wb.sheet(0).get(3, 2).is_none());
+        assert_eq!(app.wb.sheet(0).pictures.len(), 1);
     }
 
     #[test]

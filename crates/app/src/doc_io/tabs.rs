@@ -2404,10 +2404,18 @@ pub(crate) fn request_close_tabs_batch<H: DocIoHost>(host: &mut H, kind: BatchCl
     if targets.is_empty() {
         return;
     }
+    // Validate the owner's draft before switching tabs or closing any sibling.
+    // A pinned or explicitly retained workbook keeps its editor untouched.
+    let owner = host.edit_doc_uid().unwrap_or(host.io_ref().0.doc_uid);
+    if targets.contains(&owner) && !host.finish_pending_edit() {
+        host.io_mut().0.workspace.batch_close_queue.clear();
+        return;
+    }
     if let BatchCloseKind::Other(keep_uid) = kind {
         let active_uid = host.io_ref().0.doc_uid;
         if active_uid != keep_uid
             && targets.contains(&active_uid)
+            && !host.is_editing()
             && let Some(keep_idx) = find_tab_by_uid(host, keep_uid)
         {
             switch_tab(host, keep_idx);
@@ -2735,12 +2743,23 @@ pub(crate) fn find_tab_by_uid(host: &impl DocIoHost, uid: u64) -> Option<usize> 
     })
 }
 
+/// Closing the workbook being viewed during cross-book formula picking must
+/// return to the original cell without committing the formula there.
+fn restore_edit_before_closing_reference(host: &mut impl DocIoHost) {
+    host.return_to_edit_origin();
+    let (uid, sheet, sel) = {
+        let (c, _) = host.io_mut();
+        (*c.doc_uid, *c.sheet_idx, *c.sel)
+    };
+    host.set_edit_origin(uid, sheet, sel);
+}
+
 /// UI 入口（顶栏文档标签 ×、Ctrl+W、文件菜单/功能区关闭）调用的标签关闭请求：
 /// 存在未保存更改时弹出“保存 / 不保存 / 取消”确认（不静默覆盖原文件）；正在保存中的标签待落盘后关闭。
 pub(crate) fn request_close_tab<H: DocIoHost>(host: &mut H, idx: usize) {
-    if idx >= host.io_ref().0.workspace.tabs.len() {
+    let Some(closing_uid) = tab_uid(host, idx) else {
         return;
-    }
+    };
     let (c, _) = host.io_ref();
     let exporting = match &c.workspace.tabs[idx] {
         TabSlot::Active => c.tasks.csv_export.is_some(),
@@ -2752,12 +2771,26 @@ pub(crate) fn request_close_tab<H: DocIoHost>(host: &mut H, idx: usize) {
         ).into();
         return;
     }
-    if host.workbook_draft_window(tab_uid(host, idx)).is_some() {
+    if host.workbook_draft_window(Some(closing_uid)).is_some() {
         *host.io_mut().0.status = "请先在独立窗口确认或取消正在编辑的单元格".into();
         return;
     }
+    // Closing an untouched workbook may commit its very first edit. Resolve its
+    // slot again afterwards, then check the resulting collaboration queue, dirty
+    // flag and host receipt against the document that actually owns the edit.
+    if host.edit_doc_uid().unwrap_or(c.doc_uid) == closing_uid {
+        if !host.tab_has_queued_edits(idx) && !host.finish_pending_edit() {
+            host.io_mut().0.workspace.batch_close_queue.clear();
+            return;
+        }
+    } else if c.doc_uid == closing_uid && host.is_editing() {
+        restore_edit_before_closing_reference(host);
+    }
+    let Some(idx) = find_tab_by_uid(host, closing_uid) else {
+        return;
+    };
     if host.tab_has_queued_edits(idx) {
-        if idx != host.io_ref().0.workspace.active_tab {
+        if idx != host.io_ref().0.workspace.active_tab && !host.is_editing() {
             switch_tab(host, idx);
         }
         *host.io_mut().0.status =
@@ -2937,12 +2970,7 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
             && host.is_editing()
             && !host.is_on_edit_origin_doc()
         {
-            host.return_to_edit_origin();
-            let (uid, sheet, sel) = {
-                let (c, _) = host.io_mut();
-                (*c.doc_uid, *c.sheet_idx, *c.sel)
-            };
-            host.set_edit_origin(uid, sheet, sel);
+            restore_edit_before_closing_reference(host);
         }
         if host.fn_wizard_orig_doc_uid() == Some(closing_uid) {
             host.clear_fn_wizard();
@@ -3101,6 +3129,9 @@ pub(crate) fn confirm_discard(host: &mut impl DocIoHost, idx: usize, generation:
     *c.status = format!("{title} 有未保存的改动，再点一次此标签的 × 确认丢弃");
     false
 }
+
+#[cfg(test)]
+mod close_edit_tests;
 
 #[cfg(test)]
 mod short_dir_tests {

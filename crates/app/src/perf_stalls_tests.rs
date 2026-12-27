@@ -253,6 +253,43 @@ fn finish_adv(app: &mut SheetApp, d: &AdvFilterDlg) -> Result<String, String> {
 }
 
 #[test]
+fn advanced_filter_rejects_unknown_headers_without_editing_in_both_dialog_paths() {
+    let _env = TestEnv::new("advanced-filter-unknown-header");
+    let mut app = adv_app();
+    let sh = app.wb.sheet_mut(0);
+    sh.set(0, 3, text("Namme"));
+    sh.set(1, 3, text("n1"));
+    sh.set(1, 4, text(">0"));
+    sh.set(2, 6, text("keep"));
+    let initial = (app.wb.dirty, app.doc_gen, app.undo.depth());
+    for copy_to in ["G1", ""] {
+        if copy_to.is_empty() {
+            app.wb.sheet_mut(0).hidden_rows.insert(2);
+        }
+        let sh = app.wb.sheet(0);
+        let cells = sh.cell_version().clone();
+        let hidden = sh.hidden_rows.clone();
+        let filter_dirty = sh.filter_dirty;
+        let mut long = adv(false, copy_to);
+        long.criteria_range = "D1:E2".into();
+        let mut short = long.clone();
+        short.list_range = "A1:B3".into();
+        let err = app.run_adv_filter_dlg(&short).expect("synchronous").unwrap_err();
+        assert!(err.contains("D1") && err.contains("Namme"), "{err}");
+        assert!(app.run_adv_filter_dlg(&long).is_none());
+        assert_eq!(finish_adv(&mut app, &long).unwrap_err(), err);
+        let sh = app.wb.sheet(0);
+        assert_eq!(sh.value(0, 6), Value::Empty);
+        assert_eq!(sh.value(2, 6), Value::text("keep"));
+        assert!(sh.cell_version() == &cells);
+        assert_eq!(sh.hidden_rows, hidden);
+        assert_eq!(sh.filter_dirty, filter_dirty);
+        assert!(!sh.in_place_advanced_filter);
+        assert_eq!((app.wb.dirty, app.doc_gen, app.undo.depth()), initial);
+    }
+}
+
+#[test]
 fn perf_stalls_long_advanced_filter_equals_the_direct_one_and_notices_changes() {
     let _env = TestEnv::new("perf-stalls-advanced-filter");
     for (unique, copy_to) in [(false, ""), (true, ""), (false, "H1"), (true, "H1")] {

@@ -736,7 +736,24 @@ impl EditState {
     }
 
     fn guard_ime_keys(&mut self, ctx: &egui::Context) -> bool {
-        ctx.input_mut(|input| ui_kit::guard_ime_events(&mut self.ime_composing, &mut input.events))
+        ctx.input_mut(|input| {
+            // 公式栏先于命令表处理输入。组字期间拦下关闭，避免 Ctrl+W 解锁组字状态。
+            // 上屏后保留关闭命令，但去掉 egui 文本框用来删除前一个词的 Ctrl 标志。
+            if input.modifiers.command && !input.modifiers.shift && !input.modifiers.alt {
+                if self.ime_composing {
+                    input.consume_key(egui::Modifiers::COMMAND, egui::Key::W);
+                } else {
+                    for event in &mut input.events {
+                        if let egui::Event::Key {
+                            key: egui::Key::W, pressed: true, modifiers, ..
+                        } = event && modifiers.command && !modifiers.shift && !modifiers.alt {
+                            modifiers.ctrl = false;
+                        }
+                    }
+                }
+            }
+            ui_kit::guard_ime_events(&mut self.ime_composing, &mut input.events)
+        })
     }
 
     /// 规避 egui 0.31 `TextEdit::show`（`builder.rs:796-803`）在首帧获焦且同帧收到
@@ -1393,7 +1410,7 @@ struct CenterChromeKey {
 /// 拖入的图片批次（若当前处于模态框或未提交的数据验证草稿中，先排队待完成后再插入）。
 pub(crate) struct PendingImageDrop {
     paths: Vec<PathBuf>,
-    target: Option<(u32, u32)>,
+    target: doc_io::path_checks::ImageDropTarget,
     embed_in_cell: bool,
 }
 
@@ -16620,7 +16637,13 @@ fn elide(s: &str, max_chars: usize) -> String {
     pub(crate) fn doc_tab_file_path(&self, uid: u64) -> Option<PathBuf> { doc_io::tabs::tab_file_path(self, uid) }
     pub(crate) fn doc_tab_display_name(&self, uid: u64) -> Option<String> { doc_io::tabs::tab_display_name(self, uid) }
     pub(crate) fn open_new_tab_right_of(&mut self, anchor_uid: u64) { doc_io::tabs::open_new_tab_right_of(self, anchor_uid); }
-    pub(crate) fn request_close_tabs_batch(&mut self, kind: doc_io::tabs::BatchCloseKind) { doc_io::tabs::request_close_tabs_batch(self, kind); }
+    pub(crate) fn request_close_tabs_batch(&mut self, kind: doc_io::tabs::BatchCloseKind) {
+        if !self.defer_close_for_cell_input(|app, uid| {
+            doc_io::tabs::collect_batch_close_targets(app, kind).contains(&uid)
+        }) {
+            doc_io::tabs::request_close_tabs_batch(self, kind);
+        }
+    }
     pub(crate) fn reopen_last_closed_tab(&mut self) -> bool { doc_io::tabs::reopen_last_closed_tab(self) }
     pub(crate) fn reload_doc_tab_from_disk(&mut self, uid: u64) -> bool { doc_io::tabs::reload_tab_from_disk(self, uid) }
     pub(crate) fn save_all_open_tabs(&mut self) { doc_io::save::save_all_open_tabs(self); }
@@ -16632,7 +16655,11 @@ fn elide(s: &str, max_chars: usize) -> String {
     }
     fn open_in_new_tab(&mut self, path: PathBuf) { doc_io::tabs::open_in_new_tab(self, path); }
     fn find_tab_by_uid(&self, uid: u64) -> Option<usize> { doc_io::tabs::find_tab_by_uid(self, uid) }
-    pub(crate) fn request_close_tab(&mut self, idx: usize) { doc_io::tabs::request_close_tab(self, idx); }
+    pub(crate) fn request_close_tab(&mut self, idx: usize) {
+        if !self.defer_close_for_cell_input(|app, uid| app.tab_uid(idx) == Some(uid)) {
+            doc_io::tabs::request_close_tab(self, idx);
+        }
+    }
     #[cfg(test)]
     fn close_tab(&mut self, idx: usize) { doc_io::tabs::close_tab(self, idx); }
     pub(crate) fn force_close_tab(&mut self, idx: usize) { doc_io::tabs::force_close_tab(self, idx); }

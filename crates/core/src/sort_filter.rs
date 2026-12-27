@@ -6939,28 +6939,42 @@ pub fn find_advanced_filter_matches(
         if cr2 <= cr1 {
             return Err("条件区域至少包含标题行和一行条件".into());
         }
-        let crit_cols: Vec<Option<u32>> = (cc1..=cc2)
+        let crit_cols: Vec<Result<u32, String>> = (cc1..=cc2)
             .map(|c| {
-                let h = sheet.value(cr1, c).display().trim().to_lowercase();
+                let header = sheet.value(cr1, c).display();
+                let h = header.trim().to_lowercase();
                 headers
                     .iter()
                     .position(|lh| !h.is_empty() && lh == &h)
                     .map(|off| lc1 + off as u32)
+                    .ok_or(header)
             })
             .collect();
         for r in (cr1 + 1)..=cr2 {
             let mut and_terms: Vec<(u32, CompiledCriterion)> = Vec::new();
             for (idx, c) in (cc1..=cc2).enumerate() {
                 let raw = sheet.value(r, c).display();
+                let target_col = match &crit_cols[idx] {
+                    Ok(col) => *col,
+                    // 留空的列不限制匹配。忽略有输入的列会放宽整条分支，甚至把全部记录复制到目标区。
+                    Err(_) if raw.trim().is_empty() && sheet.formula_of(r, c).is_none() => continue,
+                    Err(header) => {
+                        let addr = crate::model::cell_name(cr1, c);
+                        let header = header.trim();
+                        return Err(if header.is_empty() {
+                            format!("条件区域的表头 {addr} 为空，请填入列表中的列名")
+                        } else {
+                            format!("列表中找不到条件区域 {addr} 的列名「{header}」，请核对表头")
+                        });
+                    }
+                };
                 if raw.trim().is_empty() {
                     continue;
                 }
-                if let Some(target_col) = crit_cols[idx] {
-                    and_terms.push((
-                        target_col,
-                        CompiledCriterion::new(&parse_adv_cell_criterion(&raw)),
-                    ));
-                }
+                and_terms.push((
+                    target_col,
+                    CompiledCriterion::new(&parse_adv_cell_criterion(&raw)),
+                ));
             }
             if !and_terms.is_empty() {
                 or_branches.push(and_terms);
@@ -10943,6 +10957,68 @@ mod tests {
         );
         let merged = merge_hidden_with_user_hidden(Some(other_h), &user_h, 3, 10).unwrap();
         assert_eq!(merged.intervals(), &[(3, 6), (10, 10)]);
+    }
+
+    #[test]
+    fn advanced_filter_rejects_unknown_criteria_before_copy_or_hide() {
+        let mut sh = Sheet::new("List");
+        let text = |s: &str| Cell { value: Value::text(s), formula: None };
+        sh.set(0, 0, text("Dept"));
+        sh.set(0, 1, text("Amount"));
+        sh.set(1, 0, text("a"));
+        sh.set(2, 0, text("b"));
+        sh.set(1, 1, Cell { value: Value::Number(10.), formula: None });
+        sh.set(2, 1, Cell { value: Value::Number(20.), formula: None });
+        sh.set(0, 3, text("Deppt"));
+        sh.set(1, 3, text("a"));
+        sh.set(0, 4, text("Amount"));
+        sh.set(1, 4, text(">0"));
+        sh.set(2, 6, text("keep"));
+        sh.hidden_rows.insert(2);
+        let list = (0, 0, 2, 1);
+        let hidden = sh.hidden_rows.clone();
+        let filter_dirty = sh.filter_dirty;
+        for criteria in [Some((0, 3, 1, 3)), Some((0, 3, 1, 4))] {
+            let err = plan_advanced_filter_copy(&sh, list, criteria, (0, 6), false).unwrap_err();
+            assert!(err.contains("D1") && err.contains("Deppt"), "{err}");
+            for dest in [Some((0, 6)), None] {
+                assert_eq!(advanced_filter(&mut sh, list, criteria, dest, false).unwrap_err(), err);
+                assert_eq!(sh.value(0, 6), Value::Empty);
+                assert_eq!(sh.value(2, 6), Value::text("keep"));
+                assert_eq!(sh.hidden_rows, hidden);
+                assert_eq!(sh.filter_dirty, filter_dirty);
+            }
+        }
+        // A later OR branch with a missing header must also reject the entire request.
+        sh.remove(0, 3);
+        sh.remove(1, 3);
+        sh.set(2, 3, Cell { value: Value::Empty, formula: Some("=A2".into()) });
+        let err = plan_advanced_filter_copy(&sh, list, Some((0, 3, 2, 4)), (0, 6), true).unwrap_err();
+        assert!(err.contains("D1") && err.contains("为空"), "{err}");
+    }
+
+    #[test]
+    fn advanced_filter_keeps_empty_criteria_formula_values_and_unique_only() {
+        let mut sh = Sheet::new("List");
+        let text = |s: &str| Cell { value: Value::text(s), formula: None };
+        sh.set(0, 0, text("Dept"));
+        sh.set(1, 0, text("a"));
+        sh.set(2, 0, text("b"));
+        sh.set(3, 0, text("b"));
+        sh.set(0, 3, text("Unused"));
+        sh.set(0, 4, text(" dept "));
+        let list = (0, 0, 3, 0);
+        let criteria = Some((0, 3, 1, 4));
+        let rows = |sh: &Sheet, criteria, unique| {
+            eval_advanced_filter_matches(sh, list, criteria, unique).unwrap().rows
+        };
+        assert_eq!(rows(&sh, None, true), vec![1, 2]);
+        assert_eq!(rows(&sh, criteria, false), vec![1, 2, 3]);
+        sh.set(1, 4, Cell { value: Value::text(""), formula: Some("=\"\"".into()) });
+        assert_eq!(rows(&sh, criteria, false), vec![1, 2, 3]);
+        sh.set(1, 4, Cell { value: Value::text("b"), formula: Some("=A3".into()) });
+        assert_eq!(rows(&sh, criteria, false), vec![2, 3]);
+        assert_eq!(rows(&sh, criteria, true), vec![2]);
     }
 
     #[test]

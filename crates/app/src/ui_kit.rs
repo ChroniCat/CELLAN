@@ -3938,6 +3938,16 @@ impl EditField {
         Self { id, multiline: false, masked: false, size: None }
     }
 
+    /// Let a control act on release after the focused field has received any
+    /// pending text. Scope the exception to this field, viewport and pass.
+    pub(crate) fn keep_focus_on_press(ctx: &egui::Context, id: egui::Id) {
+        if ctx.memory(|m| m.has_focus(id)) {
+            let key = id.with(("keep_focus_on_press", ctx.viewport_id()));
+            let pass = ctx.cumulative_pass_nr();
+            ctx.data_mut(|d| d.insert_temp(key, pass));
+        }
+    }
+
     pub(crate) fn multiline(mut self, multiline: bool) -> Self {
         self.multiline = multiline;
         self
@@ -3981,7 +3991,22 @@ impl EditField {
             if let Some(layout) = layouter {
                 edit = edit.layouter(layout);
             }
-            edit.show(ui)
+            // egui 0.31 surrenders focus in interact(), before reading text/IME.
+            // Keep the outside press away from this TextEdit only. The context
+            // menu and all later controls receive the original pointer.
+            let pointer = if ui.input(|i| i.pointer.any_pressed()) && ui.memory(|m| m.has_focus(self.id)) {
+                let key = self.id.with(("keep_focus_on_press", ui.ctx().viewport_id()));
+                let pass = ui.ctx().cumulative_pass_nr();
+                (ui.ctx().data_mut(|d| d.remove_temp::<u64>(key)) == Some(pass))
+                    .then(|| ui.input_mut(|i| std::mem::take(&mut i.pointer)))
+            } else {
+                None
+            };
+            let output = edit.show(ui);
+            if let Some(pointer) = pointer {
+                ui.input_mut(|i| i.pointer = pointer);
+            }
+            output
         };
         let mut output = if let Some(size) = self.size {
             let layout = egui::Layout::centered_and_justified(ui.layout().main_dir());

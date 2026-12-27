@@ -137,18 +137,8 @@ impl SheetApp {
     pub(super) fn apply_paste_special_bg_payload(
         &mut self,
         cfg: super::sparse::PasteSpecialBgConfig,
-        anchor: (u32, u32),
-        sel_end: (u32, u32),
-        extra_sel: Vec<(u32, u32, u32, u32)>,
         payload: super::sparse::BackgroundPastePayload,
-    ) {
-        let saved_sel = self.sel;
-        let saved_end = self.sel_end;
-        let saved_extra = self.doc.view.extra_sel.clone();
-        self.sel = anchor;
-        self.sel_end = sel_end;
-        self.doc.view.extra_sel = extra_sel;
-        let prior_clock = self.doc.collab.peer.as_ref().map(|p| p.clock);
+    ) -> bool {
         let undo_before = self.undo.top_undo_id();
         let dummy_ctx = egui::Context::default();
         self.with_paste_special_options(cfg, |app| match payload {
@@ -178,13 +168,7 @@ impl SheetApp {
                 let _ = super::BackgroundPaste::take_ready_tsv(&mut app.clipboard.bg_paste);
             }
         });
-        if self.undo.top_undo_id() == undo_before {
-            self.sel = saved_sel;
-            self.sel_end = saved_end;
-            self.doc.view.extra_sel = saved_extra;
-        } else if let (Some(first), Some(peer)) = (prior_clock, self.doc.collab.peer.as_ref()) {
-            self.track_deferred_paste(first, peer.clock);
-        }
+        self.undo.top_undo_id() != undo_before
     }
 
     fn paste_special_apply_impl(

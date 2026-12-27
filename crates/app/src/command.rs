@@ -313,8 +313,8 @@ impl SheetApp {
             }
             return true;
         }
-        // 编辑中先提交：不因为一个快捷键丢掉没提交的草稿；校验不通过就停下
-        if cmd.in_cell_edit {
+        // 关闭标签由 request_close_tab 按文档归属处理草稿，和点关闭按钮共用输入法和校验守卫。
+        if cmd.in_cell_edit && action != "CloseTab" {
             self.commit_edit(None);
             if self.editing.is_some() {
                 return true;
@@ -365,6 +365,12 @@ impl SheetApp {
             }
             if !self.command_allowed(cmd, layer) {
                 return true;
+            }
+            if cmd.action == "CloseTab" && Self::incoming_cell_text(ctx) {
+                // Consume only the shortcut. The grid still needs handle_keys to
+                // start an edit for a first character or a new IME composition.
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, cmd.key));
+                return false;
             }
             if layer == Layer::Grid
                 && ctx.wants_keyboard_input()

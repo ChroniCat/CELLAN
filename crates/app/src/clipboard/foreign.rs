@@ -385,6 +385,38 @@ mod tests {
     }
 
     #[test]
+    fn delayed_excel_parse_uses_request_selection_and_preserves_later_ctrl_selection() {
+        let _env = TestEnv::new("excel-parsing-ctrl-click");
+        let mut app = app();
+        edit(&mut app, (3, 3), "900");
+        let row = r#"<Row><Cell><Data ss:Type="Number">42</Data></Cell></Row>"#;
+        let bytes = xml(&format!("{}{row}", " ".repeat(1_001_000)));
+        let excel = Program::copies(Copied { has_xml: true, xml: Some(Some(bytes)), ..Default::default() });
+        let depth = app.undo.depth().0;
+        select(&mut app, (0, 0));
+        app.clip_paste(false, None);
+        excel.answers(&mut app);
+        assert!(app.clipboard.bg_paste.is_some(), "large XML should finish on a worker");
+        app.doc.view.extra_sel.push((0, 0, 0, 0));
+        app.doc.view.bump_extra_sel_rev();
+        select(&mut app, (3, 3));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.clipboard.bg_paste.is_some() {
+            assert!(Instant::now() < deadline, "{}", app.status);
+            app.poll_background_paste();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(42.0));
+        assert_eq!(app.wb.sheet(0).value(3, 3), Value::Number(900.0));
+        assert_eq!(app.wb.sheet(0).len(), 2);
+        assert_eq!(app.sel_rects(), vec![(0, 0, 0, 0), (3, 3, 3, 3)]);
+        assert_eq!(app.undo.depth().0, depth + 1);
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+        assert_eq!(app.wb.sheet(0).value(3, 3), Value::Number(900.0));
+    }
+
+    #[test]
     fn a_paste_still_reading_is_dropped_after_an_edit_or_a_newer_copy() {
         let _env = TestEnv::new("foreign-paste-stale");
         let mut app = app();

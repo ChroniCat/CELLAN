@@ -45,7 +45,8 @@ enum BackgroundPasteReceiver {
 pub(crate) struct BackgroundPaste {
     target: SheetEditTarget,
     sel_end: (u32, u32),
-    extra_sel: Vec<(u32, u32, u32, u32)>,
+    extra_sel: Vec<crate::grid::CellRect>,
+    nav_rect: Option<crate::grid::CellRect>,
     gate: crate::bg_gate::CoordGate,
     values_only: bool,
     special: Option<PasteSpecialBgConfig>,
@@ -82,6 +83,7 @@ impl BackgroundPaste {
             target: SheetEditTarget::current(app, app.sel),
             sel_end: app.sel_end,
             extra_sel: app.doc.view.extra_sel.clone(),
+            nav_rect: app.interaction.nav_rect,
             gate,
             values_only: false,
             special: None,
@@ -411,9 +413,6 @@ impl SheetApp {
             && !self.doc.collab.in_snapshot
             && self.net.as_ref().is_none_or(|net| net.is_live())
             && !self.net.as_ref().is_some_and(crate::net::Net::pending_structure);
-        let anchor = paste.target.at;
-        let sel_end = paste.sel_end;
-        let extra_sel = paste.extra_sel;
         let values_only = paste.values_only;
         let special = paste.special;
         if !valid {
@@ -427,112 +426,79 @@ impl SheetApp {
             ));
             return;
         }
-        // Whoever went on to another cell meanwhile stays there.
-        let moved_to = (paste.before_edit.is_some()
-            && ((self.sel, self.sel_end) != (anchor, sel_end)
-                || self.doc.view.extra_sel != extra_sel))
-            .then(|| (self.sel, self.sel_end, self.doc.view.extra_sel.clone()));
+        // Reading and parsing may each finish in a different frame. Apply the entire
+        // original selection at both boundaries, even when it had no extra ranges.
+        let moved = self.sel != paste.target.at || self.sel_end != paste.sel_end
+            || self.interaction.nav_rect != paste.nav_rect || self.doc.view.extra_sel != paste.extra_sel;
+        let previous = if moved {
+            self.doc.view.bump_extra_sel_rev();
+            (
+                std::mem::replace(&mut self.sel, paste.target.at),
+                std::mem::replace(&mut self.sel_end, paste.sel_end),
+                std::mem::replace(&mut self.interaction.nav_rect, paste.nav_rect),
+                std::mem::replace(&mut self.doc.view.extra_sel, paste.extra_sel),
+            )
+        } else {
+            (paste.target.at, paste.sel_end, paste.nav_rect, paste.extra_sel)
+        };
         let _ordered = paste.before_edit.is_some().then(foreign::Ordered::enter);
-        match (result, paste.result) {
+        let applied = match (result, paste.result) {
             (Ok(Arrived::Read(copied)), BackgroundPasteReceiver::Reading(reading)) => {
-                self.sel = anchor;
-                self.sel_end = sel_end;
-                self.doc.view.extra_sel = extra_sel;
                 self.run_waiting_paste(reading, copied);
+                true
             }
-            (Ok(Arrived::Parsed(payload)), _) => {
-                self.apply_background_payload(payload, anchor, sel_end, extra_sel, values_only, special);
+            (Ok(Arrived::Parsed(payload)), _) => self.apply_background_payload(payload, values_only, special),
+            (Err(e), BackgroundPasteReceiver::Reading(_)) => {
+                self.set_status_warn(e);
+                false
             }
-            (Err(e), BackgroundPasteReceiver::Reading(_)) => self.set_status_warn(e),
-            (Err(e), _) => self.status = format!("粘贴解析失败：{e}"),
-            (Ok(Arrived::Read(_)), _) => {}
-        }
-        if let Some((sel, end, extra)) = moved_to {
-            self.sel = sel;
-            self.sel_end = end;
-            self.doc.view.extra_sel = extra;
+            (Err(e), _) => {
+                self.status = format!("粘贴解析失败：{e}");
+                false
+            }
+            (Ok(Arrived::Read(_)), _) => false,
+        };
+        if moved || !applied {
+            (self.sel, self.sel_end, self.interaction.nav_rect, self.doc.view.extra_sel) = previous;
+            self.doc.view.bump_extra_sel_rev();
         }
     }
 
     fn apply_background_payload(
         &mut self,
         payload: BackgroundPastePayload,
-        anchor: (u32, u32),
-        sel_end: (u32, u32),
-        extra_sel: Vec<(u32, u32, u32, u32)>,
         values_only: bool,
         special: Option<PasteSpecialBgConfig>,
-    ) {
-        if let Some(cfg) = special {
-            self.apply_paste_special_bg_payload(cfg, anchor, sel_end, extra_sel, payload);
-            return;
+    ) -> bool {
+        let prior_clock = self.doc.collab.peer.as_ref().map(|p| p.clock);
+        let applied = if let Some(cfg) = special {
+            self.apply_paste_special_bg_payload(cfg, payload)
+        } else {
+            match payload {
+                BackgroundPastePayload::Xmlss(sparse) => self.paste_sparse_xmlss_ext(&sparse, values_only),
+                BackgroundPastePayload::Html(block) => self.paste_office_block(&block),
+                BackgroundPastePayload::HtmlTruncated(limit) => {
+                    self.report_html_clipboard_limit(limit);
+                    false
+                }
+                BackgroundPastePayload::Tsv(_) | BackgroundPastePayload::Landed(..) => {
+                    let (table, landed) = match payload {
+                        BackgroundPastePayload::Landed(table, landed) => (table, Some(landed)),
+                        BackgroundPastePayload::Tsv(table) => (table, None),
+                        _ => unreachable!("matched above"),
+                    };
+                    let undo_before = self.undo.top_undo_id();
+                    self.clipboard.bg_paste = Some(BackgroundPaste::ready_tsv(self, table, landed));
+                    self.clip_paste(values_only, None);
+                    let _ = BackgroundPaste::take_ready_tsv(&mut self.clipboard.bg_paste);
+                    self.undo.top_undo_id() != undo_before
+                }
+            }
+        };
+        if applied && let (Some(first), Some(peer)) = (prior_clock, self.doc.collab.peer.as_ref()) {
+            self.track_deferred_paste(first, peer.clock);
         }
-        match payload {
-            BackgroundPastePayload::Xmlss(sparse) => {
-                let saved = self.sel;
-                let saved_end = self.sel_end;
-                let saved_extra = self.doc.view.extra_sel.clone();
-                self.sel = anchor;
-                if !extra_sel.is_empty() {
-                    self.sel_end = sel_end;
-                    self.doc.view.extra_sel = extra_sel;
-                }
-                let prior_clock = self.doc.collab.peer.as_ref().map(|p| p.clock);
-                if !self.paste_sparse_xmlss_ext(&sparse, values_only) {
-                    self.sel = saved;
-                    self.sel_end = saved_end;
-                    self.doc.view.extra_sel = saved_extra;
-                } else if let (Some(first), Some(peer)) = (prior_clock, self.doc.collab.peer.as_ref()) {
-                    self.track_deferred_paste(first, peer.clock);
-                }
-            }
-            BackgroundPastePayload::Html(block) => {
-                let saved = self.sel;
-                let saved_end = self.sel_end;
-                let saved_extra = self.doc.view.extra_sel.clone();
-                self.sel = anchor;
-                if !extra_sel.is_empty() {
-                    self.sel_end = sel_end;
-                    self.doc.view.extra_sel = extra_sel;
-                }
-                let prior_clock = self.doc.collab.peer.as_ref().map(|p| p.clock);
-                if !self.paste_office_block(&block) {
-                    self.sel = saved;
-                    self.sel_end = saved_end;
-                    self.doc.view.extra_sel = saved_extra;
-                } else if let (Some(first), Some(peer)) = (prior_clock, self.doc.collab.peer.as_ref()) {
-                    self.track_deferred_paste(first, peer.clock);
-                }
-            }
-            BackgroundPastePayload::HtmlTruncated(limit) => {
-                self.report_html_clipboard_limit(limit);
-            }
-            BackgroundPastePayload::Tsv(_) | BackgroundPastePayload::Landed(..) => {
-                let (table, landed) = match payload {
-                    BackgroundPastePayload::Landed(table, landed) => (table, Some(landed)),
-                    BackgroundPastePayload::Tsv(table) => (table, None),
-                    _ => unreachable!("matched above"),
-                };
-                let saved = self.sel;
-                let saved_end = self.sel_end;
-                let saved_extra = self.doc.view.extra_sel.clone();
-                self.sel = anchor;
-                self.sel_end = sel_end;
-                self.doc.view.extra_sel = extra_sel;
-                let prior_clock = self.doc.collab.peer.as_ref().map(|p| p.clock);
-                let undo_before = self.undo.top_undo_id();
-                self.clipboard.bg_paste = Some(BackgroundPaste::ready_tsv(self, table, landed));
-                self.clip_paste(values_only, None);
-                let _ = BackgroundPaste::take_ready_tsv(&mut self.clipboard.bg_paste);
-                if self.undo.top_undo_id() == undo_before {
-                    self.sel = saved;
-                    self.sel_end = saved_end;
-                    self.doc.view.extra_sel = saved_extra;
-                } else if let (Some(first), Some(peer)) = (prior_clock, self.doc.collab.peer.as_ref()) {
-                    self.track_deferred_paste(first, peer.clock);
-                }
-            }
-        }
+        applied
     }
 
     /// 内部延迟大选区（含超 50 万格稀疏区域与筛选可见行）稀疏粘贴路径：
@@ -2418,6 +2384,51 @@ mod tests {
     fn parsed_cell() -> ParsedPaste {
         let xml = r#"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet><Table><Row><Cell><Data ss:Type="Number">42</Data></Cell></Row></Table></Worksheet></Workbook>"#;
         Ok(sheetcore::clipboard_xmlss::parse_sparse_ext(xml, false).unwrap())
+    }
+
+    #[test]
+    fn async_html_and_xml_keep_original_extra_ranges_and_later_navigation() {
+        use crate::office_clipboard::{OfficeBlock, OfficeCell};
+        let _env = TestEnv::new("background-paste-ranges");
+        for html in [false, true] {
+            for multi in [false, true] {
+                let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+                app.workspace.show_start = false;
+                app.workspace.has_open_workbook = true;
+                app.sel = (0, 0);
+                app.sel_end = app.sel;
+                if multi {
+                    app.doc.view.extra_sel.push((4, 4, 4, 4));
+                    app.doc.view.bump_extra_sel_rev();
+                }
+                let tx = app.begin_background_paste_payload(false, None);
+                // A later selection has its own navigation range and an extra F6.
+                app.sel = (0, 1);
+                app.sel_end = (3, 3);
+                app.interaction.nav_rect = Some((0, 0, 3, 3));
+                app.doc.view.extra_sel = vec![(5, 5, 5, 5)];
+                app.doc.view.bump_extra_sel_rev();
+                let later = app.sel_rects();
+                let payload = if html {
+                    let cell = OfficeCell { text: "42".into(), ..Default::default() };
+                    BackgroundPastePayload::Html(OfficeBlock { rows: vec![vec![cell]] })
+                } else {
+                    BackgroundPastePayload::Xmlss(parsed_cell().unwrap())
+                };
+                tx.send(Ok(payload)).unwrap();
+                app.poll_background_paste();
+                assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(42.0));
+                assert_eq!(app.wb.sheet(0).len(), if multi { 2 } else { 1 }, "{}", app.status);
+                if multi {
+                    assert_eq!(app.wb.sheet(0).value(4, 4), Value::Number(42.0));
+                }
+                assert_eq!((app.sel, app.sel_end), ((0, 1), (3, 3)));
+                assert_eq!(app.sel_rects(), later);
+                assert_eq!(app.undo.depth().0, 1);
+                app.do_undo(false);
+                assert!(app.wb.sheet(0).is_empty());
+            }
+        }
     }
 
     #[test]
