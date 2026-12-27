@@ -21605,6 +21605,10 @@ impl doc_io::DocIoHost for SheetApp {
     fn clear_workbook_open_password(&mut self) { SheetApp::clear_workbook_open_password(self); }
 
     fn finish_pending_edit(&mut self) -> bool { SheetApp::finish_pending_edit(self) }
+    fn finish_edit_for_close(&mut self) -> bool {
+        !self.editing.as_ref().is_some_and(|ed| ed.ime_composing)
+            && self.finish_pending_edit()
+    }
     fn cancel_edit(&mut self) { SheetApp::cancel_edit(self); }
     fn reset_editor_state(&mut self) { SheetApp::reset_editor_state(self); }
     fn clear_formula_pick_state(&mut self) { SheetApp::clear_formula_pick_state(self); }

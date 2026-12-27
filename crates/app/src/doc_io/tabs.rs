@@ -2407,7 +2407,7 @@ pub(crate) fn request_close_tabs_batch<H: DocIoHost>(host: &mut H, kind: BatchCl
     // Validate the owner's draft before switching tabs or closing any sibling.
     // A pinned or explicitly retained workbook keeps its editor untouched.
     let owner = host.edit_doc_uid().unwrap_or(host.io_ref().0.doc_uid);
-    if targets.contains(&owner) && !host.finish_pending_edit() {
+    if targets.contains(&owner) && !host.finish_edit_for_close() {
         host.io_mut().0.workspace.batch_close_queue.clear();
         return;
     }
@@ -2779,7 +2779,7 @@ pub(crate) fn request_close_tab<H: DocIoHost>(host: &mut H, idx: usize) {
     // slot again afterwards, then check the resulting collaboration queue, dirty
     // flag and host receipt against the document that actually owns the edit.
     if host.edit_doc_uid().unwrap_or(c.doc_uid) == closing_uid {
-        if !host.tab_has_queued_edits(idx) && !host.finish_pending_edit() {
+        if !host.tab_has_queued_edits(idx) && !host.finish_edit_for_close() {
             host.io_mut().0.workspace.batch_close_queue.clear();
             return;
         }
@@ -2906,7 +2906,7 @@ pub(crate) fn close_tab<H: DocIoHost>(host: &mut H, idx: usize) {
         *host.io_mut().0.status = "此文件仍在保存，完成后再关闭标签".into();
         return;
     }
-    if idx == active_tab && !host.finish_pending_edit() {
+    if idx == active_tab && !host.finish_edit_for_close() {
         return;
     }
     let (dirty, generation) = {

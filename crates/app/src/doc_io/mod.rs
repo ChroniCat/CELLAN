@@ -283,6 +283,8 @@ pub(crate) trait DocIoHost {
     fn clear_workbook_open_password(&mut self);
 
     fn finish_pending_edit(&mut self) -> bool;
+    /// 关闭文档时等待输入法上屏，普通点击换格仍走已有的失焦处理。
+    fn finish_edit_for_close(&mut self) -> bool;
     fn cancel_edit(&mut self);
     fn reset_editor_state(&mut self);
     fn clear_formula_pick_state(&mut self);
@@ -646,6 +648,7 @@ mod tests {
         fn poll_reorder(&mut self) {}
         fn set_workbook_open_password(&mut self, password: String) { self.last_password_set = Some(password); }
         fn finish_pending_edit(&mut self) -> bool { true }
+        fn finish_edit_for_close(&mut self) -> bool { self.finish_pending_edit() }
         fn cancel_edit(&mut self) {}
         fn reset_editor_state(&mut self) {}
         fn clear_formula_pick_state(&mut self) {}

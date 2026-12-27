@@ -3754,7 +3754,7 @@ pub(crate) fn commit_edit_before_close(host: &mut impl DocIoHost, ctx: &egui::Co
         }
     }
     tabs::save_all_open_tab_positions(host);
-    if !host.finish_pending_edit() {
+    if !host.finish_edit_for_close() {
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         return;
     }
@@ -4239,7 +4239,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
         host.poll_pivot_model_bg();
         return;
     }
-    if idx == active_tab && !host.finish_pending_edit() {
+    if idx == active_tab && !host.finish_edit_for_close() {
         let uid = host.io_ref().0.doc_uid;
         stop_closing(host, uid);
         return;

@@ -5553,6 +5553,36 @@ mod tests {
     }
 
     #[test]
+    fn fast_numeric_filter_matches_calculated_amounts_without_swallowing_cents() {
+        use sheetcore::formula::{FValue, recalc_all, set_formula};
+
+        for (formula, amount, criterion) in [
+            ("=10000.1+0.2", 10_000.3, "10000.30"),
+            ("=-10000.1-0.2", -10_000.3, "-10000.30"),
+            ("=10^12", 1_000_000_000_000.0, "1000000000000.00"),
+        ] {
+            let mut wb = sheetcore::Workbook::new_blank();
+            let sh = wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::text("Amount"), formula: None });
+            set_formula(sh, 1, 0, formula, FValue::Empty);
+            for (r, v) in [(2, amount), (3, amount + 0.01), (4, amount - 0.01)] {
+                sh.set(r, 0, Cell { value: Value::Number(v), formula: None });
+            }
+            recalc_all(&mut wb);
+            for op in [CmpOp::Eq, CmpOp::Ne] {
+                let mut filter = Filter::new(0, 0, 4, 0);
+                filter.criteria.insert(0, Criterion::new(op, criterion));
+                let hidden = compute_filter_hidden_fast(wb.sheet(0), &filter);
+                assert_eq!(hidden, filter.hidden_row_intervals_in_workbook(&wb, 0));
+                for r in 1..=4 {
+                    assert_eq!(hidden.contains(&r), (op == CmpOp::Eq) != (r <= 2),
+                        "{formula} {op:?} {criterion}, row {r}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn h13_compute_filter_hidden_fast_matches_core_for_float_rounding_non_finite_and_tolerance() {
         let mut wb = sheetcore::Workbook::new_blank();
         {

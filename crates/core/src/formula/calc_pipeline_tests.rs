@@ -682,6 +682,101 @@ fn database_formula_criteria_cover_sparse_tail_and_dynamic_targets() {
     check_database_recalc(&mut wb, &deps, (0, 2, 2), &[30.0]);
 }
 
+#[test]
+fn database_sumif_criteria_fold_sparse_tails_and_isolate_watches() {
+    for name in ["SUMIF", "AVERAGEIF"] {
+        let mut wb = database_example();
+        wb.sheets.push(Sheet::new("Unrelated"));
+        wb.sheet_mut(1).set(99_999, 0, num_cell(1.0));
+        let sh = wb.sheet_mut(0);
+        sh.set(1, 3, num_cell(10.0));
+        sh.set(2, 3, num_cell(20.0));
+        sh.set(1, 4, f(&format!("={name}(C2:C2,\">0\",D2:D2)>0")));
+        sh.set(0, 6, f("=DCOUNT(A:B,,E1:E2)"));
+
+        let recorder = deps::DynamicWatchRecorder::default();
+        {
+            let mut calc = Calc::new(&wb);
+            calc.deps_watch = Some(deps::DynamicWatchTarget::Recorder(&recorder));
+            assert_eq!(calc.cell_value(0, 0, 6), FValue::Number(1.0), "{name}");
+            assert!((2..=5).contains(&calc.db_criteria_rows), "{name}: {}", calc.db_criteria_rows);
+        }
+        let watches = recorder.into_inner();
+        assert!(!watches.contains_key(&(0, 1, 4)), "shifted targets belong to G1");
+        assert_eq!(
+            watches[&(0, 0, 6)].as_slice(),
+            &[
+                deps::CompactRect { sheet: 0, r1: 1, c1: 2, r2: 1_048_575, c2: 2 },
+                deps::CompactRect { sheet: 0, r1: 1, c1: 3, r2: 1_048_575, c2: 3 },
+            ]
+        );
+        recalc_all_force(&mut wb);
+        let deps = deps::Deps::build_after_recalc(&wb);
+        assert!(!deps.edit_closure(&[(1, 0, 23), (0, 2, 5)]).contains(&(0, 0, 6)));
+        wb.sheet_mut(0).set(2, 2, num_cell(1.0));
+        check_database_recalc(&mut wb, &deps, (0, 2, 2), &[2.0]);
+        wb.sheet_mut(0).set(2, 3, num_cell(0.0));
+        check_database_recalc(&mut wb, &deps, (0, 2, 3), &[1.0]);
+    }
+}
+
+#[test]
+fn database_sumif_criteria_watch_projected_amounts_across_sheets() {
+    for name in ["SUMIF", "AVERAGEIF"] {
+        for (range, anchor, row, col, expected) in [
+            ("C2:C3", "D2", 3, 3, 20.0),
+            ("C2:D3", "F2", 3, 6, 20.0),
+            ("$C$2:$C2", "$D$2", 2, 3, 20.0),
+            ("C2:$C$3", "$D$2", 2, 3, 10.0),
+            ("C2:C2", "D2:D6", 2, 3, 20.0),
+        ] {
+            let mut wb = database_example();
+            for sheet in ["Criteria", "Flags", "Amounts"] {
+                wb.sheets.push(Sheet::new(sheet));
+            }
+            for r in 1..=3 {
+                wb.sheet_mut(2).set(r, 2, num_cell(1.0));
+                wb.sheet_mut(2).set(r, 3, num_cell(1.0));
+            }
+            let formula = format!("={name}(Flags!{range},\">0\",Amounts!{anchor})>0");
+            wb.sheet_mut(1).set(1, 4, f(&formula));
+            wb.sheet_mut(0).set(0, 6, f("=DSUM(A1:B3,2,Criteria!E1:E2)"));
+            recalc_all_force(&mut wb);
+            assert_eq!(wb.sheet(0).value(0, 6), Value::Number(0.0), "{formula}");
+            let deps = deps::Deps::build_after_recalc(&wb);
+            for outside in [(0, row, col), (1, row, col), (3, row + 1, col), (3, row, col + 1)] {
+                assert!(!deps.edit_closure(&[outside]).contains(&(0, 0, 6)), "{formula}: {outside:?}");
+            }
+            wb.sheet_mut(3).set(row, col, num_cell(5.0));
+            check_database_recalc(&mut wb, &deps, (3, row, col), &[expected]);
+            wb.sheet_mut(3).set(row, col, num_cell(0.0));
+            check_database_recalc(&mut wb, &deps, (3, row, col), &[0.0]);
+        }
+    }
+}
+
+#[test]
+fn database_sumif_criteria_keep_dynamic_anchors_conservative() {
+    for name in ["SUMIF", "AVERAGEIF"] {
+        let mut wb = database_example();
+        let sh = wb.sheet_mut(0);
+        sh.set(1, 3, num_cell(10.0));
+        sh.set(0, 7, num_cell(0.0));
+        sh.set(1, 4, f(&format!("={name}($C$2:$C$2,\">0\",OFFSET(D2,$H$1,0))>0")));
+        sh.set(0, 6, f("=DCOUNT(A1:B1025,,E1:E2)"));
+        {
+            let mut calc = Calc::new(&wb);
+            assert_eq!(calc.cell_value(0, 0, 6), FValue::Number(1.0), "{name}");
+            assert_eq!(calc.db_criteria_rows, 1024);
+        }
+        recalc_all_force(&mut wb);
+        let deps = deps::Deps::build_after_recalc(&wb);
+        assert!(!deps.edit_closure(&[(0, 1024, 3)]).contains(&(0, 1, 4)));
+        wb.sheet_mut(0).set(1024, 3, num_cell(20.0));
+        check_database_recalc(&mut wb, &deps, (0, 1024, 3), &[2.0]);
+    }
+}
+
 fn check_database_aggregate(
     name: &str,
     amounts: [Value; 2],

@@ -3874,6 +3874,8 @@ pub struct Calc<'a> {
     abort_tick: u32,
     #[cfg(test)]
     deadline_clock_checks: usize,
+    #[cfg(test)]
+    db_criteria_rows: usize,
     pub(super) deps_watch: Option<self::deps::DynamicWatchTarget<'a>>,
     /// 逐行解释公式条件时暂停条件格自身的监听，实际引用的其它公式格仍正常登记。
     db_criteria_watch: Option<self::deps::DynamicWatchTarget<'a>>,
@@ -4433,6 +4435,8 @@ impl<'a> Calc<'a> {
             abort_tick: 0,
             #[cfg(test)]
             deadline_clock_checks: 0,
+            #[cfg(test)]
+            db_criteria_rows: 0,
             deps_watch: None,
             db_criteria_watch: None,
             scheduling: false,
@@ -6407,14 +6411,8 @@ impl<'a> Calc<'a> {
 
     fn sumif_amount_node_shifted(&self, args: &[Node]) -> Option<Node> {
         let [criteria, _, amounts] = args else { return None };
-        let (height, width) = match criteria {
-            Node::Range(a, b) => (
-                (self.r_row(a) - self.r_row(b)).abs(),
-                (self.r_col(a) - self.r_col(b)).abs(),
-            ),
-            Node::Ref(_) => (0, 0),
-            _ => return None,
-        };
+        let (dr, dc) = self.ref_offset;
+        let (height, width) = deps::sumif_range_span_shifted(criteria, dr, dc)?;
         let start = match amounts {
             Node::Ref(a) => RefExpr {
                 row: self.r_row(a),
@@ -22598,12 +22596,25 @@ impl<'a> Calc<'a> {
                     return;
                 }
                 match node {
-                    Node::Ref(a) => self.reference(a, a, calc),
-                    Node::Range(a, b) => self.reference(a, b, calc),
+                    Node::Ref(a) => self.reference(a, a, None, calc),
+                    Node::Range(a, b) => self.reference(a, b, None, calc),
                     Node::Func(name, args) => {
                         let id = name.id();
+                        if matches!(id, FuncId::SumIf | FuncId::AverageIf)
+                            && let [range, test, amounts] = args.as_slice()
+                        {
+                            self.inspect(range, calc);
+                            self.inspect(test, calc);
+                            if !self.dynamic {
+                                match amounts {
+                                    Node::Ref(a) => self.reference(a, a, Some(range), calc),
+                                    Node::Range(a, b) => self.reference(a, b, Some(range), calc),
+                                    _ => self.dynamic = true,
+                                }
+                            }
+                            return;
+                        }
                         if id.is_volatile_ref()
-                            || (matches!(id, FuncId::SumIf | FuncId::AverageIf) && args.len() == 3)
                             || extra::is_database_function(name.as_str())
                             || (id == FuncId::Other
                                 && !calc.wb.names.is_empty()
@@ -22641,7 +22652,7 @@ impl<'a> Calc<'a> {
                 }
             }
 
-            fn reference(&mut self, a: &RefExpr, b: &RefExpr, calc: &Calc<'_>) {
+            fn reference(&mut self, a: &RefExpr, b: &RefExpr, project_from: Option<&Node>, calc: &Calc<'_>) {
                 if a.book.is_some() || b.book.is_some() || a.sheet2.is_some() || b.sheet2.is_some() {
                     self.dynamic = true;
                     return;
@@ -22659,17 +22670,30 @@ impl<'a> Calc<'a> {
                 if !a.row_abs && !b.row_abs {
                     self.min_rel_row = Some(self.min_rel_row.unwrap_or(first).min(first));
                 }
+                let end = |r: &RefExpr| if r.row_abs { r.row } else { r.row + self.last_shift };
+                let c1 = a.col.min(b.col);
+                let (r2, c2) = if let Some(range) = project_from {
+                    // SUMIF / AVERAGEIF 仅取第三参数的左上角。混合引用可能使首行或
+                    // 末行投影更长。高度收缩时下界不会下移，扩张时不会上移。
+                    let span = |dr| deps::sumif_range_span_shifted(range, dr, 0);
+                    let Some(((h, w), (last_h, _))) = span(0).zip(span(self.last_shift)) else {
+                        self.dynamic = true;
+                        return;
+                    };
+                    ((first + h).max(end(a).min(end(b)) + last_h), c1 + w)
+                } else {
+                    (end(a).max(end(b)), a.col.max(b.col))
+                };
                 if let Some(watch) = calc.deps_watch {
                     // 从第一个到最后一个数据行取并集。混合绝对引用的两个端点分别平移，
                     // 不能按当前非空尾行截断，否则在远处新增数据时不会被唤醒。
-                    let end = |r: &RefExpr| if r.row_abs { r.row } else { r.row + self.last_shift };
                     watch.record_dynamic_watch(
                         (calc.cur_sheet, calc.cur.0, calc.cur.1),
                         sheet,
                         first,
-                        a.col.min(b.col),
-                        end(a).max(end(b)).min(1_048_575),
-                        a.col.max(b.col),
+                        c1,
+                        r2.min(1_048_575),
+                        c2.min(16_383),
                     );
                 }
             }
@@ -22763,6 +22787,10 @@ impl<'a> Calc<'a> {
         };
 
         let eval_row_matches = |calc: &mut Self, r: usize| -> bool {
+            #[cfg(test)]
+            {
+                calc.db_criteria_rows += 1;
+            }
             for row_opt in &compiled_rows {
                 let Some(preds) = row_opt else {
                     continue;
@@ -22785,9 +22813,9 @@ impl<'a> Calc<'a> {
                             calc.cur_sheet = cr_si;
                             calc.cur = (*crit_r, *crit_c);
                             calc.ref_offset = (shift_r, 0);
-                            // 动态目标已由调用者覆盖。避免把每条记录的 INDIRECT 等
-                            // 目标逐个挂到原条件格上，污染其独立计算的依赖范围。
-                            let suspend = criteria.dynamic && calc.deps_watch.is_some();
+                            // 调用者已登记整个范围，不能把每条记录的 SUMIF 投影或
+                            // INDIRECT 动态目标逐个挂到原条件格上。
+                            let suspend = calc.deps_watch.is_some();
                             if suspend {
                                 calc.db_criteria_watch = calc.deps_watch.take();
                             }

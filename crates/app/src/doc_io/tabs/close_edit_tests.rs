@@ -288,6 +288,9 @@ fn check_text_close(spot: crate::EditSpot, use_ime: bool) {
     frame(&mut app, vec![Event::Ime(ImeEvent::Preedit("ni".into()))]);
     assert!(app.editing.as_ref().unwrap().spot == spot);
     assert!(app.editing.as_ref().unwrap().ime_composing);
+    app.request_close_tabs_batch(BatchCloseKind::All);
+    assert!(app.workspace.batch_close_queue.is_empty());
+    assert_eq!(app.workspace.tabs.len(), 2);
     app.request_close_tab(1);
     frame(&mut app, vec![ctrl_w(true)]);
     frame(&mut app, vec![ctrl_w(false)]);

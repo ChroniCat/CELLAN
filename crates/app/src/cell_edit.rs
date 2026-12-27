@@ -367,11 +367,6 @@ impl SheetApp {
 
     pub(crate) fn finish_pending_edit(&mut self) -> bool {
         if self.editor.dv_alert.is_none() && let Some(ed) = self.editing.as_mut() {
-            // The text buffer still contains the IME's preedit. Leave the editor and
-            // its composition intact until the existing IME handler receives Commit.
-            if ed.ime_composing {
-                return false;
-            }
             ed.skip_unchanged_formula = ed.spot == EditSpot::FormulaBar;
             self.commit_edit(None);
         }

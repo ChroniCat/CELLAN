@@ -2754,6 +2754,19 @@ fn resolve_col(r: &RefExpr, dc: i64) -> i64 {
     if r.col_abs { r.col } else { r.col + dc }
 }
 
+/// The amount rectangle starts at the third argument and spans the first argument.
+/// Return endpoint deltas, including the effect of moving mixed references.
+pub(super) fn sumif_range_span_shifted(criteria: &Node, dr: i64, dc: i64) -> Option<(i64, i64)> {
+    match criteria {
+        Node::Range(a, b) => Some((
+            (resolve_row(a, dr) - resolve_row(b, dr)).abs(),
+            (resolve_col(a, dc) - resolve_col(b, dc)).abs(),
+        )),
+        Node::Ref(_) => Some((0, 0)),
+        _ => None,
+    }
+}
+
 /// Compute shifted SUMIF 3rd-argument amount rectangle directly without mutating/cloning AST nodes.
 fn sumif_amount_rect_shifted(
     wb: &crate::Workbook,
@@ -2765,14 +2778,7 @@ fn sumif_amount_rect_shifted(
     let [criteria, _, amounts] = args else {
         return None;
     };
-    let (height, width) = match criteria {
-        Node::Range(a, b) => (
-            (resolve_row(a, dr) - resolve_row(b, dr)).abs(),
-            (resolve_col(a, dc) - resolve_col(b, dc)).abs(),
-        ),
-        Node::Ref(_) => (0, 0),
-        _ => return None,
-    };
+    let (height, width) = sumif_range_span_shifted(criteria, dr, dc)?;
     let (start_ref, start_r, start_c) = match amounts {
         Node::Ref(a) => (a, resolve_row(a, dr), resolve_col(a, dc)),
         Node::Range(a, b) => (
