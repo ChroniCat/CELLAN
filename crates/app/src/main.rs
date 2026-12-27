@@ -8457,7 +8457,7 @@ impl SheetApp {
                 return None;
             }
             let r1: u32 = tok.parse().ok()?;
-            (1..=1_048_576).contains(&r1).then_some(r1 - 1)
+            (1..=1_048_576).contains(&r1).then(|| r1 - 1)
         };
         let parse_cell = |tok: &str| -> Option<(u32, u32)> {
             sheetcore::sparse::parse_ref(tok).or_else(|| Self::parse_r1c1_ref(tok))

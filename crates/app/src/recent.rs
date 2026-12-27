@@ -393,17 +393,92 @@ pub struct RecentEntry {
     pub pinned: bool,
 }
 
-static RECENT_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// recent.txt 保持旧版逐行格式。短锁保护读改写，锁文件只保存 8 字节序号。
+// 同一进程知道具体哪个条目有变化，其他实例的写入则使本轮缺失判定整体失效。
+// 网络文件的存在性探测必须在两次持锁之间进行。
+struct RecentChanges {
+    generation: u64,
+    foreign_changes: u64,
+    by_path: std::collections::BTreeMap<String, u64>,
+}
+
+static RECENT_IO_LOCK: std::sync::Mutex<RecentChanges> = std::sync::Mutex::new(RecentChanges {
+    generation: 0,
+    foreign_changes: 0,
+    by_path: std::collections::BTreeMap::new(),
+});
+
+struct RecentWrite {
+    lock: std::fs::File,
+    changes: std::sync::MutexGuard<'static, RecentChanges>,
+}
+
+impl RecentWrite {
+    fn begin() -> std::io::Result<Self> {
+        use std::io::Read;
+        let mut changes = RECENT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = crate::debug_flags::app_dir();
+        std::fs::create_dir_all(&dir)?;
+        let mut lock = std::fs::OpenOptions::new()
+            .read(true).write(true).create(true).truncate(false).open(dir.join("recent.lock"))?;
+        // 持有者被挂起时，不能让本实例的界面一直等它。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(40);
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let mut bytes = [0; 8];
+        if lock.metadata()?.len() >= 8 {
+            lock.read_exact(&mut bytes)?;
+        }
+        let generation = u64::from_le_bytes(bytes);
+        if generation != changes.generation {
+            changes.generation = generation;
+            changes.foreign_changes = changes.foreign_changes.wrapping_add(1);
+            changes.by_path.clear();
+        }
+        Ok(Self { lock, changes })
+    }
+
+    fn save(&mut self, list: &[RecentEntry], updated: Option<&Path>) -> std::io::Result<()> {
+        use std::io::{Seek, Write};
+        // 先公布序号。若原子替换失败，最多保守跳过一次清理，不会按旧判定删除新记录。
+        let changes = &mut self.changes;
+        let generation = changes.generation.wrapping_add(1);
+        self.lock.rewind()?;
+        self.lock.write_all(&generation.to_le_bytes())?;
+        changes.generation = generation;
+        if let Some(path) = updated {
+            changes.by_path.insert(normalize_path_for_compare(path), generation);
+        }
+        if changes.by_path.len() > MAX.max(list.len()) {
+            let live: std::collections::HashSet<_> = list.iter()
+                .map(|e| normalize_path_for_compare(&e.path)).collect();
+            changes.by_path.retain(|p, _| live.contains(p));
+        }
+        sheetcore::atomic_file::write(&store(), serialize_entries(list).as_bytes())
+    }
+}
 
 fn store() -> PathBuf {
     crate::debug_flags::app_dir().join("recent.txt")
 }
 
+fn read_entries() -> std::io::Result<Vec<RecentEntry>> {
+    match std::fs::read_to_string(store()) {
+        Ok(text) => Ok(parse_entries(&text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
 fn load_entries_unlocked() -> Vec<RecentEntry> {
-    let Ok(text) = std::fs::read_to_string(store()) else {
-        return Vec::new();
-    };
-    parse_entries(&text)
+    read_entries().unwrap_or_default()
 }
 
 /// 快速加载最近打开条目（含固定状态；固定项排在最前，不触盘校验避免断网 SMB 阻塞）。
@@ -474,13 +549,37 @@ pub(crate) struct PruneReport {
     pub(crate) pinned: usize,
     /// 无法断定文件是否还在。
     pub(crate) unknown: usize,
+    failure: Option<PruneFailure>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PruneFailure {
+    Changed,
+    Read(std::io::ErrorKind),
+    Write(std::io::ErrorKind),
+}
+
+impl PruneFailure {
+    fn message(self) -> String {
+        use crate::i18n::pick;
+        let (what, kind) = match self {
+            Self::Changed => return pick(
+                "检查期间其他窗口更新了最近文件列表，请重试",
+                "Another window updated the recent files list during the check. Try again.",
+            ).to_owned(),
+            Self::Read(kind) => (pick("无法读取最近文件列表", "Could not read the recent files list"), kind),
+            Self::Write(kind) => (pick("无法保存最近文件列表", "Could not save the recent files list"), kind),
+        };
+        format!("{what} ({kind}){}", pick("，请检查文件占用和访问权限后重试", ". Check access and try again."))
+    }
 }
 
 impl PruneReport {
     fn message(self) -> String {
-        let Self { removed, pinned, unknown } = self;
+        let Self { removed, pinned, unknown, failure } = self;
         if crate::i18n::is_en() {
             let mut text = match removed {
+                0 if failure.is_some() => "No entries removed".to_owned(),
                 0 => "No missing entries to clean".to_owned(),
                 n => format!("Missing entries removed: {n}"),
             };
@@ -490,9 +589,13 @@ impl PruneReport {
             if unknown > 0 {
                 text += &format!(". Could not be checked, kept: {unknown}");
             }
+            if let Some(error) = failure {
+                text += &format!(". {}", error.message());
+            }
             text
         } else {
             let mut text = match removed {
+                0 if failure.is_some() => "未清理任何记录".to_owned(),
                 0 => "没有可清理的失效记录".to_owned(),
                 n => format!("已清理 {n} 条失效记录"),
             };
@@ -501,6 +604,9 @@ impl PruneReport {
             }
             if unknown > 0 {
                 text += &format!("，{unknown} 条暂时无法访问，已保留");
+            }
+            if let Some(error) = failure {
+                text += &format!("。{}", error.message());
             }
             text
         }
@@ -575,20 +681,31 @@ fn probe_share(
     found
 }
 
-/// 两阶段无锁探测清理已不存在的未固定条目：
+/// 仅在读取和提交列表时持锁，探测期间允许用户重开文件。
 /// - 阶段 1：短持 `RECENT_IO_LOCK` 读取快照后立刻释放锁；
 /// - 阶段 2：**不持有任何锁**逐条执行 `probe` 探测（避免 SMB / 离线盘探测阻塞并发读写），
 ///   返回 `None` 的条目不参与本轮；
 /// - 阶段 3：重新短持 `RECENT_IO_LOCK` 读取最新列表，仅移除仍未固定且命中 `missing` 的条目，
 ///   保留探测期间并发发生的 `touch` / `toggle_pin` / `forget` 改动。
 fn prune_missing_manual_with(mut probe: impl FnMut(&Path) -> Option<Presence>) -> PruneReport {
-    let snapshot = load_entries();
     let mut report = PruneReport::default();
-    let mut missing: Vec<PathBuf> = Vec::new();
+    let (snapshot, version, foreign_changes) = {
+        let snapshot = RecentWrite::begin().and_then(|op| {
+            Ok((read_entries()?, op.changes.generation, op.changes.foreign_changes))
+        });
+        match snapshot {
+            Ok(state) => state,
+            Err(error) => {
+                report.failure = Some(PruneFailure::Read(error.kind()));
+                return report;
+            }
+        }
+    };
+    let mut missing = std::collections::HashSet::new();
     for e in snapshot {
         match probe(&e.path) {
             Some(Presence::Missing) if e.pinned => report.pinned += 1,
-            Some(Presence::Missing) => missing.push(e.path),
+            Some(Presence::Missing) => { missing.insert(normalize_path_for_compare(&e.path)); }
             Some(Presence::Unknown) => report.unknown += 1,
             Some(Presence::Exists) | None => {}
         }
@@ -596,13 +713,34 @@ fn prune_missing_manual_with(mut probe: impl FnMut(&Path) -> Option<Presence>) -
     if missing.is_empty() {
         return report;
     }
-    let _guard = RECENT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut list = load_entries_unlocked();
+    let mut op = match RecentWrite::begin() {
+        Ok(op) => op,
+        Err(error) => {
+            report.failure = Some(PruneFailure::Write(error.kind()));
+            return report;
+        }
+    };
+    if op.changes.foreign_changes != foreign_changes {
+        report.failure = Some(PruneFailure::Changed);
+        return report;
+    }
+    let mut list = match read_entries() {
+        Ok(entries) => entries,
+        Err(error) => {
+            report.failure = Some(PruneFailure::Read(error.kind()));
+            return report;
+        }
+    };
     let before = list.len();
-    list.retain(|e| e.pinned || !missing.iter().any(|m| same(&e.path, m)));
-    report.removed = before.saturating_sub(list.len());
-    if report.removed > 0 {
-        save_entries(&list);
+    list.retain(|e| {
+        let key = normalize_path_for_compare(&e.path);
+        e.pinned || !missing.contains(&key) || op.changes.by_path.get(&key).is_some_and(|v| *v > version)
+    });
+    if before > list.len() {
+        match op.save(&list, None) {
+            Ok(()) => report.removed = before - list.len(),
+            Err(error) => report.failure = Some(PruneFailure::Write(error.kind())),
+        }
     }
     report
 }
@@ -622,6 +760,7 @@ fn prune_missing_manual(
         removed: local.removed + share.removed,
         pinned: local.pinned + share.pinned,
         unknown: local.unknown + share.unknown,
+        failure: local.failure.or(share.failure),
     }
 }
 
@@ -645,9 +784,7 @@ fn prune_missing_manual_async(wake: eframe::egui::Context) -> std::sync::mpsc::R
 }
 
 /// 首页不显示状态栏，清理的进度和结果同时用浮动提示告知。
-fn announce(ctx: &eframe::egui::Context, status: &mut String, text: String, removed: bool, secs: f32) {
-    use crate::ui_kit::ToastLevel;
-    let level = if removed { ToastLevel::Success } else { ToastLevel::Info };
+fn announce(ctx: &eframe::egui::Context, status: &mut String, text: String, level: crate::ui_kit::ToastLevel, secs: f32) {
     crate::frame_pipeline::push_floating_toast(ctx, text.clone(), level, secs);
     *status = text;
 }
@@ -662,7 +799,7 @@ pub(crate) fn start_manual_prune(
         *job = Some(prune_missing_manual_async(ctx.clone()));
     }
     let text = crate::i18n::pick("正在检查失效记录…", "Checking for missing entries…");
-    announce(ctx, status, text.into(), false, 2.0);
+    announce(ctx, status, text.into(), crate::ui_kit::ToastLevel::Info, 2.0);
 }
 
 /// 收取后台清理的结果。返回 `true` 表示最近列表需要重新读取。
@@ -678,9 +815,17 @@ pub(crate) fn poll_manual_prune(
             Ok(PruneStep::ListChanged) => changed = true,
             Ok(PruneStep::Done(report)) => {
                 *job = None;
-                changed = true;
-                let secs = if report.pinned + report.unknown > 0 { 5.0 } else { 2.5 };
-                announce(ctx, status, report.message(), report.removed > 0, secs);
+                use crate::ui_kit::ToastLevel;
+                changed |= report.failure.is_none() || report.removed > 0;
+                let level = if report.failure.is_some() {
+                    ToastLevel::Error
+                } else if report.removed > 0 {
+                    ToastLevel::Success
+                } else {
+                    ToastLevel::Info
+                };
+                let secs = if report.failure.is_some() || report.pinned + report.unknown > 0 { 5.0 } else { 2.5 };
+                announce(ctx, status, report.message(), level, secs);
             }
             Err(TryRecvError::Disconnected) => *job = None,
             Err(TryRecvError::Empty) => break,
@@ -691,8 +836,8 @@ pub(crate) fn poll_manual_prune(
 
 /// 把一个文件提到最前（打开/保存时调用；若已固定则保持固定并提到固定区最前）。
 pub fn touch(path: &Path) {
-    let _guard = RECENT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut list = load_entries_unlocked();
+    let Ok(mut op) = RecentWrite::begin() else { return };
+    let Ok(mut list) = read_entries() else { return };
     let was_pinned = list.iter().any(|e| e.pinned && same(&e.path, path));
     list.retain(|e| !same(&e.path, path));
     if was_pinned {
@@ -714,13 +859,13 @@ pub fn touch(path: &Path) {
         );
     }
     trim_preserving_pinned(&mut list);
-    save_entries(&list);
+    let _ = op.save(&list, Some(path));
 }
 
 /// 切换某条目的固定状态，返回切换后的固定状态。
 pub fn toggle_pin(path: &Path) -> bool {
-    let _guard = RECENT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut list = load_entries_unlocked();
+    let Ok(mut op) = RecentWrite::begin() else { return is_pinned(path) };
+    let Ok(mut list) = read_entries() else { return false };
     let now_pinned;
     if let Some(pos) = list.iter().position(|e| same(&e.path, path)) {
         let mut entry = list.remove(pos);
@@ -743,7 +888,9 @@ pub fn toggle_pin(path: &Path) -> bool {
         );
     }
     trim_preserving_pinned(&mut list);
-    save_entries(&list);
+    if op.save(&list, Some(path)).is_err() {
+        return load_entries_unlocked().iter().any(|e| e.pinned && same(&e.path, path));
+    }
     now_pinned
 }
 
@@ -754,12 +901,12 @@ pub fn is_pinned(path: &Path) -> bool {
 }
 
 pub fn forget(path: &Path) {
-    let _guard = RECENT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut list = load_entries_unlocked();
+    let Ok(mut op) = RecentWrite::begin() else { return };
+    let Ok(mut list) = read_entries() else { return };
     let before = list.len();
     list.retain(|e| !same(&e.path, path));
     if list.len() != before {
-        save_entries(&list);
+        let _ = op.save(&list, None);
     }
 }
 
@@ -767,7 +914,7 @@ pub fn forget(path: &Path) {
 pub(crate) fn relink(old: &Path, new: &Path) -> std::io::Result<bool> {
     use std::io::ErrorKind;
 
-    let _guard = RECENT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut op = RecentWrite::begin()?;
     let path = store();
     let mut list = parse_entries(&std::fs::read_to_string(&path)?);
     let pos = list
@@ -790,14 +937,14 @@ pub(crate) fn relink(old: &Path, new: &Path) -> std::io::Result<bool> {
         return Err(ErrorKind::InvalidInput.into());
     }
     list[pos].path = new.to_owned();
-    sheetcore::atomic_file::write(&path, serialize_entries(&list).as_bytes())?;
+    op.save(&list, Some(new))?;
     Ok(true)
 }
 
 /// 文件同目录重命名后同步更新最近打开列表（保留原固定状态与排序位置，若不在列表中则登记新路径）。
 pub fn rename(old_path: &Path, new_path: &Path) {
-    let _guard = RECENT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut list = load_entries_unlocked();
+    let Ok(mut op) = RecentWrite::begin() else { return };
+    let Ok(mut list) = read_entries() else { return };
     let mut updated = false;
     let mut pinned = false;
     if let Some(pos) = list.iter().position(|e| same(&e.path, old_path)) {
@@ -844,7 +991,7 @@ pub fn rename(old_path: &Path, new_path: &Path) {
         }
     }
     trim_preserving_pinned(&mut list);
-    save_entries(&list);
+    let _ = op.save(&list, Some(new_path));
 }
 
 fn trim_preserving_pinned(list: &mut Vec<RecentEntry>) {
@@ -1092,19 +1239,6 @@ fn serialize_entries(list: &[RecentEntry]) -> String {
     body
 }
 
-fn save_entries(list: &[RecentEntry]) {
-    let path = store();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let body = serialize_entries(list);
-    if sheetcore::atomic_file::write(&path, body.as_bytes()).is_err() {
-        // 保留旧入口的尽力写入策略。重新定位要求原子替换成功才确认变更。
-        let _ = std::fs::write(&path, &body);
-    }
-}
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1256,7 +1390,7 @@ mod tests {
         // Manual prune keeps pinned & UNC network paths.
         assert_eq!(
             prune_missing_manual(stat_is_file, || {}),
-            PruneReport { removed: 0, pinned: 1, unknown: 1 }
+            PruneReport { removed: 0, pinned: 1, unknown: 1, failure: None }
         );
         assert_eq!(load().len(), 2);
 
@@ -1646,6 +1780,126 @@ mod tests {
     }
 
     #[test]
+    fn prune_skips_a_reopened_path_even_when_recent_bytes_have_not_changed() {
+        let env = TestEnv::new("recent-prune-reopen");
+        let restored = env.path("restored.xlsx");
+        let missing = env.path("missing.xlsx");
+        touch(&missing);
+        touch(&restored);
+        let before = std::fs::read(store()).unwrap();
+        let mut seen = false;
+        let report = prune_missing_manual_with(|p| {
+            if p == restored {
+                seen = true;
+                assert!(!p.exists());
+            } else {
+                assert!(seen && p == missing);
+                std::fs::write(&restored, b"new").unwrap();
+                touch(&restored);
+                assert_eq!(std::fs::read(store()).unwrap(), before);
+            }
+            Some(Presence::Missing)
+        });
+        assert_eq!(report.removed, 1);
+        assert!(report.failure.is_none());
+        assert_eq!(load(), [restored]);
+    }
+
+    #[test]
+    fn prune_retains_a_path_reopened_by_another_process() {
+        const CHILD: &str = "CELLAN_TEST_RECENT_REOPEN";
+        if let Some(path) = std::env::var_os(CHILD) {
+            // The child inherits the parent's isolated TestEnv. Refuse any other profile.
+            let path = PathBuf::from(path);
+            let root = crate::test_env::run_root();
+            assert!(path.starts_with(&root) && store().starts_with(&root));
+            assert_eq!(load().first(), Some(&path));
+            std::fs::write(&path, b"reopened").unwrap();
+            touch(&path);
+            return;
+        }
+        let env = TestEnv::new("recent-second-instance");
+        let file = env.path("first.xlsx");
+        let other = env.path("missing.xlsx");
+        touch(&other);
+        touch(&file);
+        let before = std::fs::read(store()).unwrap();
+        let report = prune_missing_manual_with(|p| {
+            assert!(!p.exists());
+            if p == other {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "recent::tests::prune_retains_a_path_reopened_by_another_process"])
+                    .env(CHILD, &file)
+                    .output()
+                    .unwrap();
+                assert!(result.status.success(), "{result:?}");
+                assert!(file.is_file());
+                assert_eq!(std::fs::read(store()).unwrap(), before);
+                // A local update after the foreign one must not hide the conflict.
+                touch(&file);
+            }
+            Some(Presence::Missing)
+        });
+        assert_eq!(report.removed, 0);
+        assert_eq!(report.failure, Some(PruneFailure::Changed));
+        assert_eq!(std::fs::read(store()).unwrap(), before);
+        assert_eq!(prune_missing_manual(stat_is_file, || {}).removed, 1);
+        assert_eq!(load(), [file]);
+    }
+
+    #[test]
+    fn prune_preserves_entries_relinked_or_unpinned_during_the_probe() {
+        let env = TestEnv::new("recent-prune-rename");
+        let file = env.path("gone.xlsx");
+        let moved = env.path("moved.xlsx");
+        touch(&file);
+        for transition in 0..3 {
+            let report = prune_missing_manual_with(|p| {
+                assert_eq!(p, file);
+                match transition {
+                    0 => { forget(p); touch(p); }
+                    1 => { assert!(toggle_pin(p)); assert!(!toggle_pin(p)); }
+                    _ => { assert!(relink(p, &moved).unwrap()); assert!(relink(&moved, p).unwrap()); }
+                }
+                Some(Presence::Missing)
+            });
+            assert_eq!(report.removed, 0);
+            assert_eq!(load(), [file.clone()]);
+        }
+        assert_eq!(prune_missing_manual_with(|_| Some(Presence::Missing)).removed, 1);
+        assert!(load().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prune_write_failure_leaves_history_intact_and_reports_no_removal() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let env = TestEnv::new("recent-prune-locked");
+        let file = env.path("missing.xlsx");
+        touch(&file);
+        let before = std::fs::read(store()).unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(store()).unwrap();
+        let report = prune_missing_manual(stat_is_file, || panic!("uncommitted deletion"));
+        assert_eq!(report.removed, 0);
+        assert!(matches!(report.failure, Some(PruneFailure::Write(_))));
+        assert_eq!(std::fs::read(store()).unwrap(), before);
+        assert_eq!(load(), [file]);
+        let ctx = eframe::egui::Context::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut job = Some(rx);
+        let mut status = String::new();
+        tx.send(PruneStep::Done(report)).unwrap();
+        assert!(!poll_manual_prune(&mut job, &mut status, &ctx));
+        assert!(job.is_none());
+        assert!(status.contains("无法保存最近文件列表") && !status.contains("已清理"), "{status}");
+        assert_eq!(crate::frame_pipeline::floating_toast_text(&ctx), Some(status));
+        drop(lock);
+        let retry = prune_missing_manual(stat_is_file, || {});
+        assert_eq!(retry.removed, 1);
+        assert!(retry.failure.is_none() && load().is_empty());
+    }
+
+    #[test]
     fn manual_prune_removes_deleted_share_files_and_keeps_unreachable_ones() {
         let env = TestEnv::new("recent-prune-share");
         let local_gone = env.path("local_gone.xlsx");
@@ -1685,7 +1939,7 @@ mod tests {
             },
             || after_local = load(),
         );
-        assert_eq!(report, PruneReport { removed: 3, pinned: 1, unknown: 3 });
+        assert_eq!(report, PruneReport { removed: 3, pinned: 1, unknown: 3, failure: None });
         assert_eq!(offline_calls, 1, "同一断线共享盘只应等待一次");
         assert!(!after_local.contains(&local_gone), "本地记录应先清理，不等共享盘");
         assert!(after_local.contains(&gone));

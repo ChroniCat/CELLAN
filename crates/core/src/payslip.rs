@@ -1056,7 +1056,7 @@ fn translate_same_row_formula(
 fn project_col_span(included_cols: &[u32], mc1: u32, mc2: u32) -> Option<(u32, u32)> {
     let lo = included_cols.partition_point(|&c| c < mc1);
     let hi = included_cols.partition_point(|&c| c <= mc2);
-    (lo < hi).then_some((lo as u32, (hi - 1) as u32))
+    (lo < hi).then(|| (lo as u32, (hi - 1) as u32))
 }
 
 struct HeaderCellEntry {
@@ -1735,6 +1735,33 @@ mod tests {
             name_col: Some(0),
             file_template: DEFAULT_FILE_TEMPLATE.into(),
         }
+    }
+
+    #[test]
+    fn excluded_header_merges_do_not_underflow_or_change_the_payslip() {
+        let mut wb = Workbook::new_blank();
+        let sh = wb.sheet_mut(0);
+        put(sh, 0, &["身份", "", "金额", "备注", ""]);
+        sh.merges.merge_range(0, 0, 0, 1);
+        sh.merges.merge_range(0, 3, 0, 4);
+        put(sh, 1, &["张三", "销售", "300", "", ""]);
+        let mut req = base_req(PayslipLayout {
+            header_rows: (0, 0), cols: (0, 4), rows: (0, 1),
+            suggested_banner: None, banner_source_row: None,
+        });
+        req.included_cols = vec![2];
+        let ctl = PayslipControl::default();
+        let sh = wb.sheet(0);
+        let plan = plan_payslip(sh, &wb.styles, wb.date_system, &req, &ctl).unwrap();
+        assert_eq!(plan.estimated_merges, 0);
+        let out = build_payslip_workbook(&wb, sh, &plan, &ctl).unwrap();
+        assert!(out.sheet(0).merges.is_empty());
+        assert_eq!(out.sheet(0).value(0, 0), Value::text("金额"));
+        assert_eq!(out.sheet(0).value(1, 0), Value::Number(300.));
+        assert_eq!(project_col_span(&[2], 0, 1), None);
+        assert_eq!(project_col_span(&[2], 3, 4), None);
+        assert_eq!(project_col_span(&[1, 3, 5], 2, 6), Some((1, 2)));
+        assert_eq!(project_col_span(&[1, 3, 5], 0, 1), Some((0, 0)));
     }
 
     #[test]

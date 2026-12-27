@@ -935,6 +935,28 @@ fn goto_rejections_keep_navigation_until_a_valid_range_replaces_it() {
 }
 
 #[test]
+fn goto_whole_rows_checks_zero_and_sheet_bounds_before_subtracting_one() {
+    let _env = crate::test_env::TestEnv::new("goto-whole-row-bounds");
+    let mut app = app();
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.sel = (0, 0);
+    app.sel_end = (1, 1);
+    app.advance_active(0, 1);
+    let selection = app.sel_rects();
+    let history = app.doc.analysis.goto_history.clone();
+    for bad in ["0:3", "1:0", "0:0", "$0:$3", "1048577:1", "1:1048577", "A1:B2,0:3"] {
+        assert!(app.goto_ref_from_dialog(bad).is_err(), "{bad}");
+        assert_eq!(app.sel_rects(), selection);
+        assert_eq!(app.doc.analysis.goto_history, history);
+    }
+    app.goto_ref_from_dialog("1:1").unwrap();
+    assert_eq!(app.sel_rect(), (0, 0, 0, 16_383));
+    app.goto_ref_from_dialog("1048576:1048575").unwrap();
+    assert_eq!(app.sel_rect(), (1_048_574, 0, 1_048_575, 16_383));
+}
+
+#[test]
 fn name_box_selects_named_range_and_prefers_local_scope() {
     let mut app = app();
     let sheet = app.wb.sheets[0].name.clone();
