@@ -2300,6 +2300,12 @@ fn pattern_has_wildcard(s: &str) -> bool {
     s.contains('*') || s.contains('?') || s.contains('~')
 }
 
+/// 只容忍微小的舍入误差，避免金额或编号增大后连相邻的可表示整数也被视作相等。
+#[inline]
+pub fn filter_numbers_equal(a: f64, b: f64) -> bool {
+    a == b || (a - b).abs() <= 1e-12
+}
+
 /// 一条筛选条件（支持 Between 及 Excel 双条件 AND / OR 组合与通配符 `*`/`?`/`~`）
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Criterion {
@@ -2377,8 +2383,8 @@ impl Criterion {
                 // 数值优先，转不动就按文本比
                 if let (Ok(a), Ok(b)) = (text.trim().parse::<f64>(), val.trim().parse::<f64>()) {
                     return match op {
-                        CmpOp::Eq => (a - b).abs() <= 1e-12 * (1.0 + a.abs().max(b.abs())),
-                        CmpOp::Ne => (a - b).abs() > 1e-12 * (1.0 + a.abs().max(b.abs())),
+                        CmpOp::Eq => filter_numbers_equal(a, b),
+                        CmpOp::Ne => !filter_numbers_equal(a, b),
                         CmpOp::Gt => a > b,
                         CmpOp::Ge => a >= b,
                         CmpOp::Lt => a < b,
@@ -2804,8 +2810,8 @@ impl CompiledCriterion {
     #[inline]
     fn matches_num(&self, a: f64, b: f64) -> bool {
         match self.op {
-            CmpOp::Eq => (a - b).abs() <= 1e-12 * (1.0 + a.abs().max(b.abs())),
-            CmpOp::Ne => (a - b).abs() > 1e-12 * (1.0 + a.abs().max(b.abs())),
+            CmpOp::Eq => filter_numbers_equal(a, b),
+            CmpOp::Ne => !filter_numbers_equal(a, b),
             CmpOp::Gt => a > b,
             CmpOp::Ge => a >= b,
             CmpOp::Lt => a < b,
@@ -8731,6 +8737,32 @@ mod tests {
         let mut f4 = Filter::new(0, 0, 4, 1);
         f4.criteria.insert(0, Criterion::new(CmpOp::Begins, "李"));
         assert_eq!(f4.hidden_rows(&s).len(), 3);
+    }
+
+    #[test]
+    fn numeric_filter_distinguishes_adjacent_ids_amounts_and_roundoff() {
+        for (target, candidate, equal) in [
+            ("1000000000000", 1_000_000_000_000.0, true),
+            ("1000000000000", 1_000_000_000_001.0, false),
+            ("-1000000000000", -1_000_000_000_001.0, false),
+            ("9007199254740991", 9_007_199_254_740_992.0, false),
+            ("1000000000000", 1_000_000_000_000.01, false),
+            ("0.3", 0.1 + 0.2, true),
+            ("1", 1.0 + 1e-13, true),
+            ("1", 1.0 + 1e-10, false),
+            ("0", -0.0, true),
+        ] {
+            for (op, expected) in [(CmpOp::Eq, equal), (CmpOp::Ne, !equal)] {
+                let rule = Criterion::new(op, target);
+                let compiled = CompiledCriterion::new(&rule);
+                let text = candidate.to_string();
+                assert_eq!(rule.matches(&text), expected, "{text} {op:?} {target}");
+                assert_eq!(compiled.matches_str(&text), expected);
+                assert_eq!(compiled.matches_f64(candidate), expected);
+                let pivot = crate::pivot_field_filter::PivotPredicate { rule, inverted: false };
+                assert_eq!(pivot.matches_number(candidate), expected);
+            }
+        }
     }
 
     #[test]

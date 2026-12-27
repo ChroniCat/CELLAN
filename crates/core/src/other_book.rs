@@ -90,7 +90,7 @@ fn load_text(path: &Path, tabs: bool, cancelled: &(dyn Fn() -> bool + Sync)) -> 
         delim,
         '"',
         true,
-        &padded_columns(&text, delim),
+        &padded_columns(&text, delim, cancelled)?,
         (0, 0),
         (0, 0),
         Some(0),
@@ -105,33 +105,31 @@ fn load_text(path: &Path, tabs: bool, cancelled: &(dyn Fn() -> bool + Sync)) -> 
     Ok(book)
 }
 
-/// 有 `001` 这类编号的列。整列按文本读，才不会变成 1 而对不上。
-fn padded_columns(text: &str, delim: char) -> Vec<u32> {
-    let bytes = text.as_bytes();
-    let mut found = Vec::new();
-    let (mut col, mut start, mut quoted) = (0, true, false);
-    for (i, &b) in bytes.iter().enumerate() {
-        if quoted {
-            quoted = b != b'"';
-            continue;
-        }
-        if start
-            && b == b'0'
-            && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
-            && !found.contains(&col)
-        {
-            found.push(col);
-        }
-        start = false;
-        if b == b'"' {
-            quoted = true;
-        } else if b == b'\n' {
-            (col, start) = (0, true);
-        } else if delim.is_ascii() && b == delim as u8 {
-            (col, start) = (col + 1, true);
-        }
-    }
-    found
+/// 解码后整个字段都是带前导零的纯数字，才将整列作为编号。时间等交给常规导入识别。
+fn padded_columns(text: &str, delim: char, cancelled: &dyn Fn() -> bool) -> Result<Vec<u32>> {
+    use crate::csv::{CSV_OUT_OF_GRID_ERR, FieldScanError, visit_fields_while};
+    let mut padded = vec![false; crate::sync::MAX_COLS as usize];
+    let mut col = 0usize;
+    visit_fields_while(
+        text,
+        delim,
+        '"',
+        true,
+        || if cancelled() { Err("已取消") } else { Ok(()) },
+        |field, last| {
+            let slot = padded.get_mut(col).ok_or(CSV_OUT_OF_GRID_ERR)?;
+            if !*slot && field.len() > 1 && field.starts_with('0') {
+                *slot = field.bytes().all(|b| b.is_ascii_digit());
+            }
+            col = if last { 0 } else { col + 1 };
+            Ok(())
+        },
+    )
+    .map_err(|e| match e {
+        FieldScanError::Syntax(msg) => anyhow!(msg),
+        FieldScanError::Stopped(msg) => anyhow!(msg),
+    })?;
+    Ok(padded.iter().enumerate().filter_map(|(i, &pad)| pad.then_some(i as u32)).collect())
 }
 
 /// 另一个文件里选中的那张表。
@@ -294,6 +292,98 @@ mod tests {
         let id = crate::lookup_fill::merged_style(&mut styles, base, &plan.styles, from).unwrap();
         assert_eq!(styles.get(id).format, "yyyy/m/d");
         assert!(styles.len() <= own.styles.len() + 1);
+    }
+
+    #[test]
+    fn lookup_csv_quoted_and_plain_times_sum_to_twenty_hours() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hours.csv");
+        for time in ["08:00", "\"08:00\""] {
+            std::fs::write(&path, format!("Name,Time\na,{time}\nb,12:00\n")).unwrap();
+            let source = load(&path, &|| false, &|_, _| None).unwrap();
+            let mut own = Workbook::new_blank();
+            let sheet = &mut own.sheets[0];
+            sheet.set(0, 0, text("Name"));
+            sheet.set(0, 1, text("Time"));
+            sheet.set(1, 0, text("a"));
+            sheet.set(2, 0, text("b"));
+            let layout = crate::sheet_split::SplitLayout {
+                header: Some(0),
+                rows: (0, 2),
+                cols: (0, 1),
+            };
+            let req = LookupRequest {
+                target: layout.clone(),
+                source: layout,
+                keys: vec![(0, 0)],
+                columns: vec![LookupColumn { source: 1, target: Some(1) }],
+                duplicates: Default::default(),
+                overwrite: false,
+            };
+            let plan = crate::lookup_fill::plan_on_snapshot(
+                snapshot(&own, source), 0, 1, &req, &|| false,
+            ).unwrap();
+            assert_eq!(plan.filled, 2);
+            for w in plan.writes {
+                let (base, from) = w.style.unwrap();
+                let id = crate::lookup_fill::merged_style(&mut own.styles, base, &plan.styles, from)
+                    .unwrap();
+                assert_eq!(own.styles.get(id).format, "hh:mm");
+                own.sheets[0].set(w.row, w.col, Cell { value: w.value.unwrap(), formula: None });
+                own.sheets[0].set_style(w.row, w.col, id);
+            }
+            assert_eq!(own.sheets[0].value(1, 1), Value::Number(8.0 / 24.0));
+            assert_eq!(own.sheets[0].value(2, 1), Value::Number(12.0 / 24.0));
+            own.sheets[0].set(3, 1, Cell {
+                value: Value::Empty,
+                formula: Some("=SUM(B2:B3)".into()),
+            });
+            crate::formula::recalc_all_force(&mut own);
+            let Value::Number(days) = own.sheets[0].value(3, 1) else { panic!("expected a sum") };
+            assert!((days * 24.0 - 20.0).abs() < 1e-10, "{time}: {days}");
+        }
+    }
+
+    #[test]
+    fn padded_ids_use_complete_decoded_fields_across_quoted_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("records.csv");
+        let body = concat!(
+            "Note,ID,Date,Amount,Code,Qty\r\n",
+            "\"a,\"\"b\"\"\r\n007,more\",72,2026-04-07,00.50,08A,0\r\n",
+            "other,\"001\",\"2026-04-08\",12.5,17,9",
+        );
+        std::fs::write(&path, body).unwrap();
+        let book = load(&path, &|| false, &|_, _| None).unwrap();
+        let sh = &book.sheets[0];
+        assert_eq!(sh.value(1, 0), Value::text("a,\"b\"\r\n007,more"));
+        assert_eq!(sh.value(1, 1), Value::text("72"));
+        assert_eq!(sh.value(2, 1), Value::text("001"));
+        for (row, day) in [(1, 7), (2, 8)] {
+            let serial = date_to_serial_in(book.date_system, 2026, 4, day).unwrap();
+            assert_eq!(sh.value(row, 2), Value::Number(serial));
+        }
+        assert_eq!(sh.value(2, 3), Value::Number(12.5));
+        assert_eq!(sh.value(2, 4), Value::Number(17.0));
+        assert_eq!(sh.value(1, 5), Value::Number(0.0));
+        assert_eq!(sh.value(2, 5), Value::Number(9.0));
+        assert_eq!(padded_columns("ID\tNote\n\"00\"\t\"0\"\"8\"\n", '\t', &|| false).unwrap(), [0]);
+    }
+
+    #[test]
+    fn padded_column_scan_cancels_inside_long_fields_and_rejects_bad_csv() {
+        let calls = std::cell::Cell::new(0);
+        let input = format!("ID,Note\n001,\"{}\"", "x".repeat(100_000));
+        let result = padded_columns(&input, ',', &|| {
+            calls.set(calls.get() + 1);
+            calls.get() >= 2
+        });
+        assert!(result.unwrap_err().to_string().contains("取消"));
+        assert_eq!(calls.get(), 2);
+        assert!(padded_columns("A,B\n\"001\", \"\n\"002", ',', &|| false).is_err());
+        let wide = ",".repeat(crate::sync::MAX_COLS as usize);
+        let err = padded_columns(&wide, ',', &|| false).unwrap_err();
+        assert_eq!(err.to_string(), crate::csv::CSV_OUT_OF_GRID_ERR);
     }
 
     #[test]

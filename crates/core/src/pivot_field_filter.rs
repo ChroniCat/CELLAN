@@ -1,6 +1,6 @@
 //! Standard caption and aggregate predicates for worksheet PivotTable fields.
 
-use crate::sort_filter::{CmpOp, Criterion, wildcard_match_ci};
+use crate::sort_filter::{CmpOp, Criterion, filter_numbers_equal, wildcard_match_ci};
 
 #[path = "pivot_date_filter.rs"]
 pub mod date;
@@ -157,8 +157,8 @@ impl PreparedNumericPredicate {
             return false;
         }
         let matched = match self.op {
-            CmpOp::Eq => (value - self.a).abs() <= 1e-12 * (1.0 + value.abs().max(self.a.abs())),
-            CmpOp::Ne => (value - self.a).abs() > 1e-12 * (1.0 + value.abs().max(self.a.abs())),
+            CmpOp::Eq => filter_numbers_equal(value, self.a),
+            CmpOp::Ne => !filter_numbers_equal(value, self.a),
             CmpOp::Gt => value > self.a,
             CmpOp::Ge => value >= self.a,
             CmpOp::Lt => value < self.a,

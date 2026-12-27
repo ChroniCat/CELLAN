@@ -3378,7 +3378,12 @@ impl Walker<'_> {
                         self.result.volatile_ref = true;
                     }
                 } else {
-                    self.result.volatile_ref |= id.is_volatile_ref();
+                    // 条件公式由数据库函数逐行平移求值。只有执行时才能识别公式列，
+                    // 随条件格重写而更新的范围由动态监听维护，普通条件仅保留静态依赖。
+                    self.result.volatile_ref |= id.is_volatile_ref()
+                        || (id == FuncId::Other
+                            && args.len() == 3
+                            && super::extra::is_database_function(name.as_str()));
                 }
                 self.result.visibility |= id.is_visibility();
                 if id.is_volatile() {

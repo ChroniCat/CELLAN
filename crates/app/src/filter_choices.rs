@@ -1,7 +1,7 @@
 use super::*;
 use sheetcore::{
     model::Sheet,
-    sort_filter::{CmpOp, ColMergeIndex, Criterion, Filter, FilterColumn},
+    sort_filter::{CmpOp, ColMergeIndex, Criterion, Filter, FilterColumn, filter_numbers_equal},
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -2632,8 +2632,8 @@ impl<'a> CompiledCriterion<'a> {
     #[inline]
     fn compare_num(&self, a: f64, b: f64) -> bool {
         match self.raw.op {
-            CmpOp::Eq => (a - b).abs() <= 1e-12 * (1.0 + a.abs().max(b.abs())),
-            CmpOp::Ne => (a - b).abs() > 1e-12 * (1.0 + a.abs().max(b.abs())),
+            CmpOp::Eq => filter_numbers_equal(a, b),
+            CmpOp::Ne => !filter_numbers_equal(a, b),
             CmpOp::Gt => a > b,
             CmpOp::Ge => a >= b,
             CmpOp::Lt => a < b,
@@ -5700,6 +5700,26 @@ mod tests {
     }
 
     #[test]
+    fn fast_numeric_filter_keeps_only_the_requested_large_identifier() {
+        let mut wb = sheetcore::Workbook::new_blank();
+        let sh = wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::text("ID"), formula: None });
+        for row in 1..=3 {
+            let id = 1_000_000_000_000.0 + (row - 1) as f64;
+            sh.set(row, 0, Cell { value: Value::Number(id), formula: None });
+        }
+        for op in [CmpOp::Eq, CmpOp::Ne] {
+            let mut filter = Filter::new(0, 0, 3, 0);
+            filter.criteria.insert(0, Criterion::new(op, "1000000000000"));
+            let hidden = compute_filter_hidden_fast(wb.sheet(0), &filter);
+            assert_eq!(hidden, filter.hidden_row_intervals_in_workbook(&wb, 0));
+            for row in 1..=3 {
+                assert_eq!(hidden.contains(&row), (op == CmpOp::Eq) != (row == 1));
+            }
+        }
+    }
+
+    #[test]
     fn h13_compute_filter_hidden_fast_matches_core_for_float_rounding_non_finite_and_tolerance() {
         let mut wb = sheetcore::Workbook::new_blank();
         {
@@ -5730,7 +5750,7 @@ mod tests {
         assert_eq!(fast_nan, core_nan, "NaN/Inf #NUM! allows parity");
         assert!(!fast_nan.contains(&5) && !fast_nan.contains(&6));
 
-        // 3. Criterion Eq / Ne tolerance (`1e-12 * (1 + max(|a|,|b|))`) and non-finite fallback.
+        // 3. Criterion Eq / Ne roundoff tolerance and non-finite fallback.
         for crit in [
             Criterion::new(CmpOp::Eq, "1"),
             Criterion::new(CmpOp::Ne, "1"),

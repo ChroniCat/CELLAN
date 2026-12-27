@@ -559,3 +559,180 @@ fn f13_obstruction_dynamic_collision_and_deleted_anchor_on_f9() {
         assert!(wb_orphan.sheets[0].cleared.contains(&CellRef::new(r, 0)));
     }
 }
+
+fn database_text(s: &str) -> Cell {
+    Cell { value: Value::text(s), formula: None }
+}
+
+fn database_example() -> Workbook {
+    let mut wb = Workbook::new_blank();
+    let sh = wb.sheet_mut(0);
+    sh.set(0, 0, database_text("Dept"));
+    sh.set(0, 1, database_text("Amount"));
+    sh.set(1, 0, database_text("a"));
+    sh.set(2, 0, database_text("b"));
+    sh.set(1, 1, num_cell(10.0));
+    sh.set(2, 1, num_cell(20.0));
+    sh.set(1, 2, num_cell(1.0));
+    sh.set(2, 2, num_cell(0.0));
+    wb
+}
+
+fn check_database_recalc(wb: &mut Workbook, deps: &deps::Deps, key: deps::CellKey, expected: &[f64]) {
+    assert!(recalc_dirty(wb, deps, &[key]) > 0);
+    let mut full = wb.clone();
+    recalc_all_force(&mut full);
+    for (col, &n) in (6u32..).zip(expected) {
+        let actual = wb.sheet(0).value(0, col);
+        assert_eq!(actual, Value::Number(n), "edit {key:?}, column {col}");
+        assert_eq!(actual, full.sheet(0).value(0, col), "edit {key:?}, column {col}");
+    }
+}
+
+#[test]
+fn database_formula_criteria_track_shifted_inputs_and_retarget() {
+    for warm in [false, true] {
+        let mut wb = database_example();
+        let sh = wb.sheet_mut(0);
+        sh.set(1, 3, num_cell(1.0));
+        sh.set(2, 3, num_cell(0.0));
+        sh.set(1, 4, f("=C2>0"));
+        sh.set(0, 6, f("=DSUM(A1:B3,2,E1:E2)"));
+        sh.set(0, 7, f("=DCOUNT(A1:B3,2,E1:E2)"));
+        sh.set(0, 8, f("=G1+H1"));
+        sh.set(0, 9, database_text("Amount"));
+        sh.set(1, 9, database_text(">0"));
+        sh.set(0, 10, f("=DSUM(A1:B3,2,J1:J2)"));
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 6), Value::Number(10.0));
+        assert_eq!(wb.sheet(0).value(0, 7), Value::Number(1.0));
+        let mut deps = if warm {
+            deps::Deps::build_after_recalc(&wb)
+        } else {
+            deps::Deps::build(&wb)
+        };
+        for flag in [1.0, 0.0, 1.0] {
+            wb.sheet_mut(0).set(2, 2, num_cell(flag));
+            let expected = if flag == 1.0 { [30.0, 2.0, 32.0] } else { [10.0, 1.0, 11.0] };
+            check_database_recalc(&mut wb, &deps, (0, 2, 2), &expected);
+            let shifted = deps.edit_closure(&[(0, 2, 2)]);
+            assert!(!shifted.contains(&(0, 0, 10)), "ordinary criteria only read their source");
+            assert!(!deps.edit_closure(&[(0, 3, 2)]).contains(&(0, 0, 6)));
+        }
+
+        // E2 stays TRUE. Only its expression changes, moving the second-row watch C3 -> D3.
+        wb.sheet_mut(0).set(1, 4, f("=D2>0"));
+        deps.update_cell(&wb, (0, 1, 4));
+        check_database_recalc(&mut wb, &deps, (0, 1, 4), &[10.0, 1.0, 11.0]);
+        assert!(!deps.edit_closure(&[(0, 2, 2)]).contains(&(0, 0, 6)));
+        wb.sheet_mut(0).set(2, 3, num_cell(1.0));
+        check_database_recalc(&mut wb, &deps, (0, 2, 3), &[30.0, 2.0, 32.0]);
+    }
+}
+
+#[test]
+fn database_formula_criteria_watch_mixed_cross_sheet_ranges() {
+    let mut wb = database_example();
+    wb.sheets.push(Sheet::new("Criteria"));
+    wb.sheets.push(Sheet::new("Flags"));
+    wb.sheet_mut(2).set(1, 2, num_cell(1.0));
+    wb.sheet_mut(2).set(2, 2, num_cell(0.0));
+    wb.sheet_mut(1).set(1, 3, num_cell(1.0));
+    wb.sheet_mut(1).set(1, 4, f("=AND(ROW()>0,SUM(Flags!$C$2:$C2)>$D$2)"));
+    wb.sheet_mut(0).set(0, 6, f("=DSUM(A1:B3,2,Criteria!E1:E2)"));
+    recalc_all_force(&mut wb);
+    assert_eq!(wb.sheet(0).value(0, 6), Value::Number(0.0));
+    let deps = deps::Deps::build_after_recalc(&wb);
+    for outside in [(0, 2, 2), (1, 2, 3), (2, 3, 2)] {
+        assert!(!deps.edit_closure(&[outside]).contains(&(0, 0, 6)), "{outside:?}");
+    }
+    wb.sheet_mut(2).set(2, 2, num_cell(1.0));
+    check_database_recalc(&mut wb, &deps, (2, 2, 2), &[20.0]);
+    wb.sheet_mut(1).set(1, 3, num_cell(0.0));
+    check_database_recalc(&mut wb, &deps, (1, 1, 3), &[30.0]);
+}
+
+#[test]
+fn database_formula_criteria_cover_sparse_tail_and_dynamic_targets() {
+    let mut wb = database_example();
+    wb.sheet_mut(0).set(1, 4, f("=C2>0"));
+    wb.sheet_mut(0).set(0, 6, f("=DCOUNT(A:B,,E1:E2)"));
+    recalc_all_force(&mut wb);
+    assert_eq!(wb.sheet(0).value(0, 6), Value::Number(1.0));
+    let watches = wb.sheet(0).shared_lookup.get_recalc_dynamic_watches(&wb).unwrap();
+    assert_eq!(
+        watches[&(0, 0, 6)].as_slice(),
+        &[deps::CompactRect { sheet: 0, r1: 1, c1: 2, r2: 1_048_575, c2: 2 }]
+    );
+    let deps = deps::Deps::build_after_recalc(&wb);
+    wb.sheet_mut(0).set(9_999, 2, num_cell(1.0));
+    check_database_recalc(&mut wb, &deps, (0, 9_999, 2), &[2.0]);
+
+    let mut wb = database_example();
+    let sh = wb.sheet_mut(0);
+    sh.set(1, 3, database_text("C2"));
+    sh.set(2, 3, database_text("C3"));
+    sh.set(1, 4, f("=INDIRECT(D2)>0"));
+    sh.set(0, 6, f("=DSUM(A1:B3,2,E1:E2)"));
+    recalc_all_force(&mut wb);
+    assert_eq!(wb.sheet(0).value(0, 6), Value::Number(10.0));
+    let deps = deps::Deps::build_after_recalc(&wb);
+    assert!(!deps.edit_closure(&[(0, 2, 2)]).contains(&(0, 1, 4)));
+    wb.sheet_mut(0).set(2, 2, num_cell(1.0));
+    check_database_recalc(&mut wb, &deps, (0, 2, 2), &[30.0]);
+}
+
+fn check_database_aggregate(
+    name: &str,
+    amounts: [Value; 2],
+    criteria: (&str, &str, &str),
+    expected: Value,
+) {
+    let mut wb = database_example();
+    let sh = wb.sheet_mut(0);
+    for (row, value) in (1u32..).zip(amounts) {
+        sh.set(row, 1, Cell { value, formula: None });
+    }
+    let (header, condition, formula) = criteria;
+    sh.set(0, 3, database_text(header));
+    sh.set(1, 3, database_text(condition));
+    sh.set(1, 4, f(formula));
+    sh.set(0, 6, f(&format!("={name}(A1:B3,2,D1:D2)")));
+    sh.set(0, 7, f(&format!("={name}(A1:B3,2,E1:E2)")));
+    recalc_all_force(&mut wb);
+    for col in [6, 7] {
+        assert_eq!(wb.sheet(0).value(0, col), expected, "{name}, {criteria:?}, column {col}");
+    }
+}
+
+#[test]
+fn database_product_distinguishes_overflow_empty_and_zero() {
+    use Value::{Empty, Error, Number};
+    let positive = ("Amount", ">0", "=B2>0");
+    let all = ("Dept", "<>", "=A2<>\"\"");
+    check_database_aggregate(
+        "DPRODUCT",
+        [Number(1e200), Number(1e200)],
+        positive,
+        Error(ErrKind::Num),
+    );
+    check_database_aggregate("DPRODUCT", [Number(0.0), Number(5.0)], all, Number(0.0));
+    check_database_aggregate("DPRODUCT", [Number(-1.0), Number(-2.0)], positive, Number(0.0));
+    check_database_aggregate("DPRODUCT", [Empty, Empty], all, Number(0.0));
+    check_database_aggregate("DPRODUCT", [Number(-2.0), Number(5.0)], all, Number(-10.0));
+    check_database_aggregate("DPRODUCT", [Number(0.0), Error(ErrKind::Div0)], all, Error(ErrKind::Div0));
+}
+
+#[test]
+fn database_extrema_agree_on_empty_numeric_and_error_fields() {
+    use Value::{Empty, Error, Number};
+    let none = ("Amount", ">100", "=B2>100");
+    let all = ("Dept", "<>", "=A2<>\"\"");
+    for (name, n) in [("DMIN", -20.0), ("DMAX", -10.0)] {
+        check_database_aggregate(name, [Number(10.0), Number(20.0)], none, Number(0.0));
+        check_database_aggregate(name, [Empty, Empty], all, Number(0.0));
+        check_database_aggregate(name, [Value::text("none"), Empty], all, Number(0.0));
+        check_database_aggregate(name, [Number(-10.0), Number(-20.0)], all, Number(n));
+        check_database_aggregate(name, [Number(5.0), Error(ErrKind::Div0)], all, Error(ErrKind::Div0));
+    }
+}

@@ -3875,6 +3875,8 @@ pub struct Calc<'a> {
     #[cfg(test)]
     deadline_clock_checks: usize,
     pub(super) deps_watch: Option<self::deps::DynamicWatchTarget<'a>>,
+    /// 逐行解释公式条件时暂停条件格自身的监听，实际引用的其它公式格仍正常登记。
+    db_criteria_watch: Option<self::deps::DynamicWatchTarget<'a>>,
     /// 区域物化实际读取的单元格数（测试/诊断用）
     pub range_reads: usize,
     /// 区域聚合结果缓存
@@ -4432,6 +4434,7 @@ impl<'a> Calc<'a> {
             #[cfg(test)]
             deadline_clock_checks: 0,
             deps_watch: None,
+            db_criteria_watch: None,
             scheduling: false,
             requested: None,
             range_remainder: None,
@@ -5363,6 +5366,10 @@ impl<'a> Calc<'a> {
         if !self.volatile_counts.is_empty() {
             self.volatile_counts.remove(&key);
         }
+        let nested_in_criterion = self.db_criteria_watch.is_some();
+        if nested_in_criterion {
+            self.deps_watch = self.db_criteria_watch.take();
+        }
         if let Some(dw) = self.deps_watch {
             dw.clear_dynamic_watch(key);
         }
@@ -5455,6 +5462,9 @@ impl<'a> Calc<'a> {
                 dw.mark_dynamic_evaluated(key);
             }
             self.insert_memo(key, v.clone());
+        }
+        if nested_in_criterion {
+            self.db_criteria_watch = self.deps_watch.take();
         }
         v
     }
@@ -9795,21 +9805,7 @@ impl<'a> Calc<'a> {
         }
         if bound.is_none()
             && nodes.len() == 3
-            && matches!(
-                name.as_str(),
-                "DSUM"
-                    | "DAVERAGE"
-                    | "DCOUNT"
-                    | "DCOUNTA"
-                    | "DGET"
-                    | "DMAX"
-                    | "DMIN"
-                    | "DPRODUCT"
-                    | "DSTDEV"
-                    | "DSTDEVP"
-                    | "DVAR"
-                    | "DVARP"
-            )
+            && extra::is_database_function(name.as_str())
             && let Some(db_res) = self.try_eval_db_with_formula_criteria(name.as_str(), nodes, si)
         {
             return db_res;
@@ -22585,149 +22581,97 @@ impl<'a> Calc<'a> {
             }
         };
 
-        // Hoist `compile_at` and header `CompiledDbMatcher` above the row loop, and inspect whether
-        // the formula criteria are row-position-independent so trailing blank rows in whole-column
-        // databases (`A:D`) can be collapsed into a single blank prototype row.
-        fn inspect_db_formula_node(
-            node: &Node,
-            default_si: usize,
-            calc: &Calc<'_>,
-            row_sensitive: &mut bool,
-            min_rel_row: &mut Option<i64>,
-            ref_sheets: &mut Vec<usize>,
-        ) {
-            if *row_sensitive {
-                return;
+        // 同一份条件树同时决定整列数据库的空行折叠和增量重算范围。
+        // 条件格在原位置只依赖首行，移动后读到的区域属于调用数据库函数的单元格。
+        struct FormulaCriteria {
+            sheet: usize,
+            last_shift: i64,
+            row_sensitive: bool,
+            dynamic: bool,
+            min_rel_row: Option<i64>,
+            ref_sheets: Vec<usize>,
+        }
+
+        impl FormulaCriteria {
+            fn inspect(&mut self, node: &Node, calc: &Calc<'_>) {
+                if self.dynamic {
+                    return;
+                }
+                match node {
+                    Node::Ref(a) => self.reference(a, a, calc),
+                    Node::Range(a, b) => self.reference(a, b, calc),
+                    Node::Func(name, args) => {
+                        let id = name.id();
+                        if id.is_volatile_ref()
+                            || (matches!(id, FuncId::SumIf | FuncId::AverageIf) && args.len() == 3)
+                            || extra::is_database_function(name.as_str())
+                            || (id == FuncId::Other
+                                && !calc.wb.names.is_empty()
+                                && calc.defined_name_index(name.as_str(), self.sheet, false).is_some())
+                        {
+                            self.dynamic = true;
+                            return;
+                        }
+                        self.row_sensitive |= matches!(
+                            name.as_str(),
+                            "ROW" | "ROWS" | "COLUMN" | "COLUMNS" | "RAND" | "RANDBETWEEN"
+                                | "RANDARRAY" | "CELL" | "INFO" | "ADDRESS" | "AREAS"
+                        );
+                        for arg in args {
+                            self.inspect(arg, calc);
+                        }
+                    }
+                    Node::Unary(_, inner) | Node::Percent(inner) | Node::Implicit(inner) => {
+                        self.inspect(inner, calc);
+                    }
+                    Node::Binary(_, a, b) | Node::Intersect(a, b) => {
+                        self.inspect(a, calc);
+                        self.inspect(b, calc);
+                    }
+                    Node::Spill(_) | Node::DynRange(_, _) | Node::Name(_) | Node::ScopedName { .. } => {
+                        self.dynamic = true;
+                    }
+                    Node::Union(items) => {
+                        for item in items {
+                            self.inspect(item, calc);
+                        }
+                    }
+                    Node::Number(_) | Node::Text(_) | Node::Bool(_) | Node::Err(_)
+                    | Node::Empty | Node::Array(..) => {}
+                }
             }
-            match node {
-                Node::Ref(a) => {
-                    if a.book.is_some() || a.sheet2.is_some() {
-                        *row_sensitive = true;
-                        return;
-                    }
-                    let s = match a.sheet.as_deref() {
-                        Some(name) => match calc.sheet_index(Some(name), default_si) {
-                            Ok(idx) => idx,
-                            Err(_) => {
-                                *row_sensitive = true;
-                                return;
-                            }
-                        },
-                        None => default_si,
-                    };
-                    if !ref_sheets.contains(&s) {
-                        ref_sheets.push(s);
-                    }
-                    if !a.row_abs {
-                        *min_rel_row = Some(match *min_rel_row {
-                            Some(prev) => prev.min(a.row),
-                            None => a.row,
-                        });
-                    }
+
+            fn reference(&mut self, a: &RefExpr, b: &RefExpr, calc: &Calc<'_>) {
+                if a.book.is_some() || b.book.is_some() || a.sheet2.is_some() || b.sheet2.is_some() {
+                    self.dynamic = true;
+                    return;
                 }
-                Node::Range(a, b) => {
-                    if a.book.is_some() || a.sheet2.is_some() || a.row_abs != b.row_abs {
-                        *row_sensitive = true;
-                        return;
-                    }
-                    let s = match a.sheet.as_deref() {
-                        Some(name) => match calc.sheet_index(Some(name), default_si) {
-                            Ok(idx) => idx,
-                            Err(_) => {
-                                *row_sensitive = true;
-                                return;
-                            }
-                        },
-                        None => default_si,
-                    };
-                    if !ref_sheets.contains(&s) {
-                        ref_sheets.push(s);
-                    }
-                    if !a.row_abs {
-                        let lo = a.row.min(b.row);
-                        *min_rel_row = Some(match *min_rel_row {
-                            Some(prev) => prev.min(lo),
-                            None => lo,
-                        });
-                    }
+                let sheet_name = a.sheet.as_deref().or(b.sheet.as_deref());
+                let Ok(sheet) = calc.sheet_index(sheet_name, self.sheet) else {
+                    self.dynamic = true;
+                    return;
+                };
+                if !self.ref_sheets.contains(&sheet) {
+                    self.ref_sheets.push(sheet);
                 }
-                Node::Func(fname, args) => {
-                    if matches!(
-                        fname.as_str(),
-                        "ROW"
-                            | "ROWS"
-                            | "COLUMN"
-                            | "COLUMNS"
-                            | "OFFSET"
-                            | "INDIRECT"
-                            | "RAND"
-                            | "RANDBETWEEN"
-                            | "RANDARRAY"
-                            | "CELL"
-                            | "INFO"
-                            | "ADDRESS"
-                            | "AREAS"
-                    ) {
-                        *row_sensitive = true;
-                        return;
-                    }
-                    for arg in args {
-                        inspect_db_formula_node(
-                            arg,
-                            default_si,
-                            calc,
-                            row_sensitive,
-                            min_rel_row,
-                            ref_sheets,
-                        );
-                    }
+                self.row_sensitive |= a.row_abs != b.row_abs;
+                let first = a.row.min(b.row);
+                if !a.row_abs && !b.row_abs {
+                    self.min_rel_row = Some(self.min_rel_row.unwrap_or(first).min(first));
                 }
-                Node::Unary(_, inner)
-                | Node::Percent(inner)
-                | Node::Implicit(inner) => {
-                    inspect_db_formula_node(
-                        inner,
-                        default_si,
-                        calc,
-                        row_sensitive,
-                        min_rel_row,
-                        ref_sheets,
+                if let Some(watch) = calc.deps_watch {
+                    // 从第一个到最后一个数据行取并集。混合绝对引用的两个端点分别平移，
+                    // 不能按当前非空尾行截断，否则在远处新增数据时不会被唤醒。
+                    let end = |r: &RefExpr| if r.row_abs { r.row } else { r.row + self.last_shift };
+                    watch.record_dynamic_watch(
+                        (calc.cur_sheet, calc.cur.0, calc.cur.1),
+                        sheet,
+                        first,
+                        a.col.min(b.col),
+                        end(a).max(end(b)).min(1_048_575),
+                        a.col.max(b.col),
                     );
                 }
-                Node::Binary(_, a, b) | Node::Intersect(a, b) => {
-                    inspect_db_formula_node(
-                        a,
-                        default_si,
-                        calc,
-                        row_sensitive,
-                        min_rel_row,
-                        ref_sheets,
-                    );
-                    inspect_db_formula_node(
-                        b,
-                        default_si,
-                        calc,
-                        row_sensitive,
-                        min_rel_row,
-                        ref_sheets,
-                    );
-                }
-                Node::Spill(_) | Node::DynRange(_, _) | Node::Name(_) | Node::ScopedName { .. } => {
-                    *row_sensitive = true;
-                }
-                Node::Union(items) => {
-                    for it in items {
-                        inspect_db_formula_node(
-                            it,
-                            default_si,
-                            calc,
-                            row_sensitive,
-                            min_rel_row,
-                            ref_sheets,
-                        );
-                    }
-                }
-                Node::Number(_) | Node::Text(_) | Node::Bool(_) | Node::Err(_) | Node::Empty | Node::Array(_, _, _) => {}
             }
         }
 
@@ -22737,11 +22681,16 @@ impl<'a> Calc<'a> {
         }
 
         let mut compiled_rows: Vec<Option<Vec<CompiledDbPred>>> = Vec::with_capacity(crows - 1);
-        let mut row_sensitive = false;
-        let mut min_rel_row: Option<i64> = None;
-        let mut ref_sheets: Vec<usize> = vec![db_si];
-        if !ref_sheets.contains(&cr_si) {
-            ref_sheets.push(cr_si);
+        let mut criteria = FormulaCriteria {
+            sheet: cr_si,
+            last_shift: drows as i64 - 2,
+            row_sensitive: false,
+            dynamic: false,
+            min_rel_row: None,
+            ref_sheets: vec![db_si],
+        };
+        if cr_si != db_si {
+            criteria.ref_sheets.push(cr_si);
         }
         for cr in 1..crows {
             let mut preds = Vec::with_capacity(ccols);
@@ -22769,14 +22718,7 @@ impl<'a> Calc<'a> {
                             parse_failed = true;
                             break;
                         };
-                        inspect_db_formula_node(
-                            &parsed,
-                            cr_si,
-                            self,
-                            &mut row_sensitive,
-                            &mut min_rel_row,
-                            &mut ref_sheets,
-                        );
+                        criteria.inspect(&parsed, self);
                         preds.push(CompiledDbPred::Formula(crit_r, crit_c, parsed));
                     }
                 }
@@ -22788,14 +22730,25 @@ impl<'a> Calc<'a> {
             }
         }
 
-        let (eval_drows, tail_blanks) = if !row_sensitive && drows > 1024 {
+        if criteria.dynamic && let Some(watch) = self.deps_watch {
+            // INDIRECT、名称等无法从条件树确定全部目标。只对这个调用者保守失效，
+            // 其它数据库函数继续使用各自的精确范围。
+            for sheet in 0..self.wb.sheets.len() {
+                watch.record_dynamic_watch(
+                    (self.cur_sheet, self.cur.0, self.cur.1), sheet, 0, 0, 1_048_575, 16_383,
+                );
+            }
+        }
+
+        let clamp_tail = !criteria.dynamic && !criteria.row_sensitive && drows > 1024;
+        let (eval_drows, tail_blanks) = if clamp_tail {
             let mut max_used_row = 0i64;
-            for &s_idx in &ref_sheets {
+            for &s_idx in &criteria.ref_sheets {
                 let (mr, _) = self.sheet_bounds(s_idx);
                 max_used_row = max_used_row.max(mr as i64);
             }
             let db_safe = (max_used_row - dr1 + 2).max(1);
-            let ref_safe = match min_rel_row {
+            let ref_safe = match criteria.min_rel_row {
                 Some(mrr) => (max_used_row + 2 - mrr).max(1),
                 None => 1,
             };
@@ -22832,7 +22785,16 @@ impl<'a> Calc<'a> {
                             calc.cur_sheet = cr_si;
                             calc.cur = (*crit_r, *crit_c);
                             calc.ref_offset = (shift_r, 0);
+                            // 动态目标已由调用者覆盖。避免把每条记录的 INDIRECT 等
+                            // 目标逐个挂到原条件格上，污染其独立计算的依赖范围。
+                            let suspend = criteria.dynamic && calc.deps_watch.is_some();
+                            if suspend {
+                                calc.db_criteria_watch = calc.deps_watch.take();
+                            }
                             let res = calc.eval_node(parsed, cr_si).scalar();
+                            if suspend {
+                                calc.deps_watch = calc.db_criteria_watch.take();
+                            }
                             (calc.cur_sheet, calc.cur, calc.ref_offset) = prev;
                             if !res.to_bool().unwrap_or(false) {
                                 all_ok = false;
@@ -22865,69 +22827,10 @@ impl<'a> Calc<'a> {
                 }
             }
         }
-        let mut blank_tail_matched = 0usize;
         if tail_blanks > 0 && eval_row_matches(self, eval_drows) {
             matched_rows += tail_blanks;
-            blank_tail_matched = tail_blanks;
         }
-
-        let res = match name {
-            "DCOUNT" => Ok(FValue::number(if field_idx.is_none() {
-                matched_rows as f64
-            } else {
-                vals.iter().filter(|v| matches!(v, FValue::Number(_))).count() as f64
-            })),
-            "DCOUNTA" => Ok(FValue::number(if field_idx.is_none() {
-                matched_rows as f64
-            } else {
-                vals.iter().filter(|v| !matches!(v, FValue::Empty)).count() as f64
-            })),
-            "DGET" => {
-                let total_matched = vals.len() + blank_tail_matched;
-                if total_matched == 0 {
-                    Err(ErrKind::Value)
-                } else if total_matched > 1 {
-                    Err(ErrKind::Num)
-                } else if vals.len() == 1 {
-                    Ok(vals[0].clone())
-                } else {
-                    Ok(FValue::Empty)
-                }
-            }
-            _ => {
-                if let Some(FValue::Error(e)) = vals.iter().find(|v| matches!(v, FValue::Error(_))) {
-                    return Some(FValue::Error(*e));
-                }
-                let nums: Vec<f64> = vals
-                    .iter()
-                    .filter_map(|v| match v {
-                        FValue::Number(n) => Some(*n),
-                        _ => None,
-                    })
-                    .collect();
-                match name {
-                    "DSUM" => Ok(FValue::number(nums.iter().sum())),
-                    "DPRODUCT" => Ok(FValue::number(if nums.is_empty() { 0.0 } else { nums.iter().product() })),
-                    "DAVERAGE" => {
-                        if nums.is_empty() {
-                            Err(ErrKind::Div0)
-                        } else {
-                            Ok(FValue::number(nums.iter().sum::<f64>() / nums.len() as f64))
-                        }
-                    }
-                    "DMAX" => Ok(FValue::number(nums.iter().copied().fold(f64::NEG_INFINITY, f64::max)).scalar()),
-                    "DMIN" => Ok(FValue::number(nums.iter().copied().fold(f64::INFINITY, f64::min)).scalar()),
-                    "DSTDEV" | "DSTDEVP" | "DVAR" | "DVARP" => {
-                        let sample = name == "DSTDEV" || name == "DVAR";
-                        functions::std_dev(&nums, sample).map(|sd| {
-                            FValue::number(if name.starts_with("DVAR") { sd * sd } else { sd })
-                        })
-                    }
-                    _ => Err(ErrKind::Name),
-                }
-            }
-        };
-        Some(res.unwrap_or_else(FValue::Error))
+        Some(extra::database_result(name, field_idx, matched_rows, &vals).unwrap_or_else(FValue::Error))
     }
 }
 

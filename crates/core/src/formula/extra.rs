@@ -2145,8 +2145,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
 
         // ============================ 数据库函数
-        "DSUM" | "DAVERAGE" | "DCOUNT" | "DCOUNTA" | "DGET" | "DMAX" | "DMIN" | "DPRODUCT"
-        | "DSTDEV" | "DSTDEVP" | "DVAR" | "DVARP" => r(|| database_fn(name, args)),
+        _ if is_database_function(name) => r(|| database_fn(name, args)),
 
         // ============================ 杂项数学 / 文本
         "CEILING.PRECISE" | "ISO.CEILING" => r(|| {
@@ -5393,6 +5392,14 @@ pub(super) fn match_db_criteria(target: &FValue, cond: &FValue) -> bool {
     CompiledDbMatcher::compile(cond).matches(target)
 }
 
+pub(super) fn is_database_function(name: &str) -> bool {
+    matches!(
+        name,
+        "DSUM" | "DAVERAGE" | "DCOUNT" | "DCOUNTA" | "DGET" | "DMAX" | "DMIN" | "DPRODUCT"
+            | "DSTDEV" | "DSTDEVP" | "DVAR" | "DVARP"
+    )
+}
+
 fn database_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
     let db = args.first().ok_or(ErrKind::Value)?;
     let (rows, cols) = range_dims(db);
@@ -5491,6 +5498,16 @@ fn database_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
         }
     }
 
+    database_result(name, field_idx, matched_rows, &vals)
+}
+
+// 整列数据库的尾部空行可被折叠，省略字段时计数和 DGET 的唯一性仍须按匹配行数判定。
+pub(super) fn database_result(
+    name: &str,
+    field_idx: Option<usize>,
+    matched_rows: usize,
+    vals: &[FValue],
+) -> Result<FValue, ErrKind> {
     match name {
         "DCOUNT" => Ok(FValue::number(if field_idx.is_none() {
             matched_rows as f64
@@ -5502,18 +5519,14 @@ fn database_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
         } else {
             vals.iter().filter(|v| !matches!(v, FValue::Empty)).count() as f64
         })),
-        "DGET" => {
-            if vals.is_empty() {
-                return Err(ErrKind::Value);
-            }
-            if vals.len() > 1 {
-                return Err(ErrKind::Num);
-            }
-            Ok(vals[0].clone())
-        }
+        "DGET" => match matched_rows {
+            0 => Err(ErrKind::Value),
+            1 => Ok(vals.first().cloned().unwrap_or(FValue::Empty)),
+            _ => Err(ErrKind::Num),
+        },
         _ => {
             let mut nums = Vec::with_capacity(vals.len());
-            for v in &vals {
+            for v in vals {
                 match v {
                     FValue::Error(e) => return Err(*e),
                     FValue::Number(n) => nums.push(*n),
@@ -5523,7 +5536,7 @@ fn database_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
             let out = match name {
                 "DSUM" => nums.iter().sum(),
                 "DPRODUCT" => {
-                    if nums.is_empty() {
+                    if nums.is_empty() || nums.contains(&0.0) {
                         0.0
                     } else {
                         nums.iter().product()
@@ -5535,8 +5548,8 @@ fn database_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
                     }
                     nums.iter().sum::<f64>() / nums.len() as f64
                 }
-                "DMAX" => nums.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
-                "DMIN" => nums.iter().cloned().fold(f64::INFINITY, f64::min),
+                "DMAX" => nums.iter().copied().reduce(f64::max).unwrap_or(0.0),
+                "DMIN" => nums.iter().copied().reduce(f64::min).unwrap_or(0.0),
                 "DSTDEV" | "DSTDEVP" | "DVAR" | "DVARP" => {
                     let sample = name == "DSTDEV" || name == "DVAR";
                     let sd = super::functions::std_dev(&nums, sample)?;
@@ -5548,7 +5561,7 @@ fn database_fn(name: &str, args: &[Arg]) -> Result<FValue, ErrKind> {
                 }
                 _ => return Err(ErrKind::Name),
             };
-            Ok(FValue::number(if out.is_infinite() { 0.0 } else { out }))
+            Ok(FValue::number(out))
         }
     }
 }
