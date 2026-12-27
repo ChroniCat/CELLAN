@@ -2360,13 +2360,50 @@ fn between_text_bounds(a: String, b: String) -> (String, String) {
     if ordered { (a, b) } else { (b, a) }
 }
 
-/// 小数保留既有的绝对容差。较大金额允许浮点运算末位的一次舍入，
+const LARGE_INTEGER: f64 = 9_007_199_254_740_992.0;
+
+/// 大整数的最短十进制拼写和它实际代表的整数可能相差末尾几位。
+pub(crate) fn filter_number_text(op: CmpOp, n: f64) -> String {
+    if matches!(op, CmpOp::Eq | CmpOp::Ne) && n.abs() >= LARGE_INTEGER {
+        format!("{n:.0}")
+    } else {
+        n.to_string()
+    }
+}
+
+/// 超过 2^53 后，相邻十进制编号可能被舍入为同一浮点数。等值条件和
+/// 文本格只有在整数原文能通过数值往返时才使用数字比较，否则精确匹配文本。
+#[inline]
+pub(crate) fn filter_operand_number(op: CmpOp, text: &str) -> Option<f64> {
+    let text = text.trim();
+    let n = text.parse::<f64>().ok()?;
+    if matches!(op, CmpOp::Eq | CmpOp::Ne) && n.abs() >= LARGE_INTEGER {
+        let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+        let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+        if whole.bytes().all(|b| b.is_ascii_digit())
+            && fraction.bytes().all(|b| b == b'0')
+        {
+            // 常用长编号逐行比较不分配字符串。超过 u128 后不能使用饱和转换。
+            let exact = if n.abs() < u128::MAX as f64 {
+                whole.parse::<u128>().ok() == Some(n.abs() as u128)
+            } else {
+                whole.trim_start_matches('0') == filter_number_text(op, n.abs())
+            };
+            if !exact {
+                return None;
+            }
+        }
+    }
+    Some(n)
+}
+
+/// 小数保留既有的绝对容差。较大金额允许连续加减造成的几次末位舍入，
 /// 但差额达到半分时永不合并，避免把可区别的分币或整数编号选在一起。
 #[inline]
 pub(crate) fn filter_numbers_equal(a: f64, b: f64) -> bool {
     let diff = (a - b).abs();
     a == b || diff <= 1e-12
-        || (diff < 0.005 && diff <= f64::EPSILON * a.abs().max(b.abs()))
+        || (diff < 0.005 && diff <= 4.0 * f64::EPSILON * a.abs().max(b.abs()))
 }
 
 /// 一条筛选条件（支持 Between 及 Excel 双条件 AND / OR 组合与通配符 `*`/`?`/`~`）
@@ -2426,6 +2463,17 @@ impl Criterion {
         }
     }
 
+    // 数字与文本不能共同排序。文件中的 >= 和 <= 各自选用数值或文本比较，
+    // 首次筛选也要保留输入顺序，不能把无法解析的上界替换成下界。
+    fn mixed_between_bounds(&self) -> Option<(&str, &str)> {
+        if self.op != CmpOp::Between || self.second.is_some() {
+            return None;
+        }
+        let hi = self.val2.as_deref()?;
+        let (a, b) = between_numeric_bounds(&self.val, hi);
+        (a.is_some() != b.is_some()).then_some((&self.val, hi))
+    }
+
     /// 读取两条独立比较。仅当区间有序时才合并，保留矛盾条件与 OR 的原意。
     pub(crate) fn from_custom_pair(
         op1: CmpOp,
@@ -2475,7 +2523,7 @@ impl Criterion {
                     return if op == CmpOp::Eq { hit } else { !hit };
                 }
                 // 数值优先，转不动就按文本比
-                if let (Ok(a), Ok(b)) = (text.trim().parse::<f64>(), val.trim().parse::<f64>()) {
+                if let (Some(a), Some(b)) = (filter_operand_number(op, text), filter_operand_number(op, val)) {
                     return match op {
                         CmpOp::Eq => filter_numbers_equal(a, b),
                         CmpOp::Ne => !filter_numbers_equal(a, b),
@@ -2513,6 +2561,10 @@ impl Criterion {
 
     /// 这条条件是否放行某个显示文本
     pub fn matches(&self, text: &str) -> bool {
+        if let Some((lo, hi)) = self.mixed_between_bounds() {
+            return Self::matches_single(CmpOp::Ge, lo, None, text)
+                && Self::matches_single(CmpOp::Le, hi, None, text);
+        }
         let first = Self::matches_single(self.op, &self.val, self.val2.as_deref(), text);
         if let Some((is_and, op2, val2)) = &self.second {
             let second = Self::matches_single(*op2, val2, None, text);
@@ -2854,10 +2906,13 @@ pub struct CompiledCriterion {
 
 impl CompiledCriterion {
     pub fn new(c: &Criterion) -> Self {
+        if let Some((lo, hi)) = c.mixed_between_bounds() {
+            return Self::new(&Criterion::compound(CmpOp::Ge, lo, true, CmpOp::Le, hi));
+        }
         let num1 = if c.op.is_text() {
             None
         } else {
-            c.val.trim().parse::<f64>().ok()
+            filter_operand_number(c.op, &c.val)
         };
         let num2 = if c.op == CmpOp::Between {
             c.val2
@@ -2954,7 +3009,7 @@ impl CompiledCriterion {
                 .as_bytes()
                 .first()
                 .is_some_and(|ch| ch.is_ascii_digit() || matches!(ch, b'+' | b'-' | b'.' | b'i' | b'I' | b'n' | b'N'))
-                && let Ok(a) = trimmed.parse::<f64>()
+                && let Some(a) = filter_operand_number(self.op, trimmed)
             {
                 return self.matches_num(a, b);
             }
@@ -8813,6 +8868,69 @@ mod tests {
     }
 
     #[test]
+    fn integer_text_filter_keeps_distinct_ids_through_xls_and_xlsx() {
+        let dir = tempfile::tempdir().unwrap();
+        for id in ["340282366920938463463374607431768211455", "340282366920938463463374607431768211457"] {
+            assert!(filter_operand_number(CmpOp::Eq, id).is_none());
+        }
+        assert_eq!(filter_operand_number(CmpOp::Eq, "340282366920938463463374607431768211456"), Some(2.0f64.powi(128)));
+        let ids = [
+            "9007199254740992", "9007199254740993",
+            "-9007199254740992", "-9007199254740993",
+            "6225880123456789000", "6225880123456789001",
+            "18446744073709551616", "18446744073709551617",
+        ];
+        for ext in ["xls", "xlsx"] {
+            let mut wb = crate::Workbook::new_blank();
+            for (index, &target) in ids.iter().enumerate() {
+                for (k, op) in [CmpOp::Eq, CmpOp::Ne].into_iter().enumerate() {
+                    let tab = 2 * index + k;
+                    if tab > 0 {
+                        wb.sheets.push(Sheet::new(format!("ID{tab}")));
+                    }
+                    let sh = wb.sheet_mut(tab);
+                    let rule = Criterion::new(op, target);
+                    let compiled = CompiledCriterion::new(&rule);
+                    let parsed = target.parse::<f64>().unwrap();
+                    let expected = (op == CmpOp::Eq) == (target == format!("{parsed:.0}"));
+                    assert_eq!(compiled.matches_value(&Value::Number(parsed)), expected);
+                    let pivot = crate::pivot_field_filter::PivotPredicate { rule: rule.clone(), inverted: false };
+                    assert_eq!(pivot.matches_number(parsed), expected);
+                    sh.set(0, 0, Cell { value: Value::text("ID"), formula: None });
+                    for (r, &id) in (1..).zip(&ids) {
+                        let expected = (op == CmpOp::Eq) == (id == target);
+                        assert_eq!(rule.matches(id), expected, "{id} {op:?} {target}");
+                        assert_eq!(compiled.matches_value(&Value::text(id)), expected);
+                        sh.set(r, 0, Cell { value: Value::text(id), formula: None });
+                    }
+                    let mut filter = Filter::new(0, 0, ids.len() as u32, 0);
+                    filter.criteria.insert(0, rule);
+                    sh.filter = Some(filter);
+                    sh.filter_dirty = true;
+                }
+            }
+            for pass in 1..=2 {
+                let path = dir.path().join(format!("ids-{pass}.{ext}"));
+                crate::xlsx::save_atomic(&path, &wb).unwrap();
+                wb = crate::xlsx::load(&path).unwrap();
+                assert_eq!(wb.sheets.len(), 2 * ids.len());
+                for (tab, sh) in wb.sheets.iter_mut().enumerate() {
+                    let filter = sh.filter.as_ref().unwrap();
+                    let op = if tab % 2 == 0 { CmpOp::Eq } else { CmpOp::Ne };
+                    assert_eq!(filter.criteria.get(&0), Some(&Criterion::new(op, ids[tab / 2])));
+                    let hidden = filter.hidden_rows(sh);
+                    for (r, &id) in (1..).zip(&ids) {
+                        assert_eq!(sh.value(r, 0), Value::text(id));
+                        assert_eq!(hidden.contains(&r), (tab % 2 == 0) != (id == ids[tab / 2]),
+                            "{ext} pass {pass} tab {tab} target {} id {id}", ids[tab / 2]);
+                    }
+                    sh.filter_dirty = true;
+                }
+            }
+        }
+    }
+
+    #[test]
     fn numeric_filter_distinguishes_adjacent_ids_amounts_and_roundoff() {
         for (target, candidate, equal) in [
             ("1000000000000", 1_000_000_000_000.0, true),
@@ -8824,6 +8942,8 @@ mod tests {
             ("-40000000000000", -40_000_000_000_000.01, false),
             ("10000.30", 10_000.1 + 0.2, true),
             ("-10000.30", -10_000.1 - 0.2, true),
+            ("10000.20", 10_000.0 + 0.05 + 0.05 + 0.05 + 0.05, true),
+            ("-10000.20", -10_000.0 - 0.05 - 0.05 - 0.05 - 0.05, true),
             ("10000.30", 10_000.3 + 1e-10, false),
             ("10000.30", 10_000.31, false),
             ("0.3", 0.1 + 0.2, true),

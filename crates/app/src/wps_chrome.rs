@@ -5451,6 +5451,17 @@ impl SheetApp {
                         || (name == "max" && crate::win_chrome::maximize_button_nc_hovered());
                     let pressed = resp.is_pointer_button_down_on()
                         || (name == "max" && crate::win_chrome::maximize_button_nc_pressed());
+                    // 自绘窗口关闭键松开后才发出关窗请求，按下时仍须接收单元格的最后一笔输入。
+                    if name == "close" && !self.chrome.dialog_modal
+                        && (pressed || resp.clicked()) && ctx.input(|i| i.pointer.primary_pressed())
+                        && let Some(ed) = self.editing.as_ref()
+                    {
+                        let editor = match ed.spot {
+                            crate::EditSpot::Grid => "grid_edit",
+                            crate::EditSpot::FormulaBar => "fx_edit",
+                        };
+                        ui_kit::EditField::keep_focus_on_press(ctx, egui::Id::new(editor));
+                    }
                     let wb_hov = ui_kit::anim_hover(ctx, resp.id.with("wb_hov"), is_hovered);
                     let fill = if name == "close" {
                         if pressed {

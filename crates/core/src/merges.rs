@@ -975,6 +975,7 @@ mod tests {
 
     // 每张表只带一条规则。每次加载后重新求值，不能依赖文件里缓存的隐藏行。
     fn check_custom_filter_roundtrips(
+        extension: &str,
         values: &[crate::Value],
         cases: &[(crate::sort_filter::Criterion, crate::sort_filter::Criterion, &[u32])],
     ) {
@@ -1011,10 +1012,35 @@ mod tests {
                 sh.filter_dirty = true;
             }
             if pass < 2 {
-                let path = dir.path().join(format!("filter-{pass}.xlsx"));
+                let path = dir.path().join(format!("filter-{pass}.{extension}"));
                 crate::xlsx::save_atomic(&path, &wb).unwrap();
                 wb = crate::xlsx::load(&path).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn mixed_between_bounds_keep_visible_rows_after_two_xls_and_xlsx_saves() {
+        use crate::sort_filter::{CmpOp::*, Criterion};
+        let values = [
+            crate::Value::Number(5.0),
+            crate::Value::Number(15.0),
+            crate::Value::Number(25.0),
+            crate::Value::text("3x"),
+            crate::Value::text("A"),
+            crate::Value::text("B"),
+            crate::Value::text("2"),
+        ];
+        for ext in ["xls", "xlsx"] {
+            check_custom_filter_roundtrips(
+                ext,
+                &values,
+                &[
+                    (Criterion::between("10", "z"), Criterion::compound(Ge, "10", true, Le, "z"), &[2, 3, 4, 5, 6]),
+                    (Criterion::between("z", "10"), Criterion::compound(Ge, "z", true, Le, "10"), &[]),
+                    (Criterion::between("0a", "10"), Criterion::compound(Ge, "0a", true, Le, "10"), &[1, 7]),
+                ],
+            );
         }
     }
 
@@ -1027,6 +1053,7 @@ mod tests {
         let mixed = Criterion::compound(Ge, "10", true, Le, "z");
         let ordered = Criterion::between("10", "20");
         check_custom_filter_roundtrips(
+            "xlsx",
             &[5.0, 15.0, 25.0].map(crate::Value::Number),
             &[
                 (inverted.clone(), inverted, &[]),
@@ -1041,6 +1068,7 @@ mod tests {
         );
         let ordered = Criterion::between("5", "25");
         check_custom_filter_roundtrips(
+            "xlsx",
             &[
                 crate::Value::Number(5.0),
                 crate::Value::Number(15.0),
@@ -1057,6 +1085,7 @@ mod tests {
         );
         let inverted = Criterion::compound(Le, "a", true, Ge, "Z");
         check_custom_filter_roundtrips(
+            "xlsx",
             &["A", "m", "z"].map(crate::Value::text),
             &[
                 (inverted.clone(), inverted, &[]),
@@ -1071,6 +1100,7 @@ mod tests {
         let eq = |s: &str| Criterion::new(Eq, s);
         let ne = |s: &str| Criterion::new(Ne, s);
         check_custom_filter_roundtrips(
+            "xlsx",
             &["A*B", "AB", "tail", "A?B", "A~B", "A~~B", "A~*", "星?", "*start"].map(crate::Value::text),
             &[
                 (eq("*~**"), eq("*~**"), &[1, 7, 9]),

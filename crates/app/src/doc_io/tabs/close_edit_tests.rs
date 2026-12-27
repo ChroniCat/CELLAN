@@ -227,12 +227,8 @@ fn edit_frame(ctx: &egui::Context, app: &mut SheetApp, events: Vec<Event>) {
     let _ = edit_frame_click(ctx, app, events);
 }
 
-fn edit_frame_click(
-    ctx: &egui::Context,
-    app: &mut SheetApp,
-    events: Vec<Event>,
-) -> Option<egui::Id> {
-    let raw = egui::RawInput {
+fn edit_input(events: Vec<Event>) -> egui::RawInput {
+    egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
             egui::vec2(1440.0, 900.0),
@@ -246,7 +242,15 @@ fn edit_frame_click(
             .unwrap_or_default(),
         events,
         ..Default::default()
-    };
+    }
+}
+
+fn edit_frame_click(
+    ctx: &egui::Context,
+    app: &mut SheetApp,
+    events: Vec<Event>,
+) -> Option<egui::Id> {
+    let raw = edit_input(events);
     let mut frame = eframe::Frame::_new_kittest();
     let mut clicked = None;
     let _ = ctx.run(raw, |ctx| {
@@ -254,6 +258,251 @@ fn edit_frame_click(
         eframe::App::update(app, ctx, &mut frame);
     });
     clicked
+}
+
+fn window_close_frame(ctx: &egui::Context, app: &mut SheetApp, events: Vec<Event>) {
+    let mut raw = edit_input(events);
+    raw.viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let mut frame = eframe::Frame::_new_kittest();
+    let output = ctx.run(raw, |ctx| eframe::App::update(app, ctx, &mut frame));
+    let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+    assert!(!commands.contains(&egui::ViewportCommand::Close));
+}
+
+fn assert_window_draft(app: &SheetApp, uid: u64, expected: &str) {
+    assert_eq!(app.doc_uid, uid);
+    assert_eq!(app.workspace.tabs.len(), 2);
+    assert!(!app.workspace.save_all_before_exit && !app.workspace.prompt_next_dirty_on_exit);
+    assert!(
+        app.workspace.tab_close_confirm.is_none() && app.workspace.pending_tab_closes.is_empty()
+    );
+    assert_eq!(app.editor.edit_doc_uid, Some(uid));
+    assert_eq!(app.editing.as_ref().unwrap().buf, expected);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+    assert!(!app.wb.dirty && !app.has_pending_save());
+    assert_eq!(app.undo.depth().0, 0);
+}
+
+fn commit_ni() -> Vec<Event> {
+    vec![
+        Event::Ime(ImeEvent::Preedit(String::new())),
+        Event::Ime(ImeEvent::Commit("你".into())),
+        Event::Ime(ImeEvent::Disabled),
+    ]
+}
+
+#[test]
+fn window_close_waits_for_same_frame_text_and_ime() {
+    let _env = TestEnv::new("window-close-input");
+    for (spot, initial) in [
+        (crate::EditSpot::Grid, ""),
+        (crate::EditSpot::Grid, "12"),
+        (crate::EditSpot::FormulaBar, "12"),
+    ] {
+        for ime in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = two_books(&ctx);
+            let uid = app.doc_uid;
+            edit_frame(&ctx, &mut app, vec![]);
+            edit_frame(&ctx, &mut app, vec![]);
+            if spot == crate::EditSpot::FormulaBar {
+                app.begin_edit_at(None, spot);
+                edit_frame(&ctx, &mut app, vec![]);
+            }
+            if !initial.is_empty() {
+                edit_frame(&ctx, &mut app, vec![Event::Text(initial.into())]);
+            }
+            let expected = if ime {
+                window_close_frame(
+                    &ctx,
+                    &mut app,
+                    vec![
+                        Event::Ime(ImeEvent::Enabled),
+                        Event::Ime(ImeEvent::Preedit("ni".into())),
+                    ],
+                );
+                assert_window_draft(&app, uid, &format!("{initial}ni"));
+                assert!(app.editing.as_ref().unwrap().ime_composing);
+                window_close_frame(&ctx, &mut app, vec![]);
+                assert_window_draft(&app, uid, &format!("{initial}ni"));
+                window_close_frame(&ctx, &mut app, commit_ni());
+                assert_window_draft(&app, uid, &format!("{initial}你"));
+                assert!(!app.editing.as_ref().unwrap().ime_composing);
+                Value::text(format!("{initial}你"))
+            } else {
+                window_close_frame(&ctx, &mut app, vec![Event::Text("3".into())]);
+                assert_window_draft(&app, uid, &format!("{initial}3"));
+                Value::Number(if initial.is_empty() { 3.0 } else { 123.0 })
+            };
+            assert_eq!(app.editing.as_ref().unwrap().spot, spot);
+            window_close_frame(&ctx, &mut app, vec![]);
+            assert_eq!(app.workspace.tab_close_confirm, Some(uid));
+            assert_eq!(app.wb.sheet(0).value(0, 0), expected);
+            assert_eq!(app.undo.depth().0, 1);
+        }
+    }
+}
+
+#[test]
+fn window_button_preserves_text_on_press_and_release() {
+    let _env = TestEnv::new("window-close-button-input");
+    for (spot, editor) in [
+        (crate::EditSpot::Grid, "grid_edit"),
+        (crate::EditSpot::FormulaBar, "fx_edit"),
+    ] {
+        for (ime, on_press) in [(false, true), (false, false), (true, true), (true, false)] {
+            let ctx = egui::Context::default();
+            let mut app = two_books(&ctx);
+            let uid = app.doc_uid;
+            edit_frame(&ctx, &mut app, vec![]);
+            edit_frame(&ctx, &mut app, vec![]);
+            if spot == crate::EditSpot::FormulaBar {
+                app.begin_edit_at(None, spot);
+                edit_frame(&ctx, &mut app, vec![]);
+            }
+            edit_frame(&ctx, &mut app, vec![Event::Text("12".into())]);
+            let mut incoming = if ime {
+                edit_frame(
+                    &ctx,
+                    &mut app,
+                    vec![
+                        Event::Ime(ImeEvent::Enabled),
+                        Event::Ime(ImeEvent::Preedit("ni".into())),
+                    ],
+                );
+                assert_window_draft(&app, uid, "12ni");
+                commit_ni()
+            } else {
+                vec![Event::Text("3".into())]
+            };
+            let button = egui::Id::new(("winbtn", "close"));
+            let pos = ctx.viewport(|v| v.prev_pass.widgets.get(button).unwrap().rect.center());
+            for pressed in [true, false] {
+                let mut events = vec![Event::PointerMoved(pos)];
+                if on_press == pressed {
+                    events.append(&mut incoming);
+                }
+                events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                let mut frame = eframe::Frame::_new_kittest();
+                let output = ctx.run(edit_input(events), |ctx| {
+                    eframe::App::update(&mut *app, ctx, &mut frame);
+                });
+                if pressed {
+                    assert!(
+                        ctx.read_response(button)
+                            .unwrap()
+                            .is_pointer_button_down_on()
+                    );
+                }
+                let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+                assert_eq!(commands.contains(&egui::ViewportCommand::Close), !pressed);
+                assert!(ctx.memory(|m| m.has_focus(egui::Id::new(editor))));
+                if on_press || !pressed {
+                    assert_window_draft(&app, uid, if ime { "12你" } else { "123" });
+                }
+            }
+            // eframe delivers the requested root-window close on the following update.
+            window_close_frame(&ctx, &mut app, vec![]);
+            assert_eq!(app.workspace.tab_close_confirm, Some(uid));
+            assert_eq!(
+                app.wb.sheet(0).value(0, 0),
+                if ime {
+                    Value::text("12你")
+                } else {
+                    Value::Number(123.0)
+                }
+            );
+            assert_eq!(app.undo.depth().0, 1);
+        }
+    }
+}
+
+#[test]
+fn resuming_window_exit_keeps_composition_and_rejected_input() {
+    use sheetcore::dv::{DataValidation, DvKind, DvStyle};
+    for ime in [true, false] {
+        let env = TestEnv::new("window-close-save-in-flight");
+        let ctx = egui::Context::default();
+        let mut app = two_books(&ctx);
+        let uid = app.doc_uid;
+        if !ime {
+            app.wb.sheets[0].dv.push(DataValidation {
+                ranges: vec![(0, 0, 0, 0)],
+                kind: DvKind::Whole,
+                f1: "1".into(),
+                f2: "10".into(),
+                error_style: DvStyle::Stop,
+                show_error: true,
+                ..Default::default()
+            });
+        }
+        edit_frame(&ctx, &mut app, vec![]);
+        edit_frame(&ctx, &mut app, vec![]);
+        let path = env.path("before-close.xlsx");
+        let receipt = sheetcore::xlsx::save_atomic_with_receipt(&path, &app.wb).unwrap();
+        let done = crate::document_tests::delayed_save(&mut app, path.to_str().unwrap());
+        window_close_frame(&ctx, &mut app, vec![]);
+        assert!(app.workspace.save_all_before_exit && app.has_pending_save());
+        if ime {
+            edit_frame(&ctx, &mut app, vec![Event::Text("12".into())]);
+            edit_frame(
+                &ctx,
+                &mut app,
+                vec![
+                    Event::Ime(ImeEvent::Enabled),
+                    Event::Ime(ImeEvent::Preedit("ni".into())),
+                ],
+            );
+        } else {
+            edit_frame(&ctx, &mut app, vec![Event::Text("99".into())]);
+        }
+        assert!(app.workspace.save_all_before_exit && app.has_pending_save());
+        done.send(Ok((receipt, None, Duration::ZERO))).unwrap();
+        edit_frame(&ctx, &mut app, vec![]);
+        let expected = if ime {
+            assert_window_draft(&app, uid, "12ni");
+            assert!(app.editing.as_ref().unwrap().ime_composing);
+            edit_frame(&ctx, &mut app, commit_ni());
+            assert_window_draft(&app, uid, "12你");
+            Value::text("12你")
+        } else {
+            assert_window_draft(&app, uid, "99");
+            assert!(app.editing.as_ref().unwrap().dv_error.is_some());
+            window_close_frame(&ctx, &mut app, vec![]);
+            assert_window_draft(&app, uid, "99");
+            edit_frame(
+                &ctx,
+                &mut app,
+                vec![Event::Key {
+                    key: egui::Key::Backspace,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            assert_window_draft(&app, uid, "9");
+            Value::Number(9.0)
+        };
+        window_close_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.workspace.tab_close_confirm, Some(uid));
+        assert_eq!(app.wb.sheet(0).value(0, 0), expected);
+        assert_eq!(app.undo.depth().0, 1);
+        assert_eq!(
+            sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0),
+            Value::Empty
+        );
+    }
 }
 
 fn check_text_close(spot: crate::EditSpot, use_ime: bool) {

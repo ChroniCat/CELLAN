@@ -199,6 +199,7 @@ enum DecodedOper {
 struct ParsedAutoFilterRec {
     i_entry: u16,
     is_or: bool,
+    simple: [bool; 2],
     top_filter: Option<TopFilter>,
     oper1: DecodedOper,
     oper2: DecodedOper,
@@ -340,6 +341,7 @@ fn parse_autofilter_record(body: &[u8]) -> Option<ParsedAutoFilterRec> {
     Some(ParsedAutoFilterRec {
         i_entry,
         is_or,
+        simple: [grbit & 4 != 0, grbit & 8 != 0],
         top_filter,
         oper1,
         oper2,
@@ -551,16 +553,24 @@ fn emit_autofilter12(filter: &Filter, col: u32, emit: &mut dyn FnMut(u16, &[u8])
     }
 }
 
-fn oper_to_parts(oper: DecodedOper) -> Option<(CmpOp, String, Option<String>)> {
+fn long_integer_text(val: &str) -> bool {
+    let text = val.trim();
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    digits.len() > 15 && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn oper_to_parts(oper: DecodedOper, simple: bool) -> Option<(CmpOp, String, Option<String>)> {
     match oper {
         DecodedOper::Unused => None,
         DecodedOper::Blank => Some((CmpOp::Eq, String::new(), Some(String::new()))),
         DecodedOper::NonBlank => Some((CmpOp::Ne, String::new(), None)),
         // A numeric comparison also matches numeric text such as "01". A
         // checkbox key tests the display string, so it cannot stand in for Eq.
-        DecodedOper::Number(op, n) => Some((op, n.to_string(), None)),
+        DecodedOper::Number(op, n) => Some((op, crate::sort_filter::filter_number_text(op, n), None)),
         DecodedOper::Cmp { op, val, is_str } => {
-            if op == CmpOp::Eq && !(is_str && pattern_has_wildcard(&val)) {
+            if op == CmpOp::Eq && !(is_str && pattern_has_wildcard(&val))
+                && (simple || !long_integer_text(&val))
+            {
                 Some((CmpOp::Eq, val.clone(), Some(val)))
             } else {
                 let (norm_op, norm_val) = normalize_wildcard_op(op, val, is_str);
@@ -582,8 +592,8 @@ fn apply_parsed_record(filter: &mut Filter, abs_col: u32, rec: ParsedAutoFilterR
         return true;
     }
 
-    let p1 = oper_to_parts(rec.oper1);
-    let p2 = oper_to_parts(rec.oper2);
+    let p1 = oper_to_parts(rec.oper1, rec.simple[0]);
+    let p2 = oper_to_parts(rec.oper2, rec.simple[1]);
     match (p1, p2) {
         (None, None) => true, // Empty/inactive column record
         (Some(a), None) | (None, Some(a)) => {
@@ -912,6 +922,7 @@ fn encode_unicode_no_cch(s: &str, out: &mut Vec<u8>) -> u8 {
 #[derive(Clone, Copy, Default)]
 struct ColValueHints {
     has_text: bool,
+    has_number: bool,
     has_bool: bool,
     has_err: bool,
 }
@@ -926,7 +937,8 @@ fn inspect_col_hints(sheet: &Sheet, r1: u32, r2: u32, col: u32) -> ColValueHints
             Value::Text(_) => h.has_text = true,
             Value::Bool(_) => h.has_bool = true,
             Value::Error(_) => h.has_err = true,
-            Value::Empty | Value::Number(_) => {}
+            Value::Number(_) => h.has_number = true,
+            Value::Empty => {}
         }
     }
     h
@@ -1027,10 +1039,17 @@ fn encode_single_oper(
 
     let sgn = op_to_sgn(op).unwrap_or(2);
 
+    // Keep long IDs in text columns as strings even when this particular
+    // integer fits in an IEEE operand. Excel otherwise rounds adjacent IDs
+    // together on reapply. A custom comparison is not a checkbox selection.
+    let id_comparison = matches!(operand, FilterOperand::Custom(CmpOp::Eq | CmpOp::Ne))
+        && long_integer_text(val);
+
     // The engine compares custom numeric operands by value (including
     // numeric text), but a selected checkbox represents its exact display key.
     if matches!(operand, FilterOperand::Custom(_))
-        && let Ok(n) = val.trim().parse::<f64>()
+        && !(id_comparison && hints.has_text && !hints.has_number)
+        && let Some(n) = crate::sort_filter::filter_operand_number(op, val)
         && n.is_finite()
     {
         doper[0] = DOPER_IEEE;
@@ -1063,7 +1082,7 @@ fn encode_single_oper(
     doper[0] = DOPER_STR;
     doper[1] = sgn;
     doper[6] = encode_unicode_no_cch(val, str_buf);
-    let simple = !pattern_has_wildcard(val);
+    let simple = !id_comparison && !pattern_has_wildcard(val);
     (doper, simple)
 }
 
@@ -1475,6 +1494,23 @@ mod tests {
         assert_eq!(checkbox[0], DOPER_STR);
         assert!(simple);
         assert!(!strings.is_empty());
+        for (value, has_number, expected) in [
+            ("9007199254740992", false, DOPER_STR),
+            ("9007199254740992", true, DOPER_IEEE),
+            ("9007199254740993", true, DOPER_STR),
+        ] {
+            let hints = ColValueHints { has_number, ..hints };
+            let (operand, simple) = encode_single_oper(
+                FilterOperand::Custom(CmpOp::Eq), value, hints, &mut Vec::new(),
+            );
+            assert_eq!(operand[0], expected);
+            assert!(!simple);
+            let (checkbox, simple) = encode_single_oper(
+                FilterOperand::Checkbox, value, hints, &mut Vec::new(),
+            );
+            assert_eq!(checkbox[0], DOPER_STR);
+            assert!(simple);
+        }
 
         // Excel may also encode an exact numeric comparison as an RK integer.
         let mut body = [0u8; 24];

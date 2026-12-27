@@ -548,7 +548,7 @@ pub(super) fn book(number: f64) -> Workbook {
     wb
 }
 
-fn delayed_save(app: &mut SheetApp, target: &str) -> Sender<Result<(sheetcore::xlsx::SaveReceipt, Option<CalculatedSnapshot>, Duration), String>> {
+pub(super) fn delayed_save(app: &mut SheetApp, target: &str) -> Sender<Result<(sheetcore::xlsx::SaveReceipt, Option<CalculatedSnapshot>, Duration), String>> {
     let (tx, rx) = mpsc::channel();
     app.tasks.saving = Some(document_tasks::PendingSave {
         used_dirty_graph: false,

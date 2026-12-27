@@ -5177,11 +5177,16 @@ mod structural_metadata_parity_tests {
         let receipt = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
         assert!(receipt.biff8_source().is_some());
         assert!(cfb::open(&path).unwrap().exists("/MsoDataStore"));
-        let mut later = wb.clone();
-        later.sheet_mut(0).col_levels.insert(256, 2);
-        receipt.adopt_document(&mut later, &path, true);
-        assert!(later.dirty && later.sheet(0).layout_dirty);
-        assert_eq!(later.sheet(0).col_levels.get(&256), Some(&2));
+        let committed = std::fs::read(&path).unwrap();
+        for (col, level) in [(256, 2), (257, 1)] {
+            let mut later = wb.clone();
+            later.sheet_mut(0).col_levels.insert(col, level);
+            receipt.adopt_document(&mut later, &path, true);
+            assert!(later.dirty && later.sheet(0).layout_dirty);
+            assert_eq!(later.sheet(0).col_levels.get(&col), Some(&level));
+            assert!(crate::xlsx::save_atomic_with_receipt(&path, &later).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), committed);
+        }
 
         receipt.adopt_document(&mut wb, &path, true);
         assert!(wb.biff8_row_ops.is_empty() && !wb.sheet(0).layout_dirty);
@@ -5192,6 +5197,32 @@ mod structural_metadata_parity_tests {
         assert_eq!(reopened.sheet(0).col_levels, wb.sheet(0).col_levels);
         assert_eq!(reopened.sheet(0).value(0, 3), Value::Number(42.0));
         crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(cfb::open(&path).unwrap().exists("/MsoDataStore"));
+    }
+
+    #[test]
+    fn native_outline_receipt_allows_later_in_grid_groups_to_save_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("later-group.xls");
+        let mut wb = insert_before_grouped_columns(&path, true);
+        let receipt = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        assert_eq!(wb.sheet(0).col_levels.get(&256), Some(&1));
+
+        // Group E:F while the insertion is being saved. Only the old IW fell off the grid.
+        wb.sheet_mut(0).col_levels.extend([(4, 1), (5, 1)]);
+        receipt.adopt_document(&mut wb, &path, true);
+        assert!(wb.biff8_row_ops.is_empty() && wb.pivot_shifts.is_empty());
+        assert!(wb.dirty && wb.sheet(0).layout_dirty);
+        let expected = crate::model::CellMetadata::from([(4, 1), (5, 1), (255, 1)]);
+        assert_eq!(wb.sheet(0).col_levels, expected);
+
+        let next = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+        assert!(next.biff8_source().is_some());
+        next.adopt_document(&mut wb, &path, true);
+        assert!(!wb.sheet(0).layout_dirty);
+        let reopened = crate::xlsx::load(&path).unwrap();
+        assert_eq!(reopened.sheet(0).col_levels, expected);
+        assert_eq!(reopened.sheet(0).value(0, 3), Value::Number(42.0));
         assert!(cfb::open(&path).unwrap().exists("/MsoDataStore"));
     }
 

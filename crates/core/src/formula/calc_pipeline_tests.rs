@@ -631,6 +631,81 @@ fn database_formula_criteria_track_shifted_inputs_and_retarget() {
 }
 
 #[test]
+fn database_formula_criteria_track_dynamic_database_ranges() {
+    for (source, first, second) in [
+        ("INDIRECT(F1)", database_text("A1:B3"), database_text("J:K")),
+        ("OFFSET(A1,0,F1,3,2)", num_cell(0.0), num_cell(9.0)),
+    ] {
+        let mut wb = database_example();
+        let sh = wb.sheet_mut(0);
+        sh.set(1, 4, f("=C2>0"));
+        sh.set(0, 5, first);
+        sh.set(0, 6, f(&format!("=DSUM({source},2,E1:E2)")));
+        sh.set(0, 7, f("=G1+1"));
+        sh.set(0, 9, database_text("Dept"));
+        sh.set(0, 10, database_text("Amount"));
+        sh.set(1, 10, num_cell(50.0));
+        sh.set(2, 10, num_cell(60.0));
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 6), Value::Number(10.0), "{source}");
+        let deps = deps::Deps::build_after_recalc(&wb);
+        assert!(!deps.edit_closure(&[(0, 1, 10), (0, 3, 1)]).contains(&(0, 0, 6)));
+
+        wb.sheet_mut(0).set(1, 1, num_cell(40.0));
+        check_database_recalc(&mut wb, &deps, (0, 1, 1), &[40.0, 41.0]);
+        wb.sheet_mut(0).set(0, 5, second);
+        check_database_recalc(&mut wb, &deps, (0, 0, 5), &[50.0, 51.0]);
+        assert!(!deps.edit_closure(&[(0, 1, 1), (0, 3, 11)]).contains(&(0, 0, 6)));
+        wb.sheet_mut(0).set(1, 10, num_cell(70.0));
+        check_database_recalc(&mut wb, &deps, (0, 1, 10), &[70.0, 71.0]);
+        wb.sheet_mut(0).set(2, 2, num_cell(1.0));
+        check_database_recalc(&mut wb, &deps, (0, 2, 2), &[130.0, 131.0]);
+        // Resolving the entire J:K range must still fold the unused tail.
+        let mut calc = Calc::new(&wb);
+        assert_eq!(calc.cell_value(0, 0, 6), FValue::Number(130.0));
+        assert!((2..=5).contains(&calc.db_criteria_rows), "{source}");
+    }
+}
+
+#[test]
+fn database_formula_criteria_retarget_dynamic_criteria_ranges() {
+    for (criteria, first, second) in [
+        ("INDIRECT(F1)", database_text("Criteria!E1:E2"), database_text("Criteria!H1:H2")),
+        ("OFFSET(Criteria!A1,0,F1,2,1)", num_cell(4.0), num_cell(7.0)),
+    ] {
+        let mut wb = database_example();
+        wb.sheets.push(Sheet::new("Criteria"));
+        let sh = wb.sheet_mut(1);
+        sh.set(1, 2, num_cell(1.0));
+        sh.set(2, 2, num_cell(0.0));
+        sh.set(1, 3, num_cell(1.0));
+        sh.set(2, 3, num_cell(1.0));
+        sh.set(1, 4, f("=C2>0"));
+        sh.set(1, 7, f("=C2>0"));
+        wb.sheet_mut(0).set(0, 5, first);
+        wb.sheet_mut(0).set(0, 6, f(&format!("=DSUM(A1:B3,2,{criteria})")));
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 6), Value::Number(10.0), "{criteria}");
+        assert_eq!(wb.sheet(1).value(1, 4), Value::Bool(true));
+        let mut deps = deps::Deps::build_after_recalc(&wb);
+        assert!(!deps.edit_closure(&[(1, 1, 7), (1, 2, 3)]).contains(&(0, 0, 6)));
+
+        // E2 remains TRUE, but its shifted predicate for the second record now reads D3.
+        wb.sheet_mut(1).set(1, 4, f("=D2>0"));
+        deps.update_cell(&wb, (1, 1, 4));
+        check_database_recalc(&mut wb, &deps, (1, 1, 4), &[30.0]);
+        assert_eq!(wb.sheet(1).value(1, 4), Value::Bool(true));
+        assert!(!deps.edit_closure(&[(1, 2, 2)]).contains(&(0, 0, 6)));
+
+        wb.sheet_mut(0).set(0, 5, second);
+        check_database_recalc(&mut wb, &deps, (0, 0, 5), &[10.0]);
+        assert!(!deps.edit_closure(&[(1, 1, 4), (1, 2, 3), (0, 2, 2)]).contains(&(0, 0, 6)));
+        wb.sheet_mut(1).set(2, 2, num_cell(1.0));
+        check_database_recalc(&mut wb, &deps, (1, 2, 2), &[30.0]);
+    }
+}
+
+#[test]
 fn database_formula_criteria_watch_mixed_cross_sheet_ranges() {
     let mut wb = database_example();
     wb.sheets.push(Sheet::new("Criteria"));

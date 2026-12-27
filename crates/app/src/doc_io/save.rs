@@ -3974,7 +3974,8 @@ pub(crate) fn advance_save_and_exit<H: DocIoHost>(host: &mut H, ctx: &egui::Cont
         if has_pending_save(host) {
             return;
         }
-        if !host.finish_pending_edit() {
+        // The user can begin a new composition while the previous save is in flight.
+        if !host.finish_edit_for_close() {
             let (mut c, _) = host.io_mut();
             c.workspace.save_all_before_exit = false;
             c.workspace.prompt_next_dirty_on_exit = false;

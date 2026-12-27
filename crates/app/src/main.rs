@@ -3752,7 +3752,24 @@ impl SheetApp {
     fn guest_can_save_local_copy(&self) -> bool { doc_io::save::guest_can_save_local_copy(self) }
     pub(crate) fn tick_autosave(&mut self, ctx: Option<&egui::Context>) { doc_io::save::tick_autosave(self, ctx); }
     fn closing_document(&self, uid: u64) -> bool { doc_io::save::closing_document(self, uid) }
-    fn commit_edit_before_close(&mut self, ctx: &egui::Context) { doc_io::save::commit_edit_before_close(self, ctx); }
+    fn commit_edit_before_close(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        // 帧首和帧末都检查关窗。网格可能已经取走首字符，同帧重排时也不能再提交这次草稿。
+        let key = egui::Id::new(("window_close_waiting_for_text", ctx.viewport_id()));
+        let first_pass = ctx.cumulative_pass_nr()
+            .saturating_sub(ctx.output(|o| o.num_completed_passes) as u64);
+        if ctx.data(|d| d.get_temp::<u64>(key)) == Some(first_pass) {
+            return;
+        }
+        if Self::incoming_cell_text(ctx) {
+            ctx.data_mut(|d| d.insert_temp(key, first_pass));
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
+        }
+        doc_io::save::commit_edit_before_close(self, ctx);
+    }
     fn pause_close(&mut self, uid: u64, error: Option<String>) { doc_io::save::pause_close(self, uid, error); }
     fn tab_close_confirm_dialog(&mut self, ctx: &egui::Context) { doc_io::dialogs::tab_close_confirm_dialog(self, ctx); }
 

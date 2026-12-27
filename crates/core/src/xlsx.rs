@@ -3027,7 +3027,7 @@ impl SaveReceipt {
                         .map(|(names, hidden)| wb.names == *names && wb.hidden_names == *hidden),
                     &mut any_post_snapshot_dirty,
                 );
-                for (identity, committed) in &self.biff8_committed_sheet_dirty {
+                for (ordinal, (identity, committed)) in self.biff8_committed_sheet_dirty.iter().enumerate() {
                     let Some(sh) = wb.sheets.iter_mut().find(|s| s.identity == *identity) else {
                         any_post_snapshot_dirty = true;
                         continue;
@@ -3126,14 +3126,18 @@ impl SaveReceipt {
                         &mut any_post_snapshot_dirty,
                     );
                     let layout_matches = committed.layout.as_ref().map(|s| s.matches(sh));
-                    // The native writer only accepts an outline past IV when it
-                    // proved those levels were shifted off the original sheet.
-                    // Retire that tail with the insertion journal, never a later edit.
-                    if committed.layout.as_ref().is_some_and(|saved| {
-                        saved.col_levels.keys().any(|&c| c > u32::from(u8::MAX))
-                            && saved.col_levels == sh.col_levels
-                    }) {
-                        sh.col_levels.retain(|&c, _| c <= u32::from(u8::MAX));
+                    // The native writer verified this sheet's shifted tail against the
+                    // source. With no later structural operations, the coordinates still
+                    // match. Retire only unchanged levels, even if in-grid groups changed.
+                    if let Some(saved) = &committed.layout
+                        && saved.col_levels.keys().any(|&c| c > u32::from(u8::MAX))
+                        && self.biff8_committed_row_ops.iter().any(|op| {
+                            matches!(op, crate::model::BiffRowOp::InsertCols { sheet_idx, .. } if *sheet_idx == ordinal)
+                        })
+                    {
+                        sh.col_levels.retain(|&c, level| {
+                            c <= u32::from(u8::MAX) || saved.col_levels.get(&c).copied() != Some(*level)
+                        });
                     }
                     reconcile_biff8_dirty_flag(
                         &mut sh.layout_dirty,

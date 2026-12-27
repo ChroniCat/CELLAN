@@ -22511,8 +22511,10 @@ impl<'a> Calc<'a> {
         nodes: &[Node],
         si: usize,
     ) -> Option<FValue> {
-        let (db_si, dr1, dc1, dr2, dc2) = self.resolve_node_rect(&nodes[0], si).ok()?;
-        let (cr_si, cr1, cc1, cr2, cc2) = self.resolve_node_rect(&nodes[2], si).ok()?;
+        let database = self.resolve_node_rect(&nodes[0], si).ok()?;
+        let conditions = self.resolve_node_rect(&nodes[2], si).ok()?;
+        let (db_si, dr1, dc1, dr2, dc2) = database;
+        let (cr_si, cr1, cc1, cr2, cc2) = conditions;
         let drows = (dr2 - dr1 + 1) as usize;
         let dcols = (dc2 - dc1 + 1) as usize;
         let crows = (cr2 - cr1 + 1) as usize;
@@ -22553,6 +22555,16 @@ impl<'a> Calc<'a> {
         }
         if !has_formula_col {
             return None;
+        }
+        // 此分支直接读取区域，绕过 INDIRECT / OFFSET 常规求值时的动态依赖登记。
+        // 条件格的真值即使不变，改写公式也可能改变后续记录读取的单元格。
+        if let Some(watch) = self.deps_watch {
+            let owner = (self.cur_sheet, self.cur.0, self.cur.1);
+            for (arg, (sheet, r1, c1, r2, c2)) in [(&nodes[0], database), (&nodes[2], conditions)] {
+                if !matches!(arg, Node::Ref(_) | Node::Range(..)) {
+                    watch.record_dynamic_watch(owner, sheet, r1, c1, r2, c2);
+                }
+            }
         }
         // 解析字段参数（`DCOUNT`/`DCOUNTA` 允许省略 field，`CA-18`）
         let field_idx: Option<usize> = if matches!(nodes[1], Node::Empty) {

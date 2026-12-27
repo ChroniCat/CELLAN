@@ -109,7 +109,7 @@ impl PivotPredicate {
         if let Some(prepared) = self.prepare_number() {
             return prepared.matches(value);
         }
-        self.rule.matches(&value.to_string()) != self.inverted
+        self.rule.matches(&crate::sort_filter::filter_number_text(self.rule.op, value)) != self.inverted
     }
 
     pub(crate) fn prepare_number(&self) -> Option<PreparedNumericPredicate> {
@@ -121,7 +121,7 @@ impl PivotPredicate {
         {
             return None;
         }
-        let a = self.rule.val.trim().parse::<f64>().ok()?;
+        let a = crate::sort_filter::filter_operand_number(self.rule.op, &self.rule.val)?;
         let (lo, hi) = if self.rule.op == CmpOp::Between {
             let b = self
                 .rule
