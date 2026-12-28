@@ -1,4 +1,4 @@
-use crate::{egui, SheetApp};
+use crate::{doc_io::xls_bounds_guard, egui, SheetApp};
 use sheetcore::csv::{self, Encoding};
 use sheetcore::{
     external::{self, CsvOpts, Kind, Source},
@@ -148,9 +148,16 @@ fn decode_csv_cancellable<'a>(
         .map_err(|()| "已取消".to_string())
 }
 
-/// 行列上限（相对 A1）：越界时扫描立即早停，不再读到文件末尾。
-fn grid_scan_limits() -> (usize, usize) {
-    (sheetcore::sync::MAX_ROWS as usize, sheetcore::sync::MAX_COLS as usize)
+fn grid_limits(wb: &Workbook) -> (u32, u32) {
+    if xls_bounds_guard::enforces_xls_grid_bounds(wb) {
+        (xls_bounds_guard::XLS_MAX_ROWS, xls_bounds_guard::XLS_MAX_COLS)
+    } else {
+        (sheetcore::sync::MAX_ROWS, sheetcore::sync::MAX_COLS)
+    }
+}
+
+fn remaining(grid: (u32, u32), at: (u32, u32)) -> (usize, usize) {
+    (grid.0.saturating_sub(at.0) as usize, grid.1.saturating_sub(at.1) as usize)
 }
 
 fn read_csv_summary(
@@ -159,6 +166,7 @@ fn read_csv_summary(
     encoding: Option<Encoding>,
     quote: char,
     sniff_comma: bool,
+    limits: (usize, usize),
     cancel: &AtomicBool,
 ) -> Result<ParsedCsv, String> {
     let bytes = read_csv_bytes(path, cancel)?;
@@ -175,12 +183,9 @@ fn read_csv_summary(
         Some(ch) => ch,
     };
     let summary =
-        csv::scan_summary_bounded(&text, delim, quote, encoding, 8, grid_scan_limits(), || {
+        csv::scan_summary_bounded(&text, delim, quote, encoding, 8, limits, || {
             !cancel.load(Ordering::Relaxed)
         })?;
-    if !within_grid((0, 0), summary.row_count, summary.cols) {
-        return Err("数据超出工作表边界".into());
-    }
     const RETAIN_CAP: usize = 256 * 1024 * 1024;
     let (raw_bytes, decoded_text, utf8_verified) = match text {
         std::borrow::Cow::Borrowed(_) if bytes.len() <= RETAIN_CAP => {
@@ -219,10 +224,11 @@ pub(super) struct CsvDlg {
     target: Target,
     before: Option<Sheet>,
     pending: Option<Worker<ParsedCsv>>,
+    limits: (usize, usize),
 }
 
 impl CsvDlg {
-    pub fn new(path: &Path, target: Target, before: Sheet) -> Self {
+    pub fn new(path: &Path, target: Target, wb: &Workbook) -> Self {
         let mut dlg = Self {
             path: path.to_owned(),
             delim: ',',
@@ -236,7 +242,8 @@ impl CsvDlg {
             cols: 0,
             err: None,
             pending: None,
-            before: Some(before),
+            limits: remaining(grid_limits(wb), target.at),
+            before: Some(wb.sheet(target.sheet).reorder_snapshot()),
             target,
         };
         dlg.reload();
@@ -265,8 +272,9 @@ impl CsvDlg {
         let path = self.path.clone();
         let encoding = self.enc;
         let quote = self.quote;
+        let limits = self.limits;
         self.pending = Some(Worker::start(move |cancel| {
-            read_csv_summary(&path, None, encoding, quote, true, cancel)
+            read_csv_summary(&path, None, encoding, quote, true, limits, cancel)
         }));
     }
 
@@ -326,6 +334,7 @@ use super::sheet_edit_target::SheetEditTarget as Target;
 /// 后台导入的任务，以及识别日期、金额格式所需的现场信息。
 struct Input {
     request: Request,
+    grid: (u32, u32),
     styles: StyleTable,
     date_system: DateSystem,
     /// 能不能给目标格写数字格式
@@ -336,6 +345,7 @@ impl From<Request> for Input {
     fn from(request: Request) -> Self {
         Self {
             request,
+            grid: (sheetcore::sync::MAX_ROWS, sheetcore::sync::MAX_COLS),
             styles: StyleTable::default(),
             date_system: DateSystem::default(),
             can_format: true,
@@ -386,13 +396,6 @@ struct PreparedImport {
     internal: Vec<Sheet>,
     /// 后台新登记的 `(原样式, 格式, 新样式)`；提交前要在现场样式表里得到相同编号
     formats: Vec<(u16, String, u16)>,
-}
-
-fn within_grid(at: (u32, u32), rows: usize, cols: usize) -> bool {
-    at.0 < sheetcore::sync::MAX_ROWS
-        && at.1 < sheetcore::sync::MAX_COLS
-        && rows <= (sheetcore::sync::MAX_ROWS - at.0) as usize
-        && cols <= (sheetcore::sync::MAX_COLS - at.1) as usize
 }
 
 struct Registration {
@@ -577,7 +580,11 @@ fn prepare(
     internal: Vec<Sheet>,
     cancel: &AtomicBool,
 ) -> Result<PreparedImport, String> {
-    let Input { request: input, mut styles, date_system, can_format } = input;
+    let Input { request: input, grid, mut styles, date_system, can_format } = input;
+    let within_grid = |at, rows: usize, cols: usize| {
+        let available = remaining(grid, at);
+        available.0 > 0 && available.1 > 0 && rows <= available.0 && cols <= available.1
+    };
     let mut result = before.reorder_snapshot();
     let mut formats = Vec::new();
     let allow_cow = target.room.is_none();
@@ -672,7 +679,7 @@ fn prepare(
             } else {
                 Some(undo::COW_BATCH_THRESHOLD)
             };
-            let imported = external::import_csv_str_parallel_with_key_limit(
+            let imported = external::import_csv_str_parallel_bounded(
                 &mut result,
                 text_ref,
                 actual_delim,
@@ -681,6 +688,7 @@ fn prepare(
                 &opts.text_cols,
                 (0, 0),
                 target.at,
+                grid,
                 key_limit,
                 Some(date_system),
                 &|| !cancel.load(Ordering::Relaxed),
@@ -758,7 +766,7 @@ fn prepare(
                         } else {
                             Some(undo::COW_BATCH_THRESHOLD.saturating_sub(total_touched))
                         };
-                        let imported = external::import_csv_str_parallel_with_key_limit(
+                        let imported = external::import_csv_str_parallel_bounded(
                             &mut scratch_sheet,
                             &text,
                             *delim,
@@ -767,6 +775,7 @@ fn prepare(
                             &opts.text_cols,
                             (src.rows, src.cols),
                             src.at,
+                            grid,
                             src_key_limit,
                             Some(date_system),
                             &|| !cancel.load(Ordering::Relaxed),
@@ -812,8 +821,8 @@ fn prepare(
                             || *end_c >= sheetcore::sync::MAX_COLS
                             || !within_grid(
                                 src.at,
-                                (end_r - r + 1) as usize,
-                                (end_c - c + 1) as usize,
+                                (end_r - r + 1).max(src.rows) as usize,
+                                (end_c - c + 1).max(src.cols) as usize,
                             )
                         {
                             return Err("来源区域超出工作表边界".into());
@@ -1081,6 +1090,7 @@ impl SheetApp {
         let worker_sources = sources.clone();
         let worker_target = target.clone();
         let input = Input {
+            grid: grid_limits(&self.wb),
             styles: self.wb.styles.clone(),
             date_system: self.wb.date_system,
             // 房间里导入只同步单元格内容，不改格式。
@@ -1238,6 +1248,14 @@ impl SheetApp {
                 return;
             }
         };
+        // 另存为可能仅改变格式。整批的写区含刷新清空的旧尾部，不能只看稀疏 keys。
+        for &rect in &update.rects {
+            if let Err(reason) = xls_bounds_guard::check_rect_target(&self.wb, rect, update.label) {
+                self.status = reason;
+                crate::recalc_sched::dispose_large_value(update);
+                return;
+            }
+        }
         let live = self.wb.sheet(idx);
         let whole_snapshot_matches = live.matches_reorder_source(&update.before);
         let source_changed = update.sources.iter().any(|source| {
@@ -1928,7 +1946,7 @@ mod tests {
         std::fs::write(&path, &csv).unwrap();
         let ctx = egui::Context::default();
         let app = SheetApp::new_with_context(&ctx, None);
-        let mut dialog = CsvDlg::new(&path, Target::current(&app, (0, 0)), app.wb.sheet(0).reorder_snapshot());
+        let mut dialog = CsvDlg::new(&path, Target::current(&app, (0, 0)), &app.wb);
         assert!(dialog.pending.is_some());
         // Wait for this dialog's worker without mutating the UI or workbook.
         dialog.wait_preview();
@@ -2037,7 +2055,7 @@ mod tests {
 
         // 2. End-to-end CsvDlg confirm (`parsed: Some(...)`, row_count > COW_BATCH_THRESHOLD -> key_limit=Some(0)):
         //    preserves exact cells, sources, revision sample, undo, and redo.
-        let mut dlg = CsvDlg::new(&path, target, app.wb.sheet(0).reorder_snapshot());
+        let mut dlg = CsvDlg::new(&path, target, &app.wb);
         dlg.wait_preview();
         assert_eq!(dlg.records.as_ref().unwrap().row_count, 17_000);
         app.confirm_csv(dlg);
@@ -2120,7 +2138,7 @@ mod tests {
         let wide = format!("{}\n", "1,".repeat(sheetcore::sync::MAX_COLS as usize + 5));
         std::fs::write(&wide_path, &wide).unwrap();
         let cancel = AtomicBool::new(false);
-        let err = read_csv_summary(&wide_path, Some(','), Some(Encoding::Utf8), '"', false, &cancel)
+        let err = read_csv_summary(&wide_path, Some(','), Some(Encoding::Utf8), '"', false, (1_048_576, 16_384), &cancel)
             .err()
             .unwrap();
         assert!(err.contains("超出工作表边界"), "unexpected error: {err}");

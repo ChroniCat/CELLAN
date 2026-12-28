@@ -873,6 +873,17 @@ fn load_document_contents(
     path: &Path,
     ctrl: Option<std::sync::Arc<LoadControl>>,
 ) -> Result<(Workbook, LoadDiag)> {
+    let (mut wb, diag) = load_document_contents_inner(path, ctrl)?;
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xls")) {
+        wb.package_revision.xls_columns = crate::xls_layout::ColumnOrigins::loaded(&wb);
+    }
+    Ok((wb, diag))
+}
+
+fn load_document_contents_inner(
+    path: &Path,
+    ctrl: Option<std::sync::Arc<LoadControl>>,
+) -> Result<(Workbook, LoadDiag)> {
     if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
         anyhow::bail!(LOAD_CANCELLED_ERR);
     }
@@ -2792,6 +2803,7 @@ pub struct SaveReceipt {
     pub used_cell_delta: bool,
     sheets: std::collections::HashMap<u64, SavedSheet>,
     sheet_origins: std::sync::Arc<SheetOrigins>,
+    xls_columns: Option<std::sync::Arc<crate::xls_layout::ColumnOrigins>>,
     ooxml_committed_style_table: Option<crate::style::StyleTable>,
     ooxml_committed_names: Option<(
         Vec<(String, Option<usize>, String)>,
@@ -2959,6 +2971,7 @@ impl SaveReceipt {
         let sheet_origins = self.sheet_origins.adopting(wb);
         let (package_template, package_current) = wb.package_revision.replace(self.package_revision.clone());
         wb.package_revision.sheet_origins = sheet_origins;
+        wb.package_revision.xls_columns.clone_from(&self.xls_columns);
         wb.committed_shifts.clone_from(&self.ooxml_committed_shifts);
         wb.xlsb_source = self.xlsb_source;
         let displaced_xlsb_baseline =
@@ -4108,6 +4121,7 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
     Ok(SaveReceipt {
         used_cell_delta: write.used_delta,
         sheet_origins: SheetOrigins::saved(wb, &sheets, zip),
+        xls_columns: None,
         sheets,
         ooxml_committed_style_table: any_style_dirty.then(|| wb.styles.clone()),
         ooxml_committed_names: wb
@@ -6877,6 +6891,9 @@ fn save_atomic_model_inner(
                 decrypted_cache_put_with_meta(path, &pw, plain, meta_pair, Some(saved_digest));
             } else {
                 decrypted_cache_invalidate(path);
+            }
+            if is_xls && !provider {
+                receipt.xls_columns = crate::xls_layout::ColumnOrigins::capture(wb, saved_digest, !patch_biff);
             }
             Ok(receipt)
         }

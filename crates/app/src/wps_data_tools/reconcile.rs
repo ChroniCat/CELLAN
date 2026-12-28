@@ -34,6 +34,7 @@ struct PlanKey {
     sheets: SheetStamps,
     recalc: bool,
     room: bool,
+    mark: bool,
     request: ReconcileRequest,
 }
 
@@ -139,6 +140,7 @@ impl ReconcilePanel {
             sheets: self.pair.stamps(view)?,
             recalc: view.recalc,
             room: view.room,
+            mark: self.mark,
         })
     }
 
@@ -166,9 +168,11 @@ impl ReconcilePanel {
             return;
         }
         let Some((snapshot, sheets)) = self.pair.snapshot(view) else { return };
-        let (request, room) = (key.request.clone(), key.room);
+        let (request, room, mark) = (key.request.clone(), key.room, key.mark);
         let job = SplitJob::spawn(move |ctl| {
-            reconcile::plan_on_snapshot(snapshot, room, sheets, &request, &|| ctl.is_cancelled())
+            reconcile::plan_on_snapshot_with_marks(snapshot, room, sheets, &request, mark, &|| {
+                ctl.is_cancelled()
+            })
         });
         self.planning = Some((key, job));
     }

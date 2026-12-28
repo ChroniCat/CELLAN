@@ -1048,3 +1048,79 @@ fn narrow_export_has_no_black_or_opaque_stripe_and_bg_jobs_do_not_drop_prior_job
     }
     assert!(p1.exists() && p2.exists(), "both output files must exist on disk");
 }
+
+#[test]
+fn batch_estimate_uses_largest_live_page_not_first_page_or_independent_maxima() {
+    let env = TestEnv::new("m1-batch-pixels");
+    let mut mismatches = Vec::new();
+    for (first, second, sideways) in [(70, 8, false), (8, 70, false), (8, 8, true)] {
+        let mut w = Workbook::new_blank();
+        w.sheets.push(sheetcore::Sheet::new("Tail"));
+        for (i, sh) in w.sheets.iter_mut().enumerate() {
+            sh.name = (if i == 0 { "Front" } else { "Tail" }).into();
+            sh.page.paper = [first, second][i];
+            sh.page.landscape = i == 1 && sideways;
+            sh.set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        }
+        let view = super::ImageExportView {
+            doc_uid: 920,
+            wb_epoch: 1,
+            wb: &w,
+            sheet_idx: 0,
+            sel_rects: vec![],
+            needs_formula_refresh: false,
+            default_folder: Some(env.root().to_owned()),
+        };
+        let mut panel = super::ImageExportPanel::new(&view, ImageExportMode::BatchPages);
+        for tier in [ClarityTier::X1, ClarityTier::X2] {
+            for transparent in [false, true] {
+                let mut cfg = ImageExportConfig::from_sheet(&w.sheets[0], ImageExportMode::BatchPages);
+                cfg.clarity = tier;
+                cfg.transparent_bg = transparent;
+                cfg.batch_name_template = "{表名}_{页码}".into();
+                cfg.batch_scope = BatchScope::ActiveSheet;
+                cfg.batch_page_range = "1".into();
+                // 单页逐表取实际所选尺寸，自行按条带规则算字节，不调用被测的内存估算函数。
+                let pages = [0, 1].map(|i| {
+                    let e = compute_export_estimate(&w, i, &[], &cfg, Some(env.root()));
+                    assert_eq!(e.batch_page_count, 1);
+                    let px = e.effective_px.unwrap();
+                    if tier == ClarityTier::X1 && !sideways {
+                        let expected = if [first, second][i] == 8 { (1123, 1587) } else { (397, 559) };
+                        assert_eq!(px, expected);
+                    }
+                    let (width, height) = (u64::from(px.0), u64::from(px.1));
+                    let bytes = width * height * (if transparent { 4 } else { 3 })
+                        + width * height.min(2048) * (if transparent { 8 } else { 4 });
+                    let mb = bytes as f32 / 1_048_576.0;
+                    assert!((mb - e.estimated_mem_mb).abs() < 0.001);
+                    (px, bytes)
+                });
+                if sideways {
+                    assert!(pages[0].0.0 < pages[1].0.0 && pages[0].0.1 > pages[1].0.1);
+                    if tier == ClarityTier::X2 {
+                        assert!(pages[0].0.1 > 2048);
+                    }
+                }
+                let peak = pages.iter().map(|p| p.1).max().unwrap();
+                cfg.batch_scope = BatchScope::WholeWorkbook;
+                cfg.batch_page_range.clear();
+                panel.config = cfg;
+                let e = panel.current_estimate(&view);
+                assert_eq!((e.batch_sheet_count, e.batch_page_count), (2, 2));
+                assert!(e.sample_filename.as_deref().is_some_and(|s| s.starts_with("Front_")));
+                let px = e.effective_px.unwrap();
+                let ok = pages.contains(&(px, peak))
+                    && (peak as f32 / 1_048_576.0 - e.estimated_mem_mb).abs() < 0.001;
+                eprintln!(
+                    "pages={pages:?} transparent={transparent} peak={peak} estimated={px:?} {:.4} MiB",
+                    e.estimated_mem_mb
+                );
+                if !ok {
+                    mismatches.push((pages, px, peak, e.estimated_mem_mb));
+                }
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}

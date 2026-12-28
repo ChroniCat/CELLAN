@@ -1662,6 +1662,11 @@ impl SheetApp {
         false
     }
 
+    pub(crate) fn dv_encode_selection<'a>(&self, items: impl IntoIterator<Item = &'a str>) -> Result<String, &'static str> {
+        dv::encode_selected_for_grid(items, crate::doc_io::xls_bounds_guard::enforces_xls_grid_bounds(&self.wb))
+            .ok_or("多选文本超过旧版 .xls 的 32767 个 UTF-16 码元，请减少选项或另存为 .xlsx")
+    }
+
     /// Multi-select dropdown toolbar: select all currently filtered visible items while preserving
     /// any already-checked items that are temporarily hidden by the active search filter.
     pub(crate) fn dv_apply_multi_select_matched(&mut self, dr: u32, dc: u32) -> bool {
@@ -1677,25 +1682,24 @@ impl SheetApp {
             return false;
         };
         let old = self.wb.display_cell(si, dr, dc);
-        let mut items = dv::selected_items(&old);
-        if !items.is_empty() && !dv::valid_selected_items(&items, |s| source.contains(s)) {
-            let mut seen = std::collections::HashSet::new();
-            items.retain(|s| !s.is_empty() && source.contains(s) && seen.insert(s.clone()));
-        }
-        let count = self.dv_item_count();
+        let items = dv::selected_items(&old);
+        let mut seen = std::collections::HashSet::new();
         let mut added = 0usize;
-        for idx in 0..count {
-            let candidate = self.dv_item_at(idx).clone();
-            if source.contains(&candidate) && !items.iter().any(|s| s == &candidate) {
-                items.push(candidate);
-                added += 1;
-            }
-        }
+        let prior = items.iter().map(|s| (false, s.as_str()));
+        let visible = (0..self.dv_item_count()).map(|idx| (true, self.dv_item_at(idx).as_str()));
+        let selected = prior.chain(visible).filter_map(|(new, s)| {
+            if s.is_empty() || !source.contains(s) || !seen.insert(s) { return None; }
+            added += usize::from(new);
+            Some(s)
+        });
+        let encoded = match self.dv_encode_selection(selected) {
+            Ok(text) => text,
+            Err(msg) => { self.status = msg.into(); return false; }
+        };
         if added == 0 {
             self.status = "当前匹配项已全部选中".into();
             return false;
         }
-        let encoded = dv::encode_selected(items);
         let cell = sheetcore::Cell {
             value: if encoded.is_empty() {
                 Value::Empty
@@ -1800,4 +1804,148 @@ fn is_subsequence(haystack: &str, needle: &[char]) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod encoded_selection_tests {
+    use crate::{SheetApp, test_env::TestEnv};
+    use sheetcore::{
+        Cell, Value, Workbook,
+        dv::{self, DataValidation, DvKind},
+        xlsx,
+    };
+
+    fn dropdown(book: Workbook, rows: &[String], prior: &str) -> Box<SheetApp> {
+        let mut a = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a.app.prefs.autorecover = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.local_history = false;
+        a.wb = book;
+        let sh = a.wb.sheet_mut(0);
+        for (i, item) in rows.iter().enumerate() {
+            sh.set(i as u32, 0, Cell { value: Value::text(item.as_str()), formula: None });
+        }
+        sh.dv.push(DataValidation {
+            ranges: vec![(0, 1, 0, 1)],
+            kind: DvKind::List,
+            multi_select: true,
+            f1: format!("=$A$1:$A${}", rows.len()),
+            ..Default::default()
+        });
+        sh.dv_dirty = true;
+        if !prior.is_empty() {
+            sh.set(0, 1, Cell { value: Value::text(prior), formula: None });
+        }
+        a.sel = (0, 1);
+        a.sel_end = a.sel;
+        a.dv_open_for_selection();
+        a
+    }
+
+    #[test]
+    fn multi_select_counts_encoded_units_for_all_and_one_with_the_same_source() {
+        let env = TestEnv::new("multi-select-encoded");
+        env.sc("SC_AUTO_SHARE", "0");
+        let path = env.path("plain.xls");
+        let mut seed = Workbook::new_blank();
+        seed.sheet_mut(0).set(0, 2, Cell { value: Value::Number(88.), formula: None });
+        sheetcore::xls_write::write(&path, &seed).unwrap();
+        let raw = std::fs::read(&path).unwrap();
+        for legacy in [false, true] {
+            for (n, escaped, tail, expected) in [
+                (3_276, false, "", 32_758),
+                (3_276, false, "1234567😃", 32_767),
+                (3_277, false, "", 32_768),
+                (3_276, false, "12345678😃", 32_768),
+                (3_276, true, "", 36_034),
+                (5_000, false, "", 49_998),
+            ] {
+                let mut rows: Vec<_> = (1..=n)
+                    .map(|i| {
+                        if !escaped {
+                            format!("item{i:04}")
+                        } else if i % 2 == 0 {
+                            format!("ia;d{i:04}")
+                        } else {
+                            format!("ia\\d{i:04}")
+                        }
+                    })
+                    .collect();
+                rows.last_mut().unwrap().push_str(tail);
+                let old = dv::encode_selected(rows[..rows.len() - 1].to_vec());
+                let all = dv::encode_selected(rows.clone());
+                assert_eq!(all.encode_utf16().count(), expected);
+                for single in [false, true] {
+                    if single && old.encode_utf16().count() > 32_767 {
+                        continue;
+                    }
+                    let prior = if single { old.as_str() } else { "" };
+                    let book = if legacy { xlsx::load(&path).unwrap() } else { Workbook::new_blank() };
+                    let mut a = dropdown(book, &rows, prior);
+                    assert_eq!(a.dv_item_count(), rows.len());
+                    let depth = a.undo.depth();
+                    let dirty = a.wb.dirty;
+                    let accepted = if single {
+                        a.dv_pick_apply(0, 1, rows.last().unwrap())
+                    } else {
+                        a.dv_apply_multi_select_matched(0, 1)
+                    };
+                    let result = a.wb.display_cell(0, 0, 1);
+                    if legacy && expected > 32_767 {
+                        assert!(!accepted && !a.status.is_empty());
+                        assert_eq!(result, prior);
+                        assert_eq!((a.undo.depth(), a.wb.dirty), (depth, dirty));
+                    } else {
+                        assert!(accepted, "{}", a.status);
+                        assert_eq!(result, all);
+                        assert_eq!(dv::selected_items(&result), rows);
+                        assert_eq!(a.undo.depth().0, depth.0 + 1);
+                        if legacy && !single && expected == 32_758 {
+                            // 长度可表示和多选规则可导出是两个独立条件。
+                            let copy = env.path("multi-rule.xls");
+                            assert!(sheetcore::xls_write::compatibility_warnings(&a.wb)
+                                .iter().any(|line| line.contains("数据验证")));
+                            let err = sheetcore::xls_write::write(&copy, &a.wb).unwrap_err();
+                            assert!(format!("{err:#}").contains("数据验证"));
+                            assert!(!copy.exists());
+                            let mut text_only = a.wb.clone();
+                            text_only.sheet_mut(0).dv.clear();
+                            sheetcore::xls_write::write(&copy, &text_only).unwrap();
+                            assert_eq!(xlsx::load(&copy).unwrap().display_cell(0, 0, 1), all);
+                        }
+                        if !legacy && !single {
+                            let x = env.path(&format!("long-{n}-{escaped}-{expected}.xlsx"));
+                            xlsx::save_atomic(&x, &a.wb).unwrap();
+                            assert_eq!(xlsx::load(&x).unwrap().display_cell(0, 0, 1), all);
+                        }
+                        a.do_undo_now(false);
+                        assert_eq!(a.wb.display_cell(0, 0, 1), prior);
+                    }
+                    assert_eq!(std::fs::read(&path).unwrap(), raw);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matching_all_preserves_a_filtered_out_selection_and_eliminates_duplicates() {
+        let env = TestEnv::new("multi-select-visible");
+        env.sc("SC_AUTO_SHARE", "0");
+        let rows = ["other", "取;一", "取\\二", "取;一"].map(str::to_owned);
+        let mut a = dropdown(Workbook::new_blank(), &rows, "other");
+        a.interaction.dv_query = "取".into();
+        a.refresh_dv_filter();
+        assert!(a.dv_item_count() >= 2);
+        assert!(a.dv_apply_multi_select_matched(0, 1));
+        assert_eq!(a.wb.display_cell(0, 0, 1), "other; 取\\;一; 取\\\\二");
+        let depth = a.undo.depth();
+        assert!(!a.dv_apply_multi_select_matched(0, 1));
+        assert_eq!(a.undo.depth(), depth);
+        a.do_undo_now(false);
+        assert_eq!(a.wb.display_cell(0, 0, 1), "other");
+    }
 }

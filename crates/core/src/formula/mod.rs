@@ -6283,7 +6283,9 @@ impl<'a> Calc<'a> {
         }
     }
 
-    fn range_values_coords(&mut self, si: usize, ar: i64, ac: i64, br: i64, bc: i64) -> Result<Arg, ErrKind> {
+    /// Resolve the cropped shape without fetching any values. Three-dimensional
+    /// ranges can widen earlier rows when a later sheet has more columns.
+    fn range_window(&mut self, si: usize, ar: i64, ac: i64, br: i64, bc: i64) -> Option<(RangeKey, usize, usize)> {
         let (r1, c1) = (ar.min(br).max(0) as u32, ac.min(bc).max(0) as u32);
         let (mut r2, mut c2) = (ar.max(br).max(0) as u32, ac.max(bc).max(0) as u32);
         let (raw_max_r, raw_max_c) = self.sheet_bounds(si);
@@ -6301,11 +6303,7 @@ impl<'a> Calc<'a> {
             r2 = r2.min(row_cap);
         }
         if r1 > r2 || c1 > c2 {
-            return Ok(Arg::Range {
-                values: std::sync::Arc::new(Vec::new()),
-                rows: 0,
-                cols: 0,
-            });
+            return None;
         }
         let span_r = r2 as u64 - r1 as u64 + 1;
         let span_c = c2 as u64 - c1 as u64 + 1;
@@ -6325,17 +6323,19 @@ impl<'a> Calc<'a> {
                 && self.crop_exact_rows.is_none()
                 && ((crop_rows && c1 > max_c) || (crop_cols && r1 > max_r));
             if r1 > r2 || c1 > c2 || outside_other_axis {
-                return Ok(Arg::Range {
-                    values: std::sync::Arc::new(Vec::new()),
-                    rows: 0,
-                    cols: 0,
-                });
+                return None;
             }
         }
         let rows = (r2 - r1 + 1) as usize;
         let cols = (c2 - c1 + 1) as usize;
+        Some(((si, r1 as i64, c1 as i64, r2 as i64, c2 as i64), rows, cols))
+    }
+
+    fn range_values_coords(&mut self, si: usize, ar: i64, ac: i64, br: i64, bc: i64) -> Result<Arg, ErrKind> {
+        let Some((key, rows, cols)) = self.range_window(si, ar, ac, br, bc) else {
+            return Ok(Arg::Range { values: Default::default(), rows: 0, cols: 0 });
+        };
         let total = checked_array_len(rows, cols, MAX_ARRAY_CELLS)?;
-        let key = (si, r1 as i64, c1 as i64, r2 as i64, c2 as i64);
         let values = self.materialize_range(key, total)?;
         Ok(Arg::Range { values, rows, cols })
     }
@@ -6696,25 +6696,18 @@ impl<'a> Calc<'a> {
                     };
                     let (ar, ac) = (self.r_row(a), self.r_col(a));
                     let (br, bc) = (self.r_row(b), self.r_col(b));
-                    let mut slices: Vec<(usize, usize, Vec<FValue>)> = Vec::with_capacity(idxs.len());
+                    let mut slices = Vec::with_capacity(idxs.len());
                     let mut total_rows = 0usize;
                     let mut max_cols = 0usize;
                     for idx in idxs {
-                        match self.range_values_coords(idx, ar, ac, br, bc) {
-                            Ok(Arg::Range { values, rows: rr, cols: cc }) => {
-                                if rr > 0 && cc > 0 {
-                                    total_rows += rr;
-                                    max_cols = max_cols.max(cc);
-                                    slices.push((rr, cc, (*values).clone()));
-                                }
-                            }
-                            Ok(Arg::Val(v)) => {
-                                total_rows += 1;
-                                max_cols = max_cols.max(1);
-                                slices.push((1, 1, vec![v.scalar()]));
-                            }
-                            Err(e) => return FValue::Error(e),
+                        if self.check_abort() { return FValue::Error(ErrKind::Value); }
+                        let Some((key, rows, cols)) = self.range_window(idx, ar, ac, br, bc) else { continue };
+                        total_rows = total_rows.saturating_add(rows);
+                        max_cols = max_cols.max(cols);
+                        if let Err(e) = checked_array_len(total_rows, max_cols, MAX_ARRAY_CELLS) {
+                            return FValue::Error(e);
                         }
+                        slices.push((key, rows, cols));
                     }
                     if total_rows == 0 || max_cols == 0 {
                         return FValue::Array(std::sync::Arc::new(value::Array::new(
@@ -6727,8 +6720,15 @@ impl<'a> Calc<'a> {
                         return FValue::Error(ErrKind::Num);
                     };
                     let mut vals = Vec::with_capacity(total_len);
-                    for (rr, cc, slice) in slices {
+                    for (key, rr, cc) in slices {
+                        let slice = match self.materialize_range(key, rr * cc) {
+                            Ok(values) => values,
+                            Err(e) => return FValue::Error(e),
+                        };
+                        #[cfg(test)]
+                        crate::capacity::expansion_cost::add("3d.copied", slice.len());
                         for r in 0..rr {
+                            if self.check_abort_throttled() { return FValue::Error(ErrKind::Value); }
                             let row_start = r * cc;
                             vals.extend_from_slice(&slice[row_start..row_start + cc]);
                             if cc < max_cols {
@@ -20930,6 +20930,41 @@ impl<'a> Calc<'a> {
         self.function_args_named(id, id.as_str(), nodes, si)
     }
 
+    // A repeated range still contributes once per occurrence, even on a cache hit.
+    fn union_argument(
+        &mut self,
+        root: &Node,
+        mut resolve: impl FnMut(&mut Self, &Node) -> Result<Arg, ErrKind>,
+    ) -> Result<Arg, ErrKind> {
+        let limit = MAX_ARRAY_CELLS;
+        #[cfg(test)]
+        let limit = crate::capacity::expansion_cost::limit("union.values", limit);
+        let mut parts = Vec::new();
+        collect_union_areas(root, &mut parts);
+        let mut combined = Vec::new();
+        for part in parts {
+            if self.check_abort() { return Err(ErrKind::Value); }
+            let arg = resolve(self, part)?;
+            let values = arg.slice();
+            let next = crate::capacity::checked_total(combined.len(), values.len(), 1, limit)
+                .ok_or(ErrKind::Num)?;
+            if next > combined.capacity() {
+                let target = combined.capacity().saturating_mul(2).min(limit).max(next);
+                combined.try_reserve_exact(target - combined.len()).map_err(|_| ErrKind::Num)?;
+            }
+            for chunk in values.chunks(8192) {
+                if self.check_abort() { return Err(ErrKind::Value); }
+                combined.extend_from_slice(chunk);
+                #[cfg(test)]
+                crate::capacity::expansion_cost::add("union.copied", chunk.len());
+            }
+            #[cfg(test)]
+            crate::capacity::expansion_cost::peak("union.capacity", combined.capacity());
+        }
+        let rows = combined.len();
+        Ok(Arg::Range { values: combined.into(), rows, cols: usize::from(rows > 0) })
+    }
+
     fn function_args_named(&mut self, id: FuncId, name: &str, nodes: &[Node], si: usize) -> Vec<Arg> {
         let mut args: Vec<Arg> = Vec::with_capacity(nodes.len());
         let amounts = if matches!(id, FuncId::SumIf | FuncId::AverageIf) { self.sumif_amount_node_shifted(nodes) } else { None };
@@ -20949,29 +20984,10 @@ impl<'a> Calc<'a> {
             };
             if let Some((filtered, manual, nested, require_ref)) = visibility {
                 if matches!(n, Node::Union(_)) {
-                    let mut parts = Vec::new();
-                    collect_union_areas(n, &mut parts);
-                    let mut combined = Vec::new();
-                    let mut union_err = None;
-                    for part in parts {
-                        match self.summary_argument(part, si, filtered, manual, nested, require_ref) {
-                            Ok(arg) => combined.extend_from_slice(arg.slice()),
-                            Err(e) => {
-                                union_err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(e) = union_err {
-                        args.push(Arg::Val(FValue::Error(e)));
-                    } else {
-                        let rows = combined.len();
-                        args.push(Arg::Range {
-                            values: std::sync::Arc::new(combined),
-                            rows,
-                            cols: usize::from(rows > 0),
-                        });
-                    }
+                    let arg = self.union_argument(n, |calc, part| {
+                        calc.summary_argument(part, si, filtered, manual, nested, require_ref)
+                    });
+                    args.push(arg.unwrap_or_else(|e| Arg::Val(FValue::Error(e))));
                 } else {
                     let arg = self.summary_argument(n, si, filtered, manual, nested, require_ref)
                         .unwrap_or_else(|e| Arg::Val(FValue::Error(e)));
@@ -21008,41 +21024,17 @@ impl<'a> Calc<'a> {
                 if ext_union_node.is_some() {
                     self.ref_offset = (0, 0);
                 }
-                let mut parts = Vec::new();
-                collect_union_areas(union_root, &mut parts);
-                let mut combined = Vec::new();
-                let mut union_err = None;
-                for part in parts {
-                    match part {
-                        Node::Range(a, b) if a.sheet2.is_none() && b.sheet2.is_none() => {
-                            match self.range_values(a, b, si) {
-                                Ok(arg) => combined.extend_from_slice(arg.slice()),
-                                Err(e) => {
-                                    union_err = Some(e);
-                                    break;
-                                }
-                            }
-                        }
-                        _ => {
-                            let v = self.eval_node(part, si);
-                            match v {
-                                FValue::Array(a) => combined.extend_from_slice(&a.data),
-                                other => combined.push(other),
-                            }
-                        }
+                let arg = self.union_argument(union_root, |calc, part| {
+                    if let Node::Range(a, b) = part && a.sheet2.is_none() && b.sheet2.is_none() {
+                        return calc.range_values(a, b, si);
                     }
-                }
+                    Ok(match calc.eval_node(part, si) {
+                        FValue::Array(a) => Arg::Range { values: a.data.clone(), rows: a.rows, cols: a.cols },
+                        other => Arg::Val(other),
+                    })
+                });
                 self.ref_offset = prev_off;
-                if let Some(e) = union_err {
-                    args.push(Arg::Val(FValue::Error(e)));
-                } else {
-                    let rows = combined.len();
-                    args.push(Arg::Range {
-                        values: std::sync::Arc::new(combined),
-                        rows,
-                        cols: usize::from(rows > 0),
-                    });
-                }
+                args.push(arg.unwrap_or_else(|e| Arg::Val(FValue::Error(e))));
                 continue;
             }
             if let Node::Range(a, b) = n && a.sheet2.is_none() && b.sheet2.is_none() {
@@ -31700,5 +31692,144 @@ mod calc_sheet_tests {
         recalc_all_force(&mut wb);
         assert_eq!(wb.sheet(0).value(0, 2), Value::Text("=A1*2".into()));
         assert_eq!(wb.sheet(0).value(0, 3), Value::Text("=A1*2".into()));
+    }
+}
+
+#[cfg(test)]
+mod materialization_budget_tests {
+    use super::{Arg, Calc, ErrKind, FValue, FuncId, MAX_ARRAY_CELLS, Node, checked_array_len, parse};
+    use crate::{Cell, Sheet, Value, Workbook, capacity::expansion_cost::observe};
+
+    fn one() -> Cell {
+        Cell { value: Value::Number(1.), formula: None }
+    }
+
+    #[test]
+    fn three_d_range_stops_at_the_first_unrepresentable_padded_shape() {
+        let mut w = Workbook::new_blank();
+        w.sheet_mut(0).name = "Jan".into();
+        for s in ["Feb", "Mar", "Apr", "May"] {
+            w.sheets.push(Sheet::new(s));
+        }
+        for (i, (r, c)) in [(2749, 0), (2749, 0), (2749, 0), (0, 2027), (1, 0)].into_iter().enumerate() {
+            w.sheet_mut(i).set(r, c, one());
+        }
+        // 只放五个值，裁剪后所有单片合计 10,280 格；不能实际创建补齐后的矩形。
+        assert!(checked_array_len(8_251, 2_028, MAX_ARRAY_CELLS).is_err());
+        assert_eq!(Calc::new(&w).sheet_bounds(3), (0, 2027));
+        let mut costs = Vec::new();
+        for (last, ok) in [("Mar", true), ("Apr", false), ("May", false)] {
+            let mut c = Calc::new(&w);
+            let src = format!("SUM(Jan:{last}!A1:BYZ2750)");
+            let (result, stats) = observe(None, || c.eval_node(&parse(&src).unwrap(), 0));
+            let expected = if ok { FValue::Number(3.) } else { FValue::Error(ErrKind::Num) };
+            assert_eq!(result, expected);
+            let may = c.cache_get((4, 0, 0, 1, 0)).is_some();
+            let copied = stats.get("3d.copied");
+            eprintln!("last={last} reads={} copied={copied} cached_may={may}", c.range_reads);
+            costs.push((c.range_reads, copied, may));
+        }
+        let small = Calc::new(&w).eval_node(&parse("Jan:Mar!A1:C2").unwrap(), 0);
+        let FValue::Array(a) = small else {
+            panic!("explicit 3-column tail disappeared");
+        };
+        assert_eq!((a.rows, a.cols, a.data.len()), (6, 3, 18));
+        assert!(a.data.iter().all(|x| matches!(x, FValue::Empty)));
+        assert!(costs.iter().all(|&(read, copied, may)| read <= 8_250 && copied <= 8_250 && !may), "{costs:?}");
+    }
+
+    #[test]
+    fn union_argument_budget_counts_duplicate_areas_and_preserves_reference_semantics() {
+        let mut w = Workbook::new_blank();
+        for i in 0..128 {
+            w.sheet_mut(0).set(i, 0, one());
+        }
+        let mut missed = Vec::new();
+        for segments in [2, 4, 8] {
+            let body = vec!["A1:A128"; segments].join(",");
+            let total = 128 * segments;
+            for (prefix, kind) in [("SUM(", FuncId::Sum), ("SUBTOTAL(7,", FuncId::Subtotal)] {
+                let ast = parse(&format!("{prefix}({body}))")).unwrap();
+                let Node::Func(_, nodes) = &ast else {
+                    panic!("function required");
+                };
+                assert!(matches!(nodes.last(), Some(Node::Union(_))));
+                for cap in [total, total - 1] {
+                    let mut c = Calc::new(&w);
+                    let (args, seen) = observe(Some(("union.values", cap)), || c.function_args(kind, nodes, 0));
+                    eprintln!(
+                        "expr={prefix} segments={segments} cap={cap} reads={} copies={} capacity={}",
+                        c.range_reads,
+                        seen.get("union.copied"),
+                        seen.get("union.capacity")
+                    );
+                    assert!(seen.get("union.capacity") <= cap);
+                    if cap == total {
+                        let Some(Arg::Range { values, .. }) = args.last() else {
+                            panic!("missing range");
+                        };
+                        assert_eq!(values.len(), total);
+                        assert!(values.iter().all(|v| *v == FValue::Number(1.)));
+                        assert_eq!(seen.get("union.copied"), total);
+                    } else if !matches!(args.last(), Some(Arg::Val(FValue::Error(ErrKind::Num))))
+                        || seen.get("union.copied") > cap
+                    {
+                        missed.push((prefix, total, cap, seen.get("union.copied")));
+                    }
+                }
+            }
+            for text in [format!("SUM(({body}))"), format!("SUBTOTAL(9,({body}))")] {
+                let mut calc = Calc::new(&w);
+                assert_eq!(calc.eval_node(&parse(&text).unwrap(), 0), FValue::Number(total as f64));
+            }
+        }
+        w.sheet_mut(0).hidden_rows_user.insert(1);
+        w.sheet_mut(0).hidden_rows.insert(2);
+        for (expr, value) in [
+            ("AREAS((A1:A3,A5:A6))", 2.),
+            ("INDEX((A1:A3,A5:A6),1,1,2)", 1.),
+            ("SUBTOTAL(9,(A1:A3,A5:A6))", 4.),
+            ("SUBTOTAL(109,(A1:A3,A5:A6))", 3.),
+        ] {
+            assert_eq!(Calc::new(&w).eval_node(&parse(expr).unwrap(), 0), FValue::Number(value));
+        }
+        let mut ext = crate::xlinks::ExternalBook {
+            index: 1,
+            sheets: vec!["Data".into()],
+            refreshed: true,
+            target: "absent.xlsx".into(),
+            defined_names: vec![("Multi".into(), None, "(Data!$A$1:$A$2,Data!$B$1:$B$2)".into())],
+            ..Default::default()
+        };
+        for (r, c, v) in [(0, 0, 10.), (1, 0, 20.), (0, 1, 30.), (1, 1, 40.)] {
+            ext.cache.insert((0, r, c), Value::Number(v));
+        }
+        w.links.push(ext);
+        let expr = parse("SUM([1]!Multi)").unwrap();
+        let mut c = Calc::new(&w);
+        c.ref_offset = (2, 1);
+        assert_eq!(c.eval_node(&expr, 0), FValue::Number(100.));
+        let Node::Func(_, nodes) = &expr else { unreachable!() };
+        let (args, _) = observe(Some(("union.values", 3)), || c.function_args(FuncId::Sum, nodes, 0));
+        assert_eq!(c.ref_offset, (2, 1));
+        let external_rejected = matches!(args.last(), Some(Arg::Val(FValue::Error(ErrKind::Num))));
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        let mut c = Calc::new(&w);
+        c.cancel = Some(&cancelled);
+        c.ref_offset = (2, 1);
+        let (cancel_args, work) = observe(None, || c.function_args(FuncId::Sum, nodes, 0));
+        assert_eq!(c.ref_offset, (2, 1));
+        assert!(c.aborted && matches!(cancel_args.last(), Some(Arg::Val(FValue::Error(_)))));
+        assert_eq!(work.get("union.copied"), 0);
+        let mixed = parse("SUM((A1:A2,A3,A4))").unwrap();
+        let Node::Func(_, terms) = &mixed else { unreachable!() };
+        let (args, meter) =
+            observe(Some(("union.values", 3)), || Calc::new(&w).function_args(FuncId::Sum, terms, 0));
+        assert!(matches!(args.last(), Some(Arg::Val(FValue::Error(ErrKind::Num)))));
+        assert_eq!(meter.get("union.copied"), 3);
+        assert!(
+            missed.is_empty() && external_rejected,
+            "local={missed:?} external_rejected={external_rejected}"
+        );
     }
 }

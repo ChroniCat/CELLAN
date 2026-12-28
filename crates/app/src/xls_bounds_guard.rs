@@ -184,6 +184,12 @@ pub(crate) fn check_sheet_paste(
     Ok(())
 }
 
+// 只取本次会移出旧版网格的候选。已有跨界或界外区间不能遮住还在表内的末项。
+fn last_layout_index<T>(spans: &[T], limit: u32, bounds: impl Fn(&T) -> (u32, u32)) -> Option<u32> {
+    let count = spans.partition_point(|span| bounds(span).0 <= limit);
+    count.checked_sub(1).map(|i| bounds(&spans[i]).1.min(limit))
+}
+
 fn max_occupied_row_in_band(
     sh: &Sheet,
     from_row: u32,
@@ -197,6 +203,21 @@ fn max_occupied_row_in_band(
             max_r = Some(max_r.map_or(r, |prev| prev.max(r)));
         }
     };
+    // 局部下移不搬动整行属性。对整轴插入，空行也可能持有要写回的行高或大纲。
+    if col_band.is_none() {
+        if let Some(last) = last_layout_index(sh.rows.spans(), XLS_LAST_ROW, |s| (s.start, s.end)) {
+            observe(last);
+        }
+        if let Some(last) = last_layout_index(sh.row_styles.spans(), XLS_LAST_ROW, |s| (s.start, s.end)) {
+            observe(last);
+        }
+        for hidden in [&sh.hidden_rows_user, &sh.hidden_rows] {
+            if let Some(last) = last_layout_index(hidden.intervals(), XLS_LAST_ROW, |s| *s) {
+                observe(last);
+            }
+        }
+        for &r in sh.row_levels.keys() { observe(r); }
+    }
     // O(1) fast path: skip scanning cells/styles whenever the sheet-wide upper bound
     // cannot possibly cross `XLS_LAST_ROW` after shifting down by `shift_by`.
     let cells_could_overflow = sh
@@ -259,6 +280,18 @@ fn max_occupied_col_in_band(
             max_c = Some(max_c.map_or(c, |prev| prev.max(c)));
         }
     };
+    if row_band.is_none() {
+        if let Some(last) = last_layout_index(sh.cols.spans(), XLS_LAST_COL, |s| (s.start, s.end)) {
+            observe(last);
+        }
+        if let Some(last) = last_layout_index(sh.col_styles.spans(), XLS_LAST_COL, |s| (s.start, s.end)) {
+            observe(last);
+        }
+        if let Some(last) = last_layout_index(sh.hidden_cols.intervals(), XLS_LAST_COL, |s| *s) {
+            observe(last);
+        }
+        for &c in sh.col_levels.keys() { observe(c); }
+    }
     let cells_could_overflow = sh
         .used_bounds()
         .is_some_and(|(_, _, _, bc)| bc >= from_col && bc.saturating_add(shift_by) > XLS_LAST_COL);

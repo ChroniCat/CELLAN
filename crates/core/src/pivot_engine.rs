@@ -2375,7 +2375,7 @@ fn resolve_pivot_style_visual_uncached(
 
 /// 单张报表的稠密布局预算。按同时存活的行容器、标题和格值计量，
 /// 补空项时亦限制新增路径及其空聚合槽。不代表源记录、文本内容或进程内存上限。
-pub(crate) const PIVOT_LAYOUT_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const PIVOT_LAYOUT_BYTES: usize = crate::capacity::REPORT_LAYOUT_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PivotCapacityError {

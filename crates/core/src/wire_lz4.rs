@@ -55,6 +55,8 @@ fn emit_literals_only(out: &mut Vec<u8>, lits: &[u8]) {
     } else {
         out.push((lit_len as u8) << 4);
     }
+    #[cfg(test)]
+    crate::capacity::expansion_cost::add("lz4.literals", lits.len());
     out.extend_from_slice(lits);
 }
 
@@ -122,6 +124,13 @@ fn extend_match(input: &[u8], mut a: usize, mut b: usize, limit: usize) -> usize
     b - start_b
 }
 
+// Extended literal/match lengths terminate with an extra byte, even for
+// an exact multiple of 255. All lengths are at most u32::MAX on this target.
+#[inline]
+fn length_bytes(n: usize) -> usize {
+    if n < 15 { 0 } else { 1 + (n - 15) / 255 }
+}
+
 /// Core LZ4 block compressor appending `[u32 LE uncompressed_len][LZ4 block]` to `out`.
 ///
 /// When `early_abort_if_not_smaller` is `true`, bails out early on incompressible inputs
@@ -132,7 +141,7 @@ fn compress_framed_core(input: &[u8], out: &mut Vec<u8>, early_abort_if_not_smal
         return false;
     };
     let start = out.len();
-    if early_abort_if_not_smaller && input.len() <= 4 {
+    if early_abort_if_not_smaller && input.len() <= MFLIMIT {
         return false;
     }
 
@@ -144,10 +153,6 @@ fn compress_framed_core(input: &[u8], out: &mut Vec<u8>, early_abort_if_not_smal
 
     if input.len() <= MFLIMIT {
         emit_literals_only(out, input);
-        if early_abort_if_not_smaller && out.len() - start >= input.len() {
-            out.truncate(start);
-            return false;
-        }
         return true;
     }
 
@@ -162,30 +167,30 @@ fn compress_framed_core(input: &[u8], out: &mut Vec<u8>, early_abort_if_not_smal
     let mut early_checked = false;
 
     'outer: while ip <= mflimit {
-        if check_early_abort && !early_checked && ip >= EARLY_ABORT_CHECKPOINT {
-            early_checked = true;
-            let produced = (out.len() - start - 4) + (ip - anchor);
-            // Less than ~1.56% reduction over the first 16 KiB: probe midpoint before continuing.
-            if produced >= ip - (ip >> 6) {
-                let mid_ok = input.len() >= EARLY_ABORT_CHECKPOINT + EARLY_ABORT_MID_WINDOW + 1024
-                    && {
-                        let mid = input.len() / 2;
-                        let end = (mid + EARLY_ABORT_MID_WINDOW).min(input.len());
-                        window_looks_compressible(&input[mid..end])
-                    };
-                if !mid_ok {
-                    out.truncate(start);
-                    return false;
-                }
-            }
-        }
-
         // Find a match with LZ4's miss-acceleration stride.
         let mut forward_ip = ip;
         let mut search_match_nb = 1usize << SKIP_TRIGGER_SHIFT;
         let mut candidate: usize;
         loop {
             let cur_ip = forward_ip;
+            #[cfg(test)]
+            crate::capacity::expansion_cost::peak("lz4.search", cur_ip);
+            if check_early_abort && !early_checked && cur_ip >= EARLY_ABORT_CHECKPOINT {
+                early_checked = true;
+                let produced = (out.len() - start - 4) + (cur_ip - anchor);
+                // Less than ~1.56% reduction over the first 16 KiB. Probe both
+                // the middle and the tail in case a large picture precedes sheet data.
+                if produced >= cur_ip - (cur_ip >> 6) {
+                    let mid = input.len() / 2;
+                    let tail = input.len() - EARLY_ABORT_MID_WINDOW;
+                    if !window_looks_compressible(&input[mid..mid + EARLY_ABORT_MID_WINDOW])
+                        && !window_looks_compressible(&input[tail..])
+                    {
+                        out.truncate(start);
+                        return false;
+                    }
+                }
+            }
             let step = search_match_nb >> SKIP_TRIGGER_SHIFT;
             search_match_nb = search_match_nb.saturating_add(1);
             forward_ip = cur_ip + step;
@@ -218,6 +223,16 @@ fn compress_framed_core(input: &[u8], out: &mut Vec<u8>, early_abort_if_not_smal
         let match_len = MIN_MATCH + extra_match;
         let ml_code = extra_match; // match_len - 4
 
+        if early_abort_if_not_smaller {
+            // token + literals + offset + match extension, then at least the last token and tail.
+            let bytes = 1 + length_bytes(lit_len) + lit_len + 2 + length_bytes(ml_code)
+                + 1 + LAST_LITERALS;
+            if crate::capacity::checked_total(out.len() - start, 1, bytes, input.len() - 1).is_none() {
+                out.truncate(start);
+                return false;
+            }
+        }
+
         let tok_lit = lit_len.min(15) as u8;
         let tok_ml = ml_code.min(15) as u8;
         out.push((tok_lit << 4) | tok_ml);
@@ -225,6 +240,8 @@ fn compress_framed_core(input: &[u8], out: &mut Vec<u8>, early_abort_if_not_smal
         if lit_len >= 15 {
             write_length_ext(out, lit_len - 15);
         }
+        #[cfg(test)]
+        crate::capacity::expansion_cost::add("lz4.literals", lit_len);
         out.extend_from_slice(&input[anchor..ip]);
         out.extend_from_slice(&offset.to_le_bytes());
         if ml_code >= 15 {
@@ -241,12 +258,16 @@ fn compress_framed_core(input: &[u8], out: &mut Vec<u8>, early_abort_if_not_smal
     }
 
     // Emit final literals-only sequence (always >= LAST_LITERALS bytes here).
-    emit_literals_only(out, &input[anchor..]);
-
-    if early_abort_if_not_smaller && out.len() - start >= input.len() {
+    let tail = input.len() - anchor;
+    if early_abort_if_not_smaller
+        && crate::capacity::checked_total(
+            out.len() - start, 1, 1 + length_bytes(tail) + tail, input.len() - 1,
+        ).is_none()
+    {
         out.truncate(start);
         return false;
     }
+    emit_literals_only(out, &input[anchor..]);
     true
 }
 
@@ -266,7 +287,7 @@ pub fn compress_framed_into(input: &[u8], out: &mut Vec<u8>) {
 /// Try to compress `input` into `[u32 LE uncompressed_len][LZ4 block]`, returning `None`
 /// if the input triggers early-abort high-entropy detection (`>= 32 KiB`) or does not shrink.
 pub fn try_compress_framed(input: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len().min(65_536));
+    let mut out = Vec::with_capacity(input.len().min(EARLY_ABORT_MID_WINDOW));
     if try_compress_framed_into(input, &mut out) {
         Some(out)
     } else {
@@ -641,5 +662,78 @@ mod tests {
             0x04, 0x00,
         ];
         assert!(decompress_framed(&ends_after_match, 1024).is_none());
+    }
+}
+
+#[cfg(test)]
+mod literal_cost_tests {
+    use super::*;
+    use crate::capacity::expansion_cost::observe;
+
+    fn random_vector(len: usize) -> Vec<u8> {
+        let mut state = 12345u64;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 21) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn optional_compression_abandons_long_literal_search_and_preserves_output_prefix() {
+        let prefix = b"batch-17";
+        let mut missed = Vec::new();
+        for len in [EARLY_ABORT_MIN_BYTES, 2 * EARLY_ABORT_MIN_BYTES, 1 << 20, 8 << 20] {
+            let input = random_vector(len);
+            let mut out = prefix.to_vec();
+            let (smaller, cost) = observe(None, || try_compress_framed_into(&input, &mut out));
+            let copied = cost.get("lz4.literals");
+            let scanned = cost.get("lz4.search");
+            eprintln!("input={len} search={scanned} copied={copied} cap={}", out.capacity());
+            assert!(!smaller);
+            assert_eq!(out.as_slice(), prefix);
+            missed.push((len, scanned, copied, out.capacity()));
+
+            let ((), forced) = observe(None, || compress_framed_into(&input, &mut out));
+            assert_eq!(&out[..prefix.len()], prefix);
+            assert_eq!(decompress_framed(&out[prefix.len()..], len).unwrap(), input);
+            assert!(forced.get("lz4.literals") > len / 2, "正对照应记录实际复制");
+            assert!(forced.get("lz4.search") > len / 2);
+            for run in [len / 3..len, 0..len / 2, len - len / 8..len] {
+                let mut mixed = input.clone();
+                mixed[run].fill(b'x');
+                let mut out = prefix.to_vec();
+                assert!(try_compress_framed_into(&mixed, &mut out));
+                assert_eq!(&out[..prefix.len()], prefix);
+                assert!(out.len() - prefix.len() < len);
+                assert_eq!(decompress_framed(&out[prefix.len()..], len).unwrap(), mixed);
+            }
+        }
+        // 输出前缀并不计入本次压缩长度。窗口探测和主游标分开计量。
+        for (len, scanned, copied, capacity) in missed {
+            assert!(scanned > 0 && scanned <= EARLY_ABORT_CHECKPOINT + 1024, "{len} {scanned}");
+            assert!(copied < len / 2 && capacity < len, "{len} {copied} {capacity}");
+        }
+    }
+
+    #[test]
+    fn optional_equal_length_frame_and_literal_tail_do_not_copy_unprofitable_bytes() {
+        // 14 个相同字节通常编码为 4 + (1 + 1 + 2) + (1 + 5) = 14 字节。
+        let same = (13..=64)
+            .map(|n| vec![b'A'; n])
+            .find(|v| compress_framed(v).len() == v.len())
+            .expect("需要恰好等长的对照帧");
+        let mut out = b"prefix".to_vec();
+        assert!(!try_compress_framed_into(&same, &mut out));
+        assert_eq!(out, b"prefix");
+        // 未达到探测门槛，只有最后一段的实际编码长度能够排除它。
+        let short = random_vector(EARLY_ABORT_CHECKPOINT / 2);
+        let (ok, cost) = observe(None, || try_compress_framed_into(&short, &mut out));
+        assert!(!ok);
+        assert_eq!(out, b"prefix");
+        assert_eq!(cost.get("lz4.literals"), 0);
     }
 }

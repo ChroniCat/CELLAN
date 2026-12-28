@@ -3256,6 +3256,8 @@ fn html_col_width(tag: &str) -> (u32, Option<f32>) {
 #[derive(Default)]
 struct HtmlFormulas {
     missing_cache: bool,
+    /// One logical workbook may span multiple web archive pages.
+    written: usize,
     /// Cells whose text starts with `=`, as `(sheet, row, column, text)`.
     typed: Vec<(usize, u32, u32, Arc<str>)>,
 }
@@ -3289,14 +3291,17 @@ fn parse_html_sheet(
     check_load_cancelled(ctrl)?;
     let css_rules = HtmlCssRules::parse_all(html);
     let hidden = Hidden::new(html, &css_rules);
-    let flat = tables::flatten(html, &hidden);
+    let (flat, gaps) = tables::flatten(html, &hidden);
+    let mut gaps = gaps.into_iter().peekable();
     let html = flat.as_ref();
 
     let mut sheet = Sheet::new(sanitize_sheet_name(sheet_name, &wb.sheets, wb.sheets.len()));
     sheet.loading = true;
 
     let default_style = CellStyle::default_dark();
-    let mut total_cells = 0usize;
+    let limit = MAX_PSEUDO_CELLS;
+    #[cfg(test)]
+    let limit = crate::capacity::expansion_cost::limit("html.cells", limit);
     let mut any_row_seen = false;
     let mut row_hidden = false;
 
@@ -3510,6 +3515,7 @@ fn parse_html_sheet(
             let Some(gt) = find_html_tag_close(&html[i..]) else {
                 break;
             };
+            let tag_start = i;
             let tag_head = &html[i..=i + gt];
             let body_start = i + gt + 1;
             let Some(tail) = html.get(body_start..) else {
@@ -3534,6 +3540,9 @@ fn parse_html_sheet(
             any_row_seen = true;
             row_has_cells = true;
 
+            while let Some((offset, col)) = gaps.next_if(|(offset, _)| *offset <= tag_start) {
+                if offset == tag_start { cur_col = cur_col.max(col); }
+            }
             // Advance `cur_col` past any cells occupied by previous rows' `rowspan`.
             active_spans.retain(|s| s.end_row >= cur_row);
             let mut span_idx = active_spans.partition_point(|s| s.col_end <= cur_col);
@@ -3779,16 +3788,18 @@ fn parse_html_sheet(
 
             let has_content = !matches!(value, Value::Empty) || formula.is_some();
             if has_content {
-                if total_cells >= MAX_PSEUDO_CELLS {
+                if formulas.written >= limit {
                     bail!(
                         "伪 .xls HTML 表格单元格数量超过上限（最多 {} 格），已中止导入以避免截断",
                         MAX_PSEUDO_CELLS
                     );
                 }
-                total_cells += 1;
+                formulas.written += 1;
                 if row_hidden {
                     sheet.hidden_rows_user.insert_range(cell_r, cell_r);
                 }
+                #[cfg(test)]
+                crate::capacity::expansion_cost::add("html.written", 1);
                 sheet.set(cell_r, cell_c, Cell { value, formula });
             }
 
@@ -5544,5 +5555,107 @@ mod tests {
         assert!(parse_xmlss_workbook(&big_xml, Some(&ok_ctrl)).unwrap().is_some());
         assert!(parse_html_workbook(&big_html, None, Some(&ok_ctrl)).unwrap().is_some());
         assert!(try_parse_delimited_workbook(&big_csv, None, Some(&ok_ctrl)).unwrap().is_some());
+    }
+}
+
+#[cfg(test)]
+mod workbook_html_limits {
+    use super::*;
+    use crate::capacity::expansion_cost::observe;
+
+    #[test]
+    fn archive_pages_debit_the_same_content_budget_and_count_formula_only_cells() {
+        let left = "<table><tr><td>1</td><td></td><td>2</td></tr></table>";
+        let right = "<table><tr><td x:fmla=\"=1+2\"></td><td>4</td></tr></table>";
+        for split in [false, true] {
+            let pages =
+                if split { vec![left.to_owned(), right.to_owned()] } else { vec![format!("{left}{right}")] };
+            let archive = mhtml::Archive {
+                pages: pages
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, html)| mhtml::Page { html, name: Some(format!("Page{i}")) })
+                    .collect(),
+                encoding_name: "UTF-8".into(),
+                damaged: 0,
+            };
+            for limit in [4, 3] {
+                let (result, seen) =
+                    observe(Some(("html.cells", limit)), || parse_web_archive(&archive, None, None));
+                if limit == 3 {
+                    let message = result.err().expect("第 4 个内容格须中止整簿导入").to_string();
+                    assert!(message.contains("上限"));
+                    assert_eq!(seen.get("html.written"), 3);
+                } else {
+                    let w = result.unwrap().unwrap();
+                    assert_eq!(seen.get("html.written"), 4);
+                    assert_eq!(w.sheets.len(), if split { 2 } else { 1 });
+                    assert_eq!(w.sheet(0).value(0, 1), Value::Empty);
+                    assert_eq!(w.sheet(0).value(0, 2), Value::Number(2.));
+                    let formulas = w
+                        .sheets
+                        .iter()
+                        .map(|sh| {
+                            sh.iter()
+                                .filter(|(_, c)| c.formula.is_some() && c.value == Value::Number(3.))
+                                .count()
+                        })
+                        .sum::<usize>();
+                    assert_eq!(formulas, 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_table_gaps_keep_sparse_positions_without_blank_cell_expansion() {
+        for n in [4usize, 16, 32, 64] {
+            let wide = format!(
+                "<table><tr>{}</tr>{}</table>",
+                "<td>1</td>".repeat(n),
+                "<tr><td>2</td></tr>".repeat(n - 1)
+            );
+            let narrow = format!("<table>{}</table>", "<tr><td>3</td></tr>".repeat(n));
+            for reversed in [true, false] {
+                let (l, r) = if reversed { (&narrow, &wide) } else { (&wide, &narrow) };
+                let html = format!("<table><tr><td>{l}</td><td>{r}</td></tr></table>");
+                let css = HtmlCssRules::parse_all(&html);
+                let hidden = Hidden::new(&html, &css);
+                let (flat, offsets) = tables::flatten(&html, &hidden);
+                let (result, wr) =
+                    observe(Some(("html.cells", 3 * n - 1)), || parse_html_workbook(&html, None, None));
+                let w = result.unwrap().unwrap();
+                let s = w.sheet(0);
+                let offset = u32::from(reversed);
+                let other = if reversed { 0 } else { n as u32 };
+                assert_eq!(s.iter().count(), 3 * n - 1);
+                assert_eq!(wr.get("html.written"), 3 * n - 1);
+                assert!(s.merges.is_empty());
+                for i in 0..n as u32 {
+                    assert_eq!(s.value(0, i + offset), Value::Number(1.));
+                    assert_eq!(s.value(i, other), Value::Number(3.));
+                    if i > 0 {
+                        assert_eq!(s.value(i, offset), Value::Number(2.));
+                        assert_eq!(s.value(i, offset + 1), Value::Empty);
+                    }
+                }
+                let fillers = flat.matches("<td></td>").count();
+                eprintln!(
+                    "nested n={n} reversed={reversed} gaps={} fillers={fillers} bytes={}",
+                    offsets.len(),
+                    flat.len()
+                );
+                assert_eq!(fillers, 0);
+                assert_eq!(offsets.len(), if reversed { 0 } else { n - 1 });
+                assert!(flat.len() <= 6 * html.len());
+            }
+        }
+        let nested = "<table><tr><td><table><tr><td rowspan=\"2\">7</td><td>8</td></tr>\
+                      <tr><td>9</td></tr></table></td><td><table><tr><td>A</td></tr>\
+                      <tr><td>B</td></tr></table></td></tr></table>";
+        let w = parse_html_workbook(nested, None, None).unwrap().unwrap();
+        assert_eq!(w.sheet(0).merges, vec![(0, 0, 1, 0)]);
+        assert_eq!(w.sheet(0).value(1, 1), Value::Number(9.));
+        assert_eq!(w.sheet(0).value(1, 2), Value::text("B"));
     }
 }

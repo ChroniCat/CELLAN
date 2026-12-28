@@ -216,6 +216,21 @@ fn resolve(source: &Sheet, rows: &[u32], req: &LookupRequest) -> Found {
     }
 }
 
+/// 对照最终会写入的格数。值与格式一起写只算一格，单独补样式和标题也算。
+fn push_write(writes: &mut Vec<LookupWrite>, write: LookupWrite) -> Result<()> {
+    let limit = MAX_WRITES;
+    #[cfg(test)]
+    let limit = crate::capacity::expansion_cost::limit("lookup.writes", limit);
+    ensure!(
+        crate::capacity::checked_total(writes.len(), 1, 1, limit).is_some(),
+        "一次最多填写 {MAX_WRITES} 格（含标题和格式），请减少录入的列"
+    );
+    #[cfg(test)]
+    crate::capacity::expansion_cost::add("lookup.writes", 1);
+    writes.push(write);
+    Ok(())
+}
+
 fn check_request(req: &LookupRequest) -> Result<()> {
     ensure!(!req.keys.is_empty(), "请选择用来匹配的列");
     ensure!(req.keys.len() <= MAX_KEYS, "最多同时用 {MAX_KEYS} 列匹配");
@@ -355,12 +370,12 @@ pub fn plan_lookup(
                 }
                 let base = dst.style_of(row, look);
                 plan.filled += 1;
-                plan.writes.push(LookupWrite {
+                push_write(&mut plan.writes, LookupWrite {
                     row,
                     col,
                     value: Some(value),
                     style: Some((base, from_style)),
-                });
+                })?;
             } else {
                 // 合并区域只写左上角；该行不是左上角时，由左上角那一行负责。
                 if anchor(dst, row, col) != (row, col) {
@@ -392,12 +407,8 @@ pub fn plan_lookup(
                     && !is_general(&book.styles, from_style))
                 .then_some((base, from_style));
                 plan.filled += 1;
-                plan.writes.push(LookupWrite { row, col, value: Some(value), style });
+                push_write(&mut plan.writes, LookupWrite { row, col, value: Some(value), style })?;
             }
-            ensure!(
-                plan.writes.len() <= MAX_WRITES,
-                "一次最多填写 {MAX_WRITES} 格，请减少录入的列"
-            );
         }
     }
 
@@ -406,7 +417,9 @@ pub fn plan_lookup(
         plan.new_columns.clear();
         return Ok(plan);
     }
-    extend_look(dst, req, &mut plan);
+    if !plan.new_columns.is_empty() {
+        extend_look(dst, req, &mut plan, cancelled)?;
+    }
     if let Some(header) = req.target.header {
         let base = dst.style_of(header, look);
         for &(from, col, _) in columns.iter().filter(|c| c.2) {
@@ -418,12 +431,12 @@ pub fn plan_lookup(
                 format_cell_display(src, &book.styles, book.date_system, r, c)
             });
             if !title.trim().is_empty() {
-                plan.writes.push(LookupWrite {
+                push_write(&mut plan.writes, LookupWrite {
                     row: header,
                     col,
                     value: Some(Value::text(title.trim())),
                     style: Some((base, base)),
-                });
+                })?;
             }
         }
     }
@@ -464,19 +477,26 @@ pub fn plan_on_snapshot(
 }
 
 /// 新增列里没填到的行也沿用左边一列的边框和底色，表格看起来才是完整的。
-fn extend_look(dst: &Sheet, req: &LookupRequest, plan: &mut LookupPlan) {
+fn extend_look(
+    dst: &Sheet,
+    req: &LookupRequest,
+    plan: &mut LookupPlan,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
     let written: HashSet<(u32, u32)> = plan.writes.iter().map(|w| (w.row, w.col)).collect();
-    for row in req.target.first_data_row()..=req.target.rows.1 {
+    for (i, row) in (req.target.first_data_row()..=req.target.rows.1).enumerate() {
+        ensure!(i % CHECK_ROWS != 0 || !cancelled(), "已取消查找");
         let base = dst.style_of(row, req.target.cols.1);
         if base == 0 || dst.hidden_rows.contains(&row) {
             continue;
         }
         for &(col, _) in &plan.new_columns {
             if !written.contains(&(row, col)) && anchor(dst, row, col) == (row, col) {
-                plan.writes.push(LookupWrite { row, col, value: None, style: Some((base, base)) });
+                push_write(&mut plan.writes, LookupWrite { row, col, value: None, style: Some((base, base)) })?;
             }
         }
     }
+    Ok(())
 }
 
 fn is_general(styles: &StyleTable, id: u16) -> bool {
@@ -834,5 +854,80 @@ mod tests {
                 w.col
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod full_lookup_cost_tests {
+    use super::*;
+    use crate::capacity::expansion_cost::observe;
+    use crate::model::Cell;
+    use crate::sheet_split::detect_layout;
+    use crate::style::CellStyle;
+    use crate::wps_data::text_cell;
+
+    fn sample(styled: bool, key: f64) -> Workbook {
+        let mut w = Workbook::new_blank();
+        w.sheets = vec![Sheet::new("台账"), Sheet::new("导入")];
+        let sid = w.styles.intern(CellStyle { bold: true, ..Default::default() });
+        let dst = &mut w.sheets[0];
+        dst.set(0, 0, text_cell("ID"));
+        dst.set(0, 1, text_cell("备注"));
+        for i in 1..=10 {
+            dst.set(i, 0, Cell { value: Value::Number(i as f64), formula: None });
+        }
+        if styled {
+            dst.row_styles.set_range(1, 10, sid);
+        }
+        let src = &mut w.sheets[1];
+        src.set(0, 0, text_cell("ID"));
+        src.set(1, 0, Cell { value: Value::Number(key), formula: None });
+        for i in 1..=3 {
+            src.set(0, i, text_cell(&format!("项{i}")));
+            src.set(1, i, Cell { value: Value::Number(i as f64), formula: None });
+        }
+        w
+    }
+
+    fn look(w: &Workbook, limit: usize, expected: usize) -> bool {
+        let req = LookupRequest {
+            target: detect_layout(&w.sheets[0], (0, 0)).unwrap().with_header(Some(0)),
+            source: detect_layout(&w.sheets[1], (0, 0)).unwrap().with_header(Some(0)),
+            keys: vec![(0, 0)],
+            columns: (1..=3).map(|source| LookupColumn { source, target: None }).collect(),
+            duplicates: Default::default(),
+            overwrite: false,
+        };
+        let (r, cost) = observe(Some(("lookup.writes", limit)), || plan_lookup(w, 0, 1, &req, &|| false));
+        let n = cost.get("lookup.writes");
+        eprintln!("limit={limit} expected={expected} writes={n} accepted={}", r.is_ok());
+        assert_eq!(w.sheets[0].value(1, 2), Value::Empty);
+        if let Ok(ref plan) = r {
+            assert_eq!(plan.filled, if expected == 0 { 0 } else { 3 });
+            assert_eq!(plan.writes.len(), expected);
+            assert_eq!(n, expected);
+            let keys: HashSet<_> = plan.writes.iter().map(|w| (w.row, w.col)).collect();
+            assert_eq!(keys.len(), expected);
+            assert_eq!(plan.writes.iter().filter(|w| w.row == 0).count(), if expected == 0 { 0 } else { 3 });
+            if expected == 0 {
+                assert!(plan.new_columns.is_empty());
+            }
+        } else {
+            assert!(r.as_ref().err().unwrap().to_string().contains("最多填写"));
+        }
+        n <= limit && r.is_ok() == (expected <= limit)
+    }
+
+    #[test]
+    fn fresh_columns_count_style_only_and_header_writes_before_each_append() {
+        let plain = sample(false, 1.0);
+        let mut styled = sample(true, 1.0);
+        assert!(look(&sample(true, 55.0), 1, 0));
+        assert!(look(&plain, 6, 6));
+        assert!(look(&styled, 33, 33));
+        let hard = [look(&plain, 2, 6), look(&plain, 5, 6), look(&styled, 8, 33), look(&styled, 32, 33)];
+        styled.sheets[0].hidden_rows.insert(9);
+        assert!(look(&styled, 30, 30));
+        assert_eq!(hard, [true; 4]);
     }
 }

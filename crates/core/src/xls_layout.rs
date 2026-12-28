@@ -567,10 +567,158 @@ pub(crate) fn scl_percent(body: &[u8]) -> Option<u16> {
     Some(((numerator * 100 + denominator / 2) / denominator) as u16)
 }
 
-/// Columns pushed out of the sheet by an insertion: Excel drops them when they hold formats
-/// only. `None` if nothing reaches beyond column IV.
+const IV: u32 = u8::MAX as u32;
+
+/// Retained only for an XLS with layout at IV. Axis spans and cell style pages
+/// share their underlying storage. No input cells or workbook snapshots here.
+#[derive(Debug)]
+pub(crate) struct ColumnOrigins {
+    digest: [u8; 32],
+    sheets: std::collections::HashMap<u64, EndColumns>,
+    committed: crate::model::CommittedShifts,
+}
+
+#[derive(Debug)]
+struct EndColumns {
+    widths: crate::layout::Axis,
+    hidden: crate::layout::HiddenIndices,
+    styles: crate::layout::AxisStyles,
+    cells: Option<crate::store::CellStyles>,
+}
+
+impl ColumnOrigins {
+    fn source_digest(wb: &crate::model::Workbook) -> Option<[u8; 32]> {
+        wb.biff8_source
+            .or_else(|| wb.office_source.as_ref().filter(|s| s.simple_biff_source).map(|s| s.original_digest))
+            .or_else(|| wb.package_digest_for_current_path())
+    }
+
+    pub(crate) fn loaded(wb: &crate::model::Workbook) -> Option<std::sync::Arc<Self>> {
+        let digest = Self::source_digest(wb)?;
+        if wb.sheets.iter().any(layout_exceeds_iv) { return None; }
+        Self::capture(wb, digest, false)
+    }
+
+    pub(crate) fn capture(
+        wb: &crate::model::Workbook,
+        digest: [u8; 32],
+        retained_journal: bool,
+    ) -> Option<std::sync::Arc<Self>> {
+        let sheets: std::collections::HashMap<_, _> = wb.sheets.iter().filter_map(|sh| {
+            let styled = sh.styles.has_any_in_col_range(0, u16::MAX as u32, IV);
+            if !styled && sh.cols.custom_size_at(IV).is_none()
+                && !sh.hidden_cols.contains(&IV) && !sh.col_styles.contains_key(&IV)
+            {
+                return None;
+            }
+            Some((sh.identity, EndColumns {
+                widths: sh.cols.clone(),
+                hidden: sh.hidden_cols.clone(),
+                styles: sh.col_styles.clone(),
+                cells: styled.then(|| sh.styles.clone()),
+            }))
+        }).collect();
+        (!sheets.is_empty()).then(|| std::sync::Arc::new(Self {
+            digest,
+            sheets,
+            // The native writer drains its committed prefix at adoption, but
+            // the simple writer retains it on the live document.
+            committed: if retained_journal {
+                crate::model::CommittedShifts::capture(wb)
+            } else {
+                Default::default()
+            },
+        }))
+    }
+
+    fn project(&self, wb: &mut crate::model::Workbook) {
+        if Self::source_digest(wb) != Some(self.digest) { return; }
+        let mut moves = wb.pivot_shifts.clone();
+        crate::model::rebase_pivot_shifts(&mut moves, &self.committed.under_live_names(wb));
+        for sh in &mut wb.sheets {
+            let Some(source) = self.sheets.get(&sh.identity) else { continue };
+            if !layout_exceeds_iv(sh) { continue; }
+            // The same shift journal covers ordinary sheets without pivot tables.
+            // A newly inserted column has no source, nor does an unshifted IW.
+            let inverse: Vec<_> = moves.iter().rev()
+                .filter(|(name, axis, ..)| *name == sh.name && *axis == 1)
+                .map(|(_, _, at, n, delete)| crate::transform::CoordTransform::AxisShift {
+                    sheet_idx: 0,
+                    axis: crate::refs::Axis::Col,
+                    at: *at,
+                    n: *n,
+                    delete: !*delete,
+                    band: None,
+                }).collect();
+            let same_rows = !moves.iter().any(|(name, axis, ..)| *name == sh.name && *axis == 0);
+            source.trim_copies(sh, &inverse, same_rows);
+        }
+    }
+}
+
+impl EndColumns {
+    fn trim_copies(&self, sh: &mut crate::model::Sheet, inverse: &[crate::transform::CoordTransform], same_rows: bool) {
+        let last_style = sh.styles.max_coords().map_or(0, |(_, c)| c);
+        let last = last_style
+            .max(sh.cols.spans().last().map_or(0, |span| span.end))
+            .max(sh.col_styles.max_index().unwrap_or_default())
+            .max(sh.hidden_cols.intervals().last().map_or(0, |i| i.1));
+        if last <= IV || last >= crate::sync::MAX_COLS { return; }
+        let old: Vec<_> = (IV..=last).map(|c| {
+            inverse.iter().try_fold(c, |col, shift| shift.map_index(col))
+        }).collect();
+        let original = |c: u32| old[(c - IV) as usize];
+        // Accept a uniform run only up to the last column that still agrees
+        // with the corresponding source. Both writers reject anything left.
+        if let Some(width) = sh.cols.custom_size_at(IV) {
+            let end = (IV..=last).take_while(|&c| {
+                sh.cols.custom_size_at(c) == Some(width)
+                    && original(c).and_then(|p| self.widths.custom_size_at(p)) == Some(width)
+            }).last().unwrap_or(IV);
+            if end > IV {
+                let default = sh.cols.default_size();
+                sh.cols.set_many((IV + 1..=end).map(|c| (c, default)));
+            }
+        }
+        if let Some(&style) = sh.col_styles.get(&IV) {
+            let end = (IV..=last).take_while(|&c| {
+                sh.col_styles.get(&c) == Some(&style)
+                    && original(c).and_then(|p| self.styles.get(&p)) == Some(&style)
+            }).last().unwrap_or(IV);
+            if end > IV { sh.col_styles.clear_range(IV + 1, end); }
+        }
+        let end = (IV..=last).take_while(|&c| {
+            sh.hidden_cols.contains(&c) && original(c).is_some_and(|p| self.hidden.contains(&p))
+        }).last().unwrap_or(IV);
+        if end > IV { sh.hidden_cols.remove_range(IV + 1, end); }
+        if let Some(old_styles) = &self.cells && last_style > IV && same_rows {
+            // Without a row map we cannot project styles that moved vertically.
+            let rows: Vec<_> = sh.styles.iter_rect((0, IV, u16::MAX as u32, IV))
+                .filter_map(|(at, id)| {
+                    let end = (IV..=last_style).take_while(|&c| {
+                        let key = |col| crate::model::CellRef::new(at.row, col);
+                        sh.styles.get(&key(c)) == Some(&id)
+                            && original(c).and_then(|p| old_styles.get(&key(p))) == Some(&id)
+                    }).last()?;
+                    (end > IV).then_some((at.row, end))
+                }).collect();
+            for (row, end) in rows {
+                sh.styles.remove_rect(row, IV + 1, row, end);
+            }
+        }
+    }
+}
+
+pub(crate) fn layout_exceeds_iv(sh: &crate::model::Sheet) -> bool {
+    sh.col_styles.max_index().is_some_and(|c| c >= 256)
+        || sh.hidden_cols.intervals().last().is_some_and(|i| i.1 >= 256)
+        || sh.styles.max_coords().is_some_and(|(_, c)| c >= 256)
+        || sh.cols.spans().last().is_some_and(|s| s.end >= 256)
+}
+
+/// Ranges spanning the original end of an XLS can still end at IV on save.
 pub(crate) fn within_xls_columns(wb: &crate::model::Workbook) -> Option<crate::model::Workbook> {
-    use crate::model::{CellRef, Sheet, Value};
+    use crate::model::Sheet;
     const LIMIT: u32 = 256;
     // Only a workbook read from an .xls: its columns ended at IV when it was opened.
     let from_xls = wb.path.as_deref().and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("xls"));
@@ -580,34 +728,20 @@ pub(crate) fn within_xls_columns(wb: &crate::model::Workbook) -> Option<crate::m
     // Outlines need the original BIFF8 levels and column operations. Only
     // the native writer has the verified source to check them.
     let over = |s: &Sheet| {
-        s.col_styles.max_index().is_some_and(|c| c >= LIMIT)
-            || s.hidden_cols.intervals().last().is_some_and(|i| i.1 >= LIMIT)
+        layout_exceeds_iv(s)
             || s.merges.max_col().is_some_and(|c| c >= LIMIT)
-            || s.styles.max_coords().is_some_and(|(_, c)| c >= LIMIT)
-            || s.cols.custom_pairs().last().is_some_and(|p| p.0 >= LIMIT)
             || s.filter.as_ref().is_some_and(|f| f.range.3 >= LIMIT)
             || s.page.print_area.is_some_and(|a| a.3 >= LIMIT)
     };
     if !wb.sheets.iter().any(over) {
         return None;
     }
+    let proof = wb.package_revision.xls_columns.clone();
     let mut wb = wb.clone();
+    if let Some(proof) = proof {
+        proof.project(&mut wb);
+    }
     for s in wb.sheets.iter_mut().filter(|s| over(s)) {
-        // Only what continues from column IV was pushed out. Anything else was put there.
-        let reach = |has: &dyn Fn(u32) -> bool| (LIMIT - 1..).take_while(|&c| has(c)).count() as u32;
-        let n = reach(&|c| s.col_styles.contains_key(&c));
-        if n > 1 {
-            s.col_styles.clear_range(LIMIT, LIMIT + n - 2);
-        }
-        let n = reach(&|c| s.hidden_cols.contains(&c));
-        if n > 1 {
-            s.hidden_cols.remove_range(LIMIT, LIMIT + n - 2);
-        }
-        let n = reach(&|c| s.cols.custom_size_at(c).is_some());
-        if n > 1 {
-            let size = s.cols.default_size();
-            s.cols.set_many((LIMIT..LIMIT + n - 1).map(|c| (c, size)));
-        }
         // Ranges end at column IV, unless that would lose a condition.
         if let Some(filter) = &mut s.filter
             && filter.range.1 < LIMIT
@@ -626,19 +760,6 @@ pub(crate) fn within_xls_columns(wb: &crate::model::Workbook) -> Option<crate::m
                 .iter()
                 .map(|&(r1, c1, r2, c2)| (r1, c1, r2, if c1 < LIMIT { c2.min(LIMIT - 1) } else { c2 }))
                 .collect();
-        }
-        let mut far: Vec<CellRef> = s.styles.iter().map(|(at, _)| at).filter(|at| at.col >= LIMIT).collect();
-        far.sort_unstable_by_key(|at| (at.row, at.col));
-        let mut gone: std::collections::HashSet<CellRef> = Default::default();
-        for at in far {
-            let left = CellRef::new(at.row, at.col - 1);
-            let joined = if at.col == LIMIT { s.styles.get(&left).is_some() } else { gone.contains(&left) };
-            if joined && matches!(s.value(at.row, at.col), Value::Empty) {
-                gone.insert(at);
-            }
-        }
-        for at in &gone {
-            s.styles.remove(at);
         }
     }
     Some(wb)

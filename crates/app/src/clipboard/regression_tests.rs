@@ -7664,7 +7664,7 @@ fn several_areas_pasted_as_a_picture_show_the_copied_columns() {
     app.wb.sheet_mut(0).set(0, 0, formula(r#"=DISPIMG("ID_P",1)"#));
     // Column B is not copied; column D is and is much wider.
     app.wb.sheet_mut(0).set(0, 3, Cell { value: Value::text("D"), formula: None });
-    let plain = app.render_range_to_rgba(0, (0, 0, 0, 1));
+    let plain = app.render_range_to_rgba(0, (0, 0, 0, 1)).expect("small control range");
     app.wb.sheet_mut(0).cols.set(3, 300.0);
     (app.sel, app.sel_end) = ((0, 0), (0, 0));
     app.doc.view.extra_sel = vec![(0, 3, 0, 3)];

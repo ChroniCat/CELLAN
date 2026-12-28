@@ -249,6 +249,28 @@ fn biff_serar_err_code(e: crate::formula::ErrKind) -> u8 {
 }
 
 const MAX_CRN_TEXT: usize = 255;
+const CRN_TOO_LONG: &str = "外链缓存文本超过旧版 .xls 上限（255 个 UTF-16 码元），请另存为 .xlsx";
+
+fn crn_fits(value: &Value) -> bool {
+    !matches!(value, Value::Text(s) if s.len() > MAX_CRN_TEXT && s.encode_utf16().nth(MAX_CRN_TEXT).is_some())
+}
+
+// 提前提示只针对确实引用的缓存。最终仍以编码器选出的 SUPBOOK、工作表与坐标为准。
+fn long_crn_warning(wb: &Workbook) -> bool {
+    let mut filters = None;
+    wb.links.iter().enumerate().any(|(index, link)| {
+        let mut resolved = None;
+        link.cache.iter().any(|(&(sid, r, c), val)| {
+            if sid >= link.sheets.len() || r > u32::from(u16::MAX) || c > u32::from(u8::MAX) || crn_fits(val) {
+                return false;
+            }
+            resolved.get_or_insert_with(|| {
+                let filters = filters.get_or_insert_with(|| crate::xlinks::build_book_filters(wb));
+                filters[index].resolve(&link.sheets, &link.defined_names)
+            }).includes_cell(sid, r, c)
+        }) && wb.links.iter().filter(|other| other.file_name().eq_ignore_ascii_case(&link.file_name())).count() == 1
+    })
+}
 
 fn encode_crn_serar(out: &mut Vec<u8>, val: &Value) {
     match val {
@@ -293,7 +315,7 @@ fn emit_external_supbook_cache(
     link: &crate::xlinks::ExternalBook,
     sheet_count: usize,
     resolved: Option<&crate::xlinks::ResolvedFilter>,
-) {
+) -> Result<()> {
     // 1. EXTERNNAME (0x0023) records for external defined names (MS-XLS §2.4.105).
     for (name, scope, _refers) in &link.defined_names {
         if name.is_empty() {
@@ -327,7 +349,7 @@ fn emit_external_supbook_cache(
     }
 
     if link.cache.is_empty() || sheet_count == 0 {
-        return;
+        return Ok(());
     }
 
     // 2. XCT (0x0059) + CRN (0x005A) cached cell runs filtered by referenced ranges.
@@ -371,6 +393,9 @@ fn emit_external_supbook_cache(
         let rw = row as u16;
         let c = col as u8;
         val_buf.clear();
+        if !crn_fits(val) {
+            bail!(CRN_TOO_LONG);
+        }
         encode_crn_serar(&mut val_buf, val);
 
         let can_extend = cur_sheet == Some(sid)
@@ -409,6 +434,7 @@ fn emit_external_supbook_cache(
             }
         }
     }
+    Ok(())
 }
 
 #[inline]
@@ -1530,7 +1556,7 @@ fn style_column_get(sc: &crate::store::StyleColumn, ro: u32) -> Option<u16> {
 /// Give the incremental BIFF8 writer the same BOF, calculation and page records
 /// as a fresh workbook. The row-block writer fills INDEX and DIMENSIONS.
 pub(crate) fn added_worksheet_shell(sheet: &Sheet, calc_manual: bool) -> Result<Vec<u8>> {
-    let mut out = sheet_header(sheet, calc_manual, 512, true);
+    let mut out = sheet_header(sheet, calc_manual, 512, true)?;
     rec(&mut out, DIMENSIONS, &[0; 14]);
     write_window2(&mut out, false, false, sheet);
     for (&(r, c), link) in sheet.hyperlinks.iter() {
@@ -1573,7 +1599,12 @@ fn write_window2(
     rec(out, crate::xls_layout::WINDOW2, &window);
 }
 
-fn sheet_header(sheet: &Sheet, calc_manual: bool, capacity: usize, indexed: bool) -> Vec<u8> {
+fn sheet_header(sheet: &Sheet, calc_manual: bool, capacity: usize, indexed: bool) -> Result<Vec<u8>> {
+    for (label, field) in [("页眉", &sheet.page.header), ("页脚", &sheet.page.footer)] {
+        if field.encode_utf16().nth(4096).is_some() {
+            bail!("工作表「{}」的{label}超过旧版 .xls 上限（4096 个 UTF-16 码元），请另存为 .xlsx", sheet.name);
+        }
+    }
     let mut out = Vec::with_capacity(capacity);
     {
         let s = begin_rec(&mut out, BOF);
@@ -1688,7 +1719,7 @@ fn sheet_header(sheet: &Sheet, calc_manual: bool, capacity: usize, indexed: bool
             let page_start = match page.first_page_number {
                 Some(n) => {
                     grbit |= 0x0080;
-                    n.min(u32::from(u16::MAX)) as u16
+                    u16::try_from(n).context("起始页码超出 BIFF8 范围，请另存为 .xlsx")?
                 }
                 None => 1,
             };
@@ -1708,7 +1739,7 @@ fn sheet_header(sheet: &Sheet, calc_manual: bool, capacity: usize, indexed: bool
         }
     }
 
-    out
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1737,7 +1768,7 @@ fn sheet_stream_with_xf(
     } else {
         256 + sheet.len().saturating_mul(14)
     };
-    let mut out = sheet_header(sheet, calc_manual, capacity, false);
+    let mut out = sheet_header(sheet, calc_manual, capacity, false)?;
     // AutoFilter (FILTERMODE / AUTOFILTERINFO / AUTOFILTER) placed before DIMENSIONS.
     crate::xls_autofilter::encode_sheet_autofilter(sheet, &mut |id, body| rec(&mut out, id, body));
 
@@ -2880,7 +2911,11 @@ pub fn compatibility_warnings(wb: &Workbook) -> Vec<String> {
         }
         warnings
     } else {
-        lossy_features(wb)
+        let mut warnings = lossy_features(wb);
+        if long_crn_warning(wb) {
+            warnings.push(CRN_TOO_LONG.into());
+        }
+        warnings
     };
     if let Some(message)=legacy_encryption_upgrade(wb){warns.push(message.into());}
     if wb.date_system.is_1904() {
@@ -3448,7 +3483,7 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
                     .as_ref()
                     .and_then(|fs| fs.get(link_idx))
                     .map(|bf| bf.resolve(&link.sheets, &link.defined_names));
-                emit_external_supbook_cache(&mut g, link, b.sheets.len(), resolved.as_ref());
+                emit_external_supbook_cache(&mut g, link, b.sheets.len(), resolved.as_ref())?;
             }
         }
         // 外部簿后是 add-in（2007+ 的 _xlfn 函数名靠它挂）

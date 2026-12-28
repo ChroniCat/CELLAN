@@ -526,3 +526,45 @@ fn perf_reconcile_large_room() {
         );
     }
 }
+
+#[test]
+fn report_only_draft_cannot_be_reused_after_enabling_highlight() {
+    let env = TestEnv::new("m1-reconcile-switch");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    let mut a = app(&ctx);
+    a.workspace.show_start = false;
+    a.doc.collab.auto_share = false;
+    a.app.autosave = false;
+    a.app.prefs.autorecover = false;
+    a.app.prefs.backup_enabled = false;
+    a.app.prefs.local_history = false;
+    let depth = a.undo.depth();
+    a.ribbon_action("ReconcileTables", &ctx);
+    let mut d = a.dialogs.data.wps_data_dialog.take().unwrap();
+    let p = d.reconcile.as_mut().unwrap();
+    p.tolerance = 0.01;
+    p.report = true;
+    p.mark = false;
+    p.settle(&a.split_view());
+    let only = p.ready(&a.split_view()).unwrap();
+    assert!(only.report && !only.mark && only.plan.issues() > 0);
+    p.mark = true;
+    let stale = p.ready(&a.split_view()).is_ok();
+    p.settle(&a.split_view());
+    let highlighted = p.ready(&a.split_view()).unwrap();
+    assert!(highlighted.mark && highlighted.report);
+    assert!(highlighted.plan.mark_count() > 0 && !highlighted.plan.marks_overflow);
+    assert_eq!(highlighted.plan.issues(), only.plan.issues());
+    assert!(plain(&a.wb));
+    assert_eq!(a.undo.depth(), depth);
+    p.report = false;
+    p.settle(&a.split_view());
+    a.commit_reconcile(d.document, p).unwrap();
+    assert!(marked(&a.wb));
+    assert_eq!(a.wb.sheets.len(), 2);
+    assert!(a.apply_undo(false), "{}", a.status);
+    assert!(plain(&a.wb));
+    assert!(!stale, "启用标色时不得领取尚未计算标色的纯报告计划");
+    assert_eq!(only.plan.mark_count(), 0);
+}

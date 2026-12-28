@@ -44,7 +44,9 @@ enum Part {
 }
 
 /// `html` with every table that contains tables rewritten, unless there is none.
-pub(super) fn flatten<'a>(html: &'a str, hidden: &Hidden<'_>) -> Cow<'a, str> {
+pub(super) fn flatten<'a>(html: &'a str, hidden: &Hidden<'_>) -> (Cow<'a, str>, Vec<(usize, u32)>) {
+    // Byte offsets refer only to the tags we emit. No input attribute can spoof a gap.
+    let mut gaps = Vec::new();
     let mut out = String::new();
     let mut copied = 0;
     let mut at = 0;
@@ -60,16 +62,16 @@ pub(super) fn flatten<'a>(html: &'a str, hidden: &Hidden<'_>) -> Cow<'a, str> {
             // A page larger than a worksheet keeps its inner tables as text.
             if grid.rows <= crate::sync::MAX_ROWS as usize && grid.cols <= crate::sync::MAX_COLS as usize {
                 out.push_str(&html[copied..tag.start]);
-                write(html, grid, &mut out);
+                write(html, grid, &mut out, &mut gaps);
                 copied = end;
             }
         }
     }
     if copied == 0 {
-        return Cow::Borrowed(html);
+        return (Cow::Borrowed(html), gaps);
     }
     out.push_str(&html[copied..]);
-    Cow::Owned(out)
+    (Cow::Owned(out), gaps)
 }
 
 /// The next tag from `at` on, outside comments, scripts and styles.
@@ -356,11 +358,9 @@ fn layout(html: &str, table: &Table, hidden: &Hidden<'_>) -> Grid {
     Grid { rows: *tops.last().unwrap_or(&0), cols: *lefts.last().unwrap_or(&0), widths: spread, cells }
 }
 
-fn write(html: &str, mut grid: Grid, out: &mut String) {
+fn write(html: &str, mut grid: Grid, out: &mut String, gaps: &mut Vec<(usize, u32)>) {
     grid.cells.sort_by_key(|cell| (cell.row, cell.col));
     let mut cells = grid.cells.into_iter().peekable();
-    // Columns covered by merged cells above, per column.
-    let mut covered = vec![0usize; grid.cols];
     out.push_str("<table>");
     for c in 0..grid.widths.last_key_value().map_or(0, |(&c, _)| c + 1) {
         match grid.widths.get(&c) {
@@ -389,16 +389,11 @@ fn write(html: &str, mut grid: Grid, out: &mut String) {
             out.push_str("<td></td>");
         }
         let mut c = 0;
-        let fill = |out: &mut String, c: &mut usize, to: usize, covered: &[usize]| {
-            while *c < to {
-                if covered[*c] <= r {
-                    out.push_str("<td></td>");
-                }
-                *c += 1;
-            }
-        };
         for cell in row {
-            fill(out, &mut c, cell.col, &covered);
+            // Only track discontinuities. The parser already handles active rowspans.
+            if cell.col > c {
+                gaps.push((out.len(), cell.col as u32));
+            }
             let tag = &html[cell.tag.clone()];
             let name = if is_open_tag(tag.as_bytes(), b"th") { "th" } else { "td" };
             out.push_str(&format!("<{name} rowspan=\"{}\" colspan=\"{}\"", cell.rows, cell.cols));
@@ -412,7 +407,6 @@ fn write(html: &str, mut grid: Grid, out: &mut String) {
             out.push_str("</");
             out.push_str(name);
             out.push('>');
-            covered[cell.col..cell.col + cell.cols].fill(r + cell.rows);
             c = cell.col + cell.cols;
         }
         out.push_str("</tr>");
