@@ -393,6 +393,12 @@ pub(crate) enum StatusLevel {
     Error,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StatusSource {
+    Action,
+    Output,
+}
+
 impl StatusLevel {
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -590,7 +596,7 @@ pub(crate) struct AppRuntimeState {
     /// 当前状态栏消息的严重级别
     pub(crate) status_level: StatusLevel,
     /// 若通过 `set_status_*` 显式设置级别，则保存对应文本，防止帧循环二次记录或覆盖级别
-    pub(crate) status_explicit_text: Option<String>,
+    pub(crate) status_explicit_text: Option<(String, StatusSource)>,
     /// 最近状态栏消息历史（环形缓冲，最多 30 条，最新在队尾）
     pub(crate) status_history: VecDeque<StatusHistoryEntry>,
     /// 状态栏「消息历史」弹出面板开关与锚点
@@ -756,9 +762,9 @@ impl AppRuntimeState {
         self.status_history.clear();
     }
 
-    pub(crate) fn apply_explicit_status(&mut self, level: StatusLevel, text: &str) {
+    pub(crate) fn apply_explicit_status(&mut self, level: StatusLevel, text: &str, source: StatusSource) {
         self.status_level = level;
-        self.status_explicit_text = Some(text.to_string());
+        self.status_explicit_text = Some((text.to_string(), source));
         self.record_status_history(level, text);
         // 清空 status_seen，使下一帧刷新计时器（即便相同文本再次触发也重新展示）
         self.status_seen.clear();
@@ -770,7 +776,7 @@ impl AppRuntimeState {
             self.status_seen = current.to_string();
             self.status_at = now_t;
             self.feedback.note_new_message();
-            if self.status_explicit_text.as_deref() != Some(current) {
+            if !matches!(&self.status_explicit_text, Some((text, _)) if text == current) {
                 self.status_explicit_text = None;
                 self.status_level = classify_status_message(current);
                 self.record_status_history(self.status_level, current);

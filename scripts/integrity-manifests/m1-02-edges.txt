@@ -1,0 +1,3 @@
+app-bin command_target_tests::draft_regressions::wizard_search_discards_only_the_replaced_calls_empty_slots
+app-bin command_target_tests::draft_regressions::name_box_never_carries_a_source_command_back_to_the_formula_book
+app-bin command_target_tests::draft_regressions::enter_checks_the_whole_address_when_the_caret_is_in_the_middle

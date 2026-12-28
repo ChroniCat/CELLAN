@@ -1235,7 +1235,10 @@ fn surface_action_notice(host: &mut impl FramePipelineHost, ctx: &egui::Context)
         });
         return;
     }
-    let next_step = (!st.workspace.show_start && !ui_kit::is_dialog_blocking(ctx))
+    // Workbook titles, paths and worker errors in an output receipt are never
+    // instructions for the foreground sheet, even if they contain action labels.
+    let output = matches!(&st.app.status_explicit_text, Some((_, crate::app_state::StatusSource::Output)));
+    let next_step = (!output && !st.workspace.show_start && !ui_kit::is_dialog_blocking(ctx))
         .then(|| st.wb.sheets.get(*st.sheet_idx))
         .flatten()
         .and_then(|sheet| crate::action_feedback::next_step(&notice.text, sheet));

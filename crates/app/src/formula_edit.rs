@@ -310,6 +310,8 @@ pub(crate) struct FormulaHelp {
     pub(super) start: usize,
     pub(super) end: usize,
     pub(super) token: String,
+    /// Suggestions match a prefix, but Enter replaces the whole token around the caret.
+    replaces_address: bool,
     pub(crate) suggestions: Vec<(String, String)>,
     pub(crate) signature: Option<String>,
     /// 当前光标位于最内层未闭合函数的第几个参数（0 起）；用于参数提示加粗高亮。
@@ -406,6 +408,13 @@ fn formula_token_span_at(buf: &str, caret_chars: usize) -> Option<(usize, usize,
             end = caret + i + ch.len_utf8();
         } else {
             break;
+        }
+    }
+    // LOG|$1 is a mixed address. Replacing only its column would leave a dangling $1.
+    if let Some(tail) = buf[end..].strip_prefix('$') {
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && references::is_a1_ref(&buf[start..end + 1 + digits]) {
+            return None;
         }
     }
     let token = &buf[start..caret];
@@ -663,6 +672,11 @@ fn compute_formula_help_at_with_recent(
                     out.start = start;
                     out.end = end;
                     out.token = token.to_string();
+                    out.replaces_address = if caret == end {
+                        token_is_a1
+                    } else {
+                        references::is_a1_ref(&buf[start..end])
+                    };
                 }
             }
         }
@@ -747,7 +761,7 @@ fn ordered_help_keys(
     }
     let accept = ctx.input_mut(|i| {
         i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
-            || ((explicit || navigated || !references::is_a1_ref(&help.token.to_ascii_uppercase()))
+            || ((explicit || navigated || !help.replaces_address)
                 && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
     });
     if accept {

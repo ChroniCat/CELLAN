@@ -893,6 +893,148 @@ mod draft_regressions {
     }
 
     #[test]
+    fn name_box_never_carries_a_source_command_back_to_the_formula_book() {
+        let env = TestEnv::new("draft-names-origin");
+        let _lang = Chinese::enter();
+        let path = env.path("source.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.sheet_mut(0).name = "Sheet1".into();
+        wb.sheet_mut(0).set(0, 0, number(42.));
+        wb.names.push(("OnlyThere".into(), Some(0), "Sheet1!$D$9".into()));
+        xlsx::save_atomic(&path, &wb).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        for via in ["dropdown", "enter", "dialog", "incomplete"] {
+            let mut w = window(&env);
+            w.app.wb.sheet_mut(0).name = "Sheet1".into();
+            let owner = w.app.doc_uid;
+            w.app.open_in_new_tab(Default::default());
+            w.app.wb = xlsx::load(&path).unwrap();
+            let source = w.app.doc_uid;
+            w.app.switch_tab(0);
+            w.app.sel = (2, 1);
+            w.app.sel_end = w.app.sel;
+            w.settle();
+            w.app.begin_edit(Some("=1+".into()));
+            w.settle();
+            w.app.switch_tab_for_ref(1);
+            w.settle();
+            assert_eq!(w.app.doc_uid, source);
+            if via != "incomplete" {
+                w.click(w.cell(0, 0), PointerButton::Primary);
+                w.settle();
+                assert!(w.app.editing.as_ref().unwrap().buf.ends_with("$A$1"));
+            }
+            let pick = || crate::frame_pipeline::visible_name_box_entries(&w.app.wb, 0)
+                .into_iter().find(|(_, p)| p.display_name() == "OnlyThere").unwrap().1;
+            match via {
+                "dropdown" | "incomplete" => w.app.goto_name_box_pick(pick()),
+                "enter" => {
+                    w.app.editor.name_buf = "OnlyThere".into();
+                    w.app.goto_name();
+                }
+                _ => assert!(w.app.goto_ref_from_dialog("D9").is_err()),
+            }
+            if via == "incomplete" {
+                assert_eq!(w.app.doc_uid, source);
+                assert_eq!(w.app.editing.as_ref().unwrap().buf, "=1+");
+                assert_eq!(w.app.editor.edit_doc_uid, Some(owner));
+                w.app.cancel_edit();
+            }
+            assert_eq!(w.app.doc_uid, owner, "{via}");
+            assert_eq!(w.app.sel, (2, 1), "{via}");
+            assert!(w.app.wb.names.is_empty(), "{via}");
+            if via != "incomplete" {
+                assert_eq!(w.app.wb.sheet(0).value(2, 1), Value::Number(43.));
+                assert_eq!(w.app.undo.depth(), (1, 0));
+                w.app.do_undo(false);
+            }
+            assert!(w.app.wb.sheet(0).get(2, 1).is_none());
+            w.app.switch_tab(1);
+            assert_eq!(w.app.doc_uid, source);
+            assert_eq!(w.app.undo.depth(), (0, 0));
+            assert!(!w.app.wb.dirty);
+            w.app.editor.name_buf = "OnlyThere".into();
+            w.app.goto_name();
+            assert_eq!(w.app.sel, (8, 3));
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn enter_checks_the_whole_address_when_the_caret_is_in_the_middle() {
+        let env = TestEnv::new("draft-address-middle");
+        let _lang = Chinese::enter();
+        for spot in [EditSpot::Grid, EditSpot::FormulaBar] {
+            for (text, how) in [
+                ("=LOG1", "implicit"), ("=log$1", "implicit"), ("=LOG1", "tab"),
+                ("=LOG1", "arrow"), ("=BIN2+5", "implicit"),
+            ] {
+                let mut w = window(&env);
+                w.app.sel = (6, 5);
+                w.app.sel_end = w.app.sel;
+                w.settle();
+                if spot == EditSpot::FormulaBar {
+                    let pos = egui::pos2(600., w.app.interaction.last_pane.y - crate::ui_kit::FX_H * 0.5);
+                    w.click(pos, PointerButton::Primary);
+                    w.settle();
+                }
+                type_text(&mut w, text);
+                let draft = w.app.editing.as_mut().unwrap();
+                assert_eq!(draft.spot, spot);
+                draft.caret_override = Some(4);
+                draft.caret = 4;
+                w.settle();
+                assert_eq!(w.app.editing.as_ref().unwrap().caret, 4);
+                if how == "arrow" {
+                    press(&mut w, Key::ArrowDown, false);
+                }
+                press(&mut w, if how == "tab" { Key::Tab } else { Key::Enter }, false);
+                w.settle();
+                if how == "implicit" {
+                    assert!(w.app.editing.is_none(), "{spot:?} {text} {:?}", w.app.editing.as_ref().map(|e| &e.buf));
+                    assert_eq!(w.app.wb.sheet(0).formula_of(6, 5), Some(text));
+                    assert_eq!(w.app.undo.depth(), (1, 0));
+                } else {
+                    let result = &w.app.editing.as_ref().unwrap().buf;
+                    assert!(result.starts_with("=LOG") && result.ends_with("()"), "{result}");
+                    assert!(w.app.wb.sheet(0).get(6, 5).is_none());
+                    assert_eq!(w.app.undo.depth(), (0, 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wizard_search_discards_only_the_replaced_calls_empty_slots() {
+        let env = TestEnv::new("draft-wizard-reparse");
+        let _lang = Chinese::enter();
+        for (search, expected) in [("IF", "=IF(FALSE,1,)"), ("AVERAGE", "=AVERAGE()")] {
+            let mut w = window(&env);
+            let original = "=IF(FALSE,1,)";
+            w.app.wb.sheet_mut(0).set(0, 0, Cell {
+                value: Value::Number(0.0), formula: Some(original.into()),
+            });
+            w.settle();
+            let dirty = w.app.wb.dirty;
+            let depth = w.app.undo.depth();
+            w.app.open_fn_wizard();
+            for _ in 0..8 {
+                let _ = w.frame(vec![]);
+            }
+            let current = w.app.dialogs.formula.fn_wizard.as_ref().unwrap();
+            assert_eq!(current.name, "IF");
+            assert_eq!(current.explicit_end, 3);
+            let _ = w.frame(vec![Event::Text(search.into()), key(Key::Enter, false, true)]);
+            let _ = w.frame(vec![key(Key::Enter, false, false)]);
+            w.settle();
+            assert!(w.app.dialogs.formula.fn_wizard.is_none());
+            assert_eq!(w.app.editing.as_ref().unwrap().buf, expected);
+            assert_eq!(w.app.wb.sheet(0).formula_of(0, 0), Some(original));
+            assert_eq!((w.app.undo.depth(), w.app.wb.dirty), (depth, dirty));
+        }
+    }
+
+    #[test]
     fn wizard_confirms_the_current_search_even_on_the_input_frame() {
         let env = TestEnv::new("draft-wizard-query");
         let _lang = Chinese::enter();

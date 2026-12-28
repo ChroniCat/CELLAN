@@ -1064,6 +1064,7 @@ fn batch_estimate_uses_largest_live_page_not_first_page_or_independent_maxima() 
         }
         let view = super::ImageExportView {
             doc_uid: 920,
+            doc_gen: 0,
             wb_epoch: 1,
             wb: &w,
             sheet_idx: 0,

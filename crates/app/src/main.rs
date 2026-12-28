@@ -4575,7 +4575,8 @@ impl SheetApp {
                 self.dialogs.review.audit_archive_msg = Some((done.ok, done.text.clone()));
             }
             let level = if done.ok { app_state::StatusLevel::Info } else { app_state::StatusLevel::Error };
-            self.set_status_with_level(level, done.text);
+            self.app.apply_explicit_status(level, &done.text, app_state::StatusSource::Output);
+            self.status = done.text;
             if let Some((title, detail)) = done.print_failure {
                 let mut banner = NoticeBanner {
                     level: NoticeLevel::Error,
@@ -5766,7 +5767,7 @@ impl SheetApp {
                 self.status = next_status;
             }
             self.app.status_level = level;
-            self.app.status_explicit_text = Some(self.status.clone());
+            self.app.status_explicit_text = Some((self.status.clone(), app_state::StatusSource::Action));
             self.app.record_status_history(level, &self.status);
             self.app.status_seen = self.status.clone();
         }
@@ -8728,8 +8729,8 @@ impl SheetApp {
         if text.is_empty() {
             return Err("请输入引用位置、名称或表名".into());
         }
-        if !self.finish_pending_edit() {
-            return Err("当前单元格编辑尚未完成".into());
+        if !self.finish_edit_for_sheet_command() {
+            return Err("当前编辑尚未完成或定位的工作表已切换".into());
         }
         if let Some((sheet_opt, ranges)) = self.parse_goto_targets(&text) {
             self.apply_goto_ranges(sheet_opt, &ranges)?;
@@ -8826,7 +8827,7 @@ impl SheetApp {
     /// 名称框下拉项直接定位：按选中的定义名称 `(scope, body)` 或表格 `(sheet, range)` 跳转，
     /// 绝不跌落到新建定义名称分支。
     pub(crate) fn goto_name_box_pick(&mut self, pick: frame_pipeline::NameBoxPick) {
-        if !self.finish_pending_edit() {
+        if !self.finish_edit_for_sheet_command() {
             return;
         }
         match pick {
@@ -8863,7 +8864,7 @@ impl SheetApp {
         if text.is_empty() {
             return;
         }
-        if !self.finish_pending_edit() {
+        if !self.finish_edit_for_selection_command() {
             return;
         }
         if let Some((sheet_opt, ranges)) = self.parse_goto_targets(&text) {
@@ -12086,7 +12087,7 @@ impl SheetApp {
     ) {
         let msg = msg.into();
         self.status = msg.clone();
-        self.app.apply_explicit_status(level, &msg);
+        self.app.apply_explicit_status(level, &msg, app_state::StatusSource::Action);
     }
 
     pub(crate) fn set_status_info(&mut self, msg: impl Into<String>) {

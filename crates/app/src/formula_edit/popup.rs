@@ -1489,6 +1489,7 @@ mod tests {
             start: 0,
             end: 0,
             token: String::new(),
+            replaces_address: false,
             suggestions: Vec::new(),
             signature: Some(
                 "XLOOKUP(lookup_value, lookup_array, return_array, [if_not_found], [match_mode], [search_mode])"

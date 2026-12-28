@@ -170,6 +170,55 @@ fn next_step_only_offered_when_it_can_help() {
 }
 
 #[test]
+fn background_output_text_never_offers_actions_on_the_current_sheet() {
+    let env = TestEnv::new("output-no-action");
+    let _display_guard = env.chinese_controls();
+    for (filename, action) in [("清除筛选前.pdf", "清除筛选"), ("工作表受保护.pdf", "撤销保护…")] {
+        let mut h = Harness::new();
+        let _ = h.run(1.0, vec![]);
+        let uid = h.app.doc_uid;
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.app.outputs.register_pdf(uid, &h.app.wb, env.path(filename), rx).unwrap();
+        h.app.open_in_new_tab(Default::default());
+        assert_ne!(uid, h.app.doc_uid);
+        use sheetcore::sort_filter::{CmpOp, Criterion, Filter};
+        for (row, value) in [(1, 30.), (2, 8.)] {
+            h.app.wb.sheet_mut(0).set(row, 0, sheetcore::Cell {
+                value: sheetcore::Value::Number(value), formula: None,
+            });
+        }
+        let mut filter = Filter::new(0, 0, 2, 0);
+        filter.criteria.insert(0, Criterion::new(CmpOp::Gt, "15"));
+        h.app.wb.apply_filter_for_range(0, filter.range, Some(filter)).unwrap();
+        assert_eq!(h.app.wb.sheet(0).hidden_rows.len(), 1);
+        h.app.wb.sheet_mut(0).protection = Some(Default::default());
+        h.app.sel = (1, 0);
+        h.app.sel_end = h.app.sel;
+        let _ = h.run(2.0, key_press());
+        tx.send(Err("输出目标已变化".into())).unwrap();
+        h.app.poll_async_ui_jobs();
+        assert!(h.app.status.contains(filename));
+        assert!(next_step(&h.app.status, h.app.wb.sheet(0)).is_some());
+        let _ = h.run(2.1, vec![]);
+        let has_button = |out: &egui::FullOutput| out.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == action)
+        });
+        let out = h.run(2.6, vec![]);
+        assert!(!has_button(&out), "action inferred from {filename}");
+        assert!(h.app.app.status_history.iter().any(|x| x.text.contains(filename)));
+        assert_eq!(h.app.undo.depth(), (0, 0));
+        let _ = h.run(3.0, key_press());
+        h.app.set_status_warn(if action == "撤销保护…" {
+            "工作表受保护，无法更改数据验证"
+        } else {
+            "目标区域包含筛选隐藏行，请先取消筛选后再执行分列"
+        });
+        let _ = h.run(3.1, vec![]);
+        assert!(has_button(&h.run(3.6, vec![])));
+    }
+}
+
+#[test]
 fn toast_next_step_button_opens_the_existing_command_without_touching_the_grid() {
     let _env = TestEnv::new("action-feedback-next-step");
     let mut h = Harness::new();
