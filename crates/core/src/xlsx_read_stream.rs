@@ -702,6 +702,7 @@ fn extract_tag_prefix<'a>(bytes: &'a [u8], local: &[u8]) -> Option<&'a [u8]> {
 fn try_fast_si_arc(
     si_bytes: &[u8],
     empty_arc: &std::sync::Arc<str>,
+    root_space: bool,
 ) -> Result<Option<crate::model::CellText>> {
     let Some(prefix) = extract_tag_prefix(si_bytes, b"si") else {
         return Ok(None);
@@ -729,7 +730,7 @@ fn try_fast_si_arc(
         let Some(inner) = strip_close_exact(rest, prefix, b"t") else {
             return Ok(None);
         };
-        (inner, false)
+        (inner, root_space)
     } else if let Some(rest) = after_t.strip_prefix(b" xml:space=\"preserve\">") {
         let Some(inner) = strip_close_exact(rest, prefix, b"t") else {
             return Ok(None);
@@ -763,7 +764,7 @@ fn decode_si_slice(
     empty_arc: &std::sync::Arc<str>,
     scope: &mut PartNamespace,
 ) -> Result<(crate::model::CellText, Vec<crate::richtext::RichRun>)> {
-    if let Some(arc) = try_fast_si_arc(si_bytes, empty_arc)? {
+    if let Some(arc) = try_fast_si_arc(si_bytes, empty_arc, scope.root_space)? {
         return Ok((arc, Vec::new()));
     }
     let xml = std::str::from_utf8(si_bytes)?;
@@ -2448,15 +2449,21 @@ fn scan_worksheet_stream<R: Read>(
                 }
                 continue;
             }
-            let text = std::str::from_utf8(sb.rem())?;
+            // A decoded metadata scalar may span two ZIP reads. Emit its valid
+            // prefix and carry just the incomplete code point into the next read.
+            let text = match std::str::from_utf8(rem) {
+                Ok(text) => text,
+                Err(e) if e.error_len().is_none() => std::str::from_utf8(&rem[..e.valid_up_to()])?,
+                Err(e) => return Err(e.into()),
+            };
             if closed {
                 ensure!(text.trim().is_empty(), "工作表存在根外内容");
             } else if in_data {
                 if !chunk.bytes.is_empty() {
-                    if !sb.rem().iter().all(|&b| is_xml_ws(b)) {
+                    if !text.as_bytes().iter().all(|&b| is_xml_ws(b)) {
                         chunk.has_non_ws_gaps = true;
                     }
-                    chunk.bytes.extend_from_slice(sb.rem());
+                    chunk.bytes.extend_from_slice(text.as_bytes());
                 } else if !text.trim().is_empty() {
                     anyhow::bail!("sheetData 含非法文本");
                 } else {
@@ -2465,8 +2472,9 @@ fn scan_worksheet_stream<R: Read>(
             } else {
                 emit(StreamItem::Shell(text.to_owned()))?;
             }
-            sb.pos = sb.buf.len();
+            sb.pos += text.len();
             if !sb.fill_more()? {
+                ensure!(sb.rem().is_empty(), "工作表含有不完整 UTF-8 字符");
                 break None;
             }
         };
@@ -3897,5 +3905,76 @@ mod tests {
         .unwrap();
         assert!(str_omit.clean_shell.is_some());
         assert!(str_omit.row_layout.row_heights.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod xml12_stream {
+    use super::*;
+
+
+    // #196
+    #[test]
+    fn short_reads_preserve_first_utf8_bytes_and_never_duplicate_bom() {
+        struct Short<'a>(&'a [u8], usize);
+        impl std::io::Read for Short<'_> {
+            fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+                let n = dst.len().min(self.1);
+                self.0.read(&mut dst[..n])
+            }
+        }
+        use crate::xlsx::delta::stream::{Window, xml_input};
+        for width in [1, 2, 3, 31] {
+            for marker in ["", "\u{feff}"] {
+                let body = format!(r#"{marker}<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>金额</t></is></c></row></sheetData></worksheet>"#);
+                let mut out = Loaded::empty("First", "xl/worksheets/sheet1.xml");
+                xml_input(Short(body.as_bytes(), width), "sheet1.xml", |r| {
+                    worksheet(r, &Strings::default(), &mut out, 1, 256)
+                }).unwrap();
+                assert_eq!(out.sheet.value(0, 0), crate::Value::Text("金额".into()));
+                let mut leading = Vec::new();
+                let mut reader = Window::start(Short(body.as_bytes(), width), &mut leading).unwrap();
+                let mut buf = Vec::new();
+                let first = reader.read_event_into(&mut buf).unwrap();
+                assert!(matches!(first, quick_xml::events::Event::Start(e) if e.name().as_ref() == "worksheet"));
+                assert_eq!(leading, marker.as_bytes(), "short read width={width}");
+            }
+        }
+    }
+
+    // #173
+    #[test]
+    fn sst_space_is_lexical_per_item_and_rich_run_across_batches() {
+        use std::fmt::Write as _;
+        let count = SST_PARALLEL_MIN_ITEMS + 17;
+        let mut xml = String::from(r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xml:space="preserve">"#);
+        for i in 0..count {
+            match i % 4 {
+                0 => write!(xml, r#"<si><t> {i} </t></si>"#).unwrap(),
+                1 => write!(xml, r#"<si xml:space="default"><t> {i} </t></si>"#).unwrap(),
+                2 => write!(xml, r#"<si xml:space="default"><r xml:space="preserve"><rPr><b/></rPr><t> {i} </t></r><r><t> X </t></r></si>"#).unwrap(),
+                _ => write!(xml, r#"<si><r xml:space="default"><rPr><i/></rPr><t> {i} </t></r><r><t> Y </t></r></si>"#).unwrap(),
+            }
+        }
+        xml.push_str("</sst>");
+        let mut table = Strings::default();
+        string_table(xml.as_bytes(), &mut table).unwrap();
+        assert_eq!(table.text.len(), count);
+        for i in 0..count {
+            let expected = match i % 4 {
+                0 => format!(" {i} "),
+                1 => i.to_string(),
+                2 => format!(" {i} X"),
+                _ => format!("{i} Y "),
+            };
+            assert_eq!(table.text.get(i).unwrap(), expected);
+            if i % 4 >= 2 {
+                let runs = &table.rich[&i];
+                assert_eq!(runs.len(), 2);
+                assert_eq!(runs[0].bold, i % 4 == 2);
+                assert_eq!(runs[0].italic, i % 4 == 3);
+                assert_eq!(runs[1].text, if i % 4 == 2 { "X" } else { " Y " });
+            }
+        }
     }
 }

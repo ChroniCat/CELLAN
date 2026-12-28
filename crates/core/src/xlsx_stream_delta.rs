@@ -33,8 +33,13 @@ pub(in crate::xlsx) fn xml_input_as_is<T>(
     part: &str,
     process: impl FnOnce(&mut dyn Read) -> Result<T>,
 ) -> Result<T> {
-    let mut prefix = Vec::with_capacity(2);
+    let mut prefix = Vec::with_capacity(3);
     input.by_ref().take(2).read_to_end(&mut prefix)?;
+    // A chained reader may deliver the prefix as a whole first read. Don't
+    // split the 3-byte UTF-8 signature, even when the input itself short-reads.
+    if prefix == b"\xef\xbb" {
+        input.by_ref().take(1).read_to_end(&mut prefix)?;
+    }
     let encoding = super::super::sheets::utf16_encoding(&prefix);
     let mut stream = io::Cursor::new(prefix).chain(input);
     if let Some(encoding) = encoding {
@@ -54,9 +59,11 @@ pub(in crate::xlsx) struct Window<R> {
 impl<R: Read> Window<R> {
     pub(in crate::xlsx) fn start(input: R, out: &mut impl Write) -> Result<Reader<Self>> {
         let mut input = BufReader::with_capacity(256 * 1024, input);
-        if input.fill_buf()?.starts_with(b"\xef\xbb\xbf") {
-            out.write_all(b"\xef\xbb\xbf")?;
-            input.consume(3);
+        if input.fill_buf()?.first() == Some(&0xef) {
+            let mut marker = [0; 3];
+            input.read_exact(&mut marker)?;
+            anyhow::ensure!(&marker == b"\xef\xbb\xbf", "XML 起始标记无效");
+            out.write_all(&marker)?;
         }
         Ok(Reader::from_reader(Self {
             input,
@@ -1314,7 +1321,7 @@ fn worksheet_inner(
                     if freeze_edit {
                         let sentinel = format!("<{prefix}sheetData/></{root_qname}>");
                         let wrapped = format!("{hdr}{sentinel}");
-                        let updated = crate::patch::set_freeze_xml(&wrapped, sheet.freeze);
+                        let updated = crate::patch::try_set_freeze_xml(&wrapped, sheet.freeze)?;
                         let Some(stripped) = updated.strip_suffix(&sentinel) else {
                             return Ok(false);
                         };

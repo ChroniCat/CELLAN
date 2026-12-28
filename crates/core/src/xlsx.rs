@@ -1434,7 +1434,7 @@ fn load_rust_inner_opts<'a>(
         links: if is_ooxml && (zip_has_xlinks || workbook_xml.contains("externalReference")) {
             shared_zip
                 .as_mut()
-                .map(crate::xlinks::read_from_zip)
+                .map(|zip| crate::xlinks::read_from_workbook(zip, &workbook_xml))
                 .unwrap_or_else(|| crate::xlinks::read(path))
         } else {
             Vec::new()
@@ -7858,7 +7858,7 @@ fn try_load_ooxml_from_memory(
     }
     let has_external_refs = zip_has_external_links || workbook_xml.contains("externalReference");
     let loaded_links = if has_external_refs {
-        crate::xlinks::read_from_zip(&mut shared_zip)
+        crate::xlinks::read_from_workbook(&mut shared_zip, &workbook_xml)
     } else {
         Vec::new()
     };
@@ -11054,7 +11054,7 @@ fn apply_cf_patch(
                         x = crate::patch::try_insert_dv(&x, dv_xml)?;
                     }
                     if do_freeze && *freeze_dirty {
-                        x = crate::patch::set_freeze_xml(&x, *freeze);
+                        x = crate::patch::try_set_freeze_xml(&x, *freeze)?;
                     }
                     if do_filter && *f_dirty {
                         x = crate::patch::insert_auto_filter(&x, af);

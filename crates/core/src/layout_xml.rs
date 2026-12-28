@@ -890,6 +890,20 @@ pub(crate) fn apply_header_root(
     columns(header, root_name, changes)
 }
 
+/// A rebuilt grid can skip earlier rows. Keep inferred row numbers stable and
+/// drop the old spans hint without re-quoting unrelated attributes.
+pub(crate) fn rebuilt_row_open(tag: &str, inferred: Option<u32>) -> Result<String> {
+    let mut attrs = vec![("spans", None)];
+    if let Some(row) = inferred {
+        attrs.push(("r", Some((u64::from(row) + 1).to_string())));
+    }
+    let mut open = update_tag(tag, &attrs)?;
+    if open.ends_with("/>") {
+        open.remove(open.len() - 2);
+    }
+    Ok(open)
+}
+
 pub(crate) fn update_row_tag(tag: &str, change: &Change) -> Result<String> {
     update_tag(tag, &change.attrs(true))
 }
