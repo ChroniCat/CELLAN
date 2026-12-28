@@ -8,7 +8,7 @@
 use crate::formula::{ErrKind, Node};
 use crate::model::{CellRef, Value, Workbook};
 use crate::xls_array::RangeNames;
-use crate::xls_formula::{IntersectRules, TokenClass, arg_class, bare_func_name};
+use crate::xls_formula::{TokenClass, arg_class, bare_func_name};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -64,13 +64,13 @@ fn sheet_edits(
     for (at, cell) in sheet.formula_cells() {
         let marks = match cell.formula_ref() {
             Some(crate::store::FormulaRef::Arc(text)) => {
-                shape_marks(names, &mut shapes, &mut shape, text)
+                shape_marks(names, si, &mut shapes, &mut shape, text)
             }
             Some(crate::store::FormulaRef::Shared { template, .. }) => {
                 let master = template.master_arc();
                 templates
                     .entry(Arc::as_ptr(master).cast::<u8>() as usize)
-                    .or_insert_with(|| shape_marks(names, &mut shapes, &mut shape, master))
+                    .or_insert_with(|| shape_marks(names, si, &mut shapes, &mut shape, master))
                     .clone()
             }
             None => None,
@@ -105,7 +105,7 @@ fn sheet_edits(
         let group = undecided.entry(shape.as_str().into()).or_default();
         if group.evaluated < SAMPLES
             && !group.whole_range
-            && let Some((array, ordinary)) = readings(names, text)
+            && let Some((array, ordinary)) = readings(names, si, text)
         {
             group.evaluated += 1;
             let same = |node: &Node| {
@@ -114,7 +114,11 @@ fn sheet_edits(
             };
             match (same(&array), same(&ordinary)) {
                 (true, false) => group.whole_range = true,
+                // An ordinary record, not an ARRAY or a declared dynamic
+                // formula, requests single-cell evaluation even on a numeric
+                // tie. A whole-only cache is still evidence for old files.
                 (false, true) => group.one_cell = true,
+                (true, true) if matches!(shown.as_ref(), Value::Number(_)) => group.one_cell = true,
                 _ => {}
             }
         }
@@ -145,17 +149,18 @@ type Shapes = HashMap<Box<str>, Option<Arc<Marks>>>;
 
 fn shape_marks(
     names: &RangeNames,
+    si: usize,
     shapes: &mut Shapes,
     shape: &mut String,
     text: &str,
 ) -> Option<Arc<Marks>> {
     // `OFFSET(A1,0,0,5,1)` is a range without a colon.
-    let offset = || text.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"OFFSET("));
+    let offset = || text.as_bytes().contains(&b'(') && crate::formula_call_names(text).any(|n| n.eq_ignore_ascii_case("OFFSET"));
     if !text.contains(':') && !offset() && !names.mentioned_in(text) {
         return None;
     }
     let decide = || {
-        let (_, ordinary) = readings(names, text)?;
+        let (_, ordinary) = readings(names, si, text)?;
         let before = at_signs(&ordinary);
         let marked = insert_at_signs(text, &before)?;
         (crate::formula::parse(body(&marked)).as_ref() == Ok(&ordinary))
@@ -173,15 +178,13 @@ fn shape_marks(
 }
 
 /// The formula calculated over whole ranges and as an ordinary formula, if these differ.
-fn readings(names: &RangeNames, text: &str) -> Option<(Node, Node)> {
+fn readings(names: &RangeNames, si: usize, text: &str) -> Option<(Node, Node)> {
     let array = crate::formula::parse(body(text)).ok()?;
     if uses_dynamic_function(&array) {
         return None; // `FILTER` and friends have no single-cell past.
     }
     let mut ordinary = array.clone();
-    let is_range_name = |name: &str| names.contains(name);
-    let rules = IntersectRules { is_range_name: &is_range_name, reference_functions: true };
-    crate::xls_formula::intersect_operands(&mut ordinary, &rules).then_some((array, ordinary))
+    crate::xls_formula::intersect_operands(&mut ordinary, &|sheet, name| names.contains(si, sheet, name)).then_some((array, ordinary))
 }
 
 fn uses_dynamic_function(node: &Node) -> bool {
@@ -284,9 +287,9 @@ pub(crate) fn ordinary_form(node: &Node) -> Option<Node> {
     let mut plain = wanted.clone();
     unwrap_implicit(&mut plain, &|_| true);
     let mut read_back = plain.clone();
-    let is_range_name = |name: &str| names.contains(&name.to_lowercase());
-    let rules = IntersectRules { is_range_name: &is_range_name, reference_functions: true };
-    crate::xls_formula::intersect_operands(&mut read_back, &rules);
+    crate::xls_formula::intersect_operands(&mut read_back, &|sheet, name| {
+        sheet.is_none() && names.contains(&name.to_lowercase())
+    });
     (read_back == wanted).then_some(plain)
 }
 
@@ -449,8 +452,8 @@ mod tests {
 
     fn marked(text: &str) -> Option<String> {
         let names = RangeNames::from_names(&["区域"]);
-        readings(&names, text)?;
-        let marks = shape_marks(&names, &mut Shapes::new(), &mut String::new(), text).expect(text);
+        readings(&names, 0, text)?;
+        let marks = shape_marks(&names, 0, &mut Shapes::new(), &mut String::new(), text).expect(text);
         insert_at_signs(text, &marks.before)
     }
 

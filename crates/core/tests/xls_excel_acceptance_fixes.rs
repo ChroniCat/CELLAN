@@ -1229,3 +1229,763 @@ fn inserted_columns_push_formats_but_not_data_off_the_last_column() {
         assert_eq!(std::fs::read(&path).unwrap(), kept);
     }
 }
+
+// 写一个标准形式的合成 XLS，然后仅把 SUM 的一基名称编号指向同工作表的内置范围。
+// 不依赖写出器具备新建内置名称公式的能力，绝不修改已有样本。
+fn m06_builtin_xls(p: &Path, case: &str) {
+    let mut w = Workbook::new_blank();
+    if case == "other" {
+        w.sheets.push(Sheet::new("ZOther"));
+    }
+    let area = case == "area";
+    for (si, s) in w.sheets.iter_mut().enumerate() {
+        s.set(
+            0,
+            0,
+            Cell {
+                value: Value::text("Amount"),
+                formula: None,
+            },
+        );
+        let (x, y) = if area {
+            (12., 13.)
+        } else if si == 0 {
+            (11., 33.)
+        } else {
+            (111., 333.)
+        };
+        s.set(1, 0, num(x));
+        s.set(2, 0, num(y));
+        if !area {
+            s.filter = Some(sheetcore::sort_filter::Filter::new(0, 0, 2, 0));
+            s.filter_dirty = true;
+        }
+        if area || case == "print-after" {
+            s.page.print_area = Some((0, 0, if area { 2 } else { 1 }, 0));
+            s.page_dirty = true;
+        }
+    }
+    w.names
+        .push(("SeedOnly".into(), None, "Sheet1!$A$1:$A$3".into()));
+    w.names_dirty = true;
+    let c = if area { 3 } else { 1 };
+    w.sheets[0].set(0, c, formula("=SUM(SeedOnly)"));
+    recalc_all_force(&mut w);
+    assert_eq!(number(&w, 0, c), if area { 25. } else { 44. });
+    xls_write::write(p, &w).unwrap();
+    let mut bytes = stream(p);
+    let mut labels = Vec::new();
+    let mut token = None;
+    for (off, tag, b) in records(&bytes) {
+        if tag == 0x0018 {
+            labels.push((off, bytes[off..off + 4 + b.len()].to_vec()));
+        }
+        if tag == FORMULA && (word(b, 0), word(b, 2)) == (0, c as u16) {
+            assert!(matches!(b[22], 0x23 | 0x43 | 0x63));
+            assert_eq!(word(b, 23), 1);
+            assert!(token.replace(off + 4 + 23).is_none());
+        }
+    }
+    if case == "print-after" {
+        assert_eq!(labels.len(), 3);
+        assert_eq!(labels[1].1[4 + 15], 0x06);
+        assert_eq!(labels[2].1[4 + 15], 0x0d);
+        // 同长替换两个相邻 NAME 区段的总长度。其他工作表偏移不变。
+        let start = labels[1].0;
+        assert_eq!(start + labels[1].1.len(), labels[2].0);
+        let combined = [labels[2].1.as_slice(), labels[1].1.as_slice()].concat();
+        bytes[start..start + combined.len()].copy_from_slice(&combined);
+    }
+    let index = token.unwrap();
+    bytes[index..index + 2].copy_from_slice(&2u16.to_le_bytes());
+    store(p, &bytes);
+    let names = bodies(p, 0x0018);
+    assert_eq!(
+        names.len(),
+        if matches!(case, "other" | "print-after") {
+            3
+        } else {
+            2
+        }
+    );
+    assert_eq!(names[1][15], if area { 0x06 } else { 0x0d });
+    assert_eq!(word(&names[1], 8), 1);
+    if case == "other" {
+        assert_eq!((names[2][15], word(&names[2], 8)), (0x0d, 2));
+    }
+    if case == "print-after" {
+        assert_eq!(names[2][15], 0x06);
+    }
+    // 消除同值辅助名称造成的假阳性，核实真正的被引用序号。
+    let (token, arr) = stored_formula(p, 0, c as u16);
+    assert!(arr.is_none());
+    assert_eq!(word(&token, 1), 2);
+    assert_eq!(
+        stored_number(p, 0, 0, c as u16),
+        if area { 25. } else { 44. }
+    );
+    ::cfb::open_rw(p)
+        .unwrap()
+        .create_storage("/MsoDataStore")
+        .unwrap();
+}
+
+#[test]
+fn builtins_are_evaluable_with_live_print_and_filter_ranges() {
+    use sheetcore::formula::{deps::Deps, recalc_dirty};
+    let dir = tempfile::tempdir().unwrap();
+    for kind in ["xlsx", "area", "single"] {
+        let filter = kind == "single";
+        let c = if filter { 1 } else { 3 };
+        let p = dir.path().join(format!(
+            "current-{kind}.{}",
+            if kind == "xlsx" { "xlsx" } else { "xls" }
+        ));
+        if kind == "xlsx" {
+            let mut w = Workbook::new_blank();
+            let s = &mut w.sheets[0];
+            s.set(
+                0,
+                0,
+                Cell {
+                    value: Value::text("Amount"),
+                    formula: None,
+                },
+            );
+            s.set(1, 0, num(12.));
+            s.set(2, 0, num(13.));
+            s.page.print_area = Some((0, 0, 2, 0));
+            s.page_dirty = true;
+            s.set(
+                0,
+                c,
+                Cell {
+                    value: Value::Number(25.),
+                    formula: Some("=SUM(A2:A3)".into()),
+                },
+            );
+            xlsx::save_atomic(&p, &w).unwrap();
+            let part = "xl/worksheets/sheet1.xml";
+            let xml =
+                String::from_utf8(sheetcore::fixups::read_part_file(&p, part).unwrap()).unwrap();
+            assert_eq!(xml.matches("SUM(A2:A3)").count(), 1);
+            let input = xml.replace("SUM(A2:A3)", "SUM(_xlnm.Print_Area)");
+            sheetcore::fixups::write_parts(&p, &[(part.into(), input.into_bytes())]).unwrap();
+        } else {
+            m06_builtin_xls(&p, kind);
+        }
+        let mut w = xlsx::load(&p).unwrap();
+        let expected = if filter { 44. } else { 25. };
+        if filter {
+            assert_eq!(w.sheet(0).filter.as_ref().unwrap().range, (0, 0, 2, 0));
+        } else {
+            assert_eq!(w.sheet(0).page.print_area, Some((0, 0, 2, 0)));
+        }
+        let name = if filter {
+            "_FilterDatabase"
+        } else {
+            "Print_Area"
+        };
+        assert!(w.sheet(0).formula_of(0, c).unwrap().contains(name));
+        assert_eq!(number(&w, 0, c), expected);
+        recalc_all_force(&mut w);
+        assert_eq!(number(&w, 0, c), expected, "{kind}");
+        let deps = Deps::build_after_recalc(&w);
+        assert!(deps.closure(&[(0, 1, 0)]).contains(&(0, 0, c)));
+        assert!(!deps.closure(&[(0, 9, 0)]).contains(&(0, 0, c)));
+        w.sheets[0].set(1, 0, num(if filter { 21. } else { 22. }));
+        assert_eq!(recalc_dirty(&mut w, &deps, &[(0, 1, 0)]), 1);
+        assert_eq!(number(&w, 0, c), expected + 10.);
+        recalc_all_force(&mut w);
+        assert_eq!(number(&w, 0, c), expected + 10.);
+        if kind == "xlsx" {
+            w.dirty = true;
+            xlsx::save_atomic(&p, &w).unwrap();
+            let mut read = xlsx::load(&p).unwrap();
+            assert_eq!(number(&read, 0, c), 35.);
+            recalc_all_force(&mut read);
+            assert_eq!(number(&read, 0, c), 35.);
+        }
+    }
+}
+
+#[test]
+fn closing_filter_never_retargets_a_live_name_to_a_successor() {
+    let dir = tempfile::tempdir().unwrap();
+    for kind in ["other", "single", "print-after"] {
+        let p = dir.path().join(format!("{kind}.xls"));
+        m06_builtin_xls(&p, kind);
+        let original = std::fs::read(&p).unwrap();
+        let mut w = xlsx::load(&p).unwrap();
+        assert!(
+            w.biff8_source.is_some(),
+            "must test the native original-container path"
+        );
+        assert!(w.sheets[0].filter.is_some());
+        assert_eq!(number(&w, 0, 1), 44.);
+        assert!(
+            w.sheet(0)
+                .formula_of(0, 1)
+                .unwrap()
+                .contains("_FilterDatabase")
+        );
+        // 故意不先 F9，隔离 #324。重算失败不能成为本题关筛选后写错的先决条件。
+        w.sheets[0].filter = None;
+        w.sheets[0].filter_dirty = true;
+        w.dirty = true;
+        match xlsx::save_atomic(&p, &w) {
+            Err(e) => {
+                assert_eq!(std::fs::read(&p).unwrap(), original);
+                assert!(w.dirty && w.sheets[0].filter.is_none());
+                let msg = format!("{e:#}");
+                assert!(
+                    ["名称", "筛选", "公式", "name", "filter", "formula"]
+                        .iter()
+                        .any(|needle| msg.to_lowercase().contains(*needle)),
+                    "unexpected refusal {msg}"
+                );
+                eprintln!("{kind}: refused with original preserved: {msg}");
+            }
+            Ok(()) => {
+                let names = bodies(&p, 0x18);
+                let (tokens, _) = stored_formula(&p, 0, 1);
+                assert!(matches!(tokens[0], 0x23 | 0x43 | 0x63));
+                let n = word(&tokens, 1);
+                assert!(n > 0);
+                let record = &names[usize::from(n) - 1];
+                // 同名继承者既要比作用表也要比实际所指的内置三维范围。
+                assert_eq!(word(record, 8), 1, "ordinal {n} moved to a different sheet");
+                assert_eq!(word(record, 0) & 0x21, 0x21);
+                assert_eq!(record[15], 0x0d);
+                let base = 15 + if record[14] & 1 != 0 { 2 } else { 1 };
+                let area = &record[base..];
+                assert!(matches!(area[0], 0x3b | 0x5b | 0x7b));
+                assert_eq!(
+                    (word(area, 3), word(area, 5), word(area, 7), word(area, 9)),
+                    (0, 2, 0, 0)
+                );
+                let externs = bodies(&p, 0x0017);
+                let xti = usize::from(word(area, 1));
+                assert_eq!(externs.len(), 1);
+                assert!(xti < usize::from(word(&externs[0], 0)));
+                let tab = &externs[0][2 + xti * 6..];
+                assert_eq!(
+                    (word(tab, 0), word(tab, 2), word(tab, 4)),
+                    (0, 0, 0),
+                    "must still name Sheet1!A1:A3"
+                );
+                let mut read = xlsx::load(&p).unwrap();
+                assert!(read.sheet(0).filter.is_none());
+                assert_eq!(number(&read, 0, 1), 44.);
+                recalc_all_force(&mut read);
+                assert_eq!(number(&read, 0, 1), 44.);
+                if kind == "other" {
+                    assert!(read.sheet(1).filter.is_some());
+                    assert_eq!(read.sheet(1).value(1, 0), Value::Number(111.));
+                    assert_eq!(read.sheet(1).value(2, 0), Value::Number(333.));
+                }
+                eprintln!("{kind}: persisted with original scope, requires external recalc");
+            }
+        }
+    }
+}
+
+fn m06_assert_array_cell(path: &Path, r: u16, c: u16, array_expected: bool, value: f64) {
+    let (tokens, arr) = stored_formula(path, r, c);
+    assert_eq!(stored_number(path, 0, r, c), value);
+    assert_eq!(
+        arr.is_some(),
+        array_expected,
+        "r={r} c={c} token={tokens:?}"
+    );
+    if let Some(body) = arr {
+        assert_eq!(tokens, [1, r as u8, 0, c as u8, 0], "PtgExp");
+        assert_eq!(
+            (word(&body, 0), word(&body, 2), body[4], body[5]),
+            (r, r, c as u8, c as u8)
+        );
+        assert!(word(&body, 12) > 0);
+    } else {
+        assert_ne!(tokens[0], 1);
+    }
+}
+
+fn m06_keep_original(p: &Path, w: &Workbook) -> Workbook {
+    xls_write::write(p, w).unwrap();
+    ::cfb::open_rw(p)
+        .unwrap()
+        .create_storage("/MsoDataStore")
+        .unwrap();
+    let back = xlsx::load(p).unwrap();
+    assert!(
+        back.biff8_source.is_some(),
+        "test requires original package"
+    );
+    back
+}
+
+#[test]
+fn xls_alias_chains_keep_array_multiplication_but_not_scalar_multiplication() {
+    let dir = tempfile::tempdir().unwrap();
+    for existing in [false, true] {
+        let p = dir.path().join(format!("alias-{existing}.xls"));
+        let mut w = Workbook::new_blank();
+        for (i, n) in [2., 3., 5., 7., 11.].into_iter().enumerate() {
+            w.sheets[0].set(i as u32, 0, num(n));
+        }
+        for (alias, target) in [
+            ("Units", "'Sheet1'!$A$1:$A$5"),
+            ("VolAlias", "Units"),
+            ("UnitsLink", "Units"),
+            ("ChainAlias", "VolAlias"),
+        ] {
+            w.names.push((alias.into(), None, target.into()));
+        }
+        w.names_dirty = true;
+        if existing {
+            w = m06_keep_original(&p, &w);
+        }
+        let inputs = [
+            "=SUM(Units*2)",
+            "=SUM(VolAlias*2)",
+            "=SUM(UnitsLink*2)",
+            "=SUM(ChainAlias*2)",
+            "=SUM(VolAlias)*2",
+            "=SUM(A1:A5*2)",
+        ];
+        for (r, expression) in inputs.iter().enumerate() {
+            w.sheets[0].set(r as u32, 4, formula(expression));
+        }
+        w.dirty = true;
+        recalc_all_force(&mut w);
+        for r in 0..6 {
+            assert_eq!(number(&w, r, 4), 56.);
+        }
+        xlsx::save_atomic(&p, &w).unwrap();
+        for r in 0..6 {
+            m06_assert_array_cell(&p, r, 4, r != 4, 56.);
+        }
+        let mut read = xlsx::load(&p).unwrap();
+        for r in 0..6 {
+            assert_eq!(number(&read, r, 4), 56.);
+        }
+        recalc_all_force(&mut read);
+        for r in 0..6 {
+            assert_eq!(number(&read, r, 4), 56.);
+        }
+    }
+}
+
+#[test]
+fn xls_reference_returning_index_offset_are_arrays_only_for_range_arithmetic() {
+    let dir = tempfile::tempdir().unwrap();
+    for existing in [false, true] {
+        let p = dir.path().join(format!("returns-{existing}.xls"));
+        let mut w = Workbook::new_blank();
+        for r in 0..3 {
+            w.sheets[0].set(r, 0, num((r + 1) as f64));
+        }
+        if existing {
+            w = m06_keep_original(&p, &w);
+        }
+        let cases = [
+            ("=SUM(INDEX(A1:A3,0,1)*2)", true, 12.),
+            ("=SUM(OFFSET(A1,0,0,3,1)*2)", true, 12.),
+            ("=SUM(A1:A3*2)", true, 12.),
+            ("=SUM(INDEX(A1:A3,0,1))", false, 6.),
+            ("=SUM(OFFSET(A1,0,0,3,1))", false, 6.),
+            ("=INDEX(A1:A3,2,1)*2", false, 4.),
+        ];
+        for (j, (input, _, _)) in cases.iter().enumerate() {
+            w.sheets[0].set(1, j as u32 + 1, formula(input));
+        }
+        w.dirty = true;
+        recalc_all_force(&mut w);
+        xlsx::save_atomic(&p, &w).unwrap();
+        let mut read = xlsx::load(&p).unwrap();
+        for (j, (_, array, value)) in cases.into_iter().enumerate() {
+            assert_eq!(number(&w, 1, j as u32 + 1), value);
+            m06_assert_array_cell(&p, 1, j as u16 + 1, array, value);
+            assert_eq!(number(&read, 1, j as u32 + 1), value);
+        }
+        recalc_all_force(&mut read);
+        for (j, (_, _, value)) in cases.into_iter().enumerate() {
+            assert_eq!(number(&read, 1, j as u32 + 1), value);
+        }
+    }
+}
+
+#[test]
+fn biff_name_index_not_decoded_as_the_callers_shadowing_local() {
+    let dir = tempfile::tempdir().unwrap();
+    for (j, tabs) in [["Alpha", "Beta"], ["Beta", "Alpha"], ["O'Jan", "Beta"]]
+        .into_iter()
+        .enumerate()
+    {
+        let mut w = Workbook::new_blank();
+        w.sheets[0].name = tabs[0].into();
+        w.sheets.push(Sheet::new(tabs[1]));
+        let price = |si: usize| if tabs[si] == "Beta" { 20. } else { 10. };
+        for si in 0..2 {
+            w.names
+                .push(("Rate".into(), Some(si), price(si).to_string()));
+            for r in 0..2 {
+                w.sheets[si].set(r, 1, formula("=Rate"));
+            }
+        }
+        w.names_dirty = true;
+        recalc_all_force(&mut w);
+        let p = dir.path().join(format!("rate-{j}.xls"));
+        xls_write::write(&p, &w).unwrap();
+        let names = bodies(&p, 0x18);
+        assert_eq!(names.len(), 2);
+        for body in &names {
+            assert_eq!(&body[15..19], b"Rate");
+            assert!(matches!(word(body, 8), 1 | 2));
+        }
+        // 两表的同名本地项有不同一基序号。依次令 B1 指向对表，B2 留本表。
+        let mut bytes = stream(&p);
+        let forms = records(&bytes)
+            .into_iter()
+            .filter_map(|(off, tag, b)| {
+                if tag != FORMULA {
+                    return None;
+                }
+                assert_eq!(word(b, 2), 1);
+                assert!(matches!(b[22], 0x23 | 0x43 | 0x63));
+                Some((off + 4, word(b, 0)))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(forms.len(), 4);
+        for (i, (at, row)) in forms.into_iter().enumerate() {
+            let si = i / 2;
+            let target = if row == 0 { 1 - si } else { si };
+            let slot = names
+                .iter()
+                .position(|b| usize::from(word(b, 8)) == target + 1)
+                .unwrap()
+                + 1;
+            bytes[at + 23..at + 25].copy_from_slice(&(slot as u16).to_le_bytes());
+            let amount: f64 = price(target);
+            bytes[at + 6..at + 14].copy_from_slice(&amount.to_le_bytes());
+        }
+        store(&p, &bytes);
+        for mut read in [
+            sheetcore::xls_read::load(&p).unwrap(),
+            xlsx::load(&p).unwrap(),
+        ] {
+            for force in [false, true] {
+                if force {
+                    recalc_all_force(&mut read);
+                }
+                for si in 0..2 {
+                    let s = read.sheet(si);
+                    assert_eq!(s.name, tabs[si]);
+                    assert_eq!(s.value(0, 1), Value::Number(price(1 - si)));
+                    assert_eq!(s.value(1, 1), Value::Number(price(si)));
+                    let f = s.formula_of(0, 1).unwrap();
+                    assert!(
+                        f.contains(&tabs[1 - si].replace('\'', "''")) && f.ends_with("!Rate"),
+                        "{f}"
+                    );
+                }
+            }
+            let output = p.with_file_name(format!("rewritten-{j}.xls"));
+            xls_write::write(&output, &read).unwrap();
+            let mut saved = xlsx::load(&output).unwrap();
+            recalc_all_force(&mut saved);
+            for si in 0..2 {
+                assert_eq!(saved.sheet(si).value(0, 1), Value::Number(price(1 - si)));
+                assert_eq!(saved.sheet(si).value(1, 1), Value::Number(price(si)));
+            }
+        }
+    }
+}
+
+#[test]
+fn xls_hidden_flag_is_written_and_an_independent_flag_on_input_is_honoured() {
+    let dir = tempfile::tempdir().unwrap();
+    for (i, (hidden, flip)) in [(false, false), (false, true), (true, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let p = dir.path().join(format!("tax-{i}.xls"));
+        let mut w = Workbook::new_blank();
+        w.names.push(("TaxInternal".into(), None, "0.13".into()));
+        w.names_dirty = true;
+        if hidden {
+            w.mark_name_hidden("TaxInternal", None);
+        }
+        w.sheets[0].set(1, 1, formula("=TaxInternal"));
+        recalc_all_force(&mut w);
+        xls_write::write(&p, &w).unwrap();
+        let mut data = stream(&p);
+        let offset = records(&data)
+            .into_iter()
+            .find_map(|(at, tag, b)| {
+                if tag == 0x18 && b[3] == 11 && b.get(15..26) == Some(b"TaxInternal".as_slice()) {
+                    Some(at + 4)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(word(&data, offset) & 0x0b, if hidden { 1 } else { 0 });
+        if flip {
+            data[offset] |= 1;
+            store(&p, &data);
+        }
+        for mut back in [
+            sheetcore::xls_read::load(&p).unwrap(),
+            xlsx::load(&p).unwrap(),
+        ] {
+            assert_eq!(back.is_name_hidden("TaxInternal", None), hidden || flip);
+            assert_eq!(number(&back, 1, 1), 0.13);
+            recalc_all_force(&mut back);
+            assert_eq!(number(&back, 1, 1), 0.13);
+        }
+    }
+}
+
+#[test]
+fn xls_grouped_root_subtraction_survives_native_delta_with_dependent_if() {
+    let dir = tempfile::tempdir().unwrap();
+    for native in [true, false] {
+        for paren in [true, false] {
+            let p = dir.path().join(format!("round-{native}-{paren}.xls"));
+            let mut w = Workbook::new_blank();
+            for (r, value) in [0.1, 0.2, 0.3].into_iter().enumerate() {
+                w.sheets[0].set(r as u32, 0, num(value));
+            }
+            w.sheets[0].set(0, 1, formula("=A1+A2-A3"));
+            w.sheets[0].set(1, 1, formula("=IF(B1=0,1,2)"));
+            if native {
+                w.names.push(("BusinessRate".into(), None, "0.07".into()));
+                w.names_dirty = true;
+            }
+            recalc_all_force(&mut w);
+            if native {
+                w = m06_keep_original(&p, &w);
+                assert!(xlsx::will_preserve_biff8_container(&w, &p));
+            } else {
+                xls_write::write(&p, &w).unwrap();
+                w = xlsx::load(&p).unwrap();
+                assert!(!xlsx::will_preserve_biff8_container(&w, &p));
+            }
+            assert_eq!((number(&w, 0, 1), number(&w, 1, 1)), (0., 1.));
+            let (old, _) = stored_formula(&p, 0, 1);
+            assert_ne!(old.last(), Some(&0x15));
+            if paren {
+                w.sheets[0].set(0, 1, formula("=(A1+A2-A3)"));
+            }
+            w.sheets[0].set(2, 2, num(17.));
+            w.dirty = true;
+            let exact = if paren {
+                (0.1_f64 + 0.2_f64) - 0.3_f64
+            } else {
+                0.
+            };
+            if paren {
+                assert_ne!(exact, 0.);
+            }
+            let branch = if paren { 2. } else { 1. };
+            recalc_all_force(&mut w);
+            assert_eq!((number(&w, 0, 1), number(&w, 1, 1)), (exact, branch));
+            xlsx::save_atomic(&p, &w).unwrap();
+            let (written, _) = stored_formula(&p, 0, 1);
+            assert_eq!(
+                written.last() == Some(&0x15),
+                paren,
+                "PtgParen at root {written:?}"
+            );
+            assert_eq!(stored_number(&p, 0, 0, 1), exact);
+            assert_eq!(stored_number(&p, 0, 1, 1), branch);
+            let mut got = xlsx::load(&p).unwrap();
+            for force in [false, true] {
+                if force {
+                    recalc_all_force(&mut got);
+                }
+                assert_eq!((number(&got, 0, 1), number(&got, 1, 1)), (exact, branch));
+                assert_eq!(number(&got, 2, 2), 17.);
+            }
+        }
+    }
+}
+
+#[test]
+fn xls_identical_formula_text_does_not_cancel_single_cell_cse_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    for native in [true, false] {
+        for (from, to) in [(true, false), (false, true), (true, true), (false, false)] {
+            let p = dir.path().join(format!("array-{native}-{from}-{to}.xls"));
+            let mut w = Workbook::new_blank();
+            for r in 0..3 {
+                w.sheets[0].set(r, 0, num((r + 1) as f64));
+            }
+            w.sheets[0].set(0, 1, formula("=SUM(A1:A3)"));
+            if native {
+                w.names.push(("BusinessRate".into(), None, "0.07".into()));
+                w.names_dirty = true;
+            }
+            recalc_all_force(&mut w);
+            let single = (CellRef::new(0, 1), (0, 1, 0, 1));
+            if from {
+                w.sheets[0].arrays.push(single);
+            }
+            if native {
+                w = m06_keep_original(&p, &w);
+            } else {
+                xls_write::write(&p, &w).unwrap();
+                w = xlsx::load(&p).unwrap();
+            }
+            assert_eq!(xlsx::will_preserve_biff8_container(&w, &p), native);
+            m06_assert_array_cell(&p, 0, 1, from, 6.);
+            assert_eq!(w.sheet(0).arrays.contains(&single), from);
+            let original = w.sheet(0).formula_of(0, 1).unwrap().to_owned();
+            w.sheets[0].arrays.clear();
+            w.sheets[0].set(0, 1, formula(&original));
+            if to {
+                w.sheets[0].arrays.push(single);
+            }
+            w.sheets[0].set(1, 3, num(123.));
+            w.dirty = true;
+            recalc_all_force(&mut w);
+            assert_eq!(w.sheet(0).arrays.contains(&single), to);
+            xlsx::save_atomic(&p, &w).unwrap();
+            m06_assert_array_cell(&p, 0, 1, to, 6.);
+            let mut read = xlsx::load(&p).unwrap();
+            assert_eq!(read.sheet(0).arrays.contains(&single), to);
+            assert_eq!(read.sheet(0).arrays.len(), usize::from(to));
+            assert_eq!(number(&read, 1, 3), 123.);
+            recalc_all_force(&mut read);
+            assert_eq!(number(&read, 0, 1), 6.);
+        }
+    }
+}
+
+#[test]
+fn same_spelling_of_xls_range_and_local_scalar_resolves_per_sheet() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("local-over-global.xls");
+    let mut w = Workbook::new_blank();
+    w.sheets.push(Sheet::new("Local"));
+    for (i, n) in [2., 3., 5., 7., 11.].into_iter().enumerate() {
+        w.sheets[0].set(i as u32, 0, num(n));
+    }
+    w.names
+        .push(("Units".into(), None, "Sheet1!$A$1:$A$5".into()));
+    w.names.push(("Units".into(), Some(1), "20".into()));
+    w.names_dirty = true;
+    // E2 和 E3 坐标特意不同，旧 stored_formula 按坐标找第一条记录。
+    w.sheets[0].set(1, 4, formula("=SUM(Units*2)"));
+    w.sheets[1].set(2, 4, formula("=SUM(Units*2)"));
+    recalc_all_force(&mut w);
+    let verify = |w: &Workbook| {
+        assert_eq!(w.sheet(0).value(1, 4), Value::Number(56.));
+        assert_eq!(w.sheet(1).value(2, 4), Value::Number(40.));
+    };
+    verify(&w);
+    xls_write::write(&p, &w).unwrap();
+    m06_assert_array_cell(&p, 1, 4, true, 56.);
+    let (tokens, array) = stored_formula(&p, 2, 4);
+    assert_ne!(tokens[0], 1);
+    assert!(array.is_none());
+    assert_eq!(stored_number(&p, 1, 2, 4), 40.);
+    let mut back = xlsx::load(&p).unwrap();
+    verify(&back);
+    recalc_all_force(&mut back);
+    verify(&back);
+}
+
+#[test]
+fn self_book_namex_resolves_foreign_local_before_calling_sheet_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("self-namex.xls");
+    let mut w = Workbook::new_blank();
+    w.sheets[0].name = "Alpha".into();
+    w.sheets.push(Sheet::new("Beta"));
+    for i in 0..2 {
+        let n = ((i + 1) * 10) as f64;
+        w.names.push(("Rate".into(), Some(i), n.to_string()));
+        w.sheets[i].set(0, 0, num(n));
+        w.sheets[i].set(0, 1, formula(if i == 0 { "=Beta!A1" } else { "=Alpha!A1" }));
+    }
+    w.names_dirty = true;
+    recalc_all_force(&mut w);
+    xls_write::write(&p, &w).unwrap();
+    let names = bodies(&p, 0x0018);
+    let xtis = bodies(&p, 0x0017);
+    assert_eq!((names.len(), xtis.len()), (2, 1));
+    let mut bytes = stream(&p);
+    let offsets = records(&bytes)
+        .into_iter()
+        .filter_map(|(off, tag, b)| {
+            if tag != FORMULA {
+                return None;
+            }
+            assert_eq!((word(b, 0), word(b, 2), word(b, 20)), (0, 1, 7));
+            assert!(matches!(b[22], 0x3a | 0x5a | 0x7a));
+            Some(off + 4 + 22)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(offsets.len(), 2);
+    for (si, off) in offsets.into_iter().enumerate() {
+        let target = 1 - si;
+        let slot = names
+            .iter()
+            .position(|b| usize::from(word(b, 8)) == target + 1)
+            .unwrap()
+            + 1;
+        let ixti = usize::from(word(&bytes, off + 1));
+        let entry = &xtis[0][2 + ixti * 6..];
+        assert_eq!(
+            (word(entry, 0), word(entry, 2), word(entry, 4)),
+            (0, target as u16, target as u16)
+        );
+        // PtgRef3d 与 PtgNameX 同长。沿用原自簿 externsheet 和缓存，只改操作数。
+        bytes[off] = 0x59;
+        bytes[off + 3..off + 7].copy_from_slice(&(slot as u32).to_le_bytes());
+    }
+    store(&p, &bytes);
+    let mut read = xlsx::load(&p).unwrap();
+    for (si, want) in [(0, "Beta!Rate"), (1, "Alpha!Rate")] {
+        assert_eq!(
+            read.sheet(si)
+                .formula_of(0, 1)
+                .unwrap()
+                .replace('\'', "")
+                .trim_start_matches('='),
+            want
+        );
+    }
+    recalc_all_force(&mut read);
+    assert_eq!(read.sheet(0).value(0, 1), Value::Number(20.));
+    assert_eq!(read.sheet(1).value(0, 1), Value::Number(10.));
+
+    // Native copy can retain old PtgName bytes. Verify the fresh writer separately.
+    for si in 0..2 {
+        w.sheets[si].set(0, 1, formula(read.sheet(si).formula_of(0, 1).unwrap()));
+    }
+    recalc_all_force(&mut w);
+    let output = dir.path().join("fresh-namex.xls");
+    xls_write::write(&output, &w).unwrap();
+    let xtis = bodies(&output, 0x17);
+    assert_eq!(xtis.len(), 1);
+    let all = bodies(&output, FORMULA);
+    let mut first = all.iter().filter(|b| word(b, 0) == 0);
+    for si in 0..2 {
+        let form = first.next().unwrap();
+        assert_eq!((word(form, 20), form[22]), (7, 0x59));
+        let offset = 2 + usize::from(word(form, 23)) * 6;
+        let target = (1 - si) as u16;
+        let entry = &xtis[0][offset..];
+        assert_eq!(
+            (word(entry, 0), word(entry, 2), word(entry, 4)),
+            (0, target, target)
+        );
+    }
+    let mut again = xlsx::load(&output).unwrap();
+    recalc_all_force(&mut again);
+    assert_eq!(again.sheet(0).value(0, 1), Value::Number(20.));
+    assert_eq!(again.sheet(1).value(0, 1), Value::Number(10.));
+}

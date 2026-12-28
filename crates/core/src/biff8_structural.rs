@@ -2332,6 +2332,34 @@ fn first_surviving_old_row(r1: u16, shift: RowShift) -> u16 {
     }
 }
 
+/// Use the structural decoder`s exact boundaries when checking name slots.
+/// A trailing NAME can be referenced from either validation, or a CF/CF12
+/// expression (including a conditional formatting threshold).
+pub(crate) fn any_rule_formula(
+    id: u16,
+    body: &[u8],
+    matches: impl Fn(&[u8]) -> Result<bool>,
+) -> Result<bool> {
+    let (first, second) = match id {
+        CF => cf_formula_ranges(body)?,
+        DV => {
+            let (a, b, _) = dv_section_offsets(body)?;
+            (a, b)
+        }
+        CF12 => {
+            let ranges = parse_cf12_formula_ranges(body)?;
+            for r in ranges.cf_formulas.into_iter().chain(ranges.cfvo_formulas) {
+                if matches(&body[r])? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        _ => bail!("未知的条件格式或数据验证记录"),
+    };
+    Ok(matches(&body[first])? || matches(&body[second])?)
+}
+
 /// Locate `(f1_range, f2_range, sqref_count_off)` inside a `DV (0x01BE)` record body.
 fn dv_section_offsets(body: &[u8]) -> Result<(Range<usize>, Range<usize>, usize)> {
     ensure!(body.len() >= 4, "DV 记录截断");

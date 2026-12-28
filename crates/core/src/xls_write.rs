@@ -3473,6 +3473,9 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
     for (i, (name, scope, rgce)) in names.user.iter().enumerate() {
         let itab = scope.map(|s| s + 1);
         let mut body = crate::xls_formula::name_record(name, itab, rgce, false);
+        if wb.is_name_hidden(name, *scope) {
+            body[0] |= 1;
+        }
         body.extend_from_slice(names.user_rgcb(i));
         anyhow::ensure!(
             body.len() <= 8224,
