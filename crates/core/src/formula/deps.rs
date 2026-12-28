@@ -2899,7 +2899,16 @@ struct Dependencies {
     indirect_definition: bool,
 }
 
+/// Only used to check the provenance of caches with a name collision.
+/// An identifier here represents its spelling, regardless of which sheet
+/// owns a particular declaration. Resolution still uses NameScope.
+enum BindingProbe<'a> {
+    Collect(&'a mut Vec<(usize, std::ops::Range<usize>)>),
+    Reads(&'a [usize]),
+}
+
 struct Walker<'a> {
+    binding_probe: Option<BindingProbe<'a>>,
     wb: &'a crate::Workbook,
     sheet_index: Option<&'a super::SheetNameIndex>,
     name_index: Option<&'a super::NameIndex>,
@@ -3016,17 +3025,61 @@ impl Walker<'_> {
         });
         let (index, shadowed) = scope.resolve_with_shadow(self.wb, self.name_index, name, si, scoped);
         self.result.recheck_on_open |= shadowed;
+        if !scoped && self.names.is_empty() && index.is_some()
+            && let Some(BindingProbe::Reads(ids)) = &self.binding_probe
+            && let Some(id) = self.spelling_id(name)
+            && ids.binary_search(&id).is_ok()
+        {
+            self.result.recheck_on_open = true;
+        }
         index
     }
 
+    fn spelling_id(&self, name: &str) -> Option<usize> {
+        match self.name_index {
+            Some(index) => index.entries(name)?.first().map(|e| e.1),
+            None => self.wb.names.iter().position(|(n, _, _)| name.eq_ignore_ascii_case(n)),
+        }
+    }
+
+    fn binding_mark(&self) -> (usize, usize) {
+        let start = match &self.binding_probe {
+            Some(BindingProbe::Collect(values)) => values.len(),
+            _ => 0,
+        };
+        (self.bound.len(), start)
+    }
+
+    fn close_bindings(&mut self, (base, first): (usize, usize)) {
+        self.bound.truncate(base);
+        if let Some(BindingProbe::Collect(values)) = &mut self.binding_probe {
+            for (_, range) in &mut values[first..] {
+                // Nested scopes may already have ended.
+                range.end = range.end.min(self.result.rects.len());
+            }
+        }
+    }
+
     fn bind_local(&mut self, name: &str) {
-        // The referenced cell can be on another sheet with its own local
-        // definition, invisible at the call site. Include all name owners.
-        if !self.result.binding_shadows_name && !self.wb.names.is_empty() {
-            self.result.binding_shadows_name = match self.name_index {
-                Some(index) => index.entries(name).is_some(),
-                None => self.wb.names.iter().any(|(n, _, _)| name.eq_ignore_ascii_case(n)),
-            };
+        // An input on another sheet may have a local definition invisible
+        // to this caller. Check the serialized spelling as well as the local
+        // parameter's root, but keep the original token for lexical lookup.
+        if !self.wb.names.is_empty()
+            && (!self.result.binding_shadows_name || self.binding_probe.is_some())
+        {
+            use crate::lambda_optional::unprefix;
+            let required = unprefix(name, "_xlop.").unwrap_or(name);
+            let plain = unprefix(required, "_xlpm.").unwrap_or(required);
+            for candidate in std::iter::once(name).chain((plain != name).then_some(plain)) {
+                if let Some(id) = self.spelling_id(candidate) {
+                    self.result.binding_shadows_name = true;
+                    if let Some(BindingProbe::Collect(ids)) = &mut self.binding_probe {
+                        // Only references evaluated after this particular binding
+                        // begins can inherit its value. LET initializers run first.
+                        ids.push((id, self.result.rects.len()..usize::MAX));
+                    }
+                }
+            }
         }
         self.bound.push(name.to_owned());
     }
@@ -3337,7 +3390,7 @@ impl Walker<'_> {
                 }
             }
             Node::Func(name, args) if name.id() == FuncId::Let && args.len() >= 3 => {
-                let base = self.bound.len();
+                let mark = self.binding_mark();
                 for pair in args[..args.len() - 1].chunks_exact(2) {
                     if let Node::Name(n) = &pair[0] {
                         self.walk(&pair[1], si, dr, dc);
@@ -3345,17 +3398,17 @@ impl Walker<'_> {
                     }
                 }
                 self.walk(args.last().unwrap(), si, dr, dc);
-                self.bound.truncate(base);
+                self.close_bindings(mark);
             }
             Node::Func(name, args) if name.id() == FuncId::Lambda && !args.is_empty() => {
-                let base = self.bound.len();
+                let mark = self.binding_mark();
                 for p in &args[..args.len() - 1] {
                     if let Node::Name(n) = p {
                         self.bind_local(n);
                     }
                 }
                 self.walk(args.last().unwrap(), si, dr, dc);
-                self.bound.truncate(base);
+                self.close_bindings(mark);
             }
             Node::Func(name, args)
                 if name.id() == FuncId::InternalCall
@@ -3370,6 +3423,24 @@ impl Walker<'_> {
             }
             Node::Func(name, args) => {
                 let id = name.id();
+                // A literal INDIRECT can traverse another definition before
+                // reaching a shadowed name. Keep the dynamic watch as well.
+                if id == FuncId::Indirect && !self.names.is_empty() {
+                    if let Some(Node::Text(raw)) = args.first() {
+                        if let Some(target) = self.resolve_name(raw.trim(), si, false) {
+                            self.definition(si, target);
+                        }
+                    } else if let Some(&(_, owner)) = self.names.last()
+                        && wb.names[owner].1.is_none()
+                    {
+                        // The computed text is unknown until calculation. Only a
+                        // caller with local definitions can change the lookup.
+                        self.result.recheck_on_open |= self.name_index.map_or_else(
+                            || wb.names.iter().any(|(_, scope, _)| *scope == Some(si)),
+                            |index| index.local_owners.contains(&si),
+                        );
+                    }
+                }
                 self.result.recheck_on_open |= match (id, args.first(), args.get(1)) {
                     (FuncId::Info, ..) => true,
                     (FuncId::Cell, Some(Node::Text(kind)), Some(reference))
@@ -3838,6 +3909,7 @@ pub(super) fn sheet_depends_on_sheet(
 fn dependencies(wb: &crate::Workbook, key: CellKey, formula: &str) -> Dependencies {
     let has_tables = wb.sheets.iter().any(|s| !s.tables.is_empty());
     let mut walker = Walker {
+        binding_probe: None,
         wb,
         sheet_index: None,
         name_index: None,
@@ -3872,7 +3944,20 @@ fn dependencies_ref_with(
     key: CellKey,
     formula: crate::store::FormulaRef<'_>,
 ) -> Dependencies {
+    probe_ref(wb, sheet_index, name_index, has_tables, key, formula, None)
+}
+
+fn probe_ref(
+    wb: &crate::Workbook,
+    sheet_index: Option<&super::SheetNameIndex>,
+    name_index: Option<&super::NameIndex>,
+    has_tables: bool,
+    key: CellKey,
+    formula: crate::store::FormulaRef<'_>,
+    binding_probe: Option<BindingProbe<'_>>,
+) -> Dependencies {
     let mut walker = Walker {
+        binding_probe,
         wb,
         sheet_index,
         name_index,
@@ -3909,6 +3994,7 @@ fn dependencies_arc_with(
     formula: &Arc<str>,
 ) -> Dependencies {
     let mut walker = Walker {
+        binding_probe: None,
         wb,
         sheet_index,
         name_index,
@@ -4362,7 +4448,7 @@ impl Deps {
         deps.index_workbook_spills(wb, selected, &blocked_spills);
         deps.seal_indexes();
         if let Some(check) = inspect && !check.unparsed && !check.bindings.is_empty() {
-            deps.recheck_bound_inputs(&jobs, check);
+            deps.recheck_bound_inputs(wb, sheet_ix_ref, name_ix_ref, has_tables, &jobs, check);
         }
         Some(deps)
     }
@@ -4429,39 +4515,96 @@ impl Deps {
     /// reading a constant definition has no entry in the dependency map.
     fn recheck_bound_inputs(
         &self,
+        wb: &crate::Workbook,
+        sheets: Option<&super::SheetNameIndex>,
+        names: Option<&super::NameIndex>,
+        has_tables: bool,
         jobs: &[(CellKey, crate::store::FormulaRef<'_>, bool)],
         check: &mut LoadedCacheCheck,
     ) {
         if self.indirect_definitions.is_empty() {
             return;
         }
-        let LoadedCacheCheck { dirty, bindings: pending, .. } = check;
-        let mut seen = FxHashSet::default();
-        let mut budget = OPEN_CLOSURE_CHECK_LIMIT;
-        while let Some(key) = pending.pop() {
-            if !seen.insert(key) {
-                continue;
-            }
-            if self.indirect_definitions.contains(&key) {
-                dirty.push(key);
-            }
-            let Some(inputs) = self.refs.get(&key) else { continue };
-            for r in inputs.as_slice() {
-                let lo = jobs.partition_point(|j| j.0 < (r.sheet as usize, r.r1, r.c1));
-                let hi = jobs.partition_point(|j| j.0 <= (r.sheet as usize, r.r2, r.c2));
-                // Avoid quadratic work for overlapping or whole-column inputs.
-                // Names are already indexed, so the conservative fallback need
-                // not invalidate unrelated arithmetic formulas.
-                let Some(left) = budget.checked_sub(1 + hi - lo) else {
-                    dirty.extend(self.indirect_definitions.iter().copied());
-                    return;
-                };
-                budget = left;
-                pending.extend(jobs[lo..hi].iter()
-                    .map(|j| j.0)
-                    .filter(|&(_, _, col)| (r.c1..=r.c2).contains(&col)));
+        let mut pending = Vec::new();
+        let mut ids = FxHashSet::default();
+        let mut local = Vec::new();
+        for &key in &check.bindings {
+            let Ok(i) = jobs.binary_search_by_key(&key, |job| job.0) else { continue };
+            local.clear();
+            let info = probe_ref(wb, sheets, names, has_tables, key, jobs[i].1,
+                Some(BindingProbe::Collect(&mut local)));
+            for (id, range) in local.drain(..).filter(|(_, range)| !range.is_empty()) {
+                ids.insert(id);
+                let room = (OPEN_CLOSURE_CHECK_LIMIT + 1).saturating_sub(pending.len());
+                pending.extend(info.rects[range].iter().take(room).filter_map(|&r| {
+                    CompactRect::from_rect(r).map(|r| (id, r))
+                }));
             }
         }
+        if pending.is_empty() {
+            return;
+        }
+        let mut ids: Vec<_> = ids.into_iter().collect();
+        ids.sort_unstable();
+        let reads = |i: usize, wanted: &[usize]| {
+            let (key, formula, _) = jobs[i];
+            self.indirect_definitions.contains(&key)
+                && probe_ref(wb, sheets, names, has_tables, key, formula,
+                    Some(BindingProbe::Reads(wanted))).recheck_on_open
+        };
+        let mut scans = OPEN_CLOSURE_CHECK_LIMIT;
+        let mut visits = OPEN_CLOSURE_CHECK_LIMIT;
+        let mut columns = None;
+        let mut seen = FxHashSet::default();
+        while pending.len() + seen.len() <= OPEN_CLOSURE_CHECK_LIMIT {
+            let Some((id, r)) = pending.pop() else { return };
+            if !seen.insert((id, r)) {
+                continue;
+            }
+            let mut visit = |i: usize| {
+                let Some(left) = visits.checked_sub(1) else { return false };
+                visits = left;
+                if reads(i, &[id]) {
+                    check.dirty.push(jobs[i].0);
+                }
+                if let Some(next) = self.refs.get(&jobs[i].0) {
+                    if pending.len() + seen.len() + next.as_slice().len() > OPEN_CLOSURE_CHECK_LIMIT {
+                        return false;
+                    }
+                    pending.extend(next.as_slice().iter().map(|&r| (id, r)));
+                }
+                true
+            };
+            let si = r.sheet as usize;
+            let lo = jobs.partition_point(|j| j.0 < (si, r.r1, r.c1));
+            let hi = jobs.partition_point(|j| j.0 <= (si, r.r2, r.c2));
+            if let Some(left) = scans.checked_sub(hi - lo) {
+                scans = left;
+                if !(lo..hi).filter(|&i| (r.c1..=r.c2).contains(&jobs[i].0.2)).all(visit) {
+                    break;
+                }
+            } else {
+                // Row order includes unrelated columns. Build a temporary column
+                // index only when repeated or whole-column spans exhaust the scan
+                // budget. Each column is already sorted by row in the job list.
+                let index = columns.get_or_insert_with(|| {
+                    let mut index = std::collections::BTreeMap::<(usize, u32), Vec<usize>>::new();
+                    for (i, &((sheet, _, col), _, _)) in jobs.iter().enumerate() {
+                        index.entry((sheet, col)).or_default().push(i);
+                    }
+                    index
+                });
+                if !index.range((si, r.c1)..=(si, r.c2)).all(|(_, entries)| {
+                    let first = entries.partition_point(|&n| jobs[n].0.1 < r.r1);
+                    let last = entries.partition_point(|&n| jobs[n].0.1 <= r.r2);
+                    entries[first..last].iter().copied().all(&mut visit)
+                }) {
+                    break;
+                }
+            }
+        }
+        // Only names known to collide can have inherited an obsolete binding.
+        check.dirty.extend((0..jobs.len()).filter(|&n| reads(n, &ids)).map(|n| jobs[n].0));
     }
 
     /// The package supplies the calculation declaration and any cells marked calculate-always.

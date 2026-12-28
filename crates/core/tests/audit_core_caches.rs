@@ -643,3 +643,336 @@ fn declared_cache_bounds_lexical_shadow_checks_for_whole_column_inputs() {
         assert_eq!(plan, OpenRecalc::Dirty(vec![(0, 100_000, 1)]));
     }
 }
+
+#[test]
+fn declared_cache_rechecks_lexical_names_in_saved_xlsx_syntax() {
+    use sheetcore::formula::deps::OpenRecalc;
+    let dir = tempfile::tempdir().unwrap();
+    for (case, expr) in ["=LET(Rate,999,B1)", "=LAMBDA(Rate,B1)(999)"]
+        .into_iter()
+        .enumerate()
+    {
+        let path = dir.path().join(format!("colliding-name-{case}.xlsx"));
+        let mut wb = Workbook::new_blank();
+        wb.names.push(("Rate".into(), None, "5".into()));
+        for (col, text, old) in [
+            (0, expr, 1998.0),
+            (1, "=Rate*2", 1998.0),
+            (2, "=B1+1", 1999.0),
+        ] {
+            set_f(&mut wb, 0, 0, col, text);
+            wb.sheets[0].set_formula_cache(0, col, Value::Number(old));
+        }
+        sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+        // Reproduce a producer claiming a complete calculation, leaving the
+        // serialized parameter prefixes and every old cached result intact.
+        let xml = String::from_utf8(sheetcore::xlsx::read_part(&path, "xl/workbook.xml").unwrap())
+            .unwrap();
+        let start = xml.find("<calcPr ").unwrap();
+        let end = start + xml[start..].find("/>").unwrap() + 2;
+        let mut declared = xml;
+        declared.replace_range(start..end, r#"<calcPr calcId="191029"/>"#);
+        sheetcore::patch::append_entry(&path, "xl/workbook.xml", declared.as_bytes()).unwrap();
+        let (mut wb, diag) = sheetcore::xlsx::load_diag(&path).unwrap();
+        assert!(
+            diag.open_formula_cache.declared_current
+                && diag.open_formula_cache.dirty_formulas.is_empty()
+        );
+        assert!(!wb.calc_pending && !wb.calc_manual);
+        assert_eq!(wb.sheet(0).value(0, 1), Value::Number(1998.0));
+        let (deps, plan) = Deps::plan_loaded_formula_cache(&wb, vec![]);
+        assert_eq!(
+            plan,
+            OpenRecalc::Dirty(vec![(0, 0, 1)]),
+            "{:?}",
+            wb.sheet(0).get(0, 0)
+        );
+        let OpenRecalc::Dirty(seeds) = plan else {
+            unreachable!()
+        };
+        assert_eq!(formula::recalc_dirty(&mut wb, &deps, &seeds), 3);
+        for (col, result) in [(0, 10.0), (1, 10.0), (2, 11.0)] {
+            assert_eq!(wb.sheet(0).value(0, col), Value::Number(result), "{expr}");
+        }
+    }
+}
+
+fn a09_apply_open_plan(wb: &mut Workbook) -> (&'static str, usize) {
+    use sheetcore::formula::deps::OpenRecalc;
+    assert!(!wb.calc_manual && !wb.calc_pending && !wb.load_incomplete);
+    let (mut deps, plan) = Deps::plan_loaded_formula_cache(wb, Vec::new());
+    match plan {
+        OpenRecalc::Reuse => ("reuse", 0),
+        OpenRecalc::Dirty(seeds) => {
+            formula::recalc_dirty(wb, &deps, &seeds);
+            deps.mark_computed_baseline(wb);
+            ("dirty", seeds.len())
+        }
+        OpenRecalc::Full => {
+            formula::recalc_all_force(wb);
+            ("full", 0)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum A09IndirectInput {
+    Literal,
+    Alias,
+    Cell,
+}
+
+fn a09_indirect_owner(qualified: bool) {
+    a09_check_indirect_input(A09IndirectInput::Literal, qualified);
+}
+
+fn a09_check_indirect_input(input: A09IndirectInput, qualified: bool) {
+    for reverse in [false, true] {
+        for indexed in [false, true] {
+            let mut wb = name_scope_fixture(reverse, indexed);
+            let target = if qualified { "First!Rate" } else { "Rate" };
+            let expr = match input {
+                A09IndirectInput::Literal => format!(r#"INDIRECT("{target}")*2"#),
+                A09IndirectInput::Alias => {
+                    // The alias itself is unambiguous. Only its definition can bind the wrong Rate.
+                    wb.names.push(("RateAlias".into(), None, target.into()));
+                    r#"INDIRECT("RateAlias")*2"#.to_string()
+                }
+                A09IndirectInput::Cell => {
+                    set_txt(&mut wb, 0, 0, 3, target);
+                    "INDIRECT(First!$D$1)*2".to_string()
+                }
+            };
+            assert_eq!(wb.names.len() > 4, indexed);
+            let definition = wb
+                .names
+                .iter_mut()
+                .find(|(name, owner, _)| name == "GlobalDoubleRate" && owner.is_none())
+                .unwrap();
+            definition.2 = expr;
+            // First!B3 directly reads the local 99, Second!B3 reads the global 10.
+            // The old producer cached 198 at First!B4 in both cases.
+            let old_second = if qualified { 198.0 } else { 20.0 };
+            for (si, local, old) in [(0, 99.0, 198.0), (1, 10.0, old_second)] {
+                set_f(&mut wb, si, 3, 2, "=B4+1");
+                for (r, c, value) in [(2, 1, local), (3, 1, old), (3, 2, old + 1.0)] {
+                    wb.sheets[si].set_formula_cache(r, c, Value::Number(value));
+                }
+            }
+            let values = |book: &Workbook| {
+                [0, 1].map(|si| [(2, 1), (3, 1), (3, 2)].map(|(r, c)| book.sheet(si).value(r, c)))
+            };
+            let expected = |first: f64, second: f64| {
+                [
+                    [99.0, first, first + 1.0].map(Value::Number),
+                    [10.0, second, second + 1.0].map(Value::Number),
+                ]
+            };
+            let before = values(&wb);
+            assert_eq!(before, expected(198.0, old_second));
+            let plan = a09_apply_open_plan(&mut wb);
+            let opened = values(&wb);
+            formula::recalc_all_force(&mut wb);
+            let forced = values(&wb);
+            eprintln!(
+                "input={input:?} target={target} reverse={reverse} indexed={indexed} before={before:?} plan={plan:?} opened={opened:?} forced={forced:?}"
+            );
+            let correct = if qualified { 198.0 } else { 20.0 };
+            assert_eq!(
+                forced,
+                expected(correct, correct),
+                "F9 for {input:?} {target}"
+            );
+            assert_eq!(
+                opened, forced,
+                "automatic open disagrees with F9 for {input:?} {target}, plan={plan:?}"
+            );
+            if !qualified {
+                assert_ne!(plan.0, "reuse", "{input:?} {target}");
+            } else if !matches!(input, A09IndirectInput::Cell) {
+                // A statically explicit sheet cannot capture the caller's Rate.
+                // For computed text this check permits conservative recalculation.
+                assert_eq!(plan, ("reuse", 0), "{input:?} {target}");
+            }
+        }
+    }
+}
+
+#[test]
+fn declared_cache_indirect_alias_walks_the_aliased_definition_before_reuse() {
+    for qualified in [true, false] {
+        a09_check_indirect_input(A09IndirectInput::Alias, qualified);
+    }
+}
+
+#[test]
+fn declared_cache_indirect_cell_text_rechecks_a_possible_definition_shadow() {
+    for qualified in [true, false] {
+        a09_check_indirect_input(A09IndirectInput::Cell, qualified);
+    }
+}
+
+#[test]
+fn declared_cache_indirect_in_global_definition_rechecks_shadow_and_downstream() {
+    a09_indirect_owner(false);
+}
+
+#[test]
+fn declared_cache_indirect_explicit_sheet_keeps_local_rate_on_both_sheets() {
+    a09_indirect_owner(true);
+}
+
+// Same producer difference as completed_xlsx_refreshes_shadowed_name_and_downstream_without_forcing_ordinary_names.
+// A spreadsheet without TEXTBEFORE legitimately stored 99, while a forced recalculation gives 10.
+const A09_LEGACY_TAX: &str = r#"IFERROR(LEN(_xlfn.TEXTBEFORE("0123456789 x"," ")),99)"#;
+
+#[test]
+fn declared_cache_lexical_shadow_rechecks_matching_reader_but_keeps_unrelated_named_input() {
+    for matching in [true, false] {
+        let mut wb = Workbook::new_blank();
+        wb.names.extend([
+            ("CodeRate".into(), None, "5".into()),
+            ("Tax".into(), None, A09_LEGACY_TAX.into()),
+        ]);
+        let input = if matching { "=CodeRate" } else { "=Tax" };
+        let old = if matching { 999.0 } else { 99.0 };
+        for (col, formula_text, cached) in [
+            (0, "=LET(CodeRate,999,B1+CodeRate-999)", old),
+            (1, input, old),
+            (2, "=A1+B1", old * 2.0),
+        ] {
+            set_f(&mut wb, 0, 0, col, formula_text);
+            wb.sheets[0].set_formula_cache(0, col, Value::Number(cached));
+        }
+        let row = |b: &Workbook| [0, 1, 2].map(|c| b.sheet(0).value(0, c));
+        let expected = |n: f64| [n, n, n * 2.0].map(Value::Number);
+        let before = row(&wb);
+        assert_eq!(before, expected(old));
+        let plan = a09_apply_open_plan(&mut wb);
+        let opened = row(&wb);
+        formula::recalc_all_force(&mut wb);
+        let forced = row(&wb);
+        eprintln!(
+            "input={input} before={before:?} plan={plan:?} opened={opened:?} forced={forced:?}"
+        );
+        assert_eq!(forced, expected(if matching { 5.0 } else { 10.0 }));
+        assert_eq!(
+            opened,
+            expected(if matching { 5.0 } else { 99.0 }),
+            "input={input}, plan={plan:?}"
+        );
+        if !matching {
+            assert_eq!(plan, ("reuse", 0));
+        }
+    }
+}
+
+#[test]
+fn declared_cache_let_input_observes_only_bindings_live_at_the_reference() {
+    // Use a fresh book per case. Otherwise the real dirty B1 in a positive
+    // case could hide the unnecessary recalculation in the initializer control.
+    for (expr, shadow_live) in [
+        ("=LET(CodeRate,999,B1+CodeRate-999)", true),
+        ("=LET(CodeRate,999,saved,B1,saved+CodeRate-999)", true),
+        ("=LET(CodeRate,B1,CodeRate)", false),
+        ("=LET(saved,B1,CodeRate,999,saved+CodeRate-999)", false),
+    ] {
+        let mut wb = Workbook::new_blank();
+        wb.names
+            .push(("CodeRate".into(), None, A09_LEGACY_TAX.into()));
+        let old = if shadow_live { 999.0 } else { 99.0 };
+        for (col, text, cached) in [
+            (0, expr, old),
+            (1, "=CodeRate", old),
+            (2, "=A1+B1", old * 2.0),
+        ] {
+            set_f(&mut wb, 0, 0, col, text);
+            wb.sheets[0].set_formula_cache(0, col, Value::Number(cached));
+        }
+        let row = |b: &Workbook| [0, 1, 2].map(|c| b.sheet(0).value(0, c));
+        let expected = |n: f64| [n, n, n * 2.0].map(Value::Number);
+        let before = row(&wb);
+        assert_eq!(before, expected(old));
+        let plan = a09_apply_open_plan(&mut wb);
+        let opened = row(&wb);
+        formula::recalc_all_force(&mut wb);
+        let forced = row(&wb);
+        eprintln!(
+            "expr={expr} before={before:?} plan={plan:?} opened={opened:?} forced={forced:?}"
+        );
+        assert_eq!(forced, expected(10.0), "F9 for {expr}");
+        if shadow_live {
+            assert_eq!(opened, forced, "{expr}, plan={plan:?}");
+            assert_eq!(plan, ("dirty", 1), "{expr}");
+        } else {
+            assert_eq!(opened, before, "{expr}, plan={plan:?}");
+            assert_eq!(plan, ("reuse", 0), "{expr}");
+        }
+    }
+}
+
+fn a09_adjacent_column_fixture(two_ranges: bool) {
+    let mut wb = Workbook::new_blank();
+    wb.names.extend([
+        ("CodeRate".into(), None, "5".into()),
+        ("Tax".into(), None, A09_LEGACY_TAX.into()),
+    ]);
+    set_num(&mut wb, 0, 0, 1, 7.0);
+    set_num(&mut wb, 0, 1, 1, 2.0);
+    let (adjacent, expr) = if two_ranges {
+        (4, "=LET(CodeRate,999,SUM(B:B)+SUM(D:D)+CodeRate-999)")
+    } else {
+        (2, "=LET(CodeRate,999,SUM(B:B)+CodeRate-999)")
+    };
+    set_f(&mut wb, 0, 0, 0, expr);
+    wb.sheets[0].set_formula_cache(0, 0, Value::Number(9.0));
+    let mut populated = 0;
+    for rows in [65_535, 65_536] {
+        for r in populated..rows {
+            let (text, cached) = if r == 0 {
+                ("=Tax", 99.0)
+            } else if two_ranges && r == 1 {
+                // E2 has the colliding spelling but is unreachable. A forced
+                // calculation changes its legitimate producer cache from 104 to 15.
+                ("=CodeRate+Tax", 104.0)
+            } else {
+                ("=CodeRate*2", 10.0)
+            };
+            set_f(&mut wb, 0, r, adjacent, text);
+            wb.sheets[0].set_formula_cache(r, adjacent, Value::Number(cached));
+        }
+        populated = rows;
+        let sample = |b: &Workbook| {
+            [(0, 0), (0, adjacent), (1, adjacent), (rows - 1, adjacent)]
+                .map(|(r, c)| b.sheet(0).value(r, c))
+        };
+        let before = sample(&wb);
+        let witness = if two_ranges { 104.0 } else { 10.0 };
+        assert_eq!(before, [9.0, 99.0, witness, 10.0].map(Value::Number));
+        let plan = a09_apply_open_plan(&mut wb);
+        let opened = sample(&wb);
+        eprintln!("expr={expr} rows={rows} before={before:?} plan={plan:?} opened={opened:?}");
+        if rows == 65_536 {
+            formula::recalc_all_force(&mut wb);
+            let forced = sample(&wb);
+            let forced_witness = if two_ranges { 15.0 } else { 10.0 };
+            eprintln!("expr={expr} rows={rows} forced={forced:?}");
+            assert_eq!(forced, [9.0, 10.0, forced_witness, 10.0].map(Value::Number));
+        }
+        assert_eq!(
+            opened, before,
+            "unrelated cache changed at rows={rows}, plan={plan:?}"
+        );
+        assert_eq!(plan, ("reuse", 0), "rows={rows}");
+    }
+}
+
+#[test]
+fn declared_cache_whole_column_excludes_65536_unrelated_named_formulas_in_adjacent_column() {
+    a09_adjacent_column_fixture(false);
+}
+
+#[test]
+fn declared_cache_two_whole_columns_skip_65536_named_formulas_outside_both_ranges() {
+    a09_adjacent_column_fixture(true);
+}

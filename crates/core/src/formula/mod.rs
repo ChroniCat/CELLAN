@@ -1751,6 +1751,7 @@ impl XLookupSource<'_> {
 
 /// Lowercase lookup index for `wb.names`, replacing O(N) linear scans on workbooks with many names.
 pub(super) struct NameIndex {
+    local_owners: FxHashSet<usize>,
     by_lower: FxHashMap<Box<str>, Vec<(Option<usize>, usize)>>,
 }
 
@@ -1761,11 +1762,15 @@ impl NameIndex {
         }
         let mut by_lower: FxHashMap<Box<str>, Vec<(Option<usize>, usize)>> =
             FxHashMap::with_capacity_and_hasher(wb.names.len(), FxBuildHasher);
+        let mut local_owners = FxHashSet::default();
         for (index, (nm, scope, _)) in wb.names.iter().enumerate() {
+            if let Some(owner) = *scope {
+                local_owners.insert(owner);
+            }
             let key: Box<str> = nm.to_ascii_lowercase().into_boxed_str();
             by_lower.entry(key).or_default().push((*scope, index));
         }
-        Some(Self { by_lower })
+        Some(Self { by_lower, local_owners })
     }
 
     fn entries(&self, name: &str) -> Option<&[(Option<usize>, usize)]> {
