@@ -11,11 +11,10 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub(crate) struct DragFlashGuard {
     pub(crate) original: Arc<Sheet>,
-    pub(super) stamp: DragStamp,
 }
 
 #[derive(Clone, PartialEq)]
-pub(super) struct DragStamp {
+pub(crate) struct DragStamp {
     doc_uid: u64,
     doc_gen: u64,
     sheet_id: u64,
@@ -43,7 +42,7 @@ pub(super) fn supports(sh: &Sheet, rect: (u32, u32, u32, u32), keys: &[(u32, u32
 }
 
 impl DragStamp {
-    pub(super) fn capture(sh: &Sheet, doc_uid: u64, doc_gen: u64) -> Self {
+    pub(crate) fn capture(sh: &Sheet, doc_uid: u64, doc_gen: u64) -> Self {
         Self {
             doc_uid,
             doc_gen,

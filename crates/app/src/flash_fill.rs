@@ -318,6 +318,41 @@ impl FlashFillSession {
         (self.rect.0..=self.rect.2).contains(&row)
     }
 
+    // Matching rendered text is insufficient. A formula, an inline rich run,
+    // or a peer's replacement is no longer a result of the original fill.
+    fn local_literal<'a>(
+        sh: &'a Sheet,
+        row: u32,
+        col: u32,
+        local: &impl Fn(u32, u32) -> bool,
+    ) -> Option<std::borrow::Cow<'a, Cell>> {
+        if sh.hidden_rows.contains(&row)
+            || sh.hidden_rows_user.contains(&row)
+            || !local(row, col)
+            || sh.rich.contains_key(&(row, col))
+            || sh.has_source_character_data(row, col)
+        {
+            return None;
+        }
+        let state = sh.input_state(row, col);
+        (state.origin == InputOrigin::Literal).then_some(state.input).flatten()
+    }
+
+    pub fn current_results(&self, sh: &Sheet, local: impl Fn(u32, u32) -> bool) -> Vec<(u32, u32)> {
+        let mut cells = vec![];
+        for column in self.columns() {
+            let c = column.dst_col;
+            for (row, cell, sid) in &column.filled {
+                if Self::local_literal(sh, *row, c, &local).as_deref() == Some(cell)
+                    && sh.style_of(*row, c) == *sid
+                {
+                    cells.push((*row, c));
+                }
+            }
+        }
+        cells
+    }
+
     pub fn coordinates(&self, results: bool) -> Vec<(u32, u32)> {
         let mut cells = vec![];
         for s in self.columns() {
@@ -583,20 +618,13 @@ impl FlashFillSession {
         };
         for (row, cell, sid) in filled {
             let row = *row;
-            if allowed.as_ref().is_some_and(|a| !a.contains(&row))
-                || sh.hidden_rows.contains(&row)
-                || sh.hidden_rows_user.contains(&row)
-                || !local(row, c)
-                || sh.rich.contains_key(&(row, c))
-                || sh.has_source_character_data(row, c)
-            {
+            if allowed.as_ref().is_some_and(|a| !a.contains(&row)) {
                 continue;
             }
-            let state = sh.input_state(row, c);
-            if state.origin != InputOrigin::Literal {
+            let Some(literal) = Self::local_literal(sh, row, c, &local) else {
                 continue;
-            }
-            if state.input.as_deref() == Some(cell) {
+            };
+            if literal.as_ref() == cell {
                 if !retry_only && sh.style_of(row, c) == *sid {
                     overwrite.insert(row);
                 }

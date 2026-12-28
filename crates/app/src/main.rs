@@ -3358,10 +3358,13 @@ impl SheetApp {
                     zh_preview_variant: init_zh_variant,
                     proof_dlg: false,
                     proof_list: Vec::new(),
+                    proof_scope: None,
+                    proof_revision: 0,
                     proof_rules: sheetcore::proof::ProofRules::default(),
                     proof_only_sel: false,
                     a11y_open: false,
                     a11y_list: Vec::new(),
+                    a11y_scan_stamp: None,
                 },
                 security: SecurityDialogsState {
                     protect_dlg: None,
@@ -13738,7 +13741,11 @@ impl SheetApp {
                     };
                     (vec![(entry.0, entry.0)], Some(entry))
                 } else {
-                    let points = s.coordinates(matches!(action, Some(Action::Select(true))));
+                    let points = if matches!(action, Some(Action::Select(true))) {
+                        s.current_results(self.wb.sheet(self.sheet_idx), |r, c| self.flash_local_owner(r, c))
+                    } else {
+                        s.coordinates(false)
+                    };
                     if points.is_empty() {
                         return;
                     }

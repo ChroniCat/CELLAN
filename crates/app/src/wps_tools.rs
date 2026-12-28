@@ -2847,9 +2847,8 @@ impl SheetApp {
                 before_declarations,
                 before_dv: before_dv_snap,
                 expected_dv: Some(after_dv),
-                flash_guard: flash_original.map(|original| drag_flash::DragFlashGuard {
-                    original, stamp: self.drag_flash_stamp(),
-                }),
+                stamp: self.drag_flash_stamp(),
+                flash_guard: flash_original.map(|original| drag_flash::DragFlashGuard { original }),
                 popup_open: false,
             });
         }
@@ -2857,15 +2856,15 @@ impl SheetApp {
         true
     }
 
-    fn drag_flash_stamp(&self) -> drag_flash::DragStamp {
+    pub(crate) fn drag_flash_stamp(&self) -> drag_flash::DragStamp {
         drag_flash::DragStamp::capture(self.wb.sheet(self.sheet_idx), self.doc_uid, self.doc_gen)
     }
 
     pub(crate) fn expire_drag_flash_snapshot(&mut self) {
         if let Some(last) = self.editor.last_fill.as_ref()
             && last.sheet_idx == self.sheet_idx
-            && let Some(guard) = last.flash_guard.as_ref()
-            && guard.stamp != self.drag_flash_stamp()
+            && last.flash_guard.is_some()
+            && last.stamp != self.drag_flash_stamp()
             && let Some(last) = self.editor.last_fill.as_mut()
         {
             last.flash_guard = None;
@@ -2877,7 +2876,7 @@ impl SheetApp {
             .filter(|last| last.sheet_idx == self.sheet_idx && last.vertical && last.src_rect.1 == last.src_rect.3)
             .ok_or("请先在单列中纵向拖动填充柄")?;
         let sh = self.wb.sheet(self.sheet_idx);
-        if last.flash_guard.as_ref().is_none_or(|g| g.stamp != self.drag_flash_stamp())
+        if last.flash_guard.is_none() || last.stamp != self.drag_flash_stamp()
             || last.expected_dv.as_deref() != Some(&sh.dv)
             || !self.doc.view.extra_sel.is_empty()
             || self.interaction.selected_sheets.len() > 1
@@ -2939,6 +2938,13 @@ impl SheetApp {
             self.status = "目标数据验证已更改，请重新填充".into();
             return;
         }
+        if lf.stamp != self.drag_flash_stamp() || self.editing.is_some() || self.editor.dv_alert.is_some() {
+            self.status = crate::i18n::pick(
+                "数据或编辑状态已改变，请重新拖动填充柄",
+                "Data or editing state changed. Drag the fill handle again.",
+            ).into();
+            return;
+        }
         let prev_sel = (self.sel, self.sel_end);
         self.sel = (lf.src_rect.0, lf.src_rect.1);
         self.sel_end = (lf.src_rect.2, lf.src_rect.3);
@@ -2971,9 +2977,8 @@ impl SheetApp {
                 before_declarations: lf.before_declarations,
                 before_dv: lf.before_dv,
                 expected_dv: Some(std::sync::Arc::new(self.wb.sheet(si).dv.clone())),
-                flash_guard: lf.flash_guard.map(|guard| drag_flash::DragFlashGuard {
-                    original: guard.original, stamp: self.drag_flash_stamp(),
-                }),
+                stamp: self.drag_flash_stamp(),
+                flash_guard: lf.flash_guard,
                 popup_open: false,
             });
         }

@@ -1537,10 +1537,13 @@ pub(crate) struct ReviewDialogsState {
     pub(crate) zh_preview_variant: sheetcore::zhconv::Variant,
     pub(crate) proof_dlg: bool,
     pub(crate) proof_list: Vec<sheetcore::proof::ProofIssue>,
+    pub(crate) proof_scope: Option<crate::small_dialogs::review_security::ProofScope>,
+    pub(crate) proof_revision: u64,
     pub(crate) proof_rules: sheetcore::proof::ProofRules,
     pub(crate) proof_only_sel: bool,
     pub(crate) a11y_open: bool,
     pub(crate) a11y_list: Vec<sheetcore::a11y::Issue>,
+    pub(crate) a11y_scan_stamp: Option<u64>,
 }
 
 /// 8i. 保护、加密口令与数字签名对话框状态（7 字段）。
@@ -1694,8 +1697,10 @@ impl DialogsState {
         self.review.zh_preview.clear();
         self.review.proof_dlg = false;
         self.review.proof_list.clear();
+        self.review.proof_scope = None;
         self.review.a11y_open = false;
         self.review.a11y_list.clear();
+        self.review.a11y_scan_stamp = None;
 
         self.security.protect_dlg = None;
         self.security.modify_password_prompt = None;
