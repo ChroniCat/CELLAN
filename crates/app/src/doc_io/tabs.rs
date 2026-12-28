@@ -3005,6 +3005,7 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
             return;
         };
         idx = new_idx;
+        host.remember_closing_picks(idx);
         let (c, a) = host.io_mut();
         c.workspace
             .split_grids

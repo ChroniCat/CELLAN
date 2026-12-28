@@ -672,30 +672,9 @@ fn build_fresh_package_xmls(
             if name == crate::patch::MANUAL_HIDDEN_NAME {
                 continue;
             }
-            let body = crate::patch::stored_name_formula(text, &formula_names);
-            let hidden_attr = if wb.is_name_hidden(name, *local) {
-                " hidden=\"1\""
-            } else {
-                ""
-            };
-            match local {
-                Some(i) => {
-                    let _ = write!(
-                        defs,
-                        "<definedName name=\"{}\" localSheetId=\"{i}\"{hidden_attr}>{}</definedName>",
-                        crate::xml_text::attr(name),
-                        crate::xml_text::text(&body)
-                    );
-                }
-                None => {
-                    let _ = write!(
-                        defs,
-                        "<definedName name=\"{}\"{hidden_attr}>{}</definedName>",
-                        crate::xml_text::attr(name),
-                        crate::xml_text::text(&body)
-                    );
-                }
-            }
+            crate::patch::append_user_name_xml(
+                &mut defs, "", name, *local, text, wb.is_name_hidden(name, *local), &formula_names,
+            );
         }
         let manual_hidden: BTreeMap<String, Vec<(u32, u32)>> = crate::patch::manual_hidden_payload(wb);
         if !manual_hidden.is_empty() {

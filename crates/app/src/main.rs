@@ -962,7 +962,7 @@ pub(crate) struct FnWizard {
     /// 打开向导时的原始目标格，拾取完区域后还原，防止覆写源格
     orig_sel: (u32, u32),
     /// 向导拾取期间记录的外部工作簿名 → `doc_uid` 精确映射（确认插入公式后保留给提交阶段注册链接）
-    picked_books: std::collections::HashMap<String, u64>,
+    picked_books: std::collections::HashMap<String, doc_io::xlinks::PickedBook>,
     /// 编辑已有公式打开向导时，当前函数调用在缓冲里的字符区间 `[start, end)`，确认时原地替换避免重复拼接
     replace_span: Option<(usize, usize)>,
 }
@@ -8985,7 +8985,7 @@ impl SheetApp {
         loop {
             let key = sheetcore::path_norm::normalize_nfc(&label).to_lowercase();
             let occupied = match self.editor.edit_picked_books.get(&key) {
-                Some(uid) => *uid != self.doc_uid,
+                Some(pick) => pick.uid != self.doc_uid,
                 None => origin.is_some_and(|doc| {
                     // A previous operand may already use the one display name
                     // from the original document, even before the first pick.
@@ -9007,7 +9007,7 @@ impl SheetApp {
         if !self.is_on_edit_origin_doc() {
             let book = self.picked_book_label();
             let key = sheetcore::path_norm::normalize_nfc(&book).to_lowercase();
-            self.editor.edit_picked_books.insert(key, self.doc_uid);
+            self.editor.edit_picked_books.insert(key, self.doc_uid.into());
         }
     }
 
@@ -21495,8 +21495,30 @@ impl doc_io::DocIoHost for SheetApp {
     ) -> Option<(Option<(usize, u32, u32)>, Option<(usize, u32, u32)>)> {
         self.editor.edit_origin_locks.take()
     }
-    fn edit_picked_book_uid(&self, name_lower: &str) -> Option<u64> {
-        self.editor.edit_picked_books.get(name_lower).copied()
+    fn edit_picked_book(&self, name_lower: &str) -> Option<&doc_io::xlinks::PickedBook> {
+        self.editor.edit_picked_books.get(name_lower)
+    }
+
+    fn remember_closing_picks(&mut self, idx: usize) {
+        use doc_io::xlinks::PickedBook;
+        let Some(TabSlot::Parked(source)) = self.workspace.tabs.get(idx) else { return; };
+        let tasks = &source.core.tasks;
+        let calc = &source.state.calc;
+        if tasks.open_rx.is_some() || tasks.saving.is_some() || tasks.has_unfinished_edit()
+            || tasks.has_pending_calculation(calc.bg_recalc_rx.is_some())
+            || calc.parked_pivot.is_some() || !calc.waiting_undo.is_empty()
+        {
+            return;
+        }
+        let uid = source.core.doc_uid;
+        let wb = &source.core.wb;
+        if let Some(ed) = &self.editing {
+            PickedBook::remember_closing_source(&mut self.editor.edit_picked_books, &ed.buf, uid, wb);
+        }
+        if let Some(w) = self.dialogs.formula.fn_wizard.as_mut() {
+            let text = w.as_formula();
+            PickedBook::remember_closing_source(&mut w.picked_books, &text, uid, wb);
+        }
     }
     fn wiz_pick_active(&self) -> bool { self.editor.wiz_pick.is_some() }
     fn fn_wizard_orig_doc_uid(&self) -> Option<u64> {

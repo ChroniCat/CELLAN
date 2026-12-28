@@ -439,3 +439,70 @@ fn offset_empty_sources_differ_from_invalid_or_out_of_sheet_references() {
         assert!(!validate_wb(&wb, 0, &dv, &v, 1, 2, |_, _, _| unreachable!()), "{expr}");
     }
 }
+
+#[test]
+fn list_name_relative_axes_survive_fresh_and_patched_xlsx_with_fixed_cell_calls() {
+    use crate::{formula::recalc_all_force, xlsx};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("validation-names.xlsx");
+    let mut wb = book();
+    put(&mut wb.sheets[0], 0, 1, "右甲");
+    put(&mut wb.sheets[0], 1, 1, "右乙");
+    let rules = [
+        ("RelativeList", "$A1", ["甲", "甲", "乙", "乙"]),
+        ("Across", "A$1", ["甲", "右甲", "甲", "右甲"]),
+        ("Either", "A1", ["甲", "右甲", "乙", "右乙"]),
+        ("Locked", "$A$1", ["甲"; 4]),
+        ("LocalList", "$A1", ["甲", "甲", "乙", "乙"]),
+    ];
+    for (i, (name, address, _)) in rules.iter().enumerate() {
+        let c = 2 + i as u32 * 2;
+        wb.names.push((name.to_string(), (*name == "LocalList").then_some(0), format!("=OFFSET({address},0,0)")));
+        let mut validation = rule(&format!("={name}"));
+        validation.ranges = vec![(1, c, 2, c + 1), (5, c, 6, c + 1)];
+        wb.sheets[0].dv.push(validation);
+        crate::formula::set_formula(
+            &mut wb.sheets[0], 9, c, &format!("={name}"), crate::formula::FValue::Empty,
+        );
+    }
+    wb.sheets[0].dv_dirty = true;
+    wb.names_dirty = true;
+    for step in 0..=2 {
+        recalc_all_force(&mut wb);
+        for (i, (name, _, expected)) in rules.iter().enumerate() {
+            let col = 2 + i as u32 * 2;
+            let dv = find(&wb.sheet(0).dv, 1, col).unwrap();
+            assert_eq!(dv.f1.trim_start_matches('='), *name);
+            assert_eq!(wb.sheet(0).value(9, col), Value::Text("甲".into()), "step {step}, {name}");
+            let mut scan = ListMembership::new(&wb, 0, dv);
+            for start in [1, 5] {
+                for (offset, want) in expected.iter().enumerate() {
+                    let (r, c) = (start + offset as u32 / 2, col + offset as u32 % 2);
+                    let items = list_items_wb(&wb, 0, dv, r, c).unwrap();
+                    assert_eq!(items, [*want], "step {step} {name} at {r},{c} {:?}", wb.names);
+                    for s in ["甲", "乙", "右甲", "右乙"] {
+                        let v = Value::Text(s.into());
+                        assert_eq!(scan.contains(&v, r, c), Some(s == *want), "{name} {r},{c}");
+                        assert_eq!(
+                            validate_wb(&wb, 0, dv, &v, r, c, |_, _, _| unreachable!()),
+                            s == *want, "step {step} {name} at {r},{c}",
+                        );
+                    }
+                }
+            }
+        }
+        eprintln!("step={step} names={:?} validation passed for 5 names x 8 cells", wb.names);
+        if step < 2 {
+            if step == 1 {
+                wb.names.push(("SecondaryName".into(), None, "42".into()));
+                wb.names_dirty = true;
+                wb.dirty = true;
+            }
+            xlsx::save_atomic(&path, &wb).unwrap();
+            let xml = String::from_utf8(crate::fixups::read_part_file(&path, "xl/workbook.xml").unwrap()).unwrap();
+            assert!(xml.contains("OFFSET(!$A$1,0,0)"), "{xml}");
+            wb = xlsx::load(&path).unwrap();
+            assert_eq!(wb.names.len(), 5 + step);
+        }
+    }
+}

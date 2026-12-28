@@ -788,8 +788,8 @@ pub(crate) struct EditorSessionState {
     pub(crate) edit_sel: Option<(u32, u32)>,
     /// 跨工作簿点选引用切离编辑原文档时暂存的本机协作锁 `(my_lock, requested_lock)`
     pub(crate) edit_origin_locks: Option<(Option<(usize, u32, u32)>, Option<(usize, u32, u32)>)>,
-    /// 本次公式编辑期间点选过的外部工作簿名称（小写）→ 源标签页 `doc_uid`
-    pub(crate) edit_picked_books: HashMap<String, u64>,
+    /// 当前草稿点选标签（小写）→ 源标签页身份，关闭时仅留本次所需的可核对值
+    pub(crate) edit_picked_books: HashMap<String, crate::doc_io::xlinks::PickedBook>,
     /// UI-11.3：编辑公式时点选单元格建立的引用框
     pub(crate) pick_rect: Option<(u32, u32, u32, u32)>,
     /// UI-11.5：拖动拾取引用时的锚点与文本区间
