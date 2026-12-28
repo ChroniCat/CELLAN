@@ -20,17 +20,17 @@ impl SheetApp {
         let rows = surface.view.y.axis;
         // UI-11.5：仅当公式光标位于合法引用槽位（或活跃点选态）时，按行号/列标才插入整行/整列引用；
         // 光标在完整公式末尾等非取引用位置时，交由下方提交并转移焦点逻辑处理（对齐 Excel）。
-        let ctrl_held_now = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
-        let can_pick_formula_ref = self.can_mouse_pick_formula_ref(ctrl_held_now);
+        let press = ui.input(|i| primary_button(i, true));
+        let mods = press.map(|(_, m)| m).unwrap_or_else(|| ui.input(|i| i.modifiers));
+        let can_pick_formula_ref = self.can_mouse_pick_formula_ref(mods.command || mods.ctrl);
         let mut header_ref_done = false;
         if grid_input_enabled
             && !self.chrome.dialog_modal
             && !self.chrome.palette_open
             && !self.chrome.file_menu_open
             && can_pick_formula_ref
-            && ui.input(|i| i.pointer.primary_pressed())
         {
-            if let Some(p) = ui.ctx().input(|i| i.pointer.press_origin()) {
+            if let Some((p, _)) = press {
                 let over_overlay = self.interaction.ctx_rects.iter().any(|r| r.contains(p))
                     || ui_kit::pointer_over_floating_window(ctx, p)
                     || (self.editing.is_some() && pointer_over_formula_help(ctx, p))
@@ -47,7 +47,7 @@ impl SheetApp {
                     } else {
                         view.y.index_at(p.y)
                     };
-                    let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
+                    let (shift, ctrl) = (mods.shift, mods.command || mods.ctrl);
                     if shift
                         && self.editor.pick_header_axis.is_some_and(|(was_col, _)| was_col == is_col)
                         && self.editor.pick_span.is_some()
@@ -131,7 +131,7 @@ impl SheetApp {
             && self.editor.pick_drag == FormulaPickDrag::Header
             && self.editor.pick_header_axis.is_some()
             && self.editor.pick_span.is_some()
-            && ui.input(|i| i.pointer.primary_down() && !i.pointer.primary_pressed())
+            && ui.input(|i| i.pointer.primary_released() || (i.pointer.primary_down() && !i.pointer.primary_pressed()))
         {
             let (is_col, anchor) = self.editor.pick_header_axis.unwrap();
             let pressed_in_hdr = ui.ctx().input(|i| i.pointer.press_origin()).is_some_and(|op| {
@@ -146,8 +146,9 @@ impl SheetApp {
                         view.in_row_header(op)
                     }
             });
-            if pressed_in_hdr {
-                if let Some(p) = ui.ctx().pointer_interact_pos() {
+            let released = ui.input(primary_release).map(|(p, _)| p);
+            if pressed_in_hdr || released.is_some() {
+                if let Some(p) = released.or_else(|| ui.ctx().pointer_interact_pos()) {
                     if resp.rect.contains(p) {
                         let cur = if is_col {
                             let x = p.x.clamp(origin.x + head_w + 1.0, (origin.x + avail.x - 1.0).max(origin.x + head_w + 1.0));
@@ -174,7 +175,7 @@ impl SheetApp {
                             .ctx()
                             .input(|i| i.pointer.press_origin())
                             .is_none_or(|op| op.distance(p) >= GRID_DRAG_SELECT_DEADZONE_PX);
-                        if lo != hi || past_deadzone {
+                        if released.is_none() && (lo != hi || past_deadzone) {
                             let hud_kind = if is_col {
                                 headers::SelectionDragHudKind::WholeCols {
                                     cols: hi - lo + 1,
@@ -191,67 +192,6 @@ impl SheetApp {
                                     ),
                                     deselect: false,
                                 }
-                            };
-                            headers::paint_selection_drag_hud(ctx, p, hud_kind);
-                        }
-                    }
-                }
-            }
-        }
-
-        // UI-11.5：按住拖动 = 把引用扩成「锚点:当前格」，原地改写上次插入的那串。
-        // 仅允许由本轮网格单元格有效按下（非编辑框/非浮层）启动的 `FormulaPickDrag::Cells` 会话扩选，
-        // 防止框选结束后再点击输入框或括号内文字时穿透命中输入框下方单元格。
-        let pick_is_whole_axis = self
-            .editor.pick_rect
-            .is_some_and(|(r1, c1, r2, c2)| (r1 == 0 && r2 == 1_048_575) || (c1 == 0 && c2 == 16_383));
-        if grid_input_enabled
-            && !pick_is_whole_axis
-            && self.editor.pick_drag == FormulaPickDrag::Cells
-            && self.editor.pick_anchor.is_some()
-            && self.editor.pick_span.is_some()
-            && editing_formula_for_drag
-            && ui.input(|i| i.pointer.primary_down() && !i.pointer.primary_pressed())
-        {
-            let pressed_in_body = ui.ctx().input(|i| i.pointer.press_origin()).is_some_and(|op| {
-                !editor_hit_rect.is_some_and(|r| r.contains(op))
-                    && !self.interaction.ctx_rects.iter().any(|r| r.contains(op))
-                    && !self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(op))
-                    && !ui_kit::pointer_over_floating_window(ctx, op)
-                    && !pointer_over_formula_help(ctx, op)
-                    && resp.rect.contains(op)
-                    && op.x > origin.x + head_w
-                    && op.y > origin.y + hh
-            });
-            if pressed_in_body {
-                if let Some(p) = ui.ctx().pointer_interact_pos() {
-                    if p.x > origin.x + head_w && p.y > origin.y + hh && resp.rect.contains(p) {
-                        let a = self.editor.pick_anchor.unwrap();
-                        let c = view.x.index_at(p.x);
-                        let r = view.y.index_at(p.y);
-                        let (r, c) = self.caches.cf_inputs.merges.at(r, c)
-                            .map_or((r, c), |(top, left, _, _)| (top, left));
-                        let new_rect = (a.0.min(r), a.1.min(c), a.0.max(r), a.1.max(c));
-                        if self.editor.pick_rect != Some(new_rect) {
-                            // 跨工作簿/跨表拖动时自动补限定符，同表则只写 A1 风格
-                            let label = self.qualify_pick_range(a, (r, c));
-                            if !self.insert_picked_label(&label, false) {
-                                return None;
-                            }
-                            self.editor.pick_rect = Some(new_rect);
-                            self.status = format!("已插入引用 {label}");
-                        }
-                        if new_rect.2 > new_rect.0 || new_rect.3 > new_rect.1 {
-                            let hud_kind = headers::SelectionDragHudKind::Cells {
-                                rows: new_rect.2 - new_rect.0 + 1,
-                                cols: new_rect.3 - new_rect.1 + 1,
-                                visible_rows: headers::cached_axis_visible_count(
-                                    ctx, view.y.axis, new_rect.0, new_rect.2, "sel_hud_vis_r",
-                                ),
-                                visible_cols: headers::cached_axis_visible_count(
-                                    ctx, view.x.axis, new_rect.1, new_rect.3, "sel_hud_vis_c",
-                                ),
-                                deselect: false,
                             };
                             headers::paint_selection_drag_hud(ctx, p, hud_kind);
                         }
@@ -1492,9 +1432,16 @@ impl SheetApp {
             if pressed {
                 self.interaction.cell_move_armed = None;
                 // egui clears press_origin when press and release arrive in the same frame.
-                let press_pos = ui.input(|i| i.pointer.press_origin()).or_else(|| {
-                    (painting && resp.clicked()).then(|| resp.interact_pointer_pos()).flatten()
-                });
+                let press = ui.input(|i| primary_button(i, true));
+                let mods = press.map(|(_, m)| m).unwrap_or_else(|| ui.input(|i| i.modifiers));
+                let editing_formula = self.can_mouse_pick_formula_ref(mods.command || mods.ctrl);
+                let press_pos = if editing_formula {
+                    press.map(|(p, _)| p)
+                } else {
+                    ui.input(|i| i.pointer.press_origin()).or_else(|| {
+                        (painting && resp.clicked()).then(|| resp.interact_pointer_pos()).flatten()
+                    })
+                };
                 if let Some(p) = press_pos {
                     let over_overlay = self.interaction.ctx_rects.iter().any(|r| r.contains(p))
                         || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
@@ -1517,9 +1464,7 @@ impl SheetApp {
                     // 选区边框（移动/Ctrl复制单元格）、填充柄、外部下拉触发按钮、文本框、图表、图片：都不抢按下事件；
                     // 按住 Shift 扩展选区时，旧选区外延边框/填充柄热区不得吞掉相邻单元格的点选；
                     // 单独按住 Ctrl 时保留完整填充柄与外框热区，以便直接发起 Ctrl+拖拽（未拖动松手仍回落为 Ctrl 多选）。
-                    let (press_shift, press_ctrl) =
-                        ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
-                    let in_outer_fringe = press_shift && !sel_box.contains(p);
+                    let in_outer_fringe = mods.shift && !sel_box.contains(p);
                     let on_filter_arrow = self
                         .hit_filter_arrow_at(
                             ui,
@@ -1585,7 +1530,6 @@ impl SheetApp {
                     // UI-11.3：仅在公式光标处于合法引用槽位（如 `=`/运算符/左括号/逗号后、有效引用选区或活跃点选态）时，
                     // 点击单元格才建立引用；光标在完整公式末尾（如 `=SUM(A1:A10)|`、`=A1+B1|`）或非引用槽位时，
                     // 与 Excel 一致：直接提交编辑并转移焦点到被点单元格。
-                    let editing_formula = self.can_mouse_pick_formula_ref(press_ctrl);
                     if inside
                         && !on_border
                         && !on_handle
@@ -1597,7 +1541,7 @@ impl SheetApp {
                         let r = view.y.index_at(p.y);
                         let (r, c) = self.caches.cf_inputs.merges.at(r, c)
                             .map_or((r, c), |(top, left, _, _)| (top, left));
-                        let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
+                        let (shift, ctrl) = (mods.shift, mods.command || mods.ctrl);
                         let pick_is_whole_axis = self.editor.pick_rect.is_some_and(|(r1, c1, r2, c2)| {
                             (r1 == 0 && r2 == 1_048_575) || (c1 == 0 && c2 == 16_383)
                         });
@@ -1615,8 +1559,9 @@ impl SheetApp {
                             self.status = format!("已插入引用 {label}");
                         } else {
                             // UI-11.6：跨表取引用时标签带工作表名（Sheet2!A1）；Ctrl+点自动补逗号追加非连续引用
-                            self.insert_pick_reference_with_ctrl(r, c, ctrl);
-                            self.editor.pick_drag = FormulaPickDrag::Cells;
+                            if !self.insert_pick_reference_with_ctrl(r, c, ctrl).is_empty() {
+                                self.editor.pick_drag = FormulaPickDrag::Cells;
+                            }
                         }
                     }
                     // 非引用拾取状态下点按其他单元格先尝试提交草稿：
@@ -1717,6 +1662,69 @@ impl SheetApp {
                 }
             }
         }
+        // UI-11.5：按住拖动 = 把引用扩成「锚点:当前格」，原地改写上次插入的那串。
+        // 仅允许由本轮网格单元格有效按下（非编辑框/非浮层）启动的 `FormulaPickDrag::Cells` 会话扩选，
+        // 防止框选结束后再点击输入框或括号内文字时穿透命中输入框下方单元格。
+        let pick_is_whole_axis = self
+            .editor.pick_rect
+            .is_some_and(|(r1, c1, r2, c2)| (r1 == 0 && r2 == 1_048_575) || (c1 == 0 && c2 == 16_383));
+        if grid_input_enabled
+            && !pick_is_whole_axis
+            && self.editor.pick_drag == FormulaPickDrag::Cells
+            && self.editor.pick_anchor.is_some()
+            && self.editor.pick_span.is_some()
+            && self.editor.wiz_pick.is_none()
+            && self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('='))
+            && ui.input(|i| i.pointer.primary_released() || (i.pointer.primary_down() && !i.pointer.primary_pressed()))
+        {
+            let pressed_in_body = ui.ctx().input(|i| i.pointer.press_origin()).is_some_and(|op| {
+                !editor_hit_rect.is_some_and(|r| r.contains(op))
+                    && !self.interaction.ctx_rects.iter().any(|r| r.contains(op))
+                    && !self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(op))
+                    && !ui_kit::pointer_over_floating_window(ctx, op)
+                    && !pointer_over_formula_help(ctx, op)
+                    && resp.rect.contains(op)
+                    && op.x > origin.x + head_w
+                    && op.y > origin.y + hh
+            });
+            let released = ui.input(primary_release).map(|(p, _)| p);
+            if pressed_in_body || released.is_some() {
+                if let Some(p) = released.or_else(|| ui.ctx().pointer_interact_pos()) {
+                    if p.x > origin.x + head_w && p.y > origin.y + hh && resp.rect.contains(p) {
+                        let a = self.editor.pick_anchor.unwrap();
+                        let c = view.x.index_at(p.x);
+                        let r = view.y.index_at(p.y);
+                        let (r, c) = self.caches.cf_inputs.merges.at(r, c)
+                            .map_or((r, c), |(top, left, _, _)| (top, left));
+                        let new_rect = (a.0.min(r), a.1.min(c), a.0.max(r), a.1.max(c));
+                        if self.editor.pick_rect != Some(new_rect) {
+                            // 跨工作簿/跨表拖动时自动补限定符，同表则只写 A1 风格
+                            let label = self.qualify_pick_range(a, (r, c));
+                            if !self.insert_picked_label(&label, false) {
+                                return;
+                            }
+                            self.editor.pick_rect = Some(new_rect);
+                            self.status = format!("已插入引用 {label}");
+                        }
+                        if released.is_none() && (new_rect.2 > new_rect.0 || new_rect.3 > new_rect.1) {
+                            let hud_kind = headers::SelectionDragHudKind::Cells {
+                                rows: new_rect.2 - new_rect.0 + 1,
+                                cols: new_rect.3 - new_rect.1 + 1,
+                                visible_rows: headers::cached_axis_visible_count(
+                                    ctx, view.y.axis, new_rect.0, new_rect.2, "sel_hud_vis_r",
+                                ),
+                                visible_cols: headers::cached_axis_visible_count(
+                                    ctx, view.x.axis, new_rect.1, new_rect.3, "sel_hud_vis_c",
+                                ),
+                                deselect: false,
+                            };
+                            headers::paint_selection_drag_hud(ctx, p, hud_kind);
+                        }
+                    }
+                }
+            }
+        }
+
         let painter_anchor = match self.interaction.grid_press_mode {
             GridPressMode::Replace { anchor } | GridPressMode::ShiftExtend { anchor } => Some(anchor),
             _ => None,

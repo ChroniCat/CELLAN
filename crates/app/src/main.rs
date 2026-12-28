@@ -9586,6 +9586,13 @@ impl SheetApp {
         if !ed.buf.starts_with('=') {
             return false;
         }
+        if let Some(mut drag) = ed.reference_resize.take() {
+            let Some(caret) = drag.cycle_locks(&mut ed.buf) else { return false };
+            ed.caret = caret;
+            ed.caret_override = Some(caret);
+            ed.reference_resize = Some(drag);
+            return true;
+        }
         if let Some(span) = self.editor.pick_span {
             if ed.caret >= span.0 && ed.caret <= span.1 {
                 if let Some(new_span) = cycle_formula_ref_span(&mut ed.buf, span) {

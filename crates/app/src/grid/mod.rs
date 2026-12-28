@@ -36,13 +36,17 @@ use super::*;
 /// The release may arrive in the same frame as the last pointer motion.
 /// Use its own position and modifiers, not a later hover or a key-up.
 pub(crate) fn primary_release(input: &egui::InputState) -> Option<(egui::Pos2, egui::Modifiers)> {
-    if !input.pointer.primary_released() {
+    primary_button(input, false)
+}
+
+fn primary_button(input: &egui::InputState, down: bool) -> Option<(egui::Pos2, egui::Modifiers)> {
+    if !(if down { input.pointer.primary_pressed() } else { input.pointer.primary_released() }) {
         return None;
     }
     input.events.iter().find_map(|event| match event {
         egui::Event::PointerButton {
-            button: egui::PointerButton::Primary, pressed: false, pos, modifiers,
-        } => Some((*pos, *modifiers)),
+            button: egui::PointerButton::Primary, pressed, pos, modifiers,
+        } if *pressed == down => Some((*pos, *modifiers)),
         _ => None,
     })
 }
@@ -1092,7 +1096,8 @@ impl SheetApp {
         if !ui.input(|i| i.pointer.any_down()) {
             self.interaction.drag_cancelled_until_release = false;
         }
-        if role != GridLayer::Comparison && !ui.input(|i| i.pointer.primary_down()) {
+        // The originating view must process the end of the gesture before releasing its anchor.
+        if role != GridLayer::Comparison && !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
             self.editor.pick_drag = FormulaPickDrag::None;
         }
         if role != GridLayer::Comparison && self.chrome.dialog_modal {
@@ -3869,6 +3874,9 @@ impl SheetApp {
                             self.editor.pick_span = None;
                             self.editor.pick_drag = FormulaPickDrag::None;
                         }
+                    }
+                    if ed.reference_resize.as_ref().is_some_and(|drag| !drag.still_matches(&ed.buf)) {
+                        ed.reference_resize = None;
                     }
                     if let Some(drag) = ed.reference_resize.as_mut() {
                         resizing_reference = true;

@@ -3368,6 +3368,7 @@ mod input_command_gestures {
         let _session = UiSession::new();
         for (label, formula, total) in [
             ("grid", "=SUM(B1:D1)", 100.), ("tap", "=SUM(B1)", 10.),
+            ("grid-fast", "=SUM(B1:D1)", 100.), ("column-fast", "=SUM(B:D)", 100.),
             ("columns", "=SUM(B:D)", 100.), ("column-tap", "=SUM(B:B)", 10.),
         ] {
             for joined in [false, true] {
@@ -3404,6 +3405,10 @@ mod input_command_gestures {
                         let _ = w.frame(vec![start]);
                         let _ = w.frame(vec![up]);
                     }
+                } else if label.ends_with("fast") {
+                    let mut events = vec![start, Event::PointerMoved(d), button(d, false, Modifiers::NONE)];
+                    if joined { events.push(Event::PointerMoved(c)); }
+                    let _ = w.frame(events);
                 } else {
                     let _ = w.frame(vec![start]);
                     w.pointer(c, Primary, None);
