@@ -26,7 +26,7 @@ use crate::formula_edit::references::{insert_reference, range_label, ref_spans, 
 use crate::formula_edit::{
     FormulaHelp, FormulaHelpKeyOutcome, SmartEditOutcome, analyze_formula_parens,
     clear_formula_help_rect, draw_formula_help, formula_expects_ref_at_caret,
-    formula_help_at_with_recent, formula_help_keys_ext, formula_layout_job_with_caret,
+    formula_help_at_with_recent, formula_layout_job_with_caret,
     intercept_formula_smart_edit, pointer_over_formula_help, sync_text_edit_cursor,
 };
 use crate::net::Net;
@@ -5790,7 +5790,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         let tab_pressed_before_help = ui.ctx().input(|i| i.key_pressed(Key::Tab));
                         if show_suggestions0 && !keys_blocked {
                             if let (Some(h), Some(ed)) = (&help0, host.ctx_mut().editing.as_mut()) {
-                                match formula_help_keys_ext(ui.ctx(), h, &mut ed.complete_idx) {
+                                match crate::formula_edit::editor_help_keys(ui.ctx(), h, ed) {
                                     FormulaHelpKeyOutcome::Accept(idx) => {
                                         pick = Some(idx);
                                     }

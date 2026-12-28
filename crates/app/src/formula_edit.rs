@@ -674,6 +674,28 @@ pub(crate) fn formula_help_keys_ext(
     help: &FormulaHelp,
     selected: &mut usize,
 ) -> FormulaHelpKeyOutcome {
+    ordered_help_keys(ctx, help, selected, false)
+}
+
+pub(crate) fn editor_help_keys(
+    ctx: &egui::Context,
+    help: &FormulaHelp,
+    ed: &mut EditState,
+) -> FormulaHelpKeyOutcome {
+    let explicit = ed.help_navigated_at.as_ref().is_some_and(|(b, c)| *c == ed.caret && *b == ed.buf);
+    let result = ordered_help_keys(ctx, help, &mut ed.complete_idx, explicit);
+    if matches!(result, FormulaHelpKeyOutcome::Navigated) {
+        ed.help_navigated_at = Some((ed.buf.clone(), ed.caret));
+    }
+    result
+}
+
+fn ordered_help_keys(
+    ctx: &egui::Context,
+    help: &FormulaHelp,
+    selected: &mut usize,
+    explicit: bool,
+) -> FormulaHelpKeyOutcome {
     let len = help.suggestions.len();
     if len == 0 {
         return FormulaHelpKeyOutcome::None;
@@ -705,7 +727,8 @@ pub(crate) fn formula_help_keys_ext(
     }
     let accept = ctx.input_mut(|i| {
         i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
-            || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+            || ((explicit || navigated || !references::is_a1_ref(&help.token.to_ascii_uppercase()))
+                && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
     });
     if accept {
         FormulaHelpKeyOutcome::Accept(*selected)

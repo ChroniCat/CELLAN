@@ -320,7 +320,7 @@ impl SheetApp {
             let tab_pressed_before_help = ctx.input(|i| i.key_pressed(Key::Tab));
             if show_suggestions0 && editor_keys {
                 if let (Some(h), Some(ed)) = (&help0, self.editing.as_mut()) {
-                    match formula_help_keys_ext(ctx, h, &mut ed.complete_idx) {
+                    match crate::formula_edit::editor_help_keys(ctx, h, ed) {
                         FormulaHelpKeyOutcome::Accept(idx) => {
                             pick = Some(idx);
                         }

@@ -71,7 +71,7 @@ use formula_edit::{
     fn_arg_names, fn_arg_plain, fn_formula_from_args, fn_is_variadic, fn_variadic_step,
     formula_accepts_mouse_ref_pick, formula_arg_char_span, formula_expects_ref_at_caret,
     formula_help_at_with_recent,
-    formula_help_keys_ext, formula_layout_job_with_caret, formula_signature, function_desc,
+    formula_layout_job_with_caret, formula_signature, function_desc,
     help_url, intercept_formula_smart_edit, parse_formula_call_at_caret, parse_outer_formula_call,
     pointer_over_formula_help, sync_text_edit_cursor,
 };
@@ -655,6 +655,9 @@ pub(crate) struct EditState {
     skip_unchanged_formula: bool,
     /// 自动补全当前高亮项；缓冲区/候选变化时会被夹到范围内。
     complete_idx: usize,
+    // Enter may complete a valid A1 address only after explicit navigation
+    // of the suggestion list for that exact buffer and caret.
+    help_navigated_at: Option<(String, usize)>,
     /// 最近一次处理 Alt+Enter 的帧，防止同一帧重复插入换行
     alt_frame: u64,
     /// 光标位置（字符下标）：点选单元格建立引用时按它插入/替换
@@ -750,6 +753,7 @@ impl EditState {
             typing_style: None,
             selection_format_rect: None,
             complete_idx: 0,
+            help_navigated_at: None,
             alt_frame: u64::MAX,
             caret,
             text_selection: None,
@@ -851,6 +855,10 @@ impl EditState {
     }
 
     fn sync_help_dismissed(&mut self) {
+        if self.help_navigated_at.as_ref().is_some_and(|(b, c)| *c != self.caret || b != &self.buf) {
+            self.help_navigated_at = None;
+            self.complete_idx = 0;
+        }
         if self
             .help_dismissed_at
             .as_ref()
@@ -935,6 +943,7 @@ pub(crate) fn note_formula_use(text: &str) {
 /// UI-11.4：函数向导（搜索 + 参数填空）。
 #[derive(Clone, Default)]
 pub(crate) struct FnWizard {
+    target: Option<crate::sheet_edit_target::SheetEditTarget>,
     query: String,
     name: String,
     args: Vec<String>,
@@ -976,6 +985,7 @@ fn parse_col_modes(s: &str) -> Option<Vec<sheetcore::data_tools::ColMode>> {
 /// 停止样式不弹这个框：它留在编辑框里让用户重试。
 #[derive(Clone)]
 pub(crate) struct DvAlert {
+    target: Option<Box<cell_edit::ValidationTarget>>,
     draft: Option<EditState>,
     r: u32,
     c: u32,
@@ -11929,7 +11939,7 @@ impl SheetApp {
 
     /// 关于窗口：版本、协作方式、常用快捷键、许可
     /// 把一个符号插进当前编辑框；没在编辑就先通过 `begin_edit(None)` 进入编辑（继承锁定、透视表、隐藏行与隐藏公式守卫）
-    fn insert_symbol(&mut self, ch: char) {
+    fn insert_symbol(&mut self, ch: char) -> bool {
         if self.editing.is_none() {
             self.begin_edit(None);
         }
@@ -11939,7 +11949,9 @@ impl SheetApp {
             e.caret = caret;
             e.caret_override = Some(caret);
             e.focus_requested = true;
+            return true;
         }
+        false
     }
 
     /// 单元格当前数值（数字才算，其它返回 None）
@@ -12930,6 +12942,31 @@ impl SheetApp {
         self.open_note_editor_at_direct(ctx, anchor);
     }
 
+    /// Reopening the same card must not reload the stored text over
+    /// its draft. A different card follows the normal Next/Save path.
+    fn finish_note_for_target(&mut self, ctx: Option<&egui::Context>, si: usize, r: u32, c: u32) -> bool {
+        let note = &mut self.dialogs.note;
+        let Some((row, col, _)) = note.note_edit.as_ref() else { return true };
+        if (note.note_edit_sheet, *row, *col) == (si, r, c) {
+            note.note_focus_requested = true;
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+            return false;
+        }
+        let target = note_editor_dialog::NoteDialogTarget {
+            sheet_idx: note.note_edit_sheet, row: *row, col: *col,
+        };
+        if target.sheet_idx >= self.wb.sheets.len() {
+            return false;
+        }
+        let Some((_, _, text)) = self.dialogs.note.note_edit.take() else { return true };
+        note_editor_dialog::apply_note_dialog_actions(self, ctx, target, vec![
+            note_editor_dialog::NoteDialogAction::CommitNote { text, apply: true, step_dir: None },
+        ]);
+        self.dialogs.note.note_edit.is_none()
+    }
+
     fn open_note_editor_at_direct(&mut self, ctx: Option<&egui::Context>, anchor: Option<egui::Pos2>) {
         if self.edit_blocked() {
             return;
@@ -12939,6 +12976,9 @@ impl SheetApp {
         }
         let (r, c) = self.note_anchor(self.sel.0, self.sel.1);
         if !self.preflight_comment_write_on(self.sheet_idx, &[(r, c)], "编辑批注") {
+            return;
+        }
+        if !self.finish_note_for_target(ctx, self.sheet_idx, r, c) {
             return;
         }
         let key = sheetcore::model::CellRef::new(r, c);
@@ -12952,14 +12992,6 @@ impl SheetApp {
             .or_else(|| sh.notes.get(&key).map(|n| n.text.clone()))
             .unwrap_or_default();
         if let Some(ctx) = ctx {
-            if let Some((prev_r, prev_c, _)) = self.dialogs.note.note_edit {
-                note_editor_dialog::clear_note_editor_widget_state(
-                    ctx,
-                    self.dialogs.note.note_edit_sheet,
-                    prev_r,
-                    prev_c,
-                );
-            }
             note_editor_dialog::clear_note_editor_widget_state(ctx, self.sheet_idx, r, c);
         }
         self.dialogs.note.note_edit = Some((r, c, cur));
@@ -15822,13 +15854,13 @@ impl SheetApp {
     }
 
     /// UI-11.4：把向导拼好的公式插到当前编辑光标处（没有编辑会话就从当前格新起）。
-    fn insert_formula_at_caret(&mut self, formula: &str) {
+    fn insert_formula_at_caret(&mut self, formula: &str) -> bool {
         if self.editing.is_none() {
             // 不在编辑态时向导是「替换当前格」，不能把已有单元格文本当成前缀。
             self.begin_edit(Some(String::new()));
         }
         let Some(ed) = self.editing.as_mut() else {
-            return;
+            return false;
         };
         let chars: Vec<char> = ed.buf.chars().collect();
         let caret = ed.caret.min(chars.len());
@@ -15854,17 +15886,17 @@ impl SheetApp {
         ed.caret = caret_new;
         ed.caret_override = Some(caret_new);
         ed.focus_requested = true;
+        true
     }
 
     /// UI-11.4：将当前编辑缓冲中的字符区间 `[start, end)` 原地替换为向导生成的公式（避免重复拼接）。
     /// 当 `span.0 > 0` 时表示替换复合公式中的嵌套函数调用，自动去掉多余的前导 `=`。
-    fn replace_formula_span(&mut self, span: (usize, usize), formula: &str) {
+    fn replace_formula_span(&mut self, span: (usize, usize), formula: &str) -> bool {
         if self.editing.is_none() {
-            self.insert_formula_at_caret(formula);
-            return;
+            return self.insert_formula_at_caret(formula);
         }
         let Some(ed) = self.editing.as_mut() else {
-            return;
+            return false;
         };
         let chars: Vec<char> = ed.buf.chars().collect();
         let s = span.0.min(chars.len());
@@ -15885,6 +15917,7 @@ impl SheetApp {
         ed.caret_override = Some(caret_new);
         ed.focus_requested = true;
         self.editor.pick_span = None;
+        true
     }
 
     /// 收集可用于自动匹配外部链接源文件的候选路径（同窗口已打开标签页 + 最近打开记录）
@@ -19567,8 +19600,8 @@ impl small_dialogs::cell_sheet::CellSheetHost for SheetApp {
     fn clear_outline(&mut self) {
         SheetApp::clear_outline(self);
     }
-    fn insert_symbol(&mut self, ch: char) {
-        SheetApp::insert_symbol(self, ch);
+    fn insert_symbol(&mut self, ch: char) -> bool {
+        SheetApp::insert_symbol(self, ch)
     }
     fn shift_cells(&mut self, insert: bool, right_or_left: bool) {
         SheetApp::shift_cells(self, insert, right_or_left);

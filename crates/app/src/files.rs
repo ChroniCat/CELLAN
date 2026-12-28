@@ -631,43 +631,41 @@ impl FileTree {
         {
             return;
         }
-        let idx = self
-            .selected
-            .as_ref()
-            .and_then(|s| flat.iter().position(|(p, _)| p == s));
-        let (down, up, enter, right, left) = ui.input_mut(|i| {
-            (
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft),
-            )
-        });
-        if down || up {
-            let next = match (idx, up) {
-                (Some(i), true) => i.saturating_sub(1),
-                (Some(i), false) => (i + 1).min(flat.len() - 1),
-                (None, _) => 0,
-            };
-            self.selected = Some(flat[next].0.clone());
-        }
-        if let Some(i) = idx {
-            let (p, is_dir) = flat[i].clone();
-            if right && is_dir && !self.expanded.contains(&p) {
-                self.toggle(&p);
-            }
-            if left && is_dir && self.expanded.contains(&p) {
-                self.toggle(&p);
-            }
-            if enter {
-                if is_dir {
-                    self.toggle(&p);
-                } else {
-                    *open = Some(p);
+        let mut index = self.selected.as_ref().and_then(|s| flat.iter().position(|(p, _)| p == s));
+        ui.input_mut(|i| {
+            // Keep non-tree events in place. An Enter before a direction key
+            // opens the previous entry; after the key it opens the new one.
+            use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Enter};
+            i.events.retain(|ev| {
+                let egui::Event::Key { key, pressed: true, modifiers, .. } = ev else { return true };
+                if !modifiers.matches_logically(egui::Modifiers::NONE) {
+                    return true;
                 }
-            }
-        }
+                match *key {
+                    ArrowDown | ArrowUp => {
+                        let next = match (*key, index) {
+                            (_, None) => 0,
+                            (ArrowUp, Some(n)) => n.saturating_sub(1),
+                            (_, Some(n)) => (n + 1).min(flat.len() - 1),
+                        };
+                        index = Some(next);
+                        self.selected = Some(flat[next].0.clone());
+                    }
+                    Enter | ArrowRight | ArrowLeft => {
+                        if let Some(n) = index {
+                            let (path, dir) = &flat[n];
+                            if *dir && (*key == Enter || (*key == ArrowLeft) == self.expanded.contains(path)) {
+                                self.toggle(path);
+                            } else if !dir && *key == Enter && open.is_none() {
+                                *open = Some(path.clone());
+                            }
+                        }
+                    }
+                    _ => return true,
+                }
+                false
+            });
+        });
     }
 
     fn node_ui(

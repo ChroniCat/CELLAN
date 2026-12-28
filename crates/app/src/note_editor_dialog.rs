@@ -1293,7 +1293,6 @@ pub(crate) fn show_note_dialog(
     }
     if send_reply {
         let reply_text = ui_ctx.note_reply_buf.trim().to_string();
-        ui_ctx.note_reply_buf.clear();
         actions.push(NoteDialogAction::SendReply {
             text: ui_ctx.text.clone(),
             reply_text,
@@ -1684,6 +1683,7 @@ pub(crate) fn apply_note_dialog_actions(
                                 false,
                                 Vec::new(),
                             );
+                            host.ctx_mut().note_reply_buf.clear();
                             *host.ctx_mut().status = if en {
                                 format!("Added reply to {}", cell_name(r, c))
                             } else {
@@ -1779,7 +1779,11 @@ pub(crate) fn apply_note_dialog_actions(
                 let has_thread = {
                     let ctx = host.ctx_mut();
                     *ctx.note_focus_requested = false;
-                    ctx.note_reply_buf.clear();
+                    if !ctx.note_reply_buf.trim().is_empty() {
+                        *ctx.status = tr("请先发送或清空回复草稿", "Send or clear the reply draft first").into();
+                        *ctx.note_edit = Some((r, c, text));
+                        return;
+                    }
                     ctx.wb.sheet(target_sheet).threads.contains_key(&key)
                 };
                 if host.thread_change_allowed(has_thread)
@@ -1954,7 +1958,11 @@ pub(crate) fn apply_note_dialog_actions(
                             };
                         }
                     }
+                } else {
+                    *host.ctx_mut().note_edit = Some((r, c, text));
+                    return;
                 }
+                host.ctx_mut().note_reply_buf.clear();
                 if let Some(ctx) = egui_ctx {
                     clear_note_editor_widget_state(ctx, target_sheet, r, c);
                 }

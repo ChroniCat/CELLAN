@@ -1908,6 +1908,7 @@ impl SheetApp {
             fill_handle_clicked_pos.or(hyperlink_release_fallback_pos)
         };
         if grid_input_enabled
+            && self.editor.dv_alert.is_none()
             && cell_click_pos.is_some()
             && !cell_click_pos
                 .is_some_and(|p| paste_badge_rects.iter().flatten().any(|r| r.contains(p)))
@@ -1973,8 +1974,8 @@ impl SheetApp {
                 if dx >= 0.0 && dy >= 0.0 {
                     let c = view.x.index_at(pos.x);
                     let r = view.y.index_at(pos.y);
-                    if self.editing.is_some() {
-                        self.commit_edit(None);
+                    if self.editing.is_some() && !self.finish_edit_for_sheet_command() {
+                        return;
                     }
                     let hit = match self.caches.cf_inputs.merges.at(r, c) {
                         Some((mr1, mc1, _, _)) => (mr1, mc1),

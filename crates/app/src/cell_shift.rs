@@ -990,6 +990,14 @@ impl SheetApp {
                     .any(|cell| cell.sheet == si && cell.row == r && cell.col == c)
         };
 
+        // A delayed reply may no longer hold a lock. Even an equal value
+        // shifted into the old address is a different destination.
+        if let Some(target) = self.editor.dv_alert.as_mut().and_then(|a| a.target.as_mut())
+            && target.moved_by(touched_by_patch)
+        {
+            target.moved = true;
+        }
+
         // Release any local lock entries in the shifted band / touched cells (host does not
         // shift locks across partial CellShift and already fenced other peers' active locks).
         let stale_locks: Vec<(usize, u32, u32, u32)> = self
@@ -1114,7 +1122,9 @@ impl SheetApp {
         if self.edit_blocked() {
             return;
         }
-        self.commit_edit(None);
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         let mut rect = self.sel_rect();
         if !insert && !horizontal {
             let Some(next) = self.delete_blocks_shift_up(rect) else {

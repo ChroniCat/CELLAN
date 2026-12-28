@@ -75,7 +75,7 @@ pub(crate) trait CellSheetHost {
     fn switch_sheet_view(&mut self, idx: usize) -> bool;
     fn auto_outline(&mut self);
     fn clear_outline(&mut self);
-    fn insert_symbol(&mut self, ch: char);
+    fn insert_symbol(&mut self, ch: char) -> bool;
     fn shift_cells(&mut self, insert: bool, right_or_left: bool);
     fn structural(&mut self, op: sheetcore::structural::Structural);
     fn delete_rows_range(&mut self, r1: u32, r2: u32);
@@ -3705,8 +3705,7 @@ pub(crate) fn symbol_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
                 open = false;
             }
         });
-    if let Some(ch) = insert {
-        host.insert_symbol(ch);
+    if let Some(ch) = insert && host.insert_symbol(ch) {
         *host.ctx_mut().status = if en {
             format!("Inserted {ch}")
         } else {

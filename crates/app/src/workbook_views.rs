@@ -16,12 +16,15 @@ pub(crate) struct WorkbookWindow {
 #[derive(Clone, PartialEq)]
 pub(super) struct DraftSource {
     display: String,
+    merge: Option<(u32, u32, u32, u32)>,
     cell: Option<sheetcore::model::Cell>,
     rich: Option<Vec<sheetcore::richtext::RichRun>>,
 }
 
 impl DraftSource {
-    fn capture(book: &Workbook, sheet: &Sheet, pos: (u32, u32)) -> Self {
+    pub(crate) fn capture(book: &Workbook, sheet: &Sheet, pos: (u32, u32)) -> Self {
+        let merge = sheet.merge_at(pos.0, pos.1);
+        let pos = merge.map_or(pos, |m| (m.0, m.1));
         let cell = sheet.get(pos.0, pos.1).map(|cell| {
             let mut source = cell.into_owned();
             if source.formula.is_some() {
@@ -30,9 +33,55 @@ impl DraftSource {
             source
         });
         Self {
+            merge,
             display: input_text(book, sheet, pos),
             cell,
             rich: sheet.rich.get(&pos).cloned(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct WindowReturn {
+    doc: u64,
+    previous_doc: u64,
+    previous_sheet: u64,
+    selection: crate::cell_edit::GridSelection,
+    scroll: (Vec2, Option<Vec2>),
+    id: egui::ViewportId,
+    source: DraftSource,
+    sheet: u64,
+    pos: (u32, u32),
+}
+
+impl WindowReturn {
+    fn owns(&self, window: &WorkbookWindow, buf: &str) -> bool {
+        window.id == self.id && window.doc == self.doc && window.sheet == self.sheet
+            && window.selected == self.pos
+            && window.draft.as_ref().is_some_and(|(src, edit)| *src == self.source && edit.buf == buf)
+    }
+
+    pub(crate) fn matches(&self, app: &SheetApp, buf: &str) -> bool {
+        app.workspace.workbook_windows.iter().any(|w| self.owns(w, buf))
+    }
+
+    pub(crate) fn finish(self, app: &mut SheetApp, buf: &str, retry: bool) {
+        if let Some(w) = app.workspace.workbook_windows.iter_mut().find(|w| self.owns(w, buf)) {
+            w.notice.clear();
+            w.focus_input = retry;
+            if !retry {
+                w.draft = None;
+            }
+        }
+        if self.doc == app.doc_uid {
+            if let Some(si) = app.wb.sheets.iter().position(|s| s.identity == self.previous_sheet && !s.hidden) {
+                app.sheet_idx = si;
+                self.selection.restore(app);
+                (app.doc.view.scroll, app.interaction.scroll_target) = self.scroll;
+            }
+            if let Some(slot) = app.find_tab_by_uid(self.previous_doc) {
+                app.switch_tab(slot);
+            }
         }
     }
 }
@@ -378,7 +427,7 @@ impl SheetApp {
                 }
             }
             if let Some((before, after)) = commit {
-                match self.commit_window_input(w.doc, w.sheet, w.selected, &before, after) {
+                match self.commit_window_input_from(w.doc, w.sheet, w.selected, &before, after, Some(w.id)) {
                     Ok(()) => {
                         w.draft = None;
                         w.notice.clear();
@@ -392,6 +441,7 @@ impl SheetApp {
         self.workspace.workbook_windows = windows;
     }
 
+    #[cfg(test)]
     pub(super) fn commit_window_input(
         &mut self,
         doc: u64,
@@ -399,6 +449,18 @@ impl SheetApp {
         pos: (u32, u32),
         old: &DraftSource,
         input: String,
+    ) -> Result<(), String> {
+        self.commit_window_input_from(doc, sheet, pos, old, input, None)
+    }
+
+    fn commit_window_input_from(
+        &mut self,
+        doc: u64,
+        sheet: u64,
+        pos: (u32, u32),
+        old: &DraftSource,
+        input: String,
+        viewport: Option<egui::ViewportId>,
     ) -> Result<(), String> {
         if self.editing.is_some() || self.editor.dv_alert.is_some() {
             return Err(crate::i18n::pick("请先完成主窗口中正在编辑的单元格", "Finish editing the cell in the main window first").into());
@@ -410,7 +472,12 @@ impl SheetApp {
             return Err(self.status.clone());
         }
         let previous_si = self.sheet_idx;
-        let previous_sel = (self.sel, self.sel_end, std::mem::take(&mut self.doc.view.extra_sel));
+        let previous_sel = crate::cell_edit::GridSelection::capture(self);
+        if !self.doc.view.extra_sel.is_empty() {
+            self.doc.view.extra_sel.clear();
+            self.doc.view.bump_extra_sel_rev();
+        }
+        self.interaction.nav_rect = None;
         let grouped = std::mem::take(&mut self.interaction.selected_sheets);
         let scroll = (self.doc.view.scroll, self.interaction.scroll_target);
         let result = (|| {
@@ -424,9 +491,9 @@ impl SheetApp {
                 return Err(crate::i18n::pick("该单元格已被修改，请取消后重新编辑", "The cell has changed. Cancel and edit it again.").into());
             }
             self.sheet_idx = si;
-            self.sel = pos;
-            self.sel_end = pos;
-            if !self.write_preflight(&[pos], "独立窗口编辑") {
+            self.sel = old.merge.map_or(pos, |m| (m.0, m.1));
+            self.sel_end = self.sel;
+            if !self.write_preflight(&[self.sel], "独立窗口编辑") {
                 return Err(self.status.clone());
             }
             if input == old.display {
@@ -447,10 +514,18 @@ impl SheetApp {
             Ok(())
         })();
         self.interaction.selected_sheets = grouped;
-        if self.editor.dv_alert.is_none() {
+        let previous_sheet = self.wb.sheet(previous_si).identity;
+        if let Some(alert) = self.editor.dv_alert.as_mut() {
+            if let (Some(id), Some(target)) = (viewport, alert.target.as_mut()) {
+                target.window = Some(WindowReturn {
+                    doc, previous_doc: previous, previous_sheet, selection: previous_sel, scroll,
+                    id, source: old.clone(), sheet, pos,
+                });
+            }
+        } else {
             self.sheet_idx = previous_si;
             (self.doc.view.scroll, self.interaction.scroll_target) = scroll;
-            (self.sel, self.sel_end, self.doc.view.extra_sel) = previous_sel;
+            previous_sel.restore(self);
             if let Some(slot) = self.find_tab_by_uid(previous) {
                 self.switch_tab(slot);
             }

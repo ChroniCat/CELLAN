@@ -2,6 +2,9 @@
 
 use super::*;
 
+mod validation;
+pub(super) use validation::{GridSelection, ValidationTarget};
+
 /// Keep the original Lamport order (active cell, anchor, table fills, then the
 /// rectangle in row order). The rectangle never repeats a coordinate, so only
 /// the prefix needs an index, even for a million-cell array.
@@ -230,43 +233,10 @@ impl SheetApp {
         self.status = format!("正在编辑 {}", cell_name(r, c));
     }
 
-    /// 提交当前编辑。缓冲的唯一所有者是 `self.editing`；数据验证不通过时不写、
-    /// 不移动选区、保留编辑内容和协作租约（Excel 的「重试」）。返回是否真的写入。
-    /// 数据验证警告/信息框的选择：是/确定→写入；否→回编辑框；取消→放弃本次输入。
-    pub(crate) fn resolve_dv_alert(&mut self, choice: DvAlertChoice) {
-        let Some(a) = self.editor.dv_alert.take() else { return };
-        // 只有“确定/是”才写入；取消（含信息框的 Esc）必须原样丢弃，
-        // 否则用户按 Esc 却被写进去，还会平白多一条撤销记录。
-        let commit = choice == DvAlertChoice::Primary;
-        if commit {
-            if !a.fill_selection {
-                self.sel = (a.r, a.c);
-            }
-            self.editing = Some(a.draft.unwrap_or_else(|| EditState::new(a.buf)));
-            self.editor.dv_force_once = true;
-            if a.fill_selection {
-                self.commit_edit_fill_selection();
-            } else {
-                self.commit_edit(None);
-            }
-        } else if choice == DvAlertChoice::Secondary {
-            self.editor.cse_pending = false;
-            if !a.fill_selection {
-                self.sel = (a.r, a.c);
-            }
-            self.editing = Some(a.draft.unwrap_or_else(|| EditState::new(a.buf)));
-            self.status = a.msg;
-        } else {
-            self.editor.cse_pending = false;
-            self.release_lock();
-            self.status = format!("已取消输入：{}", a.msg);
-        }
-    }
-
     /// 警告/信息提示框。信息样式是“确定/取消”（Excel：取消则不写入），
     /// 警告样式是“是/否/取消”。Esc 一律等于取消。
     pub(crate) fn dv_alert_window(&mut self, ctx: &egui::Context) {
-        let Some(a) = self.editor.dv_alert.clone() else { return };
+        let Some(a) = self.editor.dv_alert.as_ref() else { return };
         let mut choice: Option<DvAlertChoice> = None;
         // 模态框期间 handle_keys 让路（dialog_modal），键盘在这里收：
         // Enter = 默认按钮（是/确定），Esc = 取消（三种样式一致，都不写入）。
@@ -285,6 +255,14 @@ impl SheetApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                if a.target.as_ref().is_some_and(|target| target.moved) {
+                    ui.label(&a.msg);
+                    ui.add(egui::Label::new(a.draft.as_ref().map_or(a.buf.as_str(), |ed| ed.buf.as_str())).selectable(true));
+                    if ui_kit::secondary_button(ui, if en { "Cancel" } else { "取消" }).clicked() {
+                        choice = Some(DvAlertChoice::Cancel);
+                    }
+                    return;
+                }
                 ui_kit::state_banner(
                     ui,
                     if a.info_only {
@@ -595,6 +573,7 @@ impl SheetApp {
                     return Err((
                         None,
                         Some(DvAlert {
+                            target: None,
                             draft: None,
                             r,
                             c,
@@ -610,6 +589,7 @@ impl SheetApp {
                     return Err((
                         None,
                         Some(DvAlert {
+                            target: None,
                             draft: None,
                             r,
                             c,
@@ -759,7 +739,7 @@ impl SheetApp {
                     if let Some(mut alert) = pending_alert {
                         alert.buf = ed.buf.clone();
                         alert.draft = Some(ed);
-                        self.editor.dv_alert = Some(alert);
+                        self.defer_validation(alert);
                         self.editing = None;
                         return false;
                     }
@@ -1941,7 +1921,7 @@ impl SheetApp {
                 }
                 if let Some(mut alert) = first_alert {
                     alert.draft = Some(ed);
-                    self.editor.dv_alert = Some(alert);
+                    self.defer_validation(alert);
                     self.editing = None;
                     return false;
                 }
@@ -2033,7 +2013,7 @@ impl SheetApp {
                     }
                     if let Some(mut alert) = first_alert {
                         alert.draft = Some(ed);
-                        self.editor.dv_alert = Some(alert);
+                        self.defer_validation(alert);
                         self.editing = None;
                         return false;
                     }
@@ -2155,7 +2135,7 @@ impl SheetApp {
             }
             if let Some(mut alert) = first_alert {
                 alert.draft = Some(ed);
-                self.editor.dv_alert = Some(alert);
+                self.defer_validation(alert);
                 self.editing = None;
                 return false;
             }

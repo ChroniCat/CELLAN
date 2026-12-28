@@ -6116,6 +6116,7 @@ fn tab_switch_closes_doc_bound_dialogs_and_prevents_cross_write() {
     app.editor.dv_force_once = true;
     app.dialogs.format.fmt_dlg = true;
     app.dialogs.formula.fn_wizard = Some(FnWizard {
+        target: None,
         query: String::new(),
         name: "SUM".into(),
         args: vec![String::new()],
@@ -6150,6 +6151,7 @@ fn tab_switch_closes_doc_bound_dialogs_and_prevents_cross_write() {
 
     // 3) 直接 park_current 同样必须清空 dv_alert / dv_force_once，杜绝任何路径串台
     app.editor.dv_alert = Some(DvAlert {
+        target: None,
         draft: None,
         r: 0,
         c: 0,
