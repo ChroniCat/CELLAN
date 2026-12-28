@@ -2449,6 +2449,10 @@ fn current_document_backup_never_submits_another_documents_unsent_note() {
         assert_eq!(s.ui_state.manual_note, "OnlyForA");
         s.close_window();
         s.open_window(Some(BackupCenterTab::CurrentDoc), true, 0);
+        for _ in 0..6 { assert!(draw(&mut s, 1, &a, vec![]).1.is_empty()); }
+        assert_eq!(s.ui_state.manual_note, "OnlyForA");
+        s.close_window();
+        s.open_window(Some(BackupCenterTab::CurrentDoc), true, 0);
         for _ in 0..6 { assert!(draw(&mut s, uid, &b, vec![]).1.is_empty()); }
         let inherited = s.ui_state.manual_note.clone();
         if !submitted.is_empty() { s.ui_state.manual_note = submitted.into(); }

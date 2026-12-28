@@ -3076,6 +3076,138 @@ mod input_command_gestures {
         assert!(w.app.doc.collab.office_editor.is_none());
         report(&mut w, Some("乙"));
         assert_eq!(w.app.doc.collab.office_editor.as_deref(), Some("乙"));
+        // Dismissing the banner is distinct from parking its document.
+        w.app.doc.collab.office_editor = None;
+        w.app.switch_tab(1);
+        w.app.switch_tab(0);
+        report(&mut w, Some("乙"));
+        assert!(w.app.doc.collab.office_editor.is_none());
+        report(&mut w, Some("丙"));
+        assert_eq!(w.app.doc.collab.office_editor.as_deref(), Some("丙"));
+    }
+
+    fn seed_conflict(w: &mut Window, text: &str) {
+        use crate::cell_shift::{CancelledDraftValue, CancelledOfflineDraft};
+        w.app.push_cancelled_offline_draft(CancelledOfflineDraft {
+            room_id: "demo".into(),
+            coord_epoch: crate::net::CoordEpoch { struct_rev: 1, shift_seq: 2 },
+            sheet: 0, sheet_name: "Sheet1".into(), row: 8, col: 1,
+            value: CancelledDraftValue::Value { display: text.into(), formula: None },
+            style_changed: false, merge_rect: None, merge_on: None, reason: "工作表坐标已改变".into(),
+        });
+    }
+
+    #[test]
+    fn parked_conflicts_pause_tab_batch_and_window_exit_until_copied_or_cleared() {
+        let env = TestEnv::new("close-conflicts-parked");
+        let _session = UiSession::new();
+        for route in ["background", "batch", "window", "resume"] {
+            let mut w = window(&env);
+            w.app.new_document();
+            let owner = w.app.doc_uid;
+            seed_conflict(&mut w, "77");
+            w.app.new_document();
+            assert_eq!(w.app.workspace.tabs.len(), 3);
+            assert!(w.app.export_cancelled_offline_drafts_tsv().is_empty());
+            w.settle();
+            match route {
+                "background" => w.app.request_close_tab(1),
+                "batch" => w.app.request_close_tabs_batch(crate::doc_io::tabs::BatchCloseKind::All),
+                "window" => {
+                    w.time += 0.04;
+                    let mut input = egui::RawInput {
+                        time: Some(w.time),
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1900., 980.))),
+                        ..Default::default()
+                    };
+                    let root = egui::ViewportId::ROOT;
+                    input.viewports.get_mut(&root).unwrap().events.push(egui::ViewportEvent::Close);
+                    let mut frame = eframe::Frame::_new_kittest();
+                    let out = w.ctx.run(input, |ctx| eframe::App::update(&mut *w.app, ctx, &mut frame));
+                    let commands = &out.viewport_output[&root].commands;
+                    assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+                    assert!(!commands.contains(&egui::ViewportCommand::Close));
+                }
+                _ => {
+                    w.app.workspace.save_all_before_exit = true;
+                    let _ = w.frame(vec![]);
+                }
+            }
+            w.settle();
+            assert_eq!(w.app.doc_uid, owner, "{route}");
+            assert_eq!(w.app.workspace.tab_close_confirm, Some(owner));
+            assert_eq!(w.app.workspace.tabs.len(), 3);
+            assert!(w.app.workspace.batch_close_queue.is_empty());
+            assert!(!w.app.workspace.save_all_before_exit);
+            assert_eq!(w.app.wb.sheet(0).value(8, 1), Value::Empty);
+            assert_eq!(w.app.undo.depth(), (0, 0));
+
+            w.click_label("返回工作簿");
+            w.settle();
+            assert_eq!(w.app.workspace.tab_close_confirm, None);
+            assert!(w.app.export_cancelled_offline_drafts_tsv().contains("77"));
+            press(&mut w, Key::W, CTRL);
+            assert_eq!(w.app.workspace.tab_close_confirm, Some(owner));
+            if matches!(route, "background" | "window") {
+                crate::clipboard::set_test_clipboard("keep");
+                crate::cell_shift::FAIL_NEXT_DRAFT_COPY.with(|f| f.set(true));
+                w.click_label("复制并返回");
+                w.settle();
+                assert_eq!(w.app.workspace.tab_close_confirm, Some(owner));
+                assert_eq!(crate::clipboard::read_text().as_deref(), Some("keep"));
+                w.click_label("复制并返回");
+                w.settle();
+                let tsv = crate::clipboard::read_text().unwrap();
+                assert!(tsv.contains("77"));
+                assert_eq!(w.app.export_cancelled_offline_drafts_tsv(), tsv);
+            } else {
+                w.click_label("清空草稿…");
+                seed_conflict(&mut w, "88");
+                w.click_label("清空草稿…");
+                assert!(w.app.export_cancelled_offline_drafts_tsv().contains("88"));
+                w.click_label("确认清空");
+                w.settle();
+                assert!(w.app.export_cancelled_offline_drafts_tsv().is_empty());
+            }
+            assert_eq!(w.app.workspace.tab_close_confirm, None);
+            assert_eq!(w.app.workspace.tabs.len(), 3);
+            press(&mut w, Key::W, CTRL);
+            w.settle();
+            assert_eq!(w.app.workspace.tabs.len(), 2);
+            assert_ne!(w.app.doc_uid, owner);
+            assert!(w.app.export_cancelled_offline_drafts_tsv().is_empty());
+        }
+    }
+
+    #[test]
+    fn updates_to_copied_conflicts_require_a_new_copy_before_save_choice() {
+        let env = TestEnv::new("close-conflicts-dirty");
+        let _session = UiSession::new();
+        let mut w = window(&env);
+        w.settle();
+        let owner = w.app.doc_uid;
+        let _ = w.frame(vec![Event::Text("11".into())]);
+        press(&mut w, Key::Enter, Modifiers::NONE);
+        assert!(w.app.wb.dirty);
+        seed_conflict(&mut w, "alpha");
+        assert!(w.app.copy_cancelled_offline_drafts_to_clipboard());
+        press(&mut w, Key::W, CTRL);
+        w.settle();
+        assert_eq!(w.app.workspace.tab_close_confirm, Some(owner));
+        seed_conflict(&mut w, "beta");
+        w.click_label("复制并返回");
+        w.settle();
+        let tsv = crate::clipboard::read_text().unwrap();
+        assert!(tsv.contains("beta") && !tsv.contains("alpha"));
+        assert_eq!(w.app.workspace.tab_close_confirm, None);
+        assert_eq!(w.app.wb.sheet(0).value(0, 0), Value::Number(11.));
+        assert_eq!(w.app.undo.depth(), (1, 0));
+        press(&mut w, Key::W, CTRL);
+        w.click_label("取消");
+        w.settle();
+        assert_eq!(w.app.doc_uid, owner);
+        assert!(w.app.wb.dirty);
+        assert_eq!(w.app.workspace.tab_close_confirm, None);
     }
 
     #[test]

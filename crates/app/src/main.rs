@@ -21734,6 +21734,7 @@ impl doc_io::DocIoHost for SheetApp {
     fn is_on_edit_origin_doc(&self) -> bool { SheetApp::is_on_edit_origin_doc(self) }
     fn edit_origin_label(&self) -> String { SheetApp::edit_origin_label(self) }
     fn return_to_edit_origin(&mut self) { SheetApp::return_to_edit_origin(self); }
+    fn copy_cancelled_offline_drafts_to_clipboard(&mut self) -> bool { SheetApp::copy_cancelled_offline_drafts_to_clipboard(self) }
     fn clear_cancelled_offline_drafts(&mut self) { SheetApp::clear_cancelled_offline_drafts(self); }
     fn drop_merge_confirmation(&mut self) { SheetApp::drop_merge_confirmation(self); }
     fn clear_transient_on_doc_switch(&mut self, preserve_edit: bool) {

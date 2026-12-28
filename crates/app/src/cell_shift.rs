@@ -97,6 +97,20 @@ pub(crate) enum CancelledDraftValue {
     },
 }
 
+/// A successful copy covers only the drafts that were actually offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DraftReceipt {
+    Uncopied,
+    Copied,
+    CopyFailed,
+    ConfirmClear,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_NEXT_DRAFT_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Outcome of archiving one cancelled offline edit into `SheetApp::cancelled_offline_drafts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DraftArchiveOutcome {
@@ -491,6 +505,9 @@ impl SheetApp {
         &mut self,
         draft: CancelledOfflineDraft,
     ) -> DraftArchiveOutcome {
+        // Even an in-place replacement of the same coordinate invalidates
+        // both an earlier copy and an unconfirmed request to clear.
+        self.doc.collab.draft_receipt = DraftReceipt::Uncopied;
         let key: CancelledDraftKey = (
             draft.room_id.clone(),
             draft.coord_epoch,
@@ -566,6 +583,7 @@ impl SheetApp {
         self.doc.collab.cancelled_offline_drafts.clear();
         self.doc.collab.cancelled_offline_draft_index.clear();
         self.doc.collab.cancelled_offline_drafts_dropped = 0;
+        self.doc.collab.draft_receipt = DraftReceipt::Uncopied;
     }
 
     pub(crate) fn conflict_drafts_button_label(&self) -> String {
@@ -670,24 +688,24 @@ impl SheetApp {
             )
         };
         #[cfg(test)]
-        {
+        let copied = !FAIL_NEXT_DRAFT_COPY.with(|fail| fail.replace(false));
+        #[cfg(test)]
+        if copied {
             crate::clipboard::set_test_clipboard(&tsv);
-            self.status = ok_status;
-            true
         }
         #[cfg(not(test))]
-        {
-            match arboard::Clipboard::new().and_then(|mut c| c.set_text(tsv)) {
-                Ok(()) => {
-                    self.status = ok_status;
-                    true
-                }
-                Err(_) => {
-                    self.status = "复制本地冲突草稿失败：系统剪贴板不可用".into();
-                    false
-                }
-            }
-        }
+        let copied = arboard::Clipboard::new().and_then(|mut c| c.set_text(tsv)).is_ok();
+        self.doc.collab.draft_receipt = if copied {
+            DraftReceipt::Copied
+        } else {
+            DraftReceipt::CopyFailed
+        };
+        self.status = if copied {
+            ok_status
+        } else {
+            "复制本地冲突草稿失败：系统剪贴板不可用".into()
+        };
+        copied
     }
 
     /// Discard ALL stale unacknowledged outbox entries (ordinary cell edits, style edits,

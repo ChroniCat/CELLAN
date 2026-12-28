@@ -2409,6 +2409,9 @@ pub(crate) fn request_close_tabs_batch<H: DocIoHost>(host: &mut H, kind: BatchCl
         host.io_mut().0.workspace.batch_close_queue.clear();
         return;
     }
+    if super::conflict_close::pause_for_any(host, Some(&targets)) {
+        return;
+    }
     if let BatchCloseKind::Other(keep_uid) = kind {
         let active_uid = host.io_ref().0.doc_uid;
         if active_uid != keep_uid
@@ -2806,6 +2809,9 @@ pub(crate) fn request_close_tab<H: DocIoHost>(host: &mut H, idx: usize) {
             "此工作簿有待主持人确认的编辑，确认后可关闭，也可在状态栏处理排队的编辑".into();
         return;
     }
+    if super::conflict_close::pause(host, idx) {
+        return;
+    }
     let pivot_running = host.pivot_bg_running();
     let active_delegated = host.is_delegated_collab_client();
     if idx == host.io_ref().0.workspace.active_tab
@@ -2935,6 +2941,10 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
     let Some(closing_uid) = tab_uid(host, idx) else {
         return;
     };
+    // A new conflict can arrive after Save was chosen, including for a parked tab.
+    if super::conflict_close::pause(host, idx) {
+        return;
+    }
     save_tab_position(host, idx);
     {
         let (c, _) = host.io_mut();

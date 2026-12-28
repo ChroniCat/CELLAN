@@ -399,7 +399,8 @@ fn render_current_doc_tab(
             let btn_reserve = if view.backup_in_progress { 132.0 } else { 104.0 };
             let note_w = (ui.available_width() - btn_reserve - tokens::space::L).clamp(160.0, 620.0);
 
-            let note_resp = ui_kit::singleline_edit(ui, &mut ui_state.manual_note, |te| {
+            let id = ui.make_persistent_id(("manual_backup_note", &view.active_doc_id));
+            let note_resp = ui_kit::singleline_edit_with_id(ui, id, &mut ui_state.manual_note, |te| {
                 te.desired_width(note_w)
                     .hint_text(crate::i18n::pick("可选：输入手动备份备注（例如“月度结账前留档”）", "Optional backup note, such as “Before month-end close”"))
             });
