@@ -9554,7 +9554,7 @@ impl SheetApp {
         let pass_nr = ui.ctx().cumulative_pass_nr();
         let mut collapse_click: Option<(u64, bool, Vec<String>)> = None;
         let mut filter_click: Option<(u64, PivotFilterTarget, Pos2)> = None;
-        let mut overlay_ctx_click: Option<((u32, u32), Pos2)> = None;
+        let mut overlay_ctx_click = None;
         let mut stale_refresh_id: Option<u64> = None;
         let mut auto_refresh_pending = false;
         let mut expand_cache_updates: Vec<(u64, (u64, u64, (u32, u32, u32, u32), u64, u32))> =
@@ -9844,7 +9844,7 @@ impl SheetApp {
                         }
                         if resp.secondary_clicked() {
                             let pos = resp.interact_pointer_pos().unwrap_or(hit.center());
-                            overlay_ctx_click = Some(((cb.row, cb.col), pos));
+                            overlay_ctx_click = Some((pidx, model.id, meta.clone(), (cb.row, cb.col), pos));
                         }
                         if resp
                             .on_hover_text(if cb.collapsed { "展开该分组" } else { "折叠该分组" })
@@ -10012,7 +10012,7 @@ impl SheetApp {
                         };
                         if resp.secondary_clicked() {
                             let pos = resp.interact_pointer_pos().unwrap_or(hit.center());
-                            overlay_ctx_click = Some(((fb.row, fb.col), pos));
+                            overlay_ctx_click = Some((pidx, model.id, meta.clone(), (fb.row, fb.col), pos));
                         }
                         if resp
                             .on_hover_text(tip)
@@ -10410,22 +10410,26 @@ impl SheetApp {
             && ui.ctx().input(|i| i.pointer.primary_released() || !i.pointer.primary_down())
         {
             self.pivot_ui.drag = None;
-        } else if let Some(((cr, cc), pos)) = overlay_ctx_click {
-            if self.editing.is_none() || self.finish_pending_edit() {
+        } else if let Some((pidx, pid, meta, (cr, cc), pos)) = overlay_ctx_click {
+            // Even on the same sheet a commit can replace the pivot layout.
+            // Match the shared metadata that provided the hit without scanning its buttons.
+            if self.finish_edit_for_selection_command()
+                && self.wb.pivots.get(pidx).is_some_and(|p| {
+                    p.id == pid && p.target_sheet == self.sheet_idx && p.last_meta.ptr_eq(&meta)
+                })
+            {
                 let in_selection = self.selection_index().expanded_contains_cell(cr, cc);
                 if !in_selection {
                     let hit = match self.caches.cf_inputs.merges.at(cr, cc) {
                         Some((mr1, mc1, _, _)) => (mr1, mc1),
                         None => (cr, cc),
                     };
-                    self.sel = hit;
-                    self.sel_end = hit;
-                    self.doc.view.extra_sel.clear();
-                    self.doc.view.bump_extra_sel_rev();
-                    self.interaction.nav_rect = None;
+                    if !self.select_grid_command_cell(hit) {
+                        return;
+                    }
                 }
                 self.pivot_ui.grid_filter = None;
-                self.interaction.ctx_menu = Some(crate::CtxMenuState {
+                self.open_grid_context_menu(crate::CtxMenuState {
                     pos,
                     frame: ui.ctx().cumulative_pass_nr(),
                     sub: None,

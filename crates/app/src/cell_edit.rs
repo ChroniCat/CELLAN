@@ -373,6 +373,52 @@ impl SheetApp {
         self.editing.is_none() && self.editor.dv_alert.is_none()
     }
 
+    /// A command belongs to the sheet where it was invoked. Finishing a formula
+    /// can validly switch back to its origin, but must not move the command too.
+    pub(crate) fn finish_edit_for_sheet_command(&mut self) -> bool {
+        if self.editor.dv_alert.is_some() || self.editor.idle_ime_composing {
+            return false;
+        }
+        let Some(ed) = self.editing.as_ref() else { return true };
+        if ed.ime_composing || self.caches.ui_ctx.as_ref().is_some_and(|ctx| {
+            ctx.input(|i| crate::edit_input::correction_before_press(i)
+                || i.events.iter().any(crate::edit_input::process_composition))
+        }) {
+            self.restore_editor_focus_after_popup();
+            return false;
+        }
+        let Some((uid, sheet)) = self.editor.edit_doc_uid.zip(self.editor.edit_sheet) else {
+            return false;
+        };
+        let origin_exists = if uid == self.doc_uid {
+            sheet < self.wb.sheets.len()
+        } else {
+            self.workspace.tabs.iter().any(|tab| matches!(tab,
+                TabSlot::Parked(doc) if doc.core.doc_uid == uid && sheet < doc.core.wb.sheets.len()
+            ))
+        };
+        if !origin_exists || self.editor.edit_sel.is_none() {
+            self.status = "无法确认原输入位置，已保留草稿".into();
+            return false;
+        }
+        if !self.is_on_edit_origin()
+            && formula_accepts_mouse_ref_pick(&ed.buf, ed.buf.chars().count(), None, None, false)
+        {
+            self.status = "请先完成公式引用".into();
+            return false;
+        }
+        let target = crate::sheet_edit_target::SheetEditTarget::current(self, self.sel);
+        self.finish_pending_edit() && target.is_current(self)
+    }
+
+    pub(crate) fn finish_edit_for_selection_command(&mut self) -> bool {
+        if self.editing.is_none() {
+            return self.finish_edit_for_sheet_command();
+        }
+        let selection = self.paste_selection_stamp();
+        self.finish_edit_for_sheet_command() && self.paste_selection_stamp() == selection
+    }
+
     /// 校验单个单元格输入是否满足数据验证规则（供 `commit_edit` 与 `Ctrl+Enter` 共用）。
     pub(crate) fn check_dv_for_cell(
         &mut self,
@@ -620,6 +666,14 @@ impl SheetApp {
     }
 
     pub(crate) fn commit_edit(&mut self, advance: Option<(i32, i32)>) -> bool {
+        // Save and pointer commands can reach this point before the grid
+        // editor draws. An idle IME candidate has no authored value yet.
+        if let Some(ed) = self.editing.as_ref().filter(|ed| ed.preedit_only) {
+            if !ed.ime_composing && ed.pending_keys.is_none() {
+                self.cancel_edit();
+            }
+            return false;
+        }
         let mut wrote = false;
         self.editor.idle_ime_composing = false;
         // UI-11.6：跨工作簿/跨表取引用时视图停在别的标签页或工作表上，提交前必须先回到编辑所属文档、表与原格，

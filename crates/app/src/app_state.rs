@@ -525,7 +525,10 @@ pub(crate) enum NameOnboardingAction {
     StartHost { open_members: bool },
     JoinShared,
     JoinSharedInNewTab,
-    OpenNoteEditor { anchor: Option<Pos2> },
+    OpenNoteEditor {
+        anchor: Option<Pos2>,
+        target: crate::sheet_edit_target::SheetEditTarget,
+    },
     ReplyComment {
         sheet_id: u64,
         doc_uid: u64,
@@ -1004,6 +1007,7 @@ pub(crate) struct GridInteractionState {
     pub(crate) chart_drag: Option<ChartDrag>,
     pub(crate) pic_drag: Option<PicDrag>,
     pub(crate) ctx_menu: Option<CtxMenuState>,
+    pub(crate) grid_menu_target: Option<crate::context_menu::GridMenuTarget>,
     pub(crate) ctx_rects: Vec<Rect>,
     pub(crate) dv_open: Option<(u32, u32)>,
     pub(crate) dv_query: String,
@@ -1149,6 +1153,7 @@ impl GridInteractionState {
         self.tb_insert_kind = None;
         self.tb_inline_edit = None;
         self.ctx_menu = None;
+        self.grid_menu_target = None;
         self.ctx_rects.clear();
         self.grid_press = None;
         self.grid_press_mode = grid::GridPressMode::None;
@@ -1182,6 +1187,8 @@ pub(crate) struct ChromeState {
     pub(crate) keytips: bool,
     pub(crate) keytip_tab: Option<usize>,
     pub(crate) keytip_prefix: String,
+    /// Keep auto-repeat with the original KeyTip until that key is released.
+    pub(crate) held_keytips: Vec<egui::Key>,
     pub(crate) alt_down: bool,
     pub(crate) alt_chord_used: bool,
     pub(crate) file_menu_open: bool,

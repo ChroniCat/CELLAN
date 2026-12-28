@@ -106,7 +106,7 @@ impl SheetApp {
             && !can_pick_formula_ref
             && self.editor.pick_drag == FormulaPickDrag::None
         {
-            if !self.finish_pending_edit() {
+            if !self.finish_edit_for_sheet_command() {
                 return None;
             }
             for id in [egui::Id::new("fx_edit"), egui::Id::new("grid_edit")] {
@@ -1377,7 +1377,7 @@ impl SheetApp {
             && self.interaction.tb_ctx_menu.is_none()
             && resp.secondary_clicked()
         {
-            if self.editing.is_some() && !self.finish_pending_edit() {
+            if !self.finish_edit_for_selection_command() {
                 return true;
             }
             if let Some(p) = resp.interact_pointer_pos() {
@@ -1393,14 +1393,12 @@ impl SheetApp {
                             Some((mr1, mc1, _, _)) => (mr1, mc1),
                             None => (cr, cc),
                         };
-                        self.sel = hit;
-                        self.sel_end = hit;
-                        self.doc.view.extra_sel.clear();
-                        self.doc.view.bump_extra_sel_rev();
-                        self.interaction.nav_rect = None;
+                        if !self.select_grid_command_cell(hit) {
+                            return true;
+                        }
                     }
                 }
-                self.interaction.ctx_menu = Some(CtxMenuState {
+                self.open_grid_context_menu(CtxMenuState {
                     pos: p,
                     frame: ui.ctx().cumulative_pass_nr(),
                     sub: None,
@@ -1617,10 +1615,9 @@ impl SheetApp {
                         }
                     }
                     // 非引用拾取状态下点按其他单元格先尝试提交草稿：
-                    // 若数据验证拒绝则 `finish_pending_edit()` 返回 false，仍停留在原格；
+                    // 组字中、验证失败或回到另一张表时不把这次点击带过去；
                     // 若提交成功且仍在原工作表，立刻释放输入框焦点并在按下拍完成选区切换。
-                    let was_on_origin = self.is_on_edit_origin();
-                    let mut committed_across_origin = false;
+                    let mut blocked_handoff = false;
                     if inside
                         && !on_dropdown_btn
                         && !on_border
@@ -1631,7 +1628,22 @@ impl SheetApp {
                         && self.editor.wiz_pick.is_none()
                         && !editing_formula
                     {
-                        if self.finish_pending_edit() {
+                        // A click away from an idle-grid candidate cancels only
+                        // the IME's uncommitted text. Never save its spelling or
+                        // discard a prefix, a concurrent commit or a real draft.
+                        if self.editing.as_ref().is_some_and(|ed| ed.preedit_only
+                            && ed.ime_composing && ed.mode == crate::EditMode::Enter
+                            && ed.spot == crate::EditSpot::Grid && ed.pending_keys.is_none()
+                            && !ed.rich_format_changed && ed.dv_error.is_none())
+                            && self.editor.edit_doc_uid == Some(self.doc_uid)
+                            && self.editor.edit_sheet == Some(self.sheet_idx)
+                            && self.editor.edit_sel == Some(self.sel)
+                            && ctx.input(|i| i.pointer.primary_pressed() && !i.events.iter().any(|e|
+                                crate::edit_input::edits_text(e) || crate::edit_input::process_composition(e)))
+                        {
+                            self.cancel_edit();
+                        }
+                        if self.finish_edit_for_sheet_command() {
                             ctx.data_mut(|d| {
                                 d.remove::<(u64, usize, (u32, u32), f64)>(last_body_click_id);
                             });
@@ -1643,14 +1655,13 @@ impl SheetApp {
                             }
                             self.editor.idle_ime_composing = false;
                             ctx.memory_mut(|m| m.stop_text_input());
-                            if !was_on_origin {
-                                committed_across_origin = true;
-                            }
+                        } else {
+                            blocked_handoff = true;
                         }
                     }
                     // 仅函数向导区域拾取（wiz_pick）允许在保留编辑态的前提下框选区域。
                     if inside
-                        && !committed_across_origin
+                        && !blocked_handoff
                         && !on_dropdown_btn
                         && !on_border
                         && !on_handle
@@ -2289,6 +2300,15 @@ impl SheetApp {
             });
         }
         None
+    }
+
+    pub(crate) fn select_grid_command_cell(&mut self, hit: (u32, u32)) -> bool {
+        if self.sel_blocked_at(hit.0, hit.1) {
+            self.block_selection();
+            return false;
+        }
+        self.select_single_cell_replace(hit);
+        true
     }
 
     fn select_single_cell_replace(&mut self, hit: (u32, u32)) {

@@ -1537,7 +1537,14 @@ impl SheetApp {
             &mut self.caches.cf_cache,
             &mut self.caches.cf_stats_gen,
         );
+        let grid_sheet = (self.doc_uid, cur_sh.identity);
         let ((sr1, sc1, sr2, sc2), hidden_gaps) = self.draw_grid_headers(ui, ctx, &surface, visible, &outline, &lines, grid_line, header_line, dumping, &mut dump);
+        // An outline click may have committed a formula on another sheet.
+        // The remaining hit tests and axis geometry still belong to this frame.
+        if grid_sheet != (self.doc_uid, self.wb.sheet(self.sheet_idx).identity) {
+            ctx.request_repaint();
+            return;
+        }
         // 条件格式叠加：精确收敛到当前可视行列（含冻结区）并按 (doc_gen, 视口边界) 缓存，
         // 大表统计量通过 `refresh_responsive` 后台异步刷新，单格编辑不再整屏清空条件格式与排版缓存。
         let si = self.sheet_idx;
@@ -2833,6 +2840,10 @@ impl SheetApp {
         };
 
         self.draw_audit_and_selection_overlays(ui, ctx, &surface, visible);
+        if grid_sheet != (self.doc_uid, self.wb.sheet(self.sheet_idx).identity) {
+            ctx.request_repaint();
+            return;
+        }
 
         // 复制/剪切选区蚂蚁线（按冻结象限拆分裁剪，避免跨冻结线滚动错位或压盖冻结带；聚焦且 20s 内 6Hz 步进，失焦或超时后静止 0Hz 保空闲休眠）
         if !readonly {
@@ -3945,8 +3956,10 @@ impl SheetApp {
         self.draw_grid_comments(ctx, &surface, has_notes);
 
         // 表头右键：插入/删除/自适应（Excel 的列标、行号菜单）
-        if !readonly && resp.secondary_clicked() {
-            if self.editing.is_some() && !self.finish_pending_edit() {
+        if !readonly && secondary_in_head {
+            if grid_sheet != (self.doc_uid, self.wb.sheet(self.sheet_idx).identity)
+                || !self.finish_edit_for_selection_command()
+            {
                 return;
             }
             if let Some(p) = resp.interact_pointer_pos() {
@@ -3959,10 +3972,10 @@ impl SheetApp {
                         .any(|(r1, c1, r2, c2)| {
                             r1 == 0 && r2 == sheetcore::sync::MAX_ROWS - 1 && c >= c1 && c <= c2
                         });
-                    if !in_whole_col_sel {
-                        self.select_axis_header(c, true, false, false);
+                    if !in_whole_col_sel && !self.select_axis_header(c, true, false, false) {
+                        return;
                     }
-                    self.interaction.ctx_menu = Some(CtxMenuState {
+                    self.open_grid_context_menu(CtxMenuState {
                         pos: p,
                         frame: ui.ctx().cumulative_pass_nr(),
                         sub: None,
@@ -3979,10 +3992,10 @@ impl SheetApp {
                         .any(|(r1, c1, r2, c2)| {
                             c1 == 0 && c2 == sheetcore::sync::MAX_COLS - 1 && r >= r1 && r <= r2
                         });
-                    if !in_whole_row_sel {
-                        self.select_axis_header(r, false, false, false);
+                    if !in_whole_row_sel && !self.select_axis_header(r, false, false, false) {
+                        return;
                     }
-                    self.interaction.ctx_menu = Some(CtxMenuState {
+                    self.open_grid_context_menu(CtxMenuState {
                         pos: p,
                         frame: ui.ctx().cumulative_pass_nr(),
                         sub: None,

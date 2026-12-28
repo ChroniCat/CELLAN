@@ -89,6 +89,7 @@ use formula_edit::{
 };
 mod grid;
 mod cell_edit;
+mod edit_input;
 mod cell_prediction;
 mod cell_edit_ops;
 mod canvas_objects;
@@ -248,6 +249,8 @@ mod mandatory_update;
 mod error_opts;
 mod ui_prefs;
 mod command;
+#[cfg(test)]
+mod command_target_tests;
 mod key_dispatch;
 mod frame_pipeline;
 mod slow_frame;
@@ -651,6 +654,12 @@ pub(crate) struct EditState {
     /// 当前是否处于输入法组合态（收到非空 Preedit 置 true，Commit/空 Preedit/Disabled 清 false），
     /// 防止中文 IME 按 ↑↓ 选候选词的中间帧误触发方向键提交拼音。
     ime_composing: bool,
+    /// The current TextEdit selection is an IME preedit.
+    preedit_selected: bool,
+    /// Idle grid typing opened this editor for an IME candidate alone.
+    /// A plain click elsewhere may cancel it until the first authored input.
+    preedit_only: bool,
+    pending_keys: Option<edit_input::PendingKeys>,
     /// 最近一次被数据验证「停止」样式拦截时的错误提示，在编辑格旁醒目展示，修改内容后自动清除。
     dv_error: Option<String>,
     /// 缓存公式/文本排版 `Galley`（按内容、公式光标、颜色、字号、换宽及 `(ppp, fonts_gen, FontAtlasId)` 门控），
@@ -727,6 +736,9 @@ impl EditState {
             prediction: Default::default(),
             prediction_literal: None,
             ime_composing: false,
+            preedit_selected: false,
+            preedit_only: false,
+            pending_keys: None,
             dv_error: None,
             cached_galley: std::rc::Rc::new(std::cell::RefCell::new(None)),
             cached_fx_preview_galley: std::rc::Rc::new(std::cell::RefCell::new(None)),
@@ -740,20 +752,35 @@ impl EditState {
         ctx.input_mut(|input| {
             // 公式栏先于命令表处理输入。组字期间拦下关闭，避免 Ctrl+W 解锁组字状态。
             // 上屏后保留关闭命令，但去掉 egui 文本框用来删除前一个词的 Ctrl 标志。
-            if input.modifiers.command && !input.modifiers.shift && !input.modifiers.alt {
-                if self.ime_composing {
-                    input.consume_key(egui::Modifiers::COMMAND, egui::Key::W);
-                } else {
-                    for event in &mut input.events {
-                        if let egui::Event::Key {
-                            key: egui::Key::W, pressed: true, modifiers, ..
-                        } = event && modifiers.command && !modifiers.shift && !modifiers.alt {
-                            modifiers.ctrl = false;
-                        }
+            input.events.retain_mut(|event| {
+                if let egui::Event::Key {
+                    key: egui::Key::W, pressed: true, modifiers, ..
+                } = event && key_dispatch::KeyFrameSnapshot::has_ctrl(*modifiers)
+                    && !modifiers.shift && !modifiers.alt
+                {
+                    if self.ime_composing {
+                        return false;
                     }
+                    modifiers.command = true;
+                    modifiers.ctrl = false;
                 }
+                true
+            });
+            edit_input::track_preedit(&mut self.preedit_selected, &mut input.events);
+            if self.preedit_selected {
+                // A shortcut cannot turn marked phonetic text into authored input.
+                input.events.retain(|e| !edit_input::save_press(e));
             }
-            ui_kit::guard_ime_events(&mut self.ime_composing, &mut input.events)
+            let guarded = ui_kit::guard_ime_events(&mut self.ime_composing, &mut input.events);
+            // Backspace and Escape may edit the candidate alone. Empty
+            // preedit/commit on cancellation does not author a blank cell.
+            if self.preedit_only && input.events.iter().any(|event| matches!(event,
+                egui::Event::Text(s) | egui::Event::Paste(s)
+                    | egui::Event::Ime(egui::ImeEvent::Commit(s)) if !s.is_empty()))
+            {
+                self.preedit_only = false;
+            }
+            guarded
         })
     }
 
@@ -2129,8 +2156,8 @@ impl fill_ops::FillOpHost for SheetApp {
         SheetApp::edit_blocked(self)
     }
 
-    fn commit_edit(&mut self) {
-        SheetApp::commit_edit(self, None);
+    fn finish_edit_for_selection_command(&mut self) -> bool {
+        SheetApp::finish_edit_for_selection_command(self)
     }
 
     fn rect_overlaps_any_pivot(&self, sheet_idx: usize, rect: (u32, u32, u32, u32)) -> bool {
@@ -3037,6 +3064,7 @@ impl SheetApp {
                 chart_drag: None,
                 pic_drag: None,
                 ctx_menu: None,
+                grid_menu_target: None,
                 ctx_rects: Vec::new(),
                 dv_open: None,
                 dv_query: String::new(),
@@ -3064,6 +3092,7 @@ impl SheetApp {
                 keytips: debug_flags::is_set("SC_KEYTIPS"),
                 keytip_tab: None,
                 keytip_prefix: String::new(),
+                held_keytips: Vec::new(),
                 alt_down: false,
                 alt_chord_used: false,
                 file_menu_open: false,
@@ -8106,39 +8135,26 @@ impl SheetApp {
         structural_ops::swap_sheet_positions(self, from, to)
     }
 
-    /// 撤销 / 重做
-    /// QA-04.1：文件级快捷键。实测发现 Ctrl+S / Ctrl+Z / Ctrl+Y 此前完全没绑键，
-    /// 只有功能区和快速访问按钮能点到（`grep "Key::Z"` 只命中自动化按键解析）。
-    /// 返回 true 表示这一帧的按键已被消费。
+    /// 网格的文件快捷键（含 Ctrl+Shift+Z）与命令表使用相同的按下事件。
     fn handle_file_shortcuts(&mut self, ctx: &egui::Context) -> bool {
         if self.editing.is_some() {
             return false; // 编辑态交给 TextEdit 自己处理文本级撤销
         }
-        let (save, undo, redo_y, shift) = ctx.input(|i| {
-            (
-                i.modifiers.command && i.key_pressed(Key::S),
-                i.modifiers.command && i.key_pressed(Key::Z),
-                i.modifiers.command && i.key_pressed(Key::Y),
-                i.modifiers.shift,
-            )
+        let hit = ctx.input(|input| {
+            key_dispatch::key_presses(input).find(|&(_, key, modifiers)| {
+                key_dispatch::KeyFrameSnapshot::has_ctrl(modifiers)
+                    && !modifiers.alt
+                    && (matches!(key, Key::S | Key::Z) || (key == Key::Y && !modifiers.shift))
+            })
         });
-        if save {
-            self.save(shift);
-            return true;
+        match hit {
+            Some((_, Key::S, m)) => self.save(m.shift),
+            Some((_, Key::Z, m)) => self.do_undo(m.shift),
+            Some((_, Key::Y, _)) if self.undo.can_redo() => self.do_undo(true),
+            Some((_, Key::Y, _)) => self.repeat_last_action(ctx),
+            _ => return false,
         }
-        if undo {
-            self.do_undo(shift);
-            return true;
-        }
-        if redo_y {
-            if self.undo.can_redo() {
-                self.do_undo(true);
-            } else {
-                self.repeat_last_action(ctx);
-            }
-            return true;
-        }
-        false
+        true
     }
 
     /// 登记「上一步可重复操作」并绑定当前 `doc_gen`：一旦后续发生了未登记的编辑使 `doc_gen` 推进，
@@ -9741,7 +9757,7 @@ impl SheetApp {
                     .unwrap_or_else(|| ctx.screen_rect().center());
                 self.chrome.keytips = false;
                 self.chrome.keytip_tab = None;
-                self.interaction.ctx_menu = Some(CtxMenuState {
+                self.open_grid_context_menu(CtxMenuState {
                     pos,
                     frame: ctx.cumulative_pass_nr(),
                     sub: None,
@@ -9893,21 +9909,18 @@ impl SheetApp {
                     }
                 }
                 EditKeyIntent::SwitchTabForRef { backwards } => {
-                    if !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx)) {
+                    if !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx))
+                        && ctx.input_mut(|i| snap.consume_press(i, Key::Tab))
+                    {
                         let n = self.workspace.tabs.len();
                         let next = (self.workspace.active_tab + if backwards { n - 1 } else { 1 }) % n;
-                        ctx.input_mut(|i| {
-                            i.events.retain(|ev| !matches!(ev, egui::Event::Key { key: Key::Tab, pressed: true, .. }));
-                        });
                         self.switch_tab_for_ref(next);
                     }
                 }
                 EditKeyIntent::CommitAndFlashFill => {
-                    if !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx)) {
-                        ctx.input_mut(|i| {
-                            i.consume_key(egui::Modifiers::COMMAND, Key::E);
-                            i.consume_key(egui::Modifiers::CTRL, Key::E);
-                        });
+                    if !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx))
+                        && ctx.input_mut(|i| snap.consume_press(i, Key::E))
+                    {
                         self.commit_edit(None);
                         if self.editing.is_none() {
                             clear_formula_help_rect(ctx);
@@ -9926,34 +9939,17 @@ impl SheetApp {
                     }
                 }
                 EditKeyIntent::OpenFormatFont => {
-                    if !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx)) {
-                        ctx.input_mut(|i| {
-                            i.consume_key(egui::Modifiers::COMMAND, Key::Num1);
-                            i.consume_key(egui::Modifiers::CTRL, Key::Num1);
-                        });
+                    if !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx))
+                        && ctx.input_mut(|i| snap.consume_press(i, Key::Num1))
+                    {
                         self.open_inline_format_font_dialog();
                     }
                 }
                 EditKeyIntent::InsertCurrentDatetime { time } => {
-                    if !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx)) {
-                        ctx.input_mut(|i| {
-                            i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Semicolon);
-                            i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::Semicolon);
-                            i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Colon);
-                            i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::Colon);
-                            i.consume_key(egui::Modifiers::COMMAND, Key::Semicolon);
-                            i.consume_key(egui::Modifiers::CTRL, Key::Semicolon);
-                            i.events.retain(|ev| {
-                                !matches!(
-                                    ev,
-                                    egui::Event::Key {
-                                        key: Key::Semicolon | Key::Colon,
-                                        pressed: true,
-                                        ..
-                                    }
-                                )
-                            });
-                        });
+                    if !self.editing.as_mut().is_some_and(|ed| ed.guard_ime_keys(ctx))
+                        && let Some((key, _)) = snap.datetime_press()
+                        && ctx.input_mut(|i| snap.consume_press(i, key))
+                    {
                         self.insert_current_datetime_in_edit(time, ctx);
                     }
                 }
@@ -10029,7 +10025,33 @@ impl SheetApp {
         }
 
         // 阶段 2：KeyTips 之前的常用格式 / 结构 / 分级显示 / 文本框快捷键
-        let grid_shortcut = key_dispatch::classify_grid_shortcut(&dispatch_ctx, &snap);
+        // 提示键 B 按下之后才按 Ctrl，不能把它当成 Ctrl+B。正常组合键仍优先。
+        // A plain tab letter after releasing Alt can arrive in the same
+        // frame. Its own lack of modifiers distinguishes it from Alt+H.
+        if self.chrome.alt_down && !self.chrome.alt_chord_used
+            && !snap.modifiers.alt && !snap.pointer_any_click && !snap.pointer_any_down
+            && ctx.input(key_dispatch::next_keytip_press)
+                .is_some_and(|(press, _)| key_dispatch::keytip_tab_choice(&press).is_some())
+        {
+            self.chrome.alt_down = false;
+            self.chrome.keytips = !self.chrome.keytips;
+            self.chrome.keytip_tab = None;
+            self.chrome.keytip_prefix.clear();
+        }
+        let ordered_keytips = self.chrome.keytips && !self.chrome.alt_down
+            && !snap.modifiers.alt && !snap.pointer_any_click;
+        let mut tip_press = if ordered_keytips {
+            ctx.input(key_dispatch::next_keytip_press)
+        } else {
+            None
+        };
+        let grid_shortcut = if tip_press.as_ref()
+            .is_some_and(|(press, _)| key_dispatch::pressed_key_char(press).is_some())
+        {
+            GridShortcutIntent::None
+        } else {
+            key_dispatch::classify_grid_shortcut(&dispatch_ctx, &snap)
+        };
         if grid_shortcut != GridShortcutIntent::None {
             self.sync_alt_chord_on_bypass(&snap);
         }
@@ -10179,7 +10201,50 @@ impl SheetApp {
             alt_down: self.chrome.alt_down,
             alt_chord_used: self.chrome.alt_chord_used,
         };
-        let kt_outcome = key_dispatch::step_keytips(&mut kt, &snap, || self.keytip_actions());
+        let mut consumed_tip = false;
+        let kt_outcome = if ordered_keytips {
+            loop {
+                let Some((press, range)) = tip_press else {
+                    break KeyTipsOutcome::Continue;
+                };
+                let outcome = key_dispatch::step_keytips(&mut kt, &press, || self.keytip_actions());
+                if outcome == KeyTipsOutcome::Continue && !press.key_pressed(Key::Escape) {
+                    break outcome;
+                }
+                ctx.input_mut(|i| {
+                    let from = range.start;
+                    i.events.drain(range);
+                    if key_dispatch::pressed_key_char(&press).is_some() {
+                        let held = &mut self.chrome.held_keytips;
+                        held.push(press.pressed_keys[0]);
+                        key_dispatch::filter_keytip_repeats(i, held, from);
+                    }
+                });
+                consumed_tip = true;
+                match outcome {
+                    KeyTipsOutcome::SelectTab(idx) => {
+                        // 同帧下一次按键要查询刚选中的页签，不能仍用之前的命令列表。
+                        self.chrome.keytip_tab = Some(idx);
+                        self.chrome.ribbon_tab = idx;
+                        self.chrome.ribbon_collapsed = false;
+                    }
+                    KeyTipsOutcome::Consumed => {}
+                    KeyTipsOutcome::Continue if kt.active => {
+                        self.chrome.keytip_tab = kt.tab;
+                    }
+                    other => break other,
+                }
+                tip_press = ctx.input(key_dispatch::next_keytip_press);
+            }
+        } else {
+            key_dispatch::step_keytips(&mut kt, &snap, || self.keytip_actions())
+        };
+        if ordered_keytips && kt.active && Self::incoming_cell_text(ctx) {
+            // 未配对的文字（含输入法）交回网格时一并退出提示模式。
+            kt.active = false;
+            kt.tab = None;
+            kt.prefix.clear();
+        }
         self.chrome.keytips = kt.active;
         self.chrome.keytip_tab = kt.tab;
         self.chrome.keytip_prefix = kt.prefix;
@@ -10190,6 +10255,7 @@ impl SheetApp {
             KeyTipsOutcome::OpenBackstage => {
                 self.app.backstage = true;
                 self.app.backstage_page = 0;
+                return;
             }
             KeyTipsOutcome::SelectTab(idx) => {
                 self.chrome.ribbon_tab = idx;
@@ -10201,13 +10267,23 @@ impl SheetApp {
                 {
                     self.chrome.ribbon_sub = None;
                     self.chrome.ribbon_popup = Some(popup);
-                } else {
-                    self.ribbon_action(&action, ctx);
+                    return;
                 }
-                return;
+                let target = (self.doc_uid, self.wb.sheet(self.sheet_idx).identity, self.sel);
+                self.ribbon_action(&action, ctx);
+                // 仅在命令完成后网格仍拥有原目标时继续交付独立键入。
+                if !Self::incoming_cell_text(ctx) || self.editing.is_some()
+                    || ctx.wants_keyboard_input()
+                    || !frame_pipeline::is_clean_grid_typing_surface(self.has_any_non_grid_overlay(), ctx)
+                    || target != (self.doc_uid, self.wb.sheet(self.sheet_idx).identity, self.sel)
+                {
+                    return;
+                }
             }
             KeyTipsOutcome::Continue => {}
         }
+        // 后续快捷键与导航不能再看见刚处理过的提示键。
+        let snap = if consumed_tip { KeyFrameSnapshot::from_egui(ctx) } else { snap };
         if debug_flags::keytip_log() && (self.chrome.keytips || self.chrome.keytip_tab.is_some()) {
             eprintln!(
                 "[keytip] active={} tab={:?} ribbon_tab={}",
@@ -10510,7 +10586,6 @@ impl SheetApp {
 
         // 阶段 5：选中形状时的方向键微调与 F2/Enter 原地文字编辑（对标 WPS 键盘体验）
         if let Some(sel_i) = self.interaction.selected_shape() {
-            let (ctrl_mod, shift_mod) = ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
             let motion_tb = key_dispatch::classify_grid_motion(&snap);
             if motion_tb.start_edit || (motion_tb.commit && motion_tb.dr == 1 && motion_tb.dc == 0) {
                 ctx.input_mut(|i| {
@@ -10520,9 +10595,10 @@ impl SheetApp {
                 return;
             }
             if !motion_tb.commit && (motion_tb.dr != 0 || motion_tb.dc != 0) {
-                let step = if ctrl_mod {
+                let arrow = snap.arrow_modifiers().unwrap_or_default();
+                let step = if KeyFrameSnapshot::has_ctrl(arrow) {
                     1.0
-                } else if shift_mod {
+                } else if arrow.shift {
                     16.0
                 } else {
                     4.0
@@ -10735,6 +10811,9 @@ impl SheetApp {
                 self.begin_edit(Some(typed));
             } else if has_ime_preedit {
                 self.begin_edit(Some(String::new()));
+                if let Some(ed) = self.editing.as_mut() {
+                    ed.preedit_only = true;
+                }
             }
         }
     }
@@ -12133,8 +12212,15 @@ impl SheetApp {
                     self.dialogs.collab_chart_app.members_join_error = Some(self.status.clone());
                 }
             }
-            app_state::NameOnboardingAction::OpenNoteEditor { anchor } => {
-                self.open_note_editor_at_direct(ctx, anchor);
+            app_state::NameOnboardingAction::OpenNoteEditor { anchor, target } => {
+                if target.is_current(self)
+                    && self.note_anchor(self.sel.0, self.sel.1) == target.at
+                    && self.editing.is_none() && self.editor.dv_alert.is_none()
+                {
+                    self.open_note_editor_at_direct(ctx, anchor);
+                } else {
+                    self.status = "批注目标已变化，请重新选择要编辑的批注".into();
+                }
             }
             app_state::NameOnboardingAction::ReplyComment {
                 sheet_id,
@@ -12749,10 +12835,7 @@ impl SheetApp {
     }
 
     pub(crate) fn open_note_editor_at(&mut self, ctx: Option<&egui::Context>, anchor: Option<egui::Pos2>) {
-        if self.edit_blocked() {
-            return;
-        }
-        if self.editing.is_some() && !self.finish_pending_edit() {
+        if self.edit_blocked() || !self.finish_edit_for_selection_command() {
             return;
         }
         let (r, c) = self.note_anchor(self.sel.0, self.sel.1);
@@ -12760,7 +12843,10 @@ impl SheetApp {
             return;
         }
         if self.needs_display_name_onboarding() {
-            self.open_name_onboarding(app_state::NameOnboardingAction::OpenNoteEditor { anchor });
+            self.open_name_onboarding(app_state::NameOnboardingAction::OpenNoteEditor {
+                anchor,
+                target: sheet_edit_target::SheetEditTarget::current(self, (r, c)),
+            });
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
@@ -18459,11 +18545,14 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         );
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
 
-        egui::CentralPanel::default().show(ctx, |_| {});
+        if self.editing.is_none() || self.editor.dv_alert.is_some() {
+            egui::CentralPanel::default().show(ctx, |_| {});
+        }
+        let style = self.editing.as_ref().map(|_| self.editing_cell_style());
         if self.editor.dv_alert.is_some() {
             self.dv_alert_window(ctx);
-        } else if let Some(edit) = &mut self.editing {
-            match mandatory_update::finish_edit(ctx, edit, &self.status) {
+        } else if let Some((edit, style)) = self.editing.as_mut().zip(style.as_ref()) {
+            match mandatory_update::finish_edit(ctx, edit, style, &self.status) {
                 mandatory_update::EditDecision::Confirm => { self.finish_pending_edit(); }
                 mandatory_update::EditDecision::Discard => self.cancel_edit(),
                 mandatory_update::EditDecision::Wait => {}

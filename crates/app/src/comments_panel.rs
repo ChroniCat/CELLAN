@@ -2203,6 +2203,9 @@ impl SheetApp {
 
     /// 一键生成「批注汇总」工作表（带超链接回跳、表头样式、自动筛选与首行冻结，可撤销）
     pub(crate) fn export_comments_summary_sheet(&mut self, scope_all_sheets: bool) -> Option<usize> {
+        if !self.finish_edit_for_sheet_command() || !self.can_change_sheets() {
+            return None;
+        }
         let items = self.collect_comment_items(scope_all_sheets);
         if items.is_empty() {
             self.status = if scope_all_sheets {
@@ -2210,9 +2213,6 @@ impl SheetApp {
             } else {
                 "当前工作表没有任何批注可导出".into()
             };
-            return None;
-        }
-        if !self.can_change_sheets() {
             return None;
         }
         let prev_focus = (self.sheet_idx, self.sel.0, self.sel.1);

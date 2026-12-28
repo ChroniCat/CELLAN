@@ -1217,13 +1217,18 @@ impl SheetApp {
         if self.edit_blocked_non_lock() {
             return;
         }
+        // A second click on a single-cell preview is handled below. Never
+        // replace a draft from another sheet with a new preview in this one.
+        let local_preview = self.editing.is_some()
+            && self.is_on_edit_origin()
+            && matches!(self.sel_rect(), (r, c, rr, cc) if r == rr && c == cc);
+        if !local_preview && !self.finish_edit_for_selection_command() {
+            return;
+        }
         let (sr1, sc1, mut sr2, mut sc2) = self.sel_rect();
         // 多格选中：有数据时汇总到下方（或尾行/尾列留空时直接写入该空位）；
         // 全空单行/单列选区按 Excel/WPS 习惯为每格批量填充对应列/行汇总。
         if sr2 > sr1 || sc2 > sc1 {
-            if !self.finish_pending_edit() {
-                return;
-            }
             let si = self.sheet_idx;
             let orig_cells = (sr2 - sr1 + 1) as u64 * (sc2 - sc1 + 1) as u64;
             let (has_data, clamped_giant) = {
@@ -1487,7 +1492,11 @@ impl SheetApp {
                 .as_ref()
                 .is_some_and(|ed| ed.buf.eq_ignore_ascii_case(&formula))
         {
-            self.commit_edit(None);
+            self.finish_edit_for_sheet_command();
+            return;
+        }
+        if self.editing.is_some() {
+            self.status = "请先完成当前输入，再插入汇总公式".into();
             return;
         }
         let empty_caret = formula.chars().count().saturating_sub(1);

@@ -62,7 +62,7 @@ pub(crate) trait FillOpHost {
     }
 
     fn edit_blocked(&mut self) -> bool;
-    fn commit_edit(&mut self);
+    fn finish_edit_for_selection_command(&mut self) -> bool;
     fn propagate_external_ref_changes(
         &mut self,
         _changes: &[sheetcore::xlinks::ExternalRefChange],
@@ -1206,10 +1206,9 @@ pub(crate) fn fill_validation_mask(
 /// Ctrl+D / Ctrl+R：用选区首行（首列）填满整个选区，公式按位移调整（自动跳过筛选隐藏行）；
 /// 单行按 Ctrl+D 时从上方最近可见行复制到当前行，单列按 Ctrl+R 时从左侧一列复制到当前列（Excel 同款）。
 pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
-    if host.edit_blocked() {
+    if host.edit_blocked() || !host.finish_edit_for_selection_command() {
         return;
     }
-    host.commit_edit();
     let (r1, c1, r2, c2) = host.sel_rect();
     let label = if down { "向下填充" } else { "向右填充" };
     let policy = CellTransferPolicy::for_op(TransferOpKind::Fill);
@@ -5705,7 +5704,7 @@ mod tests {
             false
         }
 
-        fn commit_edit(&mut self) {}
+        fn finish_edit_for_selection_command(&mut self) -> bool { true }
 
         fn rect_overlaps_any_pivot(&self, _sheet_idx: usize, _rect: (u32, u32, u32, u32)) -> bool {
             false

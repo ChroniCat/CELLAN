@@ -3229,7 +3229,7 @@ pub fn clear_text_edit_widget_state(ctx: &egui::Context, id: egui::Id) {
     });
 }
 
-fn sanitize_text_edit_paste(raw: &str, multiline: bool) -> String {
+pub(crate) fn sanitize_text_edit_paste(raw: &str, multiline: bool) -> String {
     if multiline {
         raw.replace("\r\n", "\n").replace('\r', "\n")
     } else {
@@ -5879,18 +5879,13 @@ pub fn spin(ui: &mut egui::Ui, v: &mut f64, min: f64, max: f64, step: f64, width
         }
     }
     if resp.enabled() && resp.has_focus() && edit_buf.is_none() && start_edit_with.is_none() {
-        let mut typed = String::new();
-        ui.input(|i| {
-            for ev in &i.events {
-                if let egui::Event::Text(s) = ev {
-                    if s.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+')) && !s.is_empty() {
-                        typed.push_str(s);
-                    }
-                }
-            }
-        });
-        if !typed.is_empty() {
-            start_edit_with = Some(typed);
+        // Focus the field on numeric input. EditField will read the original
+        // events below, including this first digit and any following keys.
+        if ui.input(|i| i.events.iter().any(|ev| {
+            matches!(ev, egui::Event::Text(s) if !s.is_empty()
+                && s.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
+        })) {
+            start_edit_with = Some(String::new());
         }
     }
     if let Some(init) = start_edit_with {
@@ -9010,6 +9005,44 @@ mod state_tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn spin_delivers_focused_digits_once_and_preserves_click_editing() {
+        use egui::{Event, Key};
+        let _env = crate::test_env::TestEnv::new("spin-first-digit");
+        let ctx = egui::Context::default();
+        let mut value = 1.0;
+        let mut frame = |events: Vec<Event>, focus: bool| {
+            let mut draft = None;
+            let mut changed = false;
+            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let id = ui.next_auto_id();
+                    changed |= spin(ui, &mut value, 1.0, 999.0, 1.0, 120.0);
+                    if focus {
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
+                    draft = ctx.data(|d| d.get_temp::<String>(id.with("spin_edit")));
+                });
+            });
+            (draft, value, changed)
+        };
+        let text = |s: &str| Event::Text(s.into());
+        frame(vec![], true);
+        frame(vec![], false);
+        assert_eq!(frame(vec![text("2")], false), (Some("2".into()), 1.0, false));
+        assert_eq!(frame(key_press(Key::Enter), false), (None, 2.0, true));
+        frame(vec![], true);
+        assert_eq!(frame(vec![text("3"), text("4")], false).0.as_deref(), Some("34"));
+        assert_eq!(frame(vec![text("5")], false).0.as_deref(), Some("345"));
+        assert_eq!(frame(key_press(Key::Enter), false), (None, 345.0, true));
+
+        let pos = egui::pos2(30.0, 17.0);
+        frame(vec![Event::PointerMoved(pos)], false);
+        frame(click_at(pos, true), false);
+        assert_eq!(frame(click_at(pos, false), false).0.as_deref(), Some("345"));
+        assert_eq!(frame(key_press(Key::Escape), false), (None, 345.0, false));
     }
 
     #[test]

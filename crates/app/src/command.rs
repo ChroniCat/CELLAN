@@ -183,6 +183,20 @@ pub fn by_action(action: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|c| c.action == action)
 }
 
+/// 按下时就确定命令，不能用帧末的 Ctrl 把先前键入的普通 Y 变成重做。
+fn command_press(input: &egui::InputState) -> Option<(usize, &'static Command)> {
+    crate::key_dispatch::key_presses(input).find_map(|(index, key, modifiers)| {
+        let cmd = if key == egui::Key::F12 && modifiers == egui::Modifiers::NONE {
+            by_action("FileSaveAs")
+        } else if crate::key_dispatch::KeyFrameSnapshot::has_ctrl(modifiers) && !modifiers.alt {
+            COMMANDS.iter().find(|cmd| cmd.key == key && cmd.shift == modifiers.shift)
+        } else {
+            None
+        };
+        cmd.map(|cmd| (index, cmd))
+    })
+}
+
 /// 统一查询 Ribbon / 命令面板 `action` 对应的已实装快捷键文案。
 /// 优先取 `COMMANDS`（应用级命令），其余与 `key_dispatch` / `main::handle_keys` 一一对应，
 /// 严禁登记未实际接入的快捷键。
@@ -315,8 +329,11 @@ impl SheetApp {
         }
         // 关闭标签由 request_close_tab 按文档归属处理草稿，和点关闭按钮共用输入法和校验守卫。
         if cmd.in_cell_edit && action != "CloseTab" {
+            if self.editor.dv_alert.is_some() || self.editing.as_ref().is_some_and(|ed| ed.ime_composing) {
+                return true;
+            }
             self.commit_edit(None);
-            if self.editing.is_some() {
+            if self.editing.is_some() || self.editor.dv_alert.is_some() {
                 return true;
             }
         }
@@ -348,47 +365,111 @@ impl SheetApp {
     /// 返回 true 表示这一帧的按键已被命令表消费。
     pub fn handle_command_keys(&mut self, ctx: &egui::Context) -> bool {
         let layer = self.key_layer(ctx);
-        for cmd in COMMANDS {
-            let hit = ctx.input(|i| {
-                let f12 = cmd.action == "FileSaveAs"
-                    && !i.modifiers.command
-                    && !i.modifiers.alt
-                    && !i.modifiers.shift
-                    && i.key_pressed(egui::Key::F12);
-                f12 || (i.modifiers.command
-                    && !i.modifiers.alt
-                    && i.key_pressed(cmd.key)
-                    && i.modifiers.shift == cmd.shift)
-            });
-            if !hit {
-                continue;
-            }
-            if !self.command_allowed(cmd, layer) {
-                return true;
-            }
-            if cmd.action == "CloseTab" && Self::incoming_cell_text(ctx) {
-                // Consume only the shortcut. The grid still needs handle_keys to
-                // start an edit for a first character or a new IME composition.
-                ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, cmd.key));
-                return false;
-            }
-            if layer == Layer::Grid
-                && ctx.wants_keyboard_input()
-                && matches!(cmd.action, "Undo" | "Redo")
-            {
-                return false;
-            }
-            if cmd.action == "Redo"
-                && layer == Layer::Grid
-                && !self.undo.can_redo()
-                && self.editor.last_repeat_action.is_some()
-            {
-                self.repeat_last_action(ctx);
-                return true;
-            }
-            self.command_exec(cmd.action, ctx);
+        let Some((index, cmd)) = ctx.input(command_press) else {
+            return false;
+        };
+        if !self.command_allowed(cmd, layer) {
             return true;
         }
-        false
+        if cmd.action == "CloseTab" && Self::incoming_cell_text(ctx) {
+            // Keep the first text/composition for the editor. Remove only this Ctrl+W.
+            ctx.input_mut(|i| i.events.remove(index));
+            return false;
+        }
+        if layer == Layer::Grid
+            && ctx.wants_keyboard_input()
+            && matches!(cmd.action, "Undo" | "Redo")
+        {
+            return false;
+        }
+        if cmd.action == "Redo"
+            && layer == Layer::Grid
+            && !self.undo.can_redo()
+            && self.editor.last_repeat_action.is_some()
+        {
+            self.repeat_last_action(ctx);
+            return true;
+        }
+        self.command_exec(cmd.action, ctx);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers};
+
+    #[test]
+    fn command_press_matches_the_trigger_not_the_frame_or_a_different_press() {
+        let _env = crate::test_env::TestEnv::new("command-press-modifiers");
+        let key_event = |key, modifiers, pressed| Event::Key {
+            key, modifiers, pressed, repeat: false, physical_key: Some(key),
+        };
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let hit = |input: &egui::InputState| command_press(input).map(|(i, cmd)| (i, cmd.action));
+        let mut input = egui::InputState::default();
+        for (key, action) in [
+            (Key::Y, "Redo"), (Key::Z, "Undo"), (Key::S, "FileSave"),
+            (Key::N, "NewTab"), (Key::W, "CloseTab"),
+        ] {
+            input.modifiers = ctrl;
+            input.events = vec![
+                key_event(key, Modifiers::NONE, true),
+                key_event(key, ctrl, false),
+            ];
+            assert_eq!(hit(&input), None, "{key:?}");
+            input.modifiers = Modifiers::NONE;
+            input.events.push(key_event(key, ctrl, true));
+            assert_eq!(hit(&input), Some((2, action)));
+        }
+        // Ctrl 和 Shift 分属两次 T，不应拼成 Ctrl+Shift+T。
+        input.events = vec![key_event(Key::T, ctrl, true), key_event(Key::T, Modifiers::SHIFT, true)];
+        assert_eq!(hit(&input), None);
+        // 两次 S 均有效时按事件顺序执行第一条，不按命令表顺序优先普通保存。
+        input.events = vec![
+            key_event(Key::S, ctrl | Modifiers::SHIFT, true),
+            key_event(Key::S, ctrl, true),
+        ];
+        assert_eq!(hit(&input), Some((0, "FileSaveAs")));
+        input.events = vec![
+            key_event(Key::Y, ctrl | Modifiers::ALT, true),
+            key_event(Key::F12, Modifiers::NONE, true),
+        ];
+        assert_eq!(hit(&input), Some((1, "FileSaveAs")));
+    }
+
+    #[test]
+    fn ctrl_w_released_before_frame_end_preserves_composition_and_skips_word_delete() {
+        let _env = crate::test_env::TestEnv::new("command-ctrl-w-release");
+        let ctx = egui::Context::default();
+        let mut edit = crate::EditState::new("12".into());
+        edit.spot = crate::EditSpot::FormulaBar;
+        let w = |modifiers, pressed| Event::Key {
+            key: Key::W, modifiers, pressed, repeat: false, physical_key: Some(Key::W),
+        };
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let send = |events| ctx.input_mut(|i| {
+            i.modifiers = Modifiers::NONE;
+            i.events = events;
+        });
+        send(vec![Event::Ime(egui::ImeEvent::Preedit("ni".into()))]);
+        assert!(edit.guard_ime_keys(&ctx) && edit.ime_composing);
+        send(vec![w(ctrl, true), w(Modifiers::NONE, false)]);
+        assert!(edit.guard_ime_keys(&ctx) && edit.ime_composing);
+        assert!(ctx.input(command_press).is_none());
+        ctx.input(|i| assert_eq!(i.events, [w(Modifiers::NONE, false)]));
+
+        send(vec![Event::Ime(egui::ImeEvent::Commit("你".into())), w(ctrl, true)]);
+        assert!(edit.guard_ime_keys(&ctx) && !edit.ime_composing);
+        assert!(ctx.input(command_press).is_none());
+        ctx.input(|i| assert_eq!(i.events, [Event::Ime(egui::ImeEvent::Commit("你".into()))]));
+
+        send(vec![w(Modifiers::NONE, true), w(ctrl, true), w(Modifiers::NONE, false)]);
+        assert!(!edit.guard_ime_keys(&ctx));
+        assert_eq!(ctx.input(command_press).map(|(n, c)| (n, c.action)), Some((1, "CloseTab")));
+        ctx.input(|i| assert_eq!(i.events, [
+            w(Modifiers::NONE, true), w(Modifiers::COMMAND, true), w(Modifiers::NONE, false),
+        ]));
     }
 }

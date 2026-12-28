@@ -631,6 +631,106 @@ pub(crate) trait FramePipelineHost {
 // 3. Top-Level 6-Phase Frame Entrypoint
 // ============================================================================
 
+/// After accepting a reference the active sheet can be different from
+/// the one where a command was issued. Never route the tail across tabs.
+struct EditTail {
+    spot: EditSpot,
+    doc: u64,
+    sheet: u64,
+    events: Vec<egui::Event>,
+}
+
+fn deliver_edit_text(host: &mut impl FramePipelineHost, ctx: &egui::Context, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let st = host.ctx();
+    let sheet = st.editor.edit_sheet.filter(|&s| s < st.wb.sheets.len()).unwrap_or(st.sheet_idx);
+    let (row, col) = st.editor.edit_sel.unwrap_or(st.sel);
+    let style = st.wb.styles.get(st.wb.sheet(sheet).style_of(row, col)).clone();
+    if let Some(ed) = host.ctx_mut().editing.as_mut() {
+        crate::edit_input::insert(ctx, ed, &style, text);
+    }
+    host.clear_formula_pick_state();
+}
+
+fn prepare_edit_input(host: &mut impl FramePipelineHost, ctx: &egui::Context) -> Option<EditTail> {
+    let st = host.ctx();
+    let ed = st.editing.as_ref()?;
+    if st.app.backstage || st.chrome.dialog_modal || st.editor.dv_alert.is_some()
+        || st.chrome.font_menu || st.chrome.size_menu || st.chrome.color_popup.is_some()
+        || st.chrome.palette_open || st.chrome.keytips || st.interaction.ctx_menu.is_some()
+    {
+        return None;
+    }
+    let multiline = (ed.spot == EditSpot::FormulaBar && st.editor.fx_expanded) || ed.buf.contains('\n');
+    let (spot, doc, sheet) = (ed.spot, st.doc_uid, st.wb.sheet(st.sheet_idx).identity);
+    let input = crate::edit_input::take_input(ctx, host.ctx_mut().editing.as_mut()?, multiline, doc, sheet)?;
+    let tail = (!input.tail.is_empty()).then(|| EditTail {
+        spot, doc, sheet, events: input.tail,
+    });
+    deliver_edit_text(host, ctx, &input.text);
+    tail
+}
+
+fn deliver_edit_tail(
+    host: &mut impl FramePipelineHost,
+    ctx: &egui::Context,
+    tail: &mut Option<EditTail>,
+    spot: EditSpot,
+) {
+    let Some(tail) = tail.take_if(|t| t.spot == spot) else { return };
+    let st = host.ctx();
+    if st.doc_uid != tail.doc || st.wb.sheet(st.sheet_idx).identity != tail.sheet
+        || st.app.backstage || st.workspace.show_start || st.chrome.dialog_modal
+        || st.editor.dv_alert.is_some() || ui_kit::is_dialog_blocking(ctx)
+        || ui_kit::companion_owns_keyboard(ctx)
+    {
+        return;
+    }
+    let mut events = tail.events;
+    if let Some(ed) = st.editing.as_ref() {
+        // An arrow can pick a reference or a completion can keep the same
+        // draft. Its next Enter and any later typing must stay in order.
+        if ed.spot == spot && ed.dv_error.is_none() && !ed.ime_composing {
+            if let Some(ed) = host.ctx_mut().editing.as_mut() {
+                crate::edit_input::resume_editor(ctx, ed, tail.doc, tail.sheet, events);
+            }
+        }
+        return;
+    }
+
+    let next = crate::edit_input::next_editor_command(&events).map(|pos| events.split_off(pos));
+    if spot == EditSpot::FormulaBar && next.is_none() {
+        // Grid dispatch is still ahead of us.
+        ctx.input_mut(|i| i.events.extend(events));
+        return;
+    }
+    // Dispatch only what opens the new draft. A correction or a second
+    // Enter must go through that draft's own editor before a later save.
+    let before = ctx.input_mut(|i| std::mem::replace(&mut i.events, events));
+    if !host.handle_command_keys(ctx) {
+        host.handle_keys(ctx);
+    }
+    ctx.input_mut(|i| i.events = before);
+    if let Some(next) = next {
+        let st = host.ctx_mut();
+        if st.doc_uid != tail.doc || st.wb.sheet(*st.sheet_idx).identity != tail.sheet
+            || st.editor.dv_alert.is_some()
+        {
+            return;
+        }
+        let Some(ed) = st.editing.as_mut() else { return };
+        if next.first().is_some_and(crate::edit_input::save_press) {
+            let before = ctx.input_mut(|i| std::mem::replace(&mut i.events, next));
+            host.handle_command_keys(ctx);
+            ctx.input_mut(|i| i.events = before);
+        } else {
+            crate::edit_input::resume_editor(ctx, ed, tail.doc, tail.sheet, next);
+        }
+    }
+}
+
 /// 单帧主入口：维护单元格光标守卫并按既定顺序严格执行 6 个帧阶段。
 pub(crate) fn run_frame(
     host: &mut impl FramePipelineHost,
@@ -664,6 +764,12 @@ pub(crate) fn run_frame(
         sanitize_dangling_accesskit_focus(ctx);
         return;
     }
+    if !host.ctx().chrome.held_keytips.is_empty() {
+        ctx.input_mut(|i| crate::key_dispatch::filter_keytip_repeats(
+            i, &mut host.ctx_mut().chrome.held_keytips, 0,
+        ));
+    }
+    let mut tail = prepare_edit_input(host, ctx);
     host.open_dropped_workbooks(ctx);
     let chrome_key_before_ui = host.center_chrome_key();
     let focused_before_ui = ctx.memory(|m| m.focused());
@@ -673,12 +779,14 @@ pub(crate) fn run_frame(
     trace.phases.dialogs = t.elapsed();
     // 阶段 3：缩放手势、标题栏、功能区与编辑栏
     let fx_grid_preview = update_phase3_top_chrome_and_formula_bar(host, ctx);
+    deliver_edit_tail(host, ctx, &mut tail, EditSpot::FormulaBar);
     // 阶段 4：状态栏、工作表底栏、协作光标广播与左右侧边栏
     update_phase4_status_bar_and_sidebars(host, ctx);
     // 阶段 5：中央网格/开始页、快捷键分发、编辑栏零滞后预览、Chrome 同步与后台视图
     let t = Instant::now();
     let clean_typing_surface_before =
         update_phase5_central_grid_and_chrome_sync(host, ctx, fx_grid_preview);
+    deliver_edit_tail(host, ctx, &mut tail, EditSpot::Grid);
     trace.phases.grid = t.elapsed();
     // 阶段 6：加载遮罩、收尾探针、空闲休眠重绘调度与纯净打字事件清理
     PHASE6_CALC_ELAPSED.with(|c| c.set(Duration::ZERO));
@@ -5653,12 +5761,8 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             .as_mut()
                             .is_some_and(|ed| ed.guard_ime_keys(ui.ctx()));
                         let keys_blocked = ime_active || menu_open || chrome_owns_keys;
-                        let (alt_enter, shift, ctrl) = ui.input(|i| {
-                            (
-                                i.modifiers.alt && i.key_pressed(Key::Enter),
-                                i.modifiers.shift,
-                                i.modifiers.command,
-                            )
+                        let alt_enter = ui.input(|i| {
+                            crate::key_dispatch::press_modifiers(i, Key::Enter).is_some_and(|m| m.alt)
                         });
                         if let Some(ed) = host.ctx_mut().editing.as_mut() {
                             ed.sync_help_dismissed();
@@ -5718,20 +5822,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         // 公式编辑栏方向键点选引用（在 TextEdit 消费方向键前拦截）
                         let mut arrow_pointed = false;
                         if !show_suggestions0 && !keys_blocked {
-                            let arrow = ui.ctx().input(|i| {
-                                if i.key_pressed(Key::ArrowDown) {
-                                    Some((1i32, 0i32))
-                                } else if i.key_pressed(Key::ArrowUp) {
-                                    Some((-1, 0))
-                                } else if i.key_pressed(Key::ArrowRight) {
-                                    Some((0, 1))
-                                } else if i.key_pressed(Key::ArrowLeft) {
-                                    Some((0, -1))
-                                } else {
-                                    None
-                                }
-                            });
-                            if let Some((dr, dc)) = arrow {
+                            if let Some((dr, dc, shift, ctrl)) = ui.input(crate::edit_input::arrow_press) {
                                 let should_point = host.ctx().editing.as_ref().is_some_and(|ed| {
                                     ed.buf.starts_with('=')
                                         && (ed.mode == EditMode::Point
@@ -6074,7 +6165,11 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 // 编辑栏键控：仅在非 IME 组字态下响应 Enter / Tab / Escape，并立即消费按键防止同帧 handle_keys 二次触发
                                 if !alt_enter && !keys_blocked && (te.has_focus() || te.lost_focus())
                                 {
-                                    if !picked && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                    if !picked
+                                        && let Some(mods) = ui.input(|i| crate::key_dispatch::press_modifiers(i, Key::Enter))
+                                    {
+                                        let shift = mods.shift;
+                                        let ctrl = crate::key_dispatch::KeyFrameSnapshot::has_ctrl(mods);
                                         if ctrl && shift {
                                             st.editor.cse_pending = true;
                                             commit = true;
@@ -6115,9 +6210,10 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                         });
                                     } else if !show_suggestions0
                                         && !picked
-                                        && !ctrl
-                                        && ui.input(|i| i.key_pressed(Key::Tab))
+                                        && let Some(mods) = ui.input(|i| crate::key_dispatch::press_modifiers(i, Key::Tab))
+                                        && !crate::key_dispatch::KeyFrameSnapshot::has_ctrl(mods)
                                     {
+                                        let shift = mods.shift;
                                         commit = true;
                                         commit_adv = Some((0, if shift { -1 } else { 1 }));
                                         ui.ctx().input_mut(|i| {

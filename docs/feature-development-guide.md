@@ -28,6 +28,16 @@
 3. 在 [功能区资源](../crates/app/assets/ribbon/customUI.xml) 和 [动作分发](../crates/app/src/ribbon/actions.rs) 注册同一个命令名。需要参数时，参考[参数窗口](../crates/app/src/app_dialogs/data.rs)捕获工作表和选区，确认时重新校验。取消、切表、插行或目标失效不能写入旧坐标。新增带文字的小按钮时，同时看窄窗效果：最短标签登记在 [`narrow_label`](../crates/app/src/ribbon/ui.rs)，放不下的组整组收起，不能只剩图标（`narrow_ribbon_keeps_text_on_every_visible_labelled_button`）。
 4. 在 [行为契约](../crates/app/src/edit_contract_tests.rs) 的 `CASES` 登记真实调用、输入、预期值和目标格式。预期值独立给出。至少加入一条从功能区触发的测试，并为新类型补充特殊边界。把必跑测试逐项登记到[数据完整性脚本](../scripts/test-data-integrity.ps1)，名称缺失或只匹配到零项都应失败。
 
+### 按键和命令交接
+
+一次按键以触发该命令的按下事件为准。在 `key_dispatch` 里读取该次事件的修饰键。按下普通 Enter 再按 Ctrl+S，只提交当前格并保存。真正的 Ctrl+Enter 才执行选区填充。提示键只取走命中的按键和它产生的字符，松手后重新输入同一字母仍是一次新输入。
+
+在格内或编辑栏里，`edit_input` 和 `frame_pipeline` 先把按键前的编辑交给原来的输入框，保留光标、中文组字和富文本。命令等待编辑器处理纠错时，再次核对文档、工作表、输入位置和视口。后续字符由实际接手的编辑器处理。取引用后仍在原公式里，跨格连续录入则会新建下一格的草稿。
+
+点击命令需要先结束编辑时，调用 `finish_edit_for_sheet_command`。还依赖当前选区的操作使用 `finish_edit_for_selection_command`。延后执行的菜单保留打开时的目标，提交前复核。目标不明、组字未完成或验证待确认时，保留草稿和原坐标。跨表公式已回到起点时，停下原表上的后续命令。
+
+新接入的命令至少核对单独触发、同帧连续操作、拒绝和保存重开。可复用 [整窗输入回归](../crates/app/src/perf_typing_input_tests.rs) 和 [命令目标回归](../crates/app/src/command_target_tests.rs)，将用例全名登记到 [完整性清单目录](../scripts/integrity-manifests)。
+
 ## 产品验收
 
 在“数据”选项卡的“表格工具”菜单选择下列命令。输入的工作表可以同时包含文本、常量、公式和动态数组。

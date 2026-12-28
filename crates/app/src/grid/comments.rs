@@ -1434,9 +1434,22 @@ impl SheetApp {
                         self.status = format!("已复制 {} 的批注", cell_name(cr, cc));
                     }
                     CalloutAction::Edit(cr, cc, anchor) => {
-                        self.sel = (cr, cc);
-                        self.sel_end = (cr, cc);
-                        self.doc.view.extra_sel.clear();
+                        // Commit before selecting the callout: the editor restores
+                        // its own active cell even when both notes are on this sheet.
+                        if readonly || cur_sheet_id != self.wb.sheet(self.sheet_idx).identity
+                            || !self.finish_edit_for_sheet_command()
+                            || self.note_anchor(cr, cc) != (cr, cc)
+                        {
+                            return;
+                        }
+                        let sh = self.wb.sheet(self.sheet_idx);
+                        let key = sheetcore::model::CellRef::new(cr, cc);
+                        if !sh.notes.contains_key(&key) && !sh.threads.contains_key(&key) {
+                            return;
+                        }
+                        if !self.select_grid_command_cell((cr, cc)) {
+                            return;
+                        }
                         self.interaction.note_hover_hold = None;
                         self.open_note_editor_at(Some(ctx), Some(anchor));
                     }

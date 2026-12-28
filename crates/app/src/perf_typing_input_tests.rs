@@ -757,6 +757,914 @@ fn key_event_mod(key: Key, pressed: bool, modifiers: egui::Modifiers) -> egui::E
     }
 }
 
+// Preserve both the modifiers attached to each event and the independent
+// end-of-frame snapshot. Send the same events through the desktop update loop.
+mod ordered_input {
+    use super::{key_event_mod, run_app_frame_with_mods};
+    use crate::{EditSpot, SheetApp, audit_history_tests::{num, open}, test_env::TestEnv};
+    use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2};
+    use sheetcore::{Cell, Value, Workbook, xlsx};
+    use std::{path::PathBuf, time::{Duration, Instant}};
+
+    fn ctrl() -> Modifiers {
+        Modifiers::CTRL | Modifiers::COMMAND
+    }
+
+    fn press(key: Key, modifiers: Modifiers) -> Vec<Event> {
+        vec![key_event_mod(key, true, modifiers), key_event_mod(key, false, modifiers)]
+    }
+
+    fn typed(key: Key, text: &str) -> Vec<Event> {
+        let mut events = press(key, Modifiers::NONE);
+        events.insert(1, Event::Text(text.into()));
+        events
+    }
+
+    fn pointer(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE }
+    }
+
+    fn formula(text: &str) -> Cell {
+        Cell { value: Value::Empty, formula: Some(text.into()) }
+    }
+
+    struct Session {
+        app: Box<SheetApp>,
+        ctx: egui::Context,
+        path: PathBuf,
+    }
+
+    impl Session {
+        fn new(env: &TestEnv, name: &str, setup: impl FnOnce(&mut Workbook)) -> Self {
+            let path = env.path(name).with_extension("xlsx");
+            let mut book = Workbook::new_blank();
+            setup(&mut book);
+            xlsx::save_atomic(&path, &book).unwrap();
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            ctx.enable_accesskit();
+            let mut app = open(&path, "测试人");
+            assert!(app.net.is_none());
+            app.workspace.has_open_workbook = true;
+            app.workspace.show_start = false;
+            app.app.autosave = false;
+            app.app.prefs.autorecover = false;
+            app.app.prefs.backup_enabled = false;
+            app.app.prefs.name_onboarded = true;
+            app.app.prefs.user_name = "测试人".into();
+            app.doc.collab.auto_share = false;
+            let mut ui = Self { app, ctx, path };
+            for _ in 0..4 {
+                ui.send(vec![]);
+            }
+            ui
+        }
+
+        fn frame(&mut self, events: Vec<Event>, end: Modifiers) {
+            let _ = run_app_frame_with_mods(&mut self.app, &self.ctx, events, end);
+        }
+
+        fn send(&mut self, events: Vec<Event>) {
+            self.frame(events, Modifiers::NONE);
+        }
+
+        fn chord(&mut self, key: Key) {
+            self.frame(press(key, ctrl()), ctrl());
+        }
+
+        fn draft(&self) -> Option<(EditSpot, &str)> {
+            self.app.editing.as_ref().map(|e| (e.spot, e.buf.as_str()))
+        }
+
+        fn cell(&self, row: u32, col: u32) -> Pos2 {
+            let hit = self.app.interaction.last_grid_hit.as_ref().expect("visible sheet");
+            let s = self.app.wb.sheet(0);
+            hit.rect.min + hit.header + egui::vec2(s.cols.pos(col) + 12.0, s.rows.pos(row) + 9.0)
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            self.send(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.send(vec![Event::PointerMoved(pos), pointer(pos, pressed)]);
+            }
+        }
+
+        fn click_bar(&mut self) {
+            let output = run_app_frame_with_mods(&mut self.app, &self.ctx, vec![], Modifiers::NONE);
+            let tree = output.platform_output.accesskit_update.unwrap();
+            let bounds = tree.nodes.iter().find(|(_, n)| n.label() == Some("编辑栏"))
+                .and_then(|(_, n)| n.bounds()).expect("formula bar");
+            self.click(egui::pos2(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            ));
+        }
+
+        fn edit_b2(&mut self, spot: EditSpot, select_range: bool) {
+            self.click(self.cell(1, 1));
+            if select_range {
+                for _ in 0..2 {
+                    self.frame(press(Key::ArrowDown, Modifiers::SHIFT), Modifiers::SHIFT);
+                }
+                self.send(vec![]);
+                assert_eq!((self.app.sel, self.app.sel_end), ((1, 1), (3, 1)));
+            }
+            if spot == EditSpot::FormulaBar {
+                self.click_bar();
+                self.chord(Key::A);
+            }
+            self.send(typed(Key::Num2, "2"));
+            assert_eq!(self.draft(), Some((spot, "2")));
+        }
+
+        // Never retry Ctrl+S here. A second save would mask a lost shortcut.
+        fn reopen_after_save(&mut self) -> Workbook {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                self.send(vec![]);
+                if !self.app.has_pending_save() && !self.app.tasks.save_after_recalc
+                    && !self.app.tasks.recalc_pending() && self.app.doc.calc.bg_recalc_rx.is_none()
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "save timeout: {}", self.app.status);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(self.app.editing.is_none() && !self.app.wb.dirty, "{}", self.app.status);
+            assert_eq!(self.app.wb.path.as_deref(), Some(self.path.as_path()));
+            xlsx::load(&self.path).unwrap()
+        }
+
+        fn save_and_reopen(&mut self) -> Workbook {
+            self.chord(Key::S);
+            self.reopen_after_save()
+        }
+    }
+
+    fn amounts(book: &mut Workbook) {
+        for (row, col, value) in [(1, 0, 983.0), (1, 1, 610.0), (1, 2, 752.0), (2, 1, 311.0), (3, 1, 488.0)] {
+            book.sheet_mut(0).set(row, col, num(value));
+        }
+    }
+
+    fn b2_to_b4(book: &Workbook) -> [Value; 3] {
+        [1, 2, 3].map(|r| book.sheet(0).value(r, 1))
+    }
+
+    #[test]
+    fn enter_uses_its_own_ctrl_before_save_or_release() {
+        let env = TestEnv::new("enter-modifiers");
+        env.sc("SC_AUTO_SHARE", "0");
+        for spot in [EditSpot::FormulaBar, EditSpot::Grid] {
+            for (fill, same_frame_save) in [(false, true), (true, false), (false, false)] {
+                let name = format!("{spot:?}-{fill}-{same_frame_save}");
+                let mut ui = Session::new(&env, &name, amounts);
+                ui.edit_b2(spot, true);
+                ui.send(typed(Key::Num4, "4"));
+                let mut events = press(Key::Enter, if fill { ctrl() } else { Modifiers::NONE });
+                if same_frame_save {
+                    events.extend(press(Key::S, ctrl()));
+                }
+                ui.frame(events, if fill { Modifiers::NONE } else { ctrl() });
+                ui.send(vec![]);
+                let disk = if same_frame_save { ui.reopen_after_save() } else { ui.save_and_reopen() };
+                let expected = if fill { [24.0; 3] } else { [24.0, 311.0, 488.0] };
+                assert_eq!(b2_to_b4(&disk), expected.map(Value::Number), "{name}");
+                assert_eq!(ui.app.undo.depth(), (1, 0));
+                ui.chord(Key::Z);
+                assert_eq!(b2_to_b4(&ui.app.wb), [610.0, 311.0, 488.0].map(Value::Number));
+            }
+        }
+    }
+
+    #[test]
+    fn letter_y_and_repeat_delete_use_trigger_modifiers() {
+        let env = TestEnv::new("y-repeat-delete");
+        env.sc("SC_AUTO_SHARE", "0");
+        for (command, end_ctrl) in [(false, false), (false, true), (true, true), (true, false)] {
+            let name = format!("repeat-{command}-{end_ctrl}");
+            let mut ui = Session::new(&env, &name, |book| {
+                for r in 0..6 {
+                    book.sheet_mut(0).set(r, 2, num(100.0 * f64::from(r + 1)));
+                }
+            });
+            ui.click(ui.cell(1, 0));
+            ui.app.ribbon_action("DeleteRow", &ui.ctx);
+            ui.click(ui.cell(2, 0));
+            assert_eq!(ui.app.sel, (2, 0));
+            assert_eq!(ui.app.wb.sheet(0).value(2, 2), Value::Number(400.0));
+            assert_eq!(ui.app.undo.depth(), (1, 0));
+            let events = if command { press(Key::Y, ctrl()) } else { typed(Key::Y, "y") };
+            ui.frame(events, if end_ctrl { ctrl() } else { Modifiers::NONE });
+            ui.send(vec![]);
+            assert_eq!(ui.draft(), (!command).then_some((EditSpot::Grid, "y")), "{name}");
+            assert_eq!(ui.app.undo.depth(), (if command { 2 } else { 1 }, 0));
+            let disk = ui.save_and_reopen();
+            assert_eq!(disk.sheet(0).value(2, 2), Value::Number(if command { 500.0 } else { 400.0 }), "{name}");
+            assert_eq!(disk.sheet(0).value(2, 0), if command { Value::Empty } else { Value::text("y") });
+            assert_eq!(ui.app.undo.depth(), (2, 0));
+        }
+    }
+
+    #[test]
+    fn delete_and_fill_never_borrow_a_later_ctrl_press() {
+        let env = TestEnv::new("delete-fill-trigger");
+        env.sc("SC_AUTO_SHARE", "0");
+        for key in [Key::Minus, Key::D, Key::R] {
+            for shortcut in [false, true] {
+                let name = format!("{key:?}-{shortcut}");
+                let mut ui = Session::new(&env, &name, amounts);
+                ui.click(ui.cell(1, 1));
+                let (target, saved) = match key {
+                    Key::Minus => {
+                        assert!(ui.app.select_axis_header(1, false, false, false));
+                        ((1, 1), 311.0)
+                    }
+                    Key::D => {
+                        ui.frame(press(Key::ArrowDown, Modifiers::SHIFT), Modifiers::SHIFT);
+                        ((2, 1), 610.0)
+                    }
+                    _ => {
+                        ui.frame(press(Key::ArrowRight, Modifiers::SHIFT), Modifiers::SHIFT);
+                        ((1, 2), 610.0)
+                    }
+                };
+                ui.send(vec![]);
+                let text = match key { Key::Minus => "-", Key::R => "r", _ => "d" };
+                let events = if shortcut { press(key, ctrl()) } else { typed(key, text) };
+                ui.frame(events, if shortcut { Modifiers::NONE } else { ctrl() });
+                ui.send(vec![]);
+                assert_eq!(ui.draft(), (!shortcut).then_some((EditSpot::Grid, text)), "{name}");
+                assert_eq!(ui.app.undo.depth(), (usize::from(shortcut), 0), "{name}");
+                if !shortcut {
+                    ui.send(press(Key::Escape, Modifiers::NONE));
+                }
+                let disk = ui.save_and_reopen();
+                if shortcut {
+                    assert_eq!(disk.sheet(0).value(target.0, target.1), Value::Number(saved), "{name}");
+                } else {
+                    assert_eq!(b2_to_b4(&disk), [610.0, 311.0, 488.0].map(Value::Number), "{name}");
+                    assert_eq!(disk.sheet(0).value(1, 2), Value::Number(752.0), "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keytip_repeat_stops_at_release_and_a_new_press_starts_typing() {
+        let env = TestEnv::new("keytip-repeat");
+        env.sc("SC_AUTO_SHARE", "0");
+        let mut ui = Session::new(&env, "held", with_total);
+        ui.frame(vec![], Modifiers::ALT);
+        let mut events = typed(Key::H, "h");
+        events.extend([key_event_mod(Key::B, true, Modifiers::NONE), Event::Text("b".into())]);
+        ui.send(events);
+        assert!(!ui.app.chrome.keytips);
+        assert_eq!(ui.draft(), None);
+        let mut repeated = key_event_mod(Key::B, true, Modifiers::NONE);
+        if let Event::Key { repeat, .. } = &mut repeated {
+            *repeat = true;
+        }
+        ui.send(vec![repeated.clone(), Event::Text("b".into())]);
+        assert_eq!(ui.draft(), None);
+        assert_eq!(ui.app.undo.depth(), (1, 0));
+        let mut events = vec![repeated, Event::Text("b".into()), key_event_mod(Key::B, false, Modifiers::NONE)];
+        events.extend(typed(Key::B, "b"));
+        ui.send(events);
+        assert_eq!(ui.draft(), Some((EditSpot::Grid, "b")));
+        ui.send(press(Key::Escape, Modifiers::NONE));
+        let disk = ui.save_and_reopen();
+        assert_eq!(disk.sheet(0).value(0, 0), Value::Number(55.0));
+        assert_eq!(ui.app.undo.depth(), (1, 0));
+    }
+
+    #[test]
+    fn cancelled_candidate_never_replaces_the_original_value() {
+        use egui::ImeEvent;
+        let env = TestEnv::new("ordered-cancelled-candidate");
+        env.sc("SC_AUTO_SHARE", "0");
+        for mode in ["backspace", "escape", "disabled", "commit-after-escape"] {
+            let mut ui = Session::new(&env, &format!("cancel-{mode}"), with_total);
+            ui.send(vec![Event::Ime(ImeEvent::Enabled), Event::Ime(ImeEvent::Preedit("shui".into()))]);
+            assert!(ui.app.editing.as_ref().unwrap().ime_composing);
+            let mut input = Vec::new();
+            match mode {
+                "backspace" => {
+                    input.extend(press(Key::Backspace, Modifiers::NONE));
+                    input.push(Event::Ime(ImeEvent::Preedit("shu".into())));
+                }
+                "disabled" => input.push(Event::Ime(ImeEvent::Disabled)),
+                _ => {
+                    input.push(Event::Ime(ImeEvent::Preedit(String::new())));
+                    input.extend(press(Key::Escape, Modifiers::NONE));
+                }
+            }
+            ui.send(input);
+            if mode == "commit-after-escape" {
+                ui.send(vec![Event::Ime(ImeEvent::Commit("税".into()))]);
+                ui.send(vec![]);
+                assert_eq!(ui.draft(), Some((EditSpot::Grid, "税")));
+            }
+            ui.click(ui.cell(2, 2));
+            assert_eq!(ui.app.sel, (2, 2), "{mode}");
+            assert_eq!(ui.draft(), None, "{mode}");
+            let real_edit = mode == "commit-after-escape";
+            assert_eq!(ui.app.undo.depth(), (usize::from(real_edit), 0), "{mode}");
+            let disk = ui.save_and_reopen();
+            assert_eq!(disk.sheet(0).value(0, 0),
+                if real_edit { Value::text("税") } else { Value::Number(55.0) }, "{mode}");
+            assert_eq!(disk.sheet(0).value(2, 2), Value::Empty);
+        }
+    }
+
+    #[test]
+    fn grid_click_cancels_only_an_uncommitted_idle_candidate() {
+        use egui::ImeEvent;
+        let env = TestEnv::new("ordered-candidate");
+        env.sc("SC_AUTO_SHARE", "0");
+        for mode in ["idle", "prefix", "committed"] {
+            let mut ui = Session::new(&env, &format!("candidate-{mode}"), with_total);
+            if mode == "prefix" {
+                ui.send(vec![Event::Text("12".into())]);
+                ui.send(vec![]);
+            }
+            ui.send(vec![Event::Ime(ImeEvent::Enabled), Event::Ime(ImeEvent::Preedit("shui".into()))]);
+            assert!(ui.app.editing.as_ref().unwrap().ime_composing);
+            if mode == "committed" {
+                ui.send(vec![Event::Ime(ImeEvent::Commit("税".into()))]);
+                ui.send(vec![Event::Ime(ImeEvent::Enabled), Event::Ime(ImeEvent::Preedit("jin".into()))]);
+            }
+            ui.click(ui.cell(2, 2));
+            if mode == "idle" {
+                assert_eq!(ui.draft(), None);
+                assert_eq!(ui.app.sel, (2, 2));
+            } else {
+                assert_eq!(ui.app.sel, (0, 0));
+                let expected = if mode == "prefix" { "12shui" } else { "税jin" };
+                assert_eq!(ui.draft(), Some((EditSpot::Grid, expected)));
+                ui.send(vec![Event::Ime(ImeEvent::Commit("金".into()))]);
+                assert_eq!(ui.draft(), Some((EditSpot::Grid, if mode == "prefix" { "12金" } else { "税金" })));
+                ui.send(press(Key::Escape, Modifiers::NONE));
+            }
+            assert_eq!(ui.app.undo.depth(), (0, 0));
+            assert_eq!(ui.app.wb.sheet(0).value(0, 0), Value::Number(55.0));
+            assert_eq!(ui.app.wb.sheet(0).value(2, 2), Value::Empty);
+        }
+    }
+
+    #[test]
+    fn validation_and_ime_keep_last_input_on_its_original_cell() {
+        use egui::ImeEvent;
+        use sheetcore::dv::{DataValidation, DvKind, DvOp, DvStyle};
+        let env = TestEnv::new("ordered-commit");
+        env.sc("SC_AUTO_SHARE", "0");
+        for (ime, click) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut ui = Session::new(&env, &format!("tail-{ime}-{click}"), |book| {
+                with_total(book);
+                if !ime {
+                    book.sheet_mut(0).dv.push(DataValidation {
+                        kind: DvKind::Whole, op: DvOp::Between, f1: "1".into(), f2: "99".into(),
+                        show_error: true, error_style: DvStyle::Stop,
+                        ranges: vec![(0, 0, 0, 0)], ..Default::default()
+                    });
+                }
+            });
+            ui.send(vec![Event::Text("12".into())]);
+            ui.send(vec![]);
+            let mut events = if ime {
+                ui.send(vec![Event::Ime(ImeEvent::Enabled), Event::Ime(ImeEvent::Preedit("ren".into()))]);
+                assert_eq!(ui.draft(), Some((EditSpot::Grid, "12ren")));
+                vec![Event::Ime(ImeEvent::Commit("人".into()))]
+            } else {
+                typed(Key::Num3, "3")
+            };
+            let pos = ui.cell(2, 2);
+            events.extend(if click {
+                vec![Event::PointerMoved(pos), pointer(pos, true)]
+            } else {
+                press(Key::ArrowRight, Modifiers::NONE)
+            });
+            ui.send(events);
+            assert_eq!(ui.app.sel, (0, 0));
+            let expected = if ime { "12人" } else { "123" };
+            assert_eq!(ui.draft(), Some((EditSpot::Grid, expected)), "ime={ime} click={click}");
+            assert_eq!(ui.app.undo.depth(), (0, 0));
+            if click {
+                ui.send(vec![pointer(pos, false)]);
+            }
+            ui.send(vec![]);
+            if !ime {
+                assert_eq!(ui.app.sel, (0, 0));
+                assert!(ui.app.editing.as_ref().unwrap().dv_error.is_some());
+                assert_eq!(ui.app.wb.sheet(0).value(0, 0), Value::Number(55.0));
+                ui.send(press(Key::Escape, Modifiers::NONE));
+            }
+            let disk = ui.save_and_reopen();
+            assert_eq!(disk.sheet(0).value(0, 0), if ime { Value::text("12人") } else { Value::Number(55.0) });
+            assert_eq!(disk.sheet(0).value(2, 2), Value::Empty);
+            assert_eq!(disk.sheet(0).dv.len(), usize::from(!ime));
+            assert_eq!(ui.app.undo.depth(), (usize::from(ime), 0));
+            if ime {
+                ui.chord(Key::Z);
+                assert_eq!(ui.app.wb.sheet(0).value(0, 0), Value::Number(55.0));
+            }
+        }
+    }
+
+    // winit emits Preedit("", None) before the result on Windows. egui-winit
+    // turns that into Disabled and sends a second Disabled after Commit.
+    #[test]
+    fn windows_commit_order_keeps_the_composed_text_and_the_next_real_enter() {
+        use egui::ImeEvent::{Commit, Disabled, Enabled, Preedit};
+        let env = TestEnv::new("ordered-windows-ime");
+        env.sc("SC_AUTO_SHARE", "0");
+        let result = |s: &str| vec![Event::Ime(Disabled), Event::Ime(Commit(s.into())), Event::Ime(Disabled)];
+        for spot in [EditSpot::Grid, EditSpot::FormulaBar] {
+            for mode in ["enter", "save", "another", "cancel", "cancel-save", "busy"] {
+                let mut ui = Session::new(&env, &format!("windows-ime-{spot:?}-{mode}"), amounts);
+                ui.edit_b2(spot, false);
+                ui.send(typed(Key::Num1, "1"));
+                ui.send(vec![Event::Ime(Enabled), Event::Ime(Preedit("ren".into()))]);
+                assert_eq!(ui.draft(), Some((spot, "21ren")));
+                if mode == "busy" {
+                    ui.chord(Key::S);
+                    ui.send(vec![]);
+                    assert_eq!(ui.draft(), Some((spot, "21ren")));
+                    assert!(ui.app.editing.as_ref().unwrap().ime_composing);
+                    assert_eq!(ui.app.undo.depth(), (0, 0));
+                    assert!(!ui.app.has_pending_save());
+                    assert_eq!(xlsx::load(&ui.path).unwrap().sheet(0).value(1, 1), Value::Number(610.0));
+                }
+                let mut input = result("人");
+                let expected = if mode.starts_with("cancel") {
+                    input = vec![Event::Ime(Disabled)];
+                    "21"
+                } else if mode == "another" {
+                    input.extend([Event::Ime(Enabled), Event::Ime(Preedit("min".into()))]);
+                    ui.send(input);
+                    assert_eq!(ui.draft(), Some((spot, "21人min")));
+                    input = result("民");
+                    "21人民"
+                } else {
+                    "21人"
+                };
+                let disk = if mode.ends_with("save") {
+                    input.extend(press(Key::S, ctrl()));
+                    ui.frame(input, ctrl());
+                    ui.reopen_after_save()
+                } else {
+                    input.extend(press(Key::Enter, Modifiers::NONE));
+                    ui.send(input);
+                    assert_eq!(ui.draft(), Some((spot, expected)), "{mode} {spot:?}");
+                    assert_eq!(ui.app.sel, (1, 1));
+                    let mut next = vec![Event::Ime(Disabled)];
+                    next.extend(press(Key::Enter, Modifiers::NONE));
+                    ui.send(next);
+                    ui.send(vec![]);
+                    assert_eq!(ui.app.sel, (2, 1), "{mode} {spot:?}");
+                    ui.save_and_reopen()
+                };
+                let value = if mode.starts_with("cancel") { Value::Number(21.0) } else { Value::text(expected) };
+                assert_eq!(disk.sheet(0).value(1, 1), value, "{mode} {spot:?}");
+                assert_eq!(disk.sheet(0).value(2, 1), Value::Number(311.0));
+                assert_eq!(ui.app.undo.depth(), (1, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn focus_change_never_saves_marked_text_or_loses_an_actual_ime_result() {
+        use egui::ImeEvent::{Commit, Disabled, Enabled, Preedit};
+        let env = TestEnv::new("ordered-focus-ime");
+        env.sc("SC_AUTO_SHARE", "0");
+        for spot in [EditSpot::Grid, EditSpot::FormulaBar] {
+            for mode in ["blur", "blur-disable", "disable-blur", "commit-blur", "blur-commit", "later"] {
+                let mut ui = Session::new(&env, &format!("focus-{spot:?}-{mode}"), amounts);
+                ui.edit_b2(spot, false);
+                ui.send(typed(Key::Num1, "1"));
+                ui.send(vec![Event::Ime(Enabled), Event::Ime(Preedit("ren".into()))]);
+                assert_eq!(ui.draft(), Some((spot, "21ren")));
+                let mut events = Vec::new();
+                let result = || [Event::Ime(Disabled), Event::Ime(Commit("人".into())), Event::Ime(Disabled)];
+                if mode == "disable-blur" {
+                    events.push(Event::Ime(Disabled));
+                } else if mode == "commit-blur" {
+                    events.extend(result());
+                }
+                events.push(Event::WindowFocused(false));
+                if mode == "blur-disable" {
+                    events.push(Event::Ime(Disabled));
+                } else if mode == "blur-commit" {
+                    events.extend(result());
+                }
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+                    events, focused: false, ..Default::default()
+                };
+                let mut frame = eframe::Frame::_new_kittest();
+                let _ = ui.ctx.run(raw, |ctx| eframe::App::update(&mut *ui.app, ctx, &mut frame));
+                ui.send(vec![Event::WindowFocused(true)]);
+                if mode == "later" {
+                    ui.send(result().into());
+                }
+                assert_eq!(ui.app.undo.depth(), (0, 0));
+                assert_eq!(ui.app.sel, (1, 1));
+                let disk = ui.save_and_reopen();
+                let value = if mode.contains("commit") || mode == "later" {
+                    Value::text("21人")
+                } else {
+                    Value::Number(21.0)
+                };
+                assert_eq!(disk.sheet(0).value(1, 1), value, "{spot:?} {mode}");
+                assert_eq!(disk.sheet(0).value(2, 1), Value::Number(311.0));
+                assert_eq!(ui.app.undo.depth(), (1, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn corrections_and_composition_finish_before_enter_or_save() {
+        let env = TestEnv::new("ordered-correction");
+        env.sc("SC_AUTO_SHARE", "0");
+        for spot in [EditSpot::Grid, EditSpot::FormulaBar] {
+            for mode in ["erase", "replace", "commit", "late-disabled"] {
+                let mut ui = Session::new(&env, &format!("correction-{spot:?}-{mode}"), amounts);
+                ui.edit_b2(spot, false);
+                ui.send(typed(Key::Num1, "1"));
+                ui.send(vec![]);
+                assert_eq!(ui.draft(), Some((spot, "21")));
+                let (mut events, value) = match mode {
+                    "commit" => {
+                        ui.send(vec![
+                            Event::Ime(egui::ImeEvent::Enabled),
+                            Event::Ime(egui::ImeEvent::Preedit("ren".into())),
+                        ]);
+                        assert_eq!(ui.draft(), Some((spot, "21ren")));
+                        (vec![Event::Ime(egui::ImeEvent::Commit("人".into()))], Value::text("21人"))
+                    }
+                    "replace" => (press(Key::A, ctrl()), Value::Number(4.0)),
+                    "erase" => (press(Key::Backspace, Modifiers::NONE), Value::Number(24.0)),
+                    _ => (vec![Event::Ime(egui::ImeEvent::Disabled)], Value::Number(214.0)),
+                };
+                let disk = if mode == "commit" {
+                    events.extend(press(Key::S, ctrl()));
+                    ui.frame(events, ctrl());
+                    ui.reopen_after_save()
+                } else {
+                    events.extend(typed(Key::Num4, "4"));
+                    let key = if spot == EditSpot::Grid && mode == "late-disabled" {
+                        Key::ArrowRight
+                    } else {
+                        Key::Enter
+                    };
+                    events.extend(press(key, Modifiers::NONE));
+                    ui.send(events);
+                    ui.send(vec![]);
+                    assert_eq!(ui.draft(), None, "{spot:?} {mode}");
+                    ui.save_and_reopen()
+                };
+                assert_eq!(disk.sheet(0).value(1, 1), value, "{spot:?} {mode}");
+                assert_eq!(disk.sheet(0).value(2, 1), Value::Number(311.0));
+                assert_eq!(ui.app.undo.depth(), (1, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn correction_before_pointer_press_stays_with_the_original_editor() {
+        let env = TestEnv::new("ordered-click-correction");
+        env.sc("SC_AUTO_SHARE", "0");
+        for spot in [EditSpot::Grid, EditSpot::FormulaBar] {
+            for replace in [true, false] {
+                let mut ui = Session::new(&env, &format!("fix-{spot:?}-{replace}"), amounts);
+                ui.edit_b2(spot, false);
+                ui.send(typed(Key::Num1, "1"));
+                ui.send(vec![]);
+                assert_eq!(ui.draft(), Some((spot, "21")));
+                let mut events = if replace {
+                    press(Key::A, ctrl())
+                } else {
+                    press(Key::Backspace, Modifiers::NONE)
+                };
+                events.extend(typed(Key::Num4, "4"));
+                let pos = ui.cell(2, 2);
+                events.extend([Event::PointerMoved(pos), pointer(pos, true)]);
+                ui.send(events);
+                ui.send(vec![pointer(pos, false)]);
+                ui.send(vec![]);
+                let disk = ui.save_and_reopen();
+                let expected = Value::Number(if replace { 4.0 } else { 24.0 });
+                assert_eq!(disk.sheet(0).value(1, 1), expected, "{spot:?} {replace}");
+                assert_eq!(disk.sheet(0).value(2, 1), Value::Number(311.0));
+                assert_eq!(disk.sheet(0).value(2, 2), Value::Empty);
+                assert_eq!(ui.app.undo.depth(), (1, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn formula_pick_consumes_the_next_enter_before_new_cell_text() {
+        let env = TestEnv::new("reference-click-enter");
+        env.sc("SC_AUTO_SHARE", "0");
+        let mut ui = Session::new(&env, "pick", |book| {
+            amounts(book);
+            book.sheet_mut(0).set(23, 0, num(11.0));
+        });
+        ui.click(ui.cell(1, 1));
+        ui.send(vec![Event::Text("=".into())]);
+        ui.send(vec![]);
+        let mut events = press(Key::ArrowLeft, Modifiers::NONE);
+        events.extend(press(Key::Enter, Modifiers::NONE));
+        events.extend(typed(Key::Num4, "4"));
+        events.extend(press(Key::S, ctrl()));
+        ui.frame(events, ctrl());
+        let mut disk = ui.reopen_after_save();
+        sheetcore::formula::recalc_all_force(&mut disk);
+        assert_eq!(b2_to_b4(&disk), [983.0, 4.0, 488.0].map(Value::Number));
+        assert_eq!(disk.sheet(0).get(1, 1).unwrap().formula.as_deref(), Some("=A2"));
+        assert_eq!(ui.app.undo.depth(), (2, 0));
+    }
+
+    #[test]
+    fn consecutive_cells_keep_corrections_and_subsequent_enter_before_save() {
+        let env = TestEnv::new("consecutive-cells");
+        env.sc("SC_AUTO_SHARE", "0");
+        for spot in [EditSpot::Grid, EditSpot::FormulaBar] {
+            for second_enter in [false, true] {
+                let mut ui = Session::new(&env, &format!("next-{spot:?}-{second_enter}"), amounts);
+                ui.edit_b2(spot, false);
+                ui.send(typed(Key::Num4, "4"));
+                ui.send(vec![]);
+                let mut events = press(Key::Enter, Modifiers::NONE);
+                events.extend(typed(Key::Num7, "7"));
+                events.extend(press(if second_enter { Key::Enter } else { Key::Backspace }, Modifiers::NONE));
+                events.extend(typed(Key::Num4, "4"));
+                events.extend(press(Key::S, ctrl()));
+                ui.frame(events, ctrl());
+                let disk = ui.reopen_after_save();
+                let expected = if second_enter { [24.0, 7.0, 4.0] } else { [24.0, 4.0, 488.0] };
+                assert_eq!(b2_to_b4(&disk), expected.map(Value::Number), "{spot:?} {second_enter}");
+                assert_eq!(ui.app.undo.depth(), (2 + usize::from(second_enter), 0));
+            }
+        }
+    }
+
+    #[test]
+    fn caret_moves_before_a_click_or_save_and_inactive_last_batch_is_not_truncated() {
+        let env = TestEnv::new("ordered-caret");
+        env.sc("SC_AUTO_SHARE", "0");
+        for name in ["home", "left", "inactive"] {
+            let mut ui = Session::new(&env, name, |book| {
+                amounts(book);
+                book.sheet_mut(0).set(1, 1, num(21.0));
+            });
+            ui.click(ui.cell(1, 1));
+            let (mut disk, expected) = match name {
+                "left" => {
+                    ui.send(press(Key::F2, Modifiers::NONE));
+                    ui.send(vec![]);
+                    let mut events = press(Key::ArrowLeft, Modifiers::NONE);
+                    events.extend(typed(Key::Num4, "4"));
+                    events.extend(press(Key::S, ctrl()));
+                    ui.frame(events, ctrl());
+                    (ui.reopen_after_save(), 241.0)
+                }
+                "home" => {
+                    ui.send(vec![Event::Text("21".into())]);
+                    ui.send(vec![]);
+                    let mut events = press(Key::Home, Modifiers::NONE);
+                    events.extend(typed(Key::Num4, "4"));
+                    let pos = ui.cell(2, 2);
+                    events.extend([Event::PointerMoved(pos), pointer(pos, true)]);
+                    ui.send(events);
+                    ui.send(vec![pointer(pos, false)]);
+                    (ui.save_and_reopen(), 421.0)
+                }
+                _ => {
+                    ui.send(vec![Event::Text("12".into())]);
+                    ui.send(vec![]);
+                    let mut events = typed(Key::Num3, "3");
+                    events.extend(press(Key::ArrowRight, Modifiers::NONE));
+                    let raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+                        events, focused: false, ..Default::default()
+                    };
+                    let mut frame = eframe::Frame::_new_kittest();
+                    let _ = ui.ctx.run(raw, |ctx| eframe::App::update(&mut *ui.app, ctx, &mut frame));
+                    (ui.save_and_reopen(), 123.0)
+                }
+            };
+            sheetcore::formula::recalc_all_force(&mut disk);
+            assert_eq!(b2_to_b4(&disk), [expected, 311.0, 488.0].map(Value::Number), "{name}");
+            assert_eq!(ui.app.undo.depth(), (1, 0));
+        }
+    }
+
+    #[test]
+    fn save_after_next_input_in_the_same_frame_includes_both_edits() {
+        let env = TestEnv::new("ordered-next-save");
+        env.sc("SC_AUTO_SHARE", "0");
+        for spot in [EditSpot::Grid, EditSpot::FormulaBar] {
+            let mut ui = Session::new(&env, &format!("next-save-{spot:?}"), amounts);
+            ui.edit_b2(spot, false);
+            let mut events = typed(Key::Num4, "4");
+            events.extend(press(Key::Enter, Modifiers::NONE));
+            events.extend(typed(Key::Num7, "7"));
+            events.extend(press(Key::S, ctrl()));
+            ui.frame(events, ctrl());
+            let disk = ui.reopen_after_save();
+            assert_eq!(b2_to_b4(&disk), [24.0, 7.0, 488.0].map(Value::Number), "{spot:?}");
+            assert_eq!(ui.app.undo.depth(), (2, 0));
+            ui.chord(Key::Z);
+            assert_eq!(b2_to_b4(&ui.app.wb), [24.0, 311.0, 488.0].map(Value::Number));
+            ui.chord(Key::Z);
+            assert_eq!(b2_to_b4(&ui.app.wb), [610.0, 311.0, 488.0].map(Value::Number));
+        }
+    }
+
+    fn with_total(book: &mut Workbook) {
+        book.sheet_mut(0).set(0, 0, num(55.0));
+        book.sheet_mut(0).set(0, 1, formula("=SUM(A1)*10"));
+    }
+
+    #[test]
+    fn last_digit_precedes_arrow_or_grid_click() {
+        let env = TestEnv::new("last-grid-digit");
+        env.sc("SC_AUTO_SHARE", "0");
+        for click in [false, true] {
+            for together in [false, true] {
+                let name = format!("last-{click}-{together}");
+                let mut ui = Session::new(&env, &name, with_total);
+                ui.send(typed(Key::Num1, "1"));
+                ui.send(typed(Key::Num2, "2"));
+                assert_eq!(ui.draft(), Some((EditSpot::Grid, "12")));
+                let pos = ui.cell(2, 2);
+                let mut events = typed(Key::Num3, "3");
+                if !together {
+                    ui.send(std::mem::take(&mut events));
+                }
+                if click {
+                    events.extend([Event::PointerMoved(pos), pointer(pos, true)]);
+                    ui.send(events);
+                    ui.send(vec![pointer(pos, false)]);
+                } else {
+                    events.extend(press(Key::ArrowRight, Modifiers::NONE));
+                    ui.send(events);
+                }
+                ui.send(vec![]);
+                assert_eq!(ui.app.sel, if click { (2, 2) } else { (0, 1) });
+                assert_eq!(ui.draft(), None);
+                assert_eq!(ui.app.undo.depth(), (1, 0));
+                let mut disk = ui.save_and_reopen();
+                assert_eq!(disk.sheet(0).value(0, 0), Value::Number(123.0), "{name}");
+                sheetcore::formula::recalc_all_force(&mut disk);
+                assert_eq!(disk.sheet(0).value(0, 1), Value::Number(1230.0));
+                ui.chord(Key::Z);
+                assert_eq!(ui.app.wb.sheet(0).value(0, 0), Value::Number(55.0));
+            }
+        }
+    }
+
+    #[test]
+    fn cell_reference_beats_stale_formula_completion() {
+        let env = TestEnv::new("formula-helper-tail");
+        env.sc("SC_AUTO_SHARE", "0");
+        for spot in [EditSpot::Grid, EditSpot::FormulaBar] {
+            for (key, together) in [(Key::Enter, false), (Key::Enter, true), (Key::Tab, true)] {
+                let name = format!("ref-{spot:?}-{key:?}-{together}");
+                let mut ui = Session::new(&env, &name, |book| {
+                    book.sheet_mut(0).set(0, 0, num(825.0));
+                    book.sheet_mut(0).set(8, 5, formula("=F8*2"));
+                });
+                ui.click(ui.cell(7, 5));
+                if spot == EditSpot::FormulaBar {
+                    ui.click_bar();
+                }
+                ui.send(vec![Event::Text("=".into())]);
+                ui.send(vec![]);
+                ui.send(typed(Key::A, "a"));
+                ui.send(vec![]);
+                assert_eq!(ui.draft(), Some((spot, "=a")));
+                let mut events = typed(Key::Num1, "1");
+                if !together {
+                    ui.send(std::mem::take(&mut events));
+                }
+                events.extend(press(key, Modifiers::NONE));
+                ui.send(events);
+                ui.send(vec![]);
+                assert_eq!(ui.draft(), None, "{name}");
+                let mut disk = ui.save_and_reopen();
+                assert_eq!(ui.app.undo.depth(), (1, 0));
+                assert!(disk.sheet(0).formula_of(7, 5).is_some_and(|f| f.eq_ignore_ascii_case("=A1")));
+                sheetcore::formula::recalc_all_force(&mut disk);
+                assert_eq!(disk.sheet(0).value(7, 5), Value::Number(825.0), "{name}");
+                assert_eq!(disk.sheet(0).value(8, 5), Value::Number(1650.0));
+            }
+        }
+    }
+
+    #[test]
+    fn ribbon_keytips_consume_their_own_letters() {
+        let env = TestEnv::new("keytips-hb");
+        env.sc("SC_AUTO_SHARE", "0");
+        for (together, text, gap) in [
+            (false, false, true), (false, true, true), (true, true, true),
+            (false, true, false), (true, true, false),
+        ] {
+            let name = format!("tips-{together}-{text}-{gap}");
+            let mut ui = Session::new(&env, &name, with_total);
+            ui.frame(vec![], Modifiers::ALT);
+            if gap {
+                ui.send(vec![]);
+                assert!(ui.app.chrome.keytips);
+            }
+            let letter = |key, s| if text { typed(key, s) } else { press(key, Modifiers::NONE) };
+            let mut events = letter(Key::H, "h");
+            if !gap {
+                events.insert(0, Event::Ime(egui::ImeEvent::Disabled));
+            }
+            if !together {
+                ui.send(std::mem::take(&mut events));
+                assert_eq!(ui.draft(), None);
+            }
+            events.extend(letter(Key::B, "b"));
+            ui.send(events);
+            ui.send(vec![]);
+            assert_eq!(ui.draft(), None, "{name}");
+            assert!(!ui.app.chrome.keytips);
+            let mut disk = ui.save_and_reopen();
+            let bottom = sheetcore::style::BorderSide::Bottom.idx();
+            assert_ne!(disk.styles.get(disk.sheet(0).style_of(0, 0)).border[bottom].style, 0);
+            assert_eq!(ui.app.undo.depth(), (1, 0));
+            sheetcore::formula::recalc_all_force(&mut disk);
+            assert_eq!(disk.sheet(0).value(0, 0), Value::Number(55.0));
+            assert_eq!(disk.sheet(0).value(0, 1), Value::Number(550.0));
+            ui.send(typed(Key::H, "h"));
+            assert_eq!(ui.draft(), Some((EditSpot::Grid, "h")));
+            ui.send(press(Key::Escape, Modifiers::NONE));
+        }
+    }
+
+    #[test]
+    fn bar_text_before_navigation_or_escape_is_not_replayed() {
+        let env = TestEnv::new("bar-no-replay");
+        env.sc("SC_AUTO_SHARE", "0");
+        for (key, modifiers, target) in [
+            (Key::Enter, Modifiers::NONE, (2, 1)),
+            (Key::Tab, Modifiers::NONE, (1, 2)),
+            (Key::Tab, Modifiers::SHIFT, (1, 0)),
+            (Key::Escape, Modifiers::NONE, (1, 1)),
+        ] {
+            let name = format!("tail-{key:?}-{}", modifiers.shift);
+            let mut ui = Session::new(&env, &name, amounts);
+            ui.edit_b2(EditSpot::FormulaBar, false);
+            let mut events = typed(Key::Num4, "4");
+            events.extend(press(key, modifiers));
+            ui.frame(events, modifiers);
+            ui.send(vec![]);
+            assert_eq!(ui.app.sel, target, "{name}");
+            assert_eq!(ui.draft(), None, "{name}");
+            let disk = ui.save_and_reopen();
+            let canceled = key == Key::Escape;
+            assert_eq!(ui.app.undo.depth(), (usize::from(!canceled), 0));
+            assert_eq!(disk.sheet(0).value(1, 1), Value::Number(if canceled { 610.0 } else { 24.0 }));
+            for (row, col, value) in [(1, 0, 983.0), (1, 2, 752.0), (2, 1, 311.0)] {
+                assert_eq!(disk.sheet(0).value(row, col), Value::Number(value), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn bar_keeps_real_next_cell_input_after_enter() {
+        let env = TestEnv::new("bar-next-cell");
+        env.sc("SC_AUTO_SHARE", "0");
+        for (spot, together, digit) in [
+            (EditSpot::FormulaBar, false, 7), (EditSpot::FormulaBar, true, 7),
+            (EditSpot::FormulaBar, true, 4), (EditSpot::Grid, true, 4),
+        ] {
+            let mut ui = Session::new(&env, &format!("next-{spot:?}-{together}-{digit}"), amounts);
+            ui.edit_b2(spot, false);
+            let mut events = typed(Key::Num4, "4");
+            events.extend(press(Key::Enter, Modifiers::NONE));
+            if !together {
+                ui.send(std::mem::take(&mut events));
+            }
+            let (key, text) = if digit == 7 { (Key::Num7, "7") } else { (Key::Num4, "4") };
+            events.extend(typed(key, text));
+            ui.send(events);
+            ui.send(vec![]);
+            assert_eq!(ui.app.sel, (2, 1));
+            assert_eq!(ui.draft(), Some((EditSpot::Grid, text)), "{spot:?}");
+            assert_eq!(ui.app.undo.depth(), (1, 0));
+            let disk = ui.save_and_reopen();
+            assert_eq!(b2_to_b4(&disk), [24.0, f64::from(digit), 488.0].map(Value::Number));
+            assert_eq!(ui.app.undo.depth(), (2, 0));
+            ui.chord(Key::Z);
+            assert_eq!(b2_to_b4(&ui.app.wb), [24.0, 311.0, 488.0].map(Value::Number));
+        }
+    }
+}
+
 fn shape_contains_text(shape: &egui::Shape, needle: &str) -> bool {
     match shape {
         egui::Shape::Text(t) => t.galley.text().contains(needle),

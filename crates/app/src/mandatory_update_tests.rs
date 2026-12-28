@@ -194,6 +194,126 @@ fn protects_pending_input_and_saves_before_restart_without_unlocking() {
 }
 
 #[test]
+fn update_prompt_does_not_save_a_cancelled_idle_candidate() {
+    use egui::ImeEvent;
+    use sheetcore::{Cell, Value};
+    let env = TestEnv::new("update-candidate");
+    env.sc("SC_AUTO_SHARE", "0");
+    for commit in [false, true] {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.app.autosave = false;
+        app.doc.collab.auto_share = false;
+        app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(55.0), formula: None });
+        let input = |app: &mut SheetApp, events| {
+            let _ = frame(app, &ctx, RawInput { events, ..Default::default() });
+        };
+        for _ in 0..3 {
+            input(&mut app, vec![]);
+        }
+        input(&mut app, vec![Event::Ime(ImeEvent::Enabled), Event::Ime(ImeEvent::Preedit("shui".into()))]);
+        assert!(app.editing.as_ref().unwrap().ime_composing);
+        let mut events = vec![Event::Ime(ImeEvent::Preedit(String::new()))];
+        if commit {
+            events.push(Event::Ime(ImeEvent::Commit("税".into())));
+        }
+        events.push(Event::Ime(ImeEvent::Disabled));
+        app.app.update_ui.installed_ready_version = Some("99.2".into());
+        input(&mut app, events);
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(55.0));
+        if commit {
+            assert_eq!(app.editing.as_ref().unwrap().buf, "税");
+            click(&mut *app, &ctx, tr("确认输入", "Confirm input"));
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::text("税"));
+            assert_eq!(app.undo.depth(), (1, 0));
+        }
+        assert!(app.editing.is_none());
+    }
+}
+
+#[test]
+fn update_prompt_preserves_the_last_grid_text_or_ime_commit_before_saving() {
+    use egui::ImeEvent;
+    let env = TestEnv::new("update-last-grid-input");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (ime, bold) in [(false, false), (true, false), (false, true)] {
+        for together in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let path = env.path(&format!("draft-{ime}-{bold}-{together}.xlsx"));
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.workspace.show_start = false;
+            app.workspace.has_open_workbook = true;
+            app.app.autosave = false;
+            app.app.prefs.autorecover = false;
+            app.app.prefs.backup_enabled = false;
+            app.doc.collab.auto_share = false;
+            app.wb.path = Some(path.clone());
+            let input = |app: &mut SheetApp, events| {
+                let _ = frame(app, &ctx, RawInput { events, ..Default::default() });
+            };
+            for _ in 0..3 {
+                input(&mut app, vec![]);
+            }
+            input(&mut app, vec![Event::Text("12".into())]);
+            input(&mut app, vec![]);
+            let (last, draft, expected) = if bold {
+                app.ribbon_action("Bold", &ctx);
+                assert!(app.editing.as_ref().unwrap().typing_style.as_ref().unwrap().bold);
+                (Event::Text("元".into()), "12元", sheetcore::Value::text("12元"))
+            } else if ime {
+                input(&mut app, vec![
+                    Event::Ime(ImeEvent::Enabled),
+                    Event::Ime(ImeEvent::Preedit("ren".into())),
+                ]);
+                assert_eq!(app.editing.as_ref().unwrap().buf, "12ren");
+                (Event::Ime(ImeEvent::Commit("人".into())), "12人", sheetcore::Value::text("12人"))
+            } else {
+                assert_eq!(app.editing.as_ref().unwrap().buf, "12");
+                (Event::Text("3".into()), "123", sheetcore::Value::Number(123.0))
+            };
+            assert!(ctx.memory(|m| m.focused().is_some()));
+            let mut events = vec![last];
+            if !together {
+                input(&mut app, std::mem::take(&mut events));
+            }
+            // Only the UI transition is injected. No update check, download or restart.
+            app.app.update_ui.installed_ready_version = Some("99.2".into());
+            input(&mut app, events);
+            assert!(app.app.update_ui.required());
+            assert_eq!(app.editing.as_ref().unwrap().buf, draft, "ime={ime}, together={together}");
+            input(&mut app, vec![Event::Text("9".into())]);
+            assert_eq!(app.editing.as_ref().unwrap().buf, draft);
+            assert_eq!(app.undo.depth(), (0, 0));
+            assert!(app.wb.sheet(0).value(0, 0).is_empty());
+            click(&mut *app, &ctx, tr("确认输入", "Confirm input"));
+            assert!(app.editing.is_none() && app.wb.dirty);
+            assert_eq!(app.undo.depth(), (1, 0));
+            assert_eq!(app.wb.sheet(0).value(0, 0), expected);
+            click(&mut *app, &ctx, tr("保存更改", "Save changes"));
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while !app.can_manual_restart_after_update() {
+                assert!(Instant::now() < deadline, "{}", app.status);
+                input(&mut app, vec![]);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(app.app.update_ui.required() && !app.wb.dirty);
+            let disk = sheetcore::xlsx::load(&path).unwrap();
+            assert_eq!(disk.sheet(0).value(0, 0), expected);
+            if bold {
+                let runs = disk.sheet(0).rich.get(&(0, 0)).expect("rich text");
+                assert!(runs.iter().any(|run| run.bold && run.text == "元"));
+                assert!(runs.iter().any(|run| !run.bold && run.text == "12"));
+            }
+        }
+    }
+}
+
+#[test]
 fn only_current_peer_attempt_can_start_install_and_timeout_allows_retry() {
     let env = TestEnv::new("mandatory-update-peer");
     let mut ui = UpdateUiState::default();

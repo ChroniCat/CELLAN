@@ -8,6 +8,24 @@ use eframe::egui::{self, Key};
 
 use crate::ribbon;
 
+/// 逐次保留按下事件的顺序和自带修饰键。位置只对同一份、尚未改动的事件列表有效。
+pub(crate) fn key_presses(
+    input: &egui::InputState,
+) -> impl Iterator<Item = (usize, Key, egui::Modifiers)> + '_ {
+    input.events.iter().enumerate().filter_map(|(index, event)| {
+        if let egui::Event::Key { key, pressed: true, modifiers, .. } = event {
+            Some((index, *key, *modifiers))
+        } else {
+            None
+        }
+    })
+}
+
+/// 取该键第一次按下时的状态，包括明确无修饰的情况。后续松键或再按不改变这次输入。
+pub(crate) fn press_modifiers(input: &egui::InputState, key: Key) -> Option<egui::Modifiers> {
+    key_presses(input).find_map(|(_, k, modifiers)| (k == key).then_some(modifiers))
+}
+
 /// 键盘分发阶段所需的只读界面状态快照。
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct KeyDispatchContext {
@@ -38,9 +56,7 @@ pub(crate) struct KeyDispatchContext {
 pub(crate) struct KeyFrameSnapshot {
     pub(crate) modifiers: egui::Modifiers,
     pub(crate) pressed_keys: Vec<Key>,
-    /// 各按下按键对应 `Event::Key { pressed: true, modifiers, .. }` 的事件级修饰键。
-    /// 合成/远端/快速组合键释放帧中，帧末 `InputState.modifiers` 可能落后或已提前松开，
-    /// 分类时与帧级修饰键合并，单测直接构造 `pressed_keys` 时回退到 `modifiers`。
+    /// 按事件顺序保留每次按下，包括同一个键在一帧内用不同修饰键再次按下。
     pub(crate) key_modifiers: Vec<(Key, egui::Modifiers)>,
     /// 任一 `Event::Key { key: ArrowDown, pressed: true, modifiers, .. }` 自带 `modifiers.alt`。
     /// 合成/远端会话里 `InputState.modifiers` 可能未同步，因此保留事件级判定。
@@ -74,12 +90,8 @@ impl KeyFrameSnapshot {
                     } => {
                         if !pressed_keys.contains(key) {
                             pressed_keys.push(*key);
-                            key_modifiers.push((*key, *modifiers));
-                        } else if let Some((_, existing)) =
-                            key_modifiers.iter_mut().find(|(k, _)| k == key)
-                        {
-                            *existing = *existing | *modifiers;
                         }
+                        key_modifiers.push((*key, *modifiers));
                         if *key == Key::ArrowDown && modifiers.alt {
                             event_alt_down = true;
                         }
@@ -134,7 +146,7 @@ impl KeyFrameSnapshot {
         self.key_modifiers
             .iter()
             .find(|(k, _)| *k == key)
-            .map_or(self.modifiers, |(_, ev_m)| self.modifiers | *ev_m)
+            .map_or(self.modifiers, |(_, ev_m)| *ev_m)
     }
 
     #[inline]
@@ -143,8 +155,48 @@ impl KeyFrameSnapshot {
     }
 
     #[inline]
-    pub(crate) fn ctrl_shortcut(&self) -> bool {
-        Self::has_ctrl(self.modifiers) && !self.modifiers.alt
+    fn press(&self, key: Key) -> Option<egui::Modifiers> {
+        // 仅旧的手工快照不带 key_modifiers。真实按下即使无修饰，也不能借帧末或下次的状态。
+        self.key_pressed(key).then(|| self.modifiers_for(key))
+    }
+
+    fn ctrl_press(&self, key: Key) -> Option<egui::Modifiers> {
+        self.press(key).filter(|m| Self::has_ctrl(*m) && !m.alt)
+    }
+
+    fn ctrl(&self, key: Key) -> bool {
+        self.ctrl_press(key).is_some_and(|m| !m.shift)
+    }
+
+    fn ctrl_shift(&self, key: Key) -> bool {
+        self.ctrl_press(key).is_some_and(|m| m.shift)
+    }
+
+    /// 冒号也可由键盘布局直接上报，保留时间快捷键优先于日期的顺序。
+    pub(crate) fn datetime_press(&self) -> Option<(Key, bool)> {
+        if self.ctrl_press(Key::Colon).is_some() {
+            Some((Key::Colon, true))
+        } else {
+            self.ctrl_press(Key::Semicolon).map(|m| (Key::Semicolon, m.shift))
+        }
+    }
+
+    /// IME 护栏可能已移除或修改事件，不能沿用护栏前的位置，也不应吞掉后续的同名键。
+    pub(crate) fn consume_press(&self, input: &mut egui::InputState, key: Key) -> bool {
+        let Some(expected) = self.press(key) else { return false };
+        let hit = key_presses(input).find(|&(_, k, _)| k == key);
+        if let Some((index, _, modifiers)) = hit && modifiers == expected {
+            input.events.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn arrow_modifiers(&self) -> Option<egui::Modifiers> {
+        self.pressed_keys.iter().find(|&&key| {
+            matches!(key, Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight)
+        }).map(|&key| self.modifiers_for(key))
     }
 }
 
@@ -186,12 +238,7 @@ pub(crate) struct PreModalDecision {
 
 #[inline]
 pub(crate) fn is_toggle_ai_shortcut(ctx: &KeyDispatchContext, snap: &KeyFrameSnapshot) -> bool {
-    !ctx.editing
-        && !ctx.dialog_modal
-        && snap.modifiers.command
-        && snap.modifiers.shift
-        && !snap.modifiers.alt
-        && snap.key_pressed(Key::A)
+    !ctx.editing && !ctx.dialog_modal && snap.ctrl_shift(Key::A)
 }
 
 /// 阶段 0：右键菜单 / 模态遮罩之前的全局高频按键分类。
@@ -199,8 +246,10 @@ pub(crate) fn classify_pre_modal(
     ctx: &KeyDispatchContext,
     snap: &KeyFrameSnapshot,
 ) -> PreModalDecision {
-    let toggle_ribbon_collapsed = snap.modifiers.command && snap.key_pressed(Key::F1);
-    let m = snap.modifiers;
+    let toggle_ribbon_collapsed = snap.press(Key::F1).is_some_and(KeyFrameSnapshot::has_ctrl);
+    let shift_only = |key| snap.press(key).is_some_and(|m| {
+        m.shift && !KeyFrameSnapshot::has_ctrl(m) && !m.alt
+    });
 
     let action = if snap.key_pressed(Key::F4) && ctx.editing {
         PreModalAction::EditF4
@@ -214,12 +263,12 @@ pub(crate) fn classify_pre_modal(
         && !ctx.dialog_modal
         && !ctx.palette_open
         && !ctx.ai_open
-        && !m.command
+        && let Some(m) = snap.press(Key::F3)
+        && !KeyFrameSnapshot::has_ctrl(m)
         && !m.alt
-        && snap.key_pressed(Key::F3)
     {
         PreModalAction::FindNext { backwards: m.shift }
-    } else if !ctx.editing && snap.key_pressed(Key::F9) {
+    } else if !ctx.editing && let Some(m) = snap.press(Key::F9) {
         if m.shift {
             PreModalAction::RecalcSheet
         } else {
@@ -228,31 +277,22 @@ pub(crate) fn classify_pre_modal(
     } else if !ctx.editing
         && !ctx.dialog_modal
         && !ctx.wants_keyboard_input
-        && !m.shift
-        && !m.command
-        && !m.alt
-        && snap.key_pressed(Key::F7)
+        && snap.press(Key::F7) == Some(egui::Modifiers::NONE)
     {
         PreModalAction::OpenProof
     } else if !ctx.editing
         && !ctx.dialog_modal
         && !ctx.wants_keyboard_input
-        && m.shift
-        && !m.command
-        && !m.alt
-        && snap.key_pressed(Key::F2)
+        && shift_only(Key::F2)
     {
         PreModalAction::OpenNoteEditor
     } else if !ctx.editing
         && !ctx.dialog_modal
         && !ctx.wants_keyboard_input
-        && m.shift
-        && !m.command
-        && !m.alt
-        && snap.key_pressed(Key::F11)
+        && shift_only(Key::F11)
     {
         PreModalAction::AddSheet
-    } else if !ctx.editing && !ctx.ctx_menu_open && m.shift && snap.key_pressed(Key::F10) {
+    } else if !ctx.editing && !ctx.ctx_menu_open && snap.press(Key::F10).is_some_and(|m| m.shift) {
         PreModalAction::OpenCellContextMenu
     } else if ctx.ctx_menu_open {
         PreModalAction::BlockForContextMenu
@@ -314,27 +354,19 @@ pub(crate) fn classify_editing_key(
     ctx: &KeyDispatchContext,
     snap: &KeyFrameSnapshot,
 ) -> EditKeyIntent {
-    let m = snap.modifiers;
-    let ctrl_shortcut = snap.ctrl_shortcut();
     if snap.key_pressed(Key::Escape) {
         EditKeyIntent::Escape
     } else if ctx.tabs_len > 1
         && ctx.editing_is_formula
-        && m.command
-        && !m.alt
-        && snap.key_pressed(Key::Tab)
+        && let Some(m) = snap.ctrl_press(Key::Tab)
     {
         EditKeyIntent::SwitchTabForRef { backwards: m.shift }
-    } else if m.command && !m.shift && !m.alt && snap.key_pressed(Key::E) {
+    } else if snap.ctrl(Key::E) {
         EditKeyIntent::CommitAndFlashFill
-    } else if !ctx.editing_is_formula && m.command && !m.shift && !m.alt && snap.key_pressed(Key::Num1) {
+    } else if !ctx.editing_is_formula && snap.ctrl(Key::Num1) {
         EditKeyIntent::OpenFormatFont
-    } else if ctrl_shortcut
-        && ((m.shift && snap.key_pressed(Key::Semicolon)) || snap.key_pressed(Key::Colon))
-    {
-        EditKeyIntent::InsertCurrentDatetime { time: true }
-    } else if ctrl_shortcut && !m.shift && snap.key_pressed(Key::Semicolon) {
-        EditKeyIntent::InsertCurrentDatetime { time: false }
+    } else if let Some((_, time)) = snap.datetime_press() {
+        EditKeyIntent::InsertCurrentDatetime { time }
     } else {
         EditKeyIntent::None
     }
@@ -415,117 +447,104 @@ pub(crate) fn classify_grid_shortcut(
     ctx: &KeyDispatchContext,
     snap: &KeyFrameSnapshot,
 ) -> GridShortcutIntent {
-    let m = snap.modifiers;
-    let ctrl_shortcut = snap.ctrl_shortcut();
+    let alt_press = |key| snap.press(key).filter(|m| m.alt && !KeyFrameSnapshot::has_ctrl(*m));
 
-    if ctrl_shortcut && snap.key_pressed(Key::B) {
+    if snap.ctrl_press(Key::B).is_some() {
         return GridShortcutIntent::RibbonAction("Bold");
     }
-    if ctrl_shortcut && snap.key_pressed(Key::I) {
+    if snap.ctrl_press(Key::I).is_some() {
         return GridShortcutIntent::RibbonAction("Italic");
     }
-    if ctrl_shortcut && snap.key_pressed(Key::U) {
+    if snap.ctrl_press(Key::U).is_some() {
         return GridShortcutIntent::RibbonAction("Underline");
     }
-    if ctrl_shortcut && !m.shift && snap.key_pressed(Key::A) {
+    if snap.ctrl(Key::A) {
         return GridShortcutIntent::SelectRegionOrAll;
     }
-    if ctrl_shortcut && m.shift && snap.key_pressed(Key::L) {
+    if snap.ctrl_shift(Key::L) {
         return GridShortcutIntent::StartFilter;
     }
-    if m.alt && !m.command && (snap.key_pressed(Key::Equals) || snap.key_pressed(Key::Plus)) {
+    if alt_press(Key::Equals).is_some() || alt_press(Key::Plus).is_some() {
         return GridShortcutIntent::AutoSum;
     }
-    if ctrl_shortcut && !m.shift && snap.key_pressed(Key::K) {
+    if snap.ctrl(Key::K) {
         return GridShortcutIntent::OpenHyperlinkDialog;
     }
-    if ctrl_shortcut && !m.shift && snap.key_pressed(Key::T) {
+    if snap.ctrl(Key::T) {
         return GridShortcutIntent::RibbonAction("InsertTable");
     }
-    if m.command && !m.alt && snap.key_pressed(Key::Tab) && ctx.tabs_len > 1 {
+    if ctx.tabs_len > 1 && let Some(m) = snap.ctrl_press(Key::Tab) {
         return GridShortcutIntent::SwitchTab { backwards: m.shift };
     }
-    if ctrl_shortcut
-        && ((m.shift && snap.key_pressed(Key::Semicolon)) || snap.key_pressed(Key::Colon))
-    {
-        return GridShortcutIntent::InsertCurrentDatetime { time: true };
+    if let Some((_, time)) = snap.datetime_press() {
+        return GridShortcutIntent::InsertCurrentDatetime { time };
     }
-    if ctrl_shortcut && !m.shift && snap.key_pressed(Key::Semicolon) {
-        return GridShortcutIntent::InsertCurrentDatetime { time: false };
-    }
-    if m.command && snap.key_pressed(Key::Space) {
-        return GridShortcutIntent::SelectWholeCol;
-    }
-    if m.shift && !m.command && snap.key_pressed(Key::Space) {
-        return GridShortcutIntent::SelectWholeRow;
+    if let Some(m) = snap.press(Key::Space) {
+        if KeyFrameSnapshot::has_ctrl(m) {
+            return GridShortcutIntent::SelectWholeCol;
+        }
+        if m.shift {
+            return GridShortcutIntent::SelectWholeRow;
+        }
     }
     // Alt+;：选中可见单元格（必须在 KeyTips 之前拦截，避免 Alt 弹出菜单提示）
-    if m.alt && !m.command && !m.shift && snap.key_pressed(Key::Semicolon) {
+    if alt_press(Key::Semicolon).is_some_and(|m| !m.shift) {
         return GridShortcutIntent::SelectVisibleCells;
     }
-    if m.alt && !m.shift && snap.key_pressed(Key::F5) {
+    if let Some(m) = snap.press(Key::F5) && m.alt && !m.shift {
         return GridShortcutIntent::PivotRefresh {
-            all: m.ctrl || m.command,
+            all: KeyFrameSnapshot::has_ctrl(m),
         };
     }
-    if snap.key_pressed(Key::F5) || (ctrl_shortcut && snap.key_pressed(Key::G)) {
+    if snap.key_pressed(Key::F5) || snap.ctrl_press(Key::G).is_some() {
         return GridShortcutIntent::OpenGotoDialog;
     }
-    if ctrl_shortcut && snap.key_pressed(Key::OpenBracket) {
+    if let Some(m) = snap.ctrl_press(Key::OpenBracket) {
         return GridShortcutIntent::JumpPrecedents { all: m.shift };
     }
-    if ctrl_shortcut && snap.key_pressed(Key::CloseBracket) {
+    if let Some(m) = snap.ctrl_press(Key::CloseBracket) {
         return GridShortcutIntent::JumpDependents { all: m.shift };
     }
     // Ctrl+Shift+-：清除选中区域所有边框（先于 Ctrl+- 拦截）
-    if ctrl_shortcut && m.shift && snap.key_pressed(Key::Minus) {
-        return GridShortcutIntent::ClearBorders;
+    if let Some(m) = snap.ctrl_press(Key::Minus) {
+        return if m.shift {
+            GridShortcutIntent::ClearBorders
+        } else {
+            GridShortcutIntent::DeleteCellsOrAxis
+        };
     }
-    if ctrl_shortcut && !m.shift && snap.key_pressed(Key::Minus) {
-        return GridShortcutIntent::DeleteCellsOrAxis;
-    }
-    if ctrl_shortcut && ((m.shift && snap.key_pressed(Key::Equals)) || snap.key_pressed(Key::Plus)) {
+    if snap.ctrl_shift(Key::Equals) || snap.ctrl_press(Key::Plus).is_some() {
         return GridShortcutIntent::InsertCellsOrAxis;
     }
     // Shift+Alt+→ 组合行/列；Shift+Alt+← 取消组合（Excel 分级显示快捷键）
-    if m.shift && m.alt && !m.command {
-        if snap.key_pressed(Key::ArrowRight) {
-            return GridShortcutIntent::OutlineGroup { group: true };
-        }
-        if snap.key_pressed(Key::ArrowLeft) {
-            return GridShortcutIntent::OutlineGroup { group: false };
-        }
+    if alt_press(Key::ArrowRight).is_some_and(|m| m.shift) {
+        return GridShortcutIntent::OutlineGroup { group: true };
     }
-    if ctrl_shortcut && snap.key_pressed(Key::Num9) {
+    if alt_press(Key::ArrowLeft).is_some_and(|m| m.shift) {
+        return GridShortcutIntent::OutlineGroup { group: false };
+    }
+    if let Some(m) = snap.ctrl_press(Key::Num9) {
         return GridShortcutIntent::SetRowsHidden { unhide: m.shift };
     }
-    if ctrl_shortcut && snap.key_pressed(Key::Num0) {
+    if let Some(m) = snap.ctrl_press(Key::Num0) {
         return GridShortcutIntent::SetColsHidden { unhide: m.shift };
     }
     // Ctrl+Shift+1..6 / ~ / 7：高频数字格式与外框线快捷键（先于 Ctrl+1 拦截）
-    if ctrl_shortcut && m.shift {
-        if snap.key_pressed(Key::Num7) {
-            return GridShortcutIntent::RibbonAction("BorderOuter");
-        }
-        if snap.key_pressed(Key::Backtick) {
-            return GridShortcutIntent::RibbonAction("NumberFormat:General");
-        }
-        let fmt_hit = if snap.key_pressed(Key::Num1) {
-            Some(("#,##0.00", "数值格式 (#,##0.00)"))
-        } else if snap.key_pressed(Key::Num2) {
-            Some(("hh:mm:ss", "时间格式 (hh:mm:ss)"))
-        } else if snap.key_pressed(Key::Num3) {
-            Some(("yyyy/mm/dd", "日期格式 (yyyy/mm/dd)"))
-        } else if snap.key_pressed(Key::Num4) {
-            Some(("¥#,##0.00", "货币格式 (¥#,##0.00)"))
-        } else if snap.key_pressed(Key::Num5) {
-            Some(("0%", "百分比格式 (0%)"))
-        } else if snap.key_pressed(Key::Num6) {
-            Some(("0.00E+00", "科学记数格式 (0.00E+00)"))
-        } else {
-            None
-        };
-        if let Some((format, label)) = fmt_hit {
+    if snap.ctrl_shift(Key::Num7) {
+        return GridShortcutIntent::RibbonAction("BorderOuter");
+    }
+    if snap.ctrl_shift(Key::Backtick) {
+        return GridShortcutIntent::RibbonAction("NumberFormat:General");
+    }
+    for (key, format, label) in [
+        (Key::Num1, "#,##0.00", "数值格式 (#,##0.00)"),
+        (Key::Num2, "hh:mm:ss", "时间格式 (hh:mm:ss)"),
+        (Key::Num3, "yyyy/mm/dd", "日期格式 (yyyy/mm/dd)"),
+        (Key::Num4, "¥#,##0.00", "货币格式 (¥#,##0.00)"),
+        (Key::Num5, "0%", "百分比格式 (0%)"),
+        (Key::Num6, "0.00E+00", "科学记数格式 (0.00E+00)"),
+    ] {
+        if snap.ctrl_shift(key) {
             return GridShortcutIntent::ApplyNumberFormat { format, label };
         }
     }
@@ -644,7 +663,7 @@ where
 
 /// 读取当前帧按下的单个无修饰字母/数字键（供 KeyTips 第二阶段命令匹配使用）。
 pub(crate) fn pressed_key_char(snap: &KeyFrameSnapshot) -> Option<char> {
-    if snap.modifiers.alt || snap.modifiers.command || snap.modifiers.shift {
+    if snap.modifiers.alt || KeyFrameSnapshot::has_ctrl(snap.modifiers) || snap.modifiers.shift {
         return None;
     }
     const KEYS: &[(Key, char)] = &[
@@ -685,15 +704,81 @@ pub(crate) fn pressed_key_char(snap: &KeyFrameSnapshot) -> Option<char> {
         (Key::Num8, '8'),
         (Key::Num9, '9'),
     ];
-    KEYS.iter()
-        .find(|(k, _)| snap.key_pressed(*k))
-        .map(|(_, ch)| *ch)
+    snap.pressed_keys.iter().find_map(|key| {
+        KEYS.iter().find(|(k, _)| k == key).map(|(_, ch)| *ch)
+    })
+}
+
+/// 仅在 KeyTips 已激活时逐次取键。遇到独立文字或输入法事件，后续输入仍归编辑器。
+/// 成功命中后只移除这次按下和紧接的单字符文本，保留相同字符的再次键入。
+pub(crate) fn next_keytip_press(
+    input: &egui::InputState,
+) -> Option<(KeyFrameSnapshot, std::ops::Range<usize>)> {
+    let (index, key, modifiers) = key_presses(input).next()?;
+    if input.events[..index].iter().any(|event| {
+        match event {
+            egui::Event::Ime(egui::ImeEvent::Disabled) => false,
+            egui::Event::Ime(egui::ImeEvent::Preedit(s)) => !s.is_empty(),
+            egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Paste(_) => true,
+            _ => false,
+        }
+    }) {
+        return None;
+    }
+    let press = KeyFrameSnapshot {
+        modifiers,
+        pressed_keys: vec![key],
+        ..KeyFrameSnapshot::default()
+    };
+    let paired = matches!(
+        input.events.get(index + 1),
+        Some(egui::Event::Text(text)) if text.len() == 1
+            && pressed_key_char(&press) == text.chars().next().map(|ch| ch.to_ascii_uppercase())
+    );
+    Some((press, index..index + 1 + usize::from(paired)))
+}
+
+/// Consume only auto-repeats of an already handled KeyTip, never a new
+/// press of the same letter. A release, missed release or focus loss ends it.
+pub(crate) fn filter_keytip_repeats(
+    input: &mut egui::InputState,
+    held: &mut Vec<Key>,
+    from: usize,
+) {
+    if !input.focused {
+        held.clear();
+        return;
+    }
+    let mut index = 0;
+    let mut paired = None::<Key>;
+    input.events.retain(|event| {
+        index += 1;
+        if index <= from {
+            return true;
+        }
+        if let Some(key) = paired.take()
+            && let egui::Event::Text(s) = event
+            && s.eq_ignore_ascii_case(key.name())
+        {
+            return false;
+        }
+        if let egui::Event::Key { key, pressed, repeat, modifiers, .. } = event
+            && held.contains(key)
+        {
+            if *pressed && *repeat && !modifiers.alt && !KeyFrameSnapshot::has_ctrl(*modifiers) {
+                paired = Some(*key);
+                return false;
+            }
+            held.retain(|k| k != key);
+        }
+        true
+    });
 }
 
 /// 读取 KeyTips 第一阶段的页签字母映射（F=0 文件后台，H=1..W=7 功能区页签）。
 pub(crate) fn keytip_tab_choice(snap: &KeyFrameSnapshot) -> Option<usize> {
     let m = snap.modifiers;
-    if m.alt || m.command || m.shift {
+    if m.alt || KeyFrameSnapshot::has_ctrl(m) || m.shift {
         return None;
     }
     for (k, idx) in [
@@ -872,15 +957,16 @@ pub(crate) struct PostKeyTipsDecision {
 
 /// KeyTips 之后的剪贴板、查找、整页/边缘跳转与填充快捷键分类。
 pub(crate) fn classify_post_keytips(snap: &KeyFrameSnapshot) -> PostKeyTipsDecision {
-    let m = snap.modifiers;
-    let toggle_show_formulas = m.command && !m.shift && snap.key_pressed(Key::Backtick);
+    let toggle_show_formulas = snap.ctrl(Key::Backtick);
 
-    let copy_k = m.command && snap.key_pressed(Key::C);
-    let cut_k = m.command && snap.key_pressed(Key::X);
-    let paste_k = m.command && !m.shift && !m.alt && snap.key_pressed(Key::V);
-    let paste_v_k = m.command && m.shift && snap.key_pressed(Key::V);
-    let find_k = m.command && snap.key_pressed(Key::F);
-    let repl_k = m.command && snap.key_pressed(Key::H);
+    // 原生剪贴板事件可能没有对应 Key（右键菜单、系统粘贴）。保持原有事件通路及其优先级。
+    let copy_k = snap.press(Key::C).is_some_and(KeyFrameSnapshot::has_ctrl);
+    let cut_k = snap.press(Key::X).is_some_and(KeyFrameSnapshot::has_ctrl);
+    let paste = snap.press(Key::V).filter(|m| KeyFrameSnapshot::has_ctrl(*m));
+    let paste_k = paste.is_some_and(|m| !m.shift && !m.alt);
+    let paste_v_k = paste.is_some_and(|m| m.shift);
+    let find_k = snap.ctrl_press(Key::F).is_some();
+    let repl_k = snap.ctrl_press(Key::H).is_some();
 
     let intent = if copy_k || snap.copy_evt {
         PostKeyTipsIntent::Copy
@@ -892,88 +978,40 @@ pub(crate) fn classify_post_keytips(snap: &KeyFrameSnapshot) -> PostKeyTipsDecis
         }
     } else if find_k || repl_k {
         PostKeyTipsIntent::OpenFind { replace: repl_k }
-    } else if m.command && m.alt && snap.key_pressed(Key::V) {
+    } else if paste.is_some_and(|m| m.alt) {
         PostKeyTipsIntent::OpenPasteSpecial
-    } else {
-        let home = snap.key_pressed(Key::Home);
-        let end = snap.key_pressed(Key::End);
-        let pgup = snap.key_pressed(Key::PageUp);
-        let pgdn = snap.key_pressed(Key::PageDown);
-        let home_end_mods = [Key::Home, Key::End]
-            .into_iter()
-            .filter(|&k| snap.key_pressed(k))
-            .fold(m, |acc, k| acc | snap.modifiers_for(k));
-        let home_end_ctrl = KeyFrameSnapshot::has_ctrl(home_end_mods);
-        let page_mods = [Key::PageUp, Key::PageDown]
-            .into_iter()
-            .filter(|&k| snap.key_pressed(k))
-            .fold(m, |acc, k| acc | snap.modifiers_for(k));
-        let page_ctrl = KeyFrameSnapshot::has_ctrl(page_mods);
-        let any_arrow = snap.key_pressed(Key::ArrowUp)
-            || snap.key_pressed(Key::ArrowDown)
-            || snap.key_pressed(Key::ArrowLeft)
-            || snap.key_pressed(Key::ArrowRight);
-        let arrow_mods = [
-            Key::ArrowUp,
-            Key::ArrowDown,
-            Key::ArrowLeft,
-            Key::ArrowRight,
-        ]
-        .into_iter()
-        .filter(|&k| snap.key_pressed(k))
-        .fold(m, |acc, k| acc | snap.modifiers_for(k));
-        let arrow_ctrl = KeyFrameSnapshot::has_ctrl(arrow_mods);
-        if home_end_ctrl && (home || end) {
-            PostKeyTipsIntent::JumpUsedCorner {
-                home,
-                extend: home_end_mods.shift,
-            }
-        } else if !home_end_ctrl && home {
-            PostKeyTipsIntent::JumpRowStart {
-                extend: home_end_mods.shift,
-            }
-        } else if page_ctrl && (pgup || pgdn) {
-            PostKeyTipsIntent::SwitchSheetRelative {
-                delta: if pgdn { 1 } else { -1 },
-            }
-        } else if pgup || pgdn {
-            PostKeyTipsIntent::PageMove {
-                down: pgdn,
-                extend: page_mods.shift,
-            }
-        } else if arrow_ctrl && any_arrow {
-            let dr = if snap.key_pressed(Key::ArrowDown) {
-                1i64
-            } else if snap.key_pressed(Key::ArrowUp) {
-                -1
-            } else {
-                0
-            };
-            let dc = if snap.key_pressed(Key::ArrowRight) {
-                1i64
-            } else if snap.key_pressed(Key::ArrowLeft) {
-                -1
-            } else {
-                0
-            };
-            PostKeyTipsIntent::JumpDataEdge {
-                dr,
-                dc,
-                extend: arrow_mods.shift,
-            }
-        } else if m.command && !m.shift && snap.key_pressed(Key::Num1) {
-            PostKeyTipsIntent::OpenFormatDialog
-        } else if m.command && !m.shift && !m.alt && snap.key_pressed(Key::Num5) {
-            PostKeyTipsIntent::RibbonAction("StrikeThrough")
-        } else if m.command && !m.shift && snap.key_pressed(Key::D) {
-            PostKeyTipsIntent::FillCmd { down: true }
-        } else if m.command && !m.shift && snap.key_pressed(Key::R) {
-            PostKeyTipsIntent::FillCmd { down: false }
-        } else if m.command && !m.shift && !m.alt && snap.key_pressed(Key::E) {
-            PostKeyTipsIntent::FlashFill
+    } else if let Some(m) = snap.press(Key::Home) {
+        if KeyFrameSnapshot::has_ctrl(m) {
+            PostKeyTipsIntent::JumpUsedCorner { home: true, extend: m.shift }
         } else {
-            PostKeyTipsIntent::None
+            PostKeyTipsIntent::JumpRowStart { extend: m.shift }
         }
+    } else if let Some(m) = snap.press(Key::End) && KeyFrameSnapshot::has_ctrl(m) {
+        PostKeyTipsIntent::JumpUsedCorner { home: false, extend: m.shift }
+    } else if let Some(m) = snap.press(Key::PageDown).or_else(|| snap.press(Key::PageUp)) {
+        let down = snap.key_pressed(Key::PageDown);
+        if KeyFrameSnapshot::has_ctrl(m) {
+            PostKeyTipsIntent::SwitchSheetRelative { delta: if down { 1 } else { -1 } }
+        } else {
+            PostKeyTipsIntent::PageMove { down, extend: m.shift }
+        }
+    } else if let Some(m) = snap.arrow_modifiers() && KeyFrameSnapshot::has_ctrl(m) {
+        let moves = |key| snap.press(key) == Some(m);
+        let dr = if moves(Key::ArrowDown) { 1 } else if moves(Key::ArrowUp) { -1 } else { 0 };
+        let dc = if moves(Key::ArrowRight) { 1 } else if moves(Key::ArrowLeft) { -1 } else { 0 };
+        PostKeyTipsIntent::JumpDataEdge { dr, dc, extend: m.shift }
+    } else if snap.ctrl(Key::Num1) {
+        PostKeyTipsIntent::OpenFormatDialog
+    } else if snap.ctrl(Key::Num5) {
+        PostKeyTipsIntent::RibbonAction("StrikeThrough")
+    } else if snap.ctrl(Key::D) {
+        PostKeyTipsIntent::FillCmd { down: true }
+    } else if snap.ctrl(Key::R) {
+        PostKeyTipsIntent::FillCmd { down: false }
+    } else if snap.ctrl(Key::E) {
+        PostKeyTipsIntent::FlashFill
+    } else {
+        PostKeyTipsIntent::None
     };
 
     PostKeyTipsDecision {
@@ -995,40 +1033,23 @@ pub(crate) struct GridMotionPlan {
 }
 
 pub(crate) fn classify_grid_motion(snap: &KeyFrameSnapshot) -> GridMotionPlan {
-    let arrow_shift = [
-        Key::ArrowUp,
-        Key::ArrowDown,
-        Key::ArrowLeft,
-        Key::ArrowRight,
-    ]
-    .into_iter()
-    .filter(|&k| snap.key_pressed(k))
-    .any(|k| snap.modifiers_for(k).shift);
-    let mut plan = GridMotionPlan {
-        extend: snap.modifiers.shift || arrow_shift,
-        ..GridMotionPlan::default()
-    };
-    if snap.key_pressed(Key::ArrowDown) {
-        plan.dr += 1;
+    let mut plan = GridMotionPlan::default();
+    // 单帧只产生一个移动计划。保留相同修饰下的双轴移动，不把另一次 Shift 引到首个方向键。
+    if let Some(m) = snap.arrow_modifiers() {
+        let moves = |key| i64::from(snap.press(key) == Some(m));
+        plan.extend = m.shift;
+        plan.dr = moves(Key::ArrowDown) - moves(Key::ArrowUp);
+        plan.dc = moves(Key::ArrowRight) - moves(Key::ArrowLeft);
     }
-    if snap.key_pressed(Key::ArrowUp) {
-        plan.dr -= 1;
-    }
-    if snap.key_pressed(Key::ArrowRight) {
-        plan.dc += 1;
-    }
-    if snap.key_pressed(Key::ArrowLeft) {
-        plan.dc -= 1;
-    }
-    if snap.key_pressed(Key::Enter) {
+    if let Some(m) = snap.press(Key::Enter) {
         plan.commit = true;
-        plan.dr = if snap.modifiers.shift { -1 } else { 1 };
+        plan.dr = if m.shift { -1 } else { 1 };
     }
-    if snap.key_pressed(Key::Tab) {
+    if let Some(m) = snap.press(Key::Tab) {
         plan.commit = true;
-        plan.dc = if snap.modifiers.shift { -1 } else { 1 };
+        plan.dc = if m.shift { -1 } else { 1 };
     }
-    if snap.key_pressed(Key::F2) && !snap.modifiers.shift {
+    if snap.press(Key::F2).is_some_and(|m| !m.shift) {
         plan.start_edit = true;
     }
     if snap.key_pressed(Key::Delete) {
@@ -1108,12 +1129,200 @@ pub(crate) fn idle_typed_precedes_motion(events: &[egui::Event]) -> (bool, usize
 mod tests {
     use super::*;
 
+    fn event(key: Key, modifiers: egui::Modifiers, pressed: bool) -> egui::Event {
+        egui::Event::Key { key, modifiers, pressed, physical_key: Some(key), repeat: false }
+    }
+
+    #[test]
+    fn press_modifiers_keep_the_first_down_separate_from_release_and_repress() {
+        use egui::Modifiers;
+        let _env = crate::test_env::TestEnv::new("key-press-order");
+        let ctx = egui::Context::default();
+        ctx.input_mut(|input| {
+            input.modifiers = Modifiers::COMMAND;
+            input.events = vec![
+                event(Key::Enter, Modifiers::NONE, true),
+                event(Key::Enter, Modifiers::CTRL, false),
+                event(Key::Enter, Modifiers::SHIFT, true),
+                event(Key::Tab, Modifiers::SHIFT, false),
+            ];
+            assert_eq!(press_modifiers(input, Key::Enter), Some(Modifiers::NONE));
+            assert_eq!(press_modifiers(input, Key::Tab), None);
+        });
+        let snapshot = KeyFrameSnapshot::from_egui(&ctx);
+        assert_eq!(snapshot.modifiers_for(Key::Enter), Modifiers::NONE);
+        assert_eq!(snapshot.key_modifiers, [
+            (Key::Enter, Modifiers::NONE), (Key::Enter, Modifiers::SHIFT),
+        ]);
+    }
+
+    #[test]
+    fn keytips_pair_only_their_own_text_and_leave_later_typing_intact() {
+        use egui::{Event, ImeEvent, Modifiers};
+        let _env = crate::test_env::TestEnv::new("keytips-text-ownership");
+        let mut input = egui::InputState::default();
+        input.modifiers = Modifiers::COMMAND;
+        for (key, letter) in [(Key::H, "h"), (Key::F, "F"), (Key::P, "p"), (Key::P, "p")] {
+            input.events.extend([
+                event(key, Modifiers::NONE, true),
+                Event::Text(letter.into()),
+                event(key, Modifiers::NONE, false),
+            ]);
+        }
+        let mut state = KeyTipsState { active: true, ..Default::default() };
+        for expected in [
+            KeyTipsOutcome::SelectTab(1),
+            KeyTipsOutcome::Consumed,
+            KeyTipsOutcome::TriggerRibbonAction("FormatPainter".into()),
+        ] {
+            let (press, range) = next_keytip_press(&input).unwrap();
+            let outcome = step_keytips(&mut state, &press, || vec![("FP".into(), "FormatPainter".into())]);
+            assert_eq!(outcome, expected);
+            input.events.drain(range);
+        }
+        assert!(!state.active);
+        assert_eq!(input.events, [
+            event(Key::H, Modifiers::NONE, false),
+            event(Key::F, Modifiers::NONE, false),
+            event(Key::P, Modifiers::NONE, false),
+            event(Key::P, Modifiers::NONE, true),
+            Event::Text("p".into()),
+            event(Key::P, Modifiers::NONE, false),
+        ]);
+        for separate in [
+            Event::Text("x".into()), Event::Text("bb".into()),
+            Event::Ime(ImeEvent::Commit("b".into())), Event::Paste("b".into()),
+        ] {
+            input.events = vec![event(Key::B, Modifiers::NONE, true), separate,
+                event(Key::H, Modifiers::NONE, true)];
+            let (_, range) = next_keytip_press(&input).unwrap();
+            assert_eq!(range, 0..1);
+            input.events.drain(range);
+            assert!(next_keytip_press(&input).is_none());
+        }
+    }
+
     fn snap_key(mods: egui::Modifiers, key: Key) -> KeyFrameSnapshot {
         KeyFrameSnapshot {
             modifiers: mods,
             pressed_keys: vec![key],
             ..KeyFrameSnapshot::default()
         }
+    }
+
+    fn snap_events(end: egui::Modifiers, events: Vec<egui::Event>) -> KeyFrameSnapshot {
+        let ctx = egui::Context::default();
+        ctx.input_mut(|input| {
+            input.modifiers = end;
+            input.events = events;
+        });
+        KeyFrameSnapshot::from_egui(&ctx)
+    }
+
+    #[test]
+    fn delete_fill_and_format_use_only_the_triggering_press() {
+        use egui::Modifiers as M;
+        let _env = crate::test_env::TestEnv::new("grid-key-modifiers");
+        let grid = KeyDispatchContext::default();
+        let ctrl = M::CTRL | M::COMMAND;
+        for (key, text) in [
+            (Key::Minus, "-"), (Key::D, "d"), (Key::R, "r"), (Key::E, "e"),
+            (Key::Num9, "9"), (Key::Num0, "0"), (Key::Num5, "5"),
+        ] {
+            let plain = snap_events(ctrl, vec![
+                event(key, M::NONE, true), egui::Event::Text(text.into()), event(key, ctrl, false),
+            ]);
+            assert_eq!(classify_grid_shortcut(&grid, &plain), GridShortcutIntent::None, "{key:?}");
+            assert_eq!(classify_post_keytips(&plain).intent, PostKeyTipsIntent::None, "{key:?}");
+        }
+        for (key, mods, expected) in [
+            (Key::Minus, ctrl, GridShortcutIntent::DeleteCellsOrAxis),
+            (Key::Minus, ctrl | M::SHIFT, GridShortcutIntent::ClearBorders),
+            (Key::Equals, ctrl | M::SHIFT, GridShortcutIntent::InsertCellsOrAxis),
+            (Key::Num9, ctrl, GridShortcutIntent::SetRowsHidden { unhide: false }),
+        ] {
+            let released = snap_events(M::NONE, vec![event(key, mods, true), event(key, M::NONE, false)]);
+            assert_eq!(classify_grid_shortcut(&grid, &released), expected);
+        }
+        for (key, down) in [(Key::D, true), (Key::R, false)] {
+            let released = snap_events(M::NONE, vec![event(key, ctrl, true), event(key, M::NONE, false)]);
+            assert_eq!(classify_post_keytips(&released).intent, PostKeyTipsIntent::FillCmd { down });
+        }
+        let split = snap_events(ctrl | M::SHIFT, vec![
+            event(Key::Equals, ctrl, true), event(Key::Equals, M::NONE, false),
+            event(Key::Equals, M::SHIFT, true),
+        ]);
+        assert_eq!(classify_grid_shortcut(&grid, &split), GridShortcutIntent::None);
+    }
+
+    #[test]
+    fn pre_modal_and_edit_shortcuts_preserve_the_next_press() {
+        use egui::Modifiers as M;
+        let _env = crate::test_env::TestEnv::new("edit-key-modifiers");
+        let grid = KeyDispatchContext::default();
+        for (key, action) in [
+            (Key::F11, PreModalAction::AddSheet),
+            (Key::F10, PreModalAction::OpenCellContextMenu),
+            (Key::F2, PreModalAction::OpenNoteEditor),
+        ] {
+            let plain = snap_events(M::SHIFT, vec![event(key, M::NONE, true)]);
+            assert_eq!(classify_pre_modal(&grid, &plain).action, PreModalAction::Continue);
+            let released = snap_events(M::NONE, vec![event(key, M::SHIFT, true)]);
+            assert_eq!(classify_pre_modal(&grid, &released).action, action);
+        }
+        let formula = KeyDispatchContext { tabs_len: 2, editing: true, editing_is_formula: true, ..grid };
+        let ctrl = M::CTRL | M::COMMAND;
+        for (key, mods, expected) in [
+            (Key::Tab, ctrl | M::SHIFT, EditKeyIntent::SwitchTabForRef { backwards: true }),
+            (Key::E, ctrl, EditKeyIntent::CommitAndFlashFill),
+            (Key::Semicolon, ctrl, EditKeyIntent::InsertCurrentDatetime { time: false }),
+            (Key::Colon, ctrl, EditKeyIntent::InsertCurrentDatetime { time: true }),
+        ] {
+            let plain = snap_events(mods, vec![event(key, M::NONE, true)]);
+            assert_eq!(classify_editing_key(&formula, &plain), EditKeyIntent::None);
+            let mut input = egui::InputState::default();
+            let tail = [event(key, M::NONE, false), event(key, M::NONE, true)];
+            input.events.push(event(key, mods, true));
+            input.events.extend(tail.iter().cloned());
+            let snap = snap_events(M::NONE, input.events.clone());
+            assert_eq!(classify_editing_key(&formula, &snap), expected);
+            assert!(snap.consume_press(&mut input, key));
+            assert!(!snap.consume_press(&mut input, key));
+            assert_eq!(input.events, tail);
+        }
+    }
+
+    #[test]
+    fn clipboard_and_navigation_separate_key_events_from_frame_modifiers() {
+        use egui::{Event, Modifiers as M};
+        let _env = crate::test_env::TestEnv::new("clipboard-key-modifiers");
+        let ctrl = M::CTRL | M::COMMAND;
+        for (key, native, expected) in [
+            (Key::C, Event::Copy, PostKeyTipsIntent::Copy),
+            (Key::X, Event::Cut, PostKeyTipsIntent::Cut),
+            (Key::V, Event::Paste("12".into()), PostKeyTipsIntent::Paste { values_only: false }),
+        ] {
+            let plain = snap_events(ctrl, vec![event(key, M::NONE, true)]);
+            assert_eq!(classify_post_keytips(&plain).intent, PostKeyTipsIntent::None);
+            let released = snap_events(M::NONE, vec![event(key, ctrl, true)]);
+            assert_eq!(classify_post_keytips(&released).intent, expected);
+            assert_eq!(classify_post_keytips(&snap_events(M::NONE, vec![native])).intent, expected);
+        }
+        let paste = snap_events(M::NONE, vec![event(Key::V, ctrl | M::SHIFT, true), Event::Paste("12".into())]);
+        assert_eq!(classify_post_keytips(&paste).intent, PostKeyTipsIntent::Paste { values_only: true });
+        let special = snap_events(M::NONE, vec![event(Key::V, ctrl | M::ALT, true)]);
+        assert_eq!(classify_post_keytips(&special).intent, PostKeyTipsIntent::OpenPasteSpecial);
+
+        let page = snap_events(ctrl | M::SHIFT, vec![event(Key::PageDown, M::NONE, true)]);
+        assert_eq!(classify_post_keytips(&page).intent, PostKeyTipsIntent::PageMove { down: true, extend: false });
+        let mixed = snap_events(ctrl | M::SHIFT, vec![
+            event(Key::ArrowLeft, M::NONE, true), event(Key::ArrowUp, ctrl | M::SHIFT, true),
+        ]);
+        assert_eq!(classify_post_keytips(&mixed).intent, PostKeyTipsIntent::None);
+        let motion = classify_grid_motion(&mixed);
+        assert_eq!((motion.dr, motion.dc, motion.extend), (0, -1, false));
+        let reverse = snap_events(M::NONE, vec![event(Key::Tab, M::SHIFT, true)]);
+        assert_eq!(classify_grid_motion(&reverse).dc, -1);
     }
 
     #[test]

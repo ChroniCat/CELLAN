@@ -975,7 +975,23 @@ impl MenuPanel<'_> {
     }
 }
 
+pub(crate) struct GridMenuTarget {
+    opened: u64,
+    target: crate::sheet_edit_target::SheetEditTarget,
+    selection: crate::clipboard::PasteSelectionStamp,
+}
+
 impl SheetApp {
+    pub(super) fn open_grid_context_menu(&mut self, menu: crate::CtxMenuState) {
+        let binding = GridMenuTarget {
+            opened: menu.frame,
+            target: crate::sheet_edit_target::SheetEditTarget::current(self, self.sel),
+            selection: self.paste_selection_stamp(),
+        };
+        self.interaction.grid_menu_target = Some(binding);
+        self.interaction.ctx_menu = Some(menu);
+    }
+
     pub(super) fn ctx_menu_window(&mut self, ctx: &egui::Context) {
         self.interaction.ctx_rects.clear();
         let id = egui::Id::new("worksheet_context_menu");
@@ -1013,10 +1029,20 @@ impl SheetApp {
             }
         };
         let Some(menu) = self.interaction.ctx_menu.as_ref() else {
+            self.interaction.grid_menu_target = None;
             clear_temp(ctx);
             return;
         };
         let (kind, idx, opened, anchor) = (menu.kind, menu.idx, menu.frame, menu.pos);
+        if kind != CtxKind::Tab
+            && let Some(binding) = self.interaction.grid_menu_target.as_ref()
+            && binding.opened == opened
+            && (!binding.target.is_current(self) || binding.selection != self.paste_selection_stamp())
+        {
+            self.interaction.ctx_menu = None;
+            clear_temp(ctx);
+            return;
+        }
         let (mut key, mut child, mut sub_key) = (menu.key, menu.sub, menu.sub_key);
         let sel_rects = self.sel_rects();
         let row_ivs = crate::ctx_menu_ops::selected_axis_intervals(&sel_rects, false);

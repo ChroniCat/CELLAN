@@ -237,8 +237,54 @@ pub(crate) enum EditDecision {
     Discard,
 }
 
-pub(crate) fn finish_edit(ctx: &egui::Context, edit: &mut EditState, status: &str) -> EditDecision {
+pub(crate) fn finish_edit(
+    ctx: &egui::Context,
+    edit: &mut EditState,
+    style: &sheetcore::style::CellStyle,
+    status: &str,
+) -> EditDecision {
     let mut decision = EditDecision::Wait;
+    // An Area's sizing pass disables its controls. Finish the focused
+    // editor in the active panel before transferring the draft to the modal.
+    // The same id preserves selections, undo and the IME preedit range.
+    let original = crate::edit_input::editor_id(edit.spot);
+    let handoff = ctx.memory(|m| m.has_focus(original))
+        || (edit.ime_composing && ctx.memory(|m| m.focused().is_none()));
+    egui::CentralPanel::default().show(ctx, |ui| {
+        if handoff {
+            crate::ensure_editor_focus_locked(ctx, original);
+            ui_kit::EditField::keep_focus_on_press(ctx, original);
+            edit.guard_ime_keys(ctx);
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(456.0);
+                ui.label(tr("更新前请先完成输入", "Finish your input before updating"));
+                let multiline = edit.buf.contains('\n');
+                let mut buf = crate::rich_edit::RunBuffer::with_typing(
+                    &mut edit.buf, &edit.rich, style, &mut edit.typing_style, &mut edit.rich_format_changed,
+                );
+                ui_kit::EditField::new(original)
+                    .multiline(multiline)
+                    .show(ui, &mut buf, |te| te.desired_width(f32::INFINITY));
+                if edit.ime_composing
+                    && ui_kit::secondary_button(ui, tr("放弃本次输入", "Discard input")).clicked()
+                {
+                    decision = EditDecision::Discard;
+                }
+            });
+        }
+    });
+    if handoff {
+        if !edit.ime_composing {
+            ctx.memory_mut(|m| m.surrender_focus(original));
+            ui_kit::reset_text_edit_ime_state(ctx, original);
+            ctx.request_discard("update_finish_editor_input");
+            ctx.request_repaint();
+            if edit.preedit_only {
+                decision = EditDecision::Discard;
+            }
+        }
+        return decision;
+    }
     ui_kit::window(
         ctx,
         tr("更新前确认编辑", "Finish editing before updating"),
@@ -250,14 +296,20 @@ pub(crate) fn finish_edit(ctx: &egui::Context, edit: &mut EditState, status: &st
             "发现新版。请先确认当前单元格的内容，或放弃这次输入。",
             "Update required. Confirm or discard the current cell input.",
         ));
-        edit.guard_ime_keys(ctx);
-        ui_kit::singleline_edit(ui, &mut edit.buf, |te| te.desired_width(f32::INFINITY));
+        let composing = edit.guard_ime_keys(ctx);
+        let id = ui.make_persistent_id("update_cell_input");
+        ui_kit::EditField::keep_focus_on_press(ctx, id);
+        let mut buf = crate::rich_edit::RunBuffer::with_typing(
+            &mut edit.buf, &edit.rich, style, &mut edit.typing_style, &mut edit.rich_format_changed,
+        );
+        ui_kit::singleline_edit_with_id(ui, id, &mut buf, |te| te.desired_width(f32::INFINITY));
         ui.label(status);
         ui_kit::footer(ui, |ui| {
             if ui_kit::secondary_button(ui, tr("放弃本次输入", "Discard input")).clicked() {
                 decision = EditDecision::Discard;
-            } else if ui_kit::compact_primary_button(ui, tr("确认输入", "Confirm input")).clicked()
-            {
+            } else if ui.add_enabled_ui(!composing, |ui| {
+                ui_kit::compact_primary_button(ui, tr("确认输入", "Confirm input"))
+            }).inner.clicked() {
                 decision = EditDecision::Confirm;
             }
         });

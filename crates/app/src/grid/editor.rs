@@ -284,10 +284,11 @@ impl SheetApp {
                     ed.clear_prediction();
                 }
             }
-            let (alt_enter, shift, ctrl, f2_pressed) = ctx.input(|i| (
-                editor_keys && i.modifiers.alt && i.key_pressed(Key::Enter),
-                i.modifiers.shift, i.modifiers.command, editor_keys && i.key_pressed(Key::F2),
+            let (enter, f2_pressed) = ctx.input(|i| (
+                crate::key_dispatch::press_modifiers(i, Key::Enter),
+                editor_keys && i.key_pressed(Key::F2),
             ));
+            let alt_enter = editor_keys && enter.is_some_and(|m| m.alt);
             // F2 在「输入 ↔ 编辑」子模式间切换（Excel 同款）；排除刚由 F2 进入编辑的首帧，防止同帧被翻转回输入模式。
             let just_started = self.editing.as_ref().is_some_and(|ed| ed.focus_requested);
             if f2_pressed && !just_started {
@@ -342,37 +343,24 @@ impl SheetApp {
             // - Enter（输入）模式：方向键直接提交当前单元格并朝该方向移动
             let prediction_navigated = prediction_enabled && editor_keys && self.editing.as_mut()
                 .is_some_and(|ed| prediction_popup::navigate(ctx, ed));
-            let mut arrow_point: Option<(i32, i32)> = None;
+            let mut arrow_point = None;
             let mut arrow_commit: Option<(i32, i32)> = None;
             if !show_suggestions0 && !prediction_navigated && editor_keys {
-                let arrow = ctx.input(|i| {
-                    if i.key_pressed(Key::ArrowDown) {
-                        Some((1i32, 0i32))
-                    } else if i.key_pressed(Key::ArrowUp) {
-                        Some((-1, 0))
-                    } else if i.key_pressed(Key::ArrowRight) {
-                        Some((0, 1))
-                    } else if i.key_pressed(Key::ArrowLeft) {
-                        Some((0, -1))
-                    } else {
-                        None
-                    }
-                });
-                if let Some((dr, dc)) = arrow {
+                if let Some((dr, dc, shift, ctrl)) = ctx.input(crate::edit_input::arrow_press) {
                     if let Some(ed) = self.editing.as_ref() {
                         if ed.buf.starts_with('=')
                             && (ed.mode == EditMode::Point
                                 || (ed.mode == EditMode::Enter
                                     && formula_expects_ref_at_caret(&ed.buf, ed.caret)))
                         {
-                            arrow_point = Some((dr, dc));
+                            arrow_point = Some((dr, dc, shift, ctrl));
                         } else if ed.mode == EditMode::Enter && !ctrl && !shift {
                             arrow_commit = Some((dr, dc));
                         }
                     }
                 }
             }
-            if let Some((dr, dc)) = arrow_point {
+            if let Some((dr, dc, shift, ctrl)) = arrow_point {
                 self.step_formula_point_ref(dr, dc, shift, ctrl);
                 ctx.input_mut(|i| {
                     i.events.retain(|e| {
@@ -740,6 +728,11 @@ impl SheetApp {
                 ed.sync_help_dismissed();
                 // 用户输入新运算符或非方向字符时退出旧 pick_span，以便后续再次按方向键选取新引用
                 if out.response.changed() {
+                    // Empty Preedit also changes TextEdit. Only an actual
+                    // menu edit may bypass the normal input event checks.
+                    if menu_was_open {
+                        ed.preedit_only = false;
+                    }
                     clear_pick = true;
                     ed.help_dismissed_at = None;
                     ed.dv_error = None;
@@ -812,13 +805,19 @@ impl SheetApp {
                         }
                     }
                 }
-                if alt_enter {
+                if ed.preedit_only && !ed.ime_composing {
+                    // This editor opened on Preedit alone. Cancelling the
+                    // candidate must never write an empty string over a cell.
+                    act = EditAct::Cancel;
+                } else if alt_enter {
                     // 多行 TextEdit 已按光标插入；这里只阻止同一帧被当成提交
                     ed.alt_frame = ctx.cumulative_pass_nr();
                     if !multiline {
                         ctx.request_discard("grid_edit_alt_enter");
                     }
-                } else if editor_keys && !picked && ctx.input(|i| i.key_pressed(Key::Enter)) {
+                } else if editor_keys && !picked && let Some(mods) = ctx.input(|i| crate::key_dispatch::press_modifiers(i, Key::Enter)) {
+                    let shift = mods.shift;
+                    let ctrl = crate::key_dispatch::KeyFrameSnapshot::has_ctrl(mods);
                     if !ctrl && !out.response.changed() {
                         prediction_popup::accept_on_commit(ed, !shift, painted_choice.as_ref());
                     }
@@ -834,7 +833,11 @@ impl SheetApp {
                     }
                 } else if editor_keys && !help_dismissed_now && ctx.input(|i| i.key_pressed(Key::Escape)) {
                     act = EditAct::Cancel;
-                } else if editor_keys && !picked && !ctrl && ctx.input(|i| i.key_pressed(Key::Tab)) {
+                } else if editor_keys && !picked
+                    && let Some(mods) = ctx.input(|i| crate::key_dispatch::press_modifiers(i, Key::Tab))
+                    && !crate::key_dispatch::KeyFrameSnapshot::has_ctrl(mods)
+                {
+                    let shift = mods.shift;
                     if !out.response.changed() {
                         prediction_popup::accept_on_commit(ed, !shift, painted_choice.as_ref());
                     }

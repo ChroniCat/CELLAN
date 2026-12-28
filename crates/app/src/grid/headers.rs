@@ -3783,9 +3783,11 @@ impl SheetApp {
             }
         }
 
+        let outline_revision = self.wb.sheet(self.sheet_idx).outline_revision();
         if !readonly
             && (pending_level_hit.is_some() || !pending_col_toggle.is_empty() || !pending_toggle.is_empty())
-            && (self.editing.is_none() || self.finish_pending_edit())
+            && self.finish_edit_for_sheet_command()
+            && self.wb.sheet(self.sheet_idx).outline_revision() == outline_revision
         {
             if let Some((is_rows, k)) = pending_level_hit {
                 self.set_outline_level(is_rows, k);

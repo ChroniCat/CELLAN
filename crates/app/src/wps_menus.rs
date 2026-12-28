@@ -3264,10 +3264,9 @@ impl SheetApp {
     // ========================================================================
 
     pub(crate) fn fill_up(&mut self) {
-        if self.edit_blocked() {
+        if self.edit_blocked() || !self.finish_edit_for_selection_command() {
             return;
         }
-        self.commit_edit(None);
         let (r1, c1, r2, c2) = self.sel_rect();
         if r2 == r1 {
             self.status = "请选中两行以上再向上填充".into();
@@ -3542,10 +3541,9 @@ impl SheetApp {
     }
 
     pub(crate) fn fill_left(&mut self) {
-        if self.edit_blocked() {
+        if self.edit_blocked() || !self.finish_edit_for_selection_command() {
             return;
         }
-        self.commit_edit(None);
         let (r1, c1, r2, c2) = self.sel_rect();
         if c2 == c1 {
             self.status = "请选中两列以上再向左填充".into();

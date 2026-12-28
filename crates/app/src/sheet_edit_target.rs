@@ -1,6 +1,6 @@
 use super::SheetApp;
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SheetEditTarget {
     doc: u64,
     pub(super) sheet: usize,
@@ -21,6 +21,12 @@ impl SheetEditTarget {
             room: app.net.as_ref().map(|n| (n.site, n.session_id.clone())),
             at,
         }
+    }
+
+    /// Commands from a visible sheet must not follow a switch back to
+    /// another tab after finishing an edit or waiting for a dialog.
+    pub(super) fn is_current(&self, app: &SheetApp) -> bool {
+        self.sheet == app.sheet_idx && self.valid(app)
     }
 
     pub(super) fn valid(&self, app: &SheetApp) -> bool {
