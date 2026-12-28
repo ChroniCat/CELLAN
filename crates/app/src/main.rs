@@ -6960,7 +6960,9 @@ impl SheetApp {
                 && i.key_pressed(Key::Q);
             ctrl_q || alt_q
         });
-        if shortcut {
+        if shortcut && !self.dialogs.collab_chart_app.options_dlg_open
+            && !ui_kit::is_dialog_blocking(ctx)
+        {
             self.chrome.palette_open = true;
             self.chrome.palette_q.clear();
             self.chrome.palette_idx = 0;
@@ -6975,7 +6977,8 @@ impl SheetApp {
         if !self.chrome.palette_open {
             return;
         }
-        let all = palette::entries(self);
+        let mut all = palette::entries(self);
+        all.retain(|entry| self.palette_action_allowed(&entry.action));
         let actions = command_palette::show(
             ctx,
             &mut command_palette::CommandPaletteCtx {
@@ -7006,6 +7009,9 @@ impl SheetApp {
         entries: &[palette::Entry],
         ctx: &egui::Context,
     ) -> bool {
+        if !self.palette_action_allowed(action) {
+            return false;
+        }
         let entry_opt = entries.iter().find(|e| e.action == action);
         let action_st = self.ctl_state(action);
         let ctl_st = entry_opt

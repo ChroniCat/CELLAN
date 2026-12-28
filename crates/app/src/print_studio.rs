@@ -2217,8 +2217,9 @@ impl SheetApp {
                                 ui.label(
                                     egui::RichText::new(tr("打印提交中…", "Printing…")).size(12.0),
                                 );
-                            } else if ui_kit::primary_button(ui, tr("立即打印", "Print")).clicked()
-                            {
+                            } else if ui.add_enabled_ui(!child_modal_open, |ui| {
+                                ui_kit::primary_button(ui, tr("立即打印", "Print")).clicked()
+                            }).inner {
                                 do_print = true;
                             }
                             if ui_kit::secondary_button(ui, tr("导出 PDF…", "Export PDF…"))

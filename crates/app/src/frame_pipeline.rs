@@ -2603,7 +2603,14 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
                 st.tasks.recalc_total.clone(),
             ) {
                 let cancelled = cancel.load(Ordering::Relaxed);
-                if !cancelled && ctx.input(|i| i.key_pressed(Key::Escape)) {
+                if !cancelled
+                    && !st.chrome.palette_open
+                    && !st.chrome.dialog_modal
+                    && !st.dialogs.collab_chart_app.options_dlg_open
+                    && !st.chrome.file_menu_open
+                    && ui_kit::loading_escape_available(ctx)
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+                {
                     st.tasks.cancel_manual_recalc();
                     *st.status = "正在取消重算…".into();
                 } else if !cancelled {
@@ -4000,7 +4007,15 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
     let (ctrl, wheel) = ctx.input(|i| (i.modifiers.command, i.raw_scroll_delta.y));
     // epaint keys font families by exact point size. Use the status bar's
     // whole-percent precision while accumulating high-resolution wheel motion.
-    if ctrl && wheel.abs() > 0.5 {
+    if ctrl && wheel.abs() > 0.5 && {
+        let r = host.ctx_mut();
+        r.workspace.has_open_workbook && !r.workspace.show_start
+            && !r.app.backstage && !r.chrome.dialog_modal
+            && !r.chrome.palette_open && !r.chrome.file_menu_open
+            && r.interaction.ctx_menu.is_none() && r.dialogs.data.filter_popup.is_none()
+            && !ctx.memory(|m| m.any_popup_open())
+            && !ui_kit::is_dialog_blocking(ctx)
+    } {
         let (doc_uid, cur_zoom) = {
             let r = host.ctx();
             (r.doc_uid, r.doc.view.zoom)

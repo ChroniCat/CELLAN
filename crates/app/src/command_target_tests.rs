@@ -2781,7 +2781,7 @@ mod input_command_gestures {
         let env = TestEnv::new("input-escape-compose");
         let _session = UiSession::new();
         for flash in [false, true] {
-            for composing in [false, true] {
+            for variant in ["none", "preedit", "esc-only", "commit", "clear", "fresh"] {
                 let mut w = window(&env);
                 w.settle();
                 if flash {
@@ -2815,20 +2815,31 @@ mod input_command_gestures {
                 let _ = w.frame(vec![Event::Text("2".into())]);
                 let committed = if flash { "B2:B62" } else { "2" };
                 assert_eq!(draft(&w).as_deref(), Some(committed));
-                if composing {
-                    let _ = w.frame(vec![Event::Ime(ImeEvent::Enabled), Event::Ime(ImeEvent::Preedit("w".into()))]);
-                    assert_eq!(draft(&w), Some(format!("{committed}w")));
-                    let _ = w.frame(vec![
-                        Event::Ime(ImeEvent::Preedit("wu".into())),
-                        key(Key::Escape, Modifiers::NONE, true),
-                    ]);
-                    assert!(draft(&w).is_some());
-                    let _ = w.frame(vec![
-                        key(Key::Escape, Modifiers::NONE, false),
-                        Event::Ime(ImeEvent::Preedit(String::new())), Event::Ime(ImeEvent::Disabled),
-                    ]);
+                if variant != "none" {
+                    let first = || vec![Event::Ime(ImeEvent::Enabled), Event::Ime(ImeEvent::Preedit("w".into()))];
+                    if variant != "fresh" {
+                        let _ = w.frame(first());
+                        assert_eq!(draft(&w), Some(format!("{committed}w")));
+                    }
+                    let mut input = match variant {
+                        "fresh" => first(),
+                        "preedit" => vec![Event::Ime(ImeEvent::Preedit("wu".into()))],
+                        "esc-only" => vec![],
+                        "clear" => vec![Event::Ime(ImeEvent::Preedit(String::new())), Event::Ime(ImeEvent::Disabled)],
+                        _ => vec![Event::Ime(ImeEvent::Commit("五".into()))],
+                    };
+                    input.push(key(Key::Escape, Modifiers::NONE, true));
+                    let _ = w.frame(input);
+                    assert!(draft(&w).is_some(), "{variant} flash={flash}");
+                    let mut end = vec![key(Key::Escape, Modifiers::NONE, false)];
+                    if matches!(variant, "preedit" | "esc-only" | "fresh") {
+                        end.push(Event::Ime(ImeEvent::Preedit(String::new())));
+                    }
+                    end.push(Event::Ime(ImeEvent::Disabled));
+                    let _ = w.frame(end);
                     w.settle();
-                    assert_eq!(draft(&w).as_deref(), Some(committed));
+                    let suffix = if variant == "commit" { "五" } else { "" };
+                    assert_eq!(draft(&w), Some(format!("{committed}{suffix}")), "{variant} flash={flash}");
                 }
                 press(&mut w, Key::Escape, Modifiers::NONE);
                 assert!(draft(&w).is_none());
@@ -2954,6 +2965,12 @@ mod input_command_gestures {
                 }
             }
             let uid = w.app.doc_uid;
+            if w.app.workspace.show_start {
+                let entries = crate::palette::entries(&w.app);
+                assert!(entries.iter().any(|entry| entry.action == "ClearValues"));
+                assert!(!w.app.run_palette_ribbon_action("ClearValues", &entries, &w.ctx));
+                assert!(w.app.palette_action_allowed("NewTab"));
+            }
             press(&mut w, Key::Q, shortcut);
             w.settle();
             if w.app.chrome.palette_open {

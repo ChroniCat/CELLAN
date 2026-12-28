@@ -3092,7 +3092,10 @@ fn combo_box_custom_dyn(
         ui.ctx()
             .data_mut(|d| d.insert_temp(popup_id.with("h"), area.response.rect.height()));
         if close_now || should_dismiss_popup(ui.ctx(), pass_id, &[rect, area.response.rect]) {
-            if close_now || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // Consume the dismissal while the popup still owns it. Otherwise
+            // the parent sees a closed popup and interprets the same Escape.
+            let escaped = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            if close_now || escaped {
                 resp.request_focus();
             }
             ui.memory_mut(|m| m.close_popup());
@@ -3856,10 +3859,18 @@ fn guard_text_edit_ime(ui: &mut egui::Ui, id: egui::Id) -> bool {
     let ctx = ui.ctx();
     let key = id.with("ui_kit_text_edit_ime");
     let pass = ctx.cumulative_pass_nr();
-    let had_focus = ctx.memory(|m| m.has_focus(id));
     let prev_state = ctx.data(|d| d.get_temp::<TextEditImeState>(key).unwrap_or_default());
+    // egui drops focus for Escape before rendering. Only reclaim that exact
+    // input when composition was underway (or arrived with this Escape).
+    // Never redirect a click or an explicit transfer to a different field.
+    if ctx.memory(|m| m.focused().is_none() && m.had_focus_last_frame(id))
+        && ctx.input(|i| i.focused && !i.pointer.any_pressed() && i.key_pressed(egui::Key::Escape))
+        && (prev_state.composing || ime_event_in_frame(ctx))
+    {
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
     let mut state = prev_state;
-    if !had_focus {
+    if !ctx.memory(|m| m.has_focus(id)) {
         if state.composing {
             state.composing = false;
             ctx.data_mut(|d| d.insert_temp(key, state));
@@ -4473,6 +4484,15 @@ pub fn loading_overlay(ctx: &egui::Context, title: &str, detail: &str, progress:
     let _ = loading_overlay_cancellable(ctx, title, detail, progress, false);
 }
 
+/// Test both before adopting a task and when drawing its cancel button.
+pub(crate) fn loading_escape_available(ctx: &egui::Context) -> bool {
+    !ctx.wants_keyboard_input()
+        && !ctx.memory(|m| m.any_popup_open())
+        && !is_dialog_blocking(ctx)
+        && !companion_owns_keyboard(ctx)
+        && !any_text_edit_context_menu_open(ctx)
+}
+
 pub fn loading_overlay_cancellable(
     ctx: &egui::Context,
     title: &str,
@@ -4488,7 +4508,9 @@ pub fn loading_overlay_cancellable(
         screen.max,
     );
     let mut cancelled = false;
-    if cancellable && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if cancellable && loading_escape_available(ctx)
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
         cancelled = true;
     }
     let progress = progress.filter(|n| n.is_finite()).map(|n| n.clamp(0.0, 1.0));
