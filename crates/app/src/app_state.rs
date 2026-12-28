@@ -1611,6 +1611,7 @@ impl DialogsState {
         self.note.note_focus_requested = false;
         self.note.note_edit_anchor = None;
         self.note.note_reply_buf.clear();
+        self.note.note_editor_ui.reset();
 
         self.data.filter_popup = None;
         self.data.filter_expanded_years.clear();

@@ -168,13 +168,9 @@ pub(super) fn compute_preview_table_rect(
     ctx: &egui::Context,
     sh: &sheetcore::Sheet,
     sel_rect: (u32, u32, u32, u32),
+    anchor: (u32, u32),
 ) -> (u32, u32, u32, u32, bool) {
-    let (r, c) = (sel_rect.0, sel_rect.1);
-    if let Some(t) = sh
-        .tables
-        .iter()
-        .find(|t| r >= t.range.0 && r <= t.range.2 && c >= t.range.1 && c <= t.range.3)
-    {
+    if let Some(t) = crate::structural_ops::table_at_anchor(sh, anchor) {
         return (t.range.0, t.range.1, t.range.2, t.range.3, t.totals_row);
     }
     let (r1, c1, r2, c2) = sel_rect;
@@ -2972,17 +2968,17 @@ mod tests {
             sh.set(r, 1, value());
         }
         let anchor = (0, 0, 0, 0);
-        assert_eq!(compute_preview_table_rect(&ctx, &sh, anchor), (0, 0, 999, 1, false));
+        assert_eq!(compute_preview_table_rect(&ctx, &sh, anchor, (0, 0)), (0, 0, 999, 1, false));
         let unexpected = |_: &sheetcore::Sheet, _, _| -> CellRect { panic!("repeat region scan") };
         assert_eq!(preview_region(&ctx, &sh, (0, 0), unexpected), (0, 0, 999, 1));
-        assert_eq!(compute_preview_table_rect(&ctx, &sh, (0, 0, 2, 1)), (0, 0, 2, 1, false));
-        assert_eq!(compute_preview_table_rect(&ctx, &sh, (0, 9, 0, 9)), (0, 9, 0, 9, false));
+        assert_eq!(compute_preview_table_rect(&ctx, &sh, (0, 0, 2, 1), (0, 0)), (0, 0, 2, 1, false));
+        assert_eq!(compute_preview_table_rect(&ctx, &sh, (0, 9, 0, 9), (0, 9)), (0, 9, 0, 9, false));
         let mut fork = sh.clone();
         sh.set(1000, 0, value());
         fork.set(0, 2, value());
         assert_eq!(sh.cell_revision(), fork.cell_revision());
-        assert_eq!(compute_preview_table_rect(&ctx, &sh, anchor), (0, 0, 1000, 1, false));
-        assert_eq!(compute_preview_table_rect(&ctx, &fork, anchor), (0, 0, 999, 2, false));
+        assert_eq!(compute_preview_table_rect(&ctx, &sh, anchor, (0, 0)), (0, 0, 1000, 1, false));
+        assert_eq!(compute_preview_table_rect(&ctx, &fork, anchor, (0, 0)), (0, 0, 999, 2, false));
     }
 
     #[test]
@@ -4053,7 +4049,7 @@ fn table_theme_preview_and_commit_pick_the_same_table_for_both_directions() {
         a.sel = (1, start);
         a.sel_end = (1, end);
 
-        let area = compute_preview_table_rect(&ctx, a.wb.sheet(0), a.sel_rect());
+        let area = compute_preview_table_rect(&ctx, a.wb.sheet(0), a.sel_rect(), a.sel);
         let before = a.undo.depth();
         let target = if start >= 3 { 1 } else { 0 };
         let r = a.wb.sheet(0).tables[target].range;

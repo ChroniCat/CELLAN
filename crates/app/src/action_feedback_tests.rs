@@ -239,7 +239,7 @@ fn filter_toast_action_expires_when_the_target_or_criteria_change() {
         }
     }
     let _restore = Restore(i18n::current_lang(), theme::current_theme());
-    for case in ["current", "sheet", "book", "changed"] {
+    for case in ["current", "sheet", "book", "changed", "same-mask"] {
         let mut h = Harness::new();
         let ctx = h.ctx.clone();
         h.app.workspace.has_open_workbook = true;
@@ -339,6 +339,14 @@ fn filter_toast_action_expires_when_the_target_or_criteria_change() {
             );
             sh.filter = Some(f.clone());
             sh.hidden_rows = f.hidden_rows(sh).into();
+        } else if case == "same-mask" {
+            // The criterion changes but the hidden rows and edit counters
+            // stay the same. The action must still check its exact filter.
+            let sh = h.app.wb.sheet_mut(0);
+            sh.filter.as_mut().unwrap().criteria.insert(
+                0,
+                sheetcore::sort_filter::Criterion::new(sheetcore::sort_filter::CmpOp::Gt, "18"),
+            );
         } else if case == "changed" {
             let sh = h.app.wb.sheet_mut(0);
             let before = sh.filter.clone();
@@ -380,6 +388,13 @@ fn filter_toast_action_expires_when_the_target_or_criteria_change() {
             assert_eq!(h.app.undo.depth().0, depth.0 + 1);
             h.app.do_undo(false);
             assert_eq!(h.app.wb.sheet(0).hidden_rows.len(), 1);
+        } else if case == "same-mask" {
+            assert_eq!(n, 1);
+            assert_eq!(h.app.undo.depth(), depth);
+            assert_eq!(
+                h.app.wb.sheet(0).filter.as_ref().unwrap().criteria[&0],
+                sheetcore::sort_filter::Criterion::new(sheetcore::sort_filter::CmpOp::Gt, "18"),
+            );
         } else {
             assert_eq!(n, 2, "{case}");
             assert_eq!(h.app.undo.depth(), depth);

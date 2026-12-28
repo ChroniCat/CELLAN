@@ -27784,6 +27784,19 @@ mod list_preview_tests {
         assert_eq!(a.wb.sheet(0).dv.len(), 1);
         assert_eq!(a.wb.sheet(0).dv[0].ranges, vec![(1, 1, 1, 1)]);
         assert!(a.wb.sheet(1).dv.is_empty());
+
+        a.open_dv_dialog();
+        assert!(a.switch_sheet_view(1));
+        a.sel = (1, 1);
+        a.sel_end = a.sel;
+        choose(&mut a, &ctx, false, crate::i18n::pick("改用当前选区", "Use Selection"));
+        let opts = labels(&frame(&mut a, &ctx, false, vec![]));
+        assert!(opts.iter().any(|s| s.0 == "丙项"));
+        assert!(opts.iter().any(|s| s.0 == "丁项"));
+        assert!(!opts.iter().any(|s| s.0 == "甲项"));
+        choose(&mut a, &ctx, false, crate::i18n::pick("确定", "OK"));
+        assert_eq!(a.sheet_idx, 1);
+        assert_eq!(a.wb.sheet(1).dv[0].ranges, vec![(1, 1, 1, 1)]);
     }
 }
 

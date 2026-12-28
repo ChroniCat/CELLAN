@@ -1995,19 +1995,18 @@ impl SheetApp {
                     .styles
                     .get(self.wb.sheet(self.sheet_idx).style_of(r, c))
                     .clone();
-                let runs = self
-                    .wb
-                    .sheet(self.sheet_idx)
-                    .rich
-                    .get(&(r, c))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        let t = self.wb.display_cell(self.sheet_idx, r, c);
-                        vec![sheetcore::richtext::base_run_from_style(t, &cell_st)]
-                    });
+                let sh = self.wb.sheet(self.sheet_idx);
+                let source_runs = sh.rich.get(&(r, c)).cloned();
+                let runs = source_runs.clone().unwrap_or_else(|| {
+                    let t = self.wb.display_cell(self.sheet_idx, r, c);
+                    vec![sheetcore::richtext::base_run_from_style(t, &cell_st)]
+                });
                 self.dialogs.cell_sheet.rich_dlg = Some(crate::RichDlg {
                     doc_uid: self.doc_uid,
-                    sheet_id: self.wb.sheet(self.sheet_idx).identity,
+                    sheet_id: sh.identity,
+                    coordinates: sh.coordinate_revision(),
+                    source_cell: sh.get(r, c).map(|cell| cell.into_owned()),
+                    source_runs,
                     r,
                     c,
                     runs,

@@ -410,6 +410,7 @@ struct NoteLayoutCacheKey {
 /// 批注便签编辑器的阅读辅助状态（大窗切换、批注内查找、一键回顶/到底）
 #[derive(Default)]
 pub(crate) struct NoteEditorUiState {
+    pub(crate) origin: Option<crate::note_editor_dialog::NoteOrigin>,
     pub(crate) expanded: bool,
     pub(crate) find_open: bool,
     pub(crate) find_query: String,
@@ -435,6 +436,7 @@ pub(crate) struct NoteEditorUiState {
 
 impl NoteEditorUiState {
     pub(crate) fn reset(&mut self) {
+        self.origin = None;
         self.expanded = false;
         self.find_open = false;
         self.find_query.clear();

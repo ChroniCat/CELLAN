@@ -1105,6 +1105,9 @@ impl Default for CsvExportDlg {
 pub(crate) struct RichDlg {
     doc_uid: u64,
     sheet_id: u64,
+    coordinates: u64,
+    source_cell: Option<sheetcore::Cell>,
+    source_runs: Option<Vec<sheetcore::richtext::RichRun>>,
     r: u32,
     c: u32,
     runs: Vec<sheetcore::richtext::RichRun>,
@@ -2450,6 +2453,7 @@ impl fill_ops::FillOpHost for SheetApp {
 #[derive(Default)]
 pub(crate) struct DvEditMeta {
     rects: Vec<(u32, u32, u32, u32)>,
+    preview_at: (u32, u32),
     /// `rects` 所属工作表的身份与坐标版本。窗口不锁表格，打开期间可能切表或增删行列。
     target: Option<(u64, u64)>,
     source_rule: Option<sheetcore::dv::DataValidation>,
@@ -12926,13 +12930,8 @@ impl SheetApp {
         let key = sheetcore::model::CellRef::new(r, c);
         let sid = self.wb.sheet(self.sheet_idx).identity;
         self.reveal_comment_display(sid, key);
-        let sh = self.wb.sheet(self.sheet_idx);
-        let cur = sh
-            .threads
-            .get(&key)
-            .and_then(|tc| tc.entries.first().map(|e| e.text.clone()))
-            .or_else(|| sh.notes.get(&key).map(|n| n.text.clone()))
-            .unwrap_or_default();
+        let original = note_editor_dialog::NoteOrigin::capture(self.wb.sheet(self.sheet_idx), key);
+        let cur = original.text().to_owned();
         if let Some(ctx) = ctx {
             note_editor_dialog::clear_note_editor_widget_state(ctx, self.sheet_idx, r, c);
         }
@@ -12940,6 +12939,7 @@ impl SheetApp {
         self.dialogs.note.note_edit_sheet = self.sheet_idx;
         self.dialogs.note.note_edit_anchor = anchor;
         self.dialogs.note.note_editor_ui.reset();
+        self.dialogs.note.note_editor_ui.origin = Some(original);
         self.dialogs.note.note_reply_buf.clear();
         self.dialogs.note.note_focus_requested = true;
         if let Some(ctx) = ctx {
@@ -15023,6 +15023,15 @@ impl SheetApp {
                 },
             )
         };
+        if actions.iter().any(|a| matches!(a, note_editor_dialog::NoteDialogAction::DeleteNote))
+            && self.dialogs.note.note_editor_ui.origin.as_ref().is_some_and(|source| {
+                !source.still_current(self.wb.sheet(target_sheet), key, true)
+            })
+        {
+            self.dialogs.note.note_edit = Some((r, c, text));
+            self.status = note_editor_dialog::draft_conflict();
+            return;
+        }
         let keep_open = actions
             .iter()
             .any(|a| matches!(a, note_editor_dialog::NoteDialogAction::KeepOpen));

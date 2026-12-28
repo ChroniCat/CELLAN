@@ -819,6 +819,7 @@ pub(crate) fn open_dv_dialog<H: CellSheetHost>(host: &mut H) {
         .cloned();
     let mut meta = DvEditMeta {
         rects: rects.clone(),
+        preview_at: *ctx.sel,
         target: Some((sh.identity, sh.coordinate_revision())),
         ..Default::default()
     };
@@ -1050,6 +1051,7 @@ pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context
                     &mut ctx.data_dlg.dv_edit_meta,
                     &mut draft,
                 );
+                ctx.data_dlg.dv_edit_meta.preview_at = *ctx.sel;
                 target = dv_dialog_target(ctx.wb, &ctx.data_dlg.dv_edit_meta);
             }
             let mut tab = egui_ctx
@@ -1227,14 +1229,14 @@ pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context
                                         if draft.pill_style {
                                             let mut probe = draft.clone();
                                             probe.f1 = normalize_dv_list_source(ctx.wb, &probe.f1);
-                                            let preview_opts = sheetcore::dv::list_items_wb(
-                                                ctx.wb,
-                                                *ctx.sheet_idx,
-                                                &probe,
-                                                ctx.sel.0,
-                                                ctx.sel.1,
-                                            )
-                                            .unwrap_or_default();
+                                            let at = match target {
+                                                DvTarget::Stale => None,
+                                                DvTarget::Unpinned => Some((*ctx.sheet_idx, *ctx.sel)),
+                                                DvTarget::Sheet(si) => Some((si, ctx.data_dlg.dv_edit_meta.preview_at)),
+                                            };
+                                            let preview_opts = at.and_then(|(si, (r, c))| {
+                                                sheetcore::dv::list_items_wb(ctx.wb, si, &probe, r, c)
+                                            }).unwrap_or_default();
                                             crate::option_pills::show_dv_pill_color_editor(
                                                 ui,
                                                 &mut draft,
@@ -1910,16 +1912,32 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
         }
     });
     if apply {
-        let scope_ok = {
+        let (scope_ok, current) = {
             let ctx = host.ctx_mut();
-            d.doc_uid == ctx.doc_uid && d.sheet_id == ctx.wb.sheet(*ctx.sheet_idx).identity
+            let sh = ctx.wb.sheet(*ctx.sheet_idx);
+            (
+                d.doc_uid == ctx.doc_uid && d.sheet_id == sh.identity,
+                d.coordinates == sh.coordinate_revision()
+                    && d.source_cell.as_ref() == sh.get(d.r, d.c).as_deref()
+                    && d.source_runs.as_ref() == sh.rich.get(&(d.r, d.c)),
+            )
         };
         if !scope_ok {
+            host.ctx_mut().cell_sheet.rich_dlg = Some(d);
             *host.ctx_mut().status = tr(
                 "编辑目标已切换，请在原工作表重新打开富文本编辑",
                 "Target changed. Please reopen Rich Text on the original sheet.",
             )
             .into();
+            return;
+        }
+        if !current {
+            let ctx = host.ctx_mut();
+            ctx.cell_sheet.rich_dlg = Some(d);
+            *ctx.status = tr(
+                "单元格内容或格式已更新。请复制草稿后重新打开富文本编辑。",
+                "The cell or runs changed. Copy your draft and reopen Rich Text.",
+            ).into();
             return;
         }
         if host.prot_denied(

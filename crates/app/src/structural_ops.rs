@@ -3980,12 +3980,14 @@ pub(crate) fn make_table(host: &mut impl StructuralOpsHost) {
 
 /// 当前选区所在的表格（用于上下文“表设计”页签）
 pub(crate) fn table_at_sel(wb: &Workbook, sheet_idx: usize, sel: (u32, u32)) -> Option<Table> {
-    let (r, c) = sel;
-    wb.sheet(sheet_idx)
-        .tables
+    table_at_anchor(wb.sheet(sheet_idx), sel).cloned()
+}
+
+/// The active cell, not the normalized upper-left corner, picks an existing table.
+pub(crate) fn table_at_anchor(sh: &sheetcore::Sheet, (r, c): (u32, u32)) -> Option<&Table> {
+    sh.tables
         .iter()
         .find(|t| r >= t.range.0 && r <= t.range.2 && c >= t.range.1 && c <= t.range.3)
-        .cloned()
 }
 
 /// 表格汇总行：加一行 SUBTOTAL(109,…)，再点一次去掉
