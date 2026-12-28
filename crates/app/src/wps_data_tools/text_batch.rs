@@ -128,18 +128,10 @@ impl TextBatchPanel {
     /// 选项、选区或数据变了就在后台重算。同一时间只留一个线程，旧的先取消。
     fn refresh_preview(&mut self, view: &SplitView<'_>, sheet: usize, rects: &[Rect]) {
         let wanted = self.plan_key(view, sheet, rects).filter(|k| !k.op.is_blank());
-        if let Some((key, job)) = &self.planning {
-            let Some(plan) = job.poll() else {
-                if Some(key) != wanted.as_ref() {
-                    job.cancel();
-                }
-                return;
-            };
-            let key = key.clone();
-            self.planning = None;
-            if Some(&key) == wanted.as_ref() {
-                self.preview = Some(Preview { key, plan });
-            }
+        if let Some((key, plan)) = SplitJob::take_preview(&mut self.planning, wanted.as_ref()) {
+            self.preview = Some(Preview { key, plan });
+        } else if self.planning.is_some() {
+            return;
         }
         let Some(key) = wanted else {
             self.preview = None;
@@ -540,5 +532,106 @@ impl TextBatchPanel {
             assert!(start.elapsed().as_secs() < 60, "预览超时");
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn preview_aba_retries_cancelled_text_and_commits_once() {
+    let env = crate::test_env::TestEnv::new("preview-retry");
+    let _display_guard = env.chinese_controls();
+
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = eframe::egui::Context::default();
+    let mk = || {
+        let mut a = crate::SheetApp::new_with_context(&ctx, None);
+        a.workspace.detached_canvas = false;
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a
+    };
+    use sheetcore::{Cell, Value};
+    let mut a = mk();
+    for r in 0..5000 {
+        a.wb.sheet_mut(0).set(
+            r,
+            0,
+            Cell {
+                value: Value::Text("T".into()),
+                formula: None,
+            },
+        );
+    }
+    a.sel = (0, 0);
+    a.sel_end = (4999, 0);
+    let rects = a.sel_rects();
+    let v = a.split_view();
+    let mut p = TextBatchPanel::default();
+    p.prefix = "A".into();
+    let key = p.plan_key(&v, 0, &rects).unwrap();
+    let request = key.clone();
+    let book = a.wb.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let job = SplitJob::spawn(move |ctl| {
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        text_batch::plan(
+            &book.sheets[0],
+            &book.styles,
+            book.date_system,
+            &request.rects,
+            &request.op,
+            request.numbers,
+            &|| ctl.is_cancelled(),
+        )
+    });
+    p.planning = Some((key, job));
+    p.prefix = "B".into();
+    p.refresh_preview(&v, 0, &rects);
+    p.prefix = "A".into();
+    p.refresh_preview(&v, 0, &rects);
+    tx.send(()).unwrap();
+    p.settle(&v, 0, &rects);
+    for _ in 0..10 {
+        p.refresh_preview(&v, 0, &rects);
+    }
+
+    assert!(p.planning.is_none());
+    assert!(p.ready(&v, 0, &rects).is_ok());
+    let before = a.undo.depth();
+    a.commit_text_batch(a.doc_uid, &mut p).unwrap();
+    assert_eq!(a.undo.depth(), (before.0 + 1, 0));
+    assert_eq!(a.wb.sheet(0).value(0, 0), Value::text("AT"));
+    assert_eq!(a.wb.sheet(0).value(4999, 0), Value::text("AT"));
+    a.do_undo(false);
+    assert_eq!(a.wb.sheet(0).value(0, 0), Value::text("T"));
+    a.do_undo(true);
+    assert_eq!(a.wb.sheet(0).value(0, 0), Value::text("AT"));
+    let path = env.path("prefix.xlsx");
+    sheetcore::xlsx::save(&path, &a.wb).unwrap();
+    assert_eq!(
+        sheetcore::xlsx::load(&path)
+            .unwrap()
+            .sheet(0)
+            .value(4999, 0),
+        Value::text("AT")
+    );
+    let mut again = mk();
+    again.wb.sheet_mut(0).set(
+        0,
+        0,
+        Cell {
+            value: Value::text("T"),
+            formula: None,
+        },
+    );
+    let mut panel = TextBatchPanel::default();
+    for prefix in ["A", "B", "A"] {
+        panel.prefix = prefix.into();
+        let view = again.split_view();
+        let selection = again.sel_rects();
+        panel.settle(&view, 0, &selection);
+        assert!(panel.ready(&view, 0, &selection).is_ok());
     }
 }

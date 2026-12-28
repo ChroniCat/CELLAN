@@ -527,7 +527,7 @@ impl PdfImportPanel {
                     self.options_section(ui);
                     self.output_section(ui);
                 });
-                self.preview_section(ui, running);
+                self.preview_section(ui, view, running);
             });
 
         if !self.error.is_empty() {
@@ -779,7 +779,7 @@ impl PdfImportPanel {
         });
     }
 
-    fn preview_section(&mut self, ui: &mut egui::Ui, running: bool) {
+    fn preview_section(&mut self, ui: &mut egui::Ui, view: &SplitView<'_>, running: bool) {
         let pal = crate::theme::palette();
         ui.horizontal(|ui| {
             ui_kit::dialog_section_title(ui, pick("结构化预览", "Structured Preview"));
@@ -793,9 +793,14 @@ impl PdfImportPanel {
             }
         });
 
-        let Some(state) = &self.preview else {
+        // Options can change above in this very frame. A handoff must target
+        // the same settled scan as a normal import.
+        let Some(state) = &self.preview else { return };
+        if self.loading_file.is_some() || self.planning.is_some()
+            || self.plan_key(view).as_ref() != Some(&state.key)
+        {
             return;
-        };
+        }
 
         let preview = match &state.result {
             Ok(p) => Arc::clone(p),
@@ -1160,5 +1165,201 @@ fn done_message(target: PdfImportTarget, res: &PdfImportResult) -> String {
             "Imported PDF table ({n_sheets} sheet(s), {} rows)",
             res.total_rows
         ),
+    }
+}
+
+#[cfg(test)]
+mod scan_handoff {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn objvec(objs: Vec<Vec<u8>>) -> Vec<u8> {
+        use std::io::Write;
+        let mut bytes = b"%PDF-1.5\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, b) in objs.iter().enumerate() {
+            offsets.push(bytes.len());
+            writeln!(bytes, "{} 0 obj", i + 1).unwrap();
+            bytes.extend(b);
+            bytes.extend(b"\nendobj\n");
+        }
+        let at = bytes.len();
+        writeln!(bytes, "xref\n0 {}\n0000000000 65535 f ", objs.len() + 1).unwrap();
+        for off in offsets {
+            writeln!(bytes, "{off:010} 00000 n ").unwrap();
+        }
+        writeln!(
+            bytes,
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{at}\n%%EOF",
+            objs.len() + 1
+        )
+        .unwrap();
+        bytes
+    }
+    fn stream(extra: &str, bytes: &[u8]) -> Vec<u8> {
+        let mut v = format!("<< {extra} /Length {} >>\nstream\n", bytes.len()).into_bytes();
+        v.extend(bytes);
+        v.extend(b"\nendstream");
+        v
+    }
+    fn scan(extra: &str, rows: Vec<Vec<u8>>) -> Vec<u8> {
+        let pg = rows.len();
+        let ids = (0..pg)
+            .map(|i| format!("{} 0 R", 3 + 3 * i))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut objs = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            format!("<< /Type /Pages /Kids [{ids}] /Count {pg} >>").into_bytes(),
+        ];
+        for (i, data) in rows.into_iter().enumerate() {
+            objs.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 512 128] /Resources << /XObject << /PagePic {} 0 R >> >> /Contents {} 0 R >>",5+3*i,4+3*i).into_bytes());
+            objs.push(stream("", b"q 512 0 0 128 0 0 cm /PagePic Do Q"));
+            objs.push(stream(&format!("/Type /XObject /Subtype /Image /Width 128 /Height 32 /ColorSpace /DeviceGray /BitsPerComponent 1 {extra}"),&data));
+        }
+        objvec(objs)
+    }
+    fn button(o: &egui::FullOutput, n: &str) -> Option<egui::Pos2> {
+        fn walk(s: &egui::Shape, n: &str) -> Option<egui::Pos2> {
+            match s {
+                egui::Shape::Text(t) if t.galley.text() == n => Some(t.pos + t.galley.size() * 0.5),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, n)),
+                _ => None,
+            }
+        }
+        o.shapes.iter().find_map(|s| walk(&s.shape, n))
+    }
+
+    fn frame(
+        ctx: &egui::Context,
+        p: &mut PdfImportPanel,
+        v: &SplitView<'_>,
+        ev: Vec<egui::Event>,
+    ) -> (egui::FullOutput, PdfImportEvent) {
+        let mut event = PdfImportEvent::None;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1800., 1500.),
+                )),
+                events: ev,
+                ..Default::default()
+            },
+            |ctx| {
+                event = p.show(ctx, v);
+            },
+        );
+        (out, event)
+    }
+    fn panel(data: Vec<u8>) -> PdfImportPanel {
+        let mut p = PdfImportPanel::new(None);
+        p.install_loaded_file(LoadedPdfFile {
+            path: "synthetic.pdf".into(),
+            file_name: "synthetic.pdf".into(),
+            file_stem: "synthetic".into(),
+            bytes: Arc::new(data),
+            generation: 1,
+        });
+        p
+    }
+
+    fn attempt(
+        ctx: &egui::Context,
+        p: &mut PdfImportPanel,
+        v: &SplitView<'_>,
+        expected: Option<u8>,
+    ) {
+        for _ in 0..5 {
+            let _ = frame(ctx, p, v, vec![]);
+        }
+        let (o, _) = frame(ctx, p, v, vec![]);
+        let pos =
+            button(&o, "一键转交多模态 AI 识别…").or_else(|| button(&o, "Send to Multimodal AI…"));
+        let Some(pos) = pos else {
+            assert!(expected.is_none());
+            return;
+        };
+        let mouse = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let _ = frame(ctx, p, v, vec![egui::Event::PointerMoved(pos)]);
+        let _ = frame(ctx, p, v, vec![mouse(true)]);
+        let (_, mut result) = frame(ctx, p, v, vec![mouse(false)]);
+        let Some(expected) = expected else {
+            assert!(
+                p.handoff_job.is_none(),
+                "page 1 raster must not start while page 2 is pending"
+            );
+            assert!(!matches!(
+                result,
+                PdfImportEvent::HandoffScannedImage { .. }
+            ));
+            return;
+        };
+        let end = Instant::now() + Duration::from_secs(4);
+        while p.handoff_job.is_some() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(4));
+            result = frame(ctx, p, v, vec![]).1;
+        }
+        let PdfImportEvent::HandoffScannedImage { png_or_jpeg, label } = result else {
+            panic!("no raster")
+        };
+        assert!(label.contains(if expected == 0 {
+            "第 1 页"
+        } else {
+            "第 2 页"
+        }));
+        let pix = image::load_from_memory(&png_or_jpeg)
+            .unwrap()
+            .to_luma8()
+            .get_pixel(0, 0)
+            .0[0];
+        assert_eq!(pix, expected);
+    }
+    #[test]
+    fn page_range_and_handoff_share_one_settled_scan() {
+        let _iso = crate::test_env::TestEnv::new("pdf-handoff-owner");
+        let _display_guard = _iso.chinese_controls();
+
+        let w = Workbook::new_blank();
+        let v = SplitView {
+            book: &w,
+            room: false,
+            recalc: false,
+        };
+        for mode in ["first", "changed", "delayed"] {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(crate::font_defs());
+            let mut p = panel(scan("", vec![vec![0; 512], vec![255; 512]]));
+            p.options.page_range = "1".into();
+            p.settle(&v);
+            if mode == "first" {
+                attempt(&ctx, &mut p, &v, Some(0));
+                continue;
+            }
+            p.options.page_range = "2".into();
+            if mode == "delayed" {
+                let (tx, rx) = std::sync::mpsc::channel::<()>();
+                let k = p.plan_key(&v).unwrap();
+                let opts = k.options.clone();
+                let bytes = p.file.as_ref().unwrap().bytes.clone();
+                p.planning = Some((
+                    k,
+                    SplitJob::spawn(move |ctl| {
+                        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                        Ok(pdf_import::inspect_pdf(&bytes, &opts, ctl))
+                    }),
+                ));
+                attempt(&ctx, &mut p, &v, None);
+                assert!(p.planning.is_some() && p.blocker(&v).is_err());
+                tx.send(()).unwrap();
+            }
+            p.settle(&v);
+            attempt(&ctx, &mut p, &v, Some(255));
+        }
     }
 }

@@ -425,18 +425,10 @@ impl CleanPanel {
         let wanted = self
             .plan_key(view, sheet, active, rects)
             .filter(|k| !Self::spec_is_blank(&k.spec));
-        if let Some((key, job)) = &self.planning {
-            let Some(plan) = job.poll() else {
-                if Some(key) != wanted.as_ref() {
-                    job.cancel();
-                }
-                return;
-            };
-            let key = key.clone();
-            self.planning = None;
-            if Some(&key) == wanted.as_ref() {
-                self.preview = Some(Preview { key, plan });
-            }
+        if let Some((key, plan)) = SplitJob::take_preview(&mut self.planning, wanted.as_ref()) {
+            self.preview = Some(Preview { key, plan });
+        } else if self.planning.is_some() {
+            return;
         }
         let Some(key) = wanted else {
             self.preview = None;
@@ -1387,4 +1379,83 @@ impl CleanPanel {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn preview_aba_retries_cancelled_delete_rows() {
+    let env = crate::test_env::TestEnv::new("preview-retry");
+    let _display_guard = env.chinese_controls();
+
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = eframe::egui::Context::default();
+    let mk = || {
+        let mut a = crate::SheetApp::new_with_context(&ctx, None);
+        a.workspace.detached_canvas = false;
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a
+    };
+    use sheetcore::{Cell, Value};
+
+    let num = |x| Cell {
+        value: Value::Number(x),
+        formula: None,
+    };
+    let mut a = mk();
+    for r in 0..5000 {
+        a.wb.sheet_mut(0)
+            .set(r, 0, num(if r % 3 == 0 { 0. } else { 1. }));
+    }
+    a.sel = (0, 0);
+    a.sel_end = (4999, 0);
+    let rects = a.sel_rects();
+    let v = a.split_view();
+    let mut p = CleanPanel::new(a.sel);
+    p.mode = CleanMode::DeleteRows;
+    p.delete_cond = DeleteCondKind::ColZero;
+    p.delete_skip_header = false;
+    p.refresh_scope(&v, 0, a.sel, &rects);
+    let key = p.plan_key(&v, 0, a.sel, &rects).unwrap();
+    let req = p.delete_request(&p.scope_info().unwrap().scope);
+    let book = a.wb.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let job = SplitJob::spawn(move |ctl| {
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        row_col_clean::plan_delete_rows(&book, 0, &req, &|| ctl.is_cancelled())
+            .map(CleanPlan::DeleteRows)
+    });
+    p.planning = Some((key, job));
+    p.invert_delete = true;
+    p.refresh_preview(&v, 0, a.sel, &rects);
+    p.invert_delete = false;
+    p.refresh_preview(&v, 0, a.sel, &rects);
+    tx.send(()).unwrap();
+    p.settle(&v, 0, a.sel, &rects);
+    for _ in 0..10 {
+        p.refresh_preview(&v, 0, a.sel, &rects);
+    }
+
+    assert!(p.planning.is_none());
+    let CleanPlan::DeleteRows(plan) = p.ready(&v, 0, a.sel, &rects).unwrap() else {
+        panic!()
+    };
+    assert_eq!(plan.intervals.len(), 1667);
+    assert_eq!(plan.intervals[0], (0, 0));
+    let expected = plan.intervals.clone();
+    p.invert_delete = true;
+    p.settle(&v, 0, a.sel, &rects);
+    let CleanPlan::DeleteRows(rev) = p.ready(&v, 0, a.sel, &rects).unwrap() else {
+        panic!()
+    };
+    assert_ne!(rev.intervals, expected);
+    p.invert_delete = false;
+    p.settle(&v, 0, a.sel, &rects);
+    let CleanPlan::DeleteRows(current) = p.ready(&v, 0, a.sel, &rects).unwrap() else {
+        panic!()
+    };
+    assert_eq!(current.intervals, expected);
+    assert_eq!(a.undo.depth(), (0, 0));
 }

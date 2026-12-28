@@ -503,3 +503,97 @@ fn perf_lookup_large_room() {
         );
     }
 }
+
+#[cfg(test)]
+#[test]
+fn lookup_rechecks_unmerge_before_submission_and_replans() {
+    let env = crate::test_env::TestEnv::new("preview-retry");
+    let _display_guard = env.chinese_controls();
+
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = eframe::egui::Context::default();
+    let mk = || {
+        let mut a = crate::SheetApp::new_with_context(&ctx, None);
+        a.workspace.detached_canvas = false;
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a
+    };
+    use sheetcore::{Cell, Value};
+
+    for change in ["unchanged", "unmerge", "unrelated"] {
+        let mut a = mk();
+        a.wb.sheets.push(Sheet::new("Source"));
+        a.wb.sheets.push(Sheet::new("Unrelated"));
+        fill(a.wb.sheet_mut(0), 0, &[&["编号", "部门"], &["1"], &["2"]]);
+        fill(
+            a.wb.sheet_mut(1),
+            0,
+            &[&["编号", "部门"], &["1", "研发"], &["2"]],
+        );
+        a.wb.sheet_mut(1).merge_range(1, 1, 2, 1);
+        a.open_data_tool("LookupFill");
+        let mut p = a
+            .dialogs
+            .data
+            .wps_data_dialog
+            .take()
+            .unwrap()
+            .lookup
+            .unwrap();
+        p.settle(&a.split_view());
+        let id = a.wb.sheet(0).identity;
+        assert_eq!(p.ready(&a.split_view(), id).unwrap().filled, 2);
+        if change == "unmerge" {
+            a.wb.sheet_mut(1).unmerge_range(1, 1, 2, 1);
+            assert!(a.wb.sheet(1).merges.is_empty());
+        } else if change == "unrelated" {
+            a.wb.sheet_mut(2).set(
+                1,
+                1,
+                Cell {
+                    value: Value::Number(45.),
+                    formula: None,
+                },
+            );
+        }
+        let history = a.undo.depth();
+        let dirty = a.wb.dirty;
+        if change == "unmerge" {
+            assert!(p.ready(&a.split_view(), id).is_err());
+            assert!(a.commit_lookup(a.doc_uid, &p).is_err());
+            assert_eq!((a.undo.depth(), a.wb.dirty), (history, dirty));
+            assert_eq!(a.wb.sheet(0).value(1, 1), Value::Empty);
+            assert_eq!(a.wb.sheet(0).value(2, 1), Value::Empty);
+            p.settle(&a.split_view());
+        }
+        let merged = change != "unmerge";
+        assert_eq!(
+            p.ready(&a.split_view(), id).unwrap().filled,
+            if merged { 2 } else { 1 }
+        );
+        a.commit_lookup(a.doc_uid, &p).unwrap();
+        assert_eq!(a.undo.depth().0, history.0 + 1);
+        let last = if merged {
+            Value::text("研发")
+        } else {
+            Value::Empty
+        };
+        assert_eq!(a.wb.sheet(0).value(1, 1), Value::text("研发"));
+        assert_eq!(a.wb.sheet(0).value(2, 1), last);
+        a.do_undo(false);
+        assert_eq!(a.wb.sheet(0).value(1, 1), Value::Empty);
+        a.do_undo(true);
+        assert_eq!(a.wb.sheet(0).value(2, 1), last);
+        let path = env.path(&format!("{change}.xlsx"));
+        sheetcore::xlsx::save(&path, &a.wb).unwrap();
+        let check = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(check.sheet(0).value(1, 1), Value::text("研发"));
+        assert_eq!(check.sheet(0).value(2, 1), last);
+        if change == "unrelated" {
+            assert_eq!(check.sheet(2).value(1, 1), Value::Number(45.));
+        }
+    }
+}

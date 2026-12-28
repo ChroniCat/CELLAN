@@ -296,10 +296,9 @@ impl WbSlimmerDialog {
     ) -> Vec<WbSlimmerEvent> {
         let mut events = Vec::new();
 
-        // 1. 轮询后台扫描/压缩线程
-        self.poll_background(ctx, view, &mut events);
-
-        // 2. 绘制统一 `ui_kit` 模态弹窗
+        // Draw the running state first. A stop, Esc or close gesture observed
+        // in this frame must retire the operation before accepting a result.
+        // 绘制统一 `ui_kit` 模态弹窗
         let en = is_en();
         let screen = ctx.screen_rect();
         let dlg_w = ui_kit::dialog_width(680.0, screen);
@@ -322,6 +321,8 @@ impl WbSlimmerDialog {
                 events.push(WbSlimmerEvent::CancelPreSlimBackup);
             }
             events.push(WbSlimmerEvent::Close);
+        } else if events.is_empty() {
+            self.poll_background(ctx, view, &mut events);
         }
 
         events

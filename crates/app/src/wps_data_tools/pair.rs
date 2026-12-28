@@ -1,6 +1,6 @@
 //! 「查找录入」和「两表核对」共用：选两张表、认表头、配匹配列。第二张表可以来自另一个文件。
 
-use super::split::{SplitJob, SplitView, column_caption, header_spin};
+use super::split::{SourceStamp, SplitJob, SplitView, column_caption, header_spin};
 use crate::file_password::Asker;
 use crate::i18n::pick;
 use crate::ui_kit;
@@ -20,14 +20,13 @@ const KEY_WIDTH: f32 = 132.0;
 
 /// 一张表的表头和列名，内容没变就不重新识别。
 struct Table {
-    stamp: (u64, u64, Option<Option<u32>>),
+    stamp: (SourceStamp, Option<Option<u32>>),
     auto: SplitLayout,
     layout: SplitLayout,
     columns: Vec<SplitColumn>,
 }
 
-/// 每张表的 (身份, 内容版本, 样式版本, 隐藏行版本)
-pub(super) type SheetStamps = [(u64, u64, u64, u64); 2];
+pub(super) type SheetStamps = [SourceStamp; 2];
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Refresh {
@@ -269,14 +268,7 @@ impl SheetPair {
 
     pub(super) fn stamps(&self, view: &SplitView<'_>) -> Option<SheetStamps> {
         let stamp = |id| {
-            find(&self.file, view, id).map(|(_, sh)| {
-                (
-                    sh.identity,
-                    sh.cell_revision(),
-                    sh.display_style_revision(),
-                    sh.hidden_rows.revision(),
-                )
-            })
+            find(&self.file, view, id).map(|(book, sh)| SourceStamp::capture(book, sh))
         };
         Some([stamp(self.ids[0])?, stamp(self.ids[1])?])
     }
@@ -290,7 +282,7 @@ impl SheetPair {
                 changed |= self.tables[side].take().is_some();
                 continue;
             };
-            let stamp = (sh.identity, sh.cell_revision(), self.headers[side]);
+            let stamp = (SourceStamp::capture(book, sh), self.headers[side]);
             if self.tables[side].as_ref().is_some_and(|t| t.stamp == stamp) {
                 continue;
             }

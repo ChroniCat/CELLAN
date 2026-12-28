@@ -1254,3 +1254,613 @@ fn b3_subtotal_protection_leases_and_outbox_rebasing() {
     assert!(rem_err.is_err(), "sheet protection must block subtotal_remove");
     assert_eq!(host.wb.sheet(0).value(5, 0), Value::Text("总计".into()));
 }
+
+#[cfg(test)]
+mod merge_source_menu {
+    use super::{Sheet, SheetApp, Workbook, cell_num, cell_text, connect_room};
+    use crate::test_env::TestEnv;
+    use eframe::egui::{self, Context, Event, Modifiers, Pos2};
+    use sheetcore::xlsx;
+    use std::time::{Duration, Instant};
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Case {
+        Lookup,
+        Split,
+        Pay,
+    }
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Stage {
+        Baseline,
+        Changed,
+        Reopen,
+    }
+
+    fn fill(s: &mut Sheet, rows: &[&[&str]]) {
+        for (r, row) in rows.iter().enumerate() {
+            for (c, t) in row.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
+                let cell = t
+                    .parse::<f64>()
+                    .map(cell_num)
+                    .unwrap_or_else(|_| cell_text(t));
+                s.set(r as u32, c as u32, cell);
+            }
+        }
+    }
+    fn fixture(c: Case) -> Workbook {
+        let mut w = Workbook::new_blank();
+        match c {
+            Case::Lookup => {
+                w.sheets.push(Sheet::new("Source"));
+                fill(w.sheet_mut(0), &[&["编号", "部门"], &["1"], &["2"]]);
+                fill(w.sheet_mut(1), &[&["编号", "部门"], &["1", "研发"], &["2"]]);
+                w.sheet_mut(1).merge_range(1, 1, 2, 1);
+            }
+            Case::Split => {
+                fill(
+                    w.sheet_mut(0),
+                    &[&["部门", "金额"], &["甲", "1"], &["", "2"], &["乙", "3"]],
+                );
+                w.sheet_mut(0).merge_range(1, 0, 2, 0);
+            }
+            Case::Pay => {
+                fill(
+                    w.sheet_mut(0),
+                    &[
+                        &[
+                            "编号", "姓名", "金额", "类别", "补助", "绩效", "实发", "其他",
+                        ],
+                        &["1", "甲", "10", "常规", "2", "300", "312", "是"],
+                        &["2", "乙", "20", "常规", "3", "400", "423", "否"],
+                    ],
+                );
+            }
+        }
+        w
+    }
+    fn row(w: &Workbook, si: usize, r: u32, count: u32) -> String {
+        (0..count)
+            .map(|c| w.display_cell(si, r, c))
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+    fn source(w: &Workbook, c: Case) -> String {
+        match c {
+            Case::Lookup => format!(
+                "merged={} Source.B2/B3={:?}",
+                !w.sheet(1).merges.is_empty(),
+                [w.display_cell(1, 1, 1), w.display_cell(1, 2, 1)]
+            ),
+            Case::Split => format!(
+                "merged={} A2/A3={:?} amounts={:?}",
+                !w.sheet(0).merges.is_empty(),
+                [w.display_cell(0, 1, 0), w.display_cell(0, 2, 0)],
+                [1, 2, 3].map(|r| w.display_cell(0, r, 1))
+            ),
+            Case::Pay => row(w, 0, 0, 9),
+        }
+    }
+    fn output(w: &Workbook, c: Case) -> String {
+        match c {
+            Case::Lookup => format!(
+                "target.B2/B3={:?}",
+                [w.display_cell(0, 1, 1), w.display_cell(0, 2, 1)]
+            ),
+            Case::Split => (1..w.sheets.len())
+                .map(|si| {
+                    let amounts = (1..=3)
+                        .map(|r| w.display_cell(si, r, 1))
+                        .filter(|v| !v.is_empty())
+                        .collect::<Vec<_>>();
+                    format!("{}={:?}", w.sheet(si).name, amounts)
+                })
+                .collect::<Vec<_>>()
+                .join(","),
+            Case::Pay => (1..w.sheets.len())
+                .map(|si| {
+                    format!(
+                        "{} header={} first={} second={}",
+                        w.sheet(si).name,
+                        row(w, si, 0, 7),
+                        row(w, si, 1, 7),
+                        row(w, si, 4, 7)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(","),
+        }
+    }
+    fn ready(w: &Workbook, c: Case) -> bool {
+        match c {
+            Case::Lookup => w.display_cell(0, 1, 1) == "研发",
+            Case::Split => w.sheets.len() >= 3,
+            Case::Pay => w.sheets.len() >= 2,
+        }
+    }
+    fn status(a: &SheetApp) -> String {
+        if a.status.contains(['\\', '/', ':']) || a.status.len() > 180 {
+            "omitted".into()
+        } else {
+            a.status.clone()
+        }
+    }
+    type Labels = Vec<(String, Pos2)>;
+    struct Client {
+        a: Box<SheetApp>,
+        ctx: Context,
+    }
+    impl Client {
+        fn init(mut a: Box<SheetApp>) -> Self {
+            let ctx = Context::default();
+            crate::install_fonts(&ctx);
+            crate::ui_kit::apply_theme(&ctx);
+            a.app.autosave = false;
+            a.app.prefs.autorecover = false;
+            a.app.prefs.local_history = false;
+            a.app.prefs.backup_enabled = false;
+            a.doc.collab.auto_share = false;
+            Self { a, ctx }
+        }
+        fn frame(&mut self, events: Vec<Event>) -> Labels {
+            let mods = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::Key { modifiers, .. } => Some(*modifiers),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let input = egui::RawInput {
+                events,
+                modifiers: mods,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(1450., 1050.),
+                )),
+                ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            let out = self.ctx.run(input, |ctx| {
+                eframe::App::update(&mut *self.a, ctx, &mut frame)
+            });
+            fn collect(s: &egui::Shape, clip: egui::Rect, to: &mut Labels) {
+                match s {
+                    egui::Shape::Text(t) => {
+                        let p = t.galley.rect.translate(t.pos.to_vec2()).center();
+                        if clip.contains(p) {
+                            to.push((t.galley.text().to_owned(), p));
+                        }
+                    }
+                    egui::Shape::Vec(v) => {
+                        for x in v {
+                            collect(x, clip, to)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out_text = vec![];
+            for c in &out.shapes {
+                collect(&c.shape, c.clip_rect, &mut out_text);
+            }
+            out_text
+        }
+        fn goto(&mut self, range: &str) {
+            self.a.editor.name_buf = range.into();
+            self.a.goto_name();
+        }
+        fn ribbon(&mut self, cmd: &str) {
+            self.a.ribbon_action(cmd, &self.ctx);
+        }
+    }
+
+    // D is the person with an open dialog. P makes the intervening change.
+    struct Pair {
+        d: Client,
+        p: Client,
+    }
+    impl Pair {
+        fn step(&mut self, dialog: bool, ev: Vec<Event>) -> Labels {
+            let (actor, other) = if dialog {
+                (&mut self.d, &mut self.p)
+            } else {
+                (&mut self.p, &mut self.d)
+            };
+            let drawn = actor.frame(ev);
+            other.frame(vec![]);
+            drawn
+        }
+        fn pump(&mut self, frames: usize) {
+            for _ in 0..frames {
+                self.step(true, vec![]);
+                std::thread::sleep(Duration::from_millis(12));
+            }
+        }
+        fn stable(&mut self, pred: impl Fn(&SheetApp, &SheetApp) -> bool) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut count = 0;
+            while Instant::now() < deadline {
+                self.pump(1);
+                let (d, p) = (&self.d.a, &self.p.a);
+                if [d, p].iter().all(|a| {
+                    a.net.as_ref().is_some_and(|n| !n.pending_structure())
+                        && a.doc.collab.joined_doc
+                }) && pred(d, p)
+                {
+                    count += 1;
+                } else {
+                    count = 0;
+                }
+                if count >= 5 {
+                    return true;
+                }
+            }
+            false
+        }
+        fn click(&mut self, label: &str) {
+            self.click_for(true, label)
+        }
+        fn click_for(&mut self, dialog: bool, label: &str) {
+            self.pump(3);
+            let labels = self.step(dialog, vec![]);
+            let pos = labels
+                .iter()
+                .rev()
+                .find(|(s, _)| s == label)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "button {label} missing, status {} labels={:?}",
+                        status(if dialog { &self.d.a } else { &self.p.a }),
+                        brief(&labels)
+                    )
+                })
+                .1;
+            self.step(dialog, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.step(
+                    dialog,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            self.step(dialog, vec![Event::PointerGone]);
+        }
+        fn action(&mut self, c: Case) -> (String, String) {
+            for _ in 0..80 {
+                self.pump(1);
+                let labels = self.step(true, vec![]);
+                let exact = |t: &str| match c {
+                    Case::Lookup => t.starts_with("填写 ") && t.ends_with(" 格"),
+                    Case::Split => t.starts_with("拆成 ") && t.ends_with(" 张表"),
+                    Case::Pay => t.starts_with("生成 ") && t.ends_with(" 条工资条"),
+                };
+                if let Some((s, _)) = labels.iter().rev().find(|(s, _)| exact(s)) {
+                    return (s.clone(), brief(&labels));
+                }
+            }
+            let labels = self.step(true, vec![]);
+            panic!(
+                "{c:?} no action status={} labels={}",
+                status(&self.d.a),
+                brief(&labels)
+            );
+        }
+        fn uncheck_perf(&mut self, shifted: bool) -> String {
+            self.click("选择输出列（已选 8/8）");
+            let target = if shifted {
+                "G · 绩效"
+            } else {
+                "F · 绩效"
+            };
+            self.pump(4);
+            for _ in 0..6 {
+                let labels = self.step(true, vec![]);
+                if labels.iter().any(|(s, _)| s == target) {
+                    break;
+                }
+                let pos = labels
+                    .iter()
+                    .find(|(s, _)| {
+                        [
+                            "A · 编号",
+                            "B · 姓名",
+                            "C · 金额",
+                            "D · 金额",
+                            "D · 类别",
+                            "E · 类别",
+                            "E · 补助",
+                            "F · 补助",
+                        ]
+                        .contains(&s.as_str())
+                    })
+                    .unwrap_or_else(|| panic!("no list row {}", brief(&labels)))
+                    .1;
+                self.step(true, vec![Event::PointerMoved(pos)]);
+                self.step(
+                    true,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0., -85.),
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+                self.pump(10);
+            }
+            self.click(target);
+            self.click("收起列选择（已选 7/8）");
+            target.into()
+        }
+        fn show(&mut self, c: Case, shifted: bool) -> String {
+            self.d.goto("A1");
+            self.pump(2);
+            if !self.step(true, vec![]).iter().any(|(s, _)| {
+                matches!(s.as_str(), "多表与重组" | "多表重组")
+            }) {
+                self.click("数据");
+                self.pump(3);
+            }
+            let controls = self.step(true, vec![]);
+            let group = controls
+                .iter()
+                .find(|(s, _)| matches!(s.as_str(), "多表与重组" | "多表重组"))
+                .expect("data tools ribbon menu")
+                .0
+                .clone();
+            self.click(&group);
+            self.pump(3);
+            let controls = self.step(true, vec![]);
+            let expected = match c {
+                Case::Lookup => "查找录入",
+                Case::Split => "按列拆分",
+                Case::Pay => "生成工资条",
+            };
+            let item = controls
+                .iter()
+                .rev()
+                .find(|(s, _)| s.trim_end_matches('…').trim_end_matches('.') == expected)
+                .expect("entry in data tools popup")
+                .0
+                .clone();
+            self.click(&item);
+            println!("qvonline9menu: menu clicks 数据 -> {group} -> {item}");
+            self.pump(6);
+            assert!(self.d.a.dialogs.data.wps_data_dialog.is_some());
+            let mut excluded = String::new();
+            if c == Case::Pay {
+                self.action(c);
+                excluded = self.uncheck_perf(shifted);
+            }
+            let (action, notes) = self.action(c);
+            format!("button={action:?} unchecked={excluded:?} {notes}")
+        }
+        fn intervene(&mut self, c: Case) -> bool {
+            if c == Case::Lookup {
+                self.p.a.activate_sheet_tab(1);
+                self.pump(2);
+            }
+            self.p.goto(match c {
+                Case::Lookup => "B2:B3",
+                Case::Split => "A2:A3",
+                Case::Pay => "C1",
+            });
+            self.pump(3);
+            self.p.ribbon(if c == Case::Pay {
+                "InsertColumn"
+            } else {
+                "UnmergeCells"
+            });
+            self.stable(|d, p| {
+                [d, p].iter().all(|a| match c {
+                    Case::Lookup => a.wb.sheet(1).merges.is_empty(),
+                    Case::Split => a.wb.sheet(0).merges.is_empty(),
+                    Case::Pay => {
+                        a.wb.display_cell(0, 0, 6) == "绩效"
+                            && a.wb.display_cell(0, 0, 2).is_empty()
+                    }
+                })
+            })
+        }
+    }
+    fn brief(v: &Labels) -> String {
+        v.iter()
+            .map(|(s, _)| s.as_str())
+            .filter(|s| {
+                s.len() < 166
+                    && [
+                        "填写 ",
+                        "拆成 ",
+                        "生成 ",
+                        "已排除",
+                        "已选 ",
+                        "绩效",
+                        "补助",
+                        "· 编号",
+                        "· 姓名",
+                        "· 金额",
+                        "· 类别",
+                        "请先",
+                        "无法",
+                        "失败",
+                        "不支持",
+                        "正在",
+                        "先选择",
+                        "不能",
+                        "请选择",
+                        "请勾选",
+                        "没有可",
+                        "共 ",
+                        "已匹配",
+                    ]
+                    .iter()
+                    .any(|key| s.contains(key))
+            })
+            .filter(|s| !s.contains('\\'))
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+    fn exercise(c: Case, dialog_host: bool, stage: Stage) {
+        let env = TestEnv::new("qvonline9menu");
+        let _display_guard = env.chinese_controls();
+        env.sc("SC_AUTO_SHARE", "0");
+        assert!(!sheetcore::office_compat::enabled());
+        for k in ["TEMP", "TMP", "LOCALAPPDATA"] {
+            assert!(std::path::PathBuf::from(std::env::var_os(k).unwrap()).starts_with(env.root()));
+        }
+        let path = env.path("local-test.xlsx");
+        xlsx::save_atomic(&path, &fixture(c)).unwrap();
+        let seed = xlsx::load(&path).unwrap();
+        let baseline = source(&seed, c);
+        let (h, g, _) = connect_room(seed, "local-test.xlsx", Some(path.clone()));
+        let (d, p) = if dialog_host { (h, g) } else { (g, h) };
+        let mut pair = Pair {
+            d: Client::init(d),
+            p: Client::init(p),
+        };
+        let tag = format!(
+            "{c:?} dialog={} stage={stage:?}",
+            if dialog_host { "host" } else { "guest" }
+        );
+        assert_eq!(source(&pair.d.a.wb, c), baseline);
+        assert_eq!(source(&pair.p.a.wb, c), baseline);
+        println!("qvonline9menu: {tag} initial_both={baseline}");
+        pair.pump(5);
+        let before = pair.show(c, false);
+        assert!(before.contains(if c == Case::Lookup {
+            "填写 2 格"
+        } else {
+            "拆成 2 张表"
+        }));
+        println!("qvonline9menu: {tag} first_preview {before}");
+        let delivered = if stage == Stage::Baseline {
+            pair.pump(6);
+            true
+        } else {
+            pair.intervene(c)
+        };
+        let after = source(&pair.d.a.wb, c);
+        let open = pair.d.a.dialogs.data.wps_data_dialog.is_some();
+        println!(
+            "qvonline9menu: {tag} delivered={delivered} open={open} D={after} P={} peer_status={:?}",
+            source(&pair.p.a.wb, c),
+            status(&pair.p.a)
+        );
+        assert!(delivered && open);
+        assert_eq!(after, source(&pair.p.a.wb, c));
+        if stage == Stage::Reopen {
+            pair.click("取消");
+            pair.pump(2);
+            assert!(pair.d.a.dialogs.data.wps_data_dialog.is_none());
+            let renewed = pair.show(c, true);
+            println!("qvonline9menu: {tag} new_preview {renewed}");
+        }
+        pair.pump(5);
+        let (button, notes) = pair.action(c);
+        println!("qvonline9menu: {tag} click={button:?} {notes}");
+        let merged = stage == Stage::Baseline;
+        assert_eq!(
+            button.as_str(),
+            match (c, merged) {
+                (Case::Lookup, true) => "填写 2 格",
+                (Case::Lookup, false) => "填写 1 格",
+                (Case::Split, true) => "拆成 2 张表",
+                (Case::Split, false) => "拆成 3 张表",
+                _ => unreachable!(),
+            }
+        );
+        pair.click(&button);
+        let synced = pair.stable(|d, p| {
+            d.dialogs.data.wps_data_dialog.is_none()
+                && ready(&d.wb, c)
+                && ready(&p.wb, c)
+                && output(&d.wb, c) == output(&p.wb, c)
+        });
+        println!(
+            "qvonline9menu: {tag} both_joined_equal={synced} D={} P={} D_status={:?}",
+            output(&pair.d.a.wb, c),
+            output(&pair.p.a.wb, c),
+            status(&pair.d.a)
+        );
+        assert!(synced);
+        let host = if dialog_host {
+            &mut pair.d.a
+        } else {
+            &mut pair.p.a
+        };
+        assert_eq!(host.wb.path.as_deref(), Some(path.as_path()));
+        host.save(false);
+        let started = host.has_pending_save();
+        let ended = pair.stable(|d, p| !d.has_pending_save() && !p.has_pending_save());
+        let host = if dialog_host { &pair.d.a } else { &pair.p.a };
+        let saved = xlsx::load(&path).unwrap();
+        println!(
+            "qvonline9menu: {tag} started={started} settled={ended} host_status={:?} source={} reopened={}",
+            status(host),
+            source(&saved, c),
+            output(&saved, c)
+        );
+        assert!(started && ended);
+        assert_eq!(source(&saved, c), after);
+        assert_eq!(output(&saved, c), output(&host.wb, c));
+        for w in [&pair.d.a.wb, &pair.p.a.wb, &saved] {
+            check_results(w, c, merged);
+        }
+    }
+
+    fn check_results(w: &Workbook, c: Case, merged: bool) {
+        use sheetcore::Value;
+        if c == Case::Lookup {
+            assert_eq!(w.sheet(0).value(1, 1), Value::text("研发"));
+            assert_eq!(
+                w.sheet(0).value(2, 1),
+                if merged {
+                    Value::text("研发")
+                } else {
+                    Value::Empty
+                }
+            );
+            assert_eq!(!w.sheet(1).merges.is_empty(), merged);
+        } else {
+            assert_eq!(!w.sheet(0).merges.is_empty(), merged);
+            assert_eq!(w.sheets.len(), if merged { 3 } else { 4 });
+            let amount = |name: &str, row: u32| {
+                w.sheets
+                    .iter()
+                    .find(|s| s.name == name)
+                    .unwrap()
+                    .value(row, 1)
+            };
+            assert_eq!(amount("甲", 1), Value::Number(1.));
+            assert_eq!(amount("乙", 1), Value::Number(3.));
+            if merged {
+                assert_eq!(amount("甲", 2), Value::Number(2.));
+            } else {
+                assert_eq!(amount("甲", 2), Value::Empty);
+                assert_eq!(amount("空白", 1), Value::Number(2.));
+            }
+        }
+    }
+    fn matrix(c: Case) {
+        for dialog_host in [false, true] {
+            for stage in [Stage::Baseline, Stage::Changed, Stage::Reopen] {
+                exercise(c, dialog_host, stage);
+            }
+        }
+    }
+    #[test]
+    fn lookup_after_peer_unmerge_uses_one_current_cell() {
+        matrix(Case::Lookup)
+    }
+    #[test]
+    fn split_after_peer_unmerge_moves_two_to_blank_group() {
+        matrix(Case::Split)
+    }
+}

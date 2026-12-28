@@ -98,7 +98,7 @@ struct LoadBatchOutcome {
     loaded: Vec<LoadedFileItem>,
     warnings: Vec<String>,
     /// 单文件重载时保留路径对应关系
-    reload_only: bool,
+    reload_generation: Option<u64>,
 }
 
 struct RunningJob<T> {
@@ -141,8 +141,8 @@ impl<T: Send + 'static> RunningJob<T> {
 
 #[derive(Clone, PartialEq, Eq)]
 struct PlanKey {
-    /// 当前工作簿选中工作表的 `(identity, cell_rev, style_rev, hidden_rev, hidden_user_rev)`
-    current_stamps: Vec<(u64, u64, u64, u64, u64)>,
+    /// Source names participate in filtering, provenance and output tab names.
+    current_stamps: Vec<(super::split::SourceStamp, String)>,
     /// 外部文件 `(path, generation, selected_sheet_ids)`
     external_stamps: Vec<(PathBuf, u64, Vec<u64>)>,
     recalc: bool,
@@ -264,7 +264,7 @@ impl MergePanel {
             Ok(LoadBatchOutcome {
                 loaded,
                 warnings,
-                reload_only: false,
+                reload_generation: None,
             })
         }));
     }
@@ -276,6 +276,8 @@ impl MergePanel {
         source: Result<OtherSource, String>,
         asker: crate::file_password::Asker,
     ) {
+        // Removing and re-adding the same path creates a new source.
+        let Some(generation) = self.reload_generation(&path) else { return };
         self.error.clear();
         self.loading = Some(RunningJob::spawn(move |ctl, progress| {
             progress.begin(1);
@@ -292,7 +294,7 @@ impl MergePanel {
             Ok(LoadBatchOutcome {
                 loaded,
                 warnings,
-                reload_only: true,
+                reload_generation: Some(generation),
             })
         }));
     }
@@ -320,7 +322,7 @@ impl MergePanel {
                 return Ok(LoadBatchOutcome {
                     loaded: Vec::new(),
                     warnings,
-                    reload_only: false,
+                    reload_generation: None,
                 });
             }
             progress.begin(scan.files.len());
@@ -363,9 +365,14 @@ impl MergePanel {
             Ok(LoadBatchOutcome {
                 loaded,
                 warnings,
-                reload_only: false,
+                reload_generation: None,
             })
         }));
+    }
+
+    fn reload_generation(&self, path: &Path) -> Option<u64> {
+        self.external_files.iter().find(|file| crate::recent::same(&file.path, path))
+            .map(|file| file.generation)
     }
 
     fn poll_loading(&mut self) {
@@ -382,7 +389,10 @@ impl MergePanel {
         }
         match result {
             Ok(outcome) => {
-                if outcome.reload_only {
+                if let Some(generation) = outcome.reload_generation {
+                    if !self.external_files.iter().any(|f| f.generation == generation) {
+                        return;
+                    }
                     self.file_warnings.clear();
                 }
                 for item in outcome.loaded {
@@ -430,14 +440,12 @@ impl MergePanel {
                 .filter(|s| existing.selected_sheets.contains(&s.identity))
                 .map(|s| s.name.to_lowercase())
                 .collect();
-            let mut next_selected: HashSet<u64> = visible
+            let next_selected: HashSet<u64> = visible
                 .iter()
                 .filter(|(_, name)| prev_names.contains(&name.to_lowercase()))
                 .map(|(id, _)| *id)
                 .collect();
-            if next_selected.is_empty() {
-                next_selected = visible.iter().map(|(id, _)| *id).collect();
-            }
+            // Only first load selects all. A cleared or vanished selection stays empty.
             existing.book = item.book;
             existing.file_name = item.file_name;
             existing.file_stem = item.file_stem;
@@ -478,15 +486,7 @@ impl MergePanel {
             .sheets
             .iter()
             .filter(|s| !s.hidden && self.selected_current.contains(&s.identity))
-            .map(|s| {
-                (
-                    s.identity,
-                    s.cell_revision(),
-                    s.display_style_revision(),
-                    s.hidden_rows.revision(),
-                    s.hidden_rows_user.revision(),
-                )
-            })
+            .map(|s| (super::split::SourceStamp::capture(view.book, s), s.name.clone()))
             .collect();
         let external_stamps: Vec<_> = self
             .external_files
@@ -549,31 +549,22 @@ impl MergePanel {
             .has_any_selected_source(view)
             .then(|| self.plan_key(view));
 
-        if let Some((key, job)) = &self.planning {
-            let Some(result) = job.poll() else {
-                if Some(key) != wanted.as_ref() {
-                    job.cancel();
+        if let Some((key, result)) = SplitJob::take_preview(&mut self.planning, wanted.as_ref()) {
+            if let Ok(prev) = &result {
+                if !prev.columns.is_empty() {
+                    self.detected_columns = prev.columns.clone();
                 }
-                return;
-            };
-            let key = key.clone();
-            self.planning = None;
-            if Some(&key) == wanted.as_ref() {
-                if let Ok(prev) = &result {
-                    if !prev.columns.is_empty() {
-                        self.detected_columns = prev.columns.clone();
-                    }
-                    if !prev.suggested_agg_keys.is_empty() {
-                        self.suggested_agg_keys = prev.suggested_agg_keys.clone();
-                    }
+                if !prev.suggested_agg_keys.is_empty() {
+                    self.suggested_agg_keys = prev.suggested_agg_keys.clone();
                 }
-                self.preview = Some(PreviewState {
-                    key,
-                    result: result.map(Arc::new),
-                });
             }
+            self.preview = Some(PreviewState {
+                key,
+                result: result.map(Arc::new),
+            });
+        } else if self.planning.is_some() {
+            return;
         }
-
         let Some(key) = wanted else {
             self.preview = None;
             return;
@@ -1810,5 +1801,364 @@ impl MergePanel {
 
     pub(super) fn preview_runs(&self) -> usize {
         self.preview_runs
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn preview_aba_retries_cancelled_merge_once() {
+    let _env = crate::test_env::TestEnv::new("qvsplitmerge");
+    let _display_guard = _env.chinese_controls();
+
+    use super::split_tests::fill;
+    let ctx = eframe::egui::Context::default();
+    let mut a = crate::SheetApp::new_with_context(&ctx, None);
+    a.workspace.show_start = false;
+    a.workspace.has_open_workbook = true;
+    a.app.autosave = false;
+    a.doc.collab.auto_share = false;
+    fill(
+        a.wb.sheet_mut(0),
+        0,
+        &[&["部门", "金额"], &["甲", "10"], &["乙", "20"]],
+    );
+    let v = a.split_view();
+    let mut p = MergePanel::new("test".into(), None, &[a.wb.sheet(0).identity]);
+    p.options.mode = MergeMode::CombineAsSheets;
+    let key = p.plan_key(&v);
+    let req = key.options.clone();
+    let snap = p.build_snapshot(&v, &p.current_title);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let job = SplitJob::spawn(move |ctl| {
+        rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap();
+        merge_tables::preview_on_snapshot(snap, &req, ctl)
+    });
+    p.planning = Some((key, job));
+    let old = p.options.sheet_name_prefix;
+    p.options.sheet_name_prefix = !old;
+    p.refresh_preview(&v);
+    p.options.sheet_name_prefix = old;
+    p.refresh_preview(&v);
+    tx.send(()).unwrap();
+    p.settle(&v);
+    for _ in 0..12 {
+        p.refresh_preview(&v);
+    }
+
+    assert!(p.preview.as_ref().unwrap().result.is_ok());
+    assert!(p.planning.is_none());
+    let runs = p.preview_runs();
+    for _ in 0..12 {
+        p.refresh_preview(&v);
+    }
+    assert_eq!(p.preview_runs(), runs);
+    assert!(p.planning.is_none());
+    p.options.sheet_name_prefix = !old;
+    p.settle(&v);
+    assert!(p.preview.as_ref().unwrap().result.is_ok());
+    p.options.sheet_name_prefix = old;
+    p.settle(&v);
+    assert!(p.preview.as_ref().unwrap().result.is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn merge_reloads_preserve_empty_intent_and_removed_source_identity() {
+    use super::split_tests::fill;
+    let env = crate::test_env::TestEnv::new("qvmergeind");
+    let _display_guard = env.chinese_controls();
+    env.sc("SC_AUTO_SHARE", "0");
+    let item = |draft_only: bool| {
+        let mut w = Workbook::new_blank();
+        w.sheet_mut(0).name = "Draft".into();
+        fill(w.sheet_mut(0), 0, &[&["ID", "Cost"], &["DRAFT", "900"]]);
+        if !draft_only {
+            w.sheets.push(Sheet::new("Approved"));
+            fill(w.sheet_mut(1), 0, &[&["ID", "Cost"], &["APPROVED", "300"]]);
+        }
+        LoadedFileItem {
+            path: env.path("test.xlsx"),
+            file_name: "test.xlsx".into(),
+            file_stem: "test".into(),
+            book: Arc::new(w),
+            from_open_tab: false,
+        }
+    };
+    let selected = |p: &MergePanel| {
+        p.external_files
+            .iter()
+            .flat_map(|f| {
+                f.visible_sheets()
+                    .filter(|s| f.selected_sheets.contains(&s.identity))
+                    .map(|s| s.name.clone())
+            })
+            .collect::<Vec<_>>()
+    };
+    for mode in [
+        "kept",
+        "remove",
+        "stop",
+        "clearfiles",
+        "clearselection",
+        "missing",
+        "readd",
+    ] {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut a = crate::SheetApp::new_with_context(&ctx, None);
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a.app.autosave = false;
+        a.app.prefs.autorecover = false;
+        a.app.prefs.backup_enabled = false;
+        a.doc.collab.auto_share = false;
+        assert!(a.net.is_none());
+        let v = a.split_view();
+        let mut p = MergePanel::new("current".into(), None, &[]);
+        p.install_loaded_file(item(false));
+        assert_eq!(
+            selected(&p),
+            ["Draft", "Approved"],
+            "first load selects all"
+        );
+        p.set_external_sheet_enabled("test.xlsx", "Draft", false);
+        p.settle(&v);
+        let frame = |p: &mut MergePanel, events: Vec<egui::Event>| {
+            let mut reload = false;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1250., 1040.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    if let MergeEvent::ReloadFile(_) = p.show(ctx, &v) {
+                        reload = true;
+                    }
+                },
+            );
+            (out, reload)
+        };
+        let click = |p: &mut MergePanel, zh: &str, en: &str| {
+            for _ in 0..4 {
+                frame(p, vec![]);
+            }
+            let (out, _) = frame(p, vec![]);
+            let choices = out
+                .shapes
+                .iter()
+                .filter_map(|s| {
+                    if let egui::Shape::Text(t) = &s.shape {
+                        let pos = t.pos + t.galley.size() / 2.;
+                        if (t.galley.text() == zh || t.galley.text() == en)
+                            && s.clip_rect.contains(pos)
+                        {
+                            Some(pos)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            let Some(&pos) = choices.last() else {
+                return (false, false);
+            };
+            frame(p, vec![egui::Event::PointerMoved(pos)]);
+            let mut reload = false;
+            for pressed in [true, false] {
+                reload |= frame(
+                    p,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                )
+                .1;
+            }
+            (true, reload)
+        };
+        let clear = if mode == "clearselection" {
+            click(&mut p, "清空", "Clear").0
+        } else {
+            false
+        };
+        let old = selected(&p);
+        let reload = click(&mut p, "重载", "Reload").1;
+        let new = item(mode == "missing");
+        let generation = p.reload_generation(&new.path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        p.loading = Some(RunningJob::spawn(move |_, _| {
+            rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap();
+            Ok(LoadBatchOutcome {
+                loaded: vec![new],
+                warnings: vec![],
+                reload_generation: Some(generation),
+            })
+        }));
+        let pressed = if matches!(mode, "remove" | "stop" | "readd") {
+            click(&mut p, "移除", "Remove").0
+        } else if mode == "clearfiles" {
+            click(&mut p, "清空文件", "Clear Files").0
+        } else {
+            clear
+        };
+        if mode == "stop" {
+            click(&mut p, "停止", "Stop");
+        }
+
+        let pending = selected(&p);
+        assert!(reload);
+        if matches!(mode, "remove" | "stop" | "readd" | "clearfiles") {
+            assert!(pressed && pending.is_empty());
+            assert!(p.external_files.is_empty(), "removed before late result");
+        }
+        if mode == "readd" {
+            p.install_loaded_file(item(true));
+            assert_eq!(selected(&p), ["Draft"]);
+        }
+        tx.send(()).unwrap();
+        p.settle(&v);
+        let after = selected(&p);
+        let result = if p.start(&v, "current").is_ok() {
+            let output = p.wait_exec().unwrap();
+            let rows = |s: &Sheet| {
+                (0..4)
+                    .map(|r| {
+                        (0..6)
+                            .map(|c| s.value(r, c).display())
+                            .filter(|x| !x.is_empty())
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|r| !r.is_empty())
+                    .collect::<Vec<_>>()
+            };
+            match output {
+                MergeOutput::Sheets { sheets, .. } => rows(&sheets[0]),
+                MergeOutput::Workbook { book, .. } => rows(book.sheet(0)),
+            }
+        } else {
+            vec![]
+        };
+
+        assert!(p.loading.is_none());
+        let values = result
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        match mode {
+            "kept" => {
+                assert_eq!(old, ["Approved"]);
+                assert_eq!(after, old);
+                assert!(values.contains(&"300") && !values.contains(&"900"));
+            }
+            "readd" => {
+                assert_eq!(after, ["Draft"]);
+                assert_eq!(
+                    p.external_files[0].book.sheets.len(),
+                    1,
+                    "re-add is a new source"
+                );
+                assert!(values.contains(&"900") && !values.contains(&"300"));
+            }
+            "clearselection" | "missing" => {
+                if mode == "clearselection" {
+                    assert!(clear && old.is_empty());
+                } else {
+                    assert_eq!(old, ["Approved"]);
+                }
+                assert_eq!(p.external_files.len(), 1);
+                assert!(after.is_empty() && result.is_empty(), "{mode}");
+            }
+            _ => {
+                assert!(
+                    p.external_files.is_empty() && after.is_empty() && result.is_empty(),
+                    "{mode}"
+                );
+            }
+        }
+        assert_eq!(a.undo.depth(), (0, 0));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn merge_preview_and_output_use_the_same_current_sheet_names() {
+    let env = crate::test_env::TestEnv::new("preview-retry");
+    let _display_guard = env.chinese_controls();
+
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = eframe::egui::Context::default();
+    let mk = || {
+        let mut a = crate::SheetApp::new_with_context(&ctx, None);
+        a.workspace.detached_canvas = false;
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a
+    };
+    use sheetcore::{Cell, Value};
+
+    use super::split_tests::fill;
+    for filter in ["明细", ""] {
+        let mut a = mk();
+        a.wb.sheets[0].name = "明细A".into();
+        a.wb.sheets.push(Sheet::new("明细B"));
+        for i in 0..2 {
+            fill(a.wb.sheet_mut(i), 0, &[&["编号", "金额"], &["A", "10"]]);
+        }
+        a.open_data_tool("MergeTables");
+        let mut p = a
+            .dialogs
+            .data
+            .wps_data_dialog
+            .take()
+            .unwrap()
+            .merge
+            .unwrap();
+        p.options.sheet_name_filter = filter.into();
+        p.settle(&a.split_view());
+        let before = p.preview_runs();
+        let renamed = sheetcore::sheet_ops::rename_sheet(&mut a.wb, 1, "底稿");
+        a.doc_gen = a.doc_gen.wrapping_add(1);
+        a.sync_coord_epoch_side_effects();
+        if !filter.is_empty() {
+            assert!(
+                p.blocker(&a.split_view()).is_err(),
+                "stale filtered merge cannot be submitted"
+            );
+        }
+        p.settle(&a.split_view());
+        let prev = p.blocker(&a.split_view()).unwrap();
+        p.start(&a.split_view(), "current").unwrap();
+        let MergeOutput::Sheets {
+            sheets, summary, ..
+        } = p.wait_exec().unwrap()
+        else {
+            panic!()
+        };
+
+        assert!(renamed);
+        let n = if filter.is_empty() { 2 } else { 1 };
+        assert_eq!(prev.source_tables as usize, n);
+        assert_eq!(prev.estimated_rows as usize, n);
+        assert_eq!(sheets[0].used_bounds().unwrap().2 as usize, n, "{summary}");
+        if !filter.is_empty() {
+            assert!(p.preview_runs() > before);
+        }
+        let stable = p.preview_runs();
+        p.settle(&a.split_view());
+        assert_eq!(p.preview_runs(), stable);
     }
 }

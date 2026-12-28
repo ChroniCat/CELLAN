@@ -160,11 +160,19 @@ pub struct SplitRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitGroup {
     pub label: String,
+    // Most groups need no key allocation beyond their displayed label.
+    distinct_key: Option<Box<str>>,
     start: usize,
     len: usize,
 }
 
 impl SplitGroup {
+    /// Stable across filtering and sorting. Joined captions alone cannot
+    /// distinguish an absent value from the literal label for a blank.
+    pub fn selection_key(&self) -> &str {
+        self.distinct_key.as_deref().unwrap_or(&self.label)
+    }
+
     pub fn rows(&self) -> usize {
         self.len
     }
@@ -920,7 +928,26 @@ pub fn plan_split(
                 .collect::<Vec<_>>()
                 .join("-")
         };
-        groups.push(SplitGroup { label, start, len: counts[g] });
+        // Empty components and length-prefixed components are disjoint.
+        // A single ordinary label remains its own key for existing clients.
+        let distinct_key = if keys.len() > 1
+            || (keys.len() == 1 && combos[g][0] != NONE
+                && (label == BLANK_LABEL || label.starts_with('\0')))
+        {
+            use std::fmt::Write;
+            let mut id = String::from("\0");
+            for (&v, (_, d)) in combos[g].iter().zip(&columns) {
+                if let Some(part) = d.labels.get(v as usize) {
+                    let _ = write!(id, "v{}:{}:{}", part.order, part.text.len(), part.text);
+                } else {
+                    id.push('-');
+                }
+            }
+            Some(id.into_boxed_str())
+        } else {
+            None
+        };
+        groups.push(SplitGroup { label, distinct_key, start, len: counts[g] });
         start += counts[g];
     }
     let mut grouped = vec![0u32; start];

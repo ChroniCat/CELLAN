@@ -592,3 +592,20 @@ pub(crate) fn spawn_apply_job(
         rx,
     }
 }
+
+#[cfg(test)]
+pub(super) fn staged_slim_job_for_test(
+    doc_uid: u64,
+    wb_epoch: u64,
+) -> (mpsc::Sender<Result<SlimApplyPlan, String>>, SlimApplyHandle) {
+    let (tx, rx) = mpsc::channel();
+    (
+        tx,
+        SlimApplyHandle {
+            doc_uid,
+            wb_epoch,
+            progress: Arc::new(SlimJobProgress::new(1)),
+            rx,
+        },
+    )
+}
