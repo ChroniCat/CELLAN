@@ -4004,3 +4004,77 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[test]
+fn table_theme_preview_and_commit_pick_the_same_table_for_both_directions() {
+    let env = crate::test_env::TestEnv::new("qccross-tables");
+    let ctx = egui::Context::default();
+    for (case, start, end) in [
+        ("reverse", 3, 1),
+        ("forward", 1, 3),
+        ("one", 4, 3),
+        ("blank", 1, 2),
+    ] {
+        let mut a = crate::SheetApp::new_with_context(&ctx, None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        for (first, n) in [(0, "Orders"), (3, "Income")] {
+            let table = sheetcore::table::Table {
+                name: n.into(),
+                display: n.into(),
+                range: (0, first, 4, first + 1),
+                columns: vec!["Item".into(), "Amount".into()],
+                header_row: true,
+                totals_row: true,
+                style_name: "TableStyleMedium2".into(),
+                ..Default::default()
+            };
+            a.wb.sheets[0].tables.push(table);
+            for r in 0..=4 {
+                for c in 0..2 {
+                    a.wb.sheets[0].set(
+                        r,
+                        first + c,
+                        sheetcore::Cell {
+                            value: if r == 0 {
+                                sheetcore::Value::Text(
+                                    if c == 0 { "Item" } else { "Amount" }.into(),
+                                )
+                            } else {
+                                sheetcore::Value::Number(r as f64)
+                            },
+                            formula: None,
+                        },
+                    );
+                }
+            }
+        }
+        a.sel = (1, start);
+        a.sel_end = (1, end);
+
+        let area = compute_preview_table_rect(&ctx, a.wb.sheet(0), a.sel_rect());
+        let before = a.undo.depth();
+        let target = if start >= 3 { 1 } else { 0 };
+        let r = a.wb.sheet(0).tables[target].range;
+        a.apply_table_theme("TableThemeGreen");
+        assert_eq!(a.undo.depth().0, before.0 + 1);
+        let path = env.path(&format!("{case}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+        let disk = sheetcore::xlsx::load(&path).unwrap();
+        for w in [&a.wb, &disk] {
+            let ts = &w.sheet(0).tables;
+            assert_eq!(ts.len(), 2);
+            assert_eq!(ts[target].style_name, "TableStyleMedium7");
+            assert_eq!(ts[1 - target].style_name, "TableStyleMedium2");
+        }
+        assert_eq!(area, (r.0, r.1, r.2, r.3, true), "{case}");
+        a.do_undo(false);
+        assert!(
+            a.wb.sheet(0)
+                .tables
+                .iter()
+                .all(|t| t.style_name == "TableStyleMedium2")
+        );
+    }
+}

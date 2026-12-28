@@ -5466,3 +5466,266 @@ mod tests {
         assert_eq!(got_axis.len(), 4, "4 pairs of relative whole-col/whole-row rules must unite into 4 groups");
     }
 }
+
+#[cfg(test)]
+fn exercise_cf_inline_ranges(restore: bool) {
+    use crate::SheetApp;
+    use egui::{Event as E, Modifiers as M, accesskit::Role};
+    use sheetcore::cf::{self, CfBlock, CfKind, CfRule, CfStats, Dxf};
+    let env = crate::test_env::TestEnv::new("ocr-cfreal08");
+    let block = |c: u32, dxf: usize, priority: u32| CfBlock {
+        ranges: vec![(0, c, 0, c)],
+        rules: vec![CfRule {
+            kind: CfKind::Blanks { blank: false, dxf },
+            stop: true,
+            priority,
+        }],
+        pivot: false,
+    };
+    let read = |w: &Workbook| {
+        let sh = w.sheet(0);
+        let cf = &sh.cf;
+        let g = cf_united_rule_groups(&cf.blocks, &cf.dxfs, &sh.name);
+        let order = g
+            .iter()
+            .map(|g| {
+                let (i, j) = g.primary;
+                let rule = &cf.blocks[i].rules[j];
+                format!(
+                    "{}:{:?}",
+                    format_cf_union_ranges(&g.ranges),
+                    rule.kind.dxf_id()
+                )
+            })
+            .collect::<Vec<_>>();
+        let color = cf::overlay_at(cf, &CfStats::default(), sh, 0, 0, |_, _, _| false).fill;
+        (order, color)
+    };
+    for case in if restore {
+        ["undo_same_area", "undo_other_area"]
+    } else {
+        ["draft_enter", "draft_apply"]
+    } {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut a = SheetApp::new_with_context(&ctx, None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.doc.collab.auto_share = false;
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        let sh = a.wb.sheet_mut(0);
+        let sid = sh.identity;
+        for c in 0..4 {
+            sh.set(
+                0,
+                c,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Number(9.),
+                    formula: None,
+                },
+            );
+        }
+        let cf = &mut sh.cf;
+        cf.dxfs = [[255, 0, 0], [0, 0, 255], [0, 255, 0]]
+            .map(|fill| Dxf {
+                fill: Some(fill),
+                ..Default::default()
+            })
+            .to_vec();
+        cf.blocks = match case {
+            "undo_same_area" => vec![block(0, 0, 1), block(0, 2, 2)],
+            "undo_other_area" => vec![block(0, 0, 1), block(1, 2, 2)],
+            _ => vec![block(0, 0, 1), block(1, 1, 2)],
+        };
+        a.dialogs.cell_sheet.cf_mgr = true;
+        set_cf_manager_selected(&ctx, sid, Some((0, 0)));
+        let frame = std::cell::RefCell::new(eframe::Frame::_new_kittest());
+        let render = |a: &mut SheetApp, events: Vec<E>| {
+            let modifiers = events
+                .iter()
+                .find_map(|e| {
+                    if let E::Key { modifiers, .. } = e {
+                        Some(*modifiers)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    modifiers,
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440., 900.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(a, ctx, &mut *frame.borrow_mut()),
+            )
+        };
+        let id = cf_mgr_ui_state_id(sid);
+        let st = || ctx.data(|d| d.get_temp::<CfMgrUiState>(id).unwrap_or_default());
+        let key = |key, modifiers| E::Key {
+            key,
+            pressed: true,
+            physical_key: None,
+            repeat: false,
+            modifiers,
+        };
+        let field = |bi: usize| egui::Id::new(("cf_mgr_sqref", sid, bi, 0usize));
+        let click = |a: &mut SheetApp, label: &str| {
+            let out = render(a, vec![]);
+            let btn = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find(|(_, n)| {
+                    n.role() == Role::Button
+                        && n.label() == Some(label)
+                        && n.bounds().is_some_and(|b| b.x0 > 600. && b.y0 > 120.)
+                });
+            let b = btn
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("missing button {label}"));
+            let pos = egui::pos2(((b.x0 + b.x1) / 2.) as f32, ((b.y0 + b.y1) / 2.) as f32);
+            let _ = render(a, vec![E::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = render(
+                    a,
+                    vec![
+                        E::PointerMoved(pos),
+                        E::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: M::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        for _ in 0..10 {
+            let _ = render(&mut a, vec![]);
+        }
+
+        if restore {
+            click(&mut a, crate::i18n::pick("删除", "Delete"));
+            for _ in 0..5 {
+                let _ = render(&mut a, vec![]);
+            }
+            assert_eq!(a.undo.depth(), (1, 0));
+            assert_eq!(read(&a.wb).0.len(), 1);
+        }
+        let edit = |a: &mut SheetApp, i: usize, v: &str, submit: bool| {
+            ctx.memory_mut(|m| m.request_focus(field(i)));
+            let _ = render(a, vec![]);
+            let mut ev = vec![key(egui::Key::A, M::COMMAND), E::Text(v.into())];
+            if submit {
+                ev.push(key(egui::Key::Enter, M::NONE));
+            }
+            let _ = render(a, ev);
+            let _ = render(a, vec![]);
+        };
+
+        edit(&mut a, 0, "C3", false);
+        assert!(st().range_drafts.values().any(|(_, text)| text == "C3"));
+        if restore {
+            let pos = egui::pos2(260., 520.);
+            let _ = render(&mut a, vec![E::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = render(
+                    &mut a,
+                    vec![
+                        E::PointerMoved(pos),
+                        E::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: M::NONE,
+                        },
+                    ],
+                );
+            }
+            let _ = render(&mut a, vec![]);
+            let ctrl = M {
+                ctrl: true,
+                command: true,
+                ..Default::default()
+            };
+            let _ = render(&mut a, vec![key(egui::Key::Z, ctrl)]);
+            for _ in 0..4 {
+                let _ = render(&mut a, vec![]);
+            }
+
+            assert!(a.dialogs.cell_sheet.cf_mgr);
+            assert_eq!(a.undo.depth(), (0, 1));
+            assert_eq!(read(&a.wb).0.len(), 2);
+            // 草稿失效允许清除。保留时必须跟原来的绿色规则一起移动。
+            if !st().range_drafts.is_empty() {
+                click(&mut a, crate::i18n::pick("应用", "Apply"));
+            }
+        } else {
+            edit(&mut a, 1, "D4", false);
+            assert_eq!(st().range_drafts.len(), 2);
+            if case == "draft_enter" {
+                let _ = render(&mut a, vec![key(egui::Key::Enter, M::NONE)]);
+                for _ in 0..4 {
+                    let _ = render(&mut a, vec![]);
+                }
+                assert_eq!(read(&a.wb).0, ["A1:Some(0)", "D4:Some(1)"]);
+                assert_eq!(st().range_drafts.len(), 1);
+                assert!(st().range_drafts.values().any(|(_, text)| text == "C3"));
+            }
+            click(&mut a, crate::i18n::pick("应用", "Apply"));
+        }
+        for _ in 0..3 {
+            let _ = render(&mut a, vec![]);
+        }
+        let p = env.path(&format!("{case}.xlsx"));
+        sheetcore::xlsx::save_atomic(&p, &a.wb).unwrap();
+        let disk = sheetcore::xlsx::load(&p).unwrap();
+        for w in [&a.wb, &disk] {
+            let (order, fill) = read(w);
+            if restore {
+                let green = if case == "undo_same_area" {
+                    "A1:Some(2)"
+                } else {
+                    "B1:Some(2)"
+                };
+                assert_eq!(order.len(), 2);
+                assert_eq!(order[0], "A1:Some(0)");
+                assert_eq!(fill, Some([255, 0, 0]));
+                assert!(order[1] == green || order[1] == "C3:Some(2)");
+            } else {
+                assert_eq!(order, ["C3:Some(0)", "D4:Some(1)"]);
+            }
+        }
+        if !restore {
+            assert!(st().range_drafts.is_empty());
+            assert_eq!(a.undo.depth().0, if case == "draft_enter" { 2 } else { 1 });
+            a.do_undo(false);
+            if case == "draft_enter" {
+                assert_eq!(read(&a.wb).0, ["A1:Some(0)", "D4:Some(1)"]);
+            } else {
+                assert_eq!(read(&a.wb).0, ["A1:Some(0)", "B1:Some(1)"]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn manager_undo_never_hands_an_inline_range_to_the_restored_rule() {
+    exercise_cf_inline_ranges(true);
+}
+
+#[cfg(test)]
+#[test]
+fn manager_enter_keeps_the_other_draft_for_the_next_apply() {
+    exercise_cf_inline_ranges(false);
+}

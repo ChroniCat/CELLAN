@@ -553,3 +553,237 @@ mod tests {
         assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(9.0));
     }
 }
+
+#[cfg(test)]
+mod paste_generation_tests {
+    use super::*;
+    use crate::SheetApp;
+    use crate::clipboard::sparse::BackgroundPaste;
+    use sheetcore::Value;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            TEST_SOURCE.with(|s| *s.borrow_mut() = None);
+            crate::clear_test_clipboard();
+        }
+    }
+    fn isolated(ctx: &eframe::egui::Context) -> Box<SheetApp> {
+        crate::clear_test_clipboard();
+        let mut a = SheetApp::new_with_context(ctx, None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.sel = (2, 1);
+        a.sel_end = a.sel;
+        a
+    }
+    fn settle(a: &mut SheetApp, read_only: bool) {
+        let start = Instant::now();
+        while a
+            .clipboard
+            .bg_paste
+            .as_ref()
+            .is_some_and(|bg| !read_only || bg.is_reading())
+        {
+            assert!(start.elapsed() < Duration::from_secs(10), "{}", a.status);
+            a.poll_background_paste();
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    #[test]
+    fn long_html_without_cells_uses_text_from_the_same_read() {
+        let env = crate::test_env::TestEnv::new("html-origin");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = eframe::egui::Context::default();
+        for (long, replace) in [(false, false), (true, false), (true, true)] {
+            let _clear = Clear;
+            let mut a = isolated(&ctx);
+            let html = format!(
+                "<html><body><p>{}</p></body></html>",
+                "x".repeat(if long { 257 * 1024 } else { 50 })
+            );
+            let original = Copied {
+                has_html: true,
+                html: Some(Some(RawHtmlRead::Bytes(html.into_bytes()))),
+                text: Some(Some(RawTextRead::Utf16("10".encode_utf16().collect()))),
+                ..Default::default()
+            };
+            TEST_SOURCE.with(|s| {
+                *s.borrow_mut() = Some(TestSource {
+                    stamp: Stamp {
+                        owner: 77,
+                        seq: Some(10),
+                    },
+                    read: Arc::new(move || original.clone()),
+                })
+            });
+            let depth = a.undo.depth();
+            a.clip_paste(false, None);
+            assert!(
+                a.clipboard
+                    .bg_paste
+                    .as_ref()
+                    .is_some_and(BackgroundPaste::is_reading)
+            );
+            settle(&mut a, true);
+            if long {
+                assert!(a.clipboard.bg_paste.is_some(), "{}", a.status);
+            }
+            if replace {
+                TEST_SOURCE.with(|s| {
+                    *s.borrow_mut() = Some(TestSource {
+                        stamp: Stamp {
+                            owner: 88,
+                            seq: Some(12),
+                        },
+                        read: Arc::new(|| Copied {
+                            text: Some(Some(RawTextRead::Utf16("20".encode_utf16().collect()))),
+                            ..Default::default()
+                        }),
+                    })
+                });
+            }
+            settle(&mut a, false);
+            let value = a.wb.sheet(0).value(2, 1);
+            if replace && value == Value::Empty {
+                assert_eq!(a.undo.depth(), depth);
+                assert!(!a.status.is_empty());
+            } else {
+                assert_eq!(value, Value::Number(10.), "{}", a.status);
+                assert_eq!(a.undo.depth().0, depth.0 + 1);
+                a.do_undo(false);
+                assert_eq!(a.wb.sheet(0).value(2, 1), Value::Empty);
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_owner_can_publish_a_different_copy_before_reading() {
+        let env = crate::test_env::TestEnv::new("new-sequence-old-window");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = eframe::egui::Context::default();
+        for owner in [None, Some(88), Some(77)] {
+            let _clear = Clear;
+            let mut a = isolated(&ctx);
+            let value = Arc::new(Mutex::new("10"));
+            let current = value.clone();
+            let (go, rx) = std::sync::mpsc::channel::<()>();
+            let rx = Mutex::new(rx);
+            TEST_SOURCE.with(|s| {
+                *s.borrow_mut() = Some(TestSource {
+                    stamp: Stamp {
+                        owner: 77,
+                        seq: Some(10),
+                    },
+                    read: Arc::new(move || {
+                        rx.lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                        let v = *current.lock().unwrap();
+                        Copied {
+                            text: Some(Some(RawTextRead::Utf16(v.encode_utf16().collect()))),
+                            ..Default::default()
+                        }
+                    }),
+                })
+            });
+            let depth = a.undo.depth();
+            a.clip_paste(false, None);
+            assert!(
+                a.clipboard
+                    .bg_paste
+                    .as_ref()
+                    .is_some_and(BackgroundPaste::is_reading)
+            );
+            if let Some(owner) = owner {
+                *value.lock().unwrap() = "20";
+                TEST_SOURCE.with(|t| {
+                    t.borrow_mut().as_mut().unwrap().stamp = Stamp {
+                        seq: Some(12),
+                        owner,
+                    }
+                });
+            }
+            go.send(()).unwrap();
+            settle(&mut a, false);
+            if owner.is_some() {
+                assert_eq!(a.wb.sheet(0).value(2, 1), Value::Empty);
+                assert_eq!(a.undo.depth(), depth);
+                assert!(!a.status.is_empty());
+            } else {
+                assert_eq!(a.wb.sheet(0).value(2, 1), Value::Number(10.));
+                assert_eq!(a.undo.depth().0, depth.0 + 1);
+            }
+        }
+    }
+    #[test]
+    fn paste_as_picture_uses_the_new_copy_instead_of_the_cached_picture() {
+        let _env = crate::test_env::TestEnv::new("qcpic-stale");
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let mut cursor = std::io::Cursor::new(vec![]);
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([20u8, 110, 180, 255]))
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .unwrap();
+        let incoming = cursor.into_inner();
+        let seq = crate::clipboard::TestOsClipSeqGuard::set(Some(100));
+        for (cached, current_seq) in [(false, 101), (true, 101), (true, 100)] {
+            crate::clear_test_clipboard();
+            let _clear = Clear;
+            let ctx = eframe::egui::Context::default();
+            let mut a = crate::SheetApp::new_with_context(&ctx, None);
+            a.workspace.show_start = false;
+            a.workspace.has_open_workbook = true;
+            if cached {
+                a.copy_selection_as_picture(&ctx);
+            }
+            let old = a.clipboard.clip_pic.clone();
+            let reads = Arc::new(AtomicUsize::new(0));
+            let (counter, bytes) = (reads.clone(), incoming.clone());
+            seq.update(Some(current_seq));
+            TEST_SOURCE.with(|s| {
+                *s.borrow_mut() = Some(TestSource {
+                    stamp: Stamp {
+                        seq: Some(current_seq),
+                        owner: 77,
+                    },
+                    read: Arc::new(move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Copied {
+                            picture: Some((4, 4, bytes.clone())),
+                            ..Default::default()
+                        }
+                    }),
+                })
+            });
+            a.sel = (3, 3);
+            a.sel_end = a.sel;
+            a.paste_as_picture(&ctx);
+            settle(&mut a, false);
+            let got = a.wb.sheets[0]
+                .pictures
+                .first()
+                .and_then(|p| p.data.as_deref());
+            if cached && current_seq == 100 {
+                assert!(old.is_some());
+                assert_eq!(got, old.as_ref().map(|x| &x.2));
+                assert_eq!(reads.load(Ordering::SeqCst), 0);
+            } else {
+                assert_eq!(got, Some(&incoming));
+                assert!(reads.load(Ordering::SeqCst) > 0);
+                assert_ne!(got, old.as_ref().map(|x| &x.2));
+            }
+            assert_eq!(a.wb.sheet(0).pictures.len(), 1);
+            a.do_undo(false);
+            assert!(a.wb.sheet(0).pictures.is_empty());
+            TEST_SOURCE.with(|s| *s.borrow_mut() = None);
+            seq.update(Some(100));
+        }
+    }
+}

@@ -1254,3 +1254,577 @@ fn b3_subtotal_protection_leases_and_outbox_rebasing() {
     assert!(rem_err.is_err(), "sheet protection must block subtotal_remove");
     assert_eq!(host.wb.sheet(0).value(5, 0), Value::Text("总计".into()));
 }
+
+#[cfg(test)]
+mod pending_dialog_tests {
+    use super::{Sheet, SheetApp, Workbook, cell_num, cell_text, connect_room};
+    use crate::test_env::TestEnv;
+    use eframe::egui::{self, Context, Event, Key, Modifiers, Pos2};
+    use sheetcore::{
+        cf::{CfBlock, CfKind, CfOp, CfRule, Dxf},
+        xlsx,
+    };
+    use std::time::{Duration, Instant};
+
+    #[derive(Debug, Copy, Clone, PartialEq)]
+    enum Case {
+        Rich,
+        Cf,
+        Rename,
+    }
+
+    fn fixture(case: Case) -> Workbook {
+        let mut w = Workbook::new_blank();
+        match case {
+            Case::Rich => {
+                w.sheet_mut(0).set(0, 1, cell_text("旧正文"));
+            }
+            Case::Cf => {
+                let sh = w.sheet_mut(0);
+                for col in 0u32..2 {
+                    sh.set(0, col, cell_num(22.0));
+                    sh.cf.dxfs.push(Dxf {
+                        bold: col == 0,
+                        italic: col == 1,
+                        ..Default::default()
+                    });
+                    sh.cf.blocks.push(CfBlock {
+                        ranges: vec![(0, col, 3, col)],
+                        rules: vec![CfRule {
+                            priority: col + 1,
+                            stop: false,
+                            kind: CfKind::CellIs {
+                                op: CfOp::Greater,
+                                a: (10 + col).to_string(),
+                                b: String::new(),
+                                dxf: col as usize,
+                            },
+                        }],
+                        pivot: false,
+                    });
+                }
+                sh.cf_dirty = true;
+            }
+            Case::Rename => {
+                w.sheets[0].name = "甲".into();
+                w.sheets.push(Sheet::new("乙"));
+                w.sheet_mut(0).set(0, 0, cell_text("A"));
+                w.sheet_mut(1).set(0, 0, cell_text("B"));
+            }
+        }
+        w
+    }
+    fn state(w: &Workbook, case: Case) -> String {
+        let sh = w.sheet(0);
+        match case {
+            Case::Rich => format!(
+                "B1={} bold={}",
+                w.display_cell(0, 0, 1),
+                sh.rich
+                    .get(&(0, 1))
+                    .is_some_and(|runs| runs.iter().any(|r| r.bold))
+            ),
+            Case::Cf => sh
+                .cf
+                .blocks
+                .iter()
+                .flat_map(|block| {
+                    block.rules.iter().map(|r| {
+                        let range = crate::data_dialogs_ui::format_cf_union_ranges(&block.ranges);
+                        match &r.kind {
+                            CfKind::CellIs {
+                                op: CfOp::Greater,
+                                a,
+                                ..
+                            } => format!("{range}>{a}"),
+                            _ => format!("{range} other"),
+                        }
+                    })
+                })
+                .collect::<Vec<_>>()
+                .join(","),
+            Case::Rename => w
+                .sheets
+                .iter()
+                .enumerate()
+                .map(|(i, s)| format!("{}({})", s.name, w.display_cell(i, 0, 0)))
+                .collect::<Vec<_>>()
+                .join(","),
+        }
+    }
+    fn draft(a: &SheetApp, case: Case) -> Option<String> {
+        let d = &a.dialogs.cell_sheet;
+        match case {
+            Case::Rich => d.rich_dlg.as_ref().map(|st| {
+                format!(
+                    "{} bold={}",
+                    sheetcore::richtext::runs_text(&st.runs),
+                    st.runs.iter().any(|r| r.bold)
+                )
+            }),
+            Case::Cf => d
+                .cf_rule_dlg
+                .as_ref()
+                .map(|st| format!("{:?} {}>{}", st.edit_target, st.sqref, st.v1)),
+            Case::Rename => d
+                .rename_sheet
+                .as_ref()
+                .map(|(i, n)| format!("index {i} name {n}")),
+        }
+    }
+    fn status(a: &SheetApp) -> String {
+        if a.status.contains(['\\', '/', ':']) || a.status.len() > 180 {
+            "omitted".into()
+        } else {
+            a.status.clone()
+        }
+    }
+    type Labels = Vec<(String, Pos2)>;
+    struct Client {
+        a: Box<SheetApp>,
+        ctx: Context,
+    }
+    impl Client {
+        fn init(mut a: Box<SheetApp>) -> Self {
+            a.app.prefs.name_onboarded = true;
+            a.app.prefs.lang = crate::i18n::AppLang::ZhCn as u8;
+            crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+            let ctx = Context::default();
+            crate::install_fonts(&ctx);
+            crate::ui_kit::apply_theme(&ctx);
+            a.app.autosave = false;
+            a.app.prefs.autorecover = false;
+            a.app.prefs.local_history = false;
+            a.app.prefs.backup_enabled = false;
+            a.doc.collab.auto_share = false;
+            Self { a, ctx }
+        }
+        fn frame(&mut self, events: Vec<Event>) -> Labels {
+            let mods = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::Key { modifiers, .. } => Some(*modifiers),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let input = egui::RawInput {
+                events,
+                modifiers: mods,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(1450., 960.),
+                )),
+                ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            let out = self.ctx.run(input, |ctx| {
+                eframe::App::update(&mut *self.a, ctx, &mut frame)
+            });
+            fn collect(s: &egui::Shape, clip: egui::Rect, to: &mut Labels) {
+                match s {
+                    egui::Shape::Text(t) => {
+                        let p = t.galley.rect.translate(t.pos.to_vec2()).center();
+                        if clip.contains(p) {
+                            to.push((t.galley.text().to_owned(), p));
+                        }
+                    }
+                    egui::Shape::Vec(v) => {
+                        for x in v {
+                            collect(x, clip, to)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out_text = vec![];
+            for c in &out.shapes {
+                collect(&c.shape, c.clip_rect, &mut out_text);
+            }
+            out_text
+        }
+        fn goto(&mut self, range: &str) {
+            self.a.editor.name_buf = range.into();
+            self.a.goto_name();
+        }
+        fn ribbon(&mut self, cmd: &str) {
+            self.a.ribbon_action(cmd, &self.ctx);
+        }
+    }
+
+    // D is the person with an open dialog. P makes the intervening change.
+    struct Pair {
+        d: Client,
+        p: Client,
+    }
+    impl Pair {
+        fn step(&mut self, dialog: bool, ev: Vec<Event>) -> Labels {
+            let (actor, other) = if dialog {
+                (&mut self.d, &mut self.p)
+            } else {
+                (&mut self.p, &mut self.d)
+            };
+            let drawn = actor.frame(ev);
+            other.frame(vec![]);
+            drawn
+        }
+        fn pump(&mut self, frames: usize) {
+            for _ in 0..frames {
+                self.step(true, vec![]);
+                std::thread::sleep(Duration::from_millis(12));
+            }
+        }
+        fn stable(&mut self, pred: impl Fn(&SheetApp, &SheetApp) -> bool) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut count = 0;
+            while Instant::now() < deadline {
+                self.pump(1);
+                let (d, p) = (&self.d.a, &self.p.a);
+                if [d, p].iter().all(|a| {
+                    a.net.as_ref().is_some_and(|n| !n.pending_structure())
+                        && a.doc.collab.joined_doc
+                }) && pred(d, p)
+                {
+                    count += 1;
+                } else {
+                    count = 0;
+                }
+                if count >= 5 {
+                    return true;
+                }
+            }
+            false
+        }
+        fn click(&mut self, label: &str) {
+            self.click_for(true, label)
+        }
+        fn click_for(&mut self, dialog: bool, label: &str) {
+            self.pump(3);
+            let labels = self.step(dialog, vec![]);
+            let pos = labels
+                .iter()
+                .rev()
+                .find(|(s, _)| s == label)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "button {label} missing, status {}",
+                        status(if dialog { &self.d.a } else { &self.p.a })
+                    )
+                })
+                .1;
+            self.step(dialog, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.step(
+                    dialog,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            self.step(dialog, vec![Event::PointerGone]);
+        }
+        fn key(&mut self, dialog: bool, key: Key, mods: Modifiers) {
+            for pressed in [true, false] {
+                self.step(
+                    dialog,
+                    vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: if pressed { mods } else { Modifiers::NONE },
+                    }],
+                );
+            }
+        }
+        fn replace_focus(&mut self, value: &str) {
+            self.pump(3);
+            self.key(true, Key::A, Modifiers::CTRL | Modifiers::COMMAND);
+            self.step(true, vec![Event::Text(value.into())]);
+            self.pump(2);
+        }
+        fn prepare(&mut self, case: Case) {
+            self.pump(4);
+            match case {
+                Case::Rich => {
+                    self.d.goto("B1");
+                    self.pump(1);
+                    self.d.ribbon("RichText");
+                    self.pump(3);
+                    assert_eq!(draft(&self.d.a, case).as_deref(), Some("旧正文 bold=false"));
+                }
+                Case::Cf => {
+                    self.d.goto("A1");
+                    self.d.ribbon("CFManager");
+                    self.click("编辑");
+                    self.replace_focus("77");
+                    let st = self
+                        .d
+                        .a
+                        .dialogs
+                        .cell_sheet
+                        .cf_rule_dlg
+                        .as_ref()
+                        .expect("rule editor");
+                    assert_eq!(st.edit_target, Some((0, 0)));
+                    assert_eq!(st.v1, "77");
+                }
+                Case::Rename => {
+                    self.d.a.activate_sheet_tab(1);
+                    self.pump(2);
+                    self.d.ribbon("RenameCurrentSheet");
+                    self.replace_focus("丙");
+                    assert_eq!(draft(&self.d.a, case).as_deref(), Some("index 1 name 丙"));
+                }
+            }
+        }
+        fn intervene(&mut self, case: Case) -> bool {
+            match case {
+                Case::Rich => {
+                    self.p.goto("B1");
+                    self.pump(2);
+                    self.step(false, vec![Event::Text("新正文".into())]);
+                    self.pump(5);
+                    self.key(false, Key::Enter, Modifiers::NONE);
+                }
+                Case::Cf => {
+                    self.p.goto("A1:A4");
+                    self.pump(2);
+                    self.p.ribbon("CfClearSel");
+                }
+                Case::Rename => {
+                    self.p.a.activate_sheet_tab(1);
+                    self.pump(2);
+                    self.p.ribbon("MoveCurrentSheet");
+                    self.click_for(false, "移到「乙」之前");
+                    self.click_for(false, "移到「甲」之前");
+                    self.click_for(false, "确定");
+                }
+            }
+            self.stable(|d, p| {
+                [d, p].iter().all(|a| match case {
+                    Case::Rich => a.wb.display_cell(0, 0, 1) == "新正文",
+                    Case::Cf => {
+                        a.wb.sheet(0).cf.blocks.len() == 1
+                            && a.wb.sheet(0).cf.blocks[0].ranges == [(0, 1, 3, 1)]
+                    }
+                    Case::Rename => a.wb.sheet(0).name == "乙" && a.wb.sheet(1).name == "甲",
+                })
+            })
+        }
+    }
+    struct Language(crate::i18n::AppLang);
+    impl Drop for Language {
+        fn drop(&mut self) {
+            crate::i18n::set_current_lang(self.0);
+        }
+    }
+
+    fn exercise(case: Case, dialog_host: bool, changed: bool, confirm: bool) {
+        let env = TestEnv::new("peer-dialog-target");
+        let _lang = Language(crate::i18n::current_lang());
+        env.sc("SC_AUTO_SHARE", "0");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let path = env.path("dialog.xlsx");
+        xlsx::save_atomic(&path, &fixture(case)).unwrap();
+        let seed = xlsx::load(&path).unwrap();
+        let (h, g, _) = connect_room(seed, "dialog.xlsx", Some(path.clone()));
+        let (d, p) = if dialog_host { (h, g) } else { (g, h) };
+        let mut pair = Pair {
+            d: Client::init(d),
+            p: Client::init(p),
+        };
+        pair.prepare(case);
+        if changed {
+            assert!(pair.intervene(case));
+        }
+        assert!(pair.p.a.editing.is_none());
+        assert_eq!(state(&pair.d.a.wb, case), state(&pair.p.a.wb, case));
+        if case == Case::Rich {
+            pair.click("加粗");
+            assert_eq!(draft(&pair.d.a, case).as_deref(), Some("旧正文 bold=true"));
+        }
+        let before = draft(&pair.d.a, case).expect("pending draft");
+        let history = pair.d.a.undo.depth();
+        pair.click(if confirm { "确定" } else { "取消" });
+        let expected = match (case, changed, confirm) {
+            (Case::Rename, false, true) => "甲(A),丙(B)",
+            (Case::Rename, true, true) => "丙(B),甲(A)",
+            (Case::Rename, true, false) => "乙(B),甲(A)",
+            (Case::Cf, false, true) => "A1:A4>77,B1:B4>11",
+            (Case::Cf, true, _) => "B1:B4>11",
+            (Case::Rich, false, true) => "B1=旧正文 bold=true",
+            (Case::Rich, true, _) => "B1=新正文 bold=false",
+            _ => unreachable!(),
+        };
+        pair.pump(6);
+        assert!(
+            pair.stable(|d, p| [d, p].iter().all(|a| state(&a.wb, case) == expected)),
+            "host_dialog={dialog_host} {case:?} {} vs {} want {expected}",
+            state(&pair.d.a.wb, case),
+            state(&pair.p.a.wb, case)
+        );
+        if changed && confirm && case != Case::Rename {
+            let saved = draft(&pair.d.a, case).expect("retain the rejected draft for correction");
+            if case == Case::Cf {
+                assert!(saved.contains("A1:A4>77"));
+            } else {
+                assert_eq!(saved, before);
+            }
+            assert_eq!(pair.d.a.undo.depth(), history);
+            pair.click("取消");
+        }
+        assert!(draft(&pair.d.a, case).is_none());
+        let host = if dialog_host {
+            &mut pair.d.a
+        } else {
+            &mut pair.p.a
+        };
+        assert_eq!(host.wb.path.as_deref(), Some(path.as_path()));
+        host.save(false);
+        assert!(host.has_pending_save());
+        assert!(pair.stable(|d, p| !d.has_pending_save() && !p.has_pending_save()));
+        assert_eq!(state(&xlsx::load(&path).unwrap(), case), expected);
+        pair.d.a.leave_session();
+        pair.p.a.leave_session();
+    }
+
+    fn matrix(case: Case) {
+        for dialog_host in [false, true] {
+            for (changed, confirm) in [(false, true), (true, false), (true, true)] {
+                exercise(case, dialog_host, changed, confirm);
+            }
+        }
+    }
+
+    #[test]
+    fn rename_after_peer_reorder_targets_the_original_sheet() {
+        matrix(Case::Rename);
+    }
+
+    #[test]
+    fn editor_does_not_replace_the_next_condition_after_peer_removal() {
+        matrix(Case::Cf);
+    }
+
+    #[test]
+    fn bold_only_draft_cannot_restore_text_replaced_by_a_peer() {
+        matrix(Case::Rich);
+    }
+}
+
+#[test]
+fn in_flight_sheet_transfer_keeps_newer_source_content_on_confirm_or_reject() {
+    use crate::doc_session::TabSlot;
+    let env = crate::test_env::TestEnv::new("cross-tab-move-generation");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (case, parked, edit, reject) in [
+        ("clean", false, "", false),
+        ("committed", false, "commit", false),
+        ("draft", false, "draft", false),
+        ("parked", true, "commit", false),
+        ("rejected", true, "commit", true),
+    ] {
+        let mut src = Workbook::new_blank();
+        src.sheets[0].name = "Ledger".into();
+        src.sheet_mut(0).set(0, 0, cell_num(1.));
+        src.sheets.push(Sheet::new("Keep"));
+        let mut a = make_app(src, "Mover");
+        let uid = a.doc_uid;
+        let source_tab = a.workspace.active_tab;
+        let (mut host, mut guest, _) = connect_room(Workbook::new_blank(), "MoveTarget.xlsx", None);
+        a.workspace.tabs.push(TabSlot::Parked(guest.park_current()));
+        let target = a.workspace.tabs.len() - 1;
+        if reject {
+            host.wb.protection = Some(sheetcore::protection::WorkbookProtection {
+                lock_structure: true,
+                lock_windows: false,
+                ..Default::default()
+            });
+        }
+        assert!(
+            crate::structural_ops::transfer_sheet_to_workbook(&mut *a, 0, target, false),
+            "{}",
+            a.status
+        );
+        assert!(
+            matches!(&a.workspace.tabs[target],TabSlot::Parked(d) if d.state.collab.pending_transfer_move.is_some())
+        );
+        assert_eq!(a.wb.sheets[0].name, "Ledger");
+        if !edit.is_empty() {
+            a.sel = (0, 0);
+            a.sel_end = a.sel;
+            a.begin_edit(None);
+            a.editing.as_mut().unwrap().buf = "88".into();
+            if edit == "commit" {
+                assert!(a.commit_edit(None));
+            }
+        }
+        if parked {
+            a.switch_tab(target);
+            assert_ne!(a.doc_uid, uid);
+        }
+        poll_until(&mut [&mut host, &mut a], 10000, case, |peers| {
+            let x = &peers[1];
+            if parked {
+                x.doc.collab.pending_transfer_move.is_none()
+            } else {
+                matches!(&x.workspace.tabs[target],TabSlot::Parked(d)if d.state.collab.pending_transfer_move.is_none())
+            }
+        });
+        let check_target = |w: &Workbook| {
+            assert_eq!(w.sheets.len(), if reject { 1 } else { 2 }, "{case}");
+            if !reject {
+                let moved = w.sheets.iter().find(|s| s.name == "Ledger").unwrap();
+                assert_eq!(moved.value(0, 0), Value::Number(1.));
+            }
+        };
+        check_target(&host.wb);
+        if !edit.is_empty() && !reject {
+            let status = a.status.to_lowercase();
+            assert!(
+                ["保留", "副本", "复制", "kept", "retained", "copied", "copy"]
+                    .iter()
+                    .any(|s| status.contains(*s)),
+                "a partial move needs a notice, got {status}"
+            );
+        }
+        if parked {
+            check_target(&a.wb);
+            a.switch_tab(source_tab);
+        } else {
+            let TabSlot::Parked(d) = &a.workspace.tabs[target] else {
+                panic!()
+            };
+            check_target(&d.core.wb);
+        }
+        assert_eq!(a.doc_uid, uid);
+        if edit.is_empty() {
+            assert_eq!(a.wb.sheets.len(), 1);
+            assert_eq!(a.wb.sheets[0].name, "Keep");
+        } else {
+            assert_eq!(a.wb.sheets.len(), 2, "{case} {}", a.status);
+            assert_eq!(a.wb.sheets[0].name, "Ledger");
+            if a.editing.is_some() {
+                assert_eq!(edit, "draft");
+                assert_eq!(a.editing.as_ref().unwrap().buf, "88");
+                assert!(a.commit_edit(None));
+            }
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(88.));
+            let path = env.path(&format!("kept-{case}.xlsx"));
+            sheetcore::xlsx::save(&path, &a.wb).unwrap();
+            assert_eq!(
+                sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0),
+                Value::Number(88.)
+            );
+            a.do_undo(false);
+            assert_eq!(a.wb.sheets.len(), 2);
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(1.));
+        }
+    }
+}

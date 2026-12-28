@@ -1853,3 +1853,112 @@ impl CellMoveDrag {
         )
     }
 }
+
+#[cfg(test)]
+mod preview_replacement_tests {
+    use super::*;
+    use crate::{SheetApp, ai_agent::AiPendingPreview};
+    use egui::{Event as E, vec2};
+    use std::sync::Arc;
+    fn base(ctx: &egui::Context) -> Box<SheetApp> {
+        let mut a = SheetApp::new_with_context(ctx, None);
+        assert!(a.net.is_none());
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.doc.collab.auto_share = false;
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.autorecover = false;
+        a.app.prefs.grid_density = 1;
+        a.doc.view.zoom = 1.;
+        a.doc.view.show_headings = true;
+        a.wb.sheets[0].cols = Axis::new(80.);
+        a.wb.sheets[0].rows = Axis::new(20.);
+        a
+    }
+    fn frame(a: &mut SheetApp, ctx: &egui::Context, events: Vec<E>) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1200., 840.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| a.draw_grid_pane(ui, ctx, false));
+            },
+        )
+    }
+    #[test]
+    fn equal_length_preview_replacement_moves_highlight_and_hover() {
+        let env = crate::test_env::TestEnv::new("qvgridind-ai");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        let mut a = base(&ctx);
+        a.ai.bound_doc_uid = Some(a.doc_uid);
+        a.ai.bound_session_key = None;
+        let preview = |r| AiPendingPreview {
+            sheet_idx: 0,
+            rects: vec![(r, r, r, r)],
+            cells: vec![(r, r, "before".into(), format!("after-{r}"))],
+        };
+        let hi = |out: &egui::FullOutput| {
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(x)
+                    if x.fill.a() == 42 && x.rect.width() > 70. && x.rect.width() < 90. =>
+                {
+                    Some(x.rect)
+                }
+                _ => None,
+            })
+        };
+
+        for _ in 0..3 {
+            let _ = frame(&mut a, &ctx, vec![]);
+        }
+        let body = a
+            .interaction
+            .last_grid_hit
+            .as_ref()
+            .unwrap()
+            .content_rect
+            .min;
+        let center = |r: u32| body + vec2(30. + 80. * r as f32, 11. + 20. * r as f32);
+        for gap in [0, 1] {
+            a.ai.pending_preview = Some(Arc::new(preview(0)));
+            let first = frame(&mut a, &ctx, vec![E::PointerGone]);
+            assert!(hi(&first).unwrap().contains(center(0)));
+            let mut next = a.ai.pending_preview.take().unwrap();
+            for _ in 0..gap {
+                let _ = frame(&mut a, &ctx, vec![]);
+            }
+            // 独占时复用同一分配，若缓存正确保留了 Arc 或 Weak，make_mut 会分离。
+            *Arc::make_mut(&mut next) = preview(2);
+            a.ai.pending_preview = Some(next);
+            let out = frame(&mut a, &ctx, vec![]);
+            assert!(hi(&out).unwrap().contains(center(2)));
+            for row in [0, 2] {
+                for _ in 0..4 {
+                    let _ = frame(&mut a, &ctx, vec![E::PointerMoved(center(row))]);
+                }
+                let out = frame(&mut a, &ctx, vec![]);
+                let tip = out.shapes.iter().find_map(|v| match &v.shape {
+                    egui::Shape::Text(t) if t.galley.text().contains("after-") => {
+                        Some(t.galley.text())
+                    }
+                    _ => None,
+                });
+                if row == 0 {
+                    assert!(tip.is_none(), "{tip:?}");
+                } else {
+                    assert!(
+                        tip.is_some_and(|t| t.contains("C3") && t.contains("after-2")),
+                        "{tip:?}"
+                    );
+                }
+            }
+            assert_eq!(a.undo.depth(), (0, 0));
+        }
+    }
+}

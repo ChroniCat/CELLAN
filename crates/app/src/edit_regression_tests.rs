@@ -26807,3 +26807,1252 @@ fn m3_programmatic_selection_shortcuts_and_jumps_honor_select_locked_and_unlocke
         );
     }
 }
+
+#[test]
+fn f5_history_tracks_sheet_identity_across_move_rename_and_recreation() {
+    let env = crate::test_env::TestEnv::new("goto-history-sheet");
+    env.sc("SC_AUTO_SHARE", "0");
+    for op in ["control", "move", "rename", "replace"] {
+        let ctx = egui::Context::default();
+        let mut a = SheetApp::new_with_context(&ctx, None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.doc.collab.auto_share = false;
+        a.wb.sheet_mut(0).name = "First".into();
+        a.wb.sheet_mut(0).set(2, 2, number(13.));
+        let first = a.wb.sheet(0).identity;
+        a.wb.sheets.push(sheetcore::Sheet::new("Other"));
+        a.wb.sheet_mut(1).set(2, 2, number(999.));
+        a.sel = (2, 2);
+        a.sel_end = a.sel;
+        a.goto_ref_from_dialog("Other!D4").unwrap();
+        assert_eq!((a.sheet_idx, a.sel), (1, (3, 3)));
+        let other = a.wb.sheet(1).identity;
+        match op {
+            "move" => {
+                a.move_sheet(1, -1);
+                assert_eq!(a.wb.sheet(0).identity, other);
+            }
+            "rename" => assert!(a.set_sheet_name(0, "Moved target")),
+            "replace" => {
+                a.delete_sheet(0);
+                assert!(a.confirm_delete_sheet());
+                a.add_sheet();
+                assert_eq!(a.wb.sheets.len(), 2);
+                assert!(a.set_sheet_name(1, "First"));
+                a.move_sheet(1, -1);
+                assert_ne!(a.wb.sheet(0).identity, first);
+                assert_eq!(a.wb.sheet(0).name(), "First");
+                assert!(a.switch_sheet_view(1));
+                a.sel = (3, 3);
+                a.sel_end = a.sel;
+            }
+            _ => {}
+        }
+        assert_eq!(a.wb.sheet(a.sheet_idx).identity, other);
+        let history = a.undo.depth();
+        ui_frame(&mut a, &ctx, vec![]);
+        ui_frame(&mut a, &ctx, vec![key_event(egui::Key::F5, false)]);
+        let target = a.dialogs.cell_sheet.goto_dlg.take().unwrap().target_ref;
+        if op == "replace" {
+            assert!(
+                !target.contains("First") && !target.contains("C3"),
+                "{target}"
+            );
+        }
+        a.goto_ref_from_dialog(&target).unwrap();
+        if op == "replace" {
+            assert_eq!((a.wb.sheet(a.sheet_idx).identity, a.sel), (other, (3, 3)));
+        } else {
+            assert_eq!((a.wb.sheet(a.sheet_idx).identity, a.sel), (first, (2, 2)));
+            assert_eq!(a.wb.sheet(a.sheet_idx).value(2, 2), Value::Number(13.));
+        }
+        assert_eq!(a.undo.depth(), history);
+    }
+}
+
+#[test]
+fn rename_dialog_never_retargets_a_new_sheet_with_the_same_name() {
+    use sheetcore::room_tx::{RoomTxPatch, SheetTabOp, SheetTabPatch};
+    use sheetcore::sync::{CellShiftPhase, Peer};
+    let env = crate::test_env::TestEnv::new("rename-replaced-tab");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    let mut a = SheetApp::new_with_context(&ctx, None);
+    a.workspace.show_start = false;
+    a.workspace.has_open_workbook = true;
+    a.doc.collab.auto_share = false;
+    a.wb.sheet_mut(0).name = "A".into();
+    a.wb.sheet_mut(0).set(0, 0, number(1.));
+    a.wb.sheets.push(sheetcore::Sheet::new("B"));
+    let id = a.wb.sheet(1).identity;
+    a.doc.collab.peer = Some(Peer::new(1));
+    a.doc.collab.joined_doc = true;
+    a.ctx_menu_run(CtxAct::RenameSheet, 1, &ctx);
+    a.dialogs.cell_sheet.rename_sheet.as_mut().unwrap().1 = "Old intention".into();
+    let frame = |a: &mut SheetApp, events| {
+        let _ = ctx.run(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900., 640.),
+                )),
+                ..Default::default()
+            },
+            |c| a.rename_dialog(c),
+        );
+    };
+    frame(&mut a, vec![]);
+    for (id, op) in [
+        (
+            1,
+            SheetTabOp::Delete {
+                index: 1,
+                name: "B".into(),
+            },
+        ),
+        (
+            2,
+            SheetTabOp::Duplicate {
+                from: 0,
+                from_name: "A".into(),
+                to: 1,
+                new_name: "B".into(),
+            },
+        ),
+    ] {
+        let tab = SheetTabPatch::prepare_ops(&a.wb, vec![op]).unwrap();
+        a.doc
+            .collab
+            .pending_bg_net_events
+            .push(crate::net::NetEvent::RoomTxCommitted {
+                acked_op_ts: 0,
+                site: 2,
+                id,
+                phase: CellShiftPhase::Forward,
+                patch: std::sync::Arc::new(RoomTxPatch::SheetTab(tab)),
+                snapshot: false,
+                seq: id,
+                first_ts: 0,
+            });
+        a.poll_net();
+    }
+    assert_ne!(a.wb.sheet(1).identity, id);
+    assert_eq!(a.wb.sheet(1).value(0, 0), Value::Number(1.));
+    assert_eq!(a.wb.sheet(1).name(), "B");
+    let depth = a.undo.depth();
+    if a.dialogs.cell_sheet.rename_sheet.is_some() {
+        frame(&mut a, vec![key_event(egui::Key::Enter, false)]);
+    }
+    assert_eq!(a.wb.sheet(1).name(), "B");
+    assert_eq!(a.wb.sheet(0).name(), "A");
+    assert_eq!(a.undo.depth(), depth);
+}
+
+mod view_receipt_tests {
+    use super::*;
+    use sheetcore::xlsx;
+    use std::{
+        path::Path,
+        time::{Duration, Instant},
+    };
+    struct Language(crate::i18n::AppLang);
+    impl Drop for Language {
+        fn drop(&mut self) {
+            crate::i18n::set_current_lang(self.0);
+        }
+    }
+    fn local(ctx: &egui::Context, path: &Path) -> Box<SheetApp> {
+        let mut a = SheetApp::new_with_context(ctx, None);
+        crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.autorecover = false;
+        a.wb = write(path);
+        a
+    }
+    fn window_click(a: &mut SheetApp, ctx: &egui::Context, rename: bool, s: &str) {
+        fn find(shapes: &[egui::Shape], s: &str) -> Option<egui::Pos2> {
+            shapes.iter().find_map(|v| match v {
+                egui::Shape::Text(t) if t.galley.text() == s => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                }
+                egui::Shape::Vec(v) => find(v, s),
+                _ => None,
+            })
+        }
+        let run = |a: &mut SheetApp, events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1024., 768.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    if rename {
+                        a.rename_dialog(ctx)
+                    } else {
+                        a.view_new_dialog(ctx)
+                    }
+                },
+            )
+        };
+        for _ in 0..3 {
+            let _ = run(a, vec![]);
+        }
+        let out = run(a, vec![]);
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|v| find(std::slice::from_ref(&v.shape), s))
+            .unwrap();
+        let _ = run(a, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = run(
+                a,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pressed,
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    fn view(a: &mut SheetApp, ctx: &egui::Context, n: &str) {
+        a.ribbon_action("ViewNew", ctx);
+        *a.dialogs.cell_sheet.view_new.as_mut().unwrap() = n.into();
+        window_click(a, ctx, false, "确定");
+    }
+    fn write(path: &std::path::Path) -> sheetcore::Workbook {
+        let mut w = sheetcore::Workbook::new_blank();
+        w.sheets[0].name = "Origin".into();
+        w.sheets[0].set(0, 0, number(50.));
+        sheetcore::xlsx::save_atomic(path, &w).unwrap();
+        sheetcore::xlsx::load(path).unwrap()
+    }
+    fn stored(w: &sheetcore::Workbook) -> Vec<crate::ui_prefs::SavedView> {
+        crate::ui_prefs::bind_views(
+            w,
+            crate::ui_prefs::load_views(&w.path.as_ref().unwrap().to_string_lossy()),
+        )
+    }
+    fn two_views(a: &mut SheetApp, ctx: &egui::Context) {
+        for (name, pos) in [("V1", (1, 1)), ("V2", (4, 5))] {
+            a.sel = pos;
+            a.sel_end = pos;
+            view(a, ctx, name);
+        }
+        assert_eq!(a.doc.analysis.views.len(), 2);
+    }
+    fn check_stored(path: &Path, name: &str) {
+        let disk = xlsx::load(path).unwrap();
+        assert_eq!(disk.sheet(0).name(), name);
+        assert_eq!(disk.sheet(0).value(0, 0), Value::Number(123.));
+        let views = stored(&disk);
+        assert_eq!(views.len(), 2);
+        for (i, v) in views.iter().enumerate() {
+            assert_eq!(v.name, ["V1", "V2"][i]);
+            assert_eq!(v.sheet_name, name);
+            assert_eq!(v.source_part, disk.sheet(0).source_part);
+            assert_eq!(v.target(&disk), Some(0));
+            assert_eq!(v.sel, [(1, 1), (4, 5)][i]);
+        }
+    }
+    fn write_amount(a: &mut SheetApp) {
+        a.sel = (0, 0);
+        a.sel_end = a.sel;
+        a.begin_edit(Some("123".into()));
+        assert!(a.commit_edit(None));
+    }
+    fn wait_save(a: &mut SheetApp) {
+        let clock = Instant::now();
+        while a.has_pending_save() {
+            assert!(clock.elapsed() < Duration::from_secs(15), "{}", a.status);
+            a.poll_save();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn reloading_active_or_parked_rebinds_both_views_before_the_next_save() {
+        let env = crate::test_env::TestEnv::new("view-reload");
+        let _lang = Language(crate::i18n::current_lang());
+        env.sc("SC_AUTO_SHARE", "0");
+        for parked in [false, true] {
+            let path = env.path(&format!("sheet-{parked}.xlsx"));
+            let ctx = egui::Context::default();
+            let mut a = local(&ctx, &path);
+            two_views(&mut a, &ctx);
+            let uid = a.doc_uid;
+            a.open_in_new_tab(Default::default());
+            a.switch_tab(0);
+            a.open_path_plain(path.clone());
+            assert!(a.tasks.open_rx.is_some());
+            if parked {
+                a.switch_tab(1);
+                assert_ne!(a.doc_uid, uid);
+            }
+            let start = Instant::now();
+            loop {
+                a.poll_open();
+                let tasks = if parked {
+                    let crate::TabSlot::Parked(d) = &a.workspace.tabs[0] else {
+                        panic!("expected parked origin")
+                    };
+                    &*d.core.tasks
+                } else {
+                    &*a.tasks
+                };
+                if tasks.open_rx.is_none() && !tasks.busy && !tasks.open_aux_pending {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(12));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if parked {
+                a.switch_tab(0);
+            }
+            assert_eq!(a.doc_uid, uid);
+            assert_eq!(a.doc.analysis.views.len(), 2);
+            for i in 0..2 {
+                assert_eq!(a.doc.analysis.views[i].target(&a.wb), Some(0));
+                a.view_apply(i);
+                assert_eq!(a.sel, [(1, 1), (4, 5)][i]);
+            }
+            write_amount(&mut a);
+            a.save(false);
+            wait_save(&mut a);
+            check_stored(&path, "Origin");
+        }
+    }
+
+    #[test]
+    fn saved_views_follow_the_save_snapshot_not_a_later_rename() {
+        let env = crate::test_env::TestEnv::new("view-save-race");
+        let _lang = Language(crate::i18n::current_lang());
+        env.sc("SC_AUTO_SHARE", "0");
+        for mode in ["before", "after", "after-parked", "after-discard"] {
+            let path = env.path(&format!("view-{mode}.xlsx"));
+            let ctx = egui::Context::default();
+            let mut a = local(&ctx, &path);
+            two_views(&mut a, &ctx);
+            write_amount(&mut a);
+            if mode == "before" {
+                assert!(a.set_sheet_name(0, "Later"));
+            }
+            a.save(false);
+            assert!(a.tasks.saving.is_some());
+            if mode != "before" {
+                assert!(a.set_sheet_name(0, "Later"));
+            }
+            if mode == "after-parked" {
+                a.open_in_new_tab(Default::default());
+                assert_eq!(a.workspace.active_tab, 1);
+                let start = Instant::now();
+                loop {
+                    a.poll_save();
+                    let crate::TabSlot::Parked(d) = &a.workspace.tabs[0] else {
+                        panic!("parked")
+                    };
+                    if d.core.tasks.saving.is_none() {
+                        break;
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(15));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                a.switch_tab(0);
+            }
+            wait_save(&mut a);
+            check_stored(&path, if mode == "before" { "Later" } else { "Origin" });
+            if mode != "before" {
+                assert!(a.wb.dirty);
+                assert_eq!(a.doc.analysis.views[0].target(&a.wb), Some(0));
+                if mode == "after-discard" {
+                    drop(a);
+                    check_stored(&path, "Origin");
+                } else {
+                    a.save(false);
+                    wait_save(&mut a);
+                    check_stored(&path, "Later");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn xls_saved_view_must_rebind_or_explicitly_declare_session_only() {
+        let env = crate::test_env::TestEnv::new("view-formats");
+        let _lang = Language(crate::i18n::current_lang());
+        env.sc("SC_AUTO_SHARE", "0");
+        for ext in ["xlsx", "xls"] {
+            let ctx = egui::Context::default();
+            let path = env.path(&format!("native.{ext}"));
+            let mut a = local(&ctx, &path);
+            a.sel = (5, 1);
+            a.sel_end = a.sel;
+            view(&mut a, &ctx, "V1");
+            let notice = a.status.clone();
+            let disk = xlsx::load(&path).unwrap();
+            let views = stored(&disk);
+            if ext == "xls" && views.is_empty() {
+                assert!(
+                    notice.contains("本次") || notice.contains("当前会话"),
+                    "{notice}"
+                );
+                assert_eq!(a.doc.analysis.views.len(), 1);
+                a.sel = (0, 0);
+                a.view_apply(0);
+                assert_eq!(a.sel, (5, 1));
+                continue;
+            }
+            assert_eq!(views.len(), 1);
+            assert_eq!(views[0].target(&disk), Some(0), "{notice}");
+            a.wb = disk;
+            a.doc.analysis.views = views;
+            a.sel = (0, 0);
+            a.view_apply(0);
+            assert_eq!(a.sel, (5, 1));
+        }
+    }
+}
+
+#[test]
+fn insert_cut_row_rechecks_the_entire_source_after_committing_the_edit() {
+    use sheetcore::sync::MAX_COLS;
+    let env = crate::test_env::TestEnv::new("insert-cut-committed-source");
+    let ctx = egui::Context::default();
+    for (case, changed) in [("plain", None), ("changed", Some(0)), ("new", Some(4))] {
+        let mut a = app();
+        a.wb.sheets.push(sheetcore::Sheet::new("Tar"));
+        a.wb.sheet_mut(0).set(1, 0, number(20.));
+        a.wb.sheet_mut(1).set(4, 0, number(3.));
+        a.sel = (1, 0);
+        a.sel_end = (1, MAX_COLS - 1);
+        a.clip_copy(true, &ctx);
+        if let Some(col) = changed {
+            a.sel = (1, col);
+            a.sel_end = a.sel;
+            a.begin_edit(None);
+            a.editing.as_mut().unwrap().buf = "99".into();
+            assert!(a.commit_edit(None));
+        }
+        let before = a.undo.depth();
+        a.switch_sheet_view(1);
+        a.sel = (4, 0);
+        a.sel_end = (4, MAX_COLS - 1);
+        a.ctx_menu_run(CtxAct::InsertCopiedRows, 4, &ctx);
+        let check = |w: &Workbook, moved: bool| {
+            let src = w.sheet(0);
+            assert_eq!(
+                src.value(1, 0),
+                if moved {
+                    Value::Empty
+                } else {
+                    Value::Number(if changed == Some(0) { 99. } else { 20. })
+                },
+                "{case}"
+            );
+            assert_eq!(
+                src.value(1, 4),
+                if changed == Some(4) {
+                    Value::Number(99.)
+                } else {
+                    Value::Empty
+                }
+            );
+            let target = w.sheet(1);
+            assert_eq!(
+                target.value(4, 0),
+                Value::Number(if moved { 20. } else { 3. })
+            );
+            assert_eq!(
+                target.value(5, 0),
+                if moved {
+                    Value::Number(3.)
+                } else {
+                    Value::Empty
+                }
+            );
+        };
+        check(&a.wb, changed.is_none());
+        let path = env.path(&format!("{case}.xlsx"));
+        sheetcore::xlsx::save(&path, &a.wb).unwrap();
+        check(&sheetcore::xlsx::load(&path).unwrap(), changed.is_none());
+        if changed.is_some() {
+            assert_eq!(a.undo.depth(), before);
+        } else {
+            assert_eq!(a.undo.depth().0, before.0 + 1);
+            a.do_undo(false);
+            check(&a.wb, false);
+            a.do_undo(true);
+            check(&a.wb, true);
+        }
+    }
+}
+
+#[test]
+fn filtered_insert_cut_rows_is_a_move_or_an_explicit_rejection() {
+    use sheetcore::sync::MAX_COLS;
+    let env = crate::test_env::TestEnv::new("insert-filtered-cut");
+    let ctx = egui::Context::default();
+    for filtered in [false, true] {
+        let mut a = app();
+        for (row, n) in [(1, 20.), (2, 30.), (3, 40.), (9, 70.)] {
+            a.wb.sheet_mut(0).set(row, 0, number(n));
+        }
+        if filtered {
+            a.wb.sheet_mut(0).hidden_rows.insert(2);
+        }
+        a.sel = (1, 0);
+        a.sel_end = (3, MAX_COLS - 1);
+        a.clip_copy(true, &ctx);
+        let snapshot = |w: &Workbook| {
+            (0..15)
+                .filter_map(|r| match w.sheet(0).value(r, 0) {
+                    Value::Number(n) => Some((r, n)),
+                    Value::Empty => None,
+                    other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = snapshot(&a.wb);
+        let depth = a.undo.depth();
+        a.sel = (7, 0);
+        a.sel_end = (7, MAX_COLS - 1);
+        a.status.clear();
+        a.ctx_menu_run(CtxAct::InsertCopiedRows, 7, &ctx);
+        let after = snapshot(&a.wb);
+        let mut amounts = after.iter().map(|(_, n)| *n).collect::<Vec<_>>();
+        amounts.sort_by(f64::total_cmp);
+        assert_eq!(amounts, [20., 30., 40., 70.]);
+        assert_eq!(amounts.iter().sum::<f64>(), 160.);
+        let path = env.path(if filtered {
+            "filtered.xlsx"
+        } else {
+            "all.xlsx"
+        });
+        sheetcore::xlsx::save(&path, &a.wb).unwrap();
+        assert_eq!(snapshot(&sheetcore::xlsx::load(&path).unwrap()), after);
+        if after == before {
+            assert!(filtered && !a.status.is_empty(), "{}", a.status);
+            assert!(
+                a.clipboard.clip.is_some(),
+                "rejection must retain the cut state"
+            );
+            assert_eq!(a.undo.depth(), depth);
+            assert!(a.wb.sheet(0).hidden_rows.contains(&2));
+        } else {
+            let order = after.iter().map(|(_, n)| *n).collect::<Vec<_>>();
+            if filtered {
+                assert_eq!(order, [30., 20., 40., 70.]);
+            } else {
+                assert_eq!(order, [20., 30., 40., 70.]);
+            }
+            assert!(after.iter().any(|(r, n)| *r > 3 && *n == 20.));
+            assert_eq!(a.undo.depth().0, depth.0 + 1);
+            a.do_undo(false);
+            assert_eq!(snapshot(&a.wb), before);
+            a.do_undo(true);
+            assert_eq!(snapshot(&a.wb), after);
+        }
+    }
+}
+
+#[test]
+fn copied_amount_has_the_same_pixels_and_value_after_a_peer_edit() {
+    use sheetcore::sync::{Op, Peer, ValueWire};
+    let env = crate::test_env::TestEnv::new("qvnavind-picture");
+    env.sc("SC_AUTO_SHARE", "0");
+    for col in [0, 1] {
+        let ctx = egui::Context::default();
+        let mut a = app();
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a.wb.sheet_mut(0).set(0, 0, number(100.));
+        a.sel = (0, 0);
+        a.sel_end = (0, 0);
+        assert!(a.net.is_none());
+        a.doc.collab.peer = Some(Peer::new(1));
+        a.doc.collab.joined_doc = true;
+        let before = a.render_range_to_rgba(0, (0, 0, 0, 0)).2;
+        a.clip_copy(false, &ctx);
+        let stamp = a.clipboard.clip_stamp.clone().unwrap();
+        crate::clipboard::set_test_clipboard(&stamp);
+        a.doc
+            .collab
+            .pending_bg_net_events
+            .push(crate::net::NetEvent::Ops(vec![Op {
+                sheet: 0,
+                row: 0,
+                col,
+                site: 2,
+                ts: 7,
+                value: ValueWire::Number(900.),
+                formula: None,
+            }]));
+        a.poll_net();
+        let after = a.render_range_to_rgba(0, (0, 0, 0, 0)).2;
+        let amount = a.wb.sheet(0).value(0, 0);
+        let live_clip = a.internal_clip_for(Some(&stamp), true).is_some();
+        a.sel = (5, 3);
+        a.sel_end = a.sel;
+        a.paste_as_picture(&ctx);
+        let pixels =
+            a.wb.sheet(0)
+                .pictures
+                .first()
+                .and_then(|p| p.data.as_deref())
+                .map(|png| image::load_from_memory(png).unwrap().to_rgba8().into_raw());
+        a.clear_canvas_focus();
+        a.sel = (8, 0);
+        a.sel_end = a.sel;
+        a.clip_paste(true, Some(stamp));
+        assert!(live_clip);
+        assert_eq!(amount, Value::Number(if col == 0 { 900. } else { 100. }));
+        assert_eq!(before == after, col != 0);
+        assert_eq!(a.wb.sheet(0).value(8, 0), Value::Number(100.));
+        assert!(
+            pixels.as_ref() == Some(&before),
+            "copied image changed with column {col}"
+        );
+        assert!(a.net.is_none());
+        crate::clipboard::clear_test_clipboard();
+    }
+}
+
+#[cfg(test)]
+mod review_scope_tests {
+    use super::*;
+    fn window_click(a: &mut SheetApp, ctx: &egui::Context, badge: bool, s: &str) {
+        fn find(shapes: &[egui::Shape], s: &str) -> Option<egui::Pos2> {
+            shapes.iter().find_map(|v| match v {
+                egui::Shape::Text(t) if t.galley.text() == s => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                }
+                egui::Shape::Vec(v) => find(v, s),
+                _ => None,
+            })
+        }
+        let run = |a: &mut SheetApp, events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1024., 768.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    if badge {
+                        a.draw_error_badge(ctx, egui::pos2(90., 110.))
+                    } else {
+                        a.proof_window(ctx)
+                    }
+                },
+            )
+        };
+        for _ in 0..3 {
+            let _ = run(a, vec![]);
+        }
+        let out = run(a, vec![]);
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|v| find(std::slice::from_ref(&v.shape), s))
+            .unwrap();
+        let _ = run(a, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = run(
+                a,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pressed,
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+    fn base(ctx: &egui::Context) -> Box<SheetApp> {
+        let mut a = SheetApp::new_with_context(ctx, None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a
+    }
+    #[test]
+    fn narrowing_proof_selection_updates_fix_all_before_the_next_click() {
+        let env = crate::test_env::TestEnv::new("qcrev-proof");
+        for recheck in [false, true] {
+            let ctx = egui::Context::default();
+            let mut a = base(&ctx);
+            a.wb.sheets[0].set(0, 0, text("A "));
+            a.wb.sheets[0].set(19, 3, text("B "));
+            a.sel = (0, 0);
+            a.sel_end = a.sel;
+            a.dialogs.review.proof_only_sel = false;
+            a.dialogs.review.proof_dlg = true;
+            a.proof_rescan();
+            assert_eq!(a.dialogs.review.proof_list.len(), 2);
+            window_click(
+                &mut a,
+                &ctx,
+                false,
+                crate::i18n::pick("只查选区", "Selection only"),
+            );
+            let scope = a.dialogs.review.proof_only_sel;
+            if recheck {
+                window_click(
+                    &mut a,
+                    &ctx,
+                    false,
+                    crate::i18n::pick("重新检查", "Recheck"),
+                );
+            }
+            let count = a.dialogs.review.proof_list.len();
+            window_click(
+                &mut a,
+                &ctx,
+                false,
+                crate::i18n::pick("修正全部", "Fix All"),
+            );
+            let path = env.path(&format!("proof-{recheck}.xlsx"));
+            sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+            let w = sheetcore::xlsx::load(&path).unwrap();
+            assert!(scope);
+            assert_eq!(count, 1);
+            assert_eq!(w.sheet(0).value(0, 0), Value::Text("A".into()));
+            assert_eq!(w.sheet(0).value(19, 3), Value::Text("B ".into()));
+            assert_eq!(a.undo.depth().0, 1);
+            a.do_undo(false);
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::Text("A ".into()));
+            assert_eq!(a.wb.sheet(0).value(19, 3), Value::Text("B ".into()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod list_preview_tests {
+    use super::*;
+    use sheetcore::dv::{DataValidation, DvKind};
+    fn app(ctx: &egui::Context) -> Box<SheetApp> {
+        let mut a = SheetApp::new_with_context(ctx, None);
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a
+    }
+    fn labels(out: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
+        fn take(shape: &egui::Shape, v: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(t) => v.push((
+                    t.galley.text().into(),
+                    t.galley.rect.translate(t.pos.to_vec2()).center(),
+                )),
+                egui::Shape::Vec(x) => {
+                    for j in x {
+                        take(j, v)
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut got = vec![];
+        for s in &out.shapes {
+            take(&s.shape, &mut got);
+        }
+        got
+    }
+    fn frame(
+        a: &mut SheetApp,
+        ctx: &egui::Context,
+        cf: bool,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280., 940.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                if cf {
+                    a.draw_cf_rule_dlg(ctx)
+                } else {
+                    a.dv_dialog(ctx)
+                }
+            },
+        )
+    }
+    fn choose(a: &mut SheetApp, ctx: &egui::Context, cf: bool, label: &str) {
+        for _ in 0..3 {
+            let _ = frame(a, ctx, cf, vec![]);
+        }
+        let items = labels(&frame(a, ctx, cf, vec![]));
+        let pos = items
+            .iter()
+            .find(|t| t.0 == label)
+            .unwrap_or_else(|| panic!("missing {label} {items:?}"))
+            .1;
+        let _ = frame(a, ctx, cf, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = frame(
+                a,
+                ctx,
+                cf,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pressed,
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+    #[test]
+    fn list_options_stay_on_the_fixed_target_sheet_after_browsing() {
+        let _env = crate::test_env::TestEnv::new("qccf-preview");
+        let ctx = egui::Context::default();
+        let mut a = app(&ctx);
+        a.wb.sheets.push(sheetcore::Sheet::new("Other"));
+        for (si, x, y) in [(0, "甲项", "乙项"), (1, "丙项", "丁项")] {
+            a.wb.sheets[si].set(0, 0, text(x));
+            a.wb.sheets[si].set(1, 0, text(y));
+        }
+        a.wb.sheets[0].dv.push(DataValidation {
+            ranges: vec![(1, 1, 1, 1)],
+            kind: DvKind::List,
+            f1: "=$A$1:$A$2".into(),
+            pill_style: true,
+            ..Default::default()
+        });
+        a.sel = (1, 1);
+        a.sel_end = a.sel;
+        a.open_dv_dialog();
+        for si in [0, 1] {
+            if si == 1 {
+                a.switch_sheet_view(1);
+            }
+            for _ in 0..3 {
+                let _ = frame(&mut a, &ctx, false, vec![]);
+            }
+            let opts = labels(&frame(&mut a, &ctx, false, vec![]))
+                .into_iter()
+                .map(|t| t.0)
+                .filter(|v| v.ends_with('项'))
+                .collect::<Vec<_>>();
+            assert_eq!(a.sheet_idx, si);
+            assert!(a.dialogs.data.dv_edit.is_some());
+            assert!(
+                opts.iter().any(|s| s == "甲项") && opts.iter().any(|s| s == "乙项"),
+                "{opts:?}"
+            );
+            assert!(!opts.iter().any(|s| s == "丙项" || s == "丁项"));
+        }
+        choose(&mut a, &ctx, false, crate::i18n::pick("确定", "OK"));
+        assert!(a.dialogs.data.dv_edit.is_none());
+        assert_eq!(a.sheet_idx, 0);
+        assert_eq!(a.wb.sheet(0).dv.len(), 1);
+        assert_eq!(a.wb.sheet(0).dv[0].ranges, vec![(1, 1, 1, 1)]);
+        assert!(a.wb.sheet(1).dv.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod pending_cycle_tests {
+    use super::*;
+    use egui::{Event as E, Pos2};
+    fn base(ctx: &egui::Context) -> Box<SheetApp> {
+        let mut a = SheetApp::new_with_context(ctx, None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.doc.collab.auto_share = false;
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.user_name = "测试甲".into();
+        a.app.my_name = "测试甲".into();
+        a.app.prefs.name_onboarded = true;
+        a
+    }
+    fn frame(a: &mut SheetApp, ctx: &egui::Context, mode: u8, events: Vec<E>) -> egui::FullOutput {
+        let mut f = eframe::Frame::_new_kittest();
+        let modifiers = events
+            .iter()
+            .find_map(|e| match e {
+                E::PointerButton { modifiers, .. } | E::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_default();
+        ctx.run(
+            egui::RawInput {
+                modifiers,
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(2040., 840.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                if mode == 1 {
+                    a.note_dialog(ctx);
+                } else if mode == 2 {
+                    eframe::App::update(a, ctx, &mut f);
+                } else {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| a.draw_grid_pane(ui, ctx, false));
+                }
+            },
+        )
+    }
+    fn click(a: &mut SheetApp, ctx: &egui::Context, mode: u8, s: &str) -> Option<egui::FullOutput> {
+        for _ in 0..4 {
+            let _ = frame(a, ctx, mode, vec![]);
+        }
+        let mut out = frame(a, ctx, mode, vec![]);
+        let pos = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|(_, n)| {
+                if n.label() == Some(s) {
+                    n.bounds()
+                        .map(|b| egui::pos2((b.x0 + b.x1) as f32 / 2., (b.y0 + b.y1) as f32 / 2.))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                out.shapes.iter().find_map(|v| match &v.shape {
+                    egui::Shape::Text(t) if t.galley.text() == s => {
+                        Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                    }
+                    _ => None,
+                })
+            })?;
+        let _ = frame(a, ctx, mode, vec![E::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            out = frame(
+                a,
+                ctx,
+                mode,
+                vec![
+                    E::PointerMoved(pos),
+                    E::PointerButton {
+                        pressed,
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        Some(out)
+    }
+    fn key(k: egui::Key, ctrl: bool) -> E {
+        let mut e = key_event(k, false);
+        if let E::Key { modifiers, .. } = &mut e {
+            modifiers.ctrl = ctrl;
+            modifiers.command = ctrl;
+        }
+        e
+    }
+    fn opt(a: &mut SheetApp) {
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.autorecover = false;
+        a.app.prefs.local_history = false;
+    }
+
+    fn send(a: &mut SheetApp, ctx: &egui::Context, k: egui::Key, ctrl: bool) {
+        for pressed in [true, false] {
+            let mut e = key(k, ctrl);
+            if let E::Key { pressed: b, .. } = &mut e {
+                *b = pressed;
+            }
+            let _ = frame(a, ctx, 2, vec![e]);
+        }
+    }
+
+    #[test]
+    fn stale_cycle_hint_cannot_select_the_other_sheets_amount() {
+        let env = crate::test_env::TestEnv::new("qccycind");
+        env.sc("SC_AUTO_SHARE", "0");
+        for mode in [
+            "off",
+            "on",
+            "off-delay",
+            "off-no-fx",
+            "off-text",
+            "same",
+            "resolved",
+        ] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            ctx.enable_accesskit();
+            let mut a = base(&ctx);
+            opt(&mut a);
+            a.wb.sheets[0].set(
+                2,
+                2,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Empty,
+                    formula: Some("=C3".into()),
+                },
+            );
+            a.wb.sheets[0].set(
+                3,
+                3,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Empty,
+                    formula: Some("=1+2".into()),
+                },
+            );
+            a.wb.sheets.push(sheetcore::Sheet::new("Sales"));
+            a.wb.sheets[1].set(
+                2,
+                2,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Number(8400.),
+                    formula: None,
+                },
+            );
+            if mode != "off-no-fx" {
+                a.wb.sheets[1].set(
+                    1,
+                    0,
+                    sheetcore::Cell {
+                        value: sheetcore::Value::Empty,
+                        formula: Some("=2+4".into()),
+                    },
+                );
+            }
+            let f = env.path(&format!("qccycind-{mode}.xlsx"));
+            sheetcore::xlsx::save_atomic(&f, &a.wb).unwrap();
+            let mut a = crate::audit_history_tests::open(&f, "测试甲");
+            opt(&mut a);
+            a.workspace.show_start = false;
+            a.app.prefs.name_onboarded = true;
+            a.app.ec.background = mode == "on";
+            a.recalc_all_and_deps_adaptive();
+            a.refresh_diagnostics(&ctx);
+            for _ in 0..8 {
+                let _ = frame(&mut a, &ctx, 2, vec![]);
+                std::thread::sleep(std::time::Duration::from_millis(7));
+            }
+            if mode != "off-automatic" {
+                a.ribbon_action("CalcManual", &ctx);
+            }
+            a.goto_ref_from_dialog(if mode == "resolved" { "C3" } else { "A6" })
+                .unwrap();
+            let labels = |o: &egui::FullOutput| {
+                o.shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t)
+                            if t.galley
+                                .text()
+                                .contains(crate::i18n::pick("循环引用", "Circular Ref"))
+                                && t.pos.y > 765. =>
+                        {
+                            Some(t.galley.text().to_owned())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let before = frame(&mut a, &ctx, 2, vec![]);
+            assert!(!labels(&before).is_empty(), "cycle precondition {mode}");
+            if mode == "same" {
+                let label = labels(&before).pop().unwrap();
+                assert!(click(&mut a, &ctx, 2, &label).is_some());
+                assert_eq!(a.sheet_idx, 0);
+                assert_eq!(a.sel, (2, 2));
+                continue;
+            }
+            let msg = if mode == "resolved" {
+                "777"
+            } else if mode == "off-text" {
+                "100"
+            } else {
+                "=A2+100"
+            };
+            let _ = frame(&mut a, &ctx, 2, vec![E::Text(msg.into())]);
+            send(&mut a, &ctx, egui::Key::Enter, false);
+            for _ in 0..4 {
+                let _ = frame(&mut a, &ctx, 2, vec![]);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            if mode == "resolved" {
+                assert_eq!(a.wb.sheet(0).value(2, 2), Value::Number(777.));
+                a.goto_ref_from_dialog("A6").unwrap();
+            } else {
+                assert!(click(&mut a, &ctx, 2, "Sales").is_some());
+                assert_eq!(a.sheet_idx, 1);
+                assert_ne!(a.sel, (2, 2));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(if mode == "off-delay" {
+                1340
+            } else {
+                220
+            }));
+            for _ in 0..4 {
+                let _ = frame(&mut a, &ctx, 2, vec![]);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            let after = frame(&mut a, &ctx, 2, vec![]);
+            if mode == "off" {
+                assert!(a.doc.calc.manual_calc && a.wb.calc_pending);
+                assert_eq!(a.wb.sheet(0).formula_of(5, 0), Some("=A2+100"));
+            }
+            let depth = a.undo.depth();
+            if let Some(label) = labels(&after).last() {
+                let _ = click(&mut a, &ctx, 2, label);
+            }
+            assert!(
+                !(a.sel == (2, 2) && (a.sheet_idx == 1 || mode == "resolved")),
+                "{mode}"
+            );
+            assert_eq!(a.undo.depth(), depth);
+            assert_eq!(a.wb.sheet(1).value(2, 2), Value::Number(8400.));
+            if mode != "resolved" {
+                assert_eq!(a.wb.sheet(0).formula_of(2, 2), Some("=C3"));
+            }
+            crate::audit_history_tests::save(&mut a);
+            let disk = sheetcore::xlsx::load(&f).unwrap();
+            assert_eq!(disk.sheet(1).value(2, 2), Value::Number(8400.));
+            if mode == "resolved" {
+                assert_eq!(disk.sheet(0).value(2, 2), Value::Number(777.));
+            } else {
+                assert_eq!(disk.sheet(0).formula_of(2, 2), Some("=C3"));
+            }
+        }
+    }
+}
+
+#[test]
+fn an_empty_accessibility_result_cannot_explain_a_new_default_sheet_as_clean() {
+    use crate::i18n::pick;
+    let env = crate::test_env::TestEnv::new("empty-checker-result");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    let mut a = app();
+    a.workspace.show_start = false;
+    a.workspace.has_open_workbook = true;
+    a.doc.collab.auto_share = false;
+    a.wb.sheets[0].name = "Ledger".into();
+    a.a11y_scan();
+    a.dialogs.review.a11y_open = true;
+    assert!(a.dialogs.review.a11y_list.is_empty());
+    fn find(s: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+        match s {
+            egui::Shape::Text(t) if t.galley.text() == label => {
+                Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+            }
+            egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, label)),
+            _ => None,
+        }
+    }
+    let render = |a: &mut SheetApp, events| {
+        ctx.run(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1300., 920.),
+                )),
+                ..Default::default()
+            },
+            |ctx| a.a11y_window(ctx),
+        )
+    };
+    let label = |out: &egui::FullOutput, needle: &str| {
+        out.shapes.iter().find_map(|s| find(&s.shape, needle))
+    };
+    let ready = pick(
+        "一切就绪：没有发现辅助功能问题",
+        "No accessibility issues found",
+    );
+    for _ in 0..4 {
+        let _ = render(&mut a, vec![]);
+    }
+    assert!(label(&render(&mut a, vec![]), ready).is_some());
+    a.add_sheet();
+    assert_eq!(a.wb.sheets.len(), 2);
+    let expected = sheetcore::a11y::scan(&a.wb);
+    assert!(
+        expected
+            .iter()
+            .any(|v| v.sheet == 1 && v.kind == sheetcore::a11y::IssueKind::DefaultSheetName)
+    );
+    let depth = a.undo.depth();
+    for _ in 0..3 {
+        let _ = render(&mut a, vec![]);
+    }
+    let out = render(&mut a, vec![]);
+    assert!(a.dialogs.review.a11y_open);
+    assert!(label(&out, ready).is_none());
+    if a.dialogs.review.a11y_list.is_empty() {
+        assert!(
+            label(
+                &out,
+                pick(
+                    "工作表的行列有变动，下列位置可能不准，请重新检查",
+                    "Rows, columns or sheets changed. Recheck to update the locations"
+                )
+            )
+            .is_some()
+        );
+    }
+    let pos = label(&out, pick("重新检查", "Recheck")).unwrap();
+    let _ = render(&mut a, vec![egui::Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        let _ = render(
+            &mut a,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert!(
+        a.dialogs
+            .review
+            .a11y_list
+            .iter()
+            .any(|v| v.sheet == 1 && v.kind == sheetcore::a11y::IssueKind::DefaultSheetName)
+    );
+    assert_eq!(a.undo.depth(), depth);
+}

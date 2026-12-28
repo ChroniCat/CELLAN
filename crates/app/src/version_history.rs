@@ -854,3 +854,85 @@ mod tests {
         panic!("history list did not reload");
     }
 }
+
+#[cfg(test)]
+#[test]
+fn same_second_history_cards_highlight_only_the_displayed_snapshot() {
+    use sheetcore::{Cell, Value, Workbook};
+    let env = crate::test_env::TestEnv::new("history-one-card");
+    let ctx = egui::Context::default();
+    let path = env.path("ledger.xlsx");
+    let root = storage_root().unwrap();
+    for n in [10., 20., 30.] {
+        let mut book = Workbook::new_blank();
+        book.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(n),
+                formula: None,
+            },
+        );
+        sheetcore::xlsx::save_atomic(&path, &book).unwrap();
+        timeline::capture(&root, &path).unwrap();
+    }
+    let mut panel = HistoryPanel {
+        source: path.clone(),
+        versions: timeline::list(&root, &path).unwrap(),
+        ..Default::default()
+    };
+    assert_eq!(panel.versions.len(), 3);
+    // 仅统一展示秒，底层版本各自独立。按卡片 Y 坐标核对选中行。
+    let stamp = panel.versions[0].stamp.clone();
+    for v in &mut panel.versions {
+        v.stamp.clone_from(&stamp);
+    }
+    fn collect(s: &egui::Shape, needle: &str, ys: &mut Vec<f32>) {
+        match s {
+            egui::Shape::Text(t) if t.galley.text() == needle => ys.push(t.pos.y),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, needle, ys)),
+            _ => {}
+        }
+    }
+    for (i, expected) in [(1, "20"), (0, "30"), (2, "10")] {
+        panel.preview(&ctx, panel.versions[i].clone(), None);
+        let start = std::time::Instant::now();
+        while panel.task.is_some() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            panel.poll();
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        assert!(!panel.message_is_error, "{}", panel.message);
+        assert_eq!(panel.preview[0].sample[0][0], expected);
+        let mut render = || {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1420., 1520.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    panel.show(ctx);
+                },
+            )
+        };
+        let _ = render();
+        let out = render();
+        let mut cards = Vec::new();
+        let mut marks = Vec::new();
+        for s in out.shapes {
+            collect(&s.shape, &stamp, &mut cards);
+            collect(
+                &s.shape,
+                crate::i18n::pick("预览中", "Previewing"),
+                &mut marks,
+            );
+        }
+        assert_eq!(cards.len(), 3);
+        cards.sort_by(f32::total_cmp);
+        assert_eq!(marks.len(), 1);
+        assert!((cards[i] - marks[0]).abs() < 16., "{cards:?} {marks:?}");
+    }
+}

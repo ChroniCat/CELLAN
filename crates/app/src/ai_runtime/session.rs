@@ -3802,3 +3802,24 @@ mod tests {
         )));
     }
 }
+
+#[cfg(test)]
+pub(crate) fn offline_steer_events_for_render_tests() -> (
+    AgentSessionHandle,
+    mpsc::Receiver<(Op, CancelToken)>,
+    mpsc::Sender<Event>,
+) {
+    let (op_tx, rx) = mpsc::channel();
+    let (tx, event_rx) = mpsc::channel();
+    (
+        AgentSessionHandle {
+            session_id: "offline".into(),
+            op_tx,
+            latest: Mutex::new(CancelToken::new()),
+            event_rx,
+            threads: Mutex::new(None),
+        },
+        rx,
+        tx,
+    )
+}

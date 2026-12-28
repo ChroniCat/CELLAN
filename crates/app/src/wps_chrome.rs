@@ -7200,3 +7200,94 @@ impl crate::ribbon::ui::CompactRibbonHost for SheetApp {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn backup_time_follows_its_source_even_when_the_result_arrives_parked() {
+    use eframe::egui;
+    fn has(shape: &egui::Shape, needle: &str) -> bool {
+        match shape {
+            egui::Shape::Text(t) => t.galley.text().starts_with(needle),
+            egui::Shape::Vec(v) => v.iter().any(|s| has(s, needle)),
+            _ => false,
+        }
+    }
+    for parked in [false, true] {
+        let env = crate::test_env::TestEnv::new("backup-pill-tab");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        let mut a = crate::SheetApp::new_with_context(&ctx, None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.doc.collab.auto_share = false;
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        let uid = a.doc_uid;
+        a.wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(7.),
+                formula: None,
+            },
+        );
+        a.app
+            .backup_center
+            .set_worker_paused_for_test(Some(&ctx), true);
+        a.trigger_manual_backup_now(String::new());
+        assert!(a.app.backup_center.is_busy());
+        let source = a.app.backup_center.doc_key_and_id(uid, None).1;
+        if parked {
+            a.open_in_new_tab(std::path::PathBuf::new());
+        }
+        a.app
+            .backup_center
+            .set_worker_paused_for_test(Some(&ctx), false);
+        for _ in 0..2000 {
+            if !a.app.backup_center.is_busy() {
+                break;
+            }
+            a.tick_backup_center(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!a.app.backup_center.is_busy());
+        if !parked {
+            a.open_in_new_tab(std::path::PathBuf::new());
+        }
+        let other = a.app.backup_center.doc_key_and_id(a.doc_uid, None).1;
+        assert_ne!(source, other);
+        let v =
+            sheetcore::backup::vault::Vault::open(crate::backup_center::storage_root().unwrap())
+                .unwrap();
+        let snaps = v.list_snapshots(&source).unwrap();
+        let path = env.path("copy.xlsx");
+        v.export_snapshot(&source, &snaps[0].snap_id, &path)
+            .unwrap();
+        assert_eq!(
+            sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0),
+            sheetcore::Value::Number(7.)
+        );
+        assert!(v.list_snapshots(&other).unwrap().is_empty());
+        for tab in [1, 0, 1] {
+            a.switch_tab(tab);
+            assert_eq!(a.doc_uid == uid, tab == 0);
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1320., 860.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| a.draw_backup_status_pill(ui));
+                },
+            );
+            let found = |needle| out.shapes.iter().any(|s| has(&s.shape, needle));
+            assert_eq!(found(crate::i18n::pick("已备份 ", "Backed up ")), tab == 0);
+            if tab == 1 {
+                assert!(found(crate::i18n::pick("备份中心", "Backup")));
+            }
+        }
+    }
+}

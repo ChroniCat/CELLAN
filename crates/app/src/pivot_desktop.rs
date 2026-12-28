@@ -998,3 +998,161 @@ impl DesktopState {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn returned_pivot_snapshot_waits_for_validation_and_opens_in_its_own_tab() {
+    use sheetcore::{
+        Cell, Value,
+        dv::{DataValidation, DvKind, DvStyle},
+        xlsx,
+    };
+    let env = crate::test_env::TestEnv::new("snapshot-validate-tab");
+    env.sc("SC_AUTO_SHARE", "0");
+    for mode in [
+        "valid",
+        "valid-saving",
+        "stop",
+        "info",
+        "warn",
+        "warn-tab",
+        "cancel-tab",
+    ] {
+        let ctx = egui::Context::default();
+        let mut a = SheetApp::new_with_context(&ctx, None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.app.autosave = false;
+        a.app.prefs.autorecover = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.local_history = false;
+        a.doc.collab.auto_share = false;
+        let mut src = Workbook::new_blank();
+        src.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(100.),
+                formula: None,
+            },
+        );
+        let file = env.path(&format!("pivot-{mode}.xlsx"));
+        xlsx::save_atomic(&file, &src).unwrap();
+        a.wb = xlsx::load(&file).unwrap();
+        let origin = (a.doc_uid, a.doc_gen);
+        let copied =
+            sheetcore::pivot_parse::external::desktop_snapshot(&a.wb, |input, output, _| {
+                std::fs::copy(input, output)?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(copied.dirty && copied.path.is_none());
+        let result = DesktopResult {
+            origin,
+            workbook: copied,
+            sheet: a.wb.sheet(0).name.clone(),
+            cell: (6, 2),
+        };
+        let (tx, rx) = mpsc::channel();
+        a.pivot_ui.desktop.pending = Some(rx);
+        if mode.ends_with("-tab") {
+            a.open_in_new_tab(PathBuf::new());
+        }
+        let owner = a.doc_uid;
+        let tab = a.workspace.active_tab;
+        let count = a.workspace.tabs.len();
+        assert_eq!(owner != origin.0, mode.ends_with("-tab"));
+        let style = match mode {
+            "stop" => DvStyle::Stop,
+            "info" => DvStyle::Information,
+            _ => DvStyle::Warning,
+        };
+        a.wb.sheet_mut(0).dv.push(DataValidation {
+            ranges: vec![(1, 1, 1, 1)],
+            kind: DvKind::Whole,
+            f1: "1".into(),
+            f2: "10".into(),
+            error_style: style,
+            show_error: true,
+            ..Default::default()
+        });
+        a.sel = (9, 11);
+        a.sel_end = a.sel;
+        a.begin_edit(Some("451".into()));
+        assert!(a.commit_edit(None));
+        a.sel = (1, 1);
+        a.sel_end = a.sel;
+        let valid = mode.starts_with("valid");
+        a.begin_edit(Some(if valid { "8" } else { "99" }.into()));
+        assert_eq!(a.commit_edit(None), valid);
+        if mode == "valid-saving" {
+            a.save(false);
+            assert!(a.has_pending_save());
+        }
+        assert!(tx.send(Ok(result)).is_ok());
+        if !valid {
+            for _ in 0..2 {
+                assert!(!a.poll_external_pivot_pending(&ctx));
+                assert_eq!((a.doc_uid, a.workspace.tabs.len()), (owner, count));
+                assert_eq!(a.wb.sheet(0).value(9, 11), Value::Number(451.));
+                assert_eq!(a.wb.sheet(0).value(1, 1), Value::Empty);
+                assert_eq!(a.undo.depth(), (1, 0));
+            }
+            if mode == "stop" {
+                assert_eq!(a.editing.as_ref().unwrap().buf, "99");
+                a.cancel_edit();
+            } else {
+                assert_eq!(a.editor.dv_alert.as_ref().unwrap().buf, "99");
+                a.resolve_dv_alert(if mode == "cancel-tab" {
+                    crate::DvAlertChoice::Cancel
+                } else {
+                    crate::DvAlertChoice::Primary
+                });
+            }
+        }
+        let start = Instant::now();
+        while a.workspace.tabs.len() == count {
+            let _ = a.poll_external_pivot_pending(&ctx);
+            a.poll_save();
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{mode}: {}",
+                a.status
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(a.workspace.tabs.len(), count + 1);
+        assert!(![owner, origin.0].contains(&a.doc_uid));
+        assert!(a.wb.path.is_none() && a.wb.dirty);
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(100.));
+        assert_eq!(a.wb.sheet(0).value(1, 1), Value::Empty);
+        assert_eq!(a.wb.sheet(0).value(9, 11), Value::Empty);
+        assert!(!a.poll_external_pivot_pending(&ctx));
+        a.switch_tab(tab);
+        assert_eq!(a.doc_uid, owner);
+        let expected = if valid {
+            Value::Number(8.)
+        } else if matches!(mode, "cancel-tab" | "stop") {
+            Value::Empty
+        } else {
+            Value::Number(99.)
+        };
+        assert_eq!(a.wb.sheet(0).value(9, 11), Value::Number(451.));
+        assert_eq!(a.wb.sheet(0).value(1, 1), expected);
+        assert_eq!(
+            a.undo.depth(),
+            (if expected == Value::Empty { 1 } else { 2 }, 0)
+        );
+        if mode == "valid-saving" {
+            while a.has_pending_save() {
+                a.poll_save();
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                xlsx::load(&file).unwrap().sheet(0).value(9, 11),
+                Value::Number(451.)
+            );
+        }
+    }
+}

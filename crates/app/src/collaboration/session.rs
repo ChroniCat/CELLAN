@@ -6588,3 +6588,211 @@ mod collab_outbox_session_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[test]
+fn ordinary_join_waiting_for_a_probe_never_installs_into_a_rejected_tab() {
+    use sheetcore::{
+        Cell, Value, Workbook,
+        dv::{DataValidation, DvKind, DvStyle},
+        xlsx,
+    };
+    let env = crate::test_env::TestEnv::new("ordinary-join-tab");
+    env.sc("SC_AUTO_SHARE", "0");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let create = |file: &std::path::Path, shared: bool, warning: bool| {
+        let mut wb = Workbook::new_blank();
+        let num = |x| Cell {
+            value: Value::Number(x),
+            formula: None,
+        };
+        wb.sheet_mut(0)
+            .set(0, 0, num(if shared { 100. } else { 222. }));
+        if shared {
+            wb.sheet_mut(0).set(0, 1, num(777.));
+        } else {
+            wb.sheet_mut(0).dv.push(DataValidation {
+                ranges: vec![(0, 1, 0, 1)],
+                kind: DvKind::Whole,
+                f1: "1".into(),
+                f2: "10".into(),
+                error_style: if warning {
+                    DvStyle::Warning
+                } else {
+                    DvStyle::Stop
+                },
+                show_error: true,
+                ..Default::default()
+            });
+        }
+        xlsx::save_atomic(file, &wb).unwrap();
+        let mut a = SheetApp::new_with_context(&egui::Context::default(), None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.autorecover = false;
+        a.doc.collab.auto_share = false;
+        a.app.my_name = if shared { "Host" } else { "Guest" }.into();
+        a.wb = xlsx::load(file).unwrap();
+        a
+    };
+    let has_probe = |id| {
+        pending_join_probes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&id)
+    };
+    let shared = env.path("room.xlsx");
+    let mut h = create(&shared, true, false);
+    h.start_host();
+    session_lock::flush_io_queue_bounded();
+    let info = session_lock::read(&shared).unwrap();
+    assert!(info.host.starts_with("127.0.0.1:"));
+    for mode in ["none", "ok", "stop", "warn", "warn-open", "stop-open"] {
+        let warning = mode.starts_with("warn");
+        let success = matches!(mode, "ok" | "none");
+        let file = env.path(&format!("local-{mode}.xlsx"));
+        let mut a = create(&file, false, warning);
+        let uid = a.doc_uid;
+        a.doc.collab.host_start_wake_ctx = Some(egui::Context::default());
+        a.begin_edit(Some("555".into()));
+        assert!(a.commit_edit(None));
+        assert_eq!(a.undo.depth(), (1, 0));
+        a.dialogs.collab_chart_app.join_addr = info.host.clone();
+        a.dialogs.collab_chart_app.join_password = info.secret.clone();
+        a.join_shared();
+        assert!(a.net.is_none() && has_probe(uid));
+        if mode != "none" {
+            a.sel = (0, 1);
+            a.sel_end = a.sel;
+            a.begin_edit(Some(if success { "7" } else { "888" }.into()));
+            if mode.ends_with("-open") {
+                assert!(!a.commit_edit(None));
+            }
+        }
+        let start = std::time::Instant::now();
+        loop {
+            h.poll_net();
+            a.poll_pending_join_probe();
+            a.poll_open();
+            a.poll_net();
+            if !has_probe(uid)
+                && (a.net.is_none() || (a.doc.collab.joined_doc && !a.doc.collab.in_snapshot))
+            {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(12),
+                "{mode}: {}",
+                a.status
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if success {
+            assert!(a.net.is_some() && a.doc.collab.joined_doc);
+            assert_eq!(a.workspace.tabs.len(), 2);
+            assert_ne!(a.doc_uid, uid);
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(100.));
+            assert_eq!(a.wb.sheet(0).value(0, 1), Value::Number(777.));
+            assert!(a.editing.is_none() && a.editor.dv_alert.is_none());
+            a.leave_session();
+            a.switch_tab(0);
+        } else {
+            assert!(a.net.is_none() && !a.doc.collab.joined_doc);
+            assert_eq!(a.workspace.tabs.len(), 1);
+            assert_eq!(a.undo.depth(), (1, 0));
+            if warning {
+                assert_eq!(a.editor.dv_alert.as_ref().unwrap().buf, "888");
+                a.resolve_dv_alert(crate::DvAlertChoice::Primary);
+            } else {
+                assert_eq!(a.editing.as_ref().unwrap().buf, "888");
+                assert!(!a.commit_edit(None));
+                a.cancel_edit();
+            }
+        }
+        assert_eq!(a.doc_uid, uid);
+        assert_eq!(a.wb.path.as_deref(), Some(file.as_path()));
+        assert!(a.wb.dirty);
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(555.));
+        let b1 = if warning {
+            Value::Number(888.)
+        } else if mode == "ok" {
+            Value::Number(7.)
+        } else {
+            Value::Empty
+        };
+        assert_eq!(a.wb.sheet(0).value(0, 1), b1);
+        assert_eq!(a.undo.depth(), (if b1 == Value::Empty { 1 } else { 2 }, 0));
+        assert_eq!(
+            xlsx::load(&file).unwrap().sheet(0).value(0, 0),
+            Value::Number(222.)
+        );
+        h.poll_net();
+        assert_eq!(h.wb.sheet(0).value(0, 1), Value::Number(777.));
+    }
+    h.leave_session();
+}
+
+#[cfg(test)]
+#[test]
+fn returning_to_an_idle_tab_forgets_its_departed_editor_without_a_new_name() {
+    use std::time::{Duration, Instant};
+    let env = crate::test_env::TestEnv::new("local-presence-clear");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = eframe::egui::Context::default();
+    let p = env.path("Alpha.xlsx");
+    let q = env.path("Beta.xlsx");
+    for path in [&p, &q] {
+        sheetcore::xlsx::save_atomic(path, &sheetcore::Workbook::new_blank()).unwrap();
+    }
+    let mut a = crate::audit_history_tests::open(&p, "observer");
+    a.workspace.show_start = false;
+    a.doc.collab.auto_share = false;
+    let uid = a.doc_uid;
+    // 只种入已确认的旧显示值。两条本地路径都没有活跃会话。
+    a.doc.collab.remote_editor = Some("previous-editor".into());
+    a.open_in_new_tab(std::path::PathBuf::new());
+    assert_ne!(a.doc_uid, uid);
+    a.wb = sheetcore::xlsx::load(&q).unwrap();
+    assert_eq!(a.wb.path.as_deref(), Some(q.as_path()));
+    a.doc.collab.auto_share = false;
+    for _ in 0..6 {
+        a.tick_session_monitor(&ctx);
+        assert!(a.net.is_none());
+        assert!(a.doc.collab.remote_editor.is_none());
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    let other = a.doc_uid;
+    assert_eq!(
+        a.app.session_monitor.as_ref().unwrap().last_cfg.doc_uid,
+        other
+    );
+    a.switch_tab(0);
+    assert_eq!(a.doc_uid, uid);
+    assert_eq!(a.wb.path.as_deref(), Some(p.as_path()));
+    let start = Instant::now();
+    loop {
+        a.tick_session_monitor(&ctx);
+        assert!(a.net.is_none());
+        if a.doc.collab.remote_editor.is_none() {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "empty current observation must clear the old name"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        a.app.session_monitor.as_ref().unwrap().last_cfg.doc_uid,
+        uid
+    );
+    a.switch_tab(1);
+    a.tick_session_monitor(&ctx);
+    assert_eq!(a.doc_uid, other);
+    assert!(a.doc.collab.remote_editor.is_none());
+    if let Some(mon) = a.app.session_monitor.take() {
+        mon.stop();
+    }
+}

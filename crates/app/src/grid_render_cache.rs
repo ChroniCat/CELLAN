@@ -9437,3 +9437,84 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[test]
+fn statistics_worker_lost_after_dequeue_retries_the_identical_generation() {
+    let env = crate::test_env::TestEnv::new("stats-lost-after-pop");
+    env.sc("SC_AUTO_SHARE", "0");
+    for case in ["live", "before", "after"] {
+        let ctx = egui::Context::default();
+        let mut wb = sheetcore::Workbook::new_blank();
+        let sh = wb.sheet_mut(0);
+        sh.set(0, 0, crate::audit_history_tests::num(10.));
+        sh.set(9000, 0, crate::audit_history_tests::num(90.));
+        sh.cf.blocks.push(cf::CfBlock {
+            ranges: vec![(0, 0, 9000, 0)],
+            rules: vec![cf::CfRule {
+                priority: 1,
+                stop: false,
+                kind: cf::CfKind::bar_default([99, 142, 198], cf::Cfvo::min(), cf::Cfvo::max()),
+            }],
+            pivot: false,
+        });
+        let mut rules = Rules::default();
+        rules.active_doc_uid = 4;
+        let mut stats = cf::CfStats::default();
+        let run = |a: &mut Rules, w: &Workbook, s: &mut cf::CfStats, g: u64| {
+            let _ = a.refresh_responsive(w, 0, w.date_system, (g, 0), false, false, false, &ctx, s);
+        };
+        let worker = if case == "live" {
+            CfStatsWorker::new()
+        } else {
+            CfStatsWorker::new_detached()
+        };
+        let q = worker.queue.clone();
+        rules.cf_worker = Some(worker);
+        if case == "before" {
+            drop(CfStatsExitGuard(q.clone()));
+        }
+        run(&mut rules, &wb, &mut stats, 1);
+        if case == "after" {
+            let job =
+                q.0.lock()
+                    .unwrap()
+                    .take_next()
+                    .1
+                    .expect("worker must have taken a real job");
+            assert!(rules.cf_worker.as_ref().unwrap().in_flight.is_some());
+            for _ in 0..4 {
+                run(&mut rules, &wb, &mut stats, 1);
+            }
+            assert!(stats.ranges.get(&0).is_none());
+            assert!(
+                q.0.lock().unwrap().latest.is_none(),
+                "no resubmit while the first sender lives"
+            );
+            // 未完成任务随工作线程退出，关闭结果发送端。无需引发 panic。
+            drop(job);
+            drop(CfStatsExitGuard(q.clone()));
+        }
+        for (generation, last) in [(1, 90.), (2, 180.)] {
+            if generation == 2 {
+                wb.sheet_mut(0)
+                    .set(9000, 0, crate::audit_history_tests::num(last));
+            }
+            let start = std::time::Instant::now();
+            while stats.ranges.get(&0) != Some(&(10., last)) {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(5),
+                    "{case} generation {generation}"
+                );
+                run(&mut rules, &wb, &mut stats, generation);
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+            assert!(
+                rules
+                    .cf_worker
+                    .as_ref()
+                    .is_none_or(|w| w.in_flight.is_none())
+            );
+        }
+    }
+}

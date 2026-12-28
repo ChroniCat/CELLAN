@@ -2786,3 +2786,327 @@ mod diagonal_draft_regressions {
         moved_target(&env, "clear-other", false, true);
     }
 }
+
+#[cfg(test)]
+mod proof_receipt_tests {
+    use super::*;
+    use crate::test_env::TestEnv;
+    use egui::{Context, Event as E, Key as K, Modifiers as M, PointerButton, Pos2};
+    use std::path::PathBuf;
+    fn step(a: &mut SheetApp, ctx: &Context, events: Vec<E>) -> egui::FullOutput {
+        let mut f = eframe::Frame::_new_kittest();
+        let modifiers = events
+            .iter()
+            .find_map(|e| match e {
+                E::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_default();
+        ctx.run(
+            egui::RawInput {
+                modifiers,
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(1540., 880.),
+                )),
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(a, ctx, &mut f),
+        )
+    }
+    fn pos(out: &egui::FullOutput, goal: &str) -> Option<Pos2> {
+        fn find(s: &egui::Shape, k: &str) -> Option<Pos2> {
+            match s {
+                egui::Shape::Text(t) if t.galley.text() == k => {
+                    Some(egui::Rect::from_min_size(t.pos, t.galley.size()).center())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, k)),
+                _ => None,
+            }
+        }
+        out.shapes.iter().find_map(|s| find(&s.shape, goal))
+    }
+    struct Pair {
+        h: Box<SheetApp>,
+        g: Box<SheetApp>,
+        hc: Context,
+        gc: Context,
+        key: String,
+        file: PathBuf,
+        hsave: bool,
+        gsave: bool,
+        greq: bool,
+    }
+    impl Pair {
+        fn new(env: &TestEnv, key: &str) -> Self {
+            let file = env.path(&format!("{key}.xlsx"));
+            let mut w = Workbook::new_blank();
+            let s = w.sheet_mut(0);
+            s.set(0, 0, cell_text("保留Ａ"));
+            s.set(1, 0, cell_text("修复Ｂ"));
+            sheetcore::formula::recalc_all_force(&mut w);
+            sheetcore::xlsx::save_atomic(&file, &w).unwrap();
+            let wb = sheetcore::xlsx::load(&file).unwrap();
+            let (mut h, mut g, _) = connect_room(wb, "trial.xlsx", Some(file.clone()));
+            let hc = Context::default();
+            let gc = Context::default();
+            for (a, c) in [(&mut *h, &hc), (&mut *g, &gc)] {
+                crate::install_fonts(c);
+                a.app.autosave = false;
+                a.app.prefs.autosave = false;
+                a.app.prefs.autorecover = false;
+                a.app.prefs.backup_enabled = false;
+                a.doc.collab.auto_share = false;
+                a.app.prefs.name_onboarded = true;
+                a.app.prefs.user_name = a.app.my_name.clone();
+                a.net.as_ref().unwrap().set_wake_ctx(c);
+            }
+            assert_eq!(h.wb.path.as_deref(), Some(file.as_path()));
+            assert!(g.is_delegated_collab_client());
+            let mut p = Self {
+                h,
+                g,
+                hc,
+                gc,
+                key: key.into(),
+                file,
+                hsave: false,
+                gsave: false,
+                greq: false,
+            };
+            p.wait(
+                |p| !p.h.doc.calc.deps_pending && !p.g.doc.calc.deps_pending && p.ready(),
+                7000,
+            );
+            p.drain(8);
+            p
+        }
+        fn ready(&self) -> bool {
+            self.g.doc.collab.joined_doc
+                && !self.g.doc.collab.in_snapshot
+                && !self.g.doc.collab.room_lost
+                && self.g.net.as_ref().is_some_and(|n| n.is_live())
+        }
+        fn frame(&mut self, on_host: bool, events: Vec<E>) -> egui::FullOutput {
+            let out = if on_host {
+                let _ = step(&mut self.g, &self.gc, vec![]);
+                step(&mut self.h, &self.hc, events)
+            } else {
+                let _ = step(&mut self.h, &self.hc, vec![]);
+                step(&mut self.g, &self.gc, events)
+            };
+            self.hsave |= self.h.has_pending_save();
+            self.gsave |= self.g.has_pending_save();
+            self.greq |= self.g.doc.collab.delegated_save_pending.is_some();
+            out
+        }
+        fn drain(&mut self, count: usize) {
+            for _ in 0..count {
+                let _ = self.frame(false, vec![]);
+                std::thread::sleep(Duration::from_millis(6));
+            }
+        }
+        fn wait(&mut self, f: impl Fn(&Self) -> bool, ms: u64) {
+            let start = Instant::now();
+            while !f(self) {
+                self.drain(1);
+                if start.elapsed() > Duration::from_millis(ms) {
+                    panic!("{} wait timeout", self.key);
+                }
+            }
+        }
+        fn choose(&mut self, on_host: bool, goal: &str) -> bool {
+            self.drain(3);
+            let out = self.frame(on_host, vec![]);
+            let Some(p) = pos(&out, goal) else {
+                return false;
+            };
+            let _ = self.frame(on_host, vec![E::PointerMoved(p)]);
+            for pressed in [true, false] {
+                let _ = self.frame(
+                    on_host,
+                    vec![
+                        E::PointerMoved(p),
+                        E::PointerButton {
+                            pos: p,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: M::NONE,
+                        },
+                    ],
+                );
+            }
+            true
+        }
+        fn joined(&mut self) {
+            self.wait(
+                |p| {
+                    p.ready()
+                        && p.g.doc.collab.outbox.is_empty()
+                        && p.g
+                            .net
+                            .as_ref()
+                            .is_some_and(|n| !n.has_unconfirmed_guest_edits())
+                },
+                10000,
+            );
+            self.drain(16);
+        }
+        fn key(&mut self, on_host: bool, key: K, ctrl: bool) {
+            for pressed in [true, false] {
+                let modifiers = if ctrl { M::CTRL | M::COMMAND } else { M::NONE };
+                let _ = self.frame(
+                    on_host,
+                    vec![E::Key {
+                        key,
+                        physical_key: Some(key),
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    }],
+                );
+            }
+        }
+        fn end(&mut self) {
+            self.g.leave_session();
+            self.h.leave_session();
+        }
+    }
+    impl Pair {
+        fn select(&mut self, host: bool, row: u32, col: u32) {
+            let a = if host { &mut self.h } else { &mut self.g };
+            a.sel = (row, col);
+            a.sel_end = a.sel;
+            self.drain(3);
+        }
+        fn action(&mut self, host: bool, command: &str) {
+            if host {
+                self.h.ribbon_action(command, &self.hc)
+            } else {
+                self.g.ribbon_action(command, &self.gc)
+            }
+            self.drain(5);
+        }
+        fn axis(&mut self, host: bool, cmd: &str, row: u32) {
+            if !cmd.is_empty() {
+                self.select(host, row, 0);
+                self.action(host, cmd);
+                self.joined();
+                self.drain(8);
+            }
+        }
+        fn viewer(&self, host: bool) -> &SheetApp {
+            if host { &self.h } else { &self.g }
+        }
+    }
+
+    #[test]
+    fn peer_insert_cannot_redirect_proofing_to_another_full_width_letter() {
+        use crate::i18n::pick;
+        let env = TestEnv::new("proof-peer-insert");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        env.sc("SC_AUTO_SHARE", "0");
+        for (key, host, op, row, one, explicit) in [
+            ("peer", false, "InsertRow", 0, false, false),
+            ("host", true, "InsertRow", 0, false, false),
+            ("one", false, "InsertRow", 0, true, false),
+            ("rescan", false, "InsertRow", 0, false, true),
+            ("control", false, "", 0, false, false),
+        ] {
+            let mut p = Pair::new(&env, key);
+            p.select(host, 1, 0);
+            p.key(host, K::F7, false);
+            p.drain(3);
+            assert!(p.choose(host, pick("只查选区", "Selection only")));
+            assert!(p.choose(host, pick("关闭", "Close")));
+            p.drain(4);
+            p.key(host, K::F7, false);
+            p.drain(4);
+            let review = &p.viewer(host).dialogs.review;
+            assert!(review.proof_only_sel && review.proof_dlg);
+            assert_eq!(review.proof_list.len(), 1);
+            assert_eq!(review.proof_list[0].row, 1);
+            p.axis(!host, op, row);
+            let offset = u32::from(!op.is_empty());
+            p.wait(
+                |p| {
+                    [&p.h, &p.g].iter().all(|a| {
+                        a.wb.sheet(0).value(offset, 0) == Value::Text("保留Ａ".into())
+                            && a.wb.sheet(0).value(offset + 1, 0) == Value::Text("修复Ｂ".into())
+                    })
+                },
+                10000,
+            );
+            assert_eq!(p.viewer(host).sel, (offset + 1, 0));
+            if explicit {
+                if !p.viewer(host).dialogs.review.proof_dlg {
+                    p.key(host, K::F7, false);
+                }
+                assert!(p.choose(host, pick("重新检查", "Recheck")));
+                p.drain(3);
+            }
+            let label = if one {
+                pick("修正此单元格", "Fix Active Cell")
+            } else {
+                pick("修正全部", "Fix All")
+            };
+            let hit = p.choose(host, label);
+            if explicit || op.is_empty() {
+                assert!(hit);
+            }
+            p.joined();
+            for a in [&p.h, &p.g] {
+                assert_eq!(
+                    a.wb.sheet(0).value(offset, 0),
+                    Value::Text("保留Ａ".into()),
+                    "{key}"
+                );
+            }
+            if p.viewer(host).wb.sheet(0).value(offset + 1, 0) == Value::Text("修复Ｂ".into()) {
+                assert!(!explicit && !op.is_empty(), "{key}");
+                if !p.viewer(host).dialogs.review.proof_dlg {
+                    p.key(host, K::F7, false);
+                }
+                assert!(p.choose(host, pick("重新检查", "Recheck")));
+                assert!(p.choose(host, label));
+                p.joined();
+            }
+            p.wait(
+                |p| {
+                    [&p.h, &p.g]
+                        .iter()
+                        .all(|a| a.wb.sheet(0).value(offset + 1, 0) == Value::Text("修复B".into()))
+                },
+                10000,
+            );
+            if p.viewer(host).dialogs.review.proof_dlg {
+                assert!(p.choose(host, pick("关闭", "Close")));
+                p.drain(4);
+            }
+            p.key(true, K::S, true);
+            p.drain(8);
+            p.wait(
+                |p| !p.h.has_pending_save() && !p.g.has_pending_save() && !p.h.wb.dirty,
+                18000,
+            );
+            let disk = sheetcore::xlsx::load(&p.file).unwrap();
+            for w in [&p.h.wb, &p.g.wb, &disk] {
+                if offset == 1 {
+                    assert_eq!(w.sheet(0).value(0, 0), Value::Empty);
+                }
+                assert_eq!(
+                    w.sheet(0).value(offset, 0),
+                    Value::Text("保留Ａ".into()),
+                    "{key}"
+                );
+                assert_eq!(
+                    w.sheet(0).value(offset + 1, 0),
+                    Value::Text("修复B".into()),
+                    "{key}"
+                );
+            }
+            p.end();
+        }
+    }
+}

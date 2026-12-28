@@ -869,3 +869,71 @@ fn m6_flash_dense_auto_fill_finishes_without_fixed_wait() {
         );
     }
 }
+
+#[test]
+fn retry_selects_only_flash_results_still_owned_by_the_session() {
+    let _env = TestEnv::new("ocr-fg04-retry");
+    for how in ["formula", "clear", "normal"] {
+        let ctx = Context::default();
+        let mut app = fixture(
+            &ctx,
+            &["13812345678", "13900001111", "123", "13623456789", "456"],
+            "138****5678",
+        );
+        app.flash_fill_from_shortcut();
+        let menu = pick("智能填充 ▾", "Flash Fill ▾");
+        if how != "normal" {
+            app.sel = (1, 1);
+            app.sel_end = app.sel;
+            app.begin_edit(Some(
+                match how {
+                    "formula" => "=100+23",
+                    "literal" => "manual",
+                    _ => "",
+                }
+                .into(),
+            ));
+            let ok = app.commit_edit(None);
+            assert!(ok);
+        }
+        app.sel = (2, 0);
+        app.sel_end = app.sel;
+        app.begin_edit(Some("'15112223333".into()));
+        assert!(app.commit_edit(None));
+        app.sel = (2, 1);
+        app.sel_end = app.sel;
+        assert!(app.editor.last_flash_fill.is_some());
+        click(&mut app, &ctx, menu);
+        click(
+            &mut app,
+            &ctx,
+            pick("仅重试未匹配行", "Retry unmatched only"),
+        );
+        assert_eq!(
+            app.wb.sheet(0).value(2, 1),
+            Value::Text("151****3333".into())
+        );
+        assert!(app.editor.flash_pending.is_none());
+        if how == "formula" {
+            assert_eq!(app.wb.sheet(0).formula_of(1, 1), Some("=100+23"));
+        }
+        if how == "clear" {
+            assert!(app.wb.sheet(0).input_state(1, 1).is_empty());
+        }
+        click(&mut app, &ctx, menu);
+        click(
+            &mut app,
+            &ctx,
+            pick("选择本次填充结果", "Select filled cells"),
+        );
+        let rects = app.sel_rects();
+        let selected = |row, col| {
+            rects
+                .iter()
+                .any(|&(r0, c0, r1, c1)| r0 <= row && row <= r1 && c0 <= col && col <= c1)
+        };
+        assert_eq!(selected(1, 1), how == "normal", "{how} {rects:?}");
+        assert!(selected(2, 1) && selected(3, 1));
+        assert!(!selected(2, 0) && !selected(4, 1));
+    }
+}
