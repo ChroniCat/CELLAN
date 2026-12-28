@@ -1947,6 +1947,7 @@ impl CfStatsCache {
 
 /// The scan the worker is running right now.
 struct CfStatsActive {
+    wake: egui::Context,
     doc_uid: u64,
     sheet_id: u64,
     cf: cf::CfSheet,
@@ -1975,6 +1976,7 @@ impl CfStatsQueue {
     fn take_next(&mut self) -> (Vec<u64>, Option<Box<CfStatsJob>>) {
         let job = self.latest.take();
         self.active = job.as_ref().map(|j| CfStatsActive {
+            wake: j.wake.clone(),
             doc_uid: j.doc_uid,
             sheet_id: j.sheet_id,
             cf: j.cf.clone(),
@@ -2002,12 +2004,21 @@ impl Drop for CfStatsExitGuard {
         let (lock, cvar) = &*self.0;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.shutdown = true;
-        guard.active = None;
+        // Also release the sender of a queued replacement if the worker exits
+        // during the previous job. Do not drop a snapshot under the queue lock.
+        let queued = guard.latest.take();
+        let wake = guard.active.take().map(|a| a.wake)
+            .or_else(|| queued.as_ref().map(|job| job.wake.clone()));
         #[cfg(test)]
         {
             guard.exited = true;
         }
         cvar.notify_all();
+        drop(guard);
+        drop(queued);
+        if let Some(ctx) = wake {
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -2023,6 +2034,7 @@ struct CfStatsWorker {
     // Dropping this job's receiver also rejects results arriving after its document closed.
     reply: Option<(u64, mpsc::Receiver<CfStatsDone>)>,
     in_flight: Option<CfStatsInFlight>,
+    retrying: bool,
 }
 
 impl CfStatsWorker {
@@ -2099,13 +2111,14 @@ impl CfStatsWorker {
                 }
             }
         });
-        Self { queue, reply: None, in_flight: None }
+        Self { queue, reply: None, in_flight: None, retrying: false }
     }
 
     #[cfg(test)]
     fn new_detached() -> Self {
         Self {
             queue: Arc::new((Mutex::new(CfStatsQueue::default()), Condvar::new())),
+            retrying: false,
             reply: None,
             in_flight: None,
         }
@@ -2185,12 +2198,12 @@ impl CfStatsWorker {
         true
     }
 
-    fn take_ready(&mut self) -> Option<(u64, CfStatsDone)> {
-        let (owner, rx) = self.reply.as_ref()?;
-        let ready = (*owner, rx.try_recv().ok()?);
+    fn take_ready(&mut self) -> Result<(u64, CfStatsDone), mpsc::TryRecvError> {
+        let (owner, rx) = self.reply.as_ref().ok_or(mpsc::TryRecvError::Empty)?;
+        let ready = (*owner, rx.try_recv()?);
         self.reply = None;
         self.in_flight = None;
-        Some(ready)
+        Ok(ready)
     }
 
     fn cancel_in_flight(&mut self) {
@@ -3474,7 +3487,23 @@ impl Rules {
     ) -> CfRefreshOutcome {
         let sh = wb.sheet(sheet_idx);
         let mut async_applied = false;
-        if let Some((doc_uid, done)) = self.cf_worker.as_mut().and_then(CfStatsWorker::take_ready) {
+        let mut retry_lost = false;
+        let ready = match self.cf_worker.as_mut().map(CfStatsWorker::take_ready) {
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                // A closed result channel can otherwise leave an unchanged
+                // generation marked in flight indefinitely. Retry it once.
+                if let Some(worker) = self.cf_worker.take() {
+                    retry_lost = !worker.retrying && worker.in_flight.as_ref().is_some_and(|f| {
+                        f.doc_uid == self.active_doc_uid && f.sheet_id == sh.identity
+                            && f.cells == *sh.cell_version() && f.cf == sh.cf
+                    });
+                }
+                None
+            }
+            Some(Ok(done)) => Some(done),
+            _ => None,
+        };
+        if let Some((doc_uid, done)) = ready {
             if doc_uid == self.active_doc_uid
                 && done.sheet_id == sh.identity
                 && done.cells == *sh.cell_version()
@@ -3507,7 +3536,7 @@ impl Rules {
         {
             self.cf_stats_deferred = None;
         }
-        let deferred_due = self.cf_stats_deferred.is_some_and(|(_, _, since)| {
+        let deferred_due = retry_lost || self.cf_stats_deferred.is_some_and(|(_, _, since)| {
             self.cf_worker
                 .as_ref()
                 .is_none_or(|w| w.in_flight.is_none())
@@ -3612,6 +3641,7 @@ impl Rules {
                     ctx.request_repaint_after(CF_EDIT_BURST_DEFER.saturating_sub(since.elapsed()));
                 } else {
                     self.cf_stats_deferred = None;
+                    worker.retrying = retry_lost;
                     if !worker.submit_with_wb(
                         self.active_doc_uid,
                         wb,
@@ -9443,7 +9473,7 @@ mod tests {
 fn statistics_worker_lost_after_dequeue_retries_the_identical_generation() {
     let env = crate::test_env::TestEnv::new("stats-lost-after-pop");
     env.sc("SC_AUTO_SHARE", "0");
-    for case in ["live", "before", "after"] {
+    for case in ["live", "before", "after", "queued", "retried"] {
         let ctx = egui::Context::default();
         let mut wb = sheetcore::Workbook::new_blank();
         let sh = wb.sheet_mut(0);
@@ -9494,6 +9524,20 @@ fn statistics_worker_lost_after_dequeue_retries_the_identical_generation() {
             // 未完成任务随工作线程退出，关闭结果发送端。无需引发 panic。
             drop(job);
             drop(CfStatsExitGuard(q.clone()));
+        }
+        if matches!(case, "queued" | "retried") {
+            let worker = rules.cf_worker.as_mut().unwrap();
+            assert!(q.0.lock().unwrap().latest.is_some());
+            worker.retrying = case == "retried";
+            drop(CfStatsExitGuard(q.clone()));
+            assert!(q.0.lock().unwrap().latest.is_none());
+            if case == "retried" {
+                for _ in 0..4 {
+                    run(&mut rules, &wb, &mut stats, 1);
+                    assert!(rules.cf_worker.is_none(), "no spin on repeated loss");
+                }
+                wb.sheet_mut(0).set(1, 0, crate::audit_history_tests::num(60.));
+            }
         }
         for (generation, last) in [(1, 90.), (2, 180.)] {
             if generation == 2 {
