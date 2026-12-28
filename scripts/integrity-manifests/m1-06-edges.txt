@@ -1,0 +1,9 @@
+# M1-06. Relative name round trips and exact sources of pending formula picks.
+app-bin doc_io::xlinks::tests::closed_pick_rechecks_range_before_fill_and_accepts_only_covered_operands
+app-bin doc_io::xlinks::tests::closing_parked_and_active_picks_before_save_persists_two_exact_paths
+app-bin doc_io::xlinks::tests::closing_second_same_named_source_during_pick_uses_its_file_and_only_the_picked_cache
+app-bin doc_io::xlinks::tests::closing_unsaved_source_keeps_external_formula_draft_until_cancel_or_repick
+app-bin doc_io::xlinks::tests::discarded_or_large_closed_pick_never_falls_back_to_alias_after_a_retry
+core-lib dv::offset_tests::list_name_relative_axes_survive_fresh_and_patched_xlsx_with_fixed_cell_calls
+core-lib patch::workbook_name_anchor_hints_are_local_and_require_an_exact_formula
+core-lib xlinks::tests::picked_filter_keeps_only_explicit_operands_and_rejects_unresolved_ranges

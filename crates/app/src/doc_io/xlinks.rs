@@ -772,6 +772,125 @@ pub(crate) fn apply_open_tab_xlink_changes(
     changed_names
 }
 
+/// A display label belongs to this edit only. While the source tab is alive,
+/// its UID is authoritative. A closing tab may leave a bounded value snapshot
+/// with an exact file path, never a substitute filename made from the label.
+#[derive(Clone)]
+pub(crate) struct PickedBook {
+    pub(crate) uid: u64,
+    closed: Option<Arc<ClosedPick>>,
+}
+
+impl From<u64> for PickedBook {
+    fn from(uid: u64) -> Self {
+        Self { uid, closed: None }
+    }
+}
+
+struct ClosedPick {
+    path: PathBuf,
+    sheets: Vec<String>,
+    filter: sheetcore::xlinks::ResolvedFilter,
+    cells: Vec<((usize, u32, u32), sheetcore::Value)>,
+}
+
+impl ClosedPick {
+    fn capture(wb: &sheetcore::Workbook, formula: &str, label: &str) -> Option<Self> {
+        // Bound work on tab close, including empty or nearly empty rectangles.
+        const MAX_CELLS: u64 = 4096;
+        let path = wb.path.as_ref()?;
+        if wb.dirty || !path.is_absolute() || wb.sheets.len() > 256 {
+            return None;
+        }
+        xlink_file_targets(None, path)?;
+        let sheets: Vec<_> = wb.sheets.iter().map(|s| s.name.clone()).collect();
+        let filter = sheetcore::xlinks::picked_reference_filter(formula, label, &sheets, false)?;
+        let mut remaining = MAX_CELLS;
+        let mut cells = Vec::new();
+        for (&slot, rects) in &filter.by_slot {
+            let sheet = wb.sheets.get(slot)?;
+            for &(r1, c1, r2, c2) in rects {
+                let rows = u64::from(r2.checked_sub(r1)?) + 1;
+                let cols = u64::from(c2.checked_sub(c1)?) + 1;
+                remaining = remaining.checked_sub(rows.checked_mul(cols)?)?;
+                for r in r1..=r2 {
+                    for c in c1..=c2 {
+                        cells.push(((slot, r, c), sheet.value(r, c)));
+                    }
+                }
+            }
+        }
+        Some(Self {
+            path: path.clone(),
+            sheets,
+            filter,
+            cells,
+        })
+    }
+
+    fn apply(&self, link: &mut sheetcore::xlinks::ExternalBook) {
+        if link.sheets.is_empty() {
+            link.sheets.clone_from(&self.sheets);
+        }
+        // Existing links can have other consumers. Preserve all cells outside
+        // this pick, including when a picked value was cleared before closing.
+        let mut changed = false;
+        for (key, value) in &self.cells {
+            let new = (value != &sheetcore::Value::Empty).then_some(value);
+            if link.cache.get(key) == new {
+                continue;
+            }
+            let cache = Arc::make_mut(&mut link.cache.0);
+            if let Some(value) = new {
+                cache.insert(*key, value.clone());
+            } else {
+                cache.remove(key);
+            }
+            changed = true;
+        }
+        if changed {
+            link.cache.invalidate_col_index();
+        }
+        link.refreshed = true;
+    }
+}
+
+impl PickedBook {
+    pub(crate) fn remember_closing_source(
+        picks: &mut HashMap<String, Self>,
+        formula: &str,
+        source_uid: u64,
+        source: &sheetcore::Workbook,
+    ) {
+        for (label, pick) in picks.iter_mut().filter(|(_, pick)| pick.uid == source_uid) {
+            let text = crate::auto_close_formula_parens(formula);
+            pick.closed = ClosedPick::capture(source, &text, label).map(Arc::new);
+        }
+    }
+
+    pub(crate) fn slot(&self, host: &impl DocIoHost) -> Option<usize> {
+        let (c, a) = host.io_ref();
+        c.wb.links.iter().position(|link| {
+            if let Some(&uid) = a.xlink_tab_uids.get(&(c.doc_uid, link.index)) {
+                return self.uid == uid;
+            }
+            self.closed.as_ref().is_some_and(|pick| {
+                (link.sheets.is_empty() || link.sheets == pick.sheets)
+                    && candidate_link_path_parts(c.doc_uid, c.wb.path.as_deref(), a.xlink_resolved, link)
+                        .is_some_and(|path| paths_match_for_xlink(&path, &pick.path))
+            })
+        })
+    }
+
+    pub(crate) fn covers(&self, formula: &str, label: &str, fill: bool) -> bool {
+        let Some(pick) = self.closed.as_ref() else { return false; };
+        // Check every external operand before coalescing the ranges. An F4
+        // relative reference can leave a larger overlapping fixed range on fill.
+        sheetcore::xlinks::picked_reference_filter(formula, label, &pick.sheets, fill)
+            .as_ref() == Some(&pick.filter)
+    }
+}
+
 /// 登记公式里引用的外部工作簿：优先匹配同窗口已打开标签页（支持未保存工作簿、跨目录工作簿及未保存修改），
 /// 返回本次新登记的外部工作簿数量。
 pub(crate) fn register_external_books_for_formula(
@@ -793,10 +912,31 @@ pub(crate) fn register_external_books_for_formula(
             .next()
             .unwrap_or(name_nfc.as_ref())
             .to_lowercase();
-        let picked_uid = host.edit_picked_book_uid(&name_lower);
+        let picked = host.edit_picked_book(&name_lower);
+        let picked_uid = picked.map(|p| p.uid);
+        let closed = picked.and_then(|p| p.closed.as_ref().map(|v| (p.slot(host), v.clone())));
         let (c, a) = host.io_mut();
         let uid = *c.doc_uid;
         let wb_path = c.wb.path.clone();
+        if let Some((existing, source)) = closed {
+            let slot = match existing {
+                Some(slot) => slot,
+                None => {
+                    let Some((target, abs)) = xlink_file_targets(wb_path.as_deref(), &source.path)
+                        else { continue; };
+                    let slot = c.wb.links.len();
+                    c.wb.links.push(sheetcore::xlinks::ExternalBook {
+                        index: slot + 1, target, abs: Some(abs), ..Default::default()
+                    });
+                    added += 1;
+                    slot
+                }
+            };
+            let link = &mut c.wb.links[slot];
+            source.apply(link);
+            a.xlink_resolved.insert((uid, link.index), Some(source.path.clone()));
+            continue;
+        }
         let registered = if picked_uid.is_none() {
             sheetcore::xlinks::resolve_book(c.wb, &name)
         } else {
@@ -916,7 +1056,8 @@ pub(crate) fn register_external_books_for_formula(
                 ..Default::default()
             });
             added += 1;
-        } else {
+        } else if picked_uid.is_none() {
+            // Manual entry only. A closed picked label is never a filename.
             let fname = name
                 .rsplit(['/', '\\'])
                 .next()

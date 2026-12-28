@@ -5436,22 +5436,29 @@ fn name_missing_anchor(reference: &[u8], index: usize) -> bool {
         || (ch.is_ascii_digit() && !prev.is_ascii_digit()))
 }
 
+pub(crate) enum NameAnchors<'a> {
+    /// Byte positions of the dollar signs added to the serialized expression.
+    Save(&'a mut Vec<usize>),
+    /// Positions validated against the exact serialized expression.
+    Load(&'a [usize]),
+}
+
 /// OOXML defined names use an empty sheet qualifier for references
 /// relative to the calling sheet. Share the structural reference scanner:
 /// never edit quoted text, structured selectors or a qualified range's RHS.
-pub(crate) fn defined_name_refs(body: &str, writing: bool) -> Option<String> {
-    if !writing && !body.contains('!') {
+pub(crate) fn defined_name_refs(body: &str, anchors: NameAnchors<'_>) -> Option<String> {
+    if matches!(anchors, NameAnchors::Load(_)) && !body.contains('!') {
         return None;
     }
     let shift = Shift::default();
     let ms = MappedShift { shift: &shift, insertions: &[] };
     let mut out = Vec::new();
-    rewrite_references(body, &AxisMapper::mapped(&ms), &mut out, Some(writing))
+    rewrite_references(body, &AxisMapper::mapped(&ms), &mut out, Some(anchors))
         .then(|| String::from_utf8(out).expect("formula slices preserve UTF-8"))
 }
 
 fn rewrite_references(
-    formula: &str, sh: &AxisMapper, out: &mut Vec<u8>, name_write: Option<bool>
+    formula: &str, sh: &AxisMapper, out: &mut Vec<u8>, mut name_anchors: Option<NameAnchors<'_>>
 ) -> bool {
     let b = formula.as_bytes();
     if sh.ext_book.is_some() && !b.contains(&b'[') {
@@ -5578,29 +5585,37 @@ fn rewrite_references(
             let boundary = !is_ident_before(b, i);
             if boundary {
                 if let Some(r) = parse_ref(b, formula, i, sh, qual.as_ref()) {
-                    if let Some(writing) = name_write && matches!(qual, QualState::Own) {
+                    if let Some(anchors) = &mut name_anchors && matches!(qual, QualState::Own) {
                         // A leading '!' is consumed as a standalone separator
                         // above; qualified sheets keep their QualState.
                         let marked = i > 0 && b[i - 1] == b'!';
                         let reference = &b[i..r.end];
-                        if writing && !marked {
+                        if let NameAnchors::Save(added) = anchors && !marked {
                             out.extend_from_slice(&b[copied_until..i]);
                             out.push(b'!');
                             for (j, &byte) in reference.iter().enumerate() {
                                 if name_missing_anchor(reference, j) {
+                                    added.push(out.len());
                                     out.push(b'$');
                                 }
                                 out.push(byte);
                             }
                             copied_until = r.end;
                             changed = true;
-                        } else if !writing && marked
+                        } else if let NameAnchors::Load(added) = anchors && marked
                             && !(0..reference.len()).any(|j| name_missing_anchor(reference, j))
                         {
                             // Only remove the empty sheet qualifier for a fixed
                             // address. Preserve imported Excel-relative names.
                             out.extend_from_slice(&b[copied_until..i - 1]);
                             copied_until = i;
+                            while let Some((&pos, rest)) = added.split_first()
+                                && (i..r.end).contains(&pos) && b[pos] == b'$'
+                            {
+                                out.extend_from_slice(&b[copied_until..pos]);
+                                copied_until = pos + 1;
+                                *added = rest;
+                            }
                             changed = true;
                         }
                         i = r.end;

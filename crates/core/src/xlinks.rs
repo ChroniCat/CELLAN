@@ -1008,11 +1008,55 @@ fn mark_single_link_dyn_sheets(node: &crate::formula::Node, bf: &mut BookFilter)
     }
 }
 
+/// Project only the cells of one explicitly selected source. A draft can use
+/// distinct labels for workbooks that have the same file name. It must never
+/// inherit another operand's ranges, nor expand uncertain dependencies to the
+/// whole source when its tab closes.
+pub fn picked_reference_filter(
+    formula: &str,
+    label: &str,
+    sheets: &[String],
+    require_fixed: bool,
+) -> Option<ResolvedFilter> {
+    let node = crate::formula::parse(formula.strip_prefix('=').unwrap_or(formula)).ok()?;
+    let mut filter = BookFilter::default();
+    collect_book_references(&node, &mut filter, Some((label, require_fixed)));
+    if filter.fallback_all || !filter.names.is_empty() || !filter.three_d.is_empty()
+        || filter.by_sheet.is_empty() || sheets.is_empty()
+        // Past this limit push_dedup_rect can replace scattered picks with
+        // their envelope, including unrelated cells.
+        || filter.by_sheet.values().any(|r| r.len() >= 256)
+    {
+        return None;
+    }
+    let resolved = filter.resolve(sheets, &[]);
+    (resolved.by_slot.len() == filter.by_sheet.len()).then_some(resolved)
+}
+
 fn collect_single_link_node(node: &crate::formula::Node, bf: &mut BookFilter) {
+    collect_book_references(node, bf, None);
+}
+
+fn collect_book_references(
+    node: &crate::formula::Node, bf: &mut BookFilter, label: Option<(&str, bool)>,
+) {
+    let fixed = label.is_some_and(|(_, require_fixed)| require_fixed);
+    let include = |book: &str| {
+        label.is_none_or(|(wanted, _)| crate::path_norm::eq_nfc_case_insensitive(wanted, book))
+    };
     use crate::formula::Node;
     match node {
+        // A selective close-time snapshot cannot prove computed addresses.
+        Node::DynRange(..) | Node::Spill(_) if label.is_some() => bf.fallback_all = true,
+        Node::Func(name, _) if label.is_some() && matches!(name.as_str(), "OFFSET" | "INDIRECT") => {
+            bf.fallback_all = true;
+        }
         Node::Ref(re) => {
-            if re.book.is_some() && re.row >= 0 && re.col >= 0 {
+            if re.book.as_deref().is_some_and(include) && re.row >= 0 && re.col >= 0 {
+                if fixed && !(re.row_abs && re.col_abs) {
+                    bf.fallback_all = true;
+                    return;
+                }
                 let (r, c) = (re.row as u32, re.col as u32);
                 if let (Some(s1), Some(s2)) = (&re.sheet, &re.sheet2) {
                     bf.add_three_d(s1, s2, (r, c, r, c));
@@ -1022,12 +1066,22 @@ fn collect_single_link_node(node: &crate::formula::Node, bf: &mut BookFilter) {
             }
         }
         Node::Spill(re) => {
-            if re.book.is_some() && re.row >= 0 && re.col >= 0 {
+            if re.book.as_deref().is_some_and(include) && re.row >= 0 && re.col >= 0 {
                 bf.add_sheet_rect(re.sheet.as_deref(), (re.row as u32, re.col as u32, 1_048_575, 16_383));
             }
         }
         Node::Range(a, b) => {
-            if a.book.is_some() || b.book.is_some() {
+            if a.book.as_deref().is_some_and(include) || b.book.as_deref().is_some_and(include) {
+                if fixed && !(a.row_abs && a.col_abs && b.row_abs && b.col_abs) {
+                    bf.fallback_all = true;
+                    return;
+                }
+                if label.is_some() && let (Some(x), Some(y)) = (&a.book, &b.book)
+                    && !crate::path_norm::eq_nfc_case_insensitive(x, y)
+                {
+                    bf.fallback_all = true;
+                    return;
+                }
                 let rect = (
                     a.row.min(b.row).max(0) as u32,
                     a.col.min(b.col).max(0) as u32,
@@ -1043,21 +1097,21 @@ fn collect_single_link_node(node: &crate::formula::Node, bf: &mut BookFilter) {
                 }
             }
         }
-        Node::ScopedName { book: Some(_), sheet, name } => {
+        Node::ScopedName { book: Some(book), sheet, name } if include(book) => {
             bf.add_name(sheet.as_deref(), name);
         }
         Node::Union(items) => {
             for item in items {
-                collect_single_link_node(item, bf);
+                collect_book_references(item, bf, label);
             }
         }
         Node::Intersect(a, b) => {
-            collect_single_link_node(a, bf);
-            collect_single_link_node(b, bf);
+            collect_book_references(a, bf, label);
+            collect_book_references(b, bf, label);
         }
         Node::DynRange(a, b) => {
-            collect_single_link_node(a, bf);
-            collect_single_link_node(b, bf);
+            collect_book_references(a, bf, label);
+            collect_book_references(b, bf, label);
             mark_single_link_dyn_sheets(a, bf);
             mark_single_link_dyn_sheets(b, bf);
         }
@@ -1069,20 +1123,20 @@ fn collect_single_link_node(node: &crate::formula::Node, bf: &mut BookFilter) {
             };
             if name == "OFFSET" {
                 if let Some(Node::Ref(re) | Node::Range(re, _)) = args.first() {
-                    if re.book.is_some() {
+                    if re.book.as_deref().is_some_and(include) {
                         bf.add_sheet_rect(re.sheet.as_deref(), (0, 0, 1_048_575, 16_383));
                     }
                 }
             }
             for (i, a) in args.iter().enumerate() {
                 let r = if i == 2 { amounts.as_ref().unwrap_or(a) } else { a };
-                collect_single_link_node(r, bf);
+                collect_book_references(r, bf, label);
             }
         }
-        Node::Implicit(x) | Node::Unary(_, x) | Node::Percent(x) => collect_single_link_node(x, bf),
+        Node::Implicit(x) | Node::Unary(_, x) | Node::Percent(x) => collect_book_references(x, bf, label),
         Node::Binary(_, l, r) => {
-            collect_single_link_node(l, bf);
-            collect_single_link_node(r, bf);
+            collect_book_references(l, bf, label);
+            collect_book_references(r, bf, label);
         }
         _ => {}
     }
@@ -8357,6 +8411,28 @@ mod tests {
         assert_eq!(xml.matches("<sheetname ").count(), 2, "{xml}");
         assert!(xml.contains("val=\"costs\"") && xml.contains("val=\"rates\""), "{xml}");
         assert!(!xml.contains("<sheetdataset"), "an empty data set makes Excel refuse the file: {xml}");
+    }
+
+    #[test]
+    fn picked_filter_keeps_only_explicit_operands_and_rejects_unresolved_ranges() {
+        let sheets = ["Jan".to_owned(), "Feb".to_owned()];
+        let label = "预算.xlsx (2)";
+        let sum = "=SUM('[预算.xlsx]Feb'!$B$2,'[预算.xlsx (2)]Jan'!$A$1:$A$2)";
+        let f = picked_reference_filter(sum, label, &sheets, true).expect("only the second file");
+        assert_eq!(f.by_slot, HashMap::from([(0, vec![(0, 0, 1, 0)])]));
+        let first = picked_reference_filter(sum, "预算.xlsx", &sheets, true).unwrap();
+        assert_eq!(first.by_slot, HashMap::from([(1, vec![(1, 1, 1, 1)])]));
+        let relative = sum.replace("$A$2", "$A2");
+        assert!(picked_reference_filter(&relative, label, &sheets, false).is_some());
+        assert!(picked_reference_filter(&relative, label, &sheets, true).is_none());
+        for bad in [
+            "='[预算.xlsx]Jan'!A1",
+            "='[预算.xlsx (2)]Mar'!A1+'[预算.xlsx (2)]Jan'!A1",
+            "=OFFSET('[预算.xlsx (2)]Jan'!A1,1,0)",
+            "='[预算.xlsx (2)]Jan'!A1#",
+        ] {
+            assert!(picked_reference_filter(bad, label, &sheets, false).is_none(), "{bad}");
+        }
     }
 
     #[test]

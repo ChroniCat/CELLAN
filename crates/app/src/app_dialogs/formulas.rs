@@ -46,7 +46,7 @@ fn size_wizard_slots(name: &str, args: &mut Vec<String>, minimum: usize) {
 }
 
 impl FnWizard {
-    fn as_formula(&self) -> String {
+    pub(crate) fn as_formula(&self) -> String {
         if self.explicit_end == 0 {
             fn_formula_from_args(&self.name, &self.args)
         } else {
@@ -355,7 +355,7 @@ impl SheetApp {
         let mut restore_sel = None;
         if let Some(w) = self.dialogs.formula.fn_wizard.as_mut() {
             if let Some((ref bk, suid)) = picked_book_entry {
-                w.picked_books.insert(bk.clone(), suid);
+                w.picked_books.insert(bk.clone(), suid.into());
             }
             if i >= w.args.len() {
                 w.args.resize(i + 1, String::new());
@@ -367,7 +367,7 @@ impl SheetApp {
             restore_sel = Some(w.orig_sel);
         }
         if let Some((bk, suid)) = picked_book_entry {
-            self.editor.edit_picked_books.insert(bk, suid);
+            self.editor.edit_picked_books.insert(bk, suid.into());
         }
         if let Some(ouid) = restore_doc_uid
             && self.doc_uid != ouid

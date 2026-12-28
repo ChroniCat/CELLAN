@@ -169,7 +169,8 @@ pub(crate) trait DocIoHost {
     fn take_edit_origin_locks(
         &mut self,
     ) -> Option<(Option<(usize, u32, u32)>, Option<(usize, u32, u32)>)>;
-    fn edit_picked_book_uid(&self, name_lower: &str) -> Option<u64>;
+    fn edit_picked_book(&self, name_lower: &str) -> Option<&xlinks::PickedBook>;
+    fn remember_closing_picks(&mut self, idx: usize);
     fn wiz_pick_active(&self) -> bool;
     fn fn_wizard_orig_doc_uid(&self) -> Option<u64>;
     fn clear_fn_wizard(&mut self);
@@ -587,7 +588,8 @@ mod tests {
         fn get_or_insert_edit_origin(&mut self, _: u64, _: usize, _: (u32, u32)) {}
         fn save_edit_origin_locks(&mut self, _: Option<(usize, u32, u32)>, _: Option<(usize, u32, u32)>) {}
         fn take_edit_origin_locks(&mut self) -> Option<(Option<(usize, u32, u32)>, Option<(usize, u32, u32)>)> { None }
-        fn edit_picked_book_uid(&self, _: &str) -> Option<u64> { None }
+        fn edit_picked_book(&self, _: &str) -> Option<&xlinks::PickedBook> { None }
+        fn remember_closing_picks(&mut self, _: usize) {}
         fn wiz_pick_active(&self) -> bool { false }
         fn fn_wizard_orig_doc_uid(&self) -> Option<u64> { None }
         fn clear_fn_wizard(&mut self) {}

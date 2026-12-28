@@ -1462,3 +1462,235 @@ fn two_picked_sources_keep_independent_identity_when_display_names_match() {
         }
     }
 }
+
+fn draft_with_source_tabs(
+    env: &crate::test_env::TestEnv, saved: bool, first_committed: bool,
+) -> Box<crate::SheetApp> {
+    let mut app = crate::SheetApp::new_with_context(&egui::Context::default(), None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.app.autosave = false;
+    app.doc.collab.auto_share = false;
+    let owner = env.path("summary.xlsx");
+    if first_committed {
+        app.wb.path = Some(owner);
+    } else {
+        sheetcore::xlsx::save_atomic(&owner, &app.wb).unwrap();
+        app.wb = sheetcore::xlsx::load(&owner).unwrap();
+    }
+    for (i, value) in ["11", "22"].into_iter().enumerate() {
+        app.open_in_new_tab(PathBuf::new());
+        crate::audit_history_tests::type_in(&mut app, 1, 0, "777");
+        crate::audit_history_tests::type_in(&mut app, 0, 0, value);
+        drain_silent_recalc(&mut app);
+        if saved || i == 0 {
+            let folder = env.path(&format!("src{i}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            let src = folder.join("预算.xlsx");
+            sheetcore::xlsx::save_atomic(&src, &app.wb).unwrap();
+            app.wb = sheetcore::xlsx::load(&src).unwrap();
+        }
+    }
+    app.switch_tab(0);
+    app.begin_edit(Some("=".into()));
+    app.switch_tab_for_ref(1);
+    assert!(!app.insert_pick_reference(0, 0).is_empty());
+    if first_committed {
+        assert!(app.commit_edit(None));
+        drain_silent_recalc(&mut app);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(11.));
+        assert_eq!(app.wb.links.len(), 1);
+        app.begin_edit(None);
+    } else {
+        app.clear_formula_pick_state();
+    }
+    let edit = app.editing.as_mut().unwrap();
+    edit.buf.push('+');
+    edit.caret = edit.buf.chars().count();
+    edit.caret_override = Some(edit.caret);
+    app.switch_tab_for_ref(2);
+    assert!(!app.insert_pick_reference(0, 0).is_empty());
+    app
+}
+
+#[test]
+fn closing_second_same_named_source_during_pick_uses_its_file_and_only_the_picked_cache() {
+    let env = crate::test_env::TestEnv::new("pick-closed-same");
+    env.sc("SC_AUTO_SHARE", "0");
+    for close in [false, true] {
+        let mut app = draft_with_source_tabs(&env, true, true);
+        let draft = app.editing.as_ref().unwrap().buf.clone();
+        assert!(draft.contains("预算.xlsx (2)"), "{draft}");
+        if close {
+            app.request_close_tab(2);
+            assert_eq!(app.workspace.active_tab, 0);
+            assert_eq!(app.workspace.tabs.len(), 2);
+            assert_eq!(app.editing.as_ref().unwrap().buf, draft);
+            assert_eq!(app.wb.links.len(), 1);
+        }
+        assert!(app.commit_edit(None), "{}", app.status);
+        drain_silent_recalc(&mut app);
+        let verify = |wb: &sheetcore::Workbook| {
+            let f = wb.sheet(0).formula_of(0, 0).unwrap();
+            let value = wb.sheet(0).value(0, 0);
+            let targets: Vec<_> = wb.links.iter().map(|b| &b.target).collect();
+            eprintln!("closed={close} formula={f} targets={targets:?} value={value:?}");
+            assert_eq!(wb.links.len(), 2);
+            assert!(f.contains("[1]") && f.contains("[2]"), "{f}");
+            for (i, link) in wb.links.iter().enumerate() {
+                assert!(link.target.contains(&format!("src{i}/预算.xlsx")), "{targets:?}");
+                assert!(!link.target.contains("(2)"));
+                assert_eq!(link.cache.get(&(0, 0, 0)), Some(&Value::Number(11. * (i + 1) as f64)));
+                assert!(link.cache.get(&(0, 1, 0)).is_none());
+            }
+            assert_eq!(value, Value::Number(33.));
+        };
+        verify(&app.wb);
+        let path = app.wb.path.clone().unwrap();
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        let mut read = sheetcore::xlsx::load(&path).unwrap();
+        verify(&read);
+        sheetcore::formula::recalc_all_force(&mut read);
+        verify(&read);
+        assert!(app.apply_undo(false));
+        drain_silent_recalc(&mut app);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(11.));
+    }
+}
+
+#[test]
+fn closing_unsaved_source_keeps_external_formula_draft_until_cancel_or_repick() {
+    let env = crate::test_env::TestEnv::new("pick-closed-unsaved");
+    env.sc("SC_AUTO_SHARE", "0");
+    for fill in [false, true] {
+        let mut app = draft_with_source_tabs(&env, false, true);
+        let pending = app.editing.as_ref().unwrap().buf.clone();
+        assert!(app.wb.dirty && app.wb.path.is_none());
+        app.force_close_tab(2); // Discard the unsaved source at the close prompt.
+        assert_eq!(app.workspace.active_tab, 0);
+        assert_eq!(app.workspace.tabs.len(), 2);
+        assert_eq!(app.editing.as_ref().unwrap().buf, pending);
+        let before = (app.wb.links.clone(), app.undo.depth(), app.doc_gen, app.wb.dirty);
+        let ok = if fill {
+            app.sel_end = (0, 1);
+            app.commit_edit_fill_selection()
+        } else {
+            app.commit_edit(None)
+        };
+        eprintln!("closed unsaved fill={fill} committed={ok} links={} status={}", app.wb.links.len(), app.status);
+        assert!(!ok);
+        assert!(app.status.contains("重新") || app.status.contains("again"));
+        assert_eq!(app.editing.as_ref().unwrap().buf, pending);
+        crate::audit_history_tests::save(&mut app);
+        assert!(!env.path("summary.xlsx").exists());
+        assert_eq!(app.editing.as_ref().unwrap().buf, pending);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(11.));
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
+        assert_eq!((app.wb.links.clone(), app.undo.depth(), app.doc_gen, app.wb.dirty), before);
+        app.cancel_edit();
+        assert!(app.editor.edit_picked_books.is_empty());
+        assert_eq!((app.wb.links.clone(), app.undo.depth(), app.doc_gen, app.wb.dirty), before);
+    }
+}
+
+#[test]
+fn closed_pick_rechecks_range_before_fill_and_accepts_only_covered_operands() {
+    let env = crate::test_env::TestEnv::new("pick-range-recheck");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut app = draft_with_source_tabs(&env, true, true);
+    app.request_close_tab(2);
+    let original = app.editing.as_ref().unwrap().buf.clone();
+    let (prefix, address) = original.rsplit_once('!').unwrap();
+    assert_eq!(address, "$A$1");
+    let before = (app.wb.links.clone(), app.undo.depth(), app.doc_gen, app.wb.dirty);
+    for changed in ["$A$2", "A1"] {
+        let draft = format!("{prefix}!{changed}");
+        app.editing.as_mut().unwrap().buf = draft.clone();
+        app.sel_end = (0, 1);
+        assert!(!app.commit_edit_fill_selection(), "{draft}");
+        assert_eq!(app.editing.as_ref().unwrap().buf, draft);
+        assert_eq!((app.wb.links.clone(), app.undo.depth(), app.doc_gen, app.wb.dirty), before);
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
+    }
+    app.editing.as_mut().unwrap().buf = format!("{original}+1");
+    app.sel_end = (0, 1);
+    assert!(app.commit_edit_fill_selection(), "{}", app.status);
+    drain_silent_recalc(&mut app);
+    assert_eq!(app.undo.depth().0, before.1.0 + 1);
+    for c in [0, 1] {
+        assert_eq!(app.wb.sheet(0).value(0, c), Value::Number(34.));
+    }
+    assert_eq!(app.wb.links.len(), 2);
+    assert_eq!(app.wb.links[1].target, "src1/预算.xlsx");
+    assert!(app.apply_undo(false));
+    drain_silent_recalc(&mut app);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(11.));
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
+}
+
+#[test]
+fn discarded_or_large_closed_pick_never_falls_back_to_alias_after_a_retry() {
+    let env = crate::test_env::TestEnv::new("pick-closed-retry");
+    env.sc("SC_AUTO_SHARE", "0");
+    for discard in [false, true] {
+        let mut app = draft_with_source_tabs(&env, true, true);
+        if discard {
+            app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(66.), formula: None });
+            app.wb.dirty = true;
+            // The close dialog's Discard command closes without a save.
+            app.force_close_tab(2);
+        } else {
+            let ed = app.editing.as_mut().unwrap();
+            ed.buf.push_str(":$A$4097");
+            app.request_close_tab(2);
+        }
+        assert_eq!(app.workspace.active_tab, 0);
+        assert_eq!(app.workspace.tabs.len(), 2);
+        let before = (app.wb.links.clone(), app.undo.depth(), app.doc_gen);
+        let draft = app.editing.as_ref().unwrap().buf.clone();
+        assert!(!app.commit_edit(None), "{draft}");
+        assert_eq!(app.editing.as_ref().unwrap().buf, draft);
+        assert_eq!((app.wb.links.clone(), app.undo.depth(), app.doc_gen), before);
+        // Removing the unavailable operand is allowed without a hidden alias.
+        app.editing.as_mut().unwrap().buf = "=2+3".into();
+        assert!(app.commit_edit(None));
+        drain_silent_recalc(&mut app);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(5.));
+        assert_eq!(app.wb.links.len(), 1);
+    }
+}
+
+#[test]
+fn closing_parked_and_active_picks_before_save_persists_two_exact_paths() {
+    use crate::audit_history_tests::{open, save};
+    let env = crate::test_env::TestEnv::new("pick-closed-both");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut app = draft_with_source_tabs(&env, true, false);
+    let pending = app.editing.as_ref().unwrap().buf.clone();
+    assert!(pending.contains("预算.xlsx (2)"));
+    app.request_close_tab(1); // parked first source, still viewing the second source
+    assert_eq!(app.workspace.tabs.len(), 2);
+    app.request_close_tab(1);
+    assert_eq!(app.workspace.tabs.len(), 1);
+    assert_eq!(app.editing.as_ref().unwrap().buf, pending);
+    assert!(app.wb.links.is_empty());
+    let path = env.path("summary.xlsx");
+    save(&mut app); // finish_pending_edit, dispatch the real save, then collect its receipt
+    assert!(app.editing.is_none() && !app.wb.dirty, "{}", app.status);
+    let check = |wb: &sheetcore::Workbook| {
+        assert_eq!(wb.links.len(), 2);
+        assert_eq!(wb.links[0].target, "src0/预算.xlsx");
+        assert_eq!(wb.links[1].target, "src1/预算.xlsx");
+        for (i, link) in wb.links.iter().enumerate() {
+            assert_eq!(link.cache.get(&(0, 0, 0)), Some(&Value::Number(11. * (i + 1) as f64)));
+            assert!(link.cache.get(&(0, 1, 0)).is_none());
+        }
+        assert_eq!(wb.sheet(0).value(0, 0), Value::Number(33.));
+    };
+    check(&app.wb);
+    drop(app);
+    let mut read = open(&path, "Editor");
+    check(&read.wb);
+    sheetcore::formula::recalc_all_force(&mut read.wb);
+    check(&read.wb);
+}

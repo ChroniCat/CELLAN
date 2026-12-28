@@ -5743,8 +5743,10 @@ pub(crate) fn defined_names_with_hidden_xml(
         if matches!(node.unqualified_attr("hidden"), Some("1" | "true")) {
             hidden_set.insert((name.to_ascii_lowercase(), local));
         }
-        let text: String = node.children().filter_map(|c| c.text()).collect();
-        let text = crate::refs::defined_name_refs(&text, false).unwrap_or(text);
+        let text: String = node.children().filter(|c| c.is_text()).filter_map(|c| c.text()).collect();
+        let added = name_anchor_positions(node, name, &text).unwrap_or_default();
+        let text = crate::refs::defined_name_refs(&text, crate::refs::NameAnchors::Load(&added))
+            .unwrap_or(text);
         out.push((name.to_string(), local, text));
     }
     (out, hidden_set)
@@ -5785,11 +5787,82 @@ pub(crate) fn write_user_names_with_tables(
     )
 }
 
-pub(crate) fn stored_name_formula<'a>(
-    text: &'a str, names: &crate::FormulaNames,
-) -> std::borrow::Cow<'a, str> {
-    let body = crate::add_fn_prefixes_with_names_cow(text.trim_start_matches('='), names);
-    crate::refs::defined_name_refs(&body, true).map(std::borrow::Cow::Owned).unwrap_or(body)
+// A workbook name such as A1 always uses row/column 1 in CELLAN cell formulas,
+// whereas list validation translates its unlocked axes from each rule's anchor.
+// Excel requires !$A$1 for the former. Keep only the positions of inserted '$'
+// characters, never a second copy of the formula. Ignore the hint whenever a
+// different writer changed the name, scope, body or positions.
+const NAME_ANCHORS_NS: &str = "urn:cellan:defined-name:1";
+
+fn name_anchor_stamp(name: &str, body: &str, positions: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(name);
+    hash.update([0]);
+    hash.update(body);
+    hash.update([0]);
+    hash.update(positions);
+    hex_encode(&hash.finalize())
+}
+
+fn name_anchor_positions(node: roxmltree::Node<'_, '_>, name: &str, body: &str) -> Option<Vec<usize>> {
+    if node.unqualified_attr("localSheetId").is_some() {
+        return None;
+    }
+    let raw = node.attribute((NAME_ANCHORS_NS, "relative"))?;
+    let (stamp, list) = raw.split_once(':')?;
+    if list.len() > body.len().saturating_mul(10) || stamp != name_anchor_stamp(name, body, list) {
+        return None;
+    }
+    let mut positions = Vec::new();
+    for s in list.split(',') {
+        let pos = s.parse::<usize>().ok()?;
+        if body.as_bytes().get(pos) != Some(&b'$') || positions.last().is_some_and(|p| *p >= pos) {
+            return None;
+        }
+        positions.push(pos);
+    }
+    Some(positions)
+}
+
+/// Both fresh and incremental saves must serialize exactly the same name body.
+pub(crate) fn append_user_name_xml(
+    defs: &mut String, pfx: &str, name: &str, local: Option<usize>, text: &str,
+    hidden: bool, names: &crate::FormulaNames,
+) {
+    use std::fmt::Write as _;
+    let _ = write!(defs, "<{pfx}definedName name=\"{}\"", crate::xml_text::attr(name));
+    if let Some(si) = local {
+        let _ = write!(defs, " localSheetId=\"{si}\"");
+    }
+    if hidden {
+        defs.push_str(" hidden=\"1\"");
+    }
+    let mut body = crate::add_fn_prefixes_with_names_cow(text.trim_start_matches('='), names);
+    let mut added = Vec::new();
+    // A sheet-scoped declaration already has its owner. Keep its expression
+    // unchanged, including its native relative coordinates.
+    if local.is_none() && let Some(stored) = crate::refs::defined_name_refs(
+        &body, crate::refs::NameAnchors::Save(&mut added),
+    ) {
+        body = std::borrow::Cow::Owned(stored);
+    }
+    if !added.is_empty() {
+        let mut list = String::new();
+        for pos in added {
+            if !list.is_empty() { list.push(','); }
+            let _ = write!(list, "{pos}");
+        }
+        let stamp = name_anchor_stamp(name, &body, &list);
+        // Both bindings are local to the new leaf. Never mask its own QName.
+        let cln = if pfx == "cln:" { "cln1" } else { "cln" };
+        let mc = if pfx == "mc:" { "mc1" } else { "mc" };
+        let _ = write!(
+            defs, r#" xmlns:{cln}="{NAME_ANCHORS_NS}" xmlns:{mc}="{}" {mc}:Ignorable="{cln}" {cln}:relative="{stamp}:{list}""#,
+            crate::xml_scope::MC,
+        );
+    }
+    let _ = write!(defs, ">{}</{pfx}definedName>", crate::xml_text::text(&body));
 }
 
 pub(crate) fn write_user_names_with_tables_and_hidden(
@@ -5810,23 +5883,9 @@ pub(crate) fn write_user_names_with_tables_and_hidden(
         let pfx = workbook_ns_prefix(&x);
         let mut defs = String::new();
         for (name, local, text) in names {
-            // OOXML 的 definedName 正文不带前导 '='；带了 Excel 会拒绝打开
-            let body = stored_name_formula(text, formula_names);
-            let is_hidden = crate::model::Workbook::is_solver_hidden_name(name, *local)
+            let hidden = crate::model::Workbook::is_solver_hidden_name(name, *local)
                 || hidden_names.contains(&(name.to_ascii_lowercase(), *local));
-            let hidden_attr = if is_hidden { " hidden=\"1\"" } else { "" };
-            match local {
-                Some(i) => defs.push_str(&format!(
-                    "<{pfx}definedName name=\"{}\" localSheetId=\"{i}\"{hidden_attr}>{}</{pfx}definedName>",
-                    crate::xml_text::attr(name),
-                    crate::xml_text::text(&body)
-                )),
-                None => defs.push_str(&format!(
-                    "<{pfx}definedName name=\"{}\"{hidden_attr}>{}</{pfx}definedName>",
-                    crate::xml_text::attr(name),
-                    crate::xml_text::text(&body)
-                )),
-            }
+            append_user_name_xml(&mut defs, &pfx, name, *local, text, hidden, formula_names);
         }
         insert_defined_names_xml(&x, &defs).into_bytes()
     })
@@ -8728,5 +8787,53 @@ mod scmh2_tests {
         )
         .unwrap();
         assert_no_stray_files("rewrite_zip_skip_where(noop)");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn workbook_name_anchor_hints_are_local_and_require_an_exact_formula() {
+    use crate::FormulaNames;
+    let body = r#"IF("A1"="A1",SUM($A1:B$2),SUM('A1'!B1:C2))"#;
+    let fixed = r#"IF("A1"="A1",SUM($A$1:$B$2),SUM('A1'!B1:C2))"#;
+    let names = FormulaNames::default();
+    for pfx in ["", "cln:", "mc:"] {
+        let mut xml = if pfx.is_empty() {
+            "<workbook>".to_owned()
+        } else {
+            format!(r#"<{pfx}workbook xmlns:{}="urn:ss">"#, pfx.trim_end_matches(':'))
+        };
+        xml.push_str(&format!("<{pfx}definedNames>"));
+        append_user_name_xml(&mut xml, pfx, "Mixed", None, body, false, &names);
+        append_user_name_xml(&mut xml, pfx, "Native", None, "SUM(!$A1:B$2)+!A1", false, &names);
+        append_user_name_xml(&mut xml, pfx, "Local", Some(0), "SUM(A1:B2)", false, &names);
+        append_user_name_xml(&mut xml, pfx, "Fixed", None, "SUM($A$1:$B$2)", true, &names);
+        xml.push_str(&format!("</{pfx}definedNames></{pfx}workbook>"));
+        let (read, hidden) = defined_names_with_hidden_xml(&xml);
+        assert_eq!(read.len(), 4, "{xml}");
+        assert_eq!(read[0].2, body);
+        assert_eq!(read[1].2, "SUM(!$A1:B$2)+!A1");
+        assert_eq!(read[2].2, "SUM(A1:B2)");
+        assert_eq!(read[3].2, "SUM($A$1:$B$2)");
+        assert!(hidden.contains(&("fixed".into(), None)));
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let attributed: Vec<_> = name_entries(doc.root_element()).filter_map(|n|
+            n.attributes().find(|a| a.namespace() == Some(NAME_ANCHORS_NS) && a.name() == "relative")
+        ).collect();
+        assert_eq!(attributed.len(), 1);
+        let attr = attributed[0];
+        let mut removed = xml.clone();
+        removed.replace_range(attr.range(), "");
+        for other in [
+            removed,
+            xml.replace(NAME_ANCHORS_NS, "urn:foreign"),
+            xml.replace(attr.value(), "invalid:0,1"),
+            xml.replace("Mixed", "Other"),
+            xml.replace(r#"name="Mixed""#, r#"name="Mixed" localSheetId="0""#),
+        ] {
+            assert_eq!(defined_names_xml(&other)[0].2, fixed, "{other}");
+        }
+        let changed = xml.replace("!$A$1", "!$D$4");
+        assert_eq!(defined_names_xml(&changed)[0].2, fixed.replace("$A$1", "$D$4"));
     }
 }

@@ -831,15 +831,35 @@ impl SheetApp {
         crate::recalc_sched::dispose_large_value(before_sheet);
     }
 
+    fn picked_sources_ready(&mut self, formula: Option<&str>, fill: bool) -> bool {
+        let Some(formula) = formula else { return true; };
+        if self.editor.edit_picked_books.is_empty() {
+            return true;
+        }
+        for name in sheetcore::xlinks::books_in_formula(formula) {
+            let key = name.to_lowercase();
+            let Some(pick) = self.editor.edit_picked_books.get(&key) else { continue; };
+            if self.find_tab_by_uid(pick.uid).is_none()
+                && (crate::doc_io::xlinks::is_offline_binary_xlinks(&self.wb)
+                    || !pick.covers(formula, &key, fill))
+            {
+                self.status = crate::i18n::pick(
+                    "引用的源工作簿已关闭，无法确认取值范围。已保留草稿，请重新打开源文件并选取引用。",
+                    "The source workbook was closed and the reference cannot be confirmed. Your draft was kept. Open the source and pick the reference again.",
+                ).into();
+                return false;
+            }
+        }
+        true
+    }
+
     fn raw_edited_formula(&self, text: &str) -> String {
         sheetcore::xlinks::raw_formula_with_bindings(&self.wb, text, |name| {
             if self.editor.edit_picked_books.is_empty() {
                 return None;
             }
             let key = sheetcore::path_norm::normalize_nfc(name).to_lowercase();
-            let uid = self.editor.edit_picked_books.get(&key)?;
-            self.wb.links.iter().position(|link|
-                self.app.xlink_tab_uids.get(&(self.doc_uid, link.index)) == Some(uid))
+            self.editor.edit_picked_books.get(&key)?.slot(self)
         })
     }
 
@@ -925,6 +945,11 @@ impl SheetApp {
             } else {
                 self.formula_input_at(r, c, effective_buf)
             };
+            if !self.picked_sources_ready(normalized_formula.as_deref(), false) {
+                self.editing = Some(ed);
+                self.restore_edit_origin_markers();
+                return false;
+            }
             // 数据验证：停止样式留在编辑框（Excel 的「重试」）；警告/信息样式先弹框，
             // 确认后才写入；showErrorMessage=0 时按 Excel 语义静默放行。
             // 公式先完成括号自动配平与规范化再送入 DV 校验，避免 `=SUM(A1:A5` 在补全右括号前被误判为文本拒绝。
@@ -1948,6 +1973,11 @@ impl SheetApp {
         } else {
             self.formula_input_at(ar, ac, effective_buf)
         };
+        if !self.picked_sources_ready(normalized_formula.as_deref(), keys.len() > 1) {
+            self.editing = Some(ed);
+            self.restore_edit_origin_markers();
+            return false;
+        }
         let anchor_style = self.wb.styles.get(self.wb.sheet(si).style_of(ar, ac)).clone();
         let fill_runs = normalized_formula.is_none().then(|| ed.resolved_runs(&ed.buf, &anchor_style)).flatten();
         let source = self.wb.sheet(si);
