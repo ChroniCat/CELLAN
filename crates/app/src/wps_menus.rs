@@ -1677,24 +1677,59 @@ fn render_sheet_rect_to_rgba(wb: &Workbook, si: usize, rect: (u32, u32, u32, u32
 }
 
 /// `rows` and `cols` are absolute and may have gaps (several copied areas).
-fn render_sheet_lines_to_rgba(wb: &Workbook, si: usize, mut rows: Vec<u32>, mut cols: Vec<u32>) -> (u32, u32, Vec<u8>) {
+fn render_sheet_lines_to_rgba(
+    wb: &Workbook, si: usize, rows: Vec<u32>, cols: Vec<u32>,
+) -> (u32, u32, Vec<u8>) {
     let sh = wb.sheet(si);
-    rows.truncate(60);
-    cols.truncate(30);
-    let (r1, c1) = (rows.first().copied().unwrap_or(0), cols.first().copied().unwrap_or(0));
-    let cols: Vec<u32> = cols
-        .into_iter()
-        .filter(|c| !sh.hidden_cols.contains(c) && sh.cols.size(*c) > 0.5)
-        .collect();
-    let rows: Vec<u32> = rows
-        .into_iter()
-        .filter(|r| !sh.hidden_rows.contains(r) && !sh.hidden_rows_user.contains(r) && sh.rows.size(*r) > 0.5)
-        .collect();
-    let cols = if cols.is_empty() { vec![c1] } else { cols };
-    let rows = if rows.is_empty() { vec![r1] } else { rows };
+    let rows = picture_axis(rows.into_iter().take(60), 12., |r| {
+        (sh.rows.size(r), sh.hidden_rows.contains(&r) || sh.hidden_rows_user.contains(&r))
+    });
+    let cols = picture_axis(cols.into_iter().take(30), 16., |c| {
+        (sh.cols.size(c), sh.hidden_cols.contains(&c))
+    });
+    render_picture_grid(
+        rows, cols, &wb.styles, wb.date_system, &sh.merges,
+        |r, c| sh.get(r, c), |r, c| sh.style_of(r, c),
+    )
+}
 
-    let col_ws: Vec<f32> = cols.iter().map(|c| sh.cols.size(*c).max(16.0)).collect();
-    let row_hs: Vec<f32> = rows.iter().map(|r| sh.rows.size(*r).max(12.0)).collect();
+struct PictureAxis {
+    first: u32,
+    visible: Vec<u32>,
+    sizes: Vec<f32>,
+}
+
+fn picture_axis(
+    indices: impl Iterator<Item = u32>,
+    minimum: f32,
+    layout: impl Fn(u32) -> (f32, bool),
+) -> PictureAxis {
+    let mut indices = indices.peekable();
+    let first = indices.peek().copied().unwrap_or(0);
+    let (mut visible, mut sizes): (Vec<_>, Vec<_>) = indices.filter_map(|i| {
+        let (size, hidden) = layout(i);
+        (!hidden && size > 0.5).then(|| (i, size.max(minimum)))
+    }).unzip();
+    if visible.is_empty() {
+        visible.push(first);
+        sizes.push(layout(first).0.max(minimum));
+    }
+    PictureAxis { first, visible, sizes }
+}
+
+// Read the original sheet or the copied cell matrix directly. Neither
+// rendering path constructs a second workbook or writes cells.
+fn render_picture_grid<'a>(
+    rows: PictureAxis,
+    cols: PictureAxis,
+    styles: &sheetcore::style::StyleTable,
+    dates: sheetcore::model::DateSystem,
+    merges: &[(u32, u32, u32, u32)],
+    cell_at: impl Fn(u32, u32) -> Option<std::borrow::Cow<'a, Cell>>,
+    style_at: impl Fn(u32, u32) -> u16,
+) -> (u32, u32, Vec<u8>) {
+    let PictureAxis { first: r1, visible: rows, sizes: row_hs } = rows;
+    let PictureAxis { first: c1, visible: cols, sizes: col_ws } = cols;
     let logical_w = col_ws.iter().sum::<f32>().max(24.0);
     let logical_h = row_hs.iter().sum::<f32>().max(18.0);
 
@@ -1745,20 +1780,20 @@ fn render_sheet_lines_to_rgba(wb: &Workbook, si: usize, mut rows: Vec<u32>, mut 
     // 2. 单元格背景（先普通格，再合并区域覆盖内部网格线）
     for (ri, &r) in rows.iter().enumerate() {
         for (ci, &c) in cols.iter().enumerate() {
-            let st = wb.styles.get(sh.style_of(r, c));
+            let st = styles.get(style_at(r, c));
             if let Some(fill) = st.fill {
                 canvas.fill_rect(xs[ci] + 0.5, ys[ri] + 0.5, xs[ci + 1], ys[ri + 1], fill);
             }
         }
     }
-    for &(mr1, mc1, mr2, mc2) in &sh.merges {
+    for &(mr1, mc1, mr2, mc2) in merges {
         let (Some(ri1), Some(ci1)) = (row_pos(mr1.max(r1)), col_pos(mc1.max(c1))) else { continue };
         let ri2 = rows.iter().rposition(|&r| r <= mr2).unwrap_or(ri1);
         let ci2 = cols.iter().rposition(|&c| c <= mc2).unwrap_or(ci1);
         if ri2 < ri1 || ci2 < ci1 {
             continue;
         }
-        let st = wb.styles.get(sh.style_of(mr1, mc1));
+        let st = styles.get(style_at(mr1, mc1));
         let fill = st.fill.unwrap_or([255, 255, 255]);
         canvas.fill_rect(xs[ci1] + 0.5, ys[ri1] + 0.5, xs[ci2 + 1], ys[ri2 + 1], fill);
     }
@@ -1770,7 +1805,7 @@ fn render_sheet_lines_to_rgba(wb: &Workbook, si: usize, mut rows: Vec<u32>, mut 
     let latin_b = ttf_parser::Face::parse(crate::FONT_LATIN_BOLD, 0).expect("FONT_LATIN_BOLD");
 
     let merge_of = |r: u32, c: u32| -> Option<(u32, u32, u32, u32)> {
-        sh.merges
+        merges
             .iter()
             .find(|&&(a, b, cc, d)| r >= a && r <= cc && c >= b && c <= d)
             .copied()
@@ -1788,14 +1823,14 @@ fn render_sheet_lines_to_rgba(wb: &Workbook, si: usize, mut rows: Vec<u32>, mut 
             } else {
                 (xs[ci], ys[ri], xs[ci + 1], ys[ri + 1], r, c)
             };
-            let Some(cell) = sh.get(src_r, src_c) else { continue };
+            let Some(cell) = cell_at(src_r, src_c) else { continue };
             if matches!(cell.value, Value::Empty) {
                 continue;
             }
-            let sid = sh.style_of(src_r, src_c);
-            let st = wb.styles.get(sid);
+            let sid = style_at(src_r, src_c);
+            let st = styles.get(sid);
             let text = sheetcore::style::format_value_in(
-                wb.date_system,
+                dates,
                 &cell.value,
                 &st.format,
             );
@@ -1856,7 +1891,7 @@ fn render_sheet_lines_to_rgba(wb: &Workbook, si: usize, mut rows: Vec<u32>, mut 
     let clip_all = [0.0, 0.0, px_w as f32, px_h as f32];
     for (ri, &r) in rows.iter().enumerate() {
         for (ci, &c) in cols.iter().enumerate() {
-            let st = wb.styles.get(sh.style_of(r, c));
+            let st = styles.get(style_at(r, c));
             let x0 = xs[ci];
             let x1 = xs[ci + 1];
             let y0 = ys[ri];
@@ -1924,39 +1959,34 @@ impl SheetApp {
     }
 
     fn render_matrix_to_rgba(&self, matrix: &[Vec<(Cell, u16)>], clip: Option<&Clip>) -> (u32, u32, Vec<u8>) {
-        let mut tmp_wb = Workbook::new_blank();
-        let h = matrix.len().clamp(1, 60);
-        let w = matrix.iter().take(h).map(|r| r.len()).max().unwrap_or(1).clamp(1, 30);
-        if let Some(clip) = clip
-            && let Some(layout) = &self.clipboard.clip_outline.picture
-        {
-            tmp_wb.styles = layout.styles.clone();
-            tmp_wb.date_system = layout.dates;
-            let sh = &mut tmp_wb.sheets[0];
-            for (r, &(size, hidden)) in layout.rows.iter().enumerate() {
-                sh.rows.set(r as u32, size);
-                if hidden { sh.hidden_rows.insert(r as u32); }
-            }
-            for (c, &(size, hidden)) in layout.cols.iter().enumerate() {
-                sh.cols.set(c as u32, size);
-                if hidden { sh.hidden_cols.insert(c as u32); }
-            }
+        let h = matrix.len().clamp(1, 60) as u32;
+        let w = matrix.iter().take(h as usize).map(Vec::len).max().unwrap_or(1).clamp(1, 30) as u32;
+        let layout = clip.and(self.clipboard.clip_outline.picture.as_ref());
+        let rows = picture_axis(0..h, 12., |r| {
+            layout.and_then(|l| l.rows.get(r as usize)).copied()
+                .unwrap_or((sheetcore::layout::DEFAULT_ROW_H, false))
+        });
+        let cols = picture_axis(0..w, 16., |c| {
+            layout.and_then(|l| l.cols.get(c as usize)).copied()
+                .unwrap_or((sheetcore::layout::DEFAULT_COL_W, false))
+        });
+        let mut merges = Vec::new();
+        if let Some(clip) = clip && layout.is_some() {
             let (top, left, ..) = clip.rect;
-            sh.merge_ranges(clip.merges.iter().filter_map(|&(r, c, bottom, right)| {
-                (r >= top && c >= left && r - top < h as u32 && c - left < w as u32)
+            merges.extend(clip.merges.iter().filter_map(|&(r, c, bottom, right)| {
+                (r >= top && c >= left && r - top < h && c - left < w)
                     .then(|| (r - top, c - left, bottom - top, right - left))
             }));
-        } else {
-            tmp_wb.styles = self.wb.styles.clone();
-            tmp_wb.date_system = self.wb.date_system;
         }
-        for (i, row) in matrix.iter().take(h).enumerate() {
-            for (j, (cell, sid)) in row.iter().take(w).enumerate() {
-                tmp_wb.sheets[0].set(i as u32, j as u32, cell.clone());
-                tmp_wb.sheets[0].set_style(i as u32, j as u32, *sid);
-            }
-        }
-        render_sheet_rect_to_rgba(&tmp_wb, 0, (0, 0, (h - 1) as u32, (w - 1) as u32))
+        let get = |r: u32, c: u32| matrix.get(r as usize)?.get(c as usize);
+        render_picture_grid(
+            rows, cols,
+            layout.map_or(&self.wb.styles, |l| &l.styles),
+            layout.map_or(self.wb.date_system, |l| l.dates),
+            &merges,
+            |r, c| get(r, c).map(|(cell, _)| std::borrow::Cow::Borrowed(cell)),
+            |r, c| get(r, c).map_or(0, |(_, sid)| *sid),
+        )
     }
 
     fn render_clip_cells_to_rgba(&self, clip: &Clip) -> (u32, u32, Vec<u8>) {
