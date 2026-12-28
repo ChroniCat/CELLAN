@@ -3563,6 +3563,7 @@ mod input_command_gestures {
     fn shape_release_consumes_final_pointer_position_and_creates_one_history_entry() {
         let env = TestEnv::new("input-shape-tail");
         let _session = UiSession::new();
+        let mut persisted = None;
         for joined in [false, true] {
             let mut w = window(&env);
             let path = env.path(&format!("tail-{joined}.xlsx"));
@@ -3583,13 +3584,26 @@ mod input_command_gestures {
             // screen_space keeps the +20px preview in egui. The sheet itself is not moved until release.
             assert_eq!(x(&w), 144.);
             assert_eq!(w.app.undo.depth(), (0, 0));
-            if !joined { w.pointer(last, Primary, None); }
-            w.pointer(last, Primary, Some(false));
+            if !joined {
+                w.pointer(last, Primary, None);
+                w.pointer(last, Primary, Some(false));
+            } else {
+                let _ = w.frame(vec![Event::PointerMoved(last), button(last, false, Modifiers::NONE),
+                    Event::PointerMoved(start)]);
+            }
             w.settle();
             assert!(w.app.interaction.tb_drag.is_none());
             assert_eq!(x(&w), 234., "joined={joined}");
             assert_eq!(w.app.undo.depth(), (1, 0));
             assert!(w.app.wb.dirty);
+            // Template drawing retention has its own contract. Both frame orders
+            // must give the serializer the same geometry and persist identically.
+            let disk = w.ctrl_s_and_reopen(&path);
+            let sh = disk.sheet(0);
+            let saved = sh.textboxes[0].rect_px(&sh.cols, &sh.rows).0;
+            eprintln!("shape release joined={joined}, model={}, reopened={saved}", x(&w));
+            assert_eq!(x(&w), 234.);
+            assert_eq!(*persisted.get_or_insert(saved), saved);
             press(&mut w, Key::Z, CTRL);
             assert_eq!(x(&w), 144.);
             assert_eq!(w.app.undo.depth(), (0, 1));

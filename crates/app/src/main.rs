@@ -9678,6 +9678,10 @@ impl SheetApp {
                 || self.interaction.cell_move_armed.is_some()
                 || self.interaction.fill_drag.is_some()
                 || self.interaction.header_move.is_some()
+                || self.interaction.col_drag.is_some()
+                || self.interaction.row_drag.is_some()
+                || self.interaction.chart_drag.is_some()
+                || self.interaction.pic_drag.is_some()
                 || self.interaction.tb_drag.is_some(),
             has_painter_or_merge_pending: self.clipboard.format_painter.is_some()
                 || self.editor.merge_pending.is_some()
@@ -9835,32 +9839,23 @@ impl SheetApp {
             }
             PreModalAction::CancelActiveDrag => {
                 self.sync_alt_chord_on_bypass(&snap);
-                if let Some(d) = self.interaction.tb_drag.take() {
-                    self.wb.preview_sheet_textboxes_transient(self.sheet_idx, d.before);
-                    self.interaction.tb_align_guides.clear();
-                    self.interaction.layout_drag_target = None;
-                    self.clear_grid_press();
-                    if ctx.input(|i| i.pointer.any_down()) {
-                        self.interaction.drag_cancelled_until_release = true;
-                    }
-                    self.status = "已取消形状调整".into();
-                    return;
-                }
-                let msg = if self.interaction.cell_move.is_some() || self.interaction.cell_move_armed.is_some() {
+                let msg = if self.interaction.tb_drag.is_some() {
+                    "已取消形状调整"
+                } else if self.interaction.chart_drag.is_some() {
+                    "已取消图表调整"
+                } else if self.interaction.pic_drag.is_some() {
+                    "已取消图片调整"
+                } else if self.interaction.row_drag.is_some() || self.interaction.col_drag.is_some() {
+                    "已取消行高或列宽调整"
+                } else if self.interaction.cell_move.is_some() || self.interaction.cell_move_armed.is_some() {
                     "已取消移动单元格"
                 } else if self.interaction.fill_drag.is_some() {
                     "已取消自动填充"
                 } else {
                     "已取消移动行/列"
                 };
-                self.interaction.cell_move = None;
-                self.interaction.cell_move_armed = None;
-                self.interaction.fill_drag = None;
-                self.interaction.header_move = None;
-                self.clear_grid_press();
-                if ctx.input(|i| i.pointer.any_down()) {
-                    self.interaction.drag_cancelled_until_release = true;
-                }
+                self.cancel_layout_drags();
+                self.interaction.drag_cancelled_until_release = ctx.input(|i| i.pointer.any_down());
                 self.status = msg.into();
                 return;
             }

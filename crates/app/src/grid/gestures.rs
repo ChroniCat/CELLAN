@@ -752,6 +752,7 @@ impl SheetApp {
                 }
             }
             if resp.drag_started()
+                && !self.interaction.drag_cancelled_until_release
                 && !header_ref_done
                 && !editing_formula
                 && self.interaction.chart_drag.is_none()
@@ -1104,7 +1105,7 @@ impl SheetApp {
                     egui::CursorIcon::ResizeVertical
                 });
                 let base = if columns { &base_cols } else { &base_rows };
-                let pointer = ctx.pointer_interact_pos();
+                let pointer = ctx.input(primary_release).map(|(p, _)| p).or_else(|| ctx.pointer_interact_pos());
                 self.preview_axis_drag(columns, base, pointer);
                 if ctx.input(|i| i.pointer.any_down()) {
                     let grid_pal = self.effective_grid_palette();

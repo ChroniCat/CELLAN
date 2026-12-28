@@ -1668,13 +1668,13 @@ impl SheetApp {
             if self.interaction.tb_insert {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
             }
-            let (shift_down, alt_down, ctrl_down) = ctx.input(|i| {
-                (
-                    i.modifiers.shift,
-                    i.modifiers.alt,
-                    i.modifiers.ctrl || i.modifiers.command,
-                )
-            });
+            let can_begin = !self.interaction.drag_cancelled_until_release && resp.drag_started();
+            let released = ctx.input(primary_release);
+            let drag_pos = released.map(|(p, _)| p).or_else(|| resp.interact_pointer_pos());
+            let modifiers = released.map(|(_, mods)| mods).unwrap_or_else(|| ctx.input(|i| i.modifiers));
+            let (shift_down, alt_down, ctrl_down) = (
+                modifiers.shift, modifiers.alt, modifiers.ctrl || modifiers.command,
+            );
 
             // 0) 右键命中图表或浮动图片（按 z-order 优先于形状与单元格）→ 打开专属右键菜单
             if resp.secondary_clicked() && !chart_ui_consumed {
@@ -1739,7 +1739,7 @@ impl SheetApp {
 
             // 2) 开始拖拽（使用 press_origin 确保小手柄永不因拖拽阈值漏抓；
             //    先只读命中测试再克隆 textboxes，常规单元格框选零拷贝！）
-            if resp.drag_started() && !chart_ui_consumed && self.interaction.tb_inline_edit.is_none() {
+            if can_begin && !chart_ui_consumed && self.interaction.tb_inline_edit.is_none() {
                 if let Some(start_pos) =
                     ctx.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
                 {
@@ -1915,10 +1915,8 @@ impl SheetApp {
             // 3) 拖拽进行中（仅维护被拖动形状的轻量覆盖表，避免每帧整表 Vec<TextBox> 深拷贝；
             //    且智能对齐仅扫描视口内可见形状）
             let drag_preview_id = egui::Id::new(("tb_drag_preview", self.doc_uid, self.sheet_idx));
-            if resp.dragged() {
-                if let (Some(mut d), Some(pos)) =
-                    (self.interaction.tb_drag.take(), resp.interact_pointer_pos())
-                {
+            if resp.dragged() || resp.drag_stopped() {
+                if let Some(pos) = drag_pos && let Some(mut d) = self.interaction.tb_drag.take() {
                     if !d.screen_space {
                         let sp = egui::pos2(pos.x - base_x, pos.y - base_y);
                         self.tb_drag_update(&mut d, sp);
@@ -2312,11 +2310,9 @@ impl SheetApp {
                     }
                 }
             }
-        }
 
-        // 图表拖动 / 缩放（手柄优先，其次拖图表本体；松手写入可撤销历史）
-        if !readonly {
-            if resp.drag_started() && !chart_ui_consumed && self.interaction.tb_drag.is_none() {
+            // 图表拖动 / 缩放（手柄优先，其次拖图表本体；松手写入可撤销历史）
+            if can_begin && !chart_ui_consumed && self.interaction.tb_drag.is_none() {
                 if let Some(pos) = ctx.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
                     && !matches!(view.top_object(self.wb.sheet(self.sheet_idx),pos), Some((false,_))) {
                     let sh = self.wb.sheet(self.sheet_idx);
@@ -2379,10 +2375,7 @@ impl SheetApp {
                 }
             }
             if resp.dragged() || resp.drag_stopped() {
-                if let (Some(d), Some(pos)) = (self.interaction.chart_drag.clone(), resp.interact_pointer_pos()) {
-                    let modifiers = ctx.input(|i| i.modifiers);
-                    let shift_down = modifiers.shift;
-                    let alt_down = modifiers.alt;
+                if let (Some(d), Some(pos)) = (self.interaction.chart_drag.clone(), drag_pos) {
                     let z = view.zoom.max(0.05);
                     let min_w = (sheetcore::charts::MIN_CHART_W_EMU as f32
                         / sheetcore::charts::EMU_PER_PX as f32)
@@ -2676,7 +2669,7 @@ impl SheetApp {
             }
 
             // 图片拖动 / 缩放（先只读命中测试再按需仅克隆命中的单张图片；常规单元格框选零拷贝！）
-            if resp.drag_started() && !chart_ui_consumed && self.interaction.chart_drag.is_none() && self.interaction.tb_drag.is_none() {
+            if can_begin && !chart_ui_consumed && self.interaction.chart_drag.is_none() && self.interaction.tb_drag.is_none() {
                 if let Some(pos) = ctx.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) {
                     let hit = hit_test_picture_drag(
                         &self.wb.sheet(self.sheet_idx).pictures,
@@ -2714,7 +2707,7 @@ impl SheetApp {
                 }
             }
             if resp.dragged() || resp.drag_stopped() {
-                if let (Some(d), Some(pos)) = (self.interaction.pic_drag.as_ref(), resp.interact_pointer_pos()) {
+                if let (Some(d), Some(pos)) = (self.interaction.pic_drag.as_ref(), drag_pos) {
                     let dx = pos.x - d.start.x;
                     let dy = pos.y - d.start.y;
                     let (mut x0, mut y0, mut x1, mut y1) = d.rect;
