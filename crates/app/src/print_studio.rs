@@ -223,6 +223,9 @@ pub(crate) struct PrintStudioState {
     pub last_wm_header_rect: Option<(Rect, Rect)>,
     #[cfg(test)]
     pub last_page_setup_btn_rect: Option<(Rect, Rect)>,
+
+    #[cfg(test)]
+    pub preview_test_print_calls: Option<usize>,
 }
 
 impl Default for PrintStudioState {
@@ -253,6 +256,9 @@ impl Default for PrintStudioState {
             last_wm_header_rect: None,
             #[cfg(test)]
             last_page_setup_btn_rect: None,
+
+            #[cfg(test)]
+            preview_test_print_calls: None,
         }
     }
 }
@@ -1268,6 +1274,8 @@ impl SheetApp {
 
     /// 驱动可能在等一台没有响应的打印机，先在后台取得它的设置，再由 [`Self::poll_system_print`] 打开对话框。
     fn system_print(&mut self) {
+        #[cfg(test)]
+        assert!(self.print_studio.preview_test_print_calls.is_none(), "unexpected system print");
         self.prepare_system_print(native_print::prepare_print_dialog);
     }
 
@@ -1374,6 +1382,11 @@ impl SheetApp {
 
     /// 原生 Windows GDI 硬件矢量打印（支持当前工作表 / 整个工作簿 / 选区 + 非连续页码 + 双面/逐份/黑白）
     pub(crate) fn print_to_printer_native(&mut self) {
+        #[cfg(test)]
+        if let Some(calls) = &mut self.print_studio.preview_test_print_calls {
+            *calls += 1;
+            return;
+        }
         if self.app.bg_print_rx.is_some() || !print_values_ready(self) {
             return;
         }

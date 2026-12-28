@@ -4112,3 +4112,284 @@ fn joining_and_deferred_copies_never_persist_a_provisional_pivot_definition() {
         assert_eq!(disk.sheet(1).value(5, 12), Value::Number(731.));
     }
 }
+
+mod slicer_input_regressions {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Shape, pos2, vec2};
+    use sheetcore::{Workbook, xlsx};
+    use std::time::{Duration, Instant};
+
+    type Draw = fn(&mut SheetApp, &egui::Context);
+
+    fn settle(app: &mut SheetApp) {
+        let until = Instant::now() + Duration::from_secs(25);
+        while app.pivot_ui.bg_rx.is_some() || app.pivot_ui.bg_filter_pages_rx.is_some()
+            || app.pivot_ui.bg_drill_rx.is_some() || app.has_pending_save()
+        {
+            app.poll_pivot_model_bg();
+            app.poll_save();
+            assert!(Instant::now() < until, "{}", app.status);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn books(env: &TestEnv, east_only: bool) -> (egui::Context, Box<SheetApp>) {
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        crate::install_fonts(&ctx);
+        app.doc.collab.auto_share = false;
+        app.app.autosave = false;
+        app.app.prefs.backup_enabled = false;
+        app.app.prefs.autorecover = false;
+        app.app.prefs.local_history = false;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.workspace.detached_canvas = false;
+        assert!(app.net.is_none());
+        app.wb.sheets.truncate(1);
+        let s = app.wb.sheet_mut(0);
+        s.name = "Data".into();
+        for (col, name) in ["Region", "Item", "Amount"].into_iter().enumerate() {
+            s.set(0, col as u32, text(name));
+        }
+        for (row, region, amount) in [(1, "East", 100.), (2, "West", 200.)] {
+            s.set(row, 0, text(region));
+            s.set(row, 1, text("Pen"));
+            s.set(row, 2, number(amount));
+        }
+        let source_id = s.identity;
+        app.wb.sheets.push(Sheet::new("Report"));
+        app.sheet_idx = 1;
+        for (name, x) in [("Host", 0), ("Another", 3)] {
+            let spec = PivotSpec2 {
+                source: (0, 0, 2, 2), rows: vec![AxisField::plain(1)], cols: vec![],
+                values: vec![ValueField { col: 2, agg: Agg::Sum, label: None, show_as: ShowAs::Normal, base: None }],
+                filters: if east_only && x == 3 {
+                    vec![FilterField { col: 0, keep: vec!["East".into()] }]
+                } else { Vec::new() },
+                layout: Default::default(),
+            };
+            let mut p = PivotTableModel::new(name.into(), "Data".into(), Some(source_id), 1, (0, x), spec);
+            p.options.auto_refresh = false;
+            p.options.auto_expand_source = false;
+            p.ensure_ext_synced();
+            if x == 0 {
+                p.options.slicers.push(PivotSlicerSpec {
+                    id: next_pivot_id(), col: 0, title: "Region".into(), pos: [160., 160.],
+                    ..Default::default()
+                });
+            }
+            let id = p.id;
+            app.wb.pivots.push(p);
+            assert!(app.recompute_pivot_by_id_checked(id, "seed", false), "{}", app.status);
+            settle(&mut app);
+        }
+        app.sel = (1, 0);
+        app.sel_end = app.sel;
+        assert_eq!(app.undo.depth(), (0, 0));
+        (ctx, app)
+    }
+
+    fn frame(app: &mut SheetApp, ctx: &egui::Context, draw: Draw, events: Vec<Event>) -> egui::FullOutput {
+        ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1800., 1300.))),
+            events, ..Default::default()
+        }, |ctx| draw(app, ctx))
+    }
+
+    fn quiet(app: &mut SheetApp, ctx: &egui::Context, draw: Draw) -> egui::FullOutput {
+        for _ in 0..5 { let _ = frame(app, ctx, draw, vec![]); }
+        frame(app, ctx, draw, vec![])
+    }
+
+    fn mouse(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE }
+    }
+
+    fn click(app: &mut SheetApp, ctx: &egui::Context, draw: Draw, pos: Pos2) {
+        let _ = frame(app, ctx, draw, vec![Event::PointerMoved(pos)]);
+        for down in [true, false] { let _ = frame(app, ctx, draw, vec![mouse(pos, down)]); }
+    }
+
+    fn label(app: &mut SheetApp, ctx: &egui::Context, draw: Draw, zh: &str, en: &str) {
+        fn find(shape: &Shape, zh: &str, en: &str) -> Option<Pos2> {
+            match shape {
+                Shape::Text(t) if t.galley.text() == zh || t.galley.text() == en =>
+                    Some(t.pos + t.galley.size() * 0.5),
+                Shape::Vec(v) => v.iter().find_map(|s| find(s, zh, en)),
+                _ => None,
+            }
+        }
+        let out = quiet(app, ctx, draw);
+        let pos = out.shapes.iter().find_map(|s| find(&s.shape, zh, en))
+            .unwrap_or_else(|| panic!("missing control {zh} / {en}"));
+        click(app, ctx, draw, pos);
+    }
+
+    fn visible(right: f32) -> Rect {
+        Rect::from_min_max(pos2(100., 100.), pos2(right, 600.))
+    }
+
+    fn drag(app: &mut SheetApp, ctx: &egui::Context, from: f32, to: f32) {
+        let draw = SheetApp::draw_modern_pivot_slicers;
+        let _ = quiet(app, ctx, draw);
+        let (start, end) = (pos2(from, 174.), pos2(to, 174.));
+        let _ = frame(app, ctx, draw, vec![Event::PointerMoved(start)]);
+        let _ = frame(app, ctx, draw, vec![mouse(start, true)]);
+        let _ = frame(app, ctx, draw, vec![Event::PointerMoved(end)]);
+        assert!(app.pivot_ui.slicer_drag_before.is_some());
+        assert_eq!(app.wb.pivots[0].options.slicers[0].pos, [to - 24., 160.]);
+        let _ = frame(app, ctx, draw, vec![mouse(end, false)]);
+        let _ = quiet(app, ctx, draw);
+        assert!(app.pivot_ui.slicer_drag_before.is_none());
+    }
+
+    fn verify_amount(book: &Workbook, east_only: bool) {
+        let p = book.pivots.iter().find(|p| p.name == "Another").unwrap();
+        let expected = Value::Number(if east_only { 100. } else { 300. });
+        let rows = if east_only { 1 } else { 2 };
+        let keep = slicer_ui::slicer_active_keep(p, 0);
+        if east_only { assert_eq!(keep, ["East"]); } else { assert!(keep.is_empty()); }
+        let report = book.sheet(p.target_sheet);
+        assert_eq!(report.value(p.rect.2, p.rect.3), expected);
+        let title = report.value(0, 4);
+        if east_only {
+            assert_eq!(title, Value::Text("East".into()));
+        } else {
+            assert!(matches!(title, Value::Text(t) if matches!(t.as_ref(), "(全部)" | "(All)")));
+        }
+        let computed = compute_table_with_styles(book.sheet(0), &book.styles, p);
+        assert_eq!(computed.meta.matched_row_count, rows);
+        assert_eq!(p.last_meta.matched_row_count, rows);
+        assert_eq!(computed.grid.rows.last().and_then(|r| r.last()), Some(&expected));
+    }
+
+    #[test]
+    fn releasing_outside_grid_does_not_restore_another_reports_old_filter_on_undo() {
+        let env = TestEnv::new("input-slicer-offscreen");
+        for dest in [350., 850.] {
+            let (ctx, mut app) = books(&env, true);
+            verify_amount(&app.wb, true);
+            let other = app.wb.pivots[1].id;
+            app.pivot_ui.last_grid_origin = Some((0., 0., 1., visible(700.)));
+            drag(&mut app, &ctx, 184., dest);
+            let first = app.wb.pivots[0].options.slicers[0].pos;
+            let first_depth = app.undo.depth().0;
+            let restored = first == [160., 160.];
+            if restored {
+                assert!(dest > 700., "an in-grid drag must commit");
+            } else {
+                assert_eq!(first, [dest - 24., 160.]);
+            }
+            verify_amount(&app.wb, true);
+            app.sel = (3, 3);
+            app.sel_end = app.sel;
+            app.pivot_ui.active_pivot_id = Some(other);
+            assert!(app.run_pivot_command("PivotClearFilters"));
+            settle(&mut app);
+            verify_amount(&app.wb, false);
+            assert_eq!(app.undo.depth(), (first_depth + 1, 0));
+            app.pivot_ui.last_grid_origin = Some((0., 0., 1., visible(1400.)));
+            let start = first[0] + 24.;
+            drag(&mut app, &ctx, start, start + 90.);
+            assert_eq!(app.wb.pivots[0].options.slicers[0].pos[0], first[0] + 90.);
+            assert_eq!(app.undo.depth(), (first_depth + 2, 0));
+            assert!(app.apply_undo(false));
+            settle(&mut app);
+            assert_eq!(app.undo.depth(), (first_depth + 1, 1));
+            assert_eq!(app.wb.pivots[0].options.slicers[0].pos, first);
+            verify_amount(&app.wb, false);
+            let path = env.path(&format!("released-{dest}.xlsx"));
+            xlsx::save_atomic(&path, &app.wb).unwrap();
+            verify_amount(&xlsx::load(&path).unwrap(), false);
+            // Even when an earlier fix prevents the old model leaking, a retained drag still needs an undo.
+            assert_eq!(first_depth, usize::from(!restored));
+            assert!(app.apply_undo(false));
+            settle(&mut app);
+            verify_amount(&app.wb, true);
+            if !restored {
+                assert!(app.apply_undo(false));
+                assert_eq!(app.wb.pivots[0].options.slicers[0].pos, [160., 160.]);
+            }
+        }
+    }
+
+    #[test]
+    fn half_zoom_clipping_agrees_with_the_actual_slicer_card_width() {
+        let env = TestEnv::new("input-slicer-half-zoom");
+        let (ctx, mut app) = books(&env, false);
+        let p = &app.wb.pivots[0];
+        let area = egui::Id::new(("modern_slicer", p.id, p.options.slicers[0].id));
+        let draw = SheetApp::draw_modern_pivot_slicers;
+        let grid = visible(700.);
+        app.pivot_ui.last_grid_origin = Some((100., 100., 0.5, grid));
+        let _ = quiet(&mut app, &ctx, draw);
+        let actual_width = ctx.memory(|m| m.area_rect(area)).unwrap().width();
+        assert!(actual_width > 0.);
+        for ox in [-90., -110., -240.] {
+            let left = ox + 160. * 0.5;
+            app.pivot_ui.last_grid_origin = Some((ox, 100., 0.5, grid));
+            let _ = quiet(&mut app, &ctx, draw);
+            assert_eq!(app.pivot_ui.last_slicer_rendered_rows > 0, left + actual_width > grid.left(),
+                "ox={ox} left={left} width={actual_width}");
+            assert!(app.pivot_ui.slicer_drag_before.is_none());
+            assert_eq!(app.undo.depth(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn connection_child_returns_to_the_same_unsaved_slicer_title() {
+        let env = TestEnv::new("input-slicer-settings");
+        for mode in ["direct", "cancel", "accept", "close"] {
+            let (ctx, mut app) = books(&env, false);
+            let host = app.wb.pivots[0].id;
+            let sid = app.wb.pivots[0].options.slicers[0].id;
+            let draw = SheetApp::draw_modern_pivot_slicers;
+            let _ = quiet(&mut app, &ctx, draw);
+            click(&mut app, &ctx, draw, pos2(349., 175.));
+            assert!(app.pivot_ui.slicer_settings_dialog.is_some());
+            let parent = SheetApp::draw_pivot_slicer_settings_dialog;
+            label(&mut app, &ctx, parent, "Region", "Region");
+            let _ = frame(&mut app, &ctx, parent, vec![Event::Text("Revised".into())]);
+            assert_eq!(app.pivot_ui.slicer_settings_dialog.as_ref().unwrap().title, "Revised");
+            assert_eq!(app.wb.pivots[0].options.slicers[0].title, "Region");
+            if mode != "direct" {
+                label(&mut app, &ctx, parent, "管理报表连接…", "Manage Report Connections…");
+                let child = SheetApp::draw_pivot_report_connections_dialog;
+                let _ = quiet(&mut app, &ctx, child);
+                let dlg = app.pivot_ui.report_connections_dialog.as_ref().unwrap();
+                assert_eq!((dlg.host_pivot_id, dlg.slicer_id), (host, sid));
+                match mode {
+                    "accept" => label(&mut app, &ctx, child, "确定", "OK"),
+                    "cancel" => label(&mut app, &ctx, child, "取消", "Cancel"),
+                    _ => {
+                        let caption = if crate::i18n::is_en() {
+                            format!("Report Connections ({})", dlg.slicer_title)
+                        } else {
+                            format!("报表连接（{}）", dlg.slicer_title)
+                        };
+                        let id = egui::Id::new(("dlgwin", &caption)).with("close");
+                        let pos = ctx.read_response(id).expect("title-bar close button").rect.center();
+                        click(&mut app, &ctx, child, pos);
+                    }
+                }
+                settle(&mut app);
+                assert!(app.pivot_ui.report_connections_dialog.is_none());
+                let _ = quiet(&mut app, &ctx, parent);
+                let restored = app.pivot_ui.slicer_settings_dialog.as_ref().expect("settings draft lost");
+                assert_eq!((restored.pivot_id, restored.slicer_id), (host, sid));
+                assert_eq!(restored.title, "Revised");
+                assert_eq!(app.wb.pivots[0].options.slicers[0].title, "Region");
+            }
+            let depth = app.undo.depth().0;
+            label(&mut app, &ctx, parent, "确定", "OK");
+            settle(&mut app);
+            assert!(app.pivot_ui.slicer_settings_dialog.is_none());
+            assert_eq!(app.wb.pivots[0].options.slicers[0].title, "Revised");
+            assert_eq!(app.undo.depth(), (depth + 1, 0));
+            assert!(app.apply_undo(false));
+            assert_eq!(app.wb.pivots[0].options.slicers[0].title, "Region");
+        }
+    }
+}

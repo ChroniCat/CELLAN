@@ -2563,3 +2563,72 @@ mod stagger_tests {
         recovery::remove_for_doc(app.doc_uid);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn restored_workbook_uses_its_saved_visible_target_before_the_first_edit() {
+    use sheetcore::{Cell, Value, model::{Sheet, SheetVisibility}, xlsx};
+    let env = crate::test_env::TestEnv::new("restore-visible-target");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (n, (first, active)) in [
+        (SheetVisibility::Visible, 0usize), (SheetVisibility::Visible, 1),
+        (SheetVisibility::Hidden, 1), (SheetVisibility::VeryHidden, 1),
+    ].into_iter().enumerate() {
+        let ctx = egui::Context::default();
+        let mut a = SheetApp::new_with_context(&ctx, None);
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a.app.autosave = false;
+        a.app.prefs.autorecover = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.local_history = false;
+        a.app.prefs.name_onboarded = true;
+        a.doc.collab.auto_share = false;
+        let mut book = Workbook::new_blank();
+        book.sheets.push(Sheet::new("Public"));
+        book.sheet_mut(0).set_visibility(first);
+        book.active_sheet = Some(active);
+        book.active_sheet_dirty = true;
+        for (si, value) in [(0, 11.), (1, 22.)] {
+            book.sheet_mut(si).set(0, 0, Cell { value: Value::Number(value), formula: None });
+        }
+        let entry = recovery::build_entry(2700 + n as u64, "restore-view", None, false);
+        recovery::write_recovery_snapshot(&entry, &book).unwrap();
+        let source = xlsx::load(&entry.snapshot_path()).unwrap();
+        assert_eq!(source.active_sheet.unwrap_or(0), active);
+        assert_eq!(source.sheet(0).is_hidden(), first != SheetVisibility::Visible);
+        assert_eq!(source.sheet(0).very_hidden, first == SheetVisibility::VeryHidden);
+        let pending = PendingRestore::start(entry, None, ctx.clone()).unwrap();
+        let intended = pending.uid;
+        a.app.recovery_open = Some(pending);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while a.app.recovery_open.is_some() {
+            assert!(std::time::Instant::now() < deadline, "{}", a.status);
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            a.poll_restore();
+        }
+        let check = |app: &SheetApp| {
+            assert_eq!(app.doc_uid, intended, "{}", app.status);
+            assert_eq!(app.sheet_idx, active, "{first:?}");
+            assert!(!app.wb.sheet(app.sheet_idx).is_hidden());
+            assert_eq!(app.wb.sheet(app.sheet_idx).value(0, 0), Value::Number([11., 22.][active]));
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(11.));
+            assert_eq!(app.wb.sheet(0).is_hidden(), source.sheet(0).is_hidden());
+        };
+        check(&a);
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 800.))),
+            ..Default::default()
+        }, |ctx| eframe::App::update(&mut *a, ctx, &mut frame));
+        check(&a);
+        assert!(a.wb.dirty);
+        assert_eq!(a.sel, (0, 0));
+        a.begin_edit(Some("33".into()));
+        assert!(a.commit_edit(None), "{}", a.status);
+        assert_eq!(a.wb.sheet(active).value(0, 0), Value::Number(33.));
+        assert_eq!(a.wb.sheet(1 - active).value(0, 0), Value::Number([22., 11.][active]));
+        assert!(a.apply_undo(false));
+        check(&a);
+    }
+}

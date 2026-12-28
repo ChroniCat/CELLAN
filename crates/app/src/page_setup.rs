@@ -492,6 +492,11 @@ impl SheetApp {
 
     /// 系统打印机列表：使用 Win32 `winspool.drv` 原生接口在后台异步快速枚举，不阻塞界面线程，不拉起 PowerShell。
     pub(super) fn refresh_printers(&mut self) {
+        #[cfg(test)]
+        if self.print_studio.preview_test_print_calls.is_some() {
+            self.print_studio.printers_requested = true;
+            return;
+        }
         if self.app.bg_printers_rx.is_some() {
             return;
         }
@@ -3676,5 +3681,124 @@ mod tests {
             ctx.data(|d| d.get_temp::<u8>(egui::Id::new(PAGE_SETUP_TAB_ID))),
             Some(3)
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn picking_print_area_returns_the_complete_original_multiselection() {
+    use crate::i18n::{self, AppLang};
+    use egui::{Event, Modifiers, PointerButton};
+    use sheetcore::{Cell, Sheet, Value, xlsx};
+
+    struct Lang(AppLang);
+    impl Drop for Lang {
+        fn drop(&mut self) { i18n::set_current_lang(self.0); }
+    }
+
+    let env = crate::test_env::TestEnv::new("print-pick-multiselect");
+    let _lang = Lang(i18n::current_lang());
+    env.sc("SC_AUTO_SHARE", "0");
+    for ctrl in [false, true] {
+        for apply in [false, true] {
+            let ctx = egui::Context::default();
+            let mut a = SheetApp::new_with_context(&ctx, None);
+            i18n::set_current_lang(AppLang::ZhCn);
+            a.print_studio.printers_requested = true;
+            a.app.autosave = false;
+            a.app.prefs.autorecover = false;
+            a.app.prefs.backup_enabled = false;
+            a.doc.collab.auto_share = false;
+            a.wb.sheet_mut(0).name = "Sales".into();
+            a.wb.sheets.push(Sheet::new("Other"));
+            for r in [0, 20, 22, 31, 139] {
+                a.wb.sheet_mut(0).set(r, 0, Cell { value: Value::Number(100. + r as f64), formula: None });
+            }
+            let mut time = 0.;
+            let mut frame = |a: &mut SheetApp, events, modifiers| {
+                time += 0.07;
+                ctx.run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1380., 945.))),
+                    events, time: Some(time), modifiers, ..Default::default()
+                }, |c| {
+                    ui_kit::reset_dialog_blocking(c);
+                    egui::CentralPanel::default().show(c, |ui| a.draw_grid(ui, c));
+                    a.page_setup_dialog(c);
+                })
+            };
+            let none = Modifiers::NONE;
+            let ctl = Modifiers { ctrl: true, command: true, ..Default::default() };
+            macro_rules! click {
+                ($p:expr, $mods:expr) => {{
+                    let pos = $p;
+                    let modifiers = $mods;
+                    let _ = frame(&mut a, vec![Event::PointerMoved(pos)], modifiers);
+                    for pressed in [true, false] {
+                        let _ = frame(&mut a, vec![Event::PointerMoved(pos), Event::PointerButton {
+                            pos, button: PointerButton::Primary, pressed, modifiers,
+                        }], modifiers);
+                    }
+                    let _ = frame(&mut a, vec![], none);
+                }};
+            }
+            macro_rules! button {
+                ($s:expr) => {{
+                    for _ in 0..4 {
+                        let _ = frame(&mut a, vec![], none);
+                    }
+                    let out = frame(&mut a, vec![], none);
+                    let pos = out.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == $s
+                            && s.clip_rect.intersects(t.visual_bounding_rect()) =>
+                            Some(t.pos + t.galley.size() * 0.5),
+                        _ => None,
+                    }).unwrap_or_else(|| panic!("missing {}", $s));
+                    click!(pos, none);
+                }};
+            }
+            let cell = |a: &SheetApp, row, col| {
+                let hit = a.interaction.last_grid_hit.as_ref().unwrap();
+                let sh = a.wb.sheet(0);
+                let pos = hit.rect.min + hit.header + Vec2::new(
+                    sh.cols.pos(col) + sh.cols.size(col) * 0.5,
+                    sh.rows.pos(row) + sh.rows.size(row) * 0.5,
+                );
+                assert_eq!(a.grid_cell_at_pos(pos), Some((row, col)));
+                pos
+            };
+            for _ in 0..5 {
+                let _ = frame(&mut a, vec![], none);
+            }
+            click!(cell(&a, 20, 1), none);
+            click!(cell(&a, 22, 3), ctl);
+            let before = (a.sel, a.sel_end, a.doc.view.extra_sel.clone(), a.sel_rects());
+            assert_eq!(before.3, vec![(20, 1, 20, 1), (22, 3, 22, 3)]);
+            let preserved = |a: &SheetApp| {
+                assert_eq!((a.sel, a.sel_end, a.doc.view.extra_sel.clone(), a.sel_rects()),
+                    before, "Ctrl={ctrl} apply={apply}");
+            };
+            a.open_page_setup();
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new(PAGE_SETUP_TAB_ID), 3u8));
+            button!("拾取");
+            assert!(a.dialogs.page_setup.ui.picking.is_some());
+            click!(cell(&a, 31, 4), if ctrl { ctl } else { none });
+            let area = Some((31, 4, 31, 4));
+            assert!(a.dialogs.page_setup.ui.picking.is_none());
+            assert_eq!(a.dialogs.page_setup.page_setup_draft.print_area, area);
+            assert_eq!(a.wb.sheet(0).page.print_area, None);
+            assert_eq!(a.undo.depth(), (0, 0));
+            preserved(&a);
+            button!(if apply { "确定" } else { "取消" });
+            assert!(!a.dialogs.page_setup.page_setup_open);
+            preserved(&a);
+            let expected = if apply { area } else { None };
+            assert_eq!(a.wb.sheet(0).page.print_area, expected);
+            assert_eq!(a.undo.depth(), (if apply { 1 } else { 0 }, 0));
+            let path = env.path(&format!("pick-{ctrl}-{apply}.xlsx"));
+            xlsx::save_atomic(&path, &a.wb).unwrap();
+            let disk = xlsx::load(&path).unwrap();
+            assert_eq!(disk.sheet(0).page.print_area, expected);
+            assert_eq!(disk.sheet(1).page.print_area, None);
+        }
     }
 }

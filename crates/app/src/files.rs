@@ -1270,3 +1270,62 @@ mod tests {
         assert!(leftovers.is_empty(), "L6: temp files leaked: {leftovers:?}");
     }
 }
+
+#[cfg(test)]
+#[test]
+fn file_tree_enter_uses_the_selection_at_the_key_in_event_order() {
+    use eframe::egui::{Event, Key, Modifiers};
+    use sheetcore::{Cell, Value, Workbook, xlsx};
+    let env = crate::test_env::TestEnv::new("file-tree-enter-order");
+    let dir = env.path("files");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, value) in [("A.xlsx", 14.), ("B.xlsx", 78.)] {
+        let mut book = Workbook::new_blank();
+        book.sheet_mut(0).set(0, 0, Cell { value: Value::Number(value), formula: None });
+        xlsx::save_atomic(&dir.join(name), &book).unwrap();
+    }
+    let flat: Vec<_> = read_dir_entries(&dir).unwrap().iter()
+        .map(|item| (item.path.clone(), item.is_dir)).collect();
+    assert_eq!(flat, vec![(dir.join("A.xlsx"), false), (dir.join("B.xlsx"), false)]);
+    let down = Key::ArrowDown;
+    let enter = Key::Enter;
+    for (case, from, steps, target) in [
+        ("split", Some(0usize), vec![vec![down], vec![enter]], 1usize),
+        ("reverse", Some(0), vec![vec![enter, down]], 0),
+        ("together", Some(0), vec![vec![down, enter]], 1),
+        ("empty", None, vec![vec![down, enter]], 0),
+        ("up", Some(1), vec![vec![Key::ArrowUp, enter]], 0),
+    ] {
+        let ctx = egui::Context::default();
+        // FileTree::new also enumerates the machine's quick-access folders.
+        // Supply its in-memory state explicitly so only the two fixture files participate.
+        let (tx, rx) = channel();
+        let mut tree = FileTree {
+            roots: vec![], children: HashMap::new(), expanded: HashSet::new(),
+            loading: HashSet::new(), requests: None, pending_location: None,
+            roots_to_probe: vec![], probes: HashSet::new(), tx, rx, quick_rx: None,
+            error: None, manual: String::new(), filter: String::new(), current: None,
+            recent: vec![], quick: vec![], selected: from.map(|i| flat[i].0.clone()), started: true,
+        };
+        let mut opened = None;
+        for keys in std::iter::once(vec![]).chain(steps) {
+            assert!(opened.is_none(), "{case}: opened before Enter");
+            let mut events = vec![Event::PointerMoved(egui::pos2(80., 80.))];
+            for key in keys {
+                events.push(Event::Key {
+                    key, physical_key: Some(key), pressed: true, repeat: false,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| tree.keys(ui, &flat, &mut opened));
+            });
+        }
+        assert_eq!(opened.as_ref(), Some(&flat[target].0), "{case}");
+        if case != "reverse" {
+            assert_eq!(tree.selected, opened, "{case}");
+        }
+        let book = xlsx::load(&opened.unwrap()).unwrap();
+        assert_eq!(book.sheet(0).value(0, 0), Value::Number([14., 78.][target]), "{case}");
+    }
+}
