@@ -475,7 +475,7 @@ impl SheetApp {
     pub(super) fn cancel_page_setup(&mut self) {
         let old_sheet_id = self.dialogs.page_setup.page_setup_sheet;
         if let Some(pick) = self.dialogs.page_setup.ui.picking.take() {
-            pick.original.restore_in(self, old_sheet_id);
+            self.restore_grid_selection_in(pick.original, old_sheet_id);
         }
         self.dialogs.page_setup.ui.synced = false;
         self.dialogs.page_setup.page_setup_open = false;
@@ -588,7 +588,7 @@ impl SheetApp {
         }
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if cancel_pick || !bar_open || esc {
-            pick.original.restore(self);
+            self.restore_grid_selection(pick.original);
             ctx.data_mut(|d| d.insert_temp(tab_id, pick.return_tab));
             return;
         }
@@ -612,7 +612,7 @@ impl SheetApp {
                     self.dialogs.page_setup.ui.title_cols_err = None;
                 }
             }
-            pick.original.restore(self);
+            self.restore_grid_selection(pick.original);
             ctx.data_mut(|d| d.insert_temp(tab_id, pick.return_tab));
             return;
         }
@@ -628,7 +628,7 @@ impl SheetApp {
         if self.wb.sheet(self.sheet_idx).identity != self.dialogs.page_setup.page_setup_sheet {
             let old_sheet_id = self.dialogs.page_setup.page_setup_sheet;
             if let Some(pick) = self.dialogs.page_setup.ui.picking.take() {
-                pick.original.restore_in(self, old_sheet_id);
+                self.restore_grid_selection_in(pick.original, old_sheet_id);
             }
             self.dialogs.page_setup.ui.synced = false;
             self.dialogs.page_setup.page_setup_open = false;

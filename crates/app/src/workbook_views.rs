@@ -64,26 +64,6 @@ impl WindowReturn {
     pub(crate) fn matches(&self, app: &SheetApp, buf: &str) -> bool {
         app.workspace.workbook_windows.iter().any(|w| self.owns(w, buf))
     }
-
-    pub(crate) fn finish(self, app: &mut SheetApp, buf: &str, retry: bool) {
-        if let Some(w) = app.workspace.workbook_windows.iter_mut().find(|w| self.owns(w, buf)) {
-            w.notice.clear();
-            w.focus_input = retry;
-            if !retry {
-                w.draft = None;
-            }
-        }
-        if self.doc == app.doc_uid {
-            if let Some(si) = app.wb.sheets.iter().position(|s| s.identity == self.previous_sheet && !s.hidden) {
-                app.sheet_idx = si;
-                self.selection.restore(app);
-                (app.doc.view.scroll, app.interaction.scroll_target) = self.scroll;
-            }
-            if let Some(slot) = app.find_tab_by_uid(self.previous_doc) {
-                app.switch_tab(slot);
-            }
-        }
-    }
 }
 
 impl WorkbookWindow {
@@ -170,6 +150,26 @@ fn input_text(book: &Workbook, sheet: &Sheet, pos: (u32, u32)) -> String {
 }
 
 impl SheetApp {
+    pub(crate) fn finish_window_return(&mut self, origin: WindowReturn, buf: &str, retry: bool) {
+        if let Some(w) = self.workspace.workbook_windows.iter_mut().find(|w| origin.owns(w, buf)) {
+            w.notice.clear();
+            w.focus_input = retry;
+            if !retry {
+                w.draft = None;
+            }
+        }
+        if origin.doc == self.doc_uid {
+            if let Some(si) = self.wb.sheets.iter().position(|s| s.identity == origin.previous_sheet && !s.hidden) {
+                self.sheet_idx = si;
+                self.restore_grid_selection(origin.selection);
+                (self.doc.view.scroll, self.interaction.scroll_target) = origin.scroll;
+            }
+            if let Some(slot) = self.find_tab_by_uid(origin.previous_doc) {
+                self.switch_tab(slot);
+            }
+        }
+    }
+
     pub(super) fn workbook_draft_window(&self, doc: Option<u64>) -> Option<egui::ViewportId> {
         self.workspace.workbook_windows
             .iter()
@@ -525,7 +525,7 @@ impl SheetApp {
         } else {
             self.sheet_idx = previous_si;
             (self.doc.view.scroll, self.interaction.scroll_target) = scroll;
-            previous_sel.restore(self);
+            self.restore_grid_selection(previous_sel);
             if let Some(slot) = self.find_tab_by_uid(previous) {
                 self.switch_tab(slot);
             }

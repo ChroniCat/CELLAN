@@ -1604,7 +1604,7 @@ impl structural_ops::StructuralOpsHost for SheetApp {
             && self.wb.sheet(self.sheet_idx).identity == self.dialogs.page_setup.page_setup_sheet
             && let Some(pick) = self.dialogs.page_setup.ui.picking.take()
         {
-            pick.original.restore(self);
+            self.restore_grid_selection(pick.original);
             self.dialogs.page_setup.ui.synced = false;
             self.dialogs.page_setup.page_setup_open = false;
             self.dialogs.page_setup.pagination_cache = None;
