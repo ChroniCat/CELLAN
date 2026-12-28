@@ -265,13 +265,13 @@ pub(crate) fn capture_from_doc(
     let path = wb.path.as_deref()?;
     let path_key = position_key(path)?;
     let active_sh = wb.sheets.get(sheet_idx)?;
-    if active_sh.hidden {
+    if active_sh.is_hidden() {
         return None;
     }
     let active_id = active_sh.identity;
     let mut sheet_positions = Vec::new();
     for sh in &wb.sheets {
-        if sh.hidden || sh.identity == active_id {
+        if sh.is_hidden() || sh.identity == active_id {
             continue;
         }
         let Some(view) = sheet_views.get(&sh.identity) else {
@@ -444,11 +444,11 @@ pub(crate) fn scroll_for_top_left(
 fn find_visible_sheet_by_name(wb: &Workbook, name: &str) -> Option<usize> {
     wb.sheets
         .iter()
-        .position(|s| !s.hidden && s.name == name)
+        .position(|s| !s.is_hidden() && s.name == name)
         .or_else(|| {
             wb.sheets
                 .iter()
-                .position(|s| !s.hidden && sheetcore::path_norm::eq_nfc_case_insensitive(&s.name, name))
+                .position(|s| !s.is_hidden() && sheetcore::path_norm::eq_nfc_case_insensitive(&s.name, name))
         })
 }
 
@@ -473,7 +473,7 @@ pub(crate) fn resolve_open_view(
 
     // 1. 先按文件内记录的每表初始位置填充非默认视图（切表时自动还原）
     for sh in &wb.sheets {
-        if sh.hidden {
+        if sh.is_hidden() {
             continue;
         }
         let sel = sh.open_active_cell.map(clamp_cell).unwrap_or((0, 0));

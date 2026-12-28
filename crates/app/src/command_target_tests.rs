@@ -9,6 +9,21 @@ fn number(value: f64) -> Cell {
     Cell { value: Value::Number(value), formula: None }
 }
 
+// Normal saves reject an all-hidden book. Patch only the synthetic one-sheet fixture
+// after writing so the reader really sees this invalid third-party workbook.
+pub(crate) fn hide_only_sheet(path: &Path) {
+    sheetcore::patch::rewrite_zip_where(path, |name| name == "xl/workbook.xml", |_, body| {
+        let s = String::from_utf8(body).unwrap();
+        assert_eq!(s.matches("<sheet ").count(), 1);
+        s.replace(" state=\"visible\"", "")
+            .replace("<sheet ", "<sheet state=\"veryHidden\" ")
+            .into_bytes()
+    }).unwrap();
+    let loaded = xlsx::load(path).unwrap();
+    assert_eq!(loaded.sheets.len(), 1);
+    assert!(loaded.sheet(0).is_hidden());
+}
+
 fn note(sheet: &mut Sheet, r: u32, c: u32, text: &str) {
     sheet.notes.insert(CellRef::new(r, c), Note {
         r, c, text: text.into(), author: "AuthorB".into(),
@@ -1514,6 +1529,39 @@ mod navigation_regressions {
                 assert_eq!(w.app.wb.sheet(index).value(0, 0), Value::Number(10. + index as f64));
                 assert_eq!(w.app.wb.sheet(1).is_hidden(), hidden != "none");
             }
+        }
+    }
+
+    #[test]
+    fn deleting_middle_sheet_uses_nearest_visible_saved_view_and_undo_origin() {
+        let env = TestEnv::new("nearest-visible-tab");
+        for (hidden, expected) in [(vec![3], 1usize), (vec![1], 3), (vec![1, 3], 4)] {
+            let mut w = window(&env);
+            for name in ["Left", "Active", "Right", "Edge"] {
+                w.app.wb.sheets.push(Sheet::new(name));
+            }
+            for i in hidden {
+                w.app.wb.sheet_mut(i).set_visibility(SheetVisibility::VeryHidden);
+            }
+            let neighbour = w.app.wb.sheet(expected).identity;
+            w.app.wb.sheet_mut(2).set(21, 3, number(17.));
+            let active = w.app.wb.sheet(2).identity;
+            assert!(w.app.switch_sheet_view(expected));
+            w.app.sel = (7, 4);
+            w.app.sel_end = (8, 5);
+            w.app.doc.view.extra_sel.push((5, 1, 5, 1));
+            assert!(w.app.switch_sheet_view(2));
+            w.app.sel = (21, 3);
+            w.app.sel_end = w.app.sel;
+            w.app.delete_sheet(2);
+            assert!(w.app.confirm_delete_sheet());
+            assert_eq!(w.app.wb.sheet(w.app.sheet_idx).identity, neighbour);
+            assert_eq!((w.app.sel, w.app.sel_end), ((7, 4), (8, 5)));
+            assert_eq!(w.app.doc.view.extra_sel, [(5, 1, 5, 1)]);
+            assert!(w.app.apply_undo(false));
+            assert_eq!(w.app.wb.sheet(w.app.sheet_idx).identity, active);
+            assert_eq!(w.app.sel, (21, 3));
+            assert_eq!(w.app.undo.depth(), (0, 1));
         }
     }
 

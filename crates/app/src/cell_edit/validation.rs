@@ -6,8 +6,9 @@ use crate::workbook_views::{DraftSource, WindowReturn};
 
 type Rect = (u32, u32, u32, u32);
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct GridSelection {
+    doc: u64,
     start: (u32, u32),
     end: (u32, u32),
     extra: Vec<Rect>,
@@ -17,6 +18,7 @@ pub(crate) struct GridSelection {
 impl GridSelection {
     pub(crate) fn capture(app: &SheetApp) -> Self {
         Self {
+            doc: app.doc_uid,
             start: app.sel,
             end: app.sel_end,
             extra: app.doc.view.extra_sel.clone(),
@@ -24,7 +26,24 @@ impl GridSelection {
         }
     }
 
+    pub(crate) fn restore_in(self, app: &mut SheetApp, sheet: u64) {
+        if app.doc_uid != self.doc {
+            return;
+        }
+        if app.wb.sheet(app.sheet_idx).identity == sheet {
+            self.restore(app);
+        } else if let Some(view) = app.doc.view.sheet_views.get_mut(&sheet) {
+            view.sel = self.start;
+            view.sel_end = self.end;
+            view.extra_sel = self.extra;
+            view.selection_bounds = self.nav;
+        }
+    }
+
     pub(crate) fn restore(self, app: &mut SheetApp) {
+        if app.doc_uid != self.doc {
+            return;
+        }
         app.sel = self.start;
         app.sel_end = self.end;
         app.interaction.nav_rect = self.nav;

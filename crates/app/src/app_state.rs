@@ -1301,8 +1301,7 @@ pub(crate) enum PageSetupPickTarget {
 #[derive(Clone, Debug)]
 pub(crate) struct PageSetupPickState {
     pub(crate) target: PageSetupPickTarget,
-    pub(crate) orig_sel: (u32, u32),
-    pub(crate) orig_sel_end: (u32, u32),
+    pub(crate) original: crate::cell_edit::GridSelection,
     pub(crate) pick_time: f64,
     pub(crate) saw_grid_press: bool,
     pub(crate) return_tab: u8,

@@ -1604,8 +1604,7 @@ impl structural_ops::StructuralOpsHost for SheetApp {
             && self.wb.sheet(self.sheet_idx).identity == self.dialogs.page_setup.page_setup_sheet
             && let Some(pick) = self.dialogs.page_setup.ui.picking.take()
         {
-            self.sel = pick.orig_sel;
-            self.sel_end = pick.orig_sel_end;
+            pick.original.restore(self);
             self.dialogs.page_setup.ui.synced = false;
             self.dialogs.page_setup.page_setup_open = false;
             self.dialogs.page_setup.pagination_cache = None;
@@ -8672,11 +8671,14 @@ impl SheetApp {
                 return Err(self.status.clone());
             }
         }
+        if !self.finish_edit_for_sheet_command() {
+            return Err(self.status.clone());
+        }
         let prev = (self.sheet_idx, self.sel.0, self.sel.1);
         if target_si != self.sheet_idx && !self.switch_sheet_view(target_si) {
             return Err("目标工作表已隐藏或不可访问".into());
         }
-        self.commit_edit(None);
+        self.clear_canvas_focus();
         if prev != (self.sheet_idx, first_a.0, first_a.1) {
             self.push_goto_history(prev.0, prev.1, prev.2);
         }
@@ -13064,9 +13066,10 @@ impl SheetApp {
                 }
                 return;
             };
-            self.sel = t;
-            self.sel_end = t;
-            self.ensure_visible();
+            if let Err(msg) = self.apply_goto_ranges(Some(si), &[(t, t)]) {
+                self.status = msg;
+                return;
+            }
             let sid = self.wb.sheet(si).identity;
             let first_key = sheetcore::model::CellRef::new(t.0, t.1);
             self.doc.comments.pinned_comments.insert((sid, first_key));
@@ -18570,6 +18573,11 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
     fn open_dropped_workbooks(&mut self, ctx: &egui::Context) { SheetApp::open_dropped_workbooks(self, ctx); }
     fn begin_edit(&mut self, initial: Option<String>) { SheetApp::begin_edit(self, initial); }
     fn switch_sheet_for_ref(&mut self, idx: usize) { SheetApp::switch_sheet_for_ref(self, idx); }
+    fn goto_cycle_target(&mut self, sheet: usize, cell: (u32, u32)) {
+        if let Err(msg) = self.apply_goto_ranges(Some(sheet), &[(cell, cell)]) {
+            self.status = msg;
+        }
+    }
     fn insert_pick_reference(&mut self, r: u32, c: u32) -> String { SheetApp::insert_pick_reference(self, r, c) }
     fn commit_edit(&mut self, advance: Option<(i32, i32)>) -> bool { SheetApp::commit_edit(self, advance) }
     fn ribbon_action(&mut self, cmd: &str, ctx: &egui::Context) { SheetApp::ribbon_action(self, cmd, ctx); }

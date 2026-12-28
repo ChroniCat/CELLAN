@@ -1730,7 +1730,15 @@ pub(crate) fn poll_compare_load(
     match loaded {
         Ok(wb) => {
             let n = wb.sheets.len();
-            if let Some((old_wb, _, _)) = compare.compare.replace((wb, 0, Vec2::ZERO)) {
+            let Some(active) = wb.visible_active_sheet() else {
+                *status = crate::i18n::pick(
+                    "比较文件没有可见工作表，保留原视图。",
+                    "The comparison file has no visible worksheets. The previous view is unchanged.",
+                ).into();
+                crate::recalc_sched::drop_large_workbook_and_collect(*wb);
+                return;
+            };
+            if let Some((old_wb, _, _)) = compare.compare.replace((wb, active, Vec2::ZERO)) {
                 crate::recalc_sched::drop_large_workbook_and_collect(*old_wb);
             }
             caches.normal_page_breaks.reset_compare_cache();

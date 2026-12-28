@@ -267,6 +267,9 @@ impl PendingRestore {
             }
             super::LoadRecoveryOutcome::Ready(wb) => wb,
         };
+        if wb.visible_active_sheet().is_none() {
+            anyhow::bail!(crate::i18n::pick("恢复副本没有可见工作表", "The recovery copy has no visible worksheets"));
+        }
         sheetcore::xlsx::detach_as_base_package(&mut wb, &path)?;
         super::publish_successor(entry, std::process::id(), uid)?;
         wb.dirty = true;
@@ -906,6 +909,7 @@ impl SheetApp {
                     self.app.backup_center.adopt_draft_id(uid, id);
                 }
                 self.wb = wb;
+                crate::doc_io::tabs::install_workbook_view(self);
                 self.workspace.wb_epoch = self.workspace.wb_epoch.wrapping_add(1);
                 self.doc_gen = self.doc_gen.wrapping_add(1);
                 self.app.recovery_scan.invalidate_inflight();
@@ -2562,6 +2566,34 @@ mod stagger_tests {
         recovery::remove_entry(&live_entry);
         recovery::remove_for_doc(app.doc_uid);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn recovery_rejects_all_hidden_sheets_without_retiring_the_copy() {
+    let _env = crate::test_env::TestEnv::new("missing-visible-restore");
+    _env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let before = app.doc_uid;
+    let book = Workbook::new_blank();
+    let entry = recovery::build_entry(2777, "no-visible-restore", None, false);
+    recovery::write_recovery_snapshot(&entry, &book).unwrap();
+    let path = entry.snapshot_path();
+    crate::command_target_tests::hide_only_sheet(&path);
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(sheetcore::xlsx::load(&path).unwrap().sheets.iter().all(|s| s.is_hidden()));
+    app.app.recovery_open = Some(PendingRestore::start(entry, None, ctx.clone()).unwrap());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while app.app.recovery_open.is_some() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        app.poll_restore();
+    }
+    assert!(app.status.contains("没有可见工作表") || app.status.contains("no visible worksheets"), "{}", app.status);
+    assert_eq!(app.doc_uid, before);
+    assert_eq!(app.undo.depth(), (0, 0));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
 
 #[cfg(test)]

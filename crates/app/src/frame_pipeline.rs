@@ -498,6 +498,7 @@ pub(crate) trait FramePipelineHost {
     fn open_dropped_workbooks(&mut self, ctx: &egui::Context);
     fn begin_edit(&mut self, initial: Option<String>);
     fn switch_sheet_for_ref(&mut self, idx: usize);
+    fn goto_cycle_target(&mut self, sheet: usize, cell: (u32, u32));
     fn insert_pick_reference(&mut self, r: u32, c: u32) -> String;
     fn commit_edit(&mut self, advance: Option<(i32, i32)>) -> bool;
     fn ribbon_action(&mut self, cmd: &str, ctx: &egui::Context);
@@ -7590,18 +7591,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                 ))
                                 .clicked();
                             if cyc_clicked {
-                                let cur_si = host.ctx().sheet_idx;
-                                if target_si != cur_si {
-                                    host.switch_sheet_for_ref(target_si);
-                                }
-                                if host.ctx().sheet_idx == target_si {
-                                    {
-                                        let st = host.ctx_mut();
-                                        *st.sel = c0;
-                                        *st.sel_end = c0;
-                                    }
-                                    host.ensure_visible();
-                                }
+                                host.goto_cycle_target(target_si, c0);
                             }
                         }
                         // 后台粘贴进度提示始终独立可见（不依赖瞬态状态文本计时器）

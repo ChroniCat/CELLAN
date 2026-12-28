@@ -475,14 +475,7 @@ impl SheetApp {
     pub(super) fn cancel_page_setup(&mut self) {
         let old_sheet_id = self.dialogs.page_setup.page_setup_sheet;
         if let Some(pick) = self.dialogs.page_setup.ui.picking.take() {
-            if self.wb.sheet(self.sheet_idx).identity == old_sheet_id {
-                self.sel = pick.orig_sel;
-                self.sel_end = pick.orig_sel_end;
-            } else if let Some(view) = self.doc.view.sheet_views.get_mut(&old_sheet_id) {
-                view.sel = pick.orig_sel;
-                view.sel_end = pick.orig_sel_end;
-                view.selection_bounds = None;
-            }
+            pick.original.restore_in(self, old_sheet_id);
         }
         self.dialogs.page_setup.ui.synced = false;
         self.dialogs.page_setup.page_setup_open = false;
@@ -595,8 +588,7 @@ impl SheetApp {
         }
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if cancel_pick || !bar_open || esc {
-            self.sel = pick.orig_sel;
-            self.sel_end = pick.orig_sel_end;
+            pick.original.restore(self);
             ctx.data_mut(|d| d.insert_temp(tab_id, pick.return_tab));
             return;
         }
@@ -620,8 +612,7 @@ impl SheetApp {
                     self.dialogs.page_setup.ui.title_cols_err = None;
                 }
             }
-            self.sel = pick.orig_sel;
-            self.sel_end = pick.orig_sel_end;
+            pick.original.restore(self);
             ctx.data_mut(|d| d.insert_temp(tab_id, pick.return_tab));
             return;
         }
@@ -637,11 +628,7 @@ impl SheetApp {
         if self.wb.sheet(self.sheet_idx).identity != self.dialogs.page_setup.page_setup_sheet {
             let old_sheet_id = self.dialogs.page_setup.page_setup_sheet;
             if let Some(pick) = self.dialogs.page_setup.ui.picking.take() {
-                if let Some(view) = self.doc.view.sheet_views.get_mut(&old_sheet_id) {
-                    view.sel = pick.orig_sel;
-                    view.sel_end = pick.orig_sel_end;
-                    view.selection_bounds = None;
-                }
+                pick.original.restore_in(self, old_sheet_id);
             }
             self.dialogs.page_setup.ui.synced = false;
             self.dialogs.page_setup.page_setup_open = false;
@@ -914,8 +901,7 @@ impl SheetApp {
         if let Some(target) = start_pick {
             self.dialogs.page_setup.ui.picking = Some(PageSetupPickState {
                 target,
-                orig_sel: self.sel,
-                orig_sel_end: self.sel_end,
+                original: crate::cell_edit::GridSelection::capture(self),
                 pick_time: ctx.input(|i| i.time),
                 saw_grid_press: false,
                 return_tab: 3,
@@ -3151,8 +3137,7 @@ mod tests {
         app.sel_end = (5, 2);
         app.dialogs.page_setup.ui.picking = Some(PageSetupPickState {
             target: PageSetupPickTarget::TitleRows,
-            orig_sel: (5, 2),
-            orig_sel_end: (5, 2),
+            original: crate::cell_edit::GridSelection::capture(&app),
             pick_time: 0.5,
             saw_grid_press: true,
             return_tab: 3,
@@ -3304,8 +3289,7 @@ mod tests {
         app.open_page_setup();
         app.dialogs.page_setup.ui.picking = Some(PageSetupPickState {
             target: PageSetupPickTarget::PrintArea,
-            orig_sel: (0, 0),
-            orig_sel_end: (0, 0),
+            original: crate::cell_edit::GridSelection::capture(&app),
             pick_time: 0.0,
             saw_grid_press: false,
             return_tab: 3,

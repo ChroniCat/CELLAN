@@ -1118,21 +1118,7 @@ pub(crate) fn open_detached_workbook_in_new_tab(
     }
     install_blank_doc_state(host, loaded);
     host.reset_editor_state();
-    let reveal_sel = {
-        let (c, a) = host.io_mut();
-        let resolved =
-            crate::open_positions::resolve_open_view(c.wb, a.prefs.grid_density, None);
-        *c.sheet_idx = resolved.sheet_idx;
-        *c.sel = resolved.sel;
-        *c.sel_end = resolved.sel;
-        c.doc.view.scroll = resolved.scroll;
-        c.doc.view.zoom = resolved.zoom;
-        c.doc.view.show_gridlines = resolved.show_gridlines;
-        c.doc.view.show_headings = resolved.show_headings;
-        c.doc.view.sheet_views = resolved.sheet_views;
-        resolved.reveal_sel
-    };
-    host.set_reveal_probe_selection(reveal_sel);
+    install_workbook_view(host);
     let deps = sheetcore::formula::deps::Deps::build(host.io_ref().0.wb).into();
     host.set_deps(deps);
     let (uid, need_recalc) = {
@@ -1180,21 +1166,7 @@ pub(crate) fn replace_active_workbook_with_restored(
     // Evict derived caches bound to the outgoing workbook while keeping `doc_uid`
     // unchanged for unnamed-document backup lineage.
     host.forget_closed_doc_caches(old_uid);
-    let reveal_sel = {
-        let (c, a) = host.io_mut();
-        let resolved =
-            crate::open_positions::resolve_open_view(c.wb, a.prefs.grid_density, None);
-        *c.sheet_idx = resolved.sheet_idx;
-        *c.sel = resolved.sel;
-        *c.sel_end = resolved.sel;
-        c.doc.view.scroll = resolved.scroll;
-        c.doc.view.zoom = resolved.zoom;
-        c.doc.view.show_gridlines = resolved.show_gridlines;
-        c.doc.view.show_headings = resolved.show_headings;
-        c.doc.view.sheet_views = resolved.sheet_views;
-        resolved.reveal_sel
-    };
-    host.set_reveal_probe_selection(reveal_sel);
+    install_workbook_view(host);
     let deps = sheetcore::formula::deps::Deps::build(host.io_ref().0.wb).into();
     host.set_deps(deps);
     let uid = {
@@ -1211,6 +1183,26 @@ pub(crate) fn replace_active_workbook_with_restored(
         host.set_notice(banner);
     }
     host.ai_sync_sandbox_mounts(uid);
+}
+
+/// Restore the workbook's own visible sheet and per-sheet selection
+/// when there is no local path history (templates, copies and recovery).
+pub(crate) fn install_workbook_view(host: &mut impl DocIoHost) {
+    let reveal_sel = {
+        let (c, a) = host.io_mut();
+        let resolved =
+            crate::open_positions::resolve_open_view(c.wb, a.prefs.grid_density, None);
+        *c.sheet_idx = resolved.sheet_idx;
+        *c.sel = resolved.sel;
+        *c.sel_end = resolved.sel;
+        c.doc.view.scroll = resolved.scroll;
+        c.doc.view.zoom = resolved.zoom;
+        c.doc.view.show_gridlines = resolved.show_gridlines;
+        c.doc.view.show_headings = resolved.show_headings;
+        c.doc.view.sheet_views = resolved.sheet_views;
+        resolved.reveal_sel
+    };
+    host.set_reveal_probe_selection(reveal_sel);
 }
 
 /// 把当前文档从活动槽位“取下来”，打包为统一 `DocSession`。

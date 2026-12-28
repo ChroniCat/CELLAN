@@ -1510,13 +1510,14 @@ impl SheetApp {
                         .as_ref()
                         .is_none_or(|p| p.can(sheetcore::protection::ProtOp::EditObjects));
                     let content_readonly_reason = self.chart_content_readonly_reason(ci);
-                    let sheet_names: Vec<String> =
-                        self.wb.sheets.iter().map(|s| s.name.clone()).collect();
                     let has_chart_clipboard = self.clipboard.chart_clip_obj.is_some();
                     let in_collab_room = self.net.is_some() && !self.doc.collab.room_lost;
                     let size_unit = self.chart_studio.size_unit;
                     let active_sheet_idx = self.sheet_idx;
                     let templates = self.chart_templates().to_vec();
+                    let sheet_names: Vec<_> = self.wb.sheets.iter().enumerate()
+                        .filter(|(_, s)| !s.is_hidden())
+                        .map(|(idx, s)| (idx, s.name.as_str())).collect();
                     let view_data = crate::chart_ctx_menu::ChartCtxMenuView {
                         chart: &ch_snap,
                         size_emu,

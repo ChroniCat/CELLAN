@@ -301,7 +301,7 @@ pub(crate) struct ChartCtxMenuView<'a> {
     pub has_chart_clipboard: bool,
     pub in_collab_room: bool,
     pub active_sheet_idx: usize,
-    pub sheet_names: &'a [String],
+    pub sheet_names: &'a [(usize, &'a str)],
     pub templates: &'a [ChartTemplate],
 }
 
@@ -2186,7 +2186,7 @@ fn draw_submenu_move_sheet(
     w: f32,
     pal: theme::ThemePalette,
     active_sheet_idx: usize,
-    sheet_names: &[String],
+    sheet_names: &[(usize, &str)],
     in_collab_room: bool,
     action: &mut Option<ChartCtxAction>,
 ) {
@@ -2197,7 +2197,7 @@ fn draw_submenu_move_sheet(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_width((w - 4.0).max(150.0));
-            for (idx, name) in sheet_names.iter().enumerate() {
+            for &(idx, name) in sheet_names {
                 let is_cur = idx == active_sheet_idx;
                 if !is_cur {
                     any_other = true;
@@ -2209,7 +2209,7 @@ fn draw_submenu_move_sheet(
                         format!("{name}（当前）")
                     }
                 } else {
-                    name.clone()
+                    name.to_owned()
                 };
                 if draw_sub_item(ui, (w - 4.0).max(150.0), pal, &lbl, is_cur, !is_cur, None) {
                     *action = Some(ChartCtxAction::MoveToSheet(idx));
@@ -2219,8 +2219,8 @@ fn draw_submenu_move_sheet(
     if !any_other {
         ui.label(
             egui::RichText::new(pick(
-                "当前工作簿仅有一张工作表",
-                "Only one worksheet in this workbook",
+                "当前工作簿仅有一张可见工作表",
+                "Only one visible worksheet in this workbook",
             ))
             .size(11.0)
             .color(pal.text_weak),

@@ -1363,8 +1363,7 @@ fn item36_page_setup_refedit_sheet_switch_preserves_new_sheet_sel_and_pagination
     app.open_page_setup();
     app.dialogs.page_setup.ui.picking = Some(PageSetupPickState {
         target: PageSetupPickTarget::PrintArea,
-        orig_sel: (2, 1),
-        orig_sel_end: (4, 3),
+        original: crate::cell_edit::GridSelection::capture(&app),
         pick_time: 0.0,
         saw_grid_press: false,
         return_tab: 3,
@@ -1389,8 +1388,7 @@ fn item36_page_setup_refedit_sheet_switch_preserves_new_sheet_sel_and_pagination
     app.open_page_setup();
     app.dialogs.page_setup.ui.picking = Some(PageSetupPickState {
         target: PageSetupPickTarget::TitleRows,
-        orig_sel: (2, 1),
-        orig_sel_end: (4, 3),
+        original: crate::cell_edit::GridSelection::capture(&app),
         pick_time: 0.0,
         saw_grid_press: false,
         return_tab: 3,

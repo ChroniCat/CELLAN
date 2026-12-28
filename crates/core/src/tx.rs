@@ -3502,7 +3502,7 @@ impl WorkbookTx {
                     if *index >= wb.sheets.len() {
                         return Err(TxError::InvalidSheet);
                     }
-                    if wb.sheets.len() <= 1 {
+                    if !wb.sheets.iter().enumerate().any(|(si, s)| si != *index && !s.is_hidden()) {
                         return Err(TxError::CannotDeleteLastSheet);
                     }
                     Ok(())
@@ -6541,7 +6541,15 @@ impl WorkbookTx {
                 let old_name = rec.sheet.name.clone();
                 let identity = rec.sheet.identity;
                 let new_focus = if focus.0 == index {
-                    Some((index.min(wb.sheets.len().saturating_sub(1)), 0, 0))
+                    // Index now points to the right neighbour. Search by
+                    // original tab distance, preferring the right on ties.
+                    let visible = (0..wb.sheets.len()).find_map(|distance| {
+                        let right = index + distance;
+                        let left = index.checked_sub(distance + 1);
+                        std::iter::once(right).chain(left)
+                            .find(|&si| wb.sheets.get(si).is_some_and(|s| !s.is_hidden()))
+                    }).unwrap_or_else(|| wb.effective_active_sheet());
+                    Some((visible, 0, 0))
                 } else if focus.0 > index {
                     Some((focus.0 - 1, focus.1, focus.2))
                 } else {
