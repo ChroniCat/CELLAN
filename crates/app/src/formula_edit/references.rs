@@ -995,7 +995,7 @@ pub(crate) fn ref_byte_spans(buf: &str) -> Vec<(usize, usize, usize)> {
             {
                 let right_ok = end == buf.len() || {
                     let rc = buf[end..].chars().next().unwrap();
-                    !(rc.is_alphanumeric() || matches!(rc, '_' | '$' | '(' | '['))
+                    !is_ref_ident_char(rc) && rc != '[' && !buf[end..].trim_start().starts_with('(')
                 };
                 if right_ok {
                     let slice = &buf[i..end];
@@ -1031,7 +1031,7 @@ pub(crate) fn ref_byte_spans(buf: &str) -> Vec<(usize, usize, usize)> {
             if let Some(end) = parse_ref_token_bytes(buf, i) {
                 let right_ok = end == buf.len() || {
                     let rc = buf[end..].chars().next().unwrap();
-                    !(rc.is_alphanumeric() || matches!(rc, '_' | '$' | '(' | '['))
+                    !is_ref_ident_char(rc) && rc != '[' && !buf[end..].trim_start().starts_with('(')
                 };
                 if right_ok {
                     let slice = &buf[i..end];
@@ -1242,7 +1242,7 @@ pub(crate) fn foreign_ref_highlights(
                     {
                         let right_ok = end == buf.len() || {
                             let rc = buf[end..].chars().next().unwrap();
-                            !(rc.is_alphanumeric() || matches!(rc, '_' | '$' | '(' | '['))
+                            !is_ref_ident_char(rc) && rc != '[' && !buf[end..].trim_start().starts_with('(')
                         };
                         if right_ok {
                             if book_matches(book)
@@ -1324,7 +1324,7 @@ pub(crate) fn foreign_ref_highlights(
                 {
                     let right_ok = end == buf.len() || {
                         let rc = buf[end..].chars().next().unwrap();
-                        !(rc.is_alphanumeric() || matches!(rc, '_' | '$' | '(' | '['))
+                        !is_ref_ident_char(rc) && rc != '[' && !buf[end..].trim_start().starts_with('(')
                     };
                     if right_ok {
                         if book_matches(book)
@@ -1674,7 +1674,7 @@ fn try_cycle_axis_ref_at(buf: &mut String, caret: usize) -> Option<usize> {
     }
     if end < buf.len() {
         let next = buf[end..].chars().next().unwrap_or(' ');
-        if next.is_alphanumeric() || next == '_' || next == '(' {
+        if is_ref_ident_char(next) || matches!(next, '!' | '[') || buf[end..].trim_start().starts_with('(') {
             return None;
         }
     }
@@ -1800,7 +1800,7 @@ pub(crate) fn cycle_formula_ref_at(buf: &mut String, caret_chars: usize) -> Opti
     }
     if end < buf.len() {
         let next = buf[end..].chars().next().unwrap_or(' ');
-        if next.is_alphanumeric() || next == '_' || next == '(' {
+        if is_ref_ident_char(next) || matches!(next, '!' | '[') || buf[end..].trim_start().starts_with('(') {
             return try_cycle_axis_ref_at(buf, caret);
         }
     }

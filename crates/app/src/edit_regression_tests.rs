@@ -26807,3 +26807,1015 @@ fn m3_programmatic_selection_shortcuts_and_jumps_honor_select_locked_and_unlocke
         );
     }
 }
+
+#[cfg(test)]
+mod formula_checkpoint_tests {
+    use super::*;
+    use crate::test_env::TestEnv;
+    use sheetcore::{Sheet as Tab, Workbook as Book, xlsx};
+
+    fn fresh(ctx: &egui::Context) -> Box<SheetApp> {
+        crate::clear_test_clipboard();
+        let mut a = SheetApp::new_with_context(ctx, None);
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a
+    }
+
+    fn settle(a: &mut SheetApp) {
+        let start = std::time::Instant::now();
+        while a.tasks.recalc_pending() || a.doc.calc.bg_recalc_rx.is_some() {
+            assert!(start.elapsed().as_secs() < 20);
+            a.poll_silent_recalc();
+            a.start_silent_recalc(&egui::Context::default());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    fn put(a: &mut SheetApp, r: u32, c: u32, input: &str) {
+        a.sel = (r, c);
+        a.sel_end = a.sel;
+        a.begin_edit(Some(input.into()));
+        assert!(a.commit_edit(None), "{input}: {}", a.status);
+        settle(a);
+    }
+
+    fn save(a: &mut SheetApp, env: &TestEnv, path: &std::path::Path, first: bool) -> Book {
+        if first {
+            env.sc("SC_SAVE_AS", path.to_str().unwrap());
+        }
+        a.save(first);
+        wait_save(a);
+        // Check the first write itself. The receipt can retain structural metadata
+        // for a later save after undo/redo even when no formula needs to be saved.
+        assert_eq!(a.wb.path.as_deref(), Some(path), "{}", a.status);
+        assert!(path.is_file(), "{}", a.status);
+        xlsx::load(path).unwrap()
+    }
+
+    #[test]
+    fn spacing_writes_callable_sum_sequence_and_xlookup_on_both_saves() {
+        let env = TestEnv::new("spacing-two-writes");
+        env.sc("SC_AUTO_SHARE", "0");
+        for (i, gap) in ["", " ", "　"].iter().enumerate() {
+            let mut a = fresh(&egui::Context::default());
+            let path = env.path(&format!("gap-{i}.xlsx"));
+            put(&mut a, 0, 3, r#"="SUM (KEEP)""#);
+            for n in [3, 4] {
+                let m = n - 1;
+                put(&mut a, 0, 0, &format!("=SUM{gap}(1,{m})"));
+                put(&mut a, 0, 1, &format!("=SEQUENCE{gap}({n})"));
+                put(&mut a, 0, 2, &format!("=XLOOKUP{gap}(1,{{1}},{{{m}}})"));
+                let mut read = save(&mut a, &env, &path, n == 3);
+                let xml = String::from_utf8(
+                    sheetcore::fixups::read_part_file(&path, "xl/worksheets/sheet1.xml").unwrap(),
+                )
+                .unwrap();
+                assert!(xml.contains(&format!("ref=\"B1:B{n}\"")) && xml.contains("t=\"array\""));
+                for call in [
+                    format!(">SUM(1,{m})</f>"),
+                    format!(">_xlfn.SEQUENCE({n})</f>"),
+                    format!(">_xlfn.XLOOKUP(1,{{1}},{{{m}}})</f>"),
+                ] {
+                    assert!(xml.contains(&call), "{gap:?} {call} {xml}");
+                }
+                for force in [false, true] {
+                    if force {
+                        sheetcore::formula::recalc_all_force(&mut read);
+                    }
+                    let s = read.sheet(0);
+                    assert!((0..4).all(|c| s.formula_of(0, c).is_some()));
+                    assert_eq!(s.value(0, 0), Value::Number(n as f64));
+                    for r in 0..n {
+                        assert_eq!(s.value(r, 1), Value::Number((r + 1) as f64));
+                    }
+                    assert_eq!(s.value(0, 2), Value::Number(m as f64));
+                    assert_eq!(s.value(0, 3), Value::Text("SUM (KEEP)".into()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn log10_call_survives_ctrl_d_and_insert_but_coordinate_moves() {
+        let env = TestEnv::new("log10-or-a1");
+        env.sc("SC_AUTO_SHARE", "0");
+        for (i, gap) in ["", " ", "　"].into_iter().enumerate() {
+            for fill in [true, false] {
+                let ctx = egui::Context::default();
+                let mut a = fresh(&ctx);
+                ui_frame(&mut a, &ctx, vec![]);
+                let (r, c) = sheetcore::a1::parse_cell("LOG10").unwrap();
+                put(&mut a, r, c, "73");
+                put(&mut a, r + 1, c, "82");
+                put(&mut a, 0, 0, &format!("=LOG10{gap}(100)"));
+                put(&mut a, 0, 1, &format!("=LOG10{gap}(1000)+A1"));
+                put(&mut a, 0, 2, "=LOG10");
+                let depth = a.undo.depth().0;
+                a.sel = (0, 0);
+                a.sel_end = if fill { (1, 2) } else { (0, 0) };
+                if fill {
+                    ui_frame(&mut a, &ctx, vec![ctrl_key(egui::Key::D, false)]);
+                } else {
+                    a.ribbon_action("InsertRow", &ctx);
+                }
+                settle(&mut a);
+                assert_eq!(a.undo.depth().0, depth + 1);
+                let check = |w: &Book| {
+                    let s = w.sheet(0);
+                    assert_eq!(s.value(1, 0), Value::Number(2.));
+                    assert!(s.formula_of(1, 0).unwrap().contains("LOG10"));
+                    assert_eq!(s.value(1, 1), Value::Number(5.));
+                    assert!(s.formula_of(1, 1).unwrap().contains("+A2"));
+                    assert!(s.formula_of(1, 2).unwrap().ends_with("LOG11"));
+                    assert_eq!(s.value(1, 2), Value::Number(if fill { 82. } else { 73. }));
+                };
+                check(&a.wb);
+                a.do_undo(false);
+                settle(&mut a);
+                assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(2.));
+                assert_eq!(a.wb.sheet(0).value(1, 0), Value::Empty);
+                a.do_undo(true);
+                settle(&mut a);
+                check(&a.wb);
+                let p = env.path(&format!("log-{i}-{fill}.xlsx"));
+                let mut saved = save(&mut a, &env, &p, true);
+                check(&saved);
+                sheetcore::formula::recalc_all_force(&mut saved);
+                check(&saved);
+            }
+        }
+    }
+
+    #[test]
+    fn recent_functions_follow_committed_calls_not_literals_on_disk() {
+        let env = TestEnv::new("recent-function-tokens");
+        env.sc("SC_AUTO_SHARE", "0");
+        env.sc("SC_FNRECENT_RECORD", "1");
+        let mut a = fresh(&egui::Context::default());
+        let path = env.profile().join("CELLAN").join("fnrecent.txt");
+        let verify = |expected: &[&str]| {
+            crate::fnrecent::flush();
+            assert_eq!(crate::fnrecent::menu_items().as_slice(), expected);
+            let disk = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(disk.lines().collect::<Vec<_>>(), expected);
+        };
+        put(&mut a, 0, 0, r#"=IF(1,"SUM(","")"#);
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::Text("SUM(".into()));
+        verify(&["IF"]);
+        put(&mut a, 1, 0, "=XLOOKUP　(1,{1},{2})");
+        assert_eq!(a.wb.sheet(0).value(1, 0), Value::Number(2.));
+        verify(&["XLOOKUP", "IF"]);
+        put(&mut a, 2, 0, "=SUM (2,3)");
+        verify(&["SUM", "XLOOKUP", "IF"]);
+    }
+
+    #[test]
+    fn coordinate_shaped_3d_end_allows_rename_and_delete_of_start() {
+        let env = TestEnv::new("3d-shaped-tab");
+        env.sc("SC_AUTO_SHARE", "0");
+        for tail in ["Q4", "Final"] {
+            for rename in [true, false] {
+                let mut a = fresh(&egui::Context::default());
+                a.wb.sheets[0].name = "Start".into();
+                for name in ["Middle", tail, "Summary"] {
+                    a.wb.sheets.push(Tab::new(name));
+                }
+                for i in 0..3 {
+                    a.wb.sheet_mut(i).set(0, 0, number((i + 1) as f64));
+                }
+                assert!(a.switch_sheet_view(3));
+                put(&mut a, 0, 0, &format!("=SUM(Start:{tail}!A1)"));
+                put(&mut a, 0, 1, &format!("=SUM('Start:{tail}'!A1)"));
+                let check = |w: &Book, start: &str, expected: f64| {
+                    let s = w.sheets.last().unwrap();
+                    assert_eq!(s.name, "Summary");
+                    for c in 0..=1 {
+                        let f = s.formula_of(0, c).unwrap();
+                        assert!(f.contains(start) && f.contains(tail), "{f}");
+                        assert_eq!(s.value(0, c), Value::Number(expected), "{f}");
+                    }
+                };
+                check(&a.wb, "Start", 6.);
+                let d = a.undo.depth().0;
+                let (start, expected) = if rename {
+                    assert!(a.set_sheet_name(0, "First"));
+                    ("First", 6.)
+                } else {
+                    a.delete_sheet(0);
+                    if a.wb.sheets.len() == 4 {
+                        assert!(a.confirm_delete_sheet());
+                    }
+                    assert_eq!(a.wb.sheets.len(), 3);
+                    ("Middle", 5.)
+                };
+                settle(&mut a);
+                check(&a.wb, start, expected);
+                assert_eq!(a.undo.depth().0, d + 1);
+                a.do_undo(false);
+                settle(&mut a);
+                check(&a.wb, "Start", 6.);
+                a.do_undo(true);
+                settle(&mut a);
+                let path = env.path(&format!("three-{tail}-{rename}.xlsx"));
+                let mut saved = save(&mut a, &env, &path, true);
+                check(&saved, start, expected);
+                sheetcore::formula::recalc_all_force(&mut saved);
+                check(&saved, start, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn tab_qualified_colon_gaps_share_the_second_endpoint_when_rows_shift() {
+        let env = TestEnv::new("cross-range-spaces");
+        env.sc("SC_AUTO_SHARE", "0");
+        for (op, row, last, value) in [("InsertRow", 1, "A4", 6.), ("DeleteRow", 0, "A2", 5.)] {
+            let ctx = egui::Context::default();
+            let mut a = fresh(&ctx);
+            a.wb.sheets[0].name = "Data".into();
+            a.wb.sheets.push(Tab::new("Total"));
+            for i in 0..3 {
+                put(&mut a, i, 0, &(i + 1).to_string());
+            }
+            assert!(a.switch_sheet_view(1));
+            for (r, t) in [
+                "Data!A1 : A3",
+                "Data!A1: A3",
+                "Data!A1 :A3",
+                "Data!A1:A3",
+                "Data!A1 : Data!A3",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                put(&mut a, r as u32, 1, &format!("=SUM({t})"));
+            }
+            let check = |w: &Book, end: &str, total: f64| {
+                for i in 0..5 {
+                    let s = w.sheet(1);
+                    let f = s.formula_of(i, 1).unwrap();
+                    assert!(
+                        f.contains("Data") && f.contains(end) && !f.contains("#REF!"),
+                        "{f}"
+                    );
+                    assert_eq!(s.value(i, 1), Value::Number(total), "{f}");
+                }
+            };
+            check(&a.wb, "A3", 6.);
+            assert!(a.switch_sheet_view(0));
+            let d = a.undo.depth().0;
+            a.sel = (row, 0);
+            a.sel_end = a.sel;
+            a.ribbon_action(op, &ctx);
+            settle(&mut a);
+            assert_eq!(a.undo.depth().0, d + 1);
+            check(&a.wb, last, value);
+            a.do_undo(false);
+            settle(&mut a);
+            check(&a.wb, "A3", 6.);
+            a.do_undo(true);
+            settle(&mut a);
+            let p = env.path(&format!("colon-{op}.xlsx"));
+            let mut file = save(&mut a, &env, &p, true);
+            check(&file, last, value);
+            sheetcore::formula::recalc_all_force(&mut file);
+            check(&file, last, value);
+        }
+    }
+}
+
+#[test]
+fn defined_name_preserves_calling_sheet_and_fixed_sheet_on_xlsx_writes() {
+    use sheetcore::{Sheet, Workbook, formula, xlsx};
+    let env = crate::test_env::TestEnv::new("bare-calling-sheet");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (i, (raw, expected)) in [
+        ("$A$1", [10., 20.]),
+        ("A1", [10., 20.]),
+        ("$A$1:$A$2", [21., 41.]),
+        ("=SUM(A1:A2)", [21., 41.]),
+        ("=SUM($A$1:$A$2)", [21., 41.]),
+        ("First!$A$1", [10., 10.]),
+        ("=SUM(First!$A$1:$A$2)", [21., 21.]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for via in ["fresh", "reopen", "xls"] {
+            if via == "xls" && i != 0 && i != 4 {
+                continue;
+            }
+            let mut a = app();
+            a.doc.collab.auto_share = false;
+            a.app.autosave = false;
+            a.wb.sheets[0].name = "First".into();
+            a.wb.sheets.push(Sheet::new("Other"));
+            for (si, s) in a.wb.sheets.iter_mut().enumerate() {
+                for r in 0..2 {
+                    s.set(r, 0, number(10. * (si + 1) as f64 + r as f64));
+                }
+            }
+            let p = env.path(&format!("name-{i}-{via}.xlsx"));
+            if via == "reopen" {
+                xlsx::save_atomic(&p, &a.wb).unwrap();
+                a.wb = xlsx::load(&p).unwrap();
+            }
+            assert!(a.valid_name_refers(raw));
+            let intent = sheetcore::tx::DefinedNameIntent::Define {
+                name: "TotalPrice".into(),
+                scope: None,
+                formula: raw.into(),
+            };
+            assert!(
+                a.submit_defined_name_intent(intent, "Define", (0, 0, 0))
+                    .unwrap()
+            );
+            for si in 0..2 {
+                formula::set_formula(
+                    &mut a.wb.sheets[si],
+                    1,
+                    1,
+                    "=SUM(TotalPrice)",
+                    formula::FValue::Empty,
+                );
+            }
+            let check = |w: &Workbook| {
+                for si in 0..2 {
+                    assert!(w.sheet(si).formula_of(1, 1).is_some());
+                    assert_eq!(
+                        w.sheet(si).value(1, 1),
+                        Value::Number(expected[si]),
+                        "{raw} {via} sheet {si}"
+                    );
+                }
+            };
+            formula::recalc_all_force(&mut a.wb);
+            check(&a.wb);
+            if via == "xls" {
+                let b = p.with_extension("xls");
+                sheetcore::xls_write::write(&b, &a.wb).unwrap();
+                a.wb = xlsx::load(&b).unwrap();
+                formula::recalc_all_force(&mut a.wb);
+                check(&a.wb);
+            }
+            xlsx::save_atomic(&p, &a.wb).unwrap();
+            let xml = String::from_utf8(
+                sheetcore::fixups::read_part_file(&p, "xl/workbook.xml").unwrap(),
+            )
+            .unwrap();
+            let tail = xml.split_once("name=\"TotalPrice\"").unwrap().1;
+            let body = tail.split_once('>').unwrap().1.split_once("</").unwrap().0;
+            // !A1 alone is a relative offset in Excel. From B2 it returns #REF!
+            // even though the corresponding CELLAN name always denotes A1.
+            let encoded = match i {
+                0 | 1 => "!$A$1",
+                2 => "!$A$1:$A$2",
+                3 | 4 => "SUM(!$A$1:$A$2)",
+                _ => raw.trim_start_matches('='),
+            };
+            assert_eq!(body, encoded, "{raw} {via}");
+            let mut read = xlsx::load(&p).unwrap();
+            check(&read);
+            formula::recalc_all_force(&mut read);
+            check(&read);
+        }
+    }
+}
+
+#[test]
+fn subtotal_text_and_helpers_never_drop_detail_or_outside_invoice() {
+    use sheetcore::{
+        room_tx::{SubtotalIntent, SubtotalPatch},
+        subtotal::{SubFn, SubtotalOpts},
+        xlsx,
+    };
+    let env = crate::test_env::TestEnv::new("detail-ownership");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (i, memo) in [
+        r#"="SUBTOTAL(""#,
+        r#"=IF(B3>0,"Sale","SUBTOTAL(")"#,
+        "=SUBTOTAL(9,B3:B3)",
+        r#"="SUBTOT""#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut a = app();
+        let s = a.wb.sheet_mut(0);
+        s.set(0, 0, text("Group"));
+        s.set(0, 1, text("Amount"));
+        s.set(0, 2, text("Note"));
+        for (r, n) in [(1, 10.), (2, 500.), (3, 30.)] {
+            s.set(r, 0, text("A"));
+            s.set(r, 1, number(n));
+        }
+        s.set(2, 2, formula(memo));
+        s.set(2, 5, text("invoice"));
+        a.recalc_all_and_deps_adaptive();
+        let check = |w: &sheetcore::Workbook, summary: bool| {
+            let s = w.sheet(0);
+            for (r, n) in [(1, 10.), (2, 500.), (3, 30.)] {
+                assert_eq!(s.value(r, 1), Value::Number(n), "{memo}");
+            }
+            assert!(s.formula_of(2, 2).is_some());
+            assert_eq!(s.value(2, 5), Value::Text("invoice".into()));
+            for row in [4, 5] {
+                assert_eq!(
+                    s.value(row, 1),
+                    if summary {
+                        Value::Number(540.)
+                    } else {
+                        Value::Empty
+                    }
+                );
+                assert_eq!(s.formula_of(row, 1).is_some(), summary);
+            }
+        };
+        let before = a.undo.depth();
+        let no_summary = a.subtotal_remove("A1:C4");
+        check(&a.wb, false);
+        assert_eq!(a.undo.depth(), before, "{no_summary:?}");
+        let mut peer = a.wb.clone();
+        let opts = || SubtotalOpts {
+            replace_existing: true,
+            page_break_between_groups: false,
+            summary_below: true,
+        };
+        let intent = SubtotalIntent::Apply {
+            sheet: 0,
+            region: (0, 0, 3, 2),
+            key_col: 0,
+            value_cols: vec![1],
+            func: SubFn::Sum,
+            opts: opts(),
+        };
+        let patch = SubtotalPatch::prepare(&peer, &intent).unwrap();
+        assert!(patch.apply(&mut peer, true));
+        sheetcore::formula::recalc_all_force(&mut peer);
+        check(&peer, true);
+        assert!(patch.apply(&mut peer, false));
+        sheetcore::formula::recalc_all_force(&mut peer);
+        check(&peer, false);
+        a.subtotal_run_opts("A1:C4", "A", "B", SubFn::Sum, opts())
+            .unwrap();
+        check(&a.wb, true);
+        assert_eq!(a.undo.depth().0, before.0 + 1);
+        a.do_undo(false);
+        check(&a.wb, false);
+        a.do_undo(true);
+        check(&a.wb, true);
+        let p = env.path(&format!("sub-{i}.xlsx"));
+        xlsx::save_atomic(&p, &a.wb).unwrap();
+        let mut saved = xlsx::load(&p).unwrap();
+        sheetcore::formula::recalc_all_force(&mut saved);
+        check(&saved, true);
+        // 区分刚由命令生成的两行和 C3 明细辅助公式。
+        let remove = SubtotalIntent::Remove {
+            sheet: 0,
+            region: (0, 0, 5, 2),
+        };
+        let patch = SubtotalPatch::prepare(&a.wb, &remove).unwrap();
+        let mut peer = a.wb.clone();
+        assert!(patch.apply(&mut peer, true));
+        check(&peer, false);
+        a.subtotal_remove("A1:C6").unwrap();
+        check(&a.wb, false);
+        a.do_undo(false);
+        check(&a.wb, true);
+    }
+}
+
+#[test]
+fn merged_fill_and_custom_validation_shift_whole_axes_not_tab_or_table() {
+    use sheetcore::cf::shift_formula;
+    let env = crate::test_env::TestEnv::new("shift-axes");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (expr, expected) in [
+        ("=SUM(A:A)", 9.),
+        ("=SUM($A:$A)", 4.),
+        ("=SUM(A1:A2)", 9.),
+        ("=Q1!A1", 3.),
+        ("='Q1'!A1", 3.),
+        ("=$A$1", 4.),
+    ] {
+        let mut a = app();
+        a.wb.sheets.push(sheetcore::Sheet::new("Q1"));
+        a.wb.sheets.push(sheetcore::Sheet::new("R1"));
+        a.wb.sheets[1].set(0, 0, number(2.));
+        a.wb.sheets[1].set(0, 1, number(3.));
+        a.wb.sheets[2].set(0, 1, number(77.));
+        let s = a.wb.sheet_mut(0);
+        s.set(0, 0, number(4.));
+        s.set(0, 1, number(9.));
+        s.set(2, 2, formula(expr));
+        s.merges.push((2, 2, 2, 3));
+        a.sel = (2, 2);
+        a.sel_end = (2, 3);
+        crate::cell_edit_ops::unmerge_and_fill(&mut *a);
+        sheetcore::formula::recalc_all_force(&mut a.wb);
+        assert_eq!(a.wb.sheet(0).value(2, 3), Value::Number(expected), "{expr}");
+        assert!(a.wb.sheet(0).formula_of(2, 3).is_some());
+        a.do_undo(false);
+        assert!(a.wb.sheet(0).merges.contains(&(2, 2, 2, 3)));
+        assert_eq!(a.wb.sheet(0).value(2, 3), Value::Empty);
+    }
+    for (expr, accept) in [
+        ("=SUM(A:A)<5", false),
+        ("=SUM($A:$A)<5", true),
+        ("=SUM(A1:A2)<5", false),
+        ("=SUM($B:$B)<5", false),
+        ("=SUM(B:B)<5", true),
+    ] {
+        // D3 相对 C3 右移一列。未经锁定的 B:B 实际应看空列 C:C。
+        let mut a = app();
+        let s = a.wb.sheet_mut(0);
+        s.set(0, 0, number(4.));
+        s.set(0, 1, number(9.));
+        s.dv.push(sheetcore::dv::DataValidation {
+            ranges: vec![(2, 2, 2, 3)],
+            kind: sheetcore::dv::DvKind::Custom,
+            f1: expr.into(),
+            show_error: true,
+            ..Default::default()
+        });
+        a.sel = (2, 3);
+        a.sel_end = a.sel;
+        let d = a.undo.depth().0;
+        a.begin_edit(Some("42".into()));
+        assert_eq!(a.commit_edit(None), accept, "{expr}");
+        assert_eq!(
+            a.wb.sheet(0).value(2, 3),
+            if accept {
+                Value::Number(42.)
+            } else {
+                Value::Empty
+            }
+        );
+        assert_eq!(a.undo.depth().0, d + usize::from(accept));
+        if !accept {
+            assert_eq!(a.editing.as_ref().unwrap().buf, "42");
+        }
+    }
+    for (expr, target) in [
+        ("SUM(A:A)", "SUM(B:B)"),
+        ("SUM($A:A)", "SUM($A:B)"),
+        ("SUM(1:$2)", "SUM(2:$2)"),
+        ("SUM(Tax[Q1])", "SUM(Tax[Q1])"),
+        ("Q1!A1", "Q1!B2"),
+        ("A1#", "B2#"),
+        ("XFD1", "#REF!"),
+        ("A1048576", "#REF!"),
+    ] {
+        assert_eq!(
+            shift_formula(expr, 1, 1).replace("'Q1'!", "Q1!"),
+            target,
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn xlsx_compressed_column_anchors_survive_real_ctrl_r_both_orders() {
+    let env = crate::test_env::TestEnv::new("compression-whole-axis");
+    env.sc("SC_AUTO_SHARE", "0");
+    let forms = ["=SUM(A:A)", "=SUM($A:$A)", "=SUM($A:A)", "=SUM(A:$A)"];
+    for (j, order) in [[0, 1, 2, 3], [1, 0, 3, 2], [0, 0, 0, 0]]
+        .into_iter()
+        .enumerate()
+    {
+        let mut w = sheetcore::Workbook::new_blank();
+        w.sheets[0].set(0, 0, number(21.));
+        w.sheets[0].set(0, 1, number(55.));
+        for (i, &index) in order.iter().enumerate() {
+            w.sheets[0].set(i as u32, 2, formula(forms[index]));
+        }
+        sheetcore::formula::recalc_all_force(&mut w);
+        let p = env.path(&format!("anchors-{j}.xlsx"));
+        sheetcore::xlsx::save_atomic(&p, &w).unwrap();
+        let xml = String::from_utf8(
+            sheetcore::fixups::read_part_file(&p, "xl/worksheets/sheet1.xml").unwrap(),
+        )
+        .unwrap();
+        if j == 2 {
+            assert!(
+                xml.contains("t=\"shared\""),
+                "equivalent runs must stay shareable"
+            );
+        }
+        let ctx = egui::Context::default();
+        let mut a = SheetApp::new_with_context(&ctx, None);
+        a.wb = sheetcore::xlsx::load(&p).unwrap();
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        ui_frame(&mut a, &ctx, vec![]);
+        for (i, &index) in order.iter().enumerate() {
+            assert_eq!(a.wb.sheet(0).formula_of(i as u32, 2), Some(forms[index]));
+            assert_eq!(a.wb.sheet(0).value(i as u32, 2), Value::Number(21.));
+        }
+        a.sel = (0, 2);
+        a.sel_end = (3, 3);
+        ui_frame(&mut a, &ctx, vec![ctrl_key(egui::Key::R, false)]);
+        sheetcore::formula::recalc_all_force(&mut a.wb);
+        for (i, &index) in order.iter().enumerate() {
+            assert_eq!(
+                a.wb.sheet(0).value(i as u32, 3),
+                Value::Number([55., 21., 76., 76.][index])
+            );
+        }
+        a.do_undo(false);
+        for r in 0..4 {
+            assert_eq!(a.wb.sheet(0).value(r, 3), Value::Empty);
+        }
+    }
+}
+
+#[test]
+fn xls_row_reuse_never_treats_sheet_number_as_relative_row() {
+    use sheetcore::{xlinks::ExternalBook, xls_read, xlsx};
+    let env = crate::test_env::TestEnv::new("indexed-s3");
+    env.sc("SC_AUTO_SHARE", "0");
+    for mode in ["indexed", "named", "quoted", "separate", "reverse"] {
+        let mut a = app();
+        a.workspace.has_open_workbook = true;
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        let p = env.path(&format!("{mode}.xls"));
+        a.wb.path = Some(p.clone());
+        let mut b = ExternalBook {
+            index: 1,
+            target: "synthetic.xls".into(),
+            sheets: vec!["S1".into(), "S2".into(), "S3".into()],
+            ..Default::default()
+        };
+        for z in 0..3 {
+            b.cache
+                .insert((z, 0, 0), Value::Number(10. * (z + 1) as f64));
+            b.cache
+                .insert((z, 1, 0), Value::Number(100. * (z + 1) as f64));
+        }
+        a.wb.links.push(b);
+        let start = |r: u32| if mode == "reverse" { 2 - r } else { r + 1 };
+        let col = |r: u32| if mode == "separate" { r } else { 0 };
+        for r in 0..2 {
+            let k = start(r);
+            let input = match mode {
+                "quoted" => format!("=SUM('[synthetic.xls]S{k}:S3'!A1)"),
+                "named" => format!("=SUM([synthetic.xls]S{k}:S3!A1)"),
+                _ => format!("=SUM([1]S{k}:S3!A1)"),
+            };
+            a.sel = (r, col(r));
+            a.sel_end = a.sel;
+            a.begin_edit(Some(input));
+            assert!(a.commit_edit(None), "{}", a.status);
+        }
+        let check = |w: &sheetcore::Workbook| {
+            for r in 0..2 {
+                let f = w.sheet(0).formula_of(r, col(r)).unwrap();
+                assert!(
+                    f.contains(&format!("S{}:S3", start(r))) && f.contains("!A1"),
+                    "{mode} {f}"
+                );
+                assert_eq!(
+                    w.sheet(0).value(r, col(r)),
+                    Value::Number(if start(r) == 1 { 60. } else { 50. })
+                );
+            }
+        };
+        sheetcore::formula::recalc_all_force(&mut a.wb);
+        check(&a.wb);
+        xlsx::save_atomic(&p, &a.wb).unwrap();
+        let mut read = xls_read::load(&p).unwrap();
+        check(&read);
+        sheetcore::formula::recalc_all_force(&mut read);
+        check(&read);
+    }
+}
+
+#[test]
+fn f2_duplicate_external_file_names_never_rebind_an_untouched_reference() {
+    use crate::audit_history_tests::{open, save, wait};
+    use sheetcore::{Workbook, xlinks::ExternalBook, xlsx};
+    let env = crate::test_env::TestEnv::new("same-name-f2");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (j, (same, append, cancel)) in [
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+        (false, true, false),
+        (false, false, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = env.path(&format!("summary-{j}.xlsx"));
+        let mut w = Workbook::new_blank();
+        w.path = Some(path.clone());
+        for i in 1..=2 {
+            let target = if i == 1 {
+                "a/Price.xlsx"
+            } else if same {
+                "b/Price.xlsx"
+            } else {
+                "b/Extra.xlsx"
+            };
+            let mut s = Workbook::new_blank();
+            s.sheets[0].name = "Data".into();
+            s.sheets[0].set(0, 0, number(i as f64 * 150.));
+            let p = env.path(target);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            xlsx::save_atomic(&p, &s).unwrap();
+            let mut link = ExternalBook {
+                index: i,
+                target: target.into(),
+                sheets: vec!["Data".into()],
+                refreshed: true,
+                ..Default::default()
+            };
+            link.cache.insert((0, 0, 0), Value::Number(i as f64 * 150.));
+            w.links.push(link);
+        }
+        w.sheets[0].set(0, 0, formula("=[2]Data!A1"));
+        w.sheets[0].set(1, 0, formula("=[1]Data!A1"));
+        sheetcore::formula::recalc_all_force(&mut w);
+        xlsx::save_atomic(&path, &w).unwrap();
+        let mut a = open(&path, "Editor");
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let settle = |a: &mut SheetApp| {
+            wait(
+                a,
+                "calculation",
+                |a| a.tasks.recalc_pending() || a.doc.calc.bg_recalc_rx.is_some(),
+                |a| {
+                    a.poll_silent_recalc();
+                    a.start_silent_recalc(&ctx);
+                },
+            );
+        };
+        settle(&mut a);
+        let d = a.undo.depth();
+        let initially_dirty = a.wb.dirty;
+        let original_links = a.wb.links.clone();
+        let original_bytes = std::fs::read(&path).unwrap();
+        let raw = a.wb.sheet(0).formula_of(0, 0).unwrap().to_owned();
+        assert!(raw.contains("[2]"));
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(300.));
+        a.sel = (0, 0);
+        a.sel_end = a.sel;
+        ui_frame(&mut a, &ctx, vec![]);
+        ui_frame(&mut a, &ctx, vec![key_event(egui::Key::F2, false)]);
+        assert!(a.editing.is_some());
+        if append {
+            ui_frame(&mut a, &ctx, vec![egui::Event::Text("+1".into())]);
+        }
+        ui_frame(
+            &mut a,
+            &ctx,
+            vec![key_event(
+                if cancel {
+                    egui::Key::Escape
+                } else {
+                    egui::Key::Enter
+                },
+                false,
+            )],
+        );
+        assert!(a.editing.is_none());
+        settle(&mut a);
+        let changed = append && !cancel;
+        let check = |w: &Workbook| {
+            assert_eq!(w.links.len(), 2);
+            assert!(w.sheet(0).formula_of(0, 0).unwrap().contains("[2]"));
+            assert_eq!(
+                w.sheet(0).value(0, 0),
+                Value::Number(if changed { 301. } else { 300. })
+            );
+            assert_eq!(w.sheet(0).value(1, 0), Value::Number(150.));
+        };
+        check(&a.wb);
+        if !changed {
+            assert_eq!(a.wb.sheet(0).formula_of(0, 0), Some(raw.as_str()));
+            assert_eq!((a.undo.depth(), a.wb.dirty), (d, initially_dirty));
+            assert_eq!(a.wb.links, original_links);
+            assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+        } else {
+            assert_eq!(a.undo.depth().0, d.0 + 1);
+            assert!(a.wb.dirty);
+            save(&mut a);
+            assert!(!a.wb.dirty);
+        }
+        let mut read = xlsx::load(&path).unwrap();
+        check(&read);
+        sheetcore::formula::recalc_all_force(&mut read);
+        check(&read);
+    }
+}
+
+#[test]
+fn let_wizard_keeps_complete_pairs_and_one_final_calculation() {
+    use crate::formula_edit::{fn_arg_labels_for, fn_arg_plain};
+    let env = crate::test_env::TestEnv::new("wizard-let-pairs");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (src, calc, pairs, answer) in [
+        ("=LET(x,1,x+1)", "x+1", 1, 2.),
+        ("=LET(x,1,y,2,x+y)", "x+y", 2, 3.),
+        ("=LET(x,1,y,2,z,3,x+y+z)", "x+y+z", 3, 6.),
+        (r#"=LET(x,LEN("甲"),SUM(x,1))"#, "SUM(x,1)", 1, 2.),
+    ] {
+        let mut a = app();
+        a.wb.sheet_mut(0).set(0, 0, formula(src));
+        sheetcore::formula::recalc_all_force(&mut a.wb);
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(answer));
+        a.open_fn_wizard();
+        let mut wizard = a.dialogs.formula.fn_wizard.take().unwrap();
+        let labels = fn_arg_labels_for(&wizard.name, wizard.args.len());
+        assert_eq!(labels.len(), wizard.args.len());
+        let n = labels.len();
+        assert!(n >= pairs * 2 + 1 && n % 2 == 1);
+        assert_eq!(fn_arg_plain(&labels[n - 1]), "calculation");
+        for p in 0..n / 2 {
+            assert_eq!(fn_arg_plain(&labels[2 * p]), format!("name{}", p + 1));
+            assert_eq!(fn_arg_plain(&labels[2 * p + 1]), format!("value{}", p + 1));
+            if p >= pairs {
+                assert!(wizard.args[2 * p].is_empty() && wizard.args[2 * p + 1].is_empty());
+            } else {
+                assert_eq!(wizard.args[2 * p], ["x", "y", "z"][p]);
+                assert!(!wizard.args[2 * p + 1].is_empty());
+            }
+        }
+        assert_eq!(wizard.args[n - 1], calc);
+        wizard.args[n - 1] = format!("({calc})+1");
+        a.apply_fn_wizard(&wizard);
+        let draft = &a.editing.as_ref().unwrap().buf;
+        assert!(
+            draft.ends_with(&format!("({calc})+1)")) && !draft.contains(",,"),
+            "{draft}"
+        );
+        assert!(a.commit_edit(None));
+        sheetcore::formula::recalc_all_force(&mut a.wb);
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(answer + 1.));
+    }
+}
+
+#[test]
+fn wizard_preserves_explicit_empty_if_branch_but_trims_unfilled_slots() {
+    let env = crate::test_env::TestEnv::new("wizard-if-tail");
+    env.sc("SC_AUTO_SHARE", "0");
+    for explicit in [true, false] {
+        for edit in [false, true] {
+            let mut a = app();
+            let tail = if explicit { "," } else { "" };
+            a.wb.sheet_mut(0)
+                .set(0, 0, formula(&format!("=IF(FALSE,1{tail})")));
+            a.wb.sheet_mut(0).set(0, 1, formula("=COUNT(A1)"));
+            sheetcore::formula::recalc_all_force(&mut a.wb);
+            let expected = if explicit {
+                Value::Number(0.)
+            } else {
+                Value::Bool(false)
+            };
+            assert_eq!(a.wb.sheet(0).value(0, 0), expected);
+            let before = a.undo.depth();
+            a.open_fn_wizard();
+            let mut wizard = a.dialogs.formula.fn_wizard.take().unwrap();
+            if edit {
+                wizard.args[1] = "2".into();
+            }
+            a.apply_fn_wizard(&wizard);
+            let wanted = format!("=IF(FALSE,{}{tail})", if edit { 2 } else { 1 });
+            assert_eq!(a.editing.as_ref().unwrap().buf, wanted);
+            assert!(a.commit_edit(None));
+            assert_eq!(a.undo.depth(), (before.0 + 1, 0));
+            sheetcore::formula::recalc_all_force(&mut a.wb);
+            assert_eq!(a.wb.sheet(0).formula_of(0, 0), Some(wanted.as_str()));
+            assert_eq!(a.wb.sheet(0).value(0, 0), expected);
+            assert_eq!(
+                a.wb.sheet(0).value(0, 1),
+                Value::Number(if explicit { 1. } else { 0. })
+            );
+        }
+    }
+    let args = vec!["A1".to_owned(), String::new(), String::new()];
+    assert_eq!(
+        crate::formula_edit::fn_formula_from_args("SUM", &args),
+        "=SUM(A1)"
+    );
+}
+
+fn follow_b5_internal_link(a: &mut SheetApp) {
+    let ctx = egui::Context::default();
+    crate::install_fonts(&ctx);
+    a.sel = (0, 0);
+    a.sel_end = (1, 0);
+    let sheet = a.wb.sheet(0);
+    let pos = egui::pos2(
+        HEAD_W + sheet.cols.pos(1) + sheet.cols.size(1) * 0.5,
+        HEAD_H + sheet.rows.pos(4) + sheet.rows.size(4) * 0.5,
+    );
+    let modifiers = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    for press in [None, Some(true), Some(false)] {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        if let Some(pressed) = press {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers,
+            });
+        }
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800., 600.),
+                )),
+                modifiers,
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| a.draw_grid_pane(ui, ctx, false));
+            },
+        );
+        if press == Some(true) {
+            assert_eq!(a.sel_rect(), (0, 0, 1, 0));
+        }
+    }
+}
+
+#[test]
+fn hyperlink_target_uses_coordinate_of_clicked_cell_and_quoted_sheet() {
+    let env = crate::test_env::TestEnv::new("link-caller-b5");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (arg, want, row) in [
+        (r##""#A"&ROW()"##, "#A5", 4),
+        (r##""#A"&COLUMN()"##, "#A2", 1),
+        ("'甲,乙'!A1", "#A9", 8),
+        (r##""#A7""##, "#A7", 6),
+    ] {
+        let mut a = app();
+        a.wb.sheets.push(sheetcore::Sheet::new("甲,乙"));
+        a.wb.sheets[1].set(0, 0, text("#A9"));
+        a.wb.sheets[0].set(4, 1, formula(&format!("=HYPERLINK({arg},\"明细\")")));
+        sheetcore::formula::recalc_all_force(&mut a.wb);
+        assert_eq!(a.wb.sheet(0).value(4, 1), Value::Text("明细".into()));
+        a.sel = (6, 7);
+        a.sel_end = a.sel;
+        assert_eq!(a.formula_hyperlink_target(4, 1).as_deref(), Some(want));
+        let dirty = a.wb.dirty;
+        follow_b5_internal_link(&mut a);
+        assert_eq!(a.sel, (row, 0), "{arg}");
+        assert_eq!(a.sheet_idx, 0);
+        assert_eq!(a.wb.dirty, dirty);
+    }
+}
+
+#[test]
+fn hyperlink_location_obeys_same_sheet_name_before_global_regardless_of_order() {
+    let env = crate::test_env::TestEnv::new("link-local-first");
+    env.sc("SC_AUTO_SHARE", "0");
+    for mode in ["global", "global-first", "local-first", "plain"] {
+        let mut a = app();
+        a.wb.sheets[0].name = "Origin".into();
+        a.wb.sheets.push(sheetcore::Sheet::new("Other"));
+        a.wb.names.push(("Dest".into(), None, "Other!$A$1".into()));
+        if mode != "global" {
+            a.wb.names
+                .push(("Dest".into(), Some(0), "Origin!$C$3".into()));
+        }
+        if mode == "local-first" {
+            a.wb.names.swap(0, 1);
+        }
+        a.wb.sheets[0].set(4, 1, text("明细"));
+        let location = if mode == "plain" { "A4" } else { "Dest" };
+        a.wb.sheets[0].hyperlinks.insert(
+            (4, 1),
+            sheetcore::hyperlinks::Hyperlink {
+                location: location.into(),
+                ..Default::default()
+            },
+        );
+        let depth = a.undo.depth();
+        follow_b5_internal_link(&mut a);
+        let expected = match mode {
+            "global" => (1, (0, 0)),
+            "plain" => (0, (3, 0)),
+            _ => (0, (2, 2)),
+        };
+        assert_eq!((a.sheet_idx, a.sel), expected, "{mode}");
+        assert_eq!(a.undo.depth(), depth);
+    }
+}

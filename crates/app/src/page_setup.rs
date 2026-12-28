@@ -140,14 +140,28 @@ fn parse_a1_cell(s: &str) -> Option<(u32, u32)> {
     sheetcore::a1::parse_cell(s)
 }
 
-pub(crate) fn parse_print_area_input(
+fn print_area_on_sheet(
     raw: &str,
+    sheet_name: &str,
     en: bool,
 ) -> Result<Option<(u32, u32, u32, u32)>, String> {
-    let cleaned = strip_sheet_prefix(raw);
-    if cleaned.is_empty() {
+    if raw.trim().is_empty() {
         return Ok(None);
     }
+    let body = if let Some((sheet, body)) = crate::small_dialogs::cell_sheet::split_dv_sheet_ref(raw) {
+        let sheet = sheet.trim();
+        let named = sheet.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+            .map(|s| s.replace("''", "'"));
+        if !sheetcore::path_norm::eq_nfc_case_insensitive(named.as_deref().unwrap_or(sheet), sheet_name)
+            || body.contains('!') || body.trim().is_empty()
+        {
+            return Err(if en { "Enter one range on this sheet" } else { "请仅输入当前工作表上的一个连续区域" }.into());
+        }
+        body
+    } else {
+        raw
+    };
+    let cleaned = strip_sheet_prefix(body);
     let err = || {
         if en {
             "Use A1 range, e.g. A1:H45 or $A$1:$H$45".to_string()
@@ -811,6 +825,7 @@ impl SheetApp {
                                     _ => {
                                         draw_sheet_tab(
                                             ui,
+                                            &hctx.sheet_name,
                                             &mut ps.page_setup_draft,
                                             &mut ps.ui,
                                             sel,
@@ -1870,6 +1885,7 @@ fn paint_hf_preview_strip(
 #[allow(clippy::too_many_arguments)]
 fn draw_sheet_tab(
     ui: &mut egui::Ui,
+    sheet_name: &str,
     draft: &mut PageSetup,
     ui_st: &mut PageSetupUiState,
     sel: (u32, u32),
@@ -1919,7 +1935,7 @@ fn draw_sheet_tab(
                     },
                 );
                 if pa_resp.changed() || ui_kit::text_edit_enter_submitted(ui, &pa_resp) {
-                    match parse_print_area_input(&ui_st.print_area_text, en) {
+                    match print_area_on_sheet(&ui_st.print_area_text, sheet_name, en) {
                         Ok(parsed) => {
                             draft.print_area = parsed;
                             ui_st.print_area_err = None;
@@ -2870,21 +2886,21 @@ mod tests {
 
     #[test]
     fn page_setup_wps_range_parsers_accept_excel_wps_notations_and_reject_invalid() {
-        assert_eq!(parse_print_area_input("", false).unwrap(), None);
+        assert_eq!(print_area_on_sheet("", "利润表", false).unwrap(), None);
         assert_eq!(
-            parse_print_area_input("a1:h45", false).unwrap(),
+            print_area_on_sheet("a1:h45", "利润表", false).unwrap(),
             Some((0, 0, 44, 7))
         );
         assert_eq!(
-            parse_print_area_input("'利润表'!$H$45：$A$1", false).unwrap(),
+            print_area_on_sheet("'利润表'!$H$45：$A$1", "利润表", false).unwrap(),
             Some((0, 0, 44, 7))
         );
         assert_eq!(
-            parse_print_area_input("C5", false).unwrap(),
+            print_area_on_sheet("C5", "利润表", false).unwrap(),
             Some((4, 2, 4, 2))
         );
-        assert!(parse_print_area_input("A0:B2", false).is_err());
-        assert!(parse_print_area_input("invalid", false).is_err());
+        assert!(print_area_on_sheet("A0:B2", "利润表", false).is_err());
+        assert!(print_area_on_sheet("invalid", "利润表", false).is_err());
         assert_eq!(format_print_area((0, 0, 44, 7)), "$A$1:$H$45");
 
         assert_eq!(parse_title_rows_input("", false).unwrap(), None);
@@ -3676,5 +3692,142 @@ mod tests {
             ctx.data(|d| d.get_temp::<u8>(egui::Id::new(PAGE_SETUP_TAB_ID))),
             Some(3)
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn print_area_dialog_accepts_one_local_rectangle_and_preserves_prior_area_on_error() {
+    use crate::i18n;
+    let env = crate::test_env::TestEnv::new("print-area-qualifiers");
+    env.sc("SC_AUTO_SHARE", "0");
+    struct Restore(i18n::AppLang);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            i18n::set_current_lang(self.0);
+        }
+    }
+    let _restore = Restore(i18n::current_lang());
+    let old = Some((0, 0, 3, 2));
+    for (i, (raw, valid, expected)) in [
+        ("'Sales'!$A$1:$B$8", true, Some((0, 0, 7, 1))),
+        ("B8：A1", true, Some((0, 0, 7, 1))),
+        ("", true, None),
+        ("'Sales'!$A$1:$B$8,'Sales'!$D$9:$E$10", false, old),
+        ("'Other'!$B$2:$C$4", false, old),
+        ("'Sales'!", false, old),
+        ("$A$1:$B$4,$D$9:$E$10", false, old),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut a = SheetApp::new_with_context(&ctx, None);
+        a.print_studio.printers_requested = true;
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        i18n::set_current_lang(i18n::AppLang::ZhCn);
+        a.wb.sheet_mut(0).name = "Sales".into();
+        a.wb.sheets.push(sheetcore::Sheet::new("Other"));
+        a.wb.sheet_mut(0).page.print_area = old;
+        a.wb.sheet_mut(0).page_dirty = true;
+        for r in 0..12 {
+            a.wb.sheet_mut(0).set(
+                r,
+                0,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Number(100. + r as f64),
+                    formula: None,
+                },
+            );
+        }
+        let mut t = 0.;
+        let mut frame = |a: &mut SheetApp, events: Vec<egui::Event>, modifiers: egui::Modifiers| {
+            t += 0.07;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1380., 945.),
+                    )),
+                    events,
+                    time: Some(t),
+                    modifiers,
+                    ..Default::default()
+                },
+                |c| {
+                    ui_kit::reset_dialog_blocking(c);
+                    egui::CentralPanel::default().show(c, |ui| a.draw_grid(ui, c));
+                    a.page_setup_dialog(c);
+                },
+            )
+        };
+        let none = egui::Modifiers::NONE;
+        let ctl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        for _ in 0..5 {
+            let _ = frame(&mut a, vec![], none);
+        }
+        a.open_page_setup();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(PAGE_SETUP_TAB_ID), 3u8));
+        for _ in 0..4 {
+            let _ = frame(&mut a, vec![], none);
+        }
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("ps_print_area_input")));
+        let _ = frame(&mut a, vec![], none);
+        let key = |key, pressed, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let _ = frame(&mut a, vec![key(egui::Key::A, true, ctl)], ctl);
+        let paste = if raw.is_empty() {
+            key(egui::Key::Backspace, true, none)
+        } else {
+            egui::Event::Paste(raw.to_string())
+        };
+        let _ = frame(&mut a, vec![key(egui::Key::A, false, none), paste], none);
+        let _ = frame(&mut a, vec![], none);
+        let d = &a.dialogs.page_setup;
+        assert_eq!(d.ui.print_area_text, raw);
+        assert_eq!(d.ui.print_area_err.is_none(), valid, "{raw}");
+        assert_eq!(d.page_setup_draft.print_area, expected, "{raw}");
+        let out = frame(&mut a, vec![], none);
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "确定" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("dialog confirmation");
+        let _ = frame(&mut a, vec![egui::Event::PointerMoved(pos)], none);
+        for pressed in [true, false] {
+            let _ = frame(
+                &mut a,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: none,
+                }],
+                none,
+            );
+        }
+        let _ = frame(&mut a, vec![], none);
+        assert_eq!(a.dialogs.page_setup.page_setup_open, !valid);
+        if !valid {
+            a.cancel_page_setup();
+        }
+        assert_eq!(a.wb.sheet(0).page.print_area, expected);
+        let p = env.path(&format!("p-{i}.xlsx"));
+        sheetcore::xlsx::save_atomic(&p, &a.wb).unwrap();
+        let read = sheetcore::xlsx::load(&p).unwrap();
+        assert_eq!(read.sheet(0).page.print_area, expected);
+        assert_eq!(read.sheet(1).page.print_area, None);
     }
 }

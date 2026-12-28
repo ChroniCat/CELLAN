@@ -555,3 +555,317 @@ fn accessibility_checker_stays_open_beside_a_usable_grid() {
     assert_eq!(h.app.sel, sel);
     assert!(h.app.status.contains("已不存在"), "{}", h.app.status);
 }
+
+#[test]
+fn name_dialog_rejects_incomplete_syntax_without_losing_user_input() {
+    let env = TestEnv::new("name-manager-grammar");
+    env.sc("SC_AUTO_SHARE", "0");
+    struct Restore(i18n::AppLang, theme::AppTheme);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            i18n::set_current_lang(self.0);
+            theme::set_current_theme(self.1);
+        }
+    }
+    let _restore = Restore(i18n::current_lang(), theme::current_theme());
+    for prior in [false, true] {
+        for (n, (raw, ok)) in [
+            ("=SUM(1+)", false),
+            ("=SUM(A1:)", false),
+            ("Unknown!$A$1", false),
+            ("=SUM(1,,2)", true),
+            ("={1;2}", true),
+            ("'O''Brien'!$A$1", true),
+            ("=$A$1", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut h = Harness::new();
+            h.app.app.autosave = false;
+            h.app.doc.collab.auto_share = false;
+            h.app.wb.sheets.push(sheetcore::Sheet::new("O'Brien"));
+            if prior {
+                h.app
+                    .wb
+                    .names
+                    .push(("TotalPrice".into(), None, "Sheet1!$A$1".into()));
+                h.app.wb.names_dirty = true;
+            }
+            let path = env.path(&format!("before-{prior}-{n}.xlsx"));
+            sheetcore::xlsx::save_atomic(&path, &h.app.wb).unwrap();
+            let original = std::fs::read(&path).unwrap();
+            h.app.wb = sheetcore::xlsx::load(&path).unwrap();
+            let names = h.app.wb.names.clone();
+            let before = (h.app.undo.depth(), h.app.wb.dirty);
+            h.app.ribbon_action("NameManager", &h.ctx.clone());
+            let out = h.settle();
+            if prior {
+                let _ = h.click(first_row_button(&out, "编辑"));
+            }
+            h.app.dialogs.formula.name_new = "TotalPrice".into();
+            h.app.dialogs.formula.name_refers = raw.into();
+            let out = h.settle();
+            let _ = h.click(button(&out, if prior { "保存" } else { "新建" }));
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            let draft = &h.app.dialogs.formula;
+            if !ok {
+                assert!(!draft.name_err.is_empty(), "{raw}");
+                assert_eq!(draft.name_refers, raw);
+                assert_eq!(draft.name_new, "TotalPrice");
+                assert_eq!(h.app.wb.names, names);
+                assert_eq!((h.app.undo.depth(), h.app.wb.dirty), before);
+                continue;
+            }
+            assert!(
+                draft.name_err.is_empty() && draft.name_refers.is_empty(),
+                "{raw}: {}",
+                draft.name_err
+            );
+            assert_eq!(h.app.undo.depth().0, before.0.0 + 1);
+            assert!(h.app.wb.dirty);
+            assert_eq!(h.app.wb.names.len(), 1);
+            assert_ne!(h.app.wb.names, names);
+            assert_eq!(h.app.wb.names[0].0, "TotalPrice");
+            h.app.do_undo(false);
+            assert_eq!(h.app.wb.names, names);
+        }
+    }
+}
+
+#[test]
+fn formula_bar_f4_does_not_lock_a_prefix_of_a_qualified_identifier() {
+    use sheetcore::{Cell, Value, xlsx};
+    let env = TestEnv::new("fxbar-dotted-name");
+    env.sc("SC_AUTO_SHARE", "0");
+    struct Restore(i18n::AppLang, theme::AppTheme);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            i18n::set_current_lang(self.0);
+            theme::set_current_theme(self.1);
+        }
+    }
+    let _restore = Restore(i18n::current_lang(), theme::current_theme());
+    for (i, (expr, left, f4, after)) in [
+        ("=A1.rate", 5, true, "=A1.rate"),
+        ("=A1.rate", 5, false, "=A1.rate"),
+        ("=A1_rate", 5, true, "=A1_rate"),
+        ("=A1", 0, true, "=$A$1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut h = Harness::new();
+        h.app.app.autosave = false;
+        h.app.doc.collab.auto_share = false;
+        h.app.workspace.has_open_workbook = true;
+        h.app.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(918.),
+                formula: None,
+            },
+        );
+        for n in ["A1.rate", "A1_rate"] {
+            assert!(SheetApp::valid_defined_name(n));
+            h.app.wb.names.push((n.into(), None, "Sheet1!$A$1".into()));
+        }
+        h.app.wb.names_dirty = true;
+        h.app.sel = (6, 5);
+        h.app.sel_end = (6, 5);
+        let out = h.settle();
+        let pos = out
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find_map(|(_, node)| {
+                if node.label() != Some("编辑栏") {
+                    return None;
+                }
+                let b = node.bounds()?;
+                Some(egui::pos2(
+                    ((b.x0 + b.x1) / 2.) as f32,
+                    ((b.y0 + b.y1) / 2.) as f32,
+                ))
+            })
+            .expect("active formula bar");
+        let _ = h.click(pos);
+        let _ = h.run(vec![egui::Event::Text(expr.into())]);
+        let _ = h.settle();
+        for _ in 0..left {
+            let _ = h.key(Key::ArrowLeft);
+        }
+        let draft = h.app.editing.as_ref().unwrap();
+        assert_eq!(draft.buf, expr);
+        assert_eq!(draft.caret, 3);
+        if f4 {
+            let _ = h.key(Key::F4);
+        }
+        assert_eq!(h.app.editing.as_ref().unwrap().buf, after);
+        let _ = h.key(Key::Enter);
+        assert!(h.app.editing.is_none());
+        let p = env.path(&format!("bar-{i}.xlsx"));
+        xlsx::save_atomic(&p, &h.app.wb).unwrap();
+        let mut b = xlsx::load(&p).unwrap();
+        assert_eq!(b.sheet(0).formula_of(6, 5), Some(after));
+        assert_eq!(b.sheet(0).value(6, 5), Value::Number(918.));
+        sheetcore::formula::recalc_all_force(&mut b);
+        assert_eq!(b.sheet(0).value(6, 5), Value::Number(918.));
+    }
+    for (before, expected, changed) in [("=A1.rate", "=A1.rate", false), ("=A1#", "=$A$1#", true)] {
+        let mut draft = before.to_string();
+        let caret = crate::formula_edit::references::cycle_formula_ref_at(&mut draft, 3);
+        assert_eq!(caret.is_some(), changed);
+        assert_eq!(draft, expected);
+    }
+}
+
+struct NameBoxTestPrefs(i18n::AppLang, theme::AppTheme);
+impl Drop for NameBoxTestPrefs {
+    fn drop(&mut self) {
+        i18n::set_current_lang(self.0);
+        theme::set_current_theme(self.1);
+    }
+}
+
+fn reopen_name_box_case(env: &TestEnv, local: bool) -> Harness {
+    use sheetcore::{Cell, Sheet, Value, Workbook, xlsx};
+    let mut w = Workbook::new_blank();
+    w.sheets.push(Sheet::new("Other"));
+    for c in 0..4 {
+        w.sheet_mut(0).set(
+            0,
+            c,
+            Cell {
+                value: Value::Number((c + 1) as f64),
+                formula: None,
+            },
+        );
+    }
+    w.names.push(("Prices".into(), None, "Sheet1!$A$1".into()));
+    if local {
+        w.names
+            .push(("Prices".into(), Some(0), "Sheet1!$B$1".into()));
+    }
+    w.names
+        .push(("solver_test".into(), Some(0), "Sheet1!$C$1".into()));
+    w.names
+        .push(("hiddenTest".into(), None, "Sheet1!$D$1".into()));
+    w.mark_name_hidden("hiddenTest", None);
+    w.names_dirty = true;
+    let p = env.path(&format!("name-{local}.xlsx"));
+    xlsx::save_atomic(&p, &w).unwrap();
+    let mut h = Harness::new();
+    h.app.app.autosave = false;
+    h.app.doc.collab.auto_share = false;
+    h.app.workspace.has_open_workbook = true;
+    h.app.wb = xlsx::load(&p).unwrap();
+    assert!(h.app.wb.is_name_hidden("hiddenTest", None));
+    assert!(h.app.wb.is_name_hidden("solver_test", Some(0)));
+    h
+}
+
+#[test]
+fn name_box_hides_explicit_and_solver_names_without_unshadowing_globals() {
+    let env = TestEnv::new("name-visibility-cache");
+    env.sc("SC_AUTO_SHARE", "0");
+    let _prefs = NameBoxTestPrefs(i18n::current_lang(), theme::current_theme());
+    let mut h = reopen_name_box_case(&env, true);
+    let listed = |a: &SheetApp| {
+        crate::frame_pipeline::visible_name_box_entries(&a.wb, a.sheet_idx)
+            .into_iter()
+            .map(|entry| entry.0)
+            .collect::<Vec<_>>()
+    };
+    let check = |h: &mut Harness, c, label: &str| {
+        h.app.sel = (0, c);
+        h.app.sel_end = (0, c);
+        let _ = h.settle();
+        assert_eq!(h.app.editor.name_buf, label);
+    };
+    let entries = listed(&h.app);
+    assert!(
+        entries
+            .iter()
+            .any(|n| n.contains("Prices") && n.contains("$B$1"))
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|n| !n.contains("hiddenTest") && !n.contains("solver_test"))
+    );
+    check(&mut h, 1, "Prices");
+    let builds = || crate::NAME_BOX_BUILDS.with(|n| n.get());
+    let before = builds();
+    check(&mut h, 2, "C1");
+    check(&mut h, 3, "D1");
+    assert_eq!(builds(), before);
+    h.app.wb.mark_name_hidden("Prices", Some(0));
+    h.app.doc_gen += 1;
+    assert!(listed(&h.app).iter().all(|n| !n.contains("Prices")));
+    check(&mut h, 1, "B1");
+    check(&mut h, 0, "A1");
+    assert_eq!(
+        builds(),
+        before + 1,
+        "visibility-only change invalidates the old match once"
+    );
+    assert!(h.app.switch_sheet_view(1));
+    assert!(
+        listed(&h.app)
+            .iter()
+            .any(|n| n.contains("Prices") && n.contains("$A$1"))
+    );
+    assert!(listed(&h.app).iter().all(|n| !n.contains("hiddenTest")));
+    assert!(h.app.switch_sheet_view(0));
+    check(&mut h, 2, "C1");
+    check(&mut h, 3, "D1");
+}
+
+#[test]
+fn unchanged_name_box_enter_returns_to_the_exact_displayed_cell() {
+    let env = TestEnv::new("name-shadow-enter");
+    env.sc("SC_AUTO_SHARE", "0");
+    let _prefs = NameBoxTestPrefs(i18n::current_lang(), theme::current_theme());
+    for local in [true, false] {
+        let mut h = reopen_name_box_case(&env, local);
+        for (c, label) in [
+            (0, if local { "A1" } else { "Prices" }),
+            (1, if local { "Prices" } else { "B1" }),
+        ] {
+            h.app.sel = (0, c);
+            h.app.sel_end = (0, c);
+            let out = h.settle();
+            let before = h.app.editor.name_buf.clone();
+            let pos = out
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .into_iter()
+                .find_map(|(_, node)| {
+                    if node.label() != Some("名称框") {
+                        return None;
+                    }
+                    let b = node.bounds()?;
+                    Some(egui::pos2(
+                        ((b.x0 + b.x1) / 2.) as f32,
+                        ((b.y0 + b.y1) / 2.) as f32,
+                    ))
+                })
+                .expect("name field");
+            let _ = h.click(pos);
+            assert!(h.app.editor.name_edit);
+            let _ = h.key(Key::Enter);
+            assert_eq!(
+                (h.app.sheet_idx, h.app.sel, h.app.sel_end),
+                (0, (0, c), (0, c)),
+                "{before}"
+            );
+            assert_eq!(before, label);
+        }
+    }
+}

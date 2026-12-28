@@ -6119,6 +6119,7 @@ fn tab_switch_closes_doc_bound_dialogs_and_prevents_cross_write() {
         query: String::new(),
         name: "SUM".into(),
         args: vec![String::new()],
+        explicit_end: 0,
         scrolled: true,
         editing: false,
         cat: String::new(),

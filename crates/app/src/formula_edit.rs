@@ -233,6 +233,16 @@ pub(crate) fn fn_arg_labels_for(name: &str, count: usize) -> Vec<String> {
     if labels.is_empty() || count <= labels.len() {
         return labels;
     }
+    if name.eq_ignore_ascii_case("LET") {
+        let tail = labels.pop().unwrap();
+        while labels.len() + 1 < count {
+            let i = labels.len() / 2 + 1;
+            labels.push(format!("name{i}（可选）"));
+            labels.push(format!("value{i}（可选）"));
+        }
+        labels.push(tail);
+        return labels;
+    }
     let step = fn_variadic_step(name);
     let base_len = labels.len();
     let split_stem_num = |lbl: &str| -> (String, usize) {
@@ -271,14 +281,24 @@ pub(crate) fn fn_arg_plain(label: &str) -> &str {
 
 /// 用向导里的参数拼出公式；一个参数都没填时给出 `=SUM()`（光标停在括号里）。
 pub(crate) fn fn_formula_from_args(name: &str, args: &[String]) -> String {
-    let used = args
-        .iter()
-        .rposition(|a| !a.trim().is_empty())
-        .map(|i| i + 1)
-        .unwrap_or(0);
+    formula_from_slots(name, args, 0)
+}
+
+pub(crate) fn formula_from_slots(name: &str, args: &[String], explicit_end: usize) -> String {
+    let mut used = args.iter().rposition(|a| !a.trim().is_empty())
+        .map_or(0, |i| i + 1).max(explicit_end.min(args.len()));
+    let mut calculation = None;
+    if name.eq_ignore_ascii_case("LET") && args.len() >= 3 && args.len() % 2 == 1 && used > 0 {
+        used = args.len() - 1;
+        calculation = Some(&args[used]);
+        while used > 2 && args[used-2..used].iter().all(|arg| arg.trim().is_empty()) {
+            used -= 2;
+        }
+    }
     let inner = args[..used]
         .iter()
-        .map(|a| a.trim().to_string())
+        .chain(calculation)
+        .map(|a| a.trim())
         .collect::<Vec<_>>()
         .join(",");
     format!("={name}({inner})")
@@ -916,7 +936,7 @@ pub(crate) fn mouse_ref_pick_span(
 
 /// 扫描从 `open`（`(` 字节偏移）开始的函数参数列表，返回 `(args, close_paren_byte_opt)`；
 /// 正确跳过 `"..."`、`'...'`、`{...}` 与 `[...]` 内部的逗号与括号。
-fn split_call_args_from_open(s: &str, open: usize) -> (Vec<String>, Option<usize>) {
+pub(crate) fn split_call_args_from_open(s: &str, open: usize) -> (Vec<String>, Option<usize>) {
     let bytes = s.as_bytes();
     let mut i = open + 1;
     let mut depth = 1i32;

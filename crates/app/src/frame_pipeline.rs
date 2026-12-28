@@ -418,6 +418,24 @@ impl NameBoxPick {
     }
 }
 
+/// Apply local shadowing *before* hiding private definitions. Otherwise
+/// displaying the global name and confirming it can select another cell.
+pub(crate) fn name_box_definitions(
+    wb: &sheetcore::Workbook,
+    sheet_idx: usize,
+) -> impl Iterator<Item = &(String, Option<usize>, String)> {
+    let local: std::collections::HashSet<_> = wb.names.iter()
+        .filter(|(_, scope, _)| *scope == Some(sheet_idx))
+        .map(|(name, _, _)| name.to_ascii_lowercase()).collect();
+    wb.names.iter().filter(move |(name, scope, _)| {
+        let visible = match *scope {
+            Some(si) => si == sheet_idx,
+            None => local.is_empty() || !local.contains(&name.to_ascii_lowercase()),
+        };
+        visible && !wb.is_name_hidden(name, *scope)
+    })
+}
+
 /// 收集当前工作表在名称框下拉中可见的条目：
 /// - 工作簿全局名称 + 当前表局部名称（同名的本表局部名称优先遮蔽全局名称，跳过其他表私有局部名称与规划求解隐藏名称）；
 /// - 工作簿中全部结构化表格（`sh.tables`）。
@@ -426,44 +444,11 @@ pub(crate) fn visible_name_box_entries(
     sheet_idx: usize,
 ) -> Vec<(String, NameBoxPick)> {
     let mut entries: Vec<(String, NameBoxPick)> = Vec::new();
-    let local_names: Vec<&str> = wb
-        .names
-        .iter()
-        .filter(|(n, scope, _)| {
-            *scope == Some(sheet_idx) && !sheetcore::Workbook::is_solver_hidden_name(n, *scope)
-        })
-        .map(|(n, _, _)| n.as_str())
-        .collect();
-    for (n, scope, body) in &wb.names {
-        if sheetcore::Workbook::is_solver_hidden_name(n, *scope) {
-            continue;
-        }
-        match *scope {
-            Some(si) if si == sheet_idx => {
-                entries.push((
-                    format!("{n}   ={body}"),
-                    NameBoxPick::DefinedName {
-                        name: n.clone(),
-                        scope: *scope,
-                        body: body.clone(),
-                    },
-                ));
-            }
-            None => {
-                if local_names.iter().any(|ln| ln.eq_ignore_ascii_case(n)) {
-                    continue;
-                }
-                entries.push((
-                    format!("{n}   ={body}"),
-                    NameBoxPick::DefinedName {
-                        name: n.clone(),
-                        scope: None,
-                        body: body.clone(),
-                    },
-                ));
-            }
-            Some(_) => {}
-        }
+    for (n, scope, body) in name_box_definitions(wb, sheet_idx) {
+        entries.push((
+            format!("{n}   ={body}"),
+            NameBoxPick::DefinedName { name: n.clone(), scope: *scope, body: body.clone() },
+        ));
     }
     for (si, sh) in wb.sheets.iter().enumerate() {
         for tb in &sh.tables {

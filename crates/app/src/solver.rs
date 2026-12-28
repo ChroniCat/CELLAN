@@ -196,7 +196,10 @@ fn format_abs_range(sheet_prefix: &str, text: &str) -> String {
 fn strip_sheet_and_dollars(raw: &str) -> String {
     let s = raw.trim().trim_start_matches('=').trim();
     let mut pieces = Vec::new();
-    for part in s.split(',') {
+    // A solver range list is a comma-separated formula fragment; a
+    // comma in a quoted sheet name does not split the corresponding area.
+    let (areas, _) = crate::formula_edit::split_call_args_from_open(&format!("({s})"), 0);
+    for part in areas {
         let p = part.trim();
         let after_bang = match p.rsplit_once('!') {
             Some((_, rest)) => rest,
@@ -1772,5 +1775,76 @@ mod tests {
         assert!(app.status.contains("放弃过期"), "status={}", app.status);
         assert_eq!(app.wb.sheet(1).value(1, 1), Value::Empty);
         assert_eq!(app.wb.sheet(0).value(1, 1).display(), "45");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn solver_hidden_refs_roundtrip_comma_apostrophe_and_bang_sheet_names() {
+    let env = crate::test_env::TestEnv::new("solver-name-lists");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (i, name) in ["Sales", "Sales,Jan", "O'Jan", "Sale's,Jan", "Jan!Actual"]
+        .into_iter()
+        .enumerate()
+    {
+        for single in [true, false] {
+            let ctx = eframe::egui::Context::default();
+            let mut a = crate::SheetApp::new_with_context(&ctx, None);
+            a.app.autosave = false;
+            a.doc.collab.auto_share = false;
+            let s = a.wb.sheet_mut(0);
+            s.name = name.into();
+            for c in 0..2 {
+                s.set(
+                    0,
+                    c,
+                    sheetcore::Cell {
+                        value: sheetcore::Value::Number(1.),
+                        formula: None,
+                    },
+                );
+            }
+            s.set(
+                0,
+                2,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Empty,
+                    formula: Some("=SUM(A1:B1)".into()),
+                },
+            );
+            let model = Model {
+                target: "C1".into(),
+                variables: if single { "A1" } else { "A1,B1" }.into(),
+                constraints: if single {
+                    "A1 <= 5"
+                } else {
+                    "A1 <= 5\nB1 <= 8"
+                }
+                .into(),
+                mode: Mode::Max,
+                method: Method::Linear,
+                nonnegative: true,
+                ..Default::default()
+            };
+            let expected = if single { 6. } else { 13. };
+            let before = solve(a.wb.clone(), 0, model.clone()).unwrap().target;
+            assert!((before - expected).abs() < 1e-8);
+            a.save_solver_model(0, &model);
+            let p = env.path(&format!("solver-{i}-{single}.xlsx"));
+            sheetcore::xlsx::save_atomic(&p, &a.wb).unwrap();
+            let read = sheetcore::xlsx::load(&p).unwrap();
+            assert!(read.is_name_hidden("solver_opt", Some(0)));
+            let stored = &read.names.iter().find(|n| n.0 == "solver_opt").unwrap().2;
+            assert!(
+                stored.contains(&name.replace('\'', "''")),
+                "{name} {stored}"
+            );
+            let m = Dialog::for_sheet(&read, 0, "Z9".into()).model;
+            assert_eq!(m.target, "C1");
+            assert_eq!(m.variables.replace(' ', ""), model.variables);
+            assert_eq!(m.constraints, model.constraints);
+            let after = solve(read, 0, m).unwrap().target;
+            assert!((after - expected).abs() < 1e-8, "{name}: {after}");
+        }
     }
 }

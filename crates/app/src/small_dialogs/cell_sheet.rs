@@ -2782,44 +2782,11 @@ pub(crate) fn formula_hyperlink_target(
     } else {
         return None;
     };
-    let inner = rest.strip_prefix('(')?;
-    let bytes = inner.as_bytes();
-    let mut i = 0usize;
-    let mut in_str = false;
-    let mut depth = 0i32;
-    let mut end = None;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                if in_str && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                    i += 2;
-                    continue;
-                }
-                in_str = !in_str;
-            }
-            b'(' | b'[' if !in_str => depth += 1,
-            b')' if !in_str => {
-                if depth == 0 {
-                    end = Some(i);
-                    break;
-                }
-                depth -= 1;
-            }
-            b']' if !in_str => depth = (depth - 1).max(0),
-            b',' if !in_str && depth == 0 => {
-                end = Some(i);
-                break;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    let arg = inner[..end?].trim();
-    if arg.is_empty() {
-        return None;
-    }
-    let eval_expr = format!("={arg}");
-    match sheetcore::formula::eval_formula(wb, sheet_idx, &eval_expr) {
+    rest.strip_prefix('(')?;
+    let (args, end) = crate::formula_edit::split_call_args_from_open(rest, 0);
+    end?;
+    let arg = args.first().filter(|s| !s.is_empty())?;
+    match sheetcore::formula::eval_formula_at(wb, sheet_idx, (r, c), arg) {
         sheetcore::formula::FValue::Text(t) => {
             let trimmed = t.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -2863,12 +2830,9 @@ pub(crate) fn open_hyperlink<H: CellSheetHost>(
                 } else {
                     let ctx = host.ctx_mut();
                     let cur_si = *ctx.sheet_idx;
-                    ctx.wb
-                        .names
-                        .iter()
-                        .find(|(n, scope, _)| {
-                            n.eq_ignore_ascii_case(loc) && (*scope == Some(cur_si) || scope.is_none())
-                        })
+                    [Some(cur_si), None].into_iter()
+                        .find_map(|wanted| ctx.wb.names.iter()
+                            .find(|(n, scope, _)| n.eq_ignore_ascii_case(loc) && *scope == wanted))
                         .map(|(_, _, refers)| refers.trim().trim_start_matches('=').trim().to_string())
                         .unwrap_or_else(|| loc.to_string())
                 }

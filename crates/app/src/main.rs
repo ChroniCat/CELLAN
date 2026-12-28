@@ -938,6 +938,8 @@ pub(crate) struct FnWizard {
     query: String,
     name: String,
     args: Vec<String>,
+    /// An explicit final omission, e.g. IF(FALSE, 1,), survives UI padding.
+    explicit_end: usize,
     /// 打开后把选中的函数滚进列表视野（只做一次）
     scrolled: bool,
     /// 打开时已经有编辑会话（插入/替换到当前公式中），否则从当前格新起一个公式
@@ -8447,33 +8449,23 @@ impl SheetApp {
         if s.is_empty() {
             return false;
         }
-        if let Some(rest) = s.strip_prefix('=') {
-            let r = rest.trim();
-            if r.starts_with('{') {
-                return r.ends_with('}');
-            }
-            if r.contains('(') {
-                return r.ends_with(')');
-            }
-            if r.parse::<f64>().is_ok() {
-                return true;
-            }
+        let body = s.strip_prefix('=').map(str::trim).unwrap_or(s);
+        if s.starts_with('=') && (body.starts_with('{') || body.contains('(') || body.parse::<f64>().is_ok()) {
+            return sheetcore::formula::parse(body).is_ok();
         }
-        let (sheet_part, range_part) = match s.rsplit_once('!') {
-            Some((sheet, range)) => (Some(sheet), range),
-            None => (None, s),
-        };
-        if let Some(sheet) = sheet_part {
-            let nm = sheet.trim_matches(|c| c == '\'');
-            if !self
-                .wb
-                .sheets
-                .iter()
-                .any(|sh| sh.name.eq_ignore_ascii_case(nm))
-            {
+        let range_part = if let Some((sheet, range)) =
+            crate::small_dialogs::cell_sheet::split_dv_sheet_ref(body)
+        {
+            let name = sheet.trim();
+            let quoted = name.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+                .map(|s| s.replace("''", "'"));
+            if !self.wb.sheets.iter().any(|sh| sh.name.eq_ignore_ascii_case(quoted.as_deref().unwrap_or(name))) {
                 return false;
             }
-        }
+            range
+        } else {
+            body
+        };
         let clean = range_part.replace('$', "");
         let mut pieces = clean.split(':');
         let first = pieces.next();
@@ -8794,8 +8786,8 @@ impl SheetApp {
         let mut by_rect = HashMap::new();
         // Names of this sheet win over workbook names; within a scope the first one wins.
         for local in [true, false] {
-            for (n, sh, body) in &self.wb.names {
-                if sh.is_some() != local || sh.is_some_and(|si| si != self.sheet_idx) {
+            for (n, sh, body) in frame_pipeline::name_box_definitions(&self.wb, self.sheet_idx) {
+                if sh.is_some() != local {
                     continue;
                 }
                 let Some((target_sh, a, b)) = self.parse_goto_target(body) else {
@@ -8819,6 +8811,7 @@ impl SheetApp {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.wb.names.hash(&mut h);
+        self.wb.hidden_names.hash(&mut h);
         for sheet in &self.wb.sheets {
             sheet.name.hash(&mut h);
         }
@@ -8996,16 +8989,50 @@ impl SheetApp {
         None
     }
 
+    /// Pick labels only live for this draft. Keep the first spelling and
+    /// disambiguate further tabs, including two workbooks never saved to disk.
+    fn picked_book_label(&self) -> String {
+        let book = self.current_doc_book_name();
+        let mut label = book.clone();
+        let mut suffix = 1;
+        let origin = self.editor.edit_doc_uid
+            .or_else(|| self.dialogs.formula.fn_wizard.as_ref().map(|w| w.orig_doc_uid))
+            .and_then(|uid| self.workspace.tabs.iter().find_map(|tab| match tab {
+                TabSlot::Parked(doc) if doc.core.doc_uid == uid => Some(&doc.core),
+                _ => None,
+            }));
+        loop {
+            let key = sheetcore::path_norm::normalize_nfc(&label).to_lowercase();
+            let occupied = match self.editor.edit_picked_books.get(&key) {
+                Some(uid) => *uid != self.doc_uid,
+                None => origin.is_some_and(|doc| {
+                    // A previous operand may already use the one display name
+                    // from the original document, even before the first pick.
+                    sheetcore::xlinks::resolve_book(&doc.wb, &label).is_some_and(|li| {
+                        let slot = doc.wb.links[li].index;
+                        self.app.xlink_tab_uids.get(&(doc.doc_uid, slot)) != Some(&self.doc_uid)
+                    })
+                }),
+            };
+            if !occupied {
+                return label;
+            }
+            suffix += 1;
+            label = format!("{book} ({suffix})");
+        }
+    }
+
     pub(crate) fn note_current_picked_book(&mut self) {
         if !self.is_on_edit_origin_doc() {
-            let book = self.current_doc_book_name();
-            self.editor.edit_picked_books.insert(book.to_lowercase(), self.doc_uid);
+            let book = self.picked_book_label();
+            let key = sheetcore::path_norm::normalize_nfc(&book).to_lowercase();
+            self.editor.edit_picked_books.insert(key, self.doc_uid);
         }
     }
 
     pub(crate) fn current_ref_prefix(&self) -> (Option<String>, bool) {
         if !self.is_on_edit_origin_doc() {
-            let book = self.current_doc_book_name();
+            let book = self.picked_book_label();
             let sheet = self
                 .wb
                 .sheets

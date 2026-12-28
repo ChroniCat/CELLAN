@@ -64,7 +64,9 @@ impl SheetApp {
         // The editor shows Excel's readable spelling. Accepting that same text
         // must keep the imported distinction between a callback and a built-in.
         if let Some(original) = self.wb.sheet(self.sheet_idx).formula_of(row, col)
-            && original.as_bytes().windows(6).any(|p| p.eq_ignore_ascii_case(b"_xlpm."))
+            && (original.as_bytes().windows(6).any(|p| p.eq_ignore_ascii_case(b"_xlpm."))
+                || (self.editor.edit_picked_books.is_empty()
+                    && sheetcore::xlinks::is_external_formula(original)))
             && input == sheetcore::xlinks::display_formula(&self.wb, original)
         {
             return Some(original.to_owned());
@@ -665,6 +667,18 @@ impl SheetApp {
         crate::recalc_sched::dispose_large_value(before_sheet);
     }
 
+    fn raw_edited_formula(&self, text: &str) -> String {
+        sheetcore::xlinks::raw_formula_with_bindings(&self.wb, text, |name| {
+            if self.editor.edit_picked_books.is_empty() {
+                return None;
+            }
+            let key = sheetcore::path_norm::normalize_nfc(name).to_lowercase();
+            let uid = self.editor.edit_picked_books.get(&key)?;
+            self.wb.links.iter().position(|link|
+                self.app.xlink_tab_uids.get(&(self.doc_uid, link.index)) == Some(uid))
+        })
+    }
+
     pub(crate) fn commit_edit(&mut self, advance: Option<(i32, i32)>) -> bool {
         // Save and pointer commands can reach this point before the grid
         // editor draws. An idle IME candidate has no authored value yet.
@@ -890,7 +904,7 @@ impl SheetApp {
                 if sheetcore::xlinks::is_external_formula(&text) {
                     has_ext_formula = true;
                     pending_ext_formula = Some(text.clone());
-                    text = sheetcore::xlinks::raw_formula(&self.wb, &text);
+                    text = self.raw_edited_formula(&text);
                 }
                 let old_sid = self.wb.sheet(self.sheet_idx).style_of(r, c);
                 if self.wb.styles.quote_of(old_sid) {
@@ -1001,16 +1015,19 @@ impl SheetApp {
                 if let Some((dr, dc)) = advance { self.advance_active(dr, dc); }
                 return true;
             }
-            // Leaving an unchanged formula must not compare its calculated value with the
-            // temporary formula text and record a spurious edit. Explicit confirmation still recalculates.
-            if skip_unchanged_formula
+            // Explicit confirmation of a local formula still recalculates. Confirming
+            // an unchanged external draft must not register or retarget any link.
+            let untouched_link = has_ext_formula && matches!(ed.mode, EditMode::Edit)
+                && self.editor.edit_picked_books.is_empty();
+            if ((skip_unchanged_formula && !has_ext_formula) || untouched_link)
                 && !is_cse && extra_sheets.is_empty() && !table_grew
-                && !rich_edit && style_update.is_none() && !has_ext_formula
+                && !rich_edit && style_update.is_none()
                 && let Some(input) = cell.formula.as_deref()
                 && self.wb.sheet(self.sheet_idx).formula_of(r, c) == Some(input)
             {
                 self.editor.edit_picked_books.clear();
                 self.release_lock();
+                if let Some((dr, dc)) = advance { self.advance_active(dr, dc); }
                 return true;
             }
             if let Some(input) = cell.formula.as_deref() {
@@ -1173,7 +1190,7 @@ impl SheetApp {
                 if added > 0 {
                     self.status = format!("已登记 {added} 个外部工作簿");
                 }
-                let rewritten = sheetcore::xlinks::raw_formula(&self.wb, &ext_text);
+                let rewritten = self.raw_edited_formula(&ext_text);
                 let formula_arc: std::sync::Arc<str> = rewritten.as_str().into();
                 cell = Cell {
                     value: Value::Text(formula_arc.clone().into()),
@@ -2170,7 +2187,7 @@ impl SheetApp {
             if sheetcore::xlinks::is_external_formula(&text) {
                 has_ext_formula = true;
                 pending_ext_formula = Some(text.clone());
-                sheetcore::xlinks::raw_formula(&self.wb, &text)
+                self.raw_edited_formula(&text)
             } else {
                 text
             }
@@ -2250,7 +2267,7 @@ impl SheetApp {
                 }
                 let snap = self.link_registration_snapshot();
                 let _ = self.register_external_books_for_formula(&ext_text);
-                base_formula = sheetcore::xlinks::raw_formula(&self.wb, &ext_text);
+                base_formula = self.raw_edited_formula(&ext_text);
                 Some(snap)
             } else {
                 None
@@ -2331,7 +2348,7 @@ impl SheetApp {
         let before_ext_links = if let Some(ext_text) = pending_ext_formula.take() {
             let snap = self.link_registration_snapshot();
             let _ = self.register_external_books_for_formula(&ext_text);
-            base_formula = sheetcore::xlinks::raw_formula(&self.wb, &ext_text);
+            base_formula = self.raw_edited_formula(&ext_text);
             // Links travel apart from the cell patch, which restores this copy while it waits.
             if let Some(original) = &mut room_original {
                 (original.links, original.links_removed) = self.wb.capture_external_links();

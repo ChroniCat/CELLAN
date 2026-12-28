@@ -2400,7 +2400,10 @@ pub(crate) fn formula_mentions_env(f: &str) -> bool {
     let mut i = 4usize;
     while let Some(rel) = bytes[i..].iter().position(|&b| b == b'(') {
         let open = i + rel;
-        let prefix = &bytes[open - 4..open];
+        // Keep the conservative substring prefilter (including shared
+        // literals), but apply the lexer's whitespace rule before '('.
+        let head = f[..open].trim_end().as_bytes();
+        let prefix = &head[head.len().saturating_sub(4)..];
         if prefix.eq_ignore_ascii_case(b"cell") || prefix.eq_ignore_ascii_case(b"info") {
             return true;
         }
@@ -5935,5 +5938,62 @@ mod partial_calc_tests {
                 .value(0, 0),
             sheetcore::Value::Number(2.0)
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn whitespace_env_detection_and_cache_on_first_save_and_save_as() {
+    use sheetcore::{Cell, Value, Workbook};
+    let env = crate::test_env::TestEnv::new("env-call-path");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (i, gap) in ["", " ", "  ", "\t", "　"].into_iter().enumerate() {
+        let f = format!("=CELL{gap}(\"filename\",B1)");
+        assert!(formula_mentions_env(&f), "{gap:?}");
+        let info = format!("=InFo{gap}(\"directory\")");
+        assert!(formula_mentions_env(&info));
+        let mut named = Workbook::new_blank();
+        named.names.push(("InfoHere".into(), None, info.into()));
+        assert!(workbook_has_env_formula(&named));
+        let shared: std::sync::Arc<str> = f.into();
+        let mut w = Workbook::new_blank();
+        let mut tasks = DocumentTasks::default();
+        for r in 0..3 {
+            w.sheets[0].set(
+                r,
+                0,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some(shared.clone()),
+                },
+            );
+        }
+        sheetcore::formula::recalc_all_force(&mut w);
+        for j in 0..2 {
+            let filename = format!("current-{i}-{j}.xlsx");
+            let path = env.path(&filename);
+            tasks.start_save(&mut w, path.clone());
+            let now = std::time::Instant::now();
+            let (actual, adopted) = loop {
+                if let Some(result) = tasks.poll_save(&mut w) {
+                    break result.unwrap();
+                }
+                assert!(now.elapsed().as_secs() < 30);
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            };
+            assert_eq!(actual, path);
+            assert!(adopted);
+            let disk = sheetcore::xlsx::load(&path).unwrap();
+            for wb in [&w, &disk] {
+                for r in 0..3 {
+                    let value = wb.sheet(0).value(r, 0);
+                    assert!(wb.sheet(0).formula_of(r, 0).is_some());
+                    assert!(
+                        matches!(&value, Value::Text(s) if s.contains(&filename)),
+                        "{gap:?} {value:?}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -568,3 +568,400 @@ mod view {
         assert!(texts.iter().any(|(t, _)| t == "2 → (空)"));
     }
 }
+
+fn m06_wait_for_calc(a: &mut SheetApp) {
+    let ctx = egui::Context::default();
+    wait(
+        a,
+        "external or local calculation",
+        |a| a.tasks.recalc_pending() || a.doc.calc.bg_recalc_rx.is_some(),
+        |a| {
+            a.poll_silent_recalc();
+            a.start_silent_recalc(&ctx);
+        },
+    );
+    assert!(!a.wb.calc_pending);
+}
+fn m06_force(a: &mut SheetApp) {
+    a.recalc_all_async();
+    wait(
+        a,
+        "F9",
+        |a| a.tasks.busy || a.tasks.open_rx.is_some() || a.tasks.open_aux_rx.is_some(),
+        |a| a.poll_open(),
+    );
+    m06_wait_for_calc(a);
+}
+fn m06_open(path: &Path) -> Box<SheetApp> {
+    let mut a = open(path, "Synthetic");
+    a.doc.collab.auto_share = false;
+    a.app.autosave = false;
+    a.app.prefs.backup_enabled = false;
+    m06_wait_for_calc(&mut a);
+    assert!(a.wb.path.is_some());
+    a
+}
+
+#[test]
+fn explicit_intersection_survives_zero_tie_and_the_ninth_filled_row() {
+    let env = crate::test_env::TestEnv::new("at-author-intent");
+    env.sc("SC_AUTO_SHARE", "0");
+    for ext in ["xlsx", "xls"] {
+        for n in [1u32, 8, 9] {
+            let mut a = SheetApp::new_with_context(&egui::Context::default(), None);
+            a.workspace.has_open_workbook = true;
+            a.workspace.show_start = false;
+            a.app.autosave = false;
+            a.doc.collab.auto_share = false;
+            for r in 0..=n {
+                type_in(&mut a, r, 1, "1");
+                type_in(&mut a, r, 2, if r == n && n > 1 { "6" } else { "0" });
+            }
+            type_in(&mut a, 0, 3, "=SUM(@B1:B2*@C1:C2)");
+            type_in(&mut a, 0, 4, "=SUM(B1:B2*C1:C2)");
+            if n > 1 {
+                a.sel = (0, 3);
+                a.sel_end = (n - 1, 4);
+                a.fill_down();
+            }
+            m06_wait_for_calc(&mut a);
+            let check = |w: &Workbook, all: f64| {
+                for r in 0..n {
+                    let s = w.sheet(0);
+                    assert!(s.formula_of(r, 3).is_some() && s.formula_of(r, 4).is_some());
+                    assert_eq!(s.value(r, 3), Value::Number(0.), "{ext} n={n} row={r}");
+                    assert_eq!(
+                        s.value(r, 4),
+                        Value::Number(if r == n - 1 { all } else { 0. }),
+                        "{ext} full range"
+                    );
+                }
+            };
+            let tie = if n == 1 { 0. } else { 6. };
+            check(&a.wb, tie);
+            if n == 1 {
+                type_in(&mut a, 1, 2, "6");
+                m06_force(&mut a);
+                check(&a.wb, 6.);
+                type_in(&mut a, 1, 2, "0");
+                m06_wait_for_calc(&mut a);
+                check(&a.wb, 0.);
+            }
+            let p = env.path(&format!("author-{n}.{ext}"));
+            env.sc("SC_SAVE_AS", p.to_str().unwrap());
+            a.save(true);
+            wait(
+                &mut a,
+                "initial save",
+                |a| a.has_pending_save(),
+                |a| {
+                    a.poll_silent_recalc();
+                    a.poll_save();
+                },
+            );
+            assert!(p.is_file() && !a.wb.dirty, "{}", a.status);
+            drop(a);
+            let disk = sheetcore::xlsx::load(&p).unwrap();
+            check(&disk, tie);
+            let mut b = m06_open(&p);
+            check(&b.wb, tie);
+            if n == 1 {
+                type_in(&mut b, 1, 2, "6");
+                m06_wait_for_calc(&mut b);
+                check(&b.wb, 6.);
+            }
+            m06_force(&mut b);
+            check(&b.wb, 6.);
+        }
+    }
+}
+
+#[test]
+fn range_parameters_survive_background_open_point_edit_save_and_manual_recalc() {
+    let env = crate::test_env::TestEnv::new("whole-argument-roles");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (id, values, next, formulas, before, after) in [
+        (
+            "interest",
+            ["0.1", "0.05", "0.2"],
+            "0.2",
+            [
+                "=FVSCHEDULE(100,A1:A3)",
+                "=100*(1+A1)*(1+A2)*(1+A3)",
+                "=FVSCHEDULE(100,A1:A3)",
+                "=FVSCHEDULE(100,A1:A3)",
+                "=FVSCHEDULE(100,A1:A3)",
+            ],
+            [138.6; 5],
+            [151.2; 5],
+        ),
+        (
+            "coefficients",
+            ["10", "25", "5"],
+            "20",
+            [
+                "=SERIESSUM(1,0,1,A1:A3)",
+                "=SUM(A1:A3)",
+                "=SERIESSUM(1,0,1,A1:A3)",
+                "=SERIESSUM(1,0,1,A1:A3)",
+                "=SERIESSUM(1,0,1,A1:A3)",
+            ],
+            [40.; 5],
+            [50.; 5],
+        ),
+        (
+            "holiday",
+            ["45293", "45294", "45295"],
+            "45314",
+            [
+                "=NETWORKDAYS(45292,45296,A1:A3)",
+                "=NETWORKDAYS.INTL(45292,45296,1,A1:A3)",
+                "=WORKDAY(45292,2,A1:A3)",
+                "=WORKDAY.INTL(45292,2,1,A1:A3)",
+                "=NETWORKDAYS(45292,45296,A1:A3)",
+            ],
+            [2., 2., 45299., 45299., 2.],
+            [3., 3., 45296., 45296., 3.],
+        ),
+        (
+            "gcd",
+            ["6", "8", "12"],
+            "3",
+            [
+                "=GCD(A1:A3)",
+                "=LCM(A1:A3)",
+                "=GCD(A1,A2,A3)",
+                "=LCM(A1,A2,A3)",
+                "=GCD(A1:A3)",
+            ],
+            [2., 24., 2., 24., 2.],
+            [1., 24., 1., 24., 1.],
+        ),
+    ] {
+        let path = ledger(&env, &format!("{id}.xlsx"), 0);
+        let check = |w: &Workbook, expected: [f64; 5]| {
+            for (r, v) in expected.into_iter().enumerate() {
+                let s = w.sheet(0);
+                let f = s.formula_of(r as u32, 2).unwrap();
+                assert!(!f.contains('@'), "{id} {f}");
+                let Value::Number(x) = s.value(r as u32, 2) else {
+                    panic!("{id} {f}");
+                };
+                assert!((x - v).abs() < 1e-8, "{id} {f} C{} = {x}, want {v}", r + 1);
+            }
+        };
+        let mut a = m06_open(&path);
+        for (r, n) in values.into_iter().enumerate() {
+            type_in(&mut a, r as u32, 0, n);
+        }
+        for (r, f) in formulas.into_iter().enumerate() {
+            type_in(&mut a, r as u32, 2, f);
+        }
+        m06_wait_for_calc(&mut a);
+        check(&a.wb, before);
+        save(&mut a);
+        assert!(!a.wb.dirty);
+        drop(a);
+        let disk = sheetcore::xlsx::load(&path).unwrap();
+        check(&disk, before);
+        let mut b = m06_open(&path);
+        check(&b.wb, before);
+        let deps = sheetcore::formula::deps::Deps::build_after_recalc(&b.wb);
+        let closure = deps.closure(&[(0, 0, 0)]);
+        for r in 0..5 {
+            assert!(closure.contains(&(0, r, 2)), "{id} row {r}");
+        }
+        type_in(&mut b, 0, 0, next);
+        m06_wait_for_calc(&mut b);
+        check(&b.wb, after);
+        save(&mut b);
+        assert!(!b.wb.dirty);
+        drop(b);
+        check(&sheetcore::xlsx::load(&path).unwrap(), after);
+        let mut c = m06_open(&path);
+        check(&c.wb, after);
+        m06_force(&mut c);
+        check(&c.wb, after);
+    }
+}
+
+#[test]
+fn offline_defined_external_reference_xlsx_control_works_without_source_file() {
+    use sheetcore::{xlinks::ExternalBook, xlsx};
+    let env = crate::test_env::TestEnv::new("offline-267-control");
+    env.sc("SC_AUTO_SHARE", "0");
+    let path = env.path("Totals.xlsx");
+    let mut w = Workbook::new_blank();
+    w.path = Some(path.clone());
+    let mut b = ExternalBook {
+        index: 1,
+        target: "Prices.xlsx".into(),
+        refreshed: true,
+        sheets: vec!["Data".into()],
+        ..Default::default()
+    };
+    b.defined_names
+        .push(("TaxRate".into(), None, "Data!$A$1".into()));
+    b.cache.insert((0, 0, 0), Value::Number(43.));
+    w.links.push(b);
+    for (r, expr) in [
+        (0, "=[1]Data!A1"),
+        (1, "=[1]!TaxRate"),
+        (3, "=[1]!TaxRate*100"),
+        (4, "=SUM([1]!TaxRate)"),
+    ] {
+        w.sheets[0].set(
+            r,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some(expr.into()),
+            },
+        );
+    }
+    let check = |w: &Workbook| {
+        assert_eq!(w.links.len(), 1);
+        assert!(w.links[0].defined_names.iter().any(|x| x.0 == "TaxRate"));
+        for r in [0, 1, 3, 4] {
+            assert!(w.sheet(0).formula_of(r, 0).is_some());
+            assert_eq!(
+                w.sheet(0).value(r, 0),
+                Value::Number(if r == 3 { 4300. } else { 43. })
+            );
+        }
+    };
+    sheetcore::formula::recalc_all_force(&mut w);
+    check(&w);
+    xlsx::save_atomic(&path, &w).unwrap();
+    assert!(!env.path("Prices.xlsx").exists());
+    check(&xlsx::load(&path).unwrap());
+    let mut a = m06_open(&path);
+    check(&a.wb);
+    m06_force(&mut a);
+    check(&a.wb);
+}
+
+/// Small BIFF8 records equivalent to an Excel 16 offline reference:
+/// TaxRate points at Data!$A$1 in Prices.xls. No workbooks or COM required.
+fn offline_prices_book(path: &Path) {
+    fn rec(bytes: &mut Vec<u8>, id: u16, body: &[u8]) {
+        bytes.extend_from_slice(&id.to_le_bytes());
+        bytes.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(body);
+    }
+    let mut bytes = Vec::new();
+    rec(
+        &mut bytes,
+        0x809,
+        &[0, 6, 5, 0, 0xbb, 0xd, 0xcc, 7, 0x41, 0, 0, 0, 6, 0, 0, 0],
+    );
+    let tab = bytes.len() + 4;
+    rec(&mut bytes, 0x85, b"\0\0\0\0\0\0\x06\0Report");
+    rec(&mut bytes, 0x1ae, b"\x01\0\x01\x04");
+    rec(&mut bytes, 0x1ae, b"\x01\0\x0a\0\0Prices.xls\x04\0\0Data");
+    // Broken placeholder is a distinct name, not an alias for the good one.
+    rec(
+        &mut bytes,
+        0x23,
+        b"\0\0\0\0\0\0\x0a\0LocalPrice\x02\0\x1c\x17",
+    );
+    rec(
+        &mut bytes,
+        0x23,
+        b"\0\0\0\0\0\0\x07\0TaxRate\x09\0\x3a\0\0\0\0\0\0\0\0",
+    );
+    rec(&mut bytes, 0x59, &[1, 0, 0, 0]);
+    let mut cached = vec![0, 0, 0, 0, 1];
+    cached.extend_from_slice(&43f64.to_le_bytes());
+    rec(&mut bytes, 0x5a, &cached);
+    rec(
+        &mut bytes,
+        0x17,
+        &[
+            3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 254, 255, 254, 255, 1, 0, 0, 0, 0, 0,
+        ],
+    );
+    rec(&mut bytes, 0x0a, &[]);
+    let offset = bytes.len() as u32;
+    bytes[tab..tab + 4].copy_from_slice(&offset.to_le_bytes());
+    rec(
+        &mut bytes,
+        0x809,
+        &[0, 6, 16, 0, 0xbb, 0xd, 0xcc, 7, 0x41, 0, 0, 0, 6, 0, 0, 0],
+    );
+    for (r, tokens) in [
+        &[0x5a, 2, 0, 0, 0, 0, 192][..],
+        &[0x59, 1, 0, 2, 0, 0, 0],
+        &[0x59, 1, 0, 1, 0, 0, 0],
+        &[0x59, 1, 0, 2, 0, 0, 0, 0x1e, 100, 0, 5],
+        &[0x39, 1, 0, 2, 0, 0, 0, 0x19, 16, 0, 0],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut body = vec![r as u8, 0, 0, 0, 0, 0];
+        body.extend_from_slice(
+            &(if r == 3 {
+                4300f64
+            } else if r == 2 {
+                42f64
+            } else {
+                43f64
+            })
+            .to_le_bytes(),
+        );
+        body.extend_from_slice(&[0, 0, 0, 0, 0, 0, tokens.len() as u8, 0]);
+        body.extend_from_slice(tokens);
+        rec(&mut bytes, 6, &body);
+    }
+    rec(&mut bytes, 0x0a, &[]);
+    bytes.resize(4096, 0); // BIFF8 Workbook stream uses regular OLE sectors
+    sheetcore::ole_write::write(path, &bytes).unwrap();
+}
+
+#[test]
+fn offline_xls_resolves_external_name_by_supbook_and_cached_cell() {
+    let env = crate::test_env::TestEnv::new("offline-267-native");
+    env.sc("SC_AUTO_SHARE", "0");
+    let path = env.path("Totals.xls");
+    offline_prices_book(&path);
+    let before = std::fs::read(&path).unwrap();
+    assert!(!env.path("Prices.xls").exists());
+    let check = |w: &Workbook| {
+        assert_eq!(w.sheet(0).name, "Report");
+        assert_eq!(w.links.len(), 1);
+        assert_eq!(w.links[0].file_name(), "Prices.xls");
+        assert_eq!(w.links[0].cache.get(&(0, 0, 0)), Some(&Value::Number(43.)));
+        for r in [0, 1, 3, 4] {
+            let f = w.sheet(0).formula_of(r, 0).unwrap();
+            if r != 0 {
+                assert!(f.contains("TaxRate"), "{f}");
+            }
+            assert_eq!(
+                w.sheet(0).value(r, 0),
+                Value::Number(if r == 3 { 4300. } else { 43. }),
+                "{f}"
+            );
+        }
+        // A3 的 LocalPrice 是常量旧反例，不能作为离线区域名成功的条件。
+    };
+    let mut read = sheetcore::xlsx::load(&path).unwrap();
+    check(&read);
+    let defs = read.links[0].defined_names.clone();
+    sheetcore::formula::recalc_all_force(&mut read);
+    check(&read);
+    assert_eq!(defs, vec![("TaxRate".into(), None, "Data!$A$1".into())]);
+    read.links[0].cache.insert((0, 0, 0), Value::Number(17.));
+    sheetcore::formula::recalc_all_force(&mut read);
+    for r in [0, 1, 3, 4] {
+        assert_eq!(
+            read.sheet(0).value(r, 0),
+            Value::Number(if r == 3 { 1700. } else { 17. })
+        );
+    }
+    let mut a = m06_open(&path);
+    check(&a.wb);
+    m06_force(&mut a);
+    check(&a.wb);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
