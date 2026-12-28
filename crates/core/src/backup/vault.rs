@@ -18,6 +18,7 @@ pub use catalog::{
     ZipEntryMethod, ZipPartRef, CATALOG_VERSION, MANIFEST_VERSION,
 };
 
+use crate::xml_scope::UnqualifiedAttrs;
 use catalog::{
     read_manifest, save_catalog, scan_object_disk_usage, summarize_doc, try_load_catalog,
     write_manifest_noclobber, write_manifest_replace,
@@ -832,10 +833,7 @@ fn extract_ooxml_sheet_names<R: Read + io::Seek>(zip: &mut ZipArchive<R>) -> Vec
     let Ok(doc) = roxmltree::Document::parse(&xml) else {
         return Vec::new();
     };
-    doc.descendants()
-        .filter(|n| n.is_element() && n.tag_name().name() == "sheet")
-        .filter_map(|n| n.attribute("name").map(str::to_owned))
-        .collect()
+    crate::xml_scope::sheet_names(&doc)
 }
 
 fn parse_snap_ts_us(snap_id: &str) -> u128 {
@@ -4639,10 +4637,7 @@ fn preview_ooxml_zip<R: Read + Seek>(
     let Ok(wb_doc) = roxmltree::Document::parse(&wb_xml) else {
         return Ok(None);
     };
-    let Ok(list) = crate::xml_scope::sheet_list(&wb_doc) else { return Ok(None) };
-    let sheet_names: Vec<String> = crate::xml_scope::sheet_nodes(list)
-        .filter_map(|n| n.attribute("name").map(str::to_owned))
-        .collect();
+    let sheet_names = crate::xml_scope::sheet_names(&wb_doc);
     if sheet_names.is_empty() {
         return Ok(None);
     }
@@ -5063,8 +5058,8 @@ fn parse_preview_xf_formats(styles_xml: &str) -> Vec<String> {
     if let Some(nf_node) = root.children().find(|n| n.has_tag_name("numFmts")) {
         for nf in nf_node.children().filter(|n| n.has_tag_name("numFmt")) {
             if let (Some(id), Some(code)) = (
-                nf.attribute("numFmtId").and_then(|s| s.parse::<u32>().ok()),
-                nf.attribute("formatCode"),
+                nf.unqualified_attr("numFmtId").and_then(|s| s.parse::<u32>().ok()),
+                nf.unqualified_attr("formatCode"),
             ) {
                 custom.insert(id, code.to_owned());
             }
@@ -5074,7 +5069,7 @@ fn parse_preview_xf_formats(styles_xml: &str) -> Vec<String> {
     if let Some(xfs) = root.children().find(|n| n.has_tag_name("cellXfs")) {
         for xf in xfs.children().filter(|n| n.has_tag_name("xf")) {
             let id = xf
-                .attribute("numFmtId")
+                .unqualified_attr("numFmtId")
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(0);
             let code = custom

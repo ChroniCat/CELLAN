@@ -2,6 +2,7 @@
 //! Large worksheet entries stream via byte-sliced row chunks into persistent workers.
 #[path = "xlsx_read_stream.rs"]
 pub(crate) mod stream;
+use crate::xml_scope::UnqualifiedAttrs;
 use super::LoadDiag;
 use crate::model::{Cell, CellRef, Sheet, Value};
 use crate::richtext::RichRun;
@@ -1424,8 +1425,8 @@ fn dynamic_indices_generic<R: Read + Seek>(
     let Some(target) = relationships
         .root_element()
         .children()
-        .find(|r| r.attribute("Type") == Some(REL) && r.attribute("TargetMode") != Some("External"))
-        .and_then(|r| r.attribute("Target"))
+        .find(|r| r.unqualified_attr("Type") == Some(REL) && r.unqualified_attr("TargetMode") != Some("External"))
+        .and_then(|r| r.unqualified_attr("Target"))
     else {
         return Ok(result);
     };
@@ -1439,19 +1440,19 @@ fn dynamic_indices_generic<R: Read + Seek>(
     let Some(t) = types
         .children()
         .filter(|n| n.has_tag_name((NS, "metadataType")))
-        .position(|n| n.attribute("name") == Some("XLDAPR"))
+        .position(|n| n.unqualified_attr("name") == Some("XLDAPR"))
     else {
         return Ok(result);
     };
     let dynamic: std::collections::HashSet<_> = root
         .children()
-        .filter(|n| n.has_tag_name((NS, "futureMetadata")) && n.attribute("name") == Some("XLDAPR"))
+        .filter(|n| n.has_tag_name((NS, "futureMetadata")) && n.unqualified_attr("name") == Some("XLDAPR"))
         .flat_map(|n| n.children().filter(|n| n.has_tag_name((NS, "bk"))))
         .enumerate()
         .filter(|(_, n)| {
             n.descendants().any(|p| {
                 p.has_tag_name((XDA, "dynamicArrayProperties"))
-                    && matches!(p.attribute("fDynamic"), Some("1" | "true"))
+                    && matches!(p.unqualified_attr("fDynamic"), Some("1" | "true"))
             })
         })
         .map(|(i, _)| i)
@@ -1463,8 +1464,8 @@ fn dynamic_indices_generic<R: Read + Seek>(
     {
         if block.children().any(|r| {
             r.has_tag_name((NS, "rc"))
-                && r.attribute("t").and_then(|a| a.parse().ok()) == Some(t + 1)
-                && r.attribute("v")
+                && r.unqualified_attr("t").and_then(|a| a.parse().ok()) == Some(t + 1)
+                && r.unqualified_attr("v")
                     .and_then(|a| a.parse::<usize>().ok())
                     .is_some_and(|v| dynamic.contains(&v))
         }) {
@@ -1490,103 +1491,36 @@ pub(super) fn header<R: Read + Seek>(
         return Ok(None);
     };
 
-    // Parse workbook.xml.rels -> relationship Id -> Type, plus styles/theme targets
-    let mut rel_types: HashMap<String, String> = HashMap::new();
-    let mut styles_part: Option<String> = None;
-    let mut theme_part: Option<String> = None;
-    {
-        let mut r = Reader::from_str(rels_str);
-        loop {
-            match r.read_event() {
-                Ok(Event::Start(e)) | Ok(Event::Empty(e))
-                    if e.local_name().as_ref() == "Relationship" =>
-                {
-                    let mut id = None;
-                    let mut typ = None;
-                    let mut target = None;
-                    let mut external = false;
-                    for a in e.attributes().flatten() {
-                        match local_attr_name(a.key.as_ref()) {
-                            "Id" => id = Some(a.value.into_owned()),
-                            "Type" => typ = Some(a.value.into_owned()),
-                            "Target" => target = Some(crate::model::xml_unescape(&a.value)),
-                            "TargetMode" => external = a.value.eq_ignore_ascii_case("External"),
-                            _ => {}
-                        }
-                    }
-                    if !external {
-                        if let (Some(typ_ref), Some(target)) = (typ.as_deref(), target.as_deref()) {
-                            if styles_part.is_none() && typ_ref.ends_with("/styles") {
-                                styles_part = Some(crate::fixups::resolve_target(
-                                    "xl/_rels/workbook.xml.rels",
-                                    target,
-                                ));
-                            } else if theme_part.is_none() && typ_ref.ends_with("/theme") {
-                                theme_part = Some(crate::fixups::resolve_target(
-                                    "xl/_rels/workbook.xml.rels",
-                                    target,
-                                ));
-                            }
-                        }
-                        if let (Some(id), Some(typ)) = (id, typ) {
-                            rel_types.insert(id, typ);
-                        }
-                    }
-                }
-                Ok(Event::Eof) => break,
-                Err(_) => return Ok(None),
-                _ => {}
-            }
-        }
-    }
-
-    // Parse workbook.xml -> sheet names + SheetType in document order
+    // Use the same relationship and sheet scopes as the part map, save and
+    // preview. A second local-name parser could assign one sheet's cells to
+    // another when extension attributes precede or follow the native ones.
+    let relations = crate::package_rels::list(rels_str);
+    let lookup: HashMap<_, _> = relations.iter().filter(|rel| !rel.external)
+        .map(|rel| (rel.id.as_str(), rel)).collect();
+    let first_part = |kind| relations.iter().find(|rel| rel.is(kind))
+        .and_then(|rel| rel.part(crate::package_rels::WORKBOOK));
+    let styles_part = first_part("styles");
+    let theme_part = first_part("theme");
+    let Ok(doc) = roxmltree::Document::parse(workbook) else { return Ok(None) };
+    let Ok(list) = crate::xml_scope::sheet_list(&doc) else { return Ok(None) };
     let mut names = Vec::new();
     let mut types = Vec::new();
-    {
-        let mut r = Reader::from_str(workbook);
-        loop {
-            match r.read_event() {
-                Ok(Event::Start(e)) | Ok(Event::Empty(e))
-                    if e.local_name().as_ref() == "sheet" =>
-                {
-                    let mut name: Option<String> = None;
-                    let mut rel_id: Option<String> = None;
-                    let mut valid_state = true;
-                    for a in e.attributes().flatten() {
-                        match local_attr_name(a.key.as_ref()) {
-                            "name" => name = Some(crate::model::xml_unescape(&a.value)),
-                            "id" => rel_id = Some(a.value.into_owned()),
-                            "state" => {
-                                valid_state =
-                                    matches!(a.value.as_ref(), "visible" | "hidden" | "veryHidden");
-                            }
-                            _ => {}
-                        }
-                    }
-                    if !valid_state {
-                        return Ok(None);
-                    }
-                    let (Some(name), Some(rid)) = (name, rel_id) else {
-                        return Ok(None);
-                    };
-                    let Some(rel_type) = rel_types.get(&rid) else {
-                        return Ok(None);
-                    };
-                    let typ = match rel_type.rsplit('/').next() {
-                        Some("worksheet") => calamine::SheetType::WorkSheet,
-                        Some("chartsheet") => calamine::SheetType::ChartSheet,
-                        Some("dialogsheet") => calamine::SheetType::DialogSheet,
-                        _ => return Ok(None),
-                    };
-                    names.push(name);
-                    types.push(typ);
-                }
-                Ok(Event::Eof) => break,
-                Err(_) => return Ok(None),
-                _ => {}
-            }
+    for node in crate::xml_scope::sheet_nodes(list) {
+        if !matches!(node.unqualified_attr("state"), None | Some("visible" | "hidden" | "veryHidden")) {
+            return Ok(None);
         }
+        let Some(name) = node.unqualified_attr("name") else { return Ok(None) };
+        let Some(rel) = crate::xml_scope::sheet_rid(node).and_then(|rid| lookup.get(rid)) else {
+            return Ok(None);
+        };
+        let typ = match rel.kind.rsplit('/').next() {
+            Some("worksheet") => calamine::SheetType::WorkSheet,
+            Some("chartsheet") => calamine::SheetType::ChartSheet,
+            Some("dialogsheet") => calamine::SheetType::DialogSheet,
+            _ => return Ok(None),
+        };
+        names.push(name.to_owned());
+        types.push(typ);
     }
 
     if names.is_empty() || names.iter().any(|n| !targets.contains_key(n)) {
@@ -3103,7 +3037,7 @@ pub(super) fn worksheets<'a>(
                             root.children().any(|n| {
                                 n.is_element() && n.tag_name().name() == "sheetCalcPr"
                                     && n.tag_name().namespace() == root.tag_name().namespace()
-                                    && n.attribute("fullCalcOnLoad")
+                                    && n.unqualified_attr("fullCalcOnLoad")
                                         .is_some_and(|v| !matches!(v.trim(), "0" | "false"))
                             })
                         });

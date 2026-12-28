@@ -1,5 +1,6 @@
 //! Patch ordinary cell edits against the exact worksheet captured during load
 //! or save. Unsupported cell representations use the full serializer.
+use crate::xml_scope::UnqualifiedAttrs;
 use crate::model::{Cell, CellRef, Sheet, Value, Workbook};
 use crate::store::{CellStyles, Store};
 use crate::style::StyleTable;
@@ -350,7 +351,7 @@ impl NoteSource {
                 .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
             {
                 let kind = rel
-                    .attribute("Type")
+                    .unqualified_attr("Type")
                     .unwrap_or("")
                     .trim_end_matches('/')
                     .rsplit('/')
@@ -358,19 +359,19 @@ impl NoteSource {
                     .unwrap_or("");
                 if !matches!(kind, "comments" | "threadedComment" | "vmlDrawing")
                     || rel
-                        .attribute("TargetMode")
+                        .unqualified_attr("TargetMode")
                         .is_some_and(|m| m.eq_ignore_ascii_case("External"))
                 {
                     continue;
                 }
-                let raw = rel.attribute("Target").context("批注关系缺少目标")?;
+                let raw = rel.unqualified_attr("Target").context("批注关系缺少目标")?;
                 let path = if raw.starts_with("xl/") {
                     raw.to_string()
                 } else {
                     crate::fixups::resolve_target(&relname, raw)
                 };
                 links.push(NoteTarget {
-                    id: rel.attribute("Id").context("批注关系缺少标识")?.into(),
+                    id: rel.unqualified_attr("Id").context("批注关系缺少标识")?.into(),
                     kind: kind.into(),
                     path,
                 });

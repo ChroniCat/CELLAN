@@ -3,6 +3,7 @@
 mod edits;
 pub(crate) use edits::edited_parts;
 
+use crate::xml_scope::{self, UnqualifiedAttrs};
 use anyhow::Result;
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -1223,6 +1224,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_drawing_uses_sheet_namespace_and_respects_existing_role_bindings() {
+        for (s, rel) in [
+            ("http://schemas.openxmlformats.org/spreadsheetml/2006/main", xml_scope::OFFICE_RELS),
+            ("http://purl.oclc.org/ooxml/spreadsheetml/main", xml_scope::STRICT_RELS),
+        ] {
+            let xml = format!(r#"<s:worksheet xmlns:s="{s}" xmlns:r="urn:vendor" label="a>b"><s:sheetData/><r:legacyDrawing r:id="vendor"/><s:extLst/></s:worksheet>"#);
+            let edited = set_legacy_drawing(&xml, "rId7").unwrap();
+            let doc = roxmltree::Document::parse(&edited).unwrap();
+            let node = xml_scope::child(doc.root_element(), "legacyDrawing").unwrap();
+            assert_eq!(node.attribute((rel, "id")), Some("rId7"));
+            assert_eq!(node.lookup_namespace_uri(Some("r")), Some("urn:vendor"));
+            assert_eq!(node.next_sibling_element().unwrap().tag_name().name(), "extLst");
+            assert_eq!(strip_legacy_drawing(&edited, &["rId7".into()]).unwrap(), xml);
+        }
+        let ambiguous = format!(r#"<worksheet xmlns:r="{}" xmlns:q="{}"><legacyDrawing r:id="a" q:id="b"/></worksheet>"#,
+            xml_scope::OFFICE_RELS, xml_scope::STRICT_RELS);
+        assert!(set_legacy_drawing(&ambiguous, "c").is_err());
+        assert!(strip_legacy_drawing(&ambiguous, &["a".into()]).is_err());
+    }
+
+    #[test]
     fn parses_comments_xml_and_cdata() {
         let xml = r#"<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
           <authors><author>张三</author><author>李四</author></authors>
@@ -1680,22 +1702,22 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
     let mut keep_ids: Vec<String> = Vec::new();
     let mut rewritten_vmls: Vec<(String, Vec<u8>)> = Vec::new();
     let mut rels_changed = false;
-    let legacy = legacy_drawing_ids(path, part, rels);
+    let legacy = legacy_drawing_ids(path, part, rels)?;
     for node in crate::package_rels::elements(&doc)? {
-        let ty = node.attribute("Type").unwrap_or("").trim_end_matches('/');
+        let ty = node.unqualified_attr("Type").unwrap_or("").trim_end_matches('/');
         let external = node
-            .attribute("TargetMode")
+            .unqualified_attr("TargetMode")
             .is_some_and(|m| m.eq_ignore_ascii_case("External"));
         if ty.ends_with("/comments") || ty.ends_with("/threadedComment") {
             rels_changed = true;
             if !external {
-                if let Some(t) = node.attribute("Target") {
+                if let Some(t) = node.unqualified_attr("Target") {
                     removed.push(crate::fixups::resolve_target(&rels_part, t));
                 }
             }
         } else if ty.ends_with("/vmlDrawing") {
             let vml_part = (!external)
-                .then(|| node.attribute("Target").map(|t| crate::fixups::resolve_target(&rels_part, t)))
+                .then(|| node.unqualified_attr("Target").map(|t| crate::fixups::resolve_target(&rels_part, t)))
                 .flatten();
             let preserved = vml_part.as_deref().and_then(|vp| {
                 let raw = crate::fixups::read_part(path, vp)?;
@@ -1703,7 +1725,7 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
                 let stripped = strip_note_shapes_from_vml(&text);
                 Some((text.into_owned(), stripped))
             });
-            let id = node.attribute("Id").unwrap_or("");
+            let id = node.unqualified_attr("Id").unwrap_or("");
             if legacy.header.contains(id) {
                 // 页眉页脚图片：关系和部件都留下，只去掉旧版本误并进来的批注形状。
                 keep_ids.push(id.to_string());
@@ -1718,7 +1740,7 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
             } else if let Some((orig_text, info)) = preserved
                 && info.has_non_note_shapes
             {
-                if let Some(id) = node.attribute("Id") {
+                if let Some(id) = node.unqualified_attr("Id") {
                     keep_ids.push(id.to_string());
                 }
                 if info.stripped_xml != orig_text
@@ -1728,14 +1750,14 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
                 }
             } else {
                 rels_changed = true;
-                if let Some(id) = node.attribute("Id") {
+                if let Some(id) = node.unqualified_attr("Id") {
                     removed_vml_ids.push(id.to_string());
                 }
                 if let Some(vp) = vml_part {
                     removed.push(vp);
                 }
             }
-        } else if let Some(id) = node.attribute("Id") {
+        } else if let Some(id) = node.unqualified_attr("Id") {
             keep_ids.push(id.to_string());
         }
     }
@@ -1753,7 +1775,7 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
     if !removed_vml_ids.is_empty() {
         if let Some(raw_sheet) = crate::fixups::read_part(path, part) {
             if let Ok(sheet_xml) = crate::xlsx::patch_xml_text(&raw_sheet, part) {
-                let updated = strip_legacy_drawing(&sheet_xml, Some(&removed_vml_ids));
+                let updated = strip_legacy_drawing(&sheet_xml, &removed_vml_ids)?;
                 if updated != sheet_xml.as_ref() {
                     pending.push((part.clone(), updated.into_bytes()));
                 }
@@ -1841,7 +1863,7 @@ pub fn write_sheet_notes(
     let mut header_vmls: Vec<String> = Vec::new();
     let mut extra_removed: Vec<String> = Vec::new();
     let old_rels = rels::read(path, &rels_part)?.unwrap_or_else(|| rels::document(&[]));
-    let legacy = legacy_drawing_ids(path, &part, &old_rels);
+    let legacy = legacy_drawing_ids(path, &part, &old_rels)?;
     for rel in rels::parse(&old_rels).map_err(|e| anyhow::anyhow!("关系部件 {rels_part} 不是合法 XML：{e}"))? {
         let Some(target) = rel.part(&rels_part) else { continue };
         if rel.is("comments") {
@@ -1941,7 +1963,7 @@ pub fn write_sheet_notes(
     pending.extend(cleaned_headers);
     if let Some(raw_sheet) = crate::fixups::read_part(path, &part) {
         let sheet_xml = crate::xlsx::patch_xml_text(&raw_sheet, &part)?;
-        let updated = set_legacy_drawing(&sheet_xml, &vml_rid);
+        let updated = set_legacy_drawing(&sheet_xml, &vml_rid)?;
         if updated != sheet_xml.as_ref() {
             pending.push((part, updated.into_bytes()));
         }
@@ -1978,26 +2000,31 @@ struct LegacyDrawingIds {
 
 /// Comments and header/footer pictures share one relationship type, so only the worksheet itself
 /// can tell them apart. Sheets without header pictures skip the XML parse.
-fn legacy_drawing_ids(path: &Path, part: &str, rels: &str) -> LegacyDrawingIds {
+fn legacy_drawing_ids(path: &Path, part: &str, rels: &str) -> anyhow::Result<LegacyDrawingIds> {
     let mut ids = LegacyDrawingIds::default();
     if !rels.contains("/vmlDrawing") {
-        return ids;
+        return Ok(ids);
     }
-    let Some(raw) = crate::fixups::read_part(path, part) else { return ids };
-    let Ok(xml) = crate::xlsx::patch_xml_text(&raw, part) else { return ids };
+    let raw = crate::fixups::read_part(path, part).ok_or_else(|| anyhow::anyhow!("无法读取批注所在的工作表 {part}"))?;
+    let xml = crate::xlsx::patch_xml_text(&raw, part)?;
     if !xml.contains("legacyDrawingHF") {
-        return ids;
+        return Ok(ids);
     }
-    let Ok(doc) = roxmltree::Document::parse(&xml) else { return ids };
-    for node in doc.root_element().children().filter(|n| n.is_element()) {
-        let id = node.attributes().find(|a| a.name() == "id").map(|a| a.value().to_string());
-        match node.tag_name().name() {
-            "legacyDrawing" => ids.note = id,
-            "legacyDrawingHF" => ids.header.extend(id),
-            _ => {}
+    let doc = roxmltree::Document::parse(&xml)?;
+    let root = doc.root_element();
+    for node in root.children().filter(|n| n.is_element() && n.tag_name().namespace() == root.tag_name().namespace()) {
+        let tag = node.tag_name().name();
+        if !matches!(tag, "legacyDrawing" | "legacyDrawingHF") {
+            continue;
+        }
+        let id = xml_scope::sheet_rid(node).ok_or_else(|| anyhow::anyhow!("工作表 {part} 的 {tag} 缺少有效的关系 id"))?;
+        if tag == "legacyDrawing" {
+            ids.note = Some(id.to_owned());
+        } else {
+            ids.header.insert(id.to_owned());
         }
     }
-    ids
+    Ok(ids)
 }
 
 /// After the note shapes are gone, any remaining `ClientData` belongs to a form control.
@@ -2005,85 +2032,49 @@ fn has_vml_controls(stripped: &str) -> bool {
     stripped.to_ascii_lowercase().contains("clientdata")
 }
 
-fn strip_legacy_drawing(xml: &str, only_rids: Option<&[String]>) -> String {
-    let Ok(doc) = roxmltree::Document::parse(xml) else {
-        return xml.to_string();
-    };
-    let mut ranges = Vec::new();
-    for child in doc.root_element().children().filter(|n| n.is_element()) {
-        if child.tag_name().name() == "legacyDrawing" {
-            let matches = match only_rids {
-                None => true,
-                Some(ids) => child
-                    .attributes()
-                    .find(|a| a.name() == "id")
-                    .is_some_and(|a| ids.iter().any(|id| id == a.value())),
-            };
-            if matches {
-                ranges.push(child.range());
-            }
+fn strip_legacy_drawing(xml: &str, removed: &[String]) -> anyhow::Result<String> {
+    let doc = roxmltree::Document::parse(xml)?;
+    let root = doc.root_element();
+    let mut out = xml.to_owned();
+    for child in root.children().rev().filter(|n| n.is_element()
+        && n.tag_name().namespace() == root.tag_name().namespace()
+        && n.tag_name().name() == "legacyDrawing")
+    {
+        let id = xml_scope::sheet_rid(child).ok_or_else(|| anyhow::anyhow!("工作表批注图形缺少有效的关系 id"))?;
+        if removed.iter().any(|v| v == id) {
+            out.replace_range(child.range(), "");
         }
     }
-    if ranges.is_empty() {
-        return xml.to_string();
-    }
-    let mut out = xml.to_string();
-    for r in ranges.into_iter().rev() {
-        out.replace_range(r, "");
-    }
-    out
+    Ok(out)
 }
 
-fn set_legacy_drawing(xml: &str, rid: &str) -> String {
-    let stripped = strip_legacy_drawing(xml, None);
-    let Ok(doc) = roxmltree::Document::parse(&stripped) else {
-        return stripped;
-    };
+fn set_legacy_drawing(xml: &str, rid: &str) -> anyhow::Result<String> {
+    let doc = roxmltree::Document::parse(xml)?;
     let root = doc.root_element();
-    let root_ns = root.tag_name().namespace();
-    let prefix = root_ns
-        .and_then(|uri| root.lookup_prefix(uri))
-        .map(|p| format!("{p}:"))
-        .unwrap_or_default();
-    let mut out = stripped.clone();
-    let needs_r_ns = !root
-        .namespaces()
-        .any(|ns| ns.name() == Some("r"));
-    let insert_at = root
-        .children()
-        .filter(|n| n.is_element())
-        .find(|n| {
-            matches!(
-                n.tag_name().name(),
-                "legacyDrawingHF"
-                    | "picture"
-                    | "oleObjects"
-                    | "controls"
-                    | "webPublishItems"
-                    | "tableParts"
-                    | "extLst"
-            )
-        })
-        .map(|n| n.range().start)
-        .or_else(|| out.rfind("</"))
-        .unwrap_or(out.len());
-    let tag = format!("<{prefix}legacyDrawing r:id=\"{rid}\"/>");
-    out.insert_str(insert_at, &tag);
-    if needs_r_ns {
-        if let Some(gt) = out[root.range().start..].find('>') {
-            let pos = root.range().start + gt;
-            let insert_pos = if out.as_bytes().get(pos.saturating_sub(1)) == Some(&b'/') {
-                pos - 1
-            } else {
-                pos
-            };
-            out.insert_str(
-                insert_pos,
-                " xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"",
-            );
+    let mut out = xml.to_owned();
+    let mut children = root.children().filter(|n| n.is_element()
+        && n.tag_name().namespace() == root.tag_name().namespace());
+    let mut drawings = children.clone().filter(|n| n.tag_name().name() == "legacyDrawing");
+    if let Some(node) = drawings.next() {
+        anyhow::ensure!(drawings.next().is_none(), "工作表有多个批注图形引用");
+        let attr = xml_scope::office_rid_attr(node).ok_or_else(|| anyhow::anyhow!("工作表批注图形缺少有效的关系 id"))?;
+        if attr.value() != rid {
+            out.replace_range(attr.range_value(), &quick_xml::escape::escape(rid));
         }
+        return Ok(out);
     }
-    out
+    let insert_at = children.find(|n| matches!(n.tag_name().name(),
+        "legacyDrawingHF" | "picture" | "oleObjects" | "controls" | "webPublishItems" | "tableParts" | "extLst"
+    )).map(|n| n.range().start)
+        .or_else(|| xml[root.range()].rfind("</").map(|i| root.range().start + i))
+        .ok_or_else(|| anyhow::anyhow!("工作表缺少结束标签"))?;
+    let prefix = xml_scope::tag_prefix(&xml[root.range()]);
+    let uri = xml_scope::spreadsheet_rels(root);
+    let (rel, declare) = xml_scope::prefix_for(root, root, uri, "r");
+    let binding = if declare { format!(r#" xmlns:{rel}="{uri}""#) } else { String::new() };
+    let rid = quick_xml::escape::escape(rid);
+    out.insert_str(insert_at, &format!(r#"<{prefix}legacyDrawing {rel}:id="{rid}"{binding}/>"#));
+    Ok(out)
 }
 
 const NOTE_VML_SHAPETYPE: &str = "<v:shapetype id=\"_x0000_t202\" coordsize=\"21600,21600\" o:spt=\"202\" path=\"m,l,21600r21600,l21600,xe\">\
@@ -2135,7 +2126,7 @@ fn is_vml_note_shape(node: roxmltree::Node<'_, '_>) -> bool {
         && node.descendants().any(|d| {
             d.is_element()
                 && d.tag_name().name().eq_ignore_ascii_case("ClientData")
-                && d.attribute("ObjectType")
+                && d.unqualified_attr("ObjectType")
                     .is_some_and(|v| v.eq_ignore_ascii_case("Note"))
         })
 }
@@ -2192,7 +2183,7 @@ fn strip_note_shapes_from_vml(vml: &str) -> PreservedVml {
                 }
                 let lname = child.tag_name().name();
                 if lname.eq_ignore_ascii_case("shapetype") {
-                    if child.attribute("id") == Some("_x0000_t202") {
+                    if child.unqualified_attr("id") == Some("_x0000_t202") {
                         has_note_shapetype = true;
                     }
                 } else if !lname.eq_ignore_ascii_case("shapelayout") {

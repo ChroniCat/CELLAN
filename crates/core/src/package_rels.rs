@@ -3,6 +3,7 @@
 //! A relationship part may use a namespace prefix, single quotes, UTF-16, a byte order mark or a
 //! root without children. All of that is handled here, so no other module searches the text for
 //! `</Relationships>` or an `Id="rId` prefix.
+use crate::xml_scope::UnqualifiedAttrs;
 use anyhow::{ensure, Context, Result};
 use roxmltree::{Document, Node};
 use std::collections::HashMap;
@@ -51,12 +52,12 @@ impl Rel {
     }
 
     pub fn read(node: Node<'_, '_>) -> Self {
-        let get = |name| node.attribute(name).unwrap_or_default().to_owned();
+        let get = |name| node.unqualified_attr(name).unwrap_or_default().to_owned();
         Self {
             id: get("Id"),
             kind: get("Type"),
             target: get("Target"),
-            external: node.attribute("TargetMode").is_some_and(|mode| mode.trim().eq_ignore_ascii_case("External")),
+            external: node.unqualified_attr("TargetMode").is_some_and(|mode| mode.trim().eq_ignore_ascii_case("External")),
         }
     }
 

@@ -2,6 +2,23 @@
 use anyhow::{Context, Result};
 use roxmltree::Node;
 
+/// XML default namespaces apply to elements only. roxmltree's string lookup
+/// matches the local name in *any* namespace, including vendor extensions.
+/// Use the same exact selector to read an attribute and to edit its byte range.
+pub(crate) trait UnqualifiedAttrs<'a, 'i: 'a> {
+    fn unqualified_attr_node(&self, name: &str) -> Option<roxmltree::Attribute<'a, 'i>>;
+
+    fn unqualified_attr(&self, name: &str) -> Option<&'a str> {
+        self.unqualified_attr_node(name).map(|attr| attr.value())
+    }
+}
+
+impl<'a, 'i: 'a> UnqualifiedAttrs<'a, 'i> for Node<'a, 'i> {
+    fn unqualified_attr_node(&self, name: &str) -> Option<roxmltree::Attribute<'a, 'i>> {
+        self.attributes().find(|attr| attr.name() == name && attr.namespace().is_none())
+    }
+}
+
 pub(crate) const XDR: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
 pub(crate) const DRAWING: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 pub(crate) const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
@@ -21,9 +38,14 @@ pub(crate) fn sheet_list<'a, 'i>(doc: &'a roxmltree::Document<'i>) -> Result<Nod
     Ok(parent)
 }
 
-pub(crate) fn sheet_nodes<'a, 'i>(parent: Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
+pub(crate) fn sheet_nodes<'a, 'i>(parent: Node<'a, 'i>) -> impl DoubleEndedIterator<Item = Node<'a, 'i>> {
     parent.children().filter(move |node| node.has_tag_name("sheet")
         && node.tag_name().namespace() == parent.tag_name().namespace())
+}
+
+pub(crate) fn sheet_names(doc: &roxmltree::Document<'_>) -> Vec<String> {
+    let Ok(parent) = sheet_list(doc) else { return Vec::new() };
+    sheet_nodes(parent).filter_map(|n| n.unqualified_attr("name").map(str::to_owned)).collect()
 }
 
 pub(crate) const OFFICE_RELS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -33,11 +55,24 @@ pub(crate) fn is_office_rels_ns(uri: &str) -> bool {
     matches!(uri, OFFICE_RELS | STRICT_RELS)
 }
 
-pub(crate) fn sheet_rid<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+pub(crate) fn spreadsheet_rels(parent: Node<'_, '_>) -> &'static str {
+    if parent.tag_name().namespace() == Some("http://purl.oclc.org/ooxml/spreadsheetml/main") {
+        STRICT_RELS
+    } else {
+        OFFICE_RELS
+    }
+}
+
+/// A vendor's id can precede r:id. Read the value and its source span from the same attribute.
+pub(crate) fn office_rid_attr<'a, 'i>(node: Node<'a, 'i>) -> Option<roxmltree::Attribute<'a, 'i>> {
     let mut ids = node.attributes().filter(|a| a.name() == "id"
         && a.namespace().is_some_and(is_office_rels_ns));
-    let id = ids.next()?.value();
-    (!id.is_empty() && ids.next().is_none()).then_some(id)
+    let attr = ids.next()?;
+    (!attr.value().is_empty() && ids.next().is_none()).then_some(attr)
+}
+
+pub(crate) fn sheet_rid<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+    office_rid_attr(node).map(|attr| attr.value())
 }
 
 /// 旧版在带前缀的 OPC 根节点下写过无前缀、无命名空间的空元素。
@@ -183,7 +218,7 @@ pub(crate) fn set_number(
     value: i64,
     edits: &mut Vec<Edit>,
 ) -> Result<()> {
-    if let Some(attr) = node.attribute_node(name) {
+    if let Some(attr) = node.unqualified_attr_node(name) {
         if attr.value().trim().parse::<i64>().ok() != Some(value) {
             edits.push((attr.range_value(), value.to_string()));
         }

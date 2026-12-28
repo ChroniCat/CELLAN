@@ -265,12 +265,55 @@ fn legacy_drawings(path: &Path) -> (Option<String>, Option<String>) {
     let sheet = roxmltree::Document::parse(part(&all, "xl/worksheets/sheet1.xml")).unwrap();
     let rels = roxmltree::Document::parse(part(&all, "xl/worksheets/_rels/sheet1.xml.rels")).unwrap();
     let find = |tag: &str| {
-        let node = sheet.root_element().children().find(|n| n.tag_name().name() == tag)?;
+        let root = sheet.root_element();
+        let node = root.children().find(|n| n.tag_name().namespace() == root.tag_name().namespace() && n.tag_name().name() == tag)?;
         let id = node.attribute((REL, "id")).unwrap();
         let rel = rels.root_element().children().find(|n| n.attribute("Id") == Some(id)).unwrap_or_else(|| panic!("{tag} points at missing {id}"));
         Some(part(&all, &rel.attribute("Target").unwrap().replace("../", "xl/")).to_string())
     };
     (find("legacyDrawing"), find("legacyDrawingHF"))
+}
+
+#[test]
+fn extension_id_on_drawing_never_redirects_the_header_or_comment() {
+    let dir = tempfile::tempdir().unwrap();
+    for (header_first, merged) in [(true, false), (false, false), (true, true)] {
+        for append in [false, true] {
+            let path = dir.path().join("headers.xlsx");
+            header_picture_book(&path, header_first, merged);
+            let mut all = parts(&path);
+            let sheet = "xl/worksheets/sheet1.xml";
+            change(&mut all, sheet, "<legacyDrawing ", r#"<legacyDrawing xmlns:v="urn:vendor" v:id="fake-note" "#);
+            change(&mut all, sheet, "<legacyDrawingHF ", r#"<legacyDrawingHF xmlns:v="urn:vendor" v:id="fake-hf" "#);
+            change(&mut all, sheet, "</worksheet>", r#"<v:legacyDrawing xmlns:v="urn:vendor" v:id="extra"/></worksheet>"#);
+            write_parts(&path, &all);
+            let mut wb = load(&path);
+            assert_eq!(wb.sheets[0].notes.len(), 1);
+            if append {
+                wb.sheets[0].notes.insert(CellRef::new(3, 3), Note { r: 3, c: 3, text: "新批注".into(), author: "a".into() });
+            } else {
+                wb.sheets[0].notes.clear();
+            }
+            wb.sheets[0].notes_dirty = true;
+            wb.dirty = true;
+            save(&path, &wb);
+            let (comments, header) = legacy_drawings(&path);
+            let header = header.unwrap();
+            assert!(header.contains("imagedata") && !header.contains("ClientData"));
+            if append {
+                let comments = comments.unwrap();
+                assert_eq!(comments.matches("ObjectType=\"Note\"").count(), 2);
+                assert!(!comments.contains("imagedata"));
+            } else {
+                assert!(comments.is_none());
+            }
+            assert_eq!(load(&path).sheets[0].notes.len(), if append { 2 } else { 0 });
+            let after = parts(&path);
+            let xml = part(&after, sheet);
+            assert!(xml.contains("fake-hf") && xml.contains("v:legacyDrawing"));
+            assert_eq!(xml.contains("fake-note"), append);
+        }
+    }
 }
 
 #[test]

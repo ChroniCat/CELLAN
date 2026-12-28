@@ -5,6 +5,7 @@
 //! 1. 按基准文件把 drawing rels 里被改坏的关系改回去（图表 / 图片）；
 //! 2. 删掉没有任何关系指向的表格、批注、图表部件（孤儿）。
 
+use crate::xml_scope::UnqualifiedAttrs;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -285,8 +286,8 @@ pub(crate) fn remove_overrides(xml: &str, remove: impl Fn(&str, &str) -> bool) -
     let mut cursor = 0;
     let mut count = 0;
     for node in doc.root_element().children().filter(|n| n.has_tag_name((TYPES_NS, "Override"))) {
-        let Some(part) = node.attribute("PartName").and_then(|name| name.strip_prefix('/')) else { continue };
-        if !part.is_empty() && remove(part, node.attribute("ContentType").unwrap_or("")) {
+        let Some(part) = node.unqualified_attr("PartName").and_then(|name| name.strip_prefix('/')) else { continue };
+        if !part.is_empty() && remove(part, node.unqualified_attr("ContentType").unwrap_or("")) {
             let range = node.range();
             out.push_str(&xml[cursor..range.start]);
             cursor = range.end;
@@ -310,17 +311,17 @@ pub(crate) fn append_content_types<'a>(
     let mut added = String::new();
     if let Some((ext, ty)) = default {
         let found = root.children().find(|n| n.has_tag_name((TYPES_NS, "Default"))
-            && n.attribute("Extension").is_some_and(|name| name.eq_ignore_ascii_case(ext)));
+            && n.unqualified_attr("Extension").is_some_and(|name| name.eq_ignore_ascii_case(ext)));
         if let Some(old) = found {
-            anyhow::ensure!(old.attribute("ContentType") == Some(ty), "{ext} 的默认内容类型冲突");
+            anyhow::ensure!(old.unqualified_attr("ContentType") == Some(ty), "{ext} 的默认内容类型冲突");
         } else {
             added.push_str(&format!("<{prefix}Default Extension=\"{}\" ContentType=\"{}\"/>", attr(ext), attr(ty)));
         }
     }
     let mut known = HashMap::new();
     for node in root.children().filter(|n| n.has_tag_name((TYPES_NS, "Override"))) {
-        if let Some(part) = node.attribute("PartName").and_then(|name| name.strip_prefix('/')) {
-            known.insert(part.to_ascii_lowercase(), node.attribute("ContentType").unwrap_or(""));
+        if let Some(part) = node.unqualified_attr("PartName").and_then(|name| name.strip_prefix('/')) {
+            known.insert(part.to_ascii_lowercase(), node.unqualified_attr("ContentType").unwrap_or(""));
         }
     }
     for (part, ty) in overrides {
@@ -803,7 +804,7 @@ fn parse_rels_strict(xml: &str) -> Result<Vec<crate::package_rels::Rel>> {
     let doc = roxmltree::Document::parse(xml)?;
     crate::package_rels::elements(&doc)?
         .map(|node| {
-            anyhow::ensure!(node.has_attribute("Target"), "Relationship element missing Target attribute");
+            anyhow::ensure!(node.unqualified_attr("Target").is_some(), "Relationship element missing Target attribute");
             Ok(crate::package_rels::Rel::read(node))
         })
         .collect()
@@ -1500,6 +1501,22 @@ pub fn normalise_workbook_ct(path: &std::path::Path, macro_enabled: bool) -> any
 #[cfg(test)]
 mod types_tests {
     use super::*;
+
+    #[test]
+    fn content_types_retain_overrides_with_unrelated_extension_attributes() {
+        let src = format!(r#"<Types xmlns="{TYPES_NS}" xmlns:x="urn:vendor"><Default x:Extension="png" Extension="xml" ContentType="text/xml"/><Override x:PartName="/xl/new.xml" PartName="/xl/keep.xml" x:ContentType="wrong" ContentType="real"/></Types>"#);
+        let (xml, count) = remove_overrides(&src, |name, _| name == "xl/new.xml").unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(xml, src);
+        let next = append_content_types(&src, Some(("png", "image/png")), [("xl/new.xml", "new")]).unwrap().unwrap();
+        let doc = types_document(&next).unwrap();
+        assert_eq!(doc.root_element().children().filter(|n| n.is_element()).count(), 4);
+        assert!(next.contains("x:PartName=\"/xl/new.xml\""));
+        let (xml, count) = remove_overrides(&next, |name, ty| name == "xl/keep.xml" && ty == "real").unwrap();
+        assert_eq!(count, 1);
+        assert!(!xml.contains("xl/keep.xml"));
+        assert!(xml.contains("/xl/new.xml"));
+    }
 
     #[test]
     fn atomic_save_and_final_verification_share_native_declaration_rules() {

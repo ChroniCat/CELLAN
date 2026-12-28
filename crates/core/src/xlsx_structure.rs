@@ -2,6 +2,7 @@
 //! Keeping worksheet part paths stable lets the existing preservation pipeline
 //! retain drawings, extensions and relationships through rename/reorder/delete.
 
+use crate::xml_scope::UnqualifiedAttrs;
 use crate::model::Workbook;
 use anyhow::{Context, Result, ensure};
 use quick_xml::{Reader, Writer, events::{BytesStart, BytesText, Event}};
@@ -491,11 +492,7 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
     let parent = crate::xml_scope::sheet_list(&doc)?;
     let prefix = crate::xml_scope::tag_prefix(&wb_text[parent.range()]);
     let sheet_tag_name = format!("{prefix}sheet");
-    let rels_ns = if parent.tag_name().namespace() == Some("http://purl.oclc.org/ooxml/spreadsheetml/main") {
-        crate::xml_scope::STRICT_RELS
-    } else {
-        crate::xml_scope::OFFICE_RELS
-    };
+    let rels_ns = crate::xml_scope::spreadsheet_rels(parent);
     let (rels_prefix, declare_rels) = crate::xml_scope::prefix_for(parent, parent, rels_ns, "r");
     let rid_attr_name = format!("{rels_prefix}:id");
     let mut old = Vec::new();
@@ -572,8 +569,8 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
         let parts: HashSet<_> = generated.values().map(String::as_str).collect();
         repaired_types = crate::xml_scope::qualify_legacy_children(
             &text, crate::fixups::TYPES_NS, "Types", "Override", |node| {
-                node.attribute("ContentType") == Some(WORKSHEET)
-                    && node.attribute("PartName").and_then(|p| p.strip_prefix('/')).is_some_and(|part| parts.contains(part))
+                node.unqualified_attr("ContentType") == Some(WORKSHEET)
+                    && node.unqualified_attr("PartName").and_then(|p| p.strip_prefix('/')).is_some_and(|part| parts.contains(part))
             },
         )?;
     }
@@ -1061,6 +1058,84 @@ mod tests {
         let again = xlsx::load(&legacy).unwrap();
         assert_eq!(again.sheets.len(), 1);
         assert_eq!(again.sheets[0].value(0, 0), Value::Number(41.0));
+    }
+
+    #[test]
+    fn workbook_and_preview_bind_sheet_names_and_states_without_extension_attributes() {
+        use crate::{SheetVisibility, backup::vault, fixups, xlsx, xml_scope};
+        const BOOK: &str = "xl/workbook.xml";
+        for foreign_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("qualified.xlsx");
+            let mut seed = Workbook::new_blank();
+            seed.sheets[0].name = "North".into();
+            seed.sheets.push(Sheet::new("South"));
+            for (sheet, amount) in seed.sheets.iter_mut().zip([41.0, 73.0]) {
+                sheet.set(0, 0, Cell { value: Value::Number(amount), formula: None });
+            }
+            xlsx::save_atomic(&path, &seed).unwrap();
+            let read = || String::from_utf8(fixups::read_part_file(&path, BOOK).unwrap()).unwrap();
+            let book = read();
+            let doc = roxmltree::Document::parse(&book).unwrap();
+            let ids: Vec<_> = xml_scope::sheet_nodes(xml_scope::sheet_list(&doc).unwrap())
+                .map(|node| xml_scope::sheet_rid(node).unwrap()).collect();
+            let native = format!("name='North' sheetId='1' r:id='{}' state='visible'", ids[0]);
+            let shadow = format!("v:name='Decoy' v:state='veryHidden' v:id='{}'", ids[1]);
+            let attrs = if foreign_first { format!("{shadow} {native}") } else { format!("{native} {shadow}") };
+            let xml = format!(
+                "<workbook xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main' xmlns:r='{}' xmlns:v='urn:vendor'>\
+                <sheets><sheet {attrs}/><sheet name='South' sheetId='2' r:id='{}'/></sheets></workbook>",
+                xml_scope::OFFICE_RELS, ids[1],
+            );
+            crate::patch::append_entry(&path, BOOK, xml.as_bytes()).unwrap();
+            let preview = vault::preview_ooxml_file(&path, None, 6, 5).unwrap().unwrap();
+            assert_eq!(preview.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["North", "South"]);
+            assert_eq!(preview[0].rows[0][0], "41");
+            assert_eq!(preview[1].rows[0][0], "73");
+            let mut loaded = xlsx::load(&path).unwrap();
+            assert_eq!(loaded.sheets.len(), 2);
+            assert_eq!(loaded.sheets[0].name, "North");
+            assert_eq!(loaded.sheets[0].visibility(), SheetVisibility::Visible);
+            assert_eq!(loaded.sheets[0].value(0, 0), Value::Number(41.0));
+            assert_eq!(loaded.sheets[1].value(0, 0), Value::Number(73.0));
+            loaded.sheets[0].name = "Revised".into();
+            loaded.sheets[0].set_visibility(SheetVisibility::Hidden);
+            loaded.sheets.swap(0, 1);
+            xlsx::save_atomic(&path, &loaded).unwrap();
+            xlsx::verify_saved_package(&path).unwrap();
+            let again = xlsx::load(&path).unwrap();
+            assert_eq!(again.sheets[0].name, "South");
+            assert_eq!(again.sheets[0].value(0, 0), Value::Number(73.0));
+            assert_eq!(again.sheets[1].name, "Revised");
+            assert_eq!(again.sheets[1].visibility(), SheetVisibility::Hidden);
+            assert_eq!(again.sheets[1].value(0, 0), Value::Number(41.0));
+            let saved = read();
+            let doc = roxmltree::Document::parse(&saved).unwrap();
+            let node = xml_scope::sheet_nodes(xml_scope::sheet_list(&doc).unwrap()).nth(1).unwrap();
+            assert_eq!(node.attribute(("urn:vendor", "name")), Some("Decoy"));
+            assert_eq!(node.attribute(("urn:vendor", "state")), Some("veryHidden"));
+            assert_eq!(node.attribute(("urn:vendor", "id")), Some(ids[1]));
+        }
+    }
+
+    #[test]
+    fn workbook_relationship_attributes_are_qualified_at_their_owner() {
+        use crate::package_rels;
+        let xml = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships" xmlns:v="urn:vendor">
+          <Relationship v:Id="idB" Id="idA" v:Type="other" Type="urn:office/worksheet"
+             v:Target="worksheets/b.xml" Target="worksheets/a.xml" v:TargetMode="External"/>
+          <Relationship Id="idB" Type="urn:office/worksheet" Target="worksheets/b.xml" v:Target="worksheets/a.xml"/>
+        </Relationships>"#;
+        let actual = package_rels::list(xml);
+        assert_eq!(actual.len(), 2);
+        assert_eq!(actual[0].id, "idA");
+        assert!(actual[0].is("worksheet"));
+        assert_eq!(actual[0].part(package_rels::WORKBOOK).as_deref(), Some("xl/worksheets/a.xml"));
+        assert_eq!(actual[1].part(package_rels::WORKBOOK).as_deref(), Some("xl/worksheets/b.xml"));
+        let wb = format!(r#"<workbook xmlns:r="{}"><sheets><sheet name="North" r:id="idA"/><sheet name="South" r:id="idB"/></sheets></workbook>"#, crate::xml_scope::OFFICE_RELS);
+        let targets = crate::patch::sheet_targets_xml(Some(&wb), Some(xml));
+        assert_eq!(targets["North"], "xl/worksheets/a.xml");
+        assert_eq!(targets["South"], "xl/worksheets/b.xml");
     }
 
     #[test]

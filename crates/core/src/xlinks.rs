@@ -15,6 +15,7 @@
 
 #[path = "xlinks_package.rs"]
 mod package;
+use crate::xml_scope::UnqualifiedAttrs;
 use crate::package_rels::part_for as part_rels;
 use crate::model::{Value, Workbook};
 use anyhow::{Context, Result};
@@ -2229,7 +2230,7 @@ fn ensure_parts_inner(
             let root = types.root_element();
             root.children()
                 .filter(|n| package::main_child(*n, root, "Override"))
-                .filter_map(|n| n.attribute("PartName").map(str::to_owned))
+                .filter_map(|n| n.unqualified_attr("PartName").map(str::to_owned))
                 .collect()
         } else {
             std::collections::HashSet::new()
@@ -2290,7 +2291,7 @@ fn ensure_parts_inner(
                 let mut book_rel_type: Option<String> = None;
                 let root = doc.root_element();
                 for node in root.children().filter(|n| n.is_element()).rev() {
-                    let id = node.attribute("Id");
+                    let id = node.unqualified_attr("Id");
                     if let Some(id_val) = id {
                         used_rids.insert(id_val.to_owned());
                     }
@@ -2301,19 +2302,19 @@ fn ensure_parts_inner(
                     let native = (crate::package_rels::NS, "Relationship");
                     if !node.has_tag_name(native)
                         && (!node.has_tag_name("Relationship") || node.tag_name().namespace().is_some()
-                            || root.children().any(|n| n.has_tag_name(native) && n.attribute("Id") == id))
+                            || root.children().any(|n| n.has_tag_name(native) && n.unqualified_attr("Id") == id))
                     {
                         continue;
                     }
                     let target = if id == book_rid.as_deref() {
-                        if let Some(ty) = node.attribute("Type") {
+                        if let Some(ty) = node.unqualified_attr("Type") {
                             book_rel_type = Some(ty.to_owned());
                         }
                         Some(normalize_ooxml_file_target(&link.target))
                     } else {
                         link.abs.as_deref().map(normalize_ooxml_file_target)
                     };
-                    if let (Some(target), Some(old)) = (target, node.attribute_node("Target")) {
+                    if let (Some(target), Some(old)) = (target, node.unqualified_attr_node("Target")) {
                         if old.value() != target.as_ref() {
                             result.replace_range(old.range_value(), &crate::xml_text::attr_any_quote(target.as_ref()));
                         }
@@ -2381,8 +2382,8 @@ fn ensure_parts_inner(
     if !removed.is_empty() {
         let dead_parts: std::collections::HashSet<_> = removed.iter()
             .map(|id| join_part("xl", &rel_map[*id].0)).filter(|p| !reserved.contains(p)).collect();
-        strip_package_entries(&mut rels, "Relationship", |n| n.attribute("Id").is_some_and(|id| removed.contains(id)))?;
-        strip_package_entries(&mut ct, "Override", |n| n.attribute("PartName")
+        strip_package_entries(&mut rels, "Relationship", |n| n.unqualified_attr("Id").is_some_and(|id| removed.contains(id)))?;
+        strip_package_entries(&mut ct, "Override", |n| n.unqualified_attr("PartName")
             .is_some_and(|p| dead_parts.contains(p.trim_start_matches('/'))))?;
         for part in dead_parts {
             crate::patch::remove_entry(path, &part_rels(&part))?;

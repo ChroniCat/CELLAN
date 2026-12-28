@@ -7,6 +7,7 @@
 //! 数据源信息存在工作簿的自定义名称里（`_sc_src_1` …），文本是一个字符串常量，
 //! Excel 打开时只会看到几个名字，不影响任何计算。
 
+use crate::xml_scope::UnqualifiedAttrs;
 use crate::model::{Cell, DateSystem, Sheet, Value};
 use crate::style::StyleTable;
 use std::collections::HashMap;
@@ -537,9 +538,9 @@ fn merge_source_properties(existing: Option<&str>, sources: &[Source]) -> anyhow
             kept = true;
             continue;
         }
-        let pid = node.attribute("pid").and_then(|s| s.trim().parse::<u32>().ok());
+        let pid = node.unqualified_attr("pid").and_then(|s| s.trim().parse::<u32>().ok());
         max_pid = max_pid.max(pid.unwrap_or_default());
-        let Some(name) = node.attribute("name").filter(|n| n.starts_with("_sc_src_")) else {
+        let Some(name) = node.unqualified_attr("name").filter(|n| n.starts_with("_sc_src_")) else {
             kept = true;
             continue;
         };
@@ -675,7 +676,7 @@ fn read_all_props(xml: &str) -> Vec<(String, String)> {
                 if local.as_ref() == "property" && ns == ResolveResult::Bound(Namespace(CP_NS)) {
                     let mut name = String::new();
                     for a in e.attributes().with_checks(false).flatten() {
-                        if a.key.local_name().as_ref() == "name" {
+                        if a.key.as_ref() == "name" {
                             name = quick_xml::escape::unescape(a.value.as_ref()).map(|v| v.into_owned()).unwrap_or_default();
                         }
                     }
@@ -1788,6 +1789,20 @@ mod tests {
             let raw = String::from_utf8(fixups::read_part_file(&path, CUSTOM_PART).unwrap()).unwrap();
             assert!(!raw.contains("UTF-16"));
             assert_eq!(parse_sources_from_props_xml(&raw), after.sources);
+        }
+    }
+
+    #[test]
+    fn extension_attribute_cannot_claim_an_owner_property_as_a_data_source() {
+        let keep = r#"<property x:name="_sc_src_1" name="Owner" x:pid="9999" pid="41"><vt:lpwstr>keep</vt:lpwstr></property>"#;
+        let xml = format!(r#"<Properties xmlns="{CP_NS}" xmlns:vt="{VT_NS}" xmlns:x="urn:vendor">{keep}<property x:name="Owner" name="_sc_src_1" pid="42"><vt:lpwstr>obsolete</vt:lpwstr></property></Properties>"#);
+        let out = merge_source_properties(Some(&xml), &[]).unwrap().unwrap();
+        assert!(out.contains(keep), "{out}");
+        assert!(!out.contains("obsolete"));
+        let reversed = xml.replace("x:name=\"_sc_src_1\" name=\"Owner\"", "name=\"Owner\" x:name=\"_sc_src_1\"");
+        for source in [&xml, &reversed] {
+            let properties = read_all_props(source);
+            assert_eq!(properties, [("Owner".to_owned(), "keep".to_owned()), ("_sc_src_1".to_owned(), "obsolete".to_owned())]);
         }
     }
 

@@ -4,6 +4,7 @@
 //! - `Waterfall` / `Funnel` / `Treemap` / `Histogram` / `BoxWhisker` 同时写出兼容回退图与 `<c:extLst>` 完整元数据，
 //!   确保 Microsoft Excel 打开不报损坏且 CELLAN 重开 100% 无损还原。
 
+use crate::xml_scope::UnqualifiedAttrs;
 use crate::charts::{
     AxisConfig, Chart, ChartKind, ErrorBarDir, ErrorBarKind, LineDash, MarkerStyle, RefLineAxis,
     RefLineMode, Series, TrendlineKind,
@@ -1723,7 +1724,7 @@ fn max_cnvpr_id_in_drawing(dxml: &str) -> u32 {
         return doc
             .descendants()
             .filter(|n| n.is_element() && n.tag_name().name() == "cNvPr")
-            .filter_map(|n| n.attribute("id")?.parse::<u32>().ok())
+            .filter_map(|n| n.unqualified_attr("id")?.parse::<u32>().ok())
             .max()
             .unwrap_or(1);
     }
@@ -1785,7 +1786,7 @@ fn content_types_has_override(xml: &str, part_name: &str) -> bool {
         return doc
             .descendants()
             .filter(|n| n.is_element() && n.tag_name().name() == "Override")
-            .filter_map(|n| n.attribute("PartName"))
+            .filter_map(|n| n.unqualified_attr("PartName"))
             .any(|pn| pn.eq_ignore_ascii_case(part_name));
     }
     xml.contains(&format!("PartName=\"{part_name}\""))
@@ -3819,7 +3820,7 @@ fn delete_chart_inner(path: &Path, drawing_part: &str, chart_part: &str) -> Resu
                     .descendants()
                     .filter(|n| n.is_element() && n.tag_name().name() == "Override")
                     .filter(|n| {
-                        n.attribute("PartName").is_some_and(|pn| {
+                        n.unqualified_attr("PartName").is_some_and(|pn| {
                             removed_override_parts
                                 .iter()
                                 .any(|rm| rm.eq_ignore_ascii_case(pn))
@@ -4246,11 +4247,11 @@ pub(crate) fn chart_frame_layouts(xml: &str) -> Vec<(i32, usize, bool)> {
         }
         let frame = chart_anchors(item, xdr).flat_map(chart_frames).next()?;
         let rotation = child(frame, "xfrm")
-            .and_then(|n| n.attribute("rot")?.parse().ok())
+            .and_then(|n| n.unqualified_attr("rot")?.parse().ok())
             .unwrap_or(0);
         let locked = frame_properties(frame)
             .and_then(|p| frame_lock(p, main))
-            .and_then(|l| l.attribute("noChangeAspect"))
+            .and_then(|l| l.unqualified_attr("noChangeAspect"))
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         Some((rotation, pictures, locked))
     }).collect()
@@ -4265,7 +4266,7 @@ fn edit_frame_lock(
 ) -> Result<()> {
     let parent = frame_properties(frame).context("图表缺少原生非可视框架属性")?;
     if let Some(lock) = frame_lock(parent, main) {
-        if locked || lock.attribute("noChangeAspect").is_some() {
+        if locked || lock.unqualified_attr("noChangeAspect").is_some() {
             xml_scope::set_number(xml, lock, "noChangeAspect", i64::from(locked), edits)?;
         }
         return Ok(());
@@ -4345,7 +4346,7 @@ fn edit_chart_geometry(
         let close = range.start + raw.rfind("</").context("图表锚点未闭合")? + 2 + p.len();
         edits.push((start..start + local.len(), next.to_owned()));
         edits.push((close..close + local.len(), next.to_owned()));
-        if let Some(attr) = node.attribute_node("editAs") {
+        if let Some(attr) = node.unqualified_attr_node("editAs") {
             edits.push((attr.range(), String::new()));
         }
     }
@@ -4571,6 +4572,23 @@ mod anchor_tests {
             assert!(!ch.lock_aspect && !ch.placement.is_free());
             assert_eq!((ch.anchor, &ch.part), (expected, &original_part));
         }
+    }
+
+    #[test]
+    fn frame_lock_updates_unqualified_value_and_keeps_extension_spelling() {
+        use crate::xml_scope::{DRAWING, XDR};
+        let chart = Chart { placement: crate::charts::ChartPlacement::default_free(), ..Chart::default() };
+        let one = anchor_xml(&chart, "rId9", 3).replace("<xdr:cNvGraphicFramePr/>",
+            "<xdr:cNvGraphicFramePr><a:graphicFrameLocks v:noChangeAspect='0' noChangeAspect='1'/></xdr:cNvGraphicFramePr>");
+        let xml = format!(r#"<xdr:wsDr xmlns:xdr="{XDR}" xmlns:a="{DRAWING}" xmlns:v="urn:vendor">{one}</xdr:wsDr>"#);
+        assert_eq!(chart_frame_layouts(&xml), vec![(0, 0, true)]);
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let frame = doc.descendants().find(|n| n.has_tag_name((XDR, "graphicFrame"))).unwrap();
+        let mut edits = vec![];
+        edit_frame_lock(&xml, frame, DRAWING, false, &mut edits).unwrap();
+        let saved = xml_scope::edited_fragment(&xml, 0..xml.len(), edits).unwrap();
+        assert!(saved.contains("v:noChangeAspect='0' noChangeAspect='0'"));
+        assert_eq!(chart_frame_layouts(&saved), vec![(0, 0, false)]);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Pure native streaming OOXML package writer for both brand-new workbooks
 //! and existing-package rebuilds (zero external DOM serializer dependency).
+use crate::xml_scope::UnqualifiedAttrs;
 use crate::model::{Cell, CellRef, Sheet, Value, Workbook};
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -353,7 +354,7 @@ pub(super) fn update_dimension_in_header(
     };
     let root = doc.root_element();
     let Some(dim_attr) = crate::xml_scope::child(root, "dimension")
-        .and_then(|n| n.attribute_node("ref"))
+        .and_then(|n| n.unqualified_attr_node("ref"))
     else {
         return header.to_owned();
     };
@@ -2665,13 +2666,13 @@ fn declare_sst(xml: &mut String, part: &str) -> Result<()> {
         .map(|(p, _)| format!("{p}:"))
         .unwrap_or_default();
     let record = if part == super::dynamic::RELS {
-        if root.children().any(|r| r.attribute("Type") == Some(SST_REL)) {
+        if root.children().any(|r| r.unqualified_attr("Type") == Some(SST_REL)) {
             return Ok(());
         }
         let mut n = 1usize;
         let id = loop {
             let candidate = format!("rId{n}");
-            if !root.children().any(|r| r.attribute("Id") == Some(&candidate)) {
+            if !root.children().any(|r| r.unqualified_attr("Id") == Some(&candidate)) {
                 break candidate;
             }
             n += 1;
@@ -2680,7 +2681,7 @@ fn declare_sst(xml: &mut String, part: &str) -> Result<()> {
     } else {
         if root
             .children()
-            .any(|r| r.attribute("PartName") == Some("/xl/sharedStrings.xml"))
+            .any(|r| r.unqualified_attr("PartName") == Some("/xl/sharedStrings.xml"))
         {
             return Ok(());
         }
@@ -3664,7 +3665,7 @@ fn parse_base_num_fmts(styles_xml: &str) -> std::collections::BTreeMap<u16, Stri
                 .filter(|n| n.is_element() && n.tag_name().name() == "numFmt")
             {
                 if let (Some(id_s), Some(code)) =
-                    (ch.attribute("numFmtId"), ch.attribute("formatCode"))
+                    (ch.unqualified_attr("numFmtId"), ch.unqualified_attr("formatCode"))
                     && let Ok(id) = id_s.trim().parse::<u16>()
                 {
                     out.insert(id, code.to_owned());
@@ -4274,7 +4275,7 @@ impl StyleAppender {
             let ev = r.read_event()?;
             let open_len = r.buffer_position() as usize;
             let is_empty_tag = matches!(ev, quick_xml::events::Event::Empty(_));
-            let count_range = node.attribute_node("count").map(|a| a.range_value());
+            let count_range = node.unqualified_attr_node("count").map(|a| a.range_value());
             let (open_end_gt, close_start) = if is_empty_tag {
                 let slash = range.start + open_len - 2;
                 (slash, slash)
@@ -4386,7 +4387,7 @@ impl StyleAppender {
                 .filter(|n| n.is_element() && n.tag_name().name() == "numFmt")
             {
                 if let (Some(id_s), Some(code)) =
-                    (ch.attribute("numFmtId"), ch.attribute("formatCode"))
+                    (ch.unqualified_attr("numFmtId"), ch.unqualified_attr("formatCode"))
                     && let Ok(id) = id_s.parse::<u16>()
                 {
                     num_fmt_map.entry(code.to_owned()).or_insert(id);
@@ -5808,7 +5809,7 @@ fn write_sheet(
     let dimension = root
         .children()
         .find(|n| n.has_tag_name((namespace, "dimension")))
-        .and_then(|n| n.attribute_node("ref"));
+        .and_then(|n| n.unqualified_attr_node("ref"));
     let data = root
         .children()
         .find(|n| n.has_tag_name((namespace, "sheetData")))
@@ -5822,7 +5823,7 @@ fn write_sheet(
         formats.insert(0u16, 0u16);
         for stub in data.descendants().filter(|n| n.has_tag_name((namespace, "c"))) {
             let (r, c) = stub
-                .attribute("r")
+                .unqualified_attr("r")
                 .and_then(crate::sparse::parse_ref)
                 .context("无效的模板单元格")?;
             bounds = Some(match bounds {
@@ -5833,7 +5834,7 @@ fn write_sheet(
                 && let Some(id) = sheet.explicit_style_of(r, c)
             {
                 let xf = stub
-                    .attribute("s")
+                    .unqualified_attr("s")
                     .map(str::parse::<u16>)
                     .transpose()?
                     .unwrap_or(0);
@@ -5844,7 +5845,7 @@ fn write_sheet(
             .children()
             .filter(|n| n.has_tag_name((namespace, "row")))
         {
-            if let (Some(r), Some(raw)) = (row.attribute("r"), row.attribute("s"))
+            if let (Some(r), Some(raw)) = (row.unqualified_attr("r"), row.unqualified_attr("s"))
                 && let Some(id) = r
                     .parse::<u32>()?
                     .checked_sub(1)
@@ -5859,9 +5860,9 @@ fn write_sheet(
             .flat_map(|cols| cols.children().filter(|n| n.has_tag_name((namespace, "col"))))
         {
             if let (Some(first), Some(last), Some(raw)) = (
-                col.attribute("min"),
-                col.attribute("max"),
-                col.attribute("style"),
+                col.unqualified_attr("min"),
+                col.unqualified_attr("max"),
+                col.unqualified_attr("style"),
             ) {
                 let xf = raw.parse()?;
                 for c in first.parse::<u32>()?..=last.parse::<u32>()?.min(crate::sync::MAX_COLS) {
@@ -6033,7 +6034,7 @@ fn write_sheet(
         let model_row = peek_entry(&mut merged_iter, &mut plain_iter).map_or(u32::MAX, |k| k.row);
         let template_row = match rows.peek() {
             Some(n) if n.has_tag_name((namespace, "row")) => n
-                .attribute("r")
+                .unqualified_attr("r")
                 .and_then(|r| r.parse::<u32>().ok()?.checked_sub(1))
                 .context("无效的模板行号")?,
             Some(_) => anyhow::bail!("工作表包含未知的行记录"),
@@ -6062,7 +6063,7 @@ fn write_sheet(
                 .or_else(|| tag.strip_suffix('>'))
                 .context("无效的行标签")?;
             let mut open = String::with_capacity(start.len() + 32);
-            if let Some(attr) = n.attribute_node("spans") {
+            if let Some(attr) = n.unqualified_attr_node("spans") {
                 let span = attr.range();
                 let base = n.range().start;
                 open.push_str(&start[..span.start - base]);
@@ -6124,7 +6125,7 @@ fn write_sheet(
                 "新建模板包含未知的行内容"
             );
             let (sr, sc) = stub
-                .attribute("r")
+                .unqualified_attr("r")
                 .and_then(crate::sparse::parse_ref)
                 .context("无效的模板单元格")?;
             ensure!(sr == r, "模板单元格行号不一致");
@@ -6148,9 +6149,9 @@ fn write_sheet(
                     .next_if(|(k, _, _)| k.row == r && k.col == sc)
                     .map(|(k, c, s)| (k, Some(c), s))
             } {
-                let xf = stub.attribute("s").map(str::parse::<u16>).transpose()?;
+                let xf = stub.unqualified_attr("s").map(str::parse::<u16>).transpose()?;
                 emit_entry(&mut buf, key, cell, explicit, xf)?;
-            } else if stub.attribute("s").is_none() && sheet.explicit_style_of(sr, sc) == Some(0) {
+            } else if stub.unqualified_attr("s").is_none() && sheet.explicit_style_of(sr, sc) == Some(0) {
                 write_styled_blank_buf(&mut buf, CellRef::new(sr, sc), 0, "");
             } else {
                 buf.extend_from_slice(shell[stub.range()].as_bytes());
@@ -6314,7 +6315,7 @@ pub(super) fn write_sheet_parallel_zip_bands_with_orig_xf(
     let dimension = root
         .children()
         .find(|n| n.has_tag_name((namespace, "dimension")))
-        .and_then(|n| n.attribute_node("ref"));
+        .and_then(|n| n.unqualified_attr_node("ref"));
     let data = root
         .children()
         .find(|n| n.has_tag_name((namespace, "sheetData")))
@@ -7578,9 +7579,9 @@ fn collect_orig_col_xfs(
             .filter(|n| n.is_element() && n.tag_name().name() == "col")
         {
             let (Some(min_s), Some(max_s), Some(st_s)) = (
-                col.attribute("min"),
-                col.attribute("max"),
-                col.attribute("style"),
+                col.unqualified_attr("min"),
+                col.unqualified_attr("max"),
+                col.unqualified_attr("style"),
             ) else {
                 continue;
             };
@@ -7623,7 +7624,7 @@ fn strip_nonzero_col_styles_in_header(header: &str, root_qname: &str) -> Result<
     let mut removals: Vec<Range<usize>> = Vec::new();
     for cols in root.children().filter(|n| named(*n, "cols")) {
         for col in cols.children().filter(|n| named(*n, "col")) {
-            if let Some(attr) = col.attribute_node("style") {
+            if let Some(attr) = col.unqualified_attr_node("style") {
                 if attr.value().trim() != "0" {
                     let mut r = attr.range();
                     if r.start > 0 && header.as_bytes()[r.start - 1].is_ascii_whitespace() {
@@ -9335,6 +9336,20 @@ pub(super) fn rebuild_from_base(
 mod tests {
     use super::*;
     use crate::model::Cell;
+
+    #[test]
+    fn dimension_updates_only_the_native_reference_in_the_header() {
+        for (attributes, expected) in [
+            ("z:ref='Y8' ref='A1:A128'", "z:ref='Y8' ref='A1:Z33000'"),
+            ("ref='A1:A128' z:ref='Y8'", "ref='A1:Z33000' z:ref='Y8'"),
+            ("z:ref='Y8'", "z:ref='Y8'"),
+        ] {
+            let prefix = "<worksheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main' xmlns:z='urn:vendor'>";
+            let header = format!("{prefix}<dimension {attributes}/>");
+            let changed = update_dimension_in_header(&header, "worksheet", Some((0, 0, 32999, 25)));
+            assert_eq!(changed, format!("{prefix}<dimension {expected}/>"));
+        }
+    }
 
     #[test]
     fn streamed_drawings_and_both_array_types_roundtrip_with_their_cached_values() {

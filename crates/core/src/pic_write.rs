@@ -1,6 +1,7 @@
 //! 插入图片：媒体部件 + drawing + rels + content types。
 //! 包结构的增删改跟 chart_write 走同一套（rewrite_with_additions）。
 
+use crate::xml_scope::UnqualifiedAttrs;
 use crate::package_rels as rels;
 use crate::pic_look::PicLook;
 use anyhow::Result;
@@ -185,12 +186,12 @@ fn patch_content_types(xml: &str, new_drawings: &[String], exts: &[String]) -> S
         for n in doc.descendants().filter(|n| n.is_element()) {
             match n.tag_name().name() {
                 "Default" => {
-                    if let Some(ext) = n.attribute("Extension") {
+                    if let Some(ext) = n.unqualified_attr("Extension") {
                         existing_exts.insert(ext.to_ascii_lowercase());
                     }
                 }
                 "Override" => {
-                    if let Some(part) = n.attribute("PartName") {
+                    if let Some(part) = n.unqualified_attr("PartName") {
                         existing_parts.insert(part.to_ascii_lowercase());
                     }
                 }
@@ -364,7 +365,7 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
 fn max_cnvpr_id(root: roxmltree::Node<'_, '_>) -> u32 {
     root.descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "cNvPr")
-        .filter_map(|n| n.attribute("id").and_then(|v| v.trim().parse::<u32>().ok()))
+        .filter_map(|n| n.unqualified_attr("id").and_then(|v| v.trim().parse::<u32>().ok()))
         .max()
         .unwrap_or(1)
         .max(1)
@@ -1037,6 +1038,30 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picture_extents_preserve_same_named_extension_attributes() {
+        use crate::xml_scope::{XDR, child, edited_fragment};
+        for attrs in [
+            "v:cx='333' cx='960000' v:cy='444' cy='840000'",
+            "cx='960000' v:cx='333' cy='840000' v:cy='444'",
+            "v:cx='333' v:cy='444'",
+        ] {
+            let xml = format!("<d:oneCellAnchor xmlns:d='{XDR}' xmlns:v='urn:vendor'><d:ext {attrs}/></d:oneCellAnchor>");
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            let mut edits = Vec::new();
+            crate::pic::edit_pair(&xml, doc.root_element(), "ext", ("cx", 1_200_000), ("cy", 1_300_000), &mut edits).unwrap();
+            let saved = edited_fragment(&xml, 0..xml.len(), edits).unwrap();
+            let saved_doc = roxmltree::Document::parse(&saved).unwrap();
+            let size = child(saved_doc.root_element(), "ext").unwrap();
+            for (name, actual, extension) in [("cx", "1200000", "333"), ("cy", "1300000", "444")] {
+                let values: Vec<_> = size.attributes().filter(|a| a.name() == name && a.namespace().is_none())
+                    .map(|a| a.value()).collect();
+                assert_eq!(values, [actual], "{saved}");
+                assert_eq!(size.attribute(("urn:vendor", name)), Some(extension));
+            }
+        }
+    }
 
     #[test]
     fn moving_picture_preserves_local_marker_declarations_media_and_alternate_content() {

@@ -1,3 +1,4 @@
+use crate::xml_scope::UnqualifiedAttrs;
 use crate::model::{Cell, DateSystem, Sheet, Value, Workbook};
 #[path = "ods_formula.rs"]
 mod ods_formula;
@@ -2364,7 +2365,7 @@ fn cache_declaration(workbook_xml: &str) -> CacheDeclaration {
             && n.tag_name().namespace() == root.tag_name().namespace()
     });
     let Some(calc) = properties.next() else { return CacheDeclaration::Unknown };
-    let attr = |key| calc.attribute(key).map(str::trim);
+    let attr = |key| calc.unqualified_attr(key).map(str::trim);
     if properties.next().is_some()
         || ["fullCalcOnLoad", "forceFullCalc"].iter()
             .any(|key| !matches!(attr(*key), None | Some("false" | "0")))
@@ -4440,7 +4441,7 @@ fn verify_saved_zip_reader_with_path<R: std::io::Read + std::io::Seek>(
     let mut declared_sheets = std::collections::HashSet::new();
     let mut folded = None;
     for entry in declarations.children().filter(|n| n.has_tag_name((TYPES_NS, "Override"))) {
-        let part = entry.attribute("PartName").and_then(|p| p.strip_prefix('/'))
+        let part = entry.unqualified_attr("PartName").and_then(|p| p.strip_prefix('/'))
             .filter(|p| !p.is_empty()).context("工作簿部件声明缺少有效 PartName")?;
         // 普通工作簿只查 ZIP 自带索引。大小写或 URI 转义不同才建立兼容索引。
         if zip.index_for_name(part).is_none() {
@@ -4450,7 +4451,7 @@ fn verify_saved_zip_reader_with_path<R: std::io::Read + std::io::Seek>(
             anyhow::ensure!(crate::fixups::contains_declared_part(names, part),
                 "[Content_Types].xml 声明了不存在的部件 /{part}");
         }
-        if entry.attribute("ContentType") == Some("application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml") {
+        if entry.unqualified_attr("ContentType") == Some("application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml") {
             worksheets.insert(part.to_owned());
             declared_sheets.insert(part.to_ascii_lowercase());
         }
@@ -4604,11 +4605,11 @@ fn verify_saved_zip_reader_with_path<R: std::io::Read + std::io::Seek>(
     let parent = crate::xml_scope::sheet_list(&book)?;
     let by_id: std::collections::HashMap<_, _> = links.iter().map(|rel| (rel.id.as_str(), rel)).collect();
     let default_sheet = declarations.children().any(|n| n.has_tag_name((TYPES_NS, "Default"))
-        && n.attribute("Extension").is_some_and(|e| e.eq_ignore_ascii_case("xml"))
-        && n.attribute("ContentType") == Some("application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"));
+        && n.unqualified_attr("Extension").is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+        && n.unqualified_attr("ContentType") == Some("application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"));
     let mut sheets = 0;
     for node in crate::xml_scope::sheet_nodes(parent) {
-        let name = node.attribute("name").filter(|s| !s.is_empty()).context("工作表缺少名称")?;
+        let name = node.unqualified_attr("name").filter(|s| !s.is_empty()).context("工作表缺少名称")?;
         let rel = crate::xml_scope::sheet_rid(node).and_then(|id| by_id.get(id))
             .filter(|r| !r.external).with_context(|| format!("工作表 {name} 缺少有效的内部关系 id"))?;
         if rel.is("worksheet") {
@@ -5163,10 +5164,10 @@ pub(crate) fn read_zip_text<R: std::io::Read + std::io::Seek>(
 fn workbook_main_declared(root: roxmltree::Node<'_, '_>) -> bool {
     use crate::fixups::TYPES_NS;
     let explicit = root.children().find(|n| n.has_tag_name((TYPES_NS, "Override"))
-        && n.attribute("PartName").is_some_and(|p| p.eq_ignore_ascii_case("/xl/workbook.xml")));
+        && n.unqualified_attr("PartName").is_some_and(|p| p.eq_ignore_ascii_case("/xl/workbook.xml")));
     let declaration = explicit.or_else(|| root.children().find(|n| n.has_tag_name((TYPES_NS, "Default"))
-        && n.attribute("Extension").is_some_and(|e| e.eq_ignore_ascii_case("xml"))));
-    declaration.and_then(|n| n.attribute("ContentType")).is_some_and(|ct| ct.ends_with("main+xml"))
+        && n.unqualified_attr("Extension").is_some_and(|e| e.eq_ignore_ascii_case("xml"))));
+    declaration.and_then(|n| n.unqualified_attr("ContentType")).is_some_and(|ct| ct.ends_with("main+xml"))
 }
 
 #[cfg(test)]
@@ -7483,12 +7484,7 @@ fn try_save_encrypted_delta_in_memory(
     // Check base sheet order matches wb.sheets order (structure::prepare_base would reorder otherwise).
     let base_order: Vec<String> = roxmltree::Document::parse(&wb_xml)
         .ok()
-        .map(|doc| {
-            doc.descendants()
-                .filter(|n| n.has_tag_name("sheet"))
-                .filter_map(|n| n.attribute("name").map(str::to_owned))
-                .collect()
-        })
+        .map(|doc| crate::xml_scope::sheet_names(&doc))
         .unwrap_or_default();
     if base_order.len() != wb.sheets.len()
         || base_order
@@ -8816,7 +8812,7 @@ fn restore_grids(
         {
             if let Some(reference) = grid.dimension {
                 let span = d
-                    .attribute_node("ref")
+                    .unqualified_attr_node("ref")
                     .context("工作表缺少尺寸")?
                     .range_value();
                 shell.replace_range(span, &reference);
@@ -8982,11 +8978,11 @@ fn sync_imported_pivot_locations(
                 .find(|n| n.has_tag_name("location"))
                 .ok_or_else(|| anyhow::anyhow!("导入透视表缺少 location 节点"))?;
             let attr = loc
-                .attribute_node("ref")
+                .unqualified_attr_node("ref")
                 .ok_or_else(|| anyhow::anyhow!("导入透视表缺少输出区域 ref"))?;
             let current_loc = parse_pivot_a1_range(attr.value());
             let has_row_page_count = loc
-                .attribute("rowPageCount")
+                .unqualified_attr("rowPageCount")
                 .and_then(|s| s.parse::<u32>().ok())
                 .is_some_and(|v| v > 0);
             if !has_row_page_count && current_loc == Some(model.rect) {

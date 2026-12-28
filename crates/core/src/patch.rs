@@ -3,6 +3,7 @@
 //! 做法是重写 zip：读出每个 entry，命中目标文件就替换内容，再整体写回。
 //! 这样不会碰 umya 已经写好的其余部分，也不用担心它内部模型覆盖我们。
 
+use crate::xml_scope::UnqualifiedAttrs;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Write};
@@ -75,7 +76,7 @@ const COMPAT_EXTENSION: &str = "{D14903EA-33C4-47F7-8F05-3474C54BE107}";
 fn compat_extension<'a>(list: roxmltree::Node<'a, 'a>) -> Option<roxmltree::Node<'a, 'a>> {
     list.children().find(|n| n.has_tag_name("ext")
         && n.tag_name().namespace() == list.tag_name().namespace()
-        && n.attribute("uri").is_some_and(|uri| uri.eq_ignore_ascii_case(COMPAT_EXTENSION)))
+        && n.unqualified_attr("uri").is_some_and(|uri| uri.eq_ignore_ascii_case(COMPAT_EXTENSION)))
 }
 
 fn compat_list<'a>(root: roxmltree::Node<'a, 'a>) -> Option<roxmltree::Node<'a, 'a>> {
@@ -87,7 +88,7 @@ pub(crate) fn compatibility_version_xml(xml: &str) -> u32 {
     let Ok(doc) = roxmltree::Document::parse(xml) else { return 1 };
     compat_list(doc.root_element()).and_then(compat_extension)
         .and_then(|ext| ext.children().find(|n| n.has_tag_name((COMPAT_VERSION_NS, "version"))))
-        .and_then(|version| version.attribute("setVersion")).and_then(|v| v.parse().ok()).unwrap_or(1)
+        .and_then(|version| version.unqualified_attr("setVersion")).and_then(|v| v.parse().ok()).unwrap_or(1)
 }
 
 pub(crate) fn set_compatibility_version(xml: &mut String, version: u32) -> Result<()> {
@@ -98,10 +99,10 @@ pub(crate) fn set_compatibility_version(xml: &mut String, version: u32) -> Resul
     let list = compat_list(root);
     let extension = list.and_then(compat_extension);
     let element = extension.and_then(|ext| ext.children().find(|n| n.has_tag_name((COMPAT_VERSION_NS, "version"))));
-    if let Some(node) = element && let Some(attr) = node.attribute_node("setVersion") {
+    if let Some(node) = element && let Some(attr) = node.unqualified_attr_node("setVersion") {
         // An overlay may lower the version. In that case also lower a now-invalid warning threshold.
         let mut fields = vec![attr.range_value()];
-        if let Some(warn) = node.attribute_node("warnBelowVersion")
+        if let Some(warn) = node.unqualified_attr_node("warnBelowVersion")
             && warn.value().parse::<u32>().is_ok_and(|w| w > version)
         {
             fields.push(warn.range_value());
@@ -178,7 +179,7 @@ pub(crate) fn set_date1904(xml: &str, is_1904: bool) -> String {
         .find(|n| n.is_element() && n.tag_name().name() == "workbookPr")
     {
         let mut out = xml.to_string();
-        if let Some(attr) = pr.attribute_node("date1904") {
+        if let Some(attr) = pr.unqualified_attr_node("date1904") {
             if is_1904 {
                 out.replace_range(attr.range_value(), "1");
             } else {
@@ -249,7 +250,7 @@ pub(crate) fn sheet_targets_xml(wb_xml_opt: Option<&str>, rels_xml_opt: Option<&
         && let Ok(parent) = crate::xml_scope::sheet_list(&doc)
     {
         for node in crate::xml_scope::sheet_nodes(parent) {
-            if let Some(name) = node.attribute("name").filter(|n| !n.is_empty()) {
+            if let Some(name) = node.unqualified_attr("name").filter(|n| !n.is_empty()) {
                 let id = crate::xml_scope::sheet_rid(node).unwrap_or_default();
                 order.push((name.to_owned(), id.to_owned()));
             }
@@ -850,7 +851,7 @@ pub(crate) fn append_dxfs(xml: &str, saved: usize, new: &[crate::cf::Dxf]) -> Re
         markup.push_str(&dxf_xml(dxf));
     }
     let mut updated = append_to_node(xml, list, &apply_xml_prefix(&markup, prefix))?;
-    if let Some(attr) = list.attribute_node("count") {
+    if let Some(attr) = list.unqualified_attr_node("count") {
         updated.replace_range(attr.range_value(), &(saved + new.len()).to_string());
     }
     Ok(updated)
@@ -4232,11 +4233,11 @@ pub(crate) fn update_filter_database_ranges(path: &Path, wb: &crate::Workbook) -
                 n.is_element()
                     && n.tag_name().namespace() == main
                     && n.tag_name().name() == "definedName"
-                    && n.attribute("name")
+                    && n.unqualified_attr("name")
                         .is_some_and(|v| v.eq_ignore_ascii_case("_xlnm._FilterDatabase"))
             }) {
                 let Some(sheet) = node
-                    .attribute("localSheetId")
+                    .unqualified_attr("localSheetId")
                     .and_then(|i| i.parse::<usize>().ok())
                     .and_then(|i| wb.sheets.get(i))
                 else {
@@ -5740,9 +5741,9 @@ fn strip_defined_names_where(
             && n.tag_name().namespace() == main_ns
             && n.tag_name().name() == "definedName"
     }) {
-        let name = node.attribute("name").unwrap_or("");
+        let name = node.unqualified_attr("name").unwrap_or("");
         let local = node
-            .attribute("localSheetId")
+            .unqualified_attr("localSheetId")
             .and_then(|s| s.parse::<usize>().ok());
         let body: String = node.children().filter_map(|c| c.text()).collect();
         if pred(name, local, &body) {
@@ -5832,16 +5833,16 @@ pub(crate) fn defined_names_with_hidden_xml(
             && n.tag_name().namespace() == main_ns
             && n.tag_name().name() == "definedName"
     }) {
-        let Some(name) = node.attribute("name") else {
+        let Some(name) = node.unqualified_attr("name") else {
             continue;
         };
         if name.is_empty() || name.starts_with("_xlnm.") {
             continue;
         }
         let local = node
-            .attribute("localSheetId")
+            .unqualified_attr("localSheetId")
             .and_then(|s| s.parse::<usize>().ok());
-        if matches!(node.attribute("hidden"), Some("1" | "true")) {
+        if matches!(node.unqualified_attr("hidden"), Some("1" | "true")) {
             hidden_set.insert((name.to_ascii_lowercase(), local));
         }
         let text: String = node.children().filter_map(|c| c.text()).collect();
@@ -5861,7 +5862,7 @@ pub(crate) fn builtin_name_formulas_xml(xml: &str) -> Vec<String> {
             n.is_element()
                 && n.tag_name().namespace() == main_ns
                 && n.tag_name().name() == "definedName"
-                && n.attribute("name").is_some_and(|name| name.starts_with("_xlnm."))
+                && n.unqualified_attr("name").is_some_and(|name| name.starts_with("_xlnm."))
         })
         .map(|n| n.children().filter_map(|c| c.text()).collect())
         .collect()
@@ -5971,7 +5972,7 @@ fn pivot_source_ref_edit(
     let ws = doc
         .descendants()
         .find(|n| n.is_element() && n.tag_name().name() == "worksheetSource")?;
-    let ref_attr = ws.attribute_node("ref")?;
+    let ref_attr = ws.unqualified_attr_node("ref")?;
     let text = ref_attr.value();
     let cell_range = crate::pivot_parse::parse_a1_range(text);
     let current = cell_range.or_else(|| crate::pivot_parse::parse_whole_columns(text))?;
@@ -6012,10 +6013,10 @@ pub(crate) fn shift_pivot_cache_xml(
     else {
         return xml.to_string();
     };
-    let Some(ws_sheet) = ws.attribute("sheet") else {
+    let Some(ws_sheet) = ws.unqualified_attr("sheet") else {
         return xml.to_string();
     };
-    let Some(ref_attr) = ws.attribute_node("ref") else {
+    let Some(ref_attr) = ws.unqualified_attr_node("ref") else {
         return xml.to_string();
     };
     let rtext = ref_attr.value();
@@ -6799,7 +6800,7 @@ fn set_sheet_view_xml_dom(xml: &str, extra: &str) -> Option<String> {
         let mut clean = header[sv_start..=gt].to_owned();
         let mut removals: Vec<(usize, usize)> = Vec::new();
         for attr_name in ["zoomScale", "showGridLines", "showRowColHeaders"] {
-            if let Some(attr) = sv.attribute_node(attr_name) {
+            if let Some(attr) = sv.unqualified_attr_node(attr_name) {
                 let r = attr.range();
                 if r.start >= sv_start && r.end <= gt {
                     let mut rel_start = r.start - sv_start;
@@ -7277,7 +7278,7 @@ pub(crate) fn workbook_active_tab_xml(xml: &str) -> Option<usize> {
     let view = views
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == "workbookView" && n.tag_name().namespace() == ns)?;
-    view.attribute("activeTab")?.trim().parse::<usize>().ok()
+    view.unqualified_attr("activeTab")?.trim().parse::<usize>().ok()
 }
 
 /// 更新 `xl/workbook.xml` 主 `<workbookView>` 的 `activeTab` 属性（保留其余属性和元素）。
@@ -7297,7 +7298,7 @@ pub fn set_workbook_active_tab_xml(xml: &str, active_tab: usize) -> String {
             .children()
             .find(|n| n.is_element() && n.tag_name().name() == "workbookView" && n.tag_name().namespace() == ns)
         {
-            if let Some(attr) = view.attribute_node("activeTab") {
+            if let Some(attr) = view.unqualified_attr_node("activeTab") {
                 if active_tab == 0 {
                     let mut r = attr.range();
                     while r.start > view.range().start
@@ -7407,7 +7408,7 @@ pub fn set_sheet_tab_selected_xml(xml: &str, selected: bool) -> String {
         return xml.to_string();
     };
     let mut out = header.to_string();
-    if let Some(attr) = sv.attribute_node("tabSelected") {
+    if let Some(attr) = sv.unqualified_attr_node("tabSelected") {
         let cur = attr.value() == "1" || attr.value().eq_ignore_ascii_case("true");
         if selected {
             if !cur {
@@ -7561,17 +7562,14 @@ pub(crate) fn sheet_visibility_xml(
     xml: &str,
 ) -> std::collections::HashMap<String, crate::model::SheetVisibility> {
     let Ok(doc) = roxmltree::Document::parse(xml) else { return Default::default() };
-    let root = doc.root_element();
-    let members = root.children().find(|n| n.is_element() && n.tag_name().name()=="sheets"
-        && n.tag_name().namespace()==root.tag_name().namespace());
-    members.into_iter().flat_map(|n| n.children()).filter_map(|sheet| {
-        if !sheet.is_element() || sheet.tag_name().name()!="sheet" || sheet.tag_name().namespace()!=root.tag_name().namespace() { return None; }
-        let vis = match sheet.attribute("state") {
+    let Ok(members) = crate::xml_scope::sheet_list(&doc) else { return Default::default() };
+    crate::xml_scope::sheet_nodes(members).filter_map(|sheet| {
+        let vis = match sheet.unqualified_attr("state") {
             Some("veryHidden") => crate::SheetVisibility::VeryHidden,
             Some("hidden") => crate::SheetVisibility::Hidden,
             _ => crate::SheetVisibility::Visible,
         };
-        Some((sheet.attribute("name")?.to_owned(),vis))
+        Some((sheet.unqualified_attr("name")?.to_owned(), vis))
     }).collect()
 }
 
@@ -7594,18 +7592,16 @@ pub fn apply_sheet_states(path: &std::path::Path, wb: &crate::model::Workbook) -
         return Err(anyhow::anyhow!("不能把全部工作表都隐藏"));
     }
     let doc = roxmltree::Document::parse(&xml)?;
-    let root = doc.root_element();
     let mut out = xml.to_string();
-    let sheets = root.children().find(|n| n.is_element() && n.tag_name().name()=="sheets" && n.tag_name().namespace()==root.tag_name().namespace())
-        .context("工作簿没有工作表列表")?;
-    for node in sheets.children().rev().filter(|n| n.is_element() && n.tag_name().name()=="sheet" && n.tag_name().namespace()==root.tag_name().namespace()) {
-        let Some(state) = node.attribute("name").and_then(|name| want.get(name)) else { continue };
+    let sheets = crate::xml_scope::sheet_list(&doc)?;
+    for node in crate::xml_scope::sheet_nodes(sheets).rev() {
+        let Some(state) = node.unqualified_attr("name").and_then(|name| want.get(name)) else { continue };
         let value = match state {
             crate::SheetVisibility::Visible=>"visible",
             crate::SheetVisibility::Hidden=>"hidden",
             crate::SheetVisibility::VeryHidden=>"veryHidden",
         };
-        if let Some(attr) = node.attribute_node("state") {
+        if let Some(attr) = node.unqualified_attr_node("state") {
             out.replace_range(attr.range_value(),value);
         } else if *state != crate::SheetVisibility::Visible {
             let at = node.range().start + 1 + xml[node.range().start+1..].find(|c:char| c.is_whitespace() || c=='/' || c=='>').unwrap_or(0);
@@ -7625,7 +7621,7 @@ pub(crate) fn precision_as_displayed_xml(xml: &str) -> bool {
     roxmltree::Document::parse(xml).ok().is_some_and(|doc| {
         let root = doc.root_element();
         root.children().any(|node| node.tag_name().name() == "calcPr" && node.tag_name().namespace() == root.tag_name().namespace()
-            && matches!(node.attribute("fullPrecision"), Some("0" | "false")))
+            && matches!(node.unqualified_attr("fullPrecision"), Some("0" | "false")))
     })
 }
 
@@ -7635,7 +7631,7 @@ pub(crate) fn set_displayed_precision(xml: &mut String, displayed: bool) -> anyh
     let root = doc.root_element();
     let children = || root.children().filter(|n| n.is_element() && n.tag_name().namespace() == root.tag_name().namespace());
     let (range, replacement) = if let Some(pr) = children().find(|n| n.tag_name().name() == "calcPr") {
-        if let Some(attr) = pr.attribute_node("fullPrecision") {
+        if let Some(attr) = pr.unqualified_attr_node("fullPrecision") {
             if matches!(attr.value(), "false" | "0") == displayed { return Ok(()); }
             (attr.range_value(), if displayed { "0" } else { "1" }.to_owned())
         } else {
