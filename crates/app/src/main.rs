@@ -18776,6 +18776,8 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.draw_pivot_slicer_picker(ctx);
         if show_slicers {
             self.draw_modern_pivot_slicers(ctx);
+        } else {
+            self.pivot_ui.slicer_drag_before = None;
         }
     }
     fn run_phase2_tool_and_overlay_dialogs(&mut self, ctx: &egui::Context) {

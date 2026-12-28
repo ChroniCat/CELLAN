@@ -1069,8 +1069,8 @@ pub(crate) struct PivotUiState {
     pub grid_filter_closed_pass: u64,
     /// 时间线滑块拖动草稿：(pivot_id, slicer_id) -> (lo, hi)
     pub timeline_drag_draft: std::collections::HashMap<(u64, u64), (usize, usize)>,
-    /// 切片器拖动开始前的 `wb.pivots` 快照，松手后记入单步 Undo
-    pub slicer_drag_before: Option<Vec<PivotTableModel>>,
+    /// 仅在界面保存切片器几何草稿。松手后从当时的报表生成单步历史。
+    pub(crate) slicer_drag_before: Option<slicer_ui::SlicerDrag>,
     pub bg_rx: Option<std::sync::mpsc::Receiver<BgModelPivotDone>>,
     ready_bg_writeback: Option<BgPreparedWriteback>,
     /// Set for the next `commit_computed_pivot` when its command recorded the reports first.

@@ -15,6 +15,51 @@ use sheetcore::pivot::member_caption;
 use sheetcore::undo::PivotUndoEdit;
 use std::collections::{BTreeMap, HashSet};
 
+#[derive(Clone, Copy, PartialEq)]
+struct SlicerBounds {
+    pos: [f32; 2],
+    size: Vec2,
+}
+
+impl SlicerBounds {
+    fn of(sl: &PivotSlicerSpec) -> Self {
+        Self { pos: sl.pos, size: Vec2::new(sl.width, sl.height) }
+    }
+
+    fn card_size(self, timeline: bool) -> Vec2 {
+        Vec2::new(self.size.x.max(140.0), self.size.y.max(if timeline { 126.0 } else { 130.0 }))
+    }
+}
+
+pub(crate) struct SlicerDrag {
+    target: crate::sheet_edit_target::SheetEditTarget,
+    pid: u64,
+    sid: u64,
+    resize: bool,
+    press: Pos2,
+    scale: f32,
+    initial: SlicerBounds,
+    preview: SlicerBounds,
+}
+
+impl SlicerDrag {
+    fn update(&mut self, point: Pos2) {
+        let delta = point - self.press;
+        if self.resize {
+            let size = self.initial.size + delta;
+            self.preview.size = Vec2::new(size.x.clamp(150.0, 640.0), size.y.clamp(110.0, 520.0));
+        } else {
+            let [x, y] = self.initial.pos;
+            self.preview.pos = [(x + delta.x / self.scale).max(0.0), (y + delta.y / self.scale).max(0.0)];
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn preview_position(&self) -> [f32; 2] {
+        self.preview.pos
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PivotSlicerSettingsDialog {
     pub pivot_id: u64,
@@ -408,28 +453,69 @@ impl SheetApp {
         self.check_pivot_write(model.target_sheet, model.rect)
     }
 
-    // 一次拖动可能跨过其他报表的后台回执。撤销只还原本控件的几何量，
-    // 不把拖动开始时尚未提交的其他报表写回历史。
-    fn take_slicer_drag_before(&mut self, pidx: usize, si: usize) -> Option<Vec<PivotTableModel>> {
-        let start = self.pivot_ui.slicer_drag_before.take()?;
-        let live = &self.wb.pivots[pidx];
-        let sl = &live.options.slicers[si];
-        let model = start.iter().find(|p| p.id == live.id)?;
-        let original = model.options.slicers.iter().find(|s| s.id == sl.id)?;
-        if (sl.pos, sl.width, sl.height) == (original.pos, original.width, original.height) {
-            return None;
+    /// 结束与否由原视图的按钮事件决定；移出可见区后不会再有控件的 drag_stopped。
+    /// 只在正式提交时构造历史，避免带入拖动期间已失效的筛选和其他报表。
+    fn advance_slicer_drag(&mut self, ctx: &egui::Context, blocked: bool) {
+        let Some(mut drag) = self.pivot_ui.slicer_drag_before.take() else { return };
+        if blocked || !drag.target.is_current(self) {
+            return;
         }
-        let mut before = self.wb.pivots.clone();
-        let restored = &mut before[pidx];
-        let sl = &mut restored.options.slicers[si];
-        sl.pos = original.pos;
-        sl.width = original.width;
-        sl.height = original.height;
-        restored.modified = model.modified;
-        if *restored != *model {
-            restored.modified = live.modified;
+        // This overlay runs before grid shortcuts. The same Esc cannot also
+        // cancel a cut operation or clear a selection behind the slicer.
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            let keys = crate::key_dispatch::KeyFrameSnapshot::from_egui(ctx);
+            ctx.input_mut(|i| keys.consume_press(i, egui::Key::Escape));
+            self.status = crate::i18n::pick("已取消切片器调整", "Slicer adjustment cancelled").into();
+            return;
         }
-        Some(before)
+        if self.slicer_edit_pending(drag.pid, drag.sid, false) {
+            self.status = slicer_wait_message().into();
+            return;
+        }
+        let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == drag.pid) else { return };
+        let model = &self.wb.pivots[pidx];
+        let Some(si) = model.options.slicers.iter().position(|sl| sl.id == drag.sid) else { return };
+        let sl = &model.options.slicers[si];
+        if self.slicer_display_sheet_index(model, sl) != self.sheet_idx || SlicerBounds::of(sl) != drag.initial {
+            return;
+        }
+        let Some((point, _)) = ctx.input(crate::grid::primary_release) else {
+            if ctx.input(|i| i.pointer.primary_down())
+                && let Some(point) = ctx.pointer_interact_pos()
+            {
+                drag.update(point);
+                self.pivot_ui.slicer_drag_before = Some(drag);
+            }
+            return;
+        };
+        drag.update(point);
+        if drag.preview == drag.initial {
+            return;
+        }
+        let target_sheet = model.target_sheet;
+        let pivots_before = self.wb.pivots.clone();
+        let model = &mut self.wb.pivots[pidx];
+        let sl = &mut model.options.slicers[si];
+        sl.pos = drag.preview.pos;
+        sl.width = drag.preview.size.x;
+        sl.height = drag.preview.size.y;
+        model.modified = true;
+        self.commit_pivot_tx(
+            "调整透视表切片器位置或大小",
+            (self.sheet_idx, self.sel.0, self.sel.1),
+            PivotUndoEdit {
+                relocation: None,
+                target_sheet,
+                inserted_sheets: Vec::new(),
+                linked_charts: Vec::new(),
+                deltas: Vec::new(),
+                col_widths: Vec::new(),
+                pivots_before,
+                pivots_after: self.wb.pivots.clone(),
+                removed_before: self.wb.pivots_removed_parts.clone(),
+                removed_after: self.wb.pivots_removed_parts.clone(),
+            },
+        );
     }
 
     fn slicer_display_sheet_index(&self, model: &PivotTableModel, sl: &PivotSlicerSpec) -> usize {
@@ -619,6 +705,10 @@ impl SheetApp {
     }
 
     pub(crate) fn draw_pivot_slicer_settings_dialog(&mut self, ctx: &egui::Context) {
+        // 连接窗有自己的确定和取消。父窗只暂停绘制，仍持有未提交的标题与样式。
+        if self.pivot_ui.report_connections_dialog.is_some() {
+            return;
+        }
         let Some(mut dlg) = self.pivot_ui.slicer_settings_dialog.take() else {
             return;
         };
@@ -802,7 +892,6 @@ impl SheetApp {
             self.status = slicer_wait_message().into();
         } else if open_connections {
             self.open_pivot_report_connections_dialog(dlg.pivot_id, dlg.slicer_id);
-            return;
         } else if apply {
             let _ = self.apply_pivot_slicer_settings(&dlg);
             return;
@@ -1134,6 +1223,7 @@ impl SheetApp {
             .protection
             .as_ref()
             .is_none_or(|p| p.can(sheetcore::protection::ProtOp::EditObjects));
+        self.advance_slicer_drag(ctx, blocked || !can_edit_objects);
         let mut pending_reports = HashSet::new();
         let mut pending_caches = HashSet::new();
         for p in self.pending_slicer_reports() {
@@ -1166,7 +1256,7 @@ impl SheetApp {
 
             for si in 0..n_slicers {
                 // 先借用判断当前表与视口可见性，对其他表或屏外切片器零克隆跳过。
-                let (screen_pos, scale) = {
+                let (screen_pos, scale, card_size) = {
                     let sl_ref = &self.wb.pivots[pidx].options.slicers[si];
                     if !sl_ref
                         .display_sheet
@@ -1174,16 +1264,20 @@ impl SheetApp {
                     {
                         continue;
                     }
+                    let bounds = self.pivot_ui.slicer_drag_before.as_ref()
+                        .filter(|d| d.pid == pid && d.sid == sl_ref.id)
+                        .map_or_else(|| SlicerBounds::of(sl_ref), |d| d.preview);
+                    let card = bounds.card_size(sl_ref.timeline);
+                    let [x, y] = bounds.pos;
                     let (sp, sc, visible) = if let Some((ox, oy, sc, vis)) = grid_anchor {
                         let sc = sc.max(0.25);
-                        let sp = Pos2::new(ox + sl_ref.pos[0] * sc, oy + sl_ref.pos[1] * sc);
-                        let card_rect = Rect::from_min_size(
-                            sp,
-                            Vec2::new(sl_ref.width * sc, sl_ref.height.max(100.0) * sc),
-                        );
+                        let sp = Pos2::new(ox + x * sc, oy + y * sc);
+                        // Only the anchor is in sheet units. The area and its 1 px
+                        // frame on each side are drawn in screen points at all zooms.
+                        let card_rect = Rect::from_min_size(sp, card + Vec2::splat(2.0));
                         (sp, sc, card_rect.intersects(vis))
                     } else {
-                        (Pos2::new(sl_ref.pos[0], sl_ref.pos[1]), 1.0_f32, true)
+                        (Pos2::new(x, y), 1.0_f32, true)
                     };
                     if !visible {
                         continue;
@@ -1193,7 +1287,7 @@ impl SheetApp {
                     {
                         continue;
                     }
-                    (sp, sc)
+                    (sp, sc, card)
                 };
 
                 let mut sl = self.wb.pivots[pidx].options.slicers[si].clone();
@@ -1229,10 +1323,8 @@ impl SheetApp {
 
                 let area_id = egui::Id::new(("modern_slicer", pid, sl.id));
                 let mut new_keep: Option<(Vec<String>, Option<Option<(String, String)>>)> = None;
-                let mut drag_started = false;
-                let mut drag_stopped = false;
-                let card_w = sl.width.max(140.0);
-                let card_h = sl.height.max(if sl.timeline { 126.0 } else { 130.0 });
+                let mut start_resize = None;
+                let (card_w, card_h) = (card_size.x, card_size.y);
 
                 let area_resp = egui::Area::new(area_id)
                     .order(egui::Order::Middle)
@@ -1454,16 +1546,8 @@ impl SheetApp {
                                     trect.center().y - title_g.size().y * 0.5,
                                 );
                                 ui.painter().galley(title_pos, title_g, pal.text);
-                                if tresp.drag_started() && !obj_blocked {
-                                    drag_started = true;
-                                }
-                                if tresp.dragged() && !obj_blocked {
-                                    let d = tresp.drag_delta() / scale;
-                                    sl.pos[0] = (sl.pos[0] + d.x).max(0.0);
-                                    sl.pos[1] = (sl.pos[1] + d.y).max(0.0);
-                                }
-                                if tresp.drag_stopped() && !obj_blocked {
-                                    drag_stopped = true;
+                                if tresp.drag_started_by(egui::PointerButton::Primary) && !obj_blocked {
+                                    start_resize = Some(false);
                                 }
 
                                 // 内容体
@@ -1992,49 +2076,30 @@ impl SheetApp {
                     if resize_resp.hovered() || resize_resp.dragged() {
                         ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
                     }
-                    if resize_resp.drag_started() {
-                        drag_started = true;
-                    }
-                    if resize_resp.dragged() {
-                        let d = resize_resp.drag_delta();
-                        sl.width = (sl.width + d.x).clamp(150.0, 640.0);
-                        sl.height = (sl.height + d.y).clamp(110.0, 520.0);
-                    }
-                    if resize_resp.drag_stopped() {
-                        drag_stopped = true;
+                    if resize_resp.drag_started_by(egui::PointerButton::Primary) {
+                        start_resize = Some(true);
                     }
                 }
 
                 let sl_col = sl.col;
-                if drag_started && !obj_blocked {
-                    self.pivot_ui.slicer_drag_before = Some(vec![self.wb.pivots[pidx].clone()]);
+                if let Some(resize) = start_resize
+                    && !obj_blocked
+                    && !self.interaction.drag_cancelled_until_release
+                    && self.pivot_ui.slicer_drag_before.is_none()
+                    && let Some(press) = ctx.input(|i| i.pointer.press_origin())
+                {
+                    let initial = SlicerBounds::of(&sl);
+                    self.pivot_ui.slicer_drag_before = Some(SlicerDrag {
+                        target: crate::sheet_edit_target::SheetEditTarget::current(self, self.sel),
+                        pid, sid: sl.id, resize, press, scale, initial, preview: initial,
+                    });
+                    self.advance_slicer_drag(ctx, false);
+                    ctx.request_repaint();
                 }
                 if !obj_blocked && self.wb.pivots[pidx].options.slicers[si] != sl {
                     self.wb.pivots[pidx].modified = true;
                     self.wb.dirty = true;
                     self.wb.pivots[pidx].options.slicers[si] = sl;
-                }
-                if drag_stopped
-                    && !obj_blocked
-                    && let Some(pivots_before) = self.take_slicer_drag_before(pidx, si)
-                {
-                    let target_sheet = self.wb.pivots[pidx].target_sheet;
-                    self.commit_pivot_tx(
-                        "调整透视表切片器位置或大小".to_string(),
-                        (self.sheet_idx, self.sel.0, self.sel.1),
-                        PivotUndoEdit {
-                            relocation: None,
-                            target_sheet,
-                            inserted_sheets: Vec::new(),
-                            linked_charts: Vec::new(),
-                            deltas: Vec::new(),
-                            col_widths: Vec::new(),
-                            pivots_before,
-                            pivots_after: self.wb.pivots.clone(),
-                            removed_before: self.wb.pivots_removed_parts.clone(),
-                            removed_after: self.wb.pivots_removed_parts.clone(),
-                        },
-                    );
                 }
                 if let Some((keep, tl_range_upd)) = new_keep
                     && !self.edit_blocked()
@@ -2053,9 +2118,6 @@ impl SheetApp {
 
         self.pivot_ui.last_slicer_rendered_rows = rendered_slicer_rows;
         self.pivot_ui.last_timeline_rendered_tiles = rendered_timeline_tiles;
-        if self.pivot_ui.slicer_drag_before.is_some() && !ctx.input(|i| i.pointer.any_down()) {
-            self.pivot_ui.slicer_drag_before = None;
-        }
 
         if let Some(cfg) = open_settings {
             self.pivot_ui.slicer_settings_dialog = Some(cfg);

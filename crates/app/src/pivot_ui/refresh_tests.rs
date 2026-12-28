@@ -4235,14 +4235,21 @@ mod slicer_input_regressions {
         let draw = SheetApp::draw_modern_pivot_slicers;
         let _ = quiet(app, ctx, draw);
         let (start, end) = (pos2(from, 174.), pos2(to, 174.));
+        let original = app.wb.pivots.clone();
+        let history = app.undo.depth();
         let _ = frame(app, ctx, draw, vec![Event::PointerMoved(start)]);
         let _ = frame(app, ctx, draw, vec![mouse(start, true)]);
         let _ = frame(app, ctx, draw, vec![Event::PointerMoved(end)]);
         assert!(app.pivot_ui.slicer_drag_before.is_some());
-        assert_eq!(app.wb.pivots[0].options.slicers[0].pos, [to - 24., 160.]);
+        let draft = app.pivot_ui.slicer_drag_before.as_ref().unwrap();
+        assert_eq!(draft.preview_position(), [to - 24., 160.]);
+        assert_eq!(app.wb.pivots, original, "held previews cannot leak into another save or undo");
+        assert_eq!(app.undo.depth(), history);
         let _ = frame(app, ctx, draw, vec![mouse(end, false)]);
         let _ = quiet(app, ctx, draw);
         assert!(app.pivot_ui.slicer_drag_before.is_none());
+        assert_eq!(app.wb.pivots[0].options.slicers[0].pos, [to - 24., 160.]);
+        assert_eq!(app.undo.depth(), (history.0 + 1, 0));
     }
 
     fn verify_amount(book: &Workbook, east_only: bool) {
@@ -4311,6 +4318,56 @@ mod slicer_input_regressions {
             if !restored {
                 assert!(app.apply_undo(false));
                 assert_eq!(app.wb.pivots[0].options.slicers[0].pos, [160., 160.]);
+            }
+        }
+    }
+
+    #[test]
+    fn offscreen_slicer_move_obeys_escape_and_the_original_release_point() {
+        let env = TestEnv::new("input-slicer-release");
+        for mode in ["escape", "blocked", "replaced", "release"] {
+            let (ctx, mut app) = books(&env, false);
+            let draw = SheetApp::draw_modern_pivot_slicers;
+            app.pivot_ui.last_grid_origin = Some((0., 0., 1., visible(700.)));
+            let _ = quiet(&mut app, &ctx, draw);
+            let before = app.wb.pivots.clone();
+            let dirty = app.wb.dirty;
+            let start = pos2(184., 174.);
+            let outside = pos2(850., 174.);
+            let end = pos2(910., 184.);
+            for ev in [Event::PointerMoved(start), mouse(start, true), Event::PointerMoved(outside)] {
+                let _ = frame(&mut app, &ctx, draw, vec![ev]);
+            }
+            let _ = quiet(&mut app, &ctx, draw);
+            let draft = app.pivot_ui.slicer_drag_before.as_ref().unwrap();
+            assert_eq!(draft.preview_position(), [826., 160.]);
+            assert_eq!(app.wb.pivots, before);
+            assert_eq!(app.undo.depth(), (0, 0));
+            if mode == "escape" {
+                let _ = frame(&mut app, &ctx, draw, vec![Event::Key {
+                    key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
+                    modifiers: Modifiers::NONE,
+                }]);
+                assert!(!ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+            } else if mode == "blocked" {
+                app.chrome.dialog_modal = true;
+            } else if mode == "replaced" {
+                app.wb.pivots[0].options.slicers[0].pos = [500., 160.];
+            }
+            let prior = app.wb.pivots.clone();
+            let _ = frame(&mut app, &ctx, draw, vec![
+                Event::PointerMoved(end), mouse(end, false), Event::PointerMoved(start),
+            ]);
+            assert!(app.pivot_ui.slicer_drag_before.is_none());
+            if mode == "release" {
+                assert_eq!(app.wb.pivots[0].options.slicers[0].pos, [886., 170.]);
+                assert_eq!(app.undo.depth(), (1, 0));
+                assert!(app.apply_undo(false));
+                assert_eq!(app.wb.pivots[0].options.slicers[0].pos, [160., 160.]);
+            } else {
+                assert_eq!(app.undo.depth(), (0, 0), "{mode}");
+                assert_eq!(app.wb.pivots, prior, "{mode}");
+                assert_eq!(app.wb.dirty, dirty, "{mode}");
             }
         }
     }

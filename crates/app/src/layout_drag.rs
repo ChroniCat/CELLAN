@@ -156,6 +156,7 @@ impl SheetApp {
         if self.workspace.polling_parked_collab {
             return;
         }
+        self.pivot_ui.slicer_drag_before = None;
         let owner = self.interaction.layout_drag_target.take();
         self.interaction.chart_drag = None;
         self.interaction.pic_drag = None;
