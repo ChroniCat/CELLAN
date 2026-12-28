@@ -2203,25 +2203,35 @@ mod final_record_bounds {
     #[test]
     fn xls_page_text_and_page_number_must_fit_before_any_write() {
         let temp = dir("xls-page-fields");
-        for original in [false, true] {
+        for mode in ["new", "patch", "added"] {
             for field in ["header", "footer", "page"] {
-                for n in 0..4 {
-                    let path = temp.0.join(format!("{original}-{field}-{n}.xls"));
+                // Include Excel/WPS cutovers and the old binary limits, with surrogate pairs.
+                let cases = [
+                    ("Z".repeat(255), 0, true),
+                    ("&C".to_owned() + &"Z".repeat(251) + "😃", 32_767, true),
+                    ("Z".repeat(256), 32_768, false),
+                    ("Z".repeat(254) + "😃", 32_769, false),
+                    ("Z".repeat(4096), 65_535, false),
+                    ("Z".repeat(4094) + "😃", 65_534, false),
+                    ("Z".repeat(4095) + "😃", 65_536, false),
+                    ("Z".repeat(4097), 70_000, false),
+                ];
+                for (n, (text, value, allowed)) in cases.into_iter().enumerate() {
+                    let path = temp.0.join(format!("{mode}-{field}-{n}.xls"));
                     let mut w = Workbook::new_blank();
                     w.sheet_mut(0).set(0, 0, num(41.));
-                    if original {
+                    if mode != "new" {
                         xls_write::write(&path, &w).unwrap();
                         keep_original(&path);
                         w = xlsx::load(&path).unwrap();
                         assert!(w.biff8_source.is_some());
                     }
                     let before = std::fs::read(&path).ok();
-                    let text =
-                        ["Z".repeat(4096), "Z".repeat(4094) + "😃", "Z".repeat(4095) + "😃", "Z".repeat(4097)]
-                            [n]
-                            .clone();
-                    let value = [2, 65_535, 65_536, 70_000][n];
-                    let sh = w.sheet_mut(0);
+                    if mode == "added" {
+                        w.sheets.push(Sheet::new("Added"));
+                    }
+                    let si = w.sheets.len() - 1;
+                    let sh = w.sheet_mut(si);
                     match field {
                         "header" => sh.page.header = text,
                         "footer" => sh.page.footer = text,
@@ -2229,16 +2239,23 @@ mod final_record_bounds {
                     }
                     let expected = sh.page.clone();
                     sh.layout_dirty = true;
+                    sh.page_dirty = true;
                     w.dirty = true;
                     let result = xlsx::save_atomic(&path, &w);
-                    eprintln!("template={original} field={field} n={n} saved={}", result.is_ok());
-                    if n >= 2 {
-                        assert!(result.is_err(), "{field} {original} {n}");
+                    if !allowed {
+                        let err = format!("{:#}", result.unwrap_err());
+                        let label = match field {
+                            "header" => "页眉长度",
+                            "footer" => "页脚长度",
+                            _ => "起始页码",
+                        };
+                        assert!(err.contains(label), "{mode} {field} {n}: {err}");
+                        assert!(w.dirty);
                         assert_eq!(std::fs::read(&path).ok(), before);
                     } else {
                         result.unwrap();
                         let read = xlsx::load(&path).unwrap();
-                        let actual = &read.sheet(0).page;
+                        let actual = &read.sheet(si).page;
                         assert_eq!(actual.header, expected.header);
                         assert_eq!(actual.footer, expected.footer);
                         assert_eq!(actual.first_page_number, expected.first_page_number);

@@ -1600,11 +1600,9 @@ fn write_window2(
 }
 
 fn sheet_header(sheet: &Sheet, calc_manual: bool, capacity: usize, indexed: bool) -> Result<Vec<u8>> {
-    for (label, field) in [("页眉", &sheet.page.header), ("页脚", &sheet.page.footer)] {
-        if field.encode_utf16().nth(4096).is_some() {
-            bail!("工作表「{}」的{label}超过旧版 .xls 上限（4096 个 UTF-16 码元），请另存为 .xlsx", sheet.name);
-        }
-    }
+    crate::xls_layout::check_print_text("页眉", &sheet.page.header)?;
+    crate::xls_layout::check_print_text("页脚", &sheet.page.footer)?;
+    crate::xls_layout::check_first_page_number(sheet.page.first_page_number)?;
     let mut out = Vec::with_capacity(capacity);
     {
         let s = begin_rec(&mut out, BOF);
@@ -1681,12 +1679,12 @@ fn sheet_header(sheet: &Sheet, calc_manual: bool, capacity: usize, indexed: bool
 
         if !page.header.is_empty() {
             let mut body = Vec::new();
-            push_unicode_str_capped(&mut body, &page.header, 4096);
+            push_unicode_str_capped(&mut body, &page.header, crate::xls_layout::MAX_HEADER_FOOTER_UTF16);
             rec(&mut out, crate::xls_layout::HEADER, &body);
         }
         if !page.footer.is_empty() {
             let mut body = Vec::new();
-            push_unicode_str_capped(&mut body, &page.footer, 4096);
+            push_unicode_str_capped(&mut body, &page.footer, crate::xls_layout::MAX_HEADER_FOOTER_UTF16);
             rec(&mut out, crate::xls_layout::FOOTER, &body);
         }
         rec(&mut out, crate::xls_layout::HCENTER, &w16(u16::from(page.center_h)));

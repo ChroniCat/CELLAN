@@ -85,6 +85,26 @@ pub(crate) const VCENTER: u16 = 0x0084;
 pub(crate) const SETUP: u16 = 0x00A1;
 pub(crate) const HEADERFOOTER: u16 = 0x089C;
 
+// Count the formatting directives as well. Excel 16 truncates longer BIFF8
+// headers/footers, and both Excel and WPS interpret SETUP.iPageStart as signed.
+pub(crate) const MAX_HEADER_FOOTER_UTF16: usize = 255;
+
+pub(crate) fn check_print_text(label: &str, text: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        text.encode_utf16().nth(MAX_HEADER_FOOTER_UTF16).is_none(),
+        "{label}长度超过旧版 .xls 兼容上限（含格式共 {MAX_HEADER_FOOTER_UTF16} 个 UTF-16 码元），请缩短内容或另存为 .xlsx"
+    );
+    Ok(())
+}
+
+pub(crate) fn check_first_page_number(first: Option<u32>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        first.is_none_or(|n| n <= i16::MAX as u32),
+        "起始页码超过旧版 .xls 兼容上限 32767，请调整页码或另存为 .xlsx"
+    );
+    Ok(())
+}
+
 pub(crate) fn valid_outline(sheet: &crate::Sheet) -> bool {
     sheet.row_levels.iter().all(|(&r, &level)| r <= u32::from(u16::MAX) && level <= 7)
         && sheet.col_levels.iter().all(|(&c, &level)| c <= u32::from(u8::MAX) && level <= 7)

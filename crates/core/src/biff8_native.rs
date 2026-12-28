@@ -1324,17 +1324,11 @@ fn diff_biff8_page_setup(
     }
 
     if before.header != after.header {
-        ensure!(
-            after.header.encode_utf16().count() <= 4096,
-            "页眉长度超出 BIFF8 上限，请缩短内容或另存为 .xlsx"
-        );
+        crate::xls_layout::check_print_text("页眉", &after.header)?;
         patch.header = Some(after.header.clone());
     }
     if before.footer != after.footer {
-        ensure!(
-            after.footer.encode_utf16().count() <= 4096,
-            "页脚长度超出 BIFF8 上限，请缩短内容或另存为 .xlsx"
-        );
+        crate::xls_layout::check_print_text("页脚", &after.footer)?;
         patch.footer = Some(after.footer.clone());
     }
 
@@ -1390,10 +1384,7 @@ fn diff_biff8_page_setup(
             "错误值打印选项 {} 超出 BIFF8 有效范围",
             after.print_errors
         );
-        ensure!(
-            after.first_page_number.is_none_or(|n| n <= u32::from(u16::MAX)),
-            "起始页码超出 BIFF8 范围"
-        );
+        crate::xls_layout::check_first_page_number(after.first_page_number)?;
         for m in [after.margins[4], after.margins[5]] {
             ensure!(
                 m.is_finite() && (0.0..=50.0).contains(&f64::from(m)),

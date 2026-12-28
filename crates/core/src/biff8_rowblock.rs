@@ -78,7 +78,6 @@ const FEAT: u16 = 0x0868;
 const MAX_BIFF_BODY: usize = 8224;
 const MAX_MERGES_PER_RECORD: usize = 1027;
 const MAX_PAGE_BREAKS_PER_RECORD: usize = 1023;
-const MAX_HEADER_FOOTER_UTF16: usize = 4096;
 const DEFAULT_CELL_XF: u16 = 15;
 /// WPS 12.0 default row height (13.5 pt = 270 twips) used only when the worksheet lacks
 /// a `DEFAULTROWHEIGHT (0x0225)` record.
@@ -1086,16 +1085,10 @@ fn validate_page_setup_patch(p: &PageSetupPatch) -> Result<()> {
         }
     }
     if let Some(ref h) = p.header {
-        ensure!(
-            h.encode_utf16().count() <= MAX_HEADER_FOOTER_UTF16,
-            "页眉长度超出 BIFF8 上限，请缩短内容或另存为 .xlsx"
-        );
+        crate::xls_layout::check_print_text("页眉", h)?;
     }
     if let Some(ref f) = p.footer {
-        ensure!(
-            f.encode_utf16().count() <= MAX_HEADER_FOOTER_UTF16,
-            "页脚长度超出 BIFF8 上限，请缩短内容或另存为 .xlsx"
-        );
+        crate::xls_layout::check_print_text("页脚", f)?;
     }
     if let Some(ref rbs) = p.row_breaks {
         ensure!(
@@ -1126,10 +1119,7 @@ fn validate_page_setup_patch(p: &PageSetupPatch) -> Result<()> {
             "错误值打印选项 {} 超出 BIFF8 有效范围",
             sp.print_errors
         );
-        ensure!(
-            sp.first_page_number.is_none_or(|n| n <= u32::from(u16::MAX)),
-            "起始页码超出 BIFF8 范围"
-        );
+        crate::xls_layout::check_first_page_number(sp.first_page_number)?;
         for m in [
             sp.header_margin.unwrap_or(sp.fallback_header_margin),
             sp.footer_margin.unwrap_or(sp.fallback_footer_margin),

@@ -168,6 +168,7 @@ fn check_added_sheet(sheet: &Sheet) -> Result<()> {
             && sheet.cols.default_size() == crate::layout::DEFAULT_COL_W,
         "新增工作表「{name}」包含暂不支持原包写回的对象或格式，请另存为 .xlsx"
     );
+    // install_shells uses the common sheet_header checks for HEADER, FOOTER and SETUP.
     let page = &sheet.page;
     ensure!(
         page.print_area.is_none()
@@ -184,10 +185,7 @@ fn check_added_sheet(sheet: &Sheet) -> Result<()> {
             && page.print_comments <= 2
             && page.print_errors <= 3
             && page.row_breaks.iter().all(|r| (1..=65535).contains(r))
-            && page.col_breaks.iter().all(|c| (1..=255).contains(c))
-            && page.header.encode_utf16().count() <= 4096
-            && page.footer.encode_utf16().count() <= 4096
-            && page.first_page_number.is_none_or(|n| n <= 65535),
+            && page.col_breaks.iter().all(|c| (1..=255).contains(c)),
         "新增工作表「{name}」的打印设置无法原包写回，请另存为 .xlsx"
     );
     ensure!(
