@@ -399,13 +399,28 @@ pub fn export_csv(entries: &[Entry]) -> String {
 mod tests {
     use super::*;
 
-    fn tmp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join("sheet_revision").join(name);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("账.xlsx");
-        let _ = std::fs::remove_file(log_path(&p));
-        p
+    // The revision cache lives outside the document directory. Each test uses
+    // a fresh parent (hence a distinct cache bucket) and removes only its log.
+    struct TestLog(PathBuf);
+
+    impl TestLog {
+        fn for_book(file: &Path) -> Self {
+            let path = log_path(file);
+            assert!(!path.try_exists().unwrap());
+            Self(path)
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            if let Some(dir) = self.0.parent() {
+                let _ = std::fs::remove_dir(dir);
+                if let Some(bucket) = dir.parent() {
+                    let _ = std::fs::remove_dir(bucket);
+                }
+            }
+        }
     }
 
     #[test]
@@ -430,7 +445,9 @@ mod tests {
 
     #[test]
     fn append_and_load_last_entries() {
-        let f = tmp("load");
+        let workspace = tempfile::tempdir().unwrap();
+        let f = workspace.path().join("账.xlsx");
+        let _log = TestLog::for_book(&f);
         for i in 0..5u32 {
             let mut e = Entry::new("张三", 0, "编辑单元格", "Sheet1");
             e.cells.push(Change {
@@ -457,7 +474,8 @@ mod tests {
 
     #[test]
     fn log_never_pollutes_workbook_directory() {
-        let f = tmp("dir");
+        let workspace = tempfile::tempdir().unwrap();
+        let f = workspace.path().join("账.xlsx");
         let p = log_path(&f);
         assert!(p.starts_with(std::env::temp_dir()), "{p:?}");
         assert!(!f.parent().unwrap().join(".~sheetflow-history").exists());
@@ -482,7 +500,9 @@ mod tests {
 
     #[test]
     fn append_batch_and_audit_batch_preserve_order_and_rotation() {
-        let f = tmp("batch-order");
+        let workspace = tempfile::tempdir().unwrap();
+        let f = workspace.path().join("账.xlsx");
+        let _log = TestLog::for_book(&f);
         let entries: Vec<Entry> = (0..6u32)
             .map(|i| Entry::new("张三", 1, &format!("op-{i}"), "Sheet1"))
             .collect();

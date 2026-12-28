@@ -29,7 +29,8 @@ fn names(path: &Path) -> Vec<String> {
 #[test]
 fn roundtrip_keeps_everything() {
     let src = fixture();
-    let out = std::env::temp_dir().join("compat_roundtrip.xlsx");
+    let workspace = tempfile::tempdir().unwrap();
+    let out = workspace.path().join("compat_roundtrip.xlsx");
     let _ = std::fs::remove_file(&out);
 
     let wb = sheetcore::xlsx::load(&src).expect("加载失败");

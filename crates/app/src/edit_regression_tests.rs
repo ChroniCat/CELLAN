@@ -5305,7 +5305,9 @@ fn ctrl_key(key: egui::Key, shift: bool) -> egui::Event {
 
 fn wait_save(app: &mut SheetApp) {
     let started = std::time::Instant::now();
-    while app.tasks.saving.is_some() {
+    // Only poll saves that have already dispatched. Tests that model the next UI
+    // tick must still perform it explicitly (e.g. a second queued Ctrl+S).
+    while app.has_pending_save() {
         assert!(started.elapsed() < std::time::Duration::from_secs(30), "保存超时");
         app.poll_save();
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -6167,6 +6169,7 @@ fn rescue_save_started_before_switching_tabs_clears_diag_when_it_finishes() {
     sheetcore::xlsx::save(&path, &wb).unwrap();
     let part = sheetcore::patch::sheet_targets(&path).unwrap().get("数据").cloned().unwrap();
     sheetcore::fixups::write_parts(&path, &[(part, b"<worksheet><sheetData><row>".to_vec())]).unwrap();
+    let damaged = std::fs::read(&path).unwrap();
     let (loaded, diag) = sheetcore::xlsx::load_diag(&path).unwrap();
     assert!(diag.has_fatal());
     app.wb = loaded;
@@ -6180,44 +6183,45 @@ fn rescue_save_started_before_switching_tabs_clears_diag_when_it_finishes() {
     assert!(app.tasks.saving.is_some(), "另存应启动后台写盘");
 
     // 保存还没完成就切标签：A 连同 diag/pending save 一起挂起
-    let parked = app.park_current();
-    app.workspace.tabs[0] = crate::TabSlot::Parked(parked);
-    app.workspace.tabs.push(crate::TabSlot::Active);
-    app.workspace.active_tab = 1;
-    let mut good = Workbook::new_blank();
-    good.sheets[0].name = "汇总".into();
-    good.sheets[0].set(0, 0, Cell { value: Value::Number(2.0), formula: None });
-    app.wb = good;
+    let first_uid = app.doc_uid;
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.new_document();
+    let second_uid = app.doc_uid;
+    assert_ne!(first_uid, second_uid);
+    assert_eq!(app.workspace.active_tab, 1);
+    assert_eq!(app.workspace.tabs.len(), 2);
+    assert!(matches!(&app.workspace.tabs[0], crate::TabSlot::Parked(_)));
+    assert!(matches!(&app.workspace.tabs[1], crate::TabSlot::Active));
+    app.wb.sheets[0].name = "汇总".into();
+    app.wb.sheets[0].set(0, 0, number(2.0));
 
     // 等挂起的保存完成（poll_save 会轮询所有 Parked 文档）
-    for _ in 0..200 {
-        app.poll_save();
-        let still = matches!(&app.workspace.tabs[0], crate::TabSlot::Parked(d) if d.core.tasks.saving.is_some());
-        if !still {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    assert!(matches!(&app.workspace.tabs[0], crate::TabSlot::Parked(d) if d.core.tasks.saving.is_some()));
+    wait_save(&mut app);
+    assert!(!app.has_pending_save());
     assert!(rescue.is_file(), "抢救副本必须写出来：{}", rescue.display());
 
     // 切回 A：诊断应已清掉，保存不再被拦
-    let slot = std::mem::replace(&mut app.workspace.tabs[0], crate::TabSlot::Active);
-    if let crate::TabSlot::Parked(doc) = slot {
-        app.activate_parked(doc);
-    } else {
-        panic!("A 应当是挂起状态");
-    }
+    assert_eq!(app.doc_uid, second_uid);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(2.0));
+    app.switch_tab(0);
+    assert_eq!(app.workspace.active_tab, 0);
+    assert_eq!(app.doc_uid, first_uid);
+    assert!(matches!(&app.workspace.tabs[0], crate::TabSlot::Active));
+    assert!(matches!(&app.workspace.tabs[1], crate::TabSlot::Parked(_)));
     assert!(app.doc.load.load_diag.is_none(), "保存成功后旧诊断必须清掉：{:?}", app.doc.load.load_diag);
-    assert!(app.wb.path.is_some());
+    assert_eq!(app.wb.path.as_ref(), Some(&rescue));
+    app.wb.sheet_mut(0).set(1, 1, number(77.0));
     app.wb.dirty = true;
     app.save(false);
-    // 没有致命诊断时，保存应正常进入写盘（不是被"打开不完整"挡住）
-    assert!(
-        app.tasks.saving.is_some() || !app.status.contains("禁止覆盖保存"),
-        "保存不应再被旧诊断拦截：{}",
-        app.status
-    );
+    assert!(app.tasks.saving.is_some(), "second save not dispatched: {}", app.status);
     wait_save(&mut app);
+    assert!(!app.has_pending_save() && !app.wb.dirty, "{}", app.status);
+    assert_eq!(sheetcore::xlsx::load(&rescue).unwrap().sheet(0).value(1, 1), Value::Number(77.0));
+    assert!(sheetcore::xlsx::load_diag(&path).unwrap().1.has_fatal());
+    assert_eq!(std::fs::read(&path).unwrap(), damaged);
+    drop(app);
     drop(env);
 }
 
@@ -14487,32 +14491,30 @@ fn every_dialog_primary_action_uses_the_default_button_helper() {
 
 #[test]
 fn large_selection_stats_are_not_empty() {
-    // 回归：百万行选区的状态栏统计曾经恒为空。根因是 collect_stats_values 里
-    // 额外用 rows.size(r) <= 0.0 过滤，把整表滤掉（行高不参与统计口径）。
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("work/probe/qa07/values1m.xlsx");
-    if !path.exists() {
-        eprintln!("[skip] 缺少 {}", path.display());
-        return;
-    }
-    let wb = sheetcore::xlsx::load(&path).expect("load values1m");
-    let sh = wb.sheet(0);
+    let _env = crate::test_env::TestEnv::new("selection-stats-exact");
     let rects = [(0u32, 0u32, 999_999u32, 0u32)];
-    let vals = crate::collect_stats_values(sh, &rects);
-    assert!(
-        !vals.is_empty(),
-        "百万行选区收集到 0 个值（状态栏会永远显示空）"
-    );
-    let mut acc = crate::StatsAcc::default();
-    for v in &vals {
-        acc.add(*v);
+    for (filled, sum) in [(1_000u32, 749_250.0), (1_000_000u32, 749_999_250_000.0)] {
+        let mut sh = sheetcore::model::Sheet::new("Dense");
+        for r in 0..filled {
+            sh.set(r, 0, sheetcore::model::Cell {
+                value: sheetcore::model::Value::Number(r as f64 * 1.5),
+                formula: None,
+            });
+        }
+        let vals = crate::collect_stats_values(&sh, &rects);
+        assert_eq!(vals.len(), filled as usize);
+        let mut acc = crate::StatsAcc::default();
+        for v in vals {
+            acc.add(v);
+        }
+        assert_eq!(acc.count as usize, filled as usize);
+        assert_eq!(acc.nums as usize, filled as usize);
+        assert_eq!(acc.sum, sum);
+        assert_eq!(acc.text(2), format!("计数: {filled}"));
+        let text = acc.text(11);
+        assert!(text.split("    ").any(|part| part == format!("计数: {filled}")), "{text}");
+        assert_eq!(crate::status_stats_rects(&sh, &rects, 11), text);
     }
-    let text = acc.text(11);
-    assert!(text.contains("计数: 1000"), "统计文本不对：{text:?}");
-    // 同步路径（小选区）与异步路径必须一致
-    let sync = crate::status_stats_rects(sh, &rects, 11);
-    assert_eq!(sync, text, "同步/异步统计口径不一致");
 }
 
 #[test]

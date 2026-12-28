@@ -5,13 +5,6 @@ use sheetcore::sync::{Cursor, Msg, SheetMetaKind, SheetTabSync};
 use sheetcore::undo::UndoStack;
 use sheetcore::{formula, xlsx};
 
-fn tmp_xlsx(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("cellan_gap7_tests").join(tag);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join("book.xlsx")
-}
-
 #[test]
 fn sheet_visibility_very_hidden_view_state_and_protection_ooxml_roundtrip() {
     let mut wb = Workbook::new_blank();
@@ -45,7 +38,8 @@ fn sheet_visibility_very_hidden_view_state_and_protection_ooxml_roundtrip() {
     wb.protection = Some(WorkbookProtection::new_with_password("wb777", true, false));
     wb.protection_dirty = true;
 
-    let path = tmp_xlsx("roundtrip");
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join("book.xlsx");
     xlsx::save(&path, &wb).expect("save xlsx");
 
     let loaded = xlsx::load(&path).expect("reload xlsx");

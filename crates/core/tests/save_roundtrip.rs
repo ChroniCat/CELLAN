@@ -26,8 +26,8 @@ fn roundtrip_all_sheets() {
     wb.sheets.push(s2);
 
     sheetcore::formula::recalc_all(&mut wb);
-    let dir = std::env::temp_dir().join("sheetcore_rt");
-    std::fs::create_dir_all(&dir).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
     let path = dir.join("rt.xlsx");
     sheetcore::xlsx::save(&path, &wb).expect("save");
 

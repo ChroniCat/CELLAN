@@ -10639,8 +10639,8 @@ mod tests {
 
         // XLSX save & reload roundtrip preserves CF orange color filter and hidden rows.
         wb.apply_filter_for_range(0, (0, 0, 8, 1), Some(f_orange.clone())).unwrap();
-        let dir = std::env::temp_dir().join("cellan_cf_color_filter_rt");
-        std::fs::create_dir_all(&dir).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let dir = workspace.path();
         let path = dir.join("cf_orange_filter.xlsx");
         let _ = std::fs::remove_file(&path);
         crate::xlsx::save_atomic(&path, &wb).unwrap();

@@ -2,15 +2,10 @@
 
 use sheetcore::external::{self, Kind, Source};
 
-fn tmp(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("sheets_native_ext");
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join(name)
-}
-
 #[test]
 fn csv_import_fills_cells_and_types() {
-    let p = tmp("a.csv");
+    let workspace = tempfile::tempdir().unwrap();
+    let p = workspace.path().join("a.csv");
     std::fs::write(&p, "部门,金额,备注\n研发,1200,\n销售,980.5,含税\n\"行,政\",30,呵呵\n").unwrap();
     let mut wb = sheetcore::model::Workbook::new_blank();
     let (rows, cols) =
@@ -37,7 +32,8 @@ fn split_line_handles_quotes() {
 
 #[test]
 fn refresh_picks_up_file_changes() {
-    let p = tmp("r.csv");
+    let workspace = tempfile::tempdir().unwrap();
+    let p = workspace.path().join("r.csv");
     std::fs::write(&p, "x\n1\n").unwrap();
     let mut wb = sheetcore::model::Workbook::new_blank();
     let src = Source {
@@ -107,8 +103,8 @@ fn cross_sheet_writes_linked_formula() {
 
 #[test]
 fn relative_csv_path_resolves_next_to_workbook() {
-    let dir = std::env::temp_dir().join("sheets_native_rel");
-    std::fs::create_dir_all(&dir).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
     let csv = dir.join("data.csv");
     std::fs::write(&csv, "v
 5
@@ -138,9 +134,10 @@ fn relative_csv_path_resolves_next_to_workbook() {
 
 #[test]
 fn source_survives_save_and_load() {
-    let csv = tmp("s.csv");
+    let workspace = tempfile::tempdir().unwrap();
+    let csv = workspace.path().join("s.csv");
     std::fs::write(&csv, "k,v\n甲,1\n").unwrap();
-    let out = tmp("ext.xlsx");
+    let out = workspace.path().join("ext.xlsx");
     let _ = std::fs::remove_file(&out);
 
     let mut wb = sheetcore::model::Workbook::new_blank();

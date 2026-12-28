@@ -2792,6 +2792,8 @@ impl SheetApp {
     }
 
     fn new_with_prefs(ctx:&egui::Context, initial:Option<PathBuf>, view_prefs:Option<ui_prefs::UiPrefs>) -> Box<Self> {
+        #[cfg(test)]
+        let test_env = test_env::TestEnv::for_app();
         let canvas_only = view_prefs.is_some();
         if !canvas_only {
             install_fonts(ctx);
@@ -3173,6 +3175,8 @@ impl SheetApp {
                 ui_ctx: Some(ctx.clone()),
             }),
             probes: ProbeState {
+                #[cfg(test)]
+                _test_env: Some(test_env),
                 reveal_probe_selection: false,
                 dump_once: true,
                 dump_accum: String::new(),

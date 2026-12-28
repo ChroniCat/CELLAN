@@ -286,80 +286,9 @@ fn find_self_ixti(stream: &[u8], sheet_idx: i16) -> u16 {
 // MS-XLS Binary Builders for CONDFMT / CONDFMT12 / CF12 / CFEX / Ptgs
 // ============================================================================
 
-fn push_ref8u(out: &mut Vec<u8>, (r1, r2, c1, c2): (u16, u16, u16, u16)) {
-    out.extend_from_slice(&r1.to_le_bytes());
-    out.extend_from_slice(&r2.to_le_bytes());
-    out.extend_from_slice(&c1.to_le_bytes());
-    out.extend_from_slice(&c2.to_le_bytes());
-}
-
-fn bbox_of(ranges: &[(u16, u16, u16, u16)]) -> (u16, u16, u16, u16) {
-    let mut br1 = u16::MAX;
-    let mut br2 = 0u16;
-    let mut bc1 = u16::MAX;
-    let mut bc2 = 0u16;
-    for &(r1, r2, c1, c2) in ranges {
-        br1 = br1.min(r1);
-        br2 = br2.max(r2);
-        bc1 = bc1.min(c1);
-        bc2 = bc2.max(c2);
-    }
-    (br1, br2, bc1, bc2)
-}
-
-fn build_condfmt(nid: u16, ccf: u16, ranges: &[(u16, u16, u16, u16)]) -> Vec<u8> {
-    let bb = bbox_of(ranges);
-    let mut out = Vec::with_capacity(14 + ranges.len() * 8);
-    out.extend_from_slice(&ccf.to_le_bytes());
-    out.extend_from_slice(&(nid << 1).to_le_bytes());
-    push_ref8u(&mut out, bb);
-    out.extend_from_slice(&(ranges.len() as u16).to_le_bytes());
-    for &r in ranges {
-        push_ref8u(&mut out, r);
-    }
-    out
-}
-
-fn build_minimal_cf_cellis_gt_zero() -> Vec<u8> {
-    // ct=1 (CellIs), cp=5 (Greater), cbf1=3 (PtgInt 0), cbf2=0, empty DXFN (6B)
-    let mut out = Vec::new();
-    out.push(1);
-    out.push(5);
-    out.extend_from_slice(&3u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0x803F_FFFFu32.to_le_bytes()); // DXFN flags1 (no blocks)
-    out.extend_from_slice(&0x8002u16.to_le_bytes()); // DXFN flags2
-    out.extend_from_slice(&[0x1E, 0x00, 0x00]); // PtgInt(0)
-    out
-}
-
-fn build_condfmt12(nid: u16, ccf: u16, ranges: &[(u16, u16, u16, u16)]) -> Vec<u8> {
-    let bb = bbox_of(ranges);
-    let mut out = Vec::with_capacity(26 + ranges.len() * 8);
-    // FrtRefHeaderU (12B)
-    out.extend_from_slice(&CONDFMT12.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes()); // grbitFrt (fRef=1)
-    push_ref8u(&mut out, bb);
-    // ccf(2) + grbit(2) + refBound(8) + SqRefU
-    out.extend_from_slice(&ccf.to_le_bytes());
-    out.extend_from_slice(&(nid << 1).to_le_bytes());
-    push_ref8u(&mut out, bb);
-    out.extend_from_slice(&(ranges.len() as u16).to_le_bytes());
-    for &r in ranges {
-        push_ref8u(&mut out, r);
-    }
-    out
-}
-
-fn build_cfex_cf12(hdr_ref: (u16, u16, u16, u16), nid: u16) -> Vec<u8> {
-    let mut out = Vec::with_capacity(18);
-    out.extend_from_slice(&CFEX.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes()); // grbitFrt
-    push_ref8u(&mut out, hdr_ref);
-    out.extend_from_slice(&1u32.to_le_bytes()); // fIsCF12 = 1
-    out.extend_from_slice(&nid.to_le_bytes());
-    out
-}
+#[path = "support/cf12_fixture.rs"]
+mod cf12_fixture;
+use cf12_fixture::*;
 
 fn build_cfex_non_cf12(hdr_ref: (u16, u16, u16, u16), nid: u16, icf: u16, priority: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(43);
@@ -409,44 +338,6 @@ fn build_dxfn12_with_numusr_and_xfprops(fmt_ascii: &str) -> Vec<u8> {
     dxf.extend_from_slice(&(inner.len() as u32).to_le_bytes());
     dxf.extend_from_slice(&inner);
     dxf
-}
-
-fn build_dxfn12_empty() -> Vec<u8> {
-    // MS-XLS §2.5.94: when cbDxf == 0, DXFN12 is 6 bytes (cbDxf(4)=0 + reserved(2)=0)
-    vec![0u8; 6]
-}
-
-fn build_cf12(
-    ct: u8,
-    cp: u8,
-    dxf12: &[u8],
-    rgce1: &[u8],
-    rgce2: &[u8],
-    rgce3: &[u8],
-    priority: u16,
-    template: u16,
-    rgb_ct: &[u8],
-) -> Vec<u8> {
-    let mut out = Vec::new();
-    // FrtHeader (12B)
-    out.extend_from_slice(&CF12.to_le_bytes());
-    out.extend_from_slice(&[0u8; 10]);
-    out.push(ct);
-    out.push(cp);
-    out.extend_from_slice(&(rgce1.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(rgce2.len() as u16).to_le_bytes());
-    out.extend_from_slice(dxf12);
-    out.extend_from_slice(rgce1);
-    out.extend_from_slice(rgce2);
-    out.extend_from_slice(&(rgce3.len() as u16).to_le_bytes());
-    out.extend_from_slice(rgce3);
-    out.push(0x01); // flags
-    out.extend_from_slice(&priority.to_le_bytes());
-    out.extend_from_slice(&template.to_le_bytes());
-    out.push(16); // cbTemplateParm = 16
-    out.extend_from_slice(&[0u8; 16]); // rgbTemplateParms
-    out.extend_from_slice(rgb_ct);
-    out
 }
 
 fn ptg_ref(op: u8, rw: u16, col: u16, row_rel: bool, col_rel: bool) -> [u8; 5] {
@@ -1454,39 +1345,33 @@ fn features_xls_cf12_colorscale_insert_and_delete_rows_end_to_end() {
 
 #[test]
 fn real_huogui_workbook_stream_cf12_relocation_probe() {
-    let real_path = Path::new(r"F:\两机共享\货柜跟踪表.xls");
-    if !real_path.exists() {
-        eprintln!(
-            "Skipping real_huogui_workbook_stream_cf12_relocation_probe: {} not present",
-            real_path.display()
-        );
-        return;
-    }
-
-    // Read ONLY `/Workbook` stream from real file (strictly read-only; NEVER mutate original!)
-    // and extract ALL real CF/CONDFMT/CONDFMT12/CF12/CFEX records from Sheet 0 ("货柜跟踪表")
-    // and Sheet 5 ("码数数据（2026.2.8日更新）") verbatim into a clean native BIFF8 test fixture.
-    // This exercises ALL 875 real CF12, 1 real CONDFMT12, and 874 real CFEX(fIsCF12=1) records
-    // without depending on unrelated WPS container / ExtSST patches on other branches.
-    let orig_wb_stream = read_workbook_stream(real_path);
-    let extract_cf_family = |ws_idx: usize| -> Vec<(u16, Vec<u8>)> {
-        let all = sheet_top_records(&orig_wb_stream, ws_idx);
-        let mut out: Vec<(u16, Vec<u8>)> = Vec::new();
-        for (id, body) in all {
-            if matches!(id, CONDFMT | CF | CONDFMT12 | CF12 | CFEX) {
-                out.push((id, body));
-            } else if id == CONTINUE
-                && out
-                    .last()
-                    .is_some_and(|(pid, _)| matches!(*pid, CONDFMT | CF | CONDFMT12 | CF12 | CFEX))
-            {
-                out.push((id, body));
+    let (sh0_cf, sh5_cf) = if let Some(real_path) = supplied_path() {
+        // Read ONLY `/Workbook` stream from real file (strictly read-only; NEVER mutate original!)
+        // and extract ALL real CF/CONDFMT/CONDFMT12/CF12/CFEX records from Sheet 0 ("货柜跟踪表")
+        // and Sheet 5 ("码数数据（2026.2.8日更新）") verbatim into a clean native BIFF8 test fixture.
+        // This exercises ALL 875 real CF12, 1 real CONDFMT12, and 874 real CFEX(fIsCF12=1) records
+        // without depending on unrelated WPS container / ExtSST patches on other branches.
+        let orig_wb_stream = read_workbook_stream(&real_path);
+        let extract_cf_family = |ws_idx: usize| -> Vec<(u16, Vec<u8>)> {
+            let all = sheet_top_records(&orig_wb_stream, ws_idx);
+            let mut out: Vec<(u16, Vec<u8>)> = Vec::new();
+            for (id, body) in all {
+                if matches!(id, CONDFMT | CF | CONDFMT12 | CF12 | CFEX) {
+                    out.push((id, body));
+                } else if id == CONTINUE
+                    && out
+                        .last()
+                        .is_some_and(|(pid, _)| matches!(*pid, CONDFMT | CF | CONDFMT12 | CF12 | CFEX))
+                {
+                    out.push((id, body));
+                }
             }
-        }
-        out
+            out
+        };
+        (extract_cf_family(0), extract_cf_family(5))
+    } else {
+        (rules(0), rules(5))
     };
-    let sh0_cf = extract_cf_family(0);
-    let sh5_cf = extract_cf_family(5);
     assert_eq!(sh0_cf.iter().filter(|(id, _)| *id == CONDFMT12).count(), 1);
     assert_eq!(sh0_cf.iter().filter(|(id, _)| *id == CF12).count(), 9);
     assert_eq!(sh5_cf.iter().filter(|(id, _)| *id == CF12).count(), 866);

@@ -6605,6 +6605,10 @@ pub(crate) fn apply_row_ops_to_stream(
 pub(crate) mod columns;
 
 #[cfg(test)]
+#[path = "../tests/support/cf12_fixture.rs"]
+mod cf12_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Read;
@@ -8139,47 +8143,61 @@ mod tests {
 
     #[test]
     fn real_huogui_cf12_and_bottom_pinned_condfmt_stream_insert_delete() {
-        let real_path = Path::new(r"F:\两机共享\货柜跟踪表.xls");
-        if !real_path.exists() {
-            return;
-        }
-        let mut cf = cfb::open(real_path).expect("open real workbook read-only");
-        let part = if cf.is_stream("/Workbook") {
-            "/Workbook"
-        } else {
-            "/Book"
+        let input = cf12_fixture::supplied_path().map(|real_path| {
+            let mut cf = cfb::open(real_path).expect("open real workbook read-only");
+            let part = if cf.is_stream("/Workbook") {
+                "/Workbook"
+            } else {
+                "/Book"
+            };
+            let mut real_stream = Vec::new();
+            cf.open_stream(part)
+                .unwrap()
+                .read_to_end(&mut real_stream)
+                .unwrap();
+            let layout = WorkbookLayout::parse(&real_stream).expect("parse real layout");
+            let globals = GlobalsContext::parse(&real_stream, &layout).expect("parse real globals");
+            (real_stream, layout, globals)
+        });
+        let synthetic = GlobalsContext {
+            bound_sheets: Vec::new(),
+            ws_to_bof: Vec::new(),
+            ws_to_stream: Vec::new(),
+            bof_sheet_names: Vec::new(),
+            supbooks: Vec::new(),
+            extern_sheets: Vec::new(),
+            names: Vec::new(),
+            self_supbook_idx: None,
         };
-        let mut real_stream = Vec::new();
-        cf.open_stream(part)
-            .unwrap()
-            .read_to_end(&mut real_stream)
-            .unwrap();
-        let layout = WorkbookLayout::parse(&real_stream).expect("parse real layout");
-        let globals = GlobalsContext::parse(&real_stream, &layout).expect("parse real globals");
 
-        // Run transform_target_non_cell_items directly on the real Sheet 0 (1 CONDFMT12 + 9 CF12
-        // + 8 CFEx(1) + 4 bottom-pinned 19..=65535 CONDFMT) and Sheet 5 (866 CF12 + 866 CFEx(1)
-        // + 4 bottom-pinned 6825..=65535 CONDFMT) verbatim!
         for (ws_idx, exp_cm12, exp_cf12, pinned_nid, orig_r1) in [
             (0usize, 1usize, 9usize, 52u16, 19u16),
             (5usize, 0usize, 866usize, 5197u16, 6825u16),
         ] {
-            let sub = &layout.substreams[globals.ws_to_stream[ws_idx]];
-            let orig_items = parse_top_items(&real_stream[sub.range.clone()]).unwrap();
-            let cf_items: Vec<TopItem> = orig_items
-                .into_iter()
-                .filter(|it| match it {
-                    TopItem::Record { id, .. } => {
-                        matches!(*id, CONDFMT | CF | CONDFMT12 | CF12 | CFEX)
-                    }
-                    _ => false,
-                })
-                .collect();
+            let (globals, sheet, name, cf_items) = if let Some((real_stream, layout, globals)) = &input {
+                let sub = &layout.substreams[globals.ws_to_stream[ws_idx]];
+                let orig_items = parse_top_items(&real_stream[sub.range.clone()]).unwrap();
+                let cf_items: Vec<TopItem> = orig_items
+                    .into_iter()
+                    .filter(|it| match it {
+                        TopItem::Record { id, .. } => {
+                            matches!(*id, CONDFMT | CF | CONDFMT12 | CF12 | CFEX)
+                        }
+                        _ => false,
+                    })
+                    .collect();
+                let sheet = globals.ws_to_bof[ws_idx];
+                (globals, sheet, globals.bound_sheets[sheet].name.as_str(), cf_items)
+            } else {
+                let items = cf12_fixture::rules(ws_idx).into_iter()
+                    .map(|(id, body)| TopItem::Record { id, body }).collect();
+                (&synthetic, 0, "S1", items)
+            };
             let ins_out = transform_target_non_cell_items(
                 cf_items.clone(),
-                &globals,
-                globals.ws_to_bof[ws_idx],
-                &globals.bound_sheets[globals.ws_to_bof[ws_idx]].name,
+                globals,
+                sheet,
+                name,
                 RowShift {
                     at: 5,
                     count: 2,
@@ -8246,9 +8264,9 @@ mod tests {
             // Also test DeleteRows { at: 5, count: 2 } on all verbatim CF records!
             let del_out = transform_target_non_cell_items(
                 cf_items,
-                &globals,
-                globals.ws_to_bof[ws_idx],
-                &globals.bound_sheets[globals.ws_to_bof[ws_idx]].name,
+                globals,
+                sheet,
+                name,
                 RowShift {
                     at: 5,
                     count: 2,

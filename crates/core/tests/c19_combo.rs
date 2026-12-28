@@ -50,7 +50,8 @@ fn editing_a_cell_does_not_rewrite_the_combo_chart() {
     st.bold = true;
     let id = wb.styles.intern(st);
     wb.sheets[0].set_style(1, 1, id);
-    let out = std::env::temp_dir().join("sc_c19_combo_rt.xlsx");
+    let workspace = tempfile::tempdir().unwrap();
+    let out = workspace.path().join("sc_c19_combo_rt.xlsx");
     let _ = std::fs::remove_file(&out);
     sheetcore::xlsx::save(&out, &wb).expect("保存");
     let read = |p: &Path| -> Vec<u8> {
@@ -71,7 +72,8 @@ fn editing_a_cell_does_not_rewrite_the_combo_chart() {
 fn an_explicit_chart_type_change_is_not_reverted_by_save() {
     use std::io::Read;
     let src = fixture();
-    let work = std::env::temp_dir().join("sc_c19_edit.xlsx");
+    let workspace = tempfile::tempdir().unwrap();
+    let work = workspace.path().join("sc_c19_edit.xlsx");
     let _ = std::fs::remove_file(&work);
     std::fs::copy(&src, &work).unwrap();
     let mut wb = sheetcore::xlsx::load(&work).expect("加载");
@@ -105,7 +107,8 @@ fn writer_groups_series_by_kind_and_axis_pair() {
     assert!(xml.contains("<c:axId val=\"3\"/><c:axId val=\"4\"/></c:lineChart>"), "{xml}");
     assert!(xml.contains("<c:axPos val=\"r\"/>"), "次轴要画在右侧");
     // 写出去再读回来，逐系列类型与次轴仍然成立
-    let work = std::env::temp_dir().join("sc_c19_write.xlsx");
+    let workspace = tempfile::tempdir().unwrap();
+    let work = workspace.path().join("sc_c19_write.xlsx");
     let _ = std::fs::remove_file(&work);
     std::fs::copy(fixture(), &work).unwrap();
     sheetcore::chart_write::replace_chart(&work, &ch.part, &ch).expect("改写");

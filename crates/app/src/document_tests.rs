@@ -1028,6 +1028,39 @@ fn save_and_exit_refuses_to_overwrite_another_open_document() {
 }
 
 #[test]
+fn close_tab_counts_both_real_saves_when_a_late_edit_requires_another_write() {
+    let env = crate::test_env::TestEnv::new("close-late-two-saves");
+    let path = env.path("changing.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(11.0)).unwrap();
+    let mut app = app();
+    app.app.autosave = false;
+    app.workspace.has_open_workbook = true;
+    app.wb = sheetcore::xlsx::load(&path).unwrap();
+    let start = document_tasks::save_dispatches_for_test();
+    put(&mut app.wb, 22.0);
+    app.save(false);
+    assert!(app.tasks.saving.is_some());
+    app.request_close_tab(0);
+    put(&mut app.wb, 45.0);
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut successor = false;
+    while app.workspace.has_open_workbook && Instant::now() < deadline {
+        let before = app.tasks.saving.is_some();
+        app.poll_save();
+        app.advance_save_and_exit(&ctx);
+        successor |= before && app.tasks.saving.is_some()
+            && document_tasks::save_dispatches_for_test() == start + 2;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app.workspace.has_open_workbook && !app.has_pending_save());
+    assert!(app.workspace.close_save_error.is_none());
+    assert!(successor, "the second dispatch must be visible even within one frame");
+    assert_eq!(document_tasks::save_dispatches_for_test() - start, 2);
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(45.0));
+}
+
+#[test]
 fn close_named_tab_during_a_save_flushes_later_edits_without_another_click() {
     let env = crate::test_env::TestEnv::new("close-tab-later-edit");
     let path = env.path("changing.xlsx");
@@ -1716,6 +1749,7 @@ fn ordinary_app_save_keeps_real_file_history_and_later_edits() {
     let mut app = app();
     app.wb = sheetcore::xlsx::load(&path).unwrap();
     put(&mut app.wb, 22.0);
+    let hold = crate::document_tasks::hold_async_legacy_timeline_for_test();
     app.save(false);
     assert!(app.tasks.saving.is_some());
     put(&mut app.wb, 33.0);
@@ -1728,8 +1762,15 @@ fn ordinary_app_save_keeps_real_file_history_and_later_edits() {
     assert!(app.wb.dirty, "edits after the snapshot must remain unsaved");
     assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(33.0));
     assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheets[0].value(0, 0), Value::Number(22.0));
+    let root = env.profile().join("CELLAN/versions");
+    assert_eq!(sheetcore::backup::timeline::list(&root, &path).unwrap().len(), 1);
+    drop(hold);
+    crate::document_tasks::flush_async_legacy_timeline_for_test();
     let history = sheetcore::backup::timeline::list(&env.profile().join("CELLAN/versions"), &path).unwrap();
     assert_eq!(history.len(), 2, "preserve the prior original and the successful save: {:?}",app.doc.load.notice);
+    let latest = env.path("latest.xlsx");
+    history[0].export_new(&latest).unwrap();
+    assert_eq!(sheetcore::xlsx::load(&latest).unwrap().sheet(0).value(0, 0), Value::Number(22.0));
     let previous = env.path("previous.xlsx");
     history[1].export_new(&previous).unwrap();
     assert_eq!(sheetcore::xlsx::load(&previous).unwrap().sheet(0).value(0,0), Value::Number(11.0));
@@ -1984,16 +2025,21 @@ fn load_diag_close_button_and_window_open_dismiss_modal() {
 
 #[test]
 fn actual_external_3d_fixture_opens_cleanly_without_compatibility_warning() {
+    let env = crate::test_env::TestEnv::new("external-3d");
     let mut app = app();
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../core/tests/fixtures/c11_external_3d.xlsx");
-    app.open_path(fixture);
+    let copy = env.path("external-3d.xlsx");
+    std::fs::copy(&fixture, &copy).unwrap();
+    app.open_path(copy.clone());
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline && (app.tasks.busy || app.tasks.open_rx.is_some()) {
         app.poll_open();
         std::thread::sleep(Duration::from_millis(20));
     }
     app.poll_open();
+    assert!(!app.tasks.busy && app.tasks.open_rx.is_none());
+    assert_eq!(app.wb.path.as_ref(), Some(&copy));
     assert!(!app.doc.load.show_load_diag, "原生支持外部三维引用后不应再弹加载诊断警告");
     assert!(app.doc.load.load_diag.is_none(), "c11_external_3d.xlsx 应完整加载无警告：{:?}", app.doc.load.load_diag);
     let cell = app.wb.sheets[0].get(0, 0).expect("fixture A1");
@@ -7822,6 +7868,8 @@ fn close_tab_and_window_with_nan_chart_converge_in_single_save() {
     sheetcore::xlsx::save_atomic(&path, &seed).unwrap();
 
     // Case A: Tab close with a newly inserted NaN-bearing Combo chart converges in exactly 1 save.
+    let initial = document_tasks::save_dispatches_for_test();
+    let save_starts = || document_tasks::save_dispatches_for_test() - initial;
     let mut app_tab = app();
     app_tab.app.autosave = false;
     app_tab.wb = sheetcore::xlsx::load(&path).unwrap();
@@ -7864,27 +7912,22 @@ fn close_tab_and_window_with_nan_chart_converge_in_single_save() {
     let _ = ctx.run(enter, |ctx| app_tab.tab_close_confirm_dialog(ctx));
     assert!(app_tab.has_pending_save(), "confirming Save should start background save");
 
-    let mut save_starts = usize::from(app_tab.tasks.saving.is_some());
-    let mut was_saving = app_tab.tasks.saving.is_some();
     let deadline = Instant::now() + Duration::from_secs(15);
     while app_tab.workspace.has_open_workbook && Instant::now() < deadline {
         app_tab.poll_save();
         app_tab.advance_save_and_exit(&ctx);
-        let now_saving = app_tab.tasks.saving.is_some();
-        if now_saving && !was_saving {
-            save_starts += 1;
-        }
-        was_saving = now_saving;
-        assert!(save_starts <= 2, "tab close must not enter an infinite save loop");
+        assert!(save_starts() <= 2, "tab close must not enter an infinite save loop");
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(!app_tab.workspace.has_open_workbook, "tab must close cleanly after saving NaN chart");
-    assert_eq!(save_starts, 1, "NaN chart tab close must converge in exactly 1 save");
+    assert_eq!(save_starts(), 1, "NaN chart tab close must converge in exactly 1 save");
     assert!(app_tab.workspace.close_save_error.is_none());
     let reloaded_a = sheetcore::xlsx::load(&path).unwrap();
     assert_eq!(reloaded_a.sheets[0].charts.len(), 1);
 
     // Case B: Window close with a second NaN-bearing chart converges in 1 save and emits ViewportCommand::Close.
+    let initial = document_tasks::save_dispatches_for_test();
+    let win_save_starts = || document_tasks::save_dispatches_for_test() - initial;
     let mut app_win = app();
     app_win.app.autosave = false;
     app_win.wb = reloaded_a;
@@ -7932,8 +7975,6 @@ fn close_tab_and_window_with_nan_chart_converge_in_single_save() {
     let _ = ctx.run(enter_win, |ctx| app_win.tab_close_confirm_dialog(ctx));
     assert!(app_win.has_pending_save());
 
-    let mut win_save_starts = usize::from(app_win.tasks.saving.is_some());
-    let mut win_was_saving = app_win.tasks.saving.is_some();
     let mut closed = false;
     let deadline = Instant::now() + Duration::from_secs(15);
     while !closed && Instant::now() < deadline {
@@ -7942,16 +7983,11 @@ fn close_tab_and_window_with_nan_chart_converge_in_single_save() {
         closed = frame.viewport_output[&egui::ViewportId::ROOT]
             .commands
             .contains(&egui::ViewportCommand::Close);
-        let now_saving = app_win.tasks.saving.is_some();
-        if now_saving && !win_was_saving {
-            win_save_starts += 1;
-        }
-        win_was_saving = now_saving;
-        assert!(win_save_starts <= 2, "window close must not enter an infinite save loop");
+        assert!(win_save_starts() <= 2, "window close must not enter an infinite save loop");
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(closed, "window close must emit ViewportCommand::Close after saving NaN chart");
-    assert_eq!(win_save_starts, 1, "NaN chart window close must converge in exactly 1 save");
+    assert_eq!(win_save_starts(), 1, "NaN chart window close must converge in exactly 1 save");
     assert!(!app_win.wb.dirty);
     assert!(!app_win.wb.sheets[0].charts_dirty);
     assert!(app_win.workspace.close_save_error.is_none());

@@ -3552,8 +3552,8 @@ mod tests {
 
     #[test]
     fn round_trips_values_and_style_through_xls() {
-        let dir = std::env::temp_dir().join("sc_xls_write");
-        let _ = std::fs::create_dir_all(&dir);
+        let workspace = tempfile::tempdir().unwrap();
+        let dir = workspace.path();
         let p = dir.join("t.xls");
         write(&p, &sample()).unwrap();
         let back = crate::xlsx::load(&p).unwrap();
@@ -3708,8 +3708,8 @@ mod tests {
             value: Value::Number(3.0),
             formula: Some("=1+2".into()),
         });
-        let dir = std::env::temp_dir().join("sc_xls_write");
-        let _ = std::fs::create_dir_all(&dir);
+        let workspace = tempfile::tempdir().unwrap();
+        let dir = workspace.path();
         let p = dir.join("f.xls");
         write(&p, &wb).unwrap();
 

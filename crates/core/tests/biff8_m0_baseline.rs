@@ -261,6 +261,18 @@ struct BaselineRow {
     detail: String,
 }
 
+// The two-round cases edit literal cells in the first sheet. Read these values
+// back from disk independently of the receipt installed in the working copy.
+fn verify_saved_inputs(path: &Path, expected: &sheetcore::Workbook) {
+    let actual = xlsx::load_diag(path).unwrap().0;
+    for (pos, cell) in expected.sheet(0).iter() {
+        if cell.formula.is_none() && matches!(cell.value, Value::Number(_) | Value::Text(_)) {
+            assert_eq!(actual.sheet(0).value(pos.row, pos.col), cell.value,
+                       "saved input differs at {pos:?}");
+        }
+    }
+}
+
 fn try_pure_cellan_edit(
     src_fixture: &Path,
     edit: impl FnOnce(&mut sheetcore::Workbook),
@@ -282,20 +294,28 @@ fn try_pure_cellan_edit(
         Ok(receipt) => {
             receipt.apply_to(&mut wb);
             if let Some(edit2) = second_edit {
+                let first_bytes = std::fs::read(&work).unwrap();
+                verify_saved_inputs(&work, &wb);
+                let first = wb.clone();
                 edit2(&mut wb);
                 match xlsx::save_atomic_with_receipt(&work, &wb) {
-                    Ok(_) => (
-                        if used_biff_source {
-                            "PURE_CELLAN_PATCH_2X_OK"
-                        } else {
-                            "PURE_CELLAN_REBUILD_2X_OK"
-                        },
-                        format!("fatal_diag={}", diag.has_fatal()),
-                    ),
-                    Err(e2) => (
-                        "SECOND_SAVE_REJECTED",
-                        format!("1st ok, 2nd err: {e2:#}"),
-                    ),
+                    Ok(_) => {
+                        verify_saved_inputs(&work, &wb);
+                        (
+                            if used_biff_source {
+                                "PURE_CELLAN_PATCH_2X_OK"
+                            } else {
+                                "PURE_CELLAN_REBUILD_2X_OK"
+                            },
+                            format!("fatal_diag={}", diag.has_fatal()),
+                        )
+                    }
+                    Err(e2) => {
+                        assert_eq!(std::fs::read(&work).unwrap(), first_bytes,
+                                   "a second rejection must preserve the first successful bytes");
+                        verify_saved_inputs(&work, &first);
+                        ("SECOND_SAVE_REJECTED", format!("1st ok, 2nd err: {e2:#}"))
+                    }
                 }
             } else {
                 (
@@ -691,5 +711,37 @@ fn m0_host_baseline_wps_primary_and_excel_aux() {
                 eprintln!("[M0 COM-ASSISTED OPEN_ERR] {name} => {e:#}");
             }
         }
+    }
+}
+
+
+#[test]
+fn two_save_rejection_uses_the_first_successful_bytes() {
+    fn edit(b: &mut sheetcore::Workbook, row: u32, v: f64) {
+        b.sheet_mut(0).set(row, 0, Cell { value: Value::Number(v), formula: None });
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("rounds.xls");
+    let mut wb = sheetcore::Workbook::new_blank();
+    edit(&mut wb, 0, 11.);
+    sheetcore::xls_write::write(&path, &wb).unwrap();
+    let seed = std::fs::read(&path).unwrap();
+    for (r1, r2, expectation) in [(65_536, 0, "first"), (0, 65_536, "second"), (0, 0, "both")] {
+        let mut ran_second = false;
+        let (result, detail) = try_pure_cellan_edit(
+            &path, |b| edit(b, r1, 22.),
+            Some(|b: &mut sheetcore::Workbook| {
+                ran_second = true;
+                assert_eq!(b.sheet(0).value(0, 0), Value::Number(22.));
+                edit(b, r2, 33.);
+            }),
+        );
+        assert_eq!(ran_second, expectation != "first");
+        match expectation {
+            "first" => assert_eq!(result, "REJECTED_ORIGINAL_PROTECTED", "{detail}"),
+            "second" => assert_eq!(result, "SECOND_SAVE_REJECTED", "{detail}"),
+            _ => assert_eq!(result, "PURE_CELLAN_REBUILD_2X_OK", "{detail}"),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), seed);
     }
 }

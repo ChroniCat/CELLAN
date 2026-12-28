@@ -95,12 +95,6 @@ fn settle_diagnostics(app: &mut SheetApp, ctx: &egui::Context, timeout_s: u64) -
     (ui_spawn_ms, ms(t_start.elapsed()), app.caches.error_marks.len(), app.caches.cycles.len())
 }
 
-fn ensure_probe_temp_dir() -> PathBuf {
-    let dir = PathBuf::from(r"D:\cellan-perf-work\temp\app_probe");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
-}
-
 fn build_scaled_xls_fixtures(tmp_dir: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     let fixtures_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -118,9 +112,27 @@ fn build_scaled_xls_fixtures(tmp_dir: &Path) -> Vec<(String, PathBuf)> {
         out.push(("fixture_features.xls".into(), feat_xls));
     }
 
+    out.push(("generated_scaled_15k.xls".into(), build_15k_xls(tmp_dir).expect("new 15k sample")));
+    let source = Path::new(r"D:\CELLAN-acceptance\绩效大表-5月(1).xlsx");
+    match convert_probe_xlsx(source, tmp_dir) {
+        Ok(path) => out.push(("converted_jixiao.xls".into(), path)),
+        Err(error) => eprintln!("[JIXIAO-TO-XLS] unavailable, no measurement: {error:#}"),
+    }
+    out
+}
+
+fn convert_probe_xlsx(source: &Path, tmp_dir: &Path) -> anyhow::Result<PathBuf> {
+    let (wb, diag) = sheetcore::xlsx::load_diag(source)?;
+    anyhow::ensure!(!diag.has_fatal(), "incomplete input");
+    let path = tmp_dir.join("app_probe_jixiao.xls");
+    sheetcore::xls_write::write(&path, &wb)?;
+    Ok(path)
+}
+
+fn build_15k_xls(tmp_dir: &Path) -> anyhow::Result<PathBuf> {
     // Generate a realistic 15,000-row x 12-col .xls with strings, numbers, styles, and formulas.
     let scaled_xls = tmp_dir.join("app_probe_scaled_15k.xls");
-    if !scaled_xls.exists() {
+    {
         let mut wb = Workbook::new_blank();
         wb.sheets[0].name = "Ledger15k".into();
         let mut hdr_st = wb.styles.get(0).clone();
@@ -166,24 +178,29 @@ fn build_scaled_xls_fixtures(tmp_dir: &Path) -> Vec<(String, PathBuf)> {
             }
         }
         wb.sheets[0].freeze = Some((1, 2));
-        let _ = sheetcore::xls_write::write(&scaled_xls, &wb);
+        sheetcore::xls_write::write(&scaled_xls, &wb)?;
     }
-    if scaled_xls.exists() {
-        out.push(("generated_scaled_15k.xls".into(), scaled_xls));
-    }
+    Ok(scaled_xls)
+}
 
-    // Convert 绩效大表-5月(1).xlsx -> .xls for real-world BIFF8 app-layer profiling
-    let jixiao_xlsx = PathBuf::from(r"D:\CELLAN-acceptance\绩效大表-5月(1).xlsx");
-    let jixiao_xls = tmp_dir.join("app_probe_jixiao.xls");
-    if !jixiao_xls.exists() && jixiao_xlsx.exists() {
-        if let Ok((wb, _)) = sheetcore::xlsx::load_diag(&jixiao_xlsx) {
-            let _ = sheetcore::xls_write::write(&jixiao_xls, &wb);
+fn build_drilldown_xls(tmp_dir: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
+    let xls_15k = build_15k_xls(tmp_dir)?;
+    let xls_50k = tmp_dir.join("app_probe_scaled_50k.xls");
+    {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Ledger50k".into();
+        for r in 0..50_000u32 {
+            let sh = &mut wb.sheets[0];
+            sh.set(r, 0, Cell { value: Value::Text(format!("ORD-{r:06}").into()), formula: None });
+            sh.set(r, 1, Cell { value: Value::Text(format!("Dept-{}", r % 12).into()), formula: None });
+            sh.set(r, 2, Cell { value: Value::Number((r % 500) as f64), formula: None });
+            sh.set(r, 3, Cell { value: Value::Number((r * 13 % 1000) as f64 + 0.5), formula: None });
+            sh.set(r, 4, Cell { value: Value::Number(((r % 500) * (r * 13 % 1000)) as f64), formula: None });
+            sh.set(r, 5, Cell { value: Value::Text(format!("明细行 {r}").into()), formula: None });
         }
+        sheetcore::xls_write::write(&xls_50k, &wb)?;
     }
-    if jixiao_xls.exists() {
-        out.push(("converted_jixiao.xls".into(), jixiao_xls));
-    }
-    out
+    Ok((xls_15k, xls_50k))
 }
 
 fn profile_workbook(label: &str, path: &Path, tmp_dir: &Path, deep: bool) {
@@ -834,8 +851,6 @@ fn profile_workbook(label: &str, path: &Path, tmp_dir: &Path, deep: bool) {
         .collect();
     let app_save_path = tmp_dir.join(format!("save_app_{safe_label}.{ext}"));
     let core_save_path = tmp_dir.join(format!("save_core_{safe_label}.{ext}"));
-    let _ = std::fs::remove_file(&app_save_path);
-    let _ = std::fs::remove_file(&core_save_path);
 
     // Mark dirty and measure UI-thread audit prep + start_save + background completion
     app.wb.dirty = true;
@@ -871,7 +886,8 @@ fn profile_workbook(label: &str, path: &Path, tmp_dir: &Path, deep: bool) {
         std::thread::sleep(Duration::from_millis(2));
     }
     let app_save_total_ms = ms(t_start_save.elapsed());
-    let reported_save_ms = app.tasks.last_save_ms.unwrap_or(0);
+    assert!(app.tasks.saving.is_none() && app_save_path.is_file(), "no save for {label}: {}", app.status);
+    let reported_save_ms = app.tasks.last_save_ms.expect("save receipt");
 
     // Direct core save comparison
     let t_core_save = Instant::now();
@@ -891,16 +907,14 @@ fn profile_workbook(label: &str, path: &Path, tmp_dir: &Path, deep: bool) {
             audit_prep_ui_ms + start_save_ui_ms,
         ),
     }
-    let _ = std::fs::remove_file(&app_save_path);
-    let _ = std::fs::remove_file(&core_save_path);
 }
 
 #[test]
 #[ignore = "Phase 1 app-layer performance profiling probe"]
 fn perf_app_probe() {
-    let _env = crate::test_env::TestEnv::new("perf-app-probe");
+    let env = crate::test_env::TestEnv::new("perf-app-probe");
     crate::clear_test_clipboard();
-    let tmp_dir = ensure_probe_temp_dir();
+    let tmp_dir = env.root().to_owned();
 
     // Cold SheetApp::new_with_context measurement
     let t_init = Instant::now();
@@ -953,9 +967,9 @@ fn open_and_settle(path: &Path) -> (egui::Context, Box<SheetApp>) {
 #[test]
 #[ignore = "Phase 1 targeted drilldown of app-layer bottlenecks"]
 fn perf_app_probe_drilldown() {
-    let _env = crate::test_env::TestEnv::new("perf-app-drilldown");
+    let env = crate::test_env::TestEnv::new("perf-app-drilldown");
     crate::clear_test_clipboard();
-    let tmp_dir = ensure_probe_temp_dir();
+    let tmp_dir = env.root().to_owned();
 
     // =========================================================================
     // DRILLDOWN 1: FIRST-FRAME (43-68ms), install_fonts rebuild, & ZOOM breakdown
@@ -1045,22 +1059,7 @@ fn perf_app_probe_drilldown() {
     // =========================================================================
     println!("\n=== DRILLDOWN 2: .XLS OPEN DISPATCH (UI-THREAD needs_password) ===");
     {
-        let xls_15k = tmp_dir.join("app_probe_scaled_15k.xls");
-        let xls_50k = tmp_dir.join("app_probe_scaled_50k.xls");
-        if !xls_50k.exists() {
-            let mut wb = Workbook::new_blank();
-            wb.sheets[0].name = "Ledger50k".into();
-            for r in 0..50_000u32 {
-                let sh = &mut wb.sheets[0];
-                sh.set(r, 0, Cell { value: Value::Text(format!("ORD-{r:06}").into()), formula: None });
-                sh.set(r, 1, Cell { value: Value::Text(format!("Dept-{}", r % 12).into()), formula: None });
-                sh.set(r, 2, Cell { value: Value::Number((r % 500) as f64), formula: None });
-                sh.set(r, 3, Cell { value: Value::Number((r * 13 % 1000) as f64 + 0.5), formula: None });
-                sh.set(r, 4, Cell { value: Value::Number(((r % 500) * (r * 13 % 1000)) as f64), formula: None });
-                sh.set(r, 5, Cell { value: Value::Text(format!("明细行 {r}").into()), formula: None });
-            }
-            let _ = sheetcore::xls_write::write(&xls_50k, &wb);
-        }
+        let (xls_15k, xls_50k) = build_drilldown_xls(&tmp_dir).expect("new drilldown samples");
         for (tag, p) in [
             ("15k.xls", xls_15k.as_path()),
             ("50k.xls", xls_50k.as_path()),
@@ -1087,11 +1086,8 @@ fn perf_app_probe_drilldown() {
         }
         // Check why jixiao -> xls failed
         let jixiao_xlsx = Path::new(r"D:\CELLAN-acceptance\绩效大表-5月(1).xlsx");
-        let jixiao_xls = tmp_dir.join("app_probe_jixiao.xls");
-        if let Ok((wb, _)) = sheetcore::xlsx::load_diag(jixiao_xlsx) {
-            let res = sheetcore::xls_write::write(&jixiao_xls, &wb);
-            println!("  [JIXIAO-TO-XLS] write_result={:?}", res.err().map(|e| format!("{e:#}")));
-        }
+        let result = convert_probe_xlsx(jixiao_xlsx, &tmp_dir);
+        println!("  [JIXIAO-TO-XLS] write_result={:?}", result.err().map(|e| format!("{e:#}")));
     }
 
     // =========================================================================
@@ -1162,9 +1158,6 @@ fn perf_app_probe_drilldown() {
         let p_with_audit = tmp_dir.join(format!("dd_withaudit_{safe_label}.xlsx"));
         let p_app1 = tmp_dir.join(format!("dd_app1_{safe_label}.xlsx"));
         let p_app2 = tmp_dir.join(format!("dd_app2_{safe_label}.xlsx"));
-        for f in [&p_no_audit, &p_with_audit, &p_app1, &p_app2] {
-            let _ = std::fs::remove_file(f);
-        }
 
         // Micro-time each worker step directly!
         let mut snap = app.wb.clone();
@@ -1220,7 +1213,7 @@ fn perf_app_probe_drilldown() {
         drop(snap2);
 
         let t_save_audit = Instant::now();
-        let _ = sheetcore::xlsx::save_atomic(&p_with_audit, &snap);
+        sheetcore::xlsx::save_atomic(&p_with_audit, &snap).expect("write current audit sample");
         let save_with_audit_ms = ms(t_save_audit.elapsed());
 
         let t_ver = Instant::now();
@@ -1259,7 +1252,8 @@ fn perf_app_probe_drilldown() {
                 }
             }
             let bg_ms = ms(t_ss.elapsed());
-            let rep = app.tasks.last_save_ms.unwrap_or(0);
+            assert!(app.tasks.saving.is_none() && dst.is_file(), "no save for {label}: {}", app.status);
+            let rep = app.tasks.last_save_ms.expect("save receipt");
             (ap_ms, ss_ms, bg_ms, rep)
         };
 
@@ -1278,9 +1272,6 @@ fn perf_app_probe_drilldown() {
         println!(
             "    app_save1(first/enable): ui_prep={ap1:.2}ms ui_start={ss1:.2}ms bg_total={bg1:.2}ms(rep={rep1}ms) | app_save2(steady): ui_prep={ap2:.2}ms ui_start={ss2:.2}ms bg_total={bg2:.2}ms(rep={rep2}ms)"
         );
-        for f in [&p_no_audit, &p_with_audit, &p_app1, &p_app2] {
-            let _ = std::fs::remove_file(f);
-        }
     }
 
     // =========================================================================
@@ -2464,4 +2455,64 @@ fn goto_blanks_protected_sheet_edit_blocked_cache_dv_index_and_outline_covers() 
     assert!(app.wb.sheet(0).hidden_rows_user.covers_range(0, 10_000));
     assert!(!app.wb.sheet(0).hidden_rows_user.covers_range(0, 10_001));
     let _ = run_grid_only_frame(&mut app, &ctx);
+}
+
+#[test]
+fn standalone_drilldown_materializes_15k_and_50k_without_previous_probe() {
+    let env = crate::test_env::TestEnv::new("standalone-drilldown");
+    let (small, large) = build_drilldown_xls(env.root()).unwrap();
+    assert_ne!(small, large);
+    for (path, sheet, row, id) in [
+        (small, "Ledger15k", 15_000u32, "ORD-015000"),
+        (large, "Ledger50k", 49_999, "ORD-049999"),
+    ] {
+        assert!(path.starts_with(env.root()));
+        let (book, _) = sheetcore::xlsx::load_diag(&path).unwrap();
+        assert!(sheetcore::crypto::has_magic(&path, &[0xd0, 0xcf, 0x11, 0xe0]));
+        assert_eq!(book.sheets[0].name.as_str(), sheet);
+        assert_eq!(book.sheets[0].get(row, 0).unwrap().value, Value::Text(id.into()));
+        assert!(book.sheets[0].get(row + 1, 0).is_none());
+    }
+}
+
+#[test]
+fn converted_probe_cannot_reuse_a_prior_success_or_failure_by_filename() {
+    let env = crate::test_env::TestEnv::new("conversion-source");
+    let source = env.path("in.xlsx");
+    let mut paths = Vec::new();
+    for (attempt, value) in [41.0, 73.0].into_iter().enumerate() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(value), formula: None });
+        sheetcore::xlsx::save_atomic(&source, &wb).unwrap();
+        let run = env.path(&format!("r{attempt}"));
+        std::fs::create_dir_all(&run).unwrap();
+        let original = std::fs::read(&source).unwrap();
+        let result = convert_probe_xlsx(&source, &run).unwrap();
+        assert!(result.starts_with(&run));
+        let converted = sheetcore::xlsx::load_diag(&result).unwrap().0;
+        assert!(sheetcore::crypto::has_magic(&result, &[0xd0, 0xcf, 0x11, 0xe0]));
+        assert_eq!(converted.sheets[0].get(0, 0).unwrap().value, Value::Number(value));
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        paths.push((run, result));
+    }
+    let (run, last) = paths.pop().unwrap();
+    let mut changed = Workbook::new_blank();
+    changed.sheets[0].set(0, 0, Cell { value: Value::Number(89.0), formula: None });
+    sheetcore::xlsx::save_atomic(&source, &changed).unwrap();
+    assert_eq!(convert_probe_xlsx(&source, &run).unwrap(), last);
+    assert_eq!(sheetcore::xlsx::load(&last).unwrap().sheet(0).value(0, 0), Value::Number(89.0));
+    let previous = std::fs::read(&last).unwrap();
+    // The exact output name from the previous conversion still exists.
+    std::fs::write(&source, b"synthetic failure").unwrap();
+    assert!(convert_probe_xlsx(&source, &run).is_err());
+    assert_eq!(std::fs::read(&last).unwrap(), previous);
+    assert_eq!(std::fs::read(&source).unwrap(), b"synthetic failure");
+    std::fs::remove_file(&source).unwrap();
+    assert!(convert_probe_xlsx(&source, &run).is_err());
+    assert_eq!(std::fs::read(&last).unwrap(), previous);
+    let blocked = env.path("not-a-directory");
+    std::fs::write(&blocked, b"keep").unwrap();
+    sheetcore::xlsx::save_atomic(&source, &Workbook::new_blank()).unwrap();
+    assert!(convert_probe_xlsx(&source, &blocked).is_err());
+    assert_eq!(std::fs::read(&blocked).unwrap(), b"keep");
 }

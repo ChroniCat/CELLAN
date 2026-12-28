@@ -94,7 +94,8 @@ fn priority_wins_over_xml_order_and_stop_if_true_is_global() {
 
 #[test]
 fn save_roundtrip_keeps_priority_and_cfvo_types() {
-    let tmp = std::env::temp_dir().join("sc_c17_roundtrip.xlsx");
+    let workspace = tempfile::tempdir().unwrap();
+    let tmp = workspace.path().join("sc_c17_roundtrip.xlsx");
     let _ = std::fs::remove_file(&tmp);
     let wb = sheetcore::xlsx::load(&fixture()).expect("加载夹具");
     sheetcore::xlsx::save(&tmp, &wb).expect("保存");

@@ -6,13 +6,6 @@
 use sheetcore::model::{Cell, Value, Workbook};
 use std::path::{Path, PathBuf};
 
-fn tmpdir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join("sheet_xlinks").join(name);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 fn cell(v: Value, f: Option<&str>) -> Cell {
     Cell { value: v, formula: f.map(|s| s.into()) }
 }
@@ -134,9 +127,10 @@ fn value(wb: &Workbook, r: u32) -> String {
 
 #[test]
 fn reads_links_and_evaluates_from_cache() {
-    let dir = tmpdir("cache");
-    let src = make_source(&dir);
-    let main = make_main(&dir, true);
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
+    let src = make_source(dir);
+    let main = make_main(dir, true);
     // 缓存路径不依赖源文件：删掉也能算
     let _ = std::fs::remove_file(&src);
 
@@ -167,9 +161,10 @@ fn reads_links_and_evaluates_from_cache() {
 
 #[test]
 fn refresh_reads_source_and_writes_cache_back() {
-    let dir = tmpdir("refresh");
-    let _src = make_source(&dir);
-    let main = make_main(&dir, false);
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
+    let _src = make_source(dir);
+    let main = make_main(dir, false);
     let out = dir.join("汇总_刷新.xlsx");
 
     let mut wb = sheetcore::xlsx::load(&main).expect("读入");
@@ -208,9 +203,10 @@ fn refresh_reads_source_and_writes_cache_back() {
 
 #[test]
 fn missing_source_keeps_file_cache() {
-    let dir = tmpdir("missing");
-    let _ = make_source(&dir);
-    let main = make_main(&dir, true);
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
+    let _ = make_source(dir);
+    let main = make_main(dir, true);
     let _ = std::fs::remove_file(dir.join("预算.xlsx"));
 
     let mut wb = sheetcore::xlsx::load(&main).expect("读入");
@@ -226,9 +222,10 @@ fn missing_source_keeps_file_cache() {
 #[test]
 fn untouched_file_keeps_link_parts() {
     // 不刷新就存盘：externalLink 部件字节不变
-    let dir = tmpdir("untouched");
-    let _ = make_source(&dir);
-    let main = make_main(&dir, true);
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
+    let _ = make_source(dir);
+    let main = make_main(dir, true);
     let out = dir.join("汇总_原样.xlsx");
     let before = part(&main, "xl/externalLinks/externalLink1.xml");
 
@@ -244,8 +241,9 @@ fn untouched_file_keeps_link_parts() {
 }
 #[test]
 fn typed_formula_creates_link_and_parts() {
-    let dir = tmpdir("typed");
-    let _ = make_source(&dir);
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
+    let _ = make_source(dir);
     let path = dir.join("手输.xlsx");
 
     let mut wb = Workbook::new_blank();
@@ -302,7 +300,8 @@ fn typed_formula_creates_link_and_parts() {
 
 #[test]
 fn external_three_d_range_lookup_defined_names_refresh_and_break_link() {
-    let dir = tmpdir("ext3d_all");
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
     let src_path = dir.join("预算.xlsx");
     let aux_path = dir.join("汇率.xlsx");
 
@@ -422,7 +421,8 @@ fn external_three_d_range_lookup_defined_names_refresh_and_break_link() {
 
 #[test]
 fn large_external_source_only_persists_referenced_cells_and_never_bloats_or_false_dirties() {
-    let dir = tmpdir("no_bloat");
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
     let src_path = dir.join("大型底表.xlsx");
     let mut src = Workbook::new_blank();
     src.sheets[0].name = "汇总".into();

@@ -33,7 +33,8 @@ fn names_survive_save_and_load() {
     wb.names_dirty = true;
     wb.sheets[0].set(0, 1, Cell { value: Value::Empty, formula: Some("=A1*税率".into()) });
     recalc_all(&mut wb);
-    let p = std::env::temp_dir().join("sc_ui28_names.xlsx");
+    let workspace = tempfile::tempdir().unwrap();
+    let p = workspace.path().join("sc_ui28_names.xlsx");
     let _ = std::fs::remove_file(&p);
     sheetcore::xlsx::save(&p, &wb).unwrap();
     {

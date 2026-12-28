@@ -2156,6 +2156,7 @@ mod tests {
                 status: String::new(),
                 doc,
                 probes: ProbeState {
+                    _test_env: None,
                     reveal_probe_selection: false,
                     dump_once: false,
                     dump_accum: String::new(),

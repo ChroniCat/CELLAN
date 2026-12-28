@@ -89,7 +89,8 @@ fn axis_format_and_scatter_x_survive_a_normal_save() {
     st.bold = true;
     let id = wb.styles.intern(st);
     wb.sheets[0].set_style(1, 1, id);
-    let out = std::env::temp_dir().join("sc_c19_axes_rt.xlsx");
+    let workspace = tempfile::tempdir().unwrap();
+    let out = workspace.path().join("sc_c19_axes_rt.xlsx");
     let _ = std::fs::remove_file(&out);
     sheetcore::xlsx::save(&out, &wb).expect("保存");
     let pct = sheetcore::charts::load_charts(&out, "进度").expect("读回进度");
@@ -100,7 +101,8 @@ fn axis_format_and_scatter_x_survive_a_normal_save() {
 
 #[test]
 fn writer_keeps_axis_number_format() {
-    let work = std::env::temp_dir().join("sc_c19_axes_write.xlsx");
+    let workspace = tempfile::tempdir().unwrap();
+    let work = workspace.path().join("sc_c19_axes_write.xlsx");
     let _ = std::fs::remove_file(&work);
     std::fs::copy(fixture(), &work).unwrap();
     let wb = sheetcore::xlsx::load(&work).expect("加载");

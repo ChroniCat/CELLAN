@@ -1773,4 +1773,7 @@ pub(crate) struct ProbeState {
     pub(crate) shot_path: Option<PathBuf>,
     pub(crate) shot_frames: u32,
     pub(crate) shot_sent: bool,
+    // ProbeState 最后析构，所有文档和后台组件都先释放。
+    #[cfg(test)]
+    pub(crate) _test_env: Option<crate::test_env::TestEnv>,
 }

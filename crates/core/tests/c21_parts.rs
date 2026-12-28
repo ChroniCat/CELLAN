@@ -43,7 +43,8 @@ fn threaded_comment_parts_survive_editing_a_normal_cell() {
     st.format = "0.000".to_string();
     let id = wb.styles.intern(st);
     wb.sheets[0].set_style(0, 1, id);
-    let tmp = std::env::temp_dir().join("sc_c21_threaded.xlsx");
+    let workspace = tempfile::tempdir().unwrap();
+    let tmp = workspace.path().join("sc_c21_threaded.xlsx");
     let _ = std::fs::remove_file(&tmp);
     sheetcore::xlsx::save(&tmp, &wb).expect("保存");
 
@@ -66,10 +67,11 @@ fn threaded_comment_parts_survive_editing_a_normal_cell() {
 fn query_table_and_custom_xml_survive_editing_a_normal_cell() {
     // 先拿一份干净工作簿，挂上本应用生成的查询表与自定义 XML 部件
     let src = fixture("threaded_real.xlsx");
-    let tmp = std::env::temp_dir().join("sc_c21_query_in.xlsx");
+    let workspace = tempfile::tempdir().unwrap();
+    let tmp = workspace.path().join("sc_c21_query_in.xlsx");
     let _ = std::fs::remove_file(&tmp);
     std::fs::copy(&src, &tmp).unwrap();
-    let csv = std::env::temp_dir().join("sc_c21_query.csv");
+    let csv = workspace.path().join("sc_c21_query.csv");
     std::fs::write(&csv, "月份,金额
 1月,10
 2月,20
@@ -124,7 +126,7 @@ fn query_table_and_custom_xml_survive_editing_a_normal_cell() {
     st.italic = true;
     let id = wb.styles.intern(st);
     wb.sheets[0].set_style(0, 1, id);
-    let out = std::env::temp_dir().join("sc_c21_query_out.xlsx");
+    let out = workspace.path().join("sc_c21_query_out.xlsx");
     let _ = std::fs::remove_file(&out);
     sheetcore::xlsx::save(&out, &wb).expect("保存");
 
@@ -149,7 +151,8 @@ fn vba_project_survives_editing_a_normal_cell() {
     st.bold = !st.bold;
     let id = wb.styles.intern(st);
     wb.sheets[0].set_style(1, 1, id);
-    let tmp = std::env::temp_dir().join("sc_c21_macro.xlsm");
+    let workspace = tempfile::tempdir().unwrap();
+    let tmp = workspace.path().join("sc_c21_macro.xlsm");
     let _ = std::fs::remove_file(&tmp);
     sheetcore::xlsx::save(&tmp, &wb).expect("保存");
     let after = parts(&tmp);

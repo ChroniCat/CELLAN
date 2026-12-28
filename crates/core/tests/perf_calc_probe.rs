@@ -35,7 +35,37 @@ const XLSX_CORPUS: &[(&str, &str)] = &[
     ),
 ];
 
-const TEMP_DIR: &str = r"D:\cellan-perf-work\temp";
+fn with_roundtrip_pair(
+    parent: &Path,
+    stem: &str,
+    input: &Workbook,
+    before_write: impl FnOnce(&Path, &Path),
+    compare: impl FnOnce(&Workbook, &Workbook),
+) -> anyhow::Result<()> {
+    let round = tempfile::tempdir_in(parent)?;
+    let control = round.path().join(format!("{stem}.xlsx"));
+    let candidate = round.path().join(format!("{stem}.xls"));
+    before_write(&control, &candidate);
+    xlsx::save(&control, input)?;
+    let start = Instant::now();
+    xls_write::write(&candidate, input)?;
+    let write_ms = ms(start.elapsed());
+    let start = Instant::now();
+    let biff = xls_read::load(&candidate)?;
+    let read_ms = ms(start.elapsed());
+    let ooxml = xlsx::load(&control)?;
+    println!("\n>>> Round-tripped {stem}.xls: write={write_ms:.2}ms read={read_ms:.2}ms");
+    compare(&ooxml, &biff);
+    round.close()?;
+    Ok(())
+}
+
+fn benchmark_pair(stem: &str, input: &Workbook) {
+    with_roundtrip_pair(&std::env::temp_dir(), stem, input, |_, _| {}, |control, biff| {
+        benchmark_recalc_suite(&format!("{stem}.xls [BIFF8]"), biff);
+        benchmark_recalc_suite(&format!("{stem}.xlsx [OOXML control]"), control);
+    }).unwrap_or_else(|error| panic!("cannot compare this round of {stem}: {error:#}"));
+}
 
 fn ms(d: std::time::Duration) -> f64 {
     d.as_secs_f64() * 1000.0
@@ -343,7 +373,6 @@ fn probe_01_recalc_xlsx() {
 #[test]
 #[ignore]
 fn probe_02_recalc_xls() {
-    std::fs::create_dir_all(TEMP_DIR).ok();
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
 
     // 1) Real XLS fixtures
@@ -384,23 +413,7 @@ fn probe_02_recalc_xls() {
             sh.cf.blocks.clear(); // focus on calc/deps parity
         }
         wb_src.pivots.clear();
-        let dst_xls = PathBuf::from(TEMP_DIR).join("rt_perf_sheet_5m.xls");
-        let dst_xlsx = PathBuf::from(TEMP_DIR).join("rt_perf_sheet_5m.xlsx");
-        let _ = xlsx::save(&dst_xlsx, &wb_src);
-        let t0 = Instant::now();
-        match xls_write::write(&dst_xls, &wb_src) {
-            Ok(()) => {
-                let dt_w = ms(t0.elapsed());
-                let t1 = Instant::now();
-                let wb_xls = xls_read::load(&dst_xls).expect("load rt_perf_sheet_5m.xls");
-                let dt_r = ms(t1.elapsed());
-                println!("\n>>> Round-tripped rt_perf_sheet_5m.xls: write={dt_w:.2}ms read={dt_r:.2}ms");
-                benchmark_recalc_suite("rt_perf_sheet_5m.xls [BIFF8]", &wb_xls);
-                let wb_x = xlsx::load(&dst_xlsx).expect("load rt_perf_sheet_5m.xlsx");
-                benchmark_recalc_suite("rt_perf_sheet_5m.xlsx [OOXML control]", &wb_x);
-            }
-            Err(e) => println!("ERR writing rt_perf_sheet_5m.xls: {e}"),
-        }
+        benchmark_pair("rt_perf_sheet_5m", &wb_src);
     }
 
     // (b) 01_formula_engine heavy BIFF8-compatible formula sheets (~72k formulas!)
@@ -424,23 +437,7 @@ fn probe_02_recalc_xls() {
             }
         }
         formula::recalc_all_force(&mut wb_sub);
-        let dst_xls = PathBuf::from(TEMP_DIR).join("rt_01_heavy72k.xls");
-        let dst_xlsx = PathBuf::from(TEMP_DIR).join("rt_01_heavy72k.xlsx");
-        let _ = xlsx::save(&dst_xlsx, &wb_sub);
-        let t0 = Instant::now();
-        match xls_write::write(&dst_xls, &wb_sub) {
-            Ok(()) => {
-                let dt_w = ms(t0.elapsed());
-                let t1 = Instant::now();
-                let wb_xls = xls_read::load(&dst_xls).expect("load rt_01_heavy72k.xls");
-                let dt_r = ms(t1.elapsed());
-                println!("\n>>> Round-tripped rt_01_heavy72k.xls: write={dt_w:.2}ms read={dt_r:.2}ms");
-                benchmark_recalc_suite("rt_01_heavy72k.xls [BIFF8]", &wb_xls);
-                let wb_x = xlsx::load(&dst_xlsx).expect("load rt_01_heavy72k.xlsx");
-                benchmark_recalc_suite("rt_01_heavy72k.xlsx [OOXML control]", &wb_x);
-            }
-            Err(e) => println!("ERR writing rt_01_heavy72k.xls: {e}"),
-        }
+        benchmark_pair("rt_01_heavy72k", &wb_sub);
     }
 
     // (c) 03_data_pivots heavy BIFF8-compatible lookup/aggregate sheets (27k formulas + 15k tx rows)
@@ -466,23 +463,7 @@ fn probe_02_recalc_xls() {
             }
         }
         formula::recalc_all_force(&mut wb_sub);
-        let dst_xls = PathBuf::from(TEMP_DIR).join("rt_03_lookup27k.xls");
-        let dst_xlsx = PathBuf::from(TEMP_DIR).join("rt_03_lookup27k.xlsx");
-        let _ = xlsx::save(&dst_xlsx, &wb_sub);
-        let t0 = Instant::now();
-        match xls_write::write(&dst_xls, &wb_sub) {
-            Ok(()) => {
-                let dt_w = ms(t0.elapsed());
-                let t1 = Instant::now();
-                let wb_xls = xls_read::load(&dst_xls).expect("load rt_03_lookup27k.xls");
-                let dt_r = ms(t1.elapsed());
-                println!("\n>>> Round-tripped rt_03_lookup27k.xls: write={dt_w:.2}ms read={dt_r:.2}ms");
-                benchmark_recalc_suite("rt_03_lookup27k.xls [BIFF8]", &wb_xls);
-                let wb_x = xlsx::load(&dst_xlsx).expect("load rt_03_lookup27k.xlsx");
-                benchmark_recalc_suite("rt_03_lookup27k.xlsx [OOXML control]", &wb_x);
-            }
-            Err(e) => println!("ERR writing rt_03_lookup27k.xls: {e}"),
-        }
+        benchmark_pair("rt_03_lookup27k", &wb_sub);
     }
 }
 
@@ -1401,6 +1382,49 @@ fn probe_05_deep_dive() {
             }
             let dt_vp = ms(t0.elapsed());
             println!("    stats_cold={dt_cold:.2}ms vp(60x30)={dt_vp:.2}ms(hits={hits})");
+        }
+    }
+}
+
+#[test]
+fn paired_measurement_never_reads_the_previous_success() {
+    for stem in ["rt_perf_sheet_5m", "rt_01_heavy72k", "rt_03_lookup27k"] {
+        let r = tempfile::tempdir().unwrap();
+        let x = r.path().join(format!("{stem}.xlsx"));
+        let b = r.path().join(format!("{stem}.xls"));
+        let mut w = Workbook::new_blank();
+        let number = |v| sheetcore::Cell { value: sheetcore::Value::Number(v), formula: None };
+        w.sheets[0].set(0, 0, number(11.));
+        xlsx::save(&x, &w).unwrap();
+        xls_write::write(&b, &w).unwrap();
+        let old = (std::fs::read(&x).unwrap(), std::fs::read(&b).unwrap());
+        w.sheets[0].set(0, 0, number(22.));
+        for block in [None, Some("xlsx"), Some("xls")] {
+            let mut compared = 0;
+            let mut entered = false;
+            let ok = with_roundtrip_pair(r.path(), stem, &w, |ooxml, biff| {
+                entered = true;
+                assert_ne!(ooxml, x.as_path());
+                assert_ne!(biff, b.as_path());
+                assert_eq!(ooxml.parent(), biff.parent());
+                assert!(ooxml.starts_with(r.path()));
+                match block {
+                    Some("xlsx") => std::fs::create_dir(ooxml).unwrap(),
+                    Some("xls") => std::fs::create_dir(biff).unwrap(),
+                    _ => {}
+                }
+            }, |a, z| {
+                compared += 1;
+                for rec in [a, z] {
+                    assert_eq!(rec.sheet(0).value(0, 0), sheetcore::Value::Number(22.));
+                }
+            });
+            assert!(entered);
+            assert_eq!(ok.is_ok(), block.is_none(), "{stem} {block:?}");
+            assert_eq!(compared, usize::from(block.is_none()));
+            assert_eq!(std::fs::read(&x).unwrap(), old.0);
+            assert_eq!(std::fs::read(&b).unwrap(), old.1);
+            assert_eq!(std::fs::read_dir(r.path()).unwrap().count(), 2, "round cleaned");
         }
     }
 }

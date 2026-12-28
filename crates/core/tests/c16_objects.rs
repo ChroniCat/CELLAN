@@ -56,7 +56,8 @@ fn page_ops_emit_picture_chart_and_textbox() {
 #[test]
 fn pdf_embeds_images_and_object_text() {
     let wb = sheetcore::xlsx::load(&fixture()).expect("加载对象夹具");
-    let out_pdf = std::env::temp_dir().join("sc_c16_objects.pdf");
+    let workspace = tempfile::tempdir().unwrap();
+    let out_pdf = workspace.path().join("sc_c16_objects.pdf");
     let _ = std::fs::remove_file(&out_pdf);
     let n = print::export_pdf_from(&wb, 0, &out_pdf, &font(), Some(&fixture())).expect("导出");
     assert!(n >= 1);

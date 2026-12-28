@@ -46,7 +46,8 @@ fn chartex_parts_survive_a_normal_save() {
     st.bold = true;
     let id = wb.styles.intern(st);
     wb.sheets[0].set_style(0, 0, id);
-    let out = std::env::temp_dir().join("sc_c19_adv_rt.xlsx");
+    let workspace = tempfile::tempdir().unwrap();
+    let out = workspace.path().join("sc_c19_adv_rt.xlsx");
     let _ = std::fs::remove_file(&out);
     sheetcore::xlsx::save(&out, &wb).expect("保存");
     let read = |p: &Path, name: &str| -> Option<Vec<u8>> {
@@ -67,7 +68,8 @@ fn chartex_parts_survive_a_normal_save() {
 
 #[test]
 fn unsupported_chart_cannot_be_overwritten_by_2d() {
-    let work = std::env::temp_dir().join("sc_c19_adv_guard.xlsx");
+    let workspace = tempfile::tempdir().unwrap();
+    let work = workspace.path().join("sc_c19_adv_guard.xlsx");
     let _ = std::fs::remove_file(&work);
     std::fs::copy(fixture(), &work).unwrap();
     let charts = sheetcore::charts::load_charts(&work, "瀑布").expect("加载");

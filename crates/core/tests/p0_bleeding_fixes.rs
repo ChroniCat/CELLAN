@@ -103,8 +103,8 @@ fn p0_07_style_intern_derived_preserves_theme_pattern_and_quote() {
 
 #[test]
 fn p0_09_csv_preserves_long_ids_and_quoted_leading_zeros() {
-    let dir = std::env::temp_dir().join("cellan_p0_09_csv");
-    let _ = std::fs::create_dir_all(&dir);
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
     let path = dir.join("ids.csv");
     std::fs::write(
         &path,
@@ -320,8 +320,8 @@ fn p0_22_relocate_moved_rect_updates_absolute_and_relative_refs() {
 
 #[test]
 fn p0_27_autofilter_between_text_date_and_color_roundtrip() {
-    let dir = std::env::temp_dir().join("cellan_p0_27_filter");
-    let _ = std::fs::create_dir_all(&dir);
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
     let path = dir.join("af.xlsx");
 
     let mut wb = Workbook::new_blank();

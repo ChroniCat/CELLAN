@@ -10,7 +10,9 @@
 //!
 //! 需要探针变量的测试必须用 [`TestEnv::sc`] 显式设置（allowlist），Drop 时一并清掉。
 
+use std::cell::RefCell;
 use std::ffi::OsString;
+use std::rc::{Rc, Weak};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::MutexGuard;
@@ -29,7 +31,14 @@ pub fn bump_env_gen() {
 }
 
 /// 一次测试的隔离环境。存活期间 TEMP/TMP/LOCALAPPDATA 都指向它自己的目录。
-pub struct TestEnv {
+pub struct TestEnv(Rc<Profile>);
+
+thread_local! {
+    // 仅同一测试线程上的应用共享目录。弱引用不会把环境锁延长到线程退出。
+    static CURRENT: RefCell<Weak<Profile>> = const { RefCell::new(Weak::new()) };
+}
+
+struct Profile {
     root: PathBuf,
     base: PathBuf,
     saved: Vec<(&'static str, Option<OsString>)>,
@@ -61,7 +70,7 @@ pub fn run_root() -> PathBuf {
 fn sc_names() -> Vec<OsString> {
     std::env::vars_os()
         .map(|(k, _)| k)
-        .filter(|k| k.to_string_lossy().starts_with("SC_"))
+        .filter(|k| k.as_encoded_bytes().get(..3).is_some_and(|s| s.eq_ignore_ascii_case(b"SC_")))
         .collect()
 }
 
@@ -72,21 +81,29 @@ fn set_var(key: &str, value: &Path) {
 
 impl TestEnv {
     pub fn new(tag: &str) -> Self {
-        Self::building(crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()), tag)
+        assert!(CURRENT.with(|slot| slot.borrow().strong_count() == 0),
+                "drop the previous test applications and environment before creating {tag}");
+        Self::building(crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()), tag, Vec::new())
+    }
+
+    /// 在构造应用、读取偏好之前调用。没有显式守卫的旧测试也使用私有目录。
+    /// 同一个用例可有多个窗口，清理时必须等最后一个应用析构完成。
+    pub(crate) fn for_app() -> Self {
+        CURRENT.with(|slot| slot.borrow().upgrade()).map(Self)
+            .unwrap_or_else(|| Self::new("app"))
     }
 
     /// 用调用方已经持有的 `ENV_LOCK` 构造。测试要「先写哨兵值再构造守卫」时必须走这里：
     /// 先锁、再写、再把同一个 guard 交进来，中间没有放锁窗口，也就没有别的测试线程
     /// 插进来改 TEMP/TMP/LOCALAPPDATA 的竞态。
-    pub fn building(lock: MutexGuard<'static, ()>, tag: &str) -> Self {
+    fn building(
+        lock: MutexGuard<'static, ()>,
+        tag: &str,
+        extra: Vec<(String, Option<OsString>)>,
+    ) -> Self {
         let base = run_root();
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let safe: String = tag
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
-        let root = base.join(format!("{}-{}-{}", std::process::id(), n, safe));
-        std::fs::create_dir_all(root.join("profile"))
+        let root = new_directory(&base, "", tag);
+        std::fs::create_dir(root.join("profile"))
             .unwrap_or_else(|e| panic!("建测试目录失败 {}: {e}", root.display()));
 
         for key in sc_names() {
@@ -106,27 +123,29 @@ impl TestEnv {
         if std::env::var_os("SC_ENV_TRACE").is_some() {
             eprintln!("[env-new] {:?} root={} TEMP={:?}", std::thread::current().id(), root.display(), std::env::var_os("TEMP"));
         }
-        Self { root, base, saved, extra: Vec::new(), _lock: lock }
+        let profile = Rc::new(Profile { root, base, saved, extra, _lock: lock });
+        CURRENT.with(|slot| *slot.borrow_mut() = Rc::downgrade(&profile));
+        Self(profile)
     }
 
     /// 本次测试的根目录（TEMP/TMP 指向这里）
     pub fn root(&self) -> &Path {
-        &self.root
+        &self.0.root
     }
 
     /// 模拟 `%LOCALAPPDATA%` 的目录（recent.txt / ui.ini / views 都在这里）
     pub fn profile(&self) -> PathBuf {
-        self.root.join("profile")
+        self.0.root.join("profile")
     }
 
     pub fn path(&self, rel: &str) -> PathBuf {
-        self.root.join(rel)
+        self.0.root.join(rel)
     }
 
     /// 进入测试前的环境快照（测试要核对「Drop 后是否还原」，必须用这份，
     /// 不能在锁外自己读——锁外读到的可能是别的测试正在用的临时根）。
     pub fn entry_value(&self, key: &str) -> Option<OsString> {
-        self.extra.iter().find(|(k, _)| k == key).and_then(|(_, v)| v.clone())
+        self.0.extra.iter().find(|(k, _)| k == key).and_then(|(_, v)| v.clone())
     }
 
     /// 显式允许一个 `SC_*` 探针变量（只在本次测试期间有效，Drop 后不会残留）
@@ -138,24 +157,36 @@ impl TestEnv {
     }
 }
 
-/// 只求「互不覆盖」的测试夹具目录：不改进程环境变量，路径在 TEMP 下的
-/// `sheets-native-tests/`，按 pid + 序号 + 标签唯一。用于会生成工作簿/日志、
-/// 但不需要隔离 LOCALAPPDATA 的测试；固定目录名在两次测试进程并行时会互相踩。
+/// 只创建独立的夹具目录。调用方负责收尾，不改进程环境变量。
 pub fn scratch(tag: &str) -> PathBuf {
-    let base = run_root();
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    new_directory(&run_root(), "scratch-", tag)
+}
+
+fn new_directory(base: &Path, prefix: &str, tag: &str) -> PathBuf {
     let safe: String = tag
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    let dir = base.join(format!("scratch-{}-{}-{}", std::process::id(), n, safe));
-    std::fs::create_dir_all(&dir)
-        .unwrap_or_else(|e| panic!("建测试目录失败 {}: {e}", dir.display()));
-    dir
+    // A previous run may have terminated before cleanup. Even after PID reuse
+    // never adopt or clean another run's directory.
+    loop {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("{prefix}{}-{n}-{safe}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return dir,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("建测试目录失败 {}: {e}", dir.display()),
+        }
+    }
 }
 
-impl Drop for TestEnv {
+impl Drop for Profile {
     fn drop(&mut self) {
+        // 与保存回执分开的历史和审计写入仍属于本轮目录。
+        let history_done = crate::document_tasks::drain_async_legacy_timeline(
+            std::time::Duration::from_secs(30),
+        );
+        crate::audit_store::flush_background_watermarks();
         // 先还原「构造时看到的」（可能是测试自己写的哨兵），最后用 extra 覆盖成
         // 「进入测试前的原值」——顺序反了就会把进程留在哨兵路径上。
         for (key, value) in self.saved.iter() {
@@ -175,12 +206,11 @@ impl Drop for TestEnv {
             unsafe { std::env::remove_var(&key) };
         }
         bump_env_gen();
-        // Wait for any queued background watermark writes targeting this test profile before removal.
-        crate::audit_store::flush_background_watermarks();
         // 只删自己建的目录：必须是 base 的子路径，且不等于 base 本身。
-        if self.root.starts_with(&self.base) && self.root != self.base {
+        if history_done && self.root.starts_with(&self.base) && self.root != self.base {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+        assert!(history_done || std::thread::panicking(), "history worker stalled");
     }
 }
 
@@ -226,9 +256,7 @@ mod tests {
                 // SAFETY: 仍持有 ENV_LOCK
                 unsafe { std::env::set_var(k, v) };
             }
-            let mut e = TestEnv::building(guard, tag);
-            e.extra = self.saved.take().unwrap_or_default();
-            e
+            TestEnv::building(guard, tag, self.saved.take().unwrap_or_default())
         }
     }
 
@@ -312,7 +340,7 @@ mod tests {
     #[test]
     fn drop_only_removes_the_guard_own_directory() {
         let env = TestEnv::new("base-check");
-        let base = env.base.clone();
+        let base = env.0.base.clone();
         let root = env.root().to_path_buf();
         std::fs::create_dir_all(&base).unwrap();
         let marker = base.join("shared-marker.txt");
@@ -331,5 +359,71 @@ mod tests {
         let b = TestEnv::new("unique-b");
         assert_ne!(a_root, b.root());
         assert!(!a_root.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sc_probe_case_variants_cleared_on_entry_and_drop() {
+        let keys = ["TEMP", "TMP", "LOCALAPPDATA"];
+        let mut observed = Vec::new();
+        for key in ["SC_SAVE_AS", "Sc_Save_As", "sc_save_as"] {
+            let txn = EnvTxn::begin(&keys);
+            let before = keys.map(std::env::var_os);
+            // Windows keeps the original name spelling if only its value changes.
+            // SAFETY: EnvTxn holds ENV_LOCK until the guard takes ownership.
+            unsafe { std::env::remove_var("SC_SAVE_AS") };
+            txn.set(key, "never-run.xlsx");
+            let inherited = std::env::var_os("SC_SAVE_AS");
+            let env = txn.env("sc-case", &[]);
+            let entry = std::env::var_os("SC_SAVE_AS");
+            // Exercise Drop independently even when the entry filter succeeds.
+            // SAFETY: TestEnv still holds ENV_LOCK.
+            unsafe { std::env::remove_var(key) };
+            unsafe { std::env::set_var(key, "drop-only.xlsx") };
+            bump_env_gen();
+            drop(env);
+            let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let exit = std::env::var_os("SC_SAVE_AS");
+            let after = keys.map(std::env::var_os);
+            // Keep the old failing implementation from leaking this marker.
+            // SAFETY: the lock was reacquired before reading or clearing the residual value.
+            unsafe { std::env::remove_var("SC_SAVE_AS") };
+            bump_env_gen();
+            observed.push((key, inherited, entry, exit, before == after));
+        }
+        for (key, inherited, entry, exit, restored) in observed {
+            assert_eq!(inherited, Some(OsString::from("never-run.xlsx")), "{key}");
+            assert!(entry.is_none(), "inherited {key} on entry");
+            assert!(exit.is_none(), "{key} leaked on drop");
+            assert!(restored, "{key} changed TEMP/TMP/LOCALAPPDATA");
+        }
+    }
+
+    #[test]
+    fn applications_keep_their_shared_profile_through_last_drop() {
+        let env = TestEnv::new("profile-first");
+        let base = env.root().to_owned();
+        let path = env.path("inner.xlsx");
+        let previous = env.profile().join("CELLAN/workbook-positions.json");
+        let mut first = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        let second = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        assert_eq!(crate::debug_flags::app_dir(), env.profile().join("CELLAN"));
+        first.workspace.has_open_workbook = true;
+        first.workspace.show_start = false;
+        first.wb.path = Some(path.clone());
+        first.sel = (7, 8);
+        sheetcore::xlsx::save(&path, &first.wb).unwrap();
+        drop(env);
+        drop(first);
+        assert!(std::fs::read_to_string(&previous).unwrap().contains("inner.xlsx"));
+        assert!(base.exists());
+        drop(second);
+        assert!(!base.exists());
+        let clean = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        let current = crate::debug_flags::app_dir();
+        assert!(current.starts_with(run_root()) && !current.starts_with(base));
+        assert!(!current.join("workbook-positions.json").exists());
+        drop(clean);
+        assert!(!current.exists());
     }
 }

@@ -13106,8 +13106,8 @@ mod tests {
 
     #[test]
     fn roundtrip_save_then_load() {
-        let dir = std::env::temp_dir().join("sheets_native_test");
-        std::fs::create_dir_all(&dir).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let dir = workspace.path();
         let path = dir.join("roundtrip.xlsx");
         let _ = std::fs::remove_file(&path);
 
@@ -13131,7 +13131,8 @@ mod tests {
     #[test]
     fn multi_color_filter_retains_all_matches_across_fresh_and_delta_saves() {
         use crate::sort_filter::{ColorFilter::{Fill, Font}, Filter};
-        let path = std::env::temp_dir().join("cellan_multi_color_filter_rt.xlsx");
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("cellan_multi_color_filter_rt.xlsx");
         let mut wb = Workbook::new_blank();
         let red = [255, 0, 0];
         let blue = [0, 0, 255];
@@ -13165,8 +13166,8 @@ mod tests {
 
     #[test]
     fn date_group_and_color_filter_roundtrip_fresh_and_delta_saves() {
-        let dir = std::env::temp_dir().join("sheets_native_filter_rt");
-        std::fs::create_dir_all(&dir).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let dir = workspace.path();
         let path = dir.join("date_color_filter.xlsx");
         let _ = std::fs::remove_file(&path);
 
@@ -13261,8 +13262,8 @@ mod tests {
 
     #[test]
     fn formulas_keep_their_position_after_roundtrip() {
-        let dir = std::env::temp_dir().join("sheets_native_test");
-        std::fs::create_dir_all(&dir).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let dir = workspace.path();
         let path = dir.join("formula_pos.xlsx");
         let _ = std::fs::remove_file(&path);
 
@@ -13282,8 +13283,8 @@ mod tests {
 
     #[test]
     fn deleted_cells_disappear_after_save() {
-        let dir = std::env::temp_dir().join("sheets_native_test");
-        std::fs::create_dir_all(&dir).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let dir = workspace.path();
         let path = dir.join("delete_cell.xlsx");
         let _ = std::fs::remove_file(&path);
 
@@ -13303,8 +13304,8 @@ mod tests {
 
     #[test]
     fn preserves_cells_when_saving_over_existing() {
-        let dir = std::env::temp_dir().join("sheets_native_test");
-        std::fs::create_dir_all(&dir).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let dir = workspace.path();
         let path = dir.join("overwrite.xlsx");
         let _ = std::fs::remove_file(&path);
 

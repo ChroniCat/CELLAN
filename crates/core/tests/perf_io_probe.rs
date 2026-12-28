@@ -1,7 +1,7 @@
 //! Reproducible `--release` IO profiling harness for `.xlsx` (OOXML) and `.xls` (BIFF8).
 //!
 //! Verify the three ignored registrations from this worktree before timing.
-//! The timing cases still use external inputs and a fixed output folder. Listing
+//! The timing cases still use external inputs and private per-run working directories. Listing
 //! cannot validate those inputs or count as a performance measurement.
 //! ```powershell
 //! cargo test --release --locked --offline -p sheetcore --test core_io -- perf_io_probe:: --ignored --list
@@ -44,12 +44,6 @@ fn stats_ms(mut samples: Vec<f64>) -> (f64, f64, f64) {
     let max = samples[samples.len() - 1];
     let med = samples[samples.len() / 2];
     (med, min, max)
-}
-
-fn out_dir() -> PathBuf {
-    let dir = PathBuf::from(r"D:\cellan-perf-work\temp\io-probe");
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 fn fixture(rel: &str) -> PathBuf {
@@ -227,7 +221,8 @@ fn bench_xlsx_one(label: &str, path: &Path, runs: usize) {
     let (l_med, l_min, l_max) = stats_ms(load_samples);
     println!("  LOAD (xlsx::load_diag)       : warmup={:.1} ms | med={:.1} ms (min={:.1}, max={:.1})", warm_ms, l_med, l_min, l_max);
 
-    let dir = out_dir();
+    let working = tempfile::tempdir().unwrap();
+    let dir = working.path();
     let slug = label.replace(['/', '\\', ' ', '(', ')'], "_");
 
     // 3a. Save-As Unmodified (bypass/copy + verify + retain)
@@ -646,8 +641,8 @@ fn bench_xls_file(label: &str, path: &Path, runs: usize) {
     }
 
     // 3. Pure BIFF8 write payload (bypassing save_atomic verification/retain via non-.xls extension)
-    let dir = out_dir().join("xls-out");
-    std::fs::create_dir_all(&dir).unwrap();
+    let working = tempfile::tempdir().unwrap();
+    let dir = working.path();
     let slug = label.replace(['/', '\\', ' ', '(', ')'], "_");
     let out_direct = dir.join(format!("{slug}_direct.biff8"));
     let mut w_direct = Vec::with_capacity(runs);
@@ -728,80 +723,101 @@ fn perf_io_xls_biff8() {
         }
     }
 
-    // Part B: Generate realistic scaled .xls files on D:\cellan-perf-work\temp\io-probe\scaled\
-    let scaled_dir = out_dir().join("scaled");
-    std::fs::create_dir_all(&scaled_dir).unwrap();
+    measure_scaled(|name, path| bench_xls_file(name, path, 3));
+}
 
-    // B1: 50,000 rows from 03_data_pivots.xlsx largest sheet
-    let p_03 = Path::new(r"D:\CELLAN-acceptance\03_data_pivots.xlsx");
-    if p_03.exists() {
-        let (wb03, _) = xlsx::load_diag(p_03).expect("load 03_data_pivots");
-        let st03 = collect_stats(&wb03);
-        let mut clipped = clip_for_biff8(&wb03, 50_000, 256, Some(&[st03.largest_sheet_idx]));
-        let scaled_50k = scaled_dir.join("scaled_03_pivots_50k.xls");
-        if let Err(e) = xls_write::write(&scaled_50k, &clipped) {
-            println!("  [gen] scaled_03_pivots_50k.xls retrying without unsupported formulas: {e:#}");
-            for sh in &mut clipped.sheets {
-                let fixes: Vec<_> = sh.iter().filter(|(_, c)| c.formula.is_some()).map(|(k, c)| (k, c.value.clone())).collect();
-                for (k, v) in fixes {
-                    sh.set(k.row, k.col, Cell { value: v, formula: None });
-                }
+/// The two manual entry points generate their own files. This in-memory list
+/// owns the directory until the last measurement has finished.
+struct ScaledInputs {
+    run: tempfile::TempDir,
+    cases: Vec<ScaledCase>,
+}
+
+struct ScaledCase {
+    name: &'static str,
+    source: Option<(PathBuf, [u8; 32])>,
+    output_digest: [u8; 32],
+    rows: u32,
+    sheet: Option<usize>,
+    stripped: bool,
+}
+
+impl ScaledInputs {
+    fn generate(root: &Path, synth_rows: u32) -> anyhow::Result<Self> {
+        use sheetcore::backup::recovery_wal::sha256_file;
+        let mut batch = Self { run: tempfile::tempdir()?, cases: Vec::new() };
+        for (name, filename, rows, largest) in [
+            ("scaled_03_pivots_50k.xls", "03_data_pivots.xlsx", 50_000, true),
+            ("scaled_jixiao_dense.xls", "绩效大表-5月(1).xlsx", 65_536, false),
+            ("scaled_01_formulas.xls", "01_formula_engine.xlsx", 65_536, false),
+        ] {
+            let input = root.join(filename);
+            if !input.try_exists()? {
+                eprintln!("[gen] {name} unavailable: missing source {filename}");
+                continue;
             }
-            xls_write::write(&scaled_50k, &clipped).expect("write scaled_50k.xls");
+            let digest = sha256_file(&input)?;
+            let (source, diag) = xlsx::load_diag(&input)?;
+            anyhow::ensure!(!diag.has_fatal(), "incomplete source {filename}");
+            let sheet = largest.then(|| collect_stats(&source).largest_sheet_idx);
+            let mut book = clip_for_biff8(&source, rows, 256, sheet.as_ref().map(std::slice::from_ref));
+            drop(source);
+            let path = batch.run.path().join(name);
+            let mut stripped = false;
+            if let Err(error) = xls_write::write(&path, &book) {
+                eprintln!("[gen] {name} retrying as values only: {error:#}");
+                for sh in &mut book.sheets {
+                    let fixes: Vec<_> = sh.iter().filter(|(_, c)| c.formula.is_some())
+                        .map(|(key, cell)| (key, cell.value.clone())).collect();
+                    for (key, value) in fixes {
+                        sh.set(key.row, key.col, Cell { value, formula: None });
+                    }
+                }
+                xls_write::write(&path, &book)?;
+                stripped = true;
+            }
+            anyhow::ensure!(sha256_file(&input)? == digest, "{filename} changed during generation");
+            batch.cases.push(ScaledCase {
+                name, source: Some((input, digest)), output_digest: sha256_file(&path)?,
+                rows, sheet, stripped,
+            });
         }
-        drop(clipped);
-        drop(wb03);
-        bench_xls_file("scaled_03_pivots_50k.xls", &scaled_50k, 3);
+        let name = "scaled_synth_25k_formulas.xls";
+        let path = batch.run.path().join(name);
+        xls_write::write(&path, &build_synthetic_biff8_formula_wb(synth_rows))?;
+        batch.cases.push(ScaledCase {
+            name, source: None, output_digest: sha256_file(&path)?,
+            rows: synth_rows, sheet: None, stripped: false,
+        });
+        Ok(batch)
     }
 
-    // B2: 绩效大表-5月(1).xlsx converted to .xls (all sheets clipped to BIFF8 limits)
-    let p_jx = Path::new(r"D:\CELLAN-acceptance\绩效大表-5月(1).xlsx");
-    if p_jx.exists() {
-        let (wbjx, _) = xlsx::load_diag(p_jx).expect("load 绩效大表");
-        let mut clipped = clip_for_biff8(&wbjx, 65_536, 256, None);
-        let scaled_jx = scaled_dir.join("scaled_jixiao_dense.xls");
-        if let Err(e) = xls_write::write(&scaled_jx, &clipped) {
-            println!("  [gen] scaled_jixiao_dense.xls retrying without unsupported formulas: {e:#}");
-            for sh in &mut clipped.sheets {
-                let fixes: Vec<_> = sh.iter().filter(|(_, c)| c.formula.is_some()).map(|(k, c)| (k, c.value.clone())).collect();
-                for (k, v) in fixes {
-                    sh.set(k.row, k.col, Cell { value: v, formula: None });
-                }
-            }
-            xls_write::write(&scaled_jx, &clipped).expect("write scaled_jixiao_dense.xls");
+    fn each(&self, mut measure: impl FnMut(&str, &Path)) -> anyhow::Result<()> {
+        use sheetcore::backup::recovery_wal::sha256_file;
+        anyhow::ensure!(!self.cases.is_empty(), "no inputs generated in this round");
+        for case in &self.cases {
+            let source = if let Some((path, digest)) = &case.source {
+                anyhow::ensure!(sha256_file(path)? == *digest, "input changed for {}", case.name);
+                path.file_name().unwrap().to_string_lossy()
+            } else {
+                "synthetic".into()
+            };
+            let path = self.run.path().join(case.name);
+            anyhow::ensure!(sha256_file(&path)? == case.output_digest, "output changed for {}", case.name);
+            eprintln!(
+                "[scaled] batch={:?} source={source} rows={} sheet={:?} values_only={} file={} sha256={:02x?}",
+                self.run.path().file_name().unwrap(), case.rows, case.sheet, case.stripped,
+                case.name, case.output_digest,
+            );
+            measure(case.name, &path);
         }
-        drop(clipped);
-        drop(wbjx);
-        bench_xls_file("scaled_jixiao_dense.xls", &scaled_jx, 3);
+        Ok(())
     }
+}
 
-    // B3: 01_formula_engine.xlsx clipped to BIFF8 limits (strip only BIFF-incompatible formulas if needed)
-    let p_01 = Path::new(r"D:\CELLAN-acceptance\01_formula_engine.xlsx");
-    if p_01.exists() {
-        let (wb01, _) = xlsx::load_diag(p_01).expect("load 01_formula_engine");
-        let mut clipped = clip_for_biff8(&wb01, 65_536, 256, None);
-        let scaled_01 = scaled_dir.join("scaled_01_formulas.xls");
-        if let Err(e) = xls_write::write(&scaled_01, &clipped) {
-            println!("  [gen] scaled_01_formulas.xls retrying with classic BIFF8-compatible formulas only: {e:#}");
-            for sh in &mut clipped.sheets {
-                let fixes: Vec<_> = sh.iter().filter(|(_, c)| c.formula.is_some()).map(|(k, c)| (k, c.value.clone())).collect();
-                for (k, v) in fixes {
-                    sh.set(k.row, k.col, Cell { value: v, formula: None });
-                }
-            }
-            xls_write::write(&scaled_01, &clipped).expect("write scaled_01_formulas.xls");
-        }
-        drop(clipped);
-        drop(wb01);
-        bench_xls_file("scaled_01_formulas.xls", &scaled_01, 3);
-    }
-
-    // B4: Synthetic 25,000-row x 10-col BIFF8 workbook with 100k formulas, 24 styles, shared strings
-    let wb_synth = build_synthetic_biff8_formula_wb(25_000);
-    let scaled_synth = scaled_dir.join("scaled_synth_25k_formulas.xls");
-    xls_write::write(&scaled_synth, &wb_synth).expect("write scaled_synth_25k_formulas.xls");
-    drop(wb_synth);
-    bench_xls_file("scaled_synth_25k_formulas.xls", &scaled_synth, 3);
+fn measure_scaled(measure: impl FnMut(&str, &Path)) {
+    let scaled = ScaledInputs::generate(Path::new(r"D:\CELLAN-acceptance"), 25_000).expect("generate current inputs");
+    scaled.each(measure).expect("verify generated inputs");
 }
 
 #[test]
@@ -821,8 +837,8 @@ fn perf_io_breakdown() {
             r"D:\CELLAN-acceptance\CELLAN_formula_baseline_Excel2021_20326_UTF8_r1\04_CELLAN_formula_diagnostics_6c645ee.xlsx",
         ),
     ];
-    let dir = out_dir().join("breakdown");
-    std::fs::create_dir_all(&dir).unwrap();
+    let working = tempfile::tempdir().unwrap();
+    let dir = working.path();
 
     for &(label, p) in corpus {
         let path = Path::new(p);
@@ -886,37 +902,84 @@ fn perf_io_breakdown() {
         let _ = std::fs::remove_file(&f_fresh);
     }
 
-    // Scaled XLS breakdowns (files already generated in temp\io-probe\scaled\)
-    let scaled_dir = out_dir().join("scaled");
-    for name in [
-        "scaled_03_pivots_50k.xls",
-        "scaled_jixiao_dense.xls",
-        "scaled_01_formulas.xls",
-        "scaled_synth_25k_formulas.xls",
-    ] {
-        let p = scaled_dir.join(name);
-        if !p.exists() {
-            continue;
-        }
+    measure_scaled(|name, p| {
         eprintln!("\n#################### BREAKDOWN XLS: {name} ####################");
-        let (wb0, _) = xlsx::load_diag(&p).unwrap();
+        let (wb0, _) = xlsx::load_diag(p).unwrap();
         drop(wb0);
 
         eprintln!("--- [1] BIFF LOAD ---");
-        let (wb, _) = xlsx::load_diag(&p).unwrap();
+        let (wb, _) = xlsx::load_diag(p).unwrap();
 
         eprintln!("--- [2] BIFF SAVE payload (.biff8) ---");
         let f_raw = dir.join(format!("{name}.biff8"));
         let _ = std::fs::remove_file(&f_raw);
         let wb_c1 = make_fresh_copy(&wb);
-        let _ = xls_write::write(&f_raw, &wb_c1);
+        xls_write::write(&f_raw, &wb_c1).expect("write current BIFF8 payload");
         let _ = std::fs::remove_file(&f_raw);
 
         eprintln!("--- [3] BIFF SAVE atomic (.xls) ---");
         let f_xls = dir.join(format!("{name}.out.xls"));
         let _ = std::fs::remove_file(&f_xls);
         let wb_c2 = make_fresh_copy(&wb);
-        let _ = xlsx::save_atomic(&f_xls, &wb_c2);
+        xlsx::save_atomic(&f_xls, &wb_c2).expect("write current XLS output");
         let _ = std::fs::remove_file(&f_xls);
+    });
+}
+
+#[test]
+fn scaled_case_requires_matching_inputs_and_output() {
+    let inputs = tempfile::tempdir().unwrap();
+    let first = inputs.path().join("03_data_pivots.xlsx");
+    let write = |path: &Path, value| {
+        let mut book = Workbook::new_blank();
+        book.sheets[0].set(0, 0, Cell { value: Value::Number(value), formula: None });
+        xlsx::save(path, &book).unwrap();
+    };
+    for filename in ["03_data_pivots.xlsx", "绩效大表-5月(1).xlsx", "01_formula_engine.xlsx"] {
+        write(&inputs.path().join(filename), 11.);
     }
+    let old = ScaledInputs::generate(inputs.path(), 16).unwrap();
+    assert_eq!(old.cases.len(), 4);
+    assert_eq!(old.cases[0].sheet, Some(0));
+    assert_eq!(old.cases[0].rows, 50_000);
+    let mut visits = 0;
+    old.each(|_, path| {
+        if visits < 3 {
+            assert_eq!(xls_read::load(path).unwrap().sheet(0).value(0, 0), Value::Number(11.));
+        }
+        visits += 1;
+    }).unwrap();
+    assert_eq!(visits, 4);
+    write(&first, 22.);
+    assert!(old.each(|_, _| panic!("source changed")).is_err());
+    let current = ScaledInputs::generate(inputs.path(), 16).unwrap();
+    assert_ne!(old.run.path(), current.run.path());
+    let output = current.run.path().join(current.cases[0].name);
+    assert_eq!(xls_read::load(&output).unwrap().sheet(0).value(0, 0), Value::Number(22.));
+    std::fs::write(&output, b"same name, stale bytes").unwrap();
+    assert!(current.each(|_, _| panic!("stale output")).is_err());
+    std::fs::remove_file(&output).unwrap();
+    assert!(current.each(|_, _| panic!("missing output")).is_err());
+    std::fs::remove_file(&first).unwrap();
+    assert!(old.each(|_, _| panic!("missing source")).is_err());
+    let partial = ScaledInputs::generate(inputs.path(), 16).unwrap();
+    assert_eq!(partial.cases.len(), 3);
+    assert!(partial.cases.iter().all(|entry| entry.name != old.cases[0].name));
+    let root = current.run.path().to_owned();
+    drop(current);
+    assert!(!root.exists());
+}
+
+#[test]
+fn scaled_synthetic_25k_has_its_own_receipt() {
+    let empty = tempfile::tempdir().unwrap();
+    let batch = ScaledInputs::generate(empty.path(), 25_000).unwrap();
+    assert_eq!(batch.cases.len(), 1);
+    batch.each(|name, path| {
+        assert_eq!(name, "scaled_synth_25k_formulas.xls");
+        let book = xls_read::load(path).unwrap();
+        let sheet = book.sheet(0);
+        assert_eq!(sheet.value(25_000, 0), Value::Text("TX-025000".into()));
+        assert_eq!(sheet.iter().filter(|(_, c)| c.formula.is_some()).count(), 100_000);
+    }).unwrap();
 }

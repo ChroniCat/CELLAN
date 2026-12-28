@@ -46,7 +46,8 @@ fn pattern_and_diagonal_survive_editing_number_format() {
     let new_id = wb.styles.intern(st);
     wb.sheets[0].set_style(0, 2, new_id);
 
-    let tmp = std::env::temp_dir().join("sc_c18_pattern_rt.xlsx");
+    let workspace = tempfile::tempdir().unwrap();
+    let tmp = workspace.path().join("sc_c18_pattern_rt.xlsx");
     let _ = std::fs::remove_file(&tmp);
     sheetcore::xlsx::save(&tmp, &wb).expect("保存");
     let xml = styles_xml(&tmp);
@@ -58,7 +59,7 @@ fn pattern_and_diagonal_survive_editing_number_format() {
 
     // 连续两次保存仍合法
     let wb2 = sheetcore::xlsx::load(&tmp).expect("第一次保存后重开");
-    let tmp2 = std::env::temp_dir().join("sc_c18_pattern_rt2.xlsx");
+    let tmp2 = workspace.path().join("sc_c18_pattern_rt2.xlsx");
     let _ = std::fs::remove_file(&tmp2);
     sheetcore::xlsx::save(&tmp2, &wb2).expect("第二次保存");
     let xml2 = styles_xml(&tmp2);

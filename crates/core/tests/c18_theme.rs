@@ -39,7 +39,8 @@ fn theme_color_and_tint_resolve_like_excel() {
 #[test]
 fn theme_refs_survive_save_and_reload() {
     let wb = sheetcore::xlsx::load(&fixture()).expect("加载主题夹具");
-    let tmp = std::env::temp_dir().join("sc_c18_theme_rt.xlsx");
+    let workspace = tempfile::tempdir().unwrap();
+    let tmp = workspace.path().join("sc_c18_theme_rt.xlsx");
     let _ = std::fs::remove_file(&tmp);
     sheetcore::xlsx::save(&tmp, &wb).expect("保存");
 
@@ -74,7 +75,8 @@ fn editing_another_property_does_not_drop_theme() {
     let new_id = wb.styles.intern(st);
     wb.sheets[0].set_style(0, 0, new_id);
     wb.styles.set_theme(new_id, wb.styles.theme_of(sid));
-    let tmp = std::env::temp_dir().join("sc_c18_theme_edit.xlsx");
+    let workspace = tempfile::tempdir().unwrap();
+    let tmp = workspace.path().join("sc_c18_theme_edit.xlsx");
     let _ = std::fs::remove_file(&tmp);
     sheetcore::xlsx::save(&tmp, &wb).expect("保存");
 

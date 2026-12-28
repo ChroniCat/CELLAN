@@ -1307,31 +1307,53 @@ fn read_revision_log_stream(path: &Path) -> Option<Vec<u8>> {
         .map(|(_, v)| v)
 }
 
-/// Real-file end-to-end acceptance test on D: drive copies of local WPS 12 business `.xls`
-/// workbooks (`F:\两机共享\汇总附表.xls` and `F:\两机共享\货柜跟踪表.xls`).
-///
+fn with_probe_copies(
+    parent: &Path,
+    sources: [&Path; 2],
+    check: impl FnOnce([&Path; 2]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let temp = tempfile::tempdir_in(parent)?;
+    let copies = ["summary.xls", "tracking.xls"].map(|name| temp.path().join(name));
+    for (src, copy) in sources.into_iter().zip(&copies) {
+        std::fs::copy(src, copy)?;
+    }
+    let result = check([&copies[0], &copies[1]]);
+    temp.close()?;
+    result
+}
+
+/// Optional WPS 12 business workbooks. Only the two temporary copies are edited.
 /// Run in an isolated process (`--ignored`) because it turns on `office_compat::enable()` to
 /// prove pure-Rust BIFF8 open + incremental/CF12 save NEVER spawns Office COM even when
 /// Office compatibility mode is enabled.
 #[test]
-#[ignore = "real-file E2E acceptance test copying local WPS 12 workbooks to D:\\cellan-tmp\\xls-e2e-verify"]
+#[ignore = "requires two explicitly supplied WPS 12 workbooks in CELLAN_WPS12_DIR"]
 fn real_wps12_business_workbooks_seamless_open_and_e2e_incremental_save() {
+    let inputs = std::path::PathBuf::from(
+        std::env::var_os("CELLAN_WPS12_DIR").expect("set CELLAN_WPS12_DIR to the read-only inputs"),
+    );
+    assert!(inputs.is_absolute() && inputs.is_dir());
+    with_probe_copies(
+        &std::env::temp_dir(),
+        [&inputs.join("汇总附表.xls"), &inputs.join("货柜跟踪表.xls")],
+        |copies| {
+            check_wps12_copies(copies);
+            Ok(())
+        },
+    ).expect("verify two WPS copies and release temporary files");
+    eprintln!("WPS 12: both workbooks verified, private copies removed");
+}
+
+fn check_wps12_copies([summary, tracking]: [&Path; 2]) {
     use sheetcore::office_compat;
     use sheetcore::office_compat::biff8_cfb_inspect;
 
     office_compat::enable();
     assert!(office_compat::enabled());
 
-    let out_dir = Path::new(r"D:\cellan-tmp\xls-e2e-verify");
-    std::fs::create_dir_all(out_dir).expect("create D:\\cellan-tmp\\xls-e2e-verify");
-
     // ── Part A: 汇总附表.xls ───────────────────────────────────────────────────────
     {
-        let src = Path::new(r"F:\两机共享\汇总附表.xls");
-        assert!(src.is_file(), "missing local real workbook: {}", src.display());
-        let dst = out_dir.join("huizong_e2e.xls");
-        std::fs::copy(src, &dst).expect("copy 汇总附表.xls to D:");
-
+        let dst = summary.to_owned();
         let orig_revlog = read_revision_log_stream(&dst);
         let (orig_xfs, _) = globals_xf_count_and_xfcrc(&read_workbook_stream(&dst));
         let orig_et = etextdata_crc_and_xf_count(&dst);
@@ -1481,11 +1503,7 @@ fn real_wps12_business_workbooks_seamless_open_and_e2e_incremental_save() {
 
     // ── Part B: 货柜跟踪表.xls (10 sheets, ~7229 notes, CF12 on Sheet 0, Revision Log, WPS 12) ──
     {
-        let src = Path::new(r"F:\两机共享\货柜跟踪表.xls");
-        assert!(src.is_file(), "missing local real workbook: {}", src.display());
-        let dst = out_dir.join("huogui_e2e.xls");
-        std::fs::copy(src, &dst).expect("copy 货柜跟踪表.xls to D:");
-
+        let dst = tracking.to_owned();
         let orig_revlog = read_revision_log_stream(&dst).expect("货柜跟踪表.xls has /Revision Log");
         let (orig_xfs, _) = globals_xf_count_and_xfcrc(&read_workbook_stream(&dst));
         let (_, orig_et_xfs) = etextdata_crc_and_xf_count(&dst).expect("货柜跟踪表.xls has /ETExtData");
@@ -2011,4 +2029,71 @@ fn biff8_page_setup_fail_closed_guards_leave_original_sha256_unchanged() {
         assert!(format!("{err:#}").contains("受保护"), "{err:#}");
         assert_eq!(sha256_file(&recon), recon_sha);
     }
+}
+
+#[test]
+fn paired_probe_copies_preserve_both_originals_and_clean_early_exit() {
+    use sheetcore::model::Workbook;
+    let input_dir = tempfile::tempdir().unwrap();
+    let a = input_dir.path().join("first/source.xls");
+    let b = input_dir.path().join("second/source.xls");
+    let originals = [&a, &b];
+    for (i, p) in originals.iter().enumerate() {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(10.0 + i as f64), formula: None });
+        sheetcore::xls_write::write(p, &wb).unwrap();
+    }
+    let before = originals.map(|p| std::fs::read(p).unwrap());
+    let temp = tempfile::tempdir().unwrap();
+    let outputs = temp.path().join("xls-e2e-verify");
+    std::fs::create_dir(&outputs).unwrap();
+    let stale = ["huizong_e2e.xls", "huogui_e2e.xls"].map(|name| outputs.join(name));
+    for path in &stale {
+        std::fs::write(path, b"prior-failure").unwrap();
+    }
+    let mut previous = None;
+    for stop_early in [false, true] {
+        let mut visited = None;
+        let result = with_probe_copies(&outputs, [a.as_path(), b.as_path()], |copies| {
+            assert_ne!(copies[0], copies[1], "same source names need distinct copies");
+            let folder = copies[0].parent().unwrap().to_owned();
+            assert_eq!(copies[1].parent(), Some(folder.as_path()));
+            assert_eq!(folder.parent(), Some(outputs.as_path()));
+            assert_ne!(folder, std::env::temp_dir());
+            assert_ne!(previous.as_ref(), Some(&folder));
+            visited = Some(folder);
+            for (i, copy) in copies.into_iter().enumerate() {
+                assert!(!copy.starts_with(input_dir.path()));
+                assert_eq!(std::fs::read(copy).unwrap(), before[i]);
+                let mut book = xlsx::load_diag(copy).unwrap().0;
+                assert!(sheetcore::crypto::has_magic(copy, &[0xd0, 0xcf, 0x11, 0xe0]));
+                let changed = Value::Number(40.0 + i as f64);
+                book.sheets[0].set(0, 0, Cell { value: changed.clone(), formula: None });
+                xlsx::save_atomic_with_receipt(copy, &book).unwrap();
+                assert_eq!(xlsx::load_diag(copy).unwrap().0.sheets[0].get(0, 0).unwrap().value, changed);
+                if stop_early {
+                    return Err(std::io::Error::other("synthetic stop after first copy"));
+                }
+            }
+            Ok(())
+        });
+        assert_eq!(result.is_err(), stop_early);
+        let used = visited.expect("callback must run");
+        assert!(!used.exists(), "owned copies must be released on return");
+        previous = Some(used);
+        assert_eq!(originals.map(|p| std::fs::read(p).unwrap()), before);
+        for path in &stale {
+            assert_eq!(std::fs::read(path).unwrap(), b"prior-failure");
+        }
+    }
+    let panic = std::panic::catch_unwind(|| {
+        let _ = with_probe_copies(&outputs, [a.as_path(), b.as_path()], |_| panic!("aborted check"));
+    });
+    assert!(panic.is_err());
+    assert_eq!(std::fs::read_dir(&outputs).unwrap().count(), 2);
+    let missing = input_dir.path().join("not-provided.xls");
+    assert!(with_probe_copies(&outputs, [a.as_path(), missing.as_path()], |_| panic!("missing source accepted")).is_err());
+    assert_eq!(originals.map(|p| std::fs::read(p).unwrap()), before);
+    assert_eq!(std::fs::read_dir(&outputs).unwrap().count(), 2);
 }

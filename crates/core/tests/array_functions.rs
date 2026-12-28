@@ -182,8 +182,8 @@ fn let_binds_names() {
 
 #[test]
 fn spills_survive_save_and_reload() {
-    let dir = std::env::temp_dir().join("sheets_native_test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
     let path = dir.join("spill_roundtrip.xlsx");
     let _ = std::fs::remove_file(&path);
 

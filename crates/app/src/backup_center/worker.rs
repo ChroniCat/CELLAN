@@ -350,6 +350,22 @@ impl Drop for BackupWorker {
         let mut q = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
         q.closed = true;
         self.queue.wake.notify_all();
+        #[cfg(test)]
+        {
+            // Release the queue lock and reject pending restores while the worker
+            // finishes using this test profile. Production shutdown stays async.
+            drop(q);
+            loop {
+                match self.rx.recv_timeout(Duration::from_secs(30)) {
+                    Ok(message) => drop(message),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        assert!(std::thread::panicking(), "backup worker did not finish");
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 

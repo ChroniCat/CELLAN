@@ -11,14 +11,6 @@ fn part(path: &std::path::Path, name: &str) -> String {
     String::from_utf8(bytes).expect("utf-8")
 }
 
-fn tmp(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("sheet_native_font");
-    std::fs::create_dir_all(&dir).unwrap();
-    let p = dir.join(name);
-    let _ = std::fs::remove_file(&p);
-    p
-}
-
 fn set_text(wb: &mut Workbook, r: u32, c: u32, text: &str, font: &str) {
     wb.sheets[0].set(
         r,
@@ -38,7 +30,8 @@ fn set_text(wb: &mut Workbook, r: u32, c: u32, text: &str, font: &str) {
 
 #[test]
 fn save_writes_font_name_and_groups_by_name() {
-    let path = tmp("font_write.xlsx");
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join("font_write.xlsx");
     let mut wb = Workbook::new_blank();
     set_text(&mut wb, 0, 0, "宋体一", "宋体");
     set_text(&mut wb, 1, 0, "宋体二", "宋体");
@@ -61,7 +54,8 @@ fn save_writes_font_name_and_groups_by_name() {
 
 #[test]
 fn font_survives_save_close_reopen() {
-    let path = tmp("font_roundtrip.xlsx");
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join("font_roundtrip.xlsx");
     let mut wb = Workbook::new_blank();
     set_text(&mut wb, 0, 0, "宋体正文", "宋体");
     set_text(&mut wb, 1, 0, "思源宋体", "思源宋体");
@@ -79,8 +73,9 @@ fn font_survives_save_close_reopen() {
 #[test]
 fn changing_bold_keeps_font() {
     // 只改粗体时不能把原字体冲掉（"能显示但保存丢" 的经典路径）
-    let first = tmp("font_bold_1.xlsx");
-    let second = tmp("font_bold_2.xlsx");
+    let workspace = tempfile::tempdir().unwrap();
+    let first = workspace.path().join("font_bold_1.xlsx");
+    let second = workspace.path().join("font_bold_2.xlsx");
     let mut wb = Workbook::new_blank();
     set_text(&mut wb, 0, 0, "宋体加粗", "宋体");
     sheetcore::xlsx::save(&first, &wb).expect("首存");
@@ -104,7 +99,8 @@ fn changing_bold_keeps_font() {
 #[test]
 fn unknown_font_is_kept_not_rewritten() {
     // 认不出来的字体名原样保留（渲染回退默认，但写盘不改用户选择）
-    let path = tmp("font_unknown.xlsx");
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join("font_unknown.xlsx");
     let mut wb = Workbook::new_blank();
     set_text(&mut wb, 0, 0, "等线", "等线");
     sheetcore::xlsx::save(&path, &wb).expect("保存");
@@ -116,7 +112,8 @@ fn unknown_font_is_kept_not_rewritten() {
 
 #[test]
 fn cell_protection_roundtrip() {
-    let path = tmp("protection_roundtrip.xlsx");
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join("protection_roundtrip.xlsx");
     let mut wb = Workbook::new_blank();
     wb.sheets[0].set(
         0,

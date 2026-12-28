@@ -2160,6 +2160,18 @@ impl Drop for ClearAtomicFlagOnDrop {
     }
 }
 
+// Count actual dispatches on the calling UI thread, including a same-frame successor
+// and a document that has already closed when the frame returns.
+#[cfg(test)]
+thread_local! {
+    static SAVE_DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn save_dispatches_for_test() -> usize {
+    SAVE_DISPATCHES.get()
+}
+
 #[cfg(test)]
 pub(crate) static DISPOSED_SAVE_RECEIPTS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -2507,6 +2519,8 @@ impl DocumentTasks {
                 }
             }
         }
+        #[cfg(test)]
+        SAVE_DISPATCHES.set(SAVE_DISPATCHES.get() + 1);
         self.saving = Some(PendingSave {
             target: target.clone(),
             rx,

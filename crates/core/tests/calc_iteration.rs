@@ -78,8 +78,8 @@ fn circular_pair_converges_like_excels_iteration() {
 
 #[test]
 fn iteration_settings_survive_save_and_reload() {
-    let dir = std::env::temp_dir().join("sheets_native_test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
     let path = dir.join("calc_iter_roundtrip.xlsx");
     let _ = std::fs::remove_file(&path);
 

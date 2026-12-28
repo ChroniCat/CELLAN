@@ -34,7 +34,8 @@ fn offset_lists_keep_excel_semantics_after_a_roundtrip() {
     assert_eq!(got, up, "height=-2 从 A3 向上");
 
     // 保存后再读：公式与语义都不能变
-    let tmp = std::env::temp_dir().join("sc_c07_offset_rt.xlsx");
+    let workspace = tempfile::tempdir().unwrap();
+    let tmp = workspace.path().join("sc_c07_offset_rt.xlsx");
     let _ = std::fs::remove_file(&tmp);
     sheetcore::xlsx::save(&tmp, &wb).expect("保存");
     let again = sheetcore::xlsx::load(&tmp).expect("重开");

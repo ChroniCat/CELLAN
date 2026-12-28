@@ -423,6 +423,10 @@ fn e2e_04_close_save_recalc_stall() {
                 FValue::Empty,
             );
         }
+
+        if tag == "close_save_paste2001" {
+            assert_eq!(app.wb.sheet_mut(0).clear_cells_rect(1, 1, 2_001, 1), 2_001);
+        }
         formula::recalc_all_force(&mut app.wb);
         let path = env.path(&format!("{tag}.xlsx"));
         sheetcore::xlsx::save_atomic_with_receipt(&path, &app.wb)
@@ -467,6 +471,10 @@ fn e2e_04_close_save_recalc_stall() {
             }
         }
         let close_save_wall_ms = ms(t_close.elapsed());
+        assert!(!app.workspace.save_all_before_exit && !app.has_pending_save(), "close timed out");
+        assert!(app.workspace.close_save_error.is_none(), "{}", app.status);
+        assert!(!app.tasks.manual_save_queued && !app.tasks.save_after_recalc);
+        assert!(!app.wb.dirty, "close must commit changes");
         let reloaded = sheetcore::xlsx::load(&path).unwrap();
         assert_eq!(reloaded.sheets[0].value(0, 1), Value::Number(88_888.0));
 
@@ -485,6 +493,18 @@ fn e2e_04_close_save_recalc_stall() {
     // Case 4B: Paste 2,001 VLOOKUP formulas -> immediately Close-and-Save (Deps destroyed -> full recalc during save!)
     {
         let (mut app, path) = build_saved_app("close_save_paste2001");
+        let has_expected_block = |wb: &sheetcore::Workbook| {
+            (1..=2_001u32).all(|r| {
+                let formula = format!("=VLOOKUP(A{},Source!$A$1:$D$15000,4,FALSE)", r+1);
+                wb.sheet(0).formula_of(r, 1) == Some(formula.as_str())
+                    && wb.sheet(0).value(r, 1) == Value::Number((r * 2 + 10) as f64)
+            })
+        };
+        let before = sheetcore::xlsx::load(&path).unwrap();
+        assert!(!has_expected_block(&before));
+        assert!((1..=2_001).all(|r| before.sheet(0).get(r, 1).is_none()));
+        assert!(!app.wb.dirty);
+        drop(before);
         app.switch_sheet_view(0);
         app.sel = (0, 1);
         app.sel_end = (0, 1);
@@ -492,6 +512,8 @@ fn e2e_04_close_save_recalc_stall() {
         app.sel = (1, 1);
         app.sel_end = (2_001, 1);
         app.clip_paste(false, None);
+        assert!(app.wb.dirty, "pasting over the intentionally empty range must change the workbook");
+        assert!(app.wb.sheet(0).formula_of(2_001, 1).is_some());
         let deps_built_at_close = app.doc.calc.deps_built;
         let needs_full_at_close = app.tasks.needs_full;
 
@@ -514,8 +536,12 @@ fn e2e_04_close_save_recalc_stall() {
             }
         }
         let close_save_wall_ms = ms(t_close.elapsed());
-        assert!(!app.has_pending_save());
+        assert!(!app.workspace.save_all_before_exit && !app.has_pending_save(), "close timed out");
+        assert!(app.workspace.close_save_error.is_none(), "{}", app.status);
+        assert!(!app.tasks.manual_save_queued && !app.tasks.save_after_recalc);
+        assert!(!app.wb.dirty, "close must commit changes");
         let reloaded = sheetcore::xlsx::load(&path).unwrap();
+        assert!(has_expected_block(&reloaded), "all 2,001 formula locations and saved values");
         assert_eq!(reloaded.sheets[0].value(2_001, 1), Value::Number((2001 * 2 + 10) as f64));
 
         emit(
