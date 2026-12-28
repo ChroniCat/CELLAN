@@ -360,6 +360,54 @@ fn b3_axis_structural_host_and_guest_undo_redo_convergence_and_delegated_save() 
 }
 
 #[test]
+fn ribbon_axis_guest_delete_column_respects_leases_and_roundtrips_on_both_peers() {
+    let _env = crate::test_env::TestEnv::new("ribbon-axis-room");
+    let ctx = egui::Context::default();
+    let mut wb = Workbook::new_blank();
+    wb.sheet_mut(0).set(0, 0, cell_num(11.));
+    wb.sheet_mut(0).set(1, 1, cell_num(22.));
+    wb.sheet_mut(0).set(2, 2, cell_num(33.));
+    let mut report = Sheet::new("Totals");
+    report.set(0, 0, cell_formula("=Sheet1!C3"));
+    wb.sheets.push(report);
+    sheetcore::formula::recalc_all(&mut wb);
+    let (mut host, mut guest, _) = connect_room(wb, "axis-selection.xlsx", None);
+    host.sel = (1, 1);
+    host.sel_end = host.sel;
+    host.doc.collab.pending_edit = Some("editing".into());
+    host.net.as_ref().unwrap().request_lock(0, 1, 1, "Host");
+    poll_until(&mut [&mut host, &mut guest], 4000, "B2 leased", |p| {
+        p[0].doc.collab.my_lock == Some((0, 1, 1)) && p[1].lock_holder_on(0, 1, 1).is_some()
+    });
+    guest.sel = (1, 1);
+    guest.sel_end = guest.sel;
+    guest.select_whole_col();
+    let generation = guest.doc_gen;
+    let history = guest.undo.depth();
+    guest.ribbon_action("DeleteSelectedAxis", &ctx);
+    assert!(guest.status.contains("正在编辑"), "{}", guest.status);
+    assert_eq!(guest.doc_gen, generation);
+    assert_eq!(guest.undo.depth(), history);
+    assert!(!guest.net.as_ref().unwrap().pending_structure());
+    assert_eq!(host.wb.sheet(0).value(1, 1), Value::Number(22.));
+    host.cancel_edit();
+    poll_until(&mut [&mut host, &mut guest], 4000, "B2 released", |p| p[1].doc.collab.locks.is_empty());
+    guest.ribbon_action("DeleteSelectedAxis", &ctx);
+    poll_until(&mut [&mut host, &mut guest], 6000, "column deletion converges", |p| {
+        p.iter().all(|peer| peer.wb.sheet(0).value(0, 0) == Value::Number(11.)
+            && peer.wb.sheet(0).value(2, 1) == Value::Number(33.)
+            && peer.wb.sheet(1).formula_of(0, 0) == Some("=Sheet1!B3"))
+            && !p[1].net.as_ref().unwrap().pending_structure()
+    });
+    assert!(crate::structural_ops::apply_undo(&mut *guest, false));
+    poll_until(&mut [&mut host, &mut guest], 6000, "column undo converges", |p| {
+        p.iter().all(|peer| peer.wb.sheet(0).value(1, 1) == Value::Number(22.)
+            && peer.wb.sheet(0).value(2, 2) == Value::Number(33.)
+            && peer.wb.sheet(1).formula_of(0, 0) == Some("=Sheet1!C3"))
+    });
+}
+
+#[test]
 fn b3_axis_structural_lease_protection_cas_and_gen5_fallback() {
     let _env = crate::test_env::TestEnv::new("b3-axis-struct-guards");
     let mut wb = Workbook::new_blank();

@@ -21,6 +21,54 @@ use crate::doc_session::{DocAnalysisState, DocCalcState};
 use crate::document_tasks::{ApplyOutcome, CalculatedSnapshot, DocumentTasks, StructuralCalculation};
 use crate::{filter_choices, open_formulas, OpenMsg};
 
+/// Whether this document can publish the values currently visible to the UI.
+/// Use immediately before taking the snapshot or reading the selected cells.
+/// Workers send results to the UI thread, which checks their generation before
+/// adoption. A queued result still belongs to the pending state.
+#[derive(Clone, Copy)]
+pub(crate) enum CalculationReadiness {
+    Ready,
+    ManualCache,
+    Pending,
+    NeedsRecalculation,
+}
+
+impl CalculationReadiness {
+    pub(crate) fn blocking_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Ready | Self::ManualCache => None,
+            Self::Pending => Some(crate::i18n::pick(
+                "公式正在计算，请在计算完成后重试",
+                "Formulas are still being calculated. Try again when calculation finishes.",
+            )),
+            Self::NeedsRecalculation => Some(crate::i18n::pick(
+                "公式结果尚未更新，请按 F9 重新计算后重试",
+                "Formula results are out of date. Press F9 to recalculate and try again.",
+            )),
+        }
+    }
+}
+
+pub(crate) fn calculation_readiness(
+    wb: &Workbook,
+    calc: &DocCalcState,
+    tasks: &DocumentTasks,
+) -> CalculationReadiness {
+    if calc.manual_calc || wb.calc_manual {
+        CalculationReadiness::ManualCache
+    } else if tasks.has_pending_calculation(calc.deps_pending)
+        || calc.bg_recalc_rx.is_some()
+        || (tasks.recalc_cancel.is_some() && tasks.open_rx.is_some())
+    {
+        CalculationReadiness::Pending
+    } else if wb.calc_pending || tasks.recalc_cancel.is_some() {
+        // No worker is scheduled by this flag alone, e.g. after an incomplete calculation.
+        CalculationReadiness::NeedsRecalculation
+    } else {
+        CalculationReadiness::Ready
+    }
+}
+
 /// Evaluate an owned open snapshot. Offline BIFF8 inputs are temporary and
 /// must not become live links in the workbook returned to the document.
 pub(crate) fn calculate_open_snapshot(

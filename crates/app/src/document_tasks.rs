@@ -678,6 +678,8 @@ pub(crate) struct DocumentTasks {
     pub(crate) last_save_adoption: SaveCalcAdoption,
     /// Document generation captured when the current background save started.
     save_start_generation: Option<u64>,
+    /// Failure to create a copy must not schedule an autosave of an untouched source.
+    save_clean_copy: bool,
     /// BIFF8 in-place save receipt from the most recent completed `poll_save`, consumed by
     /// `doc_io::save::poll_save` to sync `wb_base_hash` and broadcast `Msg::Saved`.
     pub(crate) last_biff8_save_receipt: Option<sheetcore::sync::Biff8SaveReceipt>,
@@ -848,7 +850,6 @@ fn is_deterministic_biff8_save_error(wb: &Workbook, target: &Path, error: &str) 
 pub(crate) struct PictureCopy {
     uid: u64,
     generation: u64,
-    was_dirty: bool,
     session_matches: bool,
     media_generation: u64,
     media_active: bool,
@@ -872,7 +873,6 @@ impl PictureCopy {
         Box::new(Self {
             uid,
             generation,
-            was_dirty: wb.dirty,
             session_matches: false,
             media_generation: media.conn_gen(),
             media_active: media.is_active(),
@@ -2405,11 +2405,13 @@ impl DocumentTasks {
             && !path_changed_with_env;
         let used_dirty_graph = deps.is_some() && use_graph;
         self.pending_save_requesters.clear();
-        if wb
+        let same_path = wb
             .path
             .as_deref()
-            .is_some_and(|p| crate::single_instance::same_path_text(p, &target))
-        {
+            .is_some_and(|p| crate::single_instance::same_path_text(p, &target));
+        self.save_clean_copy = !wb.dirty
+            && (self.picture_copy.is_some() || (wb.path.is_some() && !same_path));
+        if same_path {
             for site in self.queued_save_requesters.drain(..) {
                 if !self.pending_save_requesters.contains(&site) {
                     self.pending_save_requesters.push(site);
@@ -3180,7 +3182,17 @@ impl DocumentTasks {
         let adopt = picture_copy.as_ref().is_none_or(|copy| {
             !self.save_in_room && copy.session_matches && !wb.dirty && copy.matches_pictures(wb)
         });
-        let was_clean = picture_copy.as_ref().is_some_and(|copy| !copy.was_dirty);
+        // Edits made after dispatch already set wb.dirty again. Leave them intact.
+        let was_clean = std::mem::take(&mut self.save_clean_copy);
+        if let Err(error) = &result {
+            // A queued Ctrl+S was waiting for the new path. Never redirect it to
+            // the source on failure, including when this copy started clean.
+            self.manual_save_queued = false;
+            self.close_save_stall_count = 0;
+            if picture_copy.is_none() || !was_clean {
+                self.pause_after_save_failure(wb, &pending.target, save_start_gen, error);
+            }
+        }
         Some(match result {
             Ok((receipt, calculated, write_elapsed)) if adopt => {
                 if let Some(parts) = picture_copy.as_ref().and_then(|copy| copy.omitted.get()) {
@@ -3367,38 +3379,44 @@ impl DocumentTasks {
             }
             failed_or_separate => {
                 wb.dirty = true;
-                let error = match failed_or_separate {
-                    Err(error) => error,
+                match failed_or_separate {
+                    Err(error) => Err(error),
                     Ok(separate) => {
                         crate::recalc_sched::dispose_large_value(separate);
                         return None;
                     }
-                };
-                self.manual_save_queued = false;
-                self.close_save_stall_count = 0;
-                if is_foreign_host_save_error(&error) {
-                    let (user, host) = parse_foreign_host_save_error(&error)
-                        .unwrap_or_else(|| (String::new(), String::new()));
-                    self.autosave_paused_for_foreign_host = Some(Box::new(ForeignHostSavePause {
-                        target: pending.target,
-                        host,
-                        user,
-                    }));
-                    self.autosave_retry_at = None;
-                } else if is_deterministic_biff8_save_error(wb, &pending.target, &error) {
-                    self.autosave_paused_for_format = Some(AutosaveFormatPause {
-                        doc_gen: save_start_gen,
-                        last_edit: self.last_edit,
-                        target: pending.target,
-                        biff8_source: wb.biff8_source,
-                    });
-                    self.autosave_retry_at = None;
-                } else {
-                    self.autosave_retry_at = Some(Instant::now() + Duration::from_secs(12));
                 }
-                Err(error)
             }
         })
+    }
+
+    fn pause_after_save_failure(
+        &mut self,
+        wb: &Workbook,
+        target: &Path,
+        save_start_gen: Option<u64>,
+        error: &str,
+    ) {
+        if is_foreign_host_save_error(error) {
+            let (user, host) = parse_foreign_host_save_error(error)
+                .unwrap_or_else(|| (String::new(), String::new()));
+            self.autosave_paused_for_foreign_host = Some(Box::new(ForeignHostSavePause {
+                target: target.to_owned(),
+                host,
+                user,
+            }));
+            self.autosave_retry_at = None;
+        } else if is_deterministic_biff8_save_error(wb, target, error) {
+            self.autosave_paused_for_format = Some(AutosaveFormatPause {
+                doc_gen: save_start_gen,
+                last_edit: self.last_edit,
+                target: target.to_owned(),
+                biff8_source: wb.biff8_source,
+            });
+            self.autosave_retry_at = None;
+        } else {
+            self.autosave_retry_at = Some(Instant::now() + Duration::from_secs(12));
+        }
     }
 }
 

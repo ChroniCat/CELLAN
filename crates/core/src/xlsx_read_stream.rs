@@ -2730,48 +2730,24 @@ fn collapse_empty_sheet_data(shell: &str) -> Option<String> {
     }
     let prefix = std::str::from_utf8(prefix_bytes).ok()?;
     let sd_empty = format!("<{prefix}sheetData/>");
-    if shell.contains(&sd_empty) {
-        return Some(shell.to_owned());
-    }
+    let span = super::super::delta::sheet_data_span(shell)?;
+    let data = &shell[span.clone()];
     let sd_open = format!("<{prefix}sheetData");
-    let sd_pos = shell.find(&sd_open)?;
-    let after_sd = &shell[sd_pos + sd_open.len()..];
-    if !after_sd
-        .as_bytes()
-        .first()
-        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
-    {
+    // Only normalize an attribute-free empty element or whitespace left after
+    // stripping clean rows. Everything else must keep its original XML.
+    let (attrs, body) = data.strip_prefix(&sd_open)?.split_once('>')?;
+    if attrs.trim().is_empty() {
+        let inner = body.strip_suffix(&format!("</{prefix}sheetData>"))?;
+        if !inner.bytes().all(is_xml_ws) {
+            return None;
+        }
+    } else if attrs.trim() != "/" || !body.is_empty() {
         return None;
     }
-    let gt_rel = after_sd.find('>')?;
-    let tag_attrs = &after_sd[..gt_rel];
-    if tag_attrs.trim() == "/" {
-        let mut out = String::with_capacity(shell.len());
-        out.push_str(&shell[..sd_pos]);
-        out.push_str(&sd_empty);
-        out.push_str(&after_sd[gt_rel + 1..]);
-        return Some(out);
-    }
-    if !tag_attrs.trim().is_empty() {
-        return None;
-    }
-    let inner_start = sd_pos + sd_open.len() + gt_rel + 1;
-    let sd_close = format!("</{prefix}sheetData>");
-    let close_pos = shell.rfind(&sd_close)?;
-    if close_pos < inner_start {
-        return None;
-    }
-    if !shell.as_bytes()[inner_start..close_pos]
-        .iter()
-        .all(|&b| is_xml_ws(b))
-    {
-        return None;
-    }
-    let footer_start = close_pos + sd_close.len();
-    let mut out = String::with_capacity(sd_pos + sd_empty.len() + (shell.len() - footer_start));
-    out.push_str(&shell[..sd_pos]);
+    let mut out = String::with_capacity(shell.len() - data.len() + sd_empty.len());
+    out.push_str(&shell[..span.start]);
     out.push_str(&sd_empty);
-    out.push_str(&shell[footer_start..]);
+    out.push_str(&shell[span.end..]);
     Some(out)
 }
 

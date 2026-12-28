@@ -17,6 +17,8 @@ use sheetcore::print::{
     HeaderContext, Layout, Out, PdfFontPack,
 };
 
+use crate::doc_io::export_import::print_values_ready;
+use crate::recalc_sched::{CalculationReadiness, calculation_readiness};
 use crate::{native_print, ui_kit, SheetApp, FONT_SANS, FONT_SANS_BOLD};
 
 /// 可视化三区页眉页脚设计器草稿
@@ -1273,7 +1275,7 @@ impl SheetApp {
         &mut self,
         prepare: impl FnOnce(&native_print::NativePrintOptions, (u16, bool)) -> Option<Vec<u8>> + Send + 'static,
     ) {
-        if self.print_studio.dialog_prep.is_some() {
+        if self.print_studio.dialog_prep.is_some() || !print_values_ready(self) {
             return;
         }
         let target = self.system_print_target();
@@ -1299,7 +1301,9 @@ impl SheetApp {
 
     /// 后台取得驱动设置后，在界面线程打开系统打印对话框。
     pub(crate) fn poll_system_print(&mut self) {
-        if let Some((options, settings)) = self.take_prepared_system_print() {
+        if let Some((options, settings)) = self.take_prepared_system_print()
+            && print_values_ready(self)
+        {
             // 窗口失去焦点时对话框没有归属窗口，留到用户回来再打开。
             self.open_system_print(options, settings.as_deref());
         }
@@ -1370,7 +1374,9 @@ impl SheetApp {
 
     /// 原生 Windows GDI 硬件矢量打印（支持当前工作表 / 整个工作簿 / 选区 + 非连续页码 + 双面/逐份/黑白）
     pub(crate) fn print_to_printer_native(&mut self) {
-        if self.app.bg_print_rx.is_some() { return; }
+        if self.app.bg_print_rx.is_some() || !print_values_ready(self) {
+            return;
+        }
         let en = crate::i18n::is_en();
         let opts = self.printer_options();
         let scope = self.print_studio.scope;
@@ -1431,6 +1437,9 @@ impl SheetApp {
 
     /// 导出整本工作簿（所有可见表 + PDF 书签目录 `/Outlines`）
     pub(crate) fn export_workbook_pdf_dialog(&mut self) {
+        if !print_values_ready(self) {
+            return;
+        }
         let en = crate::i18n::is_en();
         let Some(path) = crate::native_dialog::FileDialog::new()
             .set_file_name(if en {
@@ -1452,6 +1461,9 @@ impl SheetApp {
     }
 
     fn export_workbook_pdf_selected(&mut self, target: sheetcore::xlsx::SaveTarget) {
+        if !print_values_ready(self) {
+            return;
+        }
         let en = crate::i18n::is_en();
         let path = target.path();
         let async_eligible = !cfg!(test)
@@ -1511,6 +1523,9 @@ impl SheetApp {
             self.export_workbook_pdf_dialog();
             return;
         }
+        if !print_values_ready(self) {
+            return;
+        }
         let Some(path) = crate::native_dialog::FileDialog::new()
             .set_file_name(format!("{}.pdf", self.wb.title()))
             .add_filter(crate::i18n::pick("PDF 文档", "PDF Document"), &["pdf"])
@@ -1528,6 +1543,9 @@ impl SheetApp {
     fn export_pdf_from_studio_selected(&mut self, target: sheetcore::xlsx::SaveTarget) {
         if self.print_studio.scope == 1 {
             self.export_workbook_pdf_selected(target);
+            return;
+        }
+        if !print_values_ready(self) {
             return;
         }
         let en = crate::i18n::is_en();
@@ -1618,7 +1636,7 @@ impl SheetApp {
 
     /// 导出当前预览页为 150/300 DPI 出版级高清 PNG（全程后台线程光栅化/编码/落盘，优先复用预览缓存 `Arc<Out>`）
     pub(crate) fn export_current_page_png_dialog(&mut self) {
-        if self.tasks.png_export.is_some() {
+        if self.tasks.png_export.is_some() || !print_values_ready(self) {
             return;
         }
         let en = crate::i18n::is_en();
@@ -1650,7 +1668,7 @@ impl SheetApp {
     }
 
     fn export_current_page_png_selected(&mut self, target: sheetcore::xlsx::SaveTarget) {
-        if self.tasks.png_export.is_some() {
+        if self.tasks.png_export.is_some() || !print_values_ready(self) {
             return;
         }
         self.flush_watermark_draft();
@@ -2090,6 +2108,41 @@ impl SheetApp {
             || self.dialogs.page_setup.hf_dlg
             || self.print_studio.has_open_image_export_dialog();
         let mut open = true;
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
+        let studio_w = if en { 1120.0_f32 } else { 1080.0_f32 };
+        let studio = ui_kit::window(ctx, tr("打印与出版工作室", "Print & Publish Studio"), studio_w)
+            .open(&mut open)
+            .dismissible(!child_modal_open)
+            .default_size([studio_w, 680.0_f32])
+            .resizable(true)
+            .collapsible(false);
+        // Do not paginate, read a cached page or dispatch a print job until adoption.
+        // The regular document scheduler continues to run between preview frames.
+        let readiness = calculation_readiness(&self.wb, &self.doc.calc, &self.tasks);
+        if let Some(reason) = readiness.blocking_reason() {
+            studio.show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if matches!(readiness, CalculationReadiness::Pending) {
+                        ui.spinner();
+                        ui.label(tr(
+                            "公式计算完成后将自动显示打印预览。",
+                            "Print preview will appear when calculation finishes.",
+                        ));
+                    } else {
+                        ui.label(reason);
+                    }
+                });
+                if ui_kit::footer_close(ui, tr("关闭", "Close")) {
+                    open = false;
+                }
+            });
+            if !open {
+                self.flush_watermark_draft();
+            }
+            self.finish_print_studio_frame(ctx, open);
+            return;
+        }
         let mut do_print = false;
         let mut do_export_pdf = false;
         let mut do_export_png = false;
@@ -2123,20 +2176,12 @@ impl SheetApp {
 
         let visible_sheets_count = self.wb.sheets.iter().filter(|s| !s.hidden).count().max(1);
         let mut margin_commit: Option<[f32; 4]> = None;
-        let en = crate::i18n::is_en();
-        let tr = crate::i18n::pick;
-        let studio_w = if en { 1120.0_f32 } else { 1080.0_f32 };
         let left_panel_w = if en { 324.0_f32 } else { 296.0_f32 };
 
         let (raw_hdr_cur, raw_ftr_cur) = eff_setup.header_footer_for_page(page_no + 1);
         let show_hf_guides = (!raw_hdr_cur.is_empty(), !raw_ftr_cur.is_empty());
 
-        ui_kit::window(ctx, tr("打印与出版工作室", "Print & Publish Studio"), studio_w)
-            .open(&mut open)
-            .dismissible(!child_modal_open)
-            .default_size([studio_w, 680.0_f32])
-            .resizable(true)
-            .collapsible(false)
+        studio
             .scrollable(false)
             .show(ctx, |ui| {
                 let pal = crate::theme::palette();
@@ -4120,6 +4165,10 @@ impl SheetApp {
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("page_setup_active_tab"), tab));
             self.open_page_setup();
         }
+        self.finish_print_studio_frame(ctx, open);
+    }
+
+    fn finish_print_studio_frame(&mut self, ctx: &egui::Context, open: bool) {
         if !open {
             self.print_studio.drag_margins = None;
             self.print_studio.preview_textures.clear();
@@ -4447,6 +4496,9 @@ impl SheetApp {
         }
     }
 }
+
+#[cfg(test)]
+mod calculation_readiness_tests;
 
 #[cfg(test)]
 mod tests {

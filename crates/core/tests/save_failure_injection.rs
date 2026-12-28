@@ -490,15 +490,14 @@ mod occupancy {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 共享盘常见的「能改内容、不能删除/重命名」：rename 被拒后走原地流式覆写。
-    /// 覆写前会在本机临时目录留一份回滚副本；成功路径上它不能影响结果，也不能在原目录留下任何文件。
+    /// 读写共享但不允许替换时，保留旧文件，修改仍可另存或在解除占用后重试。
     #[test]
-    fn delete_denied_target_is_overwritten_in_place_and_verified() {
+    fn delete_denied_target_keeps_the_original_and_allows_save_as() {
         const FILE_SHARE_WRITE: u32 = 0x2;
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = scratch("delete-denied");
         let path = dir.join("shared.xlsx");
-        let mut wb = book();
+        let wb = book();
         sheetcore::xlsx::save_atomic(&path, &wb).expect("先写一份");
 
         // 别的句柄允许读写共享、但不允许删除：rename 覆盖目标会被拒（os error 5）
@@ -519,19 +518,27 @@ mod occupancy {
             assert!(!h.is_null() && h as isize != -1, "打开失败");
             Exclusive(h)
         };
+        let before = hash(&path);
+        let mut wb = sheetcore::xlsx::load(&path).unwrap();
         wb.sheets[0].set(4, 0, Cell { value: Value::Number(7.0), formula: None });
-        let res = sheetcore::xlsx::save_atomic(&path, &wb);
-        drop(hold);
-        res.expect("目标只拦删除/重命名时应原地覆写成功");
-
-        let back = sheetcore::xlsx::load(&path).expect("覆写后的文件必须能正常打开");
-        assert_eq!(back.sheet(0).get(4, 0).unwrap().value.display(), "7");
+        let error = sheetcore::xlsx::save_atomic(&path, &wb)
+            .expect_err("目标只拦删除/重命名时也不能直接覆盖");
+        assert!(format!("{error:#}").contains("另存"), "{error:#}");
+        assert_eq!(hash(&path), before);
+        assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(4, 0), Value::Empty);
         let leftovers: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok().map(|x| x.file_name().to_string_lossy().to_string()))
             .filter(|n| n != "shared.xlsx")
             .collect();
         assert!(leftovers.is_empty(), "原目录不得残留任何中间文件：{leftovers:?}");
+        let copy = dir.join("copy.xlsx");
+        sheetcore::xlsx::save_atomic(&copy, &wb).expect("应能在占用期间另存");
+        assert_eq!(sheetcore::xlsx::load(&copy).unwrap().sheet(0).value(4, 0), Value::Number(7.));
+        assert_eq!(hash(&path), before);
+        drop(hold);
+        sheetcore::xlsx::save_atomic(&path, &wb).expect("解除占用后应能原路径重试");
+        assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(4, 0), Value::Number(7.));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

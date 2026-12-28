@@ -47,7 +47,21 @@ pub(crate) fn print_to_printer(host: &mut impl DocIoHost) {
     host.print_to_printer_native();
 }
 
+/// Check before prompting for a destination and again before publishing.
+pub(crate) fn print_values_ready(host: &mut impl DocIoHost) -> bool {
+    let (c, _) = host.io_mut();
+    let readiness = crate::recalc_sched::calculation_readiness(c.wb, &c.doc.calc, c.tasks);
+    if let Some(reason) = readiness.blocking_reason() {
+        *c.status = reason.into();
+        return false;
+    }
+    true
+}
+
 pub(crate) fn export_pdf_dialog(host: &mut impl DocIoHost) {
+    if !print_values_ready(host) {
+        return;
+    }
     let title = host.io_mut().0.wb.title();
     let Some(path) = crate::native_dialog::FileDialog::new()
         .set_file_name(format!("{title}.pdf"))
@@ -98,6 +112,9 @@ pub(crate) fn export_pdf_selected(
     host: &mut impl DocIoHost,
     target: sheetcore::xlsx::SaveTarget,
 ) {
+    if !print_values_ready(host) {
+        return;
+    }
     let path = target.path();
     let (c, _) = host.io_mut();
     let async_eligible = !cfg!(test)

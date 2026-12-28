@@ -11,6 +11,36 @@ fn wait_for_document_save(tasks: &mut DocumentTasks, wb: &mut Workbook) -> Resul
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn denied_atomic_replace_keeps_unsaved_edits_and_offers_save_as() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let env = crate::test_env::TestEnv::new("save-deny-rename");
+    let path = env.path("ledger.xlsx");
+    let mut tasks = DocumentTasks::default();
+    let mut wb = Workbook::new_blank();
+    wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(7.), formula: None });
+    sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let mut wb = sheetcore::xlsx::load(&path).unwrap();
+    wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(9.), formula: None });
+    wb.dirty = true;
+    // Allow read/write sharing while withholding FILE_SHARE_DELETE.
+    let hold = std::fs::File::options().read(true).share_mode(0x1 | 0x2).open(&path).unwrap();
+    tasks.start_save(&mut wb, path.clone());
+    let err = wait_for_document_save(&mut tasks, &mut wb).unwrap_err();
+    assert!(err.contains("另存"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(wb.path.as_ref(), Some(&path));
+    assert!(wb.dirty && wb.sheet(0).edited);
+    assert_eq!(wb.sheet(0).value(0, 0), Value::Number(9.));
+    drop(hold);
+    tasks.start_save(&mut wb, path.clone());
+    wait_for_document_save(&mut tasks, &mut wb).unwrap();
+    assert!(!wb.dirty && !wb.sheet(0).edited);
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(9.));
+}
+
 #[test]
 fn edit_in_another_sheet_during_save_retires_the_committed_detail() {
     let env = crate::test_env::TestEnv::new("save-while-summary-edited");

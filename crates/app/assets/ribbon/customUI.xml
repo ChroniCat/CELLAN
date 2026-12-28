@@ -404,7 +404,7 @@
         <group id="GroupCells" label="单元格">
           <box boxStyle="horizontal" paddingTop="2">
             <splitButton id="InsertSplit" size="large" sizeString="42" imageMso="InsertCell" label="插入" keytip="I">
-              <button id="InsertCells" label="插入" imageMso="InsertCell" onAction="InsertRow" keytip="I"/>
+              <button id="InsertCells" label="插入" imageMso="InsertCell" onAction="InsertSelectedAxis" keytip="I"/>
               <menu id="InsertMenu">
                 <button id="InsertRowsItem" label="插入行" imageMso="InsertCell" onAction="InsertRow"/>
                 <button id="InsertColumnsItem" label="插入列" imageMso="InsertCell" onAction="InsertColumn"/>
@@ -416,7 +416,7 @@
               </menu>
             </splitButton>
             <splitButton id="DeleteSplit" size="large" sizeString="42" imageMso="DeleteCell" label="删除" keytip="D">
-              <button id="DeleteCells" label="删除" imageMso="DeleteCell" onAction="DeleteRow" keytip="D"/>
+              <button id="DeleteCells" label="删除" imageMso="DeleteCell" onAction="DeleteSelectedAxis" keytip="D"/>
               <menu id="DeleteMenu">
                 <button id="DeleteRowsItem" label="删除行" imageMso="DeleteCell" onAction="DeleteRow"/>
                 <button id="DeleteColumnsItem" label="删除列" imageMso="DeleteCell" onAction="DeleteColumn"/>

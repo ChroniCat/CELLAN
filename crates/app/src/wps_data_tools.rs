@@ -224,14 +224,33 @@ impl SheetApp {
     fn transform_chinese_cells(&mut self, action: &str) -> Result<usize> {
         use sheetcore::tx::{CellBatchIntent, CellWrite};
         let sheet = self.wb.sheet(self.sheet_idx);
-        let rects = self.sel_rects();
+        let selection = self.selection_index();
+        let pending = if action == "RmbText" {
+            crate::recalc_sched::calculation_readiness(&self.wb, &self.doc.calc, &self.tasks)
+                .blocking_reason()
+        } else {
+            None
+        };
+        if let Some(reason) = pending {
+            // A fixed array can cache numbers without a per-cell formula. Displayed
+            // precision can also change numeric inputs during calculation.
+            ensure!(
+                !self.wb.precision_as_displayed
+                    && !sheet.arrays.iter().any(|&(_, (r, c, rr, cc))| {
+                        selection.overlaps_rect(r, c, rr, cc)
+                    }),
+                "{reason}"
+            );
+        }
         let mut writes = Vec::new();
         for (p, cell) in sheet.iter() {
-            if sheet.hidden_rows.contains(&p.row) || !rects
-                .iter()
-                .any(|&(r, c, rr, cc)| r <= p.row && p.row <= rr && c <= p.col && p.col <= cc)
-            {
+            if sheet.hidden_rows.contains(&p.row) || !selection.contains_cell(p.row, p.col) {
                 continue;
+            }
+            if let Some(reason) = pending {
+                // Unrelated formula work need not block explicit amounts. One formula or
+                // spill result in the request must stop the entire batch before commit.
+                ensure!(sheet.input_state(p.row, p.col).is_literal(), "{reason}");
             }
             let raw = sheetcore::style::format_value(&cell.value, "");
             let result = match action {

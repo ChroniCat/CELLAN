@@ -7805,7 +7805,7 @@ fn try_parallel_rebuild_from_clean_shell(
     }
     let root_open_tag = &after_decl[..=root_gt];
     let sd_empty = format!("<{prefix}sheetData/>");
-    let Some(sd_pos) = cached_shell.find(&sd_empty) else {
+    let Some(sd_pos) = super::delta::placeholder_offset(cached_shell, &sd_empty) else {
         return Ok(None);
     };
 
@@ -8683,10 +8683,7 @@ pub(super) fn rebuild_from_base(
         None
     };
     let styles_existed = zip.index_for_name(STYLES_PART).is_some();
-    let base_style_sig = zip
-        .index_for_name(STYLES_PART)
-        .and_then(|i| zip.by_index_raw(i).ok())
-        .map(|raw| (raw.crc32(), raw.size()));
+    let base_style_sig = super::delta::signature(&mut zip, STYLES_PART);
     let base_style_map: Option<std::sync::Arc<super::delta::StyleMap>> = if compact_styles {
         None
     } else {
@@ -8776,10 +8773,10 @@ pub(super) fn rebuild_from_base(
     for (part, sheet) in rebuild_ordered {
         if !compact_styles
             && !compact_sheets
-            && sheet
-                .source_cells
-                .as_ref()
-                .is_some_and(|sc| sc.style_part_sig() == base_style_sig)
+            && let Some(sc) = sheet.source_cells.as_ref()
+            && sc.clean_shell().is_some()
+            && sc.style_part_sig() == base_style_sig
+            && super::delta::signature(&mut zip, &part) == Some(sc.trusted_signatures().0)
             && let Some(out) = try_parallel_rebuild_from_clean_shell(
             &part,
             wb,

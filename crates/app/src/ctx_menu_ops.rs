@@ -1941,6 +1941,40 @@ pub(crate) trait CtxMenuHost {
     ) -> Result<bool, String>;
 }
 
+/// 功能区主按钮、键提示和 Ctrl +/- 共用。仅完整行列自带方向，普通单段需明确选择。
+pub(crate) fn run_selected_axis(host: &mut impl CtxMenuHost, insert: bool, ctx: &egui::Context) {
+    use sheetcore::sync::{MAX_COLS, MAX_ROWS};
+    let rects = host.sel_rects();
+    let cols = rects.iter().all(|&(r1, _, r2, _)| r1 == 0 && r2 == MAX_ROWS - 1);
+    let rows = rects.iter().all(|&(_, c1, _, c2)| c1 == 0 && c2 == MAX_COLS - 1);
+    let act = match (cols, rows) {
+        (true, false) => if insert { CtxAct::InsertCols } else { CtxAct::DeleteCols },
+        (false, true) => if insert { CtxAct::InsertRows } else { CtxAct::DeleteRows },
+        (false, false) if rects.len() == 1 => {
+            host.ctx_mut().cell_sheet.shift_cells_dlg = Some(ShiftCellsDlg {
+                insert,
+                choice: if insert { 1 } else { 0 },
+            });
+            return;
+        }
+        (false, false) => {
+            *host.ctx_mut().status = crate::i18n::pick(
+                "不连续选区请明确选择整行或整列",
+                "For separate ranges, select entire rows or entire columns.",
+            ).into();
+            return;
+        }
+        (true, true) => {
+            *host.ctx_mut().status = crate::i18n::pick(
+                "已选中整个工作表，请缩小选区后再操作",
+                "The entire sheet is selected. Select a smaller range.",
+            ).into();
+            return;
+        }
+    };
+    run_ctx_menu_action(host, act, 0, ctx);
+}
+
 /// 执行右键菜单动作（所有跨宿主调用前均释放 `ctx_mut()` 短生命周期借用）。
 pub(crate) fn run_ctx_menu_action(
     host: &mut impl CtxMenuHost,
@@ -1952,7 +1986,18 @@ pub(crate) fn run_ctx_menu_action(
     let rects = host.sel_rects();
     let row_intervals = selected_axis_intervals(&rects, false);
     let col_intervals = selected_axis_intervals(&rects, true);
-    let n_cols = c2 - c1 + 1;
+    // 明确的菜单命令和 F4 也不能把另一轴的全跨度解释成删除整张表。
+    if (matches!(act, CtxAct::DeleteRows | CtxAct::InsertRows)
+        && row_intervals.as_slice() == [(0, sheetcore::sync::MAX_ROWS - 1)])
+        || (matches!(act, CtxAct::DeleteCols | CtxAct::InsertCols)
+            && col_intervals.as_slice() == [(0, sheetcore::sync::MAX_COLS - 1)])
+    {
+        *host.ctx_mut().status = crate::i18n::pick(
+            "操作会涉及工作表的全部行或全部列，请缩小选区",
+            "This would affect every row or column. Select a smaller range.",
+        ).into();
+        return;
+    }
     match act {
         CtxAct::Cut => host.exec_op(CtxHostOp::ClipCopy { cut: true }, ctx),
         CtxAct::Copy => host.exec_op(CtxHostOp::ClipCopy { cut: false }, ctx),
@@ -2232,6 +2277,7 @@ pub(crate) fn run_ctx_menu_action(
                     ctx,
                 );
             } else {
+                let (r1, r2) = row_intervals.first().copied().unwrap_or((r1, r2));
                 host.exec_op(CtxHostOp::DeleteRowsRange { r1, r2 }, ctx);
             }
         }
@@ -2245,10 +2291,11 @@ pub(crate) fn run_ctx_menu_action(
                     ctx,
                 );
             } else {
+                let (lo, hi) = col_intervals.first().copied().unwrap_or((c1, c2));
                 host.exec_op(
                     CtxHostOp::Structural(sheetcore::structural::Structural::DeleteCols {
-                        at: c1,
-                        n: n_cols,
+                        at: lo,
+                        n: hi - lo + 1,
                     }),
                     ctx,
                 );

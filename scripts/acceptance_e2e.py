@@ -21,10 +21,16 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+if __package__:
+    from .formula_diff.output_paths import FileOutputs, check_paths
+else:
+    from formula_diff.output_paths import FileOutputs, check_paths
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -419,7 +425,7 @@ def main() -> int:
         default=os.environ.get("CARGO_TARGET_DIR", r"D:\CELLAN-build\target-acceptance"),
         help="Cargo 编译产物目录（默认 D 盘）",
     )
-    ap.add_argument("--only", default="", help="只跑指定文件名子串（逗号分隔）")
+    ap.add_argument("--only", help="只跑指定文件名子串（逗号分隔），未命中时停止")
     ap.add_argument(
         "--host",
         choices=["auto", "excel", "wps", "both", "none"],
@@ -431,41 +437,72 @@ def main() -> int:
     ap.add_argument("--refresh-pivots", action="store_true", help="将透视表刷新结果写回副本（同时测试透视重写链路）")
     args = ap.parse_args()
 
-    host_mode = "none" if args.skip_excel else args.host
-    acc_dir = Path(args.acceptance_dir)
+    acc_dir = Path(args.acceptance_dir).absolute()
     if not acc_dir.is_dir():
         print(f"[error] 样本目录不存在：{acc_dir}", file=sys.stderr)
         return 2
 
-    work_dir = Path(args.work_dir)
-    stage_dir = work_dir / "stage"
-    saved_dir = work_dir / "saved"
-    json_dir = work_dir / "json"
-    temp_dir = work_dir / "temp"
-    for d in (stage_dir, saved_dir, json_dir, temp_dir):
-        if d.exists():
-            shutil.rmtree(d)
-        d.mkdir(parents=True, exist_ok=True)
-
-    src_files = sorted(p for p in acc_dir.glob("*.xlsx") if not p.name.startswith("~$"))
+    src_files = sorted(p for p in acc_dir.glob("*.xlsx") if p.is_file() and not p.name.startswith("~$"))
     if not src_files:
         print(f"[error] 样本目录中没有 .xlsx 文件：{acc_dir}", file=sys.stderr)
         return 2
 
-    # 以纯字节整组复制到演练区：不修改原文件、不携带 NTFS Zone.Identifier，且保留三表外链关系
-    for p in src_files:
-        (stage_dir / p.name).write_bytes(p.read_bytes())
-
-    selected = [stage_dir / p.name for p in src_files]
-    if args.only:
+    work_dir = Path(args.work_dir).absolute()
+    target_dir = Path(args.target_dir).absolute()
+    selected = src_files
+    if args.only is not None:
         tokens = [t.strip() for t in args.only.split(",") if t.strip()]
-        selected = [p for p in selected if any(tok in p.name for tok in tokens)]
+        selected = [p for p in src_files if any(tok in p.name for tok in tokens)]
+        if not selected:
+            print(f"[error] --only 未匹配任何样本：{args.only!r}", file=sys.stderr)
+            return 2
 
-    probe_exe = build_probe(Path(args.target_dir), temp_dir, args.release)
+    try:
+        # 先确认四个工作子树、编译位置及报告均与样本分离，含目录联接和文件硬链接。
+        dirs = [work_dir / name for name in ("stage", "saved", "json", "temp")]
+        reports = [work_dir / "report.json", work_dir / "report.md"]
+        profile = target_dir / ("release" if args.release else "debug")
+        check_paths([acc_dir, *src_files], [*dirs, *reports, profile])
+        for directory in dirs:
+            if directory.resolve() != work_dir.resolve() / directory.name:
+                raise ValueError(f"验收子目录不能指向其他目录：{directory}")
+        outputs = FileOutputs(src_files, [
+            *(work_dir / "stage" / p.name for p in src_files),
+            *(work_dir / "saved" / p.name for p in selected),
+            *(work_dir / "json" / f"{p.stem}.json" for p in selected),
+            *reports,
+        ])
+        for directory in dirs:
+            directory.mkdir(parents=True, exist_ok=True)
+        # 只清理由本次调用独占的临时目录，绝不递归删除调用方已有的目录。
+        with tempfile.TemporaryDirectory(dir=work_dir, prefix=".cellan-run-") as session:
+            return run_session(args, acc_dir, work_dir, target_dir, Path(session), src_files, selected, outputs)
+    except (OSError, ValueError) as exc:
+        print(f"[error] {exc}", file=sys.stderr)
+        return 2
+
+
+def run_session(args: argparse.Namespace, acc_dir: Path, work_dir: Path, target_dir: Path,
+                session: Path, src_files: list[Path], selected: list[Path], outputs: FileOutputs) -> int:
+    host_mode = "none" if args.skip_excel else args.host
+    stage_dir, saved_dir, json_dir, temp_dir = (session / d for d in ("stage", "saved", "json", "temp"))
+    for d in (stage_dir, saved_dir, json_dir, temp_dir):
+        d.mkdir()
+
+    # 以纯字节整组复制到演练区：不修改原文件、不携带 NTFS Zone.Identifier，且保留三表外链关系
+    generated = []
+    for p in src_files:
+        staged = stage_dir / p.name
+        with p.open("rb") as original, staged.open("xb") as copy:
+            shutil.copyfileobj(original, copy)
+        generated.append(staged)
+
+    probe_exe = build_probe(target_dir, temp_dir, args.release)
 
     results = []
     all_passed = True
-    for staged in selected:
+    for source in selected:
+        staged = stage_dir / source.name
         out_xlsx = saved_dir / staged.name
         out_json = json_dir / f"{staged.stem}.json"
         cmd = [str(probe_exe), str(staged), str(out_xlsx), "--json", str(out_json)]
@@ -478,6 +515,11 @@ def main() -> int:
             all_passed = False
             continue
         probe_data = json.loads(out_json.read_text(encoding="utf-8"))
+        # 报告应指向最终归档路径，临时演练区在退出时回收。
+        probe_data["input"] = str(work_dir / "stage" / staged.name)
+        probe_data["output"] = str(work_dir / "saved" / staged.name)
+        out_json.write_text(json.dumps(probe_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        generated.extend([out_xlsx, out_json])
 
         office_host, office_runs, office_diffs = run_office_verification(host_mode, staged, out_xlsx)
         passed, hard_issues = evaluate_workbook_verdict(probe_data, office_runs)
@@ -504,12 +546,14 @@ def main() -> int:
         "host_mode": host_mode,
         "refresh_pivots": args.refresh_pivots,
     }
-    report_json = work_dir / "report.json"
-    report_md = work_dir / "report.md"
+    report_json = session / "report.json"
+    report_md = session / "report.md"
     report_json.write_text(json.dumps({"meta": meta, "results": results}, ensure_ascii=False, indent=2), encoding="utf-8")
     write_markdown_report(report_md, results, meta)
-    print(f"\n[report] Markdown: {report_md}")
-    print(f"[report] JSON:     {report_json}")
+    generated.extend([report_json, report_md])
+    outputs.publish({work_dir / p.relative_to(session): p for p in generated})
+    print(f"\n[report] Markdown: {work_dir / report_md.name}")
+    print(f"[report] JSON:     {work_dir / report_json.name}")
     return 0 if all_passed else 1
 
 

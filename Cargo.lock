@@ -4301,6 +4301,7 @@ dependencies = [
  "pcre2-sys",
  "quick-xml 0.42.0",
  "roxmltree",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

@@ -82,17 +82,9 @@ fn parse_set_value_obj(kind: Option<&str>, raw_val: &serde_json::Value) -> Resul
     bail!("unsupported set_value payload: {raw_val}")
 }
 
-fn init_workbook(plan: &StatefulPlan, plan_dir: &Path) -> Result<Workbook> {
-    let mut wb = if let Some(wb_path_str) = plan.workbook.as_deref()
-        && !wb_path_str.trim().is_empty()
-    {
-        let candidate = PathBuf::from(wb_path_str);
-        let resolved = if candidate.exists() {
-            candidate
-        } else {
-            plan_dir.join(wb_path_str)
-        };
-        sheetcore::xlsx::load(&resolved)
+fn init_workbook(plan: &StatefulPlan, workbook: Option<&Path>) -> Result<Workbook> {
+    let mut wb = if let Some(resolved) = workbook {
+        sheetcore::xlsx::load(resolved)
             .with_context(|| format!("failed to load plan workbook {}", resolved.display()))?
     } else if !plan.sheets.is_empty() {
         let mut wb = Workbook::new_blank();
@@ -510,23 +502,39 @@ pub fn run_stateful_diff(opts: StatefulOpts) -> Result<StatefulSummary> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    if let Some(parent) = opts.output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create output directory {}", parent.display()))?;
+    // Preserve the CLI's working-directory first, plan-relative fallback. Bind every
+    // reference before opening any output, including workbooks in later plans.
+    let mut workbooks = Vec::with_capacity(plans.len());
+    for plan in &plans {
+        let path = match plan.workbook.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(name) if Path::new(name).try_exists()? => Some(PathBuf::from(name)),
+            Some(name) => Some(plan_dir.join(name)),
+            None => None,
+        };
+        workbooks.push(path);
     }
+    let inputs = std::iter::once(opts.plan.as_path()).chain(workbooks.iter().filter_map(Option::as_deref));
+    crate::output_paths::write_outputs(inputs, &[&opts.output], |staged| {
+        execute_plans(&opts, &plans, &workbooks, &staged[0])
+    })
+}
 
+fn execute_plans(
+    opts: &StatefulOpts,
+    plans: &[StatefulPlan],
+    workbooks: &[Option<PathBuf>],
+    output: &Path,
+) -> Result<StatefulSummary> {
     let mut writer = BufWriter::new(
-        File::create(&opts.output)
+        File::create(output)
             .with_context(|| format!("failed to create {}", opts.output.display()))?,
     );
 
     let mut snapshots_emitted = 0usize;
     let mut incremental_mismatch_steps = 0usize;
 
-    for plan in &plans {
-        let mut wb = init_workbook(plan, plan_dir)?;
+    for (plan, workbook) in plans.iter().zip(workbooks) {
+        let mut wb = init_workbook(plan, workbook.as_deref())?;
         clear_all_formula_caches(&mut wb);
         let _ = take_cycle_cells();
         recalc_all_force(&mut wb);

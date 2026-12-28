@@ -652,7 +652,7 @@ mod tests {
         assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
-    /// 共享盘不允许改名覆盖时，保存走原地覆写：同样要先放开占用，写完再占住。
+    /// 保留已登记的历史测试名。拒绝改名时必须保留原件与写入保护，解锁后才能替换。
     #[test]
     fn write_guard_allows_in_place_fallback_on_rename_denied_shares() {
         let dir = tempfile::tempdir().unwrap();
@@ -660,7 +660,7 @@ mod tests {
         crate::xlsx::save_atomic(&path, &workbook(1.0)).unwrap();
         let mut wb = crate::xlsx::load(&path).unwrap();
         let guard = WriteGuard::hold(&path);
-        // 另一只允许读写、但不允许删除的句柄：改名覆盖会被拒绝，只能原地写。
+        // 另一只允许读写、但不允许删除的句柄。
         let deny_delete = File::options()
             .read(true)
             .share_mode(0x1 | 0x2)
@@ -668,8 +668,13 @@ mod tests {
             .unwrap();
         wb.sheets[0].set(0, 0, Cell { value: Value::Number(7.0), formula: None });
         let saved = crate::xlsx::save_atomic(&path, &wb);
+        let error = saved.expect_err("写保护存在时也不能降级到直接覆盖");
+        assert!(error.to_string().contains("另存"), "{error:#}");
+        assert_eq!(crate::xlsx::load(&path).unwrap().sheets[0].value(0, 0), Value::Number(1.0));
+        assert_eq!(guard.refresh(), GuardState::Held);
+        assert!(writer(&path).is_err());
         drop(deny_delete);
-        saved.expect("in-place fallback must work while the guard is held");
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
         assert_eq!(crate::xlsx::load(&path).unwrap().sheets[0].value(0, 0), Value::Number(7.0));
         assert_eq!(guard.refresh(), GuardState::Held);
         assert!(writer(&path).is_err());

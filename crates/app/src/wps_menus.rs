@@ -7754,30 +7754,14 @@ impl SheetApp {
             return;
         };
         let rects = self.sel_rects();
-        let mut scan_ranges: Vec<(u32, u32)> =
-            if rects.len() == 1 && rects[0].0 == rects[0].2 {
-                vec![(0, used_r2)]
-            } else {
-                let mut v: Vec<(u32, u32)> = rects
-                    .iter()
-                    .filter_map(|&(r1, _, r2, _)| {
-                        let hi = r2.min(used_r2);
-                        (r1 <= hi).then_some((r1, hi))
-                    })
-                    .collect();
-                v.sort_unstable();
-                let mut merged: Vec<(u32, u32)> = Vec::new();
-                for (lo, hi) in v {
-                    if let Some(last) = merged.last_mut() {
-                        if lo <= last.1.saturating_add(1) {
-                            last.1 = last.1.max(hi);
-                            continue;
-                        }
-                    }
-                    merged.push((lo, hi));
-                }
-                merged
-            };
+        let mut scan_ranges = if matches!(rects.as_slice(), [(r1, c1, r2, c2)] if r1 == r2 && c1 == c2) {
+            vec![(0, used_r2)]
+        } else {
+            crate::ctx_menu_ops::selected_axis_intervals(&rects, false)
+                .into_iter()
+                .filter_map(|(lo, hi)| (lo <= used_r2).then_some((lo, hi.min(used_r2))))
+                .collect()
+        };
         if scan_ranges.is_empty() {
             self.status = "所选范围内没有可删除的空行".into();
             return;
@@ -7791,6 +7775,10 @@ impl SheetApp {
                     occupied.insert(cr.row);
                 }
             }
+            // 批注、回复和超链接可以独立于单元格值存在。
+            occupied.extend(sh.notes.keys().chain(sh.threads.keys())
+                .map(|k| k.row).filter(|&v| v <= max_scan_r));
+            occupied.extend(sh.hyperlinks.keys().map(|k| k.0).filter(|&v| v <= max_scan_r));
             // 保护跨行合并单元格，避免删除中间空行破坏纵向合并结构
             for &(mr1, _, mr2, _) in &sh.merges {
                 if mr2 > mr1 && mr1 <= max_scan_r {
@@ -7912,30 +7900,14 @@ impl SheetApp {
             return;
         };
         let rects = self.sel_rects();
-        let scan_ranges: Vec<(u32, u32)> =
-            if rects.len() == 1 && rects[0].1 == rects[0].3 {
-                vec![(0, used_c2)]
-            } else {
-                let mut v: Vec<(u32, u32)> = rects
-                    .iter()
-                    .filter_map(|&(_, c1, _, c2)| {
-                        let hi = c2.min(used_c2);
-                        (c1 <= hi).then_some((c1, hi))
-                    })
-                    .collect();
-                v.sort_unstable();
-                let mut merged: Vec<(u32, u32)> = Vec::new();
-                for (lo, hi) in v {
-                    if let Some(last) = merged.last_mut()
-                        && lo <= last.1.saturating_add(1)
-                    {
-                        last.1 = last.1.max(hi);
-                        continue;
-                    }
-                    merged.push((lo, hi));
-                }
-                merged
-            };
+        let scan_ranges = if matches!(rects.as_slice(), [(_, c1, _, c2)] if c1 == c2) {
+            vec![(0, used_c2)]
+        } else {
+            crate::ctx_menu_ops::selected_axis_intervals(&rects, true)
+                .into_iter()
+                .filter_map(|(lo, hi)| (lo <= used_c2).then_some((lo, hi.min(used_c2))))
+                .collect()
+        };
         if scan_ranges.is_empty() {
             self.status = "所选范围内没有可删除的空列".into();
             return;
@@ -7949,6 +7921,10 @@ impl SheetApp {
                     occupied.insert(cr.col);
                 }
             }
+            // 批注、回复和超链接可以独立于单元格值存在。
+            occupied.extend(sh.notes.keys().chain(sh.threads.keys())
+                .map(|k| k.col).filter(|&v| v <= max_scan_c));
+            occupied.extend(sh.hyperlinks.keys().map(|k| k.1).filter(|&v| v <= max_scan_c));
             // 保护跨列合并单元格，避免删除中间空列破坏横向合并结构
             for &(_, mc1, _, mc2) in &sh.merges {
                 if mc2 > mc1 && mc1 <= max_scan_c {

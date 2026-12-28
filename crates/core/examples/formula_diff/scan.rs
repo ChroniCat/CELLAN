@@ -198,17 +198,24 @@ pub fn run_scan_corpus(opts: ScanOpts) -> Result<ScanSummary> {
     let mut files = Vec::new();
     collect_workbooks(&opts.input, opts.recursive, &mut files)?;
 
-    std::fs::create_dir_all(&opts.output_dir)
-        .with_context(|| format!("failed to create output dir {}", opts.output_dir.display()))?;
+    let outputs = ["cells.jsonl", "diffs.jsonl", "summary.json", "summary.md"]
+        .map(|name| opts.output_dir.join(name));
+    let paths = outputs.each_ref().map(PathBuf::as_path);
+    let inputs = std::iter::once(opts.input.as_path()).chain(files.iter().map(PathBuf::as_path));
+    crate::output_paths::write_outputs(inputs, &paths, |staged| {
+        scan_workbooks(&opts, &files, staged)
+    })
+}
 
-    let cells_path = opts.output_dir.join("cells.jsonl");
-    let diffs_path = opts.output_dir.join("diffs.jsonl");
+fn scan_workbooks(opts: &ScanOpts, files: &[PathBuf], staged: &[PathBuf]) -> Result<ScanSummary> {
+    let cells_path = &staged[0];
+    let diffs_path = &staged[1];
     let mut cells_writer = BufWriter::new(
-        File::create(&cells_path)
+        File::create(cells_path)
             .with_context(|| format!("failed to create {}", cells_path.display()))?,
     );
     let mut diffs_writer = BufWriter::new(
-        File::create(&diffs_path)
+        File::create(diffs_path)
             .with_context(|| format!("failed to create {}", diffs_path.display()))?,
     );
 
@@ -243,7 +250,7 @@ pub fn run_scan_corpus(opts: ScanOpts) -> Result<ScanSummary> {
 
     let mut cluster_map: BTreeMap<String, ClusterAcc> = BTreeMap::new();
 
-    for path in &files {
+    for path in files {
         let workbook_name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -550,12 +557,12 @@ pub fn run_scan_corpus(opts: ScanOpts) -> Result<ScanSummary> {
     });
     summary.clusters = clusters;
 
-    let summary_json_path = opts.output_dir.join("summary.json");
-    std::fs::write(&summary_json_path, serde_json::to_string_pretty(&summary)?)
+    let summary_json_path = &staged[2];
+    std::fs::write(summary_json_path, serde_json::to_string_pretty(&summary)?)
         .with_context(|| format!("failed to write {}", summary_json_path.display()))?;
 
-    let summary_md_path = opts.output_dir.join("summary.md");
-    std::fs::write(&summary_md_path, render_summary_md(&summary))
+    let summary_md_path = &staged[3];
+    std::fs::write(summary_md_path, render_summary_md(&summary))
         .with_context(|| format!("failed to write {}", summary_md_path.display()))?;
 
     Ok(summary)

@@ -5511,6 +5511,121 @@ fn ctrl_p_opens_print_preview() {
 
 // ---------------------------------------------------------------- C13.3 保存失败回执
 
+fn open_for_worksheet_save(path: &std::path::Path) -> Box<SheetApp> {
+    let mut a = app();
+    a.app.autosave = false;
+    a.doc.collab.auto_share = false;
+    a.app.prefs.autorecover = false;
+    a.app.prefs.backup_enabled = false;
+    a.app.prefs.local_history = false;
+    a.workspace.has_open_workbook = true;
+    a.workspace.show_start = false;
+    a.open_path(path.to_owned());
+    wait_open(&mut a);
+    assert_eq!(a.wb.path.as_deref(), Some(path), "{}", a.status);
+    assert!(!a.wb.load_incomplete && a.net.is_none());
+    a
+}
+
+#[test]
+fn worksheet_save_validation_preserves_comment_grid_and_new_used_range() {
+    use sheetcore::{fixups::read_part_file, patch::append_entry, xlsx};
+    use std::fmt::Write as _;
+    const PART: &str = "xl/worksheets/sheet1.xml";
+    let env = crate::test_env::TestEnv::new("save-validation-grid");
+    let path = env.path("rows.xlsx");
+    xlsx::save_atomic(&path, &sheetcore::Workbook::new_blank()).unwrap();
+    let mut xml = String::from(
+        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:A26000"/><!-- example <sheetData/> --><sheetData>"#,
+    );
+    for r in 1..=26_000 {
+        write!(xml, r#"<row r="{r}"><c r="A{r}"><v>{r}</v></c></row>"#).unwrap();
+    }
+    xml.push_str("</sheetData></worksheet>");
+    append_entry(&path, PART, xml.as_bytes()).unwrap();
+    let mut a = open_for_worksheet_save(&path);
+    assert_eq!(a.wb.sheet(0).len(), 26_000);
+    for expand in [false, true] {
+        if expand {
+            a.sel = (32_999, 25);
+            a.sel_end = a.sel;
+            a.begin_edit(Some("438".into()));
+            assert!(a.commit_edit(None));
+            a.save(false);
+            wait_save(&mut a);
+            assert!(!a.wb.dirty, "{}", a.status);
+        }
+        let col = if expand { 2 } else { 1 };
+        let rule = dv_rule(sheetcore::dv::DvStyle::Stop, true);
+        assert!(a.replace_validation_rules(&[(1, col, 1, col)], Some(rule)));
+        a.save(false);
+        wait_save(&mut a);
+        assert!(!a.wb.dirty, "{}", a.status);
+        let b = open_for_worksheet_save(&path);
+        let sheet = b.wb.sheet(0);
+        assert_eq!(sheet.value(0, 0), Value::Number(1.0));
+        assert_eq!(sheet.value(25_999, 0), Value::Number(26_000.0));
+        assert_eq!(sheet.len(), if expand { 26_001 } else { 26_000 });
+        assert!(sheet.dv.iter().any(|rule| rule.ranges.iter().any(|&(r, c, rr, cc)| {
+            r <= 1 && rr >= 1 && c <= col && cc >= col
+        })));
+        if expand {
+            assert_eq!(sheet.value(32_999, 25), Value::Number(438.0));
+            let xml = String::from_utf8(read_part_file(&path, PART).unwrap()).unwrap();
+            assert!(xml.contains(r#"<dimension ref="A1:Z33000""#));
+        }
+    }
+}
+
+#[test]
+fn worksheet_save_deleted_tab_undo_restores_cells_or_refuses_opaque_content() {
+    use sheetcore::{Sheet, Workbook, fixups::read_part_file, patch::append_entry, xlsx};
+    let env = crate::test_env::TestEnv::new("save-restored-tab");
+    for opaque in [false, true] {
+        let path = env.path(if opaque { "extension.xlsx" } else { "plain.xlsx" });
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "Report".into();
+        wb.sheets[0].set(5, 2, number(17.0));
+        wb.sheets[0].set(6, 3, text("QC"));
+        wb.sheets.push(Sheet::new("Keep"));
+        wb.sheets[1].set(0, 0, number(4.0));
+        xlsx::save_atomic(&path, &wb).unwrap();
+        if opaque {
+            let part = "xl/worksheets/sheet1.xml";
+            let xml = String::from_utf8(read_part_file(&path, part).unwrap()).unwrap();
+            let data = xml.replace("</worksheet>",
+                r#"<extLst><ext uri="urn:fixture"><x:tag xmlns:x="urn:fixture">keep</x:tag></ext></extLst></worksheet>"#);
+            assert_ne!(data, xml);
+            append_entry(&path, part, data.as_bytes()).unwrap();
+        }
+        let mut a = open_for_worksheet_save(&path);
+        a.delete_sheet(0);
+        assert!(a.confirm_delete_sheet(), "{}", a.status);
+        a.save(false);
+        wait_save(&mut a);
+        assert!(!a.wb.dirty && a.wb.sheets.len() == 1, "{}", a.status);
+        assert_eq!(xlsx::load(&path).unwrap().sheets.len(), 1);
+        let deleted = std::fs::read(&path).unwrap();
+        assert!(a.apply_undo(false));
+        assert_eq!(a.wb.sheet(0).value(5, 2), Value::Number(17.0));
+        a.save(false);
+        wait_save(&mut a);
+        assert_eq!(a.wb.dirty, opaque, "{}", a.status);
+        assert_eq!(a.wb.sheet(0).value(6, 3), Value::Text("QC".into()));
+        if opaque {
+            assert_eq!(std::fs::read(&path).unwrap(), deleted);
+            let notice = a.doc.load.notice.as_ref().expect("refusal must be visible");
+            assert!(notice.detail.contains("Report") && notice.detail.contains("重建"), "{notice:?}");
+        } else {
+            let b = open_for_worksheet_save(&path);
+            assert_eq!(b.wb.sheets.len(), 2);
+            assert_eq!(b.wb.sheet(0).value(5, 2), Value::Number(17.0));
+            assert_eq!(b.wb.sheet(0).value(6, 3), Value::Text("QC".into()));
+            assert_eq!(b.wb.sheet(1).value(0, 0), Value::Number(4.0));
+        }
+    }
+}
+
 #[test]
 fn failed_save_keeps_dirty_reports_the_step_and_allows_retry() {
     let ctx = egui::Context::default();
@@ -19764,6 +19879,396 @@ fn excel_cursor_states_cover_cell_border_fill_handle_headers_and_editor() {
         run_grid_frame_with_cursor(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(x0 + w + 25.0, y0 + h + 9.0))]),
         egui::CursorIcon::Default
     );
+}
+
+#[test]
+fn ribbon_axis_keytips_respect_columns_rows_and_explicit_commands() {
+    let _env = crate::test_env::TestEnv::new("ribbon-axis-keys");
+    for (key, columns) in [(egui::Key::D, true), (egui::Key::I, true), (egui::Key::D, false)] {
+        let ctx = egui::Context::default();
+        let mut a = SheetApp::new_with_context(&ctx, None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.chrome.ribbon_tab = 1;
+        a.wb.sheet_mut(0).set(0, 0, number(11.));
+        a.wb.sheet_mut(0).set(2, 2, number(33.));
+        a.sel = (1, 1);
+        a.sel_end = a.sel;
+        if columns { a.select_whole_col(); } else { a.select_whole_row(); }
+        a.chrome.keytips = true;
+        a.chrome.keytip_tab = Some(1);
+        run_keys(&mut a, &ctx, vec![key_event(key, false)]);
+        let (r, c) = if !columns { (1, 2) } else if key == egui::Key::D { (2, 1) } else { (2, 3) };
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(11.));
+        assert_eq!(a.wb.sheet(0).value(r, c), Value::Number(33.));
+        assert_eq!(a.undo.depth(), (1, 0));
+        a.do_undo(false);
+        assert_eq!(a.wb.sheet(0).value(2, 2), Value::Number(33.));
+        a.sel = (1, 1);
+        a.sel_end = (1, 2);
+        a.ribbon_action("DeleteColumn", &ctx);
+        assert_eq!(a.wb.sheet(0).value(2, 2), Value::Empty);
+        a.do_undo(false);
+        a.sel = (1, 1);
+        a.sel_end = (1, 2);
+        a.ribbon_action("InsertRow", &ctx);
+        assert_eq!(a.wb.sheet(0).value(3, 2), Value::Number(33.));
+    }
+}
+
+#[test]
+fn ribbon_axis_refuses_full_sheet_and_handles_multi_area_without_partial_deletes() {
+    use sheetcore::sync::{MAX_COLS, MAX_ROWS};
+    let _env = crate::test_env::TestEnv::new("ribbon-axis-multi");
+    let ctx = egui::Context::default();
+    let mut a = app();
+    for c in 0..5 {
+        a.wb.sheet_mut(0).set(0, c, number(c as f64));
+    }
+    let generation = a.doc_gen;
+    a.sel = (0, 1);
+    a.sel_end = (MAX_ROWS - 1, 1);
+    a.ribbon_action("DeleteRow", &ctx);
+    assert_eq!(a.undo.depth(), (0, 0));
+    assert_eq!(a.doc_gen, generation);
+    assert!(a.editor.last_repeat_action.is_none());
+    a.sel = (0, 0);
+    a.sel_end = (MAX_ROWS - 1, MAX_COLS - 1);
+    a.ribbon_action("DeleteSelectedAxis", &ctx);
+    assert!(a.status.contains("整个工作表") || a.status.contains("entire sheet"), "{}", a.status);
+    assert!(a.dialogs.cell_sheet.shift_cells_dlg.is_none());
+    assert_eq!(a.undo.depth(), (0, 0));
+    assert_eq!(a.doc_gen, generation);
+    a.sel = (0, 1);
+    a.sel_end = (MAX_ROWS - 1, 1);
+    a.doc.view.extra_sel.push((0, 3, MAX_ROWS - 1, 3));
+    a.doc.view.bump_extra_sel_rev();
+    a.wb.sheet_mut(0).protection = Some(Default::default());
+    a.ribbon_action("DeleteSelectedAxis", &ctx);
+    assert_eq!(a.undo.depth(), (0, 0));
+    assert_eq!(a.doc_gen, generation);
+    assert!(a.editor.last_repeat_action.is_none());
+    a.wb.sheet_mut(0).protection = None;
+    a.ribbon_action("DeleteSelectedAxis", &ctx);
+    assert_eq!(a.undo.depth(), (1, 0));
+    for c in 0..3 {
+        assert_eq!(a.wb.sheet(0).value(0, c), Value::Number((2 * c) as f64));
+    }
+    a.sel = (0, 0);
+    a.sel_end = a.sel;
+    a.select_whole_row();
+    a.repeat_last_action(&ctx);
+    assert_eq!(a.undo.depth(), (1, 0));
+    a.do_undo(false);
+    for c in 0..5 {
+        assert_eq!(a.wb.sheet(0).value(0, c), Value::Number(c as f64));
+    }
+}
+
+#[test]
+fn ribbon_axis_shortcut_and_adjacent_selections_use_the_same_intervals() {
+    use sheetcore::sync::MAX_ROWS;
+    let _env = crate::test_env::TestEnv::new("axis-adjacent");
+    let ctx = egui::Context::default();
+    let mut a = app();
+    a.workspace.show_start = false;
+    a.workspace.has_open_workbook = true;
+    a.wb.sheet_mut(0).set(2, 3, number(42.));
+    a.sel = (0, 2);
+    a.sel_end = (MAX_ROWS - 1, 2);
+    a.doc.view.extra_sel.push((0, 1, MAX_ROWS - 1, 1));
+    a.doc.view.bump_extra_sel_rev();
+    run_keys(&mut a, &ctx, vec![ctrl_key_event(egui::Key::Minus)]);
+    assert_eq!(a.wb.sheet(0).value(2, 1), Value::Number(42.));
+    assert_eq!(a.undo.depth(), (1, 0));
+    a.do_undo(false);
+    a.sel = (1, 1);
+    a.sel_end = (1, 2);
+    a.doc.view.extra_sel.clear();
+    a.doc.view.bump_extra_sel_rev();
+    a.ribbon_action("DeleteSelectedAxis", &ctx);
+    assert_eq!(a.undo.depth(), (0, 1));
+    let dlg = a.dialogs.cell_sheet.shift_cells_dlg.as_mut().expect("单行多格需先选方向");
+    assert!(!dlg.insert);
+    dlg.choice = 2;
+    let input = egui::RawInput { events: vec![key_event(egui::Key::Enter, false)], ..Default::default() };
+    let _ = ctx.run(input, |ctx| a.shift_cells_dialog(ctx));
+    assert!(a.dialogs.cell_sheet.shift_cells_dlg.is_none());
+    assert_eq!(a.wb.sheet(0).value(1, 3), Value::Number(42.));
+    a.do_undo(false);
+    a.sel = (1, 1);
+    a.sel_end = a.sel;
+    a.doc.view.extra_sel.push((0, 2, MAX_ROWS - 1, 2));
+    a.doc.view.bump_extra_sel_rev();
+    a.ribbon_action("DeleteSelectedAxis", &ctx);
+    assert_eq!(a.undo.depth(), (0, 1));
+    assert_eq!(a.wb.sheet(0).value(2, 3), Value::Number(42.));
+    a.doc.view.extra_sel.clear();
+    a.doc.view.bump_extra_sel_rev();
+    run_keys(&mut a, &ctx, vec![ctrl_key_event(egui::Key::Minus)]);
+    assert!(matches!(a.dialogs.cell_sheet.shift_cells_dlg, Some(ShiftCellsDlg { insert: false, .. })));
+    assert_eq!(a.undo.depth(), (0, 1));
+}
+
+#[test]
+fn ribbon_axis_partial_column_asks_for_direction_and_ctrl_cut_keeps_both_sides() {
+    use sheetcore::sync::MAX_ROWS;
+    let _env = crate::test_env::TestEnv::new("axis-minus-one");
+    let ctx = egui::Context::default();
+    let mut a = app();
+    for (r, c) in [(0, 0), (1, 1), (2, 2), (15, 20)] {
+        a.wb.sheet_mut(0).set(r, c, number(80.));
+    }
+    let generation = a.doc_gen;
+    for (sel, end) in [
+        ((1, 1), (1, 1)),
+        ((1, 1), (4, 3)),
+        ((1, 1), (MAX_ROWS - 1, 1)),
+        ((MAX_ROWS - 2, 1), (0, 1)),
+    ] {
+        a.sel = sel;
+        a.sel_end = end;
+        for (action, insert) in [("DeleteSelectedAxis", false), ("InsertSelectedAxis", true)] {
+            a.ribbon_action(action, &ctx);
+            let dlg = a.dialogs.cell_sheet.shift_cells_dlg.take().expect("单段选区需明确方向");
+            assert_eq!(dlg.insert, insert);
+            assert_eq!(a.undo.depth(), (0, 0));
+            assert_eq!(a.doc_gen, generation);
+        }
+    }
+    a.sel = (0, 1);
+    a.sel_end = (MAX_ROWS - 1, 1);
+    let before = a.expanded_sel_rects();
+    let (sel, end) = (a.sel, a.sel_end);
+    a.apply_deselect_from_snapshot(&before, (1, 1, 1, 1), sel, end, None, &[]);
+    assert_eq!(a.sel_rects().len(), 2);
+    for action in ["DeleteSelectedAxis", "InsertSelectedAxis"] {
+        a.ribbon_action(action, &ctx);
+        assert!(a.status.contains("整行") || a.status.contains("entire rows"), "{}", a.status);
+        assert!(a.dialogs.cell_sheet.shift_cells_dlg.is_none());
+        assert!(a.editor.last_repeat_action.is_none());
+        assert_eq!(a.undo.depth(), (0, 0));
+        assert_eq!(a.doc_gen, generation);
+        assert_eq!(a.sel_rects().len(), 2);
+        for (r, c) in [(0, 0), (1, 1), (2, 2), (15, 20)] {
+            assert_eq!(a.wb.sheet(0).value(r, c), Value::Number(80.));
+        }
+    }
+}
+
+#[test]
+fn ribbon_axis_waits_for_valid_cell_input_before_asking_for_direction() {
+    let _env = crate::test_env::TestEnv::new("axis-edit-validation");
+    for (action, insert) in [("DeleteSelectedAxis", false), ("InsertSelectedAxis", true)] {
+        let ctx = egui::Context::default();
+        let mut a = SheetApp::new_with_context(&ctx, None);
+        a.wb.sheet_mut(0).set(0, 0, number(7.));
+        a.wb.sheet_mut(0).set(0, 1, number(42.));
+        restrict_a1(&mut a); // A1 只接受 1–10，本次草稿是 99。
+        let before = (a.doc_gen, a.wb.dirty, a.undo.depth());
+        let commands = if insert {
+            [action, "InsertRow", "InsertColumn"]
+        } else {
+            [action, "DeleteRow", "DeleteColumn"]
+        };
+        for command in commands {
+            a.ribbon_action(command, &ctx);
+            assert!(a.dialogs.cell_sheet.shift_cells_dlg.is_none());
+            assert_eq!(a.editing.as_ref().unwrap().buf, "99");
+            assert!(a.editing.as_ref().unwrap().dv_error.is_some());
+            assert_eq!((a.doc_gen, a.wb.dirty, a.undo.depth()), before);
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(7.));
+            assert_eq!(a.wb.sheet(0).value(0, 1), Value::Number(42.));
+            assert!(a.editor.last_repeat_action.is_none());
+        }
+
+        a.editing.as_mut().unwrap().buf = "8".into();
+        a.editing.as_mut().unwrap().ime_composing = true;
+        for command in commands {
+            a.ribbon_action(command, &ctx);
+            assert!(a.dialogs.cell_sheet.shift_cells_dlg.is_none());
+            assert_eq!(a.editing.as_ref().unwrap().buf, "8");
+            assert!(a.editing.as_ref().unwrap().ime_composing);
+            assert_eq!((a.doc_gen, a.wb.dirty, a.undo.depth()), before);
+        }
+
+        a.editing.as_mut().unwrap().ime_composing = false;
+        // 当前帧的尾字仍在事件队列。不能先提交 "8" 并操作选区。
+        let input = egui::RawInput {
+            events: vec![egui::Event::Text("0".into())],
+            ..Default::default()
+        };
+        let _ = egui::Context::default().run(input, |ctx| {
+            for command in commands {
+                let ed = a.editing.as_mut().unwrap();
+                ed.focus_requested = false;
+                ed.text_selection = Some((0, 1));
+                ed.selection_override = None;
+                a.ribbon_action(command, ctx);
+                assert!(a.dialogs.cell_sheet.shift_cells_dlg.is_none());
+                let ed = a.editing.as_ref().unwrap();
+                assert_eq!(ed.buf, "8");
+                assert!(ed.focus_requested);
+                assert_eq!(ed.selection_override, Some((0, 1)));
+                assert_eq!((a.doc_gen, a.wb.dirty, a.undo.depth()), before);
+                assert!(a.editor.last_repeat_action.is_none());
+            }
+        });
+        a.ribbon_action(action, &ctx);
+        assert!(a.editing.is_none());
+        assert_eq!(a.undo.depth(), (1, 0));
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(8.));
+        let dlg = a.dialogs.cell_sheet.shift_cells_dlg.as_ref().unwrap();
+        assert_eq!((dlg.insert, dlg.choice), (insert, u8::from(insert)));
+        let input = egui::RawInput {
+            events: vec![key_event(egui::Key::Enter, false)],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| a.shift_cells_dialog(ctx));
+        assert!(a.dialogs.cell_sheet.shift_cells_dlg.is_none());
+        assert_eq!(a.undo.depth(), (2, 0));
+        if insert {
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::Empty);
+            assert_eq!(a.wb.sheet(0).value(1, 0), Value::Number(8.));
+            assert_eq!(a.wb.sheet(0).value(0, 1), Value::Number(42.));
+        } else {
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(42.));
+            assert_eq!(a.wb.sheet(0).value(0, 1), Value::Empty);
+        }
+        a.do_undo(false);
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(8.));
+        assert_eq!(a.wb.sheet(0).value(0, 1), Value::Number(42.));
+        a.do_undo(false);
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(7.));
+    }
+}
+
+#[test]
+fn ribbon_axis_does_not_follow_a_formula_pick_back_to_another_sheet() {
+    let _env = crate::test_env::TestEnv::new("axis-formula-pick");
+    for (another_book, multi) in [(false, true), (false, false), (true, false), (true, true)] {
+        let ctx = egui::Context::default();
+        let mut a = SheetApp::new_with_context(&ctx, None);
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        if !another_book {
+            a.wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
+            assert!(a.switch_sheet_view(1));
+        }
+        // 引用表原来选了 B1、D1。点选 E2 写入公式不会替换这两段表内选区。
+        let reference_sheet = a.sheet_idx;
+        a.wb.sheet_mut(reference_sheet).set(1, 4, number(13.));
+        if multi {
+            a.sel = (0, 3);
+            a.sel_end = a.sel;
+            a.doc.view.extra_sel.push((0, 1, 0, 1));
+            a.doc.view.bump_extra_sel_rev();
+        }
+        if another_book {
+            a.open_in_new_tab(std::path::PathBuf::new());
+            a.doc.collab.auto_share = false;
+        } else {
+            assert!(a.switch_sheet_view(0));
+        }
+        let origin = a.doc_uid;
+        a.wb.sheet_mut(0).set(0, 0, number(7.));
+        a.wb.sheet_mut(0).set(0, 1, number(20.));
+        a.wb.sheet_mut(0).set(0, 3, number(40.));
+        a.begin_edit(Some("=1+".into()));
+        if another_book {
+            a.switch_tab_for_ref(0);
+            assert_ne!(a.doc_uid, origin);
+        } else {
+            assert!(a.switch_sheet_for_ref(1));
+            assert_eq!(a.insert_pick_reference(1, 4), "Sheet2!E2");
+        }
+        let draft = a.editing.as_ref().unwrap().buf.clone();
+        let target = (a.doc_uid, a.sheet_idx, a.sel, a.sel_end);
+        let rects = a.sel_rects();
+        if multi {
+            assert_eq!(rects, [(0, 1, 0, 1), (0, 3, 0, 3)]);
+        }
+        let before = (a.doc_gen, a.wb.dirty, a.undo.depth());
+        for action in [
+            "DeleteSelectedAxis", "InsertSelectedAxis", "DeleteColumn", "DeleteRow",
+            "InsertColumn", "InsertRow",
+        ] {
+            a.ribbon_action(action, &ctx);
+            assert!(a.dialogs.cell_sheet.shift_cells_dlg.is_none());
+            assert_eq!((a.doc_uid, a.sheet_idx, a.sel, a.sel_end), target, "{action}");
+            assert_eq!(a.sel_rects(), rects);
+            assert_eq!((a.doc_gen, a.wb.dirty, a.undo.depth()), before);
+            assert_eq!(a.wb.sheet(a.sheet_idx).value(1, 4), Value::Number(13.));
+            assert_eq!(a.editor.edit_doc_uid, Some(origin));
+            assert_eq!(a.editing.as_ref().unwrap().buf, draft);
+            assert!(a.editor.last_repeat_action.is_none());
+        }
+        // 编辑态的 Ctrl +/- 由编辑器接收，不能触发网格里的插入、删除或位移对话框。
+        for key in [egui::Key::Minus, egui::Key::Plus] {
+            run_keys(&mut a, &ctx, vec![ctrl_key_event(key)]);
+            assert!(a.dialogs.cell_sheet.shift_cells_dlg.is_none());
+            assert_eq!((a.doc_uid, a.sheet_idx, a.sel, a.sel_end), target);
+            assert_eq!(a.sel_rects(), rects);
+            assert_eq!((a.doc_gen, a.wb.dirty, a.undo.depth()), before);
+            assert_eq!(a.editor.edit_doc_uid, Some(origin));
+            assert_eq!(a.editing.as_ref().unwrap().buf, draft);
+        }
+        a.cancel_edit();
+        assert_eq!((a.doc_uid, a.sheet_idx), (origin, 0));
+        assert_eq!(a.undo.depth(), (0, 0));
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(7.));
+        assert_eq!(a.wb.sheet(0).value(0, 1), Value::Number(20.));
+        assert_eq!(a.wb.sheet(0).value(0, 3), Value::Number(40.));
+    }
+}
+
+#[test]
+fn ribbon_axis_empty_rows_respect_explicit_selections_and_note_only_rows() {
+    use sheetcore::{CellRef, notes::Note, sync::MAX_COLS, xlsx};
+    let env = crate::test_env::TestEnv::new("empty-rows-extent");
+    let ctx = egui::Context::default();
+    // 只有单格是默认扫描。A1:B1、整行、分段以及显式空行必须各自遵守选区。
+    for (start, end, extra, removed) in [
+        ((0, 0), (0, 1), false, 0),
+        ((0, 0), (0, MAX_COLS - 1), false, 0),
+        ((0, 0), (0, 1), true, 0),
+        ((1, 0), (1, 1), false, 1),
+        ((0, 0), (0, 0), false, 1),
+    ] {
+        let mut a = app();
+        let sh = a.wb.sheet_mut(0);
+        for r in [0, 2, 4] {
+            sh.set(r, 0, number(11. * (r + 1) as f64));
+        }
+        sh.notes.insert(CellRef::new(3, 2), Note {
+            r: 3, c: 2, text: "五月预算".into(), author: "QA".into(),
+        });
+        a.sel = start;
+        a.sel_end = end;
+        if extra {
+            a.doc.view.extra_sel.push((2, 0, 2, 1));
+            a.doc.view.bump_extra_sel_rev();
+        }
+        let check = |wb: &Workbook, n: u32| {
+            let sh = wb.sheet(0);
+            assert_eq!(sh.value(4 - n, 0), Value::Number(55.));
+            assert_eq!(sh.notes[&CellRef::new(3 - n, 2)].text, "五月预算");
+        };
+        let generation = a.doc_gen;
+        a.ctx_menu_run(CtxAct::DeleteEmptyRows, 0, &ctx);
+        assert_eq!(a.undo.depth(), (removed as usize, 0), "{start:?} {end:?}");
+        assert_eq!(a.doc_gen == generation, removed == 0);
+        check(&a.wb, removed);
+        let path = env.path("rows.xlsx");
+        xlsx::save_atomic(&path, &a.wb).unwrap();
+        check(&xlsx::load(&path).unwrap(), removed);
+        if removed != 0 {
+            a.do_undo(false);
+            check(&a.wb, 0);
+        }
+    }
 }
 
 #[test]

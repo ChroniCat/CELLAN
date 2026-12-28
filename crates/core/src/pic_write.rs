@@ -726,6 +726,50 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
 }
 
 
+/// Check the exact clean-sheet rendering used by `apply`. An original anchor
+/// containing an effect, link or custom attribute is not interchangeable with
+/// the in-memory picture. Compare the embedded bytes too, not just their name.
+pub(crate) fn can_rebuild_drawing<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    sheet: &crate::Sheet,
+    drawing: &str,
+) -> bool {
+    use std::io::Read;
+    let drawing_rels = rels::part_for(drawing);
+    let mut links = Vec::new();
+    let mut anchors = String::new();
+    let mut buf = [0u8; 16 * 1024];
+    for (i, pic) in sheet.pictures.iter().enumerate() {
+        let Some(data) = &pic.data else { return false };
+        if data.is_empty()
+            || pic.lies_across()
+            || crate::image_embed::exif_orientation(&data[..data.len().min(crate::image_embed::EXIF_HEAD_BYTES)]) != 1
+            || memory_part(data, &pic.ext) != pic.part
+            || zip.index_for_name(&rels::part_for(&pic.part)).is_some()
+        {
+            return false;
+        }
+        let Ok(mut entry) = zip.by_name(&pic.part) else { return false };
+        if entry.size() != data.len() as u64 {
+            return false;
+        }
+        for chunk in data.chunks(buf.len()) {
+            let actual = &mut buf[..chunk.len()];
+            if entry.read_exact(actual).is_err() || actual != chunk {
+                return false;
+            }
+        }
+        let id = format!("rIdPic{}", i + 1);
+        anchors.push_str(&pic_anchor_xml(pic, &id, i as u32 + 2, None));
+        links.push(rels::Rel::office(id, "image", crate::fixups::relative_to(&drawing_rels, &pic.part)));
+    }
+    !links.is_empty()
+        && crate::xlsx::read_zip_text(zip, drawing)
+            .is_ok_and(|raw| raw == rewrite_drawing(String::new(), &anchors))
+        && crate::xlsx::read_zip_text(zip, &drawing_rels)
+            .is_ok_and(|raw| raw == rels::document(&links))
+}
+
 /// Relationship of a picture that the original package already named without containing it,
 /// such as the `../NULL` Excel leaves behind for a lost picture.
 fn lost_picture(

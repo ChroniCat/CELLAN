@@ -11,6 +11,9 @@ pub(super) struct PreparedBase {
     pub path: PathBuf,
     pub removed_pivot_parts: HashSet<String>,
     pub modified_parts: HashSet<String>,
+    /// Sheets recovered by undo whose original part no longer exists. The
+    /// placeholder we just added is not a baseline, even if its name matches.
+    pub restored_sheets: Vec<usize>,
     temporary: bool,
     _scratch: Option<tempfile::TempDir>,
 }
@@ -486,6 +489,7 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
         path: base.into(),
         removed_pivot_parts: HashSet::new(),
         modified_parts: HashSet::new(),
+        restored_sheets: Vec::new(),
         temporary: false,
         _scratch: None,
     };
@@ -707,10 +711,17 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
     let mut sheet_id = old.iter().filter_map(|e| attr(e, "sheetId")?.parse::<u64>().ok()).max().unwrap_or(0);
     let mut manifest = Vec::new();
     let mut added = Vec::new(); // (part, relationship)
+    let mut restored_sheets = Vec::new();
     for (index, sheet) in wb.sheets.iter().enumerate() {
         if let Some((_, _, tag)) = selected.iter().find(|(_, new_index, _)| *new_index == index) {
             manifest.push(tag.clone());
             continue;
+        }
+        if let Some(part) = &sheet.source_part {
+            ensure!(!part_names.contains(part),
+                "工作表「{}」原部件仍存在但关联已断开。未覆盖文件，请保留当前修改并核对删除前的备份。", sheet.name);
+            wb.package_revision.sheet_origins.require_rebuildable(sheet)?;
+            restored_sheets.push(index);
         }
         let mut suffix = 0;
         let (part, rid) = loop {
@@ -866,6 +877,7 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
         path,
         removed_pivot_parts: owned.removed,
         modified_parts: HashSet::new(),
+        restored_sheets,
         temporary: true,
         _scratch: Some(scratch),
     };

@@ -1,5 +1,7 @@
 mod eval_batch;
 mod formula_meta;
+#[path = "../support/output_paths.rs"]
+mod output_paths;
 mod recalc;
 mod scan;
 mod schema;

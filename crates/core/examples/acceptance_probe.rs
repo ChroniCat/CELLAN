@@ -11,6 +11,9 @@
 //! 用法：
 //! `cargo run --offline -p sheetcore --example acceptance_probe -- <in.xlsx> <out.xlsx> [--json <report.json>] [--refresh-pivots]`
 
+#[path = "support/output_paths.rs"]
+mod output_paths;
+
 use serde::Serialize;
 use sheetcore::model::{Cell, Value, Workbook};
 use sheetcore::pivot::GroupBy;
@@ -18,7 +21,7 @@ use sheetcore::pivot_engine::{
     compute_table_with_styles, distinct_field_items_with_styles, is_date_formatted_col,
     write_table_styled,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[derive(Serialize)]
@@ -455,11 +458,33 @@ fn run_probe() -> anyhow::Result<()> {
         i += 1;
     }
 
+    let mut outputs = vec![output.as_path()];
+    outputs.extend(json_out.as_deref());
+    let json = output_paths::write_outputs([input.as_path()], &outputs, |staged| {
+        let report = probe_workbook(&input, &output, &staged[0], refresh_pivots)?;
+        let text = serde_json::to_string_pretty(&report)?;
+        if let Some(path) = staged.get(1) {
+            std::fs::write(path, &text)?;
+        }
+        Ok(text)
+    })?;
+    if json_out.is_none() {
+        println!("{json}");
+    }
+    Ok(())
+}
+
+fn probe_workbook(
+    input: &Path,
+    output: &Path,
+    staged: &Path,
+    refresh_pivots: bool,
+) -> anyhow::Result<ProbeReport> {
     // 1. 打开并采集结构诊断
     let t_load = Instant::now();
-    let (mut wb, diag) = sheetcore::xlsx::load_diag(&input)?;
+    let (mut wb, diag) = sheetcore::xlsx::load_diag(input)?;
     let load_ms = t_load.elapsed().as_millis();
-    wb.path = Some(input.clone());
+    wb.path = Some(input.to_owned());
 
     let formulas: usize = wb
         .sheets
@@ -488,22 +513,16 @@ fn run_probe() -> anyhow::Result<()> {
     let filter_date_checks = check_autofilter_dates(&wb);
 
     // 6. 保存副本 + 二次重开验证
-    if let Some(parent) = output.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if output.exists() {
-        std::fs::remove_file(&output)?;
-    }
     let t_save = Instant::now();
-    sheetcore::xlsx::save(&output, &wb)?;
+    sheetcore::xlsx::save(staged, &wb)?;
     let save_ms = t_save.elapsed().as_millis();
-    let output_bytes = std::fs::metadata(&output)?.len();
+    let output_bytes = std::fs::metadata(staged)?.len();
 
     let t_reload = Instant::now();
-    let (reloaded, reload_diag) = sheetcore::xlsx::load_diag(&output)?;
+    let (reloaded, reload_diag) = sheetcore::xlsx::load_diag(staged)?;
     let reload_ms = t_reload.elapsed().as_millis();
 
-    let report = ProbeReport {
+    Ok(ProbeReport {
         input: input.display().to_string(),
         output: output.display().to_string(),
         load_ms,
@@ -543,16 +562,5 @@ fn run_probe() -> anyhow::Result<()> {
         reload_problem_count: reload_diag.problems.len(),
         reload_sheets: reloaded.sheets.len(),
         reload_pivots: reloaded.pivots.len(),
-    };
-
-    let json_text = serde_json::to_string_pretty(&report)?;
-    if let Some(path) = json_out {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&path, &json_text)?;
-    } else {
-        println!("{json_text}");
-    }
-    Ok(())
+    })
 }

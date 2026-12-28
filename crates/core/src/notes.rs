@@ -1747,6 +1747,56 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
     Ok(())
 }
 
+/// The exact XML emitted for an ordinary note. Deletion checks use the same
+/// writer with no original VML, as for a newly created worksheet.
+pub(crate) fn encode_legacy_notes(
+    notes: &HashMap<crate::model::CellRef, Note>,
+    existing_vml: Option<&str>,
+) -> (String, String) {
+    // 1) comments XML
+    let mut items: Vec<(u32, u32, &Note)> = notes
+        .iter()
+        .map(|(k, n)| (k.row, k.col, n))
+        .collect();
+    items.sort_unstable_by_key(|&(r, c, _)| (r, c));
+
+    let mut authors: Vec<String> = Vec::new();
+    let mut author_map: HashMap<String, usize> = HashMap::new();
+    let mut comment_list = String::new();
+    for &(r, c, note) in &items {
+        let author = if note.author.is_empty() {
+            "Hermes"
+        } else {
+            note.author.as_str()
+        };
+        let aid = if let Some(&id) = author_map.get(author) {
+            id
+        } else {
+            let id = authors.len();
+            authors.push(author.to_string());
+            author_map.insert(author.to_string(), id);
+            id
+        };
+        let coord = crate::model::cell_name(r, c);
+        let text_xml = crate::xml_text::text(&note.text);
+        comment_list.push_str(&format!(
+            "<comment ref=\"{coord}\" authorId=\"{aid}\"><text><r><rPr><sz val=\"9\"/><color indexed=\"81\"/><rFont val=\"Calibri\"/></rPr><t xml:space=\"preserve\">{text_xml}</t></r></text></comment>"
+        ));
+    }
+    let mut comments_xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><comments xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><authors>",
+    );
+    for a in &authors {
+        comments_xml.push_str("<author>");
+        comments_xml.push_str(&crate::xml_text::text(a));
+        comments_xml.push_str("</author>");
+    }
+    comments_xml.push_str("</authors><commentList>");
+    comments_xml.push_str(&comment_list);
+    comments_xml.push_str("</commentList></comments>");
+    (comments_xml, build_vml_with_notes(existing_vml, &items))
+}
+
 /// 原生写入工作表批注（`xl/commentsN.xml` + `xl/drawings/vmlDrawingN.vml` + 关系 + `<legacyDrawing>` + Content_Types）。
 pub fn write_sheet_notes(
     path: &std::path::Path,
@@ -1849,52 +1899,10 @@ pub fn write_sheet_notes(
     };
     let comments_rid = rels::next_id(taken_ids.iter().map(String::as_str));
 
-    // 1) comments XML
-    let mut items: Vec<(u32, u32, &Note)> = notes
-        .iter()
-        .map(|(k, n)| (k.row, k.col, n))
-        .collect();
-    items.sort_unstable_by_key(|&(r, c, _)| (r, c));
-
-    let mut authors: Vec<String> = Vec::new();
-    let mut author_map: HashMap<String, usize> = HashMap::new();
-    let mut comment_list = String::new();
-    for &(r, c, note) in &items {
-        let author = if note.author.is_empty() {
-            "Hermes"
-        } else {
-            note.author.as_str()
-        };
-        let aid = if let Some(&id) = author_map.get(author) {
-            id
-        } else {
-            let id = authors.len();
-            authors.push(author.to_string());
-            author_map.insert(author.to_string(), id);
-            id
-        };
-        let coord = crate::model::cell_name(r, c);
-        let text_xml = crate::xml_text::text(&note.text);
-        comment_list.push_str(&format!(
-            "<comment ref=\"{coord}\" authorId=\"{aid}\"><text><r><rPr><sz val=\"9\"/><color indexed=\"81\"/><rFont val=\"Calibri\"/></rPr><t xml:space=\"preserve\">{text_xml}</t></r></text></comment>"
-        ));
-    }
-    let mut comments_xml = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><comments xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><authors>",
-    );
-    for a in &authors {
-        comments_xml.push_str("<author>");
-        comments_xml.push_str(&crate::xml_text::text(a));
-        comments_xml.push_str("</author>");
-    }
-    comments_xml.push_str("</authors><commentList>");
-    comments_xml.push_str(&comment_list);
-    comments_xml.push_str("</commentList></comments>");
-
     // 2) VML drawing XML（保留原有非批注形状/shapetype，如传统表单控件，并避让已有 shapeId/z-index）
     let existing_vml_text = crate::fixups::read_part(path, &vml_part)
         .and_then(|raw| crate::xlsx::patch_xml_text(&raw, &vml_part).ok().map(|c| c.into_owned()));
-    let vml_xml = build_vml_with_notes(existing_vml_text.as_deref(), &items);
+    let (comments_xml, vml_xml) = encode_legacy_notes(notes, existing_vml_text.as_deref());
 
     // 3) sheet rels XML
     let rels_out = rels::append(&kept_rels, &[

@@ -218,6 +218,14 @@ fn evaluate_single_case(
 }
 
 pub fn run_eval_batch(opts: EvalBatchOpts) -> Result<ActualMeta> {
+    let meta = meta_path_for(&opts.output);
+    let inputs = std::iter::once(opts.cases.as_path()).chain(opts.fixture.as_deref());
+    crate::output_paths::write_outputs(inputs, &[&opts.output, &meta], |staged| {
+        eval_batch(&opts, &staged[0], &staged[1])
+    })
+}
+
+fn eval_batch(opts: &EvalBatchOpts, output: &Path, metadata: &Path) -> Result<ActualMeta> {
     let t_all = Instant::now();
 
     let (base_wb, base_deps) = if let Some(fixture_path) = &opts.fixture {
@@ -234,18 +242,11 @@ pub fn run_eval_batch(opts: EvalBatchOpts) -> Result<ActualMeta> {
         (wb, Some(deps))
     };
 
-    if let Some(parent) = opts.output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create output directory {}", parent.display()))?;
-    }
-
     let in_file = File::open(&opts.cases)
         .with_context(|| format!("failed to open cases file {}", opts.cases.display()))?;
     let reader = BufReader::new(in_file);
 
-    let out_file = File::create(&opts.output)
+    let out_file = File::create(output)
         .with_context(|| format!("failed to create output file {}", opts.output.display()))?;
     let mut writer = BufWriter::new(out_file);
 
@@ -294,9 +295,8 @@ pub fn run_eval_batch(opts: EvalBatchOpts) -> Result<ActualMeta> {
         elapsed_ms: t_all.elapsed().as_millis() as u64,
     };
 
-    let mpath = meta_path_for(&opts.output);
-    std::fs::write(&mpath, serde_json::to_string_pretty(&meta)?)
-        .with_context(|| format!("failed to write metadata {}", mpath.display()))?;
+    std::fs::write(metadata, serde_json::to_string_pretty(&meta)?)
+        .with_context(|| format!("failed to write metadata {}", metadata.display()))?;
 
     Ok(meta)
 }

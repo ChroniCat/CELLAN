@@ -412,6 +412,66 @@ fn rewrite_sheet_xml<T>(
     })
 }
 
+/// Inner row bytes and the offset just after the direct worksheet grid.
+/// Only a matching XML element may delimit the header, rows and footer.
+fn worksheet_grid(xml: &str) -> Result<Option<(std::ops::Range<usize>, usize)>> {
+    use quick_xml::{NsReader, name::ResolveResult};
+
+    let input = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    let bom = xml.len() - input.len();
+    let mut reader = NsReader::from_str(input);
+    let mut root = None;
+    loop {
+        let (ns, event) = reader.read_resolved_event()?;
+        let uri = match ns {
+            ResolveResult::Bound(n) => n.0,
+            ResolveResult::Unbound | ResolveResult::Unknown(_) => "",
+        };
+        let empty = matches!(event, Event::Empty(_));
+        match event {
+            Event::Start(tag) if root.is_none() => {
+                root = Some((tag.name().as_ref().to_owned(), uri.to_owned()));
+            }
+            Event::Start(tag) | Event::Empty(tag) => {
+                let Some((root_name, root_uri)) = &root else { return Ok(None) };
+                let same_ns = root_uri == uri && (!uri.is_empty()
+                    || prefix_of_qname(tag.name().as_ref()) == prefix_of_qname(root_name));
+                if !same_ns || tag.local_name().as_ref() != "sheetData" {
+                    if !empty {
+                        reader.read_to_end(tag.name())?;
+                    }
+                    continue;
+                }
+                let from = bom + reader.buffer_position() as usize;
+                if empty {
+                    return Ok(Some((from..from, from)));
+                }
+                // A large ordinary grid need not be tokenized. A marker inside a
+                // comment / CDATA / PI, or nested in a footer extension, cannot
+                // establish a boundary. Fall back to the reader in ambiguous XML.
+                if xml.len() >= 64 * 1024 {
+                    let close = format!("</{}>", tag.name().as_ref());
+                    if let Some(rel) = xml[from..].rfind(&close) {
+                        let to = from + rel;
+                        let end = to + close.len();
+                        let tail = &xml[end..];
+                        if !tail.contains("-->") && !tail.contains("]]>") && !tail.contains("?>")
+                            && let Some(at) = find_root_child_insert_pos(xml, "", &[], end)
+                            && xml[at..].starts_with(&format!("</{root_name}>"))
+                        {
+                            return Ok(Some((from..to, end)));
+                        }
+                    }
+                }
+                let span = reader.read_to_end(tag.name())?;
+                return Ok(Some((from..bom + span.end as usize, bom + reader.buffer_position() as usize)));
+            }
+            Event::End(_) | Event::Eof => return Ok(None),
+            _ => {}
+        }
+    }
+}
+
 /// Worksheet-level setters only need the metadata surrounding sheetData. Keep
 /// the original row bytes out of their temporary strings and equality checks.
 fn rewrite_sheet_metadata<T>(
@@ -432,54 +492,10 @@ pub(crate) fn transform_worksheet(
     metadata_only: bool,
     transform: impl FnOnce(&str) -> Result<String>,
 ) -> Result<Option<Vec<u8>>> {
-    fn contents(xml: &str) -> Result<Option<std::ops::Range<usize>>> {
-        // Fast O(header + footer) boundary scan for standard unprefixed `<sheetData>...</sheetData>`
-        // when the suffix contains no comments or CDATA, avoiding a 200MB full-sheet XML lex pass.
-        if xml.len() >= 64 * 1024 {
-            let b = xml.as_bytes();
-            if let Some(open_pos) = b.windows(10).position(|w| w == b"<sheetData") {
-                if !b[..open_pos].windows(4).any(|w| w == b"<!--") {
-                    let after_name = open_pos + 10;
-                    if matches!(
-                        b.get(after_name).copied(),
-                        Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
-                    ) && let Some(gt_rel) = b[after_name..].iter().position(|&c| c == b'>') {
-                        let gt = after_name + gt_rel;
-                        if b[gt - 1] == b'/' {
-                            return Ok(Some((gt + 1)..(gt + 1)));
-                        }
-                        if let Some(close_pos) = xml.rfind("</sheetData>") {
-                            if close_pos > gt
-                                && !b[close_pos + 12..].windows(4).any(|w| w == b"<!--")
-                                && !b[close_pos + 12..].windows(10).any(|w| w == b"<sheetData")
-                            {
-                                return Ok(Some((gt + 1)..close_pos));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        use quick_xml::events::Event;
-        let mut reader = quick_xml::Reader::from_str(xml);
-        let mut depth = 0usize;
-        loop {
-            match reader.read_event()? {
-                Event::Start(e) if depth == 1 && e.local_name().as_ref() == "sheetData" => {
-                    let span = reader.read_to_end(e.name())?;
-                    return Ok(Some(span.start as usize..span.end as usize));
-                }
-                Event::Start(_) => depth += 1,
-                Event::End(_) => depth = depth.checked_sub(1).context("invalid worksheet XML")?,
-                Event::Eof => return Ok(None),
-                _ => {}
-            }
-        }
-    }
     let xml = crate::xlsx::patch_xml_text(bytes, name)?;
     if metadata_only
         && xml.len() >= 64 * 1024
-        && let Some(body) = contents(&xml)?
+        && let Some((body, _)) = worksheet_grid(&xml)?
         && !body.is_empty()
     {
         let shell = [&xml[..body.start], &xml[body.end..]].concat();
@@ -487,7 +503,7 @@ pub(crate) fn transform_worksheet(
         if metadata == shell {
             return Ok(None);
         }
-        let slot = contents(&metadata)?.context("metadata patch removed sheetData")?;
+        let (slot, _) = worksheet_grid(&metadata)?.context("metadata patch removed sheetData")?;
         anyhow::ensure!(
             slot.is_empty(),
             "metadata patch generated unexpected worksheet cells"
@@ -1634,6 +1650,194 @@ mod dv_tests {
     }
 }
 
+#[cfg(test)]
+mod worksheet_metadata_boundary_tests {
+    use super::*;
+    use crate::{
+        Value, Workbook,
+        cf::{CfBlock, CfKind, CfRule, Cfvo},
+        dv::{DataValidation, DvKind, DvOp},
+        xlsx,
+    };
+    use std::fmt::Write as _;
+
+    fn check_small_grid_save(tag: &str) {
+        const PART: &str = "xl/worksheets/sheet1.xml";
+        const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let dir = tempfile::tempdir().unwrap();
+        let color = crate::sort_filter::ColorFilter::Fill(Some([255, 0, 0]));
+        let path = dir.path().join(format!("{tag}.xlsx"));
+        xlsx::save_atomic(&path, &Workbook::new_blank()).unwrap();
+        let before = format!("<!-- example <sheetData/> <{tag}> -->");
+        let after = format!("<!-- </{tag}> -->");
+        let mut xml = format!(
+            r#"<worksheet xmlns="{NS}"><dimension ref="A1:A300"/>{before}<sheetData>"#
+        );
+        for r in 1..=300 {
+            write!(xml, r#"<row r="{r}"><c r="A{r}"><v>{r}</v></c></row>"#).unwrap();
+        }
+        write!(xml, "</sheetData>{after}</worksheet>").unwrap();
+        assert!(xml.len() < 64 * 1024);
+        append_entry(&path, PART, xml.as_bytes()).unwrap();
+        let mut book = xlsx::load(&path).unwrap();
+        assert_eq!(book.sheet(0).len(), 300);
+        assert!(!book.load_incomplete);
+        let sheet = &mut book.sheets[0];
+        if tag == "dataValidations" {
+            sheet.dv.push(DataValidation {
+                ranges: vec![(1, 1, 1, 1)],
+                kind: DvKind::Whole,
+                op: DvOp::Between,
+                f1: "1".into(),
+                f2: "10".into(),
+                ..Default::default()
+            });
+            sheet.dv_dirty = true;
+        } else if tag == "autoFilter" {
+            let mut filter = crate::sort_filter::Filter::new(0, 0, 299, 0);
+            filter.color_filters.insert(0, color);
+            sheet.filter = Some(filter);
+            sheet.filter_dirty = true;
+        } else {
+            sheet.cf.blocks.push(CfBlock {
+                ranges: vec![(0, 0, 299, 0)],
+                rules: vec![CfRule {
+                    kind: CfKind::bar_default([99, 142, 198], Cfvo::min(), Cfvo::max()),
+                    stop: false,
+                    priority: 1,
+                }],
+                pivot: false,
+            });
+            sheet.cf_dirty = true;
+        }
+        let (receipt, _) = xlsx::save_snapshot_with_receipt(&path, book.clone()).unwrap();
+        receipt.adopt_document(&mut book, &path, true);
+        let saved = String::from_utf8(crate::fixups::read_part_file(&path, PART).unwrap()).unwrap();
+        assert!(saved.contains(&before) && saved.contains(&after), "{tag}");
+        let doc = roxmltree::Document::parse(&saved).unwrap();
+        let root = doc.root_element();
+        for child in ["sheetData", tag] {
+            assert_eq!(root.children().filter(|n| n.has_tag_name((NS, child))).count(), 1);
+        }
+        let back = xlsx::load(&path).unwrap();
+        let sh = back.sheet(0);
+        assert_eq!(sh.len(), 300);
+        for r in 0..300 {
+            assert_eq!(sh.value(r, 0), Value::Number(f64::from(r + 1)), "{tag} row {r}");
+        }
+        if tag == "dataValidations" {
+            assert_eq!(sh.dv.len(), 1);
+            assert_eq!(sh.dv[0].ranges, [(1, 1, 1, 1)]);
+        } else if tag == "autoFilter" {
+            let filter = sh.filter.as_ref().unwrap();
+            assert_eq!(filter.range, (0, 0, 299, 0));
+            assert_eq!(filter.color_filters.get(&0), Some(&color));
+        } else {
+            assert_eq!(sh.cf.blocks.len(), 1);
+            assert_eq!(sh.cf.blocks[0].ranges, [(0, 0, 299, 0)]);
+        }
+    }
+
+    #[test]
+    fn validation_and_condition_tags_in_comments_never_consume_the_small_grid() {
+        check_small_grid_save("dataValidations");
+        check_small_grid_save("conditionalFormatting");
+    }
+
+    #[test]
+    fn color_filter_save_preserves_the_whole_grid_between_commented_tags() {
+        check_small_grid_save("autoFilter");
+    }
+
+    #[test]
+    fn filter_replacement_preserves_footer_fragments_and_streaming_shells() {
+        // The streaming writer supplies a synthetic header and the real footer.
+        let head = "<worksheet><sheetPr/><sheetData/>";
+        let before = "<!-- <autoFilter> -->";
+        let old = r#"<autoFilter ref="A1:A9"/>"#;
+        let after = concat!(
+            "<!-- </autoFilter> -->",
+            r#"<mergeCells count="1"><mergeCell ref="C2:D2"/></mergeCells>"#,
+            r#"<extLst><ext uri="vendor"><autoFilter ref="C1:C2"/></ext></extLst>"#,
+            "</worksheet>",
+        );
+        let tail = format!("{before}{old}{after}");
+        let shell = format!("{head}{tail}");
+        let clean = format!("{before}{after}");
+        assert_eq!(strip_auto_filter(&tail), clean);
+        assert_eq!(strip_auto_filter(old), "");
+        assert_eq!(strip_auto_filter(&shell), format!("{head}{clean}"));
+        let next = r#"<autoFilter ref="B1:B5"/>"#;
+        let updated = insert_auto_filter(&shell, next);
+        assert_eq!(updated, format!("{head}{clean}").replace("<mergeCells", &format!("{next}<mergeCells")));
+        assert_eq!(insert_auto_filter(&updated, next), updated);
+    }
+
+    #[test]
+    fn only_owned_metadata_is_removed_across_namespaces_and_markup() {
+        let header = concat!(
+            "\u{feff}",
+            r#"<s:worksheet xmlns:s="urn:sheet" xmlns:a="urn:sheet" xmlns:v="urn:other">"#,
+            r#"<s:sheetPr><s:tabColor rgb="FFAABBCC"/><s:outlinePr/></s:sheetPr>"#,
+            r#"<!-- </s:sheetData> <s:pageMargins/> <s:dataValidations> -->"#,
+            r#"<?example <s:dataValidations> ?>"#,
+            r#"<s:sheetData><s:row r="1"><s:c r="A1" t="inlineStr"><s:is><s:t>"#,
+            r#"<![CDATA[<s:dataValidations/>]]></s:t></s:is></s:c></s:row></s:sheetData>"#,
+        );
+        let old = concat!(
+            r#"<a:dataValidations count="1"><!-- </a:dataValidations> -->"#,
+            r#"<a:dataValidation sqref="A1"/></a:dataValidations >"#,
+        );
+        let footer = concat!(
+            r#"<s:pageMargins/><s:extLst><s:ext uri="other"><v:model>"#,
+            r#"<s:dataValidations/><s:tabColor/><s:outlinePr/></v:model></s:ext></s:extLst>"#,
+            r#"</s:worksheet>"#,
+        );
+        let xml = format!("{header}{old}{footer}");
+        let clean = format!("{header}{footer}");
+        assert_eq!(strip_dv(&xml), clean);
+        let next = insert_dv(&xml, r#"<dataValidations count="0"/>"#);
+        assert_eq!(next, format!(r#"{header}<s:dataValidations count="0"/>{footer}"#));
+        assert_eq!(strip_dv(&next), clean);
+        assert_eq!(set_tab_color(&xml, None), xml.replacen(r#"<s:tabColor rgb="FFAABBCC"/>"#, "", 1));
+        assert_eq!(strip_tag_for_prefix(&xml, "outlinePr", "s:"), xml.replacen("<s:outlinePr/>", "", 1));
+        let other = r#"<worksheet xmlns="urn:sheet"><sheetData/><dataValidations xmlns="urn:other"/></worksheet>"#;
+        assert_eq!(strip_dv(other), other);
+    }
+
+    #[test]
+    fn metadata_patch_keeps_large_grid_bytes_and_trailing_markers() {
+        let rows = (1..=2000)
+            .map(|r| format!(r#"<row r="{r}"><c r="A{r}"><v>{r}</v></c></row>"#))
+            .collect::<String>();
+        assert!(rows.len() >= 64 * 1024);
+        let prefix = r#"<worksheet xmlns="urn:sheet"><sheetData>"#;
+        let dv = r#"<dataValidations count="0"/>"#;
+        for footer in [
+            "<pageMargins/>",
+            "<!-- </sheetData> <dataValidations> --><pageMargins/>",
+            "<?text </sheetData> ?><pageMargins/>",
+            r#"<extLst><ext uri="x"><sheetData><dataValidations/></sheetData></ext></extLst>"#,
+        ] {
+            let xml = format!("{prefix}{rows}</sheetData>{footer}</worksheet>");
+            let shell = format!("{prefix}</sheetData>{footer}</worksheet>");
+            let result = transform_worksheet("sheet.xml", xml.as_bytes(), true, |metadata| {
+                assert_eq!(metadata, shell);
+                Ok(insert_dv(metadata, dv))
+            }).unwrap().unwrap();
+            let expected = format!("{prefix}{rows}</sheetData>{dv}{footer}</worksheet>");
+            // Comments and PIs are not schema anchors, so they precede the new block.
+            let expected = if let Some(at) = footer.find("<pageMargins") {
+                format!("{prefix}{rows}</sheetData>{}{dv}{}</worksheet>", &footer[..at], &footer[at..])
+            } else {
+                expected
+            };
+            assert_eq!(result, expected.as_bytes());
+            assert_eq!(strip_dv(&expected), xml);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 冻结窗格
 // ---------------------------------------------------------------------------
@@ -2401,66 +2605,8 @@ pub(crate) fn find_exact_open_tag(haystack: &str, open_tag: &str) -> Option<usiz
     None
 }
 
-fn find_open_tag_any_prefix(haystack: &str, local: &str) -> Option<(usize, usize)> {
-    let bytes = haystack.as_bytes();
-    let mut from = 0;
-    while let Some(rel) = haystack[from..].find(local) {
-        let name_start = from + rel;
-        let name_end = name_start + local.len();
-        let after_ok = matches!(
-            bytes.get(name_end).copied(),
-            Some(b' ' | b'>' | b'/' | b'\t' | b'\r' | b'\n')
-        );
-        if after_ok && name_start > 0 {
-            if bytes[name_start - 1] == b'<' {
-                return Some((name_start - 1, name_end));
-            }
-            if bytes[name_start - 1] == b':' {
-                let mut p = name_start - 1;
-                while p > 0 {
-                    let b = bytes[p - 1];
-                    if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {
-                        p -= 1;
-                    } else {
-                        break;
-                    }
-                }
-                if p < name_start - 1 && p > 0 && bytes[p - 1] == b'<' {
-                    return Some((p - 1, name_end));
-                }
-            }
-        }
-        from = name_end;
-    }
-    None
-}
-
-fn find_sheet_data_end(xml: &str, pfx: &str) -> usize {
-    if !pfx.is_empty() {
-        let close = format!("</{pfx}sheetData>");
-        if let Some(i) = xml.find(&close) {
-            return i + close.len();
-        }
-        let open = format!("<{pfx}sheetData");
-        if let Some(i) = find_exact_open_tag(xml, &open) {
-            if let Some(gt) = xml[i..].find('>') {
-                if xml[i..i + gt].ends_with('/') {
-                    return i + gt + 1;
-                }
-            }
-        }
-    }
-    if let Some(i) = xml.find("</sheetData>") {
-        return i + "</sheetData>".len();
-    }
-    if let Some(i) = find_exact_open_tag(xml, "<sheetData") {
-        if let Some(gt) = xml[i..].find('>') {
-            if xml[i..i + gt].ends_with('/') {
-                return i + gt + 1;
-            }
-        }
-    }
-    0
+fn find_sheet_data_end(xml: &str, _pfx: &str) -> usize {
+    worksheet_grid(xml).ok().flatten().map_or(0, |(_, end)| end)
 }
 
 pub(crate) fn apply_xml_prefix(fragment: &str, pfx: &str) -> String {
@@ -2537,69 +2683,91 @@ pub(crate) fn apply_xml_prefix(fragment: &str, pfx: &str) -> String {
 }
 
 pub fn strip_auto_filter(xml: &str) -> String {
-    let mut out = String::with_capacity(xml.len());
-    let mut rest = xml;
-    while let Some((open_start, name_end)) = find_open_tag_any_prefix(rest, "autoFilter") {
-        let qname = &rest[open_start + 1..name_end];
-        out.push_str(&rest[..open_start]);
-        let tail = &rest[open_start..];
-        let Some(gt) = tail.find('>') else {
-            rest = "";
-            break;
-        };
-        if tail[..gt].ends_with('/') {
-            rest = &tail[gt + 1..];
-        } else {
-            let close = format!("</{qname}>");
-            if let Some(e) = tail[gt + 1..].find(&close) {
-                rest = &tail[gt + 1 + e + close.len()..];
-            } else {
-                rest = "";
-            }
-        }
-    }
-    out.push_str(rest);
-    out
+    strip_tag_for_prefix(xml, "autoFilter", worksheet_root_prefix(xml))
 }
 
 pub(crate) fn strip_tag_for_prefix(xml: &str, local: &str, pfx: &str) -> String {
+    use quick_xml::{NsReader, name::ResolveResult};
+
+    // Most callers already supply the metadata shell. A combined row + metadata
+    // edit can also pass the full worksheet. Keep the large grid out of this pass
+    // and translate the two metadata slices back to original byte positions.
+    let grid = if local != "dxfs" && xml.len() >= 64 * 1024 {
+        match worksheet_grid(xml) {
+            Ok(Some((bytes, _))) => bytes,
+            Ok(None) => 0..0,
+            Err(_) => return xml.to_owned(),
+        }
+    } else {
+        0..0
+    };
+    let compact;
+    let view = if grid.is_empty() {
+        xml
+    } else {
+        compact = [&xml[..grid.start], &xml[grid.end..]].concat();
+        &compact
+    };
+    if !view.contains(local) {
+        return xml.to_owned();
+    }
+    let input = view.strip_prefix('\u{feff}').unwrap_or(view);
+    let original = |at: usize| {
+        let at = at + (view.len() - input.len());
+        if at > grid.start { at + grid.len() } else { at }
+    };
+    let mut reader = NsReader::from_str(input);
+    // A filter suffix may be supplied without the worksheet opening tag.
+    let filter = local == "autoFilter";
+    reader.config_mut().allow_unmatched_ends = filter;
     let mut out = String::with_capacity(xml.len());
-    let mut rest = xml;
-    let open_prefixed = (!pfx.is_empty()).then(|| format!("<{pfx}{local}"));
-    let open_plain = format!("<{local}");
+    let mut kept = 0;
+    let mut root_ns = None;
+    let property = matches!(local, "tabColor" | "outlinePr");
+    let mut in_properties = false;
     loop {
-        let m_pfx = open_prefixed
-            .as_deref()
-            .and_then(|pat| find_exact_open_tag(rest, pat).map(|i| (i, pat.len())));
-        let m_plain = find_exact_open_tag(rest, &open_plain).map(|i| (i, open_plain.len()));
-        let next = match (m_pfx, m_plain) {
-            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        let start = original(reader.buffer_position() as usize);
+        let Ok((ns, event)) = reader.read_resolved_event() else { return xml.to_owned() };
+        let uri = match ns {
+            ResolveResult::Bound(n) => n.0,
+            ResolveResult::Unbound | ResolveResult::Unknown(_) => "",
         };
-        let Some((open_start, open_len)) = next else {
-            break;
-        };
-        let qname = &rest[open_start + 1..open_start + open_len];
-        out.push_str(&rest[..open_start]);
-        let tail = &rest[open_start..];
-        let Some(gt) = tail.find('>') else {
-            rest = "";
-            break;
-        };
-        if tail[..gt].ends_with('/') {
-            rest = &tail[gt + 1..];
-        } else {
-            let close = format!("</{qname}>");
-            if let Some(e) = tail[gt + 1..].find(&close) {
-                rest = &tail[gt + 1 + e + close.len()..];
-            } else {
-                rest = "";
+        let empty = matches!(event, Event::Empty(_));
+        match event {
+            Event::Start(tag) if root_ns.is_none()
+                && (!filter || tag.local_name().as_ref() == "worksheet") =>
+            {
+                root_ns = Some(uri.to_owned());
+                reader.config_mut().allow_unmatched_ends = false;
             }
+            Event::Start(tag) | Event::Empty(tag) => {
+                let same_ns = match root_ns.as_deref() {
+                    Some(root) => root == uri
+                        && (!uri.is_empty() || prefix_of_qname(tag.name().as_ref()) == pfx),
+                    None => filter && uri.is_empty(),
+                };
+                let name = tag.local_name();
+                // All other targets are direct children of worksheet or styleSheet.
+                if property && !in_properties && !empty && same_ns && name.as_ref() == "sheetPr" {
+                    in_properties = true;
+                    continue;
+                }
+                if !empty && reader.read_to_end(tag.name()).is_err() {
+                    return xml.to_owned();
+                }
+                if same_ns && property == in_properties && name.as_ref() == local {
+                    out.push_str(&xml[kept..start]);
+                    kept = original(reader.buffer_position() as usize);
+                }
+            }
+            Event::End(_) if in_properties => in_properties = false,
+            Event::End(_) => break,
+            Event::Eof if filter && root_ns.is_none() => break,
+            Event::Eof => return xml.to_owned(),
+            _ => {}
         }
     }
-    out.push_str(rest);
+    out.push_str(&xml[kept..]);
     out
 }
 

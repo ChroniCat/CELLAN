@@ -21,14 +21,20 @@ $cases = Get-CellanExtendedPerformanceCases
 Assert-ExtTest ($cases.core.Count -eq 1 -and $cases.app.Count -eq 6) 'expected 1 core + 6 app cases'
 
 $coreOk = @(
+    ''
     'running 1 test'
     'test bench_data_ops_corpus ... '
     'PERF_EXTENDED_JSON: {"case":"bench_data_ops_corpus","passed":true,"workbooks":2,"pivots":1,"search_hits":25000}'
     'ok'
+    ''
     'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out'
+    ''
 )
 $coreParsed = ConvertFrom-ExtendedPerformanceLog -Lines $coreOk -Group core
 Assert-ExtTest ($coreParsed.passed -and $coreParsed.case_count -eq 1 -and $coreParsed.cases[0].records -eq 1) 'valid core log'
+$coreJoined = @($coreOk[1], ($coreOk[2] + $coreOk[3]), 'ok', $coreOk[6])
+$joined = ConvertFrom-ExtendedPerformanceLog -Lines $coreJoined -Group core
+Assert-ExtTest ($joined.cases[0].records -eq 1) 'core JSON on the test title'
 
 $coreMissingMarker = @(
     'test bench_data_ops_corpus ... ok'
@@ -42,21 +48,92 @@ $coreBadPassed = @(
     'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
 )
 Assert-ExtFailure { ConvertFrom-ExtendedPerformanceLog -Lines $coreBadPassed -Group core } 'reported passed=False'
+Assert-ExtFailure { ConvertFrom-ExtendedPerformanceLog -Lines ($coreJoined -replace 'true','false') -Group core } 'reported passed=False'
+Assert-ExtFailure { ConvertFrom-ExtendedPerformanceLog -Lines ($coreJoined -replace '"case":"bench_data_ops_corpus"','"case":"other"') -Group core } 'Unexpected extended performance case'
+Assert-ExtFailure { ConvertFrom-ExtendedPerformanceLog -Lines (@($coreOk[1..3]) + $coreOk[3..6]) -Group core } 'record count'
 
-$appOk = New-Object System.Collections.Generic.List[string]
-foreach ($s in $cases.app) {
-    $appOk.Add("test $($s.test) ... ")
-    $appOk.Add("$($s.marker)ok")
+# The names and measurements here are independent of the parser. Keep the
+# registered names and order from a serial --ignored --nocapture run.
+$prefix = 'perf_stateful_workflow_tests::interactions::'
+$measurements = [ordered]@{
+    perf_v24_cse_commit = @(
+        foreach ($n in 10000,20000,50000) {
+            foreach ($connected in 'false','true') {
+                1..3 | ForEach-Object { "AUDIT cse $n $connected 1.302 ok=true arrays=1 tail=Empty" }
+            }
+        }
+    )
+    perf_v24_formula_commit = @(
+        foreach ($n in 100000,500000) {
+            1..3 | ForEach-Object { "AUDIT formula $n 0.910 ok=true pending=true tail=Empty" }
+        }
+    )
+    perf_v24_live_preview = @(
+        foreach ($n in 100000,1000000) {
+            foreach ($kind in 'idle','single','range') { 'AUDIT preview {0} {1} {{"frames":30}}' -f $n,$kind }
+        }
+    )
+    perf_v24_receive_ops = @(
+        foreach ($n in 10000,100000,250000) {
+            1..3 | ForEach-Object { "AUDIT receive $n 0.918" }
+        }
+    )
+    perf_v24_scatter_hover = @(
+        foreach ($n in 20000,100000) {
+            foreach ($kind in 'control','legend','plot') { 'AUDIT scatter {0} {1} {{"shapes_max":666}}' -f $n,$kind }
+        }
+    )
+    perf_v24_smooth_target = @(
+        'AUDIT scroll reachable start=60 current=120 remaining=None active=16 immediate=17 stats={"frames":180}'
+        'AUDIT scroll clamp start=539.5198 current=539.5198 remaining=None active=0 immediate=0 stats={"frames":180}'
+    )
 }
-$appOk.Add('test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 100 filtered out')
-$appParsed = ConvertFrom-ExtendedPerformanceLog -Lines $appOk.ToArray() -Group app
-Assert-ExtTest ($appParsed.passed -and $appParsed.case_count -eq 6) 'valid app interaction log'
+$appOk = New-Object System.Collections.Generic.List[string]
+$appJoined = New-Object System.Collections.Generic.List[string]
+foreach ($log in $appOk,$appJoined) {
+    $log.Add('')
+    $log.Add('running 6 tests')
+}
+foreach ($name in $measurements.Keys) {
+    $heading = "test $prefix$name ... "
+    $appOk.Add($heading)
+    $first = $true
+    foreach ($sample in $measurements[$name]) {
+        $appOk.Add($sample)
+        if ($first) { $appJoined.Add($heading + $sample) } else { $appJoined.Add($sample) }
+        $first = $false
+    }
+    $appOk.Add('ok')
+    $appJoined.Add('ok')
+}
+foreach ($log in $appOk,$appJoined) {
+    $log.Add('')
+    $log.Add('test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 100 filtered out')
+    $appParsed = ConvertFrom-ExtendedPerformanceLog -Lines $log.ToArray() -Group app
+    Assert-ExtTest ($appParsed.passed -and $appParsed.case_count -eq 6) 'valid app interaction log'
+    foreach ($case in $appParsed.cases) {
+        Assert-ExtTest ($case.test -ceq ($prefix + $case.name)) 'registered interaction name'
+        Assert-ExtTest ($case.records -eq $measurements[$case.name].Count) "all samples for $($case.name)"
+    }
+    Assert-ExtTest (($appParsed.cases | Measure-Object records -Sum).Sum -eq 47) '47 app measurements'
+}
 
 $appMissingOne = @($appOk | Where-Object { $_ -notmatch 'perf_v24_scatter_hover' -and $_ -notmatch 'AUDIT scatter' })
 Assert-ExtFailure { ConvertFrom-ExtendedPerformanceLog -Lines $appMissingOne -Group app } 'Invalid extended performance test summary'
 
 $appUnknown = @('test perf_interaction_tests::unknown_case ... ok', 'test result: ok. 1 passed; 0 failed; 0 ignored;')
 Assert-ExtFailure { ConvertFrom-ExtendedPerformanceLog -Lines $appUnknown -Group app } 'Unexpected or repeated'
+Assert-ExtFailure { ConvertFrom-ExtendedPerformanceLog -Lines ($appJoined -replace $prefix,'perf_interaction_tests::') -Group app } 'Unexpected or repeated'
+Assert-ExtFailure { ConvertFrom-ExtendedPerformanceLog -Lines @('running 0 tests','test result: ok. 0 passed; 0 failed; 0 ignored;') -Group app } 'Invalid extended performance test summary'
+Assert-ExtFailure { ConvertFrom-ExtendedPerformanceLog -Lines @('',' ') -Group app } 'Missing passing test summary'
+Assert-ExtFailure { ConvertFrom-ExtendedPerformanceLog -Lines ($appOk -notmatch 'scroll reachable') -Group app } 'record count'
+Assert-ExtFailure { ConvertFrom-ExtendedPerformanceLog -Lines ($appJoined -replace 'scroll reachable','scroll clamp') -Group app } 'record count'
+Assert-ExtFailure { ConvertFrom-ExtendedPerformanceLog -Lines ($appJoined -replace 'ok=true','ok=false') -Group app } 'did not pass'
+Assert-ExtFailure { ConvertFrom-ExtendedPerformanceLog -Lines ($appJoined -replace 'AUDIT cse','AUDIT formula') -Group app } 'Unexpected measurement'
+Assert-ExtFailure { ConvertFrom-ExtendedPerformanceLog -Lines ($appOk -replace 'perf_v24_formula_commit','perf_v24_cse_commit') -Group app } 'Unexpected or repeated'
+Assert-ExtFailure { ConvertFrom-ExtendedPerformanceLog -Lines ($appJoined -replace 'AUDIT scroll reachable.*','ignored, profiling') -Group app } 'did not pass'
+Assert-ExtFailure { ConvertFrom-ExtendedPerformanceLog -Lines ($appOk -replace '^ok$','FAILED') -Group app } 'did not pass'
+Assert-ExtFailure { ConvertFrom-ExtendedPerformanceLog -Lines ($appOk -replace '0 failed','1 failed') -Group app } 'Invalid extended performance test summary'
 
 # Syntax check on runner script
 $parseErrs = $null

@@ -4952,11 +4952,79 @@ mod compact_tests {
 
         fn click(&mut self, label: &str) {
             let pos = self.bounds(label).center();
+            self.click_at(pos);
+        }
+
+        fn click_at(&mut self, pos: egui::Pos2) {
             for pressed in [true, false] {
                 self.frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
                     pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
                 }]);
             }
+        }
+    }
+
+    #[test]
+    fn ribbon_axis_buttons_keep_neighbours_references_and_history() {
+        use sheetcore::{Cell, Sheet, Value, Workbook, xlsx};
+        let env = crate::test_env::TestEnv::new("ribbon-axis-click");
+        crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        for label in ["删除", "插入", "删除 选项"] {
+            let mut probe = RibbonProbe::new(1920.0, false);
+            let app = &mut probe.app;
+            app.workspace.has_open_workbook = true;
+            for (r, c, amount) in [(0, 0, 100.), (1, 1, 200.), (0, 2, 300.), (10, 20, 400.)] {
+                app.wb.sheet_mut(0).set(r, c, Cell { value: Value::Number(amount), formula: None });
+            }
+            let mut other = Sheet::new("Totals");
+            other.set(0, 0, Cell { value: Value::Number(300.), formula: Some("=Sheet1!C1".into()) });
+            app.wb.sheets.push(other);
+            app.sel = (1, 1);
+            app.sel_end = app.sel;
+            app.select_whole_col();
+            // “插入”同时是选项卡名。按可访问角色定位功能区的主按钮和箭头。
+            let nodes = probe.settled().platform_output.accesskit_update.unwrap().nodes;
+            let button = nodes.iter().find_map(|(_, node)| {
+                if node.role() == egui::accesskit::Role::Button && node.label() == Some(label) {
+                    node.bounds()
+                } else {
+                    None
+                }
+            }).unwrap_or_else(|| panic!("找不到按钮 {label}"));
+            probe.click_at(egui::pos2(
+                ((button.x0 + button.x1) / 2.) as f32,
+                ((button.y0 + button.y1) / 2.) as f32,
+            ));
+            let app = &mut probe.app;
+            assert_eq!(app.chrome.ribbon_tab, 1);
+            let check = |wb: &Workbook, col: u32, reference: &str| {
+                assert_eq!(wb.sheet(0).value(0, 0), Value::Number(100.), "{label}");
+                assert_eq!(wb.sheet(0).value(0, col), Value::Number(300.), "{label}");
+                assert_eq!(wb.sheet(0).value(10, col + 18), Value::Number(400.), "{label}");
+                assert_eq!(wb.sheet(1).get(0, 0).unwrap().formula.as_deref(), Some(reference));
+                assert_eq!(wb.sheet(1).value(0, 0), Value::Number(300.));
+            };
+            if label == "删除 选项" {
+                assert!(app.chrome.ribbon_popup.is_some());
+                assert_eq!(app.undo.depth(), (0, 0));
+                check(&app.wb, 2, "=Sheet1!C1");
+                continue;
+            }
+            let (col, reference) = if label == "删除" { (1, "=Sheet1!B1") } else { (3, "=Sheet1!D1") };
+            check(&app.wb, col, reference);
+            assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty);
+            if label == "插入" {
+                assert_eq!(app.wb.sheet(0).value(1, 2), Value::Number(200.));
+            }
+            assert_eq!(app.undo.depth(), (1, 0));
+            let path = env.path("axis.xlsx");
+            xlsx::save_atomic(&path, &app.wb).unwrap();
+            check(&xlsx::load(&path).unwrap(), col, reference);
+            app.do_undo(false);
+            check(&app.wb, 2, "=Sheet1!C1");
+            assert_eq!(app.wb.sheet(0).value(1, 1), Value::Number(200.));
+            app.do_undo(true);
+            check(&app.wb, col, reference);
         }
     }
 

@@ -10,6 +10,8 @@
 mod eval_batch;
 #[path = "../examples/formula_diff/formula_meta.rs"]
 mod formula_meta;
+#[path = "../examples/support/output_paths.rs"]
+mod output_paths;
 #[path = "../examples/formula_diff/recalc.rs"]
 mod recalc;
 #[path = "../examples/formula_diff/scan.rs"]
@@ -29,6 +31,145 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use tempfile::TempDir;
+
+fn verification_scratch() -> TempDir {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    std::fs::create_dir_all(&root).unwrap();
+    tempfile::Builder::new().prefix("verify-").tempdir_in(root).unwrap()
+}
+
+#[test]
+fn verification_outputs_reject_aliases_and_ancestors_before_open() {
+    let dir = verification_scratch();
+    let input = dir.path().join("original.xlsx");
+    let alias = dir.path().join("alias.json");
+    let output = dir.path().join("new").join("result.xlsx");
+    std::fs::write(&input, b"original").unwrap();
+    std::fs::hard_link(&input, &alias).unwrap();
+    for secondary in [input.clone(), alias, output.clone(), output.join("report.json")] {
+        let rejected: anyhow::Result<()> = output_paths::write_outputs(
+            [input.as_path()],
+            &[&output, &secondary],
+            |_| panic!("path conflict must be rejected before starting the writer"),
+        );
+        assert!(rejected.is_err(), "accepted {secondary:?}");
+        assert!(!dir.path().join("new").exists());
+        assert_eq!(std::fs::read(&input).unwrap(), b"original");
+    }
+}
+
+#[test]
+fn verification_outputs_keep_previous_files_on_failure_and_recheck_at_publication() {
+    let dir = verification_scratch();
+    let input = dir.path().join("input.jsonl");
+    let output = dir.path().join("actual.jsonl");
+    let report = dir.path().join("actual.meta.json");
+    std::fs::write(&input, b"input").unwrap();
+    std::fs::write(&output, b"old").unwrap();
+    let write = |late_alias: bool| -> anyhow::Result<()> {
+        output_paths::write_outputs([input.as_path()], &[&output, &report], |staged| {
+            std::fs::write(&staged[0], b"replacement")?;
+            std::fs::write(&staged[1], b"report")?;
+            if late_alias {
+                std::fs::hard_link(&input, &report)?;
+                return Ok(());
+            }
+            anyhow::bail!("synthetic failure after writing results")
+        })
+    };
+    assert!(write(false).unwrap_err().to_string().contains("synthetic failure"));
+    assert_eq!(std::fs::read(&output).unwrap(), b"old");
+    assert!(!report.exists());
+    assert!(write(true).unwrap_err().to_string().contains("路径冲突"));
+    assert_eq!(std::fs::read(&output).unwrap(), b"old");
+    assert_eq!(std::fs::read(&input).unwrap(), b"input");
+    assert_eq!(std::fs::read(&report).unwrap(), b"input");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+}
+
+#[cfg(windows)]
+#[test]
+fn verification_outputs_recheck_held_reports_before_any_publication() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = verification_scratch();
+    let input = dir.path().join("original.jsonl");
+    let output = dir.path().join("result.jsonl");
+    let report = dir.path().join("result.meta.json");
+    std::fs::write(&input, b"input").unwrap();
+    std::fs::write(&output, b"old result").unwrap();
+    std::fs::write(&report, b"old report").unwrap();
+    let inputs = [input.as_path()];
+    let outputs = [output.as_path(), report.as_path()];
+    let hold = || File::options().read(true).share_mode(1 | 2).open(&report).unwrap();
+    let assert_unchanged = || {
+        assert_eq!(std::fs::read(&input).unwrap(), b"input");
+        assert_eq!(std::fs::read(&output).unwrap(), b"old result");
+        assert_eq!(std::fs::read(&report).unwrap(), b"old report");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    };
+
+    let held = hold();
+    let early: anyhow::Result<()> = output_paths::write_outputs(inputs, &outputs, |_| {
+        panic!("occupied report must stop the run before staging");
+    });
+    assert!(early.is_err());
+    drop(held);
+    assert_unchanged();
+
+    let generate = |paths: &[std::path::PathBuf]| -> anyhow::Result<()> {
+        std::fs::write(&paths[0], b"new result")?;
+        std::fs::write(&paths[1], b"new report")?;
+        Ok(())
+    };
+    let mut late_lock = None;
+    let late = output_paths::write_outputs(inputs, &outputs, |paths| {
+        generate(paths)?;
+        late_lock = Some(hold());
+        Ok(())
+    });
+    assert!(late_lock.is_some() && late.is_err());
+    drop(late_lock);
+    assert_unchanged();
+
+    output_paths::write_outputs(inputs, &outputs, generate).unwrap();
+    assert_eq!(std::fs::read(&input).unwrap(), b"input");
+    assert_eq!(std::fs::read(&output).unwrap(), b"new result");
+    assert_eq!(std::fs::read(&report).unwrap(), b"new report");
+}
+
+#[test]
+fn verification_formula_diff_checks_implicit_metadata_and_every_plan_workbook() {
+    let dir = verification_scratch();
+    let cases = dir.path().join("actual.meta.json");
+    let output = dir.path().join("actual.jsonl");
+    let record = r#"{"id":"add","formula":"=1+2"}"#;
+    std::fs::write(&cases, record).unwrap();
+    let err = eval_batch::run_eval_batch(eval_batch::EvalBatchOpts {
+        cases: cases.clone(),
+        fixture: None,
+        output: output.clone(),
+    }).err().expect("sidecar would replace cases");
+    assert!(err.to_string().contains("路径冲突"));
+    assert_eq!(std::fs::read_to_string(&cases).unwrap(), record);
+    assert!(!output.exists());
+
+    let plan = dir.path().join("plans.json");
+    let source = dir.path().join("second-plan-source.xlsx");
+    let plans = r#"[{"id":"first"},{"id":"second","workbook":"second-plan-source.xlsx"}]"#;
+    std::fs::write(&plan, plans).unwrap();
+    make_sample_workbook_without_caches(&source);
+    let before = std::fs::read(&source).unwrap();
+    for target in [&source, &plan] {
+        let error = stateful::run_stateful_diff(stateful::StatefulOpts {
+            plan: plan.clone(),
+            output: target.clone(),
+        }).unwrap_err();
+        assert!(error.to_string().contains("路径冲突"));
+    }
+    assert_eq!(std::fs::read_to_string(plan).unwrap(), plans);
+    assert_eq!(std::fs::read(source).unwrap(), before);
+}
 
 fn read_jsonl<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
     let f = File::open(path).expect("open jsonl");

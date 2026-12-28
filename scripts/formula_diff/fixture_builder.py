@@ -19,10 +19,12 @@ from typing import Any, Dict
 
 import openpyxl
 
+from output_paths import staged_files
 from schema import write_json
 
 
-def build_fixture(output_xlsx: Path, map_json: Path | None = None) -> Dict[str, Any]:
+def new_fixture(output_xlsx: Path) -> tuple[openpyxl.Workbook, Dict[str, Any]]:
+    """Build in memory; the map always names the published workbook, not a stage."""
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Data"
@@ -324,9 +326,6 @@ def build_fixture(output_xlsx: Path, map_json: Path | None = None) -> Dict[str, 
     # ------------------------------------------------------------------
     wb.create_sheet("Eval")
 
-    output_xlsx.parent.mkdir(parents=True, exist_ok=True)
-    wb.save(output_xlsx)
-
     fixture_map: Dict[str, Any] = {
         "workbook": str(output_xlsx),
         "sheets": ["Data", "HiddenRows", "Sheet2", "Eval"],
@@ -371,8 +370,16 @@ def build_fixture(output_xlsx: Path, map_json: Path | None = None) -> Dict[str, 
             "sheet2_nums": "Sheet2!$B$1:$B$3",
         },
     }
-    if map_json is not None:
-        write_json(map_json, fixture_map)
+    return wb, fixture_map
+
+
+def build_fixture(output_xlsx: Path, map_json: Path | None = None) -> Dict[str, Any]:
+    outputs = [output_xlsx] if map_json is None else [output_xlsx, map_json]
+    with staged_files([], outputs) as stages:
+        wb, fixture_map = new_fixture(output_xlsx)
+        wb.save(stages[output_xlsx])
+        if map_json is not None:
+            write_json(stages[map_json], fixture_map)
     return fixture_map
 
 
@@ -381,7 +388,10 @@ def main() -> None:
     p.add_argument("--output", type=Path, required=True, help="Path to write fixture.xlsx")
     p.add_argument("--map", type=Path, default=None, help="Path to write fixture_map.json")
     args = p.parse_args()
-    fmap = build_fixture(args.output, args.map)
+    try:
+        fmap = build_fixture(args.output, args.map)
+    except (ValueError, OSError) as exc:
+        p.error(str(exc))
     print(f"Built fixture workbook {args.output} with {len(fmap['scalars'])} scalars and {len(fmap['ranges'])} ranges.")
 
 

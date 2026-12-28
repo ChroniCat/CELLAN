@@ -8,6 +8,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ($SkipApp -and $SkipCore) { throw 'Select at least one extended performance suite.' }
 
 . (Join-Path $PSScriptRoot 'performance-report.ps1')
 . (Join-Path $PSScriptRoot 'extended-performance-results.ps1')
@@ -57,11 +58,12 @@ try {
     }
 
     if (-not $SkipApp) {
-        Write-Host '[extended-perf] Running app interaction performance suite (perf_interaction_tests::)...' -ForegroundColor Cyan
+        $appFilter = Get-CellanExtendedAppFilter
+        Write-Host "[extended-perf] Running app interaction performance suite ($appFilter)..." -ForegroundColor Cyan
         $prevPref = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            $appLines = @(& cargo test --profile bench --locked --offline -p app --no-default-features --features glow --bin app -- perf_interaction_tests:: --ignored --nocapture --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
+            $appLines = @(& cargo test --profile bench --locked --offline -p app --no-default-features --features glow --bin app -- $appFilter --ignored --nocapture --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
             $appCode = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $prevPref

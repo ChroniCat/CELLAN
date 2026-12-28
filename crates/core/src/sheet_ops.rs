@@ -251,6 +251,9 @@ pub(crate) fn delete_with_history(wb: &mut Workbook, idx: usize) -> Option<Delet
             }
         }
     }
+    if !removed_sheet.pictures.is_empty() && removed_sheet.source_part.is_some() {
+        crate::xlsx::SheetOrigins::check_hydrated_pictures(wb, &removed_sheet);
+    }
     if !wb.calc_pending_sheets.is_empty() {
         let old_pending = std::mem::take(&mut wb.calc_pending_sheets);
         for s in old_pending {

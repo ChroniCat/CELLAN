@@ -4854,6 +4854,20 @@ impl SheetApp {
             self.doc.load.dismiss_notice();
         }
         if let Some(act) = clicked_action {
+            // Saving commits a draft and may switch to its owner. A notification
+            // belongs to the document that failed, even during a reference pick.
+            if matches!(
+                act,
+                NoticeAction::RetrySave | NoticeAction::SaveAs | NoticeAction::SaveWithoutMissingPictures
+            ) && let Some(owner) = self.editor.edit_doc_uid
+                && owner != banner.target_doc_uid.unwrap_or(self.doc_uid)
+            {
+                self.status = crate::i18n::pick(
+                    "请先完成另一本工作簿中的编辑，再保存此工作簿",
+                    "Finish editing the other workbook before saving this one.",
+                ).into();
+                return;
+            }
             let switch_to_target = |app: &mut Self| -> bool {
                 let Some(uid) = banner.target_doc_uid else {
                     return true;
@@ -8150,49 +8164,10 @@ impl SheetApp {
             RepeatAction::FillRight => self.fill_cmd(false),
             RepeatAction::FillUp => self.fill_up(),
             RepeatAction::FillLeft => self.fill_left(),
-            RepeatAction::InsertRows => {
-                let gen_before = self.doc_gen;
-                structural_ops::insert_axis_multi(self, false, false, None);
-                if self.doc_gen != gen_before {
-                    self.set_repeat_action(RepeatAction::InsertRows);
-                }
-            }
-            RepeatAction::DeleteRows => {
-                let gen_before = self.doc_gen;
-                let rects = self.sel_rects();
-                let intervals = ctx_menu_ops::selected_axis_intervals(&rects, false);
-                if intervals.len() > 1 {
-                    structural_ops::delete_axis_intervals(self, false, intervals);
-                } else if let Some(&(r1, r2)) = intervals.first() {
-                    self.delete_rows_range(r1, r2);
-                }
-                if self.doc_gen != gen_before {
-                    self.set_repeat_action(RepeatAction::DeleteRows);
-                }
-            }
-            RepeatAction::InsertCols => {
-                let gen_before = self.doc_gen;
-                structural_ops::insert_axis_multi(self, true, false, None);
-                if self.doc_gen != gen_before {
-                    self.set_repeat_action(RepeatAction::InsertCols);
-                }
-            }
-            RepeatAction::DeleteCols => {
-                let gen_before = self.doc_gen;
-                let rects = self.sel_rects();
-                let intervals = ctx_menu_ops::selected_axis_intervals(&rects, true);
-                if intervals.len() > 1 {
-                    structural_ops::delete_axis_intervals(self, true, intervals);
-                } else if let Some(&(c1, c2)) = intervals.first() {
-                    self.structural(sheetcore::structural::Structural::DeleteCols {
-                        at: c1,
-                        n: c2 - c1 + 1,
-                    });
-                }
-                if self.doc_gen != gen_before {
-                    self.set_repeat_action(RepeatAction::DeleteCols);
-                }
-            }
+            RepeatAction::InsertRows => self.ctx_menu_run(CtxAct::InsertRows, 0, ctx),
+            RepeatAction::DeleteRows => self.ctx_menu_run(CtxAct::DeleteRows, 0, ctx),
+            RepeatAction::InsertCols => self.ctx_menu_run(CtxAct::InsertCols, 0, ctx),
+            RepeatAction::DeleteCols => self.ctx_menu_run(CtxAct::DeleteCols, 0, ctx),
             RepeatAction::MergeToggle => self.merge_toggle(),
             RepeatAction::MergeAcross => self.merge_across(),
             RepeatAction::MergeContents => self.merge_contents(),
@@ -10128,73 +10103,18 @@ impl SheetApp {
                 self.ribbon_action("BorderNone", ctx);
                 return;
             }
-            GridShortcutIntent::DeleteCellsOrAxis => {
+            GridShortcutIntent::DeleteCellsOrAxis | GridShortcutIntent::InsertCellsOrAxis => {
+                let insert = grid_shortcut == GridShortcutIntent::InsertCellsOrAxis;
                 ctx.input_mut(|i| {
-                    i.consume_key(egui::Modifiers::COMMAND, Key::Minus);
-                    i.consume_key(egui::Modifiers::CTRL, Key::Minus);
+                    if insert {
+                        i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Equals);
+                        i.consume_key(egui::Modifiers::COMMAND, Key::Plus);
+                    } else {
+                        i.consume_key(egui::Modifiers::COMMAND, Key::Minus);
+                        i.consume_key(egui::Modifiers::CTRL, Key::Minus);
+                    }
                 });
-                let rects = self.sel_rects();
-                let all_whole_rows = !rects.is_empty()
-                    && rects.iter().all(|&(_, c1, _, c2)| c1 == 0 && c2 >= 16_000);
-                let all_whole_cols = !rects.is_empty()
-                    && rects.iter().all(|&(r1, _, r2, _)| r1 == 0 && r2 >= 1_000_000);
-                if all_whole_rows {
-                    let gen_before = self.doc_gen;
-                    let intervals = ctx_menu_ops::selected_axis_intervals(&rects, false);
-                    if intervals.len() > 1 {
-                        structural_ops::delete_axis_intervals(self, false, intervals);
-                    } else if let Some(&(r1, r2)) = intervals.first() {
-                        self.delete_rows_range(r1, r2);
-                    }
-                    if self.doc_gen != gen_before {
-                        self.set_repeat_action(RepeatAction::DeleteRows);
-                    }
-                } else if all_whole_cols {
-                    let gen_before = self.doc_gen;
-                    let intervals = ctx_menu_ops::selected_axis_intervals(&rects, true);
-                    if intervals.len() > 1 {
-                        structural_ops::delete_axis_intervals(self, true, intervals);
-                    } else if let Some(&(c1, c2)) = intervals.first() {
-                        self.structural(sheetcore::structural::Structural::DeleteCols {
-                            at: c1,
-                            n: c2 - c1 + 1,
-                        });
-                    }
-                    if self.doc_gen != gen_before {
-                        self.set_repeat_action(RepeatAction::DeleteCols);
-                    }
-                } else {
-                    self.dialogs.cell_sheet.shift_cells_dlg =
-                        Some(ShiftCellsDlg { insert: false, choice: 0 });
-                }
-                return;
-            }
-            GridShortcutIntent::InsertCellsOrAxis => {
-                ctx.input_mut(|i| {
-                    i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Equals);
-                    i.consume_key(egui::Modifiers::COMMAND, Key::Plus);
-                });
-                let rects = self.sel_rects();
-                let all_whole_rows = !rects.is_empty()
-                    && rects.iter().all(|&(_, c1, _, c2)| c1 == 0 && c2 >= 16_000);
-                let all_whole_cols = !rects.is_empty()
-                    && rects.iter().all(|&(r1, _, r2, _)| r1 == 0 && r2 >= 1_000_000);
-                if all_whole_rows {
-                    let gen_before = self.doc_gen;
-                    structural_ops::insert_axis_multi(self, false, false, None);
-                    if self.doc_gen != gen_before {
-                        self.set_repeat_action(RepeatAction::InsertRows);
-                    }
-                } else if all_whole_cols {
-                    let gen_before = self.doc_gen;
-                    structural_ops::insert_axis_multi(self, true, false, None);
-                    if self.doc_gen != gen_before {
-                        self.set_repeat_action(RepeatAction::InsertCols);
-                    }
-                } else {
-                    self.dialogs.cell_sheet.shift_cells_dlg =
-                        Some(ShiftCellsDlg { insert: true, choice: 1 });
-                }
+                ctx_menu_ops::run_selected_axis(self, insert, ctx);
                 return;
             }
             GridShortcutIntent::OutlineGroup { group } => {

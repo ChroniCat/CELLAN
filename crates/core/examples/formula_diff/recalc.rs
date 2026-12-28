@@ -9,7 +9,7 @@ use sheetcore::formula::deps::{CellKey, Deps};
 use sheetcore::formula::{ErrKind, recalc_all_force, recalc_dirty, take_cycle_cells};
 use sheetcore::model::{Cell, Value, Workbook};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub struct RecalcOpts {
@@ -175,6 +175,18 @@ fn verify_incremental_consistency(
 }
 
 pub fn run_recalc_workbook(opts: RecalcOpts) -> Result<RecalcReport> {
+    let mut outputs = vec![opts.output.as_path()];
+    outputs.extend(opts.report.as_deref());
+    crate::output_paths::write_outputs([opts.input.as_path()], &outputs, |staged| {
+        recalc_workbook(&opts, &staged[0], staged.get(1).map(PathBuf::as_path))
+    })
+}
+
+fn recalc_workbook(
+    opts: &RecalcOpts,
+    output: &Path,
+    report_path: Option<&Path>,
+) -> Result<RecalcReport> {
     let t_load = Instant::now();
     let (mut wb, diag) = sheetcore::xlsx::load_diag(&opts.input)
         .with_context(|| format!("failed to load workbook {}", opts.input.display()))?;
@@ -226,17 +238,10 @@ pub fn run_recalc_workbook(opts: RecalcOpts) -> Result<RecalcReport> {
     };
     let verify_ms = t_verify.elapsed().as_millis() as u64;
 
-    if let Some(parent) = opts.output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create output directory {}", parent.display()))?;
-    }
-
     let t_save = Instant::now();
-    sheetcore::xlsx::save(&opts.output, &wb)
+    sheetcore::xlsx::save(output, &wb)
         .with_context(|| format!("failed to save recalculated workbook {}", opts.output.display()))?;
-    sheetcore::xlsx::verify_saved_package(&opts.output)
+    sheetcore::xlsx::verify_saved_package(output)
         .with_context(|| format!("saved package failed verification: {}", opts.output.display()))?;
     let save_ms = t_save.elapsed().as_millis() as u64;
 
@@ -277,12 +282,7 @@ pub fn run_recalc_workbook(opts: RecalcOpts) -> Result<RecalcReport> {
         incremental_verify,
     };
 
-    if let Some(report_path) = &opts.report {
-        if let Some(parent) = report_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
+    if let Some(report_path) = report_path {
         std::fs::write(report_path, serde_json::to_string_pretty(&report)?)
             .with_context(|| format!("failed to write report {}", report_path.display()))?;
     }

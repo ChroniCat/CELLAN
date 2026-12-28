@@ -1238,12 +1238,13 @@ pub(super) fn worksheet(
     changes: Changes,
     changed_sst: &mut bool,
 ) -> Result<bool> {
-    worksheet_inner(input, out, sheet, base, changes, changed_sst, None)
+    worksheet_inner(input, out, sheet, base, changes, changed_sst, None, None)
 }
 
 /// Surgical streaming worksheet delta that skips re-lexing untouched verbatim passthrough slices
 /// while running `XmlCheckState` verification over every newly generated/modified XML fragment.
 /// `*emitted_xml_ok` is set to `false` if any newly emitted fragment fails XML well-formedness.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn worksheet_verified(
     input: impl Read,
     out: &mut impl Write,
@@ -1252,6 +1253,7 @@ pub(super) fn worksheet_verified(
     changes: Changes,
     changed_sst: &mut bool,
     emitted_xml_ok: &mut bool,
+    shell_out: Option<&mut Option<std::sync::Arc<str>>>,
 ) -> Result<bool> {
     *emitted_xml_ok = true;
     worksheet_inner(
@@ -1262,9 +1264,11 @@ pub(super) fn worksheet_verified(
         changes,
         changed_sst,
         Some(emitted_xml_ok),
+        shell_out,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worksheet_inner(
     input: impl Read,
     out: &mut impl Write,
@@ -1273,6 +1277,7 @@ fn worksheet_inner(
     changes: Changes,
     changed_sst: &mut bool,
     mut emitted_xml_ok: Option<&mut bool>,
+    shell_out: Option<&mut Option<std::sync::Arc<str>>>,
 ) -> Result<bool> {
     let Changes {
         mut keys,
@@ -1292,7 +1297,6 @@ fn worksheet_inner(
     let need_header_patch =
         !styles.cols.is_empty() || !layout_cols.is_empty() || freeze_edit || page_edit;
     let need_suffix_patch = sheet.merges_dirty || filter_xml.is_some() || page_edit;
-    let mut header = need_header_patch.then(Vec::new);
     let mut additions: Option<(u32, u32, u32, u32)> = None;
     let merge_corners = sheet
         .merges
@@ -1314,6 +1318,12 @@ fn worksheet_inner(
         *bottom = (*bottom).max(k.row);
         *right = (*right).max(k.col);
     }
+    // When the suffix is copied verbatim, retain the header emitted by this
+    // pass. Ordinary value edits need no extra buffer or second ZIP inflate.
+    let mut shell = shell_out
+        .filter(|_| !need_suffix_patch)
+        .zip(sheet.source_cells.as_ref().and_then(|s| s.clean_shell.as_ref()));
+    let mut header = (need_header_patch || (shell.is_some() && additions.is_some())).then(Vec::new);
     let mut reader = Window::start(input, out)?;
     let mut buf = Vec::new();
     let mut fast_forward_suffix = false;
@@ -1442,7 +1452,7 @@ fn worksheet_inner(
                         let sd_empty = format!("<{prefix}sheetData/>");
                         let wrapped = format!("{hdr}{sd_empty}</{root_qname}>");
                         let updated = crate::patch::set_page_setup(&wrapped, &sheet.page);
-                        let Some(pos) = updated.find(&sd_empty) else {
+                        let Some(pos) = super::placeholder_offset(&updated, &sd_empty) else {
                             return Ok(false);
                         };
                         hdr = updated[..pos].to_owned();
@@ -1454,6 +1464,15 @@ fn worksheet_inner(
                         "worksheet",
                     );
                     out.write_all(hdr.as_bytes())?;
+                    if let Some((slot, old)) = shell.take()
+                        && let Some((_, footer, old_prefix)) = super::split_verified_shell(old)
+                        && old_prefix == prefix
+                    {
+                        let bom = if old.starts_with('\u{feff}') { "\u{feff}" } else { "" };
+                        *slot = Some(format!("{bom}{hdr}<{prefix}sheetData/>{footer}").into());
+                    }
+                } else if let Some((slot, old)) = shell.take() {
+                    *slot = Some(std::sync::Arc::clone(old));
                 }
                 if empty {
                     let Some(tag) = expanded_tag(e, "") else {

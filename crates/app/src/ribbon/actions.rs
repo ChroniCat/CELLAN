@@ -1353,18 +1353,32 @@ impl SheetApp {
             }
             "FormatFillDialog" => self.open_format_dialog_on_tab(4),
             "FormatCellsDialog" => self.open_format_dialog(),
-            "InsertRow" => {
-                let (r1, _c1, r2, _c2) = self.sel_rect();
-                self.structural(sheetcore::structural::Structural::InsertRows {
-                    at: r1,
-                    n: r2 - r1 + 1,
-                });
-                self.set_repeat_action(crate::RepeatAction::RibbonCmd("InsertRow".into()));
-            }
-            "InsertColumn" => {
-                let (_r1, c1, _r2, c2) = self.sel_rect();
-                self.structural(sheetcore::structural::Structural::InsertCols { at: c1, n: c2 - c1 + 1 });
-                self.set_repeat_action(crate::RepeatAction::RibbonCmd("InsertColumn".into()));
+            "InsertSelectedAxis" | "DeleteSelectedAxis" | "InsertRow" | "InsertColumn" | "DeleteRow" | "DeleteColumn" => {
+                // 主按钮和下拉项都要先确认草稿归属。跨表取引用时提交会切回原格，
+                // 此时不能把引用表的选区带回编辑表，也不能丢弃尚未上屏的输入。
+                if self.editing.as_ref().is_some_and(|ed| {
+                    !self.is_on_edit_origin()
+                        || self.editor.edit_sel.is_some_and(|pos| pos != self.sel)
+                        || ed.ime_composing
+                        || Self::incoming_cell_text(ctx)
+                }) {
+                    self.restore_editor_focus_after_popup();
+                    self.status = crate::i18n::pick(
+                        "请先完成当前单元格的输入，再插入或删除",
+                        "Finish editing the current cell before inserting or deleting.",
+                    ).into();
+                    return;
+                }
+                if !self.finish_pending_edit() {
+                    return;
+                }
+                match action {
+                    "InsertRow" => self.ctx_menu_run(crate::CtxAct::InsertRows, 0, ctx),
+                    "InsertColumn" => self.ctx_menu_run(crate::CtxAct::InsertCols, 0, ctx),
+                    "DeleteRow" => self.ctx_menu_run(crate::CtxAct::DeleteRows, 0, ctx),
+                    "DeleteColumn" => self.ctx_menu_run(crate::CtxAct::DeleteCols, 0, ctx),
+                    _ => crate::ctx_menu_ops::run_selected_axis(self, action == "InsertSelectedAxis", ctx),
+                }
             }
             "InsertCellsDown" => {
                 self.shift_cells(true, false);
@@ -1373,16 +1387,6 @@ impl SheetApp {
             "InsertCellsRight" => {
                 self.shift_cells(true, true);
                 self.set_repeat_action(crate::RepeatAction::RibbonCmd("InsertCellsRight".into()));
-            }
-            "DeleteRow" => {
-                let (r1, _c1, r2, _c2) = self.sel_rect();
-                self.delete_rows_range(r1, r2);
-                self.set_repeat_action(crate::RepeatAction::RibbonCmd("DeleteRow".into()));
-            }
-            "DeleteColumn" => {
-                let (_r1, c1, _r2, c2) = self.sel_rect();
-                self.structural(sheetcore::structural::Structural::DeleteCols { at: c1, n: c2 - c1 + 1 });
-                self.set_repeat_action(crate::RepeatAction::RibbonCmd("DeleteColumn".into()));
             }
             "DeleteCellsUp" => {
                 self.shift_cells(false, false);

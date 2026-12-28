@@ -19,13 +19,15 @@ import random
 from pathlib import Path
 from typing import Any, Dict, List, Set, Tuple
 
-from fixture_builder import build_fixture
+from fixture_builder import new_fixture
+from output_paths import staged_files
 from schema import (
     DYNAMIC_ARRAY_FUNCTIONS,
     LOCALE_SENSITIVE_FUNCTIONS,
     VOLATILE_FUNCTIONS,
     ensure_leading_eq,
     extract_functions,
+    read_json,
     tol_class_for_functions,
     write_json,
     write_jsonl,
@@ -441,41 +443,64 @@ class FormulaFuzzer:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out-dir", type=Path, required=True, help="Output directory")
-    p.add_argument("--fixture", type=Path, default=None, help="Existing fixture.xlsx (or will be created in out-dir)")
+    p.add_argument("--fixture", type=Path, default=None, help="Read-only existing workbook; requires --fixture-map")
     p.add_argument("--fixture-map", type=Path, default=None, help="Existing fixture_map.json")
     p.add_argument("--count", type=int, default=2200, help="Number of fuzz cases to generate (default 2200)")
     p.add_argument("--seed", type=int, default=20261206, help="Random seed for reproducibility")
     args = p.parse_args()
 
-    out_dir: Path = args.out_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
-    if args.fixture_map and args.fixture_map.exists():
-        from schema import read_json
-        fmap = read_json(args.fixture_map)
-    else:
-        fx = args.fixture or (out_dir / "fixture.xlsx")
-        fmap = build_fixture(fx, out_dir / "fixture_map.json")
-
-    fuzzer = FormulaFuzzer(fmap, seed=args.seed)
-    cases = fuzzer.generate(args.count)
-    cases_path = out_dir / "cases.jsonl"
-    write_jsonl(cases_path, cases)
-
-    unique_fns = sorted({fn for c in cases for fn in c["functions"]})
-    stats = {
-        "seed": args.seed,
-        "total_cases": len(cases),
-        "scalar_cases": sum(1 for c in cases if not c["is_array"]),
-        "array_cases": sum(1 for c in cases if c["is_array"]),
-        "unique_functions_used": len(unique_fns),
-        "functions_used": unique_fns,
-    }
-    write_json(out_dir / "fuzz_stats.json", stats)
+    try:
+        stats = generate_files(args)
+    except (KeyError, ValueError, OSError) as exc:
+        p.error(str(exc))
     print(
         f"[gen_fuzz] Generated {stats['total_cases']} fuzz cases (seed={args.seed}, "
         f"scalar={stats['scalar_cases']}, array={stats['array_cases']}, "
         f"unique_funcs={stats['unique_functions_used']})."
     )
+
+
+def generate_files(args: argparse.Namespace) -> dict:
+    if args.fixture and (not args.fixture.is_file() or not args.fixture_map):
+        raise ValueError("--fixture must be an existing workbook with a matching --fixture-map")
+    out_dir = args.out_dir
+    fixture = args.fixture or out_dir / "fixture.xlsx"
+    mapping = args.fixture_map or out_dir / "fixture_map.json"
+    cases_path, stats_path = out_dir / "cases.jsonl", out_dir / "fuzz_stats.json"
+    inputs, outputs = [], [cases_path, stats_path]
+    create = not args.fixture_map and not fixture.exists() and not mapping.exists()
+    if create:
+        outputs = [fixture, mapping, *outputs]
+        wb, fmap = new_fixture(fixture)
+    else:
+        if not mapping.is_file() or (not args.fixture_map and not fixture.is_file()):
+            raise ValueError(f"Existing fixtures require a paired workbook and --fixture-map ({mapping})")
+        fmap = read_json(mapping)
+        if not isinstance(fmap, dict):
+            raise ValueError(f"Expected an object in fixture map: {mapping}")
+        inputs = [fixture, mapping]
+        # Map-only invocations can still name a workbook that aliases cases or stats.
+        if fmap.get("workbook"):
+            reference = Path(fmap["workbook"])
+            inputs.append(reference if reference.exists() else mapping.parent / reference)
+
+    with staged_files(inputs, outputs, create_only=(fixture, mapping) if create else ()) as stages:
+        if create:
+            wb.save(stages[fixture])
+            write_json(stages[mapping], fmap)
+        cases = FormulaFuzzer(fmap, seed=args.seed).generate(args.count)
+        write_jsonl(stages[cases_path], cases)
+        unique_fns = sorted({fn for c in cases for fn in c["functions"]})
+        stats = {
+            "seed": args.seed,
+            "total_cases": len(cases),
+            "scalar_cases": sum(1 for c in cases if not c["is_array"]),
+            "array_cases": sum(1 for c in cases if c["is_array"]),
+            "unique_functions_used": len(unique_fns),
+            "functions_used": unique_fns,
+        }
+        write_json(stages[stats_path], stats)
+    return stats
 
 
 if __name__ == "__main__":

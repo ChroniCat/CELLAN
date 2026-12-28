@@ -467,11 +467,13 @@ pub(crate) fn receive_host_save_with_watermark(
     }
 }
 
-fn save_failure_actions(format_paused: bool, foreign_host: bool) -> Vec<(String, NoticeAction)> {
+// RetrySave invokes save(false) on the document. After Save As failed that
+// still names the source, so retrying would write to the wrong workbook.
+fn save_failure_actions(must_choose_path: bool, foreign_host: bool) -> Vec<(String, NoticeAction)> {
     let mut actions = Vec::new();
     if foreign_host {
         actions.push(("打开协作面板".into(), NoticeAction::ReconnectCollab));
-    } else if !format_paused {
+    } else if !must_choose_path {
         actions.push(("重试".into(), NoticeAction::RetrySave));
     }
     actions.push(("另存为".into(), NoticeAction::SaveAs));
@@ -2575,7 +2577,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                                 title: "保存失败".into(),
                                 detail,
                                 actions: save_failure_actions(
-                                    c.tasks.autosave_paused_for_format.is_some(),
+                                    new_path || c.tasks.autosave_paused_for_format.is_some(),
                                     foreign_host,
                                 ),
                                 tag: Some("save_err"),
@@ -2591,7 +2593,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                 }
             };
         }
-        let mut parked_save_err: Option<(u64, String, String, bool, bool, bool)> = None;
+        let mut parked_save_err: Option<(NoticeBanner, bool)> = None;
         for tab in &mut c.workspace.tabs {
             let TabSlot::Parked(doc) = tab else { continue };
             poll_csv_export(
@@ -2904,29 +2906,25 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             && !had_rescue_rejoin
                             && has_specific_collab_block_banner(&doc.state.load);
                         if !suppress_generic_foreign_save_err {
-                            let format_paused =
-                                doc.core.tasks.autosave_paused_for_format.is_some();
-                            let banner = if doc.core.tasks.pictures.take_refused() {
+                            // Keep the same destination and choices on the originating
+                            // tab and on the failure forwarded to the visible tab.
+                            let banner = NoticeBanner {
+                                level: NoticeLevel::Error,
+                                title: format!("{} 保存失败", doc.title),
+                                detail,
+                                actions: save_failure_actions(
+                                    new_path || doc.core.tasks.autosave_paused_for_format.is_some(),
+                                    foreign_host,
+                                ),
+                                tag: Some("save_err"),
+                                target_doc_uid: Some(doc.core.doc_uid),
+                            };
+                            doc.state.load.push_notice(if doc.core.tasks.pictures.take_refused() {
                                 missing_pictures_notice(doc.core.doc_uid, doc.core.net.is_some())
                             } else {
-                                NoticeBanner {
-                                    level: NoticeLevel::Error,
-                                    title: format!("{} 保存失败", doc.title),
-                                    detail: detail.clone(),
-                                    actions: save_failure_actions(format_paused, foreign_host),
-                                    tag: Some("save_err"),
-                                    target_doc_uid: Some(doc.core.doc_uid),
-                                }
-                            };
-                            doc.state.load.push_notice(banner);
-                            parked_save_err = Some((
-                                doc.core.doc_uid,
-                                doc.title.clone(),
-                                detail,
-                                format_paused,
-                                foreign_host,
-                                parked_pending_quiet && !had_rescue_rejoin,
-                            ));
+                                banner.clone()
+                            });
+                            parked_save_err = Some((banner, parked_pending_quiet && !had_rescue_rejoin));
                         }
                     }
                 }
@@ -2941,17 +2939,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             c.workspace.resume_exit_after_close_choice = false;
             clear_aborted_close_copies(&mut c);
         }
-        if let Some((uid, title, error, format_paused, foreign_host, quiet_parked)) =
-            parked_save_err
-        {
-            let banner = NoticeBanner {
-                level: NoticeLevel::Error,
-                title: format!("{title} 保存失败"),
-                detail: error,
-                actions: save_failure_actions(format_paused, foreign_host),
-                tag: Some("save_err"),
-                target_doc_uid: Some(uid),
-            };
+        if let Some((banner, quiet_parked)) = parked_save_err {
             if quiet_parked {
                 quiet_notices_to_set.push(banner);
             } else {
@@ -4743,6 +4731,15 @@ mod save_ocr_h15_m17_tests {
     }
 
     fn click_close_choice(app: &mut SheetApp, ctx: &egui::Context, label: &str) {
+        click_dialog_choice(app, ctx, label, SheetApp::tab_close_confirm_dialog);
+    }
+
+    fn click_dialog_choice(
+        app: &mut SheetApp,
+        ctx: &egui::Context,
+        label: &str,
+        show: fn(&mut SheetApp, &egui::Context),
+    ) {
         use egui::accesskit::{Action, ActionRequest, Role};
         ctx.enable_accesskit();
         let draw = |app: &mut SheetApp, events| {
@@ -4751,13 +4748,13 @@ mod save_ocr_h15_m17_tests {
                 events,
                 ..Default::default()
             };
-            ctx.run(raw, |ctx| app.tab_close_confirm_dialog(ctx))
+            ctx.run(raw, |ctx| show(app, ctx))
         };
         let _ = draw(app, vec![]);
         let tree = draw(app, vec![]).platform_output.accesskit_update.unwrap();
         let (target, _) = tree.nodes.iter().find(|(_, n)| {
             n.role() == Role::Button && n.label() == Some(label) && !n.is_disabled()
-        }).unwrap_or_else(|| panic!("missing enabled close choice {label}"));
+        }).unwrap_or_else(|| panic!("missing enabled action {label}"));
         let _ = draw(app, vec![egui::Event::AccessKitActionRequest(ActionRequest {
             target: *target,
             action: Action::Click,
@@ -4767,6 +4764,201 @@ mod save_ocr_h15_m17_tests {
 
     fn saved_a1(path: &Path) -> Value {
         sheetcore::xlsx::load(path).unwrap().sheet(0).value(0, 0)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_save_as_does_not_offer_retry_on_the_source_or_another_tab() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        for parked in [false, true] {
+            let env = crate::test_env::TestEnv::new("denied-copy-rename");
+            let source = env.path("source.xlsx");
+            let copy = env.path("copy.xlsx");
+            let alternate = env.path("alternate.xlsx");
+            let ctx = egui::Context::default();
+            let mut app = close_copy_book(&ctx, &source);
+            let uid = app.doc_uid;
+            make_saved_xlsx(&copy, 80.0, None);
+            let hold = std::fs::File::options().read(true).share_mode(0x1 | 0x2).open(&copy).unwrap();
+            app.tasks.start_save(&mut app.wb, copy.clone());
+            if parked {
+                app.open_in_new_tab(PathBuf::new());
+                app.doc.collab.auto_share = false;
+                assert_ne!(uid, app.doc_uid);
+            }
+            wait_for_tab_saves_done(&mut app, &ctx, 20);
+            let check = |notice: &NoticeBanner| {
+                assert_eq!(notice.tag, Some("save_err"));
+                assert_eq!(notice.target_doc_uid, Some(uid));
+                assert!(notice.actions.iter().any(|(_, a)| *a == NoticeAction::SaveAs));
+                assert!(!notice.actions.iter().any(|(_, a)| *a == NoticeAction::RetrySave));
+            };
+            // The active tab also displays a copy of a background document's failure.
+            check(app.doc.load.notice.as_ref().expect("failed save notice"));
+            if parked {
+                let index = app.find_tab_by_uid(uid).unwrap();
+                app.switch_tab(index);
+                check(app.doc.load.notice.as_ref().expect("parked tab notice"));
+            }
+            assert_eq!(app.doc_uid, uid);
+            assert_eq!(app.wb.path.as_ref(), Some(&source));
+            assert!(app.wb.dirty);
+            assert_eq!(saved_a1(&source), Value::Number(10.0));
+            assert_eq!(saved_a1(&copy), Value::Number(80.0));
+
+            env.sc("SC_SAVE_AS", alternate.to_str().unwrap());
+            app.save(true);
+            wait_for_tab_saves_done(&mut app, &ctx, 20);
+            assert_eq!(app.wb.path.as_ref(), Some(&alternate), "{}", app.status);
+            assert!(!app.wb.dirty);
+            assert_eq!(saved_a1(&alternate), Value::Number(42.0));
+            assert_eq!(saved_a1(&source), Value::Number(10.0));
+            assert_eq!(saved_a1(&copy), Value::Number(80.0));
+            drop(hold);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_save_as_does_not_dirty_an_unchanged_original_or_clear_later_edits() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        for parked in [false, true] {
+            for edit in [false, true] {
+                let env = crate::test_env::TestEnv::new("denied-clean-copy");
+                let source = env.path("source.xlsx");
+                let copy = env.path("copy.xlsx");
+                make_saved_xlsx(&source, 10.0, None);
+                make_saved_xlsx(&copy, 80.0, None);
+                let original = std::fs::read(&source).unwrap();
+                let previous = std::fs::read(&copy).unwrap();
+                let ctx = egui::Context::default();
+                let mut app = SheetApp::new_with_context(&ctx, None);
+                app.app.autosave = true;
+                app.doc.collab.auto_share = false;
+                app.workspace.has_open_workbook = true;
+                app.wb = sheetcore::xlsx::load(&source).unwrap();
+                let uid = app.doc_uid;
+                assert!(!app.wb.dirty);
+                let _hold = std::fs::File::options().read(true).share_mode(0x1 | 0x2).open(&copy).unwrap();
+                env.sc("SC_SAVE_AS", copy.to_str().unwrap());
+                app.save(true);
+                assert!(app.tasks.saving.is_some(), "{}", app.status);
+                if edit {
+                    app.app.autosave = false;
+                    app.begin_edit(Some("42".into()));
+                    assert!(app.finish_pending_edit());
+                    assert!(app.wb.dirty);
+                    assert!(app.command_exec("FileSave", &ctx));
+                    assert!(app.tasks.manual_save_queued);
+                }
+                if parked {
+                    app.open_in_new_tab(PathBuf::new());
+                    app.doc.collab.auto_share = false;
+                    assert_ne!(app.doc_uid, uid);
+                }
+                wait_for_tab_saves_done(&mut app, &ctx, 20);
+                if parked {
+                    let tab = app.find_tab_by_uid(uid).unwrap();
+                    app.switch_tab(tab);
+                }
+                assert_eq!(app.doc.load.notice.as_ref().unwrap().tag, Some("save_err"));
+                assert_eq!(app.wb.path.as_ref(), Some(&source));
+                assert!(!app.tasks.manual_save_queued);
+                assert!(app.tasks.autosave_retry_at.is_some());
+                assert_eq!(app.wb.dirty, edit, "parked={parked} edit={edit}");
+                assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(if edit { 42.0 } else { 10.0 }));
+                if !edit {
+                    app.tasks.last_edit = Instant::now().checked_sub(Duration::from_secs(3600));
+                    app.tasks.autosave_retry_at = None;
+                    for _ in 0..3 {
+                        tick_autosave(&mut *app, None);
+                        assert!(app.tasks.saving.is_none());
+                    }
+                }
+                assert_eq!(std::fs::read(&source).unwrap(), original);
+                assert_eq!(std::fs::read(&copy).unwrap(), previous);
+            }
+        }
+    }
+
+    #[test]
+    fn save_notice_never_redirects_to_the_owner_of_a_cross_book_draft() {
+        for label in ["另存为", "重试"] {
+            let env = crate::test_env::TestEnv::new("save-notice-formula-owner");
+            let source = env.path("source.xlsx");
+            let copy = env.path("copy.xlsx");
+            env.sc("SC_SAVE_AS", copy.to_str().unwrap());
+            let ctx = egui::Context::default();
+            let mut app = close_copy_book(&ctx, &source);
+            let uid = app.doc_uid;
+            app.doc.load.push_notice(NoticeBanner {
+                level: NoticeLevel::Error,
+                title: "保存失败".into(),
+                detail: "文件被占用".into(),
+                actions: save_failure_actions(false, false),
+                tag: Some("save_err"),
+                target_doc_uid: Some(uid),
+            });
+            app.open_in_new_tab(PathBuf::new());
+            app.doc.collab.auto_share = false;
+            let owner = app.doc_uid;
+            assert_ne!(uid, owner);
+            app.begin_edit(Some("=1+".into()));
+            let tab = app.find_tab_by_uid(uid).unwrap();
+            app.switch_tab_for_ref(tab);
+            assert_eq!(app.doc_uid, uid);
+            app.editing.as_mut().unwrap().buf.push('2');
+            click_dialog_choice(&mut app, &ctx, label, SheetApp::draw_notice_banner);
+            assert_eq!(app.doc_uid, uid);
+            assert_eq!(app.doc.load.notice.as_ref().unwrap().target_doc_uid, Some(uid));
+            assert_eq!(app.editor.edit_doc_uid, Some(owner));
+            assert_eq!(app.editing.as_ref().unwrap().buf, "=1+2");
+            assert!(!app.has_pending_save() && !copy.exists());
+            assert_eq!(saved_a1(&source), Value::Number(10.0));
+            assert!(app.wb.dirty);
+            app.cancel_edit();
+            let tab = app.find_tab_by_uid(uid).unwrap();
+            app.switch_tab(tab);
+            click_dialog_choice(&mut app, &ctx, label, SheetApp::draw_notice_banner);
+            wait_for_tab_saves_done(&mut app, &ctx, 20);
+            assert_eq!(app.doc_uid, uid);
+            assert!(!app.wb.dirty, "{}", app.status);
+            if label == "另存为" {
+                assert_eq!(saved_a1(&source), Value::Number(10.0));
+                assert_eq!(saved_a1(&copy), Value::Number(42.0));
+            } else {
+                assert_eq!(saved_a1(&source), Value::Number(42.0));
+                assert!(!copy.exists());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_same_path_save_can_still_retry_after_unlock() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let env = crate::test_env::TestEnv::new("denied-source-rename");
+        let source = env.path("source.xlsx");
+        let ctx = egui::Context::default();
+        let mut app = close_copy_book(&ctx, &source);
+        let hold = std::fs::File::options().read(true).share_mode(0x1 | 0x2).open(&source).unwrap();
+        app.tasks.start_save(&mut app.wb, source.clone());
+        wait_for_tab_saves_done(&mut app, &ctx, 20);
+        let notice = app.doc.load.notice.as_ref().expect("failed save notice");
+        assert_eq!(notice.tag, Some("save_err"));
+        assert_eq!(notice.target_doc_uid, Some(app.doc_uid));
+        assert!(notice.actions.iter().any(|(_, a)| *a == NoticeAction::RetrySave));
+        assert!(notice.actions.iter().any(|(_, a)| *a == NoticeAction::SaveAs));
+        assert!(app.wb.dirty);
+        assert_eq!(saved_a1(&source), Value::Number(10.0));
+        drop(hold);
+        app.save(false);
+        wait_for_tab_saves_done(&mut app, &ctx, 20);
+        assert!(!app.wb.dirty, "{}", app.status);
+        assert_eq!(saved_a1(&source), Value::Number(42.0));
     }
 
     #[test]

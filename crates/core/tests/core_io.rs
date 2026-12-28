@@ -96,5 +96,7 @@ mod vba_real;
 mod vba_source;
 #[path = "workbook_save_conflicts.rs"]
 mod workbook_save_conflicts;
+#[path = "xlsx_save_baseline.rs"]
+mod xlsx_save_baseline;
 #[path = "xml_line_breaks.rs"]
 mod xml_line_breaks;
