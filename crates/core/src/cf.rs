@@ -1905,7 +1905,12 @@ fn plan_stats_with_slices(
                             dups.insert(text.to_string(), *cnt);
                         }
                     }
-                    next_dup_slice_cache.insert(key, entries);
+                    // Only incremental refresh retains the PageSlices. A raw
+                    // address from a one-shot computation can be reused by a
+                    // later edit and cannot identify a page on its own.
+                    if precomputed.is_some() {
+                        next_dup_slice_cache.insert(key, entries);
+                    }
                 }
                 planned_dup =
                     PlannedDup::Replace(std::sync::Arc::new(dups), std::sync::Arc::new(dup_nums));
@@ -1924,7 +1929,9 @@ fn plan_stats_with_slices(
                     .get(&key)
                     .copied()
                     .unwrap_or_else(|| SliceSummary::from_slice(slice));
-                next_slice_cache.insert(key, summary);
+                if precomputed.is_some() {
+                    next_slice_cache.insert(key, summary);
+                }
                 if summary.count > 0 {
                     min = min.min(summary.min);
                     max = max.max(summary.max);
@@ -5968,6 +5975,8 @@ fn compute_then_refresh_rechecks_averages_counts_and_overlay() {
                 }
             );
             assert!(fresh.visual_eq(&st));
+            assert!(!refresh_stats(&s, &mut st), "re-reading the same page is free");
+            assert!(!st.slice_cache.is_empty() && !st.dup_slice_cache.is_empty());
         }
     }
 }
