@@ -1738,7 +1738,10 @@ fn in_flight_sheet_transfer_keeps_newer_source_content_on_confirm_or_reject() {
         src.sheets[0].name = "Ledger".into();
         src.sheet_mut(0).set(0, 0, cell_num(1.));
         src.sheets.push(Sheet::new("Keep"));
-        let mut a = make_app(src, "Mover");
+        let original_path = env.path(&format!("source-{case}.xlsx"));
+        sheetcore::xlsx::save(&original_path, &src).unwrap();
+        let mut a = make_app(sheetcore::xlsx::load(&original_path).unwrap(), "Mover");
+        assert_eq!(a.wb.path.as_deref(), Some(original_path.as_path()));
         let uid = a.doc_uid;
         let source_tab = a.workspace.active_tab;
         let (mut host, mut guest, _) = connect_room(Workbook::new_blank(), "MoveTarget.xlsx", None);
@@ -1808,17 +1811,29 @@ fn in_flight_sheet_transfer_keeps_newer_source_content_on_confirm_or_reject() {
             check_target(&d.core.wb);
         }
         assert_eq!(a.doc_uid, uid);
+        if edit == "draft" {
+            assert_eq!(a.editing.as_ref().unwrap().buf, "88");
+            assert!(a.commit_edit(None));
+        }
+        a.save(false);
+        assert!(a.has_pending_save(), "{case}: {}", a.status);
+        poll_until(&mut [&mut host, &mut a], 10000, "save source", |peers| {
+            !peers[1].has_pending_save()
+        });
+        let reopened = sheetcore::xlsx::load(&original_path).unwrap();
+        assert!(!a.wb.dirty, "{case}: {}", a.status);
         if edit.is_empty() {
+            assert_eq!(reopened.sheets.len(), 1);
+            assert_eq!(reopened.sheets[0].name, "Keep");
             assert_eq!(a.wb.sheets.len(), 1);
             assert_eq!(a.wb.sheets[0].name, "Keep");
         } else {
+            assert_eq!(reopened.sheets.len(), 2);
+            assert_eq!(reopened.sheets[0].name, "Ledger");
+            assert_eq!(reopened.sheet(0).value(0, 0), Value::Number(88.));
+            assert!(a.editing.is_none());
             assert_eq!(a.wb.sheets.len(), 2, "{case} {}", a.status);
             assert_eq!(a.wb.sheets[0].name, "Ledger");
-            if a.editing.is_some() {
-                assert_eq!(edit, "draft");
-                assert_eq!(a.editing.as_ref().unwrap().buf, "88");
-                assert!(a.commit_edit(None));
-            }
             assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(88.));
             let path = env.path(&format!("kept-{case}.xlsx"));
             sheetcore::xlsx::save(&path, &a.wb).unwrap();
@@ -1829,6 +1844,26 @@ fn in_flight_sheet_transfer_keeps_newer_source_content_on_confirm_or_reject() {
             a.do_undo(false);
             assert_eq!(a.wb.sheets.len(), 2);
             assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(1.));
+            a.do_undo(true);
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(88.));
+        }
+        if case == "committed" {
+            // Undo the destination insert on the client that submitted it.
+            // A later redo must still carry the first snapshot, not the new 88.
+            a.switch_tab(target);
+            assert!(a.apply_undo(false), "{}", a.status);
+            poll_until(&mut [&mut host, &mut a], 10000, "undo target", |peers| {
+                peers.iter().all(|p| p.wb.sheets.len() == 1)
+            });
+            assert!(a.apply_undo(true), "{}", a.status);
+            poll_until(&mut [&mut host, &mut a], 10000, "redo target", |peers| {
+                peers.iter().all(|p| p.wb.sheets.len() == 2)
+            });
+            check_target(&a.wb);
+            check_target(&host.wb);
+            a.switch_tab(source_tab);
+            assert_eq!(a.doc_uid, uid);
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(88.));
         }
     }
 }
