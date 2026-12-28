@@ -6112,7 +6112,19 @@ fn tab_switch_closes_doc_bound_dialogs_and_prevents_cross_write() {
         color_open: false,
         use_cascading: false,
     });
-    app.dialogs.what_if.goal_preview = Some((0, 0, 0, None, 123.0, 123.0));
+    app.dialogs.what_if.goal_preview = Some((
+        crate::doc_session::GoalSeekBasis {
+            doc_uid: app.doc_uid,
+            wb_epoch: app.workspace.wb_epoch,
+            doc_gen: app.doc_gen,
+            sheet_identity: app.wb.sheet(0).identity,
+            si: 0,
+            vr: 0,
+            vc: 0,
+            parameters: app.dialogs.what_if.goal_parameters().map(str::to_owned),
+        },
+        123.0,
+    ));
     app.editor.dv_force_once = true;
     app.dialogs.format.fmt_dlg = true;
     app.dialogs.formula.fn_wizard = Some(FnWizard {

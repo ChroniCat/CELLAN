@@ -1157,3 +1157,302 @@ mod window_and_object_review {
         assert_eq!(moved[2..], before[2..]);
     }
 }
+
+#[cfg(test)]
+mod goal_ownership {
+    use crate::{HEAD_H, HEAD_W, SheetApp, test_env::TestEnv};
+    use eframe::egui::{self, Event, Key, Modifiers, Pos2, Rect, Vec2};
+    use sheetcore::Value;
+    use std::{
+        cell::RefCell,
+        rc::Rc,
+        time::{Duration, Instant},
+    };
+
+    fn event(key: Key, pressed: bool) -> Event {
+        let modifiers = if key == Key::A {
+            Modifiers {
+                ctrl: true,
+                command: true,
+                ..Default::default()
+            }
+        } else {
+            Modifiers::NONE
+        };
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        }
+    }
+    fn pointer(pos: Pos2, pressed: bool) -> Vec<Event> {
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    }
+    fn raw(events: Vec<Event>, size: Vec2) -> egui::RawInput {
+        let modifiers = events
+            .iter()
+            .find_map(|e| match e {
+                Event::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_default();
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events,
+            modifiers,
+            ..Default::default()
+        }
+    }
+    fn make(ctx: &egui::Context) -> Box<SheetApp> {
+        let mut app = SheetApp::new_with_context(ctx, None);
+        app.app.autosave = false;
+        app.doc.collab.auto_share = false;
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app
+    }
+    fn frame(a: &mut SheetApp, c: &egui::Context, events: Vec<Event>) -> egui::FullOutput {
+        let mut f = eframe::Frame::_new_kittest();
+        c.run(raw(events, egui::vec2(1200., 880.)), |c| {
+            eframe::App::update(a, c, &mut f)
+        })
+    }
+    fn rest(a: &mut SheetApp, c: &egui::Context) -> egui::FullOutput {
+        for _ in 0..4 {
+            let _ = frame(a, c, vec![]);
+        }
+        frame(a, c, vec![])
+    }
+    fn click(a: &mut SheetApp, c: &egui::Context, p: Pos2) {
+        let _ = frame(a, c, vec![Event::PointerMoved(p)]);
+        let _ = frame(a, c, pointer(p, true));
+        let _ = frame(a, c, pointer(p, false));
+    }
+    fn text_pos(out: &egui::FullOutput, label: &str) -> Pos2 {
+        fn find(sh: &egui::Shape, label: &str) -> Option<Pos2> {
+            match sh {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        out.shapes
+            .iter()
+            .rev()
+            .find_map(|s| find(&s.shape, label).filter(|p| s.clip_rect.contains(*p)))
+            .unwrap_or_else(|| panic!("missing visible label {label}"))
+    }
+    fn click_text(a: &mut SheetApp, c: &egui::Context, label: &str) {
+        let p = text_pos(&rest(a, c), label);
+        println!("QH click_visible={label} x={:.1} y={:.1}", p.x, p.y);
+        click(a, c, p);
+    }
+    fn initial(a: &mut SheetApp, col: u32, s: &str) {
+        a.sel = (0, col);
+        a.sel_end = a.sel;
+        a.begin_edit(Some(s.into()));
+        assert!(a.commit_edit(None));
+    }
+    fn rect(a: &SheetApp, row: u32, col: u32) -> Rect {
+        let (xs, ys) = a.view_axes();
+        Rect::from_min_size(
+            a.interaction.last_pane + egui::vec2(HEAD_W + xs.pos(col), HEAD_H + ys.pos(row)),
+            egui::vec2(xs.size(col), ys.size(row)),
+        )
+    }
+    fn save(a: &mut SheetApp, env: &TestEnv, stem: &str) -> sheetcore::Workbook {
+        let path = env.path(&format!("{stem}.xlsx"));
+        assert!(!path.exists());
+        env.sc("SC_SAVE_AS", path.to_str().unwrap());
+        a.save(true);
+        let start = Instant::now();
+        while a.has_pending_save() {
+            a.poll_silent_recalc();
+            a.poll_save();
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(path.is_file() && !a.wb.dirty);
+        sheetcore::xlsx::load(&path).unwrap()
+    }
+    fn set_field(a: &mut SheetApp, c: &egui::Context, label: &str, value: &str) {
+        let pos = text_pos(&rest(a, c), label) + egui::vec2(95., 0.);
+        click(a, c, pos);
+        let _ = frame(a, c, vec![event(Key::A, true)]);
+        let _ = frame(a, c, vec![event(Key::A, false)]);
+        let _ = frame(a, c, vec![Event::Text(value.into())]);
+    }
+    #[test]
+    fn solved_value_is_owned_by_both_data_and_parameters() {
+        for mode in ["fresh", "other_window", "parameter", "target_value"] {
+            let intervening = mode == "other_window";
+            let env = TestEnv::new("qhreach8-goal");
+            let _display_guard = env.chinese_controls();
+
+            env.sc("SC_AUTO_SHARE", "0");
+            let c = egui::Context::default();
+            c.set_embed_viewports(false);
+            let queue = Rc::new(RefCell::new(Vec::<Event>::new()));
+            let input = queue.clone();
+            egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+                let mut secondary = raw(
+                    input.borrow_mut().drain(..).collect(),
+                    egui::vec2(940., 660.),
+                );
+                secondary.viewport_id = viewport.ids.this;
+                secondary.viewports.insert(
+                    viewport.ids.this,
+                    egui::ViewportInfo {
+                        parent: Some(viewport.ids.parent),
+                        focused: Some(true),
+                        ..Default::default()
+                    },
+                );
+                let _ = ctx.run(secondary, |ctx| (viewport.viewport_ui_cb)(ctx));
+            });
+            let mut a = make(&c);
+            initial(&mut a, 2, "10");
+            initial(&mut a, 0, "1");
+            initial(&mut a, 1, "=A1*2");
+            let _ = rest(&mut a, &c);
+            assert_eq!(a.wb.sheet(0).value(0, 1), Value::Number(2.));
+            let a1 = rect(&a, 0, 0).center();
+            click(&mut a, &c, a1);
+            assert_eq!(a.sel, (0, 0));
+            a.ribbon_action("WorkbookNewWindow", &c);
+            let _ = rest(&mut a, &c);
+            assert_eq!(a.workspace.workbook_windows.len(), 1);
+            assert_eq!(a.workspace.workbook_windows[0].selected, (0, 0));
+            let b1 = rect(&a, 0, 1).center();
+            click(&mut a, &c, b1);
+            assert_eq!(a.sel, (0, 1));
+            a.ribbon_action("GoalSeek", &c);
+            assert_eq!(a.dialogs.what_if.goal_target, "B1");
+            set_field(&mut a, &c, "目标值:", "6");
+            set_field(&mut a, &c, "可变单元格:", "A1");
+            assert_eq!(a.dialogs.what_if.goal_goal, "6");
+            assert_eq!(a.dialogs.what_if.goal_input, "A1");
+            println!(
+                "\nQH goal secondary_edit={intervening} target=B1 variable=A1 goal=6 history={:?}",
+                a.undo.depth()
+            );
+            click_text(&mut a, &c, "求解");
+            let _ = rest(&mut a, &c);
+            let old = a.dialogs.what_if.goal_msg.clone();
+            let generation = a.doc_gen;
+            assert!(
+                a.dialogs.what_if.goal_preview.is_some() && a.doc.calc.bg_goal_seek_rx.is_none()
+            );
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(1.));
+            println!(
+                "QH preview gen={generation} A1={:?} B1={:?} banner={old}",
+                a.wb.sheet(0).value(0, 0),
+                a.wb.sheet(0).value(0, 1)
+            );
+            if intervening {
+                let send = |a: &mut SheetApp, ev: Vec<Event>| {
+                    assert!(queue.borrow().is_empty());
+                    queue.replace(ev);
+                    let _ = frame(a, &c, vec![]);
+                    assert!(queue.borrow().is_empty());
+                };
+                send(&mut a, vec![event(Key::F2, true)]);
+                send(&mut a, vec![event(Key::F2, false)]);
+                let _ = rest(&mut a, &c);
+                let draft = |a: &SheetApp| {
+                    a.workspace.workbook_windows[0]
+                        .draft
+                        .as_ref()
+                        .map(|(_, d)| d.buf.clone())
+                };
+                assert_eq!(draft(&a).as_deref(), Some("1"));
+                send(&mut a, vec![event(Key::A, true)]);
+                send(&mut a, vec![event(Key::A, false)]);
+                send(&mut a, vec![Event::Text("99".into())]);
+                println!(
+                    "QH independent F2 Ctrl+A Text draft={:?} selected={:?} main_dlg={}",
+                    draft(&a),
+                    a.workspace.workbook_windows[0].selected,
+                    a.dialogs.what_if.goal_dlg
+                );
+                assert_eq!(draft(&a).as_deref(), Some("99"));
+                send(&mut a, vec![event(Key::Enter, true)]);
+                send(&mut a, vec![event(Key::Enter, false)]);
+                let _ = rest(&mut a, &c);
+                assert!(draft(&a).is_none());
+                assert!(a.doc_gen > generation);
+                assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(99.));
+                assert_eq!(a.wb.sheet(0).value(0, 1), Value::Number(198.));
+            }
+            if mode == "parameter" {
+                set_field(&mut a, &c, "可变单元格:", "C1");
+                assert_eq!(a.dialogs.what_if.goal_input, "C1");
+            }
+            if mode == "parameter" || mode == "target_value" {
+                set_field(&mut a, &c, "目标值:", "8");
+                assert_eq!(a.dialogs.what_if.goal_goal, "8");
+            }
+            let _ = rest(&mut a, &c);
+            let prior = a.undo.depth();
+            let dirty = a.wb.dirty;
+            if a.dialogs.what_if.goal_preview.is_some() {
+                click_text(&mut a, &c, "接受结果");
+                let _ = rest(&mut a, &c);
+            }
+            let expected = match mode {
+                "fresh" => {
+                    assert!(!a.dialogs.what_if.goal_dlg);
+                    assert_eq!(a.undo.depth(), (prior.0 + 1, 0));
+                    3.
+                }
+                _ => {
+                    assert_eq!((a.undo.depth(), a.wb.dirty), (prior, dirty));
+                    assert!(a.dialogs.what_if.goal_dlg);
+                    assert!(
+                        a.dialogs.what_if.goal_preview.is_none(),
+                        "re-solve required"
+                    );
+                    if mode == "parameter" {
+                        assert_eq!(a.dialogs.what_if.goal_input, "C1");
+                    }
+                    if mode != "other_window" {
+                        assert_eq!(a.dialogs.what_if.goal_goal, "8");
+                    }
+                    if intervening { 99. } else { 1. }
+                }
+            };
+            if a.dialogs.what_if.goal_dlg {
+                let _ = frame(&mut a, &c, vec![event(Key::Escape, true)]);
+                let _ = frame(&mut a, &c, vec![event(Key::Escape, false)]);
+                let _ = rest(&mut a, &c);
+                assert!(!a.dialogs.what_if.goal_dlg);
+            }
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(expected));
+            let disk = save(&mut a, &env, "goal");
+            let sh = disk.sheet(0);
+            assert_eq!(sh.value(0, 0), Value::Number(expected));
+            assert_eq!(sh.value(0, 1), Value::Number(expected * 2.));
+            assert_eq!(sh.value(0, 2), Value::Number(10.));
+            assert_eq!(sh.formula_of(0, 1).unwrap().trim_start_matches('='), "A1*2");
+            if mode == "fresh" || intervening {
+                a.do_undo(false);
+                assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(1.));
+                assert_eq!(a.wb.sheet(0).value(0, 1), Value::Number(2.));
+                a.do_undo(true);
+                assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(expected));
+            }
+        }
+    }
+}

@@ -103,6 +103,7 @@ pub(crate) struct ChartCreateWizard {
     pub source_sheet_name: String,
     pub source_rect: (u32, u32, u32, u32),
     pub source_text: String,
+    source_sheet_id: u64,
     pub profile: SelectionProfile,
     pub recs: Vec<ChartRecommendation>,
     pub selected_kind: ChartKind,
@@ -351,7 +352,7 @@ pub(crate) struct ChartStudioState {
     pub new_tl_ma_period: u8,
     pub new_tl_forward: String,
     pub new_tl_backward: String,
-    pub inline_title_modal: Option<(usize, String, String)>,
+    pub inline_title_modal: Option<crate::canvas_objects::ObjectDraft<(String, String)>>,
     pub last_refresh_sig: (u64, u64, u64, usize, u64),
     sheet_refresh_cache: std::collections::HashMap<(u64, u64), SheetChartRefreshCache>,
     refresh_cache_clock: u64,
@@ -1506,6 +1507,7 @@ impl SheetApp {
             source_sheet_name: sheet_name,
             source_rect: rect,
             source_text,
+            source_sheet_id: sh.identity,
             profile,
             recs,
             selected_kind: chosen_kind,
@@ -2902,7 +2904,7 @@ impl SheetApp {
                     .get(ci)
                     .map(|ch| (ch.title.clone(), ch.subtitle.clone()))
                 {
-                    self.chart_studio.inline_title_modal = Some((ci, title, subtitle));
+                    self.chart_studio.inline_title_modal = Some(crate::canvas_objects::ObjectDraft::new(ci, (title, subtitle)));
                 }
             }
             A::ToggleLabels => self.toggle_selected_chart_labels(),
@@ -3390,7 +3392,7 @@ impl SheetApp {
                 .map(|ch| (ch.title.clone(), ch.subtitle.clone()))
             {
                 self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(ci));
-                self.chart_studio.inline_title_modal = Some((ci, title, subtitle));
+                self.chart_studio.inline_title_modal = Some(crate::canvas_objects::ObjectDraft::new(ci, (title, subtitle)));
             }
             return;
         }
@@ -4109,7 +4111,8 @@ impl SheetApp {
                 });
             });
 
-        if reanalyze_range {
+        // 未按回车也必须按输入框中的区域插入。原区域未变时保留透视图绑定。
+        if reanalyze_range || (commit && w.source_text != sheetcore::table::a1(w.source_rect)) {
             if let Some(rect) = sheetcore::table::parse_a1(&w.source_text) {
                 w.source_rect = rect;
                 w.pivot_id = None;
@@ -4122,6 +4125,7 @@ impl SheetApp {
                 }
                 needs_rebuild = true;
             } else {
+                commit = false;
                 self.status = pick(
                     "数据区域格式无效（示例：A1:D12）",
                     "Invalid range format. Enter a range such as A1:D12.",
@@ -4133,7 +4137,11 @@ impl SheetApp {
             self.rebuild_wizard_preview(&mut w);
         }
         if commit {
-            if w.source_sheet_idx < self.wb.sheets.len() {
+            if w.source_sheet_idx == self.sheet_idx
+                && self.wb.sheets.get(self.sheet_idx).is_some_and(|sh| {
+                    sh.identity == w.source_sheet_id && sh.name == w.source_sheet_name
+                })
+            {
                 self.insert_chart_in_memory(w.preview_chart);
             } else {
                 self.set_status_warn(pick(
@@ -6999,9 +7007,11 @@ impl SheetApp {
     // 3. 双击标题快速重命名弹窗
     // =========================================================================
     pub(crate) fn draw_chart_inline_title_modal(&mut self, ctx: &egui::Context) {
-        let Some((ci, mut title, mut subtitle)) = self.chart_studio.inline_title_modal.take() else {
+        let Some(mut draft) = self.chart_studio.inline_title_modal.take() else {
             return;
         };
+        let ci = draft.index;
+        let (title, subtitle) = &mut draft.value;
         if ci >= self.wb.sheet(self.sheet_idx).charts.len() {
             return;
         }
@@ -7025,7 +7035,7 @@ impl SheetApp {
                         .spacing([8.0, 6.0])
                         .show(ui, |ui| {
                             ui.label(pick("主标题", "Chart Title"));
-                            let r1 = ui_kit::singleline_edit(ui, &mut title, |te| {
+                            let r1 = ui_kit::singleline_edit(ui, title, |te| {
                                 te.desired_width(240.0)
                             });
                             ui_kit::autofocus(ui, &r1);
@@ -7034,7 +7044,7 @@ impl SheetApp {
                             }
                             ui.end_row();
                             ui.label(pick("副标题", "Subtitle"));
-                            let r2 = ui_kit::singleline_edit(ui, &mut subtitle, |te| {
+                            let r2 = ui_kit::singleline_edit(ui, subtitle, |te| {
                                 te.desired_width(240.0)
                             });
                             if ui_kit::text_edit_enter_submitted(ui, &r2) {
@@ -7053,13 +7063,25 @@ impl SheetApp {
                 }
             });
         if save {
-            self.mutate_chart_at(ci, "修改图表标题", |ch| {
-                ch.title = title;
-                ch.subtitle = subtitle;
-                true
-            });
+            use crate::confirmation::merge_draft_field;
+            let live = &self.wb.sheet(self.sheet_idx).charts[ci];
+            let mut next = (live.title.clone(), live.subtitle.clone());
+            if !merge_draft_field(&draft.baseline.0, title, &mut next.0)
+                || !merge_draft_field(&draft.baseline.1, subtitle, &mut next.1)
+            {
+                self.set_status_warn(pick(
+                    "标题已变更，已保留草稿。请取消后重开并核对。",
+                    "The title changed. Your draft was kept. Cancel and reopen to review.",
+                ));
+                self.chart_studio.inline_title_modal = Some(draft);
+            } else if next.0 != live.title || next.1 != live.subtitle {
+                self.mutate_chart_at(ci, "修改图表标题", |ch| {
+                    (ch.title, ch.subtitle) = next;
+                    true
+                });
+            }
         } else if !cancel && open {
-            self.chart_studio.inline_title_modal = Some((ci, title, subtitle));
+            self.chart_studio.inline_title_modal = Some(draft);
         }
     }
 
@@ -7448,7 +7470,7 @@ impl SheetApp {
 
         if open_title_editor {
             self.chart_studio.inline_title_modal =
-                Some((ci, ch_snap.title.clone(), ch_snap.subtitle.clone()));
+                Some(crate::canvas_objects::ObjectDraft::new(ci, (ch_snap.title.clone(), ch_snap.subtitle.clone())));
             return;
         }
         if let Some(tab) = open_studio_tab {

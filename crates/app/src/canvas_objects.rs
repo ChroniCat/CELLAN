@@ -200,6 +200,47 @@ fn compute_floating_image_box_px(
     ((slot_x0, slot_y0, slot_x0 + draw_w, slot_y0 + draw_h), false)
 }
 
+/// 兼容弹窗只拥有用户改过的属性。对象重排只改 index，不推进编辑基准。
+#[derive(Debug, Clone)]
+pub(crate) struct ObjectDraft<T> {
+    pub(crate) index: usize,
+    pub(crate) value: T,
+    pub(crate) baseline: Box<T>,
+}
+
+impl<T: Clone> ObjectDraft<T> {
+    pub(crate) fn new(index: usize, value: T) -> Self {
+        Self { index, baseline: Box::new(value.clone()), value }
+    }
+}
+
+impl ObjectDraft<sheetcore::textbox::TextBox> {
+    fn merged(&self, live: &sheetcore::textbox::TextBox) -> Option<sheetcore::textbox::TextBox> {
+        let base = self.baseline.as_ref();
+        let draft = &self.value;
+        if draft == base {
+            return Some(live.clone());
+        }
+        // 更改形状时填充、箭头、调整点等派生默认值也会变化，不与并行改形状合并。
+        if live.id != base.id || live.kind != base.kind {
+            return None;
+        }
+        let mut next = live.clone();
+        macro_rules! fields {
+            ($($field:ident),+) => {
+                $(if !crate::confirmation::merge_draft_field(&base.$field, &draft.$field, &mut next.$field) {
+                    return None;
+                })+
+            };
+        }
+        fields!(text, size, bold, italic, underline, wrap, align, v_align, fill, line);
+        if base.kind != draft.kind {
+            fields!(kind, adj1, adj2, head_arrow, tail_arrow, rot_deg, imported_guides);
+        }
+        Some(next)
+    }
+}
+
 /// Snapshot of focused canvas object & open modal identities captured BEFORE
 /// applying a remote/committed `CanvasObjectsPatch` or `CellShiftOverlay`.
 pub(crate) struct CanvasUiRemoteGuard {
@@ -208,6 +249,7 @@ pub(crate) struct CanvasUiRemoteGuard {
     affected_shapes: bool,
     affected_charts: bool,
     affected_pics: bool,
+    ambiguous_pics: std::collections::HashSet<usize>,
     focus_before: GuardFocusBefore,
     inline_edit_before: Option<(usize, u32, String)>,
     tb_dlg_before: Option<(usize, u32)>,
@@ -248,6 +290,7 @@ impl CanvasUiRemoteGuard {
             affected_shapes: false,
             affected_charts: false,
             affected_pics: false,
+            ambiguous_pics: Default::default(),
             focus_before: GuardFocusBefore::None,
             inline_edit_before: None,
             tb_dlg_before: None,
@@ -313,6 +356,16 @@ impl SheetApp {
             }
             self.interaction.pic_ctx_menu = None;
         }
+        self.snapshot_canvas_ui(shapes, charts, pics)
+    }
+
+    pub(crate) fn snapshot_canvas_ui(
+        &self,
+        shapes: bool,
+        charts: bool,
+        pics: bool,
+    ) -> CanvasUiRemoteGuard {
+        let cur_si = self.sheet_idx;
         let Some(sh) = self.wb.sheets.get(cur_si) else {
             return CanvasUiRemoteGuard::inactive();
         };
@@ -385,7 +438,7 @@ impl SheetApp {
                 .collab_chart_app
                 .tb_dlg
                 .as_ref()
-                .map(|(i, _)| (*i, sh.textboxes.get(*i).map_or(0, |t| t.id)))
+                .map(|d| (d.index, sh.textboxes.get(d.index).map_or(0, |t| t.id)))
         } else {
             None
         };
@@ -428,7 +481,7 @@ impl SheetApp {
             self.chart_studio
                 .inline_title_modal
                 .as_ref()
-                .map(|(ci, _, _)| (*ci, sh.charts.get(*ci).map_or(0, |c| c.uid.raw())))
+                .map(|d| (d.index, sh.charts.get(d.index).map_or(0, |c| c.uid.raw())))
         } else {
             None
         };
@@ -440,8 +493,23 @@ impl SheetApp {
         } else {
             None
         };
+        // Full snapshots carry no per-picture mapping. In addition to matching the
+        // resulting sheet, require uniqueness before the change (one copy can disappear).
+        let mut ambiguous_pics = std::collections::HashSet::new();
+        if pics && (image_viewer_pic_before.is_some() || pic_crop_before.is_some()
+            || matches!(focus_before, GuardFocusBefore::Picture { .. } | GuardFocusBefore::Objects { .. }))
+        {
+            let mut first = std::collections::HashMap::new();
+            for (i, p) in sh.pictures.iter().enumerate() {
+                if let Some(previous) = first.insert((&p.part, &p.name), i) {
+                    ambiguous_pics.insert(previous);
+                    ambiguous_pics.insert(i);
+                }
+            }
+        }
         CanvasUiRemoteGuard {
             active: true,
+            ambiguous_pics,
             sheet_idx: cur_si,
             affected_shapes: shapes,
             affected_charts: charts,
@@ -488,10 +556,12 @@ impl SheetApp {
             if let Some(p) = patch {
                 p.remap_textbox_index(si, old_idx, forward)
                     .filter(|&ni| ni < tbs.len())
-            } else if old_id != 0 {
-                tbs.iter().position(|t| t.id == old_id)
-            } else {
+            } else if !guard.affected_shapes {
                 (old_idx < tbs.len()).then_some(old_idx)
+            } else {
+                let mut found = tbs.iter().enumerate().filter(|(_, t)| t.id == old_id);
+                let (index, _) = found.next()?;
+                (old_id != 0 && found.next().is_none()).then_some(index)
             }
         };
         let remap_chart = |wb: &sheetcore::Workbook, old_idx: usize, old_uid: u64| -> Option<usize> {
@@ -510,10 +580,14 @@ impl SheetApp {
             if let Some(p) = patch {
                 p.remap_picture_index(si, old_idx, forward)
                     .filter(|&ni| ni < pics.len())
+            } else if !guard.affected_pics {
+                (old_idx < pics.len()).then_some(old_idx)
+            } else if guard.ambiguous_pics.contains(&old_idx) {
+                None
             } else {
-                pics.iter()
-                    .position(|p| p.part == part && p.name == name)
-                    .or_else(|| pics.iter().position(|p| p.part == part))
+                let mut found = pics.iter().enumerate().filter(|(_, p)| p.part == part && p.name == name);
+                let (index, _) = found.next()?;
+                found.next().is_none().then_some(index)
             }
         };
 
@@ -537,8 +611,8 @@ impl SheetApp {
         }
         if let Some((old_idx, old_id)) = guard.tb_dlg_before {
             if let Some(ni) = remap_shape(&self.wb, old_idx, old_id) {
-                if let Some((dlg_idx, _)) = self.dialogs.collab_chart_app.tb_dlg.as_mut() {
-                    *dlg_idx = ni;
+                if let Some(d) = self.dialogs.collab_chart_app.tb_dlg.as_mut() {
+                    d.index = ni;
                 }
             } else {
                 self.dialogs.collab_chart_app.tb_dlg = None;
@@ -569,8 +643,8 @@ impl SheetApp {
         }
         if let Some((old_idx, old_uid)) = guard.chart_title_before {
             if let Some(ni) = remap_chart(&self.wb, old_idx, old_uid) {
-                if let Some((modal_ci, _, _)) = self.chart_studio.inline_title_modal.as_mut() {
-                    *modal_ci = ni;
+                if let Some(d) = self.chart_studio.inline_title_modal.as_mut() {
+                    d.index = ni;
                 }
             } else {
                 self.chart_studio.inline_title_modal = None;
@@ -695,6 +769,12 @@ impl SheetApp {
                         }
                     } else {
                         self.clear_canvas_focus();
+                        if patch.is_none() {
+                            self.set_status_warn(crate::i18n::pick(
+                                "无法确认原图片，请重新选择",
+                                "The original picture could not be identified. Please select it again.",
+                            ));
+                        }
                     }
                 }
                 GuardFocusBefore::Shape {
@@ -2018,7 +2098,7 @@ impl SheetApp {
         if let Some(tb) = self.wb.sheet(self.sheet_idx).textboxes.get(idx)
             && tb.capabilities().supports_text
         {
-            self.dialogs.collab_chart_app.tb_dlg = Some((idx, tb.clone()));
+            self.dialogs.collab_chart_app.tb_dlg = Some(ObjectDraft::new(idx, tb.clone()));
         }
     }
 
@@ -3042,11 +3122,12 @@ impl SheetApp {
 
     /// 兼容旧「设置形状与文本框」模态对话框（完整支持 52 种形状与快捷入口，可一键展开右侧格式面板）。
     pub(crate) fn tb_dialog(&mut self, ctx: &egui::Context) {
-        let Some((idx, mut d)) = self.dialogs.collab_chart_app.tb_dlg.clone() else {
+        let Some(mut dialog) = self.dialogs.collab_chart_app.tb_dlg.take() else {
             return;
         };
+        let idx = dialog.index;
+        let d = &mut dialog.value;
         if idx >= self.wb.sheet(self.sheet_idx).textboxes.len() {
-            self.dialogs.collab_chart_app.tb_dlg = None;
             return;
         }
         let en = crate::i18n::is_en();
@@ -3072,7 +3153,7 @@ impl SheetApp {
                 });
                 let mut kind = d.kind;
                 if ui_kit::combo_box(ui, "tb_dlg_shape_kind", &mut kind, &options, 220.0) {
-                    Self::tb_change_kind(&mut d, kind);
+                    Self::tb_change_kind(d, kind);
                 }
             });
             let caps = d.capabilities();
@@ -3198,19 +3279,26 @@ impl SheetApp {
             self.dialogs.collab_chart_app.tb_dlg = None;
             return;
         }
-        if open_studio {
-            self.tb_commit(idx, d);
-            self.dialogs.collab_chart_app.tb_dlg = None;
-            self.tb_select_single(Some(idx));
-            self.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::ShapeStudio);
-            return;
+        if open_studio || ok {
+            let live = &self.wb.sheet(self.sheet_idx).textboxes[idx];
+            let Some(next) = dialog.merged(live) else {
+                self.set_status_warn(crate::i18n::pick(
+                    "该形状的同一属性已变更，已保留草稿。请取消后重开并核对。",
+                    "This shape changed. Your draft was kept. Cancel and reopen to review.",
+                ));
+                self.dialogs.collab_chart_app.tb_dlg = Some(dialog);
+                return;
+            };
+            if &next != live {
+                self.tb_commit(idx, next);
+            }
+            if open_studio {
+                self.tb_select_single(Some(idx));
+                self.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::ShapeStudio);
+            }
+        } else if open {
+            self.dialogs.collab_chart_app.tb_dlg = Some(dialog);
         }
-        if ok {
-            self.tb_commit(idx, d);
-            self.dialogs.collab_chart_app.tb_dlg = None;
-            return;
-        }
-        self.dialogs.collab_chart_app.tb_dlg = if open { Some((idx, d)) } else { None };
     }
 }
 
@@ -4366,7 +4454,7 @@ mod collab_canvas_ui_tests {
         });
         app.open_non_ai_sidebar(RightSidebarSlot::ShapeStudio);
         app.interaction.tb_inline_edit = Some((1, "DraftEdit".into(), vec![tb1.clone(), tb2.clone()]));
-        app.dialogs.collab_chart_app.tb_dlg = Some((1, tb2.clone()));
+        app.dialogs.collab_chart_app.tb_dlg = Some(ObjectDraft::new(1, tb2.clone()));
 
         // Simulate active ShapeStudio slider + TbDrag transient preview (wb.dirty must stay false).
         let mut preview_tbs = vec![tb1.clone(), tb2.clone()];
@@ -4410,7 +4498,7 @@ mod collab_canvas_ui_tests {
             }
         );
         assert_eq!(app.interaction.tb_inline_edit.as_ref().map(|(i, _, _)| *i), Some(0));
-        assert_eq!(app.dialogs.collab_chart_app.tb_dlg.as_ref().map(|(i, _)| *i), Some(0));
+        assert_eq!(app.dialogs.collab_chart_app.tb_dlg.as_ref().map(|d| d.index), Some(0));
         assert!(app.is_non_ai_sidebar_open(RightSidebarSlot::ShapeStudio));
 
         // Remote delete removes tb2 (at index 0) while ShapeStudio + pending slider are active
@@ -4450,7 +4538,7 @@ mod collab_canvas_ui_tests {
         app.set_canvas_focus(CanvasFocus::Chart(1));
         app.open_non_ai_sidebar(RightSidebarSlot::ChartStudio);
         app.chart_studio.selected_series = 2;
-        app.chart_studio.inline_title_modal = Some((1, "DraftTitle".into(), String::new()));
+        app.chart_studio.inline_title_modal = Some(ObjectDraft::new(1, ("DraftTitle".into(), String::new())));
         app.chart_studio.pending_undo = Some((
             0,
             "调图".into(),
@@ -4472,7 +4560,7 @@ mod collab_canvas_ui_tests {
         app.wb.preview_sheet_charts(0, after_ch_reorder.into());
         app.reconcile_canvas_ui_after_remote_mutation(guard_ch_reorder, Some(&patch_ch_reorder), true, false);
         assert_eq!(app.interaction.canvas_focus(), &CanvasFocus::Chart(0));
-        assert_eq!(app.chart_studio.inline_title_modal.as_ref().map(|(i, _, _)| *i), Some(0));
+        assert_eq!(app.chart_studio.inline_title_modal.as_ref().map(|d| d.index), Some(0));
         assert_eq!(app.chart_studio.selected_series, 0, "selected_series must clamp to new series len");
         assert!(app.is_non_ai_sidebar_open(RightSidebarSlot::ChartStudio));
 

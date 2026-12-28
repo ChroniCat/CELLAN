@@ -1720,6 +1720,7 @@ impl SheetApp {
     pub(crate) fn image_export_view(&self) -> crate::image_export::ImageExportView<'_> {
         crate::image_export::ImageExportView {
             doc_uid: self.doc_uid,
+            doc_gen: self.doc_gen,
             wb_epoch: self.workspace.wb_epoch,
             wb: &self.wb,
             sheet_idx: self.sheet_idx,
@@ -5709,7 +5710,7 @@ mod tests {
                 opened_pass: 1,
                 body: crate::chart_ui::ChartPopoverBody::Elements,
             }));
-            app.chart_studio.inline_title_modal = Some((0, "旧标题".into(), "旧副标题".into()));
+            app.chart_studio.inline_title_modal = Some(crate::canvas_objects::ObjectDraft::new(0, ("旧标题".into(), "旧副标题".into())));
             assert!(crate::frame_pipeline::status_zoom_popover_open(&ctx));
         };
 

@@ -1715,6 +1715,15 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         SheetApp::remap_canvas_sheet(self, new_idx);
     }
 
+    fn capture_local_layers(&self, redo: bool) -> Option<crate::canvas_objects::CanvasUiRemoteGuard> {
+        let (shapes, pictures) = self.undo.next_canvas_layers(redo, self.sheet_idx);
+        (shapes || pictures).then(|| self.snapshot_canvas_ui(shapes, false, pictures))
+    }
+
+    fn reconcile_local_layers(&mut self, before: crate::canvas_objects::CanvasUiRemoteGuard) {
+        self.reconcile_canvas_ui_after_remote_mutation(before, None, false, false);
+    }
+
     fn clear_internal_clip(&mut self) {
         SheetApp::clear_internal_clip(self);
     }
@@ -4637,27 +4646,20 @@ impl SheetApp {
         if let Some(rx) = &self.doc.calc.bg_goal_seek_rx {
             match rx.try_recv() {
                 Ok(done) => {
-                    let crate::doc_session::BgGoalSeekDone {
-                        doc_uid: uid,
-                        wb_epoch,
-                        doc_gen,
-                        sheet_identity,
-                        si,
-                        tr: _,
-                        tc: _,
-                        vr,
-                        vc,
-                        res,
-                    } = done;
+                    let crate::doc_session::BgGoalSeekDone { basis, res } = done;
+                    let (uid, si, vr, vc) = (basis.doc_uid, basis.si, basis.vr, basis.vc);
                     self.doc.calc.bg_goal_seek_rx = None;
-                    let fresh = uid == self.doc_uid
-                        && wb_epoch == self.workspace.wb_epoch
-                        && doc_gen == self.doc_gen
-                        && si == self.sheet_idx
-                        && self.wb.sheets.get(si).map(|s| s.identity) == Some(sheet_identity);
+                    let fresh = basis.matches(
+                        self.doc_uid,
+                        self.workspace.wb_epoch,
+                        self.doc_gen,
+                        self.sheet_idx,
+                        self.wb.sheets.get(si).map(|s| s.identity),
+                        self.dialogs.what_if.goal_parameters(),
+                    );
                     if !fresh {
                         self.dialogs.what_if.goal_msg =
-                            "工作簿或工作表已变更，已放弃过期的单变量求解结果".into();
+                            "工作簿、工作表或参数已变更，已放弃过期的单变量求解结果".into();
                         self.status = self.dialogs.what_if.goal_msg.clone();
                     } else if self.editing.is_some() {
                         self.dialogs.what_if.goal_msg =
@@ -4716,9 +4718,16 @@ impl SheetApp {
                     let fresh = done.doc_uid == self.doc_uid
                         && done.wb_epoch == self.workspace.wb_epoch
                         && done.doc_gen == self.doc_gen
-                        && target_si == Some(self.sheet_idx);
+                        && target_si == Some(self.sheet_idx)
+                        && self.dialogs.data.cs_dlg.as_ref().is_none_or(|d| {
+                            d.sources == done.sources
+                                && d.funcs == done.func
+                                && d.row_labels == done.row_labels
+                                && d.col_labels == done.col_labels
+                                && d.ext_load.is_none()
+                        });
                     if !fresh {
-                        let msg = "工作簿或当前工作表已变更，已放弃过期的合并计算结果".to_string();
+                        let msg = "工作簿、当前工作表或参数已变更，已放弃过期的合并计算结果".to_string();
                         self.status = msg.clone();
                         if let Some(d) = self.dialogs.data.cs_dlg.as_mut() {
                             d.msg = msg;
@@ -14070,6 +14079,7 @@ impl SheetApp {
             let wb_epoch = self.workspace.wb_epoch;
             let doc_gen = self.doc_gen;
             let sheet_identity = self.wb.sheet(self.sheet_idx).identity;
+            let sources = sources.to_owned();
             let wake = wake_ctx.clone();
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
@@ -14082,6 +14092,9 @@ impl SheetApp {
                     sheet_identity,
                     at,
                     func: f,
+                    sources,
+                    row_labels,
+                    col_labels,
                     result,
                 });
                 wake.request_repaint();
@@ -14629,7 +14642,7 @@ impl SheetApp {
 
         let keep_chart_title = matches!(
             (&self.chart_studio.inline_title_modal, next.chart()),
-            (Some((modal_ci, _, _)), Some(next_ci)) if *modal_ci == next_ci
+            (Some(d), Some(next_ci)) if d.index == next_ci
         );
         let keep_chart_popover = matches!(
             (&self.chart_studio.active_popover, next.chart()),
@@ -14713,7 +14726,7 @@ impl SheetApp {
             .collab_chart_app
             .tb_dlg
             .as_ref()
-            .is_some_and(|(i, _)| *i >= tb_len)
+            .is_some_and(|d| d.index >= tb_len)
         {
             self.dialogs.collab_chart_app.tb_dlg = None;
         }
@@ -14745,7 +14758,7 @@ impl SheetApp {
             .chart_studio
             .inline_title_modal
             .as_ref()
-            .is_some_and(|(ci, _, _)| *ci >= ch_len)
+            .is_some_and(|d| d.index >= ch_len)
         {
             self.chart_studio.inline_title_modal = None;
         }

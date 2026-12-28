@@ -297,17 +297,39 @@ impl DocViewState {
     }
 }
 
-/// 异步单变量求解回传载荷（携带文档与工作表版本校验令牌防过期写回）。
-pub(crate) struct BgGoalSeekDone {
+/// 小表试算和后台求解均使用求解开始时的工作表、版本、输入框和写入坐标。
+pub(crate) struct GoalSeekBasis {
     pub(crate) doc_uid: u64,
     pub(crate) wb_epoch: u64,
     pub(crate) doc_gen: u64,
     pub(crate) sheet_identity: u64,
     pub(crate) si: usize,
-    pub(crate) tr: u32,
-    pub(crate) tc: u32,
     pub(crate) vr: u32,
     pub(crate) vc: u32,
+    pub(crate) parameters: [String; 3],
+}
+
+impl GoalSeekBasis {
+    pub(crate) fn matches(
+        &self,
+        doc_uid: u64,
+        wb_epoch: u64,
+        doc_gen: u64,
+        si: usize,
+        sheet_identity: Option<u64>,
+        parameters: [&str; 3],
+    ) -> bool {
+        self.doc_uid == doc_uid
+            && self.wb_epoch == wb_epoch
+            && self.doc_gen == doc_gen
+            && self.si == si
+            && Some(self.sheet_identity) == sheet_identity
+            && self.parameters == parameters
+    }
+}
+
+pub(crate) struct BgGoalSeekDone {
+    pub(crate) basis: GoalSeekBasis,
     pub(crate) res: Result<f64, String>,
 }
 
@@ -319,6 +341,9 @@ pub(crate) struct BgConsolidateDone {
     pub(crate) sheet_identity: u64,
     pub(crate) at: (u32, u32),
     pub(crate) func: sheetcore::consolidate::ConsFn,
+    pub(crate) sources: String,
+    pub(crate) row_labels: bool,
+    pub(crate) col_labels: bool,
     pub(crate) result: Result<sheetcore::consolidate::ConsPlan, String>,
 }
 

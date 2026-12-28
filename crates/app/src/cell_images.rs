@@ -170,12 +170,21 @@ fn sanitize_single_export_stem(raw: &str, fallback: &str) -> String {
     }
 }
 
-fn gallery_pics_fingerprint(pics: &[sheetcore::pic::Picture]) -> u64 {
+fn gallery_pics_fingerprint(sheet: &sheetcore::Sheet) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    pics.len().hash(&mut h);
-    for p in pics {
+    // shown_cells depends on both the rotation and the visible grid geometry.
+    sheet.rows.revision().hash(&mut h);
+    sheet.cols.revision().hash(&mut h);
+    sheet.hidden_rows.revision().hash(&mut h);
+    sheet.hidden_rows_user.revision().hash(&mut h);
+    sheet.hidden_cols.revision().hash(&mut h);
+    sheet.pictures.len().hash(&mut h);
+    for p in &sheet.pictures {
         p.rect.hash(&mut h);
+        p.off.hash(&mut h);
+        p.placement.hash(&mut h);
+        p.rot_deg.to_bits().hash(&mut h);
         p.part.hash(&mut h);
         p.name.hash(&mut h);
     }
@@ -202,6 +211,33 @@ impl ImageLinks {
             .filter_map(|v| v.as_ref().ok())
             .map(|v| v.data.len())
             .sum();
+    }
+
+    /// Drain up to the four active requests, even if the old cells scrolled offscreen.
+    pub(super) fn poll(&mut self) {
+        let mut completed = Vec::new();
+        self.pending.retain(|key, rx| {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return true,
+                Err(mpsc::TryRecvError::Disconnected) => Err("图片加载中断".into()),
+            };
+            completed.push((key.clone(), result));
+            false
+        });
+        for (key, result) in completed {
+            self.bytes += result.as_ref().map_or(0, |a| a.data.len());
+            self.order.push_back(key.clone());
+            self.ready.insert(key, result);
+        }
+        while self.bytes > 128 * 1024 * 1024 || self.order.len() > 256 {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(Ok(a)) = self.ready.remove(&old) {
+                self.bytes -= a.data.len();
+            }
+        }
     }
 
     pub(super) fn peek(&self, uid: u64, source: &str) -> RemoteImagePeek {
@@ -231,31 +267,18 @@ impl ImageLinks {
         if let Some(asset) = self.ready.get(&key) {
             return asset.as_ref().cloned().map(Some).map_err(|_| "#CONNECT!");
         }
-        if let Some(rx) = self.pending.get(&key) {
-            let result = match rx.try_recv() {
-                Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err("图片加载中断".into())),
-            };
-            if let Some(result) = result {
-                self.pending.remove(&key);
-                let img = result.as_ref().cloned().map(Some).map_err(|_| "#CONNECT!");
-                self.bytes += result.as_ref().map_or(0, |a| a.data.len());
-                self.order.push_back(key.clone());
-                self.ready.insert(key, result);
-                while self.bytes > 128 * 1024 * 1024 || self.order.len() > 256 {
-                    let Some(old) = self.order.pop_front() else {
-                        break;
-                    };
-                    if let Some(Ok(a)) = self.ready.remove(&old) {
-                        self.bytes -= a.data.len();
-                    }
-                }
-                return img;
-            }
-        } else if self.pending.len() < 4 {
+        self.poll();
+        if let Some(asset) = self.ready.get(&key) {
+            return asset.as_ref().cloned().map(Some).map_err(|_| "#CONNECT!");
+        }
+        if self.pending.len() < 4 && !self.pending.contains_key(&key) {
             let (send, recv) = mpsc::channel();
             self.pending.insert(key.clone(), recv);
+            #[cfg(test)]
+            if source == LOCAL_FIFTH_IMAGE_TEST {
+                let _ = send.send(Err("synthetic fifth".into()));
+                return Ok(None);
+            }
             let ctx = ctx.clone();
             crate::bg_gate::spawn_named("cellan-cell-images", move || {
                 let image = download_image(&key.1)
@@ -1711,7 +1734,7 @@ impl SheetApp {
             sheet_idx: sheet,
             sheet_id: sh.identity,
             cell_rev: sh.cell_revision(),
-            pics_fp: gallery_pics_fingerprint(&sh.pictures),
+            pics_fp: gallery_pics_fingerprint(sh),
         };
         if modal.gallery_stamp == stamp && !modal.gallery.is_empty() {
             return;
@@ -2827,6 +2850,92 @@ mod tests {
             );
             let decoded = image::load_from_memory(&bytes).unwrap();
             assert_eq!((decoded.width(), decoded.height()), (16, 16));
+        }
+    }
+}
+
+#[cfg(test)]
+const LOCAL_FIFTH_IMAGE_TEST: &str = "cellan-test-offline-fifth";
+
+#[cfg(test)]
+mod offscreen_image_tests {
+    use super::*;
+
+    #[test]
+    fn finished_offscreen_image_requests_release_slots_without_revisiting_them() {
+        let _env = crate::test_env::TestEnv::new("image-offscreen-drain");
+        let _display_guard = _env.chinese_controls();
+
+        let ctx = egui::Context::default();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(60, 20, image::Rgba([16u8, 128, 22, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let image = make_asset(png.into_inner(), "sample".into()).unwrap();
+        for (uid, disconnected) in [(1, false), (2, false), (2, true)] {
+            let mut links = ImageLinks::default();
+            links.allowed.extend([1, 2]);
+            let mut senders = Vec::new();
+            for i in 0..4 {
+                let (tx, rx) = mpsc::channel();
+                links.pending.insert((1, format!("old{i}")), rx);
+                senders.push(tx);
+            }
+            let fifth = (uid, LOCAL_FIFTH_IMAGE_TEST.to_owned());
+            assert!(
+                links
+                    .request(uid, LOCAL_FIFTH_IMAGE_TEST, &ctx)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!links.pending.contains_key(&fifth));
+            for (i, tx) in senders.into_iter().enumerate() {
+                if disconnected && i == 3 {
+                    continue;
+                }
+                let result = if i % 2 == 0 {
+                    Ok(image.clone())
+                } else {
+                    Err("synthetic failure".into())
+                };
+                assert!(tx.send(result).is_ok());
+            }
+            let mut admitted = false;
+            for _ in 0..5 {
+                if links.pending.contains_key(&fifth) {
+                    admitted = true;
+                    break;
+                }
+                assert!(
+                    links
+                        .request(uid, LOCAL_FIFTH_IMAGE_TEST, &ctx)
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(links.pending.len() <= 4);
+            }
+            assert!(admitted || links.pending.contains_key(&fifth));
+            for _ in 0..5 {
+                if links.pending.is_empty() {
+                    break;
+                }
+                let _ = links.request(uid, LOCAL_FIFTH_IMAGE_TEST, &ctx);
+            }
+            assert!(links.pending.is_empty());
+            for i in 0..4 {
+                let observed = links.peek(1, &format!("old{i}"));
+                if i % 2 == 0 {
+                    assert!(matches!(observed, RemoteImagePeek::Ready(_)));
+                } else {
+                    assert!(matches!(observed, RemoteImagePeek::Failed(_)));
+                }
+            }
+            assert_eq!(links.bytes, 2 * image.data.len());
+            links.forget(1);
+            assert_eq!(links.bytes, 0);
+            assert!(links.pending.is_empty());
+            links.forget(2);
+            assert!(links.ready.is_empty());
         }
     }
 }

@@ -1311,6 +1311,7 @@ pub(crate) struct PageSetupPickState {
 /// 页面设置对话框内部编辑态（范围文本草稿、页边距单位、页眉页脚三区草稿、分页符输入与区域拾取）。
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PageSetupUiState {
+    pub(crate) baseline: Option<sheetcore::page::PageSetup>,
     pub(crate) synced: bool,
     pub(crate) print_area_text: String,
     pub(crate) title_rows_text: String,
@@ -1392,6 +1393,12 @@ pub(crate) struct DataDialogsState {
     pub(crate) dv_quick: bool,
 }
 
+impl WhatIfDialogsState {
+    pub(crate) fn goal_parameters(&self) -> [&str; 3] {
+        [&self.goal_target, &self.goal_goal, &self.goal_input]
+    }
+}
+
 /// 8e. 模拟分析（单变量求解/规划求解/方案管理器/模拟运算表）对话框状态（18 字段）。
 pub(crate) struct WhatIfDialogsState {
     pub(crate) goal_dlg: bool,
@@ -1400,7 +1407,7 @@ pub(crate) struct WhatIfDialogsState {
     pub(crate) goal_goal: String,
     pub(crate) goal_input: String,
     pub(crate) goal_msg: String,
-    pub(crate) goal_preview: Option<(usize, u32, u32, Option<sheetcore::model::Cell>, f64, f64)>,
+    pub(crate) goal_preview: Option<(crate::doc_session::GoalSeekBasis, f64)>,
     pub(crate) scen_dlg: bool,
     pub(crate) scen_name: String,
     pub(crate) scen_comment: String,
@@ -1513,7 +1520,7 @@ pub(crate) struct CollabChartAppDialogsState {
     pub(crate) chart_src: String,
     pub(crate) chart_reload_src: bool,
     pub(crate) chart_mgr: bool,
-    pub(crate) tb_dlg: Option<(usize, sheetcore::textbox::TextBox)>,
+    pub(crate) tb_dlg: Option<crate::canvas_objects::ObjectDraft<sheetcore::textbox::TextBox>>,
     pub(crate) shape_studio_tab: u8,
     pub(crate) shape_studio_pending_undo: Option<(usize, String, Vec<sheetcore::textbox::TextBox>)>,
     pub(crate) pic_crop_dlg: Option<usize>,

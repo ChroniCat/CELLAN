@@ -227,3 +227,228 @@ fn refused_messages_are_english_in_english_ui() {
     }
     i18n::set_current_lang(i18n::AppLang::ZhCn);
 }
+
+#[cfg(test)]
+#[test]
+fn chart_insert_uses_the_visible_current_range_or_refuses() {
+    use sheetcore::{Cell, Value, charts::ChartKind};
+    let env = TestEnv::new("translated-wizard");
+    let _display_guard = env.chinese_controls();
+    env.sc("SC_AUTO_SHARE", "0");
+    for (n, mode) in [
+        "direct",
+        "reanalyze",
+        "invalid",
+        "invalid-reanalyze",
+        "untouched",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut h = Harness::new();
+        h.app.workspace.has_open_workbook = true;
+        h.app.app.autosave = false;
+        h.app.app.prefs.autorecover = false;
+        h.app.app.prefs.backup_enabled = false;
+        h.app.doc.collab.auto_share = false;
+        let sh = h.app.wb.sheet_mut(0);
+        for (c, a, b) in [(0, "Revenue", 300.), (3, "Refunds", 12.)] {
+            sh.set(
+                0,
+                c,
+                Cell {
+                    value: Value::text("Month"),
+                    formula: None,
+                },
+            );
+            sh.set(
+                0,
+                c + 1,
+                Cell {
+                    value: Value::text(a),
+                    formula: None,
+                },
+            );
+            for r in 1..=2 {
+                sh.set(
+                    r,
+                    c,
+                    Cell {
+                        value: Value::text(if r == 1 { "Jan" } else { "Feb" }),
+                        formula: None,
+                    },
+                );
+                sh.set(
+                    r,
+                    c + 1,
+                    Cell {
+                        value: Value::Number(b * r as f64),
+                        formula: None,
+                    },
+                );
+            }
+        }
+        h.app.sel = (0, 0);
+        h.app.sel_end = (2, 1);
+        let mut t = 0.;
+        let mut draw = |h: &mut Harness, v: Vec<egui::Event>| {
+            t += 0.035;
+            let modifiers = if let Some(egui::Event::Key { modifiers, .. }) = v.first() {
+                *modifiers
+            } else {
+                egui::Modifiers::NONE
+            };
+            h.ctx.run(
+                egui::RawInput {
+                    time: Some(t),
+                    modifiers,
+                    events: v,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1620., 1000.))),
+                    ..Default::default()
+                },
+                |c| eframe::App::update(h.app.as_mut(), c, &mut h.frame),
+            )
+        };
+        for _ in 0..4 {
+            let _ = draw(&mut h, vec![]);
+        }
+        h.app.open_chart_create_wizard(Some(ChartKind::Column));
+        let find = |o: &egui::FullOutput, label: &str| {
+            o.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .last()
+        };
+        let point = |pos, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let state = |h: &Harness, label: &str| {
+            let wizard = h
+                .app
+                .chart_studio
+                .wizard
+                .as_ref()
+                .map(|w| (&w.source_text, w.source_rect, &w.preview_chart.source_range));
+            println!(
+                "{mode} {label} wizard={wizard:?} status={} history={:?}",
+                h.app.status,
+                h.app.undo.depth()
+            );
+        };
+        for _ in 0..10 {
+            let _ = draw(&mut h, vec![]);
+        }
+        state(&h, "open");
+        if mode != "untouched" {
+            let o = draw(&mut h, vec![]);
+            let pos = find(&o, "A1:B3").expect("focus range input");
+            let _ = draw(&mut h, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = draw(&mut h, point(pos, pressed));
+            }
+            for pressed in [true, false] {
+                let _ = draw(
+                    &mut h,
+                    vec![egui::Event::Key {
+                        key: egui::Key::A,
+                        physical_key: None,
+                        modifiers: egui::Modifiers {
+                            command: true,
+                            ctrl: true,
+                            ..Default::default()
+                        },
+                        repeat: false,
+                        pressed,
+                    }],
+                );
+            }
+            let new = if mode.starts_with("invalid") {
+                "badrange"
+            } else {
+                "D1:E3"
+            };
+            let _ = draw(&mut h, vec![egui::Event::Text(new.to_string())]);
+            let o = draw(&mut h, vec![]);
+            assert!(find(&o, new).is_some());
+            assert_eq!(h.app.chart_studio.wizard.as_ref().unwrap().source_text, new);
+            state(&h, "edited");
+            if mode.ends_with("reanalyze") {
+                let p = find(&o, "重新分析").unwrap();
+                let _ = draw(&mut h, vec![egui::Event::PointerMoved(p)]);
+                for pressed in [true, false] {
+                    let _ = draw(&mut h, point(p, pressed));
+                }
+                state(&h, "analyzed");
+            }
+        }
+        let o = draw(&mut h, vec![]);
+        let p = find(&o, "插入图表").expect("insert action");
+        let dirty = h.app.wb.dirty;
+        let history = h.app.undo.depth();
+        let _ = draw(&mut h, vec![egui::Event::PointerMoved(p)]);
+        for pressed in [true, false] {
+            let _ = draw(&mut h, point(p, pressed));
+        }
+        for _ in 0..5 {
+            let _ = draw(&mut h, vec![]);
+        }
+        state(&h, "insert");
+
+        let invalid = mode.starts_with("invalid");
+        let check = |wb: &sheetcore::Workbook| {
+            let charts = &wb.sheet(0).charts;
+            if invalid {
+                assert!(charts.is_empty());
+                return;
+            }
+            assert_eq!(charts.len(), 1);
+            let chart = &charts[0];
+            assert_eq!(chart.series.len(), 1);
+            let series = &chart.series[0];
+            let (name, source, values, amounts) = if mode == "untouched" {
+                ("Revenue", "!$A$1:$B$3", "!$B$2:$B$3", [300., 600.])
+            } else {
+                ("Refunds", "!$D$1:$E$3", "!$E$2:$E$3", [12., 24.])
+            };
+            assert!(
+                chart.source_range.ends_with(source),
+                "{}",
+                chart.source_range
+            );
+            assert_eq!(series.name, name);
+            assert!(series.val_ref.ends_with(values));
+            assert_eq!(series.vals, amounts);
+        };
+        check(&h.app.wb);
+        if invalid {
+            assert_eq!((h.app.undo.depth(), h.app.wb.dirty), (history, dirty));
+            assert_eq!(
+                h.app.chart_studio.wizard.as_ref().unwrap().source_text,
+                "badrange"
+            );
+        } else {
+            assert_eq!(h.app.undo.depth(), (history.0 + 1, 0));
+            assert!(h.app.chart_studio.wizard.is_none());
+            h.app.do_undo(false);
+            assert!(h.app.wb.sheet(0).charts.is_empty());
+            h.app.do_undo(true);
+            check(&h.app.wb);
+        }
+        let path = env.path(&format!("chart-{n}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &h.app.wb).unwrap();
+        check(&sheetcore::xlsx::load(&path).unwrap());
+    }
+}

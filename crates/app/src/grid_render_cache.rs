@@ -168,7 +168,7 @@ const BASE_AXES_LRU_CAP: usize = 16;
 const FONT_SCAN_LRU_CAP: usize = 32;
 
 pub(super) struct PageBreaks {
-    source: Option<(u64, Option<(u32, u32, u32, u32)>, u64, u64, PageSetup)>,
+    source: Option<(u64, Option<(u32, u32, u32, u32)>, [u64; 5], PageSetup)>,
     lines: Arc<(Vec<f32>, Vec<f32>)>,
     /// Bounded cross-tab LRU of scanned `(doc_uid, styles_len)` pairs so switching back to an
     /// already-scanned tab skips re-iterating `wb.styles.font_names()` while still rescanning
@@ -323,17 +323,18 @@ impl PageBreaks {
     pub fn get(&mut self, sheet: &Sheet) -> Arc<(Vec<f32>, Vec<f32>)> {
         // Large explicit print areas are clamped to used bounds by page_breaks.
         let area = sheet.used_bounds();
-        let key = (
-            sheet.identity,
-            area,
+        let axes = [
             sheet.rows.revision(),
             sheet.cols.revision(),
-        );
-        if self.source.as_ref().is_none_or(|(id, area, rows, cols, setup)| {
-            (*id, *area, *rows, *cols) != key || setup != &sheet.page
+            sheet.hidden_rows.revision(),
+            sheet.hidden_rows_user.revision(),
+            sheet.hidden_cols.revision(),
+        ];
+        if self.source.as_ref().is_none_or(|(id, old_area, old_axes, setup)| {
+            *id != sheet.identity || *old_area != area || *old_axes != axes || setup != &sheet.page
         }) {
             self.lines = Arc::new(sheetcore::page::page_breaks(sheet));
-            self.source = Some((key.0, key.1, key.2, key.3, sheet.page.clone()));
+            self.source = Some((sheet.identity, area, axes, sheet.page.clone()));
         }
         self.lines.clone()
     }

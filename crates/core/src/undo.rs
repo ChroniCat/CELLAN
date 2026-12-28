@@ -12595,6 +12595,19 @@ impl UndoStack {
         }
     }
 
+    /// Local object history can replace the layer order without changing the number of
+    /// shapes or pictures. Only snapshot the affected selection for those entries.
+    pub fn next_canvas_layers(&self, redo: bool, sheet: usize) -> (bool, bool) {
+        match if redo { self.undone.last() } else { self.done.last() } {
+            Some(Entry::ShapeDiff(_, diff)) => (diff.sheet == sheet, false),
+            Some(Entry::Cells(_, cells)) => (
+                cells.action.shapes.as_ref().is_some_and(|s| s.sheet == sheet),
+                cells.action.pictures.as_ref().is_some_and(|s| s.sheet == sheet),
+            ),
+            _ => (false, false),
+        }
+    }
+
     /// Returns true if the next undo (`redo == false`) or redo (`redo == true`) entry
     /// mutates workbook picture/cell-image payloads and should invalidate GPU image caches.
     pub fn next_touches_media(&self, redo: bool) -> bool {

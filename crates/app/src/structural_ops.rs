@@ -444,6 +444,10 @@ pub(crate) trait StructuralOpsHost {
     fn cancel_layout_drags(&mut self);
     fn clear_canvas_focus_on_sheet_switch(&mut self);
     fn remap_canvas_sheet(&mut self, new_idx: Option<usize>);
+    fn capture_local_layers(&self, _redo: bool) -> Option<crate::canvas_objects::CanvasUiRemoteGuard> {
+        None
+    }
+    fn reconcile_local_layers(&mut self, _before: crate::canvas_objects::CanvasUiRemoteGuard) {}
     fn clear_internal_clip(&mut self);
     fn clear_notice_tag(&mut self, tag: &str);
     fn set_notice(&mut self, _banner: crate::NoticeBanner) {}
@@ -6020,6 +6024,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         };
     }
 
+    let canvas_before = host.capture_local_layers(redo);
     let is_filter_meta = next_changes_table_filter || next_changes_sheet_filter;
     let filter_undo_anchor = is_filter_meta.then(|| capture_filter_viewport_anchor(host, None));
     let was_shared_only = host.only_shared_cell_edits();
@@ -6417,6 +6422,9 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         } else {
             host.audit_on_undo(eid);
         }
+    }
+    if let Some(before) = canvas_before {
+        host.reconcile_local_layers(before);
     }
     host.audit_note_undo_applied(&applied);
 
