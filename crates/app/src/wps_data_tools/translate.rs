@@ -95,6 +95,10 @@ impl Drop for TranslateJob {
 /// 当前翻译结果会话（绑定到特定工作表版本与收集计划，防止写回过期数据）。
 struct TranslationSession {
     stamp: SheetTranslateStamp,
+    // The panel may be suspended to edit AI settings while the grid selection moves.
+    selection: Arc<[Rect]>,
+    // A model reply cannot replace a review made since this run started.
+    reviewed: Vec<bool>,
     plan: Arc<TranslateCollectPlan>,
     lang: LanguageSpec,
     /// 与 `plan.unique_texts` 等长的可编辑译文草稿。
@@ -126,6 +130,7 @@ fn text_exceeds_cell_limit(text: &str) -> bool {
 impl TranslationSession {
     fn new(
         stamp: SheetTranslateStamp,
+        selection: Arc<[Rect]>,
         plan: Arc<TranslateCollectPlan>,
         lang: LanguageSpec,
         used_right: u32,
@@ -139,6 +144,8 @@ impl TranslationSession {
         }
         Self {
             stamp,
+            selection,
+            reviewed: vec![false; n],
             plan,
             lang,
             edits: vec![String::new(); n],
@@ -291,7 +298,7 @@ impl TranslatePanel {
     }
 
     fn collect_key(&self, view: &SplitView<'_>, sheet_idx: usize, rects: &[Rect]) -> Option<CollectKey> {
-        let sh = view.book.sheets.get(sheet_idx)?;
+        let sh = view.book.sheets.get(sheet_idx).filter(|sh| sh.identity == self.sheet_identity)?;
         Some(CollectKey {
             stamp: SheetTranslateStamp::capture(sh),
             rects: if self.scope == TranslateScope::ActiveSheet {
@@ -309,21 +316,13 @@ impl TranslatePanel {
 
     fn refresh_collect(&mut self, view: &SplitView<'_>, sheet_idx: usize, rects: &[Rect]) {
         let wanted = self.collect_key(view, sheet_idx, rects);
-        if let Some((key, job)) = &self.collecting {
-            let Some(res) = job.poll() else {
-                if Some(key) != wanted.as_ref() {
-                    job.cancel();
-                }
-                return;
-            };
-            let key = key.clone();
-            self.collecting = None;
-            if Some(&key) == wanted.as_ref() {
-                self.collect_cache = Some(CollectCache {
-                    key,
-                    plan: res.map(Arc::new),
-                });
-            }
+        if let Some((key, res)) = SplitJob::take_preview(&mut self.collecting, wanted.as_ref()) {
+            self.collect_cache = Some(CollectCache {
+                key,
+                plan: res.map(Arc::new),
+            });
+        } else if self.collecting.is_some() {
+            return;
         }
         let Some(key) = wanted else {
             self.collect_cache = None;
@@ -367,7 +366,7 @@ impl TranslatePanel {
                         if let Some(session) = &mut self.session {
                             for (u_idx, tr) in unique_indices.into_iter().zip(translations) {
                                 if let Some(val) = tr
-                                    && u_idx < session.edits.len()
+                                    && u_idx < session.edits.len() && !session.reviewed[u_idx]
                                 {
                                     session.set_entry(u_idx, true, val);
                                 }
@@ -465,7 +464,7 @@ impl TranslatePanel {
         self.error.clear();
         let batches = plan.batches.clone();
         let session =
-            TranslationSession::new(key.stamp, Arc::clone(&plan), self.lang.clone(), used_right);
+            TranslationSession::new(key.stamp, key.rects.into(), Arc::clone(&plan), self.lang.clone(), used_right);
         self.session = Some(session);
         self.spawn_batches(plan, batches, system_prompt);
         Ok(())
@@ -500,6 +499,10 @@ impl TranslatePanel {
                 unique_indices: b.unique_indices.into_iter().map(|local| missing[local]).collect(),
             })
             .collect();
+        // An explicit retry is a new request for the still missing items.
+        for &idx in &missing {
+            session.reviewed[idx] = false;
+        }
         session.batch_errors.clear();
         session.missing_items = 0;
         session.cancelled = false;
@@ -789,6 +792,8 @@ impl TranslatePanel {
         rects: &[Rect],
     ) -> TranslateEvent {
         self.poll_translation_job();
+        let bound = self.session.as_ref().map(|s| Arc::clone(&s.selection));
+        let rects = bound.as_deref().unwrap_or(rects);
         if self.job.is_none() {
             self.refresh_collect(view, sheet_idx, rects);
         }
@@ -1423,6 +1428,7 @@ impl TranslatePanel {
                                 egui::vec2(half_w, 24.0_f32),
                             );
                             if resp.changed() {
+                                session.reviewed[i] = true;
                                 session.present[i] = !session.edits[i].is_empty();
                                 let new_flags = session.entry_flags(i);
                                 session.apply_flag_delta(old_flags, new_flags);
@@ -1518,6 +1524,7 @@ impl TranslatePanel {
     pub(super) fn set_preview_edit(&mut self, unique_idx: usize, text: impl Into<String>) {
         let s = self.session.as_mut().expect("session must exist");
         let val = text.into();
+        s.reviewed[unique_idx] = true;
         s.set_entry(unique_idx, !val.is_empty(), val);
     }
 
@@ -1537,5 +1544,382 @@ impl TranslatePanel {
 
     pub(super) fn is_running(&self) -> bool {
         self.job.is_some()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn preview_aba_retries_cancelled_translation_collection() {
+    let env = crate::test_env::TestEnv::new("preview-retry");
+    let _display_guard = env.chinese_controls();
+
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = eframe::egui::Context::default();
+    let mk = || {
+        let mut a = crate::SheetApp::new_with_context(&ctx, None);
+        a.workspace.detached_canvas = false;
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a
+    };
+    use sheetcore::{Cell, Value};
+
+    let text = |s: &str| Cell {
+        value: Value::text(s),
+        formula: None,
+    };
+    let mut a = mk();
+    for r in 0..5000 {
+        a.wb.sheet_mut(0).set(r, 0, text("sample text"));
+    }
+    let v = a.split_view();
+    let rects = [(0, 0, 4999, 0)];
+    let mut p = TranslatePanel::new(a.wb.sheet(0).identity, AiConfig::default());
+    let key = p.collect_key(&v, 0, &rects).unwrap();
+    let opts = p.options();
+    let book = a.wb.clone();
+    let (tx, rx) = mpsc::channel();
+    let job = SplitJob::spawn(move |ctl| {
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        translate_cells::collect_translation_plan(
+            &book.sheets[0],
+            &book.styles,
+            &rects,
+            &opts,
+            &|| ctl.is_cancelled(),
+        )
+    });
+    p.collecting = Some((key, job));
+    p.skip_codes = false;
+    p.refresh_collect(&v, 0, &rects);
+    p.skip_codes = true;
+    p.refresh_collect(&v, 0, &rects);
+    tx.send(()).unwrap();
+    p.settle_collect(&v, 0, &rects);
+    for _ in 0..10 {
+        p.refresh_collect(&v, 0, &rects);
+    }
+
+    assert!(p.collecting.is_none());
+    let original = p
+        .collect_cache
+        .as_ref()
+        .unwrap()
+        .plan
+        .as_ref()
+        .unwrap()
+        .clone();
+    assert_eq!(original.targets.len(), 5000);
+    assert_eq!(original.unique_texts.len(), 1);
+    for skip in [false, true] {
+        p.skip_codes = skip;
+        p.settle_collect(&v, 0, &rects);
+        let ready = p.collect_cache.as_ref().unwrap().plan.as_ref().unwrap();
+        assert_eq!(ready.targets.len(), 5000);
+        assert_eq!(ready.unique_texts, original.unique_texts);
+    }
+    assert!(p.job.is_none());
+    assert_eq!(a.undo.depth(), (0, 0));
+}
+
+#[cfg(test)]
+mod translate_handoff {
+    use super::*;
+    use crate::SheetApp;
+    use eframe::egui;
+    use egui::{Event as E, Pos2};
+
+    fn base(ctx: &egui::Context) -> Box<SheetApp> {
+        let mut a = SheetApp::new_with_context(ctx, None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.doc.collab.auto_share = false;
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.user_name = "测试甲".into();
+        a.app.my_name = "测试甲".into();
+        a.app.prefs.name_onboarded = true;
+        a
+    }
+    fn frame(a: &mut SheetApp, ctx: &egui::Context, mode: u8, events: Vec<E>) -> egui::FullOutput {
+        let mut f = eframe::Frame::_new_kittest();
+        let modifiers = events
+            .iter()
+            .find_map(|e| match e {
+                E::PointerButton { modifiers, .. } | E::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_default();
+        ctx.run(
+            egui::RawInput {
+                modifiers,
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(2040., 1520.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                assert_eq!(mode, 2);
+                eframe::App::update(a, ctx, &mut f);
+            },
+        )
+    }
+    fn click(a: &mut SheetApp, ctx: &egui::Context, mode: u8, s: &str) -> Option<egui::FullOutput> {
+        for _ in 0..4 {
+            let _ = frame(a, ctx, mode, vec![]);
+        }
+        let mut out = frame(a, ctx, mode, vec![]);
+        let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        let names = nodes
+            .iter()
+            .filter_map(|(_, n)| n.label())
+            .filter(|s| {
+                s.contains("删除") || s.contains("选项") || s.contains("上移") || s.contains("插入")
+            })
+            .collect::<Vec<_>>();
+        let _ = names;
+        let pos = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|(_, n)| {
+                if n.label() == Some(s) {
+                    n.bounds()
+                        .map(|b| egui::pos2((b.x0 + b.x1) as f32 / 2., (b.y0 + b.y1) as f32 / 2.))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                out.shapes.iter().find_map(|v| match &v.shape {
+                    egui::Shape::Text(t) if t.galley.text() == s => {
+                        Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                    }
+                    _ => None,
+                })
+            })?;
+        let _ = frame(a, ctx, mode, vec![E::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            out = frame(
+                a,
+                ctx,
+                mode,
+                vec![
+                    E::PointerMoved(pos),
+                    E::PointerButton {
+                        pressed,
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        Some(out)
+    }
+
+    fn text(s: &str) -> sheetcore::Cell {
+        sheetcore::Cell {
+            value: sheetcore::Value::text(s),
+            formula: None,
+        }
+    }
+    fn settle(a: &mut SheetApp, c: &egui::Context, n: usize) {
+        for _ in 0..n {
+            let _ = frame(a, c, 2, vec![]);
+        }
+    }
+    fn labels(out: &egui::FullOutput) -> Vec<String> {
+        out.shapes
+            .iter()
+            .filter_map(|x| match &x.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .filter(|s| {
+                s.contains("翻译")
+                    || s.contains("译文")
+                    || s.contains("Alpha")
+                    || s.contains("Beta")
+                    || s.contains("设置…")
+                    || s == "收起"
+                    || s == "A1"
+                    || s == "B1"
+            })
+            .collect()
+    }
+    fn panel(a: &mut SheetApp) -> &mut TranslatePanel {
+        a.dialogs
+            .data
+            .wps_data_dialog
+            .as_mut()
+            .unwrap()
+            .translate
+            .as_mut()
+            .unwrap()
+            .as_mut()
+    }
+    #[test]
+    fn reviewed_entry_and_visible_range_own_the_commit() {
+        let env = crate::test_env::TestEnv::new("qctransind");
+        let _display_guard = env.chinese_controls();
+        env.sc("SC_AUTO_SHARE", "0");
+
+        use sheetcore::Value;
+        for mode in ["pending", "direct", "change", "unchanged", "no_edit"] {
+            let mut expected = String::from("本地译文");
+            let c = egui::Context::default();
+            c.enable_accesskit();
+            let mut a = base(&c);
+            a.ai.cfg = AiConfig::default();
+            a.app.prefs.autorecover = false;
+            let sh = a.wb.sheet_mut(0);
+            sh.set(0, 0, text("Alpha data"));
+            sh.set(0, 1, text("Beta data"));
+            a.sel = (0, 0);
+            a.sel_end = a.sel;
+            settle(&mut a, &c, 6);
+            a.open_data_tool("TranslateCells");
+            let mut d = a.dialogs.data.wps_data_dialog.take().unwrap();
+            let p = d.translate.as_mut().unwrap();
+            p.skip_codes = false;
+            p.settle_collect(&a.split_view(), 0, &a.sel_rects());
+            let plan = p
+                .collect_cache
+                .as_ref()
+                .unwrap()
+                .plan
+                .as_ref()
+                .unwrap()
+                .clone();
+            p.session = Some(TranslationSession::new(
+                SheetTranslateStamp::capture(a.wb.sheet(0)),
+                a.sel_rects().into(),
+                plan,
+                p.lang.clone(),
+                1,
+            ));
+            let (tx, rx) = mpsc::channel();
+            p.job = Some(TranslateJob {
+                cancel: CancelToken::new(),
+                rx,
+                total_batches: 1,
+                done_batches: 0,
+            });
+            a.dialogs.data.wps_data_dialog = Some(d);
+            settle(&mut a, &c, 10);
+            println!(
+                "mode={mode} initial={:?}",
+                labels(&frame(&mut a, &c, 2, vec![]))
+            );
+            let mut edit = |a: &mut SheetApp, label: &str| {
+                let touched = click(a, &c, 2, label).is_some();
+                let _ = frame(a, &c, 2, vec![E::Text("人工校对".into())]);
+                settle(a, &c, 3);
+
+                assert!(touched);
+                expected = panel(a).session.as_ref().unwrap().edits[0].clone();
+                assert!(expected.contains("人工校对"));
+            };
+            if mode == "pending" {
+                edit(&mut a, "翻译中…");
+            }
+            tx.send(BatchUpdate::BatchDone {
+                batch_index: 0,
+                unique_indices: vec![0],
+                translations: vec![Some("本地译文".into())],
+                missing_count: 0,
+                error: None,
+            })
+            .unwrap();
+            tx.send(BatchUpdate::Finished { cancelled: false }).unwrap();
+            settle(&mut a, &c, 10);
+            if mode == "direct" {
+                edit(&mut a, "本地译文");
+            }
+            if mode == "change" || mode == "unchanged" {
+                let opened = click(&mut a, &c, 2, "打开 AI 设置…").is_some()
+                    || click(&mut a, &c, 2, "AI 设置…").is_some();
+                settle(&mut a, &c, 8);
+                let suspended = !a.data_tool_modal_open();
+                let settings = a.ai.settings_open;
+                if mode == "change" {
+                    let pos = a.interaction.last_pane
+                        + egui::vec2(
+                            crate::HEAD_W + a.wb.sheet(0).cols.pos(1) + 14.,
+                            crate::HEAD_H + 10.,
+                        );
+                    let _ = frame(&mut a, &c, 2, vec![E::PointerMoved(pos)]);
+                    for pressed in [true, false] {
+                        let _ = frame(
+                            &mut a,
+                            &c,
+                            2,
+                            vec![E::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Default::default(),
+                            }],
+                        );
+                    }
+                }
+                settle(&mut a, &c, 5);
+                let close = click(&mut a, &c, 2, "收起").is_some();
+                settle(&mut a, &c, 15);
+                assert!(opened && suspended && settings && close && !a.ai.settings_open);
+                assert_eq!(a.sel, if mode == "change" { (0, 1) } else { (0, 0) });
+            }
+            let drawn = labels(&frame(&mut a, &c, 2, vec![]));
+            let range = drawn.iter().position(|s| s == "翻译范围").unwrap();
+            assert_eq!(
+                drawn[range + 1],
+                "A1",
+                "range must match the still-active A1 session {drawn:?}"
+            );
+            {
+                let p = panel(&mut a);
+                let current = p.session.as_ref().unwrap();
+                assert_eq!(current.plan.unique_texts, ["Alpha data"]);
+                assert_eq!(current.edits[0], expected);
+                assert_eq!(
+                    p.collect_cache
+                        .as_ref()
+                        .unwrap()
+                        .plan
+                        .as_ref()
+                        .unwrap()
+                        .unique_texts,
+                    current.plan.unique_texts
+                );
+                assert!(p.job.is_none());
+            }
+            assert_eq!(a.undo.depth(), (0, 0));
+            let apply = click(&mut a, &c, 2, "应用译文").is_some();
+            settle(&mut a, &c, 5);
+            let file = env.path(&format!("trans-{mode}.xlsx"));
+            sheetcore::xlsx::save_atomic(&file, &a.wb).unwrap();
+            let w = sheetcore::xlsx::load(&file).unwrap();
+            let v = [w.sheet(0).value(0, 0), w.sheet(0).value(0, 1)];
+            assert!(apply && a.dialogs.data.wps_data_dialog.is_none());
+            assert_eq!(a.undo.depth(), (1, 0));
+            assert_eq!(
+                v,
+                [Value::text(expected.as_str()), Value::text("Beta data")],
+                "{mode}"
+            );
+            a.do_undo(false);
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::text("Alpha data"));
+            a.do_undo(true);
+            assert_eq!(a.wb.sheet(0).value(0, 0), v[0]);
+            assert_eq!(a.wb.sheet(0).value(0, 1), v[1]);
+        }
     }
 }

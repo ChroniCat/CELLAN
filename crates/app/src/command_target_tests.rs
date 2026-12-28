@@ -2889,7 +2889,7 @@ mod input_command_gestures {
             assert!(!w.app.dialogs.page_setup.page_setup_open);
             assert!(w.app.dialogs.page_setup.print_preview);
             assert_eq!(w.app.print_studio.preview_test_print_calls, Some(usize::from(!child)));
-            assert!(w.app.app.bg_print_rx.is_none());
+            assert!(!w.app.app.outputs.is_printing());
         }
     }
 

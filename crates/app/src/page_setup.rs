@@ -320,6 +320,37 @@ fn margin_preset_match(margins: [f32; 6]) -> Option<u8> {
     }
 }
 
+/// Merge only the controls the user actually edited; a concurrent edit to the
+/// same setting is a conflict. Manual breaks are one ordered list per axis.
+fn merge_page_setup(base: &PageSetup, draft: &PageSetup, live: &PageSetup) -> Option<PageSetup> {
+    use crate::confirmation::merge_draft_field;
+
+    if live == base {
+        return Some(draft.clone());
+    }
+    let mut next = live.clone();
+    macro_rules! fields {
+        ($($field:ident),+) => {
+            $(if !merge_draft_field(&base.$field, &draft.$field, &mut next.$field) {
+                return None;
+            })+
+        };
+    }
+    fields!(
+        landscape, paper, scale, fit_to_page, fit_width, fit_height,
+        gridlines, headings, center_h, center_v, header, footer, different_first_page,
+        first_header, first_footer, different_odd_even, even_header, even_footer,
+        print_area, title_rows, title_cols, col_breaks, row_breaks, page_order_over_then_down,
+        first_page_number, black_and_white, draft, print_comments, print_errors, watermark
+    );
+    for (index, margin) in next.margins.iter_mut().enumerate() {
+        if !merge_draft_field(&base.margins[index], &draft.margins[index], margin) {
+            return None;
+        }
+    }
+    Some(next)
+}
+
 impl SheetApp {
     fn page_setup_pagination_key(
         &self,
@@ -442,6 +473,7 @@ impl SheetApp {
         }
         let keep_cm = self.dialogs.page_setup.ui.margin_unit_cm;
         self.dialogs.page_setup.ui = Box::new(PageSetupUiState {
+            baseline: Some(page.clone()),
             margin_unit_cm: keep_cm,
             ..PageSetupUiState::default()
         });
@@ -466,10 +498,21 @@ impl SheetApp {
     /// Only an accepted page setup becomes eligible for saving.
     /// Returns `Ok(true)` when committed, `Ok(false)` when unchanged, `Err(())` when rejected.
     pub(super) fn apply_page_setup_draft(&mut self) -> Result<bool, ()> {
-        let draft = self.dialogs.page_setup.page_setup_draft.clone();
         let si = self.sheet_idx;
         let Some(before) = self.wb.capture_page_setup(si) else {
             return Ok(false);
+        };
+        let dialog = &self.dialogs.page_setup;
+        let Some(draft) = merge_page_setup(
+            dialog.ui.baseline.as_ref().unwrap_or(&before),
+            &dialog.page_setup_draft,
+            &before,
+        ) else {
+            self.set_status_warn(crate::i18n::pick(
+                "同一页面设置已被修改，未应用草稿。请取消后重新核对。",
+                "This page setting changed. Your draft was not applied. Cancel and review.",
+            ));
+            return Err(());
         };
         if before == draft {
             return Ok(false);
@@ -924,21 +967,17 @@ impl SheetApp {
             return;
         }
         if ok {
-            let apply_res = self.apply_page_setup_draft();
+            let Ok(changed) = self.apply_page_setup_draft() else {
+                // Keep both the draft and the rejection message.
+                return;
+            };
             self.dialogs.page_setup.page_setup_open = false;
             self.dialogs.page_setup.ui.synced = false;
             self.dialogs.page_setup.ui.picking = None;
             self.dialogs.page_setup.pagination_cache = None;
             ctx.data_mut(|d| d.remove::<u8>(tab_id));
-            match apply_res {
-                Ok(true) => {
-                    self.status = tr("页面设置已应用", "Page Setup applied").into();
-                }
-                Ok(false) => {}
-                Err(()) => {
-                    // 保留 commit_peer_eq_meta 写入的受保护/协作拒绝原因，不误报成功。
-                    return;
-                }
+            if changed {
+                self.status = tr("页面设置已应用", "Page Setup applied").into();
             }
             if do_open_preview {
                 self.dialogs.page_setup.preview_page = 0;
@@ -2771,6 +2810,26 @@ mod tests {
     use super::*;
     use crate::test_env::TestEnv;
     use sheetcore::model::{Cell, Value};
+
+    #[test]
+    fn page_setup_draft_merges_disjoint_margins_but_rejects_two_different_print_areas() {
+        let _env = TestEnv::new("print-area-draft-owner");
+        let mut base = PageSetup::default();
+        base.print_area = Some((0, 0, 3, 1));
+        let mut draft = base.clone();
+        draft.margins[0] += 0.2;
+        let mut live = base.clone();
+        live.margins[1] += 0.3;
+        live.print_area = Some((0, 0, 4, 1));
+        let merged = merge_page_setup(&base, &draft, &live).unwrap();
+        assert_eq!(merged.print_area, live.print_area);
+        assert_eq!(merged.margins[0], draft.margins[0]);
+        assert_eq!(merged.margins[1], live.margins[1]);
+        draft.print_area = Some((0, 0, 5, 1));
+        assert!(merge_page_setup(&base, &draft, &live).is_none());
+        draft.print_area = live.print_area;
+        assert_eq!(merge_page_setup(&base, &draft, &live), Some(merged));
+    }
 
     #[test]
     fn page_setup_dialog_caches_pagination_across_redraws_and_invalidates_on_change() {

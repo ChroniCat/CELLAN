@@ -135,18 +135,10 @@ impl LookupPanel {
     /// 选项或数据变了就在后台重新匹配。同一时间只留一个线程，旧的先取消。
     fn refresh_preview(&mut self, view: &SplitView<'_>) {
         let wanted = self.plan_key(view).filter(|k| !k.request.columns.is_empty());
-        if let Some((key, job)) = &self.planning {
-            let Some(result) = job.poll() else {
-                if Some(key) != wanted.as_ref() {
-                    job.cancel();
-                }
-                return;
-            };
-            let key = key.clone();
-            self.planning = None;
-            if Some(&key) == wanted.as_ref() {
-                self.preview = Some(Preview { key, plan: result.map(Arc::new) });
-            }
+        if let Some((key, result)) = SplitJob::take_preview(&mut self.planning, wanted.as_ref()) {
+            self.preview = Some(Preview { key, plan: result.map(Arc::new) });
+        } else if self.planning.is_some() {
+            return;
         }
         let Some(key) = wanted else {
             self.preview = None;

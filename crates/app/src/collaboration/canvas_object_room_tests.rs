@@ -2095,3 +2095,940 @@ fn collab_canvas_chart_surface_style_and_cross_sheet_move_undo_roundtrip() {
     guest.leave_session();
     host.leave_session();
 }
+
+mod owner_receipts {
+    use super::*;
+    use crate::{app_state::CanvasFocus, test_env::TestEnv};
+    use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Shape, vec2};
+    use sheetcore::xlsx;
+    use std::path::{Path, PathBuf};
+
+    struct Client {
+        a: Box<SheetApp>,
+        ctx: egui::Context,
+        time: f64,
+        labels: Vec<(String, Pos2)>,
+    }
+
+    impl Client {
+        fn new(book: Workbook, user: &str) -> Self {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            let mut a = make_app_with_wb(book, user);
+            a.app.prefs.lang = crate::i18n::AppLang::ZhCn as u8;
+            crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+            a.app.prefs.name_onboarded = true;
+            a.app.prefs.user_name = user.to_owned();
+            a.app.autosave = false;
+            a.doc.collab.auto_share = false;
+            a.app.prefs.autorecover = false;
+            a.app.prefs.backup_enabled = false;
+            a.app.prefs.local_history = false;
+            a.print_studio.printers_requested = true;
+            Self {
+                a,
+                ctx,
+                time: 0.,
+                labels: Vec::new(),
+            }
+        }
+
+        fn tick(&mut self, events: Vec<Event>) {
+            fn collect(s: &Shape, labels: &mut Vec<(String, Pos2)>) {
+                match s {
+                    Shape::Text(t) => {
+                        labels.push((t.galley.text().into(), t.pos + t.galley.size() * 0.5))
+                    }
+                    Shape::Vec(v) => v.iter().for_each(|s| collect(s, labels)),
+                    _ => {}
+                }
+            }
+            self.time += 0.04;
+            let modifiers = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::Key { modifiers, .. } => Some(*modifiers),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let input = egui::RawInput {
+                time: Some(self.time),
+                events,
+                modifiers,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1760., 1240.))),
+                ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            let out = self.ctx.run(input, |ctx| {
+                eframe::App::update(&mut *self.a, ctx, &mut frame)
+            });
+            self.labels.clear();
+            for s in &out.shapes {
+                collect(&s.shape, &mut self.labels);
+            }
+        }
+
+        fn button(&self, label: &str) -> Option<Pos2> {
+            self.labels
+                .iter()
+                .rev()
+                .find(|(s, _)| s == label)
+                .map(|(_, pos)| *pos)
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            self.time += 0.6;
+            self.tick(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.tick(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+            }
+        }
+
+        fn key(&mut self, key: Key, ctrl: bool) -> bool {
+            let mut saving = false;
+            for pressed in [true, false] {
+                self.tick(vec![Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers {
+                        ctrl,
+                        command: ctrl,
+                        ..Default::default()
+                    },
+                }]);
+                saving |= self.a.has_pending_save();
+            }
+            saving
+        }
+    }
+
+    struct Pair {
+        h: Client,
+        g: Client,
+        path: PathBuf,
+    }
+
+    impl Pair {
+        fn new(env: &TestEnv, tag: &str, book: Workbook) -> Self {
+            env.sc("SC_AUTO_SHARE", "0");
+            env.sc("SC_HOST_ADDR", "127.0.0.1");
+            let path = env.path(&format!("{tag}.xlsx"));
+            xlsx::save_atomic(&path, &book).unwrap();
+            Self::open(path)
+        }
+
+        fn open(path: PathBuf) -> Self {
+            let mut h = Client::new(xlsx::load(&path).unwrap(), "Host");
+            let mut g = Client::new(xlsx::load(&path).unwrap(), "Guest");
+            h.a.start_host();
+            g.a.join_lock(&session_lock::read(&path).unwrap());
+            let mut pair = Self { h, g, path };
+            pair.wait("join", |_| true);
+            pair
+        }
+
+        fn wait(&mut self, label: &str, ready: impl Fn(&Self) -> bool) {
+            let until = Instant::now() + Duration::from_secs(20);
+            let mut stable = 0;
+            while stable < 5 {
+                self.h.tick(vec![]);
+                self.g.tick(vec![]);
+                let idle = self.g.a.doc.collab.joined_doc
+                    && [&self.h, &self.g].iter().all(|c| {
+                        !c.a.doc.collab.in_snapshot
+                            && !c.a.doc.collab.room_lost
+                            && c.a.net.as_ref().is_some_and(|net| !net.pending_structure())
+                            && !c.a.tasks.recalc_pending()
+                            && !c.a.has_pending_save()
+                    });
+                if idle && ready(self) {
+                    stable += 1;
+                } else {
+                    stable = 0;
+                }
+                assert!(
+                    Instant::now() < until,
+                    "{label}: {} / {}",
+                    self.h.a.status,
+                    self.g.a.status
+                );
+                std::thread::sleep(Duration::from_millis(6));
+            }
+        }
+
+        fn guest_click(&mut self, label: &str) {
+            self.wait(label, |p| p.g.button(label).is_some());
+            let pos = self.g.button(label).unwrap();
+            self.g.click(pos);
+        }
+
+        fn save(&mut self) -> Workbook {
+            let changed = self.h.a.wb.dirty;
+            let started = self.h.key(Key::S, true);
+            self.wait("host Ctrl+S", |p| !p.h.a.wb.dirty);
+            assert!(!changed || started, "host did not start saving");
+            assert_eq!(self.h.a.wb.path.as_deref(), Some(self.path.as_path()));
+            xlsx::load(&self.path).unwrap()
+        }
+
+        fn add_pictures(&mut self, pics: Vec<Picture>) {
+            let count = pics.len();
+            let patch =
+                CanvasObjectsPatch::prepare_pictures(&self.h.a.wb, 0, &pics, vec![], "seed")
+                    .unwrap();
+            self.h.a.submit_canvas_objects_in_room(patch).unwrap();
+            self.wait("pictures", |p| {
+                [&p.h, &p.g].iter().all(|c| {
+                    let sh = c.a.wb.sheet(0);
+                    sh.pictures.len() == count
+                        && sh
+                            .pictures
+                            .iter()
+                            .all(|pic| c.a.wb.read_picture_bytes(pic).is_some())
+                })
+            });
+        }
+    }
+
+    impl Drop for Pair {
+        fn drop(&mut self) {
+            self.g.a.leave_session();
+            self.h.a.leave_session();
+        }
+    }
+
+    fn png(path: &Path, red: u8) {
+        image::RgbaImage::from_pixel(24, 12, image::Rgba([red, 35, 0, 255]))
+            .save(path)
+            .unwrap();
+    }
+
+    fn red(data: &[u8]) -> u8 {
+        image::load_from_memory(data)
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(0, 0)
+            .0[0]
+    }
+
+    fn anchors(book: &Workbook) -> Vec<(u32, u32)> {
+        book.sheet(0)
+            .pictures
+            .iter()
+            .map(|pic| (pic.rect.0, pic.rect.1))
+            .collect()
+    }
+
+    fn viewer_index(app: &SheetApp) -> Option<usize> {
+        use crate::cell_images::viewer::ImageViewerTarget;
+        app.dialogs
+            .data
+            .image_viewer
+            .as_ref()
+            .map(|m| match &m.target {
+                ImageViewerTarget::Floating {
+                    sheet: 0, index, ..
+                } => *index,
+                _ => panic!("wrong viewer target"),
+            })
+    }
+
+    #[test]
+    fn identical_picture_copies_do_not_redirect_delete_or_viewer_after_resync() {
+        let env = TestEnv::new("canvas-copy-resync");
+        let _display_guard = env.chinese_controls();
+
+        for mode in ["no-resync", "unique", "same", "viewer"] {
+            let mut p = Pair::new(&env, mode, make_chart_workbook());
+            let file = env.path("Icon.png");
+            image::RgbaImage::from_pixel(56, 32, image::Rgba([77u8, 35, 0, 255]))
+                .save(&file)
+                .unwrap();
+            assert_eq!(p.h.a.insert_picture_files_at(&[file], (10, 2)), 1);
+            for (count, from) in [(1, 0), (2, usize::from(mode == "unique"))] {
+                p.wait("duplicate", |p| {
+                    [&p.h, &p.g]
+                        .iter()
+                        .all(|c| c.a.wb.sheet(0).pictures.len() == count)
+                });
+                p.h.a.pic_duplicate(from);
+            }
+            p.wait("third", |p| p.g.a.wb.sheet(0).pictures.len() == 3);
+            let mut pics = p.h.a.wb.sheet(0).pictures.clone();
+            for (idx, r, c) in [(1, 499, 2), (2, 11, 3)] {
+                let (y0, x0, y1, x1) = pics[idx].rect;
+                pics[idx].rect = (r, c, r + (y1 - y0), c + (x1 - x0));
+            }
+            assert!(
+                p.h.a
+                    .submit_pictures_patch_in_room("移动图片", pics, vec![])
+            );
+            let original = [(10, 2), (499, 2), (11, 3)];
+            p.wait("anchors", |p| anchors(&p.g.a.wb) == original);
+            let stored = p.save();
+            let saved = &stored.sheet(0).pictures;
+            assert_eq!(saved[1].part, saved[2].part);
+            assert_eq!(saved[1].name == saved[2].name, mode != "unique");
+            let path = p.path.clone();
+            drop(p);
+            let mut p = Pair::open(path);
+            p.wait("rejoined", |p| anchors(&p.g.a.wb) == original);
+            let hit = p.g.a.interaction.last_grid_hit.as_ref().unwrap();
+            let (cols, rows) = p.g.a.view_axes();
+            let base = hit.rect.min + hit.header - p.g.a.doc.view.scroll;
+            let pos = base + vec2(cols.pos(3) + 28., rows.pos(11) + 16.);
+            assert!(hit.rect.contains(pos) && base.y + rows.pos(499) > hit.rect.bottom());
+            p.g.click(pos);
+            assert_eq!(p.g.a.interaction.selected_picture(), Some(2));
+            if mode == "viewer" {
+                p.g.a.open_image_viewer_for_floating(0, 2, 0);
+                p.wait("viewer", |p| viewer_index(&p.g.a) == Some(2));
+            }
+            if mode != "no-resync" {
+                let before = p.g.a.net.as_ref().unwrap().connection_generation();
+                p.g.a.resync_room_cell_shift();
+                p.wait("new full snapshot", |p| {
+                    p.g.a.net.as_ref().unwrap().connection_generation() != before
+                        && !p.g.a.doc.collab.snapshot_is_delta
+                });
+            }
+            assert_eq!(anchors(&p.g.a.wb), original);
+            if mode == "viewer" {
+                assert!(matches!(viewer_index(&p.g.a), None | Some(2)));
+                if viewer_index(&p.g.a).is_some() {
+                    p.g.key(Key::Escape, false);
+                }
+                p.wait("close viewer", |p| viewer_index(&p.g.a).is_none());
+            }
+            assert!(p.g.a.dialogs.data.image_viewer.is_none());
+            if p.g.a.interaction.selected_picture().is_none() {
+                assert!(matches!(mode, "same" | "viewer"));
+                // A deliberately cleared ambiguous focus requires explicit reselection.
+                p.g.click(pos);
+            }
+            let focused = p.g.a.interaction.selected_picture();
+            p.g.key(Key::Delete, false);
+            p.wait("delete", |p| {
+                [&p.h, &p.g]
+                    .iter()
+                    .all(|c| c.a.wb.sheet(0).pictures.len() == 2)
+            });
+            let disk = p.save();
+            for book in [&p.h.a.wb, &p.g.a.wb, &disk] {
+                assert_eq!(
+                    anchors(book),
+                    [(10, 2), (499, 2)],
+                    "{mode}: focus {focused:?}"
+                );
+                for pic in &book.sheet(0).pictures {
+                    assert_eq!(red(&book.read_picture_bytes(pic).unwrap()), 77);
+                }
+            }
+            assert_eq!(focused, Some(2));
+        }
+    }
+
+    #[test]
+    fn undo_reordering_remaps_the_complete_object_selection_before_delete() {
+        let env = TestEnv::new("canvas-undo-focus");
+        let _display_guard = env.chinese_controls();
+
+        env.sc("SC_AUTO_SHARE", "0");
+        for (kind, steps) in [
+            ("shape", 0),
+            ("shape", 1),
+            ("multi", 1),
+            ("multi", 2),
+            ("picture", 0),
+            ("picture", 1),
+            ("picture", 2),
+        ] {
+            let path = env.path(&format!("{kind}-{steps}.xlsx"));
+            xlsx::save_atomic(&path, &make_chart_workbook()).unwrap();
+            let mut ui = Client::new(xlsx::load(&path).unwrap(), "Tester");
+            let pic = kind == "picture";
+            for i in 0..3 {
+                if pic {
+                    let file = env.path(&format!("Photo{i}.png"));
+                    png(&file, (i * 30 + 20) as u8);
+                    assert_eq!(
+                        ui.a.insert_picture_files_at(
+                            &[file],
+                            (if i == 2 { 499 } else { 5 }, 1 + i as u32 * 2)
+                        ),
+                        1
+                    );
+                } else {
+                    ui.a.tb_create(
+                        50. + 160. * i as f32,
+                        if i == 2 { 9800. } else { 120. },
+                        105.,
+                        68.,
+                    );
+                    let mut tb = ui.a.wb.sheet(0).textboxes[i].clone();
+                    tb.text = format!("Box{i}");
+                    ui.a.tb_commit(i, tb);
+                }
+            }
+            for _ in 0..5 {
+                ui.tick(vec![]);
+            }
+            let base = ui.a.undo.depth().0;
+            if pic {
+                ui.a.set_canvas_focus(CanvasFocus::Picture(0));
+                ui.a.pic_zorder(0, true);
+            } else {
+                let (cols, rows) = ui.a.view_axes();
+                assert!(ui.a.wb.sheet(0).textboxes[2].rect_px(&cols, &rows).1 > 1240.);
+                ui.a.tb_select_single(Some(0));
+                if kind == "multi" {
+                    ui.a.tb_toggle_multi_select(1);
+                }
+                ui.a.ribbon_action("DrawBringFront", &ui.ctx);
+            }
+            ui.tick(vec![]);
+            assert_eq!(ui.a.undo.depth(), (base + 1, 0));
+            if steps > 0 {
+                ui.key(Key::Z, true);
+            }
+            if steps == 2 {
+                ui.key(Key::Y, true);
+            }
+            let sh = ui.a.wb.sheet(0);
+            let mut focused = if pic {
+                vec![
+                    sh.pictures[ui.a.interaction.selected_picture().unwrap()]
+                        .name
+                        .clone(),
+                ]
+            } else {
+                ui.a.interaction
+                    .selected_shapes()
+                    .iter()
+                    .map(|&i| sh.textboxes[i].text.clone())
+                    .collect()
+            };
+            focused.sort();
+            let n = ui.a.undo.depth().0;
+            ui.key(Key::Delete, false);
+            assert_eq!(ui.a.undo.depth(), (n + 1, 0));
+            assert!(ui.key(Key::S, true));
+            let until = Instant::now() + Duration::from_secs(15);
+            while ui.a.has_pending_save() || ui.a.wb.dirty {
+                ui.tick(vec![]);
+                assert!(Instant::now() < until, "{}", ui.a.status);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let disk = xlsx::load(&path).unwrap();
+            for sh in [ui.a.wb.sheet(0), disk.sheet(0)] {
+                if pic {
+                    assert_eq!(
+                        sh.pictures
+                            .iter()
+                            .map(|p| p.name.as_str())
+                            .collect::<Vec<_>>(),
+                        ["Photo1", "Photo2"]
+                    );
+                    assert_eq!(focused, ["Photo0"]);
+                } else {
+                    let left: Vec<_> = sh.textboxes.iter().map(|t| t.text.as_str()).collect();
+                    if kind == "multi" {
+                        assert_eq!(left, ["Box2"]);
+                        assert_eq!(focused, ["Box0", "Box1"]);
+                    } else {
+                        assert_eq!(left, ["Box1", "Box2"]);
+                        assert_eq!(focused, ["Box0"]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_title_or_textbox_confirmation_keeps_the_peers_new_properties() {
+        let env = TestEnv::new("canvas-unchanged-remote");
+        let _display_guard = env.chinese_controls();
+
+        for title in [false, true] {
+            for ok in [false, true] {
+                let mut book = make_chart_workbook();
+                let chart = sheetcore::chart_write::chart_from_selection(
+                    book.sheet(0),
+                    "Report",
+                    (0, 0, 3, 1),
+                    "Sales-2024",
+                    ChartKind::Column,
+                );
+                book.sheet_mut(0).charts.push(chart);
+                book.sheet_mut(0).charts_dirty = true;
+                let mut p = Pair::new(&env, &format!("draft-{title}-{ok}"), book);
+                let tb = TextBox {
+                    id: 7,
+                    name: "Note".into(),
+                    text: "100 USD".into(),
+                    ..Default::default()
+                };
+                let patch =
+                    CanvasObjectsPatch::prepare_textboxes(&p.h.a.wb, 0, &[tb], "insert").unwrap();
+                p.h.a.submit_canvas_objects_in_room(patch).unwrap();
+                p.wait("textbox", |p| p.g.a.wb.sheet(0).textboxes.len() == 1);
+                if title {
+                    p.g.a.set_canvas_focus(CanvasFocus::Chart(0));
+                    p.g.a.apply_chart_ctx_action(
+                        0,
+                        crate::chart_ctx_menu::ChartCtxAction::EditTitleModal,
+                    );
+                } else {
+                    p.g.a.tb_select_single(Some(0));
+                    p.g.a.ribbon_action("EditTextBox", &p.g.ctx);
+                }
+                p.wait("draft", |p| p.g.button("确定").is_some());
+                if title {
+                    assert!(p.g.a.chart_studio.inline_title_modal.is_some());
+                    p.h.a.mutate_chart_at(0, "new year", |c| {
+                        c.title = "Sales-2025".into();
+                        true
+                    });
+                } else {
+                    assert_eq!(
+                        p.g.a
+                            .dialogs
+                            .collab_chart_app
+                            .tb_dlg
+                            .as_ref()
+                            .unwrap()
+                            .value
+                            .text,
+                        "100 USD"
+                    );
+                    let mut changed = p.h.a.wb.sheet(0).textboxes[0].clone();
+                    changed.text = "200 USD".into();
+                    changed.rot_deg = 15.;
+                    p.h.a.tb_commit(0, changed);
+                }
+                let correct = |w: &Workbook| {
+                    let s = w.sheet(0);
+                    if title {
+                        s.charts[0].title == "Sales-2025"
+                    } else {
+                        s.textboxes[0].text == "200 USD" && s.textboxes[0].rot_deg == 15.
+                    }
+                };
+                p.wait("remote property", |p| {
+                    correct(&p.h.a.wb) && correct(&p.g.a.wb)
+                });
+                let original = p.save();
+                assert!(correct(&original));
+                let history = p.g.a.undo.depth();
+                p.guest_click(if ok { "确定" } else { "取消" });
+                p.wait("closed", |p| {
+                    p.g.a.chart_studio.inline_title_modal.is_none()
+                        && p.g.a.dialogs.collab_chart_app.tb_dlg.is_none()
+                });
+                let disk = p.save();
+                assert!(correct(&disk) && correct(&p.h.a.wb) && correct(&p.g.a.wb));
+                assert_eq!(p.g.a.undo.depth(), history);
+            }
+        }
+    }
+
+    #[test]
+    fn rotation_changes_gallery_order_without_changing_viewed_picture() {
+        let env = TestEnv::new("canvas-rotating-viewer");
+        let _display_guard = env.chinese_controls();
+
+        let mut p = Pair::new(&env, "rotating", make_chart_workbook());
+        let mut pics = vec![
+            make_picture("xl/media/first.png", "First", (10, 2, 11, 4)),
+            make_picture("xl/media/second.png", "Second", (499, 2, 500, 4)),
+            make_picture("xl/media/third.png", "Third", (11, 3, 12, 5)),
+        ];
+        for pic in &mut pics {
+            pic.ext = "png".into();
+        }
+        p.add_pictures(pics);
+        p.g.a.set_canvas_focus(CanvasFocus::Picture(2));
+        p.g.a.open_image_viewer_for_floating(0, 2, 0);
+        p.wait("viewer", |p| viewer_index(&p.g.a) == Some(2));
+        let order = |p: &Pair| {
+            p.g.a
+                .dialogs
+                .data
+                .image_viewer
+                .as_ref()
+                .unwrap()
+                .gallery
+                .iter()
+                .map(|v| v.sort_coord)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&p), [(10, 2), (11, 3), (499, 2)]);
+        p.g.key(Key::ArrowLeft, false);
+        assert_eq!(viewer_index(&p.g.a), Some(0));
+        p.g.key(Key::ArrowRight, false);
+        assert_eq!(viewer_index(&p.g.a), Some(2));
+        p.h.a.pic_rotate_90(2);
+        p.wait("rotation", |p| p.g.a.wb.sheet(0).pictures[2].rot_deg == 90.);
+        let sh = p.g.a.wb.sheet(0);
+        assert_eq!(sh.pictures[2].shown_cells(sh), (7, 3, 15, 4));
+        assert_eq!(viewer_index(&p.g.a), Some(2));
+        assert_eq!(order(&p), [(7, 3), (10, 2), (499, 2)]);
+        p.g.key(Key::ArrowRight, false);
+        assert_eq!(viewer_index(&p.g.a), Some(0));
+        p.g.key(Key::ArrowLeft, false);
+        assert_eq!(viewer_index(&p.g.a), Some(2));
+    }
+
+    #[test]
+    fn export_preview_keeps_filename_pixel_pairs_after_a_peer_changes_layer_order() {
+        let env = TestEnv::new("image-preview-order");
+        let _display_guard = env.chinese_controls();
+
+        for mode in ["unchanged", "reordered", "renamed"] {
+            let mut p = Pair::new(&env, mode, make_chart_workbook());
+            let dest = env.path(&format!("out-{mode}"));
+            std::fs::create_dir(&dest).unwrap();
+            let mut pictures = Vec::new();
+            for (row, color) in [(1, 60), (2, 210)] {
+                let path = env.path(&format!("pic-{color}.png"));
+                png(&path, color);
+                let bytes = std::fs::read(path).unwrap();
+                let mut pic = make_picture(
+                    &sheetcore::pic_write::memory_part(&bytes, "png"),
+                    &format!("img{color}"),
+                    (row, 2, row, 3),
+                );
+                pic.data = Some(Arc::new(bytes));
+                pic.ext = "png".into();
+                pictures.push(pic);
+            }
+            p.add_pictures(pictures);
+            p.g.a.ribbon_action("ExportSheetImages", &p.g.ctx);
+            let dlg = p.g.a.dialogs.data.batch_image_tools.as_mut().unwrap();
+            dlg.set_export_folder(dest.clone());
+            dlg.export_opts.naming_cols = vec![0];
+            dlg.export_opts.scope = sheetcore::image_batch::ExportScope::CurrentSheet;
+            p.wait("Jan and Feb preview", |p| {
+                p.g.button("Jan.png").is_some() && p.g.button("Feb.png").is_some()
+            });
+            let depth = p.g.a.undo.depth();
+            if mode == "reordered" {
+                p.h.a.pic_zorder(0, true);
+                p.wait("layer order", |p| anchors(&p.g.a.wb) == [(2, 2), (1, 2)]);
+            }
+            let first = if mode == "renamed" {
+                p.h.a.sel = (1, 0);
+                p.h.a.sel_end = (1, 0);
+                p.h.a.begin_edit(Some("April".into()));
+                assert!(p.h.a.commit_edit(None));
+                p.wait("new label", |p| p.g.button("April.png").is_some());
+                "April.png"
+            } else {
+                "Jan.png"
+            };
+            p.guest_click("导出 2 张图片");
+            p.wait("publication", |p| {
+                p.g.labels.iter().any(|(s, _)| s.contains("成功导出 2 张"))
+            });
+            assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 2);
+            for (file, pixel) in [(first, 60), ("Feb.png", 210)] {
+                assert_eq!(
+                    red(&std::fs::read(dest.join(file)).unwrap()),
+                    pixel,
+                    "{mode} {file}"
+                );
+            }
+            assert_eq!(p.g.a.undo.depth(), depth);
+        }
+    }
+
+    #[test]
+    fn peer_number_format_replaces_the_match_preview_and_inserted_image() {
+        let env = TestEnv::new("image-preview-format");
+        let _display_guard = env.chinese_controls();
+
+        for mode in ["same", "unrelated", "number-format"] {
+            let mut book = make_chart_workbook();
+            book.sheet_mut(0).set(1, 0, cell_num(7.));
+            let mut p = Pair::new(&env, mode, book);
+            let dir = env.path(&format!("match-{mode}"));
+            std::fs::create_dir(&dir).unwrap();
+            png(&dir.join("7.png"), 170);
+            png(&dir.join("007.png"), 80);
+            p.g.a.ribbon_action("BatchInsertCellImages", &p.g.ctx);
+            let dlg = p.g.a.dialogs.data.batch_image_tools.as_mut().unwrap();
+            dlg.set_match_folder(dir);
+            dlg.match_opts.key_col = 0;
+            dlg.match_opts.target_col = 2;
+            dlg.match_opts.skip_header = true;
+            dlg.match_opts.auto_fit_row_height = false;
+            p.wait("7.png", |p| p.g.button("7.png").is_some());
+            if mode != "same" {
+                let col = u32::from(mode == "unrelated");
+                p.h.a.sel = (1, col);
+                p.h.a.sel_end = (1, col);
+                p.h.a.apply_style(|s| s.format = "000".into());
+                p.wait("format", |p| {
+                    [&p.h, &p.g].iter().all(|c| {
+                        let book = &c.a.wb;
+                        book.styles.get(book.sheet(0).style_of(1, col)).format == "000"
+                    })
+                });
+            }
+            let changed = mode == "number-format";
+            let name = if changed { "007.png" } else { "7.png" };
+            p.wait(name, |p| p.g.button(name).is_some());
+            let depth = p.g.a.undo.depth().0;
+            p.guest_click("插入 1 张图片");
+            p.wait("received", |p| {
+                [&p.h, &p.g].iter().all(|c| {
+                    c.a.wb.sheet(0).formula_of(1, 2).is_some() && !c.a.wb.cell_images.is_empty()
+                })
+            });
+            let disk = p.save();
+            for w in [&p.h.a.wb, &p.g.a.wb, &disk] {
+                assert_eq!(w.display_cell(0, 1, 0), if changed { "007" } else { "7" });
+                let f = w.sheet(0).formula_of(1, 2).unwrap();
+                let src = sheetcore::cell_images::resolve(w, 0, 1, 2, f).unwrap();
+                assert_eq!(
+                    red(&w.cell_images[&src.source].data),
+                    if changed { 80 } else { 170 }
+                );
+            }
+            assert_eq!(p.g.a.undo.depth().0, depth + 1);
+            p.g.key(Key::Escape, false);
+            p.wait("closed", |p| p.g.a.dialogs.data.batch_image_tools.is_none());
+            p.g.key(Key::Z, true);
+            p.wait("undo", |p| {
+                [&p.h, &p.g]
+                    .iter()
+                    .all(|c| c.a.wb.sheet(0).formula_of(1, 2).is_none())
+            });
+            p.g.key(Key::Y, true);
+            p.wait("redo", |p| {
+                [&p.h, &p.g]
+                    .iter()
+                    .all(|c| c.a.wb.sheet(0).formula_of(1, 2).is_some())
+            });
+        }
+    }
+
+    #[test]
+    fn entire_workbook_batch_count_and_publication_cover_changed_background_sheet() {
+        use crate::image_export::{BatchScope, ClarityTier, ImageExportMode, ImageExportOutcome};
+        let env = TestEnv::new("output-book-count");
+        let _display_guard = env.chinese_controls();
+
+        let mut w = make_chart_workbook();
+        let mut second = sheetcore::Sheet::new("Second");
+        second.set(0, 0, cell_num(15.));
+        w.sheets.push(second);
+        let mut p = Pair::new(&env, "pages", w);
+        let dest = env.path("pages-out");
+        std::fs::create_dir(&dest).unwrap();
+        p.g.a
+            .open_image_export_dialog(Some(ImageExportMode::BatchPages));
+        let panel =
+            p.g.a
+                .print_studio
+                .image_export
+                .as_mut()
+                .unwrap()
+                .panel
+                .as_mut()
+                .unwrap();
+        panel.config.batch_scope = BatchScope::WholeWorkbook;
+        panel.config.clarity = ClarityTier::X1;
+        panel.batch_folder = Some(dest.clone());
+        p.wait("initial pages", |p| p.g.button("批量导出 2 页").is_some());
+        let initial_rev = p.g.a.wb.sheet(0).cell_revision();
+        let depth = p.g.a.undo.depth();
+        p.h.a.load_sheet_view(1);
+        p.h.a.sel = (149, 0);
+        p.h.a.sel_end = (149, 0);
+        p.h.a.begin_edit(Some("300".into()));
+        assert!(p.h.a.commit_edit(None));
+        p.wait("peer A150", |p| {
+            p.g.a.wb.sheet(1).value(149, 0) == Value::Number(300.)
+        });
+        assert_eq!(p.g.a.sheet_idx, 0);
+        assert_eq!(p.g.a.wb.sheet(0).cell_revision(), initial_rev);
+        let panel =
+            p.g.a
+                .print_studio
+                .image_export
+                .as_ref()
+                .unwrap()
+                .panel
+                .as_ref()
+                .unwrap();
+        let view = crate::image_export::compute_export_estimate(
+            &p.g.a.wb,
+            0,
+            &[],
+            &panel.config,
+            panel.batch_folder.as_deref(),
+        );
+        assert_eq!(view.batch_page_count, 3);
+        let advertised =
+            p.g.labels
+                .iter()
+                .find(|(s, _)| s.starts_with("批量导出 "))
+                .unwrap()
+                .clone();
+        let displayed_three =
+            p.g.labels
+                .iter()
+                .any(|(s, _)| s.contains("预估输出：共 3 页"));
+        p.g.click(advertised.1);
+        p.wait("complete", |p| {
+            let panel =
+                p.g.a
+                    .print_studio
+                    .image_export
+                    .as_ref()
+                    .unwrap()
+                    .panel
+                    .as_ref()
+                    .unwrap();
+            panel.job.is_none() && (panel.last_result.is_some() || !panel.error.is_empty())
+        });
+        let panel =
+            p.g.a
+                .print_studio
+                .image_export
+                .as_ref()
+                .unwrap()
+                .panel
+                .as_ref()
+                .unwrap();
+        assert!(panel.error.is_empty());
+        let Some(ImageExportOutcome::BatchFolder {
+            folder,
+            files,
+            sheets,
+            ..
+        }) = &panel.last_result
+        else {
+            panic!("missing completed batch folder");
+        };
+        assert_eq!((*files, *sheets), (3, 2));
+        assert!(folder.starts_with(&dest));
+        let pages: Vec<_> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(pages.len(), 3);
+        for path in pages {
+            let (width, height) = image::image_dimensions(&path).unwrap();
+            assert!(width > 0 && height > 0);
+        }
+        assert_eq!(advertised.0, "批量导出 3 页");
+        assert!(displayed_three);
+        assert_eq!(p.g.a.undo.depth(), depth);
+    }
+
+    fn verify_printed_total(book: &Workbook, path: &Path) {
+        let pack = sheetcore::print::PdfFontPack {
+            regular: sheetcore::pdf::Font::parse_static(crate::FONT_SANS).unwrap(),
+            bold: Some(sheetcore::pdf::Font::parse_static(crate::FONT_SANS_BOLD).unwrap()),
+            fallback: None,
+            fallback_bold: None,
+        };
+        let count = sheetcore::print::export_pdf_sheet_with_pack(
+            book,
+            0,
+            path,
+            pack,
+            book.path.as_deref(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        let data = std::fs::read(path).unwrap();
+        let pdf =
+            sheetcore::pdf_import::inspect_pdf(&data, &Default::default(), &Default::default())
+                .unwrap();
+        assert!(pdf.preview_rows.iter().any(|r| r.join("").contains("660")));
+        assert!(
+            pdf.preview_rows
+                .iter()
+                .any(|r| r.join("").contains("Total"))
+        );
+    }
+
+    #[test]
+    fn page_setup_confirmation_rebases_only_user_changes_on_the_new_peer_print_area() {
+        let env = TestEnv::new("output-page-area");
+        let _display_guard = env.chinese_controls();
+
+        for mode in ["cancel", "confirm", "landscape"] {
+            let mut book = make_chart_workbook();
+            let sh = book.sheet_mut(0);
+            sh.set(4, 0, cell_text("Total"));
+            sh.set(4, 1, cell_num(660.));
+            sh.set(5, 0, cell_text("Memo"));
+            sh.page.print_area = Some((0, 0, 3, 1));
+            let mut p = Pair::new(&env, mode, book);
+            p.g.a.print_studio.printers_requested = true;
+            p.g.a.open_page_setup();
+            p.wait("setup", |p| {
+                p.g.a.dialogs.page_setup.page_setup_open && p.g.button("确定").is_some()
+            });
+            assert_eq!(
+                p.g.a.dialogs.page_setup.page_setup_draft.print_area,
+                Some((0, 0, 3, 1))
+            );
+            let landscape = mode == "landscape";
+            if landscape {
+                p.guest_click("横向");
+                assert!(p.g.a.dialogs.page_setup.page_setup_draft.landscape);
+            }
+            let end = if landscape { 5 } else { 4 };
+            let area = Some((0, 0, end, 1));
+            p.h.a.sel = (0, 0);
+            p.h.a.sel_end = (end, 1);
+            p.h.a.ribbon_action("PrintAreaSet", &p.h.ctx);
+            p.wait("area", |p| {
+                [&p.h, &p.g]
+                    .iter()
+                    .all(|c| c.a.wb.sheet(0).page.print_area == area)
+            });
+            let before = p.save();
+            assert_eq!(before.sheet(0).page.print_area, area);
+            verify_printed_total(&before, &env.path(&format!("{mode}-before.pdf")));
+            let depth = p.g.a.undo.depth().0;
+            p.guest_click(if mode == "cancel" { "取消" } else { "确定" });
+            p.wait("close", |p| !p.g.a.dialogs.page_setup.page_setup_open);
+            let after = p.save();
+            for w in [&p.h.a.wb, &p.g.a.wb, &after] {
+                assert_eq!(w.sheet(0).page.print_area, area, "{mode}");
+                assert_eq!(w.sheet(0).page.landscape, landscape);
+            }
+            verify_printed_total(&after, &env.path(&format!("{mode}-after.pdf")));
+            assert_eq!(p.g.a.undo.depth().0, depth + usize::from(landscape));
+            if landscape {
+                p.g.key(Key::Z, true);
+                p.wait("undo orientation", |p| {
+                    [&p.h, &p.g].iter().all(|c| !c.a.wb.sheet(0).page.landscape)
+                });
+                assert_eq!(p.h.a.wb.sheet(0).page.print_area, area);
+                p.g.key(Key::Y, true);
+                p.wait("redo orientation", |p| {
+                    [&p.h, &p.g].iter().all(|c| c.a.wb.sheet(0).page.landscape)
+                });
+                assert_eq!(p.h.a.wb.sheet(0).page.print_area, area);
+            }
+        }
+    }
+}

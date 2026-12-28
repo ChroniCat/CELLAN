@@ -311,6 +311,20 @@ pub(crate) fn goal_seek_run<H: WhatIfFormulaHost>(
     Ok(sol)
 }
 
+fn goal_basis(ctx: &WhatIfFormulaCtx<'_>, vr: u32, vc: u32) -> crate::doc_session::GoalSeekBasis {
+    let si = *ctx.sheet_idx;
+    crate::doc_session::GoalSeekBasis {
+        doc_uid: ctx.doc_uid,
+        wb_epoch: ctx.wb_epoch,
+        doc_gen: *ctx.doc_gen,
+        sheet_identity: ctx.wb.sheet(si).identity,
+        si,
+        vr,
+        vc,
+        parameters: ctx.what_if.goal_parameters().map(str::to_owned),
+    }
+}
+
 pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::Context) {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
@@ -413,10 +427,21 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
     };
     if accept_preview {
         let pending = host.ctx_mut().what_if.goal_preview.take();
-        if let Some((si, vr, vc, _orig, found_x, _achieved)) = pending {
-            let valid_sheet = si < host.ctx_mut().wb.sheets.len();
-            if !valid_sheet {
-                let msg = tr("目标工作表已不存在", "Target worksheet no longer exists");
+        if let Some((basis, found_x)) = pending {
+            let (si, vr, vc) = (basis.si, basis.vr, basis.vc);
+            let ctx = host.ctx_mut();
+            if !basis.matches(
+                ctx.doc_uid,
+                ctx.wb_epoch,
+                *ctx.doc_gen,
+                *ctx.sheet_idx,
+                ctx.wb.sheets.get(si).map(|s| s.identity),
+                ctx.what_if.goal_parameters(),
+            ) {
+                let msg = tr(
+                    "数据或参数已变更，请重新求解",
+                    "Data or parameters changed. Run Goal Seek again.",
+                );
                 let ctx = host.ctx_mut();
                 ctx.what_if.goal_msg = msg.into();
                 *ctx.status = msg.into();
@@ -513,10 +538,7 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                         .into();
                         return;
                     };
-                    let uid = ctx.doc_uid;
-                    let wb_epoch = ctx.wb_epoch;
-                    let doc_gen = *ctx.doc_gen;
-                    let sheet_identity = ctx.wb.sheet(si).identity;
+                    let basis = goal_basis(&ctx, vr, vc);
                     let mut wb_bg = ctx.wb.clone_for_calc();
                     let (tx, rx) = std::sync::mpsc::channel();
                     ctx.calc.bg_goal_seek_rx = Some(rx);
@@ -625,34 +647,20 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                                 Err(format!("未找到可行解（末次偏差 {f1:.6}）"))
                             }
                         })();
-                        let _ = tx.send(crate::doc_session::BgGoalSeekDone {
-                            doc_uid: uid,
-                            wb_epoch,
-                            doc_gen,
-                            sheet_identity,
-                            si,
-                            tr: tr_row,
-                            tc,
-                            vr,
-                            vc,
-                            res,
-                        });
+                        let _ = tx.send(crate::doc_session::BgGoalSeekDone { basis, res });
                         wake.request_repaint();
                     });
                 } else {
-                    let (si, orig_cell, solve_res) = {
+                    let solve_res = {
                         let ctx = host.ctx_mut();
                         let si = *ctx.sheet_idx;
-                        let orig_cell = ctx.wb.sheet(si).get(vr, vc).map(|c| c.into_owned());
                         let deps_opt = ctx.calc.deps_built.then(|| ctx.calc.deps.as_ref());
-                        let res =
-                            goal_seek_solve_isolated(ctx.wb, deps_opt, si, tr_row, tc, g, vr, vc);
-                        (si, orig_cell, res)
+                        goal_seek_solve_isolated(ctx.wb, deps_opt, si, tr_row, tc, g, vr, vc)
                     };
                     match solve_res {
                         Ok((x, achieved)) => {
                             let ctx = host.ctx_mut();
-                            ctx.what_if.goal_preview = Some((si, vr, vc, orig_cell, x, achieved));
+                            ctx.what_if.goal_preview = Some((goal_basis(&ctx, vr, vc), x));
                             ctx.what_if.goal_msg = if en {
                                 format!(
                                     "Preview: {} = {:.6} (target {:.6}, current {:.6}). Click Accept or Revert.",
@@ -3621,10 +3629,10 @@ mod tests {
         let done = rx
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("bg goal seek finished");
-        assert_eq!(done.doc_uid, host.doc_uid);
-        assert_eq!(done.wb_epoch, host.wb_epoch);
-        assert_eq!(done.doc_gen, host.doc_gen);
-        assert_eq!(done.sheet_identity, host.wb.sheet(0).identity);
+        assert_eq!(done.basis.doc_uid, host.doc_uid);
+        assert_eq!(done.basis.wb_epoch, host.wb_epoch);
+        assert_eq!(done.basis.doc_gen, host.doc_gen);
+        assert_eq!(done.basis.sheet_identity, host.wb.sheet(0).identity);
         let sol = done.res.expect("converged");
         assert!((sol - 7.0).abs() < 1e-6, "expected 7.0, got {sol}");
     }
@@ -3890,15 +3898,16 @@ mod tests {
 
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(crate::doc_session::BgGoalSeekDone {
-            doc_uid: app.doc_uid,
-            wb_epoch: app.workspace.wb_epoch,
-            doc_gen: gen0,
-            sheet_identity: sheet_id,
-            si: 0,
-            tr: 0,
-            tc: 1,
-            vr: 0,
-            vc: 0,
+            basis: crate::doc_session::GoalSeekBasis {
+                doc_uid: app.doc_uid,
+                wb_epoch: app.workspace.wb_epoch,
+                doc_gen: gen0,
+                sheet_identity: sheet_id,
+                si: 0,
+                vr: 0,
+                vc: 0,
+                parameters: app.dialogs.what_if.goal_parameters().map(str::to_owned),
+            },
             res: Ok(7.0),
         })
         .expect("send bg goal seek done");
@@ -3924,15 +3933,16 @@ mod tests {
         app.editing = None;
         let (tx2, rx2) = std::sync::mpsc::channel();
         tx2.send(crate::doc_session::BgGoalSeekDone {
-            doc_uid: app.doc_uid,
-            wb_epoch: app.workspace.wb_epoch,
-            doc_gen: gen0,
-            sheet_identity: sheet_id,
-            si: 0,
-            tr: 0,
-            tc: 1,
-            vr: 0,
-            vc: 0,
+            basis: crate::doc_session::GoalSeekBasis {
+                doc_uid: app.doc_uid,
+                wb_epoch: app.workspace.wb_epoch,
+                doc_gen: gen0,
+                sheet_identity: sheet_id,
+                si: 0,
+                vr: 0,
+                vc: 0,
+                parameters: app.dialogs.what_if.goal_parameters().map(str::to_owned),
+            },
             res: Ok(7.0),
         })
         .expect("send bg goal seek done 2");
@@ -3986,6 +3996,9 @@ mod tests {
                 sheet_identity: sheet_id,
                 at: (0, 0),
                 func: sheetcore::consolidate::ConsFn::Sum,
+                sources: String::new(),
+                row_labels: false,
+                col_labels: false,
                 result: Ok(sheetcore::consolidate::ConsPlan {
                     report: sheetcore::consolidate::ConsReport { rows: 1, cols: 1 },
                     writes: vec![(
@@ -4079,6 +4092,9 @@ mod tests {
                 sheet_identity: sheet_id,
                 at: (0, 0),
                 func: sheetcore::consolidate::ConsFn::Sum,
+                sources: String::new(),
+                row_labels: false,
+                col_labels: false,
                 result: Ok(sheetcore::consolidate::ConsPlan {
                     report: sheetcore::consolidate::ConsReport { rows: 1, cols: 1 },
                     writes: vec![(
@@ -4252,7 +4268,7 @@ mod tests {
             .goal_preview
             .as_ref()
             .expect("unlocked changing cell should yield goal_preview");
-        assert!((prev.4 - 7.0).abs() < 1e-6);
+        assert!((prev.1 - 7.0).abs() < 1e-6);
         assert_eq!(
             cell_num(&app.wb, 0, 0, 0),
             Some(2.0),

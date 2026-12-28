@@ -2466,32 +2466,6 @@ impl SheetApp {
                 }
             }
         }
-        if let Some(rx) = &self.tasks.clean_export_rx {
-            match rx.try_recv() {
-                Ok(Ok(dest)) => {
-                    self.tasks.clean_export_rx = None;
-                    let msg = format!("已导出对外干净副本（不含审计记录）：{}", dest.display());
-                    self.status = msg.clone();
-                    self.dialogs.review.audit_archive_msg = Some((true, msg));
-                    if let Some(c) = ctx {
-                        c.request_repaint();
-                    }
-                }
-                Ok(Err(err)) => {
-                    self.tasks.clean_export_rx = None;
-                    let msg = format!("导出干净副本失败：{err}");
-                    self.status = msg.clone();
-                    self.dialogs.review.audit_archive_msg = Some((false, msg));
-                    if let Some(c) = ctx {
-                        c.request_repaint();
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.tasks.clean_export_rx = None;
-                }
-            }
-        }
         self.poll_guest_audit_attest_active(ctx);
         // Poll parked tabs too so switching away during an async audit verification, AuditSync,
         // or debounced guest attestation never drops or stalls completion for the parked document.
@@ -2620,22 +2594,6 @@ impl SheetApp {
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         doc.core.tasks.audit_recovery_rx = None;
-                    }
-                }
-            }
-            if let Some(rx) = &doc.core.tasks.clean_export_rx {
-                match rx.try_recv() {
-                    Ok(Ok(dest)) => {
-                        doc.core.tasks.clean_export_rx = None;
-                        self.status = format!("已导出对外干净副本（不含审计记录）：{}", dest.display());
-                    }
-                    Ok(Err(err)) => {
-                        doc.core.tasks.clean_export_rx = None;
-                        self.status = format!("导出干净副本失败：{err}");
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        doc.core.tasks.clean_export_rx = None;
                     }
                 }
             }
@@ -4915,11 +4873,21 @@ impl SheetApp {
             }
             Ok(())
         };
-        if !cfg!(test) && !sync_override {
+        #[cfg(test)]
+        let test_delivery = COPY_TEST_DELIVERY.with_borrow(Clone::clone);
+        #[cfg(test)]
+        let use_background = test_delivery.is_some();
+        #[cfg(not(test))]
+        let use_background = true;
+        if use_background && !sync_override {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if let Err(msg) = self.app.outputs.register_clean(self.doc_uid, &self.wb, dest.clone(), rx) {
+                self.status = msg.clone();
+                self.dialogs.review.audit_archive_msg = Some((false, msg));
+                return;
+            }
             let wb_snap = self.wb.clone();
             let dest_bg = dest.clone();
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.tasks.clean_export_rx = Some(rx);
             let msg = format!("正在后台导出对外干净副本：{}…", dest.display());
             self.status = msg.clone();
             self.dialogs.review.audit_archive_msg = Some((true, msg));
@@ -4931,6 +4899,11 @@ impl SheetApp {
                         .map_err(|e| format!("{e:#}"))
                 });
                 crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
+                #[cfg(test)]
+                if let Some(delivery) = test_delivery {
+                    let _ = delivery.send((tx, res));
+                    return;
+                }
                 let _ = tx.send(res);
             }) {
                 let _ = tx_err.send(Err(format!("无法启动后台导出线程：{err}")));
@@ -10535,4 +10508,35 @@ mod tests {
         );
         assert!(!out_img.exists(), "H21: incomplete clean copy must not be created");
     }
+}
+
+#[cfg(test)]
+pub(crate) type CopyTestReceipt = (
+    std::sync::mpsc::Sender<Result<std::path::PathBuf, String>>,
+    Result<std::path::PathBuf, String>,
+);
+
+#[cfg(test)]
+std::thread_local! {
+    static COPY_TEST_DELIVERY: std::cell::RefCell<Option<std::sync::mpsc::Sender<CopyTestReceipt>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn dispatch_copy_for_delivery_test(
+    app: &mut crate::SheetApp,
+    dest: std::path::PathBuf,
+) -> std::sync::mpsc::Receiver<CopyTestReceipt> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            COPY_TEST_DELIVERY.set(None);
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _reset = Reset;
+    assert!(COPY_TEST_DELIVERY.replace(Some(tx)).is_none());
+    assert!(!dest.exists());
+    app.export_clean_copy_to_path(dest, false);
+    rx
 }

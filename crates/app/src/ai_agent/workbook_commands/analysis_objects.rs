@@ -483,6 +483,7 @@ fn pivot_plan(
             dest_sheet_idx: si,
             dest_cell_text: cell_name(dest.0, dest.1),
             dest_cell_manual: true,
+            profile_basis: None,
             profiles: vec![],
             presets: vec![PivotPreset {
                 title: "自定义汇总".into(),

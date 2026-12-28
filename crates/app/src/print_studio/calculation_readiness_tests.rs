@@ -111,7 +111,7 @@ fn pending_print_and_pdf_wait_for_the_new_amount() {
         std::fs::read(&path).unwrap() == b"previous report",
         "a pending preview overwrote the existing PDF"
     );
-    assert!(app.tasks.pdf_export.is_none());
+    assert!(!app.app.outputs.is_busy());
     app.dialogs.page_setup.print_preview = true;
     for _ in 0..2 {
         let _ = ctx.run(egui::RawInput::default(), |c| app.draw_print_studio(c));

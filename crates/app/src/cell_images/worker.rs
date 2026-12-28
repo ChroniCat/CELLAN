@@ -135,6 +135,18 @@ impl<T: Send + 'static> BgJob<T> {
         }
     }
 
+    /// A prepared edit is still cancellable up to the foreground handoff. Do not
+    /// use this for exports that may have already published files.
+    pub(super) fn poll_edit(&self) -> Option<Result<T, String>> {
+        self.poll().map(|result| {
+            if self.is_cancelled() {
+                Err(crate::i18n::pick("已取消，未修改工作表", "Cancelled. No changes applied.").into())
+            } else {
+                result
+            }
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn wait(self) -> Result<T, String> {
         self.rx
@@ -202,6 +214,8 @@ pub(crate) struct SheetCommitStamp {
     pub(crate) sheet: usize,
     pub(crate) sheet_id: u64,
     pub(crate) cell_rev: u64,
+    style_rev: u64,
+    date_system: sheetcore::model::DateSystem,
     pub(crate) coord_rev: u64,
     pub(crate) hidden_rev: u64,
     pub(crate) hidden_user_rev: u64,
@@ -224,6 +238,8 @@ impl SheetCommitStamp {
             sheet,
             sheet_id: sh.identity,
             cell_rev: sh.cell_revision(),
+            style_rev: sh.display_style_revision(),
+            date_system: wb.date_system,
             coord_rev: sh.coordinate_revision(),
             hidden_rev: sh.hidden_rows.revision(),
             hidden_user_rev: sh.hidden_rows_user.revision(),
@@ -247,6 +263,8 @@ impl SheetCommitStamp {
         };
         sh.identity == self.sheet_id
             && sh.cell_revision() == self.cell_rev
+            && sh.display_style_revision() == self.style_rev
+            && wb.date_system == self.date_system
             && sh.coordinate_revision() == self.coord_rev
             && sh.hidden_rows.revision() == self.hidden_rev
             && sh.hidden_rows_user.revision() == self.hidden_user_rev
@@ -1184,4 +1202,30 @@ pub(crate) fn spawn_export_run_job(
             cancelled,
         })
     })
+}
+
+#[cfg(test)]
+impl<T: Send + 'static> BgJob<T> {
+    // 已完成的一份真实结果，单独控制投递和首次领取之间的顺序。
+    pub(super) fn defer_receipt(self, total: usize) -> (Self, impl FnOnce()) {
+        let prepared = self.wait().unwrap();
+        let ctl = Arc::new(WorkerControl::default());
+        ctl.begin(total);
+        let finish = Arc::clone(&ctl);
+        let (tx, rx) = mpsc::channel();
+        (
+            Self {
+                ctl,
+                rx,
+                started: Instant::now(),
+            },
+            move || {
+                for _ in 0..total {
+                    finish.step();
+                }
+                // 取消时宿主也可以直接撤下整个接收槽，此时送达失败符合预期。
+                let _ = tx.send(Ok(prepared));
+            },
+        )
+    }
 }

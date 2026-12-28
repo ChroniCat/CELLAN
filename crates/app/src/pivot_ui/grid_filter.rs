@@ -981,7 +981,8 @@ impl GridFilterField {
         // 其他字段的筛选可能让本字段可见的项目恰好全部未勾选。用户没有改动勾选时不拦截其余操作。
         let untouched_scope =
             self.scope.is_some() && !self.selection_changed && self.search.trim().is_empty();
-        (untouched_scope || self.effective_selected_count() > 0 || self.scope_len() == 0)
+        !self.choice_waiting_for_counts()
+            && (untouched_scope || self.effective_selected_count() > 0 || self.scope_len() == 0)
             && self.date.as_ref().is_none_or(DateDraft::valid)
             && self
                 .label_filter
@@ -2951,6 +2952,7 @@ impl SheetApp {
                         let total_items = field.scope_len();
                         let scope_hint = field.scope_hint();
                         let scope_loading = field.scope_loading();
+                        let awaiting_counts = st.fields.iter().any(GridFilterField::choice_waiting_for_counts);
                         let valid = st.fields.iter().all(GridFilterField::valid);
                         if enter_confirm && valid {
                             confirm = true;
@@ -2969,15 +2971,18 @@ impl SheetApp {
                                     confirm = true;
                                 }
                                 if !valid {
-                                    ok.response.on_disabled_hover_text(pick(
-                                        "至少勾选一项并填写完整条件",
-                                        "Select at least one item and enter valid criteria",
-                                    ));
+                                    ok.response.on_disabled_hover_text(if awaiting_counts {
+                                        pick("正在统计项目，请稍候", "Counting items. Please wait.")
+                                    } else {
+                                        pick("至少勾选一项并填写完整条件", "Select at least one item and enter valid criteria")
+                                    });
                                 }
                                 ui.with_layout(
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        let (summary, col) = if scope_loading {
+                                        let (summary, col) = if awaiting_counts {
+                                            (pick("正在统计项目…", "Counting items...").to_owned(), pal.text_weak)
+                                        } else if scope_loading {
                                             (String::new(), pal.text_weak)
                                         } else if eff_count == 0 && total_items > 0 {
                                             (pick("至少勾选 1 项", "Select ≥ 1 item").to_owned(), pal.err_fg)

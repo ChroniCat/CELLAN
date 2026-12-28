@@ -35,6 +35,18 @@ impl<T: PartialEq> PendingConfirmation<T> {
     }
 }
 
+/// 将单个控件的改动叠加到当前值的本地副本。同字段冲突保留草稿，不提交整组。
+pub(crate) fn merge_draft_field<T: Clone + PartialEq>(base: &T, edit: &T, current: &mut T) -> bool {
+    if edit == base || current == edit {
+        return true;
+    }
+    if current != base {
+        return false;
+    }
+    current.clone_from(edit);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::PendingConfirmation;

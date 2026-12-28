@@ -88,6 +88,9 @@ enum MatchPreviewFilter {
 struct MatchPreviewKey {
     sheet_id: u64,
     cell_rev: u64,
+    style_rev: u64,
+    date_system: sheetcore::model::DateSystem,
+    finish_pending_calc: bool,
     hidden_rev: u64,
     hidden_user_rev: u64,
     opts: MatchInsertOptions,
@@ -103,6 +106,7 @@ fn picture_placement_hash(pics: &[sheetcore::pic::Picture]) -> u64 {
         p.off.hash(&mut h);
         p.placement.hash(&mut h);
         p.part.hash(&mut h);
+        p.ext.hash(&mut h);
         p.name.hash(&mut h);
         p.rot_deg.to_bits().hash(&mut h);
         p.flip_h.hash(&mut h);
@@ -121,7 +125,7 @@ struct ConvertCacheKey {
     sheet_id: u64,
     cell_rev: u64,
     /// 行列位置、合并和隐藏状态决定图片落在哪个单元格。
-    layout_revs: [u64; 6],
+    layout_revs: [u64; 7],
     /// 每张图片的位置和身份。协作成员移动图片后，旧计划必须作废。
     pics: u64,
     sel_rects: Vec<(u32, u32, u32, u32)>,
@@ -130,17 +134,39 @@ struct ConvertCacheKey {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct ExportPreviewKey {
+struct ExportSheetKey {
+    index: usize,
     sheet_id: u64,
-    sheet_count: usize,
+    name: String,
     cell_rev: u64,
-    pic_count: usize,
+    style_rev: u64,
+    layout_revs: [u64; 7],
+    pictures: u64,
+}
+
+fn image_layout_key(sh: &sheetcore::Sheet) -> [u64; 7] {
+    [
+        sh.coordinate_revision(),
+        sh.merges_revision(),
+        sh.rows.revision(),
+        sh.cols.revision(),
+        sh.hidden_rows.revision(),
+        sh.hidden_rows_user.revision(),
+        sh.hidden_cols.revision(),
+    ]
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ExportPreviewKey {
+    sheets: Vec<ExportSheetKey>,
+    date_system: sheetcore::model::DateSystem,
+    finish_pending_calc: bool,
     sel_rects: Vec<(u32, u32, u32, u32)>,
     opts: ExportOptions,
 }
 
 struct CachedSheetCols {
-    stamp: (u64, u64, Option<Option<u32>>),
+    stamp: (u64, u64, u64, Option<Option<u32>>),
     layout: Option<SplitLayout>,
     cols: Vec<SplitColumn>,
 }
@@ -306,7 +332,7 @@ impl BatchImageToolsDialog {
             self.sheet_cols = None;
             return;
         };
-        let stamp = (sh.identity, sh.cell_revision(), self.header_override);
+        let stamp = (sh.identity, sh.cell_revision(), sh.display_style_revision(), self.header_override);
         if self.sheet_cols.as_ref().is_some_and(|c| c.stamp == stamp) {
             return;
         }
@@ -323,10 +349,10 @@ impl BatchImageToolsDialog {
         self.sheet_cols = Some(CachedSheetCols { stamp, layout, cols });
     }
 
-    fn poll_jobs(&mut self, view: &BatchImageView<'_>) -> BatchImageEvent {
+    fn poll_commits(&mut self) -> BatchImageEvent {
         // 1. Match decode job
         if let Some(job) = &self.match_decode_job
-            && let Some(res) = job.poll()
+            && let Some(res) = job.poll_edit()
         {
             self.match_decode_job = None;
             match res {
@@ -340,7 +366,7 @@ impl BatchImageToolsDialog {
 
         // 2. Convert prepare job
         if let Some(job) = &self.convert_job
-            && let Some(res) = job.poll()
+            && let Some(res) = job.poll_edit()
         {
             self.convert_job = None;
             match res {
@@ -352,7 +378,10 @@ impl BatchImageToolsDialog {
             }
         }
 
-        // 3. Export run job
+        BatchImageEvent::None
+    }
+
+    fn poll_export(&mut self) {
         if let Some(job) = &self.export_run_job
             && let Some(res) = job.poll()
         {
@@ -369,14 +398,6 @@ impl BatchImageToolsDialog {
             }
         }
 
-        // 4. Refresh active tab previews lazily.
-        match BatchImageTab::from_u8(self.tab) {
-            BatchImageTab::MatchInsert => self.refresh_match_preview(view),
-            BatchImageTab::Convert => self.refresh_convert_plan(view),
-            BatchImageTab::Export => self.refresh_export_preview(view),
-        }
-
-        BatchImageEvent::None
     }
 
     fn match_preview_key(&self, view: &BatchImageView<'_>) -> Option<MatchPreviewKey> {
@@ -387,6 +408,9 @@ impl BatchImageToolsDialog {
         Some(MatchPreviewKey {
             sheet_id: sh.identity,
             cell_rev: sh.cell_revision(),
+            style_rev: sh.display_style_revision(),
+            date_system: view.book.date_system,
+            finish_pending_calc: view.finish_pending_calc,
             hidden_rev: sh.hidden_rows.revision(),
             hidden_user_rev: sh.hidden_rows_user.revision(),
             opts: self.match_opts.clone(),
@@ -395,11 +419,15 @@ impl BatchImageToolsDialog {
 
     fn refresh_match_preview(&mut self, view: &BatchImageView<'_>) {
         let wanted = self.match_preview_key(view);
+        if self.match_preview.as_ref().is_some_and(|(k, _)| Some(k) != wanted.as_ref()) {
+            self.match_preview = None;
+        }
         if let Some((key, job)) = &self.match_preview_job {
             if let Some(res) = job.poll() {
+                let accept = !job.is_cancelled() && Some(key) == wanted.as_ref();
                 let done_key = key.clone();
                 self.match_preview_job = None;
-                if Some(&done_key) == wanted.as_ref() {
+                if accept {
                     self.match_preview = Some((done_key, res));
                 }
             } else {
@@ -439,14 +467,7 @@ impl BatchImageToolsDialog {
         let key = ConvertCacheKey {
             sheet_id: sh.identity,
             cell_rev: sh.cell_revision(),
-            layout_revs: [
-                sh.coordinate_revision(),
-                sh.merges_revision(),
-                sh.rows.revision(),
-                sh.cols.revision(),
-                sh.hidden_rows.revision(),
-                sh.hidden_rows_user.revision(),
-            ],
+            layout_revs: image_layout_key(sh),
             pics: picture_placement_hash(&sh.pictures),
             sel_rects: view.sel_rects.to_vec(),
             selected_pics: view.selected_pics.to_vec(),
@@ -471,12 +492,27 @@ impl BatchImageToolsDialog {
     }
 
     fn export_preview_key(&self, view: &BatchImageView<'_>) -> Option<ExportPreviewKey> {
-        let sh = view.book.sheets.get(view.sheet)?;
-        Some(ExportPreviewKey {
+        let current = view.book.sheets.get(view.sheet)?;
+        let key = |(index, sh): (usize, &sheetcore::Sheet)| ExportSheetKey {
+            index,
             sheet_id: sh.identity,
-            sheet_count: view.book.sheets.len(),
+            name: sh.name.clone(),
             cell_rev: sh.cell_revision(),
-            pic_count: sh.pictures.len(),
+            style_rev: sh.display_style_revision(),
+            layout_revs: image_layout_key(sh),
+            pictures: picture_placement_hash(&sh.pictures),
+        };
+        let sheets = match self.export_opts.scope {
+            ExportScope::EntireWorkbook => view.book.sheets.iter().enumerate()
+                .filter(|(_, sh)| !sh.hidden)
+                .map(key)
+                .collect(),
+            _ => vec![key((view.sheet, current))],
+        };
+        Some(ExportPreviewKey {
+            sheets,
+            date_system: view.book.date_system,
+            finish_pending_calc: view.finish_pending_calc,
             sel_rects: view.sel_rects.to_vec(),
             opts: self.export_opts.clone(),
         })
@@ -484,11 +520,15 @@ impl BatchImageToolsDialog {
 
     fn refresh_export_preview(&mut self, view: &BatchImageView<'_>) {
         let wanted = self.export_preview_key(view);
+        if self.export_preview.as_ref().is_some_and(|(k, _)| Some(k) != wanted.as_ref()) {
+            self.export_preview = None;
+        }
         if let Some((key, job)) = &self.export_preview_job {
             if let Some(res) = job.poll() {
+                let accept = !job.is_cancelled() && Some(key) == wanted.as_ref();
                 let done_key = key.clone();
                 self.export_preview_job = None;
-                if Some(&done_key) == wanted.as_ref() {
+                if accept {
                     self.export_preview = Some((done_key, res));
                 }
             } else {
@@ -522,14 +562,11 @@ impl BatchImageToolsDialog {
         view: &BatchImageView<'_>,
     ) -> BatchImageEvent {
         self.refresh_sheet_cols(view);
-        let polled = self.poll_jobs(view);
-        if !matches!(polled, BatchImageEvent::None) {
-            return polled;
+        self.poll_export();
+        let preparing = self.match_decode_job.is_some() || self.convert_job.is_some();
+        if BatchImageTab::from_u8(self.tab) == BatchImageTab::Convert {
+            self.refresh_convert_plan(view);
         }
-        if self.has_active_worker() {
-            ctx.request_repaint_after(WORKER_POLL);
-        }
-
         let mut open = true;
         let mut event = BatchImageEvent::None;
         let title = pick("单元格图片批处理工具", "Batch Cell Image Tools");
@@ -557,10 +594,16 @@ impl BatchImageToolsDialog {
             });
 
         if !open {
-            BatchImageEvent::Close
-        } else {
-            event
+            return BatchImageEvent::Close;
         }
+        if self.has_active_worker() {
+            ctx.request_repaint_after(WORKER_POLL);
+        }
+        // Process a cancellation in this frame before accepting an edit already in the inbox.
+        if preparing && matches!(event, BatchImageEvent::None) {
+            return self.poll_commits();
+        }
+        event
     }
 
     // ------------------------------------------------------------------------
@@ -799,6 +842,7 @@ impl BatchImageToolsDialog {
             }
         });
 
+        self.refresh_match_preview(view);
         // 5. Decode progress bar OR preview summary + table
         if let Some(job) = &self.match_decode_job {
             let (done, total) = job.progress();
@@ -877,7 +921,7 @@ impl BatchImageToolsDialog {
             if cancel {
                 return BatchImageEvent::Close;
             }
-            if ok
+            if ok && can_commit
                 && let Some((_, Ok(plan))) = &self.match_preview
                 && let Some(stamp) =
                     SheetCommitStamp::capture(view.doc_uid, view.wb_epoch, view.book, view.sheet)
@@ -1702,6 +1746,7 @@ impl BatchImageToolsDialog {
             });
         });
 
+        self.refresh_export_preview(view);
         // Progress or Preview
         if let Some(job) = &self.export_run_job {
             let (done, total) = job.progress();
@@ -1866,6 +1911,7 @@ impl BatchImageToolsDialog {
             .and_then(|(_, r)| r.as_ref().ok())
             .map_or(0, |p| p.items.len());
         let can_export = !busy
+            && self.export_preview_job.is_none()
             && export_count > 0
             && !self.export_opts.output_dir.as_os_str().is_empty();
 
@@ -1905,7 +1951,7 @@ impl BatchImageToolsDialog {
             if cancel {
                 return BatchImageEvent::Close;
             }
-            if ok
+            if ok && can_export
                 && let Some((_, Ok(plan))) = &self.export_preview
             {
                 self.export_error.clear();
@@ -2072,5 +2118,476 @@ mod tests {
         assert_eq!(dialog.match_notice, "done");
         assert!(dialog.export_error.is_empty());
         assert_eq!(dialog.tab, BatchImageTab::Export as u8);
+    }
+}
+
+#[cfg(test)]
+mod preview_version_tests {
+    use super::*;
+    use crate::{SheetApp, test_env::TestEnv};
+    use egui::{Event, PointerButton, Pos2, Rect};
+    use sheetcore::{Cell, Value, cell_images::CellImage, xlsx};
+    use std::{
+        path::Path,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    fn png(red: u8) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(40, 40, image::Rgba([red, 92, 23, 255]))
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    }
+
+    fn text(s: &str) -> Cell {
+        Cell {
+            value: Value::text(s),
+            formula: None,
+        }
+    }
+
+    fn embed(w: &mut Workbook, r: u32, c: u32, id: &str, red: u8) {
+        w.cell_images.insert(
+            id.into(),
+            CellImage {
+                data: Arc::new(png(red)),
+                ext: "png".into(),
+                alt: id.into(),
+                width: 40,
+                height: 40,
+            },
+        );
+        w.sheet_mut(0).set(
+            r,
+            c,
+            Cell {
+                value: Value::Empty,
+                formula: Some(format!("=DISPIMG(\"{id}\",1)").into()),
+            },
+        );
+    }
+
+    fn embedded_red(w: &Workbook, r: u32, c: u32) -> u8 {
+        let f = w.sheet(0).formula_of(r, c).unwrap();
+        let src = sheetcore::cell_images::resolve(w, 0, r, c, f).unwrap();
+        image::load_from_memory(&w.cell_images[&src.source].data)
+            .unwrap()
+            .to_rgb8()
+            .get_pixel(0, 0)[0]
+    }
+
+    struct Frames {
+        a: Box<SheetApp>,
+        ctx: egui::Context,
+        labels: Vec<(String, Pos2)>,
+        t: f64,
+    }
+
+    impl Frames {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            let mut a = SheetApp::new_with_context(&ctx, None);
+            crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+            a.workspace.show_start = false;
+            a.workspace.has_open_workbook = true;
+            a.app.autosave = false;
+            a.app.prefs.autorecover = false;
+            a.app.prefs.local_history = false;
+            a.app.prefs.backup_enabled = false;
+            a.doc.collab.auto_share = false;
+            Self {
+                a,
+                ctx,
+                labels: vec![],
+                t: 1.,
+            }
+        }
+
+        fn d(&mut self) -> &mut BatchImageToolsDialog {
+            self.a.dialogs.data.batch_image_tools.as_mut().unwrap()
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.t += 0.04;
+            let input = egui::RawInput {
+                time: Some(self.t),
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1780., 1460.))),
+                ..Default::default()
+            };
+            let output = self
+                .ctx
+                .run(input, |c| self.a.draw_batch_image_tools_dialog(c));
+            self.labels.clear();
+            for sh in output.shapes {
+                if let egui::Shape::Text(t) = sh.shape {
+                    let p = t.pos + t.galley.size() * 0.5;
+                    if sh.clip_rect.contains(p) {
+                        self.labels.push((t.galley.text().into(), p));
+                    }
+                }
+            }
+        }
+
+        fn wait(&mut self, name: &str, ok: impl Fn(&Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                self.frame(vec![]);
+                if ok(self) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "{name}: {:?}", self.labels);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn pos(&self, label: &str) -> Option<Pos2> {
+            self.labels
+                .iter()
+                .rev()
+                .find(|(s, _)| s == label)
+                .map(|(_, p)| *p)
+        }
+
+        fn click(&mut self, label: &str) {
+            self.wait(label, |v| v.pos(label).is_some());
+            self.t += 0.6;
+            self.frame(vec![]);
+            let pos = self.pos(label).unwrap();
+            for pressed in [true, false] {
+                self.frame(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: PointerButton::Primary,
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+        }
+
+        fn idle(&self) -> bool {
+            let d = self.a.dialogs.data.batch_image_tools.as_ref().unwrap();
+            d.match_decode_job.is_none() && d.convert_job.is_none()
+        }
+
+        fn defer(&mut self, total: usize) -> Box<dyn FnOnce()> {
+            let d = self.d();
+            if let Some(job) = d.match_decode_job.take() {
+                let (next, finish) = job.defer_receipt(total);
+                d.match_decode_job = Some(next);
+                Box::new(finish)
+            } else {
+                let (next, finish) = d.convert_job.take().unwrap().defer_receipt(total);
+                d.convert_job = Some(next);
+                Box::new(finish)
+            }
+        }
+
+        fn start_match(&mut self, dir: &Path, target: u32) {
+            self.a.ribbon_action("BatchInsertCellImages", &self.ctx);
+            let d = self.d();
+            d.set_match_folder(dir.to_owned());
+            d.match_opts.overwrite = true;
+            d.match_opts.key_col = 0;
+            d.match_opts.target_col = target;
+            d.match_opts.skip_header = true;
+            d.match_opts.auto_fit_row_height = false;
+        }
+    }
+
+    #[test]
+    fn export_click_cannot_publish_an_obsolete_scope_or_extension() {
+        let env = TestEnv::new("image-export-obsolete");
+        let _display_guard = env.chinese_controls();
+
+        env.sc("SC_AUTO_SHARE", "0");
+        for delayed in [false, true] {
+            let mut v = Frames::new();
+            embed(&mut v.a.wb, 0, 0, "first", 252);
+            embed(&mut v.a.wb, 1, 0, "second", 51);
+            v.a.wb.sheet_mut(0).set(0, 1, text("Tea"));
+            v.a.wb.sheet_mut(0).set(1, 1, text("Coffee"));
+            v.a.sel = (0, 0);
+            v.a.sel_end = v.a.sel;
+            let dir = env.path(&format!("export-{delayed}"));
+            std::fs::create_dir(&dir).unwrap();
+            let old = dir.join("Tea.png");
+            let sentinel = png(11);
+            std::fs::write(&old, &sentinel).unwrap();
+            v.a.ribbon_action("ExportSheetImages", &v.ctx);
+            let d = v.d();
+            d.set_export_folder(dir.clone());
+            d.export_opts.naming_cols = vec![1];
+            d.export_opts.scope = ExportScope::EntireWorkbook;
+            d.export_opts.format = ExportFormat::Png;
+            d.export_opts.avoid_existing_overwrite = false;
+            v.wait("both images", |v| v.pos("导出 2 张图片").is_some());
+            let d = v.d();
+            let old_plan = d.export_preview.as_ref().unwrap().1.as_ref().unwrap();
+            assert!(old_plan.items.iter().any(|i| i.file_name == "Tea.png"));
+            d.export_opts.scope = ExportScope::Selection;
+            d.export_opts.format = ExportFormat::Jpeg;
+            if delayed {
+                v.frame(vec![]);
+                let (key, job) = v.d().export_preview_job.take().unwrap();
+                let (job, send) = job.defer_receipt(1);
+                v.d().export_preview_job = Some((key, job));
+                v.frame(vec![]);
+                if v.pos("导出 2 张图片").is_some() {
+                    v.click("导出 2 张图片");
+                }
+                if let Some(run) = v.d().export_run_job.take() {
+                    let _ = run.wait();
+                    assert_eq!(std::fs::read(&old).unwrap(), sentinel);
+                    panic!("使用旧预览启动导出");
+                }
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+                send();
+            }
+            v.wait("selection", |v| v.pos("导出 1 张图片").is_some());
+            assert_eq!(
+                v.d()
+                    .export_preview
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .as_ref()
+                    .unwrap()
+                    .items[0]
+                    .file_name,
+                "Tea.jpg"
+            );
+            v.click("导出 1 张图片");
+            v.wait("export completed", |v| {
+                v.labels.iter().any(|(s, _)| s.contains("成功导出 1 张"))
+            });
+            let jpg = std::fs::read(dir.join("Tea.jpg")).unwrap();
+            assert_eq!(image::guess_format(&jpg).unwrap(), image::ImageFormat::Jpeg);
+            assert!(
+                image::load_from_memory(&jpg)
+                    .unwrap()
+                    .to_rgb8()
+                    .get_pixel(0, 0)[0]
+                    > 220
+            );
+            assert_eq!(std::fs::read(old).unwrap(), sentinel);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        }
+    }
+
+    fn check_state(w: &Workbook, action: &str, committed: bool) {
+        let sh = w.sheet(0);
+        if action == "match" || action == "pair" {
+            if committed {
+                assert_eq!(embedded_red(w, 1, 1), 120);
+                if action == "pair" {
+                    assert_eq!(embedded_red(w, 2, 1), 170);
+                }
+                return;
+            }
+            assert!(sh.formula_of(2, 1).is_none());
+            assert!(sh.pictures.is_empty());
+        } else {
+            let floating = (action == "embed") != committed;
+            assert_eq!(sh.pictures.len(), usize::from(floating));
+            if floating {
+                assert!(sh.formula_of(12, 2).is_none());
+                let pic = &sh.pictures[0];
+                assert_eq!((pic.rect.0, pic.rect.1), (12, 2));
+                let bytes = w.read_picture_bytes(pic).unwrap();
+                assert_eq!(
+                    image::load_from_memory(&bytes)
+                        .unwrap()
+                        .to_rgb8()
+                        .get_pixel(0, 0)[0],
+                    120
+                );
+            } else {
+                assert_eq!(embedded_red(w, 12, 2), 120);
+            }
+        }
+        assert_eq!(sh.formula_of(1, 1), Some("=198*11"));
+        assert_eq!(sh.get(1, 1).unwrap().value, Value::Number(2178.));
+    }
+
+    #[test]
+    fn cancellation_before_commit_wins_over_completed_image_work_in_both_directions() {
+        let env = TestEnv::new("image-commit-cancel");
+        let _display_guard = env.chinese_controls();
+
+        env.sc("SC_AUTO_SHARE", "0");
+        let dir = env.path("images");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("L.png"), png(120)).unwrap();
+        std::fs::write(dir.join("7.png"), png(170)).unwrap();
+        for action in ["match", "pair", "embed", "float"] {
+            for phase in ["working", "ready", "normal"] {
+                let mut v = Frames::new();
+                let sh = v.a.wb.sheet_mut(0);
+                sh.set(0, 0, text("编号"));
+                sh.set(0, 1, text("图片"));
+                sh.set(1, 0, text("L"));
+                sh.set(
+                    1,
+                    1,
+                    Cell {
+                        value: Value::Number(2178.),
+                        formula: Some("=198*11".into()),
+                    },
+                );
+                if action == "pair" {
+                    sh.set(2, 0, text("7"));
+                }
+                if action == "embed" {
+                    let raw = png(120);
+                    sh.pictures.push(sheetcore::pic::Picture {
+                        rect: (12, 2, 20, 3),
+                        ext: "png".into(),
+                        name: "banner".into(),
+                        part: sheetcore::pic_write::memory_part(&raw, "png"),
+                        data: Some(Arc::new(raw)),
+                        ..Default::default()
+                    });
+                    sh.pictures_dirty = true;
+                } else if action == "float" {
+                    embed(&mut v.a.wb, 12, 2, "banner", 120);
+                }
+                let depth = v.a.undo.depth();
+                let dirty = v.a.wb.dirty;
+                let media_count = v.a.wb.cell_images.len();
+                let convert = matches!(action, "embed" | "float");
+                let n = if action == "pair" { 2 } else { 1 };
+                if convert {
+                    v.a.ribbon_action("ConvertSheetImages", &v.ctx);
+                    let d = v.d();
+                    d.convert_opts.direction = if action == "float" {
+                        ConvertDirection::EmbeddedToFloating
+                    } else {
+                        ConvertDirection::FloatingToEmbedded
+                    };
+                    d.convert_opts.floating_scope = FloatingConvertScope::EntireSheet;
+                    d.convert_opts.embedded_scope = EmbeddedConvertScope::EntireSheet;
+                    d.convert_opts.clear_source_cell = true;
+                    v.click("一键转换 1 张图片");
+                } else {
+                    v.start_match(&dir, 1);
+                    v.click(&format!("插入 {n} 张图片"));
+                }
+                assert!(!v.idle());
+                if phase != "normal" {
+                    let release = v.defer(n);
+                    if phase == "working" {
+                        let d = v.d();
+                        let progress = if convert {
+                            d.convert_job.as_ref().unwrap().progress()
+                        } else {
+                            d.match_decode_job.as_ref().unwrap().progress()
+                        };
+                        assert_eq!(progress, (0, n));
+                        v.click(if convert { "取消" } else { "取消解码" });
+                        let d = v.d();
+                        assert!(d.match_decode_job.as_ref().is_none_or(BgJob::is_cancelled));
+                        assert!(d.convert_job.as_ref().is_none_or(BgJob::is_cancelled));
+                        release();
+                    } else {
+                        // 已在接收箱，下一帧开头会先领取。此处直接置同一取消位。
+                        release();
+                        if convert {
+                            let job = v.d().convert_job.as_ref().unwrap();
+                            assert_eq!(job.progress(), (n, n));
+                            job.cancel();
+                        } else {
+                            let job = v.d().match_decode_job.as_ref().unwrap();
+                            assert_eq!(job.progress(), (n, n));
+                            job.cancel();
+                        }
+                    }
+                }
+                v.wait("commit or discard", Frames::idle);
+                for _ in 0..3 {
+                    v.frame(vec![]);
+                }
+                let committed = phase == "normal";
+                check_state(&v.a.wb, action, committed);
+                if committed {
+                    assert_eq!(v.a.undo.depth(), (depth.0 + 1, 0));
+                    v.a.do_undo_now(false);
+                    check_state(&v.a.wb, action, false);
+                    v.a.do_undo_now(true);
+                    check_state(&v.a.wb, action, true);
+                } else {
+                    assert_eq!(v.a.wb.dirty, dirty);
+                    assert_eq!(v.a.wb.cell_images.len(), media_count);
+                    assert_eq!(v.a.undo.depth(), depth);
+                }
+                let path = env.path(&format!("{action}-{phase}.xlsx"));
+                xlsx::save_atomic(&path, &v.a.wb).unwrap();
+                check_state(&xlsx::load(&path).unwrap(), action, committed);
+            }
+        }
+    }
+
+    #[test]
+    fn changing_match_column_display_during_decode_cannot_install_the_previous_file() {
+        let env = TestEnv::new("image-commit-format");
+        let _display_guard = env.chinese_controls();
+
+        env.sc("SC_AUTO_SHARE", "0");
+        let dir = env.path("images");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("7.png"), png(170)).unwrap();
+        std::fs::write(dir.join("007.png"), png(80)).unwrap();
+        for changed in [false, true] {
+            let mut v = Frames::new();
+            let sh = v.a.wb.sheet_mut(0);
+            sh.set(0, 0, text("编号"));
+            sh.set(0, 2, text("图片"));
+            sh.set(
+                1,
+                0,
+                Cell {
+                    value: Value::Number(7.),
+                    formula: None,
+                },
+            );
+            let depth = v.a.undo.depth();
+            v.start_match(&dir, 2);
+            v.wait("before", |v| v.pos("7.png").is_some());
+            v.click("插入 1 张图片");
+            let release = v.defer(1);
+            if changed {
+                let content_rev = v.a.wb.sheet(0).cell_revision();
+                let mut style = v.a.wb.styles.get(0).clone();
+                style.format = "000".into();
+                let id = v.a.wb.styles.intern(style);
+                v.a.wb.sheet_mut(0).set_style(1, 0, id);
+                assert_eq!(v.a.wb.sheet(0).cell_revision(), content_rev);
+                assert_eq!(v.a.wb.display_cell(0, 1, 0), "007");
+            }
+            release();
+            v.wait("settle", Frames::idle);
+            if changed && v.a.wb.sheet(0).formula_of(1, 2).is_none() {
+                assert_eq!(v.a.undo.depth(), depth);
+                assert!(v.a.wb.cell_images.is_empty());
+                v.wait("new preview", |v| v.pos("007.png").is_some());
+                v.click("插入 1 张图片");
+                v.wait("new image", Frames::idle);
+            }
+            assert_eq!(v.a.undo.depth().0, depth.0 + 1);
+            assert_eq!(embedded_red(&v.a.wb, 1, 2), if changed { 80 } else { 170 });
+            let path = env.path(&format!("style-{changed}.xlsx"));
+            xlsx::save_atomic(&path, &v.a.wb).unwrap();
+            let fresh = xlsx::load(&path).unwrap();
+            assert_eq!(embedded_red(&fresh, 1, 2), if changed { 80 } else { 170 });
+            assert_eq!(
+                fresh.display_cell(0, 1, 0),
+                if changed { "007" } else { "7" }
+            );
+        }
     }
 }

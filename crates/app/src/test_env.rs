@@ -128,6 +128,21 @@ impl TestEnv {
         Self(profile)
     }
 
+    /// For tests that interact with controls by their visible Chinese labels.
+    /// Restore the previous language and theme before releasing ENV_LOCK.
+    pub(crate) fn chinese_controls(&self) -> impl Drop {
+        struct Restore(crate::i18n::AppLang, crate::theme::AppTheme);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::i18n::set_current_lang(self.0);
+                crate::theme::set_current_theme(self.1);
+            }
+        }
+        let saved = Restore(crate::i18n::current_lang(), crate::theme::current_theme());
+        crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+        saved
+    }
+
     /// 本次测试的根目录（TEMP/TMP 指向这里）
     pub fn root(&self) -> &Path {
         &self.0.root

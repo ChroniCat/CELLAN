@@ -13,6 +13,7 @@ mod bg_gate;
 mod sheet_edit_target;
 use csv_import::CsvDlg;
 mod document_tasks;
+mod output_jobs;
 mod collab_media;
 mod collab_outbox;
 mod collab_session;
@@ -1724,6 +1725,15 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         SheetApp::remap_canvas_sheet(self, new_idx);
     }
 
+    fn capture_local_layers(&self, redo: bool) -> Option<crate::canvas_objects::CanvasUiRemoteGuard> {
+        let (shapes, pictures) = self.undo.next_canvas_layers(redo, self.sheet_idx);
+        (shapes || pictures).then(|| self.snapshot_canvas_ui(shapes, false, pictures))
+    }
+
+    fn reconcile_local_layers(&mut self, before: crate::canvas_objects::CanvasUiRemoteGuard) {
+        self.reconcile_canvas_ui_after_remote_mutation(before, None, false, false);
+    }
+
     fn clear_internal_clip(&mut self) {
         SheetApp::clear_internal_clip(self);
     }
@@ -2994,7 +3004,7 @@ impl SheetApp {
                 xlink_ref_history: std::collections::HashMap::new(),
                 xlink_bg_rx: None,
                 xlinks_trusted_docs: std::collections::HashSet::new(),
-                bg_print_rx: None,
+                outputs: Default::default(),
                 bg_printers_rx: None,
                 macro_run_rx: None,
                 csv_job: None,
@@ -4559,27 +4569,34 @@ impl SheetApp {
     pub(crate) fn poll_async_ui_jobs(&mut self) {
         self.poll_firewall_job();
         self.poll_system_print();
-        if let Some(rx) = &self.app.bg_print_rx {
-            match rx.try_recv() {
-                Ok(Ok(msg)) => {
-                    self.app.bg_print_rx = None;
-                    self.status = msg;
+        // Record every terminal status, even when several jobs complete in the same frame.
+        while let Some(done) = self.app.outputs.poll_next() {
+            if done.clean_copy && done.uid == self.doc_uid {
+                self.dialogs.review.audit_archive_msg = Some((done.ok, done.text.clone()));
+            }
+            let level = if done.ok { app_state::StatusLevel::Info } else { app_state::StatusLevel::Error };
+            self.set_status_with_level(level, done.text);
+            if let Some((title, detail)) = done.print_failure {
+                let mut banner = NoticeBanner {
+                    level: NoticeLevel::Error,
+                    title,
+                    detail,
+                    actions: Vec::new(),
+                    tag: Some("print_err"),
+                    target_doc_uid: Some(done.uid),
+                };
+                if done.uid != self.doc_uid {
+                    if let Some(owner) = self.workspace.tabs.iter_mut().find_map(|tab| match tab {
+                        TabSlot::Parked(doc) if doc.core.doc_uid == done.uid => Some(doc),
+                        _ => None,
+                    }) {
+                        owner.state.load.push_notice(banner);
+                        continue;
+                    }
+                    // The source tab has closed. Keep the original title in a global notice.
+                    banner.target_doc_uid = None;
                 }
-                Ok(Err(err)) => {
-                    self.app.bg_print_rx = None;
-                    self.set_notice(NoticeBanner {
-                        level: NoticeLevel::Error,
-                        title: "打印失败".into(),
-                        detail: err,
-                        actions: Vec::new(),
-                        tag: Some("print_err"),
-                        target_doc_uid: Some(self.doc_uid),
-                    });
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.app.bg_print_rx = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                self.doc.load.push_notice(banner);
             }
         }
         if let Some(rx) = &self.app.bg_printers_rx {
@@ -4602,27 +4619,20 @@ impl SheetApp {
         if let Some(rx) = &self.doc.calc.bg_goal_seek_rx {
             match rx.try_recv() {
                 Ok(done) => {
-                    let crate::doc_session::BgGoalSeekDone {
-                        doc_uid: uid,
-                        wb_epoch,
-                        doc_gen,
-                        sheet_identity,
-                        si,
-                        tr: _,
-                        tc: _,
-                        vr,
-                        vc,
-                        res,
-                    } = done;
+                    let crate::doc_session::BgGoalSeekDone { basis, res } = done;
+                    let (uid, si, vr, vc) = (basis.doc_uid, basis.si, basis.vr, basis.vc);
                     self.doc.calc.bg_goal_seek_rx = None;
-                    let fresh = uid == self.doc_uid
-                        && wb_epoch == self.workspace.wb_epoch
-                        && doc_gen == self.doc_gen
-                        && si == self.sheet_idx
-                        && self.wb.sheets.get(si).map(|s| s.identity) == Some(sheet_identity);
+                    let fresh = basis.matches(
+                        self.doc_uid,
+                        self.workspace.wb_epoch,
+                        self.doc_gen,
+                        self.sheet_idx,
+                        self.wb.sheets.get(si).map(|s| s.identity),
+                        self.dialogs.what_if.goal_parameters(),
+                    );
                     if !fresh {
                         self.dialogs.what_if.goal_msg =
-                            "工作簿或工作表已变更，已放弃过期的单变量求解结果".into();
+                            "工作簿、工作表或参数已变更，已放弃过期的单变量求解结果".into();
                         self.status = self.dialogs.what_if.goal_msg.clone();
                     } else if self.editing.is_some() {
                         self.dialogs.what_if.goal_msg =
@@ -4681,9 +4691,16 @@ impl SheetApp {
                     let fresh = done.doc_uid == self.doc_uid
                         && done.wb_epoch == self.workspace.wb_epoch
                         && done.doc_gen == self.doc_gen
-                        && target_si == Some(self.sheet_idx);
+                        && target_si == Some(self.sheet_idx)
+                        && self.dialogs.data.cs_dlg.as_ref().is_none_or(|d| {
+                            d.sources == done.sources
+                                && d.funcs == done.func
+                                && d.row_labels == done.row_labels
+                                && d.col_labels == done.col_labels
+                                && d.ext_load.is_none()
+                        });
                     if !fresh {
-                        let msg = "工作簿或当前工作表已变更，已放弃过期的合并计算结果".to_string();
+                        let msg = "工作簿、当前工作表或参数已变更，已放弃过期的合并计算结果".to_string();
                         self.status = msg.clone();
                         if let Some(d) = self.dialogs.data.cs_dlg.as_mut() {
                             d.msg = msg;
@@ -14043,6 +14060,7 @@ impl SheetApp {
             let wb_epoch = self.workspace.wb_epoch;
             let doc_gen = self.doc_gen;
             let sheet_identity = self.wb.sheet(self.sheet_idx).identity;
+            let sources = sources.to_owned();
             let wake = wake_ctx.clone();
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
@@ -14055,6 +14073,9 @@ impl SheetApp {
                     sheet_identity,
                     at,
                     func: f,
+                    sources,
+                    row_labels,
+                    col_labels,
                     result,
                 });
                 wake.request_repaint();
@@ -14602,7 +14623,7 @@ impl SheetApp {
 
         let keep_chart_title = matches!(
             (&self.chart_studio.inline_title_modal, next.chart()),
-            (Some((modal_ci, _, _)), Some(next_ci)) if *modal_ci == next_ci
+            (Some(d), Some(next_ci)) if d.index == next_ci
         );
         let keep_chart_popover = matches!(
             (&self.chart_studio.active_popover, next.chart()),
@@ -14686,7 +14707,7 @@ impl SheetApp {
             .collab_chart_app
             .tb_dlg
             .as_ref()
-            .is_some_and(|(i, _)| *i >= tb_len)
+            .is_some_and(|d| d.index >= tb_len)
         {
             self.dialogs.collab_chart_app.tb_dlg = None;
         }
@@ -14718,7 +14739,7 @@ impl SheetApp {
             .chart_studio
             .inline_title_modal
             .as_ref()
-            .is_some_and(|(ci, _, _)| *ci >= ch_len)
+            .is_some_and(|d| d.index >= ch_len)
         {
             self.chart_studio.inline_title_modal = None;
         }
@@ -21306,6 +21327,7 @@ impl doc_io::DocIoHost for SheetApp {
                 xlink_ref_history: &mut self.app.xlink_ref_history,
                 xlink_bg_rx: &mut self.app.xlink_bg_rx,
                 xlinks_trusted_docs: &mut self.app.xlinks_trusted_docs,
+                outputs: &mut self.app.outputs,
                 macro_run_rx: &mut self.app.macro_run_rx,
                 macro_result_dlg: &mut self.dialogs.collab_chart_app.macro_result_dlg,
                 has_csv_job: self.app.csv_job.is_some(),

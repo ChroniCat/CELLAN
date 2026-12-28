@@ -130,6 +130,9 @@ pub(crate) struct ThumbnailWorker {
     in_flight: std::collections::HashSet<PathBuf>,
     ready: std::collections::VecDeque<(PathBuf, Option<DecodedThumbnail>)>,
     ready_paths: std::collections::HashSet<PathBuf>,
+    // A path can remain in the list across a save, reopen or replacement.
+    recent_version: (u64, u64),
+    obsolete_requests: std::collections::HashSet<PathBuf>,
     #[cfg(test)]
     submitted_count: usize,
 }
@@ -175,6 +178,37 @@ impl ThumbnailWorker {
         }
     }
 
+    /// Reuse the recent-list generation. Never stat a file or wait for a writer
+    /// from paint, including on offline or mapped drives.
+    fn invalidate_updates(
+        &mut self,
+        ctx: &eframe::egui::Context,
+        thumbs: &mut std::collections::HashMap<PathBuf, Option<eframe::egui::TextureHandle>>,
+    ) -> bool {
+        let changes = match RECENT_IO_LOCK.try_lock() {
+            Ok(changes) => changes,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(20));
+                return false;
+            }
+        };
+        let version = (changes.generation, changes.foreign_changes);
+        let previous = self.recent_version;
+        if version != previous {
+            let stale = |path: &Path| {
+                version.1 != previous.1 || changes.by_path.get(&normalize_path_for_compare(path))
+                    .is_some_and(|&generation| generation > previous.0)
+            };
+            thumbs.retain(|path, _| !stale(path));
+            self.ready_paths.retain(|path| !stale(path));
+            self.ready.retain(|(path, _)| self.ready_paths.contains(path));
+            self.obsolete_requests.extend(self.in_flight.iter().filter(|p| stale(p)).cloned());
+            self.recent_version = version;
+        }
+        true
+    }
+
     /// 非阻塞提交可见条目的缩略图解码请求；非白名单扩展名直接缓存 `None` 且不启线程、不触盘。
     pub(crate) fn request(
         &mut self,
@@ -182,7 +216,8 @@ impl ThumbnailWorker {
         path: &Path,
         thumbs: &mut std::collections::HashMap<PathBuf, Option<eframe::egui::TextureHandle>>,
     ) {
-        if thumbs.contains_key(path)
+        if !self.invalidate_updates(ctx, thumbs)
+            || thumbs.contains_key(path)
             || self.in_flight.contains(path)
             || self.ready_paths.contains(path)
         {
@@ -224,14 +259,10 @@ impl ThumbnailWorker {
         thumbs: &mut std::collections::HashMap<PathBuf, Option<eframe::egui::TextureHandle>>,
         max_uploads: usize,
     ) -> usize {
-        if let Some(rx) = &self.rx {
-            for item in rx.try_iter() {
-                self.in_flight.remove(&item.0);
-                if self.ready_paths.insert(item.0.clone()) {
-                    self.ready.push_back(item);
-                }
-            }
+        if !self.invalidate_updates(ctx, thumbs) {
+            return 0;
         }
+        self.drain_decoded_without_upload();
         let budget = max_uploads.max(1);
         let mut uploaded = 0usize;
         while uploaded < budget {
@@ -281,11 +312,13 @@ impl ThumbnailWorker {
         self.submitted_count
     }
 
-    #[cfg(test)]
-    pub(crate) fn drain_decoded_without_upload(&mut self) {
+    fn drain_decoded_without_upload(&mut self) {
         if let Some(rx) = &self.rx {
             for item in rx.try_iter() {
                 self.in_flight.remove(&item.0);
+                if self.obsolete_requests.remove(&item.0) {
+                    continue;
+                }
                 if self.ready_paths.insert(item.0.clone()) {
                     self.ready.push_back(item);
                 }
@@ -1982,5 +2015,85 @@ mod tests {
         assert!(is_pinned(nfc));
         forget(nfc);
         assert!(load().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod recent_version_tests {
+    use super::*;
+
+    #[test]
+    fn a_replaced_file_invalidates_positive_negative_and_ready_thumbnail_results() {
+        let env = crate::test_env::TestEnv::new("recent-same-path-preview");
+        let _display_guard = env.chinese_controls();
+
+        let ctx = eframe::egui::Context::default();
+        for first in [true, false] {
+            for delayed in [false, true] {
+                let path = env.path(&format!("thumb-{first}-{delayed}.xlsx"));
+                let mut thumbs = std::collections::HashMap::new();
+                let mut worker = ThumbnailWorker::default();
+                let write = |has_thumbnail| {
+                    if has_thumbnail {
+                        write_synthetic_xlsx_with_thumbnail(&path);
+                    } else {
+                        sheetcore::xlsx::save_atomic(&path, &sheetcore::Workbook::new_blank())
+                            .unwrap();
+                    }
+                    touch(&path);
+                    assert_eq!(load_thumbnail_rgba(&path).is_some(), has_thumbnail);
+                    std::fs::metadata(&path).unwrap().len()
+                };
+                let size = write(first);
+                worker.request(&ctx, &path, &mut thumbs);
+                worker.request(&ctx, &path, &mut thumbs);
+                assert_eq!(worker.submitted_count, 1);
+                let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while worker.ready_len() != 1 {
+                    worker.drain_decoded_without_upload();
+                    assert!(std::time::Instant::now() < limit);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                if !delayed {
+                    worker.poll_uploads(&ctx, &mut thumbs, 2);
+                    assert_eq!(thumbs[&path].is_some(), first);
+                    worker.request(&ctx, &path, &mut thumbs);
+                    assert_eq!(worker.submitted_count, 1);
+                }
+                let new_size = write(!first);
+                assert_ne!(size, new_size);
+                let item = crate::HomeRecentEntry {
+                    path: path.clone(),
+                    lower_haystack: String::new(),
+                    name: String::new(),
+                    short_dir: String::new(),
+                    size_txt: new_size.to_string(),
+                    modified_ms: None,
+                    pinned: false,
+                };
+                crate::app_state::prune_home_thumbs(&mut thumbs, &[item]);
+                let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    worker.request(&ctx, &path, &mut thumbs);
+                    worker.poll_uploads(&ctx, &mut thumbs, 2);
+                    if worker.in_flight_len() == 0
+                        && worker.ready_len() == 0
+                        && thumbs.contains_key(&path)
+                    {
+                        break;
+                    }
+                    assert!(std::time::Instant::now() < limit);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                assert_eq!(
+                    thumbs[&path].is_some(),
+                    !first,
+                    "ready not uploaded={delayed}"
+                );
+                assert_eq!(worker.submitted_count, 2);
+                worker.request(&ctx, &path, &mut thumbs);
+                assert_eq!(worker.submitted_count, 2);
+            }
+        }
     }
 }

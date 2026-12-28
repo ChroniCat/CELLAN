@@ -98,6 +98,22 @@ impl<T: Send + 'static> SplitJob<T> {
         self.ctl.cancel();
     }
 
+    /// The job itself is the ticket. Once cancelled it can never satisfy a
+    /// later request, even if the options have since gone back to their old value.
+    /// Keep polling the old channel before starting another worker.
+    pub(super) fn take_preview<K: PartialEq>(
+        slot: &mut Option<(K, Self)>,
+        wanted: Option<&K>,
+    ) -> Option<(K, Result<T, String>)> {
+        let (key, job) = slot.as_ref()?;
+        if Some(key) != wanted {
+            job.cancel();
+        }
+        let result = job.poll()?;
+        let (key, job) = slot.take()?;
+        (!job.ctl.is_cancelled()).then_some((key, result))
+    }
+
     /// 已经跑了一会儿，值得提示「正在统计」。
     pub(super) fn slow(&self) -> bool {
         self.since.elapsed() > BUSY_HINT_AFTER
@@ -132,12 +148,37 @@ struct Source {
     left_behind: Vec<&'static str>,
 }
 
-#[derive(Clone, PartialEq)]
-struct PlanKey {
+/// Source material used to resolve headings, display values and covered cells.
+/// Each lookup reads only the selected sheets' counters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SourceStamp {
     sheet: u64,
     revision: u64,
-    hidden_rows_rev: u64,
-    hidden_rows_user_rev: u64,
+    style: u64,
+    merges: u64,
+    hidden_rows: u64,
+    hidden_user: u64,
+    date_system: sheetcore::model::DateSystem,
+}
+
+impl SourceStamp {
+    pub(super) fn capture(book: &Workbook, sh: &Sheet) -> Self {
+        Self {
+            sheet: sh.identity,
+            revision: sh.cell_revision(),
+            style: sh.display_style_revision(),
+            merges: sh.merges_revision(),
+            hidden_rows: sh.hidden_rows.revision(),
+            hidden_user: sh.hidden_rows_user.revision(),
+            date_system: book.date_system,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct PlanKey {
+    stamp: SourceStamp,
+    recalc: bool,
     request: SplitRequest,
 }
 
@@ -156,7 +197,7 @@ struct Preview {
 pub(super) struct SplitPanel {
     pub source: u64,
     active: (u32, u32),
-    info: Option<((u64, u64, u64, u64, Option<Option<u32>>), Option<Source>)>,
+    info: Option<((SourceStamp, Option<Option<u32>>), Option<Source>)>,
     /// `None` 自动识别；`Some(None)` 没有表头
     pub header: Option<Option<u32>>,
     pub by_rows: bool,
@@ -174,6 +215,8 @@ pub(super) struct SplitPanel {
     pub template: String,
     search: String,
     pub selected: HashSet<String>,
+    /// Exclusions outlive filters which temporarily remove a group.
+    excluded: HashSet<String>,
     preview: Option<Preview>,
     planning: Option<(PlanKey, SplitJob<SplitPlan>)>,
     pub job: Option<SplitJob<SplitOutput>>,
@@ -250,6 +293,7 @@ impl SplitPanel {
             template: "{组名}".into(),
             search: String::new(),
             selected: HashSet::new(),
+            excluded: HashSet::new(),
             preview: None,
             planning: None,
             job: None,
@@ -275,13 +319,7 @@ impl SplitPanel {
             self.info = None;
             return;
         };
-        let stamp = (
-            sh.identity,
-            sh.cell_revision(),
-            sh.hidden_rows.revision(),
-            sh.hidden_rows_user.revision(),
-            self.header,
-        );
+        let stamp = (SourceStamp::capture(view.book, sh), self.header);
         if self.info.as_ref().is_some_and(|(old, _)| *old == stamp) {
             return;
         }
@@ -305,7 +343,7 @@ impl SplitPanel {
         });
         if let Some(source) = &source {
             let columns = &source.columns;
-            let fresh = self.info.as_ref().is_none_or(|((sheet, ..), _)| *sheet != sh.identity);
+            let fresh = self.info.as_ref().is_none_or(|((old, _), _)| old.sheet != sh.identity);
             self.keys.retain(|k| columns.iter().any(|c| c.col == k.col));
             if let (true, Some(first)) = (self.keys.is_empty(), columns.first()) {
                 self.keys.push(key_for(first));
@@ -325,10 +363,8 @@ impl SplitPanel {
         let source = self.source_info()?;
         let (_, sh) = view.sheet(self.source)?;
         Some(PlanKey {
-            sheet: sh.identity,
-            revision: sh.cell_revision(),
-            hidden_rows_rev: sh.hidden_rows.revision(),
-            hidden_rows_user_rev: sh.hidden_rows_user.revision(),
+            stamp: SourceStamp::capture(view.book, sh),
+            recalc: view.recalc,
             request: SplitRequest {
                 layout: source.layout,
                 by: if self.by_rows {
@@ -349,18 +385,10 @@ impl SplitPanel {
     /// 选项变了就在后台重新分组。同一时间只留一个统计线程，旧的先取消。
     pub(super) fn refresh_preview(&mut self, view: &SplitView<'_>) {
         let wanted = self.plan_key(view);
-        if let Some((key, job)) = &self.planning {
-            let Some(result) = job.poll() else {
-                if Some(key) != wanted.as_ref() {
-                    job.ctl.cancel();
-                }
-                return;
-            };
-            let key = key.clone();
-            self.planning = None;
-            if Some(&key) == wanted.as_ref() {
-                self.install_preview(key, result);
-            }
+        if let Some((key, result)) = SplitJob::take_preview(&mut self.planning, wanted.as_ref()) {
+            self.install_preview(key, result);
+        } else if self.planning.is_some() {
+            return;
         }
         let Some(key) = wanted else {
             self.preview = None;
@@ -386,16 +414,29 @@ impl SplitPanel {
     fn install_preview(&mut self, key: PlanKey, result: Result<SplitPlan, String>) {
         let rows = result.as_ref().map(group_rows).unwrap_or_default();
         // 只是数据或附加选项变化时，保留用户取消勾选的组。
-        let off: HashSet<String> = self
-            .preview
-            .take()
-            .filter(|old| old.key.sheet == key.sheet && old.key.request.by == key.request.by)
-            .map(|old| {
-                old.rows.into_iter().map(|r| r.key).filter(|k| !self.selected.contains(k)).collect()
-            })
-            .unwrap_or_default();
-        self.selected =
-            rows.iter().map(|r| &r.key).filter(|k| !off.contains(*k)).cloned().collect();
+        if let Some(old) = self.preview.take()
+            && old.key.stamp.sheet == key.stamp.sheet
+            && old.key.request.by == key.request.by
+        {
+            // Release retired labels when the underlying data is replaced.
+            // Changing only visibility or blank handling does not retire a key.
+            if old.key.stamp.revision != key.stamp.revision
+                || old.key.stamp.style != key.stamp.style
+            {
+                self.excluded.clear();
+            }
+            for row in old.rows {
+                if self.selected.contains(&row.key) {
+                    self.excluded.remove(&row.key);
+                } else {
+                    self.excluded.insert(row.key);
+                }
+            }
+        } else {
+            self.excluded.clear();
+        }
+        self.selected = rows.iter().map(|row| &row.key)
+            .filter(|key| !self.excluded.contains(*key)).cloned().collect();
         self.preview = Some(Preview { key, plan: result.map(Arc::new), rows });
     }
 
@@ -502,6 +543,25 @@ impl SplitPanel {
     }
 
     pub(super) fn show(&mut self, ctx: &egui::Context, view: &SplitView<'_>) -> SplitEvent {
+        self.refresh_source(view);
+        if self.job.is_none() {
+            self.refresh_preview(view);
+        }
+        if self.planning.is_some() {
+            ctx.request_repaint_after(POLL);
+        }
+
+        let mut open = true;
+        let mut event = SplitEvent::None;
+        ui_kit::window(ctx, pick("拆分工作表", "Split Worksheet"), 560.0)
+            .id_salt("sheet_split")
+            .scrollable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                event = self.body(ui, view);
+            });
+        // Stop and Esc in this frame precede adoption of the worker's result.
         let mut landed = None;
         if let Some(job) = &self.job {
             match job.poll() {
@@ -523,28 +583,11 @@ impl SplitPanel {
         if let Some(SplitOutput::Files { count, folder }) = &landed {
             self.finished = Some((*count, folder.clone()));
         }
-        self.refresh_source(view);
-        if self.job.is_none() {
-            self.refresh_preview(view);
-        }
-        if self.planning.is_some() {
-            ctx.request_repaint_after(POLL);
-        }
-
-        let mut open = true;
-        let mut event = SplitEvent::None;
-        ui_kit::window(ctx, pick("拆分工作表", "Split Worksheet"), 560.0)
-            .id_salt("sheet_split")
-            .scrollable(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                event = self.body(ui, view);
-            });
         match landed {
-            // 结果落地的这一帧照常画完弹窗，不闪烁。
+            // Completed file I/O cannot be undone by closing the progress window.
+            Some(output @ SplitOutput::Files { .. }) => SplitEvent::Commit(output),
+            _ if !open || matches!(event, SplitEvent::Close) => SplitEvent::Close,
             Some(output) => SplitEvent::Commit(output),
-            None if !open => SplitEvent::Close,
             None => event,
         }
     }
@@ -1068,13 +1111,10 @@ pub(super) fn column_caption(c: &SplitColumn) -> String {
 /// 每组一个不重复的键。文字完全相同的两组（如真正的「空白」和空单元格）也能分别勾选。
 fn group_rows(plan: &SplitPlan) -> Vec<GroupRow> {
     let by_rows = matches!(plan.request.by, SplitBy::Rows(_));
-    let mut seen = std::collections::HashMap::<&str, usize>::new();
     plan.groups
         .iter()
         .map(|g| {
-            let n = seen.entry(g.label.as_str()).or_default();
-            *n += 1;
-            let key = if *n == 1 { g.label.clone() } else { format!("{}\u{1}{n}", g.label) };
+            let key = g.selection_key().to_owned();
             let caption = match (by_rows, is_en()) {
                 (true, false) => format!("第 {} 份（{} 行）", g.label, g.rows()),
                 (true, true) => format!("Part {} ({} rows)", g.label, g.rows()),
@@ -1205,6 +1245,396 @@ impl SplitWork {
                     rows,
                 })
             }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn preview_aba_retries_cancelled_split_once() {
+    let _env = crate::test_env::TestEnv::new("qvsplit");
+    let _display_guard = _env.chinese_controls();
+
+    use super::split_tests::fill;
+    let ctx = eframe::egui::Context::default();
+    let mut a = crate::SheetApp::new_with_context(&ctx, None);
+    a.workspace.show_start = false;
+    a.workspace.has_open_workbook = true;
+    a.app.autosave = false;
+    a.doc.collab.auto_share = false;
+    fill(
+        a.wb.sheet_mut(0),
+        0,
+        &[&["部门", "金额"], &["甲", "10"], &["乙", "20"]],
+    );
+    a.wb.sheet_mut(0).hidden_rows.insert(1);
+    let v = a.split_view();
+    let mut p = SplitPanel::new(a.wb.sheet(0).identity, (0, 0), None);
+    p.refresh_source(&v);
+    let key = p.plan_key(&v).unwrap();
+    let req = key.request.clone();
+    let book = v.book.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let job = SplitJob::spawn(move |ctl| {
+        rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap();
+        let (book, sheet) = sheet_split::prepare_source(book, 0, false);
+        sheet_split::plan_split(&sheet, &book.styles, book.date_system, &req, ctl)
+    });
+    p.planning = Some((key, job));
+    p.visible_only = true;
+    p.refresh_preview(&v);
+    p.visible_only = false;
+    p.refresh_preview(&v);
+    tx.send(()).unwrap();
+    p.settle(&v);
+    for _ in 0..12 {
+        p.refresh_preview(&v);
+    }
+
+    assert!(p.preview.as_ref().unwrap().plan.is_ok());
+    assert!(p.planning.is_none());
+    assert_eq!(p.group_keys().len(), 2);
+    let stable = p.work_counts();
+    for _ in 0..12 {
+        p.refresh_preview(&v);
+    }
+    assert_eq!(
+        p.work_counts(),
+        stable,
+        "repaint must not start the same plan twice"
+    );
+    assert!(p.planning.is_none());
+    p.visible_only = true;
+    p.settle(&v);
+    assert_eq!(p.group_keys().len(), 1);
+    p.visible_only = false;
+    p.settle(&v);
+    assert_eq!(p.group_keys().len(), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn split_user_exclusion_survives_visible_only_roundtrip() {
+    let _env = crate::test_env::TestEnv::new("qvsplit");
+    let _display_guard = _env.chinese_controls();
+
+    use super::split_tests::fill;
+    let ctx = eframe::egui::Context::default();
+    let mut a = crate::SheetApp::new_with_context(&ctx, None);
+    a.workspace.show_start = false;
+    a.workspace.has_open_workbook = true;
+    a.app.autosave = false;
+    a.doc.collab.auto_share = false;
+    fill(
+        a.wb.sheet_mut(0),
+        0,
+        &[&["部门", "金额"], &["甲", "10"], &["乙", "20"]],
+    );
+    a.wb.sheet_mut(0).hidden_rows.insert(1);
+    let v = a.split_view();
+    for mode in ["nochange", "toggle"] {
+        let mut p = SplitPanel::new(a.wb.sheet(0).identity, (0, 0), None);
+        p.settle(&v);
+        let keys = p.group_keys();
+        let off = keys[0].clone();
+        p.selected.remove(&off);
+        println!("{mode} keys={keys:?} off={off} selected={:?}", p.selected);
+        if mode == "toggle" {
+            p.visible_only = true;
+            p.settle(&v);
+            println!(
+                "{mode} only visible keys={:?} selected={:?}",
+                p.group_keys(),
+                p.selected
+            );
+            p.visible_only = false;
+            p.settle(&v);
+        }
+        let active = p.selected.contains(&off);
+        p.start(&v).unwrap();
+        let SplitOutput::Sheets { sheets, .. } = p.job.take().unwrap().wait().unwrap() else {
+            panic!()
+        };
+
+        assert!(!active);
+        assert_eq!(sheets.len(), 1);
+        assert_eq!(sheets[0].name, "乙");
+        assert_eq!(sheets[0].value(1, 1), sheetcore::Value::Number(20.));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn split_excluded_literal_blank_is_distinct_from_missing_cell() {
+    let env = crate::test_env::TestEnv::new("preview-retry");
+    let _display_guard = env.chinese_controls();
+
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = eframe::egui::Context::default();
+    let mk = || {
+        let mut a = crate::SheetApp::new_with_context(&ctx, None);
+        a.workspace.detached_canvas = false;
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a
+    };
+    use sheetcore::Value;
+
+    use super::split_tests::fill;
+    for literal in ["空白", "乙"] {
+        let mut a = mk();
+        fill(
+            a.wb.sheet_mut(0),
+            0,
+            &[
+                &["部门", "金额"],
+                &["", "10"],
+                &[literal, "20"],
+                &["甲", "30"],
+            ],
+        );
+        let mut p = SplitPanel::new(a.wb.sheet(0).identity, (0, 0), None);
+        p.settle(&a.split_view());
+        let keys = p.group_keys();
+        let off = keys[1].clone();
+        p.selected.remove(&off);
+        p.blanks = BlankKeys::Skip;
+        p.settle(&a.split_view());
+        p.start(&a.split_view()).unwrap();
+        let SplitOutput::Sheets { sheets, .. } = p.job.take().unwrap().wait().unwrap() else {
+            panic!()
+        };
+        assert_eq!(sheets.len(), 1, "{literal}");
+        assert_eq!(sheets[0].name, "甲");
+        assert_eq!(sheets[0].value(1, 1), Value::Number(30.));
+        assert_eq!(sheets[0].value(2, 1), Value::Empty);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn split_rechecks_unmerge_without_rescanning_an_unrelated_tab() {
+    let env = crate::test_env::TestEnv::new("preview-retry");
+    let _display_guard = env.chinese_controls();
+
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = eframe::egui::Context::default();
+    let mk = || {
+        let mut a = crate::SheetApp::new_with_context(&ctx, None);
+        a.workspace.detached_canvas = false;
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a
+    };
+    use sheetcore::{Cell, Value};
+
+    use super::split_tests::fill;
+    for change in ["unchanged", "unmerge", "unrelated"] {
+        let mut a = mk();
+        fill(
+            a.wb.sheet_mut(0),
+            0,
+            &[&["部门", "金额"], &["甲", "1"], &["", "2"], &["乙", "3"]],
+        );
+        a.wb.sheet_mut(0).merge_range(1, 0, 2, 0);
+        a.wb.sheets.push(sheetcore::Sheet::new("Unrelated"));
+        let mut p = SplitPanel::new(a.wb.sheet(0).identity, (0, 0), None);
+        p.settle(&a.split_view());
+        assert_eq!(p.blocker(&a.split_view()).unwrap(), 2);
+        let old = p.work_counts();
+        if change == "unmerge" {
+            a.wb.sheet_mut(0).unmerge_range(1, 0, 2, 0);
+            let initial = (a.undo.depth(), a.wb.dirty, a.wb.sheets.len());
+            assert!(
+                a.start_split(&mut p).is_err(),
+                "must not generate a stale group"
+            );
+            assert!(p.job.is_none());
+            assert_eq!((a.undo.depth(), a.wb.dirty, a.wb.sheets.len()), initial);
+        }
+        if change == "unrelated" {
+            a.wb.sheet_mut(1).set(
+                1,
+                1,
+                Cell {
+                    value: Value::Number(45.),
+                    formula: None,
+                },
+            );
+        }
+        p.settle(&a.split_view());
+        let current = p.work_counts();
+        if change == "unmerge" {
+            assert_eq!(current.1, old.1 + 1);
+        } else {
+            assert_eq!(current, old);
+        }
+        let expect = if change == "unmerge" { 3 } else { 2 };
+        assert_eq!(p.blocker(&a.split_view()).unwrap(), expect);
+        let history = a.undo.depth();
+        a.start_split(&mut p).unwrap();
+        let result = p.job.take().unwrap().wait().unwrap();
+        a.commit_split(a.doc_uid, result).unwrap();
+        assert_eq!(a.undo.depth().0, history.0 + 1);
+        assert_eq!(a.wb.sheets.len(), 2 + expect);
+        let amounts = |w: &sheetcore::Workbook| {
+            let mut out = w
+                .sheets
+                .iter()
+                .skip(2)
+                .map(|s| (s.name.clone(), s.value(1, 1), s.value(2, 1)))
+                .collect::<Vec<_>>();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        };
+        let rows = amounts(&a.wb);
+        let find = |name: &str| rows.iter().find(|r| r.0 == name).unwrap().clone();
+        assert_eq!(find("甲").1, Value::Number(1.));
+        assert_eq!(find("乙").1, Value::Number(3.));
+        if change == "unmerge" {
+            assert_eq!(find("甲").2, Value::Empty);
+            assert_eq!(find("空白").1, Value::Number(2.));
+        } else {
+            assert_eq!(find("甲").2, Value::Number(2.));
+        }
+        a.do_undo(false);
+        assert_eq!(a.wb.sheets.len(), 2);
+        a.do_undo(true);
+        assert_eq!(amounts(&a.wb), rows);
+        let path = env.path(&format!("{change}.xlsx"));
+        sheetcore::xlsx::save(&path, &a.wb).unwrap();
+        assert_eq!(amounts(&sheetcore::xlsx::load(&path).unwrap()), rows);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn split_escape_has_priority_over_a_simultaneously_delivered_plan() {
+    let _e = crate::test_env::TestEnv::new("qhesc");
+    let _display_guard = _e.chinese_controls();
+
+    _e.sc("SC_AUTO_SHARE", "0");
+    for mode in ["early", "completed", "same_frame", "post_commit"] {
+        let ready = mode != "early";
+        let escape = matches!(mode, "early" | "same_frame");
+        let ctx = eframe::egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mk = || {
+            let mut p = crate::ui_prefs::UiPrefs::default();
+            p.user_name = "synthetic".into();
+            let mut app = crate::SheetApp::new_with_prefs(&ctx, None, Some(p));
+            app.workspace.detached_canvas = false;
+            app
+        };
+
+        let mut a = mk();
+        let mut p = SplitPanel::new(a.wb.sheet(0).identity, (0, 0), None);
+        let (tx, rx) = mpsc::channel();
+        p.job = Some(SplitJob {
+            ctl: Arc::new(SplitControl::default()),
+            rx,
+            since: Instant::now(),
+        });
+        let mut result = "none";
+        let baseline = a.undo.depth();
+        let initial_dirty = a.wb.dirty;
+        let mut clicks = 0;
+        for frame in 0..4 {
+            if frame == 3 && ready {
+                tx.send(Ok(SplitOutput::Sheets {
+                    sheets: vec![Sheet::new("Output")],
+                    styles: a.wb.styles.clone(),
+                    images: Default::default(),
+                    rows: 1,
+                }))
+                .ok()
+                .unwrap();
+            }
+            let events = if frame == 3 && escape {
+                vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut seen = false;
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    time: Some(frame as f64 * 0.1),
+                    ..Default::default()
+                },
+                |ctx| {
+                    if seen {
+                        return;
+                    }
+                    seen = true;
+                    match p.show(ctx, &a.split_view()) {
+                        SplitEvent::Close => result = "close",
+                        SplitEvent::Commit(out) => {
+                            clicks += 1;
+                            result = if a.commit_split(a.doc_uid, out).is_ok() {
+                                "commit"
+                            } else {
+                                "rejected"
+                            }
+                        }
+                        _ => {}
+                    }
+                },
+            );
+        }
+
+        if mode == "post_commit" {
+            // A later close cannot retroactively roll back last frame's commit.
+            let ev = egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![ev],
+                    time: Some(0.4),
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(&mut *a, ctx, &mut frame),
+            );
+        }
+        if escape {
+            assert_eq!((result, clicks), ("close", 0));
+            assert_eq!(
+                (a.wb.sheets.len(), a.undo.depth(), a.wb.dirty),
+                (1, baseline, initial_dirty)
+            );
+        } else {
+            assert_eq!((result, clicks), ("commit", 1));
+            assert_eq!(
+                (a.wb.sheets.len(), a.undo.depth()),
+                (2, (baseline.0 + 1, 0))
+            );
+            assert_eq!(a.wb.sheet(1).name, "Output");
+            let path = _e.path(&format!("split-{mode}.xlsx"));
+            sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+            assert_eq!(
+                sheetcore::xlsx::load(&path).unwrap().sheet(1).name,
+                "Output"
+            );
+            a.do_undo(false);
+            assert_eq!(a.wb.sheets.len(), 1);
+            a.do_undo(true);
+            assert_eq!(a.wb.sheets.len(), 2);
         }
     }
 }

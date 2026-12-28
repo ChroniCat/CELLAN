@@ -99,16 +99,20 @@ impl WorkerZipReader {
     }
 }
 
+type DecodeTicket = (String, u64);
+type DecodeResult = (DecodeTicket, Option<egui::ColorImage>);
+
 enum ImgDecodeJob {
     ZipPart {
-        key: String,
+        key: DecodeTicket,
+        doc_uid: u64,
         wb_path: PathBuf,
         part: String,
         max_dim: u32,
         wake: egui::Context,
     },
     MemBytes {
-        key: String,
+        key: DecodeTicket,
         bytes: std::sync::Arc<Vec<u8>>,
         max_dim: u32,
         wake: egui::Context,
@@ -128,9 +132,12 @@ pub(super) struct ImgCache {
     entry_docs: HashMap<String, Vec<u64>>,
     bytes_used: usize,
     lru: std::collections::VecDeque<String>,
-    in_flight: std::collections::HashSet<String>,
+    in_flight: HashMap<String, u64>,
+    next_ticket: u64,
+    // A weak handle identifies an in-memory asset without retaining its pixel bytes.
+    memory_assets: HashMap<String, std::sync::Weak<Vec<u8>>>,
     job_tx: Option<ImgJobSender>,
-    done_rx: Option<std::sync::mpsc::Receiver<(String, Option<egui::ColorImage>)>>,
+    done_rx: Option<std::sync::mpsc::Receiver<DecodeResult>>,
 }
 
 impl Drop for ImgCache {
@@ -189,7 +196,7 @@ impl ImgCache {
                 std::sync::Mutex::new(ImgJobQueue::default()),
                 std::sync::Condvar::new(),
             ));
-            let (dtx, drx) = std::sync::mpsc::channel::<(String, Option<egui::ColorImage>)>();
+            let (dtx, drx) = std::sync::mpsc::channel::<DecodeResult>();
             let workers = std::thread::available_parallelism()
                 .map(|n| n.get().clamp(2, 4))
                 .unwrap_or(4);
@@ -200,6 +207,7 @@ impl ImgCache {
                     .name(format!("cellan-img-{idx}"))
                     .spawn(move || {
                         let mut zip_reader = WorkerZipReader::default();
+                        let mut zip_owner = None;
                         loop {
                             let job = {
                                 let (lock, cvar) = &*shared_c;
@@ -237,11 +245,16 @@ impl ImgCache {
                             let (key, img, wake) = match job {
                                 ImgDecodeJob::ZipPart {
                                     key,
+                                    doc_uid,
                                     wb_path,
                                     part,
                                     max_dim,
                                     wake,
                                 } => {
+                                    if zip_owner != Some(doc_uid) {
+                                        zip_reader.drop_handle();
+                                        zip_owner = Some(doc_uid);
+                                    }
                                     let decoded = zip_reader
                                         .read_part(&wb_path, &part)
                                         .and_then(|bytes| Self::decode_color_image(&bytes, max_dim));
@@ -300,6 +313,7 @@ impl ImgCache {
                 if let Some(evict) = self.lru.pop_front() {
                     self.entries.remove(&evict);
                     self.entry_docs.remove(&evict);
+                    self.memory_assets.remove(&evict);
                     if let Some(b) = self.entry_bytes.remove(&evict) {
                         self.bytes_used = self.bytes_used.saturating_sub(b);
                     }
@@ -345,6 +359,7 @@ impl ImgCache {
         self.lru.retain(|k| !evict_set.contains(k.as_str()));
         for key in &evicted {
             self.entries.remove(key);
+            self.memory_assets.remove(key);
             self.in_flight.remove(key);
             if let Some(b) = self.entry_bytes.remove(key) {
                 self.bytes_used = self.bytes_used.saturating_sub(b);
@@ -352,21 +367,28 @@ impl ImgCache {
         }
     }
 
-    pub(super) fn poll(&mut self, ctx: &egui::Context) {
-        if self.in_flight.is_empty() {
-            return;
+    fn begin_decode(&mut self, key: &str) -> Option<DecodeTicket> {
+        if self.in_flight.contains_key(key) {
+            return None;
         }
+        self.next_ticket = self.next_ticket.wrapping_add(1);
+        self.in_flight.insert(key.to_owned(), self.next_ticket);
+        Some((key.to_owned(), self.next_ticket))
+    }
+
+    pub(super) fn poll(&mut self, ctx: &egui::Context) {
         let mut ready = Vec::new();
         if let Some(rx) = &self.done_rx {
             while let Ok(item) = rx.try_recv() {
                 ready.push(item);
             }
         }
-        for (key, img) in ready {
-            if !self.in_flight.remove(&key) {
-                // Document was closed while decoding in background; drop decoded pixels immediately.
+        for ((key, ticket), img) in ready {
+            if self.in_flight.get(&key) != Some(&ticket) {
+                // A retired request cannot consume a newer request for the same path/key.
                 continue;
             }
+            self.in_flight.remove(&key);
             let tex = img.map(|color| {
                 ctx.load_texture(key.clone(), color, egui::TextureOptions::LINEAR)
             });
@@ -397,6 +419,7 @@ impl ImgCache {
             return ImgTexState::Failed;
         };
         if sync_now {
+            self.in_flight.remove(key);
             let loaded = sheetcore::pic::read_part(path, part)
                 .and_then(|bytes| Self::decode_color_image(&bytes, max_dim))
                 .map(|color| ctx.load_texture(key.to_owned(), color, egui::TextureOptions::LINEAR));
@@ -406,10 +429,11 @@ impl ImgCache {
                 None => ImgTexState::Failed,
             };
         }
-        if self.in_flight.insert(key.to_owned()) {
+        if let Some(ticket) = self.begin_decode(key) {
             let tx = self.ensure_worker();
-            let _ = tx.send(ImgDecodeJob::ZipPart {
-                key: key.to_owned(),
+            tx.send(ImgDecodeJob::ZipPart {
+                key: ticket,
+                doc_uid,
                 wb_path: path.to_path_buf(),
                 part: part.to_owned(),
                 max_dim,
@@ -437,6 +461,7 @@ impl ImgCache {
             };
         }
         if sync_now {
+            self.in_flight.remove(key);
             let loaded = Self::decode_color_image(bytes, max_dim)
                 .map(|color| ctx.load_texture(key.to_owned(), color, egui::TextureOptions::LINEAR));
             self.insert_lru(key.to_owned(), loaded.clone());
@@ -445,10 +470,10 @@ impl ImgCache {
                 None => ImgTexState::Failed,
             };
         }
-        if self.in_flight.insert(key.to_owned()) {
+        if let Some(ticket) = self.begin_decode(key) {
             let tx = self.ensure_worker();
-            let _ = tx.send(ImgDecodeJob::MemBytes {
-                key: key.to_owned(),
+            tx.send(ImgDecodeJob::MemBytes {
+                key: ticket,
                 bytes: bytes.clone(),
                 max_dim,
                 wake: ctx.clone(),
@@ -505,8 +530,9 @@ impl SheetApp {
     ) -> ImgTexState {
         let doc_uid = self.doc_uid;
         let path = self.wb.path.clone();
+        let key = format!("zip/{doc_uid}/{key}");
         self.caches.img_cache
-            .get_or_request_part(doc_uid, key, path.as_deref(), part, max_dim, sync_now, ctx)
+            .get_or_request_part(doc_uid, &key, path.as_deref(), part, max_dim, sync_now, ctx)
     }
 
     /// 内存字节的图片纹理（新插入、尚未保存；多线程按需降采样 + 显存预算 LRU）
@@ -519,8 +545,28 @@ impl SheetApp {
         ctx: &egui::Context,
     ) -> ImgTexState {
         let doc_uid = self.doc_uid;
-        self.caches.img_cache
-            .get_or_request_mem(doc_uid, key, bytes, max_dim, sync_now, ctx)
+        let cache = &mut self.caches.img_cache;
+        // A collaboration content digest can be shared across workbooks. Plain part
+        // names and lengths are only hints, even after undo within the same tab.
+        let owned;
+        let key = if key.starts_with("media#") {
+            key
+        } else {
+            owned = format!("mem/{doc_uid}/{key}");
+            let handle = std::sync::Arc::downgrade(bytes);
+            if !cache.memory_assets.get(&owned).is_some_and(|old| old.ptr_eq(&handle)) {
+                if cache.memory_assets.insert(owned.clone(), handle).is_some() {
+                    cache.entries.remove(&owned);
+                    cache.in_flight.remove(&owned);
+                    cache.lru.retain(|entry| entry != &owned);
+                    if let Some(n) = cache.entry_bytes.remove(&owned) {
+                        cache.bytes_used = cache.bytes_used.saturating_sub(n);
+                    }
+                }
+            }
+            &owned
+        };
+        cache.get_or_request_mem(doc_uid, key, bytes, max_dim, sync_now, ctx)
     }
 }
 
@@ -611,12 +657,12 @@ mod img_cache_tests {
 
         cache.tag_doc("doc2_only", 2);
         cache.insert_lru("doc2_only".into(), None);
-        cache.in_flight.insert("doc1_inflight".into());
+        cache.begin_decode("doc1_inflight").unwrap();
         cache.tag_doc("doc1_inflight", 1);
 
         cache.forget_document(1);
         assert!(!cache.entries.contains_key("doc1_only"));
-        assert!(!cache.in_flight.contains("doc1_inflight"));
+        assert!(!cache.in_flight.contains_key("doc1_inflight"));
         assert!(cache.entries.contains_key("shared_key"));
         assert!(cache.entries.contains_key("doc2_only"));
         assert_eq!(cache.bytes_used, 2048);
@@ -730,5 +776,484 @@ mod img_cache_tests {
                 "orientation {orient} must keep W/H"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod texture_receipts {
+    use super::SheetApp;
+    use crate::test_env::TestEnv;
+    use eframe::egui::{self, Context, Event, Key, Modifiers, Pos2, Rect, TextureId};
+    use sheetcore::{model::Workbook, xlsx};
+    use std::{
+        collections::HashMap,
+        path::Path,
+        time::{Duration, Instant},
+    };
+
+    fn color(rgb: [u8; 3]) -> char {
+        match rgb {
+            [255, 0, 0] => 'R',
+            [0, 0, 255] => 'B',
+            _ => '?',
+        }
+    }
+
+    fn pixel(bytes: &[u8]) -> char {
+        color(
+            image::load_from_memory(bytes)
+                .unwrap()
+                .to_rgb8()
+                .get_pixel(0, 0)
+                .0,
+        )
+    }
+
+    fn image(red: bool) -> Vec<u8> {
+        let rgb = if red { [255, 0, 0] } else { [0, 0, 255] };
+        let mut dst = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(136, 108, image::Rgb(rgb))
+            .write_to(&mut dst, image::ImageFormat::Png)
+            .unwrap();
+        // 用标准 tEXt 分块使红、蓝两张合法 PNG 均为 44,240 字节。
+        let mut bytes = dst.into_inner();
+        let iend = bytes.split_off(bytes.len() - 12);
+        assert_eq!(&iend[4..8], b"IEND");
+        let size = 44_240 - bytes.len() - iend.len() - 12;
+        bytes.extend((size as u32).to_be_bytes());
+        let first = bytes.len();
+        bytes.extend_from_slice(b"tEXtNote\0");
+        bytes.resize(first + 4 + size, b'a');
+        let mut crc = u32::MAX;
+        for b in &bytes[first..] {
+            crc ^= u32::from(*b);
+            for _ in 0..8 {
+                crc = if crc & 1 == 0 {
+                    crc >> 1
+                } else {
+                    (crc >> 1) ^ 0xedb88320
+                };
+            }
+        }
+        bytes.extend((!crc).to_be_bytes());
+        bytes.extend(iend);
+        assert_eq!(bytes.len(), 44_240);
+        assert_eq!(pixel(&bytes), color(rgb));
+        bytes
+    }
+
+    fn files(a: &Path, b: &Path, reverse: bool) -> (Vec<u8>, Vec<u8>) {
+        let first = image(!reverse);
+        let second = image(reverse);
+        let mut w = Workbook::new_blank();
+        let part = sheetcore::pic_write::memory_part(&first, "png");
+        w.sheet_mut(0).pictures.push(sheetcore::pic::Picture {
+            rect: (0, 0, 5, 1),
+            name: "Icon".into(),
+            ext: "png".into(),
+            part: part.clone(),
+            data: Some(std::sync::Arc::new(first.clone())),
+            ..Default::default()
+        });
+        w.sheet_mut(0).pictures_dirty = true;
+        xlsx::save_atomic(a, &w).unwrap();
+        std::fs::copy(a, b).unwrap();
+        sheetcore::patch::rewrite_zip_where(b, |n| n == part, |_, _| second.clone()).unwrap();
+        for (path, expected) in [(a, &first), (b, &second)] {
+            let opened = xlsx::load(path).unwrap();
+            assert_eq!(opened.sheet(0).pictures[0].part, part);
+            assert_eq!(&raw(&opened), expected);
+        }
+        (first, second)
+    }
+
+    fn raw(w: &Workbook) -> Vec<u8> {
+        assert_eq!(w.sheet(0).pictures.len(), 1);
+        w.read_picture_bytes(&w.sheet(0).pictures[0]).unwrap()
+    }
+    struct Ui {
+        a: Box<SheetApp>,
+        ctx: Context,
+        size: egui::Vec2,
+        labels: Vec<(String, Pos2)>,
+        tex: HashMap<TextureId, char>,
+        draw: Vec<(TextureId, char, Rect)>,
+        saved: bool,
+        deleted: bool,
+    }
+    impl Ui {
+        fn new(width: f32, height: f32) -> Self {
+            let ctx = Context::default();
+            crate::install_fonts(&ctx);
+            crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+            let mut a = SheetApp::new_with_context(&ctx, None);
+            a.app.prefs.lang = crate::i18n::AppLang::ZhCn as u8;
+            a.app.autosave = false;
+            a.app.prefs.autorecover = false;
+            a.app.prefs.local_history = false;
+            a.app.prefs.backup_enabled = false;
+            a.doc.collab.auto_share = false;
+            a.app.prefs.name_onboarded = true;
+            Self {
+                a,
+                ctx,
+                size: egui::vec2(width, height),
+                labels: vec![],
+                tex: Default::default(),
+                draw: vec![],
+                saved: false,
+                deleted: false,
+            }
+        }
+        fn frame(&mut self, events: Vec<Event>) {
+            self.frame_drop(events, None);
+        }
+        fn frame_drop(&mut self, events: Vec<Event>, file: Option<&Path>) {
+            let modifiers = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::Key { modifiers, .. } => Some(*modifiers),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let dropped_files = file
+                .map(|f| {
+                    vec![egui::DroppedFile {
+                        path: Some(f.to_path_buf()),
+                        ..Default::default()
+                    }]
+                })
+                .unwrap_or_default();
+            let input = egui::RawInput {
+                dropped_files,
+                events,
+                modifiers,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            let out = self.ctx.run(input, |ctx| {
+                eframe::App::update(&mut *self.a, ctx, &mut frame)
+            });
+            for (id, d) in &out.textures_delta.set {
+                if *id != TextureId::default()
+                    && let egui::ImageData::Color(img) = &d.image
+                    && let Some(first) = img.pixels.first()
+                {
+                    let [r, g, b, _] = first.to_array();
+                    let c = color([r, g, b]);
+                    if c != '?' {
+                        assert!(img.pixels.iter().all(|p| p == first));
+                        self.tex.insert(*id, c);
+                    }
+                }
+            }
+            fn collect(s: &egui::Shape, clip: Rect, ui: &mut Ui) {
+                match s {
+                    egui::Shape::Text(t) => {
+                        let p = t.galley.rect.translate(t.pos.to_vec2()).center();
+                        if clip.contains(p) {
+                            let label = t.galley.text().to_string();
+                            ui.saved |= label == "已保存";
+                            ui.deleted |= label == "已删除图片";
+                            ui.labels.push((label, p));
+                        }
+                    }
+                    egui::Shape::Mesh(m) if clip.contains(m.calc_bounds().center()) => {
+                        if let Some(c) = ui.tex.get(&m.texture_id) {
+                            ui.draw.push((m.texture_id, *c, m.calc_bounds()));
+                        }
+                    }
+                    egui::Shape::Vec(v) => {
+                        for x in v {
+                            collect(x, clip, ui)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.draw.clear();
+            self.labels.clear();
+            for s in out.shapes {
+                collect(&s.shape, s.clip_rect, self);
+            }
+            assert!(self.a.net.is_none());
+        }
+        fn still(&mut self, n: usize) {
+            for _ in 0..n {
+                self.frame(vec![]);
+                std::thread::sleep(Duration::from_millis(6));
+            }
+        }
+        fn until(&mut self, step: &str, p: impl Fn(&Self) -> bool) {
+            let t = Instant::now();
+            let mut n = 0;
+            while n < 4 {
+                self.still(1);
+                if p(self)
+                    && !self.a.tasks.busy
+                    && !self.a.tasks.recalc_pending()
+                    && !self.a.has_pending_save()
+                    && self.a.caches.img_cache.in_flight.is_empty()
+                {
+                    n += 1;
+                } else {
+                    n = 0;
+                }
+                assert!(
+                    t.elapsed().as_secs() < 8,
+                    "step={step} pictures={} draw={:?} viewer={} selected={:?}",
+                    self.a.wb.sheet(0).pictures.len(),
+                    self.draw,
+                    self.has_viewer(),
+                    self.a.interaction.selected_picture()
+                );
+            }
+        }
+        fn open(&mut self, path: &Path, second_tab: bool) {
+            self.still(4);
+            self.frame_drop(
+                vec![Event::PointerMoved(egui::pos2(320., 300.))],
+                Some(path),
+            );
+            let t = Instant::now();
+            while self.a.wb.path.as_deref() != Some(path)
+                || self.a.tasks.open_rx.is_some()
+                || (self.draw.is_empty() && self.a.caches.img_cache.in_flight.is_empty())
+            {
+                self.still(1);
+                assert!(t.elapsed().as_secs() < 8, "first image after file drop");
+            }
+            assert_eq!(self.a.wb.path.as_deref(), Some(path));
+            assert!(!self.a.wb.dirty);
+            assert_eq!(self.a.workspace.active_tab, if second_tab { 1 } else { 0 });
+        }
+        fn pos(&self, s: &str) -> Option<Pos2> {
+            self.labels
+                .iter()
+                .rev()
+                .find(|(x, _)| x == s)
+                .map(|(_, p)| *p)
+        }
+        fn point(&mut self, pos: Pos2) {
+            self.frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+            }
+            self.frame(vec![Event::PointerGone]);
+        }
+        fn key(&mut self, key: Key, ctrl: bool) -> bool {
+            let mut saving = false;
+            for pressed in [true, false] {
+                self.frame(vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers {
+                        ctrl,
+                        command: ctrl,
+                        ..Default::default()
+                    },
+                }]);
+                saving |= self.a.has_pending_save();
+            }
+            saving
+        }
+        fn cell(&self, r: u32, c: u32) -> Pos2 {
+            let snap = self.a.interaction.last_grid_hit.as_ref().unwrap();
+            let (cols, rows) = self.a.view_axes();
+            snap.rect.min
+                + snap.header
+                + egui::vec2(
+                    cols.pos(c) + cols.size(c) * 0.5,
+                    rows.pos(r) + rows.size(r) * 0.5,
+                )
+                - self.a.doc.view.scroll
+        }
+        fn grid(&mut self) -> char {
+            self.until("grid", |x| !x.has_viewer() && x.draw.len() == 1);
+            self.draw[0].1
+        }
+        fn select(&mut self) {
+            self.grid();
+            if self.a.interaction.selected_picture() != Some(0) {
+                self.point(self.draw[0].2.center());
+            }
+            self.until("toolbar", |x| {
+                x.pos("查看大图").is_some() && x.a.interaction.selected_picture() == Some(0)
+            });
+        }
+        fn has_viewer(&self) -> bool {
+            self.a.dialogs.data.image_viewer.is_some()
+        }
+        fn undo(&mut self) {
+            assert!(self.a.wb.sheet(0).pictures[0].data.is_none());
+            self.select();
+            self.deleted = false;
+            self.key(Key::Delete, false);
+            self.until("del", |x| {
+                x.a.wb.sheet(0).pictures.is_empty() && x.draw.is_empty()
+            });
+            self.key(Key::Z, true);
+            self.grid();
+            assert!(self.a.wb.sheet(0).pictures[0].data.is_some());
+        }
+
+        fn look(&mut self, expected: &[u8]) {
+            assert_eq!(raw(&self.a.wb), expected);
+            assert_eq!(self.grid(), pixel(expected));
+            self.select();
+            self.point(self.pos("查看大图").unwrap());
+            for key in [None, Some(Key::Num1), Some(Key::Num0)] {
+                if let Some(k) = key {
+                    self.key(k, false);
+                }
+                self.until("viewer", |v| v.has_viewer() && v.draw.len() == 2);
+                assert_eq!(
+                    self.a.dialogs.data.image_viewer.as_ref().unwrap().doc_uid,
+                    self.a.doc_uid
+                );
+                assert!(
+                    self.draw.iter().all(|(_, c, _)| *c == pixel(expected)),
+                    "{:?}",
+                    self.draw
+                );
+            }
+            self.key(Key::Escape, false);
+            assert_eq!(self.grid(), pixel(expected));
+        }
+
+        fn export(&mut self, path: &Path, folder: &Path, src: &[u8]) {
+            std::fs::create_dir(folder).unwrap();
+            self.a.ribbon_action("ExportSheetImages", &self.ctx);
+            let d = self.a.dialogs.data.batch_image_tools.as_mut().unwrap();
+            d.set_export_folder(folder.to_path_buf());
+            d.export_opts.naming_cols = vec![];
+            assert_eq!(
+                d.export_opts.scope,
+                sheetcore::image_batch::ExportScope::CurrentSheet
+            );
+            assert_eq!(
+                d.export_opts.format,
+                sheetcore::image_batch::ExportFormat::Original
+            );
+            self.until("export dialog", |x| x.pos("导出 1 张图片").is_some());
+            self.point(self.pos("导出 1 张图片").unwrap());
+            self.until("exported", |x| {
+                x.labels.iter().any(|(s, _)| s.starts_with("成功导出"))
+            });
+            let files = std::fs::read_dir(folder)
+                .unwrap()
+                .map(|f| f.unwrap().path())
+                .collect::<Vec<_>>();
+            assert_eq!(files.len(), 1);
+            let bytes = std::fs::read(&files[0]).unwrap();
+            self.point(self.pos("关闭").unwrap());
+            self.until("closed", |x| x.a.dialogs.data.batch_image_tools.is_none());
+            self.grid();
+            assert_eq!(bytes, src);
+            let (r, c) = (17, 6);
+            let p = self.cell(r, c);
+            assert!(!self.draw[0].2.contains(p));
+            self.point(p);
+            self.frame(vec![Event::Text("2027".to_string())]);
+            self.key(Key::Enter, false);
+            self.until("marker", |x| x.a.wb.display_cell(0, r, c) == "2027");
+            self.key(Key::S, true);
+            self.until("Ctrl+S", |v| !v.a.wb.dirty && !v.a.has_pending_save());
+            assert_eq!(self.a.wb.path.as_deref(), Some(path));
+            let fresh = xlsx::load(path).unwrap();
+            assert_eq!(fresh.display_cell(0, 17, 6), "2027");
+            assert_eq!(raw(&fresh), src);
+            self.look(src);
+        }
+    }
+
+    #[test]
+    fn same_part_and_length_across_tabs_do_not_alias_after_picture_undo() {
+        let env = TestEnv::new("picture-two-tabs");
+        let _display_guard = env.chinese_controls();
+
+        env.sc("SC_AUTO_SHARE", "0");
+        for reverse in [false, true] {
+            let a = env.path(&format!("a-{reverse}.xlsx"));
+            let b = env.path(&format!("b-{reverse}.xlsx"));
+            let (first, second) = files(&a, &b, reverse);
+            let mut v = Ui::new(1760., 1140.);
+            v.open(&a, false);
+            assert_eq!(v.grid(), pixel(&first));
+            v.undo();
+            v.look(&first);
+            v.open(&b, true);
+            assert_eq!(v.grid(), pixel(&second));
+            v.undo();
+            v.look(&second);
+            v.export(&b, &env.path(&format!("out-{reverse}")), &second);
+            let uid = v.a.doc_uid;
+            v.key(Key::W, true);
+            v.until("closed", |v| v.a.wb.path.as_deref() == Some(a.as_path()));
+            assert_eq!(v.grid(), pixel(&first));
+            v.open(&b, true);
+            assert_ne!(v.a.doc_uid, uid);
+            v.look(&second);
+        }
+    }
+
+    #[test]
+    fn delayed_decode_cannot_take_the_slot_of_a_reopened_file() {
+        let env = TestEnv::new("picture-same-path");
+        let _display_guard = env.chinese_controls();
+
+        env.sc("SC_AUTO_SHARE", "0");
+        let path = env.path("actual.xlsx");
+        let other = env.path("replacement.xlsx");
+        let (_, blue) = files(&path, &other, false);
+        let mut v = Ui::new(1760., 1140.);
+        // 只延后回执送达，解码、关闭、重开和再绘制用真实入口。
+        let _ = v.a.caches.img_cache.ensure_worker();
+        let done = v.a.caches.img_cache.done_rx.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        v.a.caches.img_cache.done_rx = Some(rx);
+        v.open(&path, false);
+        let uid = v.a.doc_uid;
+        assert_eq!(v.a.caches.img_cache.in_flight.len(), 1);
+        let old = done.recv_timeout(Duration::from_secs(8)).unwrap();
+        assert_eq!(old.1.as_ref().unwrap().pixels[0], egui::Color32::RED);
+        v.key(Key::W, true);
+        v.until("closed", |v| {
+            !v.a.workspace.has_open_workbook || v.a.wb.path.as_deref() != Some(path.as_path())
+        });
+        assert!(v.a.caches.img_cache.in_flight.is_empty());
+        std::fs::rename(&path, env.path("former.xlsx")).unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        v.open(&path, false);
+        assert_ne!(v.a.doc_uid, uid);
+        let new = done.recv_timeout(Duration::from_secs(8)).unwrap();
+        assert_eq!(new.1.as_ref().unwrap().pixels[0], egui::Color32::BLUE);
+        assert_eq!(v.a.caches.img_cache.in_flight.len(), 1);
+        tx.send(old).unwrap();
+        v.a.caches.img_cache.poll(&v.ctx);
+        assert_eq!(
+            v.a.caches.img_cache.in_flight.len(),
+            1,
+            "旧回执不能移除重开的请求"
+        );
+        v.frame(vec![]);
+        assert!(v.draw.is_empty());
+        tx.send(new).unwrap();
+        v.a.caches.img_cache.poll(&v.ctx);
+        assert!(v.a.caches.img_cache.in_flight.is_empty());
+        v.a.caches.img_cache.done_rx = Some(done);
+        v.look(&blue);
+        v.export(&path, &env.path("out"), &blue);
     }
 }

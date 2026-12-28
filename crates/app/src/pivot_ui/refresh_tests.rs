@@ -2,6 +2,1128 @@ use super::*;
 use super::wps_interact::PivotCellContext;
 use crate::test_env::TestEnv;
 
+#[cfg(test)]
+#[test]
+fn classic_field_drag_does_not_reinterpret_another_reports_column() {
+    use egui::{Event as E, Modifiers as M, Pos2, RawInput};
+    let env = TestEnv::new("pivot-drag-cross");
+    let _display_guard = env.chinese_controls();
+    env.sc("SC_AUTO_SHARE", "0");
+    for mode in ["cross", "same", "inactive", "overlap"] {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut a = report_app(false);
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.user_name = "测试甲".into();
+        a.app.my_name = "测试甲".into();
+        a.app.prefs.name_onboarded = true;
+        a.wb.sheets.push(Sheet::new("Other"));
+        {
+            let s = &mut a.wb.sheets[2];
+            s.set(0, 0, text("Buyer"));
+            s.set(0, 1, text("Fee"));
+            s.set(0, 2, text("Qty"));
+            s.set(1, 0, text("North"));
+            s.set(1, 1, number(12.));
+            s.set(1, 2, number(5.));
+        }
+        a.wb.sheets[0].set(0, 2, text("Budget"));
+        a.wb.sheets[0].set(1, 2, number(95000.));
+        let p = &mut a.wb.pivots[0];
+        p.spec.source = (0, 0, 1, 2);
+        p.options.classic_layout = true;
+        p.ensure_ext_synced();
+        let mut b = PivotTableModel::new(
+            "Purchases".into(),
+            "Other".into(),
+            Some(a.wb.sheet(2).identity),
+            1,
+            (if mode == "overlap" { 4 } else { 9 }, 0),
+            a.wb.pivots[0].spec.clone(),
+        );
+        b.options.classic_layout = mode != "inactive";
+        b.ensure_ext_synced();
+        a.wb.pivots.push(b);
+        for i in 0..2 {
+            let id = a.wb.pivots[i].id;
+            a.recompute_pivot_by_id(id, "init", false);
+        }
+        a.sel = (1, 0);
+        a.sel_end = a.sel;
+        a.on_pivot_cell_clicked();
+        a.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::PivotFields);
+        a.pivot_ui.sidebar_pinned = true;
+        let frame = |a: &mut SheetApp, events: Vec<E>| {
+            let mut fr = eframe::Frame::_new_kittest();
+            ctx.run(
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1440., 990.))),
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(a, ctx, &mut fr),
+            )
+        };
+        let labels = |out: &egui::FullOutput| {
+            out.shapes
+                .iter()
+                .filter_map(|v| {
+                    if let egui::Shape::Text(t) = &v.shape {
+                        let p = t.galley.rect.translate(t.pos.to_vec2()).center();
+                        v.clip_rect
+                            .contains(p)
+                            .then_some((t.galley.text().to_string(), p))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..10 {
+            let _ = frame(&mut a, vec![]);
+        }
+        let obs = |w: &sheetcore::Workbook| {
+            w.pivots
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{} values={:?} cells={:?}",
+                        p.name,
+                        p.spec.values.iter().map(|v| v.col).collect::<Vec<_>>(),
+                        (p.rect.0..=p.rect.2)
+                            .map(|r| (p.rect.1..=p.rect.3)
+                                .map(|c| w.display_cell(1, r, c))
+                                .collect::<Vec<_>>())
+                            .collect::<Vec<_>>()
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let lab = labels(&frame(&mut a, vec![]));
+        let Some((_, start)) = lab.iter().find(|(s, _)| s == "Budget") else {
+            panic!("mode={mode} missing drag source")
+        };
+        let start = *start;
+        let button = |pos, pressed| E::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: M::NONE,
+        };
+        let _ = frame(&mut a, vec![E::PointerMoved(start)]);
+        let _ = frame(&mut a, vec![button(start, true)]);
+        let _ = frame(&mut a, vec![E::PointerMoved(start + egui::vec2(-30., 35.))]);
+        let zones = labels(&frame(&mut a, vec![]))
+            .into_iter()
+            .filter(|(s, _)| s.contains("将数据项拖"))
+            .collect::<Vec<_>>();
+        println!(
+            "mode={mode} payload={:?} start={start:?} zones={zones:?} old={:?}",
+            a.pivot_ui.drag,
+            obs(&a.wb)
+        );
+        assert!(a.pivot_ui.drag.is_some() && !zones.is_empty());
+        let history = a.undo.depth();
+        let dirty = a.wb.dirty;
+        let baseline = obs(&a.wb);
+        let mut pos = if mode == "same" {
+            zones[0].1
+        } else {
+            zones.last().unwrap().1
+        };
+        if mode == "inactive" || (mode == "cross" && zones.len() == 1) {
+            pos.y += 9. * 20.;
+        }
+        if mode == "overlap" {
+            pos.y = zones[0].1.y + 16.;
+        }
+        let _ = frame(&mut a, vec![E::PointerMoved(pos)]);
+        let dep = a.undo.depth().0;
+        let _ = frame(&mut a, vec![button(pos, false)]);
+        for _ in 0..3 {
+            let _ = frame(&mut a, vec![]);
+        }
+
+        let chip = false;
+        let verify = |w: &sheetcore::Workbook| {
+            let other = w.pivots.iter().find(|p| p.name == "Purchases").unwrap();
+            let own = w.pivots.iter().find(|p| p.name == "Sales").unwrap();
+            assert_eq!(
+                other.spec.values.iter().map(|v| v.col).collect::<Vec<_>>(),
+                [1]
+            );
+            assert!(other.spec.filters.is_empty());
+            assert_eq!(other.spec.rows.len(), 1);
+            assert!(other.spec.cols.is_empty());
+            assert_eq!(
+                w.sheet(1).value(other.rect.2, other.rect.3),
+                sheetcore::Value::Number(12.)
+            );
+            if mode == "same" {
+                if chip {
+                    assert!(own.spec.values.is_empty());
+                    assert_eq!(
+                        own.spec.filters.iter().map(|f| f.col).collect::<Vec<_>>(),
+                        [1]
+                    );
+                } else {
+                    assert_eq!(
+                        own.spec.values.iter().map(|v| v.col).collect::<Vec<_>>(),
+                        [1, 2]
+                    );
+                    assert_eq!(
+                        w.sheet(1).value(own.rect.2, own.rect.3),
+                        sheetcore::Value::Number(95_000.)
+                    );
+                }
+            }
+        };
+        verify(&a.wb);
+        if mode == "same" {
+            assert_eq!(a.undo.depth(), (dep + 1, 0));
+        } else if mode != "overlap" {
+            assert_eq!((a.undo.depth(), a.wb.dirty), (history, dirty));
+            assert_eq!(obs(&a.wb), baseline);
+        } else {
+            // The drag hits the boundary between zones. It may be a no-op or affect
+            // the owner's layout only. No other report is allowed to change.
+            assert!(a.undo.depth().0 <= dep + 1);
+        }
+        let path = env.path(&format!("drop-{mode}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+        verify(&sheetcore::xlsx::load(&path).unwrap());
+        if a.undo.depth().0 > dep {
+            a.do_undo(false);
+            assert_eq!(obs(&a.wb), baseline);
+            a.do_undo(true);
+            verify(&a.wb);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn classic_chip_drag_does_not_reinterpret_another_reports_column() {
+    use egui::{Event as E, Modifiers as M, Pos2, RawInput};
+    let env = TestEnv::new("pivot-chip-cross");
+    let _display_guard = env.chinese_controls();
+    env.sc("SC_AUTO_SHARE", "0");
+    for mode in ["cross", "same", "inactive", "overlap"] {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut a = report_app(false);
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.user_name = "测试甲".into();
+        a.app.my_name = "测试甲".into();
+        a.app.prefs.name_onboarded = true;
+        a.wb.sheets.push(Sheet::new("Other"));
+        {
+            let s = &mut a.wb.sheets[2];
+            s.set(0, 0, text("Buyer"));
+            s.set(0, 1, text("Fee"));
+            s.set(0, 2, text("Qty"));
+            s.set(1, 0, text("North"));
+            s.set(1, 1, number(12.));
+            s.set(1, 2, number(5.));
+        }
+        a.wb.sheets[0].set(0, 2, text("Budget"));
+        a.wb.sheets[0].set(1, 2, number(95000.));
+        let p = &mut a.wb.pivots[0];
+        p.spec.source = (0, 0, 1, 2);
+        p.options.classic_layout = true;
+        p.ensure_ext_synced();
+        let mut b = PivotTableModel::new(
+            "Purchases".into(),
+            "Other".into(),
+            Some(a.wb.sheet(2).identity),
+            1,
+            (if mode == "overlap" { 4 } else { 9 }, 0),
+            a.wb.pivots[0].spec.clone(),
+        );
+        b.options.classic_layout = mode != "inactive";
+        b.ensure_ext_synced();
+        a.wb.pivots.push(b);
+        for i in 0..2 {
+            let id = a.wb.pivots[i].id;
+            a.recompute_pivot_by_id(id, "init", false);
+        }
+        a.sel = (1, 0);
+        a.sel_end = a.sel;
+        a.on_pivot_cell_clicked();
+        a.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::PivotFields);
+        a.pivot_ui.sidebar_pinned = true;
+        let frame = |a: &mut SheetApp, events: Vec<E>| {
+            let mut fr = eframe::Frame::_new_kittest();
+            ctx.run(
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1440., 990.))),
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(a, ctx, &mut fr),
+            )
+        };
+        let labels = |out: &egui::FullOutput| {
+            out.shapes
+                .iter()
+                .filter_map(|v| {
+                    if let egui::Shape::Text(t) = &v.shape {
+                        let p = t.galley.rect.translate(t.pos.to_vec2()).center();
+                        v.clip_rect
+                            .contains(p)
+                            .then_some((t.galley.text().to_string(), p))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..10 {
+            let _ = frame(&mut a, vec![]);
+        }
+        let obs = |w: &sheetcore::Workbook| {
+            w.pivots
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{} values={:?} cells={:?}",
+                        p.name,
+                        p.spec.values.iter().map(|v| v.col).collect::<Vec<_>>(),
+                        (p.rect.0..=p.rect.2)
+                            .map(|r| (p.rect.1..=p.rect.3)
+                                .map(|c| w.display_cell(1, r, c))
+                                .collect::<Vec<_>>())
+                            .collect::<Vec<_>>()
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let lab = labels(&frame(&mut a, vec![]));
+        let Some((_, start)) = lab
+            .iter()
+            .filter(|(s, p)| s.contains("Amount") && p.x > 1050.)
+            .max_by_key(|(_, p)| p.y as i32)
+        else {
+            panic!("mode={mode} missing drag source")
+        };
+        let start = *start;
+        let button = |pos, pressed| E::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: M::NONE,
+        };
+        let _ = frame(&mut a, vec![E::PointerMoved(start)]);
+        let _ = frame(&mut a, vec![button(start, true)]);
+        let _ = frame(&mut a, vec![E::PointerMoved(start + egui::vec2(-30., 35.))]);
+        let zones = labels(&frame(&mut a, vec![]))
+            .into_iter()
+            .filter(|(s, _)| s.contains("将页字段拖"))
+            .collect::<Vec<_>>();
+        println!(
+            "mode={mode} payload={:?} start={start:?} zones={zones:?} old={:?}",
+            a.pivot_ui.drag,
+            obs(&a.wb)
+        );
+        assert!(a.pivot_ui.drag.is_some() && !zones.is_empty());
+        let history = a.undo.depth();
+        let dirty = a.wb.dirty;
+        let baseline = obs(&a.wb);
+        let mut pos = if mode == "same" {
+            zones[0].1
+        } else {
+            zones.last().unwrap().1
+        };
+        if mode == "inactive" || (mode == "cross" && zones.len() == 1) {
+            pos.y += 9. * 20.;
+        }
+        if mode == "overlap" {
+            pos.y = zones[0].1.y + 16.;
+        }
+        let _ = frame(&mut a, vec![E::PointerMoved(pos)]);
+        let dep = a.undo.depth().0;
+        let _ = frame(&mut a, vec![button(pos, false)]);
+        for _ in 0..3 {
+            let _ = frame(&mut a, vec![]);
+        }
+
+        let chip = true;
+        let verify = |w: &sheetcore::Workbook| {
+            let other = w.pivots.iter().find(|p| p.name == "Purchases").unwrap();
+            let own = w.pivots.iter().find(|p| p.name == "Sales").unwrap();
+            assert_eq!(
+                other.spec.values.iter().map(|v| v.col).collect::<Vec<_>>(),
+                [1]
+            );
+            assert!(other.spec.filters.is_empty());
+            assert_eq!(other.spec.rows.len(), 1);
+            assert!(other.spec.cols.is_empty());
+            assert_eq!(
+                w.sheet(1).value(other.rect.2, other.rect.3),
+                sheetcore::Value::Number(12.)
+            );
+            if mode == "same" {
+                if chip {
+                    assert!(own.spec.values.is_empty());
+                    assert_eq!(
+                        own.spec.filters.iter().map(|f| f.col).collect::<Vec<_>>(),
+                        [1]
+                    );
+                } else {
+                    assert_eq!(
+                        own.spec.values.iter().map(|v| v.col).collect::<Vec<_>>(),
+                        [1, 2]
+                    );
+                    assert_eq!(
+                        w.sheet(1).value(own.rect.2, own.rect.3),
+                        sheetcore::Value::Number(95_000.)
+                    );
+                }
+            }
+        };
+        verify(&a.wb);
+        if mode == "same" {
+            assert_eq!(a.undo.depth(), (dep + 1, 0));
+        } else if mode != "overlap" {
+            assert_eq!((a.undo.depth(), a.wb.dirty), (history, dirty));
+            assert_eq!(obs(&a.wb), baseline);
+        } else {
+            // The drag hits the boundary between zones. It may be a no-op or affect
+            // the owner's layout only. No other report is allowed to change.
+            assert!(a.undo.depth().0 <= dep + 1);
+        }
+        let path = env.path(&format!("drop-{mode}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+        verify(&sheetcore::xlsx::load(&path).unwrap());
+        if a.undo.depth().0 > dep {
+            a.do_undo(false);
+            assert_eq!(obs(&a.wb), baseline);
+            a.do_undo(true);
+            verify(&a.wb);
+        }
+    }
+}
+
+#[cfg(test)]
+mod disk_drop_owner {
+    use super::*;
+    use crate::SheetApp;
+    use eframe::egui;
+    use egui::{Event as E, Pos2};
+    fn frame(a: &mut SheetApp, ctx: &egui::Context, mode: u8, events: Vec<E>) -> egui::FullOutput {
+        let mut f = eframe::Frame::_new_kittest();
+        let modifiers = events
+            .iter()
+            .find_map(|e| match e {
+                E::PointerButton { modifiers, .. } | E::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_default();
+        ctx.run(
+            egui::RawInput {
+                modifiers,
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(2040., 840.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                if mode == 1 {
+                    a.note_dialog(ctx);
+                } else if mode == 2 {
+                    eframe::App::update(a, ctx, &mut f);
+                } else {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| a.draw_grid_pane(ui, ctx, false));
+                }
+            },
+        )
+    }
+    fn key(k: egui::Key, ctrl: bool) -> E {
+        let mut e = E::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        if let E::Key { modifiers, .. } = &mut e {
+            modifiers.ctrl = ctrl;
+            modifiers.command = ctrl;
+        }
+        e
+    }
+    fn opt(a: &mut SheetApp) {
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.autorecover = false;
+        a.app.prefs.local_history = false;
+    }
+
+    fn send(a: &mut SheetApp, ctx: &egui::Context, k: egui::Key, ctrl: bool) {
+        for pressed in [true, false] {
+            let mut e = key(k, ctrl);
+            if let E::Key { pressed: b, .. } = &mut e {
+                *b = pressed;
+            }
+            let _ = frame(a, ctx, 2, vec![e]);
+        }
+    }
+
+    use sheetcore::{Cell, Sheet, Value};
+    fn num(n: f64) -> Cell {
+        Cell {
+            value: Value::Number(n),
+            formula: None,
+        }
+    }
+    #[test]
+    fn centered_owner_zone_remains_on_the_same_report_after_ctrl_s() {
+        let env = TestEnv::new("qcpivdrop");
+        let _display_guard = env.chinese_controls();
+        env.sc("SC_AUTO_SHARE", "0");
+
+        for (offset, kind) in [(4, "adjacent"), (4, "off"), (4, "pinned"), (6, "first")] {
+            let path = env.path(&format!("d{offset}{kind}.xlsx"));
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            ctx.enable_accesskit();
+            let mut a = report_app(false);
+            opt(&mut a);
+            a.wb.sheets.push(Sheet::new("Other"));
+            for (si, heads, nums) in [
+                (0, ["Region", "Amount", "Budget"], [120., 45000.]),
+                (2, ["Customer", "Due", "Trips"], [76., 2.]),
+            ] {
+                let s = a.wb.sheet_mut(si);
+                for (c, h) in heads.iter().enumerate() {
+                    s.set(0, c as u32, text(h));
+                }
+                s.set(1, 0, text(if si == 0 { "South" } else { "AA" }));
+                s.set(1, 1, num(nums[0]));
+                s.set(1, 2, num(nums[1]));
+            }
+            {
+                let p = &mut a.wb.pivots[0];
+                p.spec.source = (0, 0, 1, 2);
+                p.options.classic_layout = true;
+                p.ensure_ext_synced();
+            }
+            let mut p = PivotTableModel::new(
+                "Bills".into(),
+                "Other".into(),
+                Some(a.wb.sheet(2).identity),
+                1,
+                (offset, 0),
+                a.wb.pivots[0].spec.clone(),
+            );
+            p.options.classic_layout = kind != "off";
+            if kind == "othercol" {
+                p.spec.source.3 = 1;
+            }
+            p.ensure_ext_synced();
+            a.wb.pivots.push(p);
+            for i in 0..2 {
+                let id = a.wb.pivots[i].id;
+                a.recompute_pivot_by_id(id, "setup", false);
+            }
+            sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+            let mut a = crate::audit_history_tests::open(&path, "测试甲");
+            opt(&mut a);
+            a.app.prefs.user_name = "测试甲".into();
+            a.app.my_name = "测试甲".into();
+            a.app.prefs.name_onboarded = true;
+            let settle = |a: &mut SheetApp| {
+                for i in 0..300 {
+                    let _ = frame(a, &ctx, 2, vec![]);
+                    if i >= 7
+                        && a.tasks.saving.is_none()
+                        && !a.tasks.recalc_pending()
+                        && !a.tasks.checking_open_formulas
+                        && a.pivot_ui.bg_rx.is_none()
+                    {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+            settle(&mut a);
+            assert!(a.switch_sheet_view(1));
+            a.sel = (1, 0);
+            a.sel_end = a.sel;
+            a.on_pivot_cell_clicked();
+            a.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::PivotFields);
+            a.pivot_ui.sidebar_pinned = kind == "pinned";
+            settle(&mut a);
+            let state = |w: &sheetcore::Workbook| {
+                w.pivots
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "{} classic={} values={:?} filters={:?} cells={:?}",
+                            p.name,
+                            p.options.classic_layout,
+                            p.spec.values.iter().map(|v| v.col).collect::<Vec<_>>(),
+                            p.spec.filters.iter().map(|v| v.col).collect::<Vec<_>>(),
+                            (p.rect.0..=p.rect.2)
+                                .map(|r| (p.rect.1..=p.rect.3)
+                                    .map(|c| w.display_cell(1, r, c))
+                                    .collect::<Vec<_>>())
+                                .collect::<Vec<_>>()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let labels = |a: &mut SheetApp| {
+                frame(a, &ctx, 2, vec![])
+                    .shapes
+                    .iter()
+                    .filter_map(|v| {
+                        if let egui::Shape::Text(t) = &v.shape {
+                            let pos = t.galley.rect.translate(t.pos.to_vec2()).center();
+                            v.clip_rect
+                                .contains(pos)
+                                .then_some((t.galley.text().to_string(), pos))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let lab = labels(&mut a);
+            let start = lab
+                .iter()
+                .filter(|(s, p)| {
+                    p.x > 1500.
+                        && if kind == "chip" {
+                            s.contains("Amount")
+                        } else {
+                            s == "Budget"
+                        }
+                })
+                .max_by_key(|(_, p)| p.y as i32)
+                .map(|v| v.1);
+            let start = start.expect("Budget field");
+            let action = |a: &mut SheetApp, pos: Pos2, pressed: Option<bool>| {
+                let mut ev = vec![E::PointerMoved(pos)];
+                if let Some(pressed) = pressed {
+                    ev.push(E::PointerButton {
+                        pressed,
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let _ = frame(a, &ctx, 2, ev);
+            };
+            action(&mut a, start, None);
+            action(&mut a, start, Some(true));
+            action(&mut a, start + egui::vec2(-30., 5.), None);
+            let zones = labels(&mut a)
+                .into_iter()
+                .filter(|(s, _)| {
+                    s.contains(if kind == "chip" {
+                        "将页字段拖"
+                    } else {
+                        "将数据项拖"
+                    })
+                })
+                .map(|v| v.1)
+                .collect::<Vec<_>>();
+            println!(
+                "kind={kind} pinned={} drag={:?} positions={zones:?} before={:?}",
+                a.pivot_ui.sidebar_pinned,
+                a.pivot_ui.drag,
+                state(&a.wb)
+            );
+            assert!(!zones.is_empty());
+            assert!(a.pivot_ui.drag.is_some());
+            let previous = a.undo.depth();
+            let baseline = state(&a.wb);
+            let drop = if offset == 9 {
+                *zones.last().unwrap()
+            } else {
+                zones[0]
+            };
+            action(&mut a, drop, None);
+            action(&mut a, drop, Some(false));
+            settle(&mut a);
+            println!(
+                "kind={kind} released={drop:?} status={} after={:?}",
+                a.status,
+                state(&a.wb)
+            );
+
+            let check = |w: &sheetcore::Workbook| {
+                let own = w.pivots.iter().find(|p| p.name == "Sales").unwrap();
+                let other = w.pivots.iter().find(|p| p.name == "Bills").unwrap();
+                assert_eq!(
+                    own.spec.values.iter().map(|v| v.col).collect::<Vec<_>>(),
+                    [1, 2]
+                );
+                assert_eq!(
+                    w.sheet(1).value(own.rect.2, own.rect.3),
+                    Value::Number(45_000.)
+                );
+                assert!(other.spec.filters.is_empty() && other.spec.cols.is_empty());
+                assert_eq!(
+                    other.spec.values.iter().map(|v| v.col).collect::<Vec<_>>(),
+                    [1]
+                );
+                assert_eq!(
+                    w.sheet(1).value(other.rect.2, other.rect.3),
+                    Value::Number(76.)
+                );
+            };
+            assert_eq!(a.undo.depth(), (previous.0 + 1, 0));
+            check(&a.wb);
+            send(&mut a, &ctx, egui::Key::S, true);
+            settle(&mut a);
+            assert!(!a.has_pending_save() && !a.wb.dirty);
+            check(&sheetcore::xlsx::load(&path).unwrap());
+            send(&mut a, &ctx, egui::Key::Z, true);
+            settle(&mut a);
+            assert_eq!(state(&a.wb), baseline);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pivot_preset_reprofiles_same_size_budget_after_switch_or_pick() {
+    use egui::{Event as E, Modifiers as M, Pos2};
+    let env = TestEnv::new("translated-wizard");
+    let _display_guard = env.chinese_controls();
+    env.sc("SC_AUTO_SHARE", "0");
+    for mode in ["same", "larger", "pick", "direct"] {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut a = SheetApp::new_with_context(&ctx, None);
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a.wb.sheets[0].name = "Actuals".into();
+        a.wb.sheets.push(Sheet::new("Budget"));
+        for (i, cols) in [["部门", "金额", "数量"], ["区域", "数量", "金额"]]
+            .into_iter()
+            .enumerate()
+        {
+            let sh = &mut a.wb.sheets[i];
+            for (j, col) in cols.iter().enumerate() {
+                sh.set(0, j as u32, text(col));
+            }
+            for (r, label, n, m) in [
+                (1, "North", 1., 1000.),
+                (2, "South", 2., 8000.),
+                (3, "West", 3., 500.),
+            ] {
+                if r == 3 && (i == 0 || mode != "larger") {
+                    continue;
+                }
+                sh.set(r, 0, text(label));
+                sh.set(r, 1, number(if i == 0 { m } else { n }));
+                sh.set(r, 2, number(if i == 0 { n } else { m }));
+            }
+        }
+        let frame = |a: &mut SheetApp, events: Vec<E>| {
+            let raw = egui::RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1690., 1050.))),
+                ..Default::default()
+            };
+            ctx.run(raw, |ctx| a.draw_pivot_create_wizard(ctx))
+        };
+        let labels = |out: &egui::FullOutput| {
+            out.shapes
+                .iter()
+                .filter_map(|v| {
+                    if let egui::Shape::Text(t) = &v.shape {
+                        let p = t.galley.rect.translate(t.pos.to_vec2()).center();
+                        v.clip_rect
+                            .contains(p)
+                            .then_some((t.galley.text().to_string(), p))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let click = |a: &mut SheetApp, label: &str, scroll: bool| {
+            for _ in 0..5 {
+                let _ = frame(a, vec![]);
+            }
+            let mut out = frame(a, vec![]);
+            if scroll {
+                let row = labels(&out)
+                    .into_iter()
+                    .find(|(s, _)| s.contains("美元") || s.contains("USD"));
+                if let Some((_, pos)) = row {
+                    let _ = frame(a, vec![E::PointerMoved(pos)]);
+                    for _ in 0..3 {
+                        let _ = frame(
+                            a,
+                            vec![E::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: egui::vec2(0., -265.),
+                                modifiers: M::NONE,
+                            }],
+                        );
+                    }
+                    for _ in 0..38 {
+                        out = frame(a, vec![]);
+                    }
+                }
+            }
+            let Some((_, pos)) = labels(&out).into_iter().find(|(s, _)| s == label) else {
+                println!("missing {label}: {:?}", labels(&out));
+                return false;
+            };
+            let _ = frame(a, vec![E::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = frame(
+                    a,
+                    vec![
+                        E::PointerMoved(pos),
+                        E::PointerButton {
+                            pressed,
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            modifiers: M::NONE,
+                        },
+                    ],
+                );
+            }
+            println!("clicked {label} at {pos:?}");
+            true
+        };
+
+        if mode == "direct" {
+            a.sheet_idx = 1;
+        }
+        a.sel = (0, 0);
+        a.sel_end = (2, 2);
+        a.open_pivot_create_wizard(Some((0, 0, 2, 2)));
+        let show = |a: &SheetApp, s: &str| {
+            if let Some(w) = &a.pivot_ui.create_wizard {
+                println!(
+                    "mode={mode} {s} name={} rect={:?} profiles={:?} presets={:?} selected={:?} err={:?}",
+                    w.source_sheet_name,
+                    w.source_rect,
+                    w.profiles.iter().map(|x| &x.name).collect::<Vec<_>>(),
+                    w.presets
+                        .iter()
+                        .map(|p| (&p.title, &p.subtitle))
+                        .collect::<Vec<_>>(),
+                    w.selected_preset,
+                    w.error_msg
+                );
+            }
+        };
+        show(&a, "initial");
+
+        if mode == "pick" {
+            assert!(click(&mut a, "拾取", false));
+            assert!(a.switch_sheet_view(1));
+            a.sel = (0, 0);
+            a.sel_end = (2, 2);
+            assert!(click(&mut a, "完成拾取", false));
+        } else if mode != "direct" {
+            assert!(click(&mut a, "Actuals", false));
+            assert!(click(&mut a, "Budget", false));
+        }
+        show(&a, "switched");
+        let title = a
+            .pivot_ui
+            .create_wizard
+            .as_ref()
+            .and_then(|w| w.presets.first())
+            .map(|p| p.title.clone())
+            .unwrap_or_default();
+
+        {
+            let w = a.pivot_ui.create_wizard.as_ref().unwrap();
+            assert_eq!(w.source_sheet_name, "Budget");
+            assert_eq!(
+                w.profiles
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["区域", "数量", "金额"]
+            );
+            assert!(title.contains("区域") && w.presets[0].subtitle.contains("金额"));
+        }
+        assert!(click(&mut a, "空白数据透视表", false));
+        assert!(click(&mut a, &title, false));
+        let history = a.undo.depth();
+        assert!(click(&mut a, "确定", false));
+        show(&a, "accepted");
+
+        let check = |w: &sheetcore::Workbook| {
+            assert_eq!(w.pivots.len(), 1);
+            let p = &w.pivots[0];
+            assert_eq!(p.source_sheet, "Budget");
+            assert_eq!(
+                p.spec.source,
+                (0, 0, if mode == "larger" { 3 } else { 2 }, 2)
+            );
+            assert_eq!(
+                p.spec.values.iter().map(|v| v.col).collect::<Vec<_>>(),
+                [2, 2]
+            );
+            let out = w.sheet(p.target_sheet);
+            assert_eq!(
+                out.value(p.rect.2, p.rect.1 + 1),
+                sheetcore::Value::Number(if mode == "larger" { 9500. } else { 9000. }),
+                "{mode}"
+            );
+            let budget = w.sheets.iter().find(|sh| sh.name == "Budget").unwrap();
+            assert_eq!(budget.value(1, 1), sheetcore::Value::Number(1.));
+            assert_eq!(budget.value(2, 2), sheetcore::Value::Number(8000.));
+        };
+        assert_eq!(a.undo.depth(), (history.0 + 1, 0));
+        check(&a.wb);
+        let file = env.path(&format!("budget-{mode}.xlsx"));
+        sheetcore::xlsx::save_atomic(&file, &a.wb).unwrap();
+        check(&sheetcore::xlsx::load(&file).unwrap());
+        a.do_undo(false);
+        assert!(a.wb.pivots.is_empty());
+        a.do_undo(true);
+        check(&a.wb);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pivot_options_keep_refreshed_extent_when_removing_grand_total() {
+    use egui::{Event, Modifiers, PointerButton};
+    let env = crate::test_env::TestEnv::new("qvpvthreeind");
+    let _display_guard = env.chinese_controls();
+    env.sc("SC_AUTO_SHARE", "0");
+    fn create(rows: u32) -> (egui::Context, Box<SheetApp>) {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut prefs = crate::ui_prefs::UiPrefs::default();
+        prefs.user_name = "Synthetic".into();
+        prefs.name_onboarded = true;
+        let mut a = crate::SheetApp::new_with_prefs(&ctx, None, Some(prefs));
+        a.workspace.show_start = false;
+        a.workspace.detached_canvas = false;
+        a.workspace.has_open_workbook = true;
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        a.doc.collab.auto_share = false;
+        let src = a.wb.sheet_mut(0);
+        src.name = "Data".into();
+        src.set(0, 0, text("Market"));
+        src.set(0, 1, text("Stock"));
+        src.set(0, 2, text("Value"));
+        for r in 1..=rows {
+            src.set(r, 0, text(if r % 2 == 1 { "North" } else { "South" }));
+            src.set(r, 1, text("Cup"));
+            src.set(
+                r,
+                2,
+                number(if rows == 8001 {
+                    if r % 2 == 1 { 100. } else { 200. }
+                } else if r % 2 == 1 {
+                    24.
+                } else {
+                    57.
+                }),
+            );
+        }
+        a.wb.sheets.push(Sheet::new("Summary"));
+        a.wb.sheets.push(Sheet::new("Additional"));
+        a.sheet_idx = 1;
+        a.sel = (0, 0);
+        a.sel_end = a.sel;
+        (ctx, a)
+    }
+    fn add(a: &mut SheetApp, n: &str, anchor: u32, rows: u32, field: u32, page: bool) -> u64 {
+        let spec = PivotSpec2 {
+            source: (0, 0, rows, 2),
+            rows: vec![AxisField::plain(field)],
+            cols: vec![],
+            values: vec![ValueField {
+                col: 2,
+                agg: Agg::Sum,
+                label: None,
+                show_as: ShowAs::Normal,
+                base: None,
+            }],
+            filters: if page {
+                vec![FilterField {
+                    col: 0,
+                    keep: vec![],
+                }]
+            } else {
+                vec![]
+            },
+            layout: Default::default(),
+        };
+        let mut p = PivotTableModel::new(
+            n.into(),
+            "Data".into(),
+            Some(a.wb.sheet(0).identity),
+            1,
+            (0, anchor),
+            spec,
+        );
+        p.options.auto_expand_source = false;
+        p.options.auto_refresh = false;
+        p.ensure_ext_synced();
+        let id = p.id;
+        a.wb.pivots.push(p);
+        id
+    }
+    fn wait(a: &mut SheetApp) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while a.pivot_ui.bg_rx.is_some()
+            || a.pivot_ui.bg_filter_pages_rx.is_some()
+            || a.pivot_ui.bg_drill_rx.is_some()
+        {
+            a.poll_pivot_model_bg();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            assert!(std::time::Instant::now() < until);
+        }
+    }
+    fn locate(s: &egui::Shape, labels: &[&str]) -> Option<egui::Pos2> {
+        match s {
+            egui::Shape::Text(t)
+                if labels.iter().any(|l| t.galley.text().trim().starts_with(l)) =>
+            {
+                Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+            }
+            egui::Shape::Vec(all) => all.iter().find_map(|z| locate(z, labels)),
+            _ => None,
+        }
+    }
+    fn click(
+        a: &mut SheetApp,
+        ctx: &egui::Context,
+        paint: fn(&mut SheetApp, &egui::Context),
+        labels: &[&str],
+    ) -> bool {
+        let frame = |a: &mut SheetApp, events: Vec<Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1550., 1200.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |c| paint(a, c),
+            )
+        };
+        for _ in 0..5 {
+            let _ = frame(a, vec![]);
+        }
+        let out = frame(a, vec![]);
+        let Some(pos) = out.shapes.iter().find_map(|s| locate(&s.shape, labels)) else {
+            return false;
+        };
+        let _ = frame(a, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = frame(
+                a,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        true
+    }
+    let reopen = |a: &SheetApp, n: &str| {
+        let path = env.path(&format!("p-{n}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+        sheetcore::xlsx::load(&path).unwrap()
+    };
+    for (rows, total) in [(8001u32, 1_200_100.), (8200, 332_100.)] {
+        for early in [false, true] {
+            let (ctx, mut a) = create(rows);
+            let id = add(&mut a, "Report", 0, rows, 0, false);
+            a.wb.pivots[0].options.auto_refresh = true;
+            assert!(a.recompute_pivot_by_id_checked(id, "source", false));
+            wait(&mut a);
+            a.pivot_ui.active_pivot_id = Some(id);
+            a.sel = (1, 0);
+            a.sel_end = a.sel;
+            a.wb.sheet_mut(0).set(5, 0, text("Center"));
+            a.tick_pivot_auto_refresh();
+            let queued = a.pivot_ui.bg_rx.is_some();
+            assert!(queued);
+            assert_eq!(a.wb.pivots[0].rect, (0, 0, 3, 1));
+            if !early {
+                wait(&mut a);
+            }
+            let enabled = a.ctl_state("PivotOptions").enabled;
+            a.ribbon_action("PivotOptions", &ctx);
+            wait(&mut a);
+            let live = a.wb.pivots[0].rect;
+            let draft = a.pivot_ui.options_draft.as_ref().map(|d| d.model.rect);
+            assert!(enabled && draft.is_some());
+            assert_eq!(live, (0, 0, 4, 1));
+            assert_eq!(a.wb.sheet(1).value(4, 1), sheetcore::Value::Number(total));
+            let history = a.undo.depth();
+            let paint = SheetApp::draw_pivot_options_dialog;
+            let clicked = click(&mut a, &ctx, paint, &["汇总和筛选", "Totals & Filters"])
+                && click(
+                    &mut a,
+                    &ctx,
+                    paint,
+                    &["显示列总计", "Show grand totals for columns"],
+                )
+                && click(&mut a, &ctx, paint, &["确定", "OK"]);
+            wait(&mut a);
+            let w = reopen(&a, &format!("opt-{rows}-{early}"));
+
+            assert!(clicked && a.pivot_ui.options_draft.is_none());
+            assert_eq!(a.undo.depth(), (history.0 + 1, 0));
+            for check in [&a.wb, &w] {
+                assert_eq!(check.pivots[0].rect, (0, 0, 3, 1));
+                assert!(!check.pivots[0].options.col_grand_totals);
+                assert_eq!(check.sheet(1).value(4, 0), sheetcore::Value::Empty);
+                assert_eq!(check.sheet(1).value(4, 1), sheetcore::Value::Empty);
+                let labels = (1..=3)
+                    .map(|r| check.display_cell(1, r, 0))
+                    .collect::<Vec<_>>();
+                assert!(labels.iter().any(|s| s == "Center"));
+                let sum = (1..=3)
+                    .map(|r| match check.sheet(1).value(r, 1) {
+                        sheetcore::Value::Number(n) => n,
+                        _ => panic!("detail missing at row {r}"),
+                    })
+                    .sum::<f64>();
+                assert_eq!(sum, total);
+            }
+            a.do_undo(false);
+            wait(&mut a);
+            assert!(a.wb.pivots[0].options.col_grand_totals);
+            assert_eq!(a.wb.sheet(1).value(4, 1), sheetcore::Value::Number(total));
+            a.do_undo(true);
+            wait(&mut a);
+            assert_eq!(a.wb.sheet(1).value(4, 1), sheetcore::Value::Empty);
+        }
+    }
+}
+
 #[test]
 fn pivot_design_refresh_move_delete_and_undo_keep_generated_merges_with_the_report() {
     let _env = TestEnv::new("pivot-design-merge-history");

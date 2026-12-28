@@ -699,6 +699,7 @@ impl SheetApp {
         let VisibleCells {body_rows, body_cols, frozen_rows, frozen_cols} = visible;
         // 图片（在单元格之上、图表之下；后台异步读 ZIP + 解码 + 64 张有界 LRU 纹理缓存）
         self.caches.img_cache.poll(ctx);
+        self.caches.image_links.poll();
         if dumping {
             if self.wb.sheet(self.sheet_idx).has_formulas() {
                 let image_painter = painter.with_clip_rect(

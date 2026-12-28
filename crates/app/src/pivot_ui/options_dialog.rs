@@ -702,7 +702,10 @@ impl SheetApp {
                 self.pivot_ui.options_draft = Some(draft);
                 return;
             }
-            let mut next_model = draft.model.clone();
+            // 草稿仅编辑名称、选项及下方显式处理的来源。刷新可能已扩展报表，
+            // 清尾必须使用当前实际写入的范围及元数据。
+            let mut next_model = self.wb.pivots[pidx].clone();
+            next_model.options.clone_from(&draft.model.options);
             next_model.name = trimmed_name;
             let old_src_si = self.source_sheet_index_of(&self.wb.pivots[pidx]);
             let old_src_rect = self.wb.pivots[pidx].spec.source;

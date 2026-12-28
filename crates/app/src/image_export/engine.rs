@@ -1352,6 +1352,11 @@ fn run_batch_folder_export(
                 }
             }
         }
+        // The last page (including a comment summary) is still staged. Honor
+        // cancellation before the directory rename makes the batch visible.
+        if ctl.is_cancelled() {
+            anyhow::bail!(RASTER_CANCELLED_ERR);
+        }
         Ok(())
     })?;
 

@@ -76,6 +76,103 @@ fn make_sample_workbook() -> Workbook {
 }
 
 #[test]
+fn batch_publication_honors_cancellation_even_on_final_raster_or_comment() {
+    let env = TestEnv::new("batch-cancel-publication");
+    let _display_guard = env.chinese_controls();
+
+    for notes in [false, true] {
+        for cancel_after in [0, 1, 2] {
+            let path = env.path(&format!("pages-{notes}-{cancel_after}"));
+            std::fs::create_dir(&path).unwrap();
+            let mut book = Workbook::new_blank();
+            let sh = book.sheet_mut(0);
+            sh.page.paper = 70;
+            for r in 0..if notes { 1 } else { 500 } {
+                sh.set(
+                    r,
+                    0,
+                    Cell {
+                        value: Value::Text(format!("Row{}", r + 1).into()),
+                        formula: None,
+                    },
+                );
+            }
+            if notes {
+                sh.page.print_comments = 1;
+                sh.notes.insert(
+                    sheetcore::model::CellRef { row: 0, col: 0 },
+                    sheetcore::notes::Note {
+                        r: 0,
+                        c: 0,
+                        author: "核对".into(),
+                        text: "请核对期初余额".into(),
+                    },
+                );
+            }
+            let mut config = ImageExportConfig::from_sheet(sh, ImageExportMode::BatchPages);
+            config.clarity = ClarityTier::X1;
+            config.batch_scope = BatchScope::ActiveSheet;
+            config.batch_page_range = if notes { "" } else { "9,10" }.into();
+            let plan = crate::image_export::engine::build_batch_plan(&book, 0, &config).unwrap();
+            assert_eq!(plan.total_pages, 2);
+            assert_eq!(plan.sheets[0].comment_summary_count, usize::from(notes));
+            let watch = path.clone();
+            let seen = Arc::new(AtomicUsize::new(0));
+            let last = Arc::clone(&seen);
+            let outcome = spawn_image_export(ImageExportRequest {
+                doc_uid: 21,
+                book,
+                sheet_idx: 0,
+                sel_rects: vec![(0, 0, 0, 0)],
+                needs_formula_refresh: false,
+                config,
+                dest: ExportDestination::BatchFolder(path.clone()),
+                test_on_step: Some(Arc::new(move |step, ctl| {
+                    last.store(step, Ordering::SeqCst);
+                    let children = std::fs::read_dir(&watch)
+                        .unwrap()
+                        .map(|e| e.unwrap().path())
+                        .collect::<Vec<_>>();
+                    assert_eq!(children.len(), 1);
+                    assert!(
+                        children[0]
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with(".cellan-export-")
+                    );
+                    assert_eq!(std::fs::read_dir(&children[0]).unwrap().count(), step);
+                    if cancel_after == step {
+                        ctl.cancel();
+                        assert!(ctl.is_cancelled());
+                    }
+                })),
+            })
+            .wait()
+            .unwrap();
+            if cancel_after > 0 {
+                assert_eq!(seen.load(Ordering::SeqCst), cancel_after);
+                assert!(matches!(outcome, ImageExportOutcome::Cancelled));
+                assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+            } else {
+                let ImageExportOutcome::BatchFolder { folder, files, .. } = outcome else {
+                    panic!("正常两页导出没有发布")
+                };
+                assert_eq!(seen.load(Ordering::SeqCst), 2);
+                assert_eq!(files, 2);
+                assert_eq!(std::fs::read_dir(&path).unwrap().count(), 1);
+                let outputs = std::fs::read_dir(&folder).unwrap().collect::<Vec<_>>();
+                assert_eq!(outputs.len(), 2);
+                for output in outputs {
+                    let raw = std::fs::read(output.unwrap().path()).unwrap();
+                    assert!(image::load_from_memory(&raw).is_ok());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn sheet_long_image_exports_seamless_png_and_skips_hidden_filtered_rows() {
     let env = TestEnv::new("img-export-long-hidden");
     let mut wb = make_sample_workbook();

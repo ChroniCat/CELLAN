@@ -499,6 +499,8 @@ pub(crate) struct PivotCreateWizard {
     pub dest_sheet_idx: usize,
     pub dest_cell_text: String,
     pub dest_cell_manual: bool,
+    /// 推荐字段的实际来源；手工指定报表规格的调用者不依赖推荐。
+    pub profile_basis: Option<(u64, u64, u64)>,
     pub profiles: Vec<FieldProfile>,
     pub presets: Vec<PivotPreset>,
     /// `None` = 空白透视表（手动拖字段）；`Some(i)` = 套用第 i 个智能推荐预设
@@ -1009,6 +1011,8 @@ pub(crate) struct PivotUiState {
     pub change_source: Option<PivotChangeSourceDialog>,
     pub field_search: String,
     pub drag: Option<PivotDragPayload>,
+    /// 侧栏字段列号、芯片槽位只在拖起时的报表上有意义。
+    drag_owner: Option<u64>,
     pub field_settings: Option<FieldSettingsPopup>,
     pub val_fmt_picker_open: bool,
     pub val_fmt_cur_search: String,
@@ -1549,6 +1553,8 @@ impl SheetApp {
             dest_sheet_idx: cur_sheet_idx,
             dest_cell_text,
             dest_cell_manual: false,
+            profile_basis: (has_source && moving.is_none())
+                .then(|| Self::pivot_profile_basis(self.wb.sheet(source_sheet_idx))),
             profiles,
             presets,
             selected_preset: default_preset,
@@ -1567,18 +1573,25 @@ impl SheetApp {
         });
     }
 
+    fn pivot_profile_basis(sh: &Sheet) -> (u64, u64, u64) {
+        (sh.identity, sh.cell_revision(), sh.display_style_revision())
+    }
+
     fn sync_pivot_wizard_source(&self, wiz: &mut PivotCreateWizard, keep_preset_if_selected: bool) {
         wiz.error_msg = None;
         match parse_pivot_source_text(&self.wb, wiz.source_sheet_idx, &wiz.source_text) {
             Ok((si, rect)) => {
-                let sheet_changed = wiz.source_sheet_idx != si;
-                let changed = !wiz.has_source || sheet_changed || wiz.source_rect != rect;
+                let basis = Self::pivot_profile_basis(self.wb.sheet(si));
+                // 拾取、下拉切换已替换 source_sheet_idx，画像仍属于原来的表。
+                let sheet_changed = wiz.profile_basis.is_none_or(|b| b.0 != basis.0);
+                let changed = !wiz.has_source || wiz.profile_basis != Some(basis) || wiz.source_rect != rect;
                 wiz.source_sheet_idx = si;
                 wiz.source_sheet_name = self.wb.sheet(si).name.clone();
                 wiz.source_rect = rect;
                 wiz.has_source = true;
                 if changed {
                     let sh = self.wb.sheet(si);
+                    wiz.profile_basis = Some(basis);
                     wiz.profiles = profile_source_fields(sh, &self.wb.styles, rect);
                     wiz.presets = suggest_presets(rect, &wiz.profiles);
                     wiz.selected_preset =
@@ -5748,6 +5761,21 @@ impl SheetApp {
         }
 
         if confirm {
+            if wiz.moving.is_none()
+                && wiz.selected_preset.is_some()
+                && let Ok((si, rect)) =
+                    parse_pivot_source_text(&self.wb, wiz.source_sheet_idx, &wiz.source_text)
+                && (wiz.profile_basis != Some(Self::pivot_profile_basis(self.wb.sheet(si)))
+                    || wiz.source_rect != rect)
+            {
+                self.sync_pivot_wizard_source(&mut wiz, false);
+                wiz.error_msg = Some(crate::i18n::pick(
+                    "来源已变更，请重新选择推荐方案",
+                    "The source changed. Please choose a recommendation again.",
+                ).into());
+                self.pivot_ui.create_wizard = Some(wiz);
+                return;
+            }
             match self.try_create_pivot_from_plan(&wiz, None) {
                 Ok(()) => {}
                 Err(reason) => {
@@ -6300,6 +6328,9 @@ impl SheetApp {
                         let show_fields_pane = matches!(layout_mode, 0 | 1 | 2);
                         let show_zones_pane = matches!(layout_mode, 0 | 1 | 3 | 4);
                         let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+                        if self.pivot_ui.drag_owner != Some(pid) {
+                            self.pivot_ui.drag = None;
+                        }
                         let is_dragging = self.pivot_ui.drag.is_some();
                         let mut open_settings_req: Option<FieldSettingsPopup> = None;
 
@@ -6467,6 +6498,10 @@ impl SheetApp {
 
                         if let Some(req) = open_settings_req {
                             self.pivot_ui.field_settings = Some(req);
+                        }
+
+                        if !is_dragging && self.pivot_ui.drag.is_some() {
+                            self.pivot_ui.drag_owner = Some(pid);
                         }
 
                         // ---- 拖拽松手落点结算 ----
@@ -10601,7 +10636,9 @@ impl SheetApp {
             let released = ui.ctx().input(|i| i.pointer.primary_released());
             for &pidx in &pivots_on_sheet {
                 let model = &self.wb.pivots[pidx];
-                if !model.options.classic_layout {
+                if !model.options.classic_layout
+                    || (drag_payload.is_some() && self.pivot_ui.drag_owner != Some(model.id))
+                {
                     continue;
                 }
                 if pivot_has_fields(model) && drag_payload.is_none() {

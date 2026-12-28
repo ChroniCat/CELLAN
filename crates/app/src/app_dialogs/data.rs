@@ -4483,3 +4483,169 @@ mod selection_edit_ui_tests {
         });
     }
 }
+
+#[cfg(test)]
+#[test]
+fn consolidate_late_result_cannot_discard_an_edited_label_option() {
+    let _env = crate::test_env::TestEnv::new("m03-cons08");
+    let _display_guard = _env.chinese_controls();
+
+    _env.sc("SC_AUTO_SHARE", "0");
+    for edit in [false, true] {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::install_fonts(&ctx);
+        let mut a = SheetApp::new_with_context(&ctx, None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.wb.sheets[0].name = "Src".into();
+        for (r, c, value) in [
+            (0, 0, Value::Text("区域".into())),
+            (0, 1, Value::Text("总量".into())),
+            (1, 0, Value::Text("北".into())),
+            (1, 1, Value::Number(42.)),
+        ] {
+            a.wb.sheets[0].set(
+                r,
+                c,
+                Cell {
+                    value,
+                    formula: None,
+                },
+            );
+        }
+        a.wb.sheets.push(sheetcore::Sheet::new("Dst"));
+        a.sheet_idx = 1;
+        a.ribbon_action("Consolidate", &ctx);
+        let src = "Src!A1:B10010";
+        a.dialogs.data.cs_dlg.as_mut().unwrap().sources = src.into();
+        let mut t = 1.;
+        let mut render = |a: &mut SheetApp, events| {
+            t += 0.04;
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    time: Some(t),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280., 720.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| a.consolidate_dialog(ctx),
+            )
+        };
+        for _ in 0..10 {
+            let _ = render(&mut a, vec![]);
+        }
+        let outcome = a
+            .consolidate_run_with_ctx(
+                Some(&ctx),
+                src,
+                sheetcore::consolidate::ConsFn::Sum,
+                true,
+                true,
+            )
+            .unwrap();
+        assert_eq!(outcome, crate::ConsRunOutcome::RunningBg);
+        let mut point = None;
+        let mut go = None;
+        for _ in 0..4 {
+            let o = render(&mut a, vec![]);
+            for (_, n) in &o.platform_output.accesskit_update.as_ref().unwrap().nodes {
+                if let Some(s) = n.label()
+                    && (s.contains("首行") || s == "确定")
+                    && let Some(b) = n.bounds()
+                {
+                    if s == "确定" {
+                        go = Some(n.is_disabled());
+                    } else {
+                        point = Some(egui::pos2(
+                            ((b.x0 + b.x1) / 2.) as f32,
+                            ((b.y0 + b.y1) / 2.) as f32,
+                        ));
+                    }
+                }
+            }
+        }
+        println!("delayed polling OK disabled={go:?}, first row={point:?}");
+
+        assert_eq!(go, Some(true));
+        assert!(a.dialogs.data.cs_dlg.as_ref().unwrap().row_labels);
+        assert!(a.doc.calc.bg_consolidate_rx.is_some());
+        let history = a.undo.depth();
+        let dirty = a.wb.dirty;
+        if edit {
+            let p = point.unwrap();
+            for pressed in [true, false] {
+                let _ = render(
+                    &mut a,
+                    vec![
+                        egui::Event::PointerMoved(p),
+                        egui::Event::PointerButton {
+                            pos: p,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+            assert!(
+                !a.dialogs.data.cs_dlg.as_ref().unwrap().row_labels,
+                "this case needs an editable first-row checkbox; if deliberately frozen, verify rejection separately"
+            );
+        }
+        println!(
+            "before polling active={} top_row={}",
+            a.doc.calc.bg_consolidate_rx.is_some(),
+            a.dialogs.data.cs_dlg.as_ref().unwrap().row_labels
+        );
+        for _ in 0..500 {
+            a.poll_async_ui_jobs();
+            if a.doc.calc.bg_consolidate_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        assert!(a.doc.calc.bg_consolidate_rx.is_none());
+        let path = _env.path(if edit { "edited.xlsx" } else { "control.xlsx" });
+        if edit {
+            let dlg = a
+                .dialogs
+                .data
+                .cs_dlg
+                .as_ref()
+                .expect("in-flight edits must not be consumed");
+            assert!(!dlg.row_labels);
+            assert_eq!(dlg.sources, src);
+            assert_eq!((a.undo.depth(), a.wb.dirty), (history, dirty));
+            for r in 0..=1 {
+                for c in 0..=1 {
+                    assert_eq!(a.wb.sheet(1).value(r, c), Value::Empty);
+                }
+            }
+        } else {
+            assert!(a.dialogs.data.cs_dlg.is_none());
+            assert_eq!(a.wb.display_cell(1, 0, 1), "总量");
+            assert_eq!(a.wb.display_cell(1, 1, 0), "北");
+            assert_eq!(a.wb.sheet(1).value(1, 1), Value::Number(42.));
+            assert_eq!(a.undo.depth(), (history.0 + 1, 0));
+            a.do_undo(false);
+            assert_eq!(a.wb.sheet(1).value(1, 1), Value::Empty);
+            a.do_undo(true);
+        }
+        sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+        let check = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(
+            check.sheet(1).value(1, 1),
+            if edit {
+                Value::Empty
+            } else {
+                Value::Number(42.)
+            }
+        );
+        assert_eq!(check.sheet(0).value(1, 1), Value::Number(42.));
+    }
+}

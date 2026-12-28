@@ -116,15 +116,17 @@ pub(crate) fn export_pdf_selected(
         return;
     }
     let path = target.path();
-    let (c, _) = host.io_mut();
+    let (c, app) = host.io_mut();
     let async_eligible = !cfg!(test)
         && std::env::var_os("SC_EXPORT_PDF").is_none()
         && std::env::var_os("SC_EXPORT_PDF_EXIT").is_none();
     if async_eligible {
         let snapshot = c.wb.clone();
         *c.status = format!("正在后台导出 {}…", path.display());
-        c.tasks
-            .start_pdf_export_async(snapshot, *c.sheet_idx, target, None);
+        let scope = crate::output_jobs::PdfScope::Sheet(*c.sheet_idx, None);
+        if let Err(msg) = app.outputs.start_pdf(*c.doc_uid, snapshot, target, scope, None) {
+            *c.status = msg;
+        }
         return;
     }
     match print_studio::build_pdf_font_pack() {

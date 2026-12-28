@@ -671,3 +671,111 @@ fn wb_slimmer_compress_applies_exif_orientation_for_floating_and_cell_images() {
     assert!(saved_tr[0] > 150 && saved_tr[2] < 100, "reloaded top-right red: {saved_tr:?}");
     assert!(saved_tl[2] > 150 && saved_tl[0] < 100, "reloaded top-left blue: {saved_tl:?}");
 }
+
+#[cfg(test)]
+#[test]
+fn slimmer_handles_escape_before_accepting_the_ready_plan() {
+    let _env = crate::test_env::TestEnv::new("qv-slim-close");
+    let _display_guard = _env.chinese_controls();
+
+    _env.sc("SC_AUTO_SHARE", "0");
+    for mode in ["early", "same_frame", "completed", "post_commit"] {
+        let ready = mode != "early";
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut a = crate::SheetApp::new_with_context(&ctx, None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a.wb.names
+            .push(("DeadName".into(), None, "Sheet1!#REF!".into()));
+        let style = a.wb.styles.intern(sheetcore::style::CellStyle {
+            bold: true,
+            ..sheetcore::style::CellStyle::default_dark()
+        });
+        a.wb.sheets[0].set_style(200, 0, style);
+        let analysis = analyze_workbook_with_disk(&a.wb);
+        let plan =
+            build_apply_plan_sync(&a.wb, &analysis, &SlimOptions::default(), None, None).unwrap();
+        let dlg = super::WbSlimmerDialog::new_ready_for_test(
+            a.doc_uid,
+            a.workspace.wb_epoch,
+            analysis.clone(),
+        );
+        a.dialogs.data.wb_slimmer_dlg = Some(Box::new(dlg));
+        let step = |a: &mut crate::SheetApp, escape: bool| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200., 1100.),
+                    )),
+                    events: if escape {
+                        vec![egui::Event::Key {
+                            key: egui::Key::Escape,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        }]
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                },
+                |ctx| a.draw_wb_slimmer_dialog(ctx),
+            )
+        };
+        for _ in 0..2 {
+            let _ = step(&mut a, false);
+        }
+
+        let (tx, handle) = super::worker::staged_slim_job_for_test(a.doc_uid, a.workspace.wb_epoch);
+        a.dialogs.data.wb_slimmer_dlg.as_mut().unwrap().phase = super::DialogPhase::Applying {
+            analysis: Box::new(analysis),
+            handle,
+            backup_receipt: None,
+        };
+        let _ = step(&mut a, false);
+        if ready {
+            tx.send(Ok(plan)).unwrap();
+        }
+
+        let cancelled = matches!(mode, "early" | "same_frame");
+        let dirty = a.wb.dirty;
+        let history = a.undo.depth();
+        let _ = step(&mut a, cancelled);
+        if cancelled {
+            assert!(a.dialogs.data.wb_slimmer_dlg.is_none());
+        }
+        if mode == "post_commit" {
+            assert!(a.wb.names.is_empty());
+            let _ = step(&mut a, true);
+            assert!(a.dialogs.data.wb_slimmer_dlg.is_none());
+        }
+
+        if cancelled {
+            assert_eq!((a.wb.dirty, a.undo.depth()), (dirty, history));
+            assert_eq!(a.wb.names.len(), 1);
+            assert_eq!(a.wb.names[0].0, "DeadName");
+            assert_eq!(a.wb.sheet(0).style_of(200, 0), style);
+        } else {
+            assert!(a.wb.names.is_empty() && a.wb.dirty);
+            assert_eq!(a.undo.depth(), (history.0 + 1, 0));
+            let file = _env.path(&format!("slim-{mode}.xlsx"));
+            sheetcore::xlsx::save_atomic(&file, &a.wb).unwrap();
+            assert!(
+                sheetcore::xlsx::load(&file)
+                    .unwrap()
+                    .names
+                    .iter()
+                    .all(|n| n.0 != "DeadName")
+            );
+            a.do_undo(false);
+            assert_eq!(a.wb.names[0].0, "DeadName");
+            a.do_undo(true);
+            assert!(a.wb.names.is_empty());
+        }
+    }
+}

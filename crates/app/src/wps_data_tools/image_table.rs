@@ -819,16 +819,25 @@ impl ImageTablePanel {
             return Err(pick("请先粘贴截图或选择一张本地图片", "Paste a screenshot or select an image first").to_owned());
         };
         let cfg = self.endpoint_ready(ai_config)?;
-        self.error.clear();
-        self.vision_unsupported_hint = false;
-        self.table = None;
-        self.job = Some(VisionJob::spawn(
+        let job = VisionJob::spawn(
             cfg,
             img.attachment.clone(),
             self.user_hint.clone(),
             self.keep_merges,
-        ));
+        );
+        self.install_recognition_job(job);
         Ok(())
+    }
+
+    fn install_recognition_job(&mut self, job: VisionJob) {
+        // Only the successful result in poll_job replaces the reviewed table.
+        self.error.clear();
+        self.vision_unsupported_hint = false;
+        self.job = Some(job);
+    }
+
+    fn replacing_table(&self) -> bool {
+        self.prepare_job.is_some() || self.job.is_some()
     }
 
     /// Cancels an active background recognition request.
@@ -893,6 +902,9 @@ impl ImageTablePanel {
         active_sheet_idx: usize,
         anchor: (u32, u32),
     ) -> Result<ImageTableOutput, String> {
+        if self.replacing_table() {
+            return Err(pick("请等待本次图片处理完成或取消", "Wait for image processing or cancel it").to_owned());
+        }
         let Some(table) = self.table.as_ref().filter(|t| !t.is_empty()) else {
             return Err(pick("请先完成表格识别", "Recognize a table first").to_owned());
         };
@@ -1146,7 +1158,7 @@ impl ImageTablePanel {
             return event;
         }
 
-        let can_commit = self.table.as_ref().is_some_and(|t| !t.is_empty());
+        let can_commit = !self.replacing_table() && self.table.as_ref().is_some_and(|t| !t.is_empty());
         let ok_label = if let Some(tbl) = self.table.as_ref().filter(|t| !t.is_empty()) {
             let (r, c) = (tbl.row_count(), tbl.col_count());
             match (self.target, is_en()) {
@@ -1702,5 +1714,316 @@ impl ImageTablePanel {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod vision_handoff {
+    use super::*;
+    use crate::SheetApp;
+    use eframe::egui;
+    use egui::{Event as E, Pos2};
+
+    fn base(ctx: &egui::Context) -> Box<SheetApp> {
+        let mut a = SheetApp::new_with_context(ctx, None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.doc.collab.auto_share = false;
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.user_name = "测试甲".into();
+        a.app.my_name = "测试甲".into();
+        a.app.prefs.name_onboarded = true;
+        a
+    }
+    fn frame(a: &mut SheetApp, ctx: &egui::Context, mode: u8, events: Vec<E>) -> egui::FullOutput {
+        let mut f = eframe::Frame::_new_kittest();
+        let modifiers = events
+            .iter()
+            .find_map(|e| match e {
+                E::PointerButton { modifiers, .. } | E::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_default();
+        ctx.run(
+            egui::RawInput {
+                modifiers,
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(2040., 1520.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                assert_eq!(mode, 2);
+                eframe::App::update(a, ctx, &mut f);
+            },
+        )
+    }
+    fn click(a: &mut SheetApp, ctx: &egui::Context, mode: u8, s: &str) -> Option<egui::FullOutput> {
+        for _ in 0..4 {
+            let _ = frame(a, ctx, mode, vec![]);
+        }
+        let mut out = frame(a, ctx, mode, vec![]);
+        let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        let names = nodes
+            .iter()
+            .filter_map(|(_, n)| n.label())
+            .filter(|s| {
+                s.contains("删除") || s.contains("选项") || s.contains("上移") || s.contains("插入")
+            })
+            .collect::<Vec<_>>();
+        let _ = names;
+        let pos = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|(_, n)| {
+                if n.label() == Some(s) {
+                    n.bounds()
+                        .map(|b| egui::pos2((b.x0 + b.x1) as f32 / 2., (b.y0 + b.y1) as f32 / 2.))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                out.shapes.iter().find_map(|v| match &v.shape {
+                    egui::Shape::Text(t) if t.galley.text() == s => {
+                        Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                    }
+                    _ => None,
+                })
+            })?;
+        let _ = frame(a, ctx, mode, vec![E::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            out = frame(
+                a,
+                ctx,
+                mode,
+                vec![
+                    E::PointerMoved(pos),
+                    E::PointerButton {
+                        pressed,
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        Some(out)
+    }
+
+    fn settle(a: &mut SheetApp, c: &egui::Context, n: usize) {
+        for _ in 0..n {
+            let _ = frame(a, c, 2, vec![]);
+        }
+    }
+    #[test]
+    fn changing_image_blocks_old_insert_but_preserves_cancelled_draft() {
+        let env = crate::test_env::TestEnv::new("qcvisionind");
+        let _display_guard = env.chinese_controls();
+        env.sc("SC_AUTO_SHARE", "0");
+        for mode in ["pending", "success", "cancel", "failed"] {
+            let c = egui::Context::default();
+            c.enable_accesskit();
+            let mut a = base(&c);
+            a.ai.cfg = AiConfig::default();
+            a.app.prefs.autorecover = false;
+            a.sel = (0, 0);
+            a.sel_end = a.sel;
+            settle(&mut a, &c, 6);
+            a.open_data_tool("ImageToTable");
+            let panel = a
+                .dialogs
+                .data
+                .wps_data_dialog
+                .as_mut()
+                .unwrap()
+                .image_table
+                .as_mut()
+                .unwrap();
+            let mut blob = std::io::Cursor::new(Vec::new());
+            DynamicImage::new_rgba8(12, 12)
+                .write_to(&mut blob, ImageFormat::Png)
+                .unwrap();
+            panel.install_prepared_image(prepare_image_bytes(blob.get_ref(), "first.png").unwrap());
+            panel.table = Some(
+                vision_table::parse_vision_table(
+                    r#"{"title":"First","headers":1,"rows":[["Name","Amount"],["A","120"]]}"#,
+                )
+                .unwrap(),
+            );
+            panel.table.as_mut().unwrap().rows[1][1] = "125".into();
+            let (tx, rx) = mpsc::channel();
+            panel.begin_background_prepare(ImagePrepareJob {
+                cancel: CancelToken::new(),
+                rx,
+                label: "second.png".into(),
+            });
+            if mode == "success" {
+                tx.send(Ok(
+                    prepare_image_bytes(blob.get_ref(), "second.png").unwrap()
+                ))
+                .ok()
+                .unwrap();
+            } else if mode == "cancel" {
+                panel.cancel_prepare();
+                // Even an already-completed stale result must not resurrect the cancelled switch.
+                let _ = tx.send(Ok(
+                    prepare_image_bytes(blob.get_ref(), "second.png").unwrap()
+                ));
+            } else if mode == "failed" {
+                tx.send(Err("local synthetic failure".into())).ok().unwrap();
+            }
+            settle(&mut a, &c, 12);
+            let out = frame(&mut a, &c, 2, vec![]);
+            let labels = out
+                .shapes
+                .iter()
+                .filter_map(|x| match &x.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .filter(|s| {
+                    s.contains("插入表")
+                        || s.contains("写入表")
+                        || s.contains("png")
+                        || s.contains("125")
+                        || s.contains("后台读取")
+                })
+                .collect::<Vec<_>>();
+
+            let p = a
+                .dialogs
+                .data
+                .wps_data_dialog
+                .as_ref()
+                .unwrap()
+                .image_table
+                .as_ref()
+                .unwrap();
+            let reusable = matches!(mode, "cancel" | "failed");
+            assert_eq!(p.prepare_job.is_some(), mode == "pending");
+            assert_eq!(
+                p.build_output(&a.split_view(), 0, (0, 0)).is_ok(),
+                reusable,
+                "{mode}, {labels:?}"
+            );
+            if reusable {
+                assert_eq!(p.table.as_ref().unwrap().rows[1][1], "125");
+            }
+            if mode == "success" {
+                assert!(p.table.is_none());
+            }
+            assert_eq!(a.undo.depth(), (0, 0));
+            let before = a.wb.dirty;
+
+            let hit = click(&mut a, &c, 2, "插入表格（2×2）").is_some();
+            settle(&mut a, &c, 5);
+            let file = env.path(&format!("out-{mode}.xlsx"));
+            sheetcore::xlsx::save_atomic(&file, &a.wb).unwrap();
+            let w = sheetcore::xlsx::load(&file).unwrap();
+            assert_eq!(a.dialogs.data.wps_data_dialog.is_none(), reusable);
+            if reusable {
+                assert!(hit);
+                assert_eq!(a.undo.depth(), (1, 0));
+                assert_eq!(w.sheet(0).value(1, 1), sheetcore::Value::Number(125.));
+                a.do_undo(false);
+                assert_eq!(a.wb.sheet(0).value(1, 1), sheetcore::Value::Empty);
+                a.do_undo(true);
+                assert_eq!(a.wb.sheet(0).value(1, 1), sheetcore::Value::Number(125.));
+            } else {
+                assert_eq!((a.undo.depth(), a.wb.dirty), ((0, 0), before));
+                assert_eq!(w.sheet(0).value(1, 1), sheetcore::Value::Empty);
+            }
+            drop(tx);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn recognition_launch_keeps_prior_review_until_a_successful_replacement() {
+    let env = crate::test_env::TestEnv::new("vision-retry-owner");
+    let _display_guard = env.chinese_controls();
+
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = eframe::egui::Context::default();
+    let mut blob = std::io::Cursor::new(Vec::new());
+    DynamicImage::new_rgba8(12, 12)
+        .write_to(&mut blob, ImageFormat::Png)
+        .unwrap();
+    for terminal in ["cancelled_ok", "failed", "disconnected", "success"] {
+        let mut a = crate::SheetApp::new_with_context(&ctx, None);
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a.doc.collab.auto_share = false;
+        a.app.autosave = false;
+        let mut p = ImageTablePanel::new(None);
+        p.install_prepared_image(prepare_image_bytes(blob.get_ref(), "only.png").unwrap());
+        p.table = Some(
+            vision_table::parse_vision_table(
+                r#"{"title":"First","headers":1,"rows":[["Name","Amount"],["A","120"]]}"#,
+            )
+            .unwrap(),
+        );
+        p.table.as_mut().unwrap().rows[1][1] = "125".into();
+        let (tx, rx) = mpsc::channel();
+        p.install_recognition_job(VisionJob {
+            cancel: CancelToken::new(),
+            rx,
+            progress: Arc::new(Mutex::new(VisionStreamProgress::default())),
+            started: Instant::now(),
+        });
+        assert!(p.poll_job());
+        assert!(p.build_output(&a.split_view(), 0, (0, 0)).is_err());
+        let next = || {
+            vision_table::parse_vision_table(
+                r#"{"title":"Second","headers":1,"rows":[["Name","Amount"],["A","300"]]}"#,
+            )
+            .unwrap()
+        };
+        match terminal {
+            "cancelled_ok" => {
+                p.cancel_recognition();
+                let _ = tx.send(Ok(next()));
+            }
+            "failed" => tx
+                .send(Err(VisionJobError {
+                    message: "rejected".into(),
+                    vision_unsupported: false,
+                }))
+                .ok()
+                .unwrap(),
+            "disconnected" => {}
+            "success" => tx.send(Ok(next())).ok().unwrap(),
+            _ => unreachable!(),
+        }
+        drop(tx);
+        assert!(!p.poll_job() && p.job.is_none());
+        assert_eq!(
+            p.table.as_ref().unwrap().rows[1][1],
+            if terminal == "success" { "300" } else { "125" }
+        );
+        if matches!(terminal, "failed" | "disconnected") {
+            assert!(!p.error.is_empty());
+        }
+        assert_eq!(a.undo.depth(), (0, 0));
+        let out = p.build_output(&a.split_view(), 0, (0, 0)).unwrap();
+        a.commit_image_table(a.doc_uid, out).unwrap();
+        assert_eq!(a.undo.depth(), (1, 0));
+        let expected = sheetcore::Value::Number(if terminal == "success" { 300. } else { 125. });
+        assert_eq!(a.wb.sheet(0).value(1, 1), expected);
+        let file = env.path(&format!("recognition-{terminal}.xlsx"));
+        sheetcore::xlsx::save_atomic(&file, &a.wb).unwrap();
+        assert_eq!(
+            sheetcore::xlsx::load(&file).unwrap().sheet(0).value(1, 1),
+            expected
+        );
     }
 }

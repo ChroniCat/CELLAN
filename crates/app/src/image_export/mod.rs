@@ -32,6 +32,7 @@ pub(crate) use engine::{
 /// 宿主每帧传入弹窗的只读文档视图（零 `SheetApp` 依赖）。
 pub(crate) struct ImageExportView<'a> {
     pub doc_uid: u64,
+    pub doc_gen: u64,
     pub wb_epoch: u64,
     pub wb: &'a Workbook,
     pub sheet_idx: usize,
@@ -56,6 +57,7 @@ pub(crate) enum ImageExportEvent {
 #[derive(Clone, PartialEq)]
 struct EstimateCacheKey {
     doc_uid: u64,
+    workbook_generation: Option<(u64, bool)>,
     wb_epoch: u64,
     sheet_id: u64,
     sheet_count: usize,
@@ -195,8 +197,13 @@ impl ImageExportPanel {
 
     fn make_estimate_key(&self, view: &ImageExportView<'_>) -> EstimateCacheKey {
         let sh = view.wb.sheet(view.sheet_idx);
+        // Batch pagination reads every visible sheet. A change elsewhere in the
+        // document invalidates the estimate without walking all sheets every frame.
+        let whole_book = self.config.mode == ImageExportMode::BatchPages
+            && self.config.batch_scope == BatchScope::WholeWorkbook;
         EstimateCacheKey {
             doc_uid: view.doc_uid,
+            workbook_generation: whole_book.then_some((view.doc_gen, view.needs_formula_refresh)),
             wb_epoch: view.wb_epoch,
             sheet_id: sh.identity,
             sheet_count: view.wb.sheets.len(),
