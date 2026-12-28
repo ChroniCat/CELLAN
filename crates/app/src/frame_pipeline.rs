@@ -1274,17 +1274,24 @@ fn surface_action_notice(host: &mut impl FramePipelineHost, ctx: &egui::Context)
         .flatten()
         .and_then(|sheet| {
             let action = crate::action_feedback::next_step(&notice.text, sheet)?;
+            // Use the same selection-dependent range as clear_filter_criteria.
+            // An in-place advanced filter has hidden rows but no Filter object.
+            let filter = if action.command == "FilterClear" {
+                match crate::structural_ops::selected_filter(st.wb, *st.sheet_idx, *st.sel) {
+                    Some(f) if f.has_any_active() => Some(std::sync::Arc::new(f.clone())),
+                    None if st.wb.has_in_place_advanced_filter(*st.sheet_idx) => None,
+                    _ => return None,
+                }
+            } else {
+                None
+            };
             Some(ToastStep {
                 action,
                 doc_uid: st.doc_uid,
                 sheet_id: sheet.identity,
                 generation: *st.doc_gen,
                 hidden_rows: sheet.hidden_rows.revision(),
-                filter: if action.command == "FilterClear" {
-                    sheet.filter.clone().map(std::sync::Arc::new)
-                } else {
-                    None
-                },
+                filter,
             })
         });
     let level = match notice.level {
@@ -1327,8 +1334,9 @@ fn draw_active_floating_toast(ctx: &egui::Context, st: FramePipelineRef<'_>) -> 
     let step = state.next_step.filter(|_| clicked && !ui_kit::is_dialog_blocking(ctx))?;
     // A large value checklist may be shared. Compare it only on click,
     // including changes of criteria that reproduce the same visible rows.
-    let sh = st.wb.sheets.get(st.sheet_idx)?;
-    if step.action.command == "FilterClear" && sh.filter.as_ref() != step.filter.as_deref() {
+    if step.action.command == "FilterClear"
+        && crate::structural_ops::selected_filter(st.wb, st.sheet_idx, st.sel) != step.filter.as_deref()
+    {
         return None;
     }
     Some(step.action.command)

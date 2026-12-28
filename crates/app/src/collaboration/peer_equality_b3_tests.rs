@@ -2388,6 +2388,143 @@ mod pending_dialog_tests {
         matrix(Case::Rename);
     }
 
+    fn edge_pair(env: &TestEnv, wb: Workbook) -> Pair {
+        env.sc("SC_AUTO_SHARE", "0");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let path = env.path("targets.xlsx");
+        xlsx::save_atomic(&path, &wb).unwrap();
+        let (host, guest, _) = connect_room(xlsx::load(&path).unwrap(), "targets.xlsx", Some(path));
+        let mut pair = Pair { d: Client::init(guest), p: Client::init(host) };
+        pair.pump(5);
+        pair
+    }
+
+    #[test]
+    fn session_edge_note_resolve_follows_a_moved_sheet_and_rejects_a_replaced_root() {
+        let env = TestEnv::new("note-live-target");
+        let _lang = Language(crate::i18n::current_lang());
+        let mut pair = edge_pair(&env, fixture(Case::Rename));
+        let key = sheetcore::CellRef::new(0, 0);
+        for (si, body) in [(0, "first"), (1, "other")] {
+            assert!(pair.p.a.set_comment_cell(si, 0, 0, body, None, true).unwrap());
+        }
+        assert!(pair.stable(|d, p| [d, p].iter().all(|a| {
+            a.wb.sheets.iter().all(|s| s.threads.contains_key(&key))
+        })));
+        pair.d.a.open_note_editor(Some(&pair.d.ctx));
+        pair.replace_focus("draft");
+        let draft = |app: &SheetApp| app.dialogs.note.note_edit.as_ref().map(|v| v.2.clone());
+        assert_eq!(draft(&pair.d.a).as_deref(), Some("draft"));
+        assert!(pair.intervene(Case::Rename));
+        pair.click("标记已解决");
+        pair.pump(5);
+        let resolved = |a: &SheetApp| [0, 1].map(|si| a.wb.sheet(si).threads[&key].resolved);
+        assert_eq!(resolved(&pair.d.a), [false, true], "only the original sheet 甲 may change");
+        assert!(pair.stable(|_, p| resolved(p) == [false, true]));
+        assert_eq!(draft(&pair.d.a).as_deref(), Some("draft"));
+        pair.click("重新打开");
+        assert!(pair.stable(|d, p| [d, p].iter().all(|a| resolved(a) == [false, false])));
+        assert!(pair.p.a.set_comment_cell(1, 0, 0, "replacement", None, true).unwrap());
+        assert!(pair.stable(|d, _| d.wb.sheet(1).threads[&key].entries[0].text == "replacement"));
+        let depth = pair.d.a.undo.depth();
+        pair.click("标记已解决");
+        pair.pump(6);
+        assert_eq!(pair.d.a.undo.depth(), depth);
+        assert_eq!(draft(&pair.d.a).as_deref(), Some("draft"));
+        for a in [&pair.d.a, &pair.p.a] {
+            assert_eq!(resolved(a), [false, false]);
+            assert_eq!(a.wb.sheet(1).threads[&key].entries[0].text, "replacement");
+        }
+        pair.d.a.leave_session();
+        pair.p.a.leave_session();
+    }
+
+    #[test]
+    fn session_edge_deleted_sheet_keeps_the_note_draft_until_cancel() {
+        let env = TestEnv::new("note-removed-target");
+        let _lang = Language(crate::i18n::current_lang());
+        let mut pair = edge_pair(&env, fixture(Case::Rename));
+        pair.d.a.activate_sheet_tab(1);
+        pair.pump(2);
+        pair.d.a.open_note_editor(Some(&pair.d.ctx));
+        pair.replace_focus("still needed");
+        let held = || Some((0, 0, String::from("still needed")));
+        assert_eq!(pair.d.a.dialogs.note.note_edit, held());
+        pair.p.a.delete_sheet(1);
+        pair.p.a.confirm_delete_sheet();
+        assert!(pair.stable(|d, p| [d, p].iter().all(|a| a.wb.sheets.len() == 1)));
+        assert_eq!(pair.d.a.dialogs.note.note_edit, held());
+        let depth = pair.d.a.undo.depth();
+        pair.key(true, Key::Enter, Modifiers::CTRL | Modifiers::COMMAND);
+        pair.pump(4);
+        assert_eq!(pair.d.a.dialogs.note.note_edit, held());
+        assert_eq!(pair.d.a.undo.depth(), depth);
+        assert!([&pair.d.a, &pair.p.a].iter().all(|a| a.wb.sheet(0).notes.is_empty()));
+        pair.key(true, Key::Escape, Modifiers::NONE);
+        assert!(pair.d.a.dialogs.note.note_edit.is_none());
+        pair.d.a.leave_session();
+        pair.p.a.leave_session();
+    }
+
+    #[test]
+    fn session_edge_f5_history_keeps_identity_until_the_user_types() {
+        let env = TestEnv::new("goto-live-target");
+        let _lang = Language(crate::i18n::current_lang());
+        for action in ["default", "quick", "typed", "removed"] {
+            let mut wb = fixture(Case::Rename);
+            wb.sheets.push(Sheet::new("临时"));
+            wb.sheet_mut(2).set(0, 0, cell_text("C"));
+            let mut pair = edge_pair(&env, wb);
+            let first = pair.d.a.wb.sheet(0).identity;
+            let other = pair.d.a.wb.sheet(1).identity;
+            let third = pair.d.a.wb.sheet(2).identity;
+            pair.d.a.goto_ref_from_dialog("乙!D4").unwrap();
+            if action == "quick" {
+                pair.d.a.goto_ref_from_dialog("B2").unwrap();
+            }
+            pair.key(true, Key::F5, Modifiers::NONE);
+            pair.pump(3);
+            if action == "quick" {
+                pair.click("[历史] 甲!A1");
+            }
+            let reference = |a: &SheetApp| a.dialogs.cell_sheet.goto_dlg.as_ref().unwrap().target_ref.clone();
+            assert_eq!(reference(&pair.d.a), "甲!A1");
+            if action == "removed" {
+                pair.p.a.delete_sheet(0);
+                pair.p.a.confirm_delete_sheet();
+                assert!(pair.stable(|d, p| [d, p].iter().all(|a| a.wb.sheets.len() == 2)));
+            } else {
+                assert!(pair.p.a.set_sheet_name(0, "原甲"));
+                assert!(pair.stable(|d, p| [d, p].iter().all(|a| a.wb.sheet(0).name == "原甲")));
+            }
+            let last = pair.p.a.wb.sheets.len() - 1;
+            assert!(pair.p.a.set_sheet_name(last, "甲"));
+            assert!(pair.stable(|d, p| [d, p].iter().all(|a| a.wb.sheet(last).name == "甲")));
+            if action == "typed" {
+                pair.replace_focus("甲!B2");
+                assert_eq!(reference(&pair.d.a), "甲!B2");
+            }
+            let depth = pair.d.a.undo.depth();
+            pair.key(true, Key::Enter, Modifiers::NONE);
+            pair.pump(2);
+            let a = &pair.d.a;
+            let expected = match action {
+                "typed" => (third, (1, 1)),
+                "removed" => (other, (3, 3)),
+                _ => (first, (0, 0)),
+            };
+            assert_eq!((a.wb.sheet(a.sheet_idx).identity, a.sel), expected, "{action}");
+            if action == "removed" {
+                assert!(a.dialogs.cell_sheet.goto_dlg.as_ref().is_some_and(|st| !st.err.is_empty()));
+            } else {
+                assert!(a.dialogs.cell_sheet.goto_dlg.is_none());
+            }
+            assert_eq!(a.undo.depth(), depth);
+            pair.d.a.leave_session();
+            pair.p.a.leave_session();
+        }
+    }
+
     #[test]
     fn editor_does_not_replace_the_next_condition_after_peer_removal() {
         matrix(Case::Cf);

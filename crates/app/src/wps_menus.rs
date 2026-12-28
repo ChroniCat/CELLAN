@@ -197,6 +197,9 @@ pub(crate) struct GotoDlgState {
     /// 0 = 按引用位置定位，1 = 按定位条件定位（一体化 WPS 窗口中两者同屏可见，点击即切）
     pub tab: u8,
     pub target_ref: String,
+    /// Only the unedited prefill or a picked history row follows the source
+    /// sheet. Explicit text, defined names and table names use normal lookup.
+    history_ref: Option<((u64, u32, u32), String)>,
     /// 已选定位条件（按对话框显示顺序）。左栏可组合条件可同时勾选多项、取并集；
     /// 右栏单独条件只能单选，选中时清掉其他条件。
     pub picked: Vec<SpecialTarget>,
@@ -4572,7 +4575,7 @@ impl SheetApp {
     // ========================================================================
 
     fn format_goto_history_ref(&self, sheet: u64, r: u32, c: u32) -> Option<String> {
-        let (si, sh) = self.wb.sheets.iter().enumerate().find(|(_, sh)| sh.identity == sheet && !sh.hidden)?;
+        let (si, sh) = self.wb.sheets.iter().enumerate().find(|(_, sh)| sh.identity == sheet && !sh.is_hidden())?;
         let addr = cell_name(r, c);
         if si == self.sheet_idx {
             Some(addr)
@@ -4602,20 +4605,18 @@ impl SheetApp {
         self.find.scroll_to_hit = None;
         self.find.replace_formula_results = false;
         // 优先预填最近一次跳转前位置（goto_history 栈顶），使 F5 / Ctrl+G 直接回车可返回原位
-        let default_ref = self
+        let current = (self.wb.sheet(self.sheet_idx).identity, self.sel.0, self.sel.1);
+        let (location, default_ref) = self
             .doc.analysis.goto_history
             .iter()
             .rev()
-            .find_map(|&(hsi, hr, hc)| {
-                if (hsi, hr, hc) != (self.wb.sheet(self.sheet_idx).identity, self.sel.0, self.sel.1) {
-                    self.format_goto_history_ref(hsi, hr, hc)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| cell_name(self.sel.0, self.sel.1));
+            .copied()
+            .filter(|&hit| hit != current)
+            .find_map(|hit @ (id, r, c)| self.format_goto_history_ref(id, r, c).map(|text| (hit, text)))
+            .unwrap_or_else(|| (current, cell_name(self.sel.0, self.sel.1)));
         self.dialogs.cell_sheet.goto_dlg = Some(GotoDlgState {
             tab,
+            history_ref: Some((location, default_ref.clone())),
             target_ref: default_ref,
             picked: vec![SpecialTarget::Blanks],
             picked_is_default: true,
@@ -5447,16 +5448,27 @@ impl SheetApp {
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
 
         // 收集历史记录、已定义名称与表格名供一键点击/双击定位
-        let mut quick_items: Vec<(String, String)> = Vec::new();
+        if let Some(((id, row, col), label)) = &mut st.history_ref {
+            if st.target_ref != *label {
+                st.history_ref = None;
+            } else if !ime_or_menu_busy
+                && let Some(current) = self.format_goto_history_ref(*id, *row, *col)
+                && *label != current
+            {
+                label.clone_from(&current);
+                st.target_ref = current;
+            }
+        }
+        let mut quick_items = Vec::new();
         for &(hsi, hr, hc) in self.doc.analysis.goto_history.iter().rev().take(8) {
             if let Some(rtxt) = self.format_goto_history_ref(hsi, hr, hc) {
-                if !quick_items.iter().any(|(v, _)| v == &rtxt) {
+                if !quick_items.iter().any(|(v, _, _)| v == &rtxt) {
                     let lbl = if en {
                         format!("[History] {rtxt}")
                     } else {
                         format!("[历史] {rtxt}")
                     };
-                    quick_items.push((rtxt.clone(), lbl));
+                    quick_items.push((rtxt, lbl, Some((hsi, hr, hc))));
                 }
             }
         }
@@ -5476,7 +5488,7 @@ impl SheetApp {
             } else {
                 format!("[名称] {display_name}  ({refers})")
             };
-            quick_items.push((val, lbl));
+            quick_items.push((val, lbl, None));
         }
         for sh in &self.wb.sheets {
             for tb in &sh.tables {
@@ -5497,7 +5509,7 @@ impl SheetApp {
                         cell_name(tb.range.2, tb.range.3)
                     )
                 };
-                quick_items.push((tb.name.clone(), lbl));
+                quick_items.push((tb.name.clone(), lbl, None));
             }
         }
 
@@ -5542,6 +5554,7 @@ impl SheetApp {
                         st.focus_ref = false;
                     }
                     if resp.changed() {
+                        st.history_ref = None;
                         st.tab = 0;
                         st.err.clear();
                     } else if resp.gained_focus() {
@@ -5549,6 +5562,7 @@ impl SheetApp {
                     }
                     if ui_kit::compact_button(ui, tr("清空", "Clear")).clicked() {
                         st.target_ref.clear();
+                        st.history_ref = None;
                         st.tab = 0;
                         st.err.clear();
                         st.focus_ref = true;
@@ -5579,18 +5593,15 @@ impl SheetApp {
                                     ui.visuals_mut().widgets = base_widgets;
                                     ui.spacing_mut().item_spacing.y = 2.0;
                                     let row_w = ui.available_width();
-                                    for (val, label) in &quick_items {
+                                    for (val, label, history) in &quick_items {
                                         let selected = st.tab == 0 && st.target_ref == *val;
                                         let r = ui_kit::dialog_nav_row(ui, row_w, 24.0, selected, label);
-                                        if r.clicked() {
+                                        if r.clicked() || r.double_clicked() {
                                             st.target_ref = val.clone();
+                                            st.history_ref = history.map(|hit| (hit, val.clone()));
                                             st.tab = 0;
                                             st.err.clear();
-                                        }
-                                        if r.double_clicked() {
-                                            st.target_ref = val.clone();
-                                            st.tab = 0;
-                                            exec_ref = true;
+                                            exec_ref = r.double_clicked();
                                         }
                                     }
                                 });
@@ -5821,7 +5832,19 @@ impl SheetApp {
         }
 
         if exec_ref {
-            match self.goto_ref_from_dialog(&st.target_ref) {
+            let result = if let Some(((id, row, col), _)) = &st.history_ref {
+                let cell = (*row, *col);
+                self.wb.sheets.iter().position(|s| s.identity == *id && !s.is_hidden())
+                    .ok_or_else(|| tr(
+                        "原工作表已删除或已隐藏，请重新选择引用位置",
+                        "The original sheet was removed or hidden. Choose a new reference.",
+                    ).to_owned())
+                    .and_then(|si| self.apply_goto_ranges(Some(si), &[(cell, cell)]))
+                    .map(|()| self.status = format!("已定位到 {}", st.target_ref))
+            } else {
+                self.goto_ref_from_dialog(&st.target_ref)
+            };
+            match result {
                 Ok(()) => close = true,
                 Err(msg) => {
                     st.err = msg;

@@ -5409,6 +5409,7 @@ fn wps_ctrl_g_dialog_keyboard_history_multirange_tables_and_validation() {
     };
 
     // 1) Ctrl+G 打开一体化定位窗并自动请求聚焦；输入 D5 回车直接跳转并记录返回历史 A1
+    let origin = app.wb.sheet(0).identity;
     wps_frame(&mut app, &ctx, vec![ctrl_g.clone()], egui::Modifiers::COMMAND);
     assert!(app.dialogs.cell_sheet.goto_dlg.is_some());
     wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
@@ -5419,7 +5420,7 @@ fn wps_ctrl_g_dialog_keyboard_history_multirange_tables_and_validation() {
     wps_frame(&mut app, &ctx, vec![key_enter.clone()], egui::Modifiers::NONE);
     assert!(app.dialogs.cell_sheet.goto_dlg.is_none());
     assert_eq!(app.sel, (4, 3), "应定位到 D5");
-    assert_eq!(app.doc.analysis.goto_history.last(), Some(&(0, 0, 0)), "应记录跳转前原位 A1");
+    assert_eq!(app.doc.analysis.goto_history.last(), Some(&(origin, 0, 0)), "应记录跳转前原表的 A1");
 
     // 2) 再按 F5 直接回车：应通过预填历史一键返回 A1！
     let key_f5 = egui::Event::Key {
