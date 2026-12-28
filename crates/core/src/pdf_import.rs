@@ -5680,16 +5680,53 @@ fn row_non_empty_count(row: &[String]) -> usize {
     row.iter().filter(|c| !c.trim().is_empty()).count()
 }
 
+/// A page contributes a borrowed suffix of its rows. An absent trailing
+/// column is different from a parsed blank cell whose borders must survive.
+#[derive(Default)]
+struct PageGrid<'a> {
+    pages: Vec<(&'a ParsedPdfPage, usize)>,
+    height: usize,
+    width: usize,
+    skipped_headers: usize,
+}
+
+impl PageGrid<'_> {
+    fn rows(&self) -> impl Iterator<Item = &Vec<String>> {
+        self.pages.iter().flat_map(|(p, start)| &p.rows[*start..])
+    }
+
+    fn preview(&self) -> Vec<Vec<String>> {
+        self.rows().take(8).map(|row| {
+            let cells = &row[..row.len().min(8)];
+            #[cfg(test)]
+            crate::capacity::expansion_cost::add("pdf.source_copies", cells.len());
+            cells.to_vec()
+        }).collect()
+    }
+
+    fn merged_ranges(&self) -> Vec<MergeRect> {
+        let mut result = Vec::new();
+        let mut base = 0;
+        for &(page, first) in &self.pages {
+            for &(r1, c1, r2, c2) in &page.merges {
+                if (r1 as usize) >= first && (r2 as usize) < page.rows.len() {
+                    let first = first as u32;
+                    result.push((base + (r1 - first), c1, base + (r2 - first), c2));
+                }
+            }
+            base += (page.rows.len() - first) as u32;
+        }
+        result
+    }
+}
+
 fn merge_pages_into_single_grid(
     pages: &[ParsedPdfPage],
     dedup_repeated_headers: bool,
-) -> (Vec<Vec<String>>, Vec<MergeRect>, usize) {
-    let mut all_rows: Vec<Vec<String>> = Vec::new();
-    let mut all_merges: Vec<MergeRect> = Vec::new();
-    let mut skipped_headers = 0usize;
+) -> std::result::Result<PageGrid<'_>, PdfImportError> {
+    let mut grid = PageGrid::default();
     let mut first_header_sig: Option<Vec<String>> = None;
     let mut first_second_sig: Option<Vec<String>> = None;
-    let mut max_cols = 0usize;
 
     for page in pages {
         if page.rows.is_empty() {
@@ -5701,19 +5738,17 @@ fn merge_pages_into_single_grid(
                 let p0 = normalized_row_sig(&page.rows[0]);
                 if row_non_empty_count(&page.rows[0]) >= 2 && p0 == *hdr1 {
                     start_row = 1;
-                    skipped_headers += 1;
                     if let Some(ref hdr2) = first_second_sig
                         && page.rows.len() > 1
                         && row_non_empty_count(&page.rows[1]) >= 2
                         && normalized_row_sig(&page.rows[1]) == *hdr2
                     {
                         start_row = 2;
-                        skipped_headers += 1;
                     }
                 }
             }
         } else {
-            if row_non_empty_count(&page.rows[0]) >= 2 {
+            if dedup_repeated_headers && row_non_empty_count(&page.rows[0]) >= 2 {
                 first_header_sig = Some(normalized_row_sig(&page.rows[0]));
                 if page.rows.len() > 1
                     && page.merges.iter().any(|m| m.0 == 0 && m.2 >= 1)
@@ -5724,30 +5759,19 @@ fn merge_pages_into_single_grid(
             }
         }
 
-        let base_row = all_rows.len() as u32;
-        for row in page.rows.iter().skip(start_row) {
-            if all_rows.len() >= MAX_ROWS as usize {
-                break;
-            }
-            max_cols = max_cols.max(row.len());
-            all_rows.push(row.clone());
+        let kept = &page.rows[start_row..];
+        grid.height = crate::capacity::checked_total(grid.height, kept.len(), 1, MAX_ROWS as usize)
+            .ok_or_else(|| PdfImportError::EmptyResult(
+                "合并后的行数超出工作表上限，请按页分表或减少页数".into(),
+            ))?;
+        grid.width = grid.width.max(kept.iter().map(Vec::len).max().unwrap_or_default());
+        if grid.width > MAX_COLS as usize {
+            return Err(PdfImportError::EmptyResult("PDF 表格列数超出工作表上限".into()));
         }
-        for &(r1, c1, r2, c2) in &page.merges {
-            if (r1 as usize) < start_row {
-                continue;
-            }
-            let nr1 = base_row + (r1 - start_row as u32);
-            let nr2 = base_row + (r2 - start_row as u32);
-            if (nr2 as usize) < all_rows.len() {
-                all_merges.push((nr1, c1, nr2, c2));
-            }
-        }
+        grid.skipped_headers += start_row;
+        grid.pages.push((page, start_row));
     }
-
-    for row in &mut all_rows {
-        row.resize(max_cols, String::new());
-    }
-    (all_rows, all_merges, skipped_headers)
+    Ok(grid)
 }
 
 /// 预览 PDF 解析结果（返回页数、扫描页信息、输出规模与前 8 行 × 8 列样例）。
@@ -5769,38 +5793,29 @@ pub fn inspect_pdf(
         ));
     }
 
-    let (preview_source_rows, total_output_rows, total_output_cols, output_sheet_count, skipped) =
+    let (preview_rows, total_output_rows, total_output_cols, output_sheet_count, skipped) =
         match options.multi_page {
             PdfMultiPageMode::MergeIntoOneSheet => {
-                let (merged, _, skipped) =
-                    merge_pages_into_single_grid(&pages, options.dedup_repeated_headers);
-                let r = merged.len();
-                let c = merged.first().map_or(0, Vec::len);
-                let sheets = usize::from(r > 0);
-                (merged, r, c, sheets, skipped)
+                let grid = merge_pages_into_single_grid(&pages, options.dedup_repeated_headers)?;
+                (grid.preview(), grid.height, grid.width, usize::from(grid.height > 0), grid.skipped_headers)
             }
             PdfMultiPageMode::SeparateSheetPerPage => {
-                let non_empty: Vec<&ParsedPdfPage> =
-                    pages.iter().filter(|p| !p.rows.is_empty()).collect();
-                let r: usize = non_empty.iter().map(|p| p.rows.len()).sum();
-                let c: usize = non_empty
-                    .iter()
-                    .map(|p| p.rows.first().map_or(0, Vec::len))
-                    .max()
-                    .unwrap_or(0);
-                let first_rows = non_empty
-                    .first()
-                    .map(|p| p.rows.clone())
-                    .unwrap_or_default();
-                (first_rows, r, c, non_empty.len(), 0)
+                let (mut preview, mut rows, mut cols, mut sheets) = (Vec::new(), 0, 0, 0);
+                for page in pages.iter().filter(|p| !p.rows.is_empty()) {
+                    let grid = merge_pages_into_single_grid(std::slice::from_ref(page), false)?;
+                    if sheets == 0 {
+                        preview = grid.preview();
+                    }
+                    rows += grid.height;
+                    cols = cols.max(grid.width);
+                    sheets += 1;
+                }
+                (preview, rows, cols, sheets, 0)
             }
         };
-
-    let preview_rows: Vec<Vec<String>> = preview_source_rows
-        .iter()
-        .take(8)
-        .map(|row| row.iter().take(8).cloned().collect())
-        .collect();
+    if ctl.is_cancelled() {
+        return Err(PdfImportError::Cancelled);
+    }
 
     Ok(PdfDocumentPreview {
         total_pages,
@@ -5818,17 +5833,15 @@ pub fn inspect_pdf(
 
 fn build_styled_sheet(
     name: &str,
-    rows: &[Vec<String>],
-    merges: &[MergeRect],
+    grid: &PageGrid<'_>,
     smart_typing: bool,
     date_system: DateSystem,
     styles: &mut StyleTable,
-) -> Sheet {
+    ctl: &SplitControl,
+) -> std::result::Result<Sheet, PdfImportError> {
     let mut sheet = Sheet::new(name);
-    if rows.is_empty() {
-        return sheet;
-    }
-    let n_cols = rows.iter().map(Vec::len).max().unwrap_or(0).min(MAX_COLS as usize);
+    let n_cols = grid.width;
+    let merges = grid.merged_ranges();
     let thin = Border {
         style: 1,
         color: [209, 213, 219],
@@ -5864,11 +5877,16 @@ fn build_styled_sheet(
     let mut fmt_style_cache: HashMap<(String, bool), u16> = HashMap::new();
     let mut col_max_units = vec![6.0f32; n_cols];
 
-    for (r_idx, row) in rows.iter().enumerate().take(MAX_ROWS as usize) {
+    for (r_idx, row) in grid.rows().enumerate() {
+        if ctl.is_cancelled() {
+            return Err(PdfImportError::Cancelled);
+        }
         let r = r_idx as u32;
         let is_header = r == 0;
         let mut max_lines = 1usize;
-        for (c_idx, raw) in row.iter().enumerate().take(n_cols) {
+        #[cfg(test)]
+        crate::capacity::expansion_cost::add("pdf.import_slots", row.len());
+        for (c_idx, raw) in row.iter().enumerate() {
             let c = c_idx as u32;
             let parsed = if is_header {
                 let t = raw.trim();
@@ -5957,7 +5975,7 @@ fn build_styled_sheet(
             .iter()
             .copied()
             .filter(|&(r1, c1, r2, c2)| {
-                (r2 as usize) < rows.len() && (c2 as usize) < n_cols && (r2 > r1 || c2 > c1)
+                (r2 as usize) < grid.height && (c2 as usize) < n_cols && (r2 > r1 || c2 > c1)
             })
             .collect();
         if !valid.is_empty() {
@@ -5965,7 +5983,7 @@ fn build_styled_sheet(
         }
     }
     sheet.layout_dirty = true;
-    sheet
+    Ok(sheet)
 }
 
 /// 将内存中的 PDF 字节解析并构建为一组带样式与合并单元格的 `Sheet`。
@@ -6001,10 +6019,9 @@ pub fn import_pdf_to_sheets(
     match options.multi_page {
         PdfMultiPageMode::MergeIntoOneSheet => {
             imported_pages = pages.iter().filter(|p| !p.rows.is_empty()).count();
-            let (rows, merges, skipped) =
-                merge_pages_into_single_grid(&pages, options.dedup_repeated_headers);
-            skipped_headers = skipped;
-            if rows.is_empty() {
+            let grid = merge_pages_into_single_grid(&pages, options.dedup_repeated_headers)?;
+            skipped_headers = grid.skipped_headers;
+            if grid.height == 0 {
                 let msg = if !scanned_pages.is_empty() {
                     "所选页面均为扫描图片页，无法直接提取矢量文本，请点击「一键转交多模态 AI 识别」"
                 } else {
@@ -6012,17 +6029,17 @@ pub fn import_pdf_to_sheets(
                 };
                 return Err(PdfImportError::EmptyResult(msg.into()));
             }
-            total_rows = rows.len();
-            total_cols = rows.first().map_or(0, Vec::len);
+            total_rows = grid.height;
+            total_cols = grid.width;
             let name = unique_sheet_name(base_name, &mut taken);
             sheets.push(build_styled_sheet(
                 &name,
-                &rows,
-                &merges,
+                &grid,
                 options.smart_typing,
                 date_system,
                 &mut styles,
-            ));
+                ctl,
+            )?);
         }
         PdfMultiPageMode::SeparateSheetPerPage => {
             for page in &pages {
@@ -6033,18 +6050,19 @@ pub fn import_pdf_to_sheets(
                     continue;
                 }
                 imported_pages += 1;
-                total_rows += page.rows.len();
-                total_cols = total_cols.max(page.rows.first().map_or(0, Vec::len));
+                let grid = merge_pages_into_single_grid(std::slice::from_ref(page), false)?;
+                total_rows += grid.height;
+                total_cols = total_cols.max(grid.width);
                 let raw_name = format!("{base_name}-P{}", page.page_index + 1);
                 let name = unique_sheet_name(&raw_name, &mut taken);
                 sheets.push(build_styled_sheet(
                     &name,
-                    &page.rows,
-                    &page.merges,
+                    &grid,
                     options.smart_typing,
                     date_system,
                     &mut styles,
-                ));
+                    ctl,
+                )?);
             }
             if sheets.is_empty() {
                 let msg = if !scanned_pages.is_empty() {
@@ -6115,6 +6133,115 @@ mod tests {
     use crate::pdf::{Doc, Font, PdfImage};
     use crate::style::format_cell_display;
     use std::io::Write;
+
+    #[test]
+    fn mixed_width_pages_import_only_source_slots_and_copy_only_a_preview_window() {
+        use crate::capacity::expansion_cost::observe;
+        let page = |rows: usize, cols: usize| {
+            (0..rows)
+                .flat_map(|r| {
+                    (0..cols)
+                        .map(move |c| format!("BT /F1 9 Tf {} {} Td (12) Tj ET\n", 30 + c * 38, 790 - r * 22))
+                })
+                .collect::<String>()
+        };
+        let mut extra = Vec::new();
+        for (width, wide_first) in [(2, true), (12, true), (12, false)] {
+            let (wide, slim) = (page(2, width), page(12, 2));
+            let bytes = build_synthetic_pdf(
+                &if wide_first { [wide, slim.clone(), slim] } else { [slim.clone(), slim, wide] },
+                &[],
+            );
+            for mode in [PdfMultiPageMode::SeparateSheetPerPage, PdfMultiPageMode::MergeIntoOneSheet] {
+                let opts =
+                    PdfImportOptions { multi_page: mode, dedup_repeated_headers: false, ..Default::default() };
+                let stopped = SplitControl::default();
+                stopped.cancel();
+                assert!(matches!(
+                    import_pdf_to_sheets(&bytes, &opts, DateSystem::D1900, &stopped, None),
+                    Err(PdfImportError::Cancelled)
+                ));
+                let ctl = SplitControl::default();
+                let (preview, p) = observe(None, || inspect_pdf(&bytes, &opts, &ctl).unwrap());
+                let (out, i) = observe(None, || {
+                    import_pdf_to_sheets(&bytes, &opts, DateSystem::D1900, &ctl, None).unwrap()
+                });
+                let expected_sheets = if mode == PdfMultiPageMode::MergeIntoOneSheet { 1 } else { 3 };
+                let slots: usize = preview.pages.iter().flat_map(|p| &p.rows).map(Vec::len).sum();
+                assert_eq!(slots, 2 * width + 48);
+                assert_eq!(preview.output_sheet_count, expected_sheets);
+                assert_eq!((preview.total_output_rows, preview.total_output_cols), (26, width));
+                assert_eq!((out.total_rows, out.total_cols, out.sheets.len()), (26, width, expected_sheets));
+                assert_eq!(preview.preview_rows.len(), if expected_sheets == 3 && wide_first { 2 } else { 8 });
+                assert_eq!(preview.preview_rows[0][0], "12");
+                assert!(preview.preview_rows.iter().all(|row| row.len() <= 8));
+                let styles: usize = out.sheets.iter().map(|s| s.styles.len()).sum();
+                let copied = p.get("pdf.source_copies");
+                let visible: usize = preview.preview_rows.iter().map(Vec::len).sum();
+                let visited = i.get("pdf.import_slots");
+                eprintln!(
+                    "mode={mode:?} width={width} wide_first={wide_first} original={slots} visited={visited} styles={styles} preview_source_copies={copied} visible={visible}"
+                );
+                let empty_padding = if expected_sheets == 1 && width > 2 {
+                    let r = if wide_first { 2 } else { 0 };
+                    let real_r = if wide_first { 0 } else { 24 };
+                    assert_ne!(out.sheets[0].style_of(real_r, 11), 0);
+                    assert_ne!(out.sheets[0].style_of(r, 1), 0);
+                    assert_eq!(out.sheets[0].value(r, 11), Value::Empty);
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("mixed.xlsx");
+                    let wb = build_detached_workbook(out, DateSystem::D1900);
+                    crate::xlsx::save(&path, &wb).unwrap();
+                    let again = crate::xlsx::load(&path).unwrap();
+                    assert_ne!(again.sheets[0].style_of(real_r, 11), 0);
+                    assert_eq!(again.sheets[0].value(r, 1), wb.sheets[0].value(r, 1));
+                    wb.sheets[0].style_of(r, 11) == 0 && again.sheets[0].style_of(r, 11) == 0
+                } else {
+                    true
+                };
+                // 统计的是将解析结果二次复制到临时预览网格的槽位，保留解析页本身不计。
+                if styles != slots || !empty_padding || copied > 64 || copied != visible || visited != slots {
+                    extra.push((mode, width, wide_first, slots, styles, copied, visible, visited));
+                }
+            }
+        }
+        assert!(extra.is_empty(), "{extra:?}");
+    }
+
+    #[test]
+    fn repeated_two_row_headers_keep_real_blank_borders_and_rebase_later_merges() {
+        let page = |i: usize| ParsedPdfPage {
+            page_index: i,
+            width_pt: 595.0,
+            height_pt: 842.0,
+            is_scanned: false,
+            text_char_count: 16,
+            strategy_used: PdfTableMode::Auto,
+            has_raster_image: false,
+            rows: vec![
+                vec!["科目".into(), "本期".into(), "上期".into()],
+                vec![String::new(), "元".into(), "元".into()],
+                vec![format!("产品{i}"), "123".into(), String::new()],
+                vec![String::new(), "456".into(), String::new()],
+            ],
+            merges: vec![(0, 0, 1, 0), (2, 0, 3, 0)],
+        };
+        let pages = [page(0), page(1)];
+        let raw = merge_pages_into_single_grid(&pages, false).unwrap();
+        assert_eq!((raw.height, raw.merged_ranges().len(), raw.skipped_headers), (8, 4, 0));
+        let grid = merge_pages_into_single_grid(&pages, true).unwrap();
+        assert_eq!((grid.height, grid.skipped_headers), (6, 2));
+        assert_eq!(grid.merged_ranges(), [(0, 0, 1, 0), (2, 0, 3, 0), (4, 0, 5, 0)]);
+        let mut styles = StyleTable::new();
+        let out =
+            build_styled_sheet("合并", &grid, true, DateSystem::D1900, &mut styles, &SplitControl::default())
+                .unwrap();
+        assert_eq!(out.value(4, 0), Value::text("产品1"));
+        assert_eq!(out.value(5, 1), Value::Number(456.0));
+        assert_eq!(out.value(5, 2), Value::Empty);
+        assert_ne!(out.style_of(5, 2), 0);
+        assert_eq!(out.merges.len(), 3);
+    }
 
     fn load_embedded_noto_font() -> Font {
         let fonts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/subset");
