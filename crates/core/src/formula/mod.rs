@@ -3717,6 +3717,29 @@ fn definition_source<'s>(
     body
 }
 
+/// Built-ins describe live sheet metadata and have no entry in wb.names.
+/// Ordinary declarations and lexical bindings are resolved before this fallback.
+fn sheet_name_range(
+    wb: &Workbook, si: usize, name: &str, scoped: bool, has_tables: bool,
+) -> Option<(usize, (u32, u32, u32, u32))> {
+    if !scoped && has_tables && let Some(area) = crate::table::find_table_data_range(wb, name) {
+        return Some(area);
+    }
+    let local = if name.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("_xlnm.")) {
+        &name[6..]
+    } else {
+        name
+    };
+    let sheet = wb.sheets.get(si)?;
+    if local.eq_ignore_ascii_case("Print_Area") {
+        Some((si, sheet.page.print_area?))
+    } else if local.eq_ignore_ascii_case("_FilterDatabase") {
+        Some((si, sheet.filter.as_ref()?.range))
+    } else {
+        None
+    }
+}
+
 impl NameScope {
     pub(crate) fn resolve(
         self,
@@ -4202,7 +4225,7 @@ impl CallbackRunner {
                 calc.ref_offset = (0, 0);
                 calc.lambda_slots += *needed;
                 let out = stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || {
-                    calc.eval_lambda_body(lam, si)
+                    calc.eval_lambda_body(lam, si, None)
                 });
                 calc.lambda_slots -= *needed;
                 calc.ref_offset = prev_off;
@@ -5139,9 +5162,8 @@ impl<'a> Calc<'a> {
         if let Some(index) = self.defined_name_index(name, si, scoped) {
             return self.eval_definition(index, si, reference);
         }
-        if !scoped
-            && self.has_tables
-            && let Some((t_si, (r1, c1, r2, c2))) = crate::table::find_table_data_range(self.wb, name)
+        if let Some((t_si, (r1, c1, r2, c2))) =
+            sheet_name_range(self.wb, si, name, scoped, self.has_tables)
         {
             if let Some(marker) = reference { *marker = ReturnedRef::Local((t_si, r1.into(), c1.into(), r2.into(), c2.into())); }
             return match self.range_values_coords(t_si, r1 as i64, c1 as i64, r2 as i64, c2 as i64) {
@@ -5231,7 +5253,7 @@ impl<'a> Calc<'a> {
         let result = stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || {
             match self.eval_definition(index, si, None) {
                 FValue::Lambda(lambda) => {
-                    self.apply_lambda_val_extra(&lambda, values, omitted, &[], si)
+                    self.apply_lambda_val_extra(&lambda, values, omitted, &[], si, None)
                 }
                 FValue::Error(e) => FValue::Error(e),
                 _ => FValue::Error(ErrKind::Value),
@@ -6412,9 +6434,7 @@ impl<'a> Calc<'a> {
                         b_col_abs: b.col_abs,
                     });
                 }
-                if self.has_tables
-                    && let Some((t_si, (r1, c1, r2, c2))) =
-                        crate::table::find_table_data_range(self.wb, n)
+                if let Some((t_si, (r1, c1, r2, c2))) = sheet_name_range(self.wb, si, n, false, self.has_tables)
                 {
                     let sheet = self.wb.sheets.get(t_si)?.name.clone();
                     return Some(ResolvedRange {
@@ -6874,16 +6894,17 @@ impl<'a> Calc<'a> {
         }
     }
 
+    fn local_lambda(&self, name: &FuncName) -> Option<&std::sync::Arc<value::LambdaVal>> {
+        match self.env_stack.iter().rev().find_map(|frame| frame.get(name.as_str())) {
+            Some(FValue::Lambda(lam)) => Some(lam),
+            _ => None,
+        }
+    }
+
     fn eval_func(&mut self, name: &FuncName, nodes: &[Node], si: usize, reference: Option<&mut ReturnedRef>) -> FValue {
         // LET / LAMBDA 局部绑定为 LAMBDA 时，优先遮蔽所有内置函数（含 special forms，`DA-30`）
-        if !self.env_stack.is_empty()
-            && let Some(FValue::Lambda(lam)) = self
-                .env_stack
-                .iter()
-                .rev()
-                .find_map(|m| m.get(name.as_str()).cloned())
-        {
-            return self.call_lambda_nodes(&lam, nodes, si);
+        if let Some(lam) = self.local_lambda(name).cloned() {
+            return self.call_lambda_nodes(&lam, nodes, si, reference);
         }
         if matches!(name.as_str(), "IMAGE" | "DISPIMG") {
             let args = nodes.iter().map(|n| self.eval_node(n, si)).collect::<Vec<_>>();
@@ -8134,7 +8155,7 @@ impl<'a> Calc<'a> {
                 }
                 let target = self.eval_node(&nodes[0], si);
                 match target {
-                    FValue::Lambda(l) => self.call_lambda_nodes(&l, &nodes[1..], si),
+                    FValue::Lambda(l) => self.call_lambda_nodes(&l, &nodes[1..], si, reference),
                     _ => FValue::Error(ErrKind::Value),
                 }
             }
@@ -9828,7 +9849,7 @@ impl<'a> Calc<'a> {
                 .find_map(|m| m.get(name.as_str()).cloned())
         };
         if let Some(FValue::Lambda(lam)) = bound {
-            return self.call_lambda_nodes(&lam, nodes, si);
+            return self.call_lambda_nodes(&lam, nodes, si, None);
         }
         if bound.is_none()
             && matches!(
@@ -21169,7 +21190,7 @@ impl<'a> Calc<'a> {
     }
 
     /// 应用一等公民 lambda（`<= 4` 参数使用内联栈帧，零 HashMap 堆分配）
-    fn eval_lambda_body(&mut self, lam: &value::LambdaVal, si: usize) -> FValue {
+    fn eval_lambda_body(&mut self, lam: &value::LambdaVal, si: usize, reference: Option<&mut ReturnedRef>) -> FValue {
         let caller = std::mem::replace(&mut self.name_scope, lam.name_scope);
         // Arguments were evaluated by the caller. A local closure keeps
         // its own sheet even when passed through LET or a MAP callback.
@@ -21177,7 +21198,7 @@ impl<'a> Calc<'a> {
             NameScope::Definition(Some(owner)) => owner,
             _ => si,
         };
-        let result = self.eval_node(&lam.body, sheet);
+        let result = self.eval_return_node(&lam.body, sheet, reference);
         self.name_scope = caller;
         result
     }
@@ -21190,10 +21211,10 @@ impl<'a> Calc<'a> {
     ) -> FValue {
         // MAP/BYROW/REDUCE and the other helpers require their exact callback signature.
         if vals.len() != lam.params.len() { return FValue::Error(ErrKind::Value); }
-        self.apply_lambda_val_extra(lam, vals, &[], &[], si)
+        self.apply_lambda_val_extra(lam, vals, &[], &[], si, None)
     }
 
-    fn call_lambda_nodes(&mut self, lam: &value::LambdaVal, nodes: &[Node], si: usize) -> FValue {
+    fn call_lambda_nodes(&mut self, lam: &value::LambdaVal, nodes: &[Node], si: usize, reference: Option<&mut ReturnedRef>) -> FValue {
         if !(lam.required..=lam.params.len()).contains(&nodes.len()) {
             return FValue::Error(ErrKind::Value);
         }
@@ -21208,7 +21229,7 @@ impl<'a> Calc<'a> {
             omitted.push(empty);
             refs.push(origin);
         }
-        self.apply_lambda_val_extra(lam, vals, &omitted, &refs, si)
+        self.apply_lambda_val_extra(lam, vals, &omitted, &refs, si, reference)
     }
 
     fn apply_lambda_val_extra(
@@ -21218,6 +21239,7 @@ impl<'a> Calc<'a> {
         omitted_flags: &[bool],
         arg_refs: &[ReturnedRef],
         si: usize,
+        reference: Option<&mut ReturnedRef>,
     ) -> FValue {
         if !(lam.required..=lam.params.len()).contains(&vals.len()) {
             return FValue::Error(ErrKind::Value);
@@ -21264,7 +21286,7 @@ impl<'a> Calc<'a> {
         self.ref_offset = (0, 0);
         self.lambda_slots += needed;
         let out = stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || {
-            self.eval_lambda_body(lam, si)
+            self.eval_lambda_body(lam, si, reference)
         });
         self.lambda_slots -= needed;
         self.ref_offset = prev_off;
@@ -21440,7 +21462,7 @@ impl<'a> Calc<'a> {
                 if let Some(idx) = self.defined_name_index(n, si, false) {
                     self.with_definition(idx, si, Self::node_is_valid_ref).unwrap_or(false)
                 } else {
-                    self.has_tables && crate::table::find_table_data_range(self.wb, n).is_some()
+                    sheet_name_range(self.wb, si, n, false, self.has_tables).is_some()
                 }
             }
             Node::ScopedName {
@@ -21452,7 +21474,7 @@ impl<'a> Calc<'a> {
                     return false;
                 };
                 let Some(idx) = self.defined_name_index(name, target, true) else {
-                    return false;
+                    return sheet_name_range(self.wb, target, name, true, self.has_tables).is_some();
                 };
                 self.with_definition(idx, target, Self::node_is_valid_ref).unwrap_or(false)
             }
@@ -21502,8 +21524,7 @@ impl<'a> Calc<'a> {
             Node::Name(n) if !self.env_stack.iter().rev().any(|e| e.contains_key(n)) => {
                 if let Some(idx) = self.defined_name_index(n, si, false) {
                     self.with_definition(idx, si, Self::count_areas)?
-                } else if self.has_tables
-                    && crate::table::find_table_data_range(self.wb, n).is_some()
+                } else if sheet_name_range(self.wb, si, n, false, self.has_tables).is_some()
                 {
                     Ok(1)
                 } else {
@@ -21517,7 +21538,8 @@ impl<'a> Calc<'a> {
             } => {
                 let target = self.sheet_index(Some(sh), si)?;
                 let Some(idx) = self.defined_name_index(name, target, true) else {
-                    return Err(ErrKind::Name);
+                    return sheet_name_range(self.wb, target, name, true, self.has_tables)
+                        .map(|_| 1).ok_or(ErrKind::Name);
                 };
                 self.with_definition(idx, target, Self::count_areas)?
             }
@@ -21553,6 +21575,7 @@ impl<'a> Calc<'a> {
         si: usize,
     ) -> Option<Result<(usize, usize, i64, i64, i64, i64), ErrKind>> {
         match node {
+            Node::Func(name, _) if self.local_lambda(name).is_some() => None,
             Node::Ref(re) if re.book.is_some() => {
                 if re.sheet2.is_some() {
                     return Some(Err(ErrKind::Ref));
@@ -21757,13 +21780,15 @@ impl<'a> Calc<'a> {
     ) -> Result<(usize, i64, i64, i64, i64), ErrKind> {
         match node {
             Node::Implicit(arg) => self.implicit_reference(arg, si),
+            // Resolve a local callback before dispatching any built-in of
+            // the same name. Only the selected return expression can supply
+            // the reference, never the first argument of a shadowed INDEX.
+            Node::Func(f, _) if self.local_lambda(f).is_some() => {
+                let mut origin = ReturnedRef::Value;
+                self.eval_return_node(node, si, Some(&mut origin));
+                origin.rect().ok_or(ErrKind::Ref)
+            }
             Node::Func(f, args) if f.id() == FuncId::Single => {
-                // Locally bound functions take precedence in eval_func as well.
-                if matches!(self.env_stack.iter().rev().find_map(|env| env.get(f.as_str())), Some(FValue::Lambda(_))) {
-                    let mut origin = ReturnedRef::Value;
-                    self.eval_return_node(node, si, Some(&mut origin));
-                    return origin.rect().ok_or(ErrKind::Value);
-                }
                 match args.as_slice() {
                     [arg] => self.implicit_reference(arg, si),
                     _ => Err(ErrKind::Value),
@@ -21845,9 +21870,7 @@ impl<'a> Calc<'a> {
                 if let Some(idx) = self.defined_name_index(n, si, false) {
                     return self.with_definition(idx, si, Self::resolve_node_rect)?;
                 }
-                if self.has_tables
-                    && let Some((ti, (r1, c1, r2, c2))) =
-                        crate::table::find_table_data_range(self.wb, n)
+                if let Some((ti, (r1, c1, r2, c2))) = sheet_name_range(self.wb, si, n, false, self.has_tables)
                 {
                     return Ok((ti, r1 as i64, c1 as i64, r2 as i64, c2 as i64));
                 }
@@ -21859,10 +21882,12 @@ impl<'a> Calc<'a> {
                 name,
             } => {
                 let target = self.sheet_index(Some(sh), si)?;
-                let Some(idx) = self.defined_name_index(name, target, true) else {
-                    return Err(ErrKind::Name);
-                };
-                self.with_definition(idx, target, Self::resolve_node_rect)?
+                if let Some(idx) = self.defined_name_index(name, target, true) {
+                    return self.with_definition(idx, target, Self::resolve_node_rect)?;
+                }
+                let (_, (r1, c1, r2, c2)) =
+                    sheet_name_range(self.wb, target, name, true, self.has_tables).ok_or(ErrKind::Name)?;
+                Ok((target, r1.into(), c1.into(), r2.into(), c2.into()))
             }
             Node::DynRange(a, b) => {
                 let (s1, r1a, c1a, r2a, c2a) = self.resolve_node_rect(a, si)?;
@@ -22115,7 +22140,8 @@ impl<'a> Calc<'a> {
                 };
                 if !looks_cell
                     && let Ok(target) = self.sheet_index(Some(&sh_clean), si)
-                    && self.defined_name_index(nm, target, true).is_some()
+                    && (self.defined_name_index(nm, target, true).is_some()
+                        || sheet_name_range(self.wb, target, nm, true, self.has_tables).is_some())
                 {
                     let node = Node::ScopedName {
                         book: None,
@@ -22134,9 +22160,7 @@ impl<'a> Calc<'a> {
                     if self.defined_name_index(trimmed, si, false).is_some() {
                         return self.resolve_node_rect(&Node::Name(trimmed.into()), si);
                     }
-                    if self.has_tables
-                        && let Some((ti, (r1, c1, r2, c2))) =
-                            crate::table::find_table_data_range(self.wb, trimmed)
+                    if let Some((ti, (r1, c1, r2, c2))) = sheet_name_range(self.wb, si, trimmed, false, self.has_tables)
                     {
                         return Ok((ti, r1 as i64, c1 as i64, r2 as i64, c2 as i64));
                     }
@@ -28322,6 +28346,16 @@ pub fn eval_formula(wb: &Workbook, si: usize, formula: &str) -> FValue {
             let mut calc = Calc::new(wb);
             calc.eval_node(&node, si)
         }
+        Err(e) => FValue::Error(e),
+    }
+}
+
+/// Evaluate an expression extracted from a cell using that cell as its caller.
+pub fn eval_formula_at(wb: &Workbook, si: usize, at: (u32, u32), formula: &str) -> FValue {
+    let raw = formula.strip_prefix('=').unwrap_or(formula);
+    let expanded = crate::table::expand_structured_at(wb, si, Some(at.0), Some(at.1), raw);
+    match compile_at(expanded.as_deref().unwrap_or(raw), at.0, at.1) {
+        Ok(node) => Calc::new(wb).eval_node_at(&node, si, at),
         Err(e) => FValue::Error(e),
     }
 }

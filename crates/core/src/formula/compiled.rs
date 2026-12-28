@@ -2322,6 +2322,9 @@ fn relative_key_opts(
                 return None;
             }
             out.push(1);
+            // match_cols_bytes returns just the letters. Keep each anchor
+            // independently for shared-formula grouping and template reuse.
+            out.push(u8::from(byte == b'$') | (u8::from(bytes[end - second.len() - 1] == b'$') << 1));
             out.push(first.len() as u8);
             for &b in first.as_bytes() {
                 out.push(b.to_ascii_uppercase());

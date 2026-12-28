@@ -109,14 +109,39 @@ impl Default for SubtotalOpts {
     }
 }
 
-#[inline]
-fn contains_subtotal_call(f: &str) -> bool {
-    let b = f.as_bytes();
-    const PAT: &[u8] = b"SUBTOTAL(";
-    if b.len() < PAT.len() {
+/// Removal deletes whole rows. A helper formula in a detail row, even a
+/// real SUBTOTAL, does not establish ownership. Require the summary label
+/// and the top-level, same-column subtotal shape emitted by this command.
+fn is_subtotal_formula(f: &str, col: u32) -> bool {
+    use crate::formula::Node;
+    let text = f.trim().trim_start_matches('=').trim_start();
+    if !text.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("SUBTOTAL")) {
         return false;
     }
-    b.windows(PAT.len()).any(|w| w.eq_ignore_ascii_case(PAT))
+    let Ok(Node::Func(name, args)) = crate::formula::parse(text) else { return false };
+    let [Node::Number(_), Node::Range(a, b)] = args.as_slice() else { return false };
+    name.eq_ignore_ascii_case("SUBTOTAL") && [a, b].iter().all(|r| {
+        r.col == i64::from(col) && r.sheet.is_none() && r.book.is_none()
+    })
+}
+
+fn is_summary_row(sheet: &Sheet, row: u32, c1: u32, c2: u32) -> bool {
+    let mut label = false;
+    for (cell, view) in sheet.iter_rect_views((row, c1, row, c2)) {
+        if let Some(f) = view.formula() {
+            if !is_subtotal_formula(f.as_ref(), cell.col) {
+                return false;
+            }
+            continue;
+        }
+        match view.value().as_ref() {
+            Value::Text(s) if !label && (s.ends_with(" 汇总") || s.as_ref() == "总计"
+                || s.ends_with(" Total") || s.eq_ignore_ascii_case("Grand Total")) => label = true,
+            Value::Empty => {}
+            _ => return false,
+        }
+    }
+    label
 }
 
 pub(crate) fn find_subtotal_summary_rows(sheet: &Sheet, r1: u32, r2: u32, c1: u32, c2: u32) -> Vec<u32> {
@@ -150,7 +175,7 @@ pub(crate) fn find_subtotal_summary_rows(sheet: &Sheet, r1: u32, r2: u32, c1: u3
                     bits &= bits - 1;
                     let ro = (w as u32) * 64 + tz;
                     if let Some(f) = slab.formula_of(ro)
-                        && contains_subtotal_call(f)
+                        && f.trim_start_matches(['=', ' ']).get(..8).is_some_and(|n| n.eq_ignore_ascii_case("SUBTOTAL"))
                     {
                         rows.push(base + ro);
                     }
@@ -160,6 +185,7 @@ pub(crate) fn find_subtotal_summary_rows(sheet: &Sheet, r1: u32, r2: u32, c1: u3
     }
     rows.sort_unstable();
     rows.dedup();
+    rows.retain(|&r| is_summary_row(sheet, r, c1, c2));
     rows
 }
 

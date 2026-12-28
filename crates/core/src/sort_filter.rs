@@ -1475,36 +1475,8 @@ fn row_has_nonempty_in(sheet: &Sheet, r: u32, lo_c: u32, hi_c: u32) -> bool {
 }
 
 fn formula_calls_subtotal_or_aggregate(formula: &str) -> bool {
-    let bytes = formula.as_bytes();
-    let mut in_str = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            in_str = !in_str;
-            i += 1;
-            continue;
-        }
-        if !in_str {
-            let prev_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
-            if prev_ok {
-                for kw in [b"SUBTOTAL".as_slice(), b"AGGREGATE".as_slice()] {
-                    if i + kw.len() < bytes.len()
-                        && bytes[i..i + kw.len()].eq_ignore_ascii_case(kw)
-                    {
-                        let mut j = i + kw.len();
-                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                            j += 1;
-                        }
-                        if j < bytes.len() && bytes[j] == b'(' {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    false
+    crate::formula_call_names(formula)
+        .any(|name| name.eq_ignore_ascii_case("SUBTOTAL") || name.eq_ignore_ascii_case("AGGREGATE"))
 }
 
 fn row_is_trailing_summary_in(sheet: &Sheet, r: u32, lo_c: u32, hi_c: u32) -> bool {

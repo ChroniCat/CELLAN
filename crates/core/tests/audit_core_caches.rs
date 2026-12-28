@@ -976,3 +976,310 @@ fn declared_cache_whole_column_excludes_65536_unrelated_named_formulas_in_adjace
 fn declared_cache_two_whole_columns_skip_65536_named_formulas_outside_both_ranges() {
     a09_adjacent_column_fixture(true);
 }
+
+#[test]
+fn optional_lambda_keeps_shadowed_sum_at_declaration_and_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("optional.xlsx");
+    let mut w = Workbook::new_blank();
+    for (i, form) in [
+        "=LAMBDA(SUM,SUM(3))(LAMBDA([x],x*2))",
+        "=LAMBDA(SUM,SUM(3))(LAMBDA(x,x*2))",
+        "=LAMBDA(twice,twice(3))(LAMBDA([x],x*2))",
+        "=LET(SUM,LAMBDA([x],x*2),SUM(3))",
+        "=LAMBDA(SUM,SUM(3))(LAMBDA([x],IF(ISOMITTED(x),0,x*2)))",
+        "=SUM(3)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        set_f(&mut w, 0, i as u32, 0, form);
+    }
+    let verify = |w: &Workbook| {
+        for i in 0..6 {
+            assert!(w.sheet(0).formula_of(i, 0).is_some());
+            assert_eq!(
+                w.sheet(0).value(i, 0),
+                Value::Number(if i == 5 { 3. } else { 6. }),
+                "row {i}"
+            );
+        }
+    };
+    formula::recalc_all_force(&mut w);
+    verify(&w);
+    sheetcore::xlsx::save_atomic(&path, &w).unwrap();
+    let xml = String::from_utf8(
+        sheetcore::fixups::read_part_file(&path, "xl/worksheets/sheet1.xml").unwrap(),
+    )
+    .unwrap();
+    let first = xml.split("</f>").next().unwrap();
+    assert!(first.contains("_xlpm.SUM,_xlpm.SUM(3)"), "{first}");
+    assert!(xml.contains(">SUM(3)</f>"));
+    let mut read = sheetcore::xlsx::load(&path).unwrap();
+    verify(&read);
+    formula::recalc_all_force(&mut read);
+    verify(&read);
+}
+
+#[test]
+fn isref_and_row_obey_local_index_before_and_after_xlsx() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shadow-index.xlsx");
+    let mut w = Workbook::new_blank();
+    set_num(&mut w, 0, 0, 25, 123.);
+    for (i, f) in [
+        "=LET(INDEX,LAMBDA(x,y,7),ISREF(INDEX(Z1,1)))",
+        "=LET(INDEX,LAMBDA(x,y,7),INDEX(Z1,1))",
+        "=LET(Other,LAMBDA(x,y,7),ISREF(Other(Z1,1)))",
+        "=ISREF(INDEX(Z1,1))",
+        "=LET(INDEX,LAMBDA(x,y,7),ROW(INDEX(Z1,1)))",
+        "=LET(INDEX,LAMBDA(x,y,7),SUM(INDEX(Z1,1)))",
+        "=INDEX(Z1,1)+A2",
+        "=A7+1",
+        "=LET(INDEX,LAMBDA(x,y,x),ISREF(INDEX(Z1,1)))",
+        "=LET(INDEX,LAMBDA(x,y,x),ROW(INDEX(Z1,1)))",
+        "=LET(Other,LAMBDA(x,y,x),ISREF(Other(Z1,1)))",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        set_f(&mut w, 0, i as u32, 0, f);
+    }
+    let verify = |w: &Workbook, base: f64| {
+        let s = w.sheet(0);
+        for (i, v) in [
+            Value::Bool(false),
+            Value::Number(7.),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Error(formula::ErrKind::Ref),
+            Value::Number(7.),
+            Value::Number(base + 7.),
+            Value::Number(base + 8.),
+            Value::Bool(true),
+            Value::Number(1.),
+            Value::Bool(true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(s.value(i as u32, 0), v, "row {}", i + 1);
+        }
+    };
+    formula::recalc_all_force(&mut w);
+    verify(&w, 123.);
+    sheetcore::xlsx::save_atomic(&path, &w).unwrap();
+    let mut read = sheetcore::xlsx::load(&path).unwrap();
+    verify(&read, 123.);
+    formula::recalc_all_force(&mut read);
+    verify(&read, 123.);
+    let deps = Deps::build_after_recalc(&read);
+    let affected = deps.closure(&[(0, 0, 25)]);
+    assert!(affected.contains(&(0, 6, 0)) && affected.contains(&(0, 7, 0)));
+    set_num(&mut read, 0, 0, 25, 19.);
+    let n = formula::recalc_dirty(&mut read, &deps, &[(0, 0, 25)]);
+    assert!(n >= 2);
+    verify(&read, 19.);
+    formula::recalc_all_force(&mut read);
+    verify(&read, 19.);
+}
+
+fn assert_cf_scalar_rules_and_print(date_cases: bool) {
+    use sheetcore::{cf::*, model::DateSystem, print, xlsx};
+    let temp = tempfile::tempdir().unwrap();
+    for sys in [DateSystem::D1900, DateSystem::D1904] {
+        let mut w = Workbook::new_blank();
+        w.date_system = sys;
+        let date = |y| Value::Number(formula::date_to_serial_in(sys, y, 1, 1).unwrap());
+        let cases = if date_cases {
+            vec![
+                (date(2026), "DATE(2026,1,1)", true),
+                (date(1926), "DATE(26,1,1)", true),
+                (date(2026), "date(2026,1,1)", true),
+                (date(1927), "DATE(26,1,1)", false),
+            ]
+        } else {
+            vec![
+                (Value::text("AB"), r#""A"&"B""#, true),
+                (Value::text("A\"B"), r#""A""B""#, true),
+                (Value::text("AB"), r#""AB""#, true),
+                (Value::text("A\"\"B"), r#""A""B""#, false),
+            ]
+        };
+        let s = &mut w.sheets[0];
+        s.cf.dxfs.push(Dxf {
+            fill: Some([255, 0, 0]),
+            ..Default::default()
+        });
+        for (i, (v, f, _)) in cases.iter().enumerate() {
+            let r = i as u32;
+            s.set(
+                r,
+                0,
+                Cell {
+                    value: v.clone(),
+                    formula: None,
+                },
+            );
+            let kind = CfKind::CellIs {
+                op: CfOp::Equal,
+                a: (*f).into(),
+                b: String::new(),
+                dxf: 0,
+            };
+            s.cf.blocks.push(CfBlock {
+                ranges: vec![(r, 0, r, 0)],
+                rules: vec![CfRule {
+                    kind,
+                    priority: r + 1,
+                    stop: false,
+                }],
+                pivot: false,
+            });
+        }
+        s.cf_dirty = true;
+        let path = temp.path().join(format!("cell-is-{sys:?}.xlsx"));
+        xlsx::save_atomic(&path, &w).unwrap();
+        let read = xlsx::load(&path).unwrap();
+        for w in [&w, &read] {
+            assert_eq!(w.date_system, sys);
+            let s = w.sheet(0);
+            let mut st = CfStats::default();
+            compute_stats(&s.cf, s, &mut st);
+            for (i, (_, expr, expected)) in cases.iter().enumerate() {
+                let value = |f: &str| match formula::eval_formula(w, 0, &format!("={f}")) {
+                    FValue::Text(t) => Value::Text(t),
+                    FValue::Number(n) => Value::Number(n),
+                    v => panic!("unexpected threshold {f}: {v:?}"),
+                };
+                let r = i as u32;
+                assert_eq!(s.value(r, 0) == value(expr), *expected, "{sys:?} {expr}");
+                let overlay =
+                    overlay_at_with_eval_in(&s.cf, &st, s, r, 0, |f, _, _| Some(value(f)), sys);
+                assert_eq!(overlay.fill.is_some(), *expected, "{sys:?} {expr}");
+            }
+            let layout = print::paginate(s, &print::effective_page_setup(w, 0));
+            let page = print::page_ops(w, 0, &layout, 0);
+            assert_eq!(
+                page.rects
+                    .iter()
+                    .filter(|rect| rect.4 == [255, 0, 0])
+                    .count(),
+                3
+            );
+        }
+    }
+}
+#[test]
+fn cell_is_date_uses_workbook_epoch_and_excel_short_year_in_grid_and_print() {
+    assert_cf_scalar_rules_and_print(true);
+}
+#[test]
+fn cell_is_text_distinguishes_concatenation_escaping_and_plain_literal() {
+    assert_cf_scalar_rules_and_print(false);
+}
+
+#[test]
+fn real_quoted_tab_references_at_filter_tail_are_detail_rows() {
+    use sheetcore::sort_filter::expanded_ordinary_autofilter_range as expanded;
+    for (tab, expr, last) in [
+        ("SUBTOTAL(1)", "='SUBTOTAL(1)'!A1", 2),
+        ("AGGREGATE(1)", "='AGGREGATE(1)'!A1", 2),
+        ("O'SUBTOTAL(1)", "='O''SUBTOTAL(1)'!A1", 2),
+        ("Data", "=Data!A1", 2),
+        ("Data", r#"=LEN("SUBTOTAL(1)")"#, 2),
+        ("Data", "=SUBTOTAL(9,B2:B2)", 1),
+        ("Data", "=AGGREGATE(9,0,B2:B2)", 1),
+    ] {
+        let mut w = Workbook::new_blank();
+        w.sheets.push(Sheet::new(tab));
+        set_num(&mut w, 1, 0, 0, 99.);
+        set_txt(&mut w, 0, 0, 0, "key");
+        set_txt(&mut w, 0, 0, 1, "amt");
+        set_txt(&mut w, 0, 1, 0, "A");
+        set_num(&mut w, 0, 1, 1, 2.);
+        assert_eq!(expanded(w.sheet(0), (0, 0, 1, 1), &[]), (0, 0, 1, 1));
+        set_txt(&mut w, 0, 2, 0, "B");
+        set_f(&mut w, 0, 2, 1, expr);
+        formula::recalc_all_force(&mut w);
+        if expr.contains('!') {
+            assert_eq!(w.sheet(0).value(2, 1), Value::Number(99.), "{expr}");
+        }
+        assert_eq!(
+            expanded(w.sheet(0), (0, 0, 1, 1), &[]),
+            (0, 0, last, 1),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn break_repeated_external_interval_inside_a_name_preserves_other_links() {
+    use sheetcore::{
+        xlinks::{ExternalBook, break_link_with_undo},
+        xlsx,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for (i, range) in ["[1]Data!A1:A3", "[1]Data!A1:[1]Data!A3"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut w = Workbook::new_blank();
+        for (index, name, base) in [(1, "prices.xlsx", 1.), (2, "other.xlsx", 81.)] {
+            let mut book = ExternalBook {
+                index,
+                target: name.into(),
+                sheets: vec!["Data".into()],
+                refreshed: true,
+                ..Default::default()
+            };
+            for r in 0..3 {
+                book.cache.insert((0, r, 0), Value::Number(base + r as f64));
+            }
+            w.links.push(book);
+        }
+        w.names
+            .push(("Total".into(), None, format!("SUM({range})")));
+        w.names_dirty = true;
+        set_f(&mut w, 0, 0, 0, "=Total");
+        set_f(&mut w, 0, 0, 1, &format!("=SUM({range})"));
+        set_f(&mut w, 0, 0, 2, "=[2]Data!A1");
+        let path = dir.path().join(format!("before-{i}.xlsx"));
+        w.path = Some(path.clone());
+        let check = |w: &mut Workbook, remaining: usize| {
+            formula::recalc_all_force(w);
+            assert_eq!(w.links.len(), remaining);
+            assert_eq!(
+                w.sheet(0).value(0, 0),
+                Value::Number(6.),
+                "{range} {:?}",
+                w.names
+            );
+            assert_eq!(w.sheet(0).value(0, 1), Value::Number(6.));
+            assert_eq!(w.sheet(0).value(0, 2), Value::Number(81.));
+            assert!(
+                w.sheet(0)
+                    .formula_of(0, 2)
+                    .unwrap()
+                    .contains(&format!("[{remaining}]"))
+            );
+            assert!(!w.names[0].2.contains("#REF!"));
+            if remaining == 1 {
+                assert!(!w.names[0].2.contains("[1]"));
+            }
+        };
+        check(&mut w, 2);
+        xlsx::save_atomic(&path, &w).unwrap();
+        let mut w = xlsx::load(&path).unwrap();
+        check(&mut w, 2);
+        let change = break_link_with_undo(&mut w, 0).unwrap();
+        check(&mut w, 1);
+        let out = dir.path().join(format!("after-{i}.xlsx"));
+        xlsx::save_atomic(&out, &w).unwrap();
+        check(&mut xlsx::load(&out).unwrap(), 1);
+        change.apply(&mut w, false);
+        check(&mut w, 2);
+        change.apply(&mut w, true);
+        check(&mut w, 1);
+    }
+}

@@ -853,56 +853,82 @@ pub fn load_defined_names(
 pub fn parse_all_defined_names(
     xml: &str,
 ) -> std::collections::HashMap<u32, (Option<Rect>, Option<(u32, u32)>, Option<(u32, u32)>)> {
+    #[cfg(test)]
+    record_print_scan(xml);
     let mut out: std::collections::HashMap<
         u32,
         (Option<Rect>, Option<(u32, u32)>, Option<(u32, u32)>),
     > = std::collections::HashMap::new();
-    if !xml.contains("Print_Area") && !xml.contains("Print_Titles") {
+    if !xml.contains("definedName") {
         return out;
     }
+    use quick_xml::{NsReader, name::ResolveResult};
+    let mut r = NsReader::from_str(xml);
     let mut sheet_count = 0u32;
-    let mut r = Reader::from_str(xml);
-    let mut cur: Option<(u8, u32)> = None; // (1=Print_Area, 2=Print_Titles, localSheetId)
+    let mut namespace = None;
+    let mut depth = 0usize;
+    let mut in_sheets = false;
+    let mut in_names = false;
+    let mut current = None;
     let mut text = String::new();
-    loop {
-        match r.read_event() {
-            Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.name().as_ref().ends_with("sheet") => {
-                sheet_count += 1;
-            }
-            Ok(Event::Start(e)) if e.name().as_ref().ends_with("definedName") => {
-                let mut kind = 0u8;
-                let mut local = 0u32;
-                for a in e.attributes().flatten() {
-                    let k = a.key.as_ref();
-                    if k == "name" {
-                        let v = crate::model::xml_unescape(&a.value.to_string());
-                        if v.ends_with("Print_Area") {
-                            kind = 1;
-                        } else if v.ends_with("Print_Titles") {
-                            kind = 2;
-                        }
-                    } else if k == "localSheetId" {
-                        local = a.value.to_string().parse().unwrap_or(0);
+    while let Ok((ns, event)) = r.read_resolved_event() {
+        let uri = match ns {
+            ResolveResult::Bound(n) => Some(n.0),
+            ResolveResult::Unbound => Some(""),
+            ResolveResult::Unknown(_) => None,
+        };
+        let main = uri.is_some() && uri == namespace.as_deref();
+        let empty = matches!(event, Event::Empty(_));
+        match event {
+            Event::Start(e) | Event::Empty(e) => {
+                let tag = e.local_name();
+                let local = tag.as_ref();
+                match depth {
+                    0 if local == "workbook" => namespace = uri.map(str::to_owned),
+                    1 => {
+                        in_sheets = main && local == "sheets";
+                        in_names = main && local == "definedNames";
                     }
+                    2 if main && in_sheets && local == "sheet" => sheet_count += 1,
+                    2 if main && in_names && local == "definedName" && !empty => {
+                        let mut area = None;
+                        let mut sheet = None;
+                        for a in e.attributes().flatten() {
+                            match a.key.as_ref() {
+                                "name" => {
+                                    let raw = crate::model::xml_unescape(&a.value);
+                                    let name = crate::lambda_optional::unprefix(&raw, "_xlnm.")
+                                        .unwrap_or(&raw);
+                                    if name.eq_ignore_ascii_case("Print_Area") {
+                                        area = Some(true);
+                                    } else if name.eq_ignore_ascii_case("Print_Titles") {
+                                        area = Some(false);
+                                    }
+                                }
+                                "localSheetId" => sheet = a.value.parse::<u32>().ok(),
+                                _ => {}
+                            }
+                        }
+                        current = sheet.zip(area);
+                        text.clear();
+                    }
+                    _ => {}
                 }
-                cur = (kind != 0).then_some((kind, local));
-                text.clear();
+                depth += usize::from(!empty);
             }
-            Ok(Event::Text(t)) => {
-                if cur.is_some() {
-                    text.push_str(&crate::model::xml_unescape(&t));
-                }
+            Event::Text(t) if current.is_some() && depth == 3 => {
+                text.push_str(&crate::model::xml_unescape(&t));
             }
-            Ok(Event::End(e)) if e.name().as_ref().ends_with("definedName") => {
-                if let Some((kind, local)) = cur.take() {
-                    let v = text.trim();
-                    let entry = out.entry(local).or_insert((None, None, None));
-                    if kind == 1 {
-                        if let Some(rect) = parse_ref_rect(v) {
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                if depth == 2 && let Some((sheet, area)) = current.take() {
+                    let entry = out.entry(sheet).or_default();
+                    if area {
+                        if let Some(rect) = parse_ref_rect(text.trim()) {
                             entry.0 = Some(rect);
                         }
-                    } else if kind == 2 {
-                        for part in v.split(',') {
+                    } else {
+                        for part in text.split(',') {
                             if let Some(rect) = parse_ref_rect(part.trim()) {
                                 if rect.3 == 16_383 {
                                     entry.1 = Some((rect.0, rect.2));
@@ -914,7 +940,7 @@ pub fn parse_all_defined_names(
                     }
                 }
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Event::Eof => break,
             _ => {}
         }
     }
@@ -930,66 +956,7 @@ pub fn parse_defined_names(
     xml: &str,
     sheet_index: u32,
 ) -> (Option<Rect>, Option<(u32, u32)>, Option<(u32, u32)>) {
-    let mut area = None;
-    let mut rows = None;
-    let mut cols = None;
-    if !xml.contains("Print_Area") && !xml.contains("Print_Titles") {
-        return (area, rows, cols);
-    }
-    let mut r = Reader::from_str(xml);
-    let mut cur: Option<(String, u32)> = None;
-    let mut text = String::new();
-    loop {
-        match r.read_event() {
-            Ok(Event::Start(e)) if e.name().as_ref().ends_with("definedName") => {
-                let mut name = String::new();
-                let mut local = 0u32;
-                for a in e.attributes().flatten() {
-                    let k = a.key.as_ref();
-                    let v = crate::model::xml_unescape(&a.value.to_string());
-                    if k == "name" {
-                        name = v;
-                    } else if k == "localSheetId" {
-                        local = v.parse().unwrap_or(0);
-                    }
-                }
-                cur = Some((name, local));
-                text.clear();
-            }
-            Ok(Event::Text(t)) => {
-                if cur.is_some() {
-                    let raw: &str = &t;
-                    text.push_str(&crate::model::xml_unescape(raw));
-                }
-            }
-            Ok(Event::End(e)) if e.name().as_ref().ends_with("definedName") => {
-                if let Some((name, local)) = cur.take() {
-                    if local == sheet_index {
-                        let v = text.trim();
-                        if name.ends_with("Print_Area") {
-                            if let Some(rect) = parse_ref_rect(v) {
-                                area = Some(rect);
-                            }
-                        } else if name.ends_with("Print_Titles") {
-                            for part in v.split(',') {
-                                if let Some(rect) = parse_ref_rect(part.trim()) {
-                                    if rect.3 == 16_383 {
-                                        rows = Some((rect.0, rect.2));
-                                    } else if rect.2 == 1_048_575 {
-                                        cols = Some((rect.1, rect.3));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(Event::Eof) => break,
-            Err(_) => break,
-            _ => {}
-        }
-    }
-    (area, rows, cols)
+    parse_all_defined_names(xml).remove(&sheet_index).unwrap_or_default()
 }
 
 /// "'表名'!$A$1:$F$20" → (0,0,19,5)；也支持整行 `$1:$2` 和整列 `$A:$A`
@@ -1219,4 +1186,21 @@ mod fit_flag_tests {
         assert_eq!(ps.fit_width, 1, "Excel 省略默认的 fitToWidth=1");
         assert_eq!(ps.fit_height, 0, "fitToHeight=0 是自动");
     }
+}
+
+// Count every visit to the single parser, including negative checks.
+#[cfg(test)]
+std::thread_local! {
+    static PRINT_SCAN_COUNT: std::cell::Cell<(usize,usize)> = const {std::cell::Cell::new((0,0))};
+}
+#[cfg(test)]
+fn record_print_scan(xml: &str) {
+    PRINT_SCAN_COUNT.with(|v| {
+        let (count, n) = v.get();
+        v.set((count + 1, n + xml.len()));
+    });
+}
+#[cfg(test)]
+pub(crate) fn take_print_scan_count() -> (usize, usize) {
+    PRINT_SCAN_COUNT.with(|v| v.replace((0, 0)))
 }

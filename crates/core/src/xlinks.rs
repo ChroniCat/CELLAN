@@ -3918,7 +3918,11 @@ pub fn display_formula(wb: &Workbook, f: &str) -> String {
         if let Ok(i) = tok.parse::<usize>() {
             if let Some(l) = wb.links.get(i.saturating_sub(1)) {
                 let lbl = label(l);
-                if !lbl.is_empty() {
+                // A display token must round-trip through the editor. For duplicate
+                // filenames the existing slot is the only unambiguous short label.
+                if i > 0 && !lbl.is_empty() && wb.links.iter().enumerate().all(|(j, other)| {
+                    j == i - 1 || !crate::path_norm::eq_nfc_case_insensitive(&label(other), &lbl)
+                }) {
                     return lbl;
                 }
             }
@@ -3929,7 +3933,17 @@ pub fn display_formula(wb: &Workbook, f: &str) -> String {
 
 /// 存盘/求值用的公式：`[预算.xlsx]` → `[1]`
 pub fn raw_formula(wb: &Workbook, f: &str) -> String {
-    map_books(f, |tok| match resolve_book(wb, tok) {
+    raw_formula_with_bindings(wb, f, |_| None)
+}
+
+/// Resolve an editor's explicit source selection before using filename lookup.
+/// The callback supplies zero-based positions in this workbook's link list.
+pub fn raw_formula_with_bindings(
+    wb: &Workbook,
+    f: &str,
+    picked: impl Fn(&str) -> Option<usize>,
+) -> String {
+    map_books(f, |tok| match picked(tok).filter(|i| *i < wb.links.len()).or_else(|| resolve_book(wb, tok)) {
         Some(i) => (i + 1).to_string(),
         None => tok.to_string(),
     })
@@ -4516,7 +4530,8 @@ pub fn break_link_with_undo(wb: &mut Workbook, link_idx: usize) -> Option<BreakL
     let base = wb.clone();
     let rewrite = |f: &str, si: usize, freeze_cell: bool| -> Option<String> {
         let mut edits = Vec::new();
-        for token in book_tokens(f) {
+        let mut tokens = book_tokens(f).into_iter().peekable();
+        while let Some(token) = tokens.next() {
             let book = token.decoded(f);
             if !token.bracketed && wb_has_sheet(&base, &book) {
                 continue;
@@ -4528,7 +4543,17 @@ pub fn break_link_with_undo(wb: &mut Workbook, link_idx: usize) -> Option<BreakL
                 if freeze_cell {
                     return None;
                 }
-                let end = reference_end(f, token.after_bang);
+                let mut end = reference_end(f, token.after_bang);
+                // [1]Data!A1:[1]Data!A3 is one range. Evaluate it once,
+                // before reindexing unrelated operands in the same expression.
+                if let Some(rhs) = tokens.peek()
+                    && rhs.start >= end
+                    && f[end..rhs.start].trim() == if f[..end].ends_with(':') { "" } else { ":" }
+                    && resolve_book(&base, &rhs.decoded(f)) == Some(index)
+                {
+                    end = reference_end(f, rhs.after_bang);
+                    tokens.next();
+                }
                 let operand = &f[token.start..end];
                 let value = crate::formula::eval_formula(&base, si, operand);
                 edits.push((token.start..end, formula_constant(&value)));

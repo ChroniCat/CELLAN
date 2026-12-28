@@ -2752,6 +2752,43 @@ pub(super) fn call_or_else_in(
     call_by_id_in(ctx, FuncId::from_upper(name), name, args, unknown)
 }
 
+/// Apply the same short-year and overflow policy to DATE in formulas,
+/// data validation and conditional formatting.
+fn excel_date(sys: DateSystem, y_raw: i64, m: i64, d: i64) -> Result<f64, ErrKind> {
+    let y = if y_raw < 1900 { y_raw + 1900 } else { y_raw };
+    // 允许月份、日期溢出（Excel 行为）
+    let month_index = m.checked_sub(1).ok_or(ErrKind::Num)?;
+    let y2 = y.checked_add(month_index.div_euclid(12)).ok_or(ErrKind::Num)?;
+    let m2 = (month_index.rem_euclid(12) + 1) as u32;
+    let y2_i32 = i32::try_from(y2).map_err(|_| ErrKind::Num)?;
+    let base = date_to_serial_in(sys, y2_i32, m2, 1).ok_or(ErrKind::Num)?;
+    let serial = base + d as f64 - 1.0;
+    let max_serial = max_date_serial(sys) as f64;
+    if !serial.is_finite()
+        || serial < 0.0
+        || serial > max_serial
+        || (!sys.is_1904() && y2 < 1900 && serial == 0.0)
+    {
+        return Err(ErrKind::Num);
+    }
+    Ok(serial)
+}
+
+/// Fast path for literal DATE arguments. Expressions go through the evaluator.
+pub(crate) fn literal_date(src: &str, sys: DateSystem) -> Option<f64> {
+    if !src.get(..4)?.eq_ignore_ascii_case("DATE") {
+        return None;
+    }
+    let mut parts = src[4..].trim_start().strip_prefix('(')?.strip_suffix(')')?.split(',');
+    let y = parts.next()?.trim().parse::<i64>().ok()?;
+    let m = parts.next()?.trim().parse::<i64>().ok()?;
+    let d = parts.next()?.trim().parse::<i64>().ok()?;
+    if parts.next().is_some() || !(0..10_000).contains(&y) {
+        return None;
+    }
+    excel_date(sys, y, m, d).ok()
+}
+
 pub(super) fn call_by_id_in(
     ctx: EvalCtx,
     id: FuncId,
@@ -4927,25 +4964,9 @@ pub(super) fn call_by_id_in(
             if !y_f.is_finite() || !(0.0..10_000.0).contains(&y_f) {
                 return Err(ErrKind::Num);
             }
-            let y_raw = y_f.trunc() as i64;
             let m = checked_i64_trunc(num(args, 1)?)?;
             let d = checked_i64_trunc(num(args, 2)?)?;
-            let y = if y_raw < 1900 { y_raw + 1900 } else { y_raw };
-            // 允许月份、日期溢出（Excel 行为）
-            let y2 = y.checked_add((m - 1).div_euclid(12)).ok_or(ErrKind::Num)?;
-            let m2 = ((m - 1).rem_euclid(12) + 1) as u32;
-            let y2_i32 = i32::try_from(y2).map_err(|_| ErrKind::Num)?;
-            let base = date_to_serial_in(ctx.date_system, y2_i32, m2, 1).ok_or(ErrKind::Num)?;
-            let serial = base + d as f64 - 1.0;
-            let max_serial = max_date_serial(ctx.date_system) as f64;
-            if !serial.is_finite()
-                || serial < 0.0
-                || serial > max_serial
-                || (!ctx.date_system.is_1904() && y2 < 1900 && serial == 0.0)
-            {
-                return Err(ErrKind::Num);
-            }
-            Ok(FValue::number(serial))
+            excel_date(ctx.date_system, y_f.trunc() as i64, m, d).map(FValue::number)
         }),
         FuncId::Time => r(|| {
             let h = checked_i64_trunc(num(args, 0)?)?;
