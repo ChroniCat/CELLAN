@@ -5074,11 +5074,7 @@ pub fn read_from_zip<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> WorkbookAu
 
     // 2. 检查 docProps/custom.xml 中的轻量防剥离标记 `_sc_audit_meta`
     if out.log.is_none() && out.parse_error.is_none() {
-        if let Some(xml) = crate::fixups::read_zip_part_string_limited(
-            zip,
-            "docProps/custom.xml",
-            crate::fixups::MAX_META_PART_BYTES,
-        ) {
+        if let Ok(xml) = crate::xlsx::read_zip_text(zip, "docProps/custom.xml") {
             if let Some(marker) = extract_custom_prop(&xml, AUDIT_CUSTOM_PROP_NAME) {
                 out.stripped_marker = Some(marker);
             }
@@ -5136,7 +5132,7 @@ pub(crate) fn build_fresh_audit_parts(wb: &Workbook) -> Result<Option<FreshAudit
         return Ok(None);
     };
     let (audit_xml, props_xml, item_rels_xml, marker) = build_audit_xml_parts(log)?;
-    let custom_props_xml = match upsert_custom_prop_xml(None, AUDIT_CUSTOM_PROP_NAME, Some(&marker)) {
+    let custom_props_xml = match upsert_custom_prop_xml(None, AUDIT_CUSTOM_PROP_NAME, Some(&marker))? {
         CustomPropUpdate::CreateNew(xml) | CustomPropUpdate::Write(xml) => xml.into_bytes(),
         _ => Vec::new(),
     };
@@ -5208,6 +5204,16 @@ pub(crate) fn plan_zip_audit_patch<R: Read + Seek>(
         new_parts.remove(name);
         deleted.insert(name.to_owned());
     };
+
+    // Missing and unreadable are different. Never replace a client property
+    // part which failed to decode with a freshly generated marker-only part.
+    let part = "docProps/custom.xml";
+    let existing_custom = read_part_text(zip, replace_parts, new_parts, deleted, part);
+    anyhow::ensure!(
+        existing_custom.is_some() || deleted.contains(part) ||
+        (!replace_parts.contains_key(part) && !new_parts.contains_key(part) && zip.index_for_name(part).is_none()),
+        "无法完整读取自定义属性"
+    );
 
     // 1. 扫描并标记删除包里所有旧的 cellanAudit 部件（包括 Excel 改名后的 customXml/itemN.xml）
     let candidate_names: Vec<String> = zip
@@ -5298,14 +5304,7 @@ pub(crate) fn plan_zip_audit_patch<R: Read + Seek>(
     }
 
     if wb.audit.strip_on_save || wb.audit.log.is_none() {
-        let existing_custom = read_part_text(
-            zip,
-            replace_parts,
-            new_parts,
-            deleted,
-            "docProps/custom.xml",
-        );
-        match upsert_custom_prop_xml(existing_custom.as_deref(), AUDIT_CUSTOM_PROP_NAME, None) {
+        match upsert_custom_prop_xml(existing_custom.as_deref(), AUDIT_CUSTOM_PROP_NAME, None)? {
             CustomPropUpdate::Unchanged => {}
             CustomPropUpdate::Write(xml) | CustomPropUpdate::CreateNew(xml) => {
                 put_part(
@@ -5432,18 +5431,7 @@ pub(crate) fn plan_zip_audit_patch<R: Read + Seek>(
     }
 
     // 5. 在 docProps/custom.xml 写入轻量防剥离标记 `_sc_audit_meta`
-    let existing_custom = read_part_text(
-        zip,
-        replace_parts,
-        new_parts,
-        deleted,
-        "docProps/custom.xml",
-    );
-    match upsert_custom_prop_xml(
-        existing_custom.as_deref(),
-        AUDIT_CUSTOM_PROP_NAME,
-        Some(&marker),
-    ) {
+    match upsert_custom_prop_xml(existing_custom.as_deref(), AUDIT_CUSTOM_PROP_NAME, Some(&marker))? {
         CustomPropUpdate::CreateNew(xml) => {
             put_part(
                 zip,
@@ -6336,216 +6324,41 @@ fn upsert_custom_prop_xml(
     existing_xml: Option<&str>,
     prop_name: &str,
     value: Option<&str>,
-) -> CustomPropUpdate {
-    const CP_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
-    const VT_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes";
-
-    let Some(existing_xml) = existing_xml else {
-        let Some(val) = value else {
-            return CustomPropUpdate::Unchanged;
-        };
-        let xml = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n\
-             <Properties xmlns=\"{CP_NS}\" xmlns:vt=\"{VT_NS}\">\
-             <property fmtid=\"{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}\" pid=\"2\" name=\"{}\">\
-             <vt:lpwstr>{}</vt:lpwstr></property></Properties>",
-            crate::model::xml_escape(prop_name),
-            crate::model::xml_escape(val)
-        );
-        return CustomPropUpdate::CreateNew(xml);
-    };
-
-    // 剥掉已有的同名属性片段并计算最大 pid
-    let mut max_pid = 1u32;
-    let mut kept_xml = String::with_capacity(existing_xml.len());
-    let mut rest = existing_xml;
-    let mut removed_any = false;
-    let mut remaining_props = 0usize;
-    while let Some(pos) = rest.find("<property").or_else(|| rest.find("<cp:property")) {
-        kept_xml.push_str(&rest[..pos]);
-        let is_cp = rest[pos..].starts_with("<cp:property");
-        let close_tag = if is_cp { "</cp:property>" } else { "</property>" };
-        let end = if let Some(cpos) = rest[pos..].find(close_tag) {
-            pos + cpos + close_tag.len()
-        } else if let Some(epos) = rest[pos..].find("/>") {
-            pos + epos + 2
-        } else {
-            rest.len()
-        };
-        let frag = &rest[pos..end];
-        if let Some(pidx) = frag.find("pid=\"") {
-            if let Ok(p) = frag[pidx + 5..]
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .parse::<u32>()
-            {
-                max_pid = max_pid.max(p);
-            }
-        }
-        if frag.contains(&format!("name=\"{prop_name}\""))
-            || frag.contains(&format!("name='{prop_name}'"))
-        {
-            removed_any = true;
-        } else {
-            remaining_props += 1;
-            kept_xml.push_str(frag);
-        }
-        rest = &rest[end..];
+) -> Result<CustomPropUpdate> {
+    let values = value.into_iter().map(|v| (prop_name.to_owned(), v.to_owned()));
+    let merged = crate::external::merge_text_properties(existing_xml, |n| n == prop_name, values)?;
+    if let Some(xml) = &merged {
+        anyhow::ensure!(xml.len() as u64 <= crate::fixups::MAX_META_PART_BYTES,
+            "自定义属性超出读取上限，无法安全更新");
     }
-    kept_xml.push_str(rest);
-
-    match value {
-        None => {
-            if !removed_any {
-                return CustomPropUpdate::Unchanged;
-            }
-            if remaining_props == 0 {
-                CustomPropUpdate::RemovePart
-            } else {
-                CustomPropUpdate::Write(kept_xml)
-            }
-        }
-        Some(val) => {
-            let pid = max_pid + 1;
-            let root = find_properties_root(&kept_xml);
-            let prop_prefix = root.map_or("", |(_, _, _, p)| p);
-            let prop_frag = format!(
-                "<{prop_prefix}property fmtid=\"{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}\" pid=\"{pid}\" name=\"{}\"><vt:lpwstr>{}</vt:lpwstr></{prop_prefix}property>",
-                crate::model::xml_escape(prop_name),
-                crate::model::xml_escape(val)
-            );
-            let close_pos = kept_xml
-                .rfind("</cp:Properties>")
-                .or_else(|| kept_xml.rfind("</Properties>"));
-            if let Some(pos) = close_pos {
-                // 确保根元素声明了 xmlns:vt
-                if let Some((root_start, root_end, false, _)) = root
-                    && !kept_xml[root_start..=root_end].contains("xmlns:vt=")
-                {
-                    kept_xml.insert_str(root_end, &format!(" xmlns:vt=\"{VT_NS}\""));
-                }
-                let pos = kept_xml
-                    .rfind("</cp:Properties>")
-                    .or_else(|| kept_xml.rfind("</Properties>"))
-                    .unwrap_or(pos);
-                kept_xml.insert_str(pos, &prop_frag);
-                CustomPropUpdate::Write(kept_xml)
-            } else if let Some((root_start, root_gt, true, root_prefix)) = root {
-                // 兼容合法自闭合根元素 `<Properties .../>` 与 `<cp:Properties .../>`
-                let slash_pos = root_gt - 1;
-                let has_vt = kept_xml[root_start..=root_gt].contains("xmlns:vt=");
-                let vt_decl = if has_vt {
-                    String::new()
-                } else {
-                    format!(" xmlns:vt=\"{VT_NS}\"")
-                };
-                let replacement = format!("{vt_decl}>{prop_frag}</{root_prefix}Properties>");
-                kept_xml.replace_range(slash_pos..=root_gt, &replacement);
-                CustomPropUpdate::Write(kept_xml)
-            } else {
-                CustomPropUpdate::Unchanged
-            }
-        }
-    }
-}
-
-/// 定位 `docProps/custom.xml` 的根元素 `<Properties ...>` 或 `<cp:Properties ...>`：
-/// 返回 `(tag_start, gt_pos, is_self_closing, prefix)`。
-fn find_properties_root(xml: &str) -> Option<(usize, usize, bool, &'static str)> {
-    let bytes = xml.as_bytes();
-    let mut scan = 0usize;
-    while let Some(rel) = xml[scan..].find('<') {
-        let start = scan + rel;
-        let rest = &xml[start..];
-        if rest.starts_with("<!--") {
-            let Some(end) = rest.find("-->") else {
-                return None;
-            };
-            scan = start + end + 3;
-            continue;
-        }
-        let (name_len, prefix) = if rest.starts_with("<cp:Properties") {
-            ("<cp:Properties".len(), "cp:")
-        } else if rest.starts_with("<Properties") {
-            ("<Properties".len(), "")
-        } else {
-            scan = start + 1;
-            continue;
-        };
-        let after = bytes.get(start + name_len).copied();
-        if !matches!(after, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
-            scan = start + 1;
-            continue;
-        }
-        let mut quote: Option<u8> = None;
-        for (i, &b) in bytes[start + name_len..].iter().enumerate() {
-            match quote {
-                Some(q) if b == q => quote = None,
-                Some(_) => {}
-                None if b == b'"' || b == b'\'' => quote = Some(b),
-                None if b == b'>' => {
-                    let gt_pos = start + name_len + i;
-                    let is_self_closing = gt_pos > start && bytes[gt_pos - 1] == b'/';
-                    return Some((start, gt_pos, is_self_closing, prefix));
-                }
-                None => {}
-            }
-        }
-        return None;
-    }
-    None
+    Ok(match (existing_xml, merged) {
+        (None, None) => CustomPropUpdate::Unchanged,
+        (Some(_), None) => CustomPropUpdate::RemovePart,
+        (None, Some(xml)) => CustomPropUpdate::CreateNew(xml),
+        (Some(old), Some(xml)) if old == xml => CustomPropUpdate::Unchanged,
+        (_, Some(xml)) => CustomPropUpdate::Write(xml),
+    })
 }
 
 fn extract_custom_prop(xml: &str, want_name: &str) -> Option<String> {
-    let mut reader = quick_xml::Reader::from_str(xml);
-    let mut in_target = false;
-    let mut in_val = false;
-    let mut text = String::new();
-    loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(e)) => {
-                let local = e.local_name();
-                if local.as_ref() == "property" {
-                    let mut matched = false;
-                    for a in e.attributes().flatten() {
-                        if a.key.local_name().as_ref() == "name" && a.value.as_ref() == want_name {
-                            matched = true;
-                        }
-                    }
-                    in_target = matched;
-                } else if in_target && local.as_ref() == "lpwstr" {
-                    in_val = true;
-                }
-            }
-            Ok(quick_xml::events::Event::Text(t)) if in_val => {
-                text.push_str(t.as_ref());
-            }
-            Ok(quick_xml::events::Event::GeneralRef(g)) if in_val => {
-                text.push_str(&crate::model::resolve_entity(g.as_ref()));
-            }
-            Ok(quick_xml::events::Event::End(e)) => {
-                let local = e.local_name();
-                if local.as_ref() == "lpwstr" && in_val {
-                    return Some(text);
-                }
-                if local.as_ref() == "property" && in_target {
-                    in_target = false;
-                    in_val = false;
-                }
-            }
-            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-    }
-    None
+    use crate::external::{CP_NS, VT_NS};
+    use crate::xml_scope::UnqualifiedAttrs;
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    let root = doc.root_element();
+    if !root.has_tag_name((CP_NS, "Properties")) { return None; }
+    let prop = root.children().find(|n| n.has_tag_name((CP_NS, "property"))
+        && n.unqualified_attr("name") == Some(want_name))?;
+    let value = prop.children().find(|n| n.has_tag_name((VT_NS, "lpwstr")))?;
+    Some(value.children().filter(|n| n.is_text()).filter_map(|n| n.text()).collect())
 }
 
 /// 在 `docProps/custom.xml` 中写入或删除 `_sc_audit_meta`，原样保留第三方属性及 `_sc_src_*` 数据源属性。
 fn upsert_custom_prop(path: &Path, prop_name: &str, value: Option<&str>) -> Result<()> {
     const PART: &str = "docProps/custom.xml";
-    let existing = crate::fixups::read_part(path, PART).and_then(|b| String::from_utf8(b).ok());
-    match upsert_custom_prop_xml(existing.as_deref(), prop_name, value) {
+    let raw = crate::fixups::read_part(path, PART);
+    anyhow::ensure!(raw.is_some() || !crate::patch::stage_has_part(path, PART), "无法完整读取自定义属性");
+    let existing = raw.as_deref().map(|b| crate::xlsx::patch_xml_text(b, PART)).transpose()?;
+    match upsert_custom_prop_xml(existing.as_deref(), prop_name, value)? {
         CustomPropUpdate::Unchanged => {}
         CustomPropUpdate::CreateNew(xml) => {
             crate::patch::append_entry(path, PART, xml.as_bytes())?;
@@ -6564,7 +6377,7 @@ fn upsert_custom_prop(path: &Path, prop_name: &str, value: Option<&str>) -> Resu
             crate::patch::append_entry(path, PART, xml.as_bytes())?;
         }
         CustomPropUpdate::RemovePart => {
-            let _ = crate::patch::remove_entry(path, PART);
+            crate::patch::remove_entry(path, PART)?;
             remove_content_type_override(path, "/docProps/custom.xml")?;
             if let Some(rels) = crate::package_rels::read(path, crate::package_rels::ROOT)?
                 && let Some(updated) = remove_root_custom_props_rel_xml(&rels)
@@ -8358,7 +8171,7 @@ mod tests {
                 Some(input),
                 "_sc_audit_meta",
                 Some("doc=1;seq=2&tag=<ok>"),
-            ) {
+            ).unwrap() {
                 CustomPropUpdate::Write(xml) => xml,
                 CustomPropUpdate::Unchanged => panic!("self-closing root must not return Unchanged: {input}"),
                 CustomPropUpdate::CreateNew(_) => panic!("unexpected CreateNew for existing xml"),
@@ -8377,6 +8190,42 @@ mod tests {
                 extract_custom_prop(&updated, "_sc_audit_meta").as_deref(),
                 Some("doc=1;seq=2&tag=<ok>")
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod xml12_properties {
+    use super::{AUDIT_CUSTOM_PROP_NAME as MARK, CustomPropUpdate, extract_custom_prop, upsert_custom_prop_xml};
+
+    // #417
+    #[test]
+    fn client_property_and_marker_are_selected_by_direct_native_name_only() {
+        let cp = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
+        let vt = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes";
+        let fmt = "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}";
+        for (p, q) in [("", ""), ("p:", ""), ("", "q:"), ("p:", "q:")] {
+            let wrap = |s: &str| format!(r#"<Properties xmlns="{cp}" xmlns:vt="{vt}" xmlns:p="{cp}" xmlns:q="{cp}" xmlns:z="urn:vendor">{s}</Properties>"#);
+            let own = format!(r#"<{p}property fmtid="{fmt}" pid="2" name="{MARK}"><vt:lpwstr>Marker</vt:lpwstr></{p}property>"#);
+            let client = format!(r#"<{q}property fmtid="{fmt}" pid="3" name="ClientTag"><vt:lpwstr>QC</vt:lpwstr></{q}property>"#);
+            let other = format!(r#"<z:property name="{MARK}"><vt:lpwstr>foreign</vt:lpwstr></z:property>"#);
+            for extra in ["", other.as_str()] {
+                let original = wrap(&format!("{extra}{own}{client}"));
+                assert_eq!(extract_custom_prop(&original, MARK).as_deref(), Some("Marker"));
+                assert_eq!(extract_custom_prop(&original, "ClientTag").as_deref(), Some("QC"));
+                let CustomPropUpdate::Write(out) = upsert_custom_prop_xml(Some(&original), MARK, None).unwrap() else {
+                    panic!("must remove only the marker");
+                };
+                assert!(out.contains(&client) && out.contains(extra));
+                assert_eq!(extract_custom_prop(&out, MARK), None);
+                assert!(matches!(upsert_custom_prop_xml(Some(&out), MARK, None).unwrap(), CustomPropUpdate::Unchanged));
+                let d = roxmltree::Document::parse(&out).unwrap();
+                let props: Vec<_> = d.root_element().children().filter(|n| n.has_tag_name((cp, "property"))).collect();
+                assert_eq!(props.len(), 1);
+                let attr = props[0].attributes().find(|a| a.namespace().is_none() && a.name() == "name").unwrap();
+                assert_eq!(attr.value(), "ClientTag");
+            }
+            assert!(matches!(upsert_custom_prop_xml(Some(&wrap(&own)), MARK, None).unwrap(), CustomPropUpdate::RemovePart));
         }
     }
 }
