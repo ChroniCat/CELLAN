@@ -647,6 +647,14 @@ pub(crate) struct ForeignHostBlock {
     pub(crate) reason: ForeignHostBlockReason,
 }
 
+/// Only the public identity displayed by the members panel. Credentials
+/// stay with the file's regular collaboration path.
+#[derive(Clone)]
+pub(crate) struct DetectedHost {
+    pub(crate) addr: String,
+    pub(crate) session: String,
+}
+
 /// 单文档局域网协同会话、租约、文档/会话级发件箱、离线补发队列与同步基线状态。
 pub(crate) struct DocCollabState {
     pub(crate) peer: Option<Peer>,
@@ -712,9 +720,9 @@ pub(crate) struct DocCollabState {
     /// 周期发现的节流
     pub(crate) auto_tick: Option<Instant>,
     /// 协作面板 UI 状态缓存：(时间, 远端宿主地址, 是否标记目录, 是否共享路径)
-    pub(crate) collab_ui_cache: Option<(Instant, Option<String>, bool, bool)>,
+    pub(crate) collab_ui_cache: Option<(Instant, Option<Arc<DetectedHost>>, bool, bool)>,
     /// 协作面板后台 SMB/锁文件探测通道与对应文档路径
-    pub(crate) collab_ui_probe_rx: Option<Receiver<(Option<PathBuf>, Option<String>, bool, bool)>>,
+    pub(crate) collab_ui_probe_rx: Option<Receiver<(Option<PathBuf>, Option<Arc<DetectedHost>>, bool, bool)>>,
     pub(crate) collab_ui_probe_path: Option<PathBuf>,
     /// 委托宿主保存等待状态
     pub(crate) delegated_save_pending: Option<(u64, Instant)>,
@@ -993,6 +1001,17 @@ impl DocCollabState {
         let path = path?;
         let block = self.foreign_host_block.as_deref()?;
         crate::single_instance::same_path_text(&block.path, path).then_some(block)
+    }
+
+    pub(crate) fn observed_member_room(&self, path: &PathBuf, addr: &str) -> Option<String> {
+        if let Some(block) = self.foreign_host_for_path(Some(path))
+            && block.host == addr && !block.session.is_empty()
+        {
+            return Some(block.session.clone());
+        }
+        let (_, Some(host), _, _) = self.collab_ui_cache.as_ref()? else { return None };
+        (self.collab_ui_probe_path.as_ref() == Some(path) && host.addr == addr && !host.session.is_empty())
+            .then(|| host.session.clone())
     }
 
     #[inline]

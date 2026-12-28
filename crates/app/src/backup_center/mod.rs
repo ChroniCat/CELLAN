@@ -155,6 +155,16 @@ pub(crate) struct ActiveDocContext<'a> {
     pub(crate) prefs: &'a UiPrefs,
 }
 
+/// 清空动作从界面传到宿主期间，列表可能已被另一条动作改变。
+pub(crate) fn same_crash_drafts(approved: &[CrashDraftItem], entries: &[RecoveryEntry]) -> bool {
+    !approved.is_empty() && approved.len() == entries.len()
+        && approved.iter().zip(entries).all(|(a, b)| {
+            a.token == b.token && a.backup_draft_id == b.backup_draft_id && a.ext == b.ext
+                && a.saved_unix_secs == b.saved_unix_secs && a.original_path == b.original_path
+                && a.title == b.title
+        })
+}
+
 /// 运行时轮询或动作处理后需要宿主执行的显式副作用（严禁在 `backup_center` 内直接修改宿主状态）。
 pub(crate) enum BackupHostEffect {
     StatusMessage(String),
@@ -192,7 +202,7 @@ pub(crate) enum BackupHostEffect {
     DeleteCrashDraft {
         token: String,
     },
-    ClearAllCrashDrafts,
+    ClearAllCrashDrafts(Vec<CrashDraftItem>),
     RequestManualBackup {
         note: String,
     },
@@ -1678,6 +1688,8 @@ impl BackupCenterState {
                     && !crate::recovery::draft_has_local_key(&p);
                 CrashDraftItem {
                     token: e.token.clone(),
+                    backup_draft_id: e.backup_draft_id,
+                    ext: e.ext.clone(),
                     title: e.title.clone(),
                     original_path: e.original_path.clone(),
                     saved_time_label: format_unix_secs_local(e.saved_unix_secs),
@@ -1930,8 +1942,8 @@ impl BackupCenterState {
                 BackupCenterAction::DeleteCrashDraft { token } => {
                     effects.push(BackupHostEffect::DeleteCrashDraft { token });
                 }
-                BackupCenterAction::ClearAllCrashDrafts => {
-                    effects.push(BackupHostEffect::ClearAllCrashDrafts);
+                BackupCenterAction::ClearAllCrashDrafts(drafts) => {
+                    effects.push(BackupHostEffect::ClearAllCrashDrafts(drafts));
                 }
                 BackupCenterAction::UpdateSettings(new_settings) => {
                     effects.push(BackupHostEffect::SavePrefs(new_settings));
@@ -1950,6 +1962,7 @@ impl BackupCenterState {
                     }
                 }
                 BackupCenterAction::Refresh => {
+                    self.ui_state.confirm_clear_all_crash.clear();
                     self.trigger_refresh(
                         Some(ctx),
                         active_doc_id.clone(),

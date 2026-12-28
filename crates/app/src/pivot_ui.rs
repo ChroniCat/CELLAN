@@ -21,6 +21,8 @@ mod wps_interact;
 #[cfg(test)]
 mod refresh_tests;
 #[cfg(test)]
+mod background_tests;
+#[cfg(test)]
 mod accuracy_tests;
 pub(crate) use calc_dialogs::{PivotCalcFieldDialog, PivotCalcItemDialog, PivotSolveOrderDialog};
 pub(crate) use output::validate_output;
@@ -602,11 +604,15 @@ enum PreparedPivotDiff {
 
 struct BgPreparedWriteback {
     target_sheet: usize,
-    target_rev_before: u64,
-    target_style_rev_before: u64,
-    styles_len_before: usize,
-    target_row_styles_before: sheetcore::layout::AxisStyles,
-    target_col_styles_before: sheetcore::layout::AxisStyles,
+    target_before: sheetcore::pivot_engine::PivotWritebackBase,
+    source_cells: sheetcore::store::CellVersion,
+    source_styles: sheetcore::store::CellStyles,
+    source_row_styles: sheetcore::layout::AxisStyles,
+    source_col_styles: sheetcore::layout::AxisStyles,
+    source_name: Option<String>,
+    source_rect_before: Region,
+    date_system: sheetcore::model::DateSystem,
+    styles_before: sheetcore::style::StyleTable,
     old_rect: Region,
     need_full_deltas: bool,
     target_after: Sheet,
@@ -2073,11 +2079,6 @@ impl SheetApp {
             let src_snap = self.wb.sheets[src_idx].clone();
             let src_is_target = src_idx == target_sheet;
             let target_snap = (!src_is_target).then(|| self.wb.sheets[target_sheet].clone());
-            let target_rev_before = self.wb.sheets[target_sheet].cell_revision();
-            let target_style_rev_before = self.wb.sheets[target_sheet].display_style_revision();
-            let styles_len_before = self.wb.styles.len();
-            let target_row_styles_before = self.wb.sheets[target_sheet].row_styles.clone();
-            let target_col_styles_before = self.wb.sheets[target_sheet].col_styles.clone();
             let old_rect = self.wb.pivots[pidx].rect;
             let need_full_deltas =
                 record_undo || self.net.is_some() || self.doc.collab.room_lost;
@@ -2098,8 +2099,14 @@ impl SheetApp {
                 write_model.ensure_ext_synced();
                 let est_new = pivot_output_rect(&write_model, &computed);
                 let dirty_rect = union_rect(old_rect, est_new);
+                // Capture from the inputs, before a same-sheet report writes its output.
+                let source_cells = src_snap.cell_version().clone();
+                let source_styles = src_snap.styles.clone();
+                let source_row_styles = src_snap.row_styles.clone();
+                let source_col_styles = src_snap.col_styles.clone();
                 let mut target_after = target_snap.unwrap_or(src_snap);
-                let mut styles_after = styles_snap;
+                let target_before = sheetcore::pivot_engine::PivotWritebackBase::capture(&target_after);
+                let mut styles_after = styles_snap.clone();
                 let before_cells = capture_rect_cells(&target_after, dirty_rect);
                 let before_widths = if need_full_deltas {
                     capture_col_widths(&target_after, dirty_rect.1, dirty_rect.3)
@@ -2145,11 +2152,15 @@ impl SheetApp {
                 };
                 let prepared = Some(BgPreparedWriteback {
                     target_sheet,
-                    target_rev_before,
-                    target_style_rev_before,
-                    styles_len_before,
-                    target_row_styles_before,
-                    target_col_styles_before,
+                    target_before,
+                    source_cells,
+                    source_styles,
+                    source_row_styles,
+                    source_col_styles,
+                    source_name: write_model.source_name,
+                    source_rect_before: write_model.spec.source,
+                    date_system: ds,
+                    styles_before: styles_snap,
                     old_rect,
                     need_full_deltas,
                     target_after,
@@ -2572,9 +2583,11 @@ impl SheetApp {
             Ok(mut done) => {
                 self.pivot_ui.bg_rx = None;
                 if done.doc_uid != self.doc_uid {
+                    crate::recalc_sched::dispose_large_value(done);
                     return;
                 }
                 let Some(p) = self.wb.pivots.iter().find(|p| p.id == done.pivot_id) else {
+                    crate::recalc_sched::dispose_large_value(done);
                     return;
                 };
                 let same_location = self.wb.coord_epoch() == done.coord_epoch
@@ -2583,6 +2596,23 @@ impl SheetApp {
                 let same_source = self.source_sheet_index_of(p).is_some_and(|si| {
                     let sh = &self.wb.sheets[si];
                     sh.identity == done.source_id && sh.cell_revision() == done.source_rev
+                        && p.source_name.as_ref().is_none_or(|name| {
+                            sheetcore::pivot_parse::named_pivot_source(&self.wb, Some(si), name)
+                                == Some((si, done.source_rect))
+                        })
+                        && done.prepared.as_ref().is_none_or(|job| {
+                            // Dates and grouping read the source's formats too. An append
+                            // to the style table does not reinterpret existing source IDs.
+                            let (r1, c1, r2, c2) = done.source_rect;
+                            p.source_name == job.source_name
+                                && p.spec.source == job.source_rect_before
+                                && sh.cell_version() == &job.source_cells
+                                && sh.same_explicit_styles_in(&job.source_styles, done.source_rect)
+                                && sh.row_styles.equal_in_range(&job.source_row_styles, r1, r2)
+                                && sh.col_styles.equal_in_range(&job.source_col_styles, c1, c2)
+                                && self.wb.date_system == job.date_system
+                                && job.styles_before.is_unchanged_in(&self.wb.styles)
+                        })
                 });
                 let queued_idx = self
                     .pivot_ui
@@ -2590,6 +2620,7 @@ impl SheetApp {
                     .iter()
                     .position(|q| q.document == done.doc_uid && q.id == done.pivot_id);
                 if !same_location || !same_source || queued_idx.is_some() {
+                    crate::recalc_sched::dispose_large_value((done.prepared.take(), done.computed));
                     // Recompute against today's sheet coordinates and contents, coalescing any
                     // already-queued refresh for the same pivot so stale intermediate outputs
                     // are never materialized and overwritten immediately.
@@ -2726,11 +2757,8 @@ impl SheetApp {
         let can_adopt_prepared = prepared.as_ref().is_some_and(|p| {
             p.target_sheet == target_sheet
                 && p.old_rect == old_rect
-                && p.target_rev_before == rev_before_write
-                && p.target_style_rev_before == self.wb.sheets[target_sheet].display_style_revision()
-                && p.styles_len_before == self.wb.styles.len()
-                && p.target_row_styles_before == self.wb.sheets[target_sheet].row_styles
-                && p.target_col_styles_before == self.wb.sheets[target_sheet].col_styles
+                && p.styles_before.ptr_eq(&self.wb.styles)
+                && p.target_before.matches(&self.wb.sheets[target_sheet])
                 && p.need_full_deltas == need_full_deltas
         });
 
@@ -2744,7 +2772,9 @@ impl SheetApp {
             let old_sheet =
                 self.wb
                     .adopt_prepared_pivot_sheet(target_sheet, p.target_after, p.styles_after);
-            crate::recalc_sched::dispose_large_value(old_sheet);
+            crate::recalc_sched::dispose_large_value((
+                old_sheet, p.target_before, p.styles_before, p.source_styles,
+            ));
             (p.new_rect, p.full_r, p.diff, true)
         } else {
             if let Some(stale) = prepared {

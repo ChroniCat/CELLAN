@@ -229,9 +229,9 @@ fn save_as_template_then_use_never_changes_source_or_template() {
 fn same_name_asks_to_replace_and_cancel_keeps_the_old_template() {
     let env = TestEnv::new("my-templates-replace");
     let dir = dir(&env);
-    store::save_workbook(&dir, &book(1.0), "月报", false).unwrap();
+    store::save_workbook(&dir, &book(1.0), "月报", &[]).unwrap();
     let old = std::fs::read(dir.join("月报.xlsx")).unwrap();
-    assert!(store::save_workbook(&dir, &book(2.0), "月报", false).is_err(), "未确认时不能覆盖");
+    assert!(store::save_workbook(&dir, &book(2.0), "月报", &[]).is_err(), "未确认时不能覆盖");
     assert_eq!(std::fs::read(dir.join("月报.xlsx")).unwrap(), old);
 
     let mut p = Probe::new();
@@ -250,6 +250,167 @@ fn same_name_asks_to_replace_and_cancel_keeps_the_old_template() {
     p.settle();
     assert_eq!(names(&dir), ["月报"]);
     assert_eq!(amount(&store::load(&dir, "月报.xlsx").unwrap()), Value::Number(2.0));
+}
+
+#[test]
+fn replacing_a_template_requires_a_separate_confirmation_for_the_displayed_name() {
+    let env = TestEnv::new("my-templates-confirm-after-input");
+    let dir = dir(&env);
+    store::save_workbook(&dir, &book(11.), "A", &[]).unwrap();
+    store::save_workbook(&dir, &book(33.), "C", &[]).unwrap();
+    let mut p = Probe::new();
+    p.app.wb = book(22.);
+    p.app.wb.draft_title = Some("B".into());
+    p.open_page(0);
+    p.click("存为模板…");
+    p.until("读取模板列表", |app| app.app.my_templates.items().len() == 2);
+    assert!(p.has("存为模板"));
+    let enter = |pressed, repeat| egui::Event::Key {
+        key: egui::Key::Enter, physical_key: None, pressed, repeat, modifiers: egui::Modifiers::NONE,
+    };
+    // 先从空闲名切到已有名，再从一个已有名切到另一个，最后改回最初的 A。
+    for input in [egui::Event::Text("A".into()), egui::Event::Paste("C".into()), egui::Event::Paste("A".into())] {
+        let field = p.nodes(Role::TextInput).into_iter().find(|(s, _)| s == "模板名称").unwrap().1;
+        p.click_at(field);
+        p.key(egui::Key::A, egui::Modifiers::COMMAND);
+        let _ = p.step(vec![input, enter(true, false)]);
+        assert!(p.app.app.my_templates.dialog_open());
+        assert!(p.has("替换"));
+        let _ = p.step(vec![enter(true, true)]);
+        let _ = p.step(vec![enter(false, false)]);
+        assert!(p.app.app.my_templates.dialog_open());
+        assert!(!p.app.app.my_templates.busy());
+        assert_eq!(amount(&store::load(&dir, "A.xlsx").unwrap()), Value::Number(11.));
+        assert_eq!(amount(&store::load(&dir, "C.xlsx").unwrap()), Value::Number(33.));
+    }
+    p.key(egui::Key::Enter, egui::Modifiers::NONE);
+    p.settle();
+    assert!(!p.app.app.my_templates.dialog_open());
+    assert_eq!(amount(&store::load(&dir, "A.xlsx").unwrap()), Value::Number(22.));
+    assert_eq!(amount(&store::load(&dir, "C.xlsx").unwrap()), Value::Number(33.));
+}
+
+#[test]
+fn template_worker_rechecks_the_exact_files_shown_before_replacing() {
+    let env = TestEnv::new("my-templates-recheck-files");
+    let dir = dir(&env);
+    let path = dir.join("A.xlsx");
+    store::save_workbook(&dir, &book(11.), "A", &[]).unwrap();
+    let shown = store::list(&dir).remove(0).version.unwrap();
+    let other = dir.join("A.xltx");
+    std::fs::copy(&path, &other).unwrap();
+    assert!(store::save_workbook(&dir, &book(22.), "A", std::slice::from_ref(&shown)).is_err());
+    assert!(other.exists());
+    assert_eq!(amount(&store::load(&dir, "A.xlsx").unwrap()), Value::Number(11.));
+    std::fs::remove_file(&other).unwrap();
+    // 同一路径换成另一个实际文件，旧凭据仍不能用。
+    std::fs::rename(&path, env.path("original.xlsx")).unwrap();
+    store::save_workbook(&dir, &book(44.), "A", &[]).unwrap();
+    assert!(store::save_workbook(&dir, &book(22.), "A", &[shown]).is_err());
+    assert_eq!(amount(&store::load(&dir, "A.xlsx").unwrap()), Value::Number(44.));
+    let current = store::list(&dir).remove(0).version.unwrap();
+    store::save_workbook(&dir, &book(22.), "A", &[current]).unwrap();
+    assert_eq!(amount(&store::load(&dir, "A.xlsx").unwrap()), Value::Number(22.));
+}
+
+#[test]
+fn replacing_all_template_formats_requires_every_displayed_version() {
+    let env = TestEnv::new("my-templates-formats-changed");
+    let dir = dir(&env);
+    let primary = dir.join("A.xlsx");
+    let alternate = dir.join("A.xltx");
+    store::save_workbook(&dir, &book(11.), "A", &[]).unwrap();
+    as_xltx(&primary, &alternate);
+    let original = std::fs::read(&primary).unwrap();
+    let shown = || store::list(&dir).into_iter().map(|i| i.version.unwrap()).collect::<Vec<_>>();
+    let stale = shown();
+    assert_eq!(stale.len(), 2);
+    let other = env.path("replacement.xlsx");
+    save(&other, &book(44.));
+    std::fs::rename(&alternate, env.path("previous.xltx")).unwrap();
+    as_xltx(&other, &alternate);
+    let replaced = std::fs::read(&alternate).unwrap();
+    assert!(store::save_workbook(&dir, &book(22.), "A", &stale).is_err());
+    assert_eq!(std::fs::read(&primary).unwrap(), original);
+    assert_eq!(std::fs::read(&alternate).unwrap(), replaced);
+    assert_eq!(amount(&store::load(&dir, "A.xltx").unwrap()), Value::Number(44.));
+
+    let saved = store::save_workbook(&dir, &book(22.), "A", &shown());
+    assert!(matches!(super::save_message("A", saved).1, super::ToastLevel::Success));
+    assert_eq!(amount(&store::load(&dir, "A.xlsx").unwrap()), Value::Number(22.));
+    assert!(!alternate.exists());
+    assert_eq!(names(&dir), ["A"]);
+}
+
+// Open a real reader at the boundary between publishing the new template and
+// removing its old sibling. A thread-local hook avoids a timing-dependent race.
+#[cfg(windows)]
+thread_local! {
+    pub(super) static AFTER_PUBLISH: std::cell::Cell<Option<fn(&Path) -> std::fs::File>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(windows)]
+#[test]
+fn template_occupied_sibling_blocks_publish_or_reports_partial_completion() {
+    fn hold(dir: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::File::options().read(true).share_mode(1 | 2).open(dir.join("A.xltx")).unwrap()
+    }
+    let env = TestEnv::new("my-templates-held-sibling");
+    let dir = dir(&env);
+    let primary = dir.join("A.xlsx");
+    let alternate = dir.join("A.xltx");
+    store::save_workbook(&dir, &book(11.), "A", &[]).unwrap();
+    as_xltx(&primary, &alternate);
+    let original = std::fs::read(&primary).unwrap();
+    let other = std::fs::read(&alternate).unwrap();
+    let writable = std::fs::metadata(&alternate).unwrap().permissions();
+    let mut readonly = writable.clone();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&alternate, readonly).unwrap();
+    let read_only: Vec<_> = store::list(&dir).into_iter().map(|i| i.version.unwrap()).collect();
+    let refused = store::save_workbook(&dir, &book(22.), "A", &read_only);
+    std::fs::set_permissions(&alternate, writable).unwrap();
+    assert!(refused.unwrap_err().contains("A.xltx"));
+    assert_eq!(std::fs::read(&primary).unwrap(), original);
+    assert_eq!(std::fs::read(&alternate).unwrap(), other);
+
+    let shown: Vec<_> = store::list(&dir).into_iter().map(|i| i.version.unwrap()).collect();
+    assert_eq!(shown.len(), 2);
+    let reader = hold(&dir);
+    let error = store::save_workbook(&dir, &book(22.), "A", &shown).unwrap_err();
+    assert!(error.contains("A.xltx"), "{error}");
+    assert_eq!(std::fs::read(&primary).unwrap(), original);
+    assert_eq!(std::fs::read(&alternate).unwrap(), other);
+    drop(reader);
+
+    AFTER_PUBLISH.set(Some(hold));
+    let saved = store::save_workbook(&dir, &book(22.), "A", &shown);
+    let (message, level) = super::save_message("A", saved);
+    assert!(matches!(level, super::ToastLevel::Warn), "{message}");
+    assert!(message.contains(crate::i18n::pick("已写入", "Saved")), "{message}");
+    assert!(message.contains("A.xlsx") && message.contains("A.xltx"), "{message}");
+    assert_eq!(amount(&store::load(&dir, "A.xlsx").unwrap()), Value::Number(22.));
+    assert_eq!(std::fs::read(&alternate).unwrap(), other);
+    assert_eq!(amount(&store::load(&dir, "A.xltx").unwrap()), Value::Number(11.));
+    assert_eq!(names(&dir), ["A", "A"]);
+
+    // A new file at the approved path is not ours to clean up, even when deletable.
+    let fresh: Vec<_> = store::list(&dir).into_iter().map(|i| i.version.unwrap()).collect();
+    AFTER_PUBLISH.set(Some(|dir| {
+        let old = dir.join("A.xltx");
+        std::fs::rename(&old, dir.join(".previous.xltx")).unwrap();
+        as_xltx(&dir.join("A.xlsx"), &old);
+        std::fs::File::open(old).unwrap()
+    }));
+    let saved = store::save_workbook(&dir, &book(33.), "A", &fresh);
+    let (message, level) = super::save_message("A", saved);
+    assert!(matches!(level, super::ToastLevel::Warn), "{message}");
+    assert!(message.contains(crate::i18n::pick("已写入", "Saved")), "{message}");
+    assert!(message.contains("A.xlsx") && message.contains("A.xltx"), "{message}");
+    assert_eq!(amount(&store::load(&dir, "A.xlsx").unwrap()), Value::Number(33.));
+    assert_eq!(amount(&store::load(&dir, "A.xltx").unwrap()), Value::Number(33.));
 }
 
 #[test]
@@ -304,11 +465,11 @@ fn signed_or_encrypted_workbooks_are_refused_with_a_reason() {
     let dir = dir(&env);
     let mut signed = book(1.0);
     signed.document_signature_source = Some([7; 32]);
-    assert!(store::save_workbook(&dir, &signed, "签名", false).unwrap_err().contains("签名"));
+    assert!(store::save_workbook(&dir, &signed, "签名", &[]).unwrap_err().contains("签名"));
     let mut locked = book(1.0);
     locked.encryption = Some(sheetcore::crypto::EncryptionSettings { password: "x1".into(), spin: 1000 });
-    assert!(store::save_workbook(&dir, &locked, "密码", false).unwrap_err().contains("密码"));
-    assert!(store::save_workbook(&dir, &book(1.0), "a/b", false).is_err());
+    assert!(store::save_workbook(&dir, &locked, "密码", &[]).unwrap_err().contains("密码"));
+    assert!(store::save_workbook(&dir, &book(1.0), "a/b", &[]).is_err());
     assert!(names(&dir).is_empty());
 }
 
@@ -326,7 +487,7 @@ fn edit_history_stays_out_of_templates_and_new_copies() {
     assert!(sheetcore::xlsx::load(&source).unwrap().audit.is_enabled(), "样本应带修改记录");
 
     store::add_file(&dir, &source).unwrap();
-    store::save_workbook(&dir, &wb, "另存", false).unwrap();
+    store::save_workbook(&dir, &wb, "另存", &[]).unwrap();
     // 用户直接拷进文件夹的文件没有经过清理，使用时也不能带出记录。
     std::fs::copy(&source, dir.join("手动.xlsx")).unwrap();
     for file in ["台账.xlsx", "另存.xlsx"] {
@@ -368,7 +529,7 @@ fn relative_external_links_still_reach_the_original_workbook() {
     assert_eq!(reopened.links.len(), 1, "样本应带外部链接");
 
     store::add_file(&dir, &source).unwrap();
-    store::save_workbook(&dir, &reopened, "另存", false).unwrap();
+    store::save_workbook(&dir, &reopened, "另存", &[]).unwrap();
     let template = folder.join("版式.xltx");
     as_xltx(&source, &template);
     store::add_file(&dir, &template).unwrap();
@@ -398,7 +559,7 @@ fn macros_and_template_formats_survive_a_new_copy() {
     assert!(sheetcore::xlsx::load(&macros).unwrap().has_vba, "样本应带宏");
     store::add_file(&dir, &macros).unwrap();
     let opened = sheetcore::xlsx::load(&macros).unwrap();
-    store::save_workbook(&dir, &opened, "宏另存", false).unwrap();
+    store::save_workbook(&dir, &opened, "宏另存", &[]).unwrap();
     for file in ["宏.xlsm", "宏另存.xlsm"] {
         let copy = store::load(&dir, file).unwrap();
         assert!(copy.has_vba, "{file}");
@@ -445,8 +606,8 @@ fn legacy_xls_keeps_its_format() {
 fn gallery_menu_renames_and_deletes_only_the_chosen_template() {
     let env = TestEnv::new("my-templates-manage");
     let dir = dir(&env);
-    store::save_workbook(&dir, &book(1.0), "甲", false).unwrap();
-    store::save_workbook(&dir, &book(2.0), "乙", false).unwrap();
+    store::save_workbook(&dir, &book(1.0), "甲", &[]).unwrap();
+    store::save_workbook(&dir, &book(2.0), "乙", &[]).unwrap();
     let kept = std::fs::read(dir.join("乙.xlsx")).unwrap();
     let mut p = Probe::new();
     p.go_home();
@@ -490,7 +651,7 @@ fn home_shows_recent_templates_only_when_some_exist() {
     assert!(p.has("添加文件…"));
 
     for (n, name) in ["一", "二", "三", "四"].into_iter().enumerate() {
-        store::save_workbook(&dir, &book(n as f64), name, false).unwrap();
+        store::save_workbook(&dir, &book(n as f64), name, &[]).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(3));
     }
     let mut p = Probe::new();
@@ -513,7 +674,7 @@ fn home_shows_recent_templates_only_when_some_exist() {
 fn finished_copy_waits_for_the_cell_being_edited() {
     let env = TestEnv::new("my-templates-late");
     let dir = dir(&env);
-    store::save_workbook(&dir, &book(1.0), "周报", false).unwrap();
+    store::save_workbook(&dir, &book(1.0), "周报", &[]).unwrap();
     let mut p = Probe::new();
     p.app.wb = book(42.0);
     p.open_page(1);
@@ -535,8 +696,8 @@ fn finished_copy_waits_for_the_cell_being_edited() {
 fn damaged_index_and_missing_file_do_not_block_templates() {
     let env = TestEnv::new("my-templates-damaged");
     let dir = dir(&env);
-    store::save_workbook(&dir, &book(1.0), "甲", false).unwrap();
-    store::save_workbook(&dir, &book(2.0), "乙", false).unwrap();
+    store::save_workbook(&dir, &book(1.0), "甲", &[]).unwrap();
+    store::save_workbook(&dir, &book(2.0), "乙", &[]).unwrap();
     std::fs::write(dir.join("index.json"), b"{broken").unwrap();
     assert_eq!(names(&dir), ["乙", "甲"]);
     let mut p = Probe::new();

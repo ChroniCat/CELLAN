@@ -10163,6 +10163,216 @@ fn status_bar_stats_follow_excel_definitions() {
     assert_eq!(txt, "计数: 1");
 }
 
+#[test]
+fn split_confirmation_requires_a_second_enter_press_even_when_the_key_repeats() {
+    let env = crate::test_env::TestEnv::new("split-confirm-hold-enter");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.wb.sheet_mut(0).set(0, 0, text("甲,乙"));
+    app.wb.sheet_mut(0).set(0, 2, text("旧"));
+    app.sel = (0, 0);
+    app.sel_end = app.sel;
+    app.ribbon_action("TextToColumns", &ctx);
+    let dlg = app.dialogs.data.data_dlg.as_mut().unwrap();
+    dlg.destination = "C1".into();
+    dlg.col_modes = "文本,文本".into();
+    // Let the dialog's initial 600 ms of autofocus expire before leaving
+    // the delimiter field. Repeated presses then reach the default button.
+    for _ in 0..44 {
+        ui_frame(&mut app, &ctx, vec![]);
+    }
+    ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+    });
+    let key = |app: &mut SheetApp, pressed: bool, repeat: bool| {
+        ui_frame(app, &ctx, vec![egui::Event::Key {
+            key: egui::Key::Enter, physical_key: None, pressed, repeat, modifiers: Default::default(),
+        }]);
+    };
+    key(&mut app, true, false);
+    for (pressed, repeat) in [(true, true), (true, true), (false, false)] {
+        assert!(app.dialogs.data.split_confirm.requested().is_some());
+        key(&mut app, pressed, repeat);
+        assert_eq!(app.wb.sheet(0).value(0, 2), Value::text("旧"), "held Enter cannot authorize overwrite");
+        assert_eq!(app.undo.depth(), (0, 0));
+    }
+    key(&mut app, true, false);
+    assert!(app.dialogs.data.data_dlg.is_none());
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::text("甲"));
+    assert_eq!(app.wb.sheet(0).value(0, 3), Value::text("乙"));
+    assert_eq!(app.undo.depth(), (1, 0));
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::text("旧"));
+}
+
+#[test]
+fn split_overwrite_dialog_keeps_its_options_and_cancels_the_old_request() {
+    let env = crate::test_env::TestEnv::new("split-overwrite-dialog");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    for (r, c, s) in [(0, 0, "甲,乙"), (1, 0, "丙,丁"), (0, 2, "旧1"), (1, 4, "旧2")] {
+        app.wb.sheet_mut(0).set(r, c, text(s));
+    }
+    let click_button = |app: &mut SheetApp, label: &str| {
+        for _ in 0..4 {
+            a11y_nodes(app, &ctx);
+        }
+        let nodes = a11y_nodes(app, &ctx);
+        let pos = nodes.iter().find_map(|(role, name, rect)| {
+            (role == "Button" && name == label).then_some(*rect).flatten()
+        }).unwrap_or_else(|| panic!("missing {label} in split dialog")).center();
+        for pressed in [true, false] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+                events: vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                }],
+                ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            let _ = ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut frame));
+        }
+    };
+    let ask = |app: &mut SheetApp, row, dest: &str| {
+        app.sel = (row, 0);
+        app.sel_end = app.sel;
+        app.ribbon_action("TextToColumns", &ctx);
+        let dlg = app.dialogs.data.data_dlg.as_mut().expect("Text to Columns");
+        dlg.destination = dest.into();
+        dlg.col_modes = "文本,文本".into();
+        click_button(app, i18n::pick("执行", "Finish"));
+        let dlg = app.dialogs.data.data_dlg.as_ref().expect("keep the parameters");
+        assert_eq!(dlg.destination, dest);
+        assert_eq!(dlg.col_modes, "文本,文本");
+        assert_eq!(app.dialogs.data.split_confirm.requested().unwrap().count, 1);
+        assert_eq!(app.wb.sheet(0).value(0, 2), Value::text("旧1"));
+        assert_eq!(app.wb.sheet(0).value(1, 4), Value::text("旧2"));
+        assert_eq!(app.undo.depth(), (0, 0));
+    };
+    ask(&mut app, 0, "C1");
+    click_button(&mut app, i18n::pick("取消", "Cancel"));
+    assert!(app.dialogs.data.data_dlg.is_none());
+    assert!(app.dialogs.data.split_confirm.requested().is_none());
+    ask(&mut app, 1, "E2");
+    // Editing the options and changing back must still require another click.
+    app.dialogs.data.data_dlg.as_mut().unwrap().quote = false;
+    a11y_nodes(&mut app, &ctx);
+    assert!(app.dialogs.data.split_confirm.requested().is_none());
+    app.dialogs.data.data_dlg.as_mut().unwrap().quote = true;
+    click_button(&mut app, i18n::pick("执行", "Finish"));
+    assert_eq!(app.undo.depth(), (0, 0));
+    click_button(&mut app, i18n::pick("确认覆盖", "Overwrite"));
+    assert!(app.dialogs.data.data_dlg.is_none());
+    assert!(app.dialogs.data.split_confirm.requested().is_none());
+    assert_eq!(app.undo.depth(), (1, 0));
+    let path = env.path("split.xlsx");
+    sheetcore::xlsx::save(&path, &app.wb).unwrap();
+    let reopened = sheetcore::xlsx::load(&path).unwrap();
+    let sh = reopened.sheet(0);
+    assert_eq!(sh.value(0, 2), Value::text("旧1"));
+    assert_eq!(sh.value(1, 0), Value::text("丙,丁"));
+    assert_eq!(sh.value(1, 4), Value::text("丙"));
+    assert_eq!(sh.value(1, 5), Value::text("丁"));
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(1, 4), Value::text("旧2"));
+    assert!(app.wb.sheet(0).value(1, 5).is_empty());
+}
+
+#[test]
+fn split_counts_blank_formula_results_without_counting_format_only_cells() {
+    let env = crate::test_env::TestEnv::new("split-blank-formula");
+    let dlg = DataDlg { tab: 1, delim: ",".into(), destination: "C1".into(), ..Default::default() };
+    for cache in [Value::Empty, Value::text("")] {
+        let mut app = app();
+        app.wb.sheet_mut(0).set(0, 0, text("甲,乙"));
+        app.wb.sheet_mut(0).set(0, 2, text("已占用"));
+        let mut style = sheetcore::style::CellStyle::default_dark();
+        style.bold = true;
+        let sid = app.wb.styles.intern(style);
+        app.wb.sheet_mut(0).set_style(0, 3, sid);
+        app.run_split(&dlg);
+        assert_eq!(app.dialogs.data.split_confirm.requested().unwrap().count, 1);
+
+        let body = "=\"\"";
+        app.wb.sheet_mut(0).set(0, 2, Cell { value: cache.clone(), formula: Some(body.into()) });
+        app.run_split(&dlg);
+        assert_eq!(app.dialogs.data.split_confirm.requested().unwrap().count, 1);
+        assert_eq!(app.wb.sheet(0).get(0, 2).unwrap().formula.as_deref(), Some(body));
+        assert!(app.wb.sheet(0).value(0, 3).is_empty());
+        assert_eq!(app.undo.depth(), (0, 0));
+
+        app.run_split(&dlg);
+        assert!(app.dialogs.data.split_confirm.requested().is_none());
+        assert_eq!(app.wb.sheet(0).value(0, 2), Value::text("甲"));
+        assert_eq!(app.wb.sheet(0).value(0, 3), Value::text("乙"));
+        assert_eq!(app.undo.depth(), (1, 0));
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).get(0, 2).unwrap().formula.as_deref(), Some(body));
+        assert_eq!(app.wb.sheet(0).style_of(0, 3), sid);
+        let file = env.path(if cache.is_empty() { "missing.xlsx" } else { "empty.xlsx" });
+        sheetcore::xlsx::save_atomic(&file, &app.wb).unwrap();
+        let reopened = sheetcore::xlsx::load(&file).unwrap();
+        assert_eq!(reopened.sheet(0).get(0, 2).unwrap().formula.as_deref(), Some(body));
+        assert!(reopened.sheet(0).value(0, 3).is_empty());
+    }
+    let mut app = app();
+    app.wb.sheet_mut(0).set(0, 0, text("甲,乙"));
+    app.run_split(&dlg);
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::text("甲"));
+    assert_eq!(app.undo.depth(), (1, 0));
+}
+
+#[test]
+fn split_rejects_equal_counts_with_different_inputs_or_versions() {
+    let _env = crate::test_env::TestEnv::new("split-overwrite-target");
+    let mut app = app();
+    app.wb.sheets.push(sheetcore::Sheet::new("Other"));
+    for si in [0, 1] {
+        for (r, c, s) in [(0, 0, "a,b"), (1, 0, "x,y"), (0, 2, "c"), (0, 4, "e")] {
+            app.wb.sheet_mut(si).set(r, c, text(s));
+        }
+    }
+    let mut dlg = DataDlg { tab: 1, delim: ",".into(), destination: "C1".into(), ..Default::default() };
+    let ask = |app: &mut SheetApp, dlg: &DataDlg| {
+        app.run_split(dlg);
+        assert_eq!(app.dialogs.data.split_confirm.requested().unwrap().count, 1);
+        assert_eq!(app.undo.depth(), (0, 0));
+    };
+    ask(&mut app, &dlg);
+    app.sel = (1, 0);
+    app.sel_end = app.sel;
+    ask(&mut app, &dlg);
+    dlg.destination = "E1".into();
+    ask(&mut app, &dlg);
+    dlg.detect_types = true;
+    ask(&mut app, &dlg);
+    app.sheet_idx = 1;
+    ask(&mut app, &dlg);
+    app.wb.sheet_mut(1).set(0, 4, text("changed"));
+    ask(&mut app, &dlg);
+    let good = dlg.clone();
+    dlg.destination = "bad!".into();
+    app.run_split(&dlg);
+    assert!(app.dialogs.data.split_confirm.requested().is_none());
+    ask(&mut app, &good);
+    assert_eq!(app.wb.sheet(1).value(0, 4), Value::text("changed"));
+    app.run_split(&good);
+    assert_eq!(app.undo.depth(), (1, 0));
+    assert_eq!(app.wb.sheet(1).value(0, 4), Value::text("x"));
+    assert_eq!(app.wb.sheet(0).value(0, 4), Value::text("e"));
+    assert_eq!(app.wb.sheet(0).value(0, 2), Value::text("c"));
+}
+
 /// UI-17.3：分列覆盖右侧格子时要二次确认，撤销必须把扩展区域一起还原。
 #[test]
 fn split_preview_confirms_overwrite_and_undo_restores_expanded_region() {

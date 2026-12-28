@@ -4019,6 +4019,7 @@ pub(crate) fn show_sort_warn_dialog(
 
 /// 多级排序 / 分列弹窗的窄渲染上下文。
 pub(crate) struct DataDialogCtx<'a> {
+    pub(crate) split_warning: Option<&'a crate::SplitOverwrite>,
     pub(crate) dlg: &'a mut DataDlg,
     pub(crate) wb: &'a Workbook,
     pub(crate) sheet_idx: usize,
@@ -4662,7 +4663,23 @@ pub(crate) fn show_data_dialog(
                 || dlg.split_fixed
                 || !dlg.delim.is_empty()
                 || !dlg.extra_delims.is_empty();
-            let ok_lbl = if dlg.tab == 0 {
+            let warning = state.split_warning.filter(|request| &request.options == dlg);
+            let ok_lbl = if let Some(request) = warning {
+                let (r1, c1, r2, c2) = request.destination;
+                let range = format!("{}:{}", cell_name(r1, c1), cell_name(r2, c2));
+                let detail = if en {
+                    format!("{} nonempty cell(s) in {range} will be replaced.", request.count)
+                } else {
+                    format!("将覆盖 {range} 中的 {} 个非空单元格。", request.count)
+                };
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Warn,
+                    tr("目标区域已有数据", "The destination contains data"),
+                    &detail,
+                );
+                tr("确认覆盖", "Overwrite")
+            } else if dlg.tab == 0 {
                 tr("执行", "OK")
             } else {
                 tr("执行", "Finish")
@@ -4676,7 +4693,7 @@ pub(crate) fn show_data_dialog(
             }
         });
 
-    if run {
+    if run && open {
         if state.dlg.tab == 0 {
             DataDialogAction::RunSort
         } else {
@@ -4796,6 +4813,7 @@ mod tests {
             data_out = show_data_dialog(
                 ctx,
                 &mut DataDialogCtx {
+                    split_warning: None,
                     dlg: &mut dlg,
                     wb: &wb,
                     sheet_idx: 0,

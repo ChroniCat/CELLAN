@@ -9,7 +9,7 @@ use sheetcore::Workbook;
 use crate::audit_ui;
 use crate::doc_session::TabSlot;
 use crate::document_sign_ui;
-use crate::document_tasks::{DocumentTasks, PictureCopy, SaveCalcAdoption};
+use crate::document_tasks::{DocumentTasks, JoinStep, MemberJoin, PictureCopy, SaveCalcAdoption};
 use crate::recovery;
 use crate::session_lock;
 use crate::single_instance;
@@ -622,7 +622,8 @@ pub(crate) fn request_host_save<H: DocIoHost>(host: &mut H) -> bool {
 /// 当本机存在未保存改动且原共享文件正由他人主持协作时，引导用户先将本机改动异步另存为本地副本，
 /// 副本保存成功后再自动重新加载原文件并加入目标主持人会话（全流程异步不卡 UI，且绝不覆盖原文件）。
 pub(crate) fn save_copy_and_join_host<H: DocIoHost>(host: &mut H, addr: String) {
-    if !host.finish_pending_edit() {
+    let owner = host.io_ref().0.doc_uid;
+    if host.has_pending_join_input() || !host.finish_pending_edit() || host.io_ref().0.doc_uid != owner {
         return;
     }
     let Some(orig_path) = host.io_ref().0.wb.path.clone() else {
@@ -683,7 +684,8 @@ pub(crate) fn save_copy_to_path_and_join_host<H: DocIoHost>(
     copy_path: PathBuf,
     addr: String,
 ) -> Result<(), String> {
-    if !host.finish_pending_edit() {
+    let owner = host.io_ref().0.doc_uid;
+    if host.has_pending_join_input() || !host.finish_pending_edit() || host.io_ref().0.doc_uid != owner {
         return Err("请先完成当前单元格编辑".into());
     }
     let Some(orig_path) = host.io_ref().0.wb.path.clone() else {
@@ -761,6 +763,12 @@ fn start_rescue_copy_and_join<H: DocIoHost>(
     target: sheetcore::xlsx::SaveTarget,
     addr: String,
 ) -> Result<(), String> {
+    let copy = target.path().to_path_buf();
+    if host.io_ref().0.tasks.open_rx.is_some() || host.io_ref().0.tasks.saving.is_some()
+        || super::open::join_draft_pending(host)
+    {
+        return Err("请先完成当前编辑、打开或保存".into());
+    }
     let active_tab = host.io_ref().0.workspace.active_tab;
     let mut other_paths = other_document_paths(host, active_tab);
     other_paths.push(orig_path.clone());
@@ -827,15 +835,18 @@ fn start_rescue_copy_and_join<H: DocIoHost>(
         None,
     ) {
         Ok(msg) => {
-            c.tasks.rescue_copy_rejoin = Some(Box::new((orig_path, addr)));
+            let mut join = MemberJoin::new(
+                *c.doc_uid, *c.doc_gen, c.doc, orig_path, Some(copy), addr, JoinStep::Saving,
+            );
             c.tasks.manual_save_queued = false;
             c.tasks.save_after_recalc = false;
             c.doc.collab.media.clear_deferred_save();
             *c.status = msg;
+            join.submitted_password = host.take_member_password(&join.addr);
+            host.io_mut().0.tasks.member_join = Some(join);
             Ok(())
         }
         Err(msg) => {
-            c.tasks.rescue_copy_rejoin = None;
             *c.status = msg.clone();
             Err(msg)
         }
@@ -2262,8 +2273,8 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     let mut clear_xls_bounds_limit = false;
     let mut clear_collab_join_notices = false;
     let mut prefill_join_addr: Option<String> = None;
-    let mut active_rescue_rejoin: Option<(PathBuf, String)> = None;
-    let mut parked_rescue_rejoin: Option<(u64, PathBuf, String)> = None;
+    let mut active_rescue_rejoin = false;
+    let mut parked_rescue_rejoin = None;
     let mut notices_to_set: Vec<NoticeBanner> = Vec::new();
     let mut quiet_notices_to_set: Vec<NoticeBanner> = Vec::new();
     let mut backup_saved: Vec<(u64, Option<PathBuf>, PathBuf)> = Vec::new();
@@ -2317,8 +2328,10 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             let save_requesters = std::mem::take(&mut c.tasks.pending_save_requesters);
             match result {
                 Ok((path, applied)) => {
-                    let rescue_rejoin = c.tasks.rescue_copy_rejoin.take();
+                    let rescue_rejoin = c.tasks.take_saving_join();
                     let is_rescue_rejoin = rescue_rejoin.is_some();
+                    let source_matches = rescue_rejoin.as_ref().is_some_and(|join|
+                        prev_path_for_backup.as_ref() == Some(&join.original));
                     let receipt_check = c.tasks.take_last_save_receipt_check();
                     backup_saved.push((
                         uid_for_backup,
@@ -2454,12 +2467,15 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         &path,
                         my_pk.as_deref(),
                     );
-                    if let Some(boxed) = rescue_rejoin {
-                        let (orig_path, host_addr) = *boxed;
-                        if !single_instance::same_path_text(&path, &orig_path) && !c.wb.dirty {
-                            active_rescue_rejoin = Some((orig_path, host_addr));
+                    if let Some(mut join) = rescue_rejoin {
+                        join.step = JoinStep::AwaitingReload;
+                        if source_matches && join.matches(*c.doc_uid, *c.doc_gen, c.doc, c.wb)
+                            && join.accepts_copy(&path, receipt_check, active_doc_gen_before_poll)
+                        {
+                            active_rescue_rejoin = true;
+                            c.tasks.member_join = Some(join);
                             clear_collab_join_notices = true;
-                        } else if c.wb.dirty {
+                        } else {
                             *c.status = crate::i18n::pick(
                                 "本地副本已保存，但保存期间有新改动，未自动重新加载原文件；请再次保存后再加入协作",
                                 "Local copy saved, but new edits occurred during save; skipped auto-reload",
@@ -2467,7 +2483,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             .into();
                         }
                     }
-                    if active_rescue_rejoin.is_none() {
+                    if !active_rescue_rejoin {
                         if xls_dropped_audit {
                             notices_to_set.push(NoticeBanner {
                                 level: NoticeLevel::Warn,
@@ -2523,7 +2539,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                     let parsed_foreign = foreign_host
                         .then(|| crate::document_tasks::parse_foreign_host_save_error(&error))
                         .flatten();
-                    let had_rescue_rejoin = c.tasks.rescue_copy_rejoin.take().is_some();
+                    let had_rescue_rejoin = c.tasks.take_saving_join().is_some();
                     if foreign_host
                         && let Some((user, host_addr)) = parsed_foreign
                     {
@@ -2657,8 +2673,10 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                 let save_requesters = std::mem::take(&mut doc.core.tasks.pending_save_requesters);
                 match result {
                     Ok((path, applied)) => {
-                        let rescue_rejoin = doc.core.tasks.rescue_copy_rejoin.take();
+                        let rescue_rejoin = doc.core.tasks.take_saving_join();
                         let is_rescue_rejoin = rescue_rejoin.is_some();
+                        let source_matches = rescue_rejoin.as_ref().is_some_and(|join|
+                            parked_prev_path.as_ref() == Some(&join.original));
                         let receipt_check = doc.core.tasks.take_last_save_receipt_check();
                         backup_saved.push((
                             parked_uid,
@@ -2806,13 +2824,15 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             &path,
                             my_pk.as_deref(),
                         );
-                        if let Some(boxed) = rescue_rejoin {
-                            let (orig_path, host_addr) = *boxed;
-                            if !single_instance::same_path_text(&path, &orig_path)
-                                && !doc.core.wb.dirty
+                        if let Some(mut join) = rescue_rejoin {
+                            join.step = JoinStep::AwaitingReload;
+                            if source_matches && join.matches(parked_uid, doc.core.doc_gen, &doc.state, &doc.core.wb)
+                                && join.accepts_copy(&path, receipt_check, parked_doc_gen_before_poll)
                             {
-                                parked_rescue_rejoin =
-                                    Some((doc.core.doc_uid, orig_path, host_addr));
+                                // At most one automatic switch. Every other copy remains
+                                // claimable on its own tab, independent of receipt order.
+                                parked_rescue_rejoin.get_or_insert(parked_uid);
+                                doc.core.tasks.member_join = Some(join);
                             }
                         }
                         if xls_dropped_audit {
@@ -2859,7 +2879,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         let parsed_foreign = foreign_host
                             .then(|| crate::document_tasks::parse_foreign_host_save_error(&error))
                             .flatten();
-                        let had_rescue_rejoin = doc.core.tasks.rescue_copy_rejoin.take().is_some();
+                        let had_rescue_rejoin = doc.core.tasks.take_saving_join().is_some();
                         if foreign_host
                             && let Some((user, host_addr)) = parsed_foreign
                         {
@@ -2993,31 +3013,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     for (uid, old_path, new_path) in backup_saved {
         host.on_backup_doc_saved(uid, old_path, new_path);
     }
-    if let Some((orig_path, host_addr)) = active_rescue_rejoin {
-        super::open::reload_path_and_join_host(host, orig_path, host_addr);
-        let (c, _) = host.io_mut();
-        if c.tasks.pending_join.is_some() {
-            *c.status = crate::i18n::pick(
-                "已另存本地副本，正在重新加载原文件并加入协作…",
-                "Local copy saved; reloading original workbook and joining collaboration…",
-            )
-            .into();
-        }
-    } else if let Some((uid, orig_path, host_addr)) = parked_rescue_rejoin
-        && !host.is_editing()
-        && let Some(idx) = tabs::find_tab_by_uid(host, uid)
-    {
-        tabs::switch_tab(host, idx);
-        super::open::reload_path_and_join_host(host, orig_path, host_addr);
-        let (c, _) = host.io_mut();
-        if c.tasks.pending_join.is_some() {
-            *c.status = crate::i18n::pick(
-                "已另存本地副本，正在重新加载原文件并加入协作…",
-                "Local copy saved; reloading original workbook and joining collaboration…",
-            )
-            .into();
-        }
-    }
+    super::open::resume_saved_member_join(host, parked_rescue_rejoin);
     let no_confirm = host.io_mut().0.workspace.tab_close_confirm.is_none();
     if let Some((uid, error)) = close_failure.filter(|_| no_confirm) {
         pause_close(host, uid, Some(error));

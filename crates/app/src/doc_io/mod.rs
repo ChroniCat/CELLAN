@@ -121,6 +121,10 @@ pub(crate) trait DocIoHost {
     // Lightweight state queries
     fn is_editing(&self) -> bool;
     fn is_note_editing(&self) -> bool { false }
+    /// Observation only. Async joins must not submit a draft to test whether a tab may be replaced.
+    fn has_pending_join_input(&self) -> bool { false }
+    /// A parked save must not redirect input destined for the active tab.
+    fn foreground_action_pending(&self) -> bool { false }
     fn editing_is_formula(&self) -> bool;
     fn focus_editing_for_cross_book_ref(&mut self, move_to_fx: bool);
     fn ai_is_busy(&self) -> bool;
@@ -174,6 +178,7 @@ pub(crate) trait DocIoHost {
     fn clear_print_preview(&mut self);
     #[cfg(test)]
     fn print_range_config(&self) -> (u8, usize, u32, u32);
+    fn take_member_password(&mut self, _addr: &str) -> String { String::new() }
     fn set_join_addr(&mut self, addr: String);
     fn set_join_addr_if_empty(&mut self, addr: String) {
         self.set_join_addr(addr);

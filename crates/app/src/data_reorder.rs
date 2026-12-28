@@ -3,6 +3,8 @@
 
 #[cfg(test)]
 mod integrity_tests;
+#[cfg(test)]
+mod picture_tests;
 
 use super::SheetApp;
 use sheetcore::{Sheet, data_tools, sort_filter};
@@ -1759,7 +1761,7 @@ impl SheetApp {
             || !pending.target.valid(self)
         {
             self.status = "目标表或协作状态已改变，请重新执行数据操作".into();
-            crate::recalc_sched::dispose_large_value((source, prepared));
+            crate::recalc_sched::dispose_large_value((source, prepared, changes, room));
             return self.settle_reorder(&pending, ReorderResult::Rejected, None);
         }
         let current = self.wb.sheet(pending.sheet);
@@ -1770,6 +1772,7 @@ impl SheetApp {
             || (!whole_snapshot_matches && !current.same_sort_region(&source, pending.rect))
         {
             self.status = "排序区域已变更，请重新执行数据操作".into();
+            crate::recalc_sched::dispose_large_value((source, prepared, changes, room));
             return self.settle_reorder(&pending, ReorderResult::Rejected, None);
         }
         let focus = (pending.sheet, pending.target.at.0, pending.target.at.1);

@@ -550,6 +550,100 @@ fn backup_center_crash_recovery_orphan_detection_and_export() {
 }
 
 #[test]
+fn clear_all_rechecks_the_draft_list_between_pointer_down_and_release() {
+    use crate::SheetApp;
+    use egui::{Event, Pos2};
+    let env = TestEnv::new("bc-clear-all-confirm");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    crate::install_fonts(&ctx);
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.app.autosave = false;
+    app.app.prefs.autorecover = false;
+    app.app.prefs.backup_enabled = false;
+    let draft = |uid| {
+        let mut entry = recovery::build_entry(uid, "同名草稿", None, false);
+        entry.pid = 0;
+        entry.token = recovery::make_token(0, uid);
+        assert!(entry.snapshot_path().starts_with(env.profile()));
+        recovery::write_recovery_snapshot(&entry, &make_sample_book(uid as f64, "草稿")).unwrap();
+        entry
+    };
+    let wait_scan = |app: &mut SheetApp| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while app.app.recovery_scan.is_pending() {
+            app.tick_recovery(&ctx);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let draw = |app: &mut SheetApp, events| ctx.run(egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440., 900.))),
+        events, ..Default::default()
+    }, |ctx| app.draw_backup_center(ctx));
+    let pointer = |app: &mut SheetApp, pos, pressed| {
+        let _ = draw(app, vec![Event::PointerMoved(pos), Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        }]);
+    };
+    let press = |app: &mut SheetApp, text: &str| {
+        for _ in 0..6 { let _ = draw(app, vec![]); }
+        let out = draw(app, vec![]);
+        let pos = out.platform_output.accesskit_update.unwrap().nodes.iter()
+            .find_map(|(_, n)| (n.label() == Some(text)).then(|| n.bounds()).flatten())
+            .map(|b| egui::pos2((b.x0 + b.x1) as f32 / 2., (b.y0 + b.y1) as f32 / 2.))
+            .unwrap_or_else(|| panic!("找不到恢复草稿按钮 {text}"));
+        let _ = draw(app, vec![Event::PointerMoved(pos)]);
+        pointer(app, pos, true);
+        pos
+    };
+    wait_scan(&mut app);
+    for mode in ["swap", "plus", "cancel", "same"] {
+        let first = draft(97101);
+        app.open_backup_center(Some(BackupCenterTab::CrashRecovery));
+        wait_scan(&mut app);
+        assert_eq!(app.app.recovery_orphans.len(), 1);
+        assert_eq!(app.app.recovery_orphans[0].token, first.token);
+        app.app.backup_center.close_window();
+        if mode == "swap" {
+            recovery::remove_entry(&first);
+        }
+        let second = matches!(mode, "swap" | "plus").then(|| draft(97102));
+        // 再次打开，暂缓采纳回执，直至确认按钮已按下。
+        app.open_backup_center(Some(BackupCenterTab::CrashRecovery));
+        let button = press(&mut app, "清空全部草稿");
+        pointer(&mut app, button, false);
+        let approved = app.app.backup_center.ui_state.confirm_clear_all_crash.requested().unwrap().clone();
+        assert_eq!(approved.len(), 1);
+        assert_eq!(approved[0].token, first.token);
+        let button = press(&mut app, if mode == "cancel" { "取消" } else { "确认清空全部" });
+        wait_scan(&mut app);
+        let scanned = app.app.recovery_orphans.clone();
+        if let Some(second) = &second {
+            assert!(scanned.iter().any(|e| e.token == second.token));
+            assert_eq!(scanned.len(), if mode == "swap" { 1 } else { 2 });
+        }
+        pointer(&mut app, button, false);
+        assert!(app.app.backup_center.ui_state.confirm_clear_all_crash.requested().is_none());
+        if mode == "same" {
+            assert!(app.app.recovery_orphans.is_empty());
+            assert!(!first.snapshot_path().exists());
+        } else {
+            if second.is_some() {
+                app.apply_backup_host_effects(&ctx, vec![BackupHostEffect::ClearAllCrashDrafts(approved)]);
+            }
+            assert_eq!(app.app.recovery_orphans, scanned, "{mode}");
+            assert!(scanned.iter().all(|e| e.snapshot_path().is_file()));
+        }
+        app.app.backup_center.close_window();
+        for entry in scanned {
+            recovery::remove_entry(&entry);
+        }
+    }
+}
+
+#[test]
 fn backup_center_headless_ui_four_tabs_search_settings_and_collab_guard() {
     let _env = TestEnv::new("bc-ui-tabs");
     let orig_theme = theme::current_theme();
@@ -597,6 +691,8 @@ fn backup_center_headless_ui_four_tabs_search_settings_and_collab_guard() {
     };
     let crash = CrashDraftItem {
         token: "rec-0-1".into(),
+        backup_draft_id: None,
+        ext: "xlsx".into(),
         title: "未命名草稿".into(),
         original_path: None,
         saved_time_label: "2025-01-01 08:05:00".into(),

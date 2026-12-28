@@ -16,6 +16,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+mod member_join_tests;
+
 fn book_with_num(v: f64) -> Workbook {
     let mut wb = Workbook::new_blank();
     wb.sheets[0].set(
@@ -1094,6 +1097,7 @@ fn m1_foreign_host_banner_members_recovery_card_and_e2e_rescue_copy_discard_and_
                     actions = crate::members_ui::show(
                         ctx,
                         &mut MembersWindowCtx {
+                            source: crate::members_ui::MemberSource::default(),
                             open,
                             my_name: "Alice".into(),
                             join_addr,

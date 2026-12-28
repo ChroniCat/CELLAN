@@ -4644,6 +4644,13 @@ impl BtnResp {
     }
 }
 
+/// A hold may open a warning, but it cannot acknowledge that warning.
+pub(crate) fn fresh_dialog_enter(ui: &egui::Ui) -> bool {
+    ui.input(|i| i.events.iter().any(|event| matches!(event,
+        egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }
+    )))
+}
+
 pub fn primary_button(ui: &mut egui::Ui, label: &str) -> BtnResp {
     let enabled = ui.is_enabled();
     let resp = actions::primary_action(ui, label);
@@ -4651,12 +4658,20 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str) -> BtnResp {
     let enter = enabled
         && in_modal
         && !ime_event_in_frame(ui.ctx())
-        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+        && fresh_dialog_enter(ui)
         && !any_text_edit_context_menu_open(ui.ctx())
         && ui.ctx().memory(|m| m.focused().is_none())
         && !ui.ctx().memory(|m| m.any_popup_open());
+    // A focused egui button also receives synthetic clicks from the
+    // keyboard. Leave real pointer clicks usable during a key repeat.
+    let repeated = in_modal && resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary)
+        && ui.input(|i| i.events.iter().any(|event| matches!(event,
+            egui::Event::Key {
+                key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, ..
+            }
+        )));
     BtnResp {
-        clicked: resp.clicked() || enter,
+        clicked: (resp.clicked() && !repeated) || enter,
     }
 }
 

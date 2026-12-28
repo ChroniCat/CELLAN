@@ -7240,6 +7240,7 @@ fn polished_dialogs_render_cleanly_across_themes_and_tabs() {
                 let _ = crate::data_dialogs_ui::show_data_dialog(
                     c,
                     &mut crate::data_dialogs_ui::DataDialogCtx {
+                        split_warning: None,
                         dlg: &mut data_dlg,
                         wb: &app.wb,
                         sheet_idx: 0,

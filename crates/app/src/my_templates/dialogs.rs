@@ -3,12 +3,13 @@
 use eframe::egui::{self, RichText};
 
 use super::{MyTemplates, store};
+use crate::confirmation::PendingConfirmation;
 use crate::doc_io::tabs::validate_workbook_tab_name;
 use crate::i18n::{is_en, pick};
 use crate::ui_kit;
 
 pub(super) enum Dialog {
-    Save { doc_uid: u64, name: String },
+    Save { doc_uid: u64, name: String, shown: PendingConfirmation<SaveRequest> },
     Rename { file: String, old: String, name: String },
     Delete { file: String, name: String },
 }
@@ -17,8 +18,14 @@ pub(super) enum Dialog {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SaveRequest {
     pub(crate) name: String,
-    /// 用户已看到同名提示并选择替换。
-    pub(crate) replace: bool,
+    /// 用户已看到同名提示并选择替换的文件。空列表只允许新建。
+    pub(crate) replace: Vec<store::TemplateVersion>,
+}
+
+struct NameOptions {
+    confirm: &'static str,
+    warning: Option<&'static str>,
+    allowed: bool,
 }
 
 enum Choice {
@@ -30,7 +37,9 @@ enum Choice {
 impl MyTemplates {
     pub(crate) fn ask_save(&mut self, ctx: &egui::Context, doc_uid: u64, suggested: &str) {
         self.ensure_listed(ctx);
-        self.dialog = Some(Dialog::Save { doc_uid, name: suggested.to_owned() });
+        self.dialog = Some(Dialog::Save {
+            doc_uid, name: suggested.to_owned(), shown: PendingConfirmation::default(),
+        });
     }
 
     pub(crate) fn ask_rename(&mut self, file: &str) {
@@ -53,11 +62,11 @@ impl MyTemplates {
     /// 绘制当前弹窗。确认存为模板时返回要求，由调用方提供工作簿快照。
     pub(crate) fn show_dialog(&mut self, ctx: &egui::Context, doc_uid: u64) -> Option<SaveRequest> {
         let mut dialog = self.dialog.take()?;
+        let mut save = None;
         let choice = match &mut dialog {
             // 弹窗打开期间切换了工作簿，不能把别的内容存进去。
             Dialog::Save { doc_uid: owner, .. } if *owner != doc_uid => return None,
-            Dialog::Save { name, .. } => {
-                let taken = self.name_taken(name.trim(), None);
+            Dialog::Save { name, shown, .. } => {
                 name_dialog(
                     ctx,
                     pick("存为模板", "Save as Template"),
@@ -66,25 +75,61 @@ impl MyTemplates {
                         "表格里现有的数据会一起存进模板，修改记录不会。模板只保存在这台电脑上。",
                         "Existing data is stored in the template. Edit history is not. Templates stay on this computer.",
                     )),
-                    taken.then_some(pick(
-                        "已有同名模板，继续会替换它",
-                        "A template with this name exists and will be replaced",
-                    )),
-                    if taken { pick("替换", "Replace") } else { pick("存为模板", "Save") },
-                    true,
+                    |name, edited| {
+                        let versions: Option<Vec<_>> = self.items.iter()
+                            .filter(|i| store::same_name(&i.name, name))
+                            .map(|i| i.version.clone()).collect();
+                        let Some(replace) = versions else {
+                            shown.clear();
+                            return NameOptions {
+                                confirm: pick("替换", "Replace"),
+                                warning: Some(pick("无法核实同名模板，请刷新后重试", "Refresh to verify the existing template.")),
+                                allowed: false,
+                            };
+                        };
+                        let request = SaveRequest { name: name.to_owned(), replace };
+                        if request.replace.is_empty() {
+                            shown.clear();
+                            save = Some(request);
+                            return NameOptions {
+                                confirm: pick("存为模板", "Save"), warning: None, allowed: true,
+                            };
+                        }
+                        // 同帧粘贴和回车只能展示新目标，不能同时批准替换。
+                        let multiple = request.replace.len() > 1;
+                        let allowed = !edited && shown.matches(&request);
+                        if allowed {
+                            save = Some(request);
+                        } else {
+                            shown.request(request);
+                            ctx.request_repaint();
+                        }
+                        NameOptions {
+                            confirm: pick("替换", "Replace"),
+                            warning: Some(if multiple {
+                                pick("多个格式同名，继续会替换全部同名模板", "All templates with this name will be replaced")
+                            } else {
+                                pick("已有同名模板，继续会替换它", "A template with this name exists and will be replaced")
+                            }),
+                            allowed: allowed && ctx.output(|o| o.num_completed_passes == 0),
+                        }
+                    },
                 )
             }
             Dialog::Rename { file, old, name } => {
-                let taken = self.name_taken(name.trim(), Some(file));
-                let changed = name.trim() != old.as_str();
                 name_dialog(
                     ctx,
                     pick("重命名模板", "Rename Template"),
                     name,
                     None,
-                    taken.then_some(pick("已有同名模板", "A template with this name already exists")),
-                    pick("重命名", "Rename"),
-                    changed && !taken,
+                    |name, _| {
+                        let taken = self.name_taken(name, Some(file));
+                        NameOptions {
+                            confirm: pick("重命名", "Rename"),
+                            warning: taken.then_some(pick("已有同名模板", "A template with this name already exists")),
+                            allowed: name != old.as_str() && !taken,
+                        }
+                    },
                 )
             }
             Dialog::Delete { name, .. } => delete_dialog(ctx, name),
@@ -93,9 +138,8 @@ impl MyTemplates {
             Choice::None => self.dialog = Some(dialog),
             Choice::Cancel => {}
             Choice::Confirm => match dialog {
-                Dialog::Save { name, .. } => {
-                    let replace = self.name_taken(name.trim(), None);
-                    return Some(SaveRequest { name: name.trim().to_owned(), replace });
+                Dialog::Save { mut shown, .. } => {
+                    return save.filter(|r| r.replace.is_empty() || shown.take_matching(r));
                 }
                 Dialog::Rename { file, name, .. } => self.change(ctx, move |dir| {
                     let failed = store::rename(dir, &file, &name).err()?;
@@ -119,22 +163,25 @@ fn name_dialog(
     title: &str,
     name: &mut String,
     note: Option<&str>,
-    warning: Option<&str>,
-    confirm: &str,
-    allowed: bool,
+    inspect: impl FnOnce(&str, bool) -> NameOptions,
 ) -> Choice {
     let pal = crate::theme::palette();
     let (mut open, mut choice) = (true, Choice::None);
     ui_kit::window(ctx, title, 380.0).collapsible(false).open(&mut open).show(ctx, |ui| {
-        let mut submitted = false;
-        ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+        let (confirm, ready, submitted) = ui_kit::dialog_card_frame(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let field = ui_kit::text_input(ui, name, pick("模板名称", "Template name"));
             ui_kit::a11y_role(&field, pick("模板名称", "Template name"), egui::accesskit::Role::TextInput, None);
             ui_kit::autofocus(ui, &field);
-            submitted = ui_kit::text_edit_enter_submitted(ui, &field);
-            let invalid = validate_workbook_tab_name(name).err().filter(|_| !name.trim().is_empty());
-            if let Some(text) = invalid {
+            let fresh_enter = ui_kit::fresh_dialog_enter(ui);
+            let submitted = ui_kit::text_edit_enter_submitted(ui, &field);
+            let NameOptions { confirm, warning, allowed } = inspect(name.trim(), field.changed());
+            let invalid = validate_workbook_tab_name(name).err();
+            let ready = allowed && invalid.is_none();
+            if submitted && (!ready || !fresh_enter) {
+                field.request_focus();
+            }
+            if let Some(text) = invalid.filter(|_| !name.trim().is_empty()) {
                 ui.add_space(4.0);
                 ui.label(RichText::new(text).size(12.0).color(pal.err_fg));
             } else if let Some(text) = warning {
@@ -145,16 +192,16 @@ fn name_dialog(
                 ui.add_space(6.0);
                 ui.label(RichText::new(text).size(12.0).color(pal.text_weak));
             }
-        });
-        let ready = allowed && validate_workbook_tab_name(name).is_ok();
+            (confirm, ready, submitted && fresh_enter)
+        }).inner;
         let (ok, cancel) = ui_kit::footer_ok_cancel(ui, confirm, ready, pick("取消", "Cancel"));
-        if ready && (ok || submitted) {
-            choice = Choice::Confirm;
-        } else if cancel {
+        if cancel {
             choice = Choice::Cancel;
+        } else if ready && (ok || submitted) {
+            choice = Choice::Confirm;
         }
     });
-    if open || matches!(choice, Choice::Confirm) { choice } else { Choice::Cancel }
+    if open { choice } else { Choice::Cancel }
 }
 
 fn delete_dialog(ctx: &egui::Context, name: &str) -> Choice {

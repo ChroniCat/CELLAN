@@ -1371,7 +1371,7 @@ pub(crate) struct DataDialogsState {
     pub(crate) filter_expanded_months: HashSet<(i32, u32)>,
     pub(crate) data_dlg: Option<DataDlg>,
     pub(crate) sort_warn_dlg: Option<SortWarnDlg>,
-    pub(crate) split_confirm: Option<(u64, usize)>,
+    pub(crate) split_confirm: crate::confirmation::PendingConfirmation<crate::SplitOverwrite>,
     pub(crate) dedup_dlg: Option<DedupDlg>,
     pub(crate) adv_filter_dlg: Option<AdvFilterDlg>,
     /// Matching rows of a long list being looked up for the dialog.
@@ -1563,7 +1563,7 @@ impl DialogsState {
         self.data.dv_quick = false;
         self.data.data_dlg = None;
         self.data.sort_warn_dlg = None;
-        self.data.split_confirm = None;
+        self.data.split_confirm.clear();
         self.data.dedup_dlg = None;
         self.data.adv_filter_dlg = None;
         self.data.adv_filter_job = None;

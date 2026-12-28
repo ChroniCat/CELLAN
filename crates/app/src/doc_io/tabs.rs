@@ -1396,7 +1396,7 @@ pub(crate) fn activate_parked_inner(
     if !preserve_edit {
         host.cancel_edit();
     }
-    if !preserve_edit && net_is_none {
+    if !preserve_edit && net_is_none && host.io_ref().0.tasks.member_join.is_none() {
         host.try_auto_join();
     }
 }
@@ -1462,6 +1462,17 @@ pub(crate) fn switch_tab_for_ref(host: &mut impl DocIoHost, idx: usize) {
     let wiz_picking = host.wiz_pick_active();
     if !formula_edit && !wiz_picking {
         switch_tab(host, idx);
+        return;
+    }
+    // During a member reload this slot still shows the outgoing document.
+    // Let its parked loader finish before a formula can pick the replacement.
+    if matches!(&host.io_ref().0.workspace.tabs[idx], TabSlot::Parked(doc)
+        if doc.core.tasks.joining_at(crate::document_tasks::JoinStep::Loading))
+    {
+        *host.io_mut().0.status = crate::i18n::pick(
+            "目标工作簿正在重新加载，完成后请再选取引用。",
+            "The target workbook is reloading. Pick the reference when it finishes.",
+        ).into();
         return;
     }
     if formula_edit {

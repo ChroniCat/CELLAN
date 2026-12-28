@@ -8,7 +8,7 @@ use sheetcore::Workbook;
 use crate::audit_ui;
 use crate::debug_flags;
 use crate::doc_session::{TabSlot, default_auto_share};
-use crate::document_tasks::{self, CalculatedSnapshot, DocumentTasks};
+use crate::document_tasks::{self, CalculatedSnapshot, DocumentTasks, JoinStep, MemberJoin};
 use crate::open_formulas;
 use crate::recent;
 use crate::session_lock;
@@ -490,7 +490,9 @@ fn tab_parts<'a>(
 /// Prefer installed documents and pending writes. Loading slots only wait on
 /// earlier slots (uids are monotonic), including when an owner vanishes and
 /// several aliases are rechecked together after tab reordering.
-fn open_candidates(host: &impl DocIoHost, uid: u64) -> Vec<PathBuf> {
+/// A member reload reuses an old uid but starts a new request. It must yield
+/// to every existing loader and keep its own workbook on a collision.
+fn open_candidates(host: &impl DocIoHost, uid: u64, member_reload: bool) -> Vec<PathBuf> {
     let (c, _) = host.io_ref();
     let mut paths = Vec::new();
     let mut loading = Vec::new();
@@ -500,7 +502,7 @@ fn open_candidates(host: &impl DocIoHost, uid: u64) -> Vec<PathBuf> {
         paths.extend(wb.path.iter().cloned());
         paths.extend(tasks.saving.iter().map(|save| save.target.clone()));
         paths.extend(tasks.csv_export.iter().map(|job| job.target.clone()));
-        if other < uid && let Some(p) = &tasks.open_path && wb.path.as_ref() != Some(p) {
+        if (member_reload || other < uid) && let Some(p) = &tasks.open_path && wb.path.as_ref() != Some(p) {
             loading.push((other, p.clone()));
         }
     }
@@ -511,37 +513,104 @@ fn open_candidates(host: &impl DocIoHost, uid: u64) -> Vec<PathBuf> {
 }
 
 pub(super) fn open_path_in_new_slot(host: &mut impl DocIoHost, path: PathBuf) {
-    let paths = open_candidates(host, host.io_ref().0.doc_uid);
-    open_path_with_candidates(host, path, paths);
+    let paths = open_candidates(host, host.io_ref().0.doc_uid, false);
+    open_path_with_candidates(host, path, paths, false);
 }
 
 pub(crate) fn open_path(host: &mut impl DocIoHost, path: PathBuf) {
-    open_path_with_candidates(host, path, Vec::new());
+    open_path_with_candidates(host, path, Vec::new(), false);
 }
 
-/// 在当前标签页原地无提示重新加载指定文件，并在 `OpenMsg::Loaded` 后自动就地加入 `join_addr`。
-/// 注意：必须先调用 `open_path`（内部会重置 `*tasks = Box::default()`），再写入 `pending_join`。
+/// Background work may observe a draft, but must never finish it on the user's behalf.
+pub(crate) fn join_draft_pending(host: &impl DocIoHost) -> bool {
+    let c = host.io_ref().0;
+    c.tasks.has_unfinished_edit() || c.doc.collab.pending_edit.is_some()
+        || host.workbook_draft_window(Some(c.doc_uid)).is_some()
+        || (!c.workspace.polling_parked_collab && (
+            host.is_editing() || host.wiz_pick_active() || host.has_pending_join_input() || host.is_note_editing()
+                || host.has_pending_update_writes() || host.tab_has_queued_edits(c.workspace.active_tab)
+        ))
+}
+
+/// A reference pick only visits this tab. The unfinished edit belongs to the
+/// origin workbook, so it should neither consume nor invalidate this request.
+pub(crate) fn member_join_waits_for_reference(host: &impl DocIoHost) -> bool {
+    host.wiz_pick_active()
+        || (host.is_editing() && host.edit_doc_uid().is_some_and(|uid| uid != host.io_ref().0.doc_uid))
+}
+
+/// A user-confirmed discard permits the current dirty version only.
 pub(crate) fn reload_path_and_join_host(
     host: &mut impl DocIoHost,
     path: PathBuf,
     join_addr: String,
 ) {
-    {
-        let (c, _) = host.io_mut();
-        if c.tasks.saving.is_some() || c.tasks.csv_export.is_some() {
-            *c.status = "当前正在保存或导出，请完成后再重新加载并加入协作".into();
-            return;
-        }
-        c.doc.collab.clear_foreign_host_block();
-        c.tasks.clear_foreign_host_autosave_pause();
-        c.tasks.rescue_copy_rejoin = None;
-        c.tasks.autosave_after_detach = None;
-    }
-    open_path(host, path);
-    host.io_mut().0.tasks.pending_join = Some(join_addr);
+    let (c, _) = host.io_mut();
+    let mut join = MemberJoin::new(
+        *c.doc_uid, *c.doc_gen, c.doc, path, None, join_addr, JoinStep::Loading,
+    );
+    join.submitted_password = host.take_member_password(&join.addr);
+    begin_member_reload(host, join);
 }
 
-fn open_path_with_candidates(host: &mut impl DocIoHost, path: PathBuf, paths: Vec<PathBuf>) {
+/// A completed parked save may request one switch. If the foreground is busy
+/// the request stays on its own tab until that tab is activated normally.
+pub(super) fn resume_saved_member_join(host: &mut impl DocIoHost, parked: Option<u64>) {
+    if host.io_ref().0.tasks.member_join.is_none() {
+        let Some(uid) = parked else { return };
+        if host.io_ref().0.workspace.show_start || host.is_modal_blocking_open()
+            || join_draft_pending(host) || host.foreground_action_pending()
+        {
+            return;
+        }
+        let Some(slot) = tabs::find_tab_by_uid(host, uid) else { return };
+        if host.tab_has_queued_edits(slot) || host.workbook_draft_window(Some(uid)).is_some() {
+            return;
+        }
+        tabs::switch_tab(host, slot);
+        if host.io_ref().0.doc_uid != uid {
+            return;
+        }
+    }
+    if member_join_waits_for_reference(host) { return; }
+    let join = host.io_mut().0.tasks.member_join.take_if(|j| j.step == JoinStep::AwaitingReload);
+    if let Some(join) = join {
+        begin_member_reload(host, join);
+    }
+}
+
+fn begin_member_reload(host: &mut impl DocIoHost, mut join: Box<MemberJoin>) {
+    let pending = join_draft_pending(host) || super::save::closing_document(host, host.io_ref().0.doc_uid);
+    let (c, _) = host.io_mut();
+    if pending || !join.matches(*c.doc_uid, *c.doc_gen, c.doc, c.wb)
+        || c.tasks.saving.is_some() || c.tasks.csv_export.is_some() || c.tasks.open_rx.is_some()
+        || c.net.is_some() || c.workspace.show_start || !c.workspace.has_open_workbook
+    {
+        *c.status = if join.copy.is_some() {
+            "本地副本已保存，已保留当前编辑。请确认后重新加入协作。"
+        } else {
+            "当前文档状态已变化，已保留本地内容。请确认后重新加入协作。"
+        }.into();
+        return;
+    }
+    let uid = *c.doc_uid;
+    let paths = open_candidates(host, uid, true);
+    open_path_with_candidates(host, join.original.clone(), paths, true);
+    let (c, _) = host.io_mut();
+    if *c.doc_uid == uid && c.tasks.open_rx.is_some() && c.tasks.open_path.as_ref() == Some(&join.original) {
+        join.step = JoinStep::Loading;
+        c.doc.load.clear_notice_tag("member_reload_failed");
+        if join.copy.is_some() {
+            *c.status = crate::i18n::pick(
+                "已另存本地副本，正在重新加载原文件并加入协作…",
+                "Local copy saved; reloading original workbook and joining collaboration…",
+            ).into();
+        }
+        c.tasks.member_join = Some(join);
+    }
+}
+
+fn open_path_with_candidates(host: &mut impl DocIoHost, path: PathBuf, paths: Vec<PathBuf>, member_reload: bool) {
     if text_needs_check(host, &path) {
         return;
     }
@@ -575,7 +644,12 @@ fn open_path_with_candidates(host: &mut impl DocIoHost, path: PathBuf, paths: Ve
     }
     // 加密探测（尤其 4–14 MB `.xls` 的 CFB FAT/DIFAT 解析）统一在后台打开线程完成，
     // 若需要密码再通过 `OpenMsg::NeedsPassword` 唤起密码框，绝不在 UI 线程同步读盘卡顿。
-    if paths.is_empty() || delimited_extension(&path) {
+    if member_reload {
+        // Keep local history through cancellation, failure and stale delivery.
+        // Only an accepted Loaded may reset the editor and undo stack.
+        let slot = host.io_ref().0.workspace.active_tab;
+        start_open_worker(host, slot, path, paths);
+    } else if paths.is_empty() || delimited_extension(&path) {
         // Text paths have already had their alias check before the import modal.
         open_path_plain(host, path);
     } else {
@@ -1110,7 +1184,7 @@ fn finish_duplicate_open(host: &mut impl DocIoHost, uid: u64) {
     let Some(owner_slot) = owner_slot else {
         // A closed or renamed owner no longer represents this request. Reuse
         // the original slot, even when parked, without navigating the live tab.
-        let paths = open_candidates(host, uid);
+        let paths = open_candidates(host, uid, false);
         if let Some(request) = request {
             start_open_worker(host, idx, request, paths);
         }
@@ -1140,6 +1214,68 @@ fn wait_for_open_password(tasks: &mut DocumentTasks, path: &Path, error: String)
     tasks.base_hash_rx = None;
 }
 
+/// Called on the first delivery (or a disconnected worker). A member reload
+/// must install a matching Loaded before any following calculation is usable.
+/// Its slot still owns a real document, never a duplicate/password placeholder.
+fn reject_member_reload(
+    tasks: &mut DocumentTasks, uid: u64, generation: u64,
+    doc: &mut crate::doc_session::DocState, current: &Workbook,
+    messages: &mut Vec<OpenMsg>, blocked: bool,
+) -> Option<String> {
+    use crate::i18n::pick;
+    let join = tasks.member_join.as_ref().filter(|j| j.step == JoinStep::Loading)?;
+    let reason = match messages.first() {
+        Some(OpenMsg::Loaded(loaded, ..)) if !blocked && join.matches(uid, generation, doc, current)
+            && loaded.path.as_ref() == Some(&join.original)
+            && tasks.open_path.as_ref() == Some(&join.original)
+            && tasks.open_ctrl.as_ref().is_some_and(|ctrl| !ctrl.is_cancelled())
+            && tasks.saving.is_none() && tasks.csv_export.is_none() && !tasks.has_unfinished_edit()
+            => return None,
+        _ if tasks.open_ctrl.as_ref().is_some_and(|ctrl| ctrl.is_cancelled()) =>
+            pick("已取消重新加载。", "Reload cancelled."),
+        Some(OpenMsg::DuplicatePath(_)) => pick(
+            "另一标签已打开、正在打开或正在保存原文件。",
+            "Another tab has the original open or is opening or saving it.",
+        ),
+        Some(OpenMsg::NeedsPassword(_) | OpenMsg::PasswordFailed(..)) => pick(
+            "原文件需要打开密码，无法自动重新加载。",
+            "The original requires an open password and cannot be reloaded automatically.",
+        ),
+        Some(OpenMsg::Loaded(..)) => pick(
+            "重新加载期间文档或编辑状态已变化。", "The document or edit state changed during reload.",
+        ),
+        Some(OpenMsg::Failed(error)) => error.as_str(),
+        _ => pick("重新加载意外中断。", "Reload interrupted."),
+    };
+    let next = if join.copy.is_some() {
+        pick("已保留本地副本及当前编辑。请手动打开原文件并加入协作。",
+            "Your local copy and edits were kept. Open the original manually to join.")
+    } else {
+        pick("已保留本地内容。请先另存副本，再手动打开原文件并加入协作。",
+            "Your local edits were kept. Save a copy first, then open the original manually to join.")
+    };
+    let detail = format!("{reason} {next}");
+    doc.load.push_notice(NoticeBanner {
+        level: NoticeLevel::Warn,
+        title: pick("未加入协作", "Could not join collaboration").into(),
+        detail: detail.clone(),
+        actions: Vec::new(),
+        tag: Some("member_reload_failed"),
+        target_doc_uid: Some(uid),
+    });
+    // Retire both the already drained batch and any later auxiliary results.
+    if !messages.is_empty() {
+        crate::recalc_sched::dispose_large_value(std::mem::take(messages));
+    }
+    tasks.discard_open_results();
+    tasks.busy = false;
+    tasks.base_hash_rx = None;
+    tasks.open_aux_pending = false;
+    tasks.open_untrusted_xlinks = None;
+    tasks.pending_open_password = None;
+    Some(detail)
+}
+
 /// 处理后台打开/重算的结果
 pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
     let mut msgs: Vec<OpenMsg> = Vec::new();
@@ -1164,12 +1300,26 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
     }
     let had_msgs = !msgs.is_empty();
     let mut finished = false;
+    if (had_msgs || disconnected) && host.io_ref().0.tasks.joining_at(JoinStep::Loading) {
+        let pending = join_draft_pending(host)
+            || super::save::closing_document(host, host.io_ref().0.doc_uid);
+        let (c, _) = host.io_mut();
+        if let Some(detail) = reject_member_reload(
+            c.tasks, *c.doc_uid, *c.doc_gen, c.doc, c.wb, &mut msgs, pending || c.net.is_some(),
+        ) {
+            *c.status = detail;
+            finished = true;
+        }
+    }
     for msg in msgs {
         match msg {
             OpenMsg::DuplicatePath(owner) => {
                 host.io_mut().0.tasks.pending_duplicate_owner = Some(owner);
             }
             OpenMsg::Loaded(wb, checking_formulas, diag, base_hash) => {
+                if host.io_ref().0.tasks.joining_at(JoinStep::Loading) {
+                    host.reset_editor_state();
+                }
                 if std::env::var("SC_LOAD_PROF").is_ok() {
                     eprintln!("[open] editable {:.3}s", since_start());
                 }
@@ -1198,7 +1348,6 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     c.doc.collab.foreign_host_block = None;
                     c.doc.collab.last_host_saved_hhmm = None;
                     c.tasks.autosave_paused_for_foreign_host = None;
-                    c.tasks.rescue_copy_rejoin = None;
                     c.doc.load.show_load_diag = should_open_load_diag(&wb, &diag);
                     c.doc.load.load_diag = if diag.is_complete() { None } else { Some(*diag) };
                     let old_wb = std::mem::replace(c.wb, *wb);
@@ -1256,6 +1405,10 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                         Some(std::env::var("SC_SCROLL_Y").is_err())
                     };
                     *c.doc_gen = 0;
+                    if let Some(join) = c.tasks.member_join.as_mut().filter(|j| j.step == JoinStep::Loading) {
+                        c.doc.bump_instance_epoch();
+                        join.loaded(*c.doc_uid, *c.doc_gen, c.doc);
+                    }
                     c.doc.audit.rev.clear();
                     c.doc.analysis.views.clear();
                     c.doc.analysis.view_active = None;
@@ -1374,6 +1527,9 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                         c.tasks.pending_host = false;
                         c.doc.collab.awaiting_initial_discovery = false;
                         0u8
+                    } else if c.tasks.joining_at(JoinStep::Loaded) {
+                        c.doc.collab.awaiting_initial_discovery = false;
+                        2u8 // claimed below, just like a parked load
                     } else if let Some(addr) = c.tasks.pending_join.take() {
                         c.doc.collab.awaiting_initial_discovery = false;
                         drop((c, a));
@@ -1960,6 +2116,7 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                 c.tasks.base_hash_rx = None;
             }
             c.tasks.open_rx = None;
+            c.tasks.member_join.take_if(|j| j.step == JoinStep::Loading);
             c.tasks.open_aux_rx = None;
             c.tasks.open_aux_pending = false;
             c.tasks.open_baseline_fp = None;
@@ -1983,13 +2140,29 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
         finish_duplicate_open(host, uid);
     }
     super::dialogs::sync_open_password_prompt(host);
+    // A parked tab also comes here on its first regular foreground poll.
+    // The app changes Loaded to Probing (or cancels) before any async handoff.
+    if host.io_ref().0.tasks.joining_at(JoinStep::Loaded) && !member_join_waits_for_reference(host) {
+        host.join_shared_in_place();
+    }
 }
 
 /// 轮询后台挂起标签的打开/重算进度，避免切去别的标签页时加载停滞
 pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
-    let parked_needs_sync_audit_pk = host.io_mut().0.workspace.tabs.iter().any(|t| {
-        matches!(t, TabSlot::Parked(doc) if doc.core.tasks.open_rx.is_some() && !doc.core.tasks.open_aux_pending)
-    });
+    let mut blocked_reloads = Vec::new();
+    let mut parked_needs_sync_audit_pk = false;
+    for (slot, tab) in host.io_ref().0.workspace.tabs.iter().enumerate() {
+        let TabSlot::Parked(doc) = tab else { continue };
+        let uid = doc.core.doc_uid;
+        let tasks = &doc.core.tasks;
+        parked_needs_sync_audit_pk |= tasks.open_rx.is_some() && !tasks.open_aux_pending;
+        if tasks.joining_at(JoinStep::Loading) && (host.edit_doc_uid() == Some(uid)
+            || host.workbook_draft_window(Some(uid)).is_some() || host.tab_has_queued_edits(slot)
+            || super::save::closing_document(host, uid))
+        {
+            blocked_reloads.push(slot);
+        }
+    }
     let parked_audit_pk = if parked_needs_sync_audit_pk {
         host.ensure_audit_keypair().ok().map(|k| k.pubkey_hex)
     } else {
@@ -2001,7 +2174,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
     let mut loaded_parked_uids: Vec<u64> = Vec::new();
     {
         let (c, a) = host.io_mut();
-        for tab in &mut c.workspace.tabs {
+        for (slot, tab) in c.workspace.tabs.iter_mut().enumerate() {
             let TabSlot::Parked(doc) = tab else { continue };
             if doc.core.tasks.pending_duplicate_owner.is_some() {
                 duplicates.push(doc.core.doc_uid);
@@ -2027,7 +2200,13 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
             {
                 continue;
             }
-            let mut parked_done = false;
+            let mut parked_done = (!parked_msgs.is_empty() || parked_disconnected)
+                && doc.core.tasks.joining_at(JoinStep::Loading)
+                && reject_member_reload(
+                    &mut doc.core.tasks, doc.core.doc_uid, doc.core.doc_gen, &mut doc.state,
+                    &doc.core.wb, &mut parked_msgs, doc.core.net.is_some()
+                        || blocked_reloads.binary_search(&slot).is_ok(),
+                ).is_some();
             for msg in parked_msgs {
                 match msg {
                     OpenMsg::DuplicatePath(owner) => {
@@ -2036,6 +2215,21 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                         parked_disconnected = false;
                     }
                     OpenMsg::Loaded(wb, checking_formulas, diag, base_hash) => {
+                        if doc.core.tasks.joining_at(JoinStep::Loading) {
+                            // This slot keeps its uid and edit counter. Invalidate
+                            // old callbacks with the new instance, never by reusing
+                            // an edit generation from an earlier incarnation.
+                            doc.core.undo.clear();
+                            doc.state.bump_instance_epoch();
+                            doc.state.audit.rev.clear();
+                            doc.state.analysis.views.clear();
+                            doc.state.analysis.view_active = None;
+                            doc.state.calc.pending_dep_updates.clear();
+                            crate::recalc_sched::cancel_document_recalc(&mut doc.state.calc);
+                            if let Some(join) = doc.core.tasks.member_join.as_mut() {
+                                join.loaded(doc.core.doc_uid, doc.core.doc_gen, &doc.state);
+                            }
+                        }
                         doc.core.tasks.busy = false;
                         doc.core.tasks.open_label = None;
                         doc.core.tasks.clear_open_ctrl();
@@ -2049,7 +2243,6 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                         doc.state.collab.foreign_host_block = None;
                         doc.state.collab.last_host_saved_hhmm = None;
                         doc.core.tasks.autosave_paused_for_foreign_host = None;
-                        doc.core.tasks.rescue_copy_rejoin = None;
                         doc.state.load.show_load_diag = should_open_load_diag(&wb, &diag);
                         doc.state.load.clear_notice_tag("load_incomplete");
                         doc.state.load.load_diag =
@@ -2179,6 +2372,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                             && !doc.core.wb.dirty
                             && !doc.core.tasks.pending_host
                             && doc.core.tasks.pending_join.is_none()
+                            && doc.core.tasks.member_join.is_none()
                         {
                             doc.state.collab.awaiting_initial_discovery = true;
                             parked_auto_join.push(doc.core.doc_uid);
@@ -2399,6 +2593,7 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                     doc.core.tasks.base_hash_rx = None;
                 }
                 doc.core.tasks.open_rx = None;
+                doc.core.tasks.member_join.take_if(|j| j.step == JoinStep::Loading);
                 doc.core.tasks.open_aux_rx = None;
                 doc.core.tasks.open_aux_pending = false;
                 doc.core.tasks.checking_open_formulas = false;

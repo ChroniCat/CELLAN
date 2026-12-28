@@ -9,6 +9,7 @@ use crate::doc_session::{
     ElectedGuard, ForeignHostBlockReason, HostStartKind, HostStartPreflightOutcome,
     PendingHostStart, ReadyHostStart,
 };
+use crate::document_tasks::{JoinStep, MemberJoin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1363,6 +1364,8 @@ impl SheetApp {
         source: Option<&std::path::Path>,
         timeout: Duration,
     ) -> SessionExitReport {
+        discard_pending_join_probe(self.doc_uid);
+        self.tasks.member_join.take_if(|j| !matches!(j.step, JoinStep::Saving | JoinStep::Loading));
         self.doc.collab.pending_exit_reason = None;
         self.doc.collab.leave_when_saved = false;
         self.doc.collab.delegated_save_pending = None;
@@ -3145,6 +3148,9 @@ impl SheetApp {
     /// 打开文件后自动发现同编人：读文件旁边的占用卡，新鲜就在后台异步连入（0ms 阻塞）
     pub(crate) fn join_lock(&mut self, info: &session_lock::LockInfo) {
         self.doc.collab.awaiting_initial_discovery = false;
+        if self.tasks.member_join.is_some() {
+            return;
+        }
         // 自动发现不能用远端快照替换独立编辑或尚未提交的输入。断线访客的操作由重连队列保留。
         // 上次接管失败的访客留有核对基线，退避窗口内静默等待到期重试（不误弹脏文档拒入告警），
         // 到期后再逐项核对接任者的完整快照。
@@ -3288,6 +3294,9 @@ impl SheetApp {
     }
 
     pub(crate) fn try_auto_join(&mut self) {
+        if self.tasks.member_join.is_some() {
+            return;
+        }
         let Some(path) = self.wb.path.clone() else {
             self.doc.collab.awaiting_initial_discovery = false;
             return;
@@ -4140,7 +4149,29 @@ impl SheetApp {
     }
 
     pub(crate) fn join_shared_in_place(&mut self) {
-        self.join_shared_with_options(false, false);
+        if let Some(join) = self.tasks.member_join.take_if(|j| j.step == JoinStep::Loaded) {
+            self.start_member_join(join);
+        } else {
+            self.join_shared_with_options(false, false);
+        }
+    }
+
+    pub(super) fn member_join_current(&self, join: &MemberJoin) -> bool {
+        join.matches(self.doc_uid, self.doc_gen, &self.doc, &self.wb)
+            && self.tasks.saving.is_none() && self.tasks.csv_export.is_none()
+            && self.tasks.open_label.is_none() && !self.closing_document(self.doc_uid)
+            && !crate::doc_io::open::join_draft_pending(self)
+    }
+
+    fn start_member_join(&mut self, mut join: Box<MemberJoin>) {
+        if self.net.is_some() || !self.workspace.has_open_workbook || self.workspace.show_start
+            || !self.member_join_current(&join)
+        {
+            self.set_status_warn("文档或编辑状态已变化，已保留本地内容。请确认后重新加入协作。");
+            return;
+        }
+        join.step = JoinStep::Probing;
+        self.join_shared_request(false, false, Some(join));
     }
 
     /// 检测到共享文件存在活跃主持人且本标签页无未保存修改时，立即就地加入协作。
@@ -4149,8 +4180,12 @@ impl SheetApp {
         if addr.is_empty() {
             return;
         }
-        self.dialogs.collab_chart_app.join_addr = addr;
-        self.join_shared_in_place();
+        let Some(path) = self.wb.path.clone() else { return };
+        let mut join = MemberJoin::new(
+            self.doc_uid, self.doc_gen, &self.doc, path, None, addr, JoinStep::Loaded,
+        );
+        join.submitted_password = crate::doc_io::DocIoHost::take_member_password(self, &join.addr);
+        self.start_member_join(join);
     }
 
     /// 用户二次确认放弃未保存本地改动并加入实时协作：
@@ -4167,12 +4202,6 @@ impl SheetApp {
             self.status = "当前正在保存或导出，请完成后再重新加载并加入协作".into();
             return;
         }
-        self.clear_notice_tag("collab_join_blocked_dirty");
-        self.clear_notice_tag("collab_fw_blocked");
-        self.clear_notice_tag("collab_join_denied");
-        self.clear_notice_tag("collab_conflict");
-        self.clear_notice_tag("save_err");
-        self.dialogs.collab_chart_app.join_addr = addr.clone();
         crate::doc_io::open::reload_path_and_join_host(self, orig_path, addr);
     }
 
@@ -4186,16 +4215,38 @@ impl SheetApp {
         protect_unrelated_workbook: bool,
         force_new_tab: bool,
     ) {
-        let raw_input = self.dialogs.collab_chart_app.join_addr.trim().to_string();
+        self.join_shared_request(protect_unrelated_workbook, force_new_tab, None);
+    }
+
+    fn join_shared_request(
+        &mut self,
+        protect_unrelated_workbook: bool,
+        force_new_tab: bool,
+        mut member: Option<Box<MemberJoin>>,
+    ) {
+        let raw_input = member.as_ref().map_or_else(
+            || self.dialogs.collab_chart_app.join_addr.trim().to_string(),
+            |join| join.addr.clone(),
+        );
         let Some((addr, invite_secret)) = session_lock::parse_share_invite(&raw_input) else {
             let msg = "请粘贴其他用户发来的邀请消息或共享链接，或填写主持人地址（如 192.168.1.20:7878）".to_string();
             self.status = msg.clone();
             self.dialogs.collab_chart_app.members_join_error = Some(msg);
             return;
         };
-        if self.editing.is_some() && !self.finish_pending_edit() {
+        if member.is_none() && self.editing.is_some() && !self.finish_pending_edit() {
             return;
         }
+        discard_pending_join_probe(self.doc_uid);
+        self.tasks.member_join.take_if(|j| matches!(j.step, JoinStep::Probing | JoinStep::AwaitingReload));
+        // A probe or file reload can finish after another tab starts typing.
+        // Consume only the form that initiated the request.
+        let submitted_password = if let Some(join) = member.as_mut() {
+            std::mem::take(&mut join.submitted_password)
+        } else {
+            self.dialogs.collab_chart_app.join_addr = addr.clone();
+            std::mem::take(&mut self.dialogs.collab_chart_app.join_password)
+        };
         let is_invite_link =
             invite_secret.is_some() || raw_input.to_ascii_lowercase().contains("cellan://");
         // Offload SMB lock file read + up to 1.2s TCP liveness probe off the UI thread whenever
@@ -4233,9 +4284,14 @@ impl SheetApp {
                             protect_unrelated_workbook,
                             force_new_tab,
                             expected_path: self.wb.path.clone(),
+                            member_id: member.as_ref().map(|join| join.id),
+                            submitted_password,
                             rx,
                         },
                     );
+                if member.is_some() {
+                    self.tasks.member_join = member;
+                }
                 self.status = format!("正在检查共享状态并连接 {addr} …");
                 return;
             }
@@ -4251,6 +4307,8 @@ impl SheetApp {
                 protect_unrelated_workbook,
                 force_new_tab,
                 matching_lock,
+                submitted_password,
+                member,
             );
             return;
         }
@@ -4261,10 +4319,17 @@ impl SheetApp {
             protect_unrelated_workbook,
             force_new_tab,
             None,
+            submitted_password,
+            member,
         );
     }
 
     pub(crate) fn poll_pending_join_probe(&mut self) {
+        if self.tasks.joining_at(JoinStep::Probing)
+            && crate::doc_io::open::member_join_waits_for_reference(self)
+        {
+            return;
+        }
         let ready = {
             let mut map = pending_join_probes()
                 .lock()
@@ -4273,7 +4338,7 @@ impl SheetApp {
                 return;
             };
             match probe.rx.try_recv() {
-                Ok(lock_opt) => map.remove(&self.doc_uid).map(|p| (p, lock_opt)),
+                Ok(lock_opt) => map.remove(&self.doc_uid).map(|p| (p, Some(lock_opt))),
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     map.remove(&self.doc_uid).map(|p| (p, None))
@@ -4281,6 +4346,21 @@ impl SheetApp {
             }
         };
         let Some((probe, matching_lock)) = ready else {
+            return;
+        };
+        let member = if let Some(id) = probe.member_id {
+            let Some(join) = self.tasks.member_join.take_if(|j| j.id == id && j.step == JoinStep::Probing)
+                else { return };
+            if self.net.is_some() || !self.member_join_current(&join) {
+                self.set_status_warn("检查共享状态期间文档已变化，已保留本地内容，未加入协作。");
+                return;
+            }
+            Some(join)
+        } else {
+            None
+        };
+        let Some(matching_lock) = matching_lock else {
+            self.set_status_warn("共享状态检查已中断，请重新加入协作。");
             return;
         };
         let valid_lock = matching_lock.filter(|_| self.wb.path == probe.expected_path);
@@ -4291,6 +4371,8 @@ impl SheetApp {
             probe.protect_unrelated_workbook,
             probe.force_new_tab,
             valid_lock,
+            probe.submitted_password,
+            member,
         );
     }
 
@@ -4302,7 +4384,24 @@ impl SheetApp {
         protect_unrelated_workbook: bool,
         force_new_tab: bool,
         matching_lock: Option<session_lock::LockInfo>,
+        submitted_password: String,
+        mut member: Option<Box<MemberJoin>>,
     ) {
+        if let Some(join) = member.as_mut() {
+            // A panel address alone does not authorize replacing a workbook.
+            // Carry the verified room through the last snapshot chunk.
+            let Some(info) = matching_lock.as_ref() else {
+                self.set_status_warn("无法确认原文件的主持会话，未加入协作。请刷新成员面板后重试。");
+                return;
+            };
+            if join.expected_room.as_ref().is_some_and(|room| *room != info.session) {
+                self.set_status_warn("检测到主持会话已变化，未加入协作。请重新确认。");
+                return;
+            }
+            if !info.session.is_empty() {
+                join.expected_room = Some(info.session.clone());
+            }
+        }
         let prev_has_open_workbook = self.workspace.has_open_workbook;
         let started_from_home = self.workspace.show_start || !self.workspace.has_open_workbook;
         if let Some(reason) = matching_lock
@@ -4310,13 +4409,12 @@ impl SheetApp {
             .and_then(|info| info.negotiate_protocol())
             .and_then(|neg| neg.denial_message(sheetcore::sync::ProtocolRole::Guest))
         {
-            self.dialogs.collab_chart_app.join_addr = addr;
             self.handle_protocol_mismatch_rejection(reason);
             return;
         }
         // 切换到新的访客标签之前记录原文件对应的身份和凭据；其他邀请只能使用显式传入的房间口令。
         // 刚输入的口令优先，否则首次加入仍会带着旧口令被拒。
-        let explicit_join_pw = self.dialogs.collab_chart_app.join_password.trim().to_string();
+        let explicit_join_pw = submitted_password.trim().to_string();
         let card_secret = explicit_join_pw.is_empty()
             && matching_lock.as_ref().is_some_and(|info| self.uses_card_secret(info));
         let source = matching_lock.as_ref().map(|info| {
@@ -4408,8 +4506,6 @@ impl SheetApp {
                 self.doc.collab.room_password = explicit_join_pw;
             }
         }
-        self.dialogs.collab_chart_app.join_addr = addr.clone();
-        self.dialogs.collab_chart_app.join_password.clear();
         if let Some(sec) = invite_secret {
             self.doc.collab.room_password = sec;
         }
@@ -4510,6 +4606,10 @@ impl SheetApp {
                 self.clear_notice_tag("collab_conflict");
                 self.status = format!("正在后台连接 {addr} …");
                 self.on_collab_session_boundary_changed("正在加入局域网协作会话，当前 AI 会话已重置。");
+                if let Some(mut join) = member && let Some(n) = self.net.as_ref() {
+                    join.connecting(n.handle_id(), self.doc.collab.collab_session_epoch);
+                    self.tasks.member_join = Some(join);
+                }
             }
             Err(e) => {
                 let msg = format!("连接失败: {e}");
@@ -4552,6 +4652,8 @@ struct PendingJoinProbe {
     protect_unrelated_workbook: bool,
     force_new_tab: bool,
     expected_path: Option<PathBuf>,
+    member_id: Option<u64>,
+    submitted_password: String,
     rx: std::sync::mpsc::Receiver<Option<session_lock::LockInfo>>,
 }
 
@@ -4634,6 +4736,8 @@ mod pending_join_probe_lifecycle_tests {
                     protect_unrelated_workbook: false,
                     force_new_tab: false,
                     expected_path: None,
+                    member_id: None,
+                    submitted_password: String::new(),
                     rx,
                 },
             );

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::*;
+use crate::document_tasks::JoinStep;
 
 // Bound the number of live chunks merged into a single UI pass. Stop only
 // between complete events. Room transactions, sort commits and snapshot
@@ -1163,6 +1164,38 @@ impl SheetApp {
         self.poll_net();
     }
 
+    /// A probe authorizes connecting, not replacing the sheet. The user can
+    /// still edit before Welcome or between Welcome and the last intro chunk.
+    fn guard_member_intro(&mut self, connection: Option<u64>, event: &mut net::NetEvent) {
+        use net::NetEvent;
+        let Some(join) = self.tasks.member_join.as_ref() else { return };
+        let JoinStep::Connecting(id) = join.step else { return };
+        if connection != Some(id) || matches!(event, NetEvent::Denied(_)
+            | NetEvent::HostClosing { .. } | NetEvent::Disconnected(_))
+        {
+            self.tasks.member_join = None;
+            return;
+        }
+        let (wrong_room, done) = match event {
+            NetEvent::Welcome { room_id, .. } => (
+                join.expected_room.as_ref().is_some_and(|expected| expected != room_id.as_str()), false,
+            ),
+            NetEvent::SnapshotDone | NetEvent::PreparedSnapshotDone(_) | NetEvent::DeltaSnapshotDone(_) =>
+                (false, true),
+            _ => return,
+        };
+        if wrong_room || !self.member_join_current(join) {
+            self.tasks.member_join = None;
+            if let Some(n) = self.net.as_mut() {
+                n.takeover.intro.clear();
+            }
+            *event = NetEvent::Denied("文档、编辑状态或主持会话已变化，已保留本地内容。请重新确认。".into());
+        } else if done {
+            // From this point through snapshot replay there is no frame boundary.
+            self.tasks.member_join = None;
+        }
+    }
+
     pub(crate) fn poll_net(&mut self) {
         use net::NetEvent;
         self.poll_pending_join_probe();
@@ -1270,10 +1303,15 @@ impl SheetApp {
                 }
             }
             first = false;
+            let member_intro = self.tasks.member_join.as_ref().is_some_and(|join|
+                matches!(join.step, JoinStep::Connecting(id) if Some(id) == connection));
+            if !replaying_intro && self.tasks.member_join.is_some() {
+                self.guard_member_intro(connection, &mut e);
+            }
             // 首次加入时文件已打开，Welcome 清表后若断线会留下空表或部分远端数据。
             // 接任者还可能缺少旧主持人已收件但未落盘的修改。两者都只暂存这次握手，
             // 完整收齐后再执行 Welcome。暂存绑定原连接，跨帧继续使用同一收取预算。
-            let first_file_join = self.doc.collab.shift_intro.room_id.is_empty()
+            let first_file_join = (self.doc.collab.shift_intro.room_id.is_empty() || member_intro)
                 && self.wb.path.is_some() && !self.wb.dirty;
             // A verified reconnect on the same socket endpoint can replace
             // remote-only changes. A new connection has no prior peer clock,

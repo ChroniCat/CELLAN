@@ -3682,6 +3682,40 @@ impl Sheet {
         self.cells.same_cells_in(&prior.cells, rects, formulas)
     }
 
+    /// Compare explicit style IDs only. Row/column defaults and the style table
+    /// are separate inputs. Skip shared pages and clip changed columns to the
+    /// requested rows, including the two partial pages at the ends.
+    pub fn same_explicit_styles_in(
+        &self, before: &crate::store::CellStyles, (r1, c1, r2, c2): (u32, u32, u32, u32),
+    ) -> bool {
+        use crate::store::{PAGE_ROWS, PageCols};
+        use std::sync::Arc;
+        if self.styles.version() == before.version() || r1 > r2 || c1 > c2 {
+            return true;
+        }
+        let (first, last) = (r1 / PAGE_ROWS, r2 / PAGE_ROWS);
+        let removed = before.iter_pages_in(first, last).filter(|(p, _)| self.styles.page(*p).is_none());
+        self.styles.iter_pages_in(first, last).chain(removed).all(|(p, _)| {
+            let (live, old) = (self.styles.page(p), before.page(p));
+            if live.zip(old).is_some_and(|(a, b)| Arc::ptr_eq(a, b)) {
+                return true;
+            }
+            let base = p * PAGE_ROWS;
+            let lo = r1.saturating_sub(base);
+            let hi = (r2 - base).min(PAGE_ROWS - 1);
+            PageCols::all_union_cols_in(
+                live.map(|page| &page.cols), old.map(|page| &page.cols), c1, c2,
+                |col, a, b| {
+                    if a.zip(b).is_some_and(|(a, b)| Arc::ptr_eq(a, b)) {
+                        return true;
+                    }
+                    a.into_iter().flat_map(|s| s.iter_entries_in(p, col, lo, hi))
+                        .eq(b.into_iter().flat_map(|s| s.iter_entries_in(p, col, lo, hi)))
+                },
+            )
+        })
+    }
+
     pub fn same_display_styles_in(&self, prior: &Self, rects: &[(u32,u32,u32,u32)],
         current_styles: &crate::style::StyleTable, prior_styles: &crate::style::StyleTable) -> bool {
         let equal = |a, b| current_styles.get(a).format == prior_styles.get(b).format;
@@ -4045,7 +4079,11 @@ impl Sheet {
         let axis_matches = |live: &AxisStyles, old: &AxisStyles, first: u32, last: u32| {
             live.equal_in_range(old, first, last)
         };
-        self.same_cells_in(before, &[rect], true) && self.same_cells_in(before, &[rect], false)
+        // Equal error placeholders can still belong to different in-cell pictures.
+        // Check both sparse key sets for inserts/removals as well as replacements.
+        (self.rich_vm.ptr_eq(&before.rich_vm) || self.rich_vm.keys().chain(before.rich_vm.keys())
+            .all(|k| !inside(*k) || self.rich_vm.get(k) == before.rich_vm.get(k)))
+            && self.same_cells_in(before, &[rect], true) && self.same_cells_in(before, &[rect], false)
             && self.merges.iter().filter(|r| intersects(r)).eq(before.merges.iter().filter(|r| intersects(r)))
             && self.arrays.iter().filter(|(_,r)| intersects(r)).eq(before.arrays.iter().filter(|(_,r)| intersects(r)))
             && !self.spilled.symmetric_difference(&before.spilled).any(|k| inside(*k))
@@ -9984,6 +10022,59 @@ pub fn cell_name(row: u32, col: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_style_comparison_clips_partial_pages_and_detects_removed_columns() {
+        let mut sh = Sheet::new("Data");
+        let rect = (250, 1, 520, 300);
+        sh.set_style_rect(0, 1, 255, 1, 2);
+        sh.set_style(300, 300, 3);
+        let original = sh.styles.clone();
+        assert!(sh.same_explicit_styles_in(&original, rect));
+        // Change a uniform slab to sparse, the last partial page, and both sides.
+        for (r, c) in [(249, 1), (521, 300), (300, 0), (300, 301)] {
+            sh.set_style(r, c, 4);
+        }
+        assert!(sh.same_explicit_styles_in(&original, rect));
+        sh.set_style(250, 1, 4);
+        assert!(!sh.same_explicit_styles_in(&original, rect));
+        sh.set_style(250, 1, 2);
+        sh.set_style(520, 300, 4);
+        assert!(!sh.same_explicit_styles_in(&original, rect));
+        sh.set_style(520, 300, 0);
+        assert!(sh.same_explicit_styles_in(&original, rect));
+        sh.set_style(300, 300, 0);
+        assert!(!sh.same_explicit_styles_in(&original, rect));
+        sh.clear_explicit_styles_in_rect(256, 0, 511, 301);
+        assert!(!sh.same_explicit_styles_in(&original, rect), "old page disappeared");
+    }
+
+    #[test]
+    fn sort_region_checks_sparse_picture_bindings_in_both_directions() {
+        let mut live = Sheet::new("Pictures");
+        let rect = (0, 0, 999_999, 3);
+        let inside = CellRef::new(rect.2, rect.3);
+        let outside = CellRef::new(rect.2, rect.3 + 1);
+        let picture = Cell { value: Value::Error(crate::formula::ErrKind::Value), formula: None };
+        live.set(inside.row, inside.col, picture.clone());
+        live.set(outside.row, outside.col, picture);
+        let empty = live.reorder_snapshot();
+        assert!(live.rich_vm.ptr_eq(&empty.rich_vm));
+        assert!(live.same_sort_region(&empty, rect));
+        live.rich_vm.insert(inside, 1);
+        assert!(!live.same_sort_region(&empty, rect));
+        assert!(!empty.same_sort_region(&live, rect));
+        let before = live.reorder_snapshot();
+        live.rich_vm.insert(outside, 2);
+        assert!(live.same_sort_region(&before, rect));
+        let both = live.reorder_snapshot();
+        live.rich_vm.insert(inside, 2);
+        live.rich_vm.insert(outside, 1);
+        assert_eq!(live.cell_version(), both.cell_version());
+        assert!(!live.same_sort_region(&both, rect));
+        live.rich_vm.remove(&inside);
+        assert!(!live.same_sort_region(&both, rect));
+    }
 
     #[test]
     fn labels() {

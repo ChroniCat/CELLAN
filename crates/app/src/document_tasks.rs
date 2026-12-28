@@ -482,6 +482,87 @@ pub(crate) struct SaveReceiptCheck {
     pub bg_adopted_gen_bumps: u64,
 }
 
+/// Member-panel requests that explicitly replace this workbook. Save and load
+/// receivers already belong to the document. The separate probe needs the
+/// request number too, even when the user has asked for the same address again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum JoinStep {
+    Saving,
+    AwaitingReload,
+    Loading,
+    Loaded,
+    Probing,
+    Connecting(u64),
+}
+
+pub(crate) struct MemberJoin {
+    pub id: u64,
+    pub step: JoinStep,
+    pub original: PathBuf,
+    pub copy: Option<PathBuf>,
+    pub addr: String,
+    pub expected_room: Option<String>,
+    /// Taken from the matching form at submission, consumed before connecting.
+    pub submitted_password: String,
+    uid: u64,
+    instance: u64,
+    session: u64,
+    edits: u64,
+}
+
+impl MemberJoin {
+    pub fn new(
+        uid: u64, generation: u64, doc: &crate::doc_session::DocState,
+        original: PathBuf, copy: Option<PathBuf>, addr: String, step: JoinStep,
+    ) -> Box<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let expected_room = doc.collab.observed_member_room(&original, &addr);
+        Box::new(Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed), step, original, copy, addr, uid, expected_room,
+            submitted_password: String::new(),
+            instance: doc.instance_epoch, session: doc.collab.collab_session_epoch,
+            edits: generation.wrapping_sub(doc.calc.silent_recalc_gen_bumps),
+        })
+    }
+
+    pub fn matches(
+        &self, uid: u64, generation: u64, doc: &crate::doc_session::DocState, wb: &Workbook,
+    ) -> bool {
+        // Only a successful copy receipt authorizes moving to the copy. Only
+        // the requested Loaded message may move it back to the original.
+        let path = match self.step {
+            JoinStep::AwaitingReload | JoinStep::Loading => self.copy.as_ref().unwrap_or(&self.original),
+            _ => &self.original,
+        };
+        uid == self.uid && doc.instance_epoch == self.instance
+            && doc.collab.collab_session_epoch == self.session
+            && generation.wrapping_sub(doc.calc.silent_recalc_gen_bumps) == self.edits
+            && wb.path.as_ref() == Some(path)
+            && (!wb.dirty || (self.step == JoinStep::Loading && self.copy.is_none()))
+    }
+
+    pub fn accepts_copy(&self, path: &Path, check: Option<SaveReceiptCheck>, before: u64) -> bool {
+        self.copy.as_deref() == Some(path) && path != self.original.as_path()
+            && check.is_some_and(|c| c.save_start_gen.is_some_and(|start|
+                start.wrapping_add(c.bg_adopted_gen_bumps) == before))
+    }
+
+    /// Foreground loads allocate a new uid, parked loads keep theirs.
+    pub fn loaded(&mut self, uid: u64, generation: u64, doc: &crate::doc_session::DocState) {
+        self.uid = uid;
+        self.instance = doc.instance_epoch;
+        self.session = doc.collab.collab_session_epoch;
+        self.edits = generation.wrapping_sub(doc.calc.silent_recalc_gen_bumps);
+        self.step = JoinStep::Loaded;
+    }
+
+    pub fn connecting(&mut self, connection: u64, session: u64) {
+        self.step = JoinStep::Connecting(connection);
+        self.session = session;
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct DocumentTasks {
     pub(crate) schedule: crate::recalc_sched::BookSchedule,
@@ -558,9 +639,7 @@ pub(crate) struct DocumentTasks {
     /// Pause background autosave retries for a path actively hosted by another collaborator
     /// so we never spin a 12-second error storm; cleared on save success, Save As, or host departure.
     pub(crate) autosave_paused_for_foreign_host: Option<Box<ForeignHostSavePause>>,
-    /// In-flight rescue-copy-then-rejoin `(orig_path, host_addr)` carried while saving a local copy
-    /// before reloading the shared original cleanly and joining the live host.
-    pub(crate) rescue_copy_rejoin: Option<Box<(PathBuf, String)>>,
+    pub(crate) member_join: Option<Box<MemberJoin>>,
     /// Cached result of `can_save_document_to(wb, wb.path)` for non-OOXML/non-XLS extensions so
     /// per-frame `autosave_due` never repeats filesystem `canonicalize()` or `lossy_features()` scans.
     autosave_can_save_cache: Option<AutosaveCanSaveCache>,
@@ -700,6 +779,14 @@ pub(crate) struct DocumentTasks {
 }
 
 impl DocumentTasks {
+    pub(crate) fn joining_at(&self, step: JoinStep) -> bool {
+        self.member_join.as_ref().is_some_and(|j| j.step == step)
+    }
+
+    pub(crate) fn take_saving_join(&mut self) -> Option<Box<MemberJoin>> {
+        self.member_join.take_if(|j| j.step == JoinStep::Saving)
+    }
+
     /// A change the user asked for is still being worked out on a worker or over several frames.
     pub(crate) fn has_unfinished_edit(&self) -> bool {
         self.reorder.is_some() || self.long_edit.is_some()
@@ -1329,6 +1416,7 @@ impl CalculatedSnapshot {
 impl DocumentTasks {
     /// Disconnect producers immediately, but release already delivered large objects off-frame.
     pub(crate) fn discard_open_results(&mut self) {
+        self.member_join.take_if(|j| j.step == JoinStep::Loading);
         self.schedule.cancel_open();
         if let Some(rx) = self.open_rx.take() {
             for msg in rx.try_iter() {

@@ -153,6 +153,8 @@ pub struct BackupSnapshotItem {
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct CrashDraftItem {
     pub token: String,
+    pub backup_draft_id: Option<u128>,
+    pub ext: String,
     pub title: String,
     pub original_path: Option<String>,
     pub saved_time_label: String,
@@ -283,7 +285,7 @@ pub struct BackupCenterUiState {
     pub confirm_delete_snap: Option<(String, String)>,
     pub confirm_restore_snap: Option<(String, String)>,
     pub confirm_delete_crash: Option<String>,
-    pub confirm_clear_all_crash: bool,
+    pub(crate) confirm_clear_all_crash: crate::confirmation::PendingConfirmation<Vec<CrashDraftItem>>,
     pub confirm_cleanup_expired: bool,
 }
 
@@ -293,7 +295,7 @@ impl BackupCenterUiState {
         self.confirm_delete_snap = None;
         self.confirm_restore_snap = None;
         self.confirm_delete_crash = None;
-        self.confirm_clear_all_crash = false;
+        self.confirm_clear_all_crash.clear();
         self.confirm_cleanup_expired = false;
     }
 
@@ -362,7 +364,7 @@ pub enum BackupCenterAction {
     DeleteCrashDraft {
         token: String,
     },
-    ClearAllCrashDrafts,
+    ClearAllCrashDrafts(Vec<CrashDraftItem>),
     UpdateSettings(BackupSettingsView),
     CleanupExpired,
     VerifyAndRebuildCatalog,

@@ -592,7 +592,7 @@ fn c1_host_open_password_blocks_autorecover_backup_and_templates() {
     let check_err = crate::my_templates::store::check(&app.wb)
         .expect_err("my_templates::store::check must reject host_has_open_password");
     assert!(check_err.contains("密码"), "{check_err}");
-    let save_err = crate::my_templates::store::save_workbook(&tpl_dir, &app.wb, "薪资模板", false)
+    let save_err = crate::my_templates::store::save_workbook(&tpl_dir, &app.wb, "薪资模板", &[])
         .expect_err("save_workbook must reject host_has_open_password");
     assert!(save_err.contains("密码"), "{save_err}");
     assert!(crate::my_templates::store::list(&tpl_dir).is_empty());

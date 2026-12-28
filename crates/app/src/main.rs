@@ -123,6 +123,7 @@ mod ai_runtime;
 mod ai_sandbox;
 mod comments_panel;
 mod command_palette;
+mod confirmation;
 mod note_editor_dialog;
 mod members_ui;
 mod data_dialogs_ui;
@@ -435,7 +436,7 @@ pub(crate) struct DedupDlg {
     preview: Option<std::sync::mpsc::Receiver<((bool, Vec<bool>, u64, u64), usize)>>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct DataDlg {
     tab: u8,
     /// (列, 是否升序, 是否启用)
@@ -469,6 +470,33 @@ pub(crate) struct DataDlg {
     widths: String,
     /// 逐列格式（逗号分隔：常规/文本/日期/跳过），空=全常规
     col_modes: String,
+}
+
+/// Remember the parameters that produced the warning, never the write plan.
+/// The second click runs planning, permission and conflict checks again.
+#[derive(PartialEq)]
+pub(crate) struct SplitOverwrite {
+    owner: sheet_edit_target::SheetEditTarget,
+    generation: u64,
+    cells: sheetcore::store::CellVersion,
+    date_system: sheetcore::model::DateSystem,
+    selection: grid::CellRect,
+    source: grid::CellRect,
+    destination: grid::CellRect,
+    options: DataDlg,
+    count: usize,
+}
+
+impl SplitOverwrite {
+    fn still_visible(&self, app: &SheetApp, options: &DataDlg) -> bool {
+        self.owner.is_current(app)
+            && self.owner.at == app.sel
+            && self.selection == app.sel_rect()
+            && self.generation == app.doc_gen
+            && &self.cells == app.wb.sheet(app.sheet_idx).cell_version()
+            && self.date_system == app.wb.date_system
+            && &self.options == options
+    }
 }
 
 #[derive(Clone)]
@@ -3267,7 +3295,7 @@ impl SheetApp {
                     filter_expanded_months: std::collections::HashSet::new(),
                     data_dlg: None,
                     sort_warn_dlg: None,
-                    split_confirm: None,
+                    split_confirm: Default::default(),
                     dedup_dlg: None,
                     adv_filter_dlg: None,
                     adv_filter_job: None,
@@ -4391,7 +4419,11 @@ impl SheetApp {
                         self.app.backup_center.set_feedback("已删除指定的异常退出草稿", false);
                     }
                 }
-                BackupHostEffect::ClearAllCrashDrafts => {
+                BackupHostEffect::ClearAllCrashDrafts(drafts) => {
+                    if !backup_center::same_crash_drafts(&drafts, &self.app.recovery_orphans) {
+                        self.app.backup_center.set_feedback("草稿列表已更新，请重新确认清空", true);
+                        continue;
+                    }
                     self.app.recovery_scan.invalidate_inflight();
                     for entry in self.app.recovery_orphans.drain(..) {
                         recovery::remove_entry(&entry);
@@ -6763,6 +6795,7 @@ impl SheetApp {
     }
 
     fn open_data_dlg_with_col(&mut self, tab: u8, preferred_col: Option<u32>) {
+        self.dialogs.data.split_confirm.clear();
         let orig_col = preferred_col.unwrap_or(self.sel.1);
         let raw = self.sel_rect();
         let table = (tab == 0).then(|| self.selected_table_sort_range()).flatten();
@@ -7032,6 +7065,8 @@ impl SheetApp {
         true
     }
     fn run_split(&mut self, dlg: &DataDlg) {
+        // Even a rejected retry ends the previous request.
+        let mut previous = std::mem::take(&mut self.dialogs.data.split_confirm);
         let Some((r1, c1, r2, c2)) = self.clamp_rect_to_used(self.sel_rect()) else {
             self.status = "选区内没有可分列的数据".into();
             return;
@@ -7163,15 +7198,28 @@ impl SheetApp {
         if split_paste.has_thread_change && !self.thread_change_allowed(true) {
             return;
         }
-        if overwritten > 0 && self.dialogs.data.split_confirm != Some((self.doc_gen, overwritten)) {
-            self.dialogs.data.split_confirm = Some((self.doc_gen, overwritten));
-            self.status = format!(
-                "分列会覆盖右侧 {} 个非空单元格，再点一次「执行」确认",
-                overwritten
-            );
-            return;
+        if overwritten > 0 {
+            let target = SplitOverwrite {
+                owner: sheet_edit_target::SheetEditTarget::current(self, self.sel),
+                generation: self.doc_gen,
+                cells: self.wb.sheet(si).cell_version().clone(),
+                date_system: self.wb.date_system,
+                selection: self.sel_rect(),
+                source: (r1, c1, r2, c2),
+                destination: (dst_r1, dst_c1, dst_r2, dst_c2),
+                options: dlg.clone(),
+                count: overwritten,
+            };
+            if !previous.take_matching(&target) {
+                self.dialogs.data.split_confirm.request(target);
+                self.status = if i18n::is_en() {
+                    format!("Text to Columns will overwrite {overwritten} nonempty cell(s). Confirm in the dialog.")
+                } else {
+                    format!("分列会覆盖 {overwritten} 个非空单元格，请在窗口中确认")
+                };
+                return;
+            }
         }
-        self.dialogs.data.split_confirm = None;
         let n = split_paste.report.width;
         match self.execute_sheet_paste_edit(split_paste.intent, &req, "分列", (si, dst_r1, dst_c1)) {
             Ok(crate::tx_exec::ValuesBatchOutcome::Committed(_))
@@ -7321,7 +7369,7 @@ impl SheetApp {
                 .or_else(|| {
                     if self.doc.collab.collab_ui_probe_path == self.wb.path {
                         if let Some((_, Some(host), _, _)) = &self.doc.collab.collab_ui_cache {
-                            return Some(host.clone());
+                            return Some(host.addr.clone());
                         }
                     }
                     self.wb
@@ -7342,6 +7390,7 @@ impl SheetApp {
     fn members_window(&mut self, ctx: &egui::Context) {
         self.poll_pending_dir_share_results();
         if !self.dialogs.collab_chart_app.members_open {
+            members_ui::clear_confirmation(ctx);
             return;
         }
         let hosting = self.net.as_ref().map(|n| n.hosting).unwrap_or(false);
@@ -7438,9 +7487,20 @@ impl SheetApp {
                 (None, None, None)
             };
         let has_unsaved_local_edits = self.wb.dirty;
+        let source = members_ui::MemberSource {
+            doc_uid: self.doc_uid,
+            edits: self.doc_gen.wrapping_sub(self.doc.calc.silent_recalc_gen_bumps),
+            instance: self.doc.instance_epoch,
+            session: self.doc.collab.collab_session_epoch,
+            path: detected_host_addr.as_ref().and(self.wb.path.as_ref()).cloned(),
+            expected_room: self.wb.path.as_ref().zip(detected_host_addr.as_deref())
+                .and_then(|(path, host)| self.doc.collab.observed_member_room(path, host)),
+            host_handle: self.net.as_ref().filter(|n| n.hosting).map(|n| n.handle_id()),
+        };
         let actions = members_ui::show(
             ctx,
             &mut members_ui::MembersWindowCtx {
+                source,
                 open: &mut self.dialogs.collab_chart_app.members_open,
                 my_name: self.app.my_name.clone(),
                 join_addr: &mut self.dialogs.collab_chart_app.join_addr,
@@ -7923,22 +7983,37 @@ impl SheetApp {
             return;
         };
         let sel_rect = self.sel_rect();
-        match data_dialogs_ui::show_data_dialog(
+        if self.dialogs.data.split_confirm.requested().is_some_and(|p| !p.still_visible(self, &dlg)) {
+            self.dialogs.data.split_confirm.clear();
+        }
+        let action = data_dialogs_ui::show_data_dialog(
             ctx,
             &mut data_dialogs_ui::DataDialogCtx {
+                split_warning: self.dialogs.data.split_confirm.requested(),
                 dlg: &mut dlg,
                 wb: &self.wb,
                 sheet_idx: self.sheet_idx,
                 sel: self.sel,
                 sel_rect,
             },
-        ) {
+        );
+        // An edit and a click may arrive in the same frame.
+        if self.dialogs.data.split_confirm.requested().is_some_and(|p| p.options != dlg) {
+            self.dialogs.data.split_confirm.clear();
+        }
+        match action {
             data_dialogs_ui::DataDialogAction::RunSort => self.run_sort(&dlg),
-            data_dialogs_ui::DataDialogAction::RunSplit => self.run_split(&dlg),
+            data_dialogs_ui::DataDialogAction::RunSplit => {
+                self.run_split(&dlg);
+                if self.dialogs.data.split_confirm.requested().is_some() {
+                    self.dialogs.data.data_dlg = Some(dlg);
+                    ctx.request_repaint();
+                }
+            }
             data_dialogs_ui::DataDialogAction::KeepOpen => {
                 self.dialogs.data.data_dlg = Some(dlg);
             }
-            data_dialogs_ui::DataDialogAction::Close => {}
+            data_dialogs_ui::DataDialogAction::Close => self.dialogs.data.split_confirm.clear(),
         }
     }
     // ===== 查找替换（薄转发至独立窄接口模块 `find_replace`）=====
@@ -16452,7 +16527,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         }
         match slot {
             RightSidebarSlot::Comments => {
-                self.comments_panel.confirm_batch_delete = false;
+                self.comments_panel.confirm_batch_delete.clear();
                 self.comments_panel.confirm_delete_one = None;
                 self.comments_panel.ensure_phrases_loaded();
             }
@@ -16497,7 +16572,7 @@ fn elide(s: &str, max_chars: usize) -> String {
             | RightSidebarSlot::VersionHistory
             | RightSidebarSlot::Recovery => {}
             RightSidebarSlot::Comments => {
-                self.comments_panel.confirm_batch_delete = false;
+                self.comments_panel.confirm_batch_delete.clear();
                 self.comments_panel.confirm_delete_one = None;
             }
             RightSidebarSlot::ChartStudio => {
@@ -21250,6 +21325,20 @@ impl doc_io::DocIoHost for SheetApp {
 
     fn is_editing(&self) -> bool { self.editing.is_some() }
     fn is_note_editing(&self) -> bool { self.dialogs.note.note_edit.is_some() }
+    fn has_pending_join_input(&self) -> bool {
+        self.editor.dv_alert.is_some() || self.editor.idle_ime_composing
+            || self.caches.ui_ctx.as_ref().is_some_and(Self::incoming_cell_text)
+    }
+    fn foreground_action_pending(&self) -> bool {
+        self.caches.ui_ctx.as_ref().is_some_and(|ctx| ctx.input(|input| {
+            use egui::Event;
+            input.pointer.any_down() || input.events.iter().any(|e| matches!(e,
+                Event::Key { pressed: true, .. } | Event::Cut | Event::Copy
+                | Event::PointerButton { .. } | Event::Touch { .. }
+                | Event::MouseWheel { .. } | Event::Zoom(_) | Event::AccessKitActionRequest(_)
+            ))
+        }))
+    }
     fn editing_is_formula(&self) -> bool {
         self.can_switch_target_for_formula_ref()
     }
@@ -21434,6 +21523,14 @@ impl doc_io::DocIoHost for SheetApp {
             self.dialogs.page_setup.print_from,
             self.dialogs.page_setup.print_to,
         )
+    }
+    fn take_member_password(&mut self, addr: &str) -> String {
+        let form = &mut self.dialogs.collab_chart_app;
+        if form.join_addr.trim() == addr {
+            std::mem::take(&mut form.join_password)
+        } else {
+            String::new()
+        }
     }
     fn set_join_addr(&mut self, addr: String) { self.dialogs.collab_chart_app.join_addr = addr; }
     fn set_join_addr_if_empty(&mut self, addr: String) {

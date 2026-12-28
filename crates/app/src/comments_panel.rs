@@ -1,6 +1,6 @@
 //! 批注管理侧边栏、审阅常用语模板、批量操作与「批注汇总」工作表导出（第二期 P2/P3）。
 
-use crate::{SheetApp, cell_name, theme, ui_icons::Icon, ui_kit};
+use crate::{SheetApp, cell_name, confirmation::PendingConfirmation, theme, ui_icons::Icon, ui_kit};
 use eframe::egui::{self, Align2, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use sheetcore::model::{Cell, CellRef, Sheet, Value};
 use sheetcore::notes::{Note, ThreadEntry, ThreadedComment, new_ooxml_guid};
@@ -629,13 +629,25 @@ impl ReplyRoot {
     }
 }
 
+/// 只在请求和执行删除时取一次命中集，不复制卡片正文。每张表的版本还要
+/// 覆盖原位置换了批注、回复变化，以及确认前后合并范围的变化。
+#[derive(PartialEq)]
+pub(crate) struct CommentDeleteTarget {
+    doc_uid: u64,
+    active_sheet: u64,
+    scope_all: bool,
+    filter: (CommentStatusFilter, String, String),
+    sheets: Vec<(u64, u64, u64, u64)>,
+    coords: Vec<(usize, u32, u32)>,
+}
+
 /// 批注侧边栏与常用语模板状态
 pub(crate) struct CommentsPanelState {
     pub(crate) scope_all_sheets: bool,
     pub(crate) query: String,
     pub(crate) status_filter: CommentStatusFilter,
     pub(crate) author_filter: String,
-    pub(crate) confirm_batch_delete: bool,
+    pub(crate) confirm_batch_delete: PendingConfirmation<CommentDeleteTarget>,
     pub(crate) confirm_delete_one: Option<(usize, u32, u32)>,
     pub(crate) custom_phrases: Vec<String>,
     pub(crate) phrases_loaded: bool,
@@ -652,7 +664,7 @@ impl Default for CommentsPanelState {
             query: String::new(),
             status_filter: CommentStatusFilter::All,
             author_filter: String::new(),
-            confirm_batch_delete: false,
+            confirm_batch_delete: PendingConfirmation::default(),
             confirm_delete_one: None,
             custom_phrases: Vec::new(),
             phrases_loaded: false,
@@ -1534,7 +1546,7 @@ impl SheetApp {
         Ok(count)
     }
 
-    /// 设置单个批注线程的已解决/未解决状态（若为传统批注则先升级为单条线程后标记状态）
+    /// 按批注的存储坐标更新状态。批注面板已给出原键，格编辑器在打开时已定位锚点。
     pub(crate) fn set_comment_resolved(
         &mut self,
         sheet: usize,
@@ -1545,12 +1557,6 @@ impl SheetApp {
         if sheet >= self.wb.sheets.len() {
             return Err("目标工作表不存在".into());
         }
-        let (r, c) = self
-            .wb
-            .sheet(sheet)
-            .merge_at(r, c)
-            .map(|(mr1, mc1, _, _)| (mr1, mc1))
-            .unwrap_or((r, c));
         if !self.preflight_comment_write_on(sheet, &[(r, c)], "更新批注状态") {
             return Err(self.status.clone());
         }
@@ -1662,30 +1668,34 @@ impl SheetApp {
         Ok(true)
     }
 
+    /// 合并格内不同坐标仍可能各有批注。按表、行、列去重，不能用合并锚点替换命中项。
+    fn comment_targets_by_sheet(
+        &self,
+        targets: &[(usize, u32, u32)],
+    ) -> std::collections::BTreeMap<usize, Vec<(u32, u32)>> {
+        let mut by_sheet: std::collections::BTreeMap<usize, Vec<(u32, u32)>> =
+            std::collections::BTreeMap::new();
+        for &(si, r, c) in targets {
+            if si < self.wb.sheets.len() {
+                by_sheet.entry(si).or_default().push((r, c));
+            }
+        }
+        for coords in by_sheet.values_mut() {
+            coords.sort_unstable();
+            coords.dedup();
+        }
+        by_sheet
+    }
+
     /// 批量标记一批批注为已解决/未解决（按工作表合并撤销步，同步广播）
     pub(crate) fn batch_set_comments_resolved(
         &mut self,
         targets: &[(usize, u32, u32)],
         resolved: bool,
     ) -> usize {
-        let mut by_sheet: std::collections::BTreeMap<usize, Vec<(u32, u32)>> =
-            std::collections::BTreeMap::new();
-        for &(si, r, c) in targets {
-            if si < self.wb.sheets.len() {
-                let (nr, nc) = self
-                    .wb
-                    .sheet(si)
-                    .merge_at(r, c)
-                    .map(|(mr1, mc1, _, _)| (mr1, mc1))
-                    .unwrap_or((r, c));
-                by_sheet.entry(si).or_default().push((nr, nc));
-            }
-        }
         let default_author = self.comment_author_default();
         let mut total_changed = 0usize;
-        for (si, mut coords) in by_sheet {
-            coords.sort_unstable();
-            coords.dedup();
+        for (si, coords) in self.comment_targets_by_sheet(targets) {
             if !self.preflight_comment_write_on(si, &coords, "批量更新批注状态") {
                 continue;
             }
@@ -1791,26 +1801,12 @@ impl SheetApp {
         targets: &[(usize, u32, u32)],
         label: &str,
     ) -> usize {
-        let mut by_sheet: std::collections::BTreeMap<usize, Vec<(u32, u32)>> =
-            std::collections::BTreeMap::new();
-        for &(si, r, c) in targets {
-            if si < self.wb.sheets.len() {
-                let (nr, nc) = self
-                    .wb
-                    .sheet(si)
-                    .merge_at(r, c)
-                    .map(|(mr1, mc1, _, _)| (mr1, mc1))
-                    .unwrap_or((r, c));
-                by_sheet.entry(si).or_default().push((nr, nc));
-            }
-        }
+        let by_sheet = self.comment_targets_by_sheet(targets);
         let changes_thread = by_sheet.iter().any(|(&si, coords)| coords.iter().any(|&(r, c)|
             self.wb.sheet(si).threads.contains_key(&CellRef::new(r, c))));
         if !self.thread_change_allowed(changes_thread) { return 0; }
         let mut total_deleted = 0usize;
-        for (si, mut coords) in by_sheet {
-            coords.sort_unstable();
-            coords.dedup();
+        for (si, coords) in by_sheet {
             if !self.preflight_comment_write_on(si, &coords, label) {
                 continue;
             }
@@ -2386,6 +2382,29 @@ impl SheetApp {
         Some(index)
     }
 
+    fn comment_delete_target(&self, cache: &CommentsPanelCache) -> CommentDeleteTarget {
+        let mut sheets = Vec::new();
+        let mut coords = Vec::with_capacity(cache.filtered_indices.len());
+        let mut last = None;
+        for &index in &cache.filtered_indices {
+            let item = &cache.all_items[index];
+            if last != Some(item.sheet_idx) {
+                let sh = self.wb.sheet(item.sheet_idx);
+                sheets.push((sh.identity, sh.notes.revision(), sh.threads.revision(), sh.merges_revision()));
+                last = Some(item.sheet_idx);
+            }
+            coords.push((item.sheet_idx, item.row, item.col));
+        }
+        CommentDeleteTarget {
+            doc_uid: self.doc_uid,
+            active_sheet: self.wb.sheet(self.sheet_idx).identity,
+            scope_all: self.comments_panel.scope_all_sheets,
+            filter: cache.filter_sig.clone(),
+            sheets,
+            coords,
+        }
+    }
+
     /// 右侧「批注管理」悬浮卡片侧边栏（搜索、按状态/作者筛选、点击跳转、行内快速回复、批量解决/删除、导出汇总表）
     pub(crate) fn draw_comments_panel(&mut self, ctx: &egui::Context) {
         use crate::app_state::{CloseReason, RightSidebarSlot};
@@ -2429,8 +2448,11 @@ impl SheetApp {
             self.wb.sheets.len(),
             notes_sig,
         );
+        let was_confirming = self.comments_panel.confirm_batch_delete.requested().is_some();
         let mut cache = std::mem::take(&mut self.comments_panel.cache);
         if !cache.valid || cache.data_sig != data_sig {
+            self.comments_panel.confirm_batch_delete.clear();
+            self.comments_panel.confirm_delete_one = None;
             let all_items = self.collect_comment_items(scope_all);
             let open_threads = all_items.iter().filter(|i| i.is_thread && !i.resolved).count();
             let resolved_threads = all_items.iter().filter(|i| i.is_thread && i.resolved).count();
@@ -2496,11 +2518,14 @@ impl SheetApp {
             cache.filter_valid = false;
         }
         let q_trim = self.comments_panel.query.trim();
-        let filter_changed = !cache.filter_valid
-            || cache.filter_sig.0 != self.comments_panel.status_filter
+        let filters_edited = cache.filter_sig.0 != self.comments_panel.status_filter
             || cache.filter_sig.1 != self.comments_panel.author_filter
             || cache.filter_sig.2 != q_trim;
-        if filter_changed {
+        if filters_edited {
+            self.comments_panel.confirm_batch_delete.clear();
+            self.comments_panel.confirm_delete_one = None;
+        }
+        if !cache.filter_valid || filters_edited {
             let status_filter = self.comments_panel.status_filter;
             let author_filter = self.comments_panel.author_filter.as_str();
             let q_low = q_trim.to_lowercase();
@@ -2584,11 +2609,14 @@ impl SheetApp {
             NewAtSelection,
             ExportSummary(bool),
             BatchResolve(Vec<(usize, u32, u32)>, bool),
-            BatchDelete(Vec<(usize, u32, u32)>),
+            BatchDelete,
         }
 
         let mut actions: Vec<PanelAction> = Vec::new();
         let edit_blocked = self.is_edit_blocked();
+        if edit_blocked {
+            self.comments_panel.confirm_batch_delete.clear();
+        }
         let cur_sheet = self.sheet_idx;
         let cur_sel = self.sel;
         let en = crate::i18n::is_en();
@@ -2740,7 +2768,7 @@ impl SheetApp {
                             .clicked()
                             {
                                 self.comments_panel.scope_all_sheets = false;
-                                self.comments_panel.confirm_batch_delete = false;
+                                self.comments_panel.confirm_batch_delete.clear();
                                 self.comments_panel.confirm_delete_one = None;
                             }
                             if ui_kit::compact_toggle_button(
@@ -2751,7 +2779,7 @@ impl SheetApp {
                             .clicked()
                             {
                                 self.comments_panel.scope_all_sheets = true;
-                                self.comments_panel.confirm_batch_delete = false;
+                                self.comments_panel.confirm_batch_delete.clear();
                                 self.comments_panel.confirm_delete_one = None;
                             }
                             if empty_scope { return; }
@@ -2797,7 +2825,7 @@ impl SheetApp {
                                     if let Some(a) = picked_author {
                                         if self.comments_panel.author_filter != a {
                                             self.comments_panel.author_filter = a;
-                                            self.comments_panel.confirm_batch_delete = false;
+                                            self.comments_panel.confirm_batch_delete.clear();
                                             self.comments_panel.confirm_delete_one = None;
                                         }
                                     }
@@ -2817,6 +2845,8 @@ impl SheetApp {
                                             .clicked()
                                     {
                                         self.comments_panel.query.clear();
+                                        self.comments_panel.confirm_batch_delete.clear();
+                                        self.comments_panel.confirm_delete_one = None;
                                     }
                                     let q_resp = ui_kit::compact_text_input(
                                         ui, Some(egui::Id::new("comments_panel_search_query")),
@@ -2824,6 +2854,8 @@ impl SheetApp {
                                         tr("搜索批注内容、作者或单元格…", "Search comment text, author, or cell…"),
                                     );
                                     if q_resp.changed() {
+                                        self.comments_panel.confirm_batch_delete.clear();
+                                        self.comments_panel.confirm_delete_one = None;
                                         ctx.request_repaint();
                                     }
                                 },
@@ -2847,7 +2879,7 @@ impl SheetApp {
                                 }
                                 if resp.clicked() {
                                     self.comments_panel.status_filter = st;
-                                    self.comments_panel.confirm_batch_delete = false;
+                                    self.comments_panel.confirm_batch_delete.clear();
                                     self.comments_panel.confirm_delete_one = None;
                                 }
                             }
@@ -2875,6 +2907,14 @@ impl SheetApp {
                         if !edit_blocked && filtered_len > 0 {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                // 同一帧更换了筛选条件时，两个批量命令都须等待新命中集。
+                                if self.comments_panel.scope_all_sheets != scope_all
+                                    || self.comments_panel.status_filter != cache.filter_sig.0
+                                    || self.comments_panel.author_filter != cache.filter_sig.1
+                                    || self.comments_panel.query.trim() != cache.filter_sig.2
+                                {
+                                    return;
+                                }
                                 if has_unresolved
                                     && ui_kit::compact_button(ui, tr("批量标已解决", "Resolve All"))
                                     .on_hover_text(tr(
@@ -2893,7 +2933,7 @@ impl SheetApp {
                                         .collect();
                                     actions.push(PanelAction::BatchResolve(all_coords, true));
                                 }
-                                if self.comments_panel.confirm_batch_delete {
+                                if self.comments_panel.confirm_batch_delete.requested().is_some() {
                                     if danger_confirm_btn(
                                         ui,
                                         &if en {
@@ -2902,21 +2942,12 @@ impl SheetApp {
                                             format!("确认删除 {} 条", filtered_len)
                                         },
                                     )
-                                    .clicked()
+                                    .clicked() && ctx.output(|o| o.num_completed_passes == 0)
                                     {
-                                        self.comments_panel.confirm_batch_delete = false;
-                                        let all_coords: Vec<(usize, u32, u32)> = cache
-                                            .filtered_indices
-                                            .iter()
-                                            .map(|&idx| {
-                                                let i = &cache.all_items[idx];
-                                                (i.sheet_idx, i.row, i.col)
-                                            })
-                                            .collect();
-                                        actions.push(PanelAction::BatchDelete(all_coords));
+                                        actions.push(PanelAction::BatchDelete);
                                     }
                                     if ui_kit::compact_button(ui, tr("取消", "Cancel")).clicked() {
-                                        self.comments_panel.confirm_batch_delete = false;
+                                        self.comments_panel.confirm_batch_delete.clear();
                                     }
                                 } else if mini_action_btn(
                                     ui,
@@ -2928,9 +2959,10 @@ impl SheetApp {
                                     "删除当前筛选出的全部批注（单步可撤销）",
                                     "Delete all filtered comments (single undo step)",
                                 ))
-                                .clicked()
+                                .clicked() && !was_confirming
                                 {
-                                    self.comments_panel.confirm_batch_delete = true;
+                                    let target = self.comment_delete_target(&cache);
+                                    self.comments_panel.confirm_batch_delete.request(target);
                                     self.comments_panel.confirm_delete_one = None;
                                 }
                             });
@@ -3252,7 +3284,7 @@ impl SheetApp {
                                     .clicked()
                                     {
                                         self.comments_panel.confirm_delete_one = Some(card_key);
-                                        self.comments_panel.confirm_batch_delete = false;
+                                        self.comments_panel.confirm_batch_delete.clear();
                                     }
                                 }
                             });
@@ -3502,8 +3534,11 @@ impl SheetApp {
                 PanelAction::BatchResolve(coords, res) => {
                     self.batch_set_comments_resolved(&coords, res);
                 }
-                PanelAction::BatchDelete(coords) => {
-                    self.batch_delete_comments(&coords, "批量删除批注");
+                PanelAction::BatchDelete => {
+                    let target = self.comment_delete_target(&self.comments_panel.cache);
+                    if self.comments_panel.confirm_batch_delete.take_matching(&target) {
+                        self.batch_delete_comments(&target.coords, "批量删除批注");
+                    }
                 }
             }
         }
@@ -3893,6 +3928,187 @@ mod ux_safety_onboarding_tests {
         app.wb.sheet_mut(0).protection.as_mut().unwrap().perms.edit_objects = true;
         assert!(app.set_comment_cell(0, 0, 1, "allowed note", None, false).unwrap());
         assert_eq!(app.wb.sheet(0).notes.get(&k1).unwrap().text, "allowed note");
+    }
+
+    #[test]
+    fn batch_delete_requires_the_same_sheet_filter_and_comment_set() {
+        use crate::audit_history_tests::{open, save};
+        use egui::{Event, Key, Modifiers};
+
+        let env = crate::test_env::TestEnv::new("comments-panel-confirm");
+        env.sc("SC_AUTO_SHARE", "0");
+        let path = env.path("comments.xlsx");
+        let key = CellRef::new(0, 0);
+        let owner = CellRef::new(0, 1);
+        let mut book = sheetcore::Workbook::new_blank();
+        book.sheets.push(Sheet::new("Second"));
+        for (i, text) in ["alpha", "beta"].iter().enumerate() {
+            let sh = book.sheet_mut(i);
+            sh.notes.insert(key, Note { r: 0, c: 0, author: "A".into(), text: (*text).into() });
+            sh.notes_dirty = true;
+        }
+        // 同一合并范围中，A1 只有传统批注，B1 另有独立会话和对应的旧版摘要。
+        let thread = ThreadedComment {
+            r: 0, c: 1, resolved: false,
+            entries: vec![ThreadEntry {
+                id: new_ooxml_guid(), author: "B".into(),
+                timestamp: "2026-08-10T09:00:00Z".into(), text: "invoice".into(),
+            }],
+        };
+        let sh = book.sheet_mut(1);
+        sh.notes.insert(owner, thread.summary_note());
+        sh.threads.insert(owner, thread);
+        sh.threads_dirty = true;
+        sh.merges.push((0, 0, 0, 1));
+        sh.merges_dirty = true;
+        sheetcore::xlsx::save_atomic(&path, &book).unwrap();
+        let mut app = open(&path, "测试");
+        app.app.autosave = false;
+        app.app.prefs.autorecover = false;
+        app.app.prefs.backup_enabled = false;
+        app.app.prefs.name_onboarded = true;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::install_fonts(&ctx);
+        let draw = |a: &mut SheetApp, events: Vec<Event>| {
+            let modifiers = events.iter().find_map(|e| match e {
+                Event::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            }).unwrap_or_default();
+            let mut frame = eframe::Frame::_new_kittest();
+            ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1520., 860.))),
+                events, modifiers, ..Default::default()
+            }, |ctx| eframe::App::update(a, ctx, &mut frame))
+        };
+        let click = |a: &mut SheetApp, text: &str| {
+            for _ in 0..4 { let _ = draw(a, vec![]); }
+            let out = draw(a, vec![]);
+            let pos = out.platform_output.accesskit_update.unwrap().nodes.iter()
+                .find_map(|(_, n)| (n.label() == Some(text)).then(|| n.bounds()).flatten())
+                .map(|b| egui::pos2((b.x0 + b.x1) as f32 / 2., (b.y0 + b.y1) as f32 / 2.))
+                .unwrap_or_else(|| panic!("找不到批注按钮 {text}"));
+            let _ = draw(a, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = draw(a, vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: Modifiers::NONE,
+                }]);
+            }
+        };
+        let confirming = |a: &SheetApp| a.comments_panel.confirm_batch_delete.requested().is_some();
+        for _ in 0..4 { let _ = draw(&mut app, vec![]); }
+        app.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::Comments);
+        for _ in 0..16 { let _ = draw(&mut app, vec![]); }
+        click(&mut app, "批量删除");
+        assert!(confirming(&app));
+        for key in [Key::PageDown, Key::PageUp] {
+            for pressed in [true, false] {
+                let _ = draw(&mut app, vec![Event::Key {
+                    key, physical_key: None, pressed, repeat: false,
+                    modifiers: Modifiers { ctrl: true, command: true, ..Default::default() },
+                }]);
+            }
+            assert_eq!(app.sheet_idx, usize::from(key == Key::PageDown));
+            assert!(!confirming(&app));
+        }
+        click(&mut app, "全工作簿");
+        app.comments_panel.query = "alpha".into();
+        click(&mut app, "批量删除");
+        assert!(confirming(&app));
+        click(&mut app, "清空");
+        assert!(app.comments_panel.query.is_empty() && !confirming(&app));
+        app.comments_panel.query = "alpha".into();
+        click(&mut app, "批量删除");
+        assert!(confirming(&app));
+        // 更换为等量记录、改回旧条件、原坐标同样命中新内容均须重新确认。
+        for query in ["beta", "alpha"] {
+            app.comments_panel.query = query.into();
+            let _ = draw(&mut app, vec![]);
+            assert!(!confirming(&app));
+        }
+        click(&mut app, "批量删除");
+        assert!(confirming(&app));
+        app.wb.sheet_mut(0).notes.get_mut(&key).unwrap().text = "alpha 2".into();
+        let _ = draw(&mut app, vec![]);
+        assert!(!confirming(&app));
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert_eq!(app.wb.sheet(1).notes[&key].text, "beta");
+        click(&mut app, "批量删除");
+        click(&mut app, "取消");
+        assert!(!confirming(&app));
+        assert_eq!(app.wb.sheet(0).notes[&key].text, "alpha 2");
+        click(&mut app, "批量删除");
+        click(&mut app, "确认删除 1 条");
+        assert!(!confirming(&app));
+        assert_eq!(app.undo.depth(), (1, 0));
+        assert!(app.wb.sheet(0).notes.is_empty());
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(0).notes[&key].text, "alpha 2");
+        assert!(app.apply_undo(true));
+        save(&mut app);
+        let reopened = sheetcore::xlsx::load(&path).unwrap();
+        assert!(reopened.sheet(0).notes.is_empty());
+        assert_eq!(reopened.sheet(1).notes[&key].text, "beta");
+        let original = reopened.sheet(1).threads[&owner].clone();
+        assert_eq!(original.entries[0].text, "invoice");
+        assert!(!original.resolved);
+        let check_anchor = |sh: &Sheet| {
+            assert_eq!(sh.merge_at(0, 1), Some((0, 0, 0, 1)));
+            assert_eq!(sh.notes[&key].text, "beta");
+            assert!(!sh.threads.contains_key(&key), "A1 不能被升级成会话");
+        };
+        let check_thread = |sh: &Sheet, resolved: bool| {
+            check_anchor(sh);
+            let mut expected = original.clone();
+            expected.resolved = resolved;
+            assert_eq!(sh.threads[&owner], expected);
+            assert_eq!(sh.notes[&owner], expected.summary_note());
+        };
+        let check_filtered = |a: &SheetApp, resolved: bool| {
+            let cache = &a.comments_panel.cache;
+            assert_eq!(cache.filtered_indices.len(), 1);
+            let card = &cache.all_items[cache.filtered_indices[0]];
+            assert_eq!((card.sheet_idx, card.row, card.col), (1, 0, 1));
+            assert!(card.is_thread);
+            assert_eq!(card.resolved, resolved);
+        };
+        check_thread(reopened.sheet(1), false);
+        app.comments_panel.query = "invoice".into();
+        let _ = draw(&mut app, vec![]);
+        check_filtered(&app, false);
+        click(&mut app, "批量标已解决");
+        let _ = draw(&mut app, vec![]);
+        check_thread(app.wb.sheet(1), true);
+        check_filtered(&app, true);
+        assert_eq!(app.undo.depth(), (2, 0));
+        click(&mut app, "重开");
+        let _ = draw(&mut app, vec![]);
+        check_thread(app.wb.sheet(1), false);
+        check_filtered(&app, false);
+        assert_eq!(app.undo.depth(), (3, 0));
+        click(&mut app, "批量删除");
+        let target = app.comments_panel.confirm_batch_delete.requested().unwrap();
+        assert_eq!(target.coords, [(1, 0, 1)]);
+        check_thread(app.wb.sheet(1), false);
+        click(&mut app, "确认删除 1 条");
+        let _ = draw(&mut app, vec![]);
+        assert!(!confirming(&app));
+        assert!(app.comments_panel.cache.filtered_indices.is_empty());
+        assert_eq!(app.undo.depth(), (4, 0));
+        let check_deleted = |sh: &Sheet| {
+            check_anchor(sh);
+            assert!(!sh.notes.contains_key(&owner));
+            assert!(!sh.threads.contains_key(&owner));
+        };
+        check_deleted(app.wb.sheet(1));
+        assert!(app.apply_undo(false));
+        check_thread(app.wb.sheet(1), false);
+        assert!(app.apply_undo(true));
+        check_deleted(app.wb.sheet(1));
+        save(&mut app);
+        let saved = sheetcore::xlsx::load(&path).unwrap();
+        assert!(saved.sheet(0).notes.is_empty());
+        check_deleted(saved.sheet(1));
     }
 
     #[test]

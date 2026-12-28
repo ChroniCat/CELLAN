@@ -5418,9 +5418,8 @@ pub fn plan_text_to_columns(
             if c >= 16_384 {
                 break;
             }
-            let occupied = sheet
-                .get_view(dr, c)
-                .is_some_and(|x| x.value().with_display_str(|s| !s.is_empty()));
+            // A formula with an empty result still owns its destination.
+            let occupied = sheet.get_view(dr, c).is_some_and(|cell| !cell.is_blank());
             if occupied {
                 report.overwritten += 1;
             }

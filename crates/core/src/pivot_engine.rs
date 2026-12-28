@@ -15808,16 +15808,107 @@ pub fn build_rect_changed_coords_fast(
     coords
 }
 
+/// The pages and journals a prepared report can replace. All handles are shared
+/// or scalar. A note, view change or save receipt is not a new report input.
+pub struct PivotWritebackBase {
+    cells: crate::store::CellVersion,
+    styles: crate::store::CellVersion,
+    display: u64,
+    row_styles: crate::layout::AxisStyles,
+    col_styles: crate::layout::AxisStyles,
+    cleared: crate::model::CellJournal,
+    style_edits: crate::model::CellJournal,
+    merges: u64,
+    widths: u64,
+    rich: u64,
+    vm: u64,
+    spilled: crate::model::CellSet<crate::CellRef>,
+    declarations: crate::model::CellSet<crate::CellRef>,
+    spill_shapes: u64,
+}
+
+impl PivotWritebackBase {
+    pub fn capture(sheet: &Sheet) -> Self {
+        Self {
+            cells: sheet.cell_version().clone(),
+            styles: sheet.styles.version().clone(),
+            display: sheet.display_style_revision(),
+            row_styles: sheet.row_styles.clone(),
+            col_styles: sheet.col_styles.clone(),
+            cleared: sheet.cleared.clone(),
+            style_edits: sheet.style_edits.clone(),
+            merges: sheet.merges_revision(),
+            widths: sheet.cols.revision(),
+            rich: sheet.rich.revision(),
+            vm: sheet.rich_vm.revision(),
+            spilled: sheet.spilled.clone(),
+            declarations: sheet.declared_dynamic_formulas.clone(),
+            spill_shapes: sheet.spill_shapes.revision(),
+        }
+    }
+
+    pub fn matches(&self, sheet: &Sheet) -> bool {
+        &self.cells == sheet.cell_version()
+            && &self.styles == sheet.styles.version()
+            && self.display == sheet.display_style_revision()
+            && self.row_styles.ptr_eq(&sheet.row_styles)
+            && self.col_styles.ptr_eq(&sheet.col_styles)
+            && self.cleared.ptr_eq(&sheet.cleared)
+            && self.style_edits.ptr_eq(&sheet.style_edits)
+            && self.merges == sheet.merges_revision()
+            && self.widths == sheet.cols.revision()
+            && self.rich == sheet.rich.revision()
+            && self.vm == sheet.rich_vm.revision()
+            && self.spilled.ptr_eq(&sheet.spilled)
+            && self.declarations.ptr_eq(&sheet.declared_dynamic_formulas)
+            && self.spill_shapes == sheet.spill_shapes.revision()
+    }
+}
+
 impl crate::model::Workbook {
-    /// 采用后台预构建的透视表目标工作表与样式表，返回被替换的旧工作表（供调用方后台释放）。
+    /// Install the fields written by clear_cells_rect and write_table_styled
+    /// after checking PivotWritebackBase. Keep the live sheet's notes, threads,
+    /// objects, view, source parts and unrelated dirty flags. Return retired
+    /// pages in the worker snapshot for disposal off the UI thread.
     pub fn adopt_prepared_pivot_sheet(
         &mut self,
         target_sheet: usize,
-        target_after: Sheet,
+        mut target_after: Sheet,
         styles_after: StyleTable,
     ) -> Sheet {
+        use std::mem::swap;
+        let live = &mut self.sheets[target_sheet];
         self.styles = styles_after;
-        std::mem::replace(&mut self.sheets[target_sheet], target_after)
+        swap(&mut live.cells, &mut target_after.cells);
+        swap(&mut live.cleared, &mut target_after.cleared);
+        swap(&mut live.formula_revision, &mut target_after.formula_revision);
+        swap(&mut live.spilled, &mut target_after.spilled);
+        swap(&mut live.spill_shapes, &mut target_after.spill_shapes);
+        swap(&mut live.declared_dynamic_formulas, &mut target_after.declared_dynamic_formulas);
+        live.spill_tail_overwritten |= target_after.spill_tail_overwritten;
+        live.removed_spill_requires_recalc.merge(target_after.removed_spill_requires_recalc);
+        swap(&mut live.styles, &mut target_after.styles);
+        swap(&mut live.style_edits, &mut target_after.style_edits);
+        swap(&mut live.display_style_revision, &mut target_after.display_style_revision);
+        live.edited = true;
+        live.styles_dirty = true;
+        if live.rich.revision() != target_after.rich.revision() {
+            swap(&mut live.rich, &mut target_after.rich);
+            live.rich_dirty = true;
+        }
+        if live.rich_vm.revision() != target_after.rich_vm.revision() {
+            swap(&mut live.rich_vm, &mut target_after.rich_vm);
+            swap(&mut live.overwritten_vm, &mut target_after.overwritten_vm);
+        }
+        if live.merges_revision() != target_after.merges_revision() {
+            swap(&mut live.merges, &mut target_after.merges);
+            live.merges_dirty = true;
+        }
+        if live.cols.revision() != target_after.cols.revision() {
+            swap(&mut live.cols, &mut target_after.cols);
+            live.layout_dirty = true;
+        }
+        target_after
     }
 
     /// 清除旧透视表占用的单元格与样式并写入新透视报表，统一封装目标表与样式表的协同变更。

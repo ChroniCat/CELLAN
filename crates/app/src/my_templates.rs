@@ -189,13 +189,9 @@ impl MyTemplates {
         let job = move || {
             run_change(&dir, &tx, |dir| {
                 let SaveRequest { name, replace } = request;
-                let saved = store::save_workbook(dir, &book, &name, replace);
+                let saved = store::save_workbook(dir, &book, &name, &replace);
                 crate::recalc_sched::drop_large_workbook_and_collect(book);
-                Some(match saved {
-                    Ok(()) if is_en() => (format!("Saved as template \"{name}\""), ToastLevel::Success),
-                    Ok(()) => (format!("已存为模板「{name}」，可在首页的模板库找到"), ToastLevel::Success),
-                    Err(reason) => (format!("{}{reason}", pick("未存为模板：", "Template not saved: ")), ToastLevel::Warn),
-                })
+                Some(save_message(&name, saved))
             });
             wake.request_repaint();
         };
@@ -269,6 +265,23 @@ fn run_change(
         let _ = tx.send(Msg::Toast(text, level));
     }
     let _ = tx.send(Msg::Listed(store::list(dir)));
+}
+
+fn save_message(name: &str, result: Result<store::TemplateSave, String>) -> (String, ToastLevel) {
+    match result {
+        Ok(store::TemplateSave::Complete) if is_en() => (format!("Saved as template \"{name}\""), ToastLevel::Success),
+        Ok(store::TemplateSave::Complete) => (format!("已存为模板「{name}」，可在首页的模板库找到"), ToastLevel::Success),
+        Ok(store::TemplateSave::Partial { written, unremoved }) => {
+            let names = unremoved.join(pick("、", ", "));
+            let message = if is_en() {
+                format!("Saved {written}. Could not remove these other templates. Check {names}.")
+            } else {
+                format!("已写入「{written}」。以下同名模板未能清理，请核对「{names}」。")
+            };
+            (message, ToastLevel::Warn)
+        }
+        Err(reason) => (format!("{}{reason}", pick("未存为模板：", "Template not saved: ")), ToastLevel::Warn),
+    }
 }
 
 fn added_message(added: &[String], failed: &[String]) -> (String, ToastLevel) {

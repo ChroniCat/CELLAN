@@ -1727,6 +1727,9 @@ fn render_crash_recovery_tab(
     body_h: f32,
     actions: &mut Vec<BackupCenterAction>,
 ) {
+    if ui_state.confirm_clear_all_crash.requested().is_some_and(|shown| shown != &view.crash_drafts) {
+        ui_state.confirm_clear_all_crash.clear();
+    }
     if view.crash_drafts.is_empty() {
         ui_kit::dialog_card_frame(pal).show(ui, |ui| {
             ui.set_width((ui.available_width() - 2.0).max(200.0));
@@ -1810,7 +1813,7 @@ fn render_crash_recovery_tab(
                 "检测到 {} 份异常退出前未保存的文档草稿，恢复后将以新标签页打开，不会覆盖原文件。", "Found {} unsaved drafts. Each opens in a new tab and leaves the original unchanged.",
                 view.crash_drafts.len()
             );
-            let btn_reserve = if ui_state.confirm_clear_all_crash {
+            let btn_reserve = if ui_state.confirm_clear_all_crash.requested().is_some() {
                 172.0
             } else {
                 116.0
@@ -1833,7 +1836,7 @@ fn render_crash_recovery_tab(
                         },
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        render_clear_all_crash_controls(ui, ui_state, actions);
+                        render_clear_all_crash_controls(ui, view, ui_state, actions);
                     });
                 });
             } else {
@@ -1847,7 +1850,7 @@ fn render_crash_recovery_tab(
                 );
                 ui.add_space(tokens::space::XS);
                 ui.horizontal_wrapped(|ui| {
-                    render_clear_all_crash_controls(ui, ui_state, actions);
+                    render_clear_all_crash_controls(ui, view, ui_state, actions);
                 });
             }
         });
@@ -2099,21 +2102,24 @@ fn render_crash_draft_card(
 
 fn render_clear_all_crash_controls(
     ui: &mut egui::Ui,
+    view: &BackupCenterView,
     ui_state: &mut BackupCenterUiState,
     actions: &mut Vec<BackupCenterAction>,
 ) {
-    if ui_state.confirm_clear_all_crash {
+    if ui_state.confirm_clear_all_crash.requested().is_some() {
         if ui_kit::compact_button(ui, crate::i18n::pick("取消", "Cancel")).clicked() {
-            ui_state.confirm_clear_all_crash = false;
+            ui_state.confirm_clear_all_crash.clear();
         }
-        if ui_kit::compact_danger_button(ui, crate::i18n::pick("确认清空全部", "Confirm delete all")).clicked() {
-            ui_state.confirm_clear_all_crash = false;
+        if ui_kit::compact_danger_button(ui, crate::i18n::pick("确认清空全部", "Confirm delete all")).clicked()
+            && ui.ctx().output(|o| o.num_completed_passes == 0)
+            && ui_state.confirm_clear_all_crash.take_matching(&view.crash_drafts)
+        {
             ui_state.confirm_delete_crash = None;
-            actions.push(BackupCenterAction::ClearAllCrashDrafts);
+            actions.push(BackupCenterAction::ClearAllCrashDrafts(view.crash_drafts.clone()));
         }
     } else if ui_kit::compact_danger_button(ui, crate::i18n::pick("清空全部草稿", "Delete all drafts")).clicked() {
         ui_state.clear_confirmations();
-        ui_state.confirm_clear_all_crash = true;
+        ui_state.confirm_clear_all_crash.request(view.crash_drafts.clone());
     }
 }
 

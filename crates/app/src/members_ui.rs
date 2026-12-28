@@ -6,17 +6,19 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use crate::doc_session::DetectedHost;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, FontId, Key, Rect, Sense, Stroke, Vec2};
 use sheetcore::model::{Workbook, cell_name};
 
-use crate::{dlg_section, local_ip_hint, session_lock, theme, ui_icons, ui_kit};
+use crate::{confirmation::PendingConfirmation, dlg_section, local_ip_hint, session_lock, theme, ui_icons, ui_kit};
 
 /// 协作面板后台探测状态缓存（避免在主线程每帧做 SMB / `.lock` 磁盘 IO）。
 pub(crate) struct CollabUiProbeState<'a> {
-    pub(crate) cache: &'a mut Option<(Instant, Option<String>, bool, bool)>,
-    pub(crate) rx: &'a mut Option<Receiver<(Option<PathBuf>, Option<String>, bool, bool)>>,
+    pub(crate) cache: &'a mut Option<(Instant, Option<Arc<DetectedHost>>, bool, bool)>,
+    pub(crate) rx: &'a mut Option<Receiver<(Option<PathBuf>, Option<Arc<DetectedHost>>, bool, bool)>>,
     pub(crate) probe_path: &'a mut Option<PathBuf>,
 }
 
@@ -55,14 +57,18 @@ pub(crate) fn poll_collab_ui_probe(
         .map(|(t, _, _, _)| t.elapsed().as_secs() >= 2)
         .unwrap_or(true);
     if cache_stale && probe.rx.is_none() {
-        let host_hint = hosting.then(|| format!("{}:{}", local_ip_hint(), active_net_port));
+        let host_hint = hosting.then(|| Arc::new(DetectedHost {
+            addr: format!("{}:{}", local_ip_hint(), active_net_port),
+            session: String::new(),
+        }));
         if let Some(path) = wb_path.cloned() {
             // 将每 2 秒一次的 `.lock`/共享目录/SMB 网络路径探测移到后台线程，避免打开协作面板时阻塞打字
             let (tx, rx) = mpsc::channel();
             *probe.rx = Some(rx);
             let wake = ctx.clone();
             crate::bg_gate::spawn_named("cellan-members-ui", move || {
-                let lock_host = host_hint.or_else(|| session_lock::read(&path).map(|i| i.host));
+                let lock_host = host_hint.or_else(|| session_lock::read(&path)
+                    .map(|i| Arc::new(DetectedHost { addr: i.host, session: i.session })));
                 let marked = session_lock::is_dir_marked_shared(&path);
                 let auto_net = session_lock::is_network_path(&path);
                 let _ = tx.send((Some(path), lock_host, marked, auto_net));
@@ -76,7 +82,7 @@ pub(crate) fn poll_collab_ui_probe(
         .cache
         .clone()
         .unwrap_or((Instant::now(), None, false, false));
-    (cached_lock_host, marked, auto_net)
+    (cached_lock_host.map(|host| host.addr.clone()), marked, auto_net)
 }
 
 /// 在线协作成员列表项快照。
@@ -137,8 +143,35 @@ pub(crate) fn build_peer_rows(
         .collect()
 }
 
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct MemberSource {
+    pub(crate) doc_uid: u64,
+    pub(crate) edits: u64,
+    pub(crate) instance: u64,
+    pub(crate) session: u64,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) expected_room: Option<String>,
+    /// 同一地址重新主持也会分配新的 Net 句柄。
+    pub(crate) host_handle: Option<u64>,
+}
+
+#[derive(Clone, PartialEq)]
+enum MemberConfirmation {
+    Stop { doc_uid: u64, handle: u64 },
+    DiscardAndJoin { source: MemberSource, addr: String },
+}
+
+fn confirmation_id() -> egui::Id {
+    egui::Id::new("members_panel_confirmation")
+}
+
+pub(crate) fn clear_confirmation(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<PendingConfirmation<MemberConfirmation>>(confirmation_id()));
+}
+
 /// 成员协作窗口的最小渲染上下文。
 pub(crate) struct MembersWindowCtx<'a> {
+    pub(crate) source: MemberSource,
     pub(crate) open: &'a mut bool,
     pub(crate) my_name: String,
     pub(crate) join_addr: &'a mut String,
@@ -336,6 +369,7 @@ pub(crate) fn show(
 ) -> Vec<MembersUiAction> {
     let mut actions = Vec::new();
     if !*state.open {
+        clear_confirmation(ctx);
         return actions;
     }
 
@@ -364,8 +398,6 @@ pub(crate) fn show(
 
     let copied_id = egui::Id::new("share_panel_copied_at");
     let folder_opts_id = egui::Id::new("share_panel_folder_opts_open");
-    let confirm_stop_id = egui::Id::new("share_panel_confirm_stop_host");
-    let confirm_discard_id = egui::Id::new("members_discard_join_confirm");
     let edit_name_open_id = egui::Id::new("share_panel_edit_name_open");
     let edit_name_buf_id = egui::Id::new("share_panel_edit_name_buf");
     let edit_name_err_id = egui::Id::new("share_panel_edit_name_err");
@@ -379,24 +411,25 @@ pub(crate) fn show(
         ctx.request_repaint_after(Duration::from_secs_f64(rem));
     }
     let mut folder_opts_open = ctx.data(|d| d.get_temp::<bool>(folder_opts_id).unwrap_or(false));
-    let confirm_stop = if state.connected && state.hosting {
-        ctx.data(|d| d.get_temp::<bool>(confirm_stop_id).unwrap_or(false))
+    let target = if state.connected && state.hosting {
+        state.source.host_handle.map(|handle| MemberConfirmation::Stop {
+            doc_uid: state.source.doc_uid, handle,
+        })
+    } else if !state.connected && !state.show_home_join_card && state.has_unsaved_local_edits {
+        state.detected_host_addr.as_deref().map(str::trim).filter(|addr| !addr.is_empty())
+            .map(|addr| MemberConfirmation::DiscardAndJoin {
+                source: state.source.clone(), addr: addr.to_owned(),
+            })
     } else {
-        ctx.data_mut(|d| d.remove_temp::<bool>(confirm_stop_id));
-        false
+        None
     };
-    let detected_host_active = !state.connected
-        && !state.show_home_join_card
-        && state
-            .detected_host_addr
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-    let confirm_discard = if detected_host_active && state.has_unsaved_local_edits {
-        ctx.data(|d| d.get_temp::<bool>(confirm_discard_id).unwrap_or(false))
-    } else {
-        ctx.data_mut(|d| d.remove_temp::<bool>(confirm_discard_id));
-        false
-    };
+    let mut pending = ctx.data_mut(|d| d.remove_temp::<PendingConfirmation<MemberConfirmation>>(confirmation_id()))
+        .unwrap_or_default();
+    let stale = pending.requested().is_some() && pending.requested() != target.as_ref();
+    if stale {
+        pending.clear();
+    }
+    let confirming = pending.requested().is_some();
 
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
@@ -726,7 +759,7 @@ pub(crate) fn show(
                                     )
                                     .clicked()
                                     {
-                                        ctx.data_mut(|d| d.insert_temp(confirm_discard_id, false));
+                                        pending.clear();
                                         do_save_copy_and_join = Some(host_addr.to_string());
                                     }
                                     if ui_kit::secondary_button(
@@ -735,21 +768,22 @@ pub(crate) fn show(
                                     )
                                     .clicked()
                                     {
-                                        ctx.data_mut(|d| d.insert_temp(confirm_discard_id, false));
+                                        pending.clear();
                                         do_save_as_copy = true;
                                     }
-                                    if !confirm_discard
+                                    if !confirming
                                         && ui_kit::danger_button(
                                             ui,
                                             tr("放弃本地改动并加入", "Discard & Join"),
                                             false,
                                         )
-                                        .clicked()
+                                        .clicked() && !stale
+                                        && let Some(current) = &target
                                     {
-                                        ctx.data_mut(|d| d.insert_temp(confirm_discard_id, true));
+                                        pending.request(current.clone());
                                     }
                                 });
-                                if confirm_discard {
+                                if confirming {
                                     ui.add_space(6.0);
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
@@ -765,19 +799,15 @@ pub(crate) fn show(
                                             tr("确认放弃并加入", "Confirm Discard & Join"),
                                             true,
                                         )
-                                        .clicked()
+                                        .clicked() && ctx.output(|o| o.num_completed_passes == 0)
+                                            && target.as_ref().is_some_and(|t| pending.take_matching(t))
                                         {
-                                            ctx.data_mut(|d| {
-                                                d.insert_temp(confirm_discard_id, false)
-                                            });
                                             do_discard_and_join = Some(host_addr.to_string());
                                         }
                                         if ui_kit::secondary_button(ui, tr("取消", "Cancel"))
                                             .clicked()
                                         {
-                                            ctx.data_mut(|d| {
-                                                d.insert_temp(confirm_discard_id, false)
-                                            });
+                                            pending.clear();
                                         }
                                     });
                                 }
@@ -1534,14 +1564,20 @@ pub(crate) fn show(
                 }
 
                 ui_kit::footer(ui, |ui| {
+                    if stale {
+                        // 原确认按钮的松开事件也不能落到下一间房的同位置操作上。
+                        ui.disable();
+                        ctx.request_repaint();
+                    }
                     if state.hosting {
-                        if confirm_stop {
+                        if confirming {
                             if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
-                                ctx.data_mut(|d| d.insert_temp(confirm_stop_id, false));
+                                pending.clear();
                             }
                             if ui_kit::danger_button(ui, tr("确认停止共享", "Confirm Stop"), true).clicked()
+                                && ctx.output(|o| o.num_completed_passes == 0)
+                                && target.as_ref().is_some_and(|t| pending.take_matching(t))
                             {
-                                ctx.data_mut(|d| d.insert_temp(confirm_stop_id, false));
                                 do_leave = true;
                             }
                             ui.label(
@@ -1553,8 +1589,10 @@ pub(crate) fn show(
                                 .color(pal.err_fg),
                             );
                         } else {
-                            if ui_kit::danger_button(ui, tr("停止共享", "Stop Sharing"), false).clicked() {
-                                ctx.data_mut(|d| d.insert_temp(confirm_stop_id, true));
+                            if ui_kit::danger_button(ui, tr("停止共享", "Stop Sharing"), false).clicked()
+                                && !stale && let Some(current) = &target
+                            {
+                                pending.request(current.clone());
                             }
                             if ui_kit::secondary_button(ui, tr("放行防火墙", "Allow Firewall"))
                                 .on_hover_text(tr(
@@ -1647,14 +1685,14 @@ pub(crate) fn show(
     }
     if !open {
         ctx.data_mut(|d| {
-            d.insert_temp(confirm_stop_id, false);
-            d.insert_temp(confirm_discard_id, false);
             d.insert_temp(edit_name_open_id, false);
         });
         if state.home_joining {
             actions.push(MembersUiAction::ClosedWhileHomeJoining);
         }
         *state.open = false;
+    } else if pending.requested().is_some() {
+        ctx.data_mut(|d| d.insert_temp(confirmation_id(), pending));
     }
     if open && let Some(addr) = do_join_detected_clean {
         actions.push(MembersUiAction::JoinDetectedHostClean(addr));
@@ -1701,6 +1739,180 @@ mod tests {
     use super::*;
 
     #[test]
+    fn confirmation_requires_the_same_host_session_or_dirty_join_source() {
+        let _env = crate::test_env::TestEnv::new("members-confirmation");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        ctx.enable_accesskit();
+        let mut state = MembersWindowCtx {
+            source: MemberSource { doc_uid: 1, host_handle: Some(71), ..Default::default() },
+            open: &mut true,
+            my_name: "Alice".into(),
+            join_addr: &mut String::new(),
+            join_password: &mut String::new(),
+            room_password: &mut String::new(),
+            auto_share: &mut false,
+            has_file_path: true,
+            hosting: true,
+            connected: true,
+            show_home_join_card: false,
+            home_joining: false,
+            marked: false,
+            auto_net: false,
+            host_addr: Some("127.0.0.1:7878".into()),
+            share_secret: String::new(),
+            current_doc_name: "同名.xlsx".into(),
+            remote_doc_name: String::new(),
+            join_err: String::new(),
+            protocol_notice: None,
+            peers: Vec::new(),
+            detected_host_addr: None,
+            detected_host_user: None,
+            detected_host_reason: None,
+            has_unsaved_local_edits: false,
+        };
+        let draw = |s: &mut MembersWindowCtx<'_>, events| {
+            let mut actions = vec![];
+            let out = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280., 980.))),
+                events, ..Default::default()
+            }, |ctx| actions.extend(show(ctx, s)));
+            (out, actions)
+        };
+        let click = |s: &mut MembersWindowCtx<'_>, text: &str| {
+            for _ in 0..4 { let _ = draw(s, vec![]); }
+            let (out, _) = draw(s, vec![]);
+            let pos = out.platform_output.accesskit_update.unwrap().nodes.iter()
+                .find_map(|(_, n)| (n.label() == Some(text)).then(|| n.bounds()).flatten())
+                .map(|b| egui::pos2((b.x0 + b.x1) as f32 / 2., (b.y0 + b.y1) as f32 / 2.))
+                .unwrap_or_else(|| panic!("找不到成员面板按钮 {text}"));
+            let _ = draw(s, vec![egui::Event::PointerMoved(pos)]);
+            let mut actions = vec![];
+            for pressed in [true, false] {
+                actions.extend(draw(s, vec![egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                }]).1);
+            }
+            actions
+        };
+        let requested = || ctx.data(|d| d.get_temp::<PendingConfirmation<MemberConfirmation>>(confirmation_id()))
+            .is_some_and(|p| p.requested().is_some());
+        for change in ["tab", "room", "close", "cancel"] {
+            assert!(click(&mut state, "停止共享").is_empty());
+            assert!(requested());
+            match change {
+                "tab" => state.source.doc_uid = 2,
+                "room" => state.source.host_handle = Some(72),
+                "close" => *state.open = false,
+                _ => assert!(click(&mut state, "取消").is_empty()),
+            }
+            assert!(draw(&mut state, vec![]).1.is_empty());
+            *state.open = true;
+            state.source.doc_uid = 1;
+            state.source.host_handle = Some(71);
+            assert!(draw(&mut state, vec![]).1.is_empty());
+            assert!(!requested(), "{change} 后切回旧对象不能恢复批准");
+        }
+        assert!(click(&mut state, "停止共享").is_empty());
+        state.source.edits += 1; // 普通改格不改变要停止的房间。
+        assert_eq!(click(&mut state, "确认停止共享"), [MembersUiAction::LeaveSession]);
+        assert!(!requested());
+
+        state.hosting = false;
+        state.connected = false;
+        state.source.host_handle = None;
+        state.detected_host_addr = Some("127.0.0.1:7878".into());
+        state.has_unsaved_local_edits = true;
+        for change in ["edits", "tab", "room", "addr"] {
+            let _ = click(&mut state, "放弃本地改动并加入");
+            assert!(requested());
+            match change {
+                "edits" => state.source.edits += 1,
+                "tab" => state.source.doc_uid += 1,
+                "room" => state.source.expected_room = Some("new-room".into()),
+                _ => state.detected_host_addr = Some("127.0.0.1:7879".into()),
+            }
+            let (_, actions) = draw(&mut state, vec![]);
+            assert!(!actions.iter().any(|a| matches!(a, MembersUiAction::DiscardLocalAndJoinDetectedHost(_))));
+            assert!(!requested(), "{change} 后未撤回原确认");
+        }
+        let _ = click(&mut state, "放弃本地改动并加入");
+        let actions = click(&mut state, "确认放弃并加入");
+        assert_eq!(actions, [MembersUiAction::DiscardLocalAndJoinDetectedHost("127.0.0.1:7879".into())]);
+        assert!(!requested());
+    }
+
+    #[test]
+    fn stopping_sharing_after_collapsing_then_switching_hosts_requires_two_new_clicks() {
+        use crate::SheetApp;
+        use egui::{Event, Pos2, Shape};
+
+        fn find(shape: &Shape, label: &str) -> Option<Pos2> {
+            match shape {
+                Shape::Text(t) if t.galley.text() == label => Some(Rect::from_min_size(t.pos, t.galley.size()).center()),
+                Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+
+        let env = crate::test_env::TestEnv::new("members-host-tabs");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.app.prefs.name_onboarded = true;
+        app.app.autosave = false;
+        app.app.prefs.autorecover = false;
+        app.app.prefs.backup_enabled = false;
+        app.start_host();
+        let first = app.net.as_ref().unwrap().handle_id();
+        app.open_in_new_tab(Default::default());
+        app.start_host();
+        let second = app.net.as_ref().unwrap().handle_id();
+        assert_ne!(first, second);
+        app.switch_tab(0);
+        app.dialogs.collab_chart_app.members_open = true;
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut time = 0.0;
+        let mut draw = |a: &mut SheetApp, events| {
+            time += 0.05;
+            ctx.run(egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 760.))),
+                events, ..Default::default()
+            }, |ctx| eframe::App::update(a, ctx, &mut frame))
+        };
+        let mut click = |a: &mut SheetApp, label: &str| {
+            for _ in 0..3 { let _ = draw(a, vec![]); }
+            let out = draw(a, vec![]);
+            let pos = out.shapes.iter().find_map(|s| find(&s.shape, label))
+                .unwrap_or_else(|| panic!("未显示 {label}"));
+            let _ = draw(a, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = draw(a, vec![Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        };
+        click(&mut app, "停止共享");
+        assert!(ctx.data(|d| d.get_temp::<PendingConfirmation<MemberConfirmation>>(confirmation_id()))
+            .is_some_and(|p| p.matches(&MemberConfirmation::Stop { doc_uid: app.doc_uid, handle: first })));
+        click(&mut app, "共享中");
+        assert!(!app.dialogs.collab_chart_app.members_open);
+        app.switch_tab(1);
+        click(&mut app, "共享中");
+        click(&mut app, "停止共享");
+        assert_eq!(app.net.as_ref().unwrap().handle_id(), second);
+        click(&mut app, "确认停止共享");
+        assert!(app.net.is_none());
+        app.switch_tab(0);
+        assert_eq!(app.net.as_ref().unwrap().handle_id(), first);
+        app.leave_session();
+    }
+
+    #[test]
     fn join_fields_enter_obeys_mode_address_and_pending_connection() {
         let _env = crate::test_env::TestEnv::new("members-join-fields");
         for (home, connected, pending, blank, focus_code) in [
@@ -1712,6 +1924,7 @@ mod tests {
         ] {
             let ctx = egui::Context::default();
             let mut state = MembersWindowCtx {
+                source: MemberSource::default(),
                 open: &mut true,
                 my_name: "Alice".into(),
                 join_addr: &mut "example.invalid:1234".to_string(),
@@ -1827,6 +2040,7 @@ mod tests {
             emitted = show(
                 ctx,
                 &mut MembersWindowCtx {
+                    source: MemberSource::default(),
                     open: &mut open,
                     my_name: "Alice".into(),
                     join_addr: &mut join_addr,
@@ -1884,6 +2098,7 @@ mod tests {
             emitted = show(
                 ctx,
                 &mut MembersWindowCtx {
+                    source: MemberSource::default(),
                     open: &mut open,
                     my_name: "Alice".into(),
                     join_addr: &mut join_addr,
@@ -1919,6 +2134,7 @@ mod tests {
             emitted = show(
                 ctx,
                 &mut MembersWindowCtx {
+                    source: MemberSource::default(),
                     open: &mut open,
                     my_name: "Alice".into(),
                     join_addr: &mut join_addr,
@@ -1960,6 +2176,7 @@ mod tests {
             emitted = show(
                 ctx,
                 &mut MembersWindowCtx {
+                    source: MemberSource::default(),
                     open: &mut open,
                     my_name: "Alice".into(),
                     join_addr: &mut join_addr,
@@ -2031,6 +2248,7 @@ mod tests {
                 let _ = show(
                     ctx,
                     &mut MembersWindowCtx {
+                        source: MemberSource::default(),
                         open: &mut open,
                         my_name: "张会计".into(),
                         join_addr: &mut join_addr,
@@ -2079,6 +2297,7 @@ mod tests {
                 let _ = show(
                     ctx,
                     &mut MembersWindowCtx {
+                        source: MemberSource::default(),
                         open: &mut open,
                         my_name: "张会计".into(),
                         join_addr: &mut join_addr,
@@ -2140,6 +2359,7 @@ mod tests {
             let _ = show(
                 ctx,
                 &mut MembersWindowCtx {
+                    source: MemberSource::default(),
                     open: &mut open,
                     my_name: "张会计".into(),
                     join_addr: &mut join_addr,
@@ -2177,6 +2397,7 @@ mod tests {
             let _ = show(
                 ctx,
                 &mut MembersWindowCtx {
+                    source: MemberSource::default(),
                     open: &mut open,
                     my_name: "张会计".into(),
                     join_addr: &mut join_addr,

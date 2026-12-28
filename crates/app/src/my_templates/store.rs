@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use sheetcore::model::Workbook;
+use sheetcore::xlsx::SaveTarget;
 
 use crate::doc_io::tabs::{rename_file_no_overwrite, validate_workbook_tab_name};
 use crate::i18n::pick;
@@ -29,7 +30,20 @@ pub(crate) struct Item {
     pub(crate) name: String,
     pub(crate) used_ms: u64,
     pub(crate) preview: Option<Arc<Preview>>,
+    pub(super) version: Option<TemplateVersion>,
 }
+
+/// 只持有后台列目录时的文件身份。列表重新载入即使同名也重新展示替换提示。
+#[derive(Clone, Debug)]
+pub(crate) struct TemplateVersion(Arc<SaveTarget>);
+
+impl PartialEq for TemplateVersion {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for TemplateVersion {}
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Index {
@@ -133,7 +147,9 @@ pub(crate) fn list(dir: &Path) -> Vec<Item> {
         .into_iter()
         .map(|file| {
             let meta = index.items.remove(&file).unwrap_or_default();
-            Item { name: stem(&file).to_owned(), file, used_ms: meta.used_ms, preview: meta.preview.map(Arc::new) }
+            let version = SaveTarget::capture_deferred(&dir.join(&file))
+                .ok().filter(SaveTarget::exists_at_selection).map(|t| TemplateVersion(Arc::new(t)));
+            Item { name: stem(&file).to_owned(), file, used_ms: meta.used_ms, preview: meta.preview.map(Arc::new), version }
         })
         .collect();
     items.sort_by(|a, b| b.used_ms.cmp(&a.used_ms).then_with(|| a.name.cmp(&b.name)));
@@ -287,18 +303,39 @@ fn extension_for(wb: &Workbook) -> &'static str {
     }
 }
 
-/// 把工作簿快照存成模板。`replace` 为假时遇到同名模板会报错，不会覆盖。
-pub(crate) fn save_workbook(dir: &Path, wb: &Workbook, name: &str, replace: bool) -> Result<(), String> {
+#[derive(Debug)]
+pub(crate) enum TemplateSave {
+    Complete,
+    Partial { written: String, unremoved: Vec<String> },
+}
+
+/// 与验证工具一样，只检查现有文件，不截断、不预删。Windows 上有些读者
+/// 允许核对内容，却不共享删除。拒绝已有写入者，读取和版本核对仍交给 SaveTarget。
+fn check_replaceable(path: &Path) -> Result<(), String> {
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    if std::fs::metadata(path).map_err(|e| save_error(e.into()))?.permissions().readonly() {
+        return Err(format!("{file}{}", pick(" 是只读文件，无法替换", " is read-only and cannot be replaced")));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DELETE: u32 = 0x0001_0000;
+        std::fs::File::options().access_mode(DELETE).share_mode(1 | 4).open(path)
+            .map_err(|e| format!("{file}{}{e}", pick(" 被占用或无法替换：", " cannot be replaced: ")))?;
+    }
+    Ok(())
+}
+
+/// 空的授权列表只允许新建。替换时，所有同名文件（包括其他格式）都必须是已展示的版本。
+pub(crate) fn save_workbook(
+    dir: &Path, wb: &Workbook, name: &str, replace: &[TemplateVersion],
+) -> Result<TemplateSave, String> {
     let name = validate_workbook_tab_name(name)?;
     check(wb)?;
     if wb.load_incomplete && wb.biff8_source.is_none() && wb.xlsb_source.is_none() && wb.office_source.is_none() {
         return Err(pick("工作簿内容未能完整读取，不能存为模板", "The workbook was not read completely").into());
     }
     ensure_dir(dir)?;
-    let existing: Vec<String> = files(dir).into_iter().filter(|f| same_name(stem(f), &name)).collect();
-    if !replace && !existing.is_empty() {
-        return Err(pick("已有同名模板", "A template with this name already exists").into());
-    }
     let ext = extension_for(wb);
     let staged = Staged(staging_path(dir, ext));
     if crate::doc_io::save::biff8_unmodeled_loss_prompt(wb, &staged.0).is_some() {
@@ -309,19 +346,51 @@ pub(crate) fn save_workbook(dir: &Path, wb: &Workbook, name: &str, replace: bool
         .into());
     }
     save_clean(wb, &staged.0)?;
-    let file = format!("{name}.{ext}");
+    // 写暂存文件可能耗时。先核对刚才展示的完整集合，再发布第一件。
+    let existing: Vec<String> = files(dir).into_iter().filter(|f| same_name(stem(f), &name)).collect();
+    if replace.is_empty() && !existing.is_empty() {
+        return Err(pick("已有同名模板", "A template with this name already exists").into());
+    }
+    if replace.len() != existing.len()
+        || !existing.iter().all(|f| replace.iter().any(|v| v.0.path() == dir.join(f)))
+    {
+        return Err(pick("同名模板已变更，请重新确认", "The templates changed. Confirm again.").into());
+    }
+    let wanted = format!("{name}.{ext}");
+    let file = existing.iter().find(|f| same_name(f, &wanted)).cloned().unwrap_or(wanted);
     let target = dir.join(&file);
-    // 先让新文件就位，再清理同名的其他格式，任何一步失败都不会两头落空。
-    if replace {
-        std::fs::rename(&staged.0, &target).map_err(|e| save_error(e.into()))?;
+    // 保留原先的先就位、再清理其他格式的顺序。没有确认过的路径只能新建。
+    let mut obsolete = Vec::new();
+    for old in replace.iter().filter(|v| v.0.path() != target) {
+        let verified = (*old.0).clone().resolve().map_err(save_error)?;
+        obsolete.push((old.0.as_ref(), verified.expected_digest()));
+    }
+    for old in replace {
+        check_replaceable(old.0.path())?;
+    }
+    if let Some(old) = replace.iter().find(|v| v.0.path() == target) {
+        old.0.write_export(|tmp| Ok(std::fs::rename(&staged.0, tmp)?)).map_err(save_error)?;
     } else {
         rename_file_no_overwrite(&staged.0, &target, false)?;
     }
-    for old in existing.iter().filter(|old| !same_name(old, &file)) {
-        let _ = std::fs::remove_file(dir.join(old));
+    // 到此新模板已就位。其余文件若再次变化或被占用，不能把它说成未保存或全部成功。
+    #[cfg(all(test, windows))]
+    let _hold = super::tests::AFTER_PUBLISH.take().map(|hold| hold(dir));
+    let mut unremoved = Vec::new();
+    for (old, digest) in obsolete {
+        if !old.clone().resolve().is_ok_and(|now| now.expected_digest() == digest)
+            || std::fs::remove_file(old.path()).is_err()
+        {
+            unremoved.push(old.path().file_name().unwrap_or_default().to_string_lossy().into_owned());
+        }
     }
+    let saved = if unremoved.is_empty() {
+        TemplateSave::Complete
+    } else {
+        TemplateSave::Partial { written: file.clone(), unremoved }
+    };
     remember(dir, file, preview(wb));
-    Ok(())
+    Ok(saved)
 }
 
 pub(crate) fn rename(dir: &Path, file: &str, name: &str) -> Result<(), String> {
