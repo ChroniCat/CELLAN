@@ -67,6 +67,7 @@ if ($DryRun) {
     exit 0
 }
 
+$previousTarget = $env:CARGO_TARGET_DIR
 $createdWorktrees = @()
 try {
     Write-Host "[perf-ab] Checking out base $baseSha in $baseWorktree..." -ForegroundColor Cyan
@@ -86,6 +87,7 @@ try {
         throw "Base commit $baseSha does not contain scripts/test-performance.ps1"
     }
     Write-Host "[perf-ab] Phase 1/2: Measuring Base ($baseSha) on this host..." -ForegroundColor Cyan
+    $env:CARGO_TARGET_DIR = Get-CellanWorktreeTargetDir $baseWorktree
     & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $baseRunner -OutDirectory $baseOut | Out-Host
     if ($LASTEXITCODE) { throw "Base performance measurement failed ($LASTEXITCODE)" }
 
@@ -94,14 +96,26 @@ try {
         throw "Missing base performance report: $baseReport"
     }
 
+    $baseResult = [IO.File]::ReadAllText($baseReport) | ConvertFrom-Json
+    if ($baseResult.commit -cne $baseSha -or $baseResult.verdict -cnotin 'GO','GO_WITH_WARNINGS') {
+        throw 'Base performance result does not match this run'
+    }
     $headRunner = Join-Path $headWorktree 'scripts\test-performance.ps1'
     Write-Host "[perf-ab] Phase 2/2: Measuring HEAD ($headSha) against Base ($baseSha) on the same host..." -ForegroundColor Cyan
+    $env:CARGO_TARGET_DIR = Get-CellanWorktreeTargetDir $headWorktree
     & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $headRunner `
         -OutDirectory $headOut -FixedBaseline $baseReport -StableBaseline $baseReport | Out-Host
     $headExit = $LASTEXITCODE
+    if ($headExit) { exit $headExit }
+    $headResult = [IO.File]::ReadAllText((Join-Path $headOut 'report.json')) | ConvertFrom-Json
+    if ($headResult.commit -cne $headSha -or $headResult.verdict -cnotin 'GO','GO_WITH_WARNINGS' -or
+        $headResult.comparisons.fixed.commit -cne $baseSha -or $headResult.comparisons.stable.commit -cne $baseSha) {
+        throw 'Head performance result or reference does not match this run'
+    }
     Write-Host "[perf-ab] Complete. Same-host A/B report: $headOut\report.md" -ForegroundColor Green
     exit $headExit
 } finally {
+    $env:CARGO_TARGET_DIR = $previousTarget
     foreach ($wt in $createdWorktrees) {
         if (Test-Path -LiteralPath $wt) {
             & git -C $mainRoot worktree remove --force $wt 2>&1 | Out-Host

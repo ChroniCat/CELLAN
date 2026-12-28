@@ -668,6 +668,11 @@ fn bench_xlsx_open_save_delta_200k_x10() {
     let t_delta = Instant::now();
     let r2 = sheetcore::xlsx::save_atomic_with_receipt(&path, &loaded).unwrap();
     let delta_save_ms = ms(t_delta.elapsed());
+    assert!(r2.used_cell_delta, "expected an incremental save");
+    let (check, diag) = sheetcore::xlsx::load_diag(&path).unwrap();
+    assert!(diag.is_complete());
+    assert_eq!(check.sheet(0).value(100_000, 1), Value::Number(99999.0));
+    drop(check);
 
     emit(
         "xlsx_open_save_delta_200k_x10",
@@ -719,6 +724,14 @@ fn bench_xlsx_styles_3000_open_save() {
     let t_delta = Instant::now();
     let r2 = sheetcore::xlsx::save_atomic_with_receipt(&path, &loaded).unwrap();
     let style_delta_save_ms = ms(t_delta.elapsed());
+    assert!(r2.used_cell_delta, "expected an incremental save");
+    let (check, diag) = sheetcore::xlsx::load_diag(&path).unwrap();
+    assert!(diag.is_complete());
+    let a1 = check.styles.get(check.sheet(0).style_of(0, 0));
+    assert!(a1.bold);
+    assert_eq!(a1.color, [200, 10, 10]);
+    assert_eq!(check.sheet(0).value(0, 0), Value::Number(0.0));
+    drop(check);
 
     emit(
         "xlsx_styles_3000_open_save",
@@ -1308,6 +1321,16 @@ fn main() {
         ("autofit_measure_100k", bench_autofit_measure_100k),
     ];
 
+    let selected: Vec<_> = benches.iter().map(|(name, _)| *name)
+        .filter(|name| should_run(filter, name)).collect();
+    if selected.is_empty() || (args.iter().any(|s| s == "--filter") && filter.is_none_or(str::is_empty)) {
+        eprintln!("no matching benchmark for --filter {filter:?}");
+        std::process::exit(2);
+    }
+    if args.iter().any(|s| s == "--list") {
+        println!("{}", serde_json::to_string(&selected).unwrap());
+        return;
+    }
     let mut subsystems_warmed = false;
     if !no_warmup {
         warmup_cpu_clock();

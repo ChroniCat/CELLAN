@@ -8,6 +8,7 @@
 //! save_used_delta / save2_used_delta 取自实际保存回执。两个阶段均包含完整包校验。
 use sheetcore::{Cell, Value, Workbook};
 use std::time::Instant;
+use anyhow::Context;
 
 #[cfg(windows)]
 #[global_allocator]
@@ -167,9 +168,9 @@ fn build_mixed(rows: usize, source_rows: u32) -> Workbook {
     wb
 }
 
-fn suite_one(kind: &str, cells: usize, dir: &std::path::Path) -> String {
+fn suite_one(kind: &str, cells: usize, dir: &std::path::Path) -> anyhow::Result<String> {
     let filename = format!("qa07-{kind}-{cells}.xlsx");
-    let scratch = tempfile::tempdir_in(dir).expect("创建计算样本临时目录失败");
+    let scratch = tempfile::tempdir_in(dir).context("scratch")?;
     let path = scratch.path().join(&filename);
     let t = Instant::now();
     let source_rows = if kind == "mixed" {
@@ -204,20 +205,14 @@ fn suite_one(kind: &str, cells: usize, dir: &std::path::Path) -> String {
     let t = Instant::now();
     let rss_before_save = rss_mb();
     let sampler = PeakSampler::start();
-    let save_used_delta = match sheetcore::xlsx::save_atomic_with_receipt(&path, &built) {
-        Ok(receipt) => receipt.used_cell_delta,
-        Err(e) => return format!("{{\"kind\":\"{kind}\",\"cells\":{cells},\"error\":\"save {e}\"}}"),
-    };
+    let save_used_delta = sheetcore::xlsx::save_atomic_with_receipt(&path, &built).context("save")?.used_cell_delta;
     let save_ms = ms(t.elapsed());
     let peak_save = sampler.finish();
     let rss_save = rss_mb();
     drop(built);
 
     let t = Instant::now();
-    let loaded = match sheetcore::xlsx::load(&path) {
-        Ok(w) => w,
-        Err(e) => return format!("{{\"kind\":\"{kind}\",\"cells\":{cells},\"error\":\"load {e}\"}}"),
-    };
+    let loaded = sheetcore::xlsx::load(&path).context("load")?;
     let load_ms = ms(t.elapsed());
     let rss_load = rss_mb();
 
@@ -258,24 +253,25 @@ fn suite_one(kind: &str, cells: usize, dir: &std::path::Path) -> String {
     }
 
     // Keep the pristine GUI fixture; its copy is outside both measured save stages.
-    let pristine = dir.join(filename);
-    std::fs::copy(&path, &pristine).expect("保留初始样本失败");
+    let pristine = tempfile::NamedTempFile::new_in(dir)?.into_temp_path();
+    std::fs::copy(&path, &pristine).context("stage initial workbook")?;
     let rss_before_save2 = rss_mb();
     let sampler = PeakSampler::start();
     let t = Instant::now();
-    let save2_used_delta = match sheetcore::xlsx::save_atomic_with_receipt(&path, &wb) {
-        Ok(receipt) => receipt.used_cell_delta,
-        Err(e) => return format!("{{\"kind\":\"{kind}\",\"cells\":{cells},\"error\":\"save2 {e}\"}}"),
-    };
+    let save2_used_delta = sheetcore::xlsx::save_atomic_with_receipt(&path, &wb).context("save2")?.used_cell_delta;
     let save2_ms = ms(t.elapsed());
     let peak_save2 = sampler.finish();
     let extra_save = (peak_save - rss_before_save).max(0.0);
     let extra_save2 = (peak_save2 - rss_before_save2).max(0.0);
     let rss = rss_mb();
-    let size = std::fs::metadata(&pristine).map(|m| m.len()).unwrap_or(0) as f64 / 1_048_576.0;
+    let bytes = std::fs::metadata(&pristine)?.len();
+    anyhow::ensure!(bytes > 0, "empty fixture");
+    let size = bytes as f64 / 1_048_576.0;
+    // Do not publish the first file until both measured saves succeeded.
+    pristine.persist(dir.join(&filename)).context("publish initial workbook")?;
 
-    format!(
-        "{{\"kind\":\"{kind}\",\"cells\":{cells},\"source_rows\":{source_rows},\"nonempty_cells\":{nonempty_cells},\"build_ms\":{build_ms:.1},\"save_ms\":{save_ms:.1},\
+    Ok(format!(
+        "{{\"kind\":\"{kind}\",\"cells\":{cells},\"source_rows\":{source_rows},\"fixture_bytes\":{bytes},\"nonempty_cells\":{nonempty_cells},\"build_ms\":{build_ms:.1},\"save_ms\":{save_ms:.1},\
          \"load_ms\":{load_ms:.1},\"recalc_ms\":{recalc_ms:.1},\"deps_ms\":{deps_ms:.1},\
          \"edit_ms\":{edit_ms:.3},\"edit_formulas\":{edit_formulas},\
          \"save_used_delta\":{save_used_delta},\"save2_used_delta\":{save2_used_delta},\"peak_save2_mb\":{peak_save2:.1},\
@@ -283,8 +279,22 @@ fn suite_one(kind: &str, cells: usize, dir: &std::path::Path) -> String {
          \"rss_before_save2_mb\":{rss_before_save2:.1},\"save2_extra_peak_mb\":{extra_save2:.1},\
          \"save2_ms\":{save2_ms:.1},\"file_mb\":{size:.2},\"rss_mb\":{rss:.1},\
          \"rss_build_mb\":{rss_build:.1},\"rss_save_mb\":{rss_save:.1},\"rss_load_mb\":{rss_load:.1},         \"pages\":{pages},\"slabs\":{slabs},\"slots\":{slots},\"peak_save_mb\":{peak_save:.0}}}"
+    ))
+}
 
-    )
+fn report_one(kind: &str, cells: usize, dir: &std::path::Path) -> std::process::ExitCode {
+    match suite_one(kind, cells, dir) {
+        Ok(line) => {
+            println!("{line}");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(error) => {
+            println!("{}", serde_json::json!({
+                "kind": kind, "cells": cells, "error": format!("{error:#}"),
+            }));
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 /// Two numeric columns with a header. The pristine file is also the Excel COM input.
@@ -345,7 +355,7 @@ fn measure_operations(rows: u32, dir: &std::path::Path) {
         "changed_cells":count, "insert_with_undo_ms":insert_ms, "filter_ms":filter_ms,"visible_data_rows":visible }));
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dir = std::env::var("SC_PERF_DIR")
         .map(std::path::PathBuf::from)
@@ -353,13 +363,12 @@ fn main() {
     std::fs::create_dir_all(&dir).ok();
     if args.first().is_some_and(|s| s == "--operations") {
         measure_operations(args.get(1).map_or(1_000_000, |n| n.parse().expect("invalid row count")), &dir);
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
     if args.first().map(|s| s.as_str()) == Some("--one") {
         let cells: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(10_000);
         let kind = args.get(2).map(|s| s.as_str()).unwrap_or("values");
-        println!("{}", suite_one(kind, cells, &dir));
-        return;
+        return report_one(kind, cells, &dir);
     }
     // 套件：每类样本测 1 万 / 10 万 / 100 万。
     println!(
@@ -378,7 +387,11 @@ fn main() {
         ("row_heights", vec![10_000, 100_000, 1_000_000]),
     ] {
         for n in sizes {
-            println!("{}", suite_one(kind, n, &dir));
+            let status = report_one(kind, n, &dir);
+            if status != std::process::ExitCode::SUCCESS {
+                return status;
+            }
         }
     }
+    std::process::ExitCode::SUCCESS
 }

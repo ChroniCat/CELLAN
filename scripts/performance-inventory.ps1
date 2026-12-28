@@ -52,6 +52,11 @@ function Assert-CellanBenchmarkMetrics {
                  $Metrics.$key -isnot [long] -and $Metrics.$key -isnot [int])) {
                 throw "Invalid metric type for $Name.$key"
             }
+            # The initial write is a full save. Only deltas exercise incremental save.
+            if (("$Name.$key" -cin @('xlsx_open_save_delta_200k_x10.edit_used_delta',
+                                    'xlsx_styles_3000_open_save.used_delta')) -and !$Metrics.$key) {
+                throw "Expected incremental save for $Name.$key"
+            }
             # A smaller fixture can look like an improvement. Keep workload sizes fixed.
             if ($key -in @('n','rows','cols','cells','formulas','charts','points_per_chart','edits','watermark_entries','styles','spilled_len') -and
                 $Required.$key -ne $Metrics.$key) { throw "Changed workload for $Name.$key" }

@@ -499,6 +499,7 @@ fn wide_styled_multi_sheet_shared_autosave_preserves_fast_path_and_converges() {
     let cpu_start = crate::slow_frame::cpu_ms();
     let (io_read_start, io_write_start) = process_io_bytes();
 
+    let mut edited = vec![false; books];
     for round in 1..=rounds {
         let include_cell_styles = round > half_rounds;
         // Trigger real background autosaves mid-run so subsequent rounds edit while saves are in flight.
@@ -519,6 +520,8 @@ fn wide_styled_multi_sheet_shared_autosave_preserves_fast_path_and_converges() {
 
         let host_tab = (round - 1) % books;
         let guest_tab = round % books;
+        edited[host_tab] = true;
+        edited[guest_tab] = true;
 
         // Host edits: Qty value + formula + column width (+ explicit cell styles in Stage B) on host_tab.
         apps[0].switch_tab(host_tab);
@@ -764,7 +767,7 @@ fn wide_styled_multi_sheet_shared_autosave_preserves_fast_path_and_converges() {
                 t.autosave_retry_at.is_none(),
                 "wide tab {i} hit autosave_retry_at"
             );
-            if t.saving.is_some() || book(&apps[0], i).dirty || t.last_save_ms.is_none() {
+            if t.saving.is_some() || book(&apps[0], i).dirty || (edited[i] && t.last_save_ms.is_none()) {
                 pending += 1;
             }
             let gt = tab_tasks(&apps[1], i);
@@ -803,14 +806,17 @@ fn wide_styled_multi_sheet_shared_autosave_preserves_fast_path_and_converges() {
     )
     .expect("open isolated BackupCenter vault");
     let max_expected_snaps = 3 + 2 * (run_started.elapsed().as_secs() / 55) as usize;
+    assert_eq!(edited.iter().filter(|&&v| v).count(), (rounds + 1).min(books));
     let mut host_total_snaps = 0usize;
     for (i, path) in paths.iter().enumerate() {
         let doc_id = sheetcore::backup::vault::doc_id_for_path(path);
         let snaps = vault.list_snapshots(&doc_id).unwrap();
-        assert!(
-            !snaps.is_empty(),
-            "host BackupCenter must capture at least one PostSave snapshot for tab {i}"
-        );
+        let post_save = snaps.iter().any(|s| matches!(
+            s.trigger, sheetcore::backup::vault::BackupTrigger::PostSave
+        ));
+        assert_eq!(post_save, edited[i], "PostSave capture for tab {i}");
+        assert_eq!(tab_tasks(&apps[0], i).last_save_ms.is_some(), edited[i],
+                   "host receipts must correspond to tabs actually edited, tab {i}");
         assert!(
             snaps.len() <= max_expected_snaps,
             "host BackupCenter PostSave must coalesce/throttle across {rounds} rounds on tab {i} (got {} snapshots, cap {max_expected_snaps})",

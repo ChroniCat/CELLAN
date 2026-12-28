@@ -2,6 +2,50 @@
 use sheetcore::{xlsx, Cell, Value, Workbook};
 use std::time::Instant;
 
+// Compare both sparse coordinate sets. A deleted spill cell has no counterpart
+// in the new iterator, so a single traversal would lose the mismatch.
+fn count_differences(incremental: &Workbook, reference: &Workbook) -> usize {
+    assert_eq!(incremental.sheets.len(), reference.sheets.len());
+    let mut differences = 0;
+    for (si, (left, right)) in incremental.sheets.iter().zip(&reference.sheets).enumerate() {
+        let mut report = |row: u32, col: u32, a: Option<&Value>, b: Option<&Value>| {
+            if differences < 5 {
+                println!("  差异 表{} R{}C{}: 增量={a:?} 全量={b:?}", si + 1, row + 1, col + 1);
+            }
+            differences += 1;
+        };
+        for (pos, cell) in left.iter() {
+            let other = right.get(pos.row, pos.col);
+            let after = other.as_ref().map(|v| &v.value);
+            if after != Some(&cell.value) {
+                report(pos.row, pos.col, Some(&cell.value), after);
+            }
+        }
+        for (pos, cell) in right.iter() {
+            if left.get(pos.row, pos.col).is_none() {
+                report(pos.row, pos.col, None, Some(&cell.value));
+            }
+        }
+    }
+    differences
+}
+
+#[test]
+fn difference_count_includes_added_and_removed_spill_cells() {
+    let mut short = Workbook::new_blank();
+    short.sheets[0].set(0, 0, Cell { value: Value::Empty, formula: Some("=SEQUENCE(2)".into()) });
+    sheetcore::formula::recalc_all_force(&mut short);
+    let mut long = short.clone();
+    long.sheets[0].set(0, 0, Cell { value: Value::Empty, formula: Some("=SEQUENCE(4)".into()) });
+    sheetcore::formula::recalc_all_force(&mut long);
+    assert_eq!(long.sheet(0).value(3, 0), Value::Number(4.));
+    assert_eq!(count_differences(&short, &short), 0);
+    assert_eq!(count_differences(&short, &long), 2);
+    assert_eq!(count_differences(&long, &short), 2);
+    short.sheets[0].set(9, 4, Cell { value: Value::Number(8.), formula: None });
+    assert_eq!(count_differences(&short, &long), 3);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = args.first().cloned().unwrap_or_else(|| "bench".into());
@@ -81,31 +125,15 @@ fn main() {
         let n = sheetcore::formula::recalc_dirty(&mut wb, &deps, &[(0, 100, 3)]);
         println!("改 基础数据!D101：重算 {n} 格，{:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
 
-        // 正确性校验：增量算完的结果，必须和「整表重算」完全一致
-        let snapshot: Vec<Vec<(u32, u32, String)>> = wb
-            .sheets
-            .iter()
-            .map(|s| s.iter().map(|(k, c)| (k.row, k.col, format!("{:?}", c.value))).collect())
-            .collect();
-        sheetcore::formula::recalc_all(&mut wb);
-        let mut diffs = 0usize;
-        for (si, sheet) in wb.sheets.iter().enumerate() {
-            for (k, c) in sheet.iter() {
-                let before = snapshot[si]
-                    .iter()
-                    .find(|(r, col, _)| *r == k.row && *col == k.col)
-                    .map(|(_, _, v)| v.clone());
-                if let Some(b) = before {
-                    if b != format!("{:?}", c.value) {
-                        if diffs < 5 {
-                            println!("  差异 R{}C{}: 增量={} 全量={:?}", k.row + 1, k.col + 1, b, c.value);
-                        }
-                        diffs += 1;
-                    }
-                }
-            }
+        // Keep manual-mode incremental semantics, then check against a forced
+        // reference outside the measured edit interval, never a second stale cache.
+        let mut reference = wb.clone();
+        sheetcore::formula::recalc_all_force(&mut reference);
+        let diffs = count_differences(&wb, &reference);
+        println!("一致性校验：{diffs} 处差异（增量结果与强制全量重算对照）");
+        if diffs != 0 {
+            std::process::exit(1);
         }
-        println!("一致性校验：{diffs} 处差异（0 表示增量结果与全量重算完全一致）");
         return;
     }
 

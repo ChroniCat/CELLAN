@@ -793,6 +793,61 @@ impl StatefulHarness {
         }
         (loaded_wall_ms, settle_wall_ms, max_poll_ui_ms)
     }
+
+    fn wait_for_measured_input(
+        &mut self,
+        expected: &std::path::Path,
+        expected_tab: usize,
+        timeout_s: u64,
+    ) -> Result<(f64, f64, f64), &'static str> {
+        let timing = self.wait_open_settled(timeout_s);
+        if timing.1 >= timeout_s as f64 * 1_000.0 {
+            return Err("timeout");
+        }
+        if self.app.tasks.open_rx.is_some() || self.app.tasks.open_aux_rx.is_some() {
+            return Err("timeout");
+        }
+        if self.app.workspace.active_tab != expected_tab
+            || self.app.wb.path.as_deref() != Some(expected)
+            || self.app.doc.load.load_diag.as_ref().is_some_and(|d| d.has_fatal())
+        {
+            return Err("wrong or incomplete sample");
+        }
+        Ok(timing)
+    }
+}
+
+#[test]
+fn measured_input_rejects_empty_failed_pending_and_wrong_tab_loads() {
+    for branch in ["empty", "normal", "pending", "wrong-tab", "wrong-path"] {
+        let mut h = StatefulHarness::new("probe-installation");
+        h.app.doc.collab.auto_share = false;
+        let path = h._env.path("synthetic.xlsx");
+        if branch == "empty" {
+            std::fs::write(&path, []).unwrap();
+        } else {
+            let mut wb = sheetcore::Workbook::new_blank();
+            wb.sheet_mut(0).set(0, 0, cell_num(19.0));
+            sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+        }
+        h.app.open_path(path.clone());
+        if branch == "pending" {
+            assert!(h.app.tasks.open_rx.is_some());
+            assert_eq!(h.wait_for_measured_input(&path, 0, 0), Err("timeout"));
+        }
+        let want = if branch == "wrong-path" { h._env.path("other.xlsx") } else { path.clone() };
+        let result = h.wait_for_measured_input(&want, usize::from(branch == "wrong-tab"), 15);
+        assert_eq!(result.is_ok(), matches!(branch, "normal" | "pending"), "{branch}");
+        if result.is_ok() {
+            let uid = h.app.doc_uid;
+            h.run_frame_measured(vec![], Modifiers::NONE);
+            h.run_frame_measured(vec![], Modifiers::NONE);
+            assert_eq!(h.app.doc_uid, uid);
+            assert_eq!(h.app.wb.path.as_ref(), Some(&path));
+            assert_eq!(h.app.wb.sheet(0).value(0, 0), sheetcore::Value::Number(19.0));
+        }
+        assert!(h.app.tasks.saving.is_none() && h.app.tasks.last_save_ms.is_none());
+    }
 }
 
 fn cell_num(v: f64) -> Cell {
@@ -967,6 +1022,7 @@ fn perf_stateful_chain_a_real_samples_multitab() {
     let mut tab_info: Vec<(usize, String, String, usize, usize, usize, bool)> = Vec::new();
     // (tab_idx, anon_id, ext, total_cells, total_formulas, pivot_count, has_filter)
 
+    let mut installed = Vec::with_capacity(samples.len());
     for (idx, s) in samples.iter().enumerate() {
         let t_disp = Instant::now();
         if idx == 0 {
@@ -975,9 +1031,21 @@ fn perf_stateful_chain_a_real_samples_multitab() {
             h.app.open_in_new_tab(s.path.clone());
         }
         let dispatch_ms = dur_ms(t_disp.elapsed());
-        let (loaded_wall_ms, settle_wall_ms, max_poll_ui_ms) = h.wait_open_settled(180);
+        let (loaded_wall_ms, settle_wall_ms, max_poll_ui_ms) = h
+            .wait_for_measured_input(&s.path, idx, 180)
+            .unwrap_or_else(|reason| {
+                emit_chain_json("A", "load_failed", serde_json::json!({
+                    "id": s.anon_id, "expected_tab": idx, "reason": reason,
+                }));
+                panic!("sample {} did not load: {reason}", s.anon_id)
+            });
+        let uid = h.app.doc_uid;
+        assert!(!installed.contains(&uid), "duplicate sample tab {}", s.anon_id);
+        installed.push(uid);
         let (f1, _) = h.run_frame_measured(vec![], Modifiers::NONE);
         let (f2, _) = h.run_frame_measured(vec![], Modifiers::NONE);
+        assert_eq!(h.app.doc_uid, uid, "tab changed during render");
+        assert!(h.app.wb.path.as_ref() == Some(&s.path), "sample changed during render");
         first_frames.push(f1);
 
         let sheets_n = h.app.wb.sheets.len();
@@ -1008,6 +1076,8 @@ fn perf_stateful_chain_a_real_samples_multitab() {
             "ext": s.ext,
             "size_mb": round2(s.size_bytes as f64 / (1024.0_f64 * 1024.0_f64)),
             "tab_idx": tab_idx,
+            "doc_uid": uid,
+            "installed": true,
             "sheets": sheets_n,
             "cells": total_cells,
             "formulas": total_formulas,
@@ -1540,6 +1610,10 @@ fn perf_stateful_chain_a_real_samples_multitab() {
     let mut save_reports = Vec::new();
     for (tab_idx, anon_id, ext) in save_targets {
         h.app.switch_tab(tab_idx);
+        assert_eq!(h.app.workspace.active_tab, tab_idx);
+        assert_eq!(h.app.doc_uid, installed[tab_idx]);
+        assert!(h.app.wb.path.as_ref() == Some(&samples[tab_idx].path),
+                "sample changed before save: {anon_id}");
         let drill_dst = drill_dir.join(format!("drill_{anon_id}.{ext}"));
         let _ = std::fs::remove_file(&drill_dst);
         assert!(
