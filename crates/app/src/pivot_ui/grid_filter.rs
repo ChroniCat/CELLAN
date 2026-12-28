@@ -485,6 +485,7 @@ pub(super) struct GridFilterField {
     /// 其他字段筛选之后仍有记录的候选项下标（升序）；`None` 表示不受其他字段限制。
     scope: Option<Vec<usize>>,
     pending_scope: Option<PendingScope>,
+    scope_unavailable: bool,
 }
 
 /// 筛选列表上方靠右的次要操作行（展开/折叠、仅选结果）。
@@ -566,6 +567,7 @@ impl GridFilterField {
             last_scroll_y: 0.0,
             scope: None,
             pending_scope: None,
+            scope_unavailable: false,
         }
     }
 
@@ -5399,6 +5401,105 @@ mod tests {
         assert!(app.wb.pivots[0].options.collapsed_rows.is_empty());
         assert!(app.wb.pivots[0].options.row_ext[1].collapsed_items.is_empty());
         assert_eq!(app.undo.depth(), depth_prot);
+    }
+
+    #[test]
+    fn pivot_page_filter_counts_do_not_depend_on_room_for_an_unfiltered_report() {
+        let _env = TestEnv::new("pivot-filter-cascade-edge");
+        let ctx = egui::Context::default();
+        // 张 has two records, 李 has three, 王 has two. 华北 is one of 王's two records.
+        // A six-row unrestricted report fits at the first anchor only. With 张 selected
+        // the real report needs five rows, so both anchors must offer the same choices.
+        for free_rows in [6_u32, 5] {
+            let (mut app, _) = cascade_sample(&ctx, ReportLayout::Tabular);
+            let mut spec = app.wb.pivots[0].spec.clone();
+            spec.rows.truncate(1);
+            spec.filters[0].keep = vec!["张".into()];
+            let anchor = (sheetcore::sync::MAX_ROWS - free_rows, 0);
+            let mut model = PivotTableModel::new(
+                "页筛选对照".into(), "明细".into(), Some(app.wb.sheet(0).identity), 1, anchor, spec,
+            );
+            model.options.report_layout = ReportLayout::Tabular;
+            model.options.row_ext[0].label_filter = Some(PivotPredicate::new(CmpOp::Ne, "华北"));
+            let pid = model.id;
+            app.wb.pivots.push(model);
+            assert!(app.recompute_pivot_by_id_checked(pid, "初始化页筛选", false), "{}", app.status);
+            let report = &app.wb.pivots[1];
+            assert_eq!(report.rect.2, anchor.0 + 4);
+            assert_eq!(app.wb.sheet(1).value(report.rect.2, 1), Value::Number(3.));
+            assert_eq!(report.last_meta.matched_row_count, 2);
+            let mut expanded = report.clone_for_compute();
+            expanded.spec.filters[0].keep.clear();
+            let hypothetical = sheetcore::pivot_engine::compute_table_with_styles(
+                app.wb.sheet(0), &app.wb.styles, &expanded,
+            );
+            assert_eq!(hypothetical.check_capacity().is_ok(), free_rows == 6);
+            let before = (app.undo.depth(), app.doc_gen, app.wb.sheet(1).cell_revision());
+            let report = report.clone();
+            app.open_pivot_grid_filter(pid, PivotFilterTarget::PageFilter(0), Pos2::new(60., 40.));
+            assert_eq!(
+                sorted(listed(&mut app)),
+                rows(&[("张", 2, true), ("李", 3, false), ("王", 1, false)]),
+                "free_rows={free_rows}; capacity failure does not mean no records",
+            );
+            assert_eq!(app.wb.pivots[1], report);
+            assert_eq!((app.undo.depth(), app.doc_gen, app.wb.sheet(1).cell_revision()), before);
+        }
+    }
+
+    #[test]
+    fn unavailable_pivot_counts_keep_choices_instead_of_reporting_no_records() {
+        let _env = TestEnv::new("pivot-unavailable-counts");
+        let ctx = egui::Context::default();
+        let (mut app, _) = cascade_sample(&ctx, ReportLayout::Tabular);
+        for row in 1..=200 {
+            let data = app.wb.sheet_mut(0);
+            for (col, key) in [(0, "East".to_owned()), (1, format!("A{row}")), (2, format!("B{row}")),
+                (3, if row == 1 { "First" } else { "Rest" }.to_owned())] {
+                data.set(row, col, Cell { value: Value::text(key), formula: None });
+            }
+            data.set(row, 4, Cell { value: Value::Number(1.), formula: None });
+        }
+        let mut spec = app.wb.pivots[0].spec.clone();
+        spec.source.2 = 200;
+        spec.rows.truncate(1);
+        spec.cols = vec![AxisField::plain(1), AxisField::plain(2)];
+        spec.filters[0].keep = vec!["First".into()];
+        let mut model = PivotTableModel::new(
+            "Filtered".into(), "明细".into(), Some(app.wb.sheet(0).identity), 1, (20, 0), spec,
+        );
+        model.options.row_ext[0].label_filter = Some(PivotPredicate::new(CmpOp::Ne, "West"));
+        model.options.col_ext[1].show_all_items = true;
+        let target = PivotFilterTarget::PageFilter(0);
+        assert!(has_filter_outside_field(&model, target));
+        app.wb.pivots.push(model.clone());
+        let mut field = app.grid_filter_field(1, target, &[]).unwrap();
+        assert_eq!(field.items.len(), 2);
+        let initial = field.selected.clone();
+        assert_eq!(initial.len(), 1);
+        for asynchronous in [false, true] {
+            let mut job = app.pivot_scope_job(model.clone(), target).unwrap();
+            if asynchronous { job.rows = 20_001; }
+            field.start_scope(job);
+            field.apply_choice_action(ChoiceAction::Unique);
+            let start = std::time::Instant::now();
+            while field.poll_scope() {
+                assert!(start.elapsed().as_secs() < 15);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(field.scope_len(), field.items.len());
+            assert!(field.scope_unavailable && field.scope_hint().is_some());
+            field.apply_choice_action(ChoiceAction::Duplicates);
+            assert_eq!(field.selected, initial);
+        }
+        let mut dialog = scope::DialogScope::default();
+        dialog.sync(&ctx, &field.items, || app.pivot_scope_job(model, target));
+        assert!(matches!(dialog, scope::DialogScope::Unavailable));
+        assert_eq!(dialog.list(&field.items).unwrap().len(), field.items.len());
+        // A successful empty count must still show an empty list.
+        field.set_scope(HashMap::new(), true);
+        assert!(!field.scope_unavailable);
+        assert_eq!(field.scope_len(), 0);
     }
 
     /// 地区 / 客户 / 渠道 为行字段，业务员为页筛选。华东：甲×2 乙×1；华南：甲×1 丙×2；华北：丁×1。

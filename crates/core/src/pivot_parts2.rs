@@ -625,6 +625,9 @@ pub(crate) fn build_table_xml_from_cache(
             )
         })
     });
+    if let Some(computed) = &computed_owned {
+        computed.check_capacity()?;
+    }
     let meta = computed_owned
         .as_ref()
         .map_or(&model.last_meta, |c| &c.meta);

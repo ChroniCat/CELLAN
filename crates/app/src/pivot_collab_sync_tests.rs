@@ -2426,14 +2426,22 @@ fn pivot_collab_rejected_pivot_edit_recovers_the_saved_state() {
             relabel(&mut guest, "访客标题");
         }
         relabel(&mut host, "主机标题");
+        // A rejection can precede the host's competing patch in the same
+        // batch. The digests then agree on the old connection, before the
+        // full replacement has even started. Wait for Welcome and SnapshotDone.
+        let original_connection = guest.doc.collab.media.conn_gen();
+        assert!(original_connection > 0, "{case}");
         let mut early = false;
         poll_all(&mut [&mut host, &mut guest], |apps| {
             let refused = apps[1].doc.collab.shift_intro.pending_pivot_sync.is_empty();
             if case == "unsent after" && refused && !early {
+                assert_eq!(apps[1].doc.collab.media.conn_gen(), original_connection, "{case}");
                 early = true;
                 unsent_row_height(apps[1], 20);
             }
             refused
+                && apps[1].doc.collab.media.conn_gen() > original_connection
+                && apps[1].doc.collab.joined_doc
                 && !apps[1].doc.collab.in_snapshot
                 && !apps[1].doc.collab.room_lost
                 && pivots_digest(&apps[1].wb) == pivots_digest(&apps[0].wb)

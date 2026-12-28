@@ -493,6 +493,7 @@ fn validate(
             )?;
         }
         let computed = pivot_engine::compute_table_with_styles(src, &wb.styles, m);
+        computed.check_capacity()?;
         let mut meta = computed.meta;
         if top + meta.header_rows + 1 == row {
             let caption = m.spec.values.first().and_then(|v| v.label.as_deref());

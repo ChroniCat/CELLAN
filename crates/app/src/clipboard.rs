@@ -126,6 +126,16 @@ impl CopyOutline {
 }
 
 impl Clip {
+    /// 与 cells() 的来源优先级相同，不触发延迟矩阵或读取旧工作簿。
+    /// 多区复制可同时带有紧凑矩阵和较大的图片快照，这时只计算紧凑矩阵。
+    pub(super) fn matrix_dimensions(&self) -> (u32, u32) {
+        if !self.cells.is_empty() {
+            (self.cells.len() as u32, self.cells.iter().map(Vec::len).max().unwrap_or(0) as u32)
+        } else {
+            self.deferred.as_ref().map_or((0, 0), |range| range.dimensions())
+        }
+    }
+
     pub(super) fn cells(&self) -> &[Vec<(Cell, u16)>] {
         if !self.cells.is_empty() {
             self.cells.as_slice()

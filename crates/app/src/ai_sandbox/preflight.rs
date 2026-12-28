@@ -36,7 +36,7 @@ fn signature(name: &str) -> Option<(&'static [&'static str], usize)> {
             0,
         ),
         "read_text" => (&["virtual_path", "max_bytes"], 1),
-        "read_table" => (&["virtual_path", "sheet", "max_rows", "max_cols"], 1),
+        "read_table" => (&["virtual_path", "sheet", "max_rows", "max_cols", "offset", "col_offset"], 1),
         "image_info" => (&["virtual_path"], 1),
         "verify_files" => (&["paths", "kind"], 1),
         "plan_image_batches" => (&["paths", "batch_size", "max_dim_px"], 1),
@@ -666,6 +666,11 @@ mod tests {
         };
         verify(
             "read_table('/input/a.csv', sheet='External')\nwb_read_range(sheet='sheet1')\nwb_read_range('A1:B5', values_only=True)\nwb_read_range('sheet1', 'A1:B5', True)",
+            false,
+        )
+        .unwrap();
+        verify(
+            "read_table('/input/a.csv', max_rows=1, max_cols=1, offset=1, col_offset=0)",
             false,
         )
         .unwrap();

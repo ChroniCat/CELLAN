@@ -1608,9 +1608,14 @@ fn parse_pivot_table_xml(
         model.source_sheet_id = Some(source.identity);
         model.last_source_rev = source.cell_revision();
         let reference = date_snapshot.and_then(|(a, b)| (a < b).then_some(a));
-        model.last_meta = crate::formula::with_date_system(wb.date_system, || {
-            crate::pivot_engine::compute_table_inner(source, Some(&wb.styles), &model, reference).meta
+        let computed = crate::formula::with_date_system(wb.date_system, || {
+            crate::pivot_engine::compute_table_inner(source, Some(&wb.styles), &model, reference)
         });
+        // The stored grid is authoritative on open. If a new layout cannot
+        // fit, use only the metadata in the original part below.
+        if computed.check_capacity().is_ok() {
+            model.last_meta = computed.meta;
+        }
     }
 
     // 无论源表是否命中、缓存行数是否与现算一致，都以 OOXML `<location>` / `<rowItems>` / `<colItems>`

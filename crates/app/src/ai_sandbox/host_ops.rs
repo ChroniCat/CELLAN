@@ -1817,7 +1817,19 @@ impl WorkbookBridge {
                 None => return HostResponse::type_error("max_cols must be an integer"),
             },
         };
-        match self.read_attachment(vpath, sheet.as_deref(), max_rows, max_cols) {
+        let mut page = io_helpers::TablePage::default();
+        for (pos, name, dst) in [
+            (4, "offset", &mut page.offset),
+            (5, "col_offset", &mut page.col_offset),
+        ] {
+            if let Some(value) = req.param(pos, name) {
+                let Some(n) = value.as_u64().and_then(|v| usize::try_from(v).ok()) else {
+                    return HostResponse::value_error(format!("{name} must be a non-negative integer"));
+                };
+                *dst = n;
+            }
+        }
+        match self.read_attachment(vpath, sheet.as_deref(), max_rows, max_cols, page) {
             Ok(val) => HostResponse::ok(val),
             Err(e) => e.into(),
         }

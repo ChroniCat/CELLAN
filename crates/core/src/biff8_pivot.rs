@@ -1395,6 +1395,9 @@ pub(crate) fn encode_one(
         .row_kinds
         .is_empty()
         .then(|| pivot_engine::compute_table_with_styles(source, &wb.styles, model));
+    if let Some(grid) = &computed {
+        grid.check_capacity()?;
+    }
     let meta = computed
         .as_ref()
         .map_or(&model.last_meta, |grid| &grid.meta);

@@ -12,7 +12,16 @@ pub(super) const COUNT_IMMEDIATE_ROWS: usize = 100_000;
 const CASCADE_IMMEDIATE_ROWS: u32 = 20_000;
 
 type ItemCounts = HashMap<String, u32>;
-type ScopeSlot = Arc<OnceLock<ItemCounts>>;
+// None means the hypothetical report could not be computed. Some(empty)
+// is a successful count in which no records meet the other filters.
+type ScopeSlot = Arc<OnceLock<Option<ItemCounts>>>;
+
+fn unavailable_hint() -> &'static str {
+    pick(
+        "暂时无法按其他字段筛选统计，显示全部项目。请缩小数据范围后重试。",
+        "Counts with the other filters are unavailable. Showing all items. Reduce the source range and retry.",
+    )
+}
 
 /// 后台统计中的联动结果。弹窗关闭或重新收窄后结果槽随之释放，排队中的任务直接退出。
 #[derive(Clone, Debug)]
@@ -39,7 +48,7 @@ pub(in crate::pivot_ui) struct ScopeJob {
 
 impl ScopeJob {
     /// 小表立即得到结果，大表交给后台线程，返回稍后写入结果的槽位。
-    fn start(self) -> Result<ItemCounts, ScopeSlot> {
+    fn start(self) -> Result<Option<ItemCounts>, ScopeSlot> {
         if self.rows <= CASCADE_IMMEDIATE_ROWS {
             return Ok(self.run());
         }
@@ -59,15 +68,14 @@ impl ScopeJob {
         if submitted.is_err() { Ok(job.run()) } else { Err(slot) }
     }
 
-    fn run(&self) -> ItemCounts {
+    fn run(&self) -> Option<ItemCounts> {
         sheetcore::formula::with_date_system(self.date_system, || {
             if self.narrows {
                 cascading_field_item_counts(&self.sheet, &self.styles, &self.model, self.target)
-                    .unwrap_or_default()
             } else {
-                distinct_field_item_counts(
+                Some(distinct_field_item_counts(
                     &self.sheet, Some(&self.styles), self.model.spec.source, self.col, &self.group, usize::MAX,
-                )
+                ))
             }
         })
     }
@@ -75,9 +83,11 @@ impl ScopeJob {
 
 impl GridFilterField {
     pub(super) fn start_scope(&mut self, job: ScopeJob) {
+        self.scope_unavailable = false;
         let narrows = job.narrows;
         let slot = match job.start() {
-            Ok(counts) => return self.set_scope(counts, narrows),
+            Ok(Some(counts)) => return self.set_scope(counts, narrows),
+            Ok(None) => return self.scope_failed(),
             Err(slot) => slot,
         };
         self.scope = None;
@@ -114,6 +124,9 @@ impl GridFilterField {
     }
 
     pub(super) fn scope_hint(&self) -> Option<String> {
+        if self.scope_unavailable {
+            return Some(unavailable_hint().to_owned());
+        }
         let hidden = self.items.len() - self.scope_len();
         (hidden > 0).then(|| {
             if is_en() {
@@ -124,7 +137,13 @@ impl GridFilterField {
         })
     }
 
+    fn scope_failed(&mut self) {
+        self.set_scope(ItemCounts::new(), false);
+        self.scope_unavailable = true;
+    }
+
     pub(super) fn set_scope(&mut self, counts: ItemCounts, narrows: bool) {
+        self.scope_unavailable = false;
         self.scope = narrows
             .then(|| {
                 (0..self.items.len())
@@ -148,9 +167,13 @@ impl GridFilterField {
         let Some(counts) = pending.slot.get().cloned() else {
             if abandoned {
                 // 任务异常退出：退回整列候选项，不让列表一直停在加载状态。
-                self.pending_scope = None;
+                self.scope_failed();
             }
             return self.pending_scope.is_some();
+        };
+        let Some(counts) = counts else {
+            self.scope_failed();
+            return false;
         };
         let (narrows, queued) = (pending.narrows, pending.queued);
         self.set_scope(counts, narrows);
@@ -187,11 +210,12 @@ impl GridFilterField {
     }
 
     pub(super) fn apply_choice_action(&mut self, action: ChoiceAction) {
-        if matches!(action, ChoiceAction::Duplicates | ChoiceAction::Unique)
-            && let Some(pending) = &mut self.pending_scope
-        {
-            pending.queued = Some((action, self.selection_rev));
-            return;
+        if matches!(action, ChoiceAction::Duplicates | ChoiceAction::Unique) {
+            if self.scope_unavailable { return }
+            if let Some(pending) = &mut self.pending_scope {
+                pending.queued = Some((action, self.selection_rev));
+                return;
+            }
         }
         let searching = !self.search.trim().is_empty();
         let visible: Vec<usize> = (0..self.scope_len())
@@ -238,6 +262,7 @@ pub(crate) enum DialogScope {
     NotStarted,
     Loading(ScopeSlot),
     Whole,
+    Unavailable,
     Narrowed(Vec<DistinctFieldItem>),
 }
 
@@ -267,7 +292,7 @@ impl DialogScope {
                 match slot.get().cloned() {
                     Some(counts) => counts,
                     None if abandoned => {
-                        *self = Self::Whole;
+                        *self = Self::Unavailable;
                         return;
                     }
                     None => {
@@ -276,10 +301,20 @@ impl DialogScope {
                     }
                 }
             }
-            Self::Whole | Self::Narrowed(_) => return,
+            Self::Whole | Self::Unavailable | Self::Narrowed(_) => return,
+        };
+        let Some(counts) = counts else {
+            *self = Self::Unavailable;
+            return;
         };
         let present: Vec<_> = all.iter().filter(|it| counts.contains_key(&it.key)).cloned().collect();
         *self = if present.len() < all.len() { Self::Narrowed(present) } else { Self::Whole };
+    }
+
+    pub(in crate::pivot_ui) fn show_warning(&self, ui: &mut egui::Ui) {
+        if matches!(self, Self::Unavailable) {
+            ui.label(unavailable_hint());
+        }
     }
 
     /// 当前应展示的项目；`None` 表示仍在统计。
@@ -289,7 +324,7 @@ impl DialogScope {
     ) -> Option<&'a [DistinctFieldItem]> {
         match self {
             Self::NotStarted | Self::Loading(_) => None,
-            Self::Whole => Some(all),
+            Self::Whole | Self::Unavailable => Some(all),
             Self::Narrowed(items) => Some(items),
         }
     }

@@ -1621,129 +1621,164 @@ pub fn resolve_visible_paste_target(
         });
     }
 
-    // Multi-area selection: clip each selected rectangle to strictly visible rows & cols.
-    let mut vis_rects: Vec<Rect> = Vec::new();
-    for &(r1, c1, r2, c2) in &norm {
-        let vr = MappedRows::visible_in_range(sh, r1, r2, RowFilterMode::AllHidden);
-        let vc = MappedCols::visible_in_range(sh, c1, c2);
-        if vr.is_empty() || vc.is_empty() {
+    // A single area gives a lower bound on the union while its axes
+    // are still separate, even if they contain thousands of runs.
+    use crate::capacity::checked_total;
+    use std::collections::BTreeSet;
+
+    norm.sort_unstable();
+    norm.dedup();
+    let mut row_bands = BTreeSet::new();
+    let mut col_bands = BTreeSet::new();
+    let mut bounds = Vec::with_capacity(norm.len());
+    let mut trimmed = false;
+    for (r1, c1, r2, c2) in norm {
+        let rows = MappedRows::visible_in_range(sh, r1, r2, RowFilterMode::AllHidden);
+        let (Some(top), Some(bottom)) = (rows.first_row(), rows.last_row()) else {
             continue;
+        };
+        let cols = MappedCols::visible_in_range(sh, c1, c2);
+        let (Some(left), Some(right)) = (cols.first_col(), cols.last_col()) else {
+            continue;
+        };
+        if checked_total(0, rows.len() as usize, cols.len() as usize, max_cells).is_none() {
+            return VisiblePasteOutcome::Oversized {
+                cell_count: u64::from(rows.len()) * u64::from(cols.len()),
+            };
         }
-        for r_run in vr.runs() {
-            for c_run in vc.runs() {
-                vis_rects.push((r_run.phys_start, c_run.phys_start, r_run.phys_end, c_run.phys_end));
-            }
-        }
+        row_bands.extend(rows.runs().iter().map(|r| (r.phys_start, r.phys_end)));
+        col_bands.extend(cols.runs().iter().map(|r| (r.phys_start, r.phys_end)));
+        // Trimming hidden edges gives equal visible projections the same
+        // sweep events. Interior holes still use the sheet's visibility map.
+        let visible = (top, left, bottom, right);
+        trimmed |= visible != (r1, c1, r2, c2);
+        bounds.push(visible);
     }
-    if vis_rects.is_empty() {
+    if bounds.is_empty() {
         return VisiblePasteOutcome::NoVisibleCells;
     }
-    vis_rects.sort_unstable();
-    vis_rects.dedup();
+    if trimmed {
+        bounds.sort_unstable();
+        bounds.dedup();
+    }
 
-    let mut row_bands: Vec<(u32, u32)> = vis_rects.iter().map(|r| (r.0, r.2)).collect();
-    row_bands.sort_unstable();
-    row_bands.dedup();
-    let mut col_bands: Vec<(u32, u32)> = vis_rects.iter().map(|r| (r.1, r.3)).collect();
-    col_bands.sort_unstable();
-    col_bands.dedup();
-    let rows_disjoint = row_bands.windows(2).all(|w| w[0].1 < w[1].0);
-    let cols_disjoint = col_bands.windows(2).all(|w| w[0].1 < w[1].0);
-    let is_cartesian = rows_disjoint
-        && cols_disjoint
-        && vis_rects.len() == row_bands.len().saturating_mul(col_bands.len())
-        && row_bands.iter().all(|&(ra, rb)| {
-            col_bands
-                .iter()
-                .all(|&(ca, cb)| vis_rects.binary_search(&(ra, ca, rb, cb)).is_ok())
-        });
-
-    if is_cartesian {
-        let vis_rows = MappedRows::from_intervals(&row_bands);
-        let vis_cols = MappedCols::from_intervals(&col_bands);
-        let vh = vis_rows.len();
-        let vw = vis_cols.len();
-        if vh == base_h && vw == base_w {
-            let area = u64::from(vh).saturating_mul(u64::from(vw));
-            if area > max_u64 {
-                return VisiblePasteOutcome::Oversized { cell_count: area };
+    // Visibility is independent on the two axes. Merge the physical columns
+    // in each row band before counting its visible cells. Each retained strip
+    // costs at least one cell. Defer any product of runs until the total fits.
+    let scalar = base_h == 1 && base_w == 1;
+    let mut total = 0usize;
+    let mut strips = Vec::new();
+    let count = visit_union_bands(&bounds, |top, bottom, spans| {
+        let rows = MappedRows::visible_in_range(sh, top, bottom, RowFilterMode::AllHidden);
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for &(left, right) in spans {
+            let cols = MappedCols::visible_in_range(sh, left, right);
+            if cols.is_empty() {
+                continue;
             }
+            total = checked_total(total, rows.len() as usize, cols.len() as usize, max_cells)
+                .ok_or_else(|| total as u64 + u64::from(rows.len()) * u64::from(cols.len()))?;
+            if scalar {
+                strips.push((top, left, bottom, right));
+            }
+        }
+        Ok(())
+    });
+    if let Err(cell_count) = count {
+        return VisiblePasteOutcome::Oversized { cell_count };
+    }
+
+    // Keep the original Cartesian compatibility rule. With disjoint
+    // projections their product equals the union iff every pair occurs.
+    let row_bands: Vec<_> = row_bands.into_iter().collect();
+    let col_bands: Vec<_> = col_bands.into_iter().collect();
+    if row_bands.windows(2).all(|w| w[0].1 < w[1].0)
+        && col_bands.windows(2).all(|w| w[0].1 < w[1].0)
+    {
+        let rows = MappedRows::from_intervals(&row_bands);
+        let cols = MappedCols::from_intervals(&col_bands);
+        let (h, w) = (rows.len(), cols.len());
+        if u64::from(h) * u64::from(w) == total as u64
+            && h % base_h == 0 && w % base_w == 0
+        {
             return VisiblePasteOutcome::Target(VisiblePasteTarget::Grid {
-                rows: vis_rows,
-                cols: vis_cols,
-                repeat_rows: 1,
-                repeat_cols: 1,
-                tiled: false,
+                rows,
+                cols,
+                repeat_rows: h / base_h,
+                repeat_cols: w / base_w,
+                tiled: h > base_h || w > base_w,
             });
         }
-        if (vh > base_h || vw > base_w) && vh % base_h == 0 && vw % base_w == 0 {
-            let area = u64::from(vh).saturating_mul(u64::from(vw));
-            if area > max_u64 {
-                return VisiblePasteOutcome::Oversized { cell_count: area };
-            }
-            return VisiblePasteOutcome::Target(VisiblePasteTarget::Grid {
-                rows: vis_rows,
-                cols: vis_cols,
-                repeat_rows: vh / base_h,
-                repeat_cols: vw / base_w,
-                tiled: true,
-            });
-        }
+    }
+    if !scalar {
         return VisiblePasteOutcome::IncompatibleMultiSelection;
     }
 
-    if base_h == 1 && base_w == 1 {
-        // Count unique visible cells across arbitrary (possibly overlapping) rects without
-        // exceeding `max_cells` or doing O(N^2) checks on large fragmented selections.
-        let disjoint = if vis_rects.len() <= 256 {
-            (0..vis_rects.len()).all(|i| {
-                let (a1, b1, a2, b2) = vis_rects[i];
-                vis_rects[i + 1..].iter().all(|&(x1, y1, x2, y2)| {
-                    a2 < x1 || x2 < a1 || b2 < y1 || y2 < b1
-                })
-            })
-        } else {
-            vis_rects.windows(2).all(|w| {
-                w[0].2 < w[1].0 || (w[0].0 == w[1].0 && w[0].2 == w[1].2 && w[0].3 < w[1].1)
-            })
-        };
-        let cell_count = if disjoint {
-            let mut sum = 0u64;
-            for &(r1, c1, r2, c2) in &vis_rects {
-                let area = u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1));
-                sum = sum.saturating_add(area);
-                if sum > max_u64 {
-                    return VisiblePasteOutcome::Oversized { cell_count: sum };
-                }
+    let mut rects = Vec::new();
+    for (top, left, bottom, right) in strips {
+        let rows = MappedRows::visible_in_range(sh, top, bottom, RowFilterMode::AllHidden);
+        let cols = MappedCols::visible_in_range(sh, left, right);
+        for r in rows.runs() {
+            for c in cols.runs() {
+                rects.push((r.phys_start, c.phys_start, r.phys_end, c.phys_end));
             }
-            sum
-        } else {
-            let mut seen: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
-            for &(r1, c1, r2, c2) in &vis_rects {
-                let area = u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1));
-                if area > max_u64 {
-                    return VisiblePasteOutcome::Oversized { cell_count: area };
-                }
-                for r in r1..=r2 {
-                    for c in c1..=c2 {
-                        seen.insert((r, c));
-                        if seen.len() as u64 > max_u64 {
-                            return VisiblePasteOutcome::Oversized {
-                                cell_count: seen.len() as u64,
-                            };
-                        }
-                    }
-                }
-            }
-            seen.len() as u64
-        };
-        return VisiblePasteOutcome::Target(VisiblePasteTarget::ScatteredScalar {
-            rects: vis_rects,
-            cell_count,
-        });
+        }
     }
+    rects.sort_unstable();
+    VisiblePasteOutcome::Target(VisiblePasteTarget::ScatteredScalar {
+        rects,
+        cell_count: total as u64,
+    })
+}
 
-    VisiblePasteOutcome::IncompatibleMultiSelection
+#[cfg(test)]
+thread_local! {
+    static UNION_SPANS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Visit the union in increasing row order. Intervals are inclusive. The
+/// callback may stop the sweep before further output is materialized.
+fn visit_union_bands<E>(
+    rects: &[Rect],
+    mut visit: impl FnMut(u32, u32, &[(u32, u32)]) -> Result<(), E>,
+) -> Result<(), E> {
+    use std::collections::BTreeSet;
+    let mut events = Vec::with_capacity(rects.len() * 2);
+    for (idx, &(top, _, bottom, _)) in rects.iter().enumerate() {
+        events.push((u64::from(top), true, idx));
+        events.push((u64::from(bottom) + 1, false, idx));
+    }
+    events.sort_unstable();
+    let mut active = BTreeSet::<(u32, u32, usize)>::new();
+    let mut cols: Vec<(u32, u32)> = Vec::new();
+    let mut prev = 0;
+    for (y, start, idx) in events {
+        if prev < y && !active.is_empty() {
+            cols.clear();
+            #[cfg(test)]
+            UNION_SPANS_VISITED.set(UNION_SPANS_VISITED.get() + active.len());
+            for &(left, right, _) in &active {
+                if let Some(last) = cols.last_mut()
+                    && left <= last.1.saturating_add(1)
+                {
+                    last.1 = last.1.max(right);
+                } else {
+                    cols.push((left, right));
+                }
+            }
+            visit(prev as u32, (y - 1) as u32, &cols)?;
+        }
+        let (_, left, _, right) = rects[idx];
+        if start {
+            active.insert((left, right, idx));
+        } else {
+            active.remove(&(left, right, idx));
+        }
+        prev = y;
+    }
+    Ok(())
 }
 
 /// Exact `O(N log N)` sweep-line check determining whether a set of normalized rectangles
@@ -1808,44 +1843,12 @@ pub fn disjoint_union_rects(raw: &[Rect]) -> Vec<Rect> {
     if rects_are_pairwise_disjoint(&rects) {
         return rects;
     }
-    let mut ys: Vec<u64> = Vec::with_capacity(rects.len() * 2);
-    for &(r1, _, r2, _) in &rects {
-        ys.push(u64::from(r1));
-        ys.push(u64::from(r2) + 1);
-    }
-    ys.sort_unstable();
-    ys.dedup();
-
     let mut out: Vec<Rect> = Vec::new();
     let mut prev_band: Vec<(u32, u32, usize)> = Vec::new();
-    let mut cols: Vec<(u32, u32)> = Vec::new();
-    for pair in ys.windows(2) {
-        let y_lo = pair[0] as u32;
-        let y_hi = (pair[1] - 1) as u32;
-        cols.clear();
-        for &(r1, c1, r2, c2) in &rects {
-            if r1 <= y_lo && r2 >= y_hi {
-                cols.push((c1, c2));
-            }
-        }
-        if cols.is_empty() {
-            prev_band.clear();
-            continue;
-        }
-        cols.sort_unstable();
-        let mut merged_cols: Vec<(u32, u32)> = Vec::with_capacity(cols.len());
-        for (c1, c2) in cols.drain(..) {
-            if let Some(last) = merged_cols.last_mut()
-                && c1 <= last.1.saturating_add(1)
-            {
-                last.1 = last.1.max(c2);
-            } else {
-                merged_cols.push((c1, c2));
-            }
-        }
+    let Ok(()) = visit_union_bands(&rects, |y_lo, y_hi, merged_cols| {
         let mut next_band: Vec<(u32, u32, usize)> = Vec::with_capacity(merged_cols.len());
         let mut pi = 0usize;
-        for (c1, c2) in merged_cols {
+        for &(c1, c2) in merged_cols {
             while pi < prev_band.len() && (prev_band[pi].0, prev_band[pi].1) < (c1, c2) {
                 pi += 1;
             }
@@ -1864,7 +1867,8 @@ pub fn disjoint_union_rects(raw: &[Rect]) -> Vec<Rect> {
             }
         }
         prev_band = next_band;
-    }
+        Ok::<(), std::convert::Infallible>(())
+    });
     out.sort_unstable();
     out
 }
@@ -4295,6 +4299,173 @@ mod tests {
         let clear = CellTransferPolicy::for_op(TransferOpKind::ClearContents);
         let c_clr = clear.transform_cell(&src, |_| unreachable!()).unwrap();
         assert!(c_clr.is_blank());
+    }
+
+    #[test]
+    fn visible_paste_checks_fragmented_axes_before_expanding_their_product() {
+        let mut sh = Sheet::new("Fragmented");
+        sh.hidden_rows.extend((1..2000).step_by(4));
+        sh.hidden_rows_user.extend((3..2000).step_by(4));
+        sh.hidden_cols.extend((1..2000).step_by(2));
+        for side in [710, 1000] {
+            let end = side * 2 - 1;
+            let expected = u64::from(side) * u64::from(side);
+            for extra in [(0, 0, 0, 0), (1, 1, 1, 1), (end, end, 0, 0)] {
+                assert_eq!(
+                    resolve_visible_paste_target(&sh, 1, 1, &[(0, 0, end, end), extra], 500_000),
+                    VisiblePasteOutcome::Oversized { cell_count: expected },
+                );
+            }
+        }
+        // Both areas fit separately. Their visible union has 1000 rows
+        // and 500 columns. The split at row 1000 lies on a visible row.
+        let spans = [(0, 0, 1000, 999), (1000, 0, 1999, 999)];
+        assert_eq!(
+            resolve_visible_paste_target(&sh, 1, 1, &spans, 499_999),
+            VisiblePasteOutcome::Oversized { cell_count: 500_000 },
+        );
+        let VisiblePasteOutcome::Target(VisiblePasteTarget::Grid { rows, cols, .. }) =
+            resolve_visible_paste_target(&sh, 1, 1, &spans, 500_000)
+        else {
+            panic!("the same visible row in both selections must count only once");
+        };
+        assert_eq!((rows.len(), cols.len()), (1000, 500));
+        assert_eq!((rows.runs().len(), cols.runs().len()), (1000, 500));
+    }
+
+    #[test]
+    fn visible_paste_sweeps_duplicate_projections_once_and_keeps_multi_area_shape() {
+        let mut sh = Sheet::new("Hidden borders");
+        let n = 512u32;
+        let next = 2 * n + 3;
+        sh.hidden_rows.extend(0..n);
+        sh.hidden_rows_user.insert(n + 1);
+        sh.hidden_rows_user.extend(n + 3..next);
+        sh.hidden_cols.extend(0..n);
+        sh.hidden_cols.insert(n + 1);
+        sh.hidden_cols.extend(n + 3..next);
+        // All four physical edges differ. Only two rows and two columns
+        // survive, each separated by a hidden line. Sweeping the original
+        // edges would examine 1 + ... + n + ... + 1 = n² active spans.
+        let mut spans: Vec<_> = (0..n)
+            .map(|i| (i, n - 1 - i, n + 3 + i, n + 3 + i))
+            .collect();
+        UNION_SPANS_VISITED.set(0);
+        assert_eq!(
+            resolve_visible_paste_target(&sh, 1, 1, &spans, 3),
+            VisiblePasteOutcome::Oversized { cell_count: 4 },
+        );
+        assert_eq!(UNION_SPANS_VISITED.get(), 0, "one area already exceeds the budget");
+        let VisiblePasteOutcome::Target(VisiblePasteTarget::Grid { rows, cols, tiled, .. }) =
+            resolve_visible_paste_target(&sh, 2, 2, &spans, 4)
+        else {
+            panic!("exact fit");
+        };
+        assert_eq!(UNION_SPANS_VISITED.get(), 1);
+        assert!(!tiled);
+        assert_eq!(rows.to_dense_rows(2).unwrap(), [n, n + 2]);
+        assert_eq!(cols.to_dense_cols(2).unwrap(), [n, n + 2]);
+
+        // Equal projections do not turn a multi-selection into a single anchor.
+        assert_eq!(
+            resolve_visible_paste_target(&sh, 3, 2, &spans, 6),
+            VisiblePasteOutcome::IncompatibleMultiSelection,
+        );
+        let VisiblePasteOutcome::Target(VisiblePasteTarget::Grid { rows, .. }) =
+            resolve_visible_paste_target(&sh, 3, 2, &spans[..1], 6)
+        else {
+            panic!("a single area may extend below its last visible row");
+        };
+        assert_eq!(rows.to_dense_rows(3).unwrap(), [n, n + 2, next]);
+
+        // A second projection interleaves the first one's events before trimming.
+        spans.push((n / 2, next, n + 3, next));
+        UNION_SPANS_VISITED.set(0);
+        assert_eq!(
+            resolve_visible_paste_target(&sh, 1, 1, &spans, 5),
+            VisiblePasteOutcome::Oversized { cell_count: 6 },
+        );
+        assert_eq!(UNION_SPANS_VISITED.get(), 2);
+    }
+
+    #[test]
+    fn union_sweep_stops_at_the_budget_and_handles_last_index() {
+        let spans = [(0, 1, 2, 3), (1, 2, 4, 5), (5, 9, u32::MAX, u32::MAX)];
+        let mut calls = 0;
+        let result = visit_union_bands(&spans, |top, bottom, cols| {
+            calls += 1;
+            match calls {
+                1 => {
+                    assert_eq!((top, bottom, cols), (0, 0, &[(1, 3)][..]));
+                    Ok(())
+                }
+                2 => {
+                    assert_eq!((top, bottom, cols), (1, 2, &[(1, 5)][..]));
+                    Err("full")
+                }
+                _ => panic!("must stop at the first refused strip"),
+            }
+        });
+        assert_eq!(result, Err("full"));
+        assert_eq!(calls, 2);
+        assert_eq!(
+            disjoint_union_rects(&spans),
+            [(0, 1, 0, 3), (1, 1, 2, 5), (3, 2, 4, 5), spans[2]],
+        );
+    }
+
+    #[test]
+    fn visible_paste_intersecting_strips_match_a_small_cell_oracle() {
+        use std::collections::BTreeSet;
+        let mut sh = Sheet::new("Visible union");
+        sh.hidden_rows.extend([1, 5]);
+        sh.hidden_rows_user.extend([5, 7]);
+        sh.hidden_cols.extend([0, 3, 6]);
+        let mut seed = 1907_u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) % 10
+        };
+        for count in 2..=22 {
+            for _ in 0..12 {
+                let mut regions = Vec::new();
+                let mut expected = BTreeSet::new();
+                for _ in 0..count {
+                    let (a, b, c, d) = (next(), next(), next(), next());
+                    regions.push((a, b, c, d));
+                    for row in a.min(c)..=a.max(c) {
+                        for col in b.min(d)..=b.max(d) {
+                            if ![1, 5, 7].contains(&row) && ![0, 3, 6].contains(&col) {
+                                expected.insert((row, col));
+                            }
+                        }
+                    }
+                }
+                regions.push(regions[0]);
+                let accepted = resolve_visible_paste_target(&sh, 1, 1, &regions, expected.len());
+                if expected.is_empty() {
+                    assert_eq!(accepted, VisiblePasteOutcome::NoVisibleCells);
+                    continue;
+                }
+                let VisiblePasteOutcome::Target(target) = accepted else {
+                    panic!("union within budget with {regions:?}");
+                };
+                assert_eq!(target.cell_count(), expected.len() as u64);
+                let mut actual = BTreeSet::new();
+                for (top, left, bottom, right) in target.physical_rects() {
+                    for row in top..=bottom {
+                        for col in left..=right {
+                            assert!(actual.insert((row, col)), "duplicate target");
+                        }
+                    }
+                }
+                assert_eq!(actual, expected);
+                assert!(matches!(
+                    resolve_visible_paste_target(&sh, 1, 1, &regions, expected.len() - 1),
+                    VisiblePasteOutcome::Oversized { cell_count } if cell_count == expected.len() as u64
+                ));
+            }
+        }
     }
 
     #[test]

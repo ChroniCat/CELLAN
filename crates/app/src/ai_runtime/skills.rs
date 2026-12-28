@@ -474,7 +474,7 @@ fn builtin_skills() -> Vec<SkillDocument> {
                 "   - 当用户要求合并“全部挂载文件”时必须传 `verify_all=True`，检查回执中的 `combine_check.complete`、`sources`、`rows`、`issues`、`stale` 与 `report_verified`。\n\n",
                 "2. **自定义汇总时的全量扫描规范**\n",
                 "   - 若规则超出 `combine_tables` 范围，先用 `list_files_page(..., offset=0, limit=5000)` 持续翻页直到 `next_offset is None`；若 `warning` 非空则分子目录复查并告知用户。\n",
-                "   - 用 `read_table` 检查各表表头、列类型与是否触发行列上限截断，本批读取结束后调用 `verify_files(paths, kind='reads')` 核验来源覆盖。\n\n",
+                "   - 用 `read_table` 检查各表表头、列类型和 `truncated`。需要完整表格时固定 `max_rows` 与 `max_cols`，先把 `next_offset` 传给 `offset`，当前列段读完后将 `offset` 归零并按 `next_col_offset` 更新 `col_offset`。两个续读位置均为 None 才读完。按 `start_row` 和 `start_col` 对齐原表，再调用 `verify_files(paths, kind='reads')` 核验来源覆盖。\n\n",
                 "3. **失败定位与交付核验**\n",
                 "   - 映射报错时依据 `recovery.action` 与 `source_index` 精准查看对应来源并仅修正错误映射，不重复导出已交付文件。\n",
                 "   - 写入工作簿后用 `verify_workbook_result` 校验总行数与关键金额列；分来源汇报行数、合计、缺列或截断缺口。"

@@ -1269,6 +1269,9 @@ fn parse_html_checked_with_head_styles(
     parse_style_classes_into(html, &mut classes);
     let mut row: Vec<OfficeCell> = Vec::new();
     let mut total_cells = 0usize;
+    // 以已有 TD 行数定位连续的空 TR。整行被 rowspan 占满时，TR 仍然推进一行。
+    // 裁掉首尾占位后才展开，纯空表和任意长的首尾空段不分配逐行容器。
+    let mut empty_tr_runs: Vec<(usize, usize)> = Vec::new();
     let mut i = 0usize;
     let bytes = html.as_bytes();
     while i < bytes.len() {
@@ -1280,6 +1283,13 @@ fn parse_html_checked_with_head_styles(
         if starts_with_ascii_ci(rest, b"<tr") {
             if !row.is_empty() {
                 block.rows.push(std::mem::take(&mut row));
+            } else if !block.rows.is_empty() {
+                let at = block.rows.len();
+                if let Some((prev, count)) = empty_tr_runs.last_mut() && *prev == at {
+                    *count += 1;
+                } else {
+                    empty_tr_runs.push((at, 1));
+                }
             }
             i += 3;
         } else if starts_with_ascii_ci(rest, b"<td") || starts_with_ascii_ci(rest, b"<th") {
@@ -1324,6 +1334,24 @@ fn parse_html_checked_with_head_styles(
     }
     while block.rows.last().is_some_and(row_blank) {
         block.rows.pop();
+    }
+    let end = lead_blank + block.rows.len();
+    empty_tr_runs.retain(|&(at, _)| at > lead_blank && at < end);
+    if !empty_tr_runs.is_empty() {
+        // 真实 TD/TH 数仍按原上限独立计量，行容器也不超过原先最多可保留的行数。
+        let height = empty_tr_runs.iter().try_fold(block.rows.len(), |used, &(_, n)| {
+            sheetcore::capacity::checked_total(used, n, 1, MAX_HTML_CELLS)
+        }).ok_or(HtmlLimitKind::CellCount { limit: MAX_HTML_CELLS })?;
+        let mut rows = Vec::with_capacity(height);
+        let mut source = block.rows.into_iter();
+        let mut prev = lead_blank;
+        for (at, count) in empty_tr_runs {
+            rows.extend(source.by_ref().take(at - prev));
+            rows.resize_with(rows.len() + count, Vec::new);
+            prev = at;
+        }
+        rows.extend(source);
+        block.rows = rows;
     }
     Ok(block)
 }

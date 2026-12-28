@@ -1,5 +1,6 @@
 pub mod a1;
 pub(crate) mod biff_text;
+pub mod capacity;
 mod cell_text;
 pub mod font_subset;
 pub mod formula;

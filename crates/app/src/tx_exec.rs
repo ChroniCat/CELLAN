@@ -2547,6 +2547,7 @@ impl SheetApp {
         focus: (usize, u32, u32),
         edit: PivotUndoEdit,
     ) -> u64 {
+        let (edit, drafts) = self.suspend_pivot_drafts(edit);
         let label = label.into();
         let was_shared_only = self.only_shared_cell_edits();
         let sync_payload = (self.net.is_some() || self.doc.collab.room_lost).then(|| {
@@ -2565,6 +2566,7 @@ impl SheetApp {
         if let Some((patch, base_sheets)) = sync_payload {
             self.broadcast_pivot_sync(patch, base_sheets, was_shared_only);
         }
+        self.resume_pivot_drafts(drafts);
         entry_id
     }
 

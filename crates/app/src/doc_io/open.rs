@@ -521,11 +521,18 @@ pub(crate) fn open_path(host: &mut impl DocIoHost, path: PathBuf) {
     open_path_with_candidates(host, path, Vec::new(), false);
 }
 
+/// Parked jobs are held by their own document. The active pivot UI belongs
+/// to a different workbook when a background collaboration slot is polled.
+pub(super) fn pivot_action_pending(host: &impl DocIoHost) -> bool {
+    let c = host.io_ref().0;
+    c.doc.calc.pending_pivot_action() || (!c.workspace.polling_parked_collab && host.pivot_bg_running())
+}
+
 /// Background work may observe a draft, but must never finish it on the user's behalf.
 pub(crate) fn join_draft_pending(host: &impl DocIoHost) -> bool {
     let c = host.io_ref().0;
     c.tasks.has_unfinished_edit() || c.doc.collab.pending_edit.is_some()
-        || host.workbook_draft_window(Some(c.doc_uid)).is_some()
+        || pivot_action_pending(host) || host.workbook_draft_window(Some(c.doc_uid)).is_some()
         || (!c.workspace.polling_parked_collab && (
             host.is_editing() || host.wiz_pick_active() || host.has_pending_join_input() || host.is_note_editing()
                 || host.has_pending_update_writes() || host.tab_has_queued_edits(c.workspace.active_tab)

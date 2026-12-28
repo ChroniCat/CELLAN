@@ -16,11 +16,12 @@ use sha2::{Digest, Sha256};
 
 use image::ImageFormat;
 use serde_json::{Value as JsonValue, json};
+use sheetcore::capacity::checked_total;
 use sheetcore::model::{Cell, Sheet, Value, Workbook};
 
 use super::SandboxCancel;
 use super::fs_guard::{CreateOnlyOutputDir, CreatedOutputFile, GuardError, ReadOnlyMounts};
-use super::protocol::{HostExcType, SandboxProgress};
+use super::protocol::{HostExcType, MAX_IPC_LINE_BYTES, SandboxProgress};
 
 pub const DEFAULT_READ_TEXT_MAX_BYTES: usize = 1_048_576;
 pub const MAX_READ_TEXT_BYTES: usize = 8 * 1024 * 1024;
@@ -519,30 +520,241 @@ impl TableWorkbookCache {
     }
 }
 
+/// Zero-based offsets from the original preview origin. Keep the same max_rows
+/// and max_cols while paging (the historical preview may skip a large blank prefix).
+#[derive(Clone, Copy, Default, serde::Serialize)]
+pub(super) struct TablePage {
+    pub(super) offset: usize,
+    pub(super) col_offset: usize,
+}
+
+impl TablePage {
+    #[allow(clippy::too_many_arguments)]
+    fn workbook_rows(
+        self,
+        sh: &Sheet,
+        start: (u32, u32),
+        extent: (usize, usize),
+        limits: (usize, usize),
+        mut budget: PreviewBudget,
+        progress: Option<&SandboxProgress>,
+        cancel: Option<&SandboxCancel>,
+    ) -> Result<Vec<JsonValue>, GuardError> {
+        let height = extent.0.saturating_sub(self.offset).min(limits.0);
+        let width = extent.1.saturating_sub(self.col_offset).min(limits.1);
+        if height == 0 || width == 0 {
+            return Ok(Vec::new());
+        }
+        let mut rows = Vec::new();
+        'page: for dr in 0..height {
+            if dr.is_multiple_of(256) {
+                if is_cancelled(cancel) {
+                    return Err(cancelled_guard_error());
+                }
+                touch_progress(progress);
+            }
+            if !budget.row(width, rows.is_empty()) {
+                break;
+            }
+            let r = start.0 + (self.offset + dr) as u32;
+            let mut row = Vec::with_capacity(width);
+            for dc in 0..width {
+                let c = start.1 + (self.col_offset + dc) as u32;
+                let cell = sh.get(r, c);
+                let value = cell.as_ref().map_or(&Value::Empty, |cell| &cell.value);
+                let Some(item) = budget.cell(value) else { break 'page };
+                row.push(item);
+            }
+            rows.push(JsonValue::Array(row));
+        }
+        if rows.is_empty() {
+            return Err(PreviewBudget::row_error(self.offset));
+        }
+        Ok(rows)
+    }
+
+    fn finish(
+        self,
+        result: &mut JsonValue,
+        origin: (u32, u32),
+        total_rows: usize,
+        total_cols: usize,
+        width: usize,
+        returned: usize,
+    ) {
+        let row = self.offset.min(total_rows);
+        let col = self.col_offset.min(total_cols);
+        let end = row + returned;
+        let right = col + width.min(total_cols - col);
+        result["offset"] = json!(self.offset);
+        result["col_offset"] = json!(self.col_offset);
+        result["start_row"] = json!(origin.0 as usize + row);
+        result["start_col"] = json!(origin.1 as usize + col);
+        result["next_offset"] = json!((returned > 0 && end < total_rows).then_some(end));
+        result["next_col_offset"] = json!((returned > 0 && right < total_cols).then_some(right));
+        // A later page on its own is also a partial preview.
+        let partial = returned < total_rows || col > 0 || right < total_cols;
+        result["truncated"] = json!(partial);
+        if partial {
+            result["warning"] = json!(concat!(
+                "仅返回部分数据。保持 max_rows、max_cols 不变，按 next_offset 续读当前列段。",
+                "当前列段读完后，用 offset=0、col_offset=next_col_offset 读下一段。空值表示该方向已读完。"
+            ));
+        }
+    }
+}
+
+// Bound both the live array slots (not a peak RSS estimate) and the escaped
+// wire bytes. The reserve covers the frame prefix, HostReply with a u64 ID,
+// fixed warning/keys, numeric counters/cursors, outer brackets and newline. The
+// unbounded sheet names and cell values are charged separately using serde.
+const TABLE_FRAME_RESERVE: usize = 1024;
+
+#[derive(Clone, Copy)]
+struct PreviewBudget {
+    wire: usize,
+    slots: usize,
+}
+
+impl std::io::Write for PreviewBudget {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if !self.bytes(buf.len()) {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl PreviewBudget {
+    fn new(sheet: &str, names: &[&str]) -> Result<Self, GuardError> {
+        let mut out = Self {
+            wire: MAX_IPC_LINE_BYTES - TABLE_FRAME_RESERVE,
+            slots: MAX_IPC_LINE_BYTES / std::mem::size_of::<JsonValue>(),
+        };
+        if names.len() >= out.slots || !out.json(sheet) || !out.json(names) {
+            return Err(guard_err(HostExcType::ValueError, "read_table 工作表目录超出单页大小，请拆分附件"));
+        }
+        out.slots -= names.len();
+        Ok(out)
+    }
+
+    fn json<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> bool {
+        serde_json::to_writer(self, value).is_ok()
+    }
+
+    fn bytes(&mut self, n: usize) -> bool {
+        let Some(left) = self.wire.checked_sub(n) else { return false };
+        self.wire = left;
+        true
+    }
+
+    fn row(&mut self, width: usize, first: bool) -> bool {
+        // One slot for the row itself; brackets, field commas and inter-row comma.
+        let Some(cost) = checked_total(1, width, 1, self.slots) else { return false };
+        self.slots -= cost;
+        self.bytes(2 + width.saturating_sub(1) + usize::from(!first))
+    }
+
+    fn cell(&mut self, value: &Value) -> Option<JsonValue> {
+        match value {
+            Value::Empty => self.bytes(4).then_some(JsonValue::Null),
+            Value::Text(text) => self.json(text.as_ref()).then(|| cell_value_to_json(value)),
+            _ => {
+                let item = cell_value_to_json(value);
+                self.json(&item).then_some(item)
+            }
+        }
+    }
+
+    fn row_error(offset: usize) -> GuardError {
+        guard_err(HostExcType::ValueError, format!(
+            "read_table 在 offset={offset} 处一整行超出单页大小。请减小 max_cols、按 col_offset 分列读取，单格过大请拆分附件"
+        ))
+    }
+}
+
 enum CsvBoundedErr {
     Syntax,
     Cancelled,
+    TooWide,
 }
 
-/// Stream-parses CSV/TSV text while only allocating `JsonValue::String` cells
-/// for the first `max_rows` × `max_cols` window. Rows/columns past the bounds
-/// are still counted for accurate `total_rows`, `total_cols`, and `truncated`
-/// without materializing 32 MiB of `Vec<Vec<String>>`.
+// Count logical CSV records even after the page fills. Empty records take a
+// row just as in sheetcore::csv::bounded_records, but quoted newlines do not.
+struct CsvPage {
+    budget: PreviewBudget,
+    rows: Vec<JsonValue>,
+    row: Vec<JsonValue>,
+    field: String,
+    full: bool,
+}
+
+impl CsvPage {
+    fn stop(&mut self) {
+        self.full = true;
+        self.row = Vec::new();
+        self.field = String::new();
+    }
+
+    fn push(&mut self, ch: char) {
+        // Charge serde_json's compact UTF-8 string encoding as the parser
+        // consumes characters. A single overlong field need not be retained.
+        let bytes = match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+            '\0'..='\x1f' => 6,
+            _ => ch.len_utf8(),
+        };
+        if self.row.len() + 1 < self.budget.slots && self.budget.bytes(bytes) {
+            self.field.push(ch);
+        } else {
+            self.stop();
+        }
+    }
+
+    fn finish_field(&mut self) {
+        if self.row.len() + 1 < self.budget.slots && self.budget.bytes(2) {
+            self.row.push(JsonValue::String(std::mem::take(&mut self.field)));
+        } else {
+            self.stop();
+        }
+    }
+
+    fn finish_row(&mut self) {
+        if !self.full && self.budget.row(self.row.len(), self.rows.is_empty()) {
+            self.rows.push(JsonValue::Array(std::mem::take(&mut self.row)));
+        } else {
+            self.stop();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scan_csv_bounded(
     text: &str,
     delim: char,
     max_rows: usize,
     max_cols: usize,
+    page: TablePage,
+    budget: PreviewBudget,
     strict: bool,
     progress: Option<&SandboxProgress>,
     cancel: Option<&SandboxCancel>,
 ) -> Result<(Vec<JsonValue>, usize, usize), CsvBoundedErr> {
-    let mut rows: Vec<JsonValue> = Vec::new();
-    let mut cur_row: Vec<JsonValue> = Vec::new();
-    let mut field = String::new();
+    let mut out = CsvPage {
+        budget,
+        rows: Vec::new(),
+        row: Vec::new(),
+        field: String::new(),
+        full: false,
+    };
+    let row_range = page.offset..page.offset.saturating_add(max_rows);
+    let col_range = page.col_offset..page.col_offset.saturating_add(max_cols);
     let mut field_nonempty = false;
     let mut cur_cols = 0usize;
-    let mut has_delimiter = false;
     let mut in_quotes = false;
     let mut quoted_field = false;
     let mut closed = false;
@@ -551,36 +763,15 @@ fn scan_csv_bounded(
     let mut chars = text.chars().peekable();
     let mut ticks = 0usize;
 
-    let finish_row = |rows: &mut Vec<JsonValue>,
-                      cur_row: &mut Vec<JsonValue>,
-                      field: &mut String,
-                      field_nonempty: &mut bool,
-                      cur_cols: &mut usize,
-                      has_delimiter: &mut bool,
-                      total_rows: &mut usize,
-                      total_cols: &mut usize| {
-        let keep_row = *total_rows < max_rows;
-        if keep_row && *cur_cols < max_cols {
-            cur_row.push(JsonValue::String(std::mem::take(field)));
-        } else {
-            field.clear();
-        }
-        *cur_cols += 1;
-        let is_blank = !*has_delimiter && !*field_nonempty;
-        if !is_blank {
-            if keep_row {
-                rows.push(JsonValue::Array(std::mem::take(cur_row)));
-            } else {
-                cur_row.clear();
+    let finish_row = |out: &mut CsvPage, col: usize, total_rows: &mut usize, total_cols: &mut usize| {
+        if !out.full && row_range.contains(total_rows) {
+            if col_range.contains(&col) {
+                out.finish_field();
             }
-            *total_rows += 1;
-            *total_cols = (*total_cols).max(*cur_cols);
-        } else {
-            cur_row.clear();
+            out.finish_row();
         }
-        *field_nonempty = false;
-        *cur_cols = 0;
-        *has_delimiter = false;
+        *total_rows += 1;
+        *total_cols = (*total_cols).max(col + 1);
     };
 
     while let Some(ch) = chars.next() {
@@ -592,12 +783,12 @@ fn scan_csv_bounded(
         }
         ticks += 1;
 
-        let capture = total_rows < max_rows && cur_cols < max_cols;
+        let capture = !out.full && row_range.contains(&total_rows) && col_range.contains(&cur_cols);
         if in_quotes {
             if ch == '"' {
                 if chars.peek() == Some(&'"') {
                     if capture {
-                        field.push('"');
+                        out.push('"');
                     }
                     field_nonempty = true;
                     chars.next();
@@ -607,7 +798,7 @@ fn scan_csv_bounded(
                 }
             } else {
                 if capture {
-                    field.push(ch);
+                    out.push(ch);
                 }
                 field_nonempty = true;
             }
@@ -626,34 +817,24 @@ fn scan_csv_bounded(
             }
             c if c == delim => {
                 if capture {
-                    cur_row.push(JsonValue::String(std::mem::take(&mut field)));
-                } else {
-                    field.clear();
+                    out.finish_field();
                 }
                 cur_cols += 1;
                 field_nonempty = false;
-                has_delimiter = true;
                 quoted_field = false;
                 closed = false;
             }
             '\r' => {}
             '\n' => {
-                finish_row(
-                    &mut rows,
-                    &mut cur_row,
-                    &mut field,
-                    &mut field_nonempty,
-                    &mut cur_cols,
-                    &mut has_delimiter,
-                    &mut total_rows,
-                    &mut total_cols,
-                );
+                finish_row(&mut out, cur_cols, &mut total_rows, &mut total_cols);
+                field_nonempty = false;
+                cur_cols = 0;
                 quoted_field = false;
                 closed = false;
             }
             c => {
                 if capture {
-                    field.push(c);
+                    out.push(c);
                 }
                 field_nonempty = true;
             }
@@ -665,41 +846,40 @@ fn scan_csv_bounded(
     if strict && in_quotes {
         return Err(CsvBoundedErr::Syntax);
     }
-    if field_nonempty || has_delimiter {
-        finish_row(
-            &mut rows,
-            &mut cur_row,
-            &mut field,
-            &mut field_nonempty,
-            &mut cur_cols,
-            &mut has_delimiter,
-            &mut total_rows,
-            &mut total_cols,
-        );
+    if field_nonempty || cur_cols > 0 {
+        finish_row(&mut out, cur_cols, &mut total_rows, &mut total_cols);
     }
     touch_progress(progress);
-    Ok((rows, total_rows, total_cols))
+    if out.full && out.rows.is_empty() {
+        return Err(CsvBoundedErr::TooWide);
+    }
+    if page.col_offset >= total_cols {
+        out.rows.clear();
+    }
+    Ok((out.rows, total_rows, total_cols))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_csv_bounded(
     text: &str,
     delim: char,
     max_rows: usize,
     max_cols: usize,
+    page: TablePage,
+    budget: PreviewBudget,
     progress: Option<&SandboxProgress>,
     cancel: Option<&SandboxCancel>,
 ) -> Result<(Vec<JsonValue>, usize, usize), GuardError> {
-    match scan_csv_bounded(text, delim, max_rows, max_cols, true, progress, cancel) {
-        Ok(res) => Ok(res),
-        Err(CsvBoundedErr::Cancelled) => Err(cancelled_guard_error()),
-        Err(CsvBoundedErr::Syntax) => {
-            match scan_csv_bounded(text, delim, max_rows, max_cols, false, progress, cancel) {
-                Ok(res) => Ok(res),
-                Err(CsvBoundedErr::Cancelled) => Err(cancelled_guard_error()),
-                Err(CsvBoundedErr::Syntax) => unreachable!("lenient CSV scan never returns syntax error"),
-            }
-        }
-    }
+    let scan = |strict| scan_csv_bounded(text, delim, max_rows, max_cols, page, budget, strict, progress, cancel);
+    let result = match scan(true) {
+        Err(CsvBoundedErr::Syntax) => scan(false),
+        other => other,
+    };
+    result.map_err(|err| match err {
+        CsvBoundedErr::Cancelled => cancelled_guard_error(),
+        CsvBoundedErr::TooWide => PreviewBudget::row_error(page.offset),
+        CsvBoundedErr::Syntax => unreachable!("lenient CSV scan never returns syntax error"),
+    })
 }
 
 // The optional snapshot was read from the current authorized mount. Always
@@ -725,7 +905,7 @@ pub(super) fn read_table_impl(
         max_cols,
         progress,
         cancel,
-        analysis,
+        (!analysis).then(TablePage::default),
         snapshot,
         None,
     )
@@ -740,10 +920,11 @@ pub(super) fn read_table_impl_cached(
     max_cols: usize,
     progress: Option<&SandboxProgress>,
     cancel: Option<&SandboxCancel>,
-    analysis: bool,
+    page: Option<TablePage>,
     snapshot: Option<&[u8]>,
     mut wb_cache: Option<(&mut TableWorkbookCache, [u8; 32])>,
 ) -> Result<JsonValue, GuardError> {
+    let analysis = page.is_none();
     let check_size = |rows: usize, cols: usize| {
         if analysis && (rows > max_rows || cols > max_cols || rows.saturating_mul(cols) > 500_000) {
             return Err(guard_err(HostExcType::ValueError,
@@ -786,7 +967,11 @@ pub(super) fn read_table_impl_cached(
             } else {
                 sheetcore::csv::sniff(&text)
             };
-            let (rows, total_rows, total_cols) = if analysis {
+            let stem = virtual_stem(virtual_path);
+            let (rows, total_rows, total_cols) = if let Some(page) = page {
+                let budget = PreviewBudget::new(&stem, &[&stem])?;
+                parse_csv_bounded(&text, delim, max_rows, max_cols, page, budget, progress, cancel)?
+            } else {
                 if _bad {
                     return Err(guard_err(HostExcType::ValueError, "文本编码有误，请核对来源文件"));
                 }
@@ -817,20 +1002,20 @@ pub(super) fn read_table_impl_cached(
                     ));
                 }
                 (rows, total_rows, total_cols)
-            } else {
-                parse_csv_bounded(&text, delim, max_rows, max_cols, progress, cancel)?
             };
-            let truncated = total_rows > max_rows || total_cols > max_cols;
             touch_progress(progress);
-            let stem = virtual_stem(virtual_path);
-            Ok(json!({
+            let mut output = json!({
                 "sheet": stem,
                 "sheets": [stem],
-                "rows": rows,
                 "total_rows": total_rows,
                 "total_cols": total_cols,
-                "truncated": truncated,
-            }))
+                "truncated": false,
+            });
+            if let Some(page) = page {
+                page.finish(&mut output, (1, 1), total_rows, total_cols, max_cols, rows.len());
+            }
+            output["rows"] = JsonValue::Array(rows);
+            Ok(output)
         }
         "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" => {
             let cached_wb = wb_cache
@@ -867,7 +1052,7 @@ pub(super) fn read_table_impl_cached(
             if analysis && wb.load_incomplete {
                 return Err(guard_err(HostExcType::ValueError, "附件工作簿未完整加载，不能核对"));
             }
-            let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
+            let sheet_names: Vec<&str> = wb.sheets.iter().map(|s| s.name.as_str()).collect();
             if wb.sheets.is_empty() {
                 return Err(guard_err(
                     HostExcType::ValueError,
@@ -898,8 +1083,9 @@ pub(super) fn read_table_impl_cached(
             let sh = &wb.sheets[target_idx];
             let mut origin = (1, 1);
             let mut formulas = Vec::new();
-            let (rows, total_rows, total_cols, truncated) = match sh.used_bounds() {
-                None => (Vec::new(), 0usize, 0usize, false),
+            let budget = page.map(|_| PreviewBudget::new(&sh.name, &sheet_names)).transpose()?;
+            let (rows, total_rows, total_cols) = match sh.used_bounds() {
+                None => (Vec::new(), 0usize, 0usize),
                 Some((r1, c1, r2, c2)) => {
                     let start_r = if !analysis && (r1 as usize) < max_rows { 0 } else { r1 };
                     let start_c = if !analysis && (c1 as usize) < max_cols { 0 } else { c1 };
@@ -907,32 +1093,36 @@ pub(super) fn read_table_impl_cached(
                     let total_cols = (c2 - start_c + 1) as usize;
                     check_size(total_rows, total_cols)?;
                     origin = (start_r + 1, start_c + 1);
-                    let out_rows = total_rows.min(max_rows);
-                    let out_cols = total_cols.min(max_cols);
-                    let truncated = total_rows > max_rows || total_cols > max_cols;
-                    let mut rows = Vec::with_capacity(out_rows);
-                    for dr in 0..out_rows {
-                        if dr.is_multiple_of(256) {
-                            if is_cancelled(cancel) {
-                                return Err(cancelled_guard_error());
+                    let rows = if let (Some(page), Some(budget)) = (page, budget) {
+                        page.workbook_rows(
+                            sh, (start_r, start_c), (total_rows, total_cols),
+                            (max_rows, max_cols), budget, progress, cancel,
+                        )?
+                    } else {
+                        let mut rows = Vec::with_capacity(total_rows);
+                        for dr in 0..total_rows {
+                            if dr.is_multiple_of(256) {
+                                if is_cancelled(cancel) {
+                                    return Err(cancelled_guard_error());
+                                }
+                                touch_progress(progress);
                             }
-                            touch_progress(progress);
-                        }
-                        let r = start_r + dr as u32;
-                        let mut row = Vec::with_capacity(out_cols);
-                        for dc in 0..out_cols {
-                            let c = start_c + dc as u32;
-                            let cell = sh.get(r, c);
-                            if analysis && cell.as_ref().is_some_and(|c| c.formula.is_some()) {
-                                formulas.push((dr, dc));
+                            let r = start_r + dr as u32;
+                            let mut row = Vec::with_capacity(total_cols);
+                            for dc in 0..total_cols {
+                                let cell = sh.get(r, start_c + dc as u32);
+                                if cell.as_ref().is_some_and(|c| c.formula.is_some()) {
+                                    formulas.push((dr, dc));
+                                }
+                                let val = cell.map(|cell| cell_value_to_json(&cell.value))
+                                    .unwrap_or(JsonValue::Null);
+                                row.push(val);
                             }
-                            let val = cell.map(|cell| cell_value_to_json(&cell.value))
-                                .unwrap_or(JsonValue::Null);
-                            row.push(val);
+                            rows.push(JsonValue::Array(row));
                         }
-                        rows.push(JsonValue::Array(row));
-                    }
-                    (rows, total_rows, total_cols, truncated)
+                        rows
+                    };
+                    (rows, total_rows, total_cols)
                 }
             };
             touch_progress(progress);
@@ -941,14 +1131,16 @@ pub(super) fn read_table_impl_cached(
                 "sheets": sheet_names,
                 "total_rows": total_rows,
                 "total_cols": total_cols,
-                "truncated": truncated,
+                "truncated": false,
             });
-            output["rows"] = JsonValue::Array(rows);
-            if analysis {
+            if let Some(page) = page {
+                page.finish(&mut output, origin, total_rows, total_cols, max_cols, rows.len());
+            } else {
                 output["start_row"] = json!(origin.0);
                 output["start_col"] = json!(origin.1);
                 output["cached_formulas"] = json!(formulas);
             }
+            output["rows"] = JsonValue::Array(rows);
             Ok(output)
         }
         other => Err(guard_err(
@@ -2558,6 +2750,167 @@ mod perf_tests {
     use crate::test_env::TestEnv;
 
     #[test]
+    fn preview_table_sparse_slots_page_before_expansion_and_keep_analysis_whole() {
+        use crate::ai_sandbox::protocol::{HostResponse, ParentMsg, write_frame};
+        let env = TestEnv::new("preview-table-sparse");
+        let input = env.path("input");
+        std::fs::create_dir_all(&input).unwrap();
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(11.0), formula: None });
+        wb.sheets[0].set(1199, 499, Cell { value: Value::Number(22.0), formula: None });
+        sheetcore::xlsx::save_atomic(&input.join("sparse.xlsx"), &wb).unwrap();
+        let mut mounts = ReadOnlyMounts::from_specs(&[MountSpec {
+            virtual_path: "/input".into(),
+            host_path: input,
+        }]).unwrap();
+        let path = "/input/sparse.xlsx";
+        let value = read_table_json(&mut mounts, path, None, 1200, 500).unwrap();
+        assert_eq!(value["total_rows"], 1200);
+        assert_eq!(value["total_cols"], 500);
+        assert_eq!(value["rows"][0][0], 11);
+        let slots = PreviewBudget::new("S", &["S"]).unwrap().slots;
+        let height = 1200.min(slots / 501);
+        assert_eq!(value["rows"].as_array().unwrap().len(), height);
+        if height == 1200 {
+            assert_eq!(value["rows"][1199][499], 22);
+            assert_eq!(value["truncated"], false);
+            assert_eq!(value["next_offset"], JsonValue::Null);
+        } else {
+            assert_eq!(value["next_offset"], height);
+        }
+        let reply = ParentMsg::HostReply { id: u64::MAX, result: HostResponse::ok(value) };
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &reply).unwrap();
+        assert!(frame.len() <= MAX_IPC_LINE_BYTES);
+        let err = read_table_impl(&mut mounts, path, None, 50_000, 500, None, None, true, None)
+            .unwrap_err();
+        assert!(err.message.contains("50 万格"));
+
+        // Reduce the page budget, not the sparse rectangle. Only two row
+        // arrays and their 1000 cells fit, even when 6.75M cells are requested.
+        let sh = &mut wb.sheets[0];
+        sh.set(13_499, 499, Cell { value: Value::Number(33.0), formula: None });
+        let read = |offset, slots| TablePage { offset, col_offset: 0 }.workbook_rows(
+            sh, (0, 0), (13_500, 500), (50_000, 500),
+            PreviewBudget { wire: MAX_IPC_LINE_BYTES, slots }, None, None,
+        ).unwrap();
+        let head = read(0, 1002);
+        assert_eq!(head.len(), 2);
+        assert_eq!(read(0, 1001).len(), 1);
+        assert_eq!(head[1].as_array().unwrap().len(), 500);
+        let mut metadata = json!({});
+        TablePage::default().finish(&mut metadata, (1, 1), 13_500, 500, 500, head.len());
+        assert_eq!(metadata["truncated"], true);
+        assert!(metadata["warning"].as_str().unwrap().contains("next_offset"));
+        assert_eq!(metadata["next_offset"], 2);
+        assert_eq!(metadata["next_col_offset"], JsonValue::Null);
+        let tail = read(13_499, 501);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0][499], 33);
+    }
+
+    #[test]
+    fn preview_table_counts_escaped_reply_bytes_and_rejects_partial_first_row() {
+        use crate::ai_sandbox::protocol::{HostResponse, ParentMsg, write_frame};
+        let _env = TestEnv::new("preview-table-escaped");
+        let mut text = (0u8..=31).map(char::from).collect::<String>();
+        text.push_str("中文😀\"\\");
+        let mut sh = Sheet::new("S");
+        sh.set(0, 0, Cell { value: Value::Text(text.clone().into()), formula: None });
+        sh.set(0, 1, Cell { value: Value::Bool(true), formula: None });
+        sh.set(0, 2, Cell { value: Value::Number(-0.125), formula: None });
+        sh.set(1, 3, Cell { value: Value::Number(7.0), formula: None });
+        let row = json!([text, true, -0.125, null]);
+        let wire = serde_json::to_vec(&row).unwrap().len();
+        let read = |wire| TablePage::default().workbook_rows(
+            &sh, (0, 0), (2, 4), (2, 4), PreviewBudget { wire, slots: 10 }, None, None,
+        );
+        let first = read(wire).unwrap();
+        assert_eq!(first, [row]);
+        assert!(read(wire - 1).unwrap_err().message.contains("offset=0"));
+        let second = serde_json::to_vec(&json!([null, null, null, 7])).unwrap().len();
+        assert_eq!(read(wire + second).unwrap().len(), 1, "inter-row comma");
+        assert_eq!(read(wire + second + 1).unwrap().len(), 2);
+        let names = ["S", text.as_str()];
+        let remaining = PreviewBudget::new(&text, &names).unwrap().wire;
+        let charged = MAX_IPC_LINE_BYTES - TABLE_FRAME_RESERVE - remaining;
+        assert_eq!(charged, serde_json::to_vec(&text).unwrap().len() + serde_json::to_vec(&names).unwrap().len());
+        let mut value = json!({
+            "sheet": text, "sheets": names, "rows": first,
+            "total_rows": usize::MAX, "total_cols": usize::MAX,
+        });
+        let page = TablePage { offset: usize::MAX - 2, col_offset: usize::MAX - 5 };
+        page.finish(&mut value, (1, 1), usize::MAX, usize::MAX, 4, first.len());
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &ParentMsg::HostReply {
+            id: u64::MAX, result: HostResponse::ok(value),
+        }).unwrap();
+        assert!(frame.len() <= TABLE_FRAME_RESERVE + charged + wire);
+
+        let csv = format!("\"{}\",b\n\nnext,c,d\n", text.replace('"', "\"\""));
+        let csv_wire = serde_json::to_vec(&json!([text, "b"])).unwrap().len();
+        let scan = |offset, wire| parse_csv_bounded(
+            &csv, ',', 10, 2, TablePage { offset, col_offset: 0 },
+            PreviewBudget { wire, slots: 6 }, None, None,
+        );
+        let (rows, height, width) = scan(0, csv_wire).unwrap();
+        assert_eq!((height, width), (3, 3));
+        assert_eq!(rows, [json!([text, "b"])]);
+        assert!(scan(0, csv_wire - 1).unwrap_err().message.contains("max_cols"));
+        assert_eq!(scan(1, 4).unwrap().0, [json!([""])]);
+        assert_eq!(scan(1, csv_wire).unwrap().0, [json!([""]), json!(["next", "c"])]);
+        assert_eq!(scan(2, csv_wire).unwrap().0, [json!(["next", "c"])]);
+        let cancel = SandboxCancel::new();
+        cancel.cancel();
+        let err = parse_csv_bounded(&csv, ',', 10, 2, TablePage::default(),
+            PreviewBudget::new("S", &["S"]).unwrap(), None, Some(&cancel)).unwrap_err();
+        assert!(err.message.contains("cancelled"));
+    }
+
+    #[test]
+    fn preview_csv_pages_keep_analysis_rows_across_blanks_and_quoted_newlines() {
+        let env = TestEnv::new("preview-csv-row-positions");
+        let input = env.path("input");
+        std::fs::create_dir_all(&input).unwrap();
+        let csv = "item,amount\r\n\r\n\"A,\r\nB\",19\r\n\"\"\r\nnext,23\r\n";
+        std::fs::write(input.join("records.csv"), csv).unwrap();
+        let mut mounts = ReadOnlyMounts::from_specs(&[MountSpec {
+            virtual_path: "/input".into(),
+            host_path: input,
+        }]).unwrap();
+        let path = "/input/records.csv";
+        let all = read_table_impl(&mut mounts, path, None, 5, 2, None, None, true, None).unwrap();
+        assert_eq!(all["rows"], json!([
+            ["item", "amount"], [""], ["A,\r\nB", "19"], [""], ["next", "23"],
+        ]));
+        let mut joined = vec![Vec::new(); 5];
+        for col_offset in [0, 1] {
+            for offset in [0, 2, 4] {
+                let page = read_table_impl_cached(
+                    &mut mounts, path, None, 2, 1, None, None,
+                    Some(TablePage { offset, col_offset }), None, None,
+                ).unwrap();
+                assert_eq!(page["total_rows"], 5);
+                assert_eq!(page["total_cols"], 2);
+                assert_eq!(page["start_row"], offset + 1);
+                assert_eq!(page["start_col"], col_offset + 1);
+                assert_eq!(page["next_offset"], json!((offset < 4).then_some(offset + 2)));
+                assert_eq!(page["next_col_offset"], json!((col_offset == 0).then_some(1)));
+                let rows = page["rows"].as_array().unwrap();
+                assert_eq!(rows.len(), (5 - offset).min(2));
+                for (dr, row) in rows.iter().enumerate() {
+                    let cells = row.as_array().unwrap();
+                    // A short record must still occupy its row on the right-hand page.
+                    let empty_tail = col_offset == 1 && dr == 1;
+                    assert_eq!(cells.len(), usize::from(!empty_tail));
+                    joined[offset + dr].extend_from_slice(cells);
+                }
+            }
+        }
+        assert_eq!(json!(joined), all["rows"]);
+    }
+
+    #[test]
     fn perf_bounded_csv_table_wb_cache_and_cancelable_filtered_export() {
         let env = TestEnv::new("ai-io-helpers-perf");
         let in_dir = env.path("in");
@@ -2571,7 +2924,8 @@ mod perf_tests {
             csv.push_str(&format!("{i},v{i},\"x,{i}\",z\n"));
         }
         let (rows, total_rows, total_cols) =
-            parse_csv_bounded(&csv, ',', 5, 3, None, None).unwrap();
+            parse_csv_bounded(&csv, ',', 5, 3, TablePage::default(),
+                PreviewBudget::new("S", &["S"]).unwrap(), None, None).unwrap();
         assert_eq!(rows.len(), 5);
         assert_eq!(rows[0].as_array().unwrap().len(), 3);
         assert_eq!(total_rows, 501);
@@ -2602,7 +2956,7 @@ mod perf_tests {
             10,
             None,
             None,
-            false,
+            Some(TablePage::default()),
             None,
             Some((&mut cache, key)),
         )
@@ -2615,7 +2969,7 @@ mod perf_tests {
             10,
             None,
             None,
-            false,
+            Some(TablePage::default()),
             None,
             Some((&mut cache, key)),
         )

@@ -355,7 +355,83 @@ pub(super) fn set_slicer_keep_non_intrusive(model: &mut PivotTableModel, col: u3
     }
 }
 
+fn slicer_wait_message() -> &'static str {
+    crate::i18n::pick(
+        "关联透视表正在刷新，请等待刷新完成后重试。",
+        "A linked PivotTable is refreshing. Please try again when it finishes.",
+    )
+}
+
+// 连接新控件时可能需要补全缓存名。列出报表、检查待提交定义、预检写入和
+// 实际调整连接必须使用同一个名字，避免漏掉已使用这个名字的报表。
+fn connection_slicer(mut sl: PivotSlicerSpec) -> PivotSlicerSpec {
+    if sl.native_name.is_empty() {
+        let stem = if sl.timeline { "Timeline" } else { "Slicer" };
+        sl.native_name = format!("{stem}_{}", sl.id);
+    }
+    if sl.cache_name.is_empty() {
+        sl.cache_name = format!("{}_Cache", sl.native_name);
+    }
+    sl
+}
+
 impl SheetApp {
+    // 同名非空缓存的控件可能显示在另一张表上。只检查有暂存定义的报表，
+    // 普通数据刷新和无关切片器仍可独立编辑。
+    fn pending_slicer_reports(&self) -> impl Iterator<Item = &PivotTableModel> {
+        self.wb.pivots.iter().filter(move |p| {
+            !p.options.slicers.is_empty() && self.pivot_definition_pending(p.id)
+        })
+    }
+
+    fn slicer_edit_pending(&self, pid: u64, sid: u64, connecting: bool) -> bool {
+        if self.pivot_definition_pending(pid) {
+            return true;
+        }
+        let Some(host) = self.wb.pivots.iter().find(|p| p.id == pid)
+            .and_then(|p| p.options.slicers.iter().find(|s| s.id == sid))
+        else {
+            return false;
+        };
+        let resolved = (connecting && host.cache_name.is_empty())
+            .then(|| connection_slicer(host.clone()));
+        let cache = &resolved.as_ref().unwrap_or(host).cache_name;
+        !cache.is_empty() && self.pending_slicer_reports().any(|p| {
+            p.options.slicers.iter().any(|sl| &sl.cache_name == cache)
+        })
+    }
+
+    fn check_slicer_report_write(&self, model: &PivotTableModel) -> Result<(), String> {
+        if self.pivot_definition_pending(model.id) {
+            return Err(slicer_wait_message().into());
+        }
+        self.check_pivot_write(model.target_sheet, model.rect)
+    }
+
+    // 一次拖动可能跨过其他报表的后台回执。撤销只还原本控件的几何量，
+    // 不把拖动开始时尚未提交的其他报表写回历史。
+    fn take_slicer_drag_before(&mut self, pidx: usize, si: usize) -> Option<Vec<PivotTableModel>> {
+        let start = self.pivot_ui.slicer_drag_before.take()?;
+        let live = &self.wb.pivots[pidx];
+        let sl = &live.options.slicers[si];
+        let model = start.iter().find(|p| p.id == live.id)?;
+        let original = model.options.slicers.iter().find(|s| s.id == sl.id)?;
+        if (sl.pos, sl.width, sl.height) == (original.pos, original.width, original.height) {
+            return None;
+        }
+        let mut before = self.wb.pivots.clone();
+        let restored = &mut before[pidx];
+        let sl = &mut restored.options.slicers[si];
+        sl.pos = original.pos;
+        sl.width = original.width;
+        sl.height = original.height;
+        restored.modified = model.modified;
+        if *restored != *model {
+            restored.modified = live.modified;
+        }
+        Some(before)
+    }
+
     fn slicer_display_sheet_index(&self, model: &PivotTableModel, sl: &PivotSlicerSpec) -> usize {
         sl.display_sheet
             .and_then(|id| self.wb.sheets.iter().position(|s| s.identity == id))
@@ -371,16 +447,11 @@ impl SheetApp {
         let Some(sl) = host.options.slicers.iter().find(|s| s.id == slicer_id) else {
             return;
         };
-        let cache = sl.cache_name.clone();
+        let cache = connection_slicer(sl.clone()).cache_name;
         let sl_title = sl.title.clone();
         let mut candidates = Vec::new();
         for p in &self.wb.pivots {
-            let connected = p.id == host_pid
-                || (!cache.is_empty()
-                    && p.options
-                        .slicers
-                        .iter()
-                        .any(|s| s.cache_name == cache));
+            let connected = p.id == host_pid || p.options.slicers.iter().any(|s| s.cache_name == cache);
             // An existing connection is always listed: confirming the dialog must not drop it unseen.
             if !connected && !host.can_share_slicer_cache(p, &self.wb) {
                 continue;
@@ -433,16 +504,14 @@ impl SheetApp {
         // 原子预检：在修改任何透视表/切片器前，检查宿主及受影响切片器所在表的 EditObjects 权限，
         // 以及宿主透视表和所有新增/更新/断开连接的目标透视表所在表的 PivotTables/锁定权限。
         let host_sl_ref = &self.wb.pivots[hidx].options.slicers[sidx];
-        let existing_cache = host_sl_ref.cache_name.clone();
+        let host_sl = connection_slicer(host_sl_ref.clone());
         let mut obj_sheets: Vec<usize> = vec![self.slicer_display_sheet_index(&self.wb.pivots[hidx], host_sl_ref)];
         let mut affected_pivots: Vec<usize> = vec![hidx];
         for (pidx, p) in self.wb.pivots.iter().enumerate() {
             if p.id == host_pid {
                 continue;
             }
-            let existing_pos = (!existing_cache.is_empty())
-                .then(|| p.options.slicers.iter().position(|s| s.cache_name == existing_cache))
-                .flatten();
+            let existing_pos = p.options.slicers.iter().position(|s| s.cache_name == host_sl.cache_name);
             let compatible = compatible_pids.contains(&p.id);
             let will_connect = connected_pids.contains(&p.id) && (compatible || existing_pos.is_some());
             let will_disconnect = !will_connect && existing_pos.is_some();
@@ -466,8 +535,7 @@ impl SheetApp {
             }
         }
         for pidx in affected_pivots {
-            let p = &self.wb.pivots[pidx];
-            if let Err(reason) = self.check_pivot_write(p.target_sheet, p.rect) {
+            if let Err(reason) = self.check_slicer_report_write(&self.wb.pivots[pidx]) {
                 self.status = reason;
                 return;
             }
@@ -475,16 +543,6 @@ impl SheetApp {
         let pivots_before = self.wb.pivots.clone();
         let removed_before = self.wb.pivots_removed_parts.clone();
 
-        // 确保宿主切片器拥有稳定共享 cache_name 与 shared imported_cache 标识
-        let mut host_sl = self.wb.pivots[hidx].options.slicers[sidx].clone();
-        if host_sl.native_name.is_empty() {
-            let stem = if host_sl.timeline { "Timeline" } else { "Slicer" };
-            host_sl.native_name = format!("{stem}_{}", host_sl.id);
-        }
-        if host_sl.cache_name.is_empty() {
-            host_sl.cache_name = format!("{}_Cache", host_sl.native_name);
-        }
-        let shared_cache_name = host_sl.cache_name.clone();
         let shared_cache_key = self.wb.pivots[hidx]
             .imported_cache
             .clone()
@@ -506,7 +564,7 @@ impl SheetApp {
                 .options
                 .slicers
                 .iter()
-                .position(|s| s.cache_name == shared_cache_name);
+                .position(|s| s.cache_name == host_sl.cache_name);
             let compatible = compatible_pids.contains(&p.id);
             if connected_pids.contains(&p.id) && (compatible || existing.is_some()) {
                 if compatible {
@@ -554,13 +612,10 @@ impl SheetApp {
                     return;
                 }
             }
+            self.status = "已更新切片器报表连接".into();
         } else {
-            self.pivot_ui.pending_undo_pivots_before = Some(pivots_before);
-            for pid in to_recompute {
-                self.recompute_pivot_by_id(pid, "更新切片器报表连接", true);
-            }
+            self.refresh_slicer_changes(pivots_before, &to_recompute, "更新切片器报表连接");
         }
-        self.status = "已更新切片器报表连接".into();
     }
 
     pub(crate) fn draw_pivot_slicer_settings_dialog(&mut self, ctx: &egui::Context) {
@@ -571,6 +626,7 @@ impl SheetApp {
         let mut apply = false;
         let mut close_now = false;
         let mut open_connections = false;
+        let waiting = self.slicer_edit_pending(dlg.pivot_id, dlg.slicer_id, false);
 
         let win_title = if dlg.timeline {
             crate::i18n::pick("日程表设置", "Timeline Settings")
@@ -729,6 +785,9 @@ impl SheetApp {
                     }
                 });
 
+                if waiting {
+                    ui.label(slicer_wait_message());
+                }
                 ui_kit::footer(ui, |ui| {
                     if ui_kit::secondary_button(ui, crate::i18n::pick("取消", "Cancel")).clicked() {
                         close_now = true;
@@ -739,11 +798,12 @@ impl SheetApp {
                 });
             });
 
-        if open_connections {
+        if waiting && (apply || open_connections) {
+            self.status = slicer_wait_message().into();
+        } else if open_connections {
             self.open_pivot_report_connections_dialog(dlg.pivot_id, dlg.slicer_id);
             return;
-        }
-        if apply {
+        } else if apply {
             let _ = self.apply_pivot_slicer_settings(&dlg);
             return;
         }
@@ -754,6 +814,10 @@ impl SheetApp {
 
     pub(crate) fn apply_pivot_slicer_settings(&mut self, dlg: &PivotSlicerSettingsDialog) -> bool {
         if self.edit_blocked() {
+            return false;
+        }
+        if self.slicer_edit_pending(dlg.pivot_id, dlg.slicer_id, false) {
+            self.status = slicer_wait_message().into();
             return false;
         }
         let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == dlg.pivot_id) else {
@@ -838,6 +902,7 @@ impl SheetApp {
         let mut apply = false;
         let mut close_now = false;
 
+        let mut waiting = self.slicer_edit_pending(dlg.host_pivot_id, dlg.slicer_id, true);
         let rc_title = if crate::i18n::is_en() {
             format!("Report Connections ({})", dlg.slicer_title)
         } else {
@@ -908,11 +973,15 @@ impl SheetApp {
                                     if !is_host && resp.clicked() {
                                         *checked = !*checked;
                                     }
+                                    waiting |= *checked && self.pivot_definition_pending(*pid);
                                 }
                             });
                     });
                 });
 
+                if waiting {
+                    ui.label(slicer_wait_message());
+                }
                 ui_kit::footer(ui, |ui| {
                     if ui_kit::secondary_button(ui, crate::i18n::pick("取消", "Cancel")).clicked() {
                         close_now = true;
@@ -923,7 +992,9 @@ impl SheetApp {
                 });
             });
 
-        if apply {
+        if waiting && apply {
+            self.status = slicer_wait_message().into();
+        } else if apply {
             let chosen: Vec<u64> = dlg
                 .candidates
                 .iter()
@@ -1063,7 +1134,16 @@ impl SheetApp {
             .protection
             .as_ref()
             .is_none_or(|p| p.can(sheetcore::protection::ProtOp::EditObjects));
-        let obj_blocked = blocked || !can_edit_objects;
+        let mut pending_reports = HashSet::new();
+        let mut pending_caches = HashSet::new();
+        for p in self.pending_slicer_reports() {
+            pending_reports.insert(p.id);
+            for sl in &p.options.slicers {
+                if !sl.cache_name.is_empty() {
+                    pending_caches.insert(sl.cache_name.clone());
+                }
+            }
+        }
         let mut to_refresh: Vec<(u64, u32, Vec<String>, Option<Option<(String, String)>>)> =
             Vec::new();
         let mut drawn: HashSet<(String, String)> = HashSet::new();
@@ -1081,6 +1161,7 @@ impl SheetApp {
                 continue;
             }
             let pid = self.wb.pivots[pidx].id;
+            let pending = pending_reports.contains(&pid);
             let pivot_target_sheet = self.wb.pivots[pidx].target_sheet;
 
             for si in 0..n_slicers {
@@ -1116,6 +1197,9 @@ impl SheetApp {
                 };
 
                 let mut sl = self.wb.pivots[pidx].options.slicers[si].clone();
+                // 避免独立的对象历史捕获暂存报表。筛选（含清除）仍走原来的合并刷新。
+                let waiting = pending || pending_caches.contains(sl.cache_name.as_str());
+                let obj_blocked = blocked || !can_edit_objects || waiting;
                 let src_si = self.source_sheet_index_of(&self.wb.pivots[pidx]);
                 let src_rect = self.wb.pivots[pidx].spec.source;
                 let slicer_items = self.distinct_items_for_slicer(
@@ -1180,6 +1264,9 @@ impl SheetApp {
                                         Sense::click_and_drag()
                                     },
                                 );
+                                if waiting {
+                                    tresp.clone().on_hover_text(slicer_wait_message());
+                                }
                                 ui.painter().rect_filled(
                                     trect,
                                     egui::CornerRadius {
@@ -1919,8 +2006,8 @@ impl SheetApp {
                 }
 
                 let sl_col = sl.col;
-                if drag_started && !obj_blocked && self.pivot_ui.slicer_drag_before.is_none() {
-                    self.pivot_ui.slicer_drag_before = Some(self.wb.pivots.clone());
+                if drag_started && !obj_blocked {
+                    self.pivot_ui.slicer_drag_before = Some(vec![self.wb.pivots[pidx].clone()]);
                 }
                 if !obj_blocked && self.wb.pivots[pidx].options.slicers[si] != sl {
                     self.wb.pivots[pidx].modified = true;
@@ -1929,8 +2016,7 @@ impl SheetApp {
                 }
                 if drag_stopped
                     && !obj_blocked
-                    && let Some(pivots_before) = self.pivot_ui.slicer_drag_before.take()
-                    && pivots_before != self.wb.pivots
+                    && let Some(pivots_before) = self.take_slicer_drag_before(pidx, si)
                 {
                     let target_sheet = self.wb.pivots[pidx].target_sheet;
                     self.commit_pivot_tx(
@@ -1967,6 +2053,9 @@ impl SheetApp {
 
         self.pivot_ui.last_slicer_rendered_rows = rendered_slicer_rows;
         self.pivot_ui.last_timeline_rendered_tiles = rendered_timeline_tiles;
+        if self.pivot_ui.slicer_drag_before.is_some() && !ctx.input(|i| i.pointer.any_down()) {
+            self.pivot_ui.slicer_drag_before = None;
+        }
 
         if let Some(cfg) = open_settings {
             self.pivot_ui.slicer_settings_dialog = Some(cfg);
@@ -2007,8 +2096,7 @@ impl SheetApp {
                 }
             }
             for mi in affected_pivots {
-                let p = &self.wb.pivots[mi];
-                if let Err(reason) = self.check_pivot_write(p.target_sheet, p.rect) {
+                if let Err(reason) = self.check_slicer_report_write(&self.wb.pivots[mi]) {
                     self.status = reason;
                     return;
                 }
@@ -2067,11 +2155,8 @@ impl SheetApp {
                         removed_after: self.wb.pivots_removed_parts.clone(),
                     },
                 );
-            } else {
-                self.pivot_ui.pending_undo_pivots_before = Some(pivots_before);
-                for cid in cleared_cols {
-                    self.recompute_pivot_by_id(cid, "删除透视表切片器", true);
-                }
+            } else if !self.refresh_slicer_changes(pivots_before, &cleared_cols, "删除透视表切片器") {
+                return;
             }
         }
         for (pid, col, keep, tl_range_upd) in to_refresh {
@@ -2101,6 +2186,251 @@ mod tests {
     use super::*;
     use sheetcore::model::{Cell, Value};
     use sheetcore::pivot_multi::PivotSpec2;
+
+    fn shared_slicer_app() -> Box<SheetApp> {
+        let mut app = super::super::refresh_tests::report_app(false);
+        let mut peer = app.wb.pivots[0].clone();
+        peer.id = next_pivot_id();
+        peer.name = "Other".into();
+        peer.target_sheet = app.wb.sheets.len();
+        app.wb.sheets.push(sheetcore::model::Sheet::new("Other"));
+        let peer_id = peer.id;
+        app.wb.pivots.push(peer);
+        assert!(app.recompute_pivot_by_id_checked(peer_id, "initialize", false));
+        for p in &mut app.wb.pivots {
+            p.options.slicers.push(PivotSlicerSpec {
+                id: next_pivot_id(),
+                native_name: "Slicer_Region".into(),
+                cache_name: "Region_Cache".into(),
+                title: "Region".into(),
+                pos: [20.0, 20.0],
+                ..Default::default()
+            });
+        }
+        app.wb.pivots[0].options.slicers.push(PivotSlicerSpec {
+            id: next_pivot_id(),
+            col: 1,
+            title: "Amount".into(),
+            pos: [320.0, 20.0],
+            ..Default::default()
+        });
+        app.wb.dirty = false;
+        app
+    }
+
+    fn slicer_frame(ctx: &egui::Context, app: &mut SheetApp, events: Vec<egui::Event>) {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                if app.pivot_ui.slicer_settings_dialog.is_some() {
+                    app.draw_pivot_slicer_settings_dialog(ctx);
+                } else if app.pivot_ui.report_connections_dialog.is_some() {
+                    app.draw_pivot_report_connections_dialog(ctx);
+                } else {
+                    app.draw_modern_pivot_slicers(ctx);
+                }
+            },
+        );
+    }
+
+    fn mark_pending(app: &mut SheetApp, id: u64) {
+        let old = app.wb.pivots.iter().find(|p| p.id == id).unwrap().clone();
+        app.pivot_ui.running_before = Some((id, super::super::PivotRefreshBefore {
+            captured: true,
+            undoable_definition: true,
+            changed: std::collections::HashMap::from([(id, old)]),
+        }));
+    }
+
+    #[test]
+    fn slicer_dialogs_keep_drafts_for_pending_shared_and_new_connections() {
+        let _env = crate::test_env::TestEnv::new("slicer-pending-dialogs");
+        let mut app = shared_slicer_app();
+        let pid = app.wb.pivots[0].id;
+        let peer = app.wb.pivots[1].id;
+        let shared = app.wb.pivots[0].options.slicers[0].id;
+        let solo = app.wb.pivots[0].options.slicers[1].id;
+        let (_worker, rx) = std::sync::mpsc::channel();
+        app.pivot_ui.bg_rx = Some(rx);
+        mark_pending(&mut app, peer);
+        let before = app.wb.pivots.clone();
+        let history = app.undo.depth();
+        let generation = app.doc_gen;
+        let settings = PivotSlicerSettingsDialog {
+            pivot_id: pid, slicer_id: shared, title: "Draft".into(),
+            columns: 3, style_preset: 2, timeline: false,
+        };
+        assert!(!app.apply_pivot_slicer_settings(&settings));
+        assert_eq!(app.status, slicer_wait_message());
+        let submit = |app: &mut SheetApp| {
+            let ctx = egui::Context::default();
+            slicer_frame(&ctx, app, vec![]);
+            slicer_frame(&ctx, app, vec![]);
+            app.status.clear();
+            slicer_frame(&ctx, app, vec![egui::Event::Key {
+                key: egui::Key::Enter, physical_key: Some(egui::Key::Enter),
+                pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+            }]);
+        };
+        app.pivot_ui.slicer_settings_dialog = Some(settings);
+        submit(&mut app);
+        assert_eq!(app.status, slicer_wait_message());
+        let draft = app.pivot_ui.slicer_settings_dialog.take().unwrap();
+        assert_eq!((draft.title.as_str(), draft.columns, draft.style_preset), ("Draft", 3, 2));
+        for (sid, connect) in [(shared, false), (solo, true)] {
+            // 取消勾选仍会改动原来的连接，新增勾选则涉及尚未共用缓存的报表。
+            app.status.clear();
+            let chosen = if connect { vec![pid, peer] } else { vec![pid] };
+            app.apply_pivot_report_connections(pid, sid, &chosen);
+            assert_eq!(app.status, slicer_wait_message());
+            app.open_pivot_report_connections_dialog(pid, sid);
+            let dlg = app.pivot_ui.report_connections_dialog.as_mut().unwrap();
+            let row = dlg.candidates.iter_mut().find(|row| row.0 == peer).unwrap();
+            assert_ne!(row.3, connect);
+            row.3 = connect;
+            submit(&mut app);
+            assert_eq!(app.status, slicer_wait_message());
+            let saved = app.pivot_ui.report_connections_dialog.take().unwrap();
+            assert_eq!(saved.candidates.iter().find(|row| row.0 == peer).unwrap().3, connect);
+        }
+        assert_eq!(app.wb.pivots, before);
+        assert_eq!((app.undo.depth(), app.doc_gen), (history, generation));
+        assert!(!app.wb.dirty);
+        assert!(app.pivot_ui.queued_refreshes.is_empty());
+        // 仍有普通刷新回执在途，但定义已提交，原设置草稿可以再次提交。
+        app.pivot_ui.running_before = None;
+        app.pivot_ui.slicer_settings_dialog = Some(draft);
+        submit(&mut app);
+        assert!(app.pivot_ui.slicer_settings_dialog.is_none());
+        assert!(app.wb.pivots.iter().all(|p| p.options.slicers[0].title == "Draft"));
+        assert_eq!(app.undo.depth().0, history.0 + 1);
+
+        // 宿主缓存名尚未写回，但补全后的名字已被另一张报表使用。
+        mark_pending(&mut app, peer);
+        let host = &mut app.wb.pivots[0].options.slicers[0];
+        host.cache_name.clear();
+        host.native_name = "Region".into();
+        let before = app.wb.pivots.clone();
+        app.status.clear();
+        app.apply_pivot_report_connections(pid, shared, &[pid]);
+        assert_eq!(app.status, slicer_wait_message());
+        assert_eq!(app.wb.pivots, before);
+        assert_eq!(app.undo.depth().0, history.0 + 1);
+    }
+
+    fn slicer_pointer(ctx: &egui::Context, app: &mut SheetApp, start: Pos2, end: Pos2) {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        slicer_frame(ctx, app, vec![egui::Event::PointerMoved(start)]);
+        slicer_frame(ctx, app, vec![button(start, true)]);
+        if start != end {
+            slicer_frame(ctx, app, vec![egui::Event::PointerMoved(end)]);
+        }
+        slicer_frame(ctx, app, vec![button(end, false)]);
+    }
+
+    #[test]
+    fn slicer_pending_definition_blocks_object_changes_but_keeps_filter_queue() {
+        let _env = crate::test_env::TestEnv::new("slicer-pending-cards");
+        let mut app = shared_slicer_app();
+        let ctx = egui::Context::default();
+        let pid = app.wb.pivots[0].id;
+        let peer = app.wb.pivots[1].id;
+        let area = |sid| egui::Id::new(("modern_slicer", pid, sid));
+        let linked = area(app.wb.pivots[0].options.slicers[0].id);
+        let solo = area(app.wb.pivots[0].options.slicers[1].id);
+        let click = |app: &mut SheetApp, id| {
+            let pos = ctx.read_response(id).expect("visible control").rect.center();
+            slicer_pointer(&ctx, app, pos, pos);
+        };
+        let (_worker, rx) = std::sync::mpsc::channel();
+        app.pivot_ui.bg_rx = Some(rx);
+        set_slicer_keep_non_intrusive(&mut app.wb.pivots[0], 0, vec!["North".into()]);
+        let before = app.wb.pivots.clone();
+        let history = (app.undo.depth(), app.doc_gen);
+        slicer_frame(&ctx, &mut app, vec![]);
+        slicer_frame(&ctx, &mut app, vec![]);
+        let grip = ctx.memory(|m| m.area_rect(linked.with("resize_handle"))).unwrap().center();
+        mark_pending(&mut app, peer);
+        slicer_frame(&ctx, &mut app, vec![]);
+        for key in ["multi", "cfg", "x"] {
+            click(&mut app, linked.with(key));
+            assert!(app.pivot_ui.slicer_settings_dialog.is_none());
+        }
+        for pos in [Pos2::new(60.0, 32.0), grip] {
+            slicer_pointer(&ctx, &mut app, pos, pos + Vec2::new(40.0, 32.0));
+        }
+        assert_eq!(app.wb.pivots, before);
+        assert!(!app.wb.dirty);
+        assert!(app.pivot_ui.slicer_drag_before.is_none());
+        click(&mut app, solo.with("multi"));
+        assert!(app.wb.pivots[0].options.slicers[1].multi_select);
+        mark_pending(&mut app, pid);
+        slicer_frame(&ctx, &mut app, vec![]);
+        click(&mut app, solo.with("multi"));
+        assert!(app.wb.pivots[0].options.slicers[1].multi_select);
+        click(&mut app, linked.with("clr"));
+        assert!(slicer_active_keep_slice(&app.wb.pivots[0], 0).is_empty());
+        assert!(app.pivot_ui.queued_refreshes.iter().any(|q| q.id == pid));
+        assert_eq!((app.undo.depth(), app.doc_gen), history);
+        app.pivot_ui.running_before = None;
+        assert!(app.pivot_definition_pending(pid), "the queued definition is still pending");
+        assert!(!app.apply_pivot_slicer_settings(&PivotSlicerSettingsDialog {
+            pivot_id: pid, slicer_id: before[0].options.slicers[1].id, title: "Wait".into(),
+            columns: 1, style_preset: 0, timeline: false,
+        }));
+        assert_eq!(app.status, slicer_wait_message());
+    }
+
+    #[test]
+    fn slicer_drag_undo_excludes_unrelated_pending_report_and_allows_plain_refresh() {
+        let _env = crate::test_env::TestEnv::new("slicer-pending-drag");
+        let mut app = shared_slicer_app();
+        let ctx = egui::Context::default();
+        let (_worker, rx) = std::sync::mpsc::channel();
+        app.pivot_ui.bg_rx = Some(rx);
+        let peer = app.wb.pivots[1].id;
+        let solo = &app.wb.pivots[0].options.slicers[1];
+        let id = egui::Id::new(("modern_slicer", app.wb.pivots[0].id, solo.id));
+        let original = solo.clone();
+        let history = app.undo.depth().0;
+        mark_pending(&mut app, peer);
+        app.wb.pivots[1].options.grand_total_caption = Some("Pending".into());
+        let start = Pos2::new(360.0, 32.0);
+        let end = start + Vec2::new(50.0, 40.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        slicer_frame(&ctx, &mut app, vec![]);
+        slicer_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(start)]);
+        slicer_frame(&ctx, &mut app, vec![button(start, true)]);
+        slicer_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(end)]);
+        assert!(app.pivot_ui.slicer_drag_before.is_some());
+        // 模拟另一张报表在拖动过程中收到拒绝并恢复定义，尚有普通数据刷新在途。
+        app.wb.pivots[1].options.grand_total_caption = None;
+        app.pivot_ui.running_before = None;
+        slicer_frame(&ctx, &mut app, vec![button(end, false)]);
+        let moved = app.wb.pivots[0].options.slicers[1].clone();
+        assert_ne!(moved.pos, original.pos);
+        assert_eq!(app.undo.depth().0, history + 1);
+        slicer_frame(&ctx, &mut app, vec![]);
+        let grip = ctx.memory(|m| m.area_rect(id.with("resize_handle"))).unwrap().center();
+        slicer_pointer(&ctx, &mut app, grip, grip + Vec2::new(30.0, 20.0));
+        let resized = &app.wb.pivots[0].options.slicers[1];
+        assert!(resized.width > moved.width && resized.height > moved.height);
+        assert_eq!(app.undo.depth().0, history + 2);
+        app.pivot_ui.bg_rx = None;
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.pivots[0].options.slicers[1], moved);
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.pivots[0].options.slicers[1], original);
+        assert_eq!(app.wb.pivots[1].options.grand_total_caption, None);
+    }
 
     #[test]
     fn slicer_arc_cache_and_virtualized_button_rows() {

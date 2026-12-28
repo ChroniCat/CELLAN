@@ -274,8 +274,114 @@ impl<'a> OfficeStyleKey<'a> {
     }
 }
 
+/// 当前行未被跨行单元格覆盖的列段，均为左闭右开。每个有效 rowspan
+/// 只登记一次，到期时合并两侧空段，不按覆盖的行数或列数展开。
+struct OfficeSpans {
+    free: std::collections::BTreeMap<u32, u32>,
+    ends: std::collections::BinaryHeap<std::cmp::Reverse<(u32, u32, u32)>>,
+}
+
+impl OfficeSpans {
+    fn new(width: u32) -> Self {
+        Self { free: [(0, width)].into(), ends: Default::default() }
+    }
+
+    fn start_row(&mut self, row: u32) {
+        use std::cmp::Reverse;
+        while let Some(&Reverse((end, mut left, mut right))) = self.ends.peek() {
+            if end > row { break; }
+            self.ends.pop();
+            if let Some((&start, &stop)) = self.free.range(..left).next_back()
+                && stop == left
+            {
+                self.free.remove(&start);
+                left = start;
+            }
+            if let Some(stop) = self.free.remove(&right) {
+                right = stop;
+            }
+            self.free.insert(left, right);
+        }
+    }
+
+    fn next_free(&self, column: u32) -> Option<(u32, u32)> {
+        self.free.range(..=column).next_back().filter(|pair| column < *pair.1)
+            .or_else(|| self.free.range(column..).next())
+            .map(|(&left, &right)| (left, right))
+    }
+
+    fn occupy(&mut self, (start, end): (u32, u32), left: u32, right: u32, until_row: u32) {
+        self.free.remove(&start);
+        if start < left { self.free.insert(start, left); }
+        if right < end { self.free.insert(right, end); }
+        self.ends.push(std::cmp::Reverse((until_row, left, right)));
+    }
+}
+
+struct OfficeLayout {
+    rows: u32,
+    cols: u32,
+    placements: Vec<(usize, usize, u32, u32)>,
+    merges: Vec<(u32, u32, u32, u32)>,
+}
+
+/// 普通与多区粘贴按同一坐标规则定位。输入格数限制由 HTML 解析器处理，
+/// 这里独立核算包含合并覆盖与右移后的外接矩形。离线单区保留稀疏 COW 路径。
+fn plan_office_block(
+    block: &office_clipboard::OfficeBlock,
+    (top, left): (u32, u32),
+    multi: bool,
+    room: bool,
+) -> Result<OfficeLayout, &'static str> {
+    use sheetcore::{capacity::checked_total, sync::{MAX_COLS, MAX_ROWS}, undo::MAX_DENSE_RECT_KEYS};
+
+    const BOUNDARY: &str = "粘贴区域超过工作表边界";
+    let width = MAX_COLS.saturating_sub(left);
+    let height = MAX_ROWS.saturating_sub(top);
+    let limit = match (multi, room) {
+        (true, true) => super::paste::MAX_ROOM_PASTE_ENTRIES,
+        (true, false) | (false, true) => MAX_DENSE_RECT_KEYS,
+        (false, false) => usize::MAX,
+    };
+    let mut spans = OfficeSpans::new(width);
+    let mut layout = OfficeLayout { rows: 0, cols: 0, placements: Vec::new(), merges: Vec::new() };
+    for (ri, row) in block.rows.iter().enumerate() {
+        let r = u32::try_from(ri).map_err(|_| BOUNDARY)?;
+        spans.start_row(r);
+        let mut col = 0;
+        for (ci, cell) in row.iter().enumerate() {
+            let free = if spans.ends.is_empty() { (0, width) } else { spans.next_free(col).ok_or(BOUNDARY)? };
+            col = col.max(free.0);
+            let (rs, cs) = (cell.rowspan.max(1), cell.colspan.max(1));
+            let bottom = r.checked_add(rs).filter(|&end| end <= height).ok_or(BOUNDARY)?;
+            let right = col.checked_add(cs).filter(|&end| end <= width).ok_or(BOUNDARY)?;
+            if right > free.1 {
+                return Err("粘贴区域中的合并单元格相互冲突");
+            }
+            layout.rows = layout.rows.max(bottom);
+            layout.cols = layout.cols.max(right);
+            if checked_total(0, layout.rows as usize, layout.cols as usize, limit).is_none() {
+                return Err(if multi && room {
+                    "粘贴区域超过单次 20 万格上限"
+                } else {
+                    "粘贴区域超过单次 50 万格上限"
+                });
+            }
+            layout.placements.push((ri, ci, r, col));
+            if rs > 1 || cs > 1 {
+                layout.merges.push((top + r, left + col, top + bottom - 1, left + right - 1));
+                if rs > 1 && ri + 1 < block.rows.len() {
+                    spans.occupy(free, col, right, bottom);
+                }
+            }
+            col = right;
+        }
+    }
+    Ok(layout)
+}
+
 impl SheetApp {
-    /// 富格式块和 TSV 文本是否来自同一次复制（用于识别过期 HTML）。
+    /// 日志中对照富格式块和 TSV，不为超大跨度生成逐格占位。
     pub(super) fn office_block_tsv(block: &office_clipboard::OfficeBlock) -> String {
         let width = block
             .rows
@@ -283,6 +389,10 @@ impl SheetApp {
             .map(|row| row.iter().map(|c| c.colspan.max(1) as usize).sum())
             .max()
             .unwrap_or(0);
+        // 调试输出也不能先展开超长的 HTML 列跨度。
+        if sheetcore::capacity::checked_total(0, block.rows.len(), width, office_clipboard::MAX_HTML_CELLS).is_none() {
+            return format!("HTML {} × {width}", block.rows.len());
+        }
         let est_bytes: usize = block
             .rows
             .iter()
@@ -324,67 +434,22 @@ impl SheetApp {
         if block.is_empty() {
             return false;
         }
-        if !self.doc.view.extra_sel.is_empty() {
-            return self.paste_office_block_multi(block);
-        }
-        let (r0, c0) = self.sel;
-        // 统一按 HTML 表格占位规则计算每格的真实 (rel_r, rel_c)，确保 rowspan 覆盖的下方列自动右移，不左偏覆盖
-        let mut occupied: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
-        let mut placements: Vec<(usize, usize, u32, u32)> =
-            Vec::with_capacity(block.rows.iter().map(Vec::len).sum());
-        let mut max_rows: u64 = 0;
-        let mut max_cols: u64 = 0;
-        let mut incoming = Vec::new();
-        for (ri, row) in block.rows.iter().enumerate() {
-            let rel_r = ri as u32;
-            let mut rel_c = 0u32;
-            for (ci, cell) in row.iter().enumerate() {
-                if !occupied.is_empty() {
-                    while occupied.contains(&(rel_r, rel_c)) {
-                        rel_c = rel_c.saturating_add(1);
-                    }
-                }
-                let rs = cell.rowspan.max(1);
-                let cs = cell.colspan.max(1);
-                let end_r = u64::from(rel_r).saturating_add(u64::from(rs));
-                let end_c = u64::from(rel_c).saturating_add(u64::from(cs));
-                if u64::from(r0).saturating_add(end_r) > 1_048_576
-                    || u64::from(c0).saturating_add(end_c) > 16_384
-                {
-                    self.status = "粘贴区域超过工作表边界或单次 50 万格上限".into();
-                    return true;
-                }
-                max_rows = max_rows.max(end_r);
-                max_cols = max_cols.max(end_c);
-                placements.push((ri, ci, rel_r, rel_c));
-                if rs > 1 || cs > 1 {
-                    let abs_r = r0 + rel_r;
-                    let abs_c = c0 + rel_c;
-                    incoming.push((abs_r, abs_c, abs_r + rs - 1, abs_c + cs - 1));
-                    // 仅需把后续行（dr >= 1）的占位写入 occupied；同行右侧由 rel_c += cs 直接跳过
-                    for dr in 1..rs {
-                        for dc in 0..cs {
-                            occupied.insert((rel_r + dr, rel_c + dc));
-                        }
-                    }
-                }
-                rel_c = rel_c.saturating_add(cs);
+        let multi = !self.doc.view.extra_sel.is_empty();
+        let room = self.net.is_some() || self.doc.collab.room_lost;
+        let origin = if multi { (0, 0) } else { self.sel };
+        let layout = match plan_office_block(block, origin, multi, room) {
+            Ok(layout) => layout,
+            Err(message) => {
+                self.status = message.into();
+                return true;
             }
+        };
+        if multi {
+            return self.paste_office_block_multi(block, layout);
         }
-        let rows = max_rows;
-        let cols = max_cols;
-        if rows == 0 || cols == 0 {
-            return false;
-        }
-        let area = rows.saturating_mul(cols);
-        if ((self.net.is_some() || self.doc.collab.room_lost) && area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64)
-            || u64::from(r0) + rows > 1_048_576
-            || u64::from(c0) + cols > 16_384
-        {
-            self.status = "粘贴区域超过工作表边界或单次 50 万格上限".into();
-            return true;
-        }
-        let (rows, cols) = (rows as u32, cols as u32);
+        let (r0, c0) = origin;
+        let OfficeLayout { rows, cols, placements, merges: incoming } = layout;
+        let area = u64::from(rows) * u64::from(cols);
         let si = self.sheet_idx;
         let Some(dest_rows) = super::PasteRows::new(self.wb.sheet(si), r0, rows) else {
             self.status = "粘贴区域超过工作表边界".into();
@@ -456,6 +521,10 @@ impl SheetApp {
             let sh = self.wb.sheet_mut(si);
             for (mr1, mc1, mr2, mc2) in added_merges {
                 if mr1 == mr2 && mc1 == mc2 {
+                    continue;
+                }
+                if let Some(before) = &before_cow {
+                    sh.clear_original_merge_members(before, (mr1, mc1, mr2, mc2));
                     continue;
                 }
                 for rr in mr1..=mr2 {
@@ -622,57 +691,16 @@ impl SheetApp {
         true
     }
 
-    fn paste_office_block_multi(&mut self, block: &office_clipboard::OfficeBlock) -> bool {
-        let mut occupied: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
-        let mut placements: Vec<(usize, usize, u32, u32)> =
-            Vec::with_capacity(block.rows.iter().map(Vec::len).sum());
-        let mut max_rows: u64 = 0;
-        let mut max_cols: u64 = 0;
-        let mut compact_merges: Vec<(u32, u32, u32, u32)> = Vec::new();
-        for (ri, row) in block.rows.iter().enumerate() {
-            let rel_r = ri as u32;
-            let mut rel_c = 0u32;
-            for (ci, cell) in row.iter().enumerate() {
-                if !occupied.is_empty() {
-                    while occupied.contains(&(rel_r, rel_c)) {
-                        rel_c = rel_c.saturating_add(1);
-                    }
-                }
-                let rs = cell.rowspan.max(1);
-                let cs = cell.colspan.max(1);
-                let end_r = u64::from(rel_r).saturating_add(u64::from(rs));
-                let end_c = u64::from(rel_c).saturating_add(u64::from(cs));
-                if end_r > 1_048_576 || end_c > 16_384 {
-                    self.status = "粘贴区域超过工作表边界或单次 50 万格上限".into();
-                    return true;
-                }
-                max_rows = max_rows.max(end_r);
-                max_cols = max_cols.max(end_c);
-                placements.push((ri, ci, rel_r, rel_c));
-                if rs > 1 || cs > 1 {
-                    compact_merges.push((rel_r, rel_c, rel_r + rs - 1, rel_c + cs - 1));
-                    for dr in 1..rs {
-                        for dc in 0..cs {
-                            occupied.insert((rel_r + dr, rel_c + dc));
-                        }
-                    }
-                }
-                rel_c = rel_c.saturating_add(cs);
+    fn paste_office_block_multi(&mut self, block: &office_clipboard::OfficeBlock, layout: OfficeLayout) -> bool {
+        let OfficeLayout { rows, cols, placements, merges: compact_merges } = layout;
+        let target = match self.multi_paste_target(self.sheet_idx, rows, cols) {
+            Ok(target) => target,
+            Err(message) => {
+                self.status = message.into();
+                return true;
             }
-        }
-        if max_rows == 0 || max_cols == 0 {
-            return false;
-        }
-        let max_cells = if self.net.is_some() || self.doc.collab.room_lost {
-            200_000u64
-        } else {
-            sheetcore::undo::MAX_DENSE_RECT_KEYS as u64
         };
-        if max_rows.saturating_mul(max_cols) > max_cells {
-            self.status = "粘贴区域超过工作表边界或单次上限".into();
-            return true;
-        }
-        let (rows, cols) = (max_rows as usize, max_cols as usize);
+        let (rows, cols) = (rows as usize, cols as usize);
         let date_system = self.wb.date_system;
         let mut paste_styles = self.wb.styles.clone();
         let mut style_cache: std::collections::HashMap<OfficeStyleKey<'_>, Option<u16>> =
@@ -734,7 +762,8 @@ impl SheetApp {
             comments_only_threads: None,
             src_col_widths: &[],
         };
-        let _ = self.paste_multi_selection_exec(
+        let _ = self.paste_multi_selection_to(
+            target,
             source,
             cross_book,
             "从 Excel 粘贴",
@@ -1005,6 +1034,342 @@ mod tests {
     use eframe::egui;
     use sheetcore::clipboard_xmlss::{Kind, SparseBlock, SparseCell, Style as XmlssStyle};
     use sheetcore::model::DateSystem;
+
+    fn merged_html(rows: u32, cols: u32) -> office_clipboard::OfficeBlock {
+        office_clipboard::parse_html_checked(&format!(
+            "<table><tr><td rowspan='{rows}' colspan='{cols}'>Total</td></tr></table>"
+        )).unwrap()
+    }
+
+    #[test]
+    fn html_span_plan_counts_effective_area_and_keeps_live_intervals_compact() {
+        use sheetcore::sync::{MAX_COLS, MAX_ROWS};
+        let _env = crate::test_env::TestEnv::new("html-span-plan-limits");
+        for (multi, room, width) in [(true, false, 500), (false, true, 500), (true, true, 200)] {
+            for rows in [999, 1000, 1001] {
+                let block = merged_html(rows, width);
+                let plan = plan_office_block(&block, (0, 0), multi, room);
+                assert_eq!(plan.is_ok(), rows <= 1000, "multi={multi}, room={room}, rows={rows}");
+                if let Err(message) = plan {
+                    let limit = if multi && room { "20 万" } else { "50 万" };
+                    assert!(message.contains(limit), "{message}");
+                }
+            }
+        }
+        let full = merged_html(MAX_ROWS, MAX_COLS);
+        let layout = plan_office_block(&full, (0, 0), false, false).unwrap();
+        assert_eq!(layout.placements, [(0, 0, 0, 0)]);
+        assert_eq!(layout.merges, [(0, 0, MAX_ROWS - 1, MAX_COLS - 1)]);
+        assert!(plan_office_block(&full, (0, 1), false, false).is_err());
+        assert!(plan_office_block(&full, (1, 0), false, false).is_err());
+        let mut spans = OfficeSpans::new(MAX_COLS);
+        spans.occupy((0, MAX_COLS), 1, MAX_COLS - 1, MAX_ROWS - 1);
+        spans.start_row(MAX_ROWS - 2);
+        assert_eq!((spans.ends.len(), spans.free.len()), (1, 2));
+        assert_eq!(spans.next_free(1), Some((MAX_COLS - 1, MAX_COLS)));
+        spans.start_row(MAX_ROWS - 1);
+        assert_eq!((spans.ends.len(), spans.free.len()), (0, 1));
+        assert_eq!(spans.next_free(1), Some((0, MAX_COLS)));
+
+        // 第二行右移后外接矩形为 1,000 × 501，首格单独计算恰好未超限。
+        let mut shifted = merged_html(1000, 500);
+        shifted.rows.push(merged_html(1, 1).rows.pop().unwrap());
+        let layout = plan_office_block(&shifted, (0, 0), false, false).unwrap();
+        assert_eq!((layout.rows, layout.cols), (1000, 501));
+        assert_eq!(layout.placements[1], (1, 0, 1, 500));
+        assert!(plan_office_block(&shifted, (0, 0), true, false).is_err());
+        assert!(plan_office_block(&shifted, (0, 0), false, true).is_err());
+
+        let overlap = office_clipboard::parse_html_checked(concat!(
+            "<table><tr><td>A</td><td rowspan='2'>B</td></tr>",
+            "<tr><td colspan='2'>C</td></tr></table>"
+        )).unwrap();
+        assert!(plan_office_block(&overlap, (0, 0), false, false).is_err());
+    }
+
+    #[test]
+    fn html_span_limits_reject_without_editing_room_or_multi_selection() {
+        let _env = crate::test_env::TestEnv::new("html-span-no-edit");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(9.0), formula: None });
+        app.sel = (0, 0);
+        app.sel_end = app.sel;
+        let before = (app.doc_gen, app.wb.dirty, app.undo.depth(), app.sel, app.sel_end);
+        for (multi, room, rows, cols) in [
+            (true, false, 101, 51),
+            (true, false, 1001, 501),
+            (false, true, 1001, 501),
+            (true, true, 1001, 200),
+        ] {
+            // room_lost 与在线房间共用稠密预算，此处不建立网络连接。
+            app.doc.collab.room_lost = room;
+            app.doc.view.extra_sel = if multi { vec![(0, 2, 0, 2)] } else { Vec::new() };
+            let block = merged_html(rows, cols);
+            app.status.clear();
+            let start = std::time::Instant::now();
+            assert!(app.paste_office_block(&block));
+            eprintln!("HTML {rows}x{cols} multi={multi} room={room} {:?} {}", start.elapsed(), app.status);
+            if rows == 101 {
+                assert!(app.status.contains("不匹配") || app.status.contains("do not match"), "{}", app.status);
+            } else {
+                assert!(app.status.contains("上限"), "{}", app.status);
+            }
+            assert_eq!((app.doc_gen, app.wb.dirty, app.undo.depth(), app.sel, app.sel_end), before);
+            assert_eq!(app.doc.view.extra_sel.len(), usize::from(multi));
+            assert!(app.wb.sheet(0).merges.is_empty());
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(9.0));
+        }
+        app.doc.collab.room_lost = false;
+    }
+
+    #[test]
+    fn html_span_many_small_merges_keep_unrelated_rich_text_and_undo_once() {
+        const MERGES: u32 = 8193;
+        let _env = crate::test_env::TestEnv::new("html-span-sparse-many");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let sh = app.wb.sheet_mut(0);
+        for row in 0..10_000 {
+            sh.set(row, 9, Cell { value: Value::Text("other".into()), formula: None });
+            sh.rich.insert((row, 9), vec![sheetcore::richtext::RichRun::plain("other")]);
+        }
+        sh.set(MERGES - 1, 1, Cell { value: Value::Number(42.0), formula: Some("=42".into()) });
+        app.sel = (0, 0);
+        app.sel_end = app.sel;
+        let rows = "<tr><td colspan='2'>Total</td></tr>".repeat(MERGES as usize);
+        let block = office_clipboard::parse_html_checked(&format!("<table>{rows}</table>")).unwrap();
+        let depth = app.undo.depth();
+        let start = std::time::Instant::now();
+        assert!(app.paste_office_block(&block));
+        eprintln!("HTML many {MERGES}x2 rich=10000 {:?}", start.elapsed());
+        let sh = app.wb.sheet(0);
+        assert_eq!(sh.merges.len(), MERGES as usize, "{}", app.status);
+        assert_eq!(sh.value(MERGES - 1, 0), Value::Text("Total".into()));
+        assert_eq!(sh.value(MERGES - 1, 1), Value::Empty);
+        assert_eq!(sh.rich.len(), 10_000);
+        assert_eq!(sh.value(9999, 9), Value::Text("other".into()));
+        assert_eq!(app.undo.depth(), (depth.0 + 1, 0));
+        app.do_undo(false);
+        assert_eq!(app.undo.depth(), (depth.0, 1));
+        let sh = app.wb.sheet(0);
+        assert!(sh.merges.is_empty());
+        assert_eq!(sh.formula_of(MERGES - 1, 1), Some("=42"));
+        assert_eq!(sh.rich.len(), 10_000);
+    }
+
+    #[test]
+    fn html_span_sparse_single_clears_formula_members_and_keeps_metadata_on_undo() {
+        let env = crate::test_env::TestEnv::new("html-span-sparse-members");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let bold = app.wb.styles.intern(sheetcore::style::CellStyle { bold: true, ..Default::default() });
+        let sh = app.wb.sheet_mut(0);
+        sh.set(10, 2, Cell { value: Value::Number(42.0), formula: Some("=6*7".into()) });
+        sh.set(1000, 500, Cell { value: Value::Empty, formula: Some("=\"\"".into()) });
+        sh.set(1001, 500, Cell { value: Value::Number(13.0), formula: None });
+        sh.set_style(10, 2, bold);
+        sh.set_style(600, 10, bold);
+        sh.notes.insert(
+            sheetcore::CellRef::new(600, 10),
+            sheetcore::notes::Note { r: 600, c: 10, author: "A".into(), text: "keep".into() },
+        );
+        assert_eq!(sh.formula_of(1000, 500), Some("=\"\""));
+        app.sel = (0, 0);
+        app.sel_end = app.sel;
+        let block = merged_html(1001, 501);
+        let start = std::time::Instant::now();
+        assert!(app.paste_office_block(&block));
+        eprintln!("HTML 1001x501 multi=false room=false {:?} {}", start.elapsed(), app.status);
+        let verify_metadata = |sh: &sheetcore::Sheet| {
+            assert_eq!(sh.style_of(10, 2), bold);
+            assert_eq!(sh.style_of(600, 10), bold);
+            assert_eq!(sh.notes.get(&sheetcore::CellRef::new(600, 10)).unwrap().text, "keep");
+            assert_eq!(sh.value(1001, 500), Value::Number(13.0));
+        };
+        let verify_merge = |sh: &sheetcore::Sheet| {
+            assert!(sh.merges.contains(&(0, 0, 1000, 500)));
+            assert_eq!(sh.value(0, 0), Value::Text("Total".into()));
+            assert_eq!(sh.value(10, 2), Value::Empty);
+            assert!(sh.formula_of(10, 2).is_none());
+            assert!(sh.formula_of(1000, 500).is_none());
+            assert_eq!(sh.value(1001, 500), Value::Number(13.0));
+        };
+        verify_merge(app.wb.sheet(0));
+        verify_metadata(app.wb.sheet(0));
+        app.do_undo(false);
+        let sh = app.wb.sheet(0);
+        assert!(sh.merges.is_empty());
+        assert_eq!(sh.formula_of(10, 2), Some("=6*7"));
+        assert_eq!(sh.formula_of(1000, 500), Some("=\"\""));
+        verify_metadata(sh);
+        app.do_undo(true);
+        verify_merge(app.wb.sheet(0));
+        verify_metadata(app.wb.sheet(0));
+        let file = env.path("single-span.xlsx");
+        sheetcore::xlsx::save_atomic(&file, &app.wb).unwrap();
+        let reopened = sheetcore::xlsx::load(&file).unwrap();
+        verify_merge(reopened.sheet(0));
+    }
+
+    // 合并占满了第二行，复制 HTML 时该行只有 TR，没有任何 TD。
+    const HTML_COVERED_ROW: &[u8] =
+        b"<table><tr><td rowspan='2'>A</td></tr><tr></tr><tr><td x:num='42'>42</td></tr></table>";
+
+    fn check_html_covered_row(app: &mut SheetApp, columns: &[u32]) {
+        let neighbor = |c: u32| if c == sheetcore::sync::MAX_COLS - 1 { c - 1 } else { c + 1 };
+        for &c in columns {
+            for (row, col, amount) in [(1, c, 17.0), (2, c, 23.0), (1, neighbor(c), 99.0)] {
+                app.wb.sheet_mut(0).set(row, col, Cell { value: Value::Number(amount), formula: None });
+            }
+        }
+        app.sel = (0, columns[0]);
+        app.sel_end = if columns.len() == 1 { app.sel } else { (2, columns[0]) };
+        app.doc.view.extra_sel = columns[1..].iter().map(|&c| (0, c, 2, c)).collect();
+        let before = app.undo.depth().0;
+        assert!(app.paste_external_html_bytes(HTML_COVERED_ROW.to_vec()), "{}", app.status);
+        assert_eq!(app.undo.depth().0, before + 1, "{}", app.status);
+        for &c in columns {
+            let sh = app.wb.sheet(0);
+            assert!(sh.merges.contains(&(0, c, 1, c)), "{}", app.status);
+            assert_eq!(sh.value(0, c), Value::Text("A".into()));
+            assert_eq!(sh.value(1, c), Value::Empty);
+            assert_eq!(sh.value(1, neighbor(c)), Value::Number(99.0));
+            assert_eq!(sh.value(2, c), Value::Number(42.0));
+        }
+        app.do_undo(false);
+        assert_eq!(app.undo.depth().0, before);
+        let sh = app.wb.sheet(0);
+        assert!(sh.merges.is_empty());
+        for &c in columns {
+            assert_eq!(sh.value(0, c), Value::Empty);
+            assert_eq!(sh.value(1, c), Value::Number(17.0));
+            assert_eq!(sh.value(2, c), Value::Number(23.0));
+            assert_eq!(sh.value(1, neighbor(c)), Value::Number(99.0));
+        }
+    }
+
+    #[test]
+    fn html_span_covered_row_single_preserves_neighbor_and_undo() {
+        let _env = crate::test_env::TestEnv::new("html-covered-row-single");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        check_html_covered_row(&mut app, &[0]);
+    }
+
+    #[test]
+    fn html_span_covered_row_multi_repeats_without_drifting() {
+        let _env = crate::test_env::TestEnv::new("html-covered-row-multi");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        check_html_covered_row(&mut app, &[0, 4]);
+    }
+
+    #[test]
+    fn html_span_covered_row_xfd_distinguishes_a_real_overflow() {
+        let _env = crate::test_env::TestEnv::new("html-covered-row-xfd");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        let last = sheetcore::sync::MAX_COLS - 1;
+        app.sel = (0, last);
+        app.sel_end = app.sel;
+        let before = (app.doc_gen, app.wb.dirty, app.undo.depth(), app.sel, app.sel_end);
+        // 同样的两个 TD，但不含中间空 TR。42 在第二行，确实应向右移出 XFD。
+        let wide = b"<table><tr><td rowspan='2'>A</td></tr><tr><td x:num='42'>42</td></tr></table>";
+        assert!(app.paste_external_html_bytes(wide.to_vec()));
+        assert!(app.status.contains("边界"), "{}", app.status);
+        assert_eq!((app.doc_gen, app.wb.dirty, app.undo.depth(), app.sel, app.sel_end), before);
+        assert!(app.wb.sheet(0).merges.is_empty());
+        assert_eq!(app.wb.sheet(0).value(0, last), Value::Empty);
+        check_html_covered_row(&mut app, &[last]);
+    }
+
+    #[test]
+    fn html_span_empty_rows_obey_input_and_layout_budgets() {
+        let _env = crate::test_env::TestEnv::new("html-covered-row-limits");
+        use crate::office_clipboard::{HtmlLimitKind, MAX_HTML_CELLS, parse_html_checked};
+
+        let mixed = parse_html_checked(concat!(
+            "<table><tr><td></td></tr><tr></tr><tr><td>A</td></tr><tr></tr>",
+            "<tr><td>B</td></tr><tr></tr><tr></tr><tr><td>C</td></tr>",
+            "<tr></tr><tr><td></td></tr></table>"
+        )).unwrap();
+        assert_eq!(mixed.rows.iter().map(Vec::len).collect::<Vec<_>>(), [1, 0, 1, 0, 0, 1]);
+        assert_eq!(mixed.rows[2][0].text, "B");
+        assert_eq!(mixed.rows[5][0].text, "C");
+
+        // 两端含空 TD、没有 TD 的 TR 都照旧裁掉。只有空行时要允许回退到纯文本。
+        let gap = "<tr></tr>".repeat(MAX_HTML_CELLS - 2);
+        let empty = format!("<table><tr><td></td></tr>{gap}<tr></tr><tr><td></td></tr></table>");
+        assert!(office_clipboard::parse_raw_html_checked(empty.as_bytes()).is_none());
+        let edges = format!(
+            "<table><tr><td></td></tr>{gap}<tr></tr><tr><td>A</td></tr>{gap}<tr></tr><tr><td></td></tr></table>"
+        );
+        assert_eq!(parse_html_checked(&edges).unwrap().rows.len(), 1);
+        let make = |extra: &str| format!(
+            "<table><tr><td>A</td></tr>{gap}{extra}<tr><td>B</td></tr></table>"
+        );
+        let exact = parse_html_checked(&make("")).unwrap();
+        assert_eq!(exact.rows.len(), MAX_HTML_CELLS);
+        assert!(exact.rows[1].is_empty());
+        assert_eq!(exact.rows[MAX_HTML_CELLS - 1][0].text, "B");
+        assert_eq!(parse_html_checked(&make("<tr></tr>")).unwrap_err(),
+            HtmlLimitKind::CellCount { limit: MAX_HTML_CELLS });
+
+        // 不实际提交大块。前两行与后一个合并同宽，不能把它们误算成并排的两块。
+        for (multi, room, width) in [(true, false, 500), (false, true, 500), (true, true, 200)] {
+            for tail in [998, 999] {
+                let html = format!(
+                    "<table><tr><td rowspan='2' colspan='{width}'>A</td></tr><tr></tr>\
+                     <tr><td rowspan='{tail}' colspan='{width}'>B</td></tr></table>"
+                );
+                let block = parse_html_checked(&html).unwrap();
+                let layout = plan_office_block(&block, (0, 0), multi, room);
+                if tail == 998 {
+                    let layout = layout.unwrap();
+                    assert_eq!((layout.rows, layout.cols), (1000, width));
+                    assert_eq!(layout.placements, [(0, 0, 0, 0), (2, 0, 2, 0)]);
+                } else {
+                    assert!(layout.is_err_and(|message| message.contains("上限")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn html_span_columns_expire_and_realign_identically_for_single_and_multi_paste() {
+        let _env = crate::test_env::TestEnv::new("html-span-column-realign");
+        let ctx = egui::Context::default();
+        let html = concat!(
+            "<table><tr><td rowspan='2' colspan='2'>A</td><td>B</td><td rowspan='3'>C</td><td>D</td></tr>",
+            "<tr><td>E</td><td>F</td></tr>",
+            "<tr><td colspan='3'>G</td><td>H</td></tr>",
+            "<tr><td colspan='5'>I</td></tr></table>"
+        );
+        for multi in [false, true] {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.sel = (1, 1);
+            app.sel_end = (4, 5);
+            if multi {
+                app.doc.view.extra_sel = vec![(1, 8, 4, 12)];
+            }
+            assert!(app.paste_external_html_bytes(html.as_bytes().to_vec()), "{}", app.status);
+            for &left in if multi { &[1u32, 8][..] } else { &[1u32][..] } {
+                let sh = app.wb.sheet(0);
+                for (row, col, text) in [
+                    (1, 0, "A"), (1, 2, "B"), (1, 3, "C"), (1, 4, "D"),
+                    (2, 2, "E"), (2, 4, "F"), (3, 0, "G"), (3, 4, "H"), (4, 0, "I"),
+                ] {
+                    assert_eq!(sh.value(row, left + col), Value::Text(text.into()), "{}", app.status);
+                }
+                assert!(sh.merges.contains(&(1, left, 2, left + 1)));
+                assert!(sh.merges.contains(&(1, left + 3, 3, left + 3)));
+                assert!(sh.merges.contains(&(3, left, 3, left + 2)));
+                assert!(sh.merges.contains(&(4, left, 4, left + 4)));
+            }
+            app.do_undo(false);
+            assert!(app.wb.sheet(0).merges.is_empty());
+            assert_eq!(app.wb.sheet(0).value(1, 1), Value::Empty);
+            assert_eq!(app.wb.sheet(0).value(1, 8), Value::Empty);
+        }
+    }
 
     #[test]
     fn m13_materialize_rich_clipboard_matrix_maps_valign_for_sparse_and_block() {

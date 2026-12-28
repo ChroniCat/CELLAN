@@ -176,6 +176,8 @@ fn shared_string_scopes_and_text_instructions_preserve_indices_and_amounts() {
             assert_eq!(book.sheet(0).value(0, 1), Value::Number(112.));
             assert_eq!(book.sheet(0).value(0, 2), Value::Text("South".into()));
             assert_eq!(book.sheet(0).value(0, 3), Value::Text("AB</row>".into()));
+            let previews = sheetcore::backup::vault::preview_ooxml_file(&path, None, 6, 5).unwrap().unwrap();
+            assert_eq!(previews[0].rows[0], ["East", "112", "South", "AB</row>"], "{middle}");
             book
         };
         let mut book = check();
@@ -1161,6 +1163,16 @@ fn foreign_grid_and_row_remain_inert_across_buffered_and_streamed_edits() {
             assert_eq!(book.sheet(0).value(2, 0), Value::Number(amount));
             assert_eq!(book.sheet(0).value(2, 24), Value::Empty);
             assert_eq!(book.sheet(0).value(7, 24), Value::Empty);
+            let previews = sheetcore::backup::vault::preview_ooxml_file(&path, None, 6, 5).unwrap().unwrap();
+            assert_eq!(previews.len(), 1);
+            let first = &previews[0];
+            assert_eq!(first.name, book.sheet(0).name);
+            assert_eq!(first.start_row, 1);
+            assert_eq!(first.headers, ["A"]);
+            assert_eq!(first.rows.len(), 6);
+            assert_eq!(first.rows[0], ["1"]);
+            assert_eq!(first.rows[2][0], amount.to_string());
+            assert_eq!(first.rows[5], ["6"]);
         };
         let mut book = xlsx::load(&path).unwrap();
         check(&book, 3.);
@@ -1418,5 +1430,107 @@ fn chart_relationship_prefix_may_itself_be_id() {
         book.dirty = true;
         xlsx::save(&locked, &book).unwrap();
         assert!(xlsx::load(&locked).unwrap().sheet(0).charts[0].lock_aspect);
+    }
+}
+
+#[test]
+fn vault_preview_keeps_native_sst_indices_aliases_and_inline_runs() {
+    use sheetcore::backup::vault::preview_ooxml_file;
+    let dir = tempfile::tempdir().unwrap();
+    let mut seed = Workbook::new_blank();
+    seed.sheets[0].set(0, 0, Cell { value: Value::Text("East".into()), formula: None });
+    let path = dir.path().join("sales.xlsx");
+    xlsx::save_atomic(&path, &seed).unwrap();
+    // The preview list must use the same workbook parent as the target map.
+    let wb = xml(&path, "xl/workbook.xml");
+    let at = wb.rfind("</workbook>").unwrap();
+    let ext = r#"<v:info xmlns:v="urn:other"><sheet name="Other"/></v:info>"#;
+    let wb = format!("{}{ext}{}", &wb[..at], &wb[at..]);
+    append_entry(&path, "xl/workbook.xml", wb.as_bytes()).unwrap();
+    // An ignored wrapper cannot promote its native-looking descendants. Local
+    // bindings on the grid, cell, si and r are inherited only within that element.
+    let sheet = format!(
+        r#"<x:worksheet xmlns:x="{NS}" xmlns="urn:other">
+        <box><x:sheetData/></box>
+        <x:sheetData xmlns:g="{NS}"><g:row r="4">
+        <g:c r="C4" t="s"><g:v>1</g:v></g:c>
+        <g:c r="D4" t="inlineStr" xmlns:a="{NS}"><a:is>
+          <a:r><a:t>A</a:t></a:r><a:rPh><a:t>phonetic</a:t></a:rPh>
+          <a:r xmlns:g="urn:other"><g:t>wrong</g:t><a:t>B</a:t></a:r>
+        </a:is></g:c><g:c r="E4"><g:v>17</g:v></g:c>
+        </g:row></x:sheetData></x:worksheet>"#
+    );
+    let sst = format!(
+        r#"<x:sst xmlns:x="{NS}"><x:si/><x:si xmlns:b="{NS}">
+        <b:r xmlns:c="{NS}"><c:t>North</c:t></b:r><b:rPh><b:t>phonetic</b:t></b:rPh>
+        </x:si></x:sst>"#
+    );
+    append_entry(&path, PART, sheet.as_bytes()).unwrap();
+    append_entry(&path, "xl/sharedStrings.xml", sst.as_bytes()).unwrap();
+    let views = preview_ooxml_file(&path, None, 6, 5).unwrap().unwrap();
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].name, seed.sheet(0).name);
+    assert_eq!(views[0].start_row, 4);
+    assert_eq!(views[0].headers, ["C", "D", "E"]);
+    assert_eq!(views[0].rows[0], ["North", "AB", "17"]);
+}
+
+#[test]
+fn vault_preview_keeps_split_chinese_text_in_legacy_and_strict_parts() {
+    use sheetcore::backup::vault::preview_ooxml_file;
+    let dir = tempfile::tempdir().unwrap();
+    let mut seed = Workbook::new_blank();
+    seed.sheets[0].set(0, 0, Cell { value: Value::Text("华北".into()), formula: None });
+    // Start the first Chinese character at byte 65535. Both streams refill
+    // inside the character even though there is no worksheet/SST-sized buffer.
+    let split = |prefix: &str, head: &str, tail: &str| {
+        let padding = "x".repeat(65535 - prefix.len() - 7 - head.len());
+        let result = format!("{prefix}<!--{padding}-->{head}{tail}");
+        assert_eq!(&result[65535..], tail);
+        result
+    };
+    for (index, namespace) in ["", "http://purl.oclc.org/ooxml/spreadsheetml/main"].into_iter().enumerate() {
+        let path = dir.path().join(format!("split-{index}.xlsx"));
+        xlsx::save_atomic(&path, &seed).unwrap();
+        let sheet = split(
+            &format!(r#"<worksheet xmlns="{namespace}" xmlns:v="urn:other">
+                <v:sheetData/><v:box><v:box><sheetData><row r="9"><c r="K9"><v>9</v></c></row></sheetData></v:box></v:box>
+                <sheetData><v:row/><row r="4"><c r="A4" t="s"><v>1</v></c><c r="B4" t="inlineStr"><is>"#),
+            "<r><t>",
+            r#"税&amp;额</t></r><rPh><t>注音</t></rPh><r><t>合<![CDATA[计]]></t></r></is></c></row></sheetData></worksheet>"#,
+        );
+        let sst = split(
+            &format!(r#"<sst xmlns="{namespace}" xmlns:v="urn:other"><si/><v:si/>
+                <v:si><v:si><si><t>华南</t></si></v:si></v:si><si>"#),
+            "<t>",
+            r#"华<?sample </si> ?><![CDATA[北]]></t></si></sst>"#,
+        );
+        append_entry(&path, PART, sheet.as_bytes()).unwrap();
+        append_entry(&path, "xl/sharedStrings.xml", sst.as_bytes()).unwrap();
+        let views = preview_ooxml_file(&path, None, 6, 5).unwrap().unwrap();
+        assert_eq!(views[0].start_row, 4);
+        assert_eq!(views[0].headers, ["A", "B"]);
+        assert_eq!(views[0].rows[0], ["华北", "税&额合计"]);
+    }
+}
+
+#[test]
+fn vault_preview_defers_utf16_parts_to_the_workbook_loader() {
+    use sheetcore::backup::vault::preview_ooxml_file;
+    let dir = tempfile::tempdir().unwrap();
+    let mut seed = Workbook::new_blank();
+    seed.sheets[0].set(0, 0, Cell { value: Value::Text("原值".into()), formula: None });
+    let sheet = format!(r#"<worksheet xmlns="{NS}"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>"#);
+    let sst = format!(r#"<sst xmlns="{NS}"><si><t>原值</t></si></sst>"#);
+    for wide_sst in [false, true] {
+        let path = dir.path().join(format!("utf16-{wide_sst}.xlsx"));
+        xlsx::save_atomic(&path, &seed).unwrap();
+        let le: Vec<u8> = [0xff, 0xfe].into_iter().chain(sheet.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let be: Vec<u8> = [0xfe, 0xff].into_iter().chain(sst.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        append_entry(&path, PART, if wide_sst { sheet.as_bytes() } else { &le }).unwrap();
+        append_entry(&path, "xl/sharedStrings.xml", if wide_sst { &be } else { sst.as_bytes() }).unwrap();
+        assert!(preview_ooxml_file(&path, None, 6, 5).unwrap().is_none());
+        let loaded = xlsx::load(&path).unwrap();
+        assert_eq!(loaded.sheet(0).value(0, 0), Value::Text("原值".into()));
     }
 }

@@ -882,6 +882,7 @@ impl SheetApp {
             sheetcore::pivot_source::calculated_item_problem(source, &self.wb.styles, &model, name)
         })?;
         Some(match problem {
+            CalcItemProblem::Capacity(reason) => reason.to_string(),
             CalcItemProblem::Syntax => pick(
                 "公式有误，请检查括号和运算符",
                 "The formula is incomplete. Check its brackets and operators",

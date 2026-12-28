@@ -172,6 +172,7 @@ impl WorkbookBridge {
         sheet: Option<&str>,
         rows: usize,
         cols: usize,
+        page: io_helpers::TablePage,
     ) -> Result<JsonValue, HostResponse> {
         // Keep the existing validation order for invalid calls.
         if rows > io_helpers::HARD_TABLE_MAX_ROWS || cols > io_helpers::HARD_TABLE_MAX_COLS {
@@ -187,7 +188,7 @@ impl WorkbookBridge {
             .map_err(HostResponse::from);
         }
         let file = self.snapshot_file(path)?;
-        let k = key(&("read", file.key, sheet, rows, cols));
+        let k = key(&("read", file.key, sheet, rows, cols, page));
         let v = if let Some(v) = self.job_policy.reuse.json(k) {
             v
         } else {
@@ -199,7 +200,7 @@ impl WorkbookBridge {
                 cols,
                 self.progress.as_deref(),
                 self.cancel.as_ref(),
-                false,
+                Some(page),
                 Some(&file.bytes),
                 Some((&mut self.table_wb_cache, file.key)),
             )
@@ -251,7 +252,7 @@ impl WorkbookBridge {
             io_helpers::HARD_TABLE_MAX_COLS,
             self.progress.as_deref(),
             self.cancel.as_ref(),
-            true,
+            None,
             file.as_ref().map(|s| s.bytes.as_slice()),
             wb_cache,
         )
@@ -321,6 +322,168 @@ mod tests {
             .unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn read_table_real_frame_stops_at_escaped_row_and_can_retry_by_column() {
+        use crate::ai_sandbox::{
+            protocol::{MAX_IPC_LINE_BYTES, ParentMsg, read_frame},
+            send_host_reply,
+        };
+        let env = TestEnv::new("m20-915-frame");
+        let input = env.path("input");
+        std::fs::create_dir_all(&input).unwrap();
+        // 23,200 个字符，单元格在正常 XLSX 范围内。只在 JSON 转义引号后整行才越限。
+        let text = format!("{}{}", "财".repeat(21_000), "\"".repeat(2_200));
+        let plain = text.len() * 500;
+        let escaped = serde_json::to_vec(&text).unwrap().len() * 500;
+        assert!(plain + 65_536 < MAX_IPC_LINE_BYTES && escaped > MAX_IPC_LINE_BYTES);
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(17.0),
+                formula: None,
+            },
+        );
+        let cell = Cell {
+            value: Value::Text(text.clone().into()),
+            formula: None,
+        };
+        for col in 0..500 {
+            wb.sheets[0].set(1, col, cell.clone());
+        }
+        let path = input.join("quoted.xlsx");
+        sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+        drop(wb);
+        let on_disk = std::fs::metadata(&path).unwrap().len();
+        assert!(on_disk < io_helpers::MAX_TABLE_FILE_BYTES as u64);
+        let turn = JobPolicy::default();
+        let mut bridge = mounted(&turn, &input, None);
+        let mut page = |offset: u64, col: u64, width: u64| {
+            let reply = bridge.handle_call(HostRequest {
+                name: "read_table".into(),
+                args: vec![json!("/input/quoted.xlsx")],
+                kwargs: BTreeMap::from([
+                    ("max_rows".into(), json!(2)),
+                    ("max_cols".into(), json!(width)),
+                    ("offset".into(), json!(offset)),
+                    ("col_offset".into(), json!(col)),
+                ]),
+            });
+            let mut bytes = Vec::new();
+            send_host_reply(&mut bytes, u64::MAX, reply, &bridge.mounts).unwrap();
+            eprintln!(
+                "915 offset={offset} col={col} width={width} disk={on_disk} plain={plain} escaped={escaped} frame={}",
+                bytes.len()
+            );
+            assert!(bytes.len() <= MAX_IPC_LINE_BYTES);
+            let mut input = bytes.as_slice();
+            let Some(ParentMsg::HostReply { id, result }) =
+                read_frame::<_, ParentMsg>(&mut input, false).unwrap()
+            else {
+                panic!("expected one host reply")
+            };
+            assert!(input.is_empty());
+            assert_eq!(id, u64::MAX);
+            result
+        };
+        let HostResponse::Ok { value } = page(0, 0, 500) else {
+            panic!("expected a complete first row")
+        };
+        assert_eq!(value["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(value["rows"][0].as_array().unwrap().len(), 500);
+        assert_eq!(value["rows"][0][0], 17);
+        assert_eq!(value["total_rows"], 2);
+        assert_eq!(value["total_cols"], 500);
+        assert_eq!(value["truncated"], true);
+        assert_eq!(value["next_offset"], 1);
+        let HostResponse::Err { message, .. } = page(1, 0, 500) else {
+            panic!("expected explicit column guidance")
+        };
+        // 只看 send 成功会误把超长后回退的通用错误消息当通过。
+        assert!(
+            message.contains("offset=1")
+                && message.contains("max_cols")
+                && message.contains("col_offset")
+                && !message.contains("IPC frame limit"),
+            "{message}"
+        );
+        for col in [0, 499] {
+            let HostResponse::Ok { value } = page(1, col, 1) else {
+                panic!("retry failed")
+            };
+            assert_eq!(value["start_row"], 2);
+            assert_eq!(value["start_col"], col + 1);
+            assert!(value["rows"][0][0].as_str() == Some(text.as_str()));
+            assert!(value["next_offset"].is_null());
+            assert_eq!(value["next_col_offset"], json!((col == 0).then_some(1)));
+        }
+    }
+
+    #[test]
+    fn read_table_pages_keep_origin_and_recheck_authorized_input_before_reuse() {
+        let env = TestEnv::new("read-table-pages");
+        let root = fixture(&env);
+        let mut wb = Workbook::new_blank();
+        for (r, c, n) in [(5, 7, 11.0), (5, 8, 12.0), (6, 7, 21.0), (6, 8, 22.0)] {
+            wb.sheets[0].set(r, c, Cell { value: Value::Number(n), formula: None });
+        }
+        let path = root.join("page.xlsx");
+        sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let turn = JobPolicy::default();
+        let mut bridge = mounted(&turn, &root, None);
+        let request = |offset: i64, col_offset: i64| HostRequest {
+            name: "read_table".into(),
+            args: vec![json!("/input/page.xlsx")],
+            kwargs: BTreeMap::from([
+                ("max_rows".into(), json!(1)), ("max_cols".into(), json!(1)),
+                ("offset".into(), json!(offset)), ("col_offset".into(), json!(col_offset)),
+            ]),
+        };
+        assert!(!bridge.handle_call(request(-1, 0)).is_ok());
+        assert!(!bridge.handle_call(request(0, -1)).is_ok());
+        assert_eq!(bridge.successful_file_reads(), 0);
+        let mut page = |offset, col_offset| {
+            let HostResponse::Ok { value } = bridge.handle_call(request(offset, col_offset)) else {
+                panic!("failed to read page {offset}/{col_offset}");
+            };
+            value
+        };
+        let first = page(0, 0);
+        assert_eq!(first["rows"], json!([[11]]));
+        assert_eq!(first["start_row"], 6);
+        assert_eq!(first["start_col"], 8);
+        assert_eq!(first["next_offset"], 1);
+        assert_eq!(first["next_col_offset"], 1);
+        assert_eq!(page(1, 0)["rows"], json!([[21]]));
+        assert_eq!(page(0, 1)["rows"], json!([[12]]));
+        let last = page(1, 1);
+        assert_eq!(last["rows"], json!([[22]]));
+        assert_eq!(last["truncated"], true);
+        assert_eq!(last["start_row"], 7);
+        assert_eq!(last["start_col"], 9);
+        assert!(last["next_offset"].is_null() && last["next_col_offset"].is_null());
+        assert_eq!(hits(&turn), 0);
+        assert_eq!(page(1, 1), last);
+        assert_eq!(hits(&turn), 1);
+        assert_eq!(page(i64::MAX, 0)["rows"], json!([]));
+        assert_eq!(page(0, i64::MAX)["rows"], json!([]));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let mut revoked = WorkbookBridge::from_workbook(&Workbook::new_blank(), 0, &[], None)
+            .unwrap()
+            .with_job_policy(turn.for_attempt());
+        assert!(!revoked.handle_call(request(1, 1)).is_ok());
+        assert_eq!(hits(&turn), 1);
+        let mut amount = || call(&mut bridge, "read_table", vec![
+            json!("/input/a.csv"), json!(null), json!(1), json!(1), json!(1), json!(1),
+        ]).unwrap();
+        assert_eq!(amount()["rows"], json!([["10"]]));
+        std::fs::write(root.join("a.csv"), "\u{feff}订单号,金额\nA,20\n").unwrap();
+        assert_eq!(amount()["rows"], json!([["20"]]));
+        assert_eq!(hits(&turn), 1);
     }
 
     #[test]

@@ -470,7 +470,7 @@ fn pivot_plan(
         );
         let computed =
             sheetcore::formula::with_date_system(wb.date_system, || compute_table(sh, &model));
-        let area = computed.meta.rect;
+        let area = crate::pivot_ui::pivot_output_rect(&model, &computed)?;
         validate_output(wb, si, area, Some(rect), None)?;
         let wizard = PivotCreateWizard {
             moving: None,
@@ -598,18 +598,7 @@ fn pivot_plan(
     }
     let computed =
         sheetcore::formula::with_date_system(wb.date_system, || compute_table(source, &model));
-    let new_rect =
-        if model.spec.rows.is_empty() && model.spec.cols.is_empty() && model.spec.values.is_empty()
-        {
-            (
-                model.anchor.0,
-                model.anchor.1,
-                model.anchor.0 + 3,
-                model.anchor.1 + 2,
-            )
-        } else {
-            computed.meta.rect
-        };
+    let new_rect = crate::pivot_ui::pivot_output_rect(&model, &computed)?;
     let old = current.rect;
     let area = (
         old.0.min(new_rect.0),

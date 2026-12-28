@@ -1805,13 +1805,18 @@ impl PartNamespace {
         self.enter(tag, false)
     }
 
-    fn enter(&mut self, tag: &BytesStart<'_>, keep: bool) -> Result<bool> {
+    /// A native start with keep set holds this binding until its matching end.
+    pub(crate) fn enter(&mut self, tag: &BytesStart<'_>, keep: bool) -> Result<bool> {
         self.bindings.push(tag)?;
         let native = self.uri(tag)? == self.root_uri.as_str();
         if !native || !keep {
             self.bindings.pop();
         }
         Ok(native)
+    }
+
+    pub(crate) fn leave(&mut self) {
+        self.bindings.pop();
     }
 }
 
@@ -1837,7 +1842,7 @@ impl WorksheetGrid {
     }
 
     pub(super) fn close(&mut self) {
-        self.part.bindings.pop();
+        self.part.leave();
     }
 
     // The scanner already found the exact opening tag. The ordinary row uses
@@ -1879,7 +1884,7 @@ fn string_item_with(
     loop {
         let event = r.read_event()?;
         if matches!(event, Event::End(_)) && let Some(ns) = scope.as_deref_mut() {
-            ns.bindings.pop();
+            ns.leave();
         }
         match &event {
             Event::Start(e) | Event::Empty(e) => {

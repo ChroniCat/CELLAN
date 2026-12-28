@@ -412,6 +412,10 @@ pub(crate) struct DocCalcState {
 }
 
 impl DocCalcState {
+    pub(crate) fn pending_pivot_action(&self) -> bool {
+        self.parked_pivot.is_some() || !self.waiting_undo.is_empty()
+    }
+
     pub(crate) fn new_blank() -> Self {
         Self {
             parked_pivot: None,

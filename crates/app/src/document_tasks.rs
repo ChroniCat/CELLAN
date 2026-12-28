@@ -536,6 +536,7 @@ impl MemberJoin {
             _ => &self.original,
         };
         uid == self.uid && doc.instance_epoch == self.instance
+            && !doc.calc.pending_pivot_action()
             && doc.collab.collab_session_epoch == self.session
             && generation.wrapping_sub(doc.calc.silent_recalc_gen_bumps) == self.edits
             && wb.path.as_ref() == Some(path)

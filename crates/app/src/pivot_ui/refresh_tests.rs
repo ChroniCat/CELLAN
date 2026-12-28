@@ -675,6 +675,886 @@ fn pivot_refresh_updates_getpivotdata_and_downstream_through_save() {
     }
 }
 
+fn linked_north_reports(end: u32, target: usize, anchors: &[(u32, u32)]) -> Box<SheetApp> {
+    let mut app = report_app(false);
+    for r in 2..=end {
+        app.wb.sheet_mut(0).set(r, 0, text("South"));
+        app.wb.sheet_mut(0).set(r, 1, number(20.));
+    }
+    let base = app.wb.pivots[0].clone();
+    app.wb.pivots.clear();
+    let mut report = if target == 0 { app.wb.sheet(0).clone() } else { Sheet::new("Report") };
+    for (i, &(r, c)) in anchors.iter().enumerate() {
+        let mut model = base.clone();
+        model.id = next_pivot_id();
+        model.name = format!("Summary{i}");
+        model.target_sheet = target;
+        model.anchor = (r, c);
+        model.rect = (r, c, r + 2, c + 1);
+        model.spec.source.2 = end;
+        model.options.auto_expand_source = false;
+        model.imported_cache = Some("cellan_shared_cache_10".into());
+        model.options.slicers.push(PivotSlicerSpec {
+            id: next_pivot_id(), col: 0, title: "Region".into(),
+            cache_name: "Regions_Cache".into(), native_name: "Regions".into(),
+            ..Default::default()
+        });
+        slicer_ui::set_slicer_keep_non_intrusive(&mut model, 0, vec!["North".into()]);
+        let computed = compute_table_with_styles(app.wb.sheet(0), &app.wb.styles, &model);
+        assert_eq!(pivot_output_rect(&model, &computed).unwrap(), model.rect);
+        SheetApp::write_pivot_report(&mut report, &mut app.wb.styles, &model, &computed);
+        model.last_meta = computed.meta;
+        model.last_meta.record_written_styles(&report);
+        app.wb.pivots.push(model);
+    }
+    app.wb.sheets[target] = report;
+    app.sheet_idx = target;
+    app
+}
+
+#[test]
+fn slicer_batch_never_commits_an_overflowing_peer_or_a_later_definition() {
+    let env = TestEnv::new("pivot-slicer-batch-capacity");
+    let last = sheetcore::sync::MAX_ROWS - 1;
+    for background in [false, true] {
+        let end = if background { 8_001 } else { 2 };
+        let mut app = linked_north_reports(end, 1, &[(0, 0), (0, 3), (last - 2, 6), (0, 9)]);
+        let before = app.wb.pivots.clone();
+        let depth = app.undo.depth();
+        let host = before[0].id;
+        let sid = before[0].options.slicers[0].id;
+        app.apply_pivot_report_connections(host, sid, &[host]);
+        if background {
+            assert!(app.pivot_ui.bg_rx.is_some());
+            assert!(app.pivot_definition_pending(before[2].id));
+            assert_eq!(app.wb.pivots[2..], before[2..]);
+            app.park_pivot_refreshes();
+            app.restore_pivot_refreshes();
+            assert!(app.pivot_definition_pending(before[2].id));
+            app.finish_pivot_refreshes_before_park();
+        }
+        assert!(app.status.contains("1/3"), "{}", app.status);
+        assert!(app.pivot_ui.slicer_batches.is_empty());
+        assert!(!app.pivot_definition_pending(before[2].id));
+        assert_eq!(app.undo.depth(), (depth.0 + 1, 0));
+        assert_eq!(app.wb.pivots[2..], before[2..]);
+        assert!(app.wb.pivots[1].options.slicers.is_empty());
+        assert!(app.wb.pivots[1].options.slicer_filters.is_empty());
+        let sum = Value::Number(100. + f64::from(end - 1) * 20.);
+        assert_eq!(app.wb.sheet(1).value(3, 4), sum);
+        assert_eq!(app.wb.sheet(1).value(last, 7), Value::Number(100.));
+        assert_eq!(app.wb.sheet(1).value(2, 10), Value::Number(100.));
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(1).value(2, 4), Value::Number(100.));
+        assert_eq!(app.wb.pivots[1].options.slicers, before[1].options.slicers);
+        assert!(app.apply_undo(true));
+        assert_eq!(app.wb.pivots[2..], before[2..]);
+        let path = env.path(&format!("batch-{background}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        let disk = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(disk.sheet(1).value(3, 4), sum);
+        assert_eq!(disk.sheet(1).value(last, 7), Value::Number(100.));
+        assert_eq!(disk.sheet(1).value(2, 10), Value::Number(100.));
+        let edge = disk.pivots.iter().find(|p| p.name == "Summary2").unwrap();
+        assert_eq!(edge.rect, before[2].rect);
+        assert_eq!(slicer_ui::slicer_active_keep(edge, 0), vec!["North".to_owned()]);
+    }
+}
+
+#[test]
+fn slicer_batch_accepts_same_sheet_revision_from_the_previous_report() {
+    let _env = TestEnv::new("pivot-slicer-batch-same-sheet");
+    for end in [2, 8_001] {
+        // A:B is the only source. Writing G:H updates the sheet revision for J:K too.
+        let mut app = linked_north_reports(end, 0, &[(0, 3), (0, 6), (0, 9)]);
+        let rev = app.wb.sheet(0).cell_revision();
+        for report in &mut app.wb.pivots {
+            report.last_source_rev = rev;
+        }
+        let host = app.wb.pivots[0].id;
+        let sid = app.wb.pivots[0].options.slicers[0].id;
+        let depth = app.undo.depth().0;
+        app.apply_pivot_report_connections(host, sid, &[host]);
+        assert_eq!(app.pivot_ui.bg_rx.is_some(), end > 8_000);
+        app.finish_pivot_refreshes_before_park();
+        assert_ne!(app.wb.sheet(0).cell_revision(), rev);
+        assert_eq!(app.undo.depth(), (depth + 2, 0), "{}", app.status);
+        assert_eq!(app.wb.sheet(0).value(2, 4), Value::Number(100.));
+        assert_eq!(app.wb.sheet(0).value(end, 1), Value::Number(20.));
+        let sum = Value::Number(100. + f64::from(end - 1) * 20.);
+        for (index, col) in [(1, 7), (2, 10)] {
+            assert!(app.wb.pivots[index].options.slicers.is_empty());
+            assert_eq!(app.wb.sheet(0).value(3, col), sum);
+        }
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(0).value(3, 7), sum);
+        assert!(app.wb.pivots[1].options.slicers.is_empty());
+        assert_eq!(app.wb.sheet(0).value(2, 10), Value::Number(100.));
+        assert_eq!(slicer_ui::slicer_active_keep(&app.wb.pivots[2], 0), ["North"]);
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(0).value(2, 7), Value::Number(100.));
+        assert_eq!(slicer_ui::slicer_active_keep(&app.wb.pivots[1], 0), ["North"]);
+    }
+}
+
+#[test]
+fn slicer_clear_filters_waits_for_the_first_report_before_changing_followers() {
+    let env = TestEnv::new("pivot-slicer-host-capacity");
+    let last = sheetcore::sync::MAX_ROWS - 1;
+    for end in [2, 8_001] {
+        for fits in [false, true] {
+            // Both start with three rows. Showing South needs exactly one more.
+            let top = if fits { last - 3 } else { last - 2 };
+            let mut app = linked_north_reports(end, 1, &[(top, 0), (0, 3)]);
+            app.sel = (top + 1, 0);
+            app.sel_end = app.sel;
+            assert_eq!(app.active_pivot_index(), Some(0));
+            let before = app.wb.pivots.clone();
+            let history = (app.undo.depth(), app.doc_gen);
+            assert!(app.run_pivot_command("PivotClearFilters"));
+            assert_eq!(app.pivot_ui.bg_rx.is_some(), end > 8_000);
+            if end > 8_000 {
+                assert_eq!(app.wb.pivots[1], before[1], "the first result is still pending");
+            }
+            app.finish_pivot_refreshes_before_park();
+            assert!(app.pivot_ui.slicer_batches.is_empty());
+            if fits {
+                let sum = Value::Number(100. + f64::from(end - 1) * 20.);
+                assert_eq!(app.wb.sheet(1).value(last, 1), sum);
+                assert_eq!(app.wb.sheet(1).value(3, 4), sum);
+                assert!(app.wb.pivots.iter().all(|p| slicer_ui::slicer_active_keep_slice(p, 0).is_empty()));
+                continue;
+            }
+            assert!(app.doc.load.notice.iter().chain(app.doc.load.notice_queue.iter())
+                .any(|n| n.tag == Some("pivot_capacity")), "{}", app.status);
+            assert_eq!((app.undo.depth(), app.doc_gen), history, "{}", app.status);
+            assert_eq!(app.wb.pivots, before);
+            assert_eq!(app.wb.sheet(1).value(last, 1), Value::Number(100.));
+            assert_eq!(app.wb.sheet(1).value(2, 4), Value::Number(100.));
+            assert_eq!(app.wb.sheet(1).value(3, 4), Value::Empty);
+            app.wb.path = Some(env.path(&format!("first-failed-{end}.xlsx")));
+            let disk = save_and_reopen(&mut app);
+            assert_eq!(disk.pivots.len(), 2);
+            for report in &disk.pivots {
+                assert_eq!(slicer_ui::slicer_active_keep(report, 0), ["North"]);
+            }
+            assert_eq!(disk.sheet(1).value(last, 1), Value::Number(100.));
+            assert_eq!(disk.sheet(1).value(2, 4), Value::Number(100.));
+            assert_eq!(disk.sheet(1).value(3, 4), Value::Empty);
+        }
+    }
+}
+
+#[test]
+fn disconnected_slicer_worker_restores_its_definition_before_save() {
+    let env = TestEnv::new("pivot-interrupted-slicer");
+    let mut app = report_app(false);
+    let id = app.wb.pivots[0].id;
+    let old = app.wb.pivots.clone();
+    let depth = app.undo.depth();
+    let generation = app.doc_gen;
+    let first = app.wb.sheet(1).value(2, 1);
+    app.wb.pivots[0].options.grand_total_caption = Some("Incomplete".into());
+    let before = PivotRefreshBefore::capture(old.clone(), &app.wb.pivots);
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.pivot_ui.running_before = Some((id, before));
+    app.pivot_ui.bg_rx = Some(rx);
+    app.pivot_ui.slicer_batches.push(SlicerRefreshBatch {
+        current: id, label: "断开连接", record_undo: true,
+        total: 2, completed: 0, remaining: Default::default(),
+    });
+    assert!(app.pivot_definition_pending(id));
+    app.park_pivot_refreshes();
+    drop(tx);
+    app.restore_pivot_refreshes();
+    app.finish_pivot_refreshes_before_park();
+    assert!(app.status.contains("0/2") && app.status.contains("中断"), "{}", app.status);
+    assert!(!app.pivot_definition_pending(id));
+    assert!(app.pivot_ui.slicer_batches.is_empty());
+    assert_eq!(app.wb.pivots, old);
+    assert_eq!(app.wb.sheet(1).value(2, 1), first);
+    assert_eq!(app.undo.depth(), depth);
+    assert_eq!(app.doc_gen, generation);
+    let file = env.path("last-good.xlsx");
+    sheetcore::xlsx::save_atomic(&file, &app.wb).unwrap();
+    let disk = sheetcore::xlsx::load(&file).unwrap();
+    assert_ne!(disk.pivots[0].options.grand_total_caption.as_deref(), Some("Incomplete"));
+    assert_eq!(disk.sheet(1).value(2, 1), first);
+}
+
+#[test]
+fn both_background_capacity_outcomes_require_the_actual_source_before_save() {
+    let env = TestEnv::new("pivot-stale-capacity-and-save");
+    let last = sheetcore::sync::MAX_ROWS - 1;
+    for old_fits in [false, true] {
+        let mut app = bottom_report_app();
+        let id = app.wb.pivots[0].id;
+        for r in 3..=8_001 {
+            app.wb.sheet_mut(0).set(r, 0, text("North"));
+            app.wb.sheet_mut(0).set(r, 1, number(1.0));
+        }
+        let mut other = app.wb.sheet(0).clone();
+        other.set(2, 0, text(if old_fits { "Other" } else { "North" }));
+        app.wb.sheet_mut(0).set(2, 0, text(if old_fits { "North" } else { "Other" }));
+        assert_eq!(other.cell_revision(), app.wb.sheet(0).cell_revision());
+        assert_ne!(other.cell_version(), app.wb.sheet(0).cell_version());
+        let file = env.path(&format!("current-{old_fits}.xlsx"));
+        app.wb.path = Some(file.clone());
+        let depth = app.undo.depth();
+        app.capture_pivot_undo_before();
+        app.wb.pivots[0].spec.source.2 = 8_001;
+        assert!(app.recompute_pivot_by_id_checked(id, "capacity", true));
+        app.save(false);
+        assert!(app.pivot_ui.save_after_refresh.is_some());
+        app.wb.sheets[0] = other;
+        app.advance_pivot_refreshes(Some(std::time::Duration::from_secs(30)));
+        let notices = |app: &SheetApp| {
+            app.doc.load.notice.iter().chain(app.doc.load.notice_queue.iter())
+                .filter(|n| n.tag == Some("pivot_capacity")).count()
+        };
+        assert!(app.pivot_definition_pending(id));
+        assert!(app.pivot_ui.save_after_refresh.is_some());
+        assert!(!file.exists());
+        assert_eq!(app.undo.depth(), depth);
+        assert_eq!(app.wb.sheet(1).value(last, 1), Value::Number(100.));
+        assert_eq!(notices(&app), 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.has_pending_save() && std::time::Instant::now() < deadline {
+            app.poll_pivot_model_bg();
+            app.poll_save();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!app.has_pending_save(), "{}", app.status);
+        assert!(!app.pivot_definition_pending(id));
+        let disk = sheetcore::xlsx::load(&file).unwrap();
+        let expected = if old_fits { 100. } else { 8_119. };
+        assert_eq!(disk.sheet(1).value(last, 1), Value::Number(expected));
+        assert_eq!(app.wb.sheet(1).value(last, 1), Value::Number(expected));
+        assert_eq!(disk.pivots[0].spec.source.2, if old_fits { 1 } else { 8_001 });
+        assert_eq!(notices(&app), usize::from(old_fits));
+        if old_fits {
+            assert_eq!(app.undo.depth(), depth);
+        } else {
+            assert_eq!(app.undo.depth(), (depth.0 + 1, 0));
+            assert!(app.apply_undo(false));
+            assert_eq!(app.wb.sheet(1).value(last, 1), Value::Number(100.));
+            assert_eq!(app.wb.pivots[0].spec.source.2, 1);
+            assert!(app.apply_undo(true));
+            assert_eq!(app.wb.sheet(1).value(last, 1), Value::Number(8_119.));
+        }
+    }
+}
+
+fn bottom_report_app() -> Box<SheetApp> {
+    let last = sheetcore::sync::MAX_ROWS - 1;
+    let mut app = report_app(false);
+    let mut model = app.wb.pivots[0].clone();
+    model.anchor = (last - 2, 0);
+    model.rect = (last - 2, 0, last, 1);
+    model.options.auto_expand_source = false;
+    let computed = compute_table_with_styles(app.wb.sheet(0), &app.wb.styles, &model);
+    assert_eq!(pivot_output_rect(&model, &computed).unwrap(), model.rect);
+    let mut report = Sheet::new("Report");
+    assert_eq!(
+        SheetApp::write_pivot_report(&mut report, &mut app.wb.styles, &model, &computed),
+        model.rect,
+    );
+    model.last_meta = computed.meta;
+    model.last_meta.record_written_styles(&report);
+    app.wb.pivots[0] = model;
+    app.wb.sheets[1] = report;
+    assert_eq!(app.wb.sheet(1).value(last, 1), Value::Number(100.0));
+    app.wb.sheet_mut(0).set(2, 0, text("South"));
+    app.wb.sheet_mut(0).set(2, 1, number(20.));
+    app
+}
+
+fn start_bottom_source_change(app: &mut SheetApp) -> u64 {
+    let id = app.wb.pivots[0].id;
+    app.sel = app.wb.pivots[0].anchor;
+    app.sel_end = app.sel;
+    app.apply_pivot_source_change(id, 0, "Data!A1:B8002", false).unwrap();
+    assert!(app.pivot_ui.bg_rx.is_some());
+    assert!(app.pivot_definition_pending(id));
+    assert_eq!(app.wb.pivots[0].spec.source, (0, 0, 8_001, 1));
+    id
+}
+
+fn p20_input(key: Option<egui::Key>) -> egui::RawInput {
+    let mut input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440., 900.))),
+        ..Default::default()
+    };
+    if let Some(key) = key {
+        for pressed in [true, false] {
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    ctrl: pressed,
+                    command: pressed,
+                    ..Default::default()
+                },
+            });
+        }
+    }
+    input
+}
+
+fn p20_frame(app: &mut SheetApp, key: Option<egui::Key>) {
+    let ctx = app.caches.ui_ctx.clone().unwrap();
+    let mut frame = eframe::Frame::_new_kittest();
+    let _ = ctx.run(p20_input(key), |ctx| {
+        eframe::App::update(app, ctx, &mut frame)
+    });
+}
+
+fn p20_prepare(app: &mut SheetApp, path: &std::path::Path) {
+    app.app.prefs.name_onboarded = true;
+    app.app.prefs.autorecover = false;
+    app.app.prefs.backup_enabled = false;
+    app.app.prefs.local_history = false;
+    app.app.autosave = false;
+    app.doc.collab.auto_share = false;
+    app.wb.path = Some(path.to_owned());
+    for _ in 0..3 {
+        p20_frame(app, None);
+    }
+    assert_eq!(app.sheet_idx, 1);
+    type_at(app, (5, 12), "731");
+    assert_eq!(app.wb.sheet(1).value(5, 12), Value::Number(731.));
+    assert!(app.editing.is_none() && app.command_enabled("Undo"));
+    assert!(!path.exists());
+}
+
+fn p20_hold(app: &mut SheetApp) -> (std::sync::mpsc::Sender<BgModelPivotDone>, BgModelPivotDone) {
+    let done = app
+        .pivot_ui
+        .bg_rx
+        .take()
+        .expect("must use the real background path")
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .unwrap();
+    assert_eq!(done.doc_uid, app.doc_uid);
+    // Keep running_before, the slicer queue and other owner state exactly as created.
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.pivot_ui.bg_rx = Some(rx);
+    (tx, done)
+}
+
+fn p20_drain(app: &mut SheetApp, foreground: u64, path: &std::path::Path) -> sheetcore::Workbook {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        p20_frame(app, None);
+        assert_eq!(
+            app.doc_uid, foreground,
+            "a deferred save must not steal focus"
+        );
+        if !app.has_pending_save()
+            && path.exists()
+            && app.doc.calc.waiting_undo.is_empty()
+            && app.pivot_ui.bg_rx.is_none()
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "save/undo stalled: {}",
+            app.status
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    sheetcore::xlsx::load(path).unwrap()
+}
+
+#[test]
+fn rejected_pivot_definition_waiting_ctrl_z_does_not_undo_the_previous_input_on_save() {
+    let env = TestEnv::new("pivot-held-undo-save");
+    env.sc("SC_AUTO_SHARE", "0");
+    for save_first in [false, true] {
+        let path = env.path(&format!("held-{save_first}.xlsx"));
+        let mut app = bottom_report_app();
+        p20_prepare(&mut app, &path);
+        let owner = app.doc_uid;
+        let prior = (app.undo.depth(), app.undo.top_undo_id());
+        let id = start_bottom_source_change(&mut app);
+        let (tx, done) = p20_hold(&mut app);
+        assert!(done.record_undo && done.computed.check_capacity().is_err());
+        assert!(app.pivot_definition_pending(id));
+        let keys = if save_first {
+            [egui::Key::S, egui::Key::Z]
+        } else {
+            [egui::Key::Z, egui::Key::S]
+        };
+        for key in keys {
+            p20_frame(&mut app, Some(key));
+        }
+        assert_eq!(
+            app.doc.calc.waiting_undo.len(),
+            1,
+            "Ctrl+Z was not queued: {}",
+            app.status
+        );
+        assert_eq!(app.doc.calc.waiting_undo[0].after_save, save_first);
+        assert!(app.pivot_ui.save_after_refresh.is_some() && !path.exists());
+        assert_eq!(app.undo.depth(), prior.0);
+        tx.send(done).unwrap();
+        let disk = p20_drain(&mut app, owner, &path);
+        assert!(!app.pivot_definition_pending(id));
+        assert_eq!(disk.pivots[0].spec.source, (0, 0, 1, 1));
+        assert_eq!(
+            disk.sheet(1).value(sheetcore::sync::MAX_ROWS - 1, 1),
+            Value::Number(100.)
+        );
+        let expected = Value::Number(731.);
+        assert_eq!(
+            (app.wb.sheet(1).value(5, 12), disk.sheet(1).value(5, 12)),
+            (expected.clone(), expected),
+            "save_first={save_first}"
+        );
+        assert_eq!((app.undo.depth(), app.undo.top_undo_id()), prior);
+        // A fresh press after the rejection is settled still owns the ordinary edit.
+        p20_frame(&mut app, Some(egui::Key::Z));
+        assert_eq!(app.wb.sheet(1).value(5, 12), Value::Empty);
+        assert_eq!(app.undo.depth(), ((prior.0).0 - 1, 1));
+    }
+}
+
+#[test]
+fn rejected_pivot_definition_ready_during_ctrl_z_dispatch_keeps_the_previous_input() {
+    let env = TestEnv::new("pivot-ready-undo");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut app = bottom_report_app();
+    p20_prepare(&mut app, &env.path("ready.xlsx"));
+    let prior = (app.undo.depth(), app.undo.top_undo_id());
+    let id = start_bottom_source_change(&mut app);
+    let (tx, done) = p20_hold(&mut app);
+    assert!(done.computed.check_capacity().is_err());
+    // Deterministic ordering at the command boundary. A full frame would poll the result
+    // in phase 2 before dispatch, exercising a different (already rejected) operation.
+    let ctx = app.caches.ui_ctx.clone().unwrap();
+    let mut delivery = Some((tx, done));
+    let _ = ctx.run(p20_input(Some(egui::Key::Z)), |ctx| {
+        let Some((tx, done)) = delivery.take() else {
+            return;
+        };
+        assert!(app.command_enabled("Undo") && app.pivot_definition_pending(id));
+        tx.send(done).unwrap();
+        assert!(app.handle_command_keys(ctx));
+        assert!(
+            app.pivot_ui.bg_rx.is_none() || !app.doc.calc.waiting_undo.is_empty(),
+            "Ctrl+Z must reach pivot handling, not merely be consumed by a dialog"
+        );
+    });
+    assert!(delivery.is_none());
+    p20_frame(&mut app, None);
+    assert!(!app.pivot_definition_pending(id));
+    assert!(app.doc.calc.waiting_undo.is_empty());
+    assert_eq!(app.wb.pivots[0].spec.source, (0, 0, 1, 1));
+    assert_eq!((app.undo.depth(), app.undo.top_undo_id()), prior);
+    assert_eq!(app.wb.sheet(1).value(5, 12), Value::Number(731.));
+}
+
+#[test]
+fn failed_automatic_pivot_refresh_does_not_swallow_ctrl_z_for_a_real_edit() {
+    let env = TestEnv::new("pivot-auto-undo-control");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut app = bottom_report_app();
+    p20_prepare(&mut app, &env.path("automatic.xlsx"));
+    // The existing report follows its source but no user action changed its definition.
+    // While the background worker runs, the last user edit is still Report!M6.
+    app.wb.pivots[0].options.auto_expand_source = true;
+    app.wb.pivots[0].options.auto_refresh = true;
+    for row in 3..=8_001 {
+        app.wb.sheet_mut(0).set(row, 0, text("South"));
+        app.wb.sheet_mut(0).set(row, 1, number(1.));
+    }
+    app.tick_pivot_auto_refresh();
+    let (tx, done) = p20_hold(&mut app);
+    assert!(!done.record_undo && done.computed.check_capacity().is_err());
+    let depth = app.undo.depth().0;
+    p20_frame(&mut app, Some(egui::Key::Z));
+    tx.send(done).unwrap();
+    p20_frame(&mut app, None);
+    assert!(app.pivot_ui.bg_rx.is_none() && app.doc.calc.waiting_undo.is_empty());
+    assert_eq!(app.undo.depth(), (depth - 1, 1));
+    assert_eq!(app.wb.sheet(1).value(5, 12), Value::Empty);
+    assert_eq!(
+        app.wb.sheet(1).value(sheetcore::sync::MAX_ROWS - 1, 1),
+        Value::Number(100.)
+    );
+}
+
+#[test]
+fn parked_slicer_failure_notice_keeps_owner_progress_and_reason_through_ctrl_s() {
+    let env = TestEnv::new("pivot-parked-failure");
+    env.sc("SC_AUTO_SHARE", "0");
+    let last = sheetcore::sync::MAX_ROWS - 1;
+    for interrupted in [false, true] {
+        let path = env.path(&format!("slicer-{interrupted}.xlsx"));
+        let mut app = linked_north_reports(8_001, 1, &[(0, 0), (0, 3), (last - 2, 6), (0, 9)]);
+        p20_prepare(&mut app, &path);
+        let owner = app.doc_uid;
+        let depth = app.undo.depth().0;
+        let host = app.wb.pivots[0].id;
+        let sid = app.wb.pivots[0].options.slicers[0].id;
+        app.apply_pivot_report_connections(host, sid, &[host]);
+        let (tx, done) = p20_hold(&mut app);
+        assert!(
+            done.computed.check_capacity().is_ok(),
+            "only the second follower overflows"
+        );
+        p20_frame(&mut app, Some(egui::Key::S));
+        assert!(app.pivot_ui.save_after_refresh.is_some());
+        app.new_document();
+        let other = app.doc_uid;
+        assert_ne!(owner, other);
+        type_at(&mut app, (0, 0), "812");
+        let other_depth = app.undo.depth();
+        assert!(app.has_pending_save() && !path.exists());
+        if interrupted {
+            drop((tx, done)); // simulate disconnection of the first result
+        } else {
+            tx.send(done).unwrap(); // let the real second computation fail on the row limit
+        }
+        let disk = p20_drain(&mut app, other, &path);
+        assert!(app.wb.path.is_none());
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(812.));
+        assert_eq!(app.undo.depth(), other_depth);
+        assert!(
+            app.doc
+                .load
+                .notice
+                .iter()
+                .chain(&app.doc.load.notice_queue)
+                .all(|n| {
+                    let msg = format!("{} {}", n.title, n.detail);
+                    n.target_doc_uid != Some(owner) && !msg.contains("1/3") && !msg.contains("0/3")
+                })
+        );
+        assert_eq!(disk.sheet(1).value(5, 12), Value::Number(731.));
+        assert_eq!(disk.sheet(1).value(last, 7), Value::Number(100.));
+        assert_eq!(disk.sheet(1).value(2, 10), Value::Number(100.));
+        let (row, value, count, reason) = if interrupted {
+            (2, 100., "0/3", "中断")
+        } else {
+            (3, 160_100., "1/3", "边界")
+        };
+        assert_eq!(disk.sheet(1).value(row, 4), Value::Number(value));
+        let idx = app
+            .find_tab_by_uid(owner)
+            .expect("original document still open");
+        app.switch_tab(idx);
+        p20_frame(&mut app, None);
+        assert_eq!(app.doc_uid, owner);
+        assert_eq!(app.wb.path.as_ref(), Some(&path));
+        assert_eq!(app.undo.depth(), (depth + usize::from(!interrupted), 0));
+        assert!(app.pivot_ui.slicer_batches.is_empty());
+        let notices: Vec<_> = app
+            .doc
+            .load
+            .notice
+            .iter()
+            .chain(&app.doc.load.notice_queue)
+            .collect();
+        assert!(
+            notices.iter().any(|n| {
+                let msg = format!("{} {}", n.title, n.detail);
+                n.target_doc_uid == Some(owner)
+                    && matches!(
+                        n.level,
+                        crate::NoticeLevel::Warn | crate::NoticeLevel::Error
+                    )
+                    && msg.contains(count)
+                    && msg.contains(reason)
+            }),
+            "owner={owner}, interrupted={interrupted}, notices={notices:?}"
+        );
+    }
+}
+
+#[test]
+fn waiting_ctrl_z_does_not_move_to_a_later_or_coalesced_pivot_edit() {
+    let env = TestEnv::new("pivot-queued-target");
+    env.sc("SC_AUTO_SHARE", "0");
+    for second in [Some(1usize), Some(0), None] {
+        let path = env.path(&format!("queued-{}.xlsx", second.unwrap_or(2)));
+        let mut app = two_reports_with_pending_source_growth(false);
+        app.wb.sheet_mut(0).set(8002, 0, text("North"));
+        app.wb.sheet_mut(0).set(8002, 1, number(3.));
+        p20_prepare(&mut app, &path);
+        let owner = app.doc_uid;
+        let initial = app.undo.depth().0;
+        let first = app.wb.pivots[0].id;
+        app.apply_pivot_source_change(first, 0, "Data!A1:B8002", false)
+            .unwrap();
+        let (tx, done) = p20_hold(&mut app);
+        assert!(done.record_undo && done.computed.check_capacity().is_ok());
+        p20_frame(&mut app, Some(egui::Key::Z));
+        assert_eq!(app.doc.calc.waiting_undo.len(), 1);
+        if let Some(i) = second {
+            let range = if i == 0 {
+                "Data!A1:B8003"
+            } else {
+                "Data!A1:B8002"
+            };
+            let pid = app.wb.pivots[i].id;
+            app.apply_pivot_source_change(pid, 0, range, false).unwrap();
+            assert!(app.pivot_definition_pending(pid));
+        }
+        p20_frame(&mut app, Some(egui::Key::S));
+        assert!(app.pivot_ui.save_after_refresh.is_some());
+        tx.send(done).unwrap();
+        let disk = p20_drain(&mut app, owner, &path);
+        let (first_end, other_end, b3, e3, depth) = match second {
+            Some(1) => (8001, 8001, 8300., 8300., (initial + 2, 0)),
+            Some(0) => (8002, 1, 8303., 100., (initial + 1, 0)),
+            None => (1, 1, 100., 100., (initial, 1)),
+            _ => unreachable!(),
+        };
+        for w in [&app.wb, &disk] {
+            assert_eq!(w.sheet(1).value(5, 12), Value::Number(731.));
+            assert_eq!(
+                w.sheet(1).value(2, 1),
+                Value::Number(b3),
+                "second={second:?}"
+            );
+            assert_eq!(
+                w.sheet(1).value(2, 4),
+                Value::Number(e3),
+                "second={second:?}"
+            );
+            assert_eq!(w.pivots.len(), 2);
+            for (anchor, end) in [(0, first_end), (3, other_end)] {
+                let model = w.pivots.iter().find(|p| p.anchor == (0, anchor)).unwrap();
+                assert_eq!(model.spec.source.2, end, "second={second:?}");
+            }
+        }
+        assert_eq!(app.undo.depth(), depth, "second={second:?}");
+    }
+}
+
+#[test]
+fn pivot_rejected_source_change_keeps_sheet_edits_and_original_report_on_save() {
+    let env = TestEnv::new("pivot-source-retry-tab");
+    let last = sheetcore::sync::MAX_ROWS - 1;
+    for interrupted in [false, true] {
+        let mut app = bottom_report_app();
+        app.wb.path = Some(env.path(&format!("source-{interrupted}.xlsx")));
+        let report_id = app.wb.sheet(1).identity;
+        let epoch = app.wb.coord_epoch();
+        let depth = app.undo.depth().0;
+        let id = start_bottom_source_change(&mut app);
+        let (target, empty) = if interrupted {
+            // Drop only the actual worker's single result. The UI still owns the original
+            // receiver and rollback state and will see Disconnected on its next poll.
+            let done = app.pivot_ui.bg_rx.as_ref().unwrap()
+                .recv_timeout(std::time::Duration::from_secs(15)).unwrap();
+            assert_eq!(done.pivot_id, id);
+            assert!(pivot_output_rect(&app.wb.pivots[0], &done.computed).is_err());
+            drop(done);
+            app.insert_sheet_after(0);
+            (2, 1)
+        } else {
+            app.add_sheet();
+            (1, 2)
+        };
+        assert_eq!(app.wb.sheets.len(), 3, "{}", app.status);
+        assert_ne!(app.wb.coord_epoch(), epoch);
+        assert_eq!(app.wb.sheet(target).identity, report_id);
+        assert_eq!(app.wb.pivots[0].target_sheet, target);
+        assert!(app.pivot_ui.bg_rx.is_some());
+        let added = app.wb.sheet(empty).name.clone();
+        let disk = save_and_reopen(&mut app);
+        assert!(!app.pivot_definition_pending(id));
+        assert_eq!(app.undo.depth(), (depth + 1, 0), "{}", app.status);
+        assert_eq!(app.wb.pivots[0].target_sheet, target);
+        assert_eq!(app.wb.pivots[0].spec.source, (0, 0, 1, 1));
+        assert_eq!(disk.sheets.len(), 3);
+        assert_eq!(disk.sheet(empty).name, added);
+        assert_eq!(disk.sheet(empty).value(last, 1), Value::Empty);
+        assert_eq!(disk.sheet(target).name, "Report");
+        assert_eq!(disk.pivots.len(), 1);
+        assert_eq!(disk.pivots[0].target_sheet, target);
+        assert_eq!(disk.pivots[0].spec.source, (0, 0, 1, 1));
+        assert_eq!(disk.sheet(target).value(last, 1), Value::Number(100.));
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheets.len(), 2);
+        assert_eq!(app.wb.sheet(1).identity, report_id);
+        assert_eq!(app.wb.pivots[0].target_sheet, 1);
+        assert_eq!(app.wb.pivots[0].spec.source, (0, 0, 1, 1));
+    }
+}
+
+#[test]
+fn pivot_pending_definition_blocks_standalone_history_and_keeps_slicer_picker_draft() {
+    let _env = TestEnv::new("pivot-pending-object-history");
+    let mut app = bottom_report_app();
+    app.wb.pivots[0].options.auto_refresh = true;
+    let history = (app.undo.depth(), app.doc_gen);
+    let id = start_bottom_source_change(&mut app);
+    let pending = app.wb.pivots.clone();
+    for action in ["PivotToggleAutoRefresh", "PivotDelete"] {
+        app.status.clear();
+        assert!(app.run_pivot_command(action));
+        assert!(!app.status.is_empty(), "{action}");
+        assert_eq!(app.wb.pivots, pending, "{action}");
+        assert_eq!((app.undo.depth(), app.doc_gen), history, "{action}");
+    }
+    app.apply_pivot_slicer_picker_selection(0, false, vec![0], &[]);
+    assert_eq!(app.wb.pivots, pending);
+    assert!(app.run_pivot_command("PivotInsertSlicer"));
+    assert_eq!(app.pivot_ui.slicer_picker_pivot_id, Some(id));
+    app.pivot_ui.slicer_picker_checked = vec![0];
+    let submit_picker = |app: &mut SheetApp| {
+        let ctx = egui::Context::default();
+        for submit in [false, false, true] {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 900.))),
+                ..Default::default()
+            };
+            if submit {
+                app.status.clear();
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::Enter, physical_key: Some(egui::Key::Enter),
+                    pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(input, |ctx| app.draw_pivot_slicer_picker(ctx));
+        }
+    };
+    submit_picker(&mut app);
+    assert!(!app.status.is_empty());
+    assert_eq!(app.pivot_ui.slicer_picker_pivot_id, Some(id));
+    assert_eq!(app.pivot_ui.slicer_picker_checked, [0]);
+    assert_eq!(app.wb.pivots, pending);
+    assert_eq!((app.undo.depth(), app.doc_gen), history);
+    app.finish_pivot_refreshes_before_park();
+    assert!(!app.pivot_definition_pending(id));
+    assert_eq!(app.wb.pivots[0].spec.source, (0, 0, 1, 1));
+    assert_eq!((app.undo.depth(), app.doc_gen), history);
+
+    // All three commands remain available after the rejection. Each undo must
+    // return to the committed source, never to the failed 8,001-row proposal.
+    submit_picker(&mut app);
+    assert!(app.pivot_ui.slicer_picker_pivot_id.is_none());
+    assert_eq!(app.wb.pivots[0].options.slicers.len(), 1);
+    assert!(app.apply_undo(false));
+    assert!(app.wb.pivots[0].options.slicers.is_empty());
+    assert_eq!(app.wb.pivots[0].spec.source, (0, 0, 1, 1));
+    assert!(app.run_pivot_command("PivotToggleAutoRefresh"));
+    assert!(!app.wb.pivots[0].options.auto_refresh);
+    assert!(app.apply_undo(false));
+    assert!(app.wb.pivots[0].options.auto_refresh);
+    assert!(app.run_pivot_command("PivotDelete"));
+    assert!(app.wb.pivots.is_empty());
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.pivots[0].spec.source, (0, 0, 1, 1));
+    assert_eq!(app.wb.sheet(1).value(sheetcore::sync::MAX_ROWS - 1, 1), Value::Number(100.));
+}
+
+#[test]
+fn waiting_save_keeps_the_last_valid_report_and_shows_its_capacity_warning() {
+    let env = TestEnv::new("pivot-save-on-capacity-rejection");
+    let last = sheetcore::sync::MAX_ROWS - 1;
+    let mut app = bottom_report_app();
+    let id = app.wb.pivots[0].id;
+    let sid = next_pivot_id();
+    app.wb.pivots[0].options.slicers.push(PivotSlicerSpec {
+        id: sid, col: 0, title: "Region".into(), ..Default::default()
+    });
+    let draft = PivotSlicerSettingsDialog {
+        pivot_id: id, slicer_id: sid, title: "Regions".into(),
+        columns: 2, style_preset: 1, timeline: false,
+    };
+    let path = env.path("last-valid.xlsx");
+    app.wb.path = Some(path.clone());
+    let old_depth = app.undo.depth();
+    app.capture_pivot_undo_before();
+    app.wb.pivots[0].spec.source.2 = 8_001;
+    assert!(app.recompute_pivot_by_id_checked(id, "capacity", true));
+    assert!(app.pivot_definition_pending(id));
+    assert!(!app.apply_pivot_slicer_settings(&draft));
+    assert_eq!(app.wb.pivots[0].options.slicers[0].title, "Region");
+    app.save(false);
+    assert!(app.pivot_ui.save_after_refresh.is_some());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while app.has_pending_save() && std::time::Instant::now() < deadline {
+        app.poll_pivot_model_bg();
+        app.poll_save();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!app.has_pending_save(), "{}", app.status);
+    assert!(!app.pivot_definition_pending(id));
+    assert_eq!(app.undo.depth(), old_depth);
+    let notice = app.doc.load.notice.iter().chain(app.doc.load.notice_queue.iter())
+        .find(|n| n.tag == Some("pivot_capacity")).expect("save must not hide refresh rejection");
+    assert_eq!(notice.target_doc_uid, Some(app.doc_uid));
+    assert!(notice.detail.contains("刷新已停止"));
+    let saved = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(saved.sheet(1).value(last, 1), Value::Number(100.0));
+    assert_eq!(saved.pivots[0].spec.source, (0, 0, 1, 1));
+    assert!(app.apply_pivot_slicer_settings(&draft));
+    assert_eq!(app.wb.pivots[0].options.slicers[0].title, "Regions");
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.pivots[0].options.slicers[0].title, "Region");
+    assert!(app.apply_undo(true));
+    assert_eq!(app.wb.pivots[0].options.slicers[0].title, "Regions");
+    assert_eq!(app.wb.pivots[0].spec.source, (0, 0, 1, 1));
+    let retry = env.path("slicer-edited.xlsx");
+    sheetcore::xlsx::save_atomic(&retry, &app.wb).unwrap();
+    let after = sheetcore::xlsx::load(&retry).unwrap();
+    assert_eq!(after.pivots[0].spec.source, (0, 0, 1, 1));
+    assert_eq!(after.sheet(1).value(last, 1), Value::Number(100.0));
+    assert_eq!(after.pivots[0].options.slicers[0].title, "Regions");
+}
+
+#[test]
+fn capacity_keeps_the_last_report_when_source_growth_would_cross_the_bottom() {
+    let env = TestEnv::new("pivot-refresh-capacity");
+    let last = sheetcore::sync::MAX_ROWS - 1;
+    for background in [false, true] {
+        let mut app = bottom_report_app();
+        let id = app.wb.pivots[0].id;
+        let old_rect = app.wb.pivots[0].rect;
+        let before = (
+            app.undo.depth(), app.doc_gen, app.wb.dirty, app.wb.styles.len(),
+            app.wb.sheet(1).cell_revision(), app.wb.sheet(1).display_style_revision(),
+        );
+        app.capture_pivot_undo_before();
+        app.wb.pivots[0].spec.source.2 = if background { 8_001 } else { 2 };
+        assert_eq!(app.recompute_pivot_by_id_checked(id, "capacity", true), background);
+        if background {
+            assert!(app.pivot_ui.bg_rx.is_some());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while app.pivot_ui.bg_rx.is_some() {
+                assert!(std::time::Instant::now() < deadline, "{}", app.status);
+                app.poll_pivot_model_bg();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(app.status.contains("刷新已停止"), "{}", app.status);
+        assert!(app.pivot_ui.queued_refreshes.is_empty());
+        assert!(app.pivot_ui.ready_bg_writeback.is_none());
+        assert_eq!(app.wb.pivots[0].rect, old_rect);
+        assert_eq!(app.wb.pivots[0].spec.source, (0, 0, 1, 1));
+        assert_eq!(
+            (app.undo.depth(), app.doc_gen, app.wb.dirty, app.wb.styles.len(),
+             app.wb.sheet(1).cell_revision(), app.wb.sheet(1).display_style_revision()),
+            before,
+        );
+        assert_eq!(app.wb.sheet(1).value(last, 1), Value::Number(100.0));
+        let path = env.path(&format!("capacity-{background}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        let reopened = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(reopened.pivots[0].rect, old_rect);
+        assert_eq!(reopened.sheet(1).value(last, 1), Value::Number(100.0));
+        assert_eq!(reopened.sheet(0).value(2, 1), Value::Number(20.0));
+    }
+}
+
 #[test]
 fn pivot_wizard_rejects_existing_formulas_and_overlapping_source() {
     let _env = TestEnv::new("pivot-wizard-overlap");
@@ -775,10 +1655,12 @@ fn parked_refresh_switches_before_completion_and_saves_only_the_original_report(
         pivot_id: model.id,
         source_rev: app.wb.sheet(0).cell_revision(),
         source_rect: model.spec.source,
+        source: PivotSourceGuard::capture(
+            app.wb.sheet(0), &app.wb.pivots[0], app.wb.date_system, &app.wb.styles,
+        ),
         computed: compute_table(app.wb.sheet(0), &model),
         label: "refresh".into(),
         record_undo: true,
-        before: PivotRefreshBefore::default(),
         top_undo_id: app.undo.top_undo_id(),
         doc_rev_len: app.doc.audit.rev.len(),
         prepared: None,
@@ -838,10 +1720,12 @@ fn pivot_refresh_recomputes_stale_background_geometry_and_source_values() {
             pivot_id: snapshot.id,
             source_rev: app.wb.sheet(0).cell_revision(),
             source_rect: snapshot.spec.source,
+            source: PivotSourceGuard::capture(
+                app.wb.sheet(0), &app.wb.pivots[0], app.wb.date_system, &app.wb.styles,
+            ),
             computed: compute_table(app.wb.sheet(0), &snapshot),
             label: "refresh".into(),
             record_undo: true,
-            before: PivotRefreshBefore::default(),
             top_undo_id: app.undo.top_undo_id(),
             doc_rev_len: app.doc.audit.rev.len(),
             prepared: None,
@@ -2347,6 +3231,9 @@ fn pivot_coalesced_bg_undo_preserves_concurrent_other_pivot_edits_and_additions(
         // Edit #1 on P1 starts bg job #1 (simulated via bg_rx)
         app.wb.pivots[0].options.grand_total_caption = Some("GT_v1".into());
         let p1_v1 = app.wb.pivots[0].clone();
+        app.pivot_ui.running_before = Some((
+            p1_id, PivotRefreshBefore::capture(pivots_before_v0, &app.wb.pivots)
+        ));
         let bg_done = BgModelPivotDone {
             doc_uid: app.doc_uid,
             coord_epoch: app.wb.coord_epoch(),
@@ -2355,10 +3242,12 @@ fn pivot_coalesced_bg_undo_preserves_concurrent_other_pivot_edits_and_additions(
             pivot_id: p1_id,
             source_rev: app.wb.sheet(0).cell_revision(),
             source_rect: p1_v1.spec.source,
+            source: PivotSourceGuard::capture(
+                app.wb.sheet(0), &app.wb.pivots[0], app.wb.date_system, &app.wb.styles,
+            ),
             computed: compute_table(app.wb.sheet(0), &p1_v1),
             label: "edit p1 v1".into(),
             record_undo: true,
-            before: PivotRefreshBefore::capture(pivots_before_v0, &app.wb.pivots),
             top_undo_id: app.undo.top_undo_id(),
             doc_rev_len: app.doc.audit.rev.len(),
             prepared: None,
@@ -2968,4 +3857,258 @@ fn perf_stalls_waiting_undo_never_takes_back_a_later_edit_or_reaches_another_doc
     assert!(app.doc.calc.waiting_undo.is_empty());
     assert_eq!(app.undo.depth(), (old.0, 1));
     assert_eq!(app.wb.sheet(1).value(21, 6), Value::text("after"));
+}
+
+#[test]
+fn rejected_pivot_source_stays_out_of_another_reports_rejoin_patch() {
+    let _env = TestEnv::new("pivot-capacity-rejoin-sibling");
+    let mut app = bottom_report_app();
+    let mut other = PivotTableModel::new(
+        "Department".into(), "Data".into(), Some(app.wb.sheet(0).identity),
+        1, (0, 3), app.wb.pivots[0].spec.clone(),
+    );
+    other.options.auto_expand_source = false;
+    other.options.auto_refresh = false;
+    let other_id = other.id;
+    app.wb.pivots.push(other);
+    assert!(app.recompute_pivot_by_id_checked(other_id, "initialize", false));
+    let toggle = |app: &mut SheetApp| {
+        app.sel = (1, 4);
+        app.sel_end = app.sel;
+        assert_eq!(app.active_pivot_index(), Some(1));
+        app.status.clear();
+        assert!(app.run_pivot_command("PivotToggleAutoRefresh"));
+    };
+    // The ordinary first toggle establishes the actual shared base for the next patch.
+    app.doc.collab.room_lost = true;
+    toggle(&mut app);
+    assert!(app.wb.pivots[1].options.auto_refresh, "{}", app.status);
+    assert_eq!(app.doc.collab.rejoin_pivot_outbox.len(), 1);
+    let mut peer = app.wb.clone();
+    let depth = app.undo.depth().0;
+    let id = start_bottom_source_change(&mut app);
+    let (tx, done) = p20_hold(&mut app);
+    assert!(done.computed.check_capacity().is_err());
+    toggle(&mut app);
+    // Either block the independent command visibly or publish only committed definitions.
+    let blocked = app.wb.pivots[1].options.auto_refresh;
+    if blocked {
+        assert!(!app.status.is_empty());
+        assert_eq!(app.doc.collab.rejoin_pivot_outbox.len(), 1);
+        assert_eq!(app.undo.depth().0, depth);
+    }
+    tx.send(done).unwrap();
+    app.poll_pivot_model_bg();
+    assert!(!app.pivot_definition_pending(id));
+    assert_eq!(app.wb.pivots[0].spec.source, (0, 0, 1, 1));
+    if blocked {
+        toggle(&mut app);
+    }
+    assert!(!app.wb.pivots[1].options.auto_refresh, "{}", app.status);
+    assert_eq!(app.undo.depth().0, depth + 1);
+    assert_eq!(app.doc.collab.rejoin_pivot_outbox.len(), 2);
+    let entry = &app.doc.collab.rejoin_pivot_outbox[1];
+    assert_eq!(entry.doc_uid, app.doc_uid);
+    assert_eq!(entry.patch.base_pivots_digest, Some(sheetcore::pivot_sync::pivots_digest(&peer)));
+    entry.patch.apply_to_workbook(&mut peer).unwrap();
+    assert_eq!(peer.pivots[1].id, other_id);
+    assert!(!peer.pivots[1].options.auto_refresh);
+    assert_eq!(peer.pivots[0].id, id);
+    assert_eq!(peer.sheet(1).value(sheetcore::sync::MAX_ROWS - 1, 1), Value::Number(100.));
+    assert_eq!(peer.pivots[0].spec.source, app.wb.pivots[0].spec.source,
+        "the independent patch carried the rejected source to the receiving workbook");
+}
+
+#[test]
+fn rejected_pivot_source_cannot_publish_details_for_the_previous_grand_total() {
+    let env = TestEnv::new("pivot-capacity-drill");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut app = bottom_report_app();
+    app.doc.collab.auto_share = false;
+    app.wb.path = Some(env.path("details.xlsx"));
+    let total = (sheetcore::sync::MAX_ROWS - 1, 1);
+    let drill = |app: &mut SheetApp| {
+        app.sel = total;
+        app.sel_end = total;
+        assert_eq!(app.wb.sheet(1).value(total.0, total.1), Value::Number(100.));
+        assert!(app.wb.pivots[0].last_meta.drill_filter_at(total.0, total.1).unwrap().is_grand_row);
+        assert!(app.run_pivot_command("PivotDrillDown"));
+    };
+    let before = (app.undo.depth(), app.doc_gen, app.wb.coord_epoch(), app.wb.styles.len());
+    let id = start_bottom_source_change(&mut app);
+    let (tx, done) = p20_hold(&mut app);
+    assert!(done.computed.check_capacity().is_err());
+    drill(&mut app);
+    // Let the refresh roll back first. poll_pivot_model_bg drains drill-down second.
+    tx.send(done).unwrap();
+    app.poll_pivot_model_bg();
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while app.pivot_ui.bg_drill_rx.is_some() {
+        assert!(std::time::Instant::now() < limit, "{}", app.status);
+        app.poll_pivot_model_bg();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!app.pivot_definition_pending(id));
+    assert_eq!(app.wb.pivots[0].spec.source, (0, 0, 1, 1));
+    if app.wb.sheets.len() == 2 {
+        // An explicit refusal must leave no transaction, even if a worker was already queued.
+        assert_eq!((app.undo.depth(), app.doc_gen, app.wb.coord_epoch(), app.wb.styles.len()), before);
+        drill(&mut app);
+    }
+    // Resolving the first request against the last committed definition is also valid.
+    assert_eq!(app.wb.sheets.len(), 3, "{}", app.status);
+    assert_eq!(app.undo.depth().0, before.0.0 + 1);
+    let disk = save_and_reopen(&mut app);
+    assert_eq!(disk.sheets.len(), 3);
+    assert_eq!(disk.sheet(0).value(2, 1), Value::Number(20.));
+    assert_eq!(disk.sheet(1).value(total.0, total.1), Value::Number(100.));
+    assert_eq!(disk.sheet(2).value(1, 0), Value::text("North"));
+    assert_eq!(disk.sheet(2).value(1, 1), Value::Number(100.));
+    assert_eq!((disk.sheet(2).value(2, 0), disk.sheet(2).value(2, 1)), (Value::Empty, Value::Empty),
+        "South 20 belongs only to the rejected source, not to the displayed total of 100");
+}
+
+#[test]
+fn queued_pivot_changes_publish_only_completed_definitions_and_keep_history_aligned() {
+    let _env = TestEnv::new("pivot-pending-two-shared");
+    for record_first in [true, false] {
+        let mut app = two_reports_with_pending_source_growth(false);
+        let mut peer = app.wb.clone();
+        let base = app.undo.depth().0;
+        let first = app.wb.pivots[0].id;
+        let second = app.wb.pivots[1].id;
+        app.doc.collab.room_lost = true;
+        if record_first {
+            app.apply_pivot_source_change(first, 0, "Data!A1:B8002", false).unwrap();
+        } else {
+            assert!(app.recompute_pivot_by_id_checked(first, "automatic", false));
+        }
+        let (tx, done) = p20_hold(&mut app);
+        app.apply_pivot_source_change(second, 0, "Data!A1:B8002", false).unwrap();
+        assert!(app.pivot_definition_pending(second));
+        assert_eq!(app.wb.pivots[1].spec.source.2, 8001);
+        tx.send(done).unwrap();
+        app.finish_pivot_refreshes_before_park();
+        assert_eq!(app.doc.collab.rejoin_pivot_outbox.len(), 2, "{}", app.status);
+        for (i, entry) in app.doc.collab.rejoin_pivot_outbox.iter().enumerate() {
+            assert_eq!(entry.patch.base_pivots_digest, Some(sheetcore::pivot_sync::pivots_digest(&peer)));
+            entry.patch.apply_to_workbook(&mut peer).unwrap();
+            assert_eq!(peer.pivots[0].spec.source.2, 8001);
+            assert_eq!(peer.sheet(1).value(2, 1), Value::Number(8300.));
+            assert_eq!(peer.pivots[1].spec.source.2, if i == 0 { 1 } else { 8001 });
+            assert_eq!(peer.sheet(1).value(2, 4), Value::Number(if i == 0 { 100. } else { 8300. }));
+        }
+        assert_eq!(app.doc.collab.shift_intro.last_known_pivots_digest,
+            Some(sheetcore::pivot_sync::pivots_digest(&peer)));
+        assert_eq!(app.wb.pivots[1].spec.source.2, 8001);
+        assert_eq!(app.undo.depth().0, base + 1 + usize::from(record_first));
+        assert!(app.apply_undo(false), "{}", app.status);
+        assert_eq!(app.wb.pivots[1].spec.source.2, 1);
+        assert_eq!(app.wb.pivots[0].spec.source.2, 8001);
+        if record_first {
+            assert!(app.apply_undo(false), "{}", app.status);
+            assert!(app.wb.pivots.iter().all(|p| p.spec.source.2 == 1));
+        }
+    }
+}
+
+#[test]
+fn background_drill_down_rechecks_report_input_before_inserting_a_sheet() {
+    let _env = TestEnv::new("pivot-drill-current");
+    for change in 0..3 {
+        let mut app = two_reports_with_pending_source_growth(false);
+        let id = app.wb.pivots[0].id;
+        app.apply_pivot_source_change(id, 0, "Data!A1:B8002", false).unwrap();
+        app.finish_pivot_refreshes_before_park();
+        assert_eq!(app.wb.sheet(1).value(2, 1), Value::Number(8300.));
+        assert!(app.try_drill_down_pivot_at(2, 1));
+        let done = app.pivot_ui.bg_drill_rx.take().unwrap()
+            .recv_timeout(std::time::Duration::from_secs(15)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.pivot_ui.bg_drill_rx = Some(rx);
+        let before = (app.doc_gen, app.undo.depth(), app.wb.styles.len(), app.wb.coord_epoch());
+        if change == 1 {
+            app.wb.pivots[0].options.row_ext[0].hidden_items.push("North".into());
+        } else if change == 2 {
+            app.wb.pivots[0].id = next_pivot_id();
+        }
+        tx.send(done).unwrap();
+        app.poll_bg_drill_down();
+        if change == 0 {
+            assert_eq!(app.wb.sheets.len(), 3, "{}", app.status);
+            assert_eq!(app.undo.depth().0, before.1.0 + 1);
+            assert_eq!(app.wb.sheet(2).value(8001, 1), Value::Number(1.));
+        } else {
+            assert_eq!(app.wb.sheets.len(), 2);
+            assert_eq!((app.doc_gen, app.undo.depth(), app.wb.styles.len(), app.wb.coord_epoch()), before);
+        }
+    }
+}
+
+#[test]
+fn joining_and_deferred_copies_never_persist_a_provisional_pivot_definition() {
+    let env = TestEnv::new("pivot-waiting-member-copy");
+    env.sc("SC_AUTO_SHARE", "0");
+    let addr = "127.0.0.1:9";
+    for mode in ["join", "parked", "deferred", "guest"] {
+        let mut app = bottom_report_app();
+        let original = env.path(&format!("source-{mode}.xlsx"));
+        let copy = env.path(&format!("copy-{mode}.xlsx"));
+        p20_prepare(&mut app, &original);
+        let depth = app.undo.depth();
+        let uid = app.doc_uid;
+        let id = start_bottom_source_change(&mut app);
+        let (tx, result) = p20_hold(&mut app);
+        assert!(result.computed.check_capacity().is_err());
+        if mode == "parked" {
+            app.park_pivot_refreshes();
+            assert!(app.doc.calc.parked_pivot.is_some());
+            assert!(crate::doc_io::open::join_draft_pending(&*app));
+            app.restore_pivot_refreshes();
+        } else if mode == "join" {
+            let attempt = app.save_copy_to_path_and_join_host(copy.clone(), addr.into());
+            assert!(attempt.is_err());
+        } else {
+            let target = sheetcore::xlsx::SaveTarget::prepare_deferred(&app.wb, &copy).unwrap();
+            if mode == "guest" {
+                crate::doc_io::save::save_guest_copy(&mut *app, true, target, None);
+            } else {
+                crate::doc_io::save::resume_deferred_media_save(&mut *app, true, Some(target));
+            }
+        }
+        assert!(app.tasks.saving.is_none(), "{mode}: {}", app.status);
+        if mode != "parked" {
+            assert!(app.status.contains("透视表") || app.status.contains("PivotTable"));
+        }
+        assert!(app.tasks.member_join.is_none() && app.tasks.open_rx.is_none());
+        assert!(!copy.exists() && !original.exists());
+        assert_eq!(app.wb.path.as_ref(), Some(&original));
+        assert!(app.wb.dirty && app.pivot_definition_pending(id));
+        assert_eq!((app.doc_uid, app.undo.depth()), (uid, depth));
+        tx.send(result).unwrap();
+        app.poll_pivot_model_bg();
+        assert!(!app.pivot_definition_pending(id));
+        assert!(!crate::doc_io::open::join_draft_pending(&*app));
+        assert_eq!(app.wb.pivots[0].spec.source.2, 1);
+        app.save_copy_to_path_and_join_host(copy.clone(), addr.into()).unwrap();
+        assert!(app.tasks.saving.is_some() && app.tasks.member_join.is_some());
+        // A subsequent draft must still cancel the handoff, leaving the copy.
+        app.sel = (6, 12);
+        app.sel_end = app.sel;
+        app.begin_edit(Some("newer".into()));
+        assert!(app.editing.is_some());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while app.tasks.saving.is_some() {
+            app.poll_save();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.tasks.member_join.is_none() && app.tasks.open_rx.is_none() && app.net.is_none());
+        assert_eq!(app.editing.as_ref().unwrap().buf, "newer");
+        assert!(!original.exists());
+        let disk = sheetcore::xlsx::load(&copy).unwrap();
+        assert_eq!(disk.pivots[0].spec.source, (0, 0, 1, 1));
+        assert_eq!(disk.sheet(1).value(sheetcore::sync::MAX_ROWS - 1, 1), Value::Number(100.));
+        assert_eq!(disk.sheet(1).value(5, 12), Value::Number(731.));
+    }
 }

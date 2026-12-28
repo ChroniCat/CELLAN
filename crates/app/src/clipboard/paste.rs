@@ -11,7 +11,7 @@ use sheetcore::transfer::{
 };
 
 /// Matches `sheetcore::cell_shift_patch::MAX_ENTRIES`.
-const MAX_ROOM_PASTE_ENTRIES: usize = 200_000;
+pub(super) const MAX_ROOM_PASTE_ENTRIES: usize = 200_000;
 pub(super) const BG_XMLSS_PARSE_THRESHOLD_BYTES: usize = 1_000_000;
 pub(super) const BG_HTML_PARSE_THRESHOLD_BYTES: usize = 256 * 1024;
 pub(super) const BG_TSV_PARSE_THRESHOLD_BYTES: usize = 512 * 1024;
@@ -2750,73 +2750,78 @@ impl SheetApp {
         out
     }
 
+    /// 可在源矩阵物化前按实际可见目标检查工作量。校验成功的几何直接交给同一次提交。
+    pub(crate) fn multi_paste_target(
+        &self,
+        si: usize,
+        base_h: u32,
+        base_w: u32,
+    ) -> Result<MultiPasteTarget, &'static str> {
+        if base_h == 0 || base_w == 0 {
+            return Err("剪贴板是空的");
+        }
+        let in_room = self.net.is_some() || self.doc.collab.room_lost;
+        let max_cells = if in_room { MAX_ROOM_PASTE_ENTRIES } else { sheetcore::undo::MAX_DENSE_RECT_KEYS };
+        let target = match resolve_multi_selection_paste(
+            self.wb.sheet(si),
+            base_h,
+            base_w,
+            &self.sel_rects(),
+            RowFilterMode::FilterHiddenOnly,
+            max_cells,
+        ) {
+            MultiPasteOutcome::Target(t) => t,
+            MultiPasteOutcome::NoVisibleCells => return Err("所选区域内没有可粘贴的可见单元格"),
+            MultiPasteOutcome::OutOfBounds => return Err("粘贴区域超出工作表行列边界"),
+            MultiPasteOutcome::Oversized { .. } => return Err(if in_room {
+                "粘贴内容过大（单次最多支持 20 万个单元格）"
+            } else {
+                "粘贴内容过大（单次最多支持 50 万个单元格）"
+            }),
+            MultiPasteOutcome::IncompatibleMultiSelection => return Err(crate::i18n::pick(
+                "多重选区与剪贴板尺寸不匹配，无法粘贴",
+                "Multi-selection dimensions do not match clipboard size",
+            )),
+        };
+        if target.physical_rects().into_iter().any(|rect| self.rect_overlaps_any_pivot(si, rect)) {
+            return Err("不能粘贴覆盖数据透视表区域");
+        }
+        Ok(target)
+    }
+
     /// Unified multi-selection paste executor (`extra_sel` non-empty) shared by ordinary
     /// paste, Paste Special, WPS paste variants, external Office HTML/XMLSS, and TSV.
     pub(crate) fn paste_multi_selection_exec(
         &mut self,
         source: super::multi_paste::MultiPasteSource<'_>,
-        mut cross_book: Option<super::cross_book::CrossBookPasteSession>,
+        cross_book: Option<super::cross_book::CrossBookPasteSession>,
         label: &str,
         status_prefix_zh: &str,
         status_prefix_en: &str,
     ) -> bool {
         let base_h = source.matrix.len() as u32;
         let base_w = source.matrix.iter().map(Vec::len).max().unwrap_or(0) as u32;
-        if base_h == 0 || base_w == 0 {
-            self.status = "剪贴板是空的".into();
-            return false;
-        }
-        let in_room = self.net.is_some() || self.doc.collab.room_lost;
-        let max_cells = if in_room {
-            MAX_ROOM_PASTE_ENTRIES
-        } else {
-            sheetcore::undo::MAX_DENSE_RECT_KEYS
+        let target = match self.multi_paste_target(source.sheet, base_h, base_w) {
+            Ok(target) => target,
+            Err(message) => {
+                self.status = message.into();
+                return false;
+            }
         };
-        let oversized_msg = if in_room {
-            "粘贴内容过大（单次最多支持 20 万个单元格）"
-        } else {
-            "粘贴内容过大（单次最多支持 50 万个单元格）"
-        };
+        self.paste_multi_selection_to(target, source, cross_book, label, status_prefix_zh, status_prefix_en)
+    }
+
+    pub(crate) fn paste_multi_selection_to(
+        &mut self,
+        target: MultiPasteTarget,
+        source: super::multi_paste::MultiPasteSource<'_>,
+        mut cross_book: Option<super::cross_book::CrossBookPasteSession>,
+        label: &str,
+        status_prefix_zh: &str,
+        status_prefix_en: &str,
+    ) -> bool {
         let si = source.sheet;
-        let sel_rects = self.sel_rects();
-        let target = match resolve_multi_selection_paste(
-            self.wb.sheet(si),
-            base_h,
-            base_w,
-            &sel_rects,
-            RowFilterMode::FilterHiddenOnly,
-            max_cells,
-        ) {
-            MultiPasteOutcome::Target(t) => t,
-            MultiPasteOutcome::NoVisibleCells => {
-                self.status = "所选区域内没有可粘贴的可见单元格".into();
-                return false;
-            }
-            MultiPasteOutcome::OutOfBounds => {
-                self.status = "粘贴区域超出工作表行列边界".into();
-                return false;
-            }
-            MultiPasteOutcome::Oversized { .. } => {
-                self.status = oversized_msg.into();
-                return false;
-            }
-            MultiPasteOutcome::IncompatibleMultiSelection => {
-                self.status = crate::i18n::pick(
-                    "多重选区与剪贴板尺寸不匹配，无法粘贴",
-                    "Multi-selection dimensions do not match clipboard size",
-                )
-                .into();
-                return false;
-            }
-        };
-        if target
-            .physical_rects()
-            .into_iter()
-            .any(|rect| self.rect_overlaps_any_pivot(si, rect))
-        {
-            self.status = "不能粘贴覆盖数据透视表区域".into();
-            return false;
-        }
+        let in_room = self.net.is_some() || self.doc.collab.room_lost;
         let built = match super::multi_paste::build_multi_paste(
             &self.wb,
             &source,

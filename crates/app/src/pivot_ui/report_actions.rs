@@ -5,6 +5,9 @@ impl SheetApp {
         if self.edit_blocked() {
             return;
         }
+        if !self.require_committed_pivot(self.wb.pivots[index].id) {
+            return;
+        }
         let p = &self.wb.pivots[index];
         if p.options.auto_refresh == enabled {
             return;

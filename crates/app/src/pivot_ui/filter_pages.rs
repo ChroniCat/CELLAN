@@ -47,20 +47,25 @@ fn build_filter_page_sheets(
     let computed_list = sheetcore::formula::with_date_system(date_system, || {
         compute_filter_pages_with_styles(source, Some(styles), original, col, &page_models)
     });
+    if computed_list.len() != page_models.len() || sheet_names.len() != page_models.len() {
+        return Err(pick("筛选页计算结果不完整", "Incomplete report filter pages").into());
+    }
+    // A late failure must leave the shared style table untouched too.
+    for ((page, sheet_name), computed) in page_models.iter().zip(&sheet_names).zip(&computed_list) {
+        pivot_output_rect(page, computed).map_err(|reason| {
+            if is_en() {
+                format!("Report filter page \"{sheet_name}\" exceeds worksheet or layout limits")
+            } else {
+                format!("筛选页「{sheet_name}」未生成，{reason}")
+            }
+        })?;
+    }
     let mut pages = Vec::with_capacity(page_models.len());
     for ((mut page, sheet_name), computed) in page_models
         .into_iter()
         .zip(sheet_names)
         .zip(computed_list)
     {
-        let rect = pivot_output_rect(&page, &computed);
-        if rect.2 >= sheetcore::sync::MAX_ROWS || rect.3 >= sheetcore::sync::MAX_COLS {
-            return Err(if is_en() {
-                format!("Report filter page \"{sheet_name}\" exceeds worksheet boundaries")
-            } else {
-                format!("筛选页「{sheet_name}」超出了工作表边界")
-            });
-        }
         let mut sheet = Sheet::new(sheet_name);
         // Build new sheet in loading mode so cleared/style_edits delta journals stay empty,
         // making CoW Sheet::clone for Undo O(pages) instead of deep-cloning per-cell journals.
@@ -646,6 +651,104 @@ mod tests {
         app.sel = (4, 5);
         app.sel_end = app.sel;
         (app, id)
+    }
+
+    #[test]
+    fn last_filter_page_at_the_sheet_edge_refuses_the_group_before_rendering() {
+        let _env = TestEnv::new("pivot-filter-pages-capacity");
+        let (app, _) = report();
+        let original = &app.wb.pivots[0];
+        let mut first = original.clone();
+        first.spec.filters[0].keep = vec!["East".into()];
+        first.anchor = (0, 0);
+        let mut last = original.clone();
+        last.spec.filters[0].keep = vec!["West".into()];
+        last.anchor = (sheetcore::sync::MAX_ROWS - 1, 0);
+        let mut styles = sheetcore::style::StyleTable::new();
+        let before = styles.len();
+        let pages = build_filter_page_sheets(
+            app.wb.sheet(1), &mut styles, app.wb.date_system, original, 0,
+            vec![first, last], vec!["First".into(), "Last".into()],
+        );
+        assert!(matches!(pages, Err(reason) if reason.contains("Last")));
+        assert_eq!(styles.len(), before);
+        assert_eq!(app.wb.sheets.len(), 2);
+        assert_eq!(app.wb.pivots.len(), 1);
+    }
+
+    #[test]
+    fn pivot_filter_pages_refuse_batch_when_one_region_exceeds_the_column_limit() {
+        let _env = TestEnv::new("pivot-filter-pages-empty-columns");
+        let (mut app, id) = report();
+        let data = &mut app.wb.sheets[1];
+        data.set(0, 3, Cell { value: Value::text("Reference"), formula: None });
+        for row in 1..=130 {
+            let (region, amount) = match row {
+                1 => ("X", 10.),
+                130 => ("Z", 20.),
+                _ => ("Y", 1.),
+            };
+            for (col, value) in [
+                Value::text(region), Value::text(format!("Brand{row}")),
+                Value::Number(amount), Value::text(format!("Ref{row}")),
+            ].into_iter().enumerate() {
+                data.set(row, col as u32, Cell { value, formula: None });
+            }
+        }
+        let model = &mut app.wb.pivots[0];
+        model.spec.source = (0, 0, 130, 3);
+        model.spec.filters = vec![FilterField { col: 0, keep: vec!["X".into()] }];
+        model.spec.cols = vec![AxisField::plain(1), AxisField::plain(3)];
+        model.options.subtotal_pos = SubtotalPos::Off;
+        model.ensure_ext_synced();
+        model.options.col_ext[1].show_all_items = true;
+        assert!(app.recompute_pivot_by_id_checked(id, "刷新原报表", false), "{}", app.status);
+        let original = app.wb.pivots.clone();
+        let rect = original[0].rect;
+        assert_eq!(original[0].last_meta.body_cols, 132);
+        assert_eq!(app.wb.sheet(0).value(rect.2, rect.3), Value::Number(10.));
+
+        // The command skips X and processes the remaining members in reverse.
+        // Z fits at A1. Y needs 128 brands × 130 references even at A1.
+        let items = app.distinct_items_for_col(&original[0], 0, &GroupBy::None);
+        assert_eq!(items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["X", "Y", "Z"]);
+        let snapshot = |app: &SheetApp| (
+            app.undo.depth(), app.doc_gen, app.wb.dirty, app.wb.coord_epoch(),
+            app.sheet_idx, app.sel, app.sel_end, app.pivot_ui.active_pivot_id,
+            app.wb.sheets.iter().map(|s| (
+                s.identity, s.cell_version().clone(), s.display_style_revision(),
+            )).collect::<Vec<_>>(),
+        );
+        let before = snapshot(&app);
+        let styles = app.wb.styles.clone();
+        app.ribbon_action("PivotShowFilterPages", &egui::Context::default());
+        let dialog = app.pivot_ui.filter_pages.take().unwrap();
+        assert_eq!((dialog.id, dialog.field), (id, 0));
+        let error = app.show_pivot_filter_pages(dialog.id, dialog.field).unwrap_err();
+        assert!(error.contains("「Y」") || error.contains("\"Y\""), "{error}");
+        assert!(error.contains("工作表边界") || error.contains("worksheet"), "{error}");
+        assert!(app.pivot_ui.bg_filter_pages_rx.is_none());
+        assert!(app.pivot_ui.ready_bg_filter_pages.is_none());
+        assert_eq!(snapshot(&app), before);
+        assert_eq!(app.wb.pivots, original);
+        assert!(styles.ptr_eq(&app.wb.styles));
+        assert_eq!(app.wb.sheet(0).value(rect.2, rect.3), Value::Number(10.));
+
+        // Turning off just that completion rule admits both ordinary pages.
+        app.capture_pivot_undo_before();
+        app.wb.pivots[0].options.col_ext[1].show_all_items = false;
+        assert!(app.recompute_pivot_by_id_checked(id, "隐藏无数据项目", true));
+        assert_eq!(app.show_pivot_filter_pages(id, 0).unwrap(), 2);
+        for (region, total) in [("Y", 128.), ("Z", 20.)] {
+            let page = app.wb.pivots.iter().find(|p| p.spec.filters[0].keep == [region]).unwrap();
+            assert_eq!(page.anchor, (0, 0));
+            let sheet = app.wb.sheet(page.target_sheet);
+            assert_eq!(sheet.name, region);
+            assert_eq!(sheet.value(page.rect.2, page.rect.3), Value::Number(total));
+        }
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheets.len(), 2);
+        assert_eq!(app.wb.pivots.len(), 1);
     }
 
     #[test]

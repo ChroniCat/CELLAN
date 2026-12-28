@@ -418,10 +418,17 @@ impl PortablePivotModel {
             model.last_source_rev = src.cell_revision();
             if has_spec {
                 let mut meta = known.unwrap_or_else(|| {
-                    crate::formula::with_date_system(wb.date_system, || {
+                    let computed = crate::formula::with_date_system(wb.date_system, || {
                         compute_table_with_styles(src, &wb.styles, model)
-                    })
-                    .meta
+                    });
+                    // Rehydration restores optional controls for an already
+                    // rendered report. Keep its stored range and labels even
+                    // when the current source cannot be laid out again.
+                    if computed.check_capacity().is_ok() {
+                        computed.meta
+                    } else {
+                        PivotGridMeta::default()
+                    }
                 });
                 // Always preserve the authoritative rendered footprint even when source data
                 // changed without an explicit pivot refresh (or on unmodified imported pivots).
@@ -1981,6 +1988,20 @@ impl PivotSyncPatch {
             return Err("pivot sync rules changed meanwhile");
         }
 
+        // A fallback render depends on the post-change sheets and can fail
+        // after clearing old ranges or rendering a previous report. Only this
+        // path needs an isolated copy. Direct cell patches keep their fast path.
+        if self.recompute_targets.iter().any(|t| t.pivot_id.is_some()) {
+            let mut staged = wb.clone();
+            let result = self.apply_validated(&mut staged)?;
+            *wb = staged;
+            Ok(result)
+        } else {
+            self.apply_validated(wb)
+        }
+    }
+
+    fn apply_validated(&self, wb: &mut Workbook) -> Result<PivotSyncApplyResult, &'static str> {
         let mut result = PivotSyncApplyResult {
             touched_cells: Vec::with_capacity(self.cell_op_count()),
             removed_sheets: self.removed_sheets.clone(),
@@ -2226,7 +2247,14 @@ impl PivotSyncPatch {
         }
 
         // 10. Install authoritative pivot models, removed parts, and calc fields.
-        wb.pivots = self.pivots.iter().map(|p| p.to_model(wb)).collect();
+        let rendering: HashSet<_> = self.recompute_targets.iter().filter_map(|t| t.pivot_id).collect();
+        wb.pivots = self.pivots.iter().map(|p| {
+            if rendering.contains(&p.id) {
+                p.to_model_without_meta(wb)
+            } else {
+                p.to_model(wb)
+            }
+        }).collect();
         wb.pivots_removed_parts.clone_from(&self.pivots_removed_parts);
         if let Some(calc_fields) = &self.pivot_calc_fields {
             wb.pivot_calc_fields.clone_from(calc_fields);
@@ -2285,6 +2313,7 @@ impl PivotSyncPatch {
                     let computed = crate::formula::with_date_system(wb.date_system, || {
                         compute_table_with_styles(&wb.sheets[si], &wb.styles, &model_clone)
                     });
+                    computed.check_capacity().map_err(|_| "pivot layout exceeds capacity")?;
                     let src_rev = wb.sheets[si].cell_revision();
                     let new_rect = write_table_styled(
                         &mut wb.sheets[dst_idx],
@@ -2937,6 +2966,50 @@ mod tests {
                 assert_eq!(chart.anchor, host.sheets[0].charts[2 - i].anchor);
             }
         }
+    }
+
+    #[test]
+    fn rejected_recompute_keeps_cells_styles_and_model_from_before_the_patch() {
+        let mut host = sample_source_workbook();
+        let mut guest = sample_source_workbook();
+        let first = build_rendered_pivot(&mut host, 0, (0, 5));
+        let mut second = build_rendered_pivot(&mut host, 0, (0, 12));
+        second.name = "LastRow".into();
+        second.anchor = (MAX_ROWS - 1, 12);
+        second.rect = (MAX_ROWS - 1, 12, MAX_ROWS - 1, 15);
+        second.last_meta.anchor = second.anchor;
+        second.last_meta.rect = second.rect;
+        let mut local = build_rendered_pivot(&mut guest, 0, (0, 5));
+        local.name = "Kept".into();
+        guest.pivots.push(local);
+        guest.sheets[0].set(0, 6, Cell { value: Value::text("Keep"), formula: None });
+        let before = (
+            guest.dirty, guest.styles.len(), guest.sheets[0].cell_revision(),
+            guest.sheets[0].display_style_revision(), guest.pivots[0].id,
+        );
+        let patch = PivotSyncPatch {
+            label: "refresh both".into(),
+            pivots: vec![
+                PortablePivotModel::from_model(&first, &host),
+                PortablePivotModel::from_model(&second, &host),
+            ],
+            recompute_targets: [first, second].iter().map(|model| PivotRecomputeTarget {
+                pivot_id: Some(model.id),
+                old_sheet: 0,
+                old_rect: Some(model.rect),
+            }).collect(),
+            ..PivotSyncPatch::default()
+        };
+        assert!(patch.wire_valid());
+        assert!(matches!(patch.apply_to_workbook(&mut guest), Err("pivot layout exceeds capacity")));
+        assert_eq!(guest.sheets[0].value(0, 6), Value::text("Keep"));
+        assert_eq!(guest.pivots.len(), 1);
+        assert_eq!(guest.pivots[0].name, "Kept");
+        assert_eq!(
+            (guest.dirty, guest.styles.len(), guest.sheets[0].cell_revision(),
+             guest.sheets[0].display_style_revision(), guest.pivots[0].id),
+            before,
+        );
     }
 
     #[test]

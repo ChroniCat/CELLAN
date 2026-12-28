@@ -157,6 +157,7 @@ pub(crate) fn verified(p: &PortablePivotModel, wb: &Workbook) -> Result<PivotTab
         let mut m = p.to_model_without_meta(wb);
         ensure!(needs_grid(&m), "普通透视表缺少原生记录");
         let grid = pivot_engine::compute_table_with_styles(src, &wb.styles, &m);
+        grid.check_capacity()?;
         ensure!(
             grid.meta.rect == p.rect && grid.meta.label_merges == p.label_merges,
             "透视表范围已改变，请刷新透视表再保存"

@@ -34,6 +34,11 @@ pub(crate) enum PasteMode {
     AsPicture,
 }
 
+enum VariantTarget {
+    Single { top: u32, left: u32, rows: crate::clipboard::PasteRows, tile_r: u32, tile_c: u32 },
+    Multi(sheetcore::transfer::MultiPasteTarget),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SeriesPreset {
     Linear,
@@ -2230,6 +2235,45 @@ impl SheetApp {
         self.apply_wps_paste_variant_impl(mode, ext_text, ext_rich, false);
     }
 
+    /// 先核算源矩阵，再按实际可见行和选区重排确定目标。延迟复制在此阶段只取尺寸。
+    fn paste_variant_target(&self, (h, w): (u32, u32)) -> Result<VariantTarget, &'static str> {
+        use sheetcore::transfer::{TilingOutcome, resolve_tiling};
+
+        const LIMIT: usize = 200_000;
+        const TOO_LARGE: &str = "粘贴范围过大（单次最多支持 20 万个单元格）";
+        if h == 0 || w == 0 {
+            return Err("剪贴板是空的");
+        }
+        if sheetcore::capacity::checked_total(0, h as usize, w as usize, LIMIT).is_none() {
+            return Err(TOO_LARGE);
+        }
+        if !self.doc.view.extra_sel.is_empty() {
+            return self.multi_paste_target(self.sheet_idx, h, w).map(VariantTarget::Multi);
+        }
+        let rect = self.sel_rect();
+        let anchor = if rect.2 - rect.0 + 1 == h && rect.3 - rect.1 + 1 == w {
+            (rect.0, rect.1)
+        } else {
+            self.sel
+        };
+        let (top, left, rows, tile_r, tile_c) = match resolve_tiling(
+            self.wb.sheet(self.sheet_idx), h, w, rect, anchor, true, LIMIT,
+        ) {
+            TilingOutcome::NoVisibleCells => return Err("所选区域内没有可粘贴的可见单元格"),
+            TilingOutcome::OutOfBounds => return Err("粘贴范围超出工作表行列上限"),
+            TilingOutcome::OversizedTiled { .. } => return Err(TOO_LARGE),
+            TilingOutcome::Tiled { dst_rows, dst_col, repeat_rows, repeat_cols, .. } =>
+                (dst_rows.at(0), dst_col, dst_rows, repeat_rows, repeat_cols),
+            TilingOutcome::ExactSelection { dst_rows, dst_col } =>
+                (dst_rows.at(0), dst_col, dst_rows, 1, 1),
+            TilingOutcome::AnchorOnly { dst_rows, dst_col } =>
+                (anchor.0, dst_col, dst_rows, 1, 1),
+        };
+        Ok(VariantTarget::Single {
+            top, left, rows: crate::clipboard::PasteRows::from_mapped(rows), tile_r, tile_c,
+        })
+    }
+
     fn apply_wps_paste_variant_impl(
         &mut self,
         mode: PasteMode,
@@ -2244,9 +2288,9 @@ impl SheetApp {
         }
         let use_internal = self.internal_clip_for(ext_text.as_deref(), true).is_some();
         if use_internal && !self.refresh_cut_sheet() { return; }
-        let internal = self.clipboard.clip.as_ref().filter(|_| use_internal).cloned();
+        let internal = self.clipboard.clip.as_ref().filter(|_| use_internal);
         let deferred_remap = if self.is_cross_doc_clip() {
-            internal.as_ref().and_then(|clip| clip.deferred.clone())
+            internal.and_then(|clip| clip.deferred.clone())
         } else {
             None
         };
@@ -2258,6 +2302,7 @@ impl SheetApp {
         let mut paste_styles = self.wb.styles.clone();
         let mut xmlss_formulas = false;
         let mut clip_text = crate::clipboard::text::ClipText::default();
+        let mut planned = None;
         let (mut matrix, coords, src_col_widths) = if let Some(clip) = internal {
             if !self.doc.view.extra_sel.is_empty() && clip.cut {
                 self.status = crate::i18n::pick(
@@ -2283,9 +2328,18 @@ impl SheetApp {
                 }
                 return;
             }
-            let width = (clip.rect.3 - clip.rect.1 + 1) as usize;
-            let mut coords: Vec<Vec<(u32, u32)>> = Vec::with_capacity(clip.cells().len());
-            for (i, row) in clip.cells().iter().enumerate() {
+            let shape = clip.matrix_dimensions();
+            match self.paste_variant_target(shape) {
+                Ok(target) => planned = Some(target),
+                Err(message) => {
+                    self.status = message.into();
+                    return;
+                }
+            }
+            let width = shape.1 as usize;
+            let cells = clip.cells();
+            let mut coords: Vec<Vec<(u32, u32)>> = Vec::with_capacity(cells.len());
+            for (i, row) in cells.iter().enumerate() {
                 coords.push((0..row.len()).map(|j| (clip.source_row(i), clip.source_col(j))).collect());
             }
             let source = clip.deferred.as_ref().map(|range| range.book().sheet(0))
@@ -2295,13 +2349,33 @@ impl SheetApp {
             } else {
                 Vec::new()
             };
-            (clip.cells().to_vec(), Some(coords), widths)
+            (cells.to_vec(), Some(coords), widths)
         } else if let Some(rich) = ext_rich.or_else(|| {
             (allow_os_rich && crate::clipboard::foreign::readable() && crate::office_clipboard::has_rich_table_format())
                 .then(|| crate::office_clipboard::read_rich_table_ext(values_only_rich))
                 .flatten()
         }) {
-            xmlss_formulas = matches!(rich, crate::office_clipboard::RichClipboard::Sparse(_));
+            let shape = match &rich {
+                crate::office_clipboard::RichClipboard::Sparse(sparse) => {
+                    xmlss_formulas = true;
+                    Some((sparse.rows, sparse.cols))
+                }
+                // 选择性粘贴只取实际 TD，不引入普通粘贴的合并。
+                crate::office_clipboard::RichClipboard::Block(block) => {
+                    Some((block.rows.len() as u32, block.cols() as u32))
+                }
+                // 保留 materialize_rich_clipboard_matrix 的超限通知。
+                crate::office_clipboard::RichClipboard::HtmlTruncated(_) => None,
+            };
+            if let Some(shape) = shape {
+                match self.paste_variant_target(shape) {
+                    Ok(target) => planned = Some(target),
+                    Err(message) => {
+                        self.status = message.into();
+                        return;
+                    }
+                }
+            }
             let Some(table) = self.materialize_rich_clipboard_matrix(rich, &mut paste_styles) else {
                 return;
             };
@@ -2318,18 +2392,17 @@ impl SheetApp {
         self.lock_clip_text_formats(&mut clip_text);
         let base_rows = matrix.len() as u32;
         let base_cols = matrix.iter().map(|r| r.len()).max().unwrap_or(0) as u32;
-        if base_rows == 0 || base_cols == 0 {
-            self.status = "剪贴板是空的".into();
-            return;
-        }
-        if (base_rows as u64) * (base_cols as u64) > 200_000 {
-            self.status = "粘贴范围过大（单次最多支持 20 万个单元格）".into();
-            return;
-        }
+        let destination = match planned.map_or_else(|| self.paste_variant_target((base_rows, base_cols)), Ok) {
+            Ok(target) => target,
+            Err(message) => {
+                self.status = message.into();
+                return;
+            }
+        };
         if let Some(range) = deferred_remap.as_ref() {
             Self::remap_deferred_matrix_styles(&mut paste_styles, &mut matrix, range);
         }
-        if !self.doc.view.extra_sel.is_empty() {
+        if let VariantTarget::Multi(target) = destination {
             use sheetcore::transfer::{
                 AttributeTransferMode as AttrMode, CellTransferPolicy, TransferOpKind,
             };
@@ -2425,7 +2498,8 @@ impl SheetApp {
                 _ => ("粘贴", "Paste"),
             };
             let label = crate::i18n::pick(label_zh, label_en);
-            let _ = self.paste_multi_selection_exec(
+            let _ = self.paste_multi_selection_to(
+                target,
                 source,
                 cross_book,
                 label,
@@ -2435,95 +2509,8 @@ impl SheetApp {
             return;
         }
         let si = self.sheet_idx;
-        let (r0, c0) = self.sel;
-        let (sel_r1, sel_c1, sel_r2, sel_c2) = self.sel_rect();
-        let sel_h = sel_r2 - sel_r1 + 1;
-        let sel_w = sel_c2 - sel_c1 + 1;
-        let sh_ref = self.wb.sheet(si);
-        if u64::from(sel_h) * u64::from(sel_w) > 200_000 && sel_w % base_cols == 0 {
-            let vis_intervals = if !sh_ref.hidden_rows.intersects_range(sel_r1, sel_r2) {
-                vec![(sel_r1, sel_r2)]
-            } else {
-                let filter_vis =
-                    crate::visible_row_intervals_in_range(&sh_ref.hidden_rows, sel_r1, sel_r2);
-                if sh_ref.hidden_rows_user.is_empty() {
-                    filter_vis
-                } else {
-                    let mut out = Vec::with_capacity(filter_vis.len());
-                    for (a, b) in filter_vis {
-                        out.extend(crate::visible_row_intervals_in_range(
-                            &sh_ref.hidden_rows_user,
-                            a,
-                            b,
-                        ));
-                    }
-                    out
-                }
-            };
-            let total_vis_rows: u64 = vis_intervals
-                .iter()
-                .map(|&(a, b)| u64::from(b - a + 1))
-                .sum();
-            if total_vis_rows == 0 {
-                self.status = "所选区域内没有可粘贴的可见单元格".into();
-                return;
-            }
-            if (total_vis_rows > u64::from(base_rows) || sel_w > base_cols)
-                && total_vis_rows % u64::from(base_rows) == 0
-                && total_vis_rows * u64::from(sel_w) > 200_000
-            {
-                self.status = "粘贴范围过大（单次最多支持 20 万个单元格）".into();
-                return;
-            }
-        }
-        let sel_has_filter_hidden = !sh_ref.hidden_rows.is_empty()
-            && sel_h <= 200_000
-            && (sel_r1..=sel_r2).any(|rr| sh_ref.hidden_rows.contains(&rr));
-        let vis_sel_rows: Option<Vec<u32>> = if sel_has_filter_hidden {
-            Some(
-                (sel_r1..=sel_r2)
-                    .filter(|rr| {
-                        !sh_ref.hidden_rows.contains(rr) && !sh_ref.hidden_rows_user.contains(rr)
-                    })
-                    .collect(),
-            )
-        } else {
-            None
-        };
-        if vis_sel_rows.as_ref().is_some_and(|v| v.is_empty()) {
-            self.status = "所选区域内没有可粘贴的可见单元格".into();
-            return;
-        }
-        let eff_h = vis_sel_rows.as_ref().map_or(sel_h, |v| v.len() as u32);
-        if eff_h > 0
-            && (eff_h > base_rows || sel_w > base_cols)
-            && eff_h % base_rows == 0
-            && sel_w % base_cols == 0
-            && u64::from(eff_h) * u64::from(sel_w) > 200_000
-        {
-            self.status = "粘贴范围过大（单次最多支持 20 万个单元格）".into();
-            return;
-        }
-        let (r0, c0, tile_r, tile_c, pre_dst_rows) = if eff_h > 0
-            && (eff_h > base_rows || sel_w > base_cols)
-            && eff_h % base_rows == 0
-            && sel_w % base_cols == 0
-            && u64::from(eff_h) * u64::from(sel_w) <= 200_000
-        {
-            let start_r = vis_sel_rows
-                .as_ref()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(sel_r1);
-            (start_r, sel_c1, eff_h / base_rows, sel_w / base_cols, vis_sel_rows)
-        } else if let Some(vrows) = vis_sel_rows
-            && vrows.len() == base_rows as usize
-            && sel_w == base_cols
-        {
-            (vrows[0], sel_c1, 1, 1, Some(vrows))
-        } else if sel_h == base_rows && sel_w == base_cols {
-            (sel_r1, sel_c1, 1, 1, None)
-        } else {
-            (r0, c0, 1, 1, None)
+        let VariantTarget::Single { top: r0, left: c0, rows: dst_rows, tile_r, tile_c } = destination else {
+            unreachable!("多区粘贴已由统一入口处理")
         };
         let mut coords = coords;
         if tile_r > 1 || tile_c > 1 {
@@ -2554,19 +2541,7 @@ impl SheetApp {
         }
         let rows = matrix.len() as u32;
         let cols = matrix.iter().map(|r| r.len()).max().unwrap_or(0) as u32;
-        if r0.saturating_add(rows - 1) > 1_048_575 || c0.saturating_add(cols - 1) > 16_383 {
-            self.status = "粘贴范围超出工作表行列上限".into();
-            return;
-        }
         let target_sheet_name = self.wb.sheet(si).name.clone();
-        let Some(dst_rows) = (if let Some(pre) = pre_dst_rows {
-            Some(crate::clipboard::PasteRows::from_visible(&pre))
-        } else {
-            crate::clipboard::PasteRows::new(self.wb.sheet(si), r0, rows)
-        }) else {
-            self.status = "粘贴范围超出工作表行列上限".into();
-            return;
-        };
         let last_row = dst_rows.at(rows - 1);
         let keys = dst_rows.keys(c0, c0 + cols - 1);
         use sheetcore::transfer::AttributeTransferMode as StyleMode;
@@ -8351,6 +8326,36 @@ mod tests {
 
     fn series_number_cell(value: f64) -> Cell {
         Cell { value: Value::Number(value), formula: None }
+    }
+
+    #[test]
+    fn variant_budget_counts_filtered_tiles_and_keeps_distinct_multi_limits() {
+        let _env = crate::test_env::TestEnv::new("variant-filtered-tiles");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        // 反向选中 200002 行，筛选和手动隐藏各一行，有效平铺量刚好 20 万格。
+        app.wb.sheet_mut(0).hidden_rows.insert(1);
+        app.wb.sheet_mut(0).hidden_rows_user.insert(3);
+        app.sel = (200_001, 0);
+        app.sel_end = (0, 0);
+        let Ok(VariantTarget::Single { top, left, rows, tile_r, tile_c }) = app.paste_variant_target((1000, 1)) else {
+            panic!("可见的 20 万格应允许平铺");
+        };
+        assert_eq!((top, left, tile_r, tile_c), (0, 0, 200, 1));
+        assert_eq!((rows.at(1), rows.at(2), rows.at(199_999)), (2, 4, 200_001));
+        app.sel = (201_001, 0);
+        assert!(app.paste_variant_target((1000, 1)).is_err());
+
+        // 多区目标分别保留本地 50 万格和房间 20 万格，不把变体的单块预算套到并集。
+        for (room, height, limit) in [(false, 1250, "50 万"), (true, 500, "20 万")] {
+            app.doc.collab.room_lost = room;
+            app.sel = (3000, 0);
+            app.sel_end = (3000 + height - 1, 199);
+            app.doc.view.extra_sel = vec![(5000, 0, 5000 + height - 1, 199)];
+            assert!(matches!(app.paste_variant_target((1, 200)), Ok(VariantTarget::Multi(_))));
+            app.sel_end.0 += 1;
+            assert!(app.paste_variant_target((1, 200)).is_err_and(|message| message.contains(limit)));
+        }
+        app.doc.collab.room_lost = false;
     }
 
     #[test]

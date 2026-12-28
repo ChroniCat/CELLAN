@@ -4527,11 +4527,105 @@ pub fn preview_ooxml_file(
     preview_ooxml_zip(&mut zip, max_rows, max_cols)
 }
 
+/// Small streaming view of the native worksheet and SST paths. Skip a whole
+/// extension at once, including any nested grid/item or rebinding inside it.
+/// The stack holds at most the depth of the supported worksheet and SST paths.
+struct PreviewXml<R: Read> {
+    reader: quick_xml::Reader<BufReader<R>>,
+    root: &'static str,
+    path: Vec<&'static str>,
+    bindings: crate::xlsx::sheets::PartNamespace,
+    skip: Vec<u8>,
+}
+
+impl<R: Read> PreviewXml<R> {
+    fn new(entry: R, root: &'static str) -> Option<Self> {
+        use std::io::BufRead;
+        let mut input = BufReader::with_capacity(64 * 1024, entry);
+        // Leave UTF-16 to the normal workbook loader, including BOM-less XML.
+        if matches!(input.fill_buf().ok()?, [0xff, 0xfe, ..] | [0xfe, 0xff, ..]
+            | [b'<', 0, ..] | [0, b'<', ..])
+        {
+            return None;
+        }
+        Some(Self {
+            reader: quick_xml::Reader::from_reader(input),
+            root,
+            path: Vec::with_capacity(7),
+            bindings: Default::default(),
+            skip: Vec::new(),
+        })
+    }
+
+    fn enter(&mut self, tag: &quick_xml::events::BytesStart<'_>, paired: bool) -> anyhow::Result<bool> {
+        let local = tag.local_name();
+        let Some(&parent) = self.path.last() else {
+            anyhow::ensure!(local.as_ref() == self.root, "无法识别预览部件");
+            self.bindings.set_root(tag)?;
+            if paired {
+                self.path.push(self.root);
+            }
+            return Ok(true);
+        };
+        let child = match (parent, local.as_ref()) {
+            ("worksheet", "sheetData") => "sheetData",
+            ("sheetData", "row") => "row",
+            ("row", "c") => "c",
+            ("c", "v") => "v",
+            ("c", "is") => "is",
+            ("sst", "si") => "si",
+            ("is" | "si", "r") => "r",
+            ("is" | "si" | "r", "t") => "t",
+            _ => return Ok(false),
+        };
+        if !self.bindings.enter(tag, paired)? {
+            return Ok(false);
+        }
+        if paired {
+            self.path.push(child);
+        }
+        Ok(true)
+    }
+
+    fn next<'a>(&mut self, buf: &'a mut Vec<u8>) -> anyhow::Result<Option<quick_xml::events::Event<'a>>> {
+        use quick_xml::events::Event;
+        let event = self.reader.read_event_into(buf)?;
+        match &event {
+            Event::Start(tag) | Event::Empty(tag) => {
+                let paired = matches!(&event, Event::Start(_));
+                if !self.enter(tag, paired)? {
+                    if paired {
+                        self.skip.clear();
+                        self.reader.read_to_end_into(tag.name(), &mut self.skip)?;
+                    }
+                    return Ok(None);
+                }
+            }
+            Event::End(_) => {
+                self.path.pop();
+                self.bindings.leave();
+            }
+            Event::Decl(decl) => {
+                if let Some(encoding) = decl.encoding() {
+                    let encoding = encoding?;
+                    anyhow::ensure!(["utf-8", "utf8", "us-ascii"].iter()
+                        .any(|s| encoding.eq_ignore_ascii_case(s)), "预览部件需由常规读取器转码");
+                }
+            }
+            Event::Eof => anyhow::ensure!(self.path.is_empty(), "预览部件未闭合"),
+            _ => {}
+        }
+        Ok(Some(event))
+    }
+}
+
 fn preview_ooxml_zip<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     max_rows: usize,
     max_cols: usize,
 ) -> Result<Option<Vec<SheetPreviewData>>, VaultError> {
+    use quick_xml::events::Event;
+
     if zip.index_for_name("xl/workbook.bin").is_some()
         || zip.index_for_name("xl/workbook.xml").is_none()
     {
@@ -4545,9 +4639,8 @@ fn preview_ooxml_zip<R: Read + Seek>(
     let Ok(wb_doc) = roxmltree::Document::parse(&wb_xml) else {
         return Ok(None);
     };
-    let sheet_names: Vec<String> = wb_doc
-        .descendants()
-        .filter(|n| n.has_tag_name("sheet"))
+    let Ok(list) = crate::xml_scope::sheet_list(&wb_doc) else { return Ok(None) };
+    let sheet_names: Vec<String> = crate::xml_scope::sheet_nodes(list)
         .filter_map(|n| n.attribute("name").map(str::to_owned))
         .collect();
     if sheet_names.is_empty() {
@@ -4584,25 +4677,34 @@ fn preview_ooxml_zip<R: Read + Seek>(
 
     struct RawSheet {
         name: String,
-        cells: Vec<(u32, u32, Option<u32>, RawVal)>,
+        // Keep the extent separately. A nonempty cell at the far right may
+        // establish the final (blank in the preview) row or a gap in headers.
+        bounds: (u32, u32, u32, u32),
+        cells: BTreeMap<(u32, u32), (Option<u32>, RawVal)>, // (column, row)
     }
 
+    // A later value to the left can move the window left, never right.
+    let fits = |pos: u32, first: u32, cap: u32| {
+        crate::capacity::checked_total(1, pos.saturating_sub(first) as usize, 1, cap as usize)
+            .is_some()
+    };
     let mut raw_sheets: Vec<RawSheet> = Vec::with_capacity(sheet_names.len());
     let mut needed_sst: HashSet<usize> = HashSet::new();
 
     for name in sheet_names {
-        let mut cells = Vec::new();
+        let (mut r1, mut c1, mut r2, mut c2) = (u32::MAX, u32::MAX, 0, 0);
+        let mut cells = BTreeMap::new();
         if let Some(part) = targets.get(&name)
             && let Ok(entry) = zip.by_name(part)
         {
-            let mut reader =
-                quick_xml::Reader::from_reader(std::io::BufReader::with_capacity(64 * 1024, entry));
+            let Some(mut reader) = PreviewXml::new(entry, "worksheet") else { return Ok(None) };
             let mut buf = Vec::with_capacity(4096);
             let mut in_sheet_data = false;
-            let mut first_row: Option<u32> = None;
             let mut cur_row: u32 = 0;
             let mut cur_col: u32 = 0;
             let mut in_cell = false;
+            let mut capture = false;
+            let mut skipped_text = false;
             let mut cell_r: u32 = 0;
             let mut cell_c: u32 = 0;
             let mut cell_xf: Option<u32> = None;
@@ -4610,13 +4712,14 @@ fn preview_ooxml_zip<R: Read + Seek>(
             let mut in_v = false;
             let mut in_is = false;
             let mut in_is_t = false;
-            let mut in_rph = false;
             let mut text_buf = String::new();
 
             loop {
                 buf.clear();
-                match reader.read_event_into(&mut buf) {
-                    Ok(quick_xml::events::Event::Start(ref e)) => {
+                match reader.next(&mut buf) {
+                    Err(_) => return Ok(None),
+                    Ok(None) => continue,
+                    Ok(Some(Event::Start(ref e))) => {
                         let ln = e.local_name();
                         match ln.as_ref() {
                             "sheetData" => in_sheet_data = true,
@@ -4632,9 +4735,7 @@ fn preview_ooxml_zip<R: Read + Seek>(
                                 }
                                 cur_row = parsed_r.unwrap_or(cur_row);
                                 cur_col = 0;
-                                if let Some(fr) = first_row
-                                    && cur_row > fr.saturating_add(row_cap - 1)
-                                {
+                                if !fits(cur_row, r1, row_cap) {
                                     break;
                                 }
                             }
@@ -4675,7 +4776,11 @@ fn preview_ooxml_zip<R: Read + Seek>(
                                 if valid_ref {
                                     cur_col = cell_c.saturating_add(1);
                                 }
-                                in_cell = valid_ref;
+                                in_cell = valid_ref && fits(cell_r, r1, row_cap);
+                                // Validate SST indices even for extent-only cells, but
+                                // don't decode or accumulate inline text outside the window.
+                                capture = cell_ty == 1 || fits(cell_c, c1, col_cap);
+                                skipped_text = false;
                                 text_buf.clear();
                             }
                             "v" if in_cell => {
@@ -4686,12 +4791,11 @@ fn preview_ooxml_zip<R: Read + Seek>(
                                 in_is = true;
                                 text_buf.clear();
                             }
-                            "rPh" if in_is => in_rph = true,
-                            "t" if in_is && !in_rph => in_is_t = true,
+                            "t" if in_is => in_is_t = true,
                             _ => {}
                         }
                     }
-                    Ok(quick_xml::events::Event::Empty(ref e)) => {
+                    Ok(Some(Event::Empty(ref e))) => {
                         let ln = e.local_name();
                         if ln.as_ref() == "sheetData" {
                             break;
@@ -4700,23 +4804,30 @@ fn preview_ooxml_zip<R: Read + Seek>(
                             cur_row = cur_row.saturating_add(1);
                         }
                     }
-                    Ok(quick_xml::events::Event::Text(ref e)) => {
+                    Ok(Some(Event::Text(_)
+                        | Event::GeneralRef(_)
+                        | Event::CData(_)))
+                        if (in_v || in_is_t) && !capture =>
+                    {
+                        skipped_text = true;
+                    }
+                    Ok(Some(Event::Text(ref e))) => {
                         if in_v || in_is_t {
                             text_buf.push_str(&crate::model::xml_unescape(e.as_ref()));
                         }
                     }
-                    Ok(quick_xml::events::Event::GeneralRef(ref e)) => {
+                    Ok(Some(Event::GeneralRef(ref e))) => {
                         if in_v || in_is_t {
                             let entity = format!("&{};", e.as_ref());
                             text_buf.push_str(&crate::model::xml_unescape(&entity));
                         }
                     }
-                    Ok(quick_xml::events::Event::CData(ref e)) => {
+                    Ok(Some(Event::CData(ref e))) => {
                         if in_v || in_is_t {
                             text_buf.push_str(e.as_ref());
                         }
                     }
-                    Ok(quick_xml::events::Event::End(ref e)) => {
+                    Ok(Some(Event::End(ref e))) => {
                         let ln = e.local_name();
                         match ln.as_ref() {
                             "sheetData" => break,
@@ -4725,44 +4836,66 @@ fn preview_ooxml_zip<R: Read + Seek>(
                             }
                             "v" if in_v => in_v = false,
                             "t" if in_is_t => in_is_t = false,
-                            "rPh" if in_rph => in_rph = false,
                             "is" if in_is => in_is = false,
                             "c" if in_cell => {
                                 in_cell = false;
-                                if !text_buf.is_empty() {
-                                    let val = match cell_ty {
-                                        1 => text_buf.trim().parse::<usize>().ok().map(|idx| {
-                                            needed_sst.insert(idx);
-                                            RawVal::Sst(idx)
-                                        }),
-                                        2 => Some(RawVal::Bool(
-                                            text_buf.trim() == "1"
-                                                || text_buf.trim().eq_ignore_ascii_case("true"),
-                                        )),
-                                        3 => Some(RawVal::Err(text_buf.clone())),
-                                        4 | 5 => Some(RawVal::Text(text_buf.clone())),
-                                        _ => match text_buf.trim().parse::<f64>() {
-                                            Ok(n) if n.is_finite() => Some(RawVal::Num(n)),
-                                            _ => Some(RawVal::Text(text_buf.clone())),
-                                        },
+                                if text_buf.is_empty() && !skipped_text {
+                                    continue;
+                                }
+                                let index = if cell_ty == 1 {
+                                    let Ok(idx) = text_buf.trim().parse::<usize>() else {
+                                        continue;
                                     };
-                                    if let Some(v) = val {
-                                        let fr = *first_row.get_or_insert(cell_r);
-                                        if cell_r <= fr.saturating_add(row_cap - 1) {
-                                            cells.push((cell_r, cell_c, cell_xf, v));
-                                        }
+                                    Some(idx)
+                                } else {
+                                    None
+                                };
+                                if cell_r < r1 {
+                                    r1 = cell_r;
+                                    cells.retain(|&(_, r), _| fits(r, r1, row_cap));
+                                }
+                                r2 = r2.max(cell_r);
+                                c2 = c2.max(cell_c);
+                                if cell_c < c1 {
+                                    c1 = cell_c;
+                                    while cells.last_key_value().is_some_and(|(&(c, _), _)| {
+                                        !fits(c, c1, col_cap)
+                                    }) {
+                                        let _ = cells.pop_last();
                                     }
                                 }
+                                if !fits(cell_c, c1, col_cap) {
+                                    continue;
+                                }
+                                let val = match (index, cell_ty) {
+                                    (Some(idx), _) => RawVal::Sst(idx),
+                                    (_, 2) => RawVal::Bool(
+                                        text_buf.trim() == "1"
+                                            || text_buf.trim().eq_ignore_ascii_case("true"),
+                                    ),
+                                    (_, 3) => RawVal::Err(std::mem::take(&mut text_buf)),
+                                    (_, 4 | 5) => RawVal::Text(std::mem::take(&mut text_buf)),
+                                    _ => match text_buf.trim().parse::<f64>() {
+                                        Ok(n) if n.is_finite() => RawVal::Num(n),
+                                        _ => RawVal::Text(std::mem::take(&mut text_buf)),
+                                    },
+                                };
+                                cells.insert((cell_c, cell_r), (cell_xf, val));
                             }
                             _ => {}
                         }
                     }
-                    Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+                    Ok(Some(Event::Eof)) => break,
                     _ => {}
                 }
             }
         }
-        raw_sheets.push(RawSheet { name, cells });
+        // No index from a displaced column should extend the shared-string scan.
+        needed_sst.extend(cells.values().filter_map(|(_, value)| match value {
+            RawVal::Sst(index) => Some(*index),
+            _ => None,
+        }));
+        raw_sheets.push(RawSheet { name, bounds: (r1, c1, r2, c2), cells });
     }
 
     // Stream `xl/sharedStrings.xml` ONLY up to `max_needed_sst` and retain ONLY needed entries.
@@ -4770,19 +4903,19 @@ fn preview_ooxml_zip<R: Read + Seek>(
     if let Some(&max_sst) = needed_sst.iter().max()
         && let Ok(entry) = zip.by_name("xl/sharedStrings.xml")
     {
-        let mut reader =
-            quick_xml::Reader::from_reader(std::io::BufReader::with_capacity(64 * 1024, entry));
+        let Some(mut reader) = PreviewXml::new(entry, "sst") else { return Ok(None) };
         let mut buf = Vec::with_capacity(4096);
         let mut si_idx: usize = 0;
         let mut in_si = false;
         let mut want_cur = false;
         let mut in_t = false;
-        let mut in_rph = false;
         let mut cur_text = String::new();
         loop {
             buf.clear();
-            match reader.read_event_into(&mut buf) {
-                Ok(quick_xml::events::Event::Start(ref e)) => match e.local_name().as_ref() {
+            match reader.next(&mut buf) {
+                Err(_) => return Ok(None),
+                Ok(None) => continue,
+                Ok(Some(Event::Start(ref e))) => match e.local_name().as_ref() {
                     "si" => {
                         if si_idx > max_sst {
                             break;
@@ -4791,11 +4924,10 @@ fn preview_ooxml_zip<R: Read + Seek>(
                         want_cur = needed_sst.contains(&si_idx);
                         cur_text.clear();
                     }
-                    "rPh" if in_si => in_rph = true,
-                    "t" if in_si && want_cur && !in_rph => in_t = true,
+                    "t" if in_si && want_cur => in_t = true,
                     _ => {}
                 },
-                Ok(quick_xml::events::Event::Empty(ref e)) => {
+                Ok(Some(Event::Empty(ref e))) => {
                     if e.local_name().as_ref() == "si" {
                         if needed_sst.contains(&si_idx) {
                             sst_map.insert(si_idx, String::new());
@@ -4806,19 +4938,18 @@ fn preview_ooxml_zip<R: Read + Seek>(
                         }
                     }
                 }
-                Ok(quick_xml::events::Event::Text(ref e)) if in_t => {
+                Ok(Some(Event::Text(ref e))) if in_t => {
                     cur_text.push_str(&crate::model::xml_unescape(e.as_ref()));
                 }
-                Ok(quick_xml::events::Event::GeneralRef(ref e)) if in_t => {
+                Ok(Some(Event::GeneralRef(ref e))) if in_t => {
                     let entity = format!("&{};", e.as_ref());
                     cur_text.push_str(&crate::model::xml_unescape(&entity));
                 }
-                Ok(quick_xml::events::Event::CData(ref e)) if in_t => {
+                Ok(Some(Event::CData(ref e))) if in_t => {
                     cur_text.push_str(e.as_ref());
                 }
-                Ok(quick_xml::events::Event::End(ref e)) => match e.local_name().as_ref() {
+                Ok(Some(Event::End(ref e))) => match e.local_name().as_ref() {
                     "t" if in_t => in_t = false,
-                    "rPh" if in_rph => in_rph = false,
                     "si" if in_si => {
                         if want_cur {
                             sst_map.insert(si_idx, std::mem::take(&mut cur_text));
@@ -4832,7 +4963,7 @@ fn preview_ooxml_zip<R: Read + Seek>(
                     }
                     _ => {}
                 },
-                Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+                Ok(Some(Event::Eof)) => break,
                 _ => {}
             }
         }
@@ -4852,23 +4983,11 @@ fn preview_ooxml_zip<R: Read + Seek>(
             });
             continue;
         }
-        let mut r1 = u32::MAX;
-        let mut c1 = u32::MAX;
-        let mut r2 = 0u32;
-        let mut c2 = 0u32;
-        for &(r, c, _, _) in &raw.cells {
-            r1 = r1.min(r);
-            c1 = c1.min(c);
-            r2 = r2.max(r);
-            c2 = c2.max(c);
-        }
+        let (r1, c1, r2, c2) = raw.bounds;
         let r_end = r2.min(r1.saturating_add(row_cap - 1));
         let c_end = c2.min(c1.saturating_add(col_cap - 1));
         let mut mini_sheet = crate::model::Sheet::new(&raw.name);
-        for (r, c, xf_opt, rv) in raw.cells {
-            if r < r1 || r > r_end || c < c1 || c > c_end {
-                continue;
-            }
+        for ((c, r), (xf_opt, rv)) in raw.cells {
             let value = match rv {
                 RawVal::Num(n) => crate::model::Value::Number(n),
                 RawVal::Sst(idx) => {
@@ -5662,6 +5781,95 @@ mod perf_w3_tests {
         assert_eq!(fast[0].rows[1][2], "凭证-1");
         assert_eq!(fast[1].name, "汇总");
         assert_eq!(fast[1].rows[0], vec!["TRUE", "#DIV/0!"]);
+    }
+
+    #[test]
+    fn preview_ooxml_window_reads_only_final_shared_strings() {
+        // Observe actual reads in the stored SST part, excluding the ZIP directory.
+        struct SstReads<'a> {
+            source: io::Cursor<Vec<u8>>,
+            span: Range<u64>,
+            count: &'a std::cell::Cell<u64>,
+        }
+        impl Read for SstReads<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let start = self.source.position().max(self.span.start);
+                let n = self.source.read(buf)?;
+                let end = self.source.position().min(self.span.end);
+                self.count.set(self.count.get() + end.saturating_sub(start));
+                Ok(n)
+            }
+        }
+        impl Seek for SstReads<'_> {
+            fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+                self.source.seek(pos)
+            }
+        }
+
+        let body = "x".repeat(4096);
+        let items = (0..256).map(|i| format!("<si><t>n{i}-{body}</t></si>")).collect::<String>();
+        let sst = format!("<sst>{items}</sst>");
+        let read = |rows: &str| {
+            let ws = format!("<worksheet><sheetData>{rows}</sheetData></worksheet>");
+            let mut out = ZipWriter::new(io::Cursor::new(Vec::new()));
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            for (part, text) in [
+                ("xl/workbook.xml", r#"<workbook><sheets><sheet name="S"/></sheets></workbook>"#),
+                ("xl/worksheets/sheet1.xml", ws.as_str()),
+                ("xl/sharedStrings.xml", sst.as_str()),
+            ] {
+                out.start_file(part, opts).unwrap();
+                out.write_all(text.as_bytes()).unwrap();
+            }
+            let bytes = out.finish().unwrap().into_inner();
+            let mut archive = ZipArchive::new(io::Cursor::new(&bytes)).unwrap();
+            let start = archive.by_name("xl/sharedStrings.xml").unwrap().data_start().unwrap();
+            drop(archive);
+            let count = std::cell::Cell::new(0);
+            let mut archive = ZipArchive::new(SstReads {
+                source: io::Cursor::new(bytes),
+                span: start..start + sst.len() as u64,
+                count: &count,
+            }).unwrap();
+            count.set(0);
+            let mut sheets = preview_ooxml_zip(&mut archive, 6, 5).unwrap().unwrap();
+            (sheets.remove(0), count.get())
+        };
+        for width in [5, 64, 256] {
+            let cells = (0..width).map(|i| {
+                let col = crate::model::col_label(i);
+                format!(r#"<c r="{col}1" t="s"><v>{i}</v></c>"#)
+            }).collect::<String>();
+            let (view, bytes) = read(&format!(r#"<row r="1">{cells}</row>"#));
+            assert_eq!(view.headers, ["A", "B", "C", "D", "E"]);
+            assert_eq!(view.rows[0].iter().map(String::len).sum::<usize>(), 600);
+            assert!(view.rows[0][4].starts_with("n4-"));
+            assert!((1..=64 * 1024).contains(&bytes), "width={width} SST={bytes}");
+        }
+        let (view, bytes) = read(concat!(
+            r#"<row r="9"><c r="F9" t="s"><v>4</v></c><c r="K9" t="s"><v>255</v></c></row>"#,
+            r#"<row r="11"><c r="C11" t="inlineStr"><is><t>左&amp;右</t></is></c></row>"#,
+            r#"<row r="14"><c r="J14" t="inlineStr"><is><t>外</t></is></c></row>"#,
+            r#"<row r="15"><c r="B15" t="s"><v>255</v></c></row>"#,
+        ));
+        assert_eq!(view.start_row, 9);
+        assert_eq!(view.headers, ["C", "D", "E", "F", "G"]);
+        assert_eq!(view.rows.len(), 6);
+        assert!(view.rows[0][3].starts_with("n4-"));
+        assert_eq!(view.rows[2][0], "左&右");
+        assert!(view.rows[5].iter().all(String::is_empty));
+        assert!((1..=64 * 1024).contains(&bytes));
+        let (view, bytes) = read(concat!(
+            r#"<row r="1"><c r="K1" t="s"><v>255</v></c></row>"#,
+            r#"<row r="2"><c r="A2"><v>1</v></c></row>"#,
+        ));
+        assert_eq!(bytes, 0, "late left edge evicted the only SST reference");
+        assert_eq!(view.rows.len(), 2);
+        assert!(view.rows[0].iter().all(String::is_empty));
+        assert_eq!(view.rows[1][0], "1");
+        let (view, bytes) = read(r#"<row r="1"><c r="K1" t="s"><v>255</v></c></row>"#);
+        assert!(view.rows[0][0].starts_with("n255-"));
+        assert!(bytes > 1024 * 1024, "a visible late reference still requires a scan");
     }
 
     #[test]

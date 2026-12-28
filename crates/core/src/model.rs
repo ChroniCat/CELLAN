@@ -5141,6 +5141,18 @@ impl Sheet {
         changed
     }
 
+    /// Clear pre-existing content hidden by a newly installed merge, before
+    /// the snapshot transaction writes its incoming cells. The pre-edit sheet
+    /// supplies sparse coordinates without scanning unrelated rich text or
+    /// spill metadata for each merge. Keep the anchor, styles and notes.
+    pub fn clear_original_merge_members(&mut self, before: &Self, rect: (u32, u32, u32, u32)) {
+        for (key, cell) in before.iter_rect_views(rect) {
+            if (key.row, key.col) != (rect.0, rect.1) && !cell.is_blank() {
+                self.remove(key.row, key.col);
+            }
+        }
+    }
+
     /// 批量清空矩形区域单元格内容（跳过空页并整块释放完整列页），返回被清空的非空格数。
     pub fn clear_cells_rect(&mut self, r1: u32, c1: u32, r2: u32, c2: u32) -> usize {
         let (r1, r2) = (r1.min(r2), r1.max(r2));
@@ -10224,6 +10236,30 @@ mod tests {
         assert!(!sh.spill_tail_overwritten);
         assert!(sh.spilled.contains(&CellRef::new(1, 0)));
         assert!(sh.rich.contains_key(&(1, 0)));
+    }
+
+    #[test]
+    fn clear_merge_members_only_clears_covered_content_across_pages() {
+        for (bottom, right) in [(3, 4), (3, 8), (1024, 4), (1024, 8)] {
+            let mut sh = Sheet::new("Paste");
+            let rect = (3, 4, bottom, right);
+            let samples = [(3, 4), (3, 8), (1024, 4), (1024, 8), (3, 9), (1025, 4), (2, 5)];
+            for (row, col) in samples {
+                sh.set(row, col, Cell { value: Value::Text("keep".into()), formula: None });
+                sh.rich.insert((row, col), vec![crate::richtext::RichRun::plain("keep")]);
+                sh.set_style(row, col, 5);
+            }
+            let before = sh.clone();
+            sh.clear_original_merge_members(&before, rect);
+            for (r, c) in samples {
+                let covered = (r, c) != (3, 4) && (3..=bottom).contains(&r) && (4..=right).contains(&c);
+                assert_eq!(before.value(r, c), Value::Text("keep".into()));
+                assert!(before.rich.contains_key(&(r, c)));
+                assert_eq!(sh.value(r, c), if covered { Value::Empty } else { before.value(r, c) });
+                assert_eq!(sh.rich.contains_key(&(r, c)), !covered);
+                assert_eq!(sh.style_of(r, c), 5);
+            }
+        }
     }
 
     #[test]

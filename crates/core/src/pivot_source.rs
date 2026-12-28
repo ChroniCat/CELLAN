@@ -1108,6 +1108,7 @@ impl PivotTableModel {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CalcItemProblem {
     Syntax,
+    Capacity(crate::pivot_engine::PivotCapacityError),
     /// The formula names something that is no item of a row or column field.
     UnknownItem(String),
     /// The field already has an item with this name.
@@ -1160,6 +1161,9 @@ pub fn calculated_item_problem(sheet: &Sheet, styles: &StyleTable, model: &Pivot
     }
     // Without records of its own the item can still be a line below the outermost row field.
     let shown = crate::pivot_engine::compute_table_with_styles(sheet, styles, open);
+    if let Err(reason) = shown.check_capacity() {
+        return Some(CalcItemProblem::Capacity(reason));
+    }
     let shown = shown.grid.rows.iter().zip(&shown.row_kinds_data).any(|(line, kind)| {
         *kind == crate::pivot_engine::PivotRowKind::CalcItem && line.first().is_some_and(|label| same(&label.display()))
     });

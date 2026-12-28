@@ -619,6 +619,18 @@ pub(crate) fn request_host_save<H: DocIoHost>(host: &mut H) -> bool {
     false
 }
 
+// Copies chosen before a dialog or media fetch must still use a committed
+// layout when the writer takes its snapshot. Do not retain the old target.
+fn check_copy_layout(host: &mut impl DocIoHost) -> Result<(), String> {
+    if !super::open::pivot_action_pending(host) { return Ok(()) }
+    let msg = crate::i18n::pick(
+        "透视表更改尚未完成，完成后请重新另存副本",
+        "A PivotTable change is pending. Save the copy again after it finishes.",
+    ).to_owned();
+    *host.io_mut().0.status = msg.clone();
+    Err(msg)
+}
+
 /// 当本机存在未保存改动且原共享文件正由他人主持协作时，引导用户先将本机改动异步另存为本地副本，
 /// 副本保存成功后再自动重新加载原文件并加入目标主持人会话（全流程异步不卡 UI，且绝不覆盖原文件）。
 pub(crate) fn save_copy_and_join_host<H: DocIoHost>(host: &mut H, addr: String) {
@@ -637,6 +649,7 @@ pub(crate) fn save_copy_and_join_host<H: DocIoHost>(host: &mut H, addr: String) 
         *host.io_mut().0.status = "正在加载或重算，完成后再保存".into();
         return;
     }
+    if check_copy_layout(host).is_err() { return }
     let picked = {
         let (c, _) = host.io_ref();
         pick_rescue_copy_path(c.wb, &orig_path)
@@ -763,6 +776,7 @@ fn start_rescue_copy_and_join<H: DocIoHost>(
     target: sheetcore::xlsx::SaveTarget,
     addr: String,
 ) -> Result<(), String> {
+    check_copy_layout(host)?;
     let copy = target.path().to_path_buf();
     if host.io_ref().0.tasks.open_rx.is_some() || host.io_ref().0.tasks.saving.is_some()
         || super::open::join_draft_pending(host)
@@ -1254,6 +1268,7 @@ pub(crate) fn resume_deferred_media_save<H: DocIoHost>(
     force_dialog: bool,
     mut chosen: Option<sheetcore::xlsx::SaveTarget>,
 ) {
+    if check_copy_layout(host).is_err() { return }
     if !ask_guest_copy_password(host, force_dialog, &mut chosen) {
         save_after_media(host, force_dialog, chosen, None);
     }
@@ -1265,6 +1280,7 @@ fn save_after_media<H: DocIoHost>(
     chosen: Option<sheetcore::xlsx::SaveTarget>,
     mut picture_copy: Option<Box<PictureCopy>>,
 ) {
+    if check_copy_layout(host).is_err() { return }
     let active_tab = host.io_ref().0.workspace.active_tab;
     let mut other_paths = other_document_paths(host, active_tab);
     if let Some(copy) = &mut picture_copy {

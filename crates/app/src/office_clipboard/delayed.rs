@@ -1774,6 +1774,172 @@ mod tests {
     }
 
     #[test]
+    fn ribbon_variants_reject_oversized_copy_without_materializing_deferred_cells() {
+        let _env = crate::test_env::TestEnv::new("variant-deferred-source-limit");
+        crate::clear_test_clipboard();
+        let ctx = eframe::egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(7.0), formula: None });
+        app.wb.sheets[0].set(1000, 199, Cell { value: Value::Number(21.0), formula: None });
+        app.wb.sheets[0].set(0, 220, Cell { value: Value::Number(42.0), formula: None });
+        app.sel = (0, 0);
+        app.sel_end = (1000, 199);
+        app.ribbon_action("Copy", &ctx);
+        let range = app.clipboard.clip.as_ref().unwrap().deferred.clone().unwrap();
+        assert_eq!(range.dimensions(), (1001, 200));
+        assert!(range.cells.get().is_none());
+        app.sel = (0, 220);
+        app.sel_end = app.sel;
+        let before = (app.doc_gen, app.wb.dirty, app.undo.depth(), app.sel, app.sel_end);
+        for command in [
+            "PasteValues", "PasteValuesNumFmt", "PasteValuesSourceFmt", "PasteFormulas",
+            "PasteFormulasNumFmt", "PasteFormats", "PasteNoBorders", "PasteColWidths",
+        ] {
+            app.status.clear();
+            let start = std::time::Instant::now();
+            app.ribbon_action(command, &ctx);
+            eprintln!(
+                "{command} 1001x200 {:?} dense={} {}",
+                start.elapsed(), range.cells.get().is_some(), app.status,
+            );
+            assert!(app.status.contains("20 万"), "{command}: {}", app.status);
+            assert!(range.cells.get().is_none(), "{command} 不可展开超限源");
+            let current = app.clipboard.clip.as_ref().unwrap().deferred.as_ref().unwrap();
+            assert!(std::sync::Arc::ptr_eq(&range, current));
+            assert_eq!((app.doc_gen, app.wb.dirty, app.undo.depth(), app.sel, app.sel_end), before);
+            assert_eq!(app.wb.sheet(0).value(0, 220), Value::Number(42.0));
+            assert_eq!(app.wb.sheet(0).value(1000, 199), Value::Number(21.0));
+        }
+    }
+
+    #[test]
+    fn paste_values_checks_destination_before_expanding_at_source_limit() {
+        let _env = crate::test_env::TestEnv::new("variant-deferred-target-limit");
+        crate::clear_test_clipboard();
+        let ctx = eframe::egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(7.0), formula: None });
+        app.wb.sheets[0].set(1000, 199, Cell { value: Value::Number(21.0), formula: None });
+        app.wb.sheets[0].hidden_rows.insert(1);
+        app.sel = (0, 0);
+        app.sel_end = (1000, 199);
+        app.ribbon_action("Copy", &ctx);
+        let range = app.clipboard.clip.as_ref().unwrap().deferred.clone().unwrap();
+        assert_eq!(range.dimensions(), (1000, 200));
+        let before = (app.doc_gen, app.wb.dirty, app.undo.depth());
+        // 恰好 20 万格的可见源允许进入目标检查。分别由越界、平铺及多区总量拒绝。
+        app.sel = (sheetcore::sync::MAX_ROWS - 1, 220);
+        app.sel_end = app.sel;
+        app.ribbon_action("PasteValues", &ctx);
+        assert!(app.status.contains("行列上限"), "{}", app.status);
+        assert!(range.cells.get().is_none());
+        app.sel = (2000, 220);
+        app.sel_end = (3999, 419);
+        app.ribbon_action("PasteValues", &ctx);
+        assert!(app.status.contains("20 万"), "{}", app.status);
+        assert!(range.cells.get().is_none());
+        app.doc.view.extra_sel = vec![(5000, 220, 5999, 419)];
+        app.ribbon_action("PasteValues", &ctx);
+        assert!(app.status.contains("50 万"), "{}", app.status);
+        assert!(range.cells.get().is_none());
+        assert_eq!((app.doc_gen, app.wb.dirty, app.undo.depth()), before);
+        assert_eq!(app.wb.sheet(0).value(2000, 220), Value::Empty);
+        assert_eq!(app.wb.sheet(0).value(5000, 220), Value::Empty);
+    }
+
+    #[test]
+    fn paste_values_uses_filtered_source_shape_and_keeps_whole_columns_sparse() {
+        let env = crate::test_env::TestEnv::new("variant-filtered-whole-column");
+        crate::clear_test_clipboard();
+        let ctx = eframe::egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Number(7.0), formula: None });
+        sh.set(1000, 199, Cell { value: Value::Number(21.0), formula: None });
+        sh.hidden_rows.insert_range(1, 994);
+        sh.set(2001, 220, Cell { value: Value::Number(42.0), formula: None });
+        sh.hidden_rows.insert(2001);
+        app.sel = (0, 0);
+        app.sel_end = (1000, 199);
+        app.ribbon_action("Copy", &ctx);
+        let range = app.clipboard.clip.as_ref().unwrap().deferred.clone().unwrap();
+        assert_eq!(range.dimensions(), (7, 200));
+        assert!(range.cells.get().is_none());
+        app.sel = (2000, 220);
+        app.sel_end = app.sel;
+        app.ribbon_action("PasteValues", &ctx);
+        assert!(range.cells.get().is_some(), "{}", app.status);
+        assert_eq!(app.wb.sheet(0).value(2000, 220), Value::Number(7.0));
+        assert_eq!(app.wb.sheet(0).value(2001, 220), Value::Number(42.0));
+        assert_eq!(app.wb.sheet(0).value(2007, 419), Value::Number(21.0));
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).value(2000, 220), Value::Empty);
+        assert_eq!(app.wb.sheet(0).value(2001, 220), Value::Number(42.0));
+        assert_eq!(app.wb.sheet(0).value(2007, 419), Value::Empty);
+        app.do_undo(true);
+
+        app.wb.sheets.push(sheetcore::Sheet::new("Column"));
+        app.sheet_idx = 1;
+        app.wb.sheets[1].set(5, 0, Cell { value: Value::Number(11.0), formula: None });
+        app.sel = (0, 0);
+        app.sel_end = (sheetcore::sync::MAX_ROWS - 1, 0);
+        app.ribbon_action("Copy", &ctx);
+        let column = app.clipboard.clip.as_ref().unwrap().deferred.clone().unwrap();
+        app.sel = (0, 2);
+        app.sel_end = app.sel;
+        app.ribbon_action("PasteValues", &ctx);
+        assert_eq!(app.wb.sheet(1).value(5, 2), Value::Number(11.0), "{}", app.status);
+        assert!(column.cells.get().is_none());
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(1).value(5, 2), Value::Empty);
+        app.do_undo(true);
+        let file = env.path("values.xlsx");
+        sheetcore::xlsx::save_atomic(&file, &app.wb).unwrap();
+        let reopened = sheetcore::xlsx::load(&file).unwrap();
+        assert_eq!(reopened.sheet(0).value(2001, 220), Value::Number(42.0));
+        assert_eq!(reopened.sheet(0).value(2007, 419), Value::Number(21.0));
+        assert_eq!(reopened.sheet(1).value(5, 2), Value::Number(11.0));
+    }
+
+    #[test]
+    fn paste_values_prefers_compact_visible_columns_over_image_snapshot_bounds() {
+        let _env = crate::test_env::TestEnv::new("variant-compact-columns");
+        crate::clear_test_clipboard();
+        let ctx = eframe::egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        // 多区复制同时有两列紧凑矩阵和一份保留图片的快照。矩阵才是实际值来源。
+        app.wb.cell_images.insert("ID_V".into(), sheetcore::cell_images::CellImage {
+            data: std::sync::Arc::new(vec![0x89, b'P', b'N', b'G', 1, 1, 1, 1]),
+            ext: "png".into(), alt: "source".into(), width: 8, height: 8,
+        });
+        app.wb.cell_image_catalog.insert("ID_V".into());
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Number(7.0), formula: None });
+        sh.set(1, 0, Cell { value: Value::Empty, formula: Some(r#"=DISPIMG("ID_V",1)"#.into()) });
+        sh.set(1000, 1, Cell { value: Value::Number(42.0), formula: None });
+        sh.set(1000, 199, Cell { value: Value::Number(21.0), formula: None });
+        sh.hidden_cols.insert_range(1, 198);
+        app.sel = (0, 0);
+        app.sel_end = (1000, 0);
+        app.doc.view.extra_sel = vec![(0, 199, 1000, 199)];
+        app.ribbon_action("Copy", &ctx);
+        let clip = app.clipboard.clip.as_ref().unwrap();
+        let range = clip.deferred.clone().unwrap();
+        assert_eq!(range.dimensions(), (1001, 200));
+        assert_eq!(clip.source_cols.as_deref(), Some(&[0, 199][..]));
+        app.doc.view.extra_sel.clear();
+        app.sel = (2000, 220);
+        app.sel_end = app.sel;
+        app.ribbon_action("PasteValues", &ctx);
+        assert_eq!(app.wb.sheet(0).value(2000, 220), Value::Number(7.0), "{}", app.status);
+        assert_eq!(app.wb.sheet(0).value(3000, 221), Value::Number(21.0));
+        assert!(range.cells.get().is_none());
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).value(3000, 221), Value::Empty);
+        assert_eq!(app.wb.sheet(0).value(1000, 1), Value::Number(42.0));
+    }
+
+    #[test]
     fn internal_million_cell_sparse_deferred_copy_and_cut_paste_without_dense_matrix() {
         let _env = crate::test_env::TestEnv::new("internal-sparse-deferred-paste");
         let ctx = eframe::egui::Context::default();
