@@ -1544,6 +1544,7 @@ fn preview_aggregate(
                     groups.len() < MAX_AGG_GROUPS,
                     "分组数超过 {MAX_AGG_GROUPS} 上限，请检查分组列是否选错"
                 );
+                check_aggregate_layout(groups.len() + 1, key_cols.len(), val_cols.len(), opts.include_grand_total)?;
                 groups.insert(key_buf.clone());
             }
         }
@@ -2265,15 +2266,15 @@ impl AggBucket {
             _ => None,
         };
         if let Some(n) = num {
-            self.num_count += 1;
-            self.sum += n;
-            if n < self.min {
-                self.min = n;
-            }
-            if n > self.max {
-                self.max = n;
-            }
+            self.push_number(n);
         }
+    }
+
+    fn push_number(&mut self, n: f64) {
+        self.num_count += 1;
+        self.sum += n;
+        self.min = self.min.min(n);
+        self.max = self.max.max(n);
     }
 
     fn finish(&self, func: AggregateFunc) -> Option<f64> {
@@ -2290,6 +2291,20 @@ impl AggBucket {
 struct AggGroupEntry {
     key_values: Vec<(Value, u16)>,
     buckets: Vec<AggBucket>,
+}
+
+/// 预览和执行在接纳每个新分组前采用同一预算。空桶的求和/计数也会输出零。
+fn check_aggregate_layout(groups: usize, keys: usize, values: usize, grand: bool) -> Result<()> {
+    use crate::capacity::report_add;
+    let cols = crate::capacity::checked_total(keys, values, 1, MAX_COLS as usize)
+        .ok_or_else(|| anyhow::anyhow!("汇总列数超过 {MAX_COLS} 上限"))?;
+    let rows = crate::capacity::checked_total(groups, 1 + usize::from(grand), 1, MAX_ROWS as usize)
+        .ok_or_else(|| anyhow::anyhow!("汇总行数超过 {MAX_ROWS} 上限"))?;
+    let mut bytes = report_add::<AggGroupEntry>(0, groups, 1)?;
+    bytes = report_add::<(Value, u16)>(bytes, groups, keys)?;
+    bytes = report_add::<AggBucket>(bytes, rows - 1, values)?;
+    report_add::<(Cell, u16)>(bytes, rows, cols)?;
+    Ok(())
 }
 
 fn execute_aggregate(
@@ -2437,7 +2452,10 @@ fn execute_aggregate(
                         "分组数超过 {MAX_AGG_GROUPS} 上限，请检查分组列"
                     );
                     let gi = groups.len();
+                    check_aggregate_layout(gi + 1, key_cols.len(), val_cols.len(), opts.include_grand_total)?;
                     group_index.insert(key_buf.clone(), gi);
+                    #[cfg(test)]
+                    crate::capacity::expansion_cost::add("merge.buckets", val_cols.len());
                     groups.push(AggGroupEntry {
                         key_values: key_vals,
                         buckets: vec![AggBucket::default(); val_cols.len()],
@@ -2447,6 +2465,7 @@ fn execute_aggregate(
             };
             let entry = &mut groups[gi];
             for (vi, &opt_vc) in val_src_cols.iter().enumerate() {
+                if vi % CHECK_ROWS == 0 { ensure!(!ctl.is_cancelled(), "已取消合并"); }
                 let Some(vc) = opt_vc else { continue };
                 let val = sh.value(row, vc);
                 entry.buckets[vi].push_value(&val);
@@ -2515,9 +2534,12 @@ fn execute_aggregate(
         val_styles.push(sid);
     }
 
-    // 写分组数据行并同时累计总计
-    let mut grand_vals: Vec<Vec<f64>> = vec![Vec::with_capacity(groups.len()); val_cols.len()];
+    // 总计只需每列一个累计桶，不留存整张结果的数值副本。
+    let mut grand = opts.include_grand_total.then(|| vec![AggBucket::default(); val_cols.len()]);
+    #[cfg(test)]
+    crate::capacity::expansion_cost::peak("merge.reserved", grand.as_ref().map_or(0, Vec::capacity));
     for (gi, entry) in groups.iter().enumerate() {
+        if gi % CHECK_ROWS == 0 { ensure!(!ctl.is_cancelled(), "已取消合并"); }
         let r = gi as u32 + 1;
         for (ki, (kv, ksid)) in entry.key_values.iter().enumerate() {
             if !matches!(kv, Value::Empty) {
@@ -2528,10 +2550,15 @@ fn execute_aggregate(
             }
         }
         for (vi, spec) in val_cols.iter().enumerate() {
+            if vi % CHECK_ROWS == 0 { ensure!(!ctl.is_cancelled(), "已取消合并"); }
             let dc = (key_cols.len() + vi) as u32;
             if let Some(v) = entry.buckets[vi].finish(spec.func) {
                 out.set(r, dc, Cell { value: Value::Number(v), formula: None });
-                grand_vals[vi].push(v);
+                if let Some(grand) = &mut grand {
+                    #[cfg(test)]
+                    crate::capacity::expansion_cost::add("merge.totals", 1);
+                    grand[vi].push_number(v);
+                }
             }
             if val_styles[vi] != 0 {
                 out.set_style(r, dc, val_styles[vi]);
@@ -2539,7 +2566,7 @@ fn execute_aggregate(
         }
     }
 
-    if opts.include_grand_total {
+    if let Some(grand) = grand {
         let total_row = groups.len() as u32 + 1;
         let last_data_1based = groups.len() as u32 + 1;
         let total_lbl_style = bold_total_style(dest_styles, "");
@@ -2551,30 +2578,9 @@ fn execute_aggregate(
             let dc = (key_cols.len() + vi) as u32;
             let col_s = col_label(dc);
             let formula = format!("={}({col_s}2:{col_s}{last_data_1based})", spec.func.excel_func());
-            let cached = match spec.func {
-                AggregateFunc::Sum | AggregateFunc::Count => {
-                    Value::Number(grand_vals[vi].iter().sum())
-                }
-                AggregateFunc::Average => {
-                    if grand_vals[vi].is_empty() {
-                        Value::Empty
-                    } else {
-                        Value::Number(
-                            grand_vals[vi].iter().sum::<f64>() / grand_vals[vi].len() as f64,
-                        )
-                    }
-                }
-                AggregateFunc::Max => grand_vals[vi]
-                    .iter()
-                    .copied()
-                    .reduce(f64::max)
-                    .map_or(Value::Empty, Value::Number),
-                AggregateFunc::Min => grand_vals[vi]
-                    .iter()
-                    .copied()
-                    .reduce(f64::min)
-                    .map_or(Value::Empty, Value::Number),
-            };
+            // 计数汇总行沿用公式 SUM，不能再对计数结果做一次 COUNT。
+            let func = if spec.func == AggregateFunc::Count { AggregateFunc::Sum } else { spec.func };
+            let cached = grand[vi].finish(func).map_or(Value::Empty, Value::Number);
             out.set(
                 total_row,
                 dc,
@@ -3855,5 +3861,142 @@ mod tests {
         // 清理联接点避免 tempdir 删除异常
         let _ = std::fs::remove_dir(&loop_back);
         let _ = std::fs::remove_dir(&alias_sub);
+    }
+}
+
+#[cfg(test)]
+mod aggregate_cost_tests {
+    use super::*;
+    use crate::capacity::expansion_cost::observe;
+
+    fn src<'a>(wb: &'a Workbook, name: &str) -> MergeSource<'a> {
+        MergeSource {
+            book_label: format!("{name}.xlsx"),
+            book_stem: name.into(),
+            book: wb,
+            sheet_index: 0,
+            is_current_book: false,
+        }
+    }
+
+    #[test]
+    fn grouped_merge_without_totals_does_not_retain_a_second_numeric_grid() {
+        assert!(check_aggregate_layout(1_000, 1, 200, false).is_ok());
+        assert!(check_aggregate_layout(10_000, 1, 500, false).is_err());
+        assert!(check_aggregate_layout(usize::MAX, 1, 1, true).is_err());
+        assert!(check_aggregate_layout(1, usize::MAX, 1, true).is_err());
+        assert!(crate::capacity::report_add::<u64>(0, usize::MAX, 2).is_err());
+        let mut x = Workbook::new_blank();
+        let mut y = Workbook::new_blank();
+        let number = |n: u32| Cell { value: Value::Number(n as f64), formula: None };
+        x.sheets[0].set(0, 0, text_cell("编号"));
+        x.sheets[0].set(0, 1, text_cell("金额"));
+        for i in 1..=36 {
+            x.sheets[0].set(i, 0, number(i));
+            x.sheets[0].set(i, 1, number(i));
+        }
+        y.sheets[0].set(0, 0, text_cell("编号"));
+        y.sheets[0].set(1, 0, text_cell("1"));
+        for j in 1..=12 {
+            y.sheets[0].set(0, j, text_cell(&format!("额{j}")));
+            y.sheets[0].set(1, j, number(j));
+        }
+        let data = [src(&x, "甲"), src(&y, "乙")];
+        let sys = DateSystem::D1900;
+        for totals in [true, false] {
+            let opts = MergeOptions {
+                mode: MergeMode::AggregateByKey,
+                header_mode: HeaderMode::ManualRow(1),
+                include_source_cols: false,
+                sheet_name_prefix: false,
+                agg_key_columns: vec!["编号".into()],
+                agg_value_columns: vec![],
+                agg_default_func: AggregateFunc::Sum,
+                include_grand_total: totals,
+                target: MergeTarget::NewWorkbook,
+                ..Default::default()
+            };
+            let stopped = SplitControl::default();
+            stopped.cancel();
+            assert!(execute_sources(&data, sys, &opts, &stopped).is_err());
+            let ctl = SplitControl::default();
+            let pre = preview_sources(&data, sys, &opts, &ctl).unwrap();
+            assert_eq!((pre.estimated_rows, pre.estimated_cols), (36, 14));
+            assert_eq!(pre.estimated_cells, (37 + usize::from(totals)) * 14);
+            let (r, cost) = observe(None, || execute_sources(&data, sys, &opts, &ctl).unwrap());
+            assert_eq!(r.sheets[0].len(), pre.estimated_cells);
+            let mut out = build_detached_workbook(r, sys, "汇总".into());
+            crate::formula::recalc_all_force(&mut out);
+            let sheet = &out.sheets[0];
+            assert_eq!(sheet.value(1, 1), Value::Number(1.0));
+            assert_eq!(sheet.value(1, 13), Value::Number(12.0));
+            assert_eq!(sheet.value(36, 13), Value::Number(0.0));
+            if totals {
+                assert_eq!(sheet.value(37, 1), Value::Number(666.0));
+                assert_eq!(sheet.value(37, 13), Value::Number(12.0));
+                assert!(sheet.formula_of(37, 1).is_some());
+            } else {
+                assert_eq!(sheet.value(37, 1), Value::Empty);
+                assert!(sheet.formula_of(37, 1).is_none());
+            }
+            let buckets = cost.get("merge.buckets");
+            let pushed = cost.get("merge.totals");
+            let reserved = cost.get("merge.reserved");
+            eprintln!("totals={totals} buckets={buckets} totals_folded={pushed} accumulator_slots={reserved}");
+            // 稀疏桶同样允许。输出的 36 个金额和首条 12 列数值必须来源于实际累加。
+            assert!((48..=36 * 13).contains(&buckets));
+            let exact = cost.get("report.bytes");
+            assert!(exact > 0);
+            for limit in [exact, exact - 1] {
+                let (plan, _) =
+                    observe(Some(("report.layout", limit)), || preview_sources(&data, sys, &opts, &ctl));
+                let (result, meter) =
+                    observe(Some(("report.layout", limit)), || execute_sources(&data, sys, &opts, &ctl));
+                assert_eq!(plan.is_ok(), limit == exact);
+                assert_eq!(result.is_ok(), limit == exact);
+                if limit < exact {
+                    assert!(result.err().unwrap().to_string().contains("布局预算"));
+                    assert!(meter.get("merge.buckets") <= 35 * 13);
+                    assert_eq!(meter.get("merge.totals"), 0);
+                }
+            }
+            if totals {
+                assert_eq!((pushed, reserved), (36 * 13, 13));
+            } else {
+                assert_eq!((pushed, reserved), (0, 0));
+            }
+        }
+
+        for i in 37..=900 {
+            x.sheets[0].set(i, 0, number(i));
+            x.sheets[0].set(i, 1, number(i));
+        }
+        for j in 13..=200 {
+            y.sheets[0].set(0, j, text_cell(&format!("额{j}")));
+            y.sheets[0].set(1, j, number(j));
+        }
+        let data = [src(&x, "甲"), src(&y, "乙")];
+        let opts = MergeOptions {
+            mode: MergeMode::AggregateByKey,
+            header_mode: HeaderMode::ManualRow(1),
+            include_source_cols: false,
+            sheet_name_prefix: false,
+            agg_key_columns: vec!["编号".into()],
+            agg_value_columns: vec![],
+            agg_default_func: AggregateFunc::Sum,
+            include_grand_total: false,
+            target: MergeTarget::NewWorkbook,
+            ..Default::default()
+        };
+        let ctl = SplitControl::default();
+        let (r, meter) = observe(None, || execute_sources(&data, sys, &opts, &ctl).unwrap());
+        assert_eq!(r.sheets[0].len(), 182_002);
+        assert_eq!(meter.get("merge.buckets"), 180_900);
+        assert_eq!(meter.get("merge.reserved"), 0);
+        assert_eq!(meter.get("merge.totals"), 0);
+        assert_eq!(r.sheets[0].value(900, 1), Value::Number(900.));
+        assert_eq!(r.sheets[0].value(1, 201), Value::Number(200.));
+        eprintln!("900x201 buckets=180900 cells=182002 totals=0 layout={}", meter.get("report.bytes"));
+        assert!(check_aggregate_layout(500_000, 1, 201, false).is_err());
     }
 }

@@ -937,7 +937,8 @@ struct PivotComputed {
     row_key_titles: Vec<String>,
     row_groups: Vec<RowGroup>,
     col_headers: Vec<String>,
-    /// `(row_group_idx, ordered_col_idx) -> AggAcc`
+    /// 只保留一套聚合桶，`order` 将输出列映射回采集列。
+    order: Vec<usize>,
     cells: FxHashMap<(u32, u32), AggAcc>,
     row_totals: Vec<AggAcc>,
     col_totals: Vec<AggAcc>,
@@ -947,6 +948,37 @@ struct PivotComputed {
     skipped_totals: usize,
     skipped_hidden: usize,
     non_numeric_values: usize,
+}
+
+fn fills_missing(req: &PivotExpandRequest) -> bool {
+    req.blank_fill == BlankFill::Zero && req.agg.is_numeric()
+}
+
+// All counts grow monotonically as distinct combinations arrive. Before accepting
+// a new bucket, include the full projection for Zero, but only real slots for Empty.
+fn check_expand_layout(req: &PivotExpandRequest, rows: usize, cols: usize, entries: usize) -> Result<()> {
+    use crate::capacity::report_add;
+    let keys = req.row_keys.len();
+    let mut bytes = report_add::<((u32, u32), AggAcc)>(0, entries, 1)?;
+    if fills_missing(req) {
+        bytes = report_add::<(Cell, u16)>(bytes, rows, cols)?;
+    } else {
+        bytes = report_add::<(u32, u32)>(bytes, entries, 1)?;
+        bytes = report_add::<(Cell, u16)>(bytes, entries, 1)?;
+    }
+    // Row labels, their lookup keys and final sheet cells.
+    bytes = report_add::<RowGroup>(bytes, rows, 1)?;
+    bytes = report_add::<(KeyCell, String)>(bytes, rows, keys)?;
+    bytes = report_add::<(Cell, u16)>(bytes, rows, keys)?;
+    if req.add_row_total {
+        bytes = report_add::<(AggAcc, Cell, u16)>(bytes, rows, 1)?;
+    }
+    if req.add_col_total {
+        bytes = report_add::<AggAcc>(bytes, cols, 1)?;
+    }
+    let titles = keys + cols + usize::from(req.add_row_total);
+    report_add::<(Cell, u16)>(bytes, titles, 1 + usize::from(req.add_col_total))?;
+    Ok(())
 }
 
 fn compute_pivot_expand(
@@ -1087,7 +1119,14 @@ fn compute_pivot_expand(
             None => (None, 0),
         };
 
-        let acc = raw_cells.entry((row_idx, col_idx)).or_default();
+        let next = raw_cells.len() + 1;
+        let acc = match raw_cells.entry((row_idx, col_idx)) {
+            std::collections::hash_map::Entry::Occupied(old) => old.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                check_expand_layout(req, row_groups.len(), col_keys.len(), next)?;
+                slot.insert(AggAcc::default())
+            }
+        };
         acc.push(
             req.agg,
             val_cell.as_ref(),
@@ -1180,21 +1219,12 @@ fn compute_pivot_expand(
     if req.col_order == ColumnOrder::ByName {
         order.sort_by(|&a, &b| natural_cmp(&col_headers[a], &col_headers[b]));
     }
-    let mut old_to_new = vec![0usize; col_headers.len()];
-    for (new_idx, &old_idx) in order.iter().enumerate() {
-        old_to_new[old_idx] = new_idx;
-    }
     let ordered_headers: Vec<String> = order.iter().map(|&i| col_headers[i].clone()).collect();
     let ordered_col_totals: Vec<AggAcc> = if req.add_col_total {
         order.iter().map(|&i| col_totals[i].clone()).collect()
     } else {
         Vec::new()
     };
-    let mut ordered_cells = FxHashMap::default();
-    ordered_cells.reserve(raw_cells.len());
-    for ((r, old_c), acc) in raw_cells {
-        ordered_cells.insert((r, old_to_new[old_c as usize] as u32), acc);
-    }
 
     // 选出最常用的非 General 数字格式作为数值聚合的默认数字格式。
     let dominant_num_style = num_style_counts
@@ -1206,7 +1236,8 @@ fn compute_pivot_expand(
         row_key_titles,
         row_groups,
         col_headers: ordered_headers,
-        cells: ordered_cells,
+        cells: raw_cells,
+        order,
         row_totals,
         col_totals: ordered_col_totals,
         grand_total,
@@ -1223,6 +1254,7 @@ fn build_pivot_preview(
     styles: &StyleTable,
     sys: DateSystem,
     req: &PivotExpandRequest,
+    ctl: &SplitControl,
 ) -> Result<PivotExpandPreview> {
     let total_label = if req.agg.is_additive() { "合计" } else { "汇总" };
     let rk_len = comp.row_key_titles.len();
@@ -1243,7 +1275,10 @@ fn build_pivot_preview(
 
     // 验证所有单元格（尤其是 JoinText）不超 32,767 字符限制并统计非空格数。
     let mut non_empty_cells = 0usize;
-    for acc in comp.cells.values() {
+    for (i, acc) in comp.cells.values().enumerate() {
+        if i % CHECK_INTERVAL == 0 {
+            check_cancelled(ctl)?;
+        }
         if acc
             .resolve(req.agg, &req.join_sep, BlankFill::Empty, comp.dominant_num_style)?
             .is_some()
@@ -1259,7 +1294,7 @@ fn build_pivot_preview(
             line.push(k.display.clone());
         }
         for c_idx in 0..shown_pivot_cols {
-            let text = match comp.cells.get(&(r_idx as u32, c_idx as u32)) {
+            let text = match comp.cells.get(&(r_idx as u32, comp.order[c_idx] as u32)) {
                 Some(acc) => match acc.resolve(
                     req.agg,
                     &req.join_sep,
@@ -1269,7 +1304,7 @@ fn build_pivot_preview(
                     Some((cell, sid)) => format_cell_value_display(&cell.value, sid, styles, sys),
                     None => String::new(),
                 },
-                None if req.blank_fill == BlankFill::Zero && req.agg.is_numeric() => {
+                None if fills_missing(req) => {
                     let sid = if matches!(req.agg, AggFunc::Count | AggFunc::CountA) {
                         0
                     } else {
@@ -1377,7 +1412,7 @@ pub fn plan_pivot_expand(
     ctl: &SplitControl,
 ) -> Result<PivotExpandPreview> {
     let comp = compute_pivot_expand(sh, styles, sys, req, ctl)?;
-    build_pivot_preview(&comp, styles, sys, req)
+    build_pivot_preview(&comp, styles, sys, req, ctl)
 }
 
 /// 生成交叉表展开结果工作表。
@@ -1391,7 +1426,7 @@ pub fn build_pivot_expand_sheet(
 ) -> Result<(Sheet, PivotExpandPreview)> {
     let src_styles = styles.clone();
     let comp = compute_pivot_expand(sh, &src_styles, sys, req, ctl)?;
-    let preview = build_pivot_preview(&comp, &src_styles, sys, req)?;
+    let preview = build_pivot_preview(&comp, &src_styles, sys, req, ctl)?;
 
     let total_label = if req.agg.is_additive() { "合计" } else { "汇总" };
     let rk_len = comp.row_key_titles.len();
@@ -1399,6 +1434,19 @@ pub fn build_pivot_expand_sheet(
     let n_cols = comp.col_headers.len();
     let full_cols = rk_len + n_cols + usize::from(req.add_row_total);
 
+    check_cancelled(ctl)?;
+    let dense = fills_missing(req);
+    // Preserve output order without constructing a second map of aggregation buckets.
+    let mut occupied = if dense {
+        Vec::new()
+    } else {
+        let mut col = vec![0u32; n_cols];
+        for (dest, &src) in comp.order.iter().enumerate() { col[src] = dest as u32; }
+        let mut positions: Vec<_> = comp.cells.keys().map(|&(r, c)| (r, col[c as usize])).collect();
+        positions.sort_unstable();
+        positions
+    }.into_iter().peekable();
+    check_cancelled(ctl)?;
     let header_sid = intern_header_style(styles);
     let mut fmt_cache = FormatStyleCache::new();
     let num_sid = if matches!(req.agg, AggFunc::Count | AggFunc::CountA) {
@@ -1460,13 +1508,26 @@ pub fn build_pivot_expand_sheet(
             }
         }
 
-        for c_idx in 0..n_cols {
+        check_cancelled(ctl)?;
+        let mut next = 0;
+        loop {
+            let c_idx = if dense {
+                if next == n_cols { break; }
+                next += 1;
+                next - 1
+            } else if let Some((_, c)) = occupied.next_if(|&(r, _)| r == r_idx as u32) {
+                c as usize
+            } else {
+                break;
+            };
             let col = (rk_len + c_idx) as u32;
-            let resolved = match comp.cells.get(&(r_idx as u32, c_idx as u32)) {
+            #[cfg(test)]
+            crate::capacity::expansion_cost::add("expand.visits", 1);
+            let resolved = match comp.cells.get(&(r_idx as u32, comp.order[c_idx] as u32)) {
                 Some(acc) => {
                     acc.resolve(req.agg, &req.join_sep, req.blank_fill, comp.dominant_num_style)?
                 }
-                None if req.blank_fill == BlankFill::Zero && req.agg.is_numeric() => {
+                None if dense => {
                     Some((Cell { value: Value::Number(0.0), formula: None }, comp.dominant_num_style))
                 }
                 None => None,
@@ -1477,6 +1538,8 @@ pub fn build_pivot_expand_sheet(
                 } else {
                     fmt_cache.format_only(&src_styles, styles, raw_sid)
                 };
+                #[cfg(test)]
+                crate::capacity::expansion_cost::add("expand.writes", 1);
                 cells_builder.set(out_row, col, cell.clone());
                 if sid != 0 {
                     styles_builder.set(CellRef::new(out_row, col), sid);
@@ -3013,5 +3076,150 @@ mod tests {
         assert_eq!(out.value(1, 1), Value::Number(25.0));
         assert_eq!(out.value(1, 2), Value::Number(10.0));
         assert_eq!(out.value(1, 3), Value::Number(5.0));
+    }
+}
+
+#[cfg(test)]
+mod expanded_cost_tests {
+    use super::*;
+    use crate::capacity::expansion_cost::observe;
+    use crate::model::Workbook;
+
+    #[test]
+    fn sparse_expansion_visits_combinations_and_zero_fill_writes_the_cross_product() {
+        let mut src = Sheet::new("流水");
+        for (i, name) in ["部门", "科目", "金额"].iter().enumerate() {
+            src.set(0, i as u32, text_cell(*name));
+        }
+        for i in 0..48 {
+            src.set(i + 1, 0, text_cell(&format!("G{i}")));
+            src.set(i + 1, 1, text_cell(&format!("K{}", i % 24)));
+            src.set(i + 1, 2, Cell { value: Value::Number(1.0), formula: None });
+        }
+        let mut wb = Workbook::new_blank();
+        let sys = DateSystem::D1900;
+        let mut sparse = Vec::new();
+        for (agg, blank_fill, totals) in [
+            (AggFunc::Sum, BlankFill::Zero, false),
+            (AggFunc::Sum, BlankFill::Empty, true),
+            (AggFunc::First, BlankFill::Zero, false),
+            (AggFunc::Sum, BlankFill::Empty, false),
+        ] {
+            let req = PivotExpandRequest {
+                layout: crate::sheet_split::detect_layout(&src, (0, 0)).unwrap(),
+                row_keys: vec![0],
+                col_field: 1,
+                value_field: Some(2),
+                agg,
+                join_sep: "、".into(),
+                join_dedup: true,
+                col_order: ColumnOrder::FirstSeen,
+                blank_fill,
+                add_row_total: totals,
+                add_col_total: totals,
+                skip_totals: false,
+                visible_only: false,
+            };
+            let stopped = SplitControl::default();
+            stopped.cancel();
+            assert!(plan_pivot_expand(&src, &wb.styles, sys, &req, &stopped).is_err());
+            assert!(build_pivot_expand_sheet(&src, &mut wb.styles, sys, &req, "结果", &stopped).is_err());
+            let ctl = SplitControl::default();
+            let pre = plan_pivot_expand(&src, &wb.styles, sys, &req, &ctl).unwrap();
+            let ((out, actual), cost) = observe(None, || {
+                build_pivot_expand_sheet(&src, &mut wb.styles, sys, &req, "结果", &ctl).unwrap()
+            });
+            assert_eq!((pre.non_empty_cells, actual.non_empty_cells), (48, 48));
+            assert_eq!((pre.row_groups, pre.col_groups), (48, 24));
+            assert_eq!(
+                (pre.output_rows, pre.output_cols),
+                (48 + usize::from(totals), 25 + usize::from(totals))
+            );
+            assert_eq!(pre, actual);
+            let dense = blank_fill == BlankFill::Zero && agg == AggFunc::Sum;
+            let body = if dense { 48 * 24 } else { 48 };
+            assert_eq!(out.value(1, 1), Value::Number(1.0));
+            assert_eq!(out.value(48, 24), Value::Number(1.0));
+            assert_eq!(out.value(48, 1), if dense { Value::Number(0.0) } else { Value::Empty });
+            if totals {
+                assert_eq!(out.value(49, 25), Value::Number(48.0));
+                assert_eq!(out.value(1, 25), Value::Number(1.0));
+                assert_eq!(out.value(49, 1), Value::Number(2.0));
+                assert!(out.formula_of(1, 25).is_some());
+            }
+            let expected = 25 + 48 + body + if totals { 1 + 48 + 26 } else { 0 };
+            let visits = cost.get("expand.visits");
+            let writes = cost.get("expand.writes");
+            eprintln!(
+                "agg={agg:?} fill={blank_fill:?} totals={totals} visits={visits} writes={writes} cells={}",
+                out.len()
+            );
+            assert_eq!(out.len(), expected);
+            assert_eq!(writes, body);
+            let exact = cost.get("report.bytes");
+            assert!(exact > 0);
+            for limit in [exact, exact - 1] {
+                let (plan, _) = observe(Some(("report.layout", limit)), || {
+                    plan_pivot_expand(&src, &wb.styles, sys, &req, &ctl)
+                });
+                let (built, meter) = observe(Some(("report.layout", limit)), || {
+                    build_pivot_expand_sheet(&src, &mut wb.styles, sys, &req, "结果", &ctl)
+                });
+                assert_eq!(plan.is_ok(), limit == exact);
+                assert_eq!(built.is_ok(), limit == exact);
+                if limit < exact {
+                    assert!(built.err().unwrap().to_string().contains("布局预算"));
+                    assert_eq!(meter.get("expand.writes"), 0);
+                }
+            }
+            assert!(visits >= writes, "记录每个实际候选组合，不能只数非空输出");
+            if !dense {
+                sparse.push(visits);
+            }
+        }
+        // 48 个组合和 1,152 个潜在交点足以区分两条路径。不是工作簿容量限制。
+        assert!(sparse.iter().all(|&n| n <= 2 * 48), "{sparse:?}");
+
+        // Original sparse/dense comparison, including natural reordering of headers.
+        for i in 0..1_000 {
+            src.set(i + 1, 0, text_cell(&format!("G{i}")));
+            src.set(i + 1, 1, text_cell(&format!("K{}", 499 - i % 500)));
+            src.set(i + 1, 2, Cell { value: Value::Number(1.0), formula: None });
+        }
+        for blank_fill in [BlankFill::Empty, BlankFill::Zero] {
+            let req = PivotExpandRequest {
+                layout: crate::sheet_split::detect_layout(&src, (0, 0)).unwrap(),
+                row_keys: vec![0],
+                col_field: 1,
+                value_field: Some(2),
+                agg: AggFunc::Sum,
+                join_sep: "、".into(),
+                join_dedup: true,
+                col_order: ColumnOrder::ByName,
+                blank_fill,
+                add_row_total: false,
+                add_col_total: false,
+                skip_totals: false,
+                visible_only: false,
+            };
+            let ctl = SplitControl::default();
+            let ((out, p), meter) = observe(None, || {
+                build_pivot_expand_sheet(&src, &mut wb.styles, sys, &req, "输出", &ctl).unwrap()
+            });
+            let body = if blank_fill == BlankFill::Empty { 1_000 } else { 500_000 };
+            assert_eq!((p.non_empty_cells, out.len()), (1_000, body + 1_501));
+            assert_eq!(out.value(1, 500), Value::Number(1.));
+            assert_eq!(out.value(1000, 1), Value::Number(1.));
+            assert_eq!(meter.get("expand.visits"), body);
+            eprintln!(
+                "1000x500 {blank_fill:?} visits={body} cells={} layout={}",
+                out.len(),
+                meter.get("report.bytes")
+            );
+            assert!(check_expand_layout(&req, 1000, 500, 1000).is_ok());
+            // 8,000,000 populated numeric cells exceed the real layout budget even before
+            // allocating any output. The same axes with only 4,000 real entries still fit.
+            assert_eq!(check_expand_layout(&req, 4000, 2000, 4000).is_err(), blank_fill == BlankFill::Zero);
+        }
     }
 }
