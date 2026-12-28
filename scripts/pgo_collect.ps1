@@ -184,7 +184,9 @@ try {
         }
     }
     $out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
-    if ($local -match '\s' -or $work -match '\s' -or $out -match '\s') { throw 'PGO paths cannot contain whitespace' }
+    foreach ($path in $local,$work,$out) {
+        if (!(Test-CellanPgoCompilerPath $path)) { throw 'PGO paths cannot contain whitespace' }
+    }
     if ((Test-Path -LiteralPath $out) -or (Test-Path -LiteralPath "$out.json")) { throw 'Use a fresh PGO output path' }
     $target = Join-Path $local 'target'
     $tmp = Join-Path $work 'tmp'

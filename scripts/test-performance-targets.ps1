@@ -22,6 +22,13 @@ function Assert-TestPath([string]$path) {
 }
 function Ensure-CellanCargoPath {}
 function Get-CellanPerformanceRoot([string]$Repo) { return $checkout }
+function Get-CellanCandidateState([string]$Repo) {
+    Assert-TestPath $Repo
+    $commit=[IO.File]::ReadAllText((Join-Path $Repo 'scripts/test-performance.ps1'))
+    # Dirty before the first measurement, while measuring Base or during HEAD.
+    $dirty=$commit -ceq $headId -and $failAt -eq (12 + $seen.Count)
+    [pscustomobject]@{commit=$commit; git_dirty=$dirty}
+}
 function Invoke-TestGit {
     $global:LASTEXITCODE=0
     if ($args[2] -eq 'rev-parse') {
@@ -47,8 +54,15 @@ function Invoke-TestChild {
     $global:LASTEXITCODE=0
     if ($seen.Count -eq $failAt) { $global:LASTEXITCODE=5; return }
     [void][IO.Directory]::CreateDirectory($output)
-    $result=@{commit=[IO.File]::ReadAllText($entry);verdict='GO'}
+    if ($args -contains '-ExpectedCommit') { throw 'A/B must permit custom references' }
+    $result=@{
+        schema_version=1; commit=[IO.File]::ReadAllText($entry); dirty=$false
+        verdict=if ($preset) { 'GO' } else { 'GO_WITH_WARNINGS' }
+        needs_confirmation=$false
+        environment=@{id=('c'*64)}; metrics=$caseMetrics; runs=@(@{metrics=$caseMetrics})
+    }
     if ($seen.Count -eq 1 -and $failAt -eq 3) { $result.commit=$headId }
+    if ($seen.Count -eq 1 -and $failAt -eq 7) { $result.dirty=$true }
     if ($seen.Count -eq 2) {
         foreach ($flag in '-FixedBaseline','-StableBaseline') {
             $index=[array]::IndexOf($args,$flag)
@@ -56,10 +70,19 @@ function Invoke-TestChild {
                 throw "wrong reference $flag"
             }
         }
-        $result.comparisons=@{fixed=@{commit=$baseId};stable=@{commit=$baseId}}
+        $result.comparisons=@{
+            fixed=@{commit=$baseId;compared=$caseMetrics.Count}
+            stable=@{commit=$baseId;compared=$caseMetrics.Count}
+        }
         if ($failAt -eq 4) { $result.commit=$baseId }
         if ($failAt -eq 5) { $result.comparisons.stable.commit=$headId }
         if ($failAt -eq 6) { $result.comparisons.fixed.commit=$headId }
+        if ($failAt -eq 8) { $result.dirty=$true }
+        if ($failAt -eq 9) { $result.environment.id='d'*64 }
+        if ($failAt -eq 10) { $result.comparisons.fixed.compared=0 }
+        if ($failAt -eq 11) { $result.comparisons.stable.compared=0 }
+        if ($failAt -eq 15) { $result.comparisons.stable.compared='1' }
+        if ($failAt -eq 16) { $result.needs_confirmation=$true }
     }
     [IO.File]::WriteAllText((Join-Path $output 'report.json'),($result | ConvertTo-Json -Depth 5))
 }
@@ -99,15 +122,24 @@ Push-Location -LiteralPath $foreign
 try {
     [Environment]::CurrentDirectory=$work
     if ($Issue -in 'all','1596') {
+        $caseMetrics=@{}
+        foreach ($name in Get-CellanRequiredMetricNames) { $caseMetrics[$name]=2 }
         foreach ($preset in @($null,'nearby-target',(Join-Path $checkout 'target'))) {
-            foreach ($failAt in @(0,1,2,3,4,5,6)) {
+            # Exercise report and source drift once, independent of target selection.
+            $cases=0..6
+            if (!$preset) { $cases+=7..16 }
+            foreach ($failAt in $cases) {
                 $seen.Clear()
                 $env:CARGO_TARGET_DIR=$preset
                 $start=$env:CARGO_TARGET_DIR
                 $failed=$false
                 $output=Join-Path $work ([Guid]::NewGuid().ToString('N'))
-                try { $rc=& $ab -OutDirectory $output; $failed=([int]$rc -ne 0) } catch { $failed=$true }
-                $ok=($failed -eq ($failAt -gt 0)) -and ($seen.Count -eq $(if ($failAt -in 1,3) {1} else {2}))
+                try { $rc=& $ab -OutDirectory $output; $failed=([int]$rc -ne 0) } catch {
+                    Write-Host "#1596 fail=$failAt $($_.Exception.Message)"
+                    $failed=$true
+                }
+                $runs=if ($failAt -eq 12) {0} elseif ($failAt -in 1,3,7,13) {1} else {2}
+                $ok=($failed -eq ($failAt -gt 0)) -and ($seen.Count -eq $runs)
                 $ok=$ok -and ($env:CARGO_TARGET_DIR -ceq $start)
                 for ($i=0; $i -lt $seen.Count; $i++) {
                     $row=$seen[$i]
