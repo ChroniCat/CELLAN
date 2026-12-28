@@ -1239,6 +1239,17 @@ fn collab_save_status_pill_spec(
     }
 }
 
+fn status_cycle_target(rd: &FramePipelineRef<'_>) -> Option<(usize, (u32, u32), usize)> {
+    let generation = (rd.doc_gen, rd.workspace.wb_epoch);
+    let cells = rd.caches.diagnostics.current_sheet_cycles(
+        rd.doc_uid, generation, rd.wb, rd.sheet_idx, &rd.caches.cycles,
+    );
+    crate::diagnostic_cache::status_bar_cycle_target(
+        rd.doc_uid, generation, rd.wb, rd.sheet_idx, cells, rd.doc.calc.manual_calc,
+        rd.tasks.has_pending_calculation(false),
+    )
+}
+
 /// 用户操作没有得到结果时，把状态消息同步弹到表格上方。状态栏和消息历史照常保留。
 fn surface_action_notice(host: &mut impl FramePipelineHost, ctx: &egui::Context) {
     let now = ctx.input(|i| i.time);
@@ -6703,15 +6714,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
             let has_alert_actions = {
                 let rd = host.ctx();
                 rd.doc.calc.manual_calc
-                    || crate::diagnostic_cache::status_bar_cycle_target(
-                        rd.doc_uid,
-                        (rd.doc_gen, rd.workspace.wb_epoch),
-                        rd.wb,
-                        rd.sheet_idx,
-                        &rd.caches.cycles,
-                        rd.doc.calc.manual_calc,
-                        rd.tasks.has_pending_calculation(false),
-                    )
+                    || status_cycle_target(&rd)
                     .is_some()
                     || !rd.doc.collab.cancelled_offline_drafts.is_empty()
                     || rd.doc.collab.cancelled_offline_drafts_dropped > 0
@@ -7581,15 +7584,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         // 循环引用：Excel 在状态栏用红字提示「循环引用: C3」，点一下可以跳过去
                         let cycle_info = {
                             let rd = host.ctx();
-                            crate::diagnostic_cache::status_bar_cycle_target(
-                                rd.doc_uid,
-                                (rd.doc_gen, rd.workspace.wb_epoch),
-                                rd.wb,
-                                rd.sheet_idx,
-                                &rd.caches.cycles,
-                                rd.doc.calc.manual_calc,
-                                rd.tasks.has_pending_calculation(false),
-                            )
+                            status_cycle_target(&rd)
                             .map(|(target_si, c0, count)| {
                                 let other_sheet = (target_si != rd.sheet_idx)
                                     .then(|| rd.wb.sheets.get(target_si).map(|s| s.name.clone()))

@@ -849,7 +849,9 @@ pub struct AiState {
     pub(super) markdown_cache: markdown::MarkdownRenderCache,
     undo_check_rev: Option<(u64, (u64, u32))>,
     undo_check_cache: std::collections::HashMap<usize, ((usize, u64, u64), bool)>,
-    tool_err_count_cache: std::collections::HashMap<usize, ((usize, usize), usize)>,
+    // Logs append within one turn. Replacing the history or dropping its
+    // prefix clears positional entries before a visible index can be reused.
+    tool_err_count_cache: std::collections::HashMap<usize, (usize, Box<str>, usize)>,
     user_galley_cache: std::collections::HashMap<
         usize,
         (u64, crate::grid_render_cache::FontAtlasId, Arc<egui::Galley>),
@@ -1709,6 +1711,7 @@ impl AiState {
         self.rollouts_scanned_doc = None;
         self.pending_rollout_resume = None;
         self.messages.clear();
+        self.tool_err_count_cache.clear();
         self.pending_python_exports.clear();
         self.runtime_python_snapshot = None;
         self.calc_base = None;
@@ -6354,15 +6357,13 @@ impl SheetApp {
                                                 if logs.is_empty() {
                                                     0
                                                 } else {
-                                                    let logs_key = (
-                                                        logs.len(),
-                                                        logs.last().map_or(0, String::len),
-                                                    );
-                                                    if let Some(&(ck, count)) =
+                                                    let last = logs.last().map_or("", String::as_str);
+                                                    if let Some((length, tail, count)) =
                                                         self.ai.tool_err_count_cache.get(&idx)
-                                                        && ck == logs_key
+                                                        && *length == logs.len()
+                                                        && tail.as_ref() == last
                                                     {
-                                                        count
+                                                        *count
                                                     } else {
                                                         let count = logs
                                                             .iter()
@@ -6370,7 +6371,7 @@ impl SheetApp {
                                                             .count();
                                                         self.ai
                                                             .tool_err_count_cache
-                                                            .insert(idx, (logs_key, count));
+                                                            .insert(idx, (logs.len(), last.into(), count));
                                                         count
                                                     }
                                                 }

@@ -1108,6 +1108,7 @@ impl SheetApp {
             });
             self.ai.messages.drain(..discard);
             self.ai.card_heights.clear();
+            self.ai.tool_err_count_cache.clear();
         }
         for (role, content) in [
             (AiRole::User, display_prompt),
@@ -3449,8 +3450,7 @@ impl SheetApp {
         resumed.approval_rules.clear();
         self.reset_ai_runtime_session();
         self.ai.messages.clear();
-        self.ai.card_heights.clear();
-        self.ai.markdown_cache.clear();
+        self.ai.clear_render_caches();
         self.ai.pending_approval = None;
         self.ai.confirmation_label = None;
         self.ai.pending_python = None;

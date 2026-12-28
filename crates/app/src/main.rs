@@ -17564,7 +17564,9 @@ impl SessionMonitor {
             let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
             let mut cfg = worker_cfg;
             let mut parked = worker_parked;
-            let mut last_editor: Option<String> = None;
+            // None means not observed for this context. Some(None) is a
+            // real observation and must clear an old name on a returning tab.
+            let mut last_editor: Option<Option<String>> = None;
             let mut active_discovery_settled: Option<(u64, PathBuf)> = None;
             // 按 doc_uid 记录 `(last_auto_check, fast_retry)`，支持活动与多后台标签独立节流与快速重试
             let mut timing: HashMap<u64, (Option<std::time::Instant>, bool)> = HashMap::new();
@@ -17572,8 +17574,12 @@ impl SessionMonitor {
                                 parked: &mut Vec<SessionMonitorConfig>,
                                 timing: &mut HashMap<u64, (Option<std::time::Instant>, bool)>,
                                 active_discovery_settled: &mut Option<(u64, PathBuf)>,
+                                last_editor: &mut Option<Option<String>>,
                                 next_active: SessionMonitorConfig,
                                 next_parked: Vec<SessionMonitorConfig>| {
+                if !cfg.matches_session_context(&next_active) {
+                    *last_editor = None;
+                }
                 if cfg.doc_uid != next_active.doc_uid
                     || cfg.reset_needed(&next_active)
                     || cfg.auto_share != next_active.auto_share
@@ -17796,9 +17802,9 @@ impl SessionMonitor {
                                 }
                             };
                             if let Some(ed) = ed_update
-                                && ed != last_editor
+                                && last_editor.as_ref() != Some(&ed)
                             {
-                                last_editor = ed.clone();
+                                last_editor = Some(ed.clone());
                                 if send_event(SessionMonitorEvent::RemoteEditor(ed)).is_err() {
                                     break;
                                 }
@@ -17919,6 +17925,7 @@ impl SessionMonitor {
                                 &mut parked,
                                 &mut timing,
                                 &mut active_discovery_settled,
+                                &mut last_editor,
                                 next,
                                 next_p,
                             );
@@ -17930,6 +17937,7 @@ impl SessionMonitor {
                                             &mut parked,
                                             &mut timing,
                                             &mut active_discovery_settled,
+                                            &mut last_editor,
                                             n,
                                             np,
                                         );
@@ -17952,6 +17960,7 @@ impl SessionMonitor {
                                 &mut parked,
                                 &mut timing,
                                 &mut active_discovery_settled,
+                                &mut last_editor,
                                 next,
                                 next_p,
                             );
@@ -17963,6 +17972,7 @@ impl SessionMonitor {
                                             &mut parked,
                                             &mut timing,
                                             &mut active_discovery_settled,
+                                            &mut last_editor,
                                             n,
                                             np,
                                         );

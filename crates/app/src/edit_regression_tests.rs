@@ -27929,6 +27929,7 @@ mod pending_cycle_tests {
             "off",
             "on",
             "off-delay",
+            "off-automatic",
             "off-no-fx",
             "off-text",
             "same",
