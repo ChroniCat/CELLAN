@@ -372,13 +372,26 @@ fn text_needs_check(host: &mut impl DocIoHost, path: &Path) -> bool {
 /// Exact paths focus immediately. For workbooks the loader resolves aliases
 /// before reading any data. Text import needs a decision before its modal UI.
 pub(crate) fn focus_existing_tab_by_path(host: &mut impl DocIoHost, path: &Path) -> bool {
+    !matches!(try_focus_path(host, path), FocusPath::Unmatched)
+}
+
+/// Older callers only need to know whether to stop opening another copy.
+/// Reopen additionally needs to retain the history item after a refusal.
+pub(super) enum FocusPath {
+    Unmatched,
+    Activated,
+    Queued,
+    Rejected,
+}
+
+pub(super) fn try_focus_path(host: &mut impl DocIoHost, path: &Path) -> FocusPath {
     if text_needs_check(host, path) {
-        return true;
+        return FocusPath::Queued;
     }
     let (active_hit, parked_idx, writing_text) = {
         let (c, _) = host.io_ref();
         if !c.workspace.has_open_workbook || path.as_os_str().is_empty() {
-            return false;
+            return FocusPath::Unmatched;
         }
         let known = c.workspace.path_checks.known(path);
         let text_probe = delimited_extension(path).then(|| single_instance::PathComparison::new(path));
@@ -409,36 +422,35 @@ pub(crate) fn focus_existing_tab_by_path(host: &mut impl DocIoHost, path: &Path)
     };
     if writing_text {
         *host.io_mut().0.status = "此文件正在保存或导出，完成后再打开".into();
-        return true;
+        return FocusPath::Rejected;
     }
     let fname = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| path.display().to_string());
-    if active_hit {
-        if !host.finish_pending_edit() {
-            return true;
-        }
-        let (c, a) = host.io_mut();
-        c.workspace.show_start = false;
-        *a.backstage = false;
-        *c.status = format!("已返回打开中的 {fname}");
-        return true;
+    let Some(idx) = parked_idx.or_else(|| active_hit.then_some(host.io_ref().0.workspace.active_tab)) else {
+        return FocusPath::Unmatched;
+    };
+    let Some(uid) = tabs::tab_uid(host, idx) else { return FocusPath::Rejected };
+    if !host.finish_pending_edit() {
+        return FocusPath::Rejected;
     }
-    if let Some(idx) = parked_idx {
-        if !host.finish_pending_edit() {
-            return true;
+    if host.io_ref().0.doc_uid != uid {
+        let Some(new_idx) = tabs::find_tab_by_uid(host, uid) else { return FocusPath::Rejected };
+        tabs::switch_tab(host, new_idx);
+        if host.io_ref().0.doc_uid != uid {
+            return FocusPath::Rejected;
         }
-        {
-            let (c, a) = host.io_mut();
-            c.workspace.show_start = false;
-            *a.backstage = false;
-        }
-        tabs::switch_tab(host, idx);
-        *host.io_mut().0.status = format!("已切换到打开中的 {fname}");
-        return true;
     }
-    false
+    let (c, a) = host.io_mut();
+    c.workspace.show_start = false;
+    *a.backstage = false;
+    *c.status = if active_hit {
+        format!("已返回打开中的 {fname}")
+    } else {
+        format!("已切换到打开中的 {fname}")
+    };
+    FocusPath::Activated
 }
 
 /// 打开文件：若文件已在某标签打开则直接切过去；若尚未打开工作簿或当前是「没动过且未在加载中的空白标签」则复用，否则开新标签（WPS 行为）

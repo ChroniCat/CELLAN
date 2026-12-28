@@ -1789,6 +1789,84 @@ mod navigation_regressions {
     }
 
     #[test]
+    fn compare_viewport_uses_visible_sheet_indices_and_preserves_view_when_all_hidden() {
+        use crate::small_dialogs::workspace_info::{poll_compare_load, show_compare_window, start_compare_load};
+        use std::{cell::RefCell, rc::Rc};
+        let env = TestEnv::new("compare-secondary-sheet-list");
+        let _lang = Lang::chinese();
+        let mut w = compare_window(&env, true);
+        let owner = w.app.doc_uid;
+        let cmp = w.app.doc.compare.compare.as_mut().unwrap();
+        cmp.0.sheet_mut(0).name = "VisibleA".into();
+        cmp.0.sheets.push(Sheet::new("HiddenB"));
+        cmp.0.sheets.push(Sheet::new("VeryHiddenC"));
+        cmp.0.sheets.push(Sheet::new("DestinationD"));
+        cmp.0.sheet_mut(1).set_visibility(SheetVisibility::Hidden);
+        cmp.0.sheet_mut(2).set_visibility(SheetVisibility::VeryHidden);
+        cmp.0.sheet_mut(3).set(0, 0, number(1704.));
+        w.app.doc.compare.compare_window = true;
+        let ctx = w.ctx.clone();
+        ctx.set_embed_viewports(false);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let paints = Rc::new(RefCell::new(Vec::new()));
+        let queued = events.clone();
+        let result = paints.clone();
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+            let mut raw = egui::RawInput {
+                viewport_id: viewport.ids.this,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(950., 690.))),
+                events: queued.take(),
+                ..Default::default()
+            };
+            raw.viewports.insert(viewport.ids.this, egui::ViewportInfo {
+                parent: Some(viewport.ids.parent), focused: Some(true), ..Default::default()
+            });
+            let out = ctx.run(raw, |ctx| (viewport.viewport_ui_cb)(ctx));
+            result.replace(labels(&out));
+        });
+        let step = |app: &mut SheetApp, input| {
+            events.replace(input);
+            let _ = ctx.run(Default::default(), |ctx| show_compare_window(app, ctx));
+        };
+        let click = |app: &mut SheetApp, label: &str| {
+            for _ in 0..6 { step(app, vec![]); }
+            let menu = paints.borrow();
+            assert!(!menu.iter().any(|(s, _)| s == "HiddenB" || s == "VeryHiddenC"));
+            let pos = menu.iter().find(|(s, _)| s == label)
+                .unwrap_or_else(|| panic!("missing {label}: {menu:?}")).1;
+            drop(menu);
+            step(app, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                step(app, vec![Event::PointerButton {
+                    pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+                }]);
+            }
+        };
+        click(&mut w.app, "VisibleA");
+        click(&mut w.app, "DestinationD");
+        step(&mut w.app, vec![]);
+        assert_eq!(side(&w).value(0, 0), Value::Number(1704.));
+        assert!(paints.borrow().iter().any(|(s, _)| s == "1704"));
+        let path = env.path("all-hidden.xlsx");
+        xlsx::save_atomic(&path, &Workbook::new_blank()).unwrap();
+        hide_only_sheet(&path);
+        assert!(xlsx::load(&path).unwrap().sheets.iter().all(Sheet::is_hidden));
+        let a = &mut *w.app;
+        let asker = a.dialogs.security.file_passwords.asker(owner, crate::file_password::Reader::Compare, None);
+        start_compare_load(&mut a.doc.compare, &mut a.status, path, asker, None);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while a.doc.compare.loading.is_some() {
+            assert!(Instant::now() < deadline);
+            poll_compare_load(&mut a.doc.compare, &mut a.caches, &mut a.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(a.status.contains("没有可见工作表"), "{}", a.status);
+        assert_eq!(a.doc_uid, owner);
+        assert_eq!(a.doc.compare.compare.as_ref().unwrap().1, 3);
+        assert_eq!(side(&w).value(0, 0), Value::Number(1704.));
+    }
+
+    #[test]
     fn compare_frames_leave_a_primary_column_drag_live_until_release() {
         let env = TestEnv::new("compare-column-width");
         let _lang = Lang::chinese();
@@ -2009,7 +2087,7 @@ mod navigation_regressions {
     fn compare_keeps_paste_options_live_for_a_primary_transpose_and_both_undos() {
         let env = TestEnv::new("compare-paste-option");
         let _lang = Lang::chinese();
-        for paired in [false, true] {
+        for (paired, click) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut w = compare_window(&env, paired);
             w.app.sel = (1, 1);
             w.app.sel_end = w.app.sel;
@@ -2026,7 +2104,21 @@ mod navigation_regressions {
                 assert_eq!(w.app.wb.sheet(0).value(1, 1), Value::Number(123.));
                 assert_eq!(w.app.wb.sheet(0).value(1, 2), Value::Number(456.));
             }
-            w.app.reapply_last_paste(4);
+            if click {
+                for label in ["粘贴选项", "转置 (行列互换)"] {
+                    for _ in 0..5 { let _ = grid(&mut w, vec![]); }
+                    let pos = labels(&grid(&mut w, vec![])).into_iter().find(|(s, _)| s == label)
+                        .unwrap_or_else(|| panic!("missing {label}, paired={paired}")).1;
+                    let _ = grid(&mut w, vec![Event::PointerMoved(pos)]);
+                    for pressed in [true, false] {
+                        let _ = grid(&mut w, vec![Event::PointerButton {
+                            pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+                        }]);
+                    }
+                }
+            } else {
+                w.app.reapply_last_paste(4);
+            }
             let _ = grid(&mut w, vec![]);
             assert_eq!(w.app.undo.depth(), (2, 0));
             assert_eq!(w.app.wb.sheet(0).value(1, 1), Value::Number(123.));

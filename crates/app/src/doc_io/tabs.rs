@@ -2341,18 +2341,13 @@ pub(crate) fn tab_display_name(host: &impl DocIoHost, uid: u64) -> Option<String
 
 /// 在指定锚点标签右侧新建空白标签页（保持固定区在最左侧不变量）。
 pub(crate) fn open_new_tab_right_of(host: &mut impl DocIoHost, anchor_uid: u64) {
-    let anchor_idx = find_tab_by_uid(host, anchor_uid);
-    let pinned_cnt = pinned_tab_count(host);
-    open_in_new_tab(host, PathBuf::new());
-    let (new_idx, len) = {
-        let (c, _) = host.io_ref();
-        (c.workspace.active_tab, c.workspace.tabs.len())
+    let Some(new_uid) = open_in_new_tab_after_check(host, PathBuf::new()) else { return };
+    let (Some(anchor), Some(new_idx)) = (find_tab_by_uid(host, anchor_uid), find_tab_by_uid(host, new_uid)) else {
+        return;
     };
-    if let Some(a_idx) = anchor_idx {
-        let desired = (a_idx + 1).max(pinned_cnt).min(len.saturating_sub(1));
-        if new_idx != desired {
-            move_tab(host, new_idx, desired);
-        }
+    let desired = (anchor + 1).max(pinned_tab_count(host)).min(host.io_ref().0.workspace.tabs.len() - 1);
+    if new_idx != desired {
+        move_tab(host, new_idx, desired);
     }
 }
 
@@ -2470,8 +2465,7 @@ pub(crate) fn drain_batch_close_queue<H: DocIoHost>(host: &mut H) {
 /// 重新打开最近关闭的本地已保存工作簿（`Ctrl+Shift+T` 或标签右键入口）。
 pub(crate) fn reopen_last_closed_tab(host: &mut impl DocIoHost) -> bool {
     loop {
-        let popped = host.io_mut().0.workspace.recently_closed_tabs.pop_back();
-        let Some(path) = popped else {
+        let Some(path) = host.io_ref().0.workspace.recently_closed_tabs.back().cloned() else {
             *host.io_mut().0.status = crate::i18n::pick(
                 "没有可重新打开的已关闭标签页",
                 "No recently closed tabs to reopen",
@@ -2479,11 +2473,17 @@ pub(crate) fn reopen_last_closed_tab(host: &mut impl DocIoHost) -> bool {
             .into();
             return false;
         };
-        if open::focus_existing_tab_by_path(host, &path) {
-            return true;
+        match open::try_focus_path(host, &path) {
+            open::FocusPath::Activated | open::FocusPath::Queued => {
+                host.io_mut().0.workspace.recently_closed_tabs.pop_back();
+                return true;
+            }
+            open::FocusPath::Rejected => return false,
+            open::FocusPath::Unmatched => {}
         }
         // The open worker finds out about a file on a share.
         if super::path_checks::is_quick(&path) && !path.is_file() {
+            host.io_mut().0.workspace.recently_closed_tabs.pop_back();
             let name = path
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -2499,7 +2499,10 @@ pub(crate) fn reopen_last_closed_tab(host: &mut impl DocIoHost) -> bool {
             };
             return false;
         }
-        open_in_new_tab(host, path);
+        if open_in_new_tab_after_check(host, path).is_none() {
+            return false;
+        }
+        host.io_mut().0.workspace.recently_closed_tabs.pop_back();
         return true;
     }
 }
@@ -2691,9 +2694,11 @@ pub(crate) fn open_in_new_tab(host: &mut impl DocIoHost, path: PathBuf) {
     open_in_new_tab_after_check(host, path);
 }
 
-pub(super) fn open_in_new_tab_after_check(host: &mut impl DocIoHost, path: PathBuf) {
+/// Return the allocated UID only after dispatch. File loading can still
+/// fail asynchronously, independently of the edit and slot transition.
+pub(super) fn open_in_new_tab_after_check(host: &mut impl DocIoHost, path: PathBuf) -> Option<u64> {
     if !host.finish_pending_edit() {
-        return;
+        return None;
     }
     host.release_lock();
     host.drop_merge_confirmation();
@@ -2736,6 +2741,7 @@ pub(super) fn open_in_new_tab_after_check(host: &mut impl DocIoHost, path: PathB
         *host.io_mut().0.doc_uid = next_doc_uid();
         open::open_path_in_new_slot(host, path);
     }
+    Some(host.io_ref().0.doc_uid)
 }
 
 pub(crate) fn find_tab_by_uid(host: &impl DocIoHost, uid: u64) -> Option<usize> {

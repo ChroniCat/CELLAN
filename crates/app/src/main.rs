@@ -3070,55 +3070,7 @@ impl SheetApp {
                 find_scan: None,
                 find_navigation: None,
             },
-            interaction: Box::new(GridInteractionState {
-                nav_rect: None,
-                selected_sheets: std::collections::BTreeSet::new(),
-                clear_grid_focus: false,
-                grid_press: None,
-                grid_press_mode: grid::GridPressMode::None,
-                cell_move: None,
-                cell_move_armed: None,
-                drag_cancelled_until_release: false,
-                header_move: None,
-                header_sel_drag: None,
-                fill_drag: None,
-                col_drag: None,
-                row_drag: None,
-                layout_drag_target: None,
-                split_drag: None,
-                canvas_focus: app_state::CanvasFocusSlot::default(),
-                tb_drag: None,
-                tb_insert: false,
-                tb_insert_kind: None,
-                tb_lock_draw_mode: false,
-                tb_inline_edit: None,
-                tb_recent_shapes: sheetcore::textbox::ShapeKind::DEFAULT_RECENT.to_vec(),
-                tb_align_guides: Vec::new(),
-                tb_ctx_menu: None,
-                pic_ctx_menu: None,
-                chart_ctx_menu: None,
-                tb_change_picker: None,
-                chart_drag: None,
-                pic_drag: None,
-                ctx_menu: None,
-                grid_menu_target: None,
-                ctx_rects: Vec::new(),
-                dv_open: None,
-                dv_query: String::new(),
-                dv_hilite: 0,
-                note_hover_hold: None,
-                dismissed_selected_comment: None,
-                dismissed_hover_comment: None,
-                last_comment_callout_rects: Vec::new(),
-                callout_scroll_cmds: std::collections::HashMap::new(),
-                last_view: Vec2::new(800.0, 600.0),
-                last_pane: egui::Pos2::ZERO,
-                last_grid_hit: None,
-                last_sel_cell_rect: None,
-                scroll_target: None,
-                wheel_soft_stop: grid::scroll_bounds::WheelSoftStopState::default(),
-                paint_scale: 1.0,
-            }),
+            interaction: Box::default(),
             chrome: ChromeState {
                 ribbon: ribbon::load(),
                 ribbon_tab: debug_flags::var("SC_TAB").and_then(|v| v.parse().ok()).unwrap_or(1),
@@ -20060,8 +20012,8 @@ impl small_dialogs::workspace_info::CompareWindowHost for SheetApp {
         }
     }
 
-    fn draw_grid_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, read_only: bool) {
-        SheetApp::draw_grid_pane(self, ui, ctx, read_only);
+    fn draw_comparison_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        SheetApp::draw_comparison_grid(self, ui, ctx);
     }
 }
 

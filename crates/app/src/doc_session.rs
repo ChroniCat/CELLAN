@@ -1223,8 +1223,10 @@ pub(crate) struct CompareLoad {
     pub(crate) result: std::sync::mpsc::Receiver<Result<Box<sheetcore::model::Workbook>, String>>,
 }
 
-/// 单文档并排比较状态（4 字段）。
+/// 单文档并排比较状态。
 pub(crate) struct DocCompareState {
+    /// Independent transient viewport state, allocated only when painted.
+    pub(crate) interaction: Option<Box<crate::app_state::GridInteractionState>>,
     /// 并排比较的第二个工作簿 + 表序号 + 滚动
     pub(crate) compare: Option<(Box<sheetcore::model::Workbook>, usize, Vec2)>,
     /// 正在后台读取的比较文件；重新选择文件时直接替换，旧结果随通道丢弃
@@ -1238,6 +1240,7 @@ pub(crate) struct DocCompareState {
 impl DocCompareState {
     pub(crate) fn new_blank() -> Self {
         Self {
+            interaction: None,
             compare: None,
             loading: None,
             compare_sync: true,

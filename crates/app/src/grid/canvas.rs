@@ -517,8 +517,9 @@ impl SheetApp {
                 .data(|d| d.get_temp::<TbDragPreview>(drag_preview_id))
                 .filter(|p| p.start_bits == start_bits)
         } else {
-            resp.ctx
-                .data_mut(|d| d.remove_temp::<TbDragPreview>(drag_preview_id));
+            if !surface.readonly {
+                resp.ctx.data_mut(|d| d.remove_temp::<TbDragPreview>(drag_preview_id));
+            }
             None
         };
 

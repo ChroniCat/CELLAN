@@ -417,12 +417,8 @@ impl SheetApp {
 
         // 交互式批注浮签展示（支持：冻结窗格精准定位、单格固定常显、全部显示自动防重叠、
         // 悬停 180ms 离开宽限、文本可选中/一键复制、点击直编、拖拽调位、长批注内部滚动条）
-        let has_any_comments = has_notes
-            || if readonly {
-                self.doc.compare.compare.as_ref().is_some_and(|(w, s, _)| !w.sheet(*s).threads.is_empty())
-            } else {
-                !self.wb.sheet(self.sheet_idx).threads.is_empty()
-            };
+        // Compare rendering already swapped in the painted workbook.
+        let has_any_comments = has_notes || !self.wb.sheet(self.sheet_idx).threads.is_empty();
         if has_any_comments && !self.chrome.dialog_modal && self.interaction.ctx_menu.is_none() && self.dialogs.note.note_edit.is_none() {
             struct VisibleCommentSlot {
                 mr1: u32,
@@ -442,19 +438,11 @@ impl SheetApp {
                 ScrollJump(u64, sheetcore::model::CellRef, bool),
             }
 
-            let cur_sheet_id = if readonly {
-                self.doc.compare.compare.as_ref().map(|(w, s, _)| w.sheet(*s).identity).unwrap_or(0)
-            } else {
-                self.wb.sheet(self.sheet_idx).identity
-            };
+            let cur_sheet_id = self.wb.sheet(self.sheet_idx).identity;
 
             // 仅查存在性与合并锚点，零字符串克隆；先做视口可见裁剪，离屏批注完全不触发 resolve 与排版。
             let find_comment_anchor = |hr: u32, hc: u32| -> Option<(u32, u32, u32, u32)> {
-                let sh_ref = if readonly {
-                    self.doc.compare.compare.as_ref().map(|(w, s, _)| w.sheet(*s))?
-                } else {
-                    self.wb.sheet(self.sheet_idx)
-                };
+                let sh_ref = self.wb.sheet(self.sheet_idx);
                 let (mr1, mc1, mr2, mc2) = sh_ref.merge_at(hr, hc).unwrap_or((hr, hc, hr, hc));
                 let key = sheetcore::model::CellRef::new(mr1, mc1);
                 if sh_ref.threads.contains_key(&key) || sh_ref.notes.contains_key(&key) {
@@ -660,13 +648,7 @@ impl SheetApp {
                 let (cell_rect, clip_rect) = (slot.cell_rect, slot.clip_rect);
                 let key = sheetcore::model::CellRef::new(slot.mr1, slot.mc1);
                 let (content_fp, card_kind, is_long_card) = {
-                    let Some(sh_ref) = (if readonly {
-                        self.doc.compare.compare.as_ref().map(|(w, s, _)| w.sheet(*s))
-                    } else {
-                        Some(self.wb.sheet(self.sheet_idx))
-                    }) else {
-                        continue;
-                    };
+                    let sh_ref = self.wb.sheet(self.sheet_idx);
                     let Some(res) = comment_fingerprint_and_kind(sh_ref, key) else {
                         continue;
                     };
@@ -703,13 +685,7 @@ impl SheetApp {
                     hit
                 } else {
                     let resolved_content = {
-                        let Some(sh_ref) = (if readonly {
-                            self.doc.compare.compare.as_ref().map(|(w, s, _)| w.sheet(*s))
-                        } else {
-                            Some(self.wb.sheet(self.sheet_idx))
-                        }) else {
-                            continue;
-                        };
+                        let sh_ref = self.wb.sheet(self.sheet_idx);
                         if let Some(tc) = sh_ref.threads.get(&key) {
                             Some((
                                 tc.root_author().trim().to_owned(),

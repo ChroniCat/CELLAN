@@ -258,6 +258,13 @@ pub(crate) struct HeaderDeselectSnapshot {
 const PAGE_GAP: f32 = 26.0;
 pub(crate) const PAGE_PAD: f32 = 18.0;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GridLayer {
+    Active,
+    Passive, // split pane or detached workbook canvas
+    Comparison,
+}
+
 /// Geometry and clipping shared by all layers of a single grid pane.
 struct GridSurface<'a, 'axis> {
     view: &'a GridViewport<'axis>,
@@ -1024,8 +1031,32 @@ impl SheetApp {
         }
     }
 
+    /// The comparison host borrows the main grid's renderer, never its
+    /// edit/drag state, viewport measurements or recalculation priority.
+    pub(crate) fn draw_comparison_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut secondary = self.doc.compare.interaction.take().unwrap_or_default();
+        if self.doc.compare.compare_sync {
+            if let Some(target) = &mut secondary.scroll_target {
+                target.y = self.doc.view.scroll.y;
+            }
+        }
+        std::mem::swap(&mut self.interaction, &mut secondary);
+        let split = self.doc.view.split_panes.take();
+        let extra = std::mem::take(&mut self.doc.view.extra_sel);
+        self.draw_grid_layer(ui, ctx, GridLayer::Comparison);
+        self.doc.view.extra_sel = extra;
+        self.doc.view.split_panes = split;
+        std::mem::swap(&mut self.interaction, &mut secondary);
+        self.doc.compare.interaction = Some(secondary);
+    }
+
     pub(crate) fn draw_grid_contents(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, readonly: bool) {
-        if self.interaction.layout_drag_target.as_ref().is_some_and(|target| target.sheet != self.sheet_idx || !target.valid(self)) {
+        self.draw_grid_layer(ui, ctx, if readonly { GridLayer::Passive } else { GridLayer::Active });
+    }
+
+    fn draw_grid_layer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, role: GridLayer) {
+        let readonly = role != GridLayer::Active;
+        if role != GridLayer::Comparison && self.interaction.layout_drag_target.as_ref().is_some_and(|target| target.sheet != self.sheet_idx || !target.valid(self)) {
             self.cancel_layout_drags();
         }
         let avail = ui.available_size();
@@ -1047,10 +1078,10 @@ impl SheetApp {
         if !ui.input(|i| i.pointer.any_down()) {
             self.interaction.drag_cancelled_until_release = false;
         }
-        if !ui.input(|i| i.pointer.primary_down()) {
+        if role != GridLayer::Comparison && !ui.input(|i| i.pointer.primary_down()) {
             self.editor.pick_drag = FormulaPickDrag::None;
         }
-        if self.chrome.dialog_modal {
+        if role != GridLayer::Comparison && self.chrome.dialog_modal {
             self.clear_grid_press();
             self.editor.pick_drag = FormulaPickDrag::None;
             self.interaction.cell_move = None;
@@ -1456,9 +1487,11 @@ impl SheetApp {
             .copied()
             .zip(body_cols.last().copied())
             .or_else(|| frozen_cols.first().copied().zip(frozen_cols.last().copied()));
-        self.doc.calc.last_viewport = vp_rows
-            .zip(vp_cols)
-            .map(|((r1, r2), (c1, c2))| (self.sheet_idx, r1, r2, c1, c2));
+        if role != GridLayer::Comparison {
+            self.doc.calc.last_viewport = vp_rows
+                .zip(vp_cols)
+                .map(|((r1, r2), (c1, c2))| (self.sheet_idx, r1, r2, c1, c2));
+        }
         // 无界面验收：SC_HIT="x,y" 走一遍和鼠标点击一样的命中测试，打印命中的格子
         if let Some(spec) = debug_flags::var("SC_HIT") {
             static ONCE: std::sync::atomic::AtomicBool =
@@ -2706,6 +2739,13 @@ impl SheetApp {
         }
 
         let chart_ui_consumed = self.draw_canvas_objects(ctx, &surface, visible, &tb_rects, viewport_hit, dumping, &mut dump);
+        if role == GridLayer::Comparison {
+            // All controls below belong to the editable sheet, including
+            // validation, paste options, selection, context menu and editor.
+            self.draw_grid_comments(ctx, &surface, has_notes);
+            self.draw_page_gaps(&surface);
+            return;
+        }
 
         let dragging_page_break = if (self.doc.view.show_pages && !page_mode) || self.doc.view.view_mode == 2 {
             let sh = self.wb.sheet(self.sheet_idx);
@@ -2951,12 +2991,7 @@ impl SheetApp {
         // 格内浮层编辑器激活时由编辑器自身统一绘制锐角边框，避免与选区边框叠加碰撞。
         let (mut er1, mut ec1, mut er2, mut ec2) = self.sel_rect();
         if er1 == er2 && ec1 == ec2 {
-            let sh_m = if readonly && active_brush.is_none() {
-                self.doc.compare.compare.as_ref().map(|(w, s, _)| w.sheet(*s)).or_else(|| Some(self.wb.sheet(self.sheet_idx)))
-            } else {
-                Some(self.wb.sheet(self.sheet_idx))
-            };
-            if let Some((mr1, mc1, mr2, mc2)) = sh_m.and_then(|s| s.merge_at(er1, ec1)) {
+            if let Some((mr1, mc1, mr2, mc2)) = self.wb.sheet(self.sheet_idx).merge_at(er1, ec1) {
                 (er1, ec1, er2, ec2) = (mr1, mc1, mr2, mc2);
             }
         }
